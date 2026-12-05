@@ -294,8 +294,7 @@ test("the trace string ends with the panic message as a zlib stream", async () =
   expect(exitCode).not.toBe(0);
 });
 
-// `napi_fatal_error` panics with any text that it is given.
-describe("the trace string leaves file paths out of the panic message", () => {
+describe("the text that an addon gives napi_fatal_error is printed, and left out of the trace string", () => {
   const findFatalError = isWindows
     ? `const { GetModuleHandleW, GetProcAddress } = dlopen("kernel32.dll", {
          GetModuleHandleW: { args: ["ptr"], returns: "ptr" },
@@ -312,9 +311,9 @@ describe("the trace string leaves file paths out of the panic message", () => {
     const { dlopen, CFunction } = require("bun:ffi");
     const name = Buffer.from("napi_fatal_error\\0");
     ${findFatalError}
-    const location = Buffer.from("Init"), message = Buffer.from(process.env.FATAL_MESSAGE);
+    const [location, message] = JSON.parse(process.env.FATAL_ERROR).map(text => Buffer.from(text + "\\0"));
     CFunction({ ptr: fatalError, args: ["ptr", "usize", "ptr", "usize"], returns: "void" })(
-      location, location.length, message, message.length,
+      location, location.length - 1, message, message.length - 1,
     );`;
 
   function messageIn(stderr: string) {
@@ -327,38 +326,24 @@ describe("the trace string leaves file paths out of the panic message", () => {
   }
 
   test.concurrent.each([
-    ["cannot open /home/alice/secret.db", "cannot open [redacted]"],
-    ["/home/alice/addon.cc:12 assertion failed", "[redacted]"],
-    ["cannot open /Users/Alice Smith/my secret.db: EACCES", "cannot open [redacted]"],
-    ["cannot open '/home/alice/secret.db'", "cannot open [redacted]"],
-    ["path=/home/alice", "[redacted]"],
-    ["cannot open C:\\Users\\Alice Smith\\secret.db", "cannot open [redacted]"],
-    ["cannot open C:/Users/alice/secret.db", "cannot open [redacted]"],
-    ["cannot open \\\\?\\C:\\Users\\alice", "cannot open [redacted]"],
-    ["cannot open \\\\server\\alice", "cannot open [redacted]"],
-    ["cannot open alice/secret.db", "cannot open [redacted]"],
-    ["cannot open ../alice", "cannot open [redacted]"],
-    ["cannot open file:///home/alice/secret.db", "cannot open [redacted]"],
-    ["cannot open /home/álîçé/秘密.db", "cannot open [redacted]"],
-    ["cannot open\n/home/alice\nor secret.db", "cannot open\n[redacted]"],
-    ["cannot open\t/home/alice", "cannot open\t[redacted]"],
-    // What `{:?}` prints for bytes, as in a failed `unwrap()` of a `bun_sys::Error`.
-    ["Error { errno: 2, path: [97, 108, 105, 99, 101], syscall: open }", "Error { errno: 2, path: [redacted]"],
-    ["left: [97, 108]\n right: /home/alice", "left: [redacted]"],
-    ["args[0] is /home/alice, [97, 108]", "args[0] is [redacted]"],
-    ["args[0] is [97, 108]", "args[0] is [redacted]"],
-    ["napi_create_error", "napi_create_error"],
-    ["args[0] == [] && [a, 1] && [12", "args[0] == [] && [a, 1] && [12"],
-  ])("%j", async (message, reported) => {
+    ["Init", "cannot open /home/alice/secret.db", "NAPI FATAL ERROR: Init cannot open /home/alice/secret.db"],
+    ["C:\\Users\\Alice\\addon.cc:12", "bad state", "NAPI FATAL ERROR: C:\\Users\\Alice\\addon.cc:12 bad state"],
+    ["", "cannot open <b>secret.db<r> {}", "napi: cannot open <b>secret.db<r> {}"],
+    ["/home/álîçé/addon.cc", "", "NAPI FATAL ERROR: /home/álîçé/addon.cc fatal error"],
+  ])("%j %j", async (location, message, printed) => {
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", program, "--debug-crash-handler-use-trace-string"],
-      env: { ...noReportEnv, BUN_INTERNAL_SUPPRESS_CRASH_ON_NAPI_ABORT: "1", FATAL_MESSAGE: message },
+      env: {
+        ...noReportEnv,
+        BUN_INTERNAL_SUPPRESS_CRASH_ON_NAPI_ABORT: "1",
+        FATAL_ERROR: JSON.stringify([location, message]),
+      },
       stdio: ["ignore", "pipe", "pipe"],
     });
     const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
-    expect(stderr).toContain(`NAPI FATAL ERROR: Init ${message}\n`);
-    expect(messageIn(stderr)).toBe(`NAPI FATAL ERROR: Init ${reported}`);
+    expect(stderr.split("\n")).toContain(printed);
+    expect(messageIn(stderr)).toBe("a native addon called napi_fatal_error");
     expect(exitCode).not.toBe(0);
   });
 });

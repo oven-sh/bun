@@ -1852,8 +1852,7 @@ impl Build<'_> {
                     if let crate::modules::ModuleRef::File(file) = module {
                         assert!(
                             !graph.leaves_out_star_names(file),
-                            "something looks at the object of a file, and nobody was seen to ask for all that `export *` brings it: {}",
-                            bstr::BStr::new(view.sources.diagnostic_path(file)),
+                            "something looks at the object of {file:?}, and nobody was seen to ask for all that `export *` brings it",
                         );
                     }
                 }
@@ -2001,19 +2000,7 @@ impl Build<'_> {
         graph.finish_plan(&in_parallel);
         steps.end_with(|| format!("{project_name}: finish the plan"));
         if let Some((root, owner)) = graph.find_check_of_copy_that_nothing_stores() {
-            let path_of = |file: bun_sema::program::FileId| {
-                bstr::BStr::new(view.sources.diagnostic_path(file))
-            };
-            let owner = match owner {
-                crate::modules::ModuleRef::File(file) | crate::modules::ModuleRef::Facade(file) => {
-                    path_of(file)
-                }
-                _ => bstr::BStr::new("a module that is no file"),
-            };
-            panic!(
-                "a file would look for a name of another before anything has run that one: {}, {owner}",
-                path_of(root),
-            );
+            panic!("{root:?} would look for a name of {owner:?} before anything has run that file");
         }
         BoundGraph {
             graph,

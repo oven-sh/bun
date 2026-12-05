@@ -7,7 +7,7 @@
 //! - What version and commit of Bun captured the backtrace.
 //! - The platform the backtrace was captured on.
 //! - The list of addresses with ASLR removed, ready to be remapped.
-//! - If panicking, the message that was panicked with, up to the first file path.
+//! - If panicking, the message that was panicked with. Never put a file path in one.
 //!
 //! These can be demangled using Bun's remapping API, which has cached
 //! versions of all debug symbols for all versions of Bun. Hosting this keeps
@@ -433,7 +433,6 @@ mod draft {
     // (via `super::Write`) supplies `write_fmt` for `BoundedArray<u8,N>`; importing
     // both makes `write!` ambiguous (E0034).
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-    use std::borrow::Cow;
 
     use bun_base64::VLQ;
     use bun_collections::BoundedArray;
@@ -2767,34 +2766,6 @@ mod draft {
         }
     }
 
-    /// Where the first thing starts that may be a file path: a word with a slash in it, or bytes as `{:?}` prints them.
-    fn start_of_path(message: &[u8]) -> Option<usize> {
-        let mut from = 0;
-        while let Some(at) = strings::index_of_any_pos(message, b"/\\[", from) {
-            if message[at] != b'[' {
-                let space = strings::last_index_of_any(&message[..at], &strings::WHITESPACE_CHARS);
-                return Some(space.map_or(0, |space| space + 1));
-            }
-            from = at + 1;
-            let digits = message[from..]
-                .iter()
-                .take_while(|byte| byte.is_ascii_digit())
-                .count();
-            if digits != 0 && message[from + digits..].starts_with(b",") {
-                return Some(at);
-            }
-        }
-        None
-    }
-
-    /// A path can hold spaces, so nothing says where it ends: all that follows it goes too.
-    fn without_paths(message: &[u8]) -> Cow<'_, [u8]> {
-        match start_of_path(message) {
-            Some(start) => Cow::Owned([&message[..start], b"[redacted]"].concat()),
-            None => Cow::Borrowed(message),
-        }
-    }
-
     fn encode_trace_string(opts: &TraceString<'_>, writer: &mut impl Write) -> crate::Result<()> {
         writer.write_all(report_base_url())?;
         writer.write_all(b"/")?;
@@ -2836,8 +2807,7 @@ mod draft {
                     level: deflate::Level::BEST,
                     ..Default::default()
                 };
-                let message = without_paths(message);
-                deflate::compress(&message, &mut compressed, deflate::Container::Zlib, options)
+                deflate::compress(message, &mut compressed, deflate::Container::Zlib, options)
                     .map_err(|error| match error {
                         bun_zlib::Error::Alloc(error) => crate::Error::Alloc(error),
                         _ => crate::Error::Unexpected,

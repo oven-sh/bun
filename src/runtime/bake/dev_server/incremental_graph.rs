@@ -1155,11 +1155,8 @@ impl Graphs {
                 .copied()
                 .unwrap_or_else(|| {
                     bun_core::Output::panic(format_args!(
-                        "Route not in lookup index: {} {:?}",
+                        "Route not in lookup index: {}",
                         file_index.get(),
-                        bstr::BStr::new(
-                            &self.server.bundled_files.keys()[file_index.get() as usize]
-                        ),
                     ))
                 });
             self.incremental_result

@@ -97,9 +97,8 @@ impl EncodedPattern {
                     if param_num >= MatchedParams::MAX_COUNT {
                         // TODO: ideally we should throw a nice user message
                         Output::panic(format_args!(
-                            "Route pattern matched more than {} parameters. Path: {}",
+                            "Route pattern matched more than {} parameters",
                             MatchedParams::MAX_COUNT,
-                            bstr::BStr::new(path)
                         ));
                     }
                     params.params.resize(param_num).unwrap();

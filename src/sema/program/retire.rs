@@ -218,10 +218,7 @@ impl<'s> ModuleCell<'s> {
     #[cold]
     #[inline(never)]
     fn stop_reader_of_freed_trees(&self) -> ! {
-        panic!(
-            "the trees of a file are read after they were freed: {}",
-            bstr::BStr::new(self.file_name())
-        );
+        panic!("the trees of a file are read after they were freed");
     }
 
     fn keep_what_is_here(&self) -> bool {

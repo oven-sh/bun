@@ -996,10 +996,7 @@ pub(crate) mod command {
                 // from bytes; env var values are `&[u8]`, not assumed UTF-8.
                 let fd: u32 = match bun_core::parse_int::<u32>(fd_str, 10).ok() {
                     Some(v) if v <= i32::MAX as u32 => v,
-                    _ => Output::panic(format_args!(
-                        "Invalid BUN_INTERNAL_WEBVIEW_HOST fd: {}",
-                        bstr::BStr::new(fd_str),
-                    )),
+                    _ => Output::panic(format_args!("Invalid BUN_INTERNAL_WEBVIEW_HOST fd")),
                 };
                 unsafe extern "C" {
                     // By-value `i32` only; noreturn entry point — no preconditions.

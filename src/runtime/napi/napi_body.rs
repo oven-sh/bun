@@ -2211,15 +2211,19 @@ unsafe extern "C" fn napi_fatal_error(
         message = b"fatal error";
     }
 
-    if !location.is_empty() {
-        bun_core::Output::panic(format_args!(
+    // The addon's text may hold file paths, and the message of a panic is uploaded.
+    bun_core::Output::Source::configure_thread_no_js();
+    if location.is_empty() {
+        bun_core::print_errorln!("napi: {}", bstr::BStr::new(message));
+    } else {
+        bun_core::print_errorln!(
             "NAPI FATAL ERROR: {} {}",
             bstr::BStr::new(location),
             bstr::BStr::new(message)
-        ));
+        );
     }
-
-    bun_core::Output::panic(format_args!("napi: {}", bstr::BStr::new(message)));
+    bun_core::Output::flush();
+    panic!("a native addon called napi_fatal_error");
 }
 
 unsafe extern "C" {

@@ -245,7 +245,7 @@ impl<'a> Transpiler<'a> {
             && bun_paths::without_leading_dot_slash(entry_point) == entry_point
         {
             let prefixed = dot_slash.get_or_init(|| [b"./", entry_point].concat());
-            assert_eq!(&prefixed[2..], entry_point, "`dot_slash` was reused");
+            assert!(&prefixed[2..] == entry_point, "`dot_slash` was reused");
             if let Ok(r) = self.resolver.resolve(
                 top_level_dir,
                 prefixed,
@@ -1453,7 +1453,7 @@ impl<'a> Transpiler<'a> {
             | options::Loader::Bunsh
             | options::Loader::Sqlite
             | options::Loader::SqliteEmbedded
-            | options::Loader::Html => parse_unsupported_loader(loader, &path),
+            | options::Loader::Html => parse_unsupported_loader(loader),
         }
 
         None
@@ -1849,14 +1849,10 @@ fn parse_wasm_loader<'a>(
 
 #[cold]
 #[inline(never)]
-fn parse_unsupported_loader(loader: options::Loader, path: &bun_paths::fs::Path<'_>) -> ! {
+fn parse_unsupported_loader(loader: options::Loader) -> ! {
     // Programmer-error hard crash, NOT a
     // silent `None` (PORTING.md §Forbidden: silent no-op).
-    bun_core::Output::panic(format_args!(
-        "Unsupported loader {:?} for path: {}",
-        loader,
-        bstr::BStr::new(path.text),
-    ));
+    bun_core::Output::panic(format_args!("Unsupported loader {loader:?}"));
 }
 
 // ══════════════════════════════════════════════════════════════════════════

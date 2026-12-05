@@ -581,15 +581,7 @@ pub(crate) fn convert_stmts_for_chunk(
                                             Some(s.default_name);
                                     }
 
-                                    _ => unreachable!(
-                                        "Unexpected type in source file {}",
-                                        bstr::BStr::new(
-                                            &c.parse_graph().input_files.items_source()
-                                                [source_index as usize]
-                                                .path
-                                                .text
-                                        ),
-                                    ),
+                                    _ => unreachable!("Unexpected type in export default"),
                                 }
                             }
                             bun_ast::StmtOrExpr::Expr(e) => {

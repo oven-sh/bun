@@ -119,11 +119,7 @@ fn original_name_for_symbol<'a>(
     if let Some(symbol) = symbols.get_const(resolved) {
         symbol.original_name.slice()
     } else {
-        Output::panic(format_args!(
-            "Invalid symbol {} in {}",
-            ref_,
-            bstr::BStr::new(source.path.text)
-        ));
+        Output::panic(format_args!("Invalid symbol {ref_}"));
     }
 }
 

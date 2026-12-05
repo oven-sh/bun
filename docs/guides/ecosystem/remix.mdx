@@ -73,9 +73,8 @@ Server listening on http://localhost:44100
 ```
 
 <Note>
-  The generated `hmr` script (`hmr.ts`) also loads `remix/node-tsx`, which relies on `module.registerHooks()`. Bun does
-  not implement that API yet, so the script fails under Bun. See [Node.js
-  compatibility](/runtime/nodejs-compat#node-module). `bun --watch` restarts the server on changes instead.
+  The generated `hmr` script (`hmr.ts`) also loads `remix/node-tsx`, which Bun does not need to run TypeScript. `bun
+  --watch` restarts the server on changes instead.
 </Note>
 
 ---

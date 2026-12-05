@@ -62,6 +62,11 @@ declare module "buffer" {
      * Returns a readable stream of the blob's contents
      */
     stream(): ReadableStream<Uint8Array<ArrayBuffer>>;
+
+    /**
+     * Returns a readable stream of the blob's contents decoded as UTF-8 text
+     */
+    textStream(): ReadableStream<string>;
   }
 }
 

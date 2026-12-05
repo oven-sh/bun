@@ -284,7 +284,15 @@ declare var WebSocket: Bun.__internal.UseLibDomIfAvailable<
 interface Crypto {
   readonly subtle: SubtleCrypto;
 
-  /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/Crypto/getRandomValues) */
+  /**
+   * Fills `array` with cryptographically strong random values and returns it.
+   *
+   * Throws a `TypeError` if `array` is a view on a `SharedArrayBuffer` or on a resizable
+   * `ArrayBuffer`, and a `QuotaExceededError` if it is longer than 65,536 bytes.
+   * `randomFillSync()` of `node:crypto` has none of these limits.
+   *
+   * [MDN Reference](https://developer.mozilla.org/docs/Web/API/Crypto/getRandomValues)
+   */
   getRandomValues<T extends ArrayBufferView | null>(array: T): T;
 
   /**
@@ -1566,10 +1574,14 @@ interface Navigator {
 declare var navigator: Navigator;
 
 interface BlobPropertyBag {
-  /** Set a default "type". Not yet implemented. */
+  /** The MIME type of the `Blob` */
   type?: string;
-  /** Not implemented in Bun yet. */
-  // endings?: "transparent" | "native";
+  /**
+   * `"native"` converts the line endings of string parts to those of the operating system.
+   *
+   * @default "transparent"
+   */
+  endings?: "native" | "transparent";
 }
 
 interface WorkerOptions extends Bun.WorkerOptions {}
@@ -1647,6 +1659,11 @@ interface Blob {
    * Returns a readable stream of the blob's contents
    */
   stream(): ReadableStream<Uint8Array<ArrayBuffer>>;
+
+  /**
+   * Returns a readable stream of the blob's contents decoded as UTF-8 text
+   */
+  textStream(): ReadableStream<string>;
 }
 
 declare var Blob: Bun.__internal.UseLibDomIfAvailable<

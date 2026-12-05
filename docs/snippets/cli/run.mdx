@@ -85,6 +85,12 @@ bun run <file or script>
   Expose <code>gc()</code> on the global object. Has no effect on <code>Bun.gc()</code>
 </ParamField>
 
+<ParamField path="--enable-source-maps" type="boolean">
+  Apply the source map that a loaded file names in its <code>sourceMappingURL</code> comment to <code>Error.stack</code>{" "}
+  and to printed errors. Off by default. It does not change the positions of the modules in a bundle or in a standalone
+  executable
+</ParamField>
+
 <ParamField path="--no-deprecation" type="boolean">
   Silence all deprecation warnings
 </ParamField>
@@ -110,6 +116,19 @@ bun run <file or script>
   Throw an error if <code>bun:ffi</code> <code>cc()</code> is called (disables the C compiler)
 </ParamField>
 
+<ParamField path="--permission" type="boolean">
+  Restrict access to files, the network, child processes, workers and native code. See{" "}
+  <a href="/runtime/nodejs-compat#permission-model">Permission model</a> for the <code>--allow-*</code> flags
+</ParamField>
+
+<ParamField path="--permission-audit" type="boolean">
+  Report what <code>--permission</code> would refuse, and allow it
+</ParamField>
+
+<ParamField path="--abort-on-uncaught-exception" type="boolean">
+  Abort instead of exiting when an uncaught exception is not handled
+</ParamField>
+
 <ParamField path="--unhandled-rejections" type="string">
   One of <code>strict</code>, <code>throw</code>, <code>warn</code>, <code>none</code>, or{" "}
   <code>warn-with-error-code</code>
@@ -130,7 +149,7 @@ bun run <file or script>
 </ParamField>
 
 <ParamField path="--watch-kill-signal" type="string" default="SIGTERM">
-  Signal whose handlers run when --watch restarts the process
+  Signal that ends the previous run when --watch restarts the process
 </ParamField>
 
 <ParamField path="--hot" type="boolean">
@@ -153,6 +172,10 @@ bun run <file or script>
 
 <ParamField path="--inspect-brk" type="string">
   Activate Bun's debugger, set breakpoint on first line of code and wait
+</ParamField>
+
+<ParamField path="--inspect-port" type="string">
+  Set the <code>[host:]port</code> used by the debugger and reported by <code>process.debugPort</code>
 </ParamField>
 
 ### Dependency &amp; Module Resolution
@@ -179,7 +202,8 @@ bun run <file or script>
 </ParamField>
 
 <ParamField path="-i" type="boolean">
-  Auto-install dependencies during execution. Equivalent to --install=fallback
+  Auto-install dependencies during execution. Equivalent to --install=fallback. Without a file to run, the same as{" "}
+  <code>--interactive</code>
 </ParamField>
 
 <ParamField path="--prefer-offline" type="boolean">

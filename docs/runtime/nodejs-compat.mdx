@@ -13,7 +13,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:assert`](https://nodejs.org/api/assert.html)
 
-🟢 Fully implemented. Legacy-mode `deepEqual` uses `Bun.deepEquals` semantics rather than Node's loose `==` comparison, and function-valued or `printf`-style `message` arguments are not formatted.
+🟢 Fully implemented.
 
 ### [`node:buffer`](https://nodejs.org/api/buffer.html)
 
@@ -21,15 +21,15 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:console`](https://nodejs.org/api/console.html)
 
-🟢 Fully implemented. Bun writes console output directly to the stdout/stderr file descriptors and formats it with its own inspector. As a result, replacing `process.stdout.write` does not capture the output, and object layout differs from `util.inspect`. `console.trace()` writes to stdout and `console.time*()` to stderr.
+🟢 Fully implemented. Bun writes console output directly to the stdout/stderr file descriptors and formats it with its own inspector. As a result, replacing `process.stdout.write` does not capture the output, and object layout differs from `util.inspect`. `console.trace()` writes to stdout and `console.time*()` to stderr. Missing `console.createTask()` and `console.context()`.
 
 ### [`node:dgram`](https://nodejs.org/api/dgram.html)
 
-🟢 Fully implemented. 99% of Node.js's test suite passes. `addMembership()` does not implicitly bind an unbound socket; call `bind()` first.
+🟢 Fully implemented. 100% of Node.js's test suite passes. `addMembership()` does not implicitly bind an unbound socket; call `bind()` first.
 
 ### [`node:diagnostics_channel`](https://nodejs.org/api/diagnostics_channel.html)
 
-🟢 Fully implemented. Bun publishes the built-in channels, except `locks.*`, `node:permission-model:*`, `crypto.fips.indicator` and `quic.session.application`. `tracePromise()` returns the promise of the traced function, where Node returns a promise that is chained to it. In a file that an `import` loads, `module.require` publishes `require("fs")` with the `id` `"node:fs"`.
+🟢 Fully implemented. Bun publishes the built-in channels, except `crypto.fips.indicator`. `tracePromise()` returns the promise of the traced function, where Node returns a promise that is chained to it. In a file that an `import` loads, `module.require` publishes `require("fs")` with the `id` `"node:fs"`.
 
 `fetch()` and `WebSocket` publish the `undici:*` channels, except `undici:proxy:connected`. The messages differ from Node's in these ways:
 
@@ -43,19 +43,19 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:dns`](https://nodejs.org/api/dns.html)
 
-🟢 Fully implemented. `lookup()` still accepts an empty hostname, as in Node.js 24. `resolve*()` caches answers for their TTL, up to an hour. On the main thread, `setDefaultResultOrder()` also sets which address family `fetch()` and `Bun.connect()` dial first. That part applies to the whole process, including worker threads, because they share one DNS cache. In a worker thread, it only changes that thread's `dns.lookup()` default.
+🟢 Fully implemented. `resolve*()` caches answers for their TTL, up to an hour. On the main thread, `setDefaultResultOrder()` also sets which address family `fetch()` and `Bun.connect()` dial first. That part applies to the whole process, including worker threads, because they share one DNS cache. In a worker thread, it only changes that thread's `dns.lookup()` default.
 
 ### [`node:events`](https://nodejs.org/api/events.html)
 
-🟢 Fully implemented. 95% of Node.js's test suite passes. `EventEmitterAsyncResource` uses `AsyncResource` underneath, so its `asyncId` is always `0`.
+🟢 Fully implemented. 97% of Node.js's test suite passes.
 
 ### [`node:fs`](https://nodejs.org/api/fs.html)
 
-🟢 Fully implemented. 98% of Node.js's test suite passes. `Stats` objects lack the `Temporal.Instant` getters (`atimeInstant` and friends).
+🟢 Fully implemented. 96% of Node.js's test suite passes.
 
 ### [`node:http`](https://nodejs.org/api/http.html)
 
-🟢 Fully implemented. `http.Server` does not extend `net.Server`. `listen({ fd })` is not supported on Windows. Bun ignores `listen(handle)` and the `ipv6Only` option of `listen()`.
+🟢 Fully implemented. `http.Server` does not extend `net.Server`. `listen({ fd })` is not supported on Windows. `listen(handle)` accepts `{ fd }`, a `net.BoundSocket` and a `net.Server` that listens on TCP, but not another `http.Server`.
 
 ### [`node:https`](https://nodejs.org/api/https.html)
 
@@ -67,7 +67,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:path`](https://nodejs.org/api/path.html)
 
-🟢 Fully implemented. `matchesGlob()` uses `Bun.Glob` semantics rather than minimatch (`*` matches dotfiles, no extglobs). `path.win32` differs from Node in a few edge cases involving device paths and reserved names.
+🟢 Fully implemented. In `matchesGlob()`, `*` also matches names that start with a dot.
 
 ### [`node:punycode`](https://nodejs.org/api/punycode.html)
 
@@ -83,11 +83,11 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:stream`](https://nodejs.org/api/stream.html)
 
-🟢 Fully implemented. `isReadable`, `isWritable`, `isErrored` and `Readable.isDisturbed` only understand Node.js streams, not web streams.
+🟢 Fully implemented. The experimental `node:stream/iter` and `node:zlib/iter` need `--experimental-stream-iter`.
 
 ### [`node:string_decoder`](https://nodejs.org/api/string_decoder.html)
 
-🟢 Fully implemented. 100% of Node.js's test suite passes. `end()` does not accept a string argument.
+🟢 Fully implemented. `end()` does not accept a string argument.
 
 ### [`node:timers`](https://nodejs.org/api/timers.html)
 
@@ -95,7 +95,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:tty`](https://nodejs.org/api/tty.html)
 
-🟢 Fully implemented. `ReadStream` and `WriteStream` extend the `fs` streams rather than `net.Socket`, and constructing them on a non-TTY fd returns a stream with `isTTY` set to `false` instead of throwing.
+🟢 Fully implemented. `ReadStream` and `WriteStream` extend the `fs` streams rather than `net.Socket`, and constructing them on an open non-TTY fd returns a stream with `isTTY` set to `false` instead of throwing.
 
 ### [`node:url`](https://nodejs.org/api/url.html)
 
@@ -103,15 +103,15 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:zlib`](https://nodejs.org/api/zlib.html)
 
-🟢 Fully implemented. 98% of Node.js's test suite passes. The experimental ZIP API (`ZipFile`, `ZipBuffer`, `ZipEntry`, `createZipArchive()` and `zipFiles()`) also reads Deflate64, and [what `Bun.Archive` reads](/runtime/archive#zip-archives) of archives whose headers do not quite follow the format, except for an entry that is longer than its headers can tell. It throws `ERR_ZIP_INVALID_ARCHIVE` for an entry whose two headers have different names, unless they look like two encodings of one name, for an entry with a second ASCII name in an extra field, and for an archive with more than one central directory to choose from, unless the last one was appended to the archive. It writes Zip64 fields only for large entries and archives, ends an archive like `Bun.Archive`, and throws for an archive comment that looks like the end of an archive. It does not see what is in front of `baseOffset`. `ZipEntry.createStream()` compresses 1 MiB at a time. If a chunk arrives a second or more after the last output and 64 KiB are waiting, it compresses those first, so the bytes of the archive depend on how fast the source is. As in Node.js, an entry that `ZipFile` deletes or replaces stays in the file until `compact()` writes a new one. Tools that read a zip file from the front, such as 7-Zip, can still find it, and LibreOffice does not open such a document.
+🟢 Fully implemented. 97% of Node.js's test suite passes. The experimental ZIP API (`ZipFile`, `ZipBuffer`, `ZipEntry`, `createZipArchive()` and `zipFiles()`) also reads Deflate64, and [what `Bun.Archive` reads](/runtime/archive#zip-archives) of archives whose headers do not quite follow the format, except for an entry that is longer than its headers can tell. It throws `ERR_ZIP_INVALID_ARCHIVE` for an entry whose two headers have different names, unless they look like two encodings of one name, for an entry with a second ASCII name in an extra field, and for an archive with more than one central directory to choose from, unless the last one was appended to the archive. It writes Zip64 fields only for large entries and archives, ends an archive like `Bun.Archive`, and throws for an archive comment that looks like the end of an archive. It does not see what is in front of `baseOffset`. `ZipEntry.createStream()` compresses 1 MiB at a time. If a chunk arrives a second or more after the last output and 64 KiB are waiting, it compresses those first, so the bytes of the archive depend on how fast the source is. As in Node.js, an entry that `ZipFile` deletes or replaces stays in the file until `compact()` writes a new one. Tools that read a zip file from the front, such as 7-Zip, can still find it, and LibreOffice does not open such a document.
 
 ### [`node:async_hooks`](https://nodejs.org/api/async_hooks.html)
 
-🟡 `AsyncLocalStorage` and `AsyncResource` are implemented. `createHook`, `executionAsyncId`, `triggerAsyncId` and `executionAsyncResource` are stubs: Bun does not invoke hooks, apart from `init` for `process.nextTick`, and async ids are always `0`. Node.js [strongly discourages](https://nodejs.org/docs/latest/api/async_hooks.html#async-hooks) these APIs in favor of `AsyncLocalStorage`. Bun does not propagate `AsyncLocalStorage` context into `MessagePort`, `BroadcastChannel` or `Worker` events.
+🟡 `AsyncLocalStorage`, `AsyncResource`, `createHook`, `executionAsyncId`, `triggerAsyncId` and `executionAsyncResource` are implemented. Hooks are not told of HTTP/2 resources, of `fs.Dir` handles, of Node-API async contexts or of resources that were made before the program first used one of these functions. In an executable compiled ahead of time, they are not told of promises or of resources that native code makes. Node.js [strongly discourages](https://nodejs.org/docs/latest/api/async_hooks.html#async-hooks) these APIs in favor of `AsyncLocalStorage`. Bun does not propagate `AsyncLocalStorage` context into `MessagePort`, `BroadcastChannel` or `Worker` events.
 
 ### [`node:child_process`](https://nodejs.org/api/child_process.html)
 
-🟡 IPC can send `net.Socket`, `net.Server` and `dgram.Socket` handles (including to and from Node.js processes), but not `http` server sockets. `serialization: "advanced"` only works between Bun processes, so use JSON serialization for Node.js ↔ Bun IPC. Missing `subprocess.channel.ref()`/`unref()`. You cannot pass a child's `stdout`/`stderr` as another child's `stdio`, and `spawnSync` does not return extra `stdio` pipes in `output`.
+🟡 IPC can send `net.Socket`, `net.Server` and `dgram.Socket` handles (including to and from Node.js processes). `serialization: "advanced"` works with a child that is Bun or Node.js, but not when Node.js is the parent of Bun: use JSON serialization there. Missing `subprocess.channel.ref()`/`unref()`. On Windows, you cannot pass the streams of a child or a `net.Socket` on a named pipe as another child's `stdio`. `spawnSync` does not return extra `stdio` pipes in `output`.
 
 ### [`node:cluster`](https://nodejs.org/api/cluster.html)
 
@@ -119,27 +119,27 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:crypto`](https://nodejs.org/api/crypto.html)
 
-🟡 Missing `encapsulate`/`decapsulate` (you can use ML-KEM keys through `crypto.subtle`). `argon2()` and `argon2Sync()` are implemented. Custom engines (`setEngine()`) throw, `setFips()` is a no-op and `secureHeapUsed()` returns `undefined`. Bun's crypto is backed by BoringSSL, which lacks the `ed448`, `x448`, `rsa-pss`, `dsa` and `ml-kem-512` key types, EC curves other than P-224/256/384/521 (no `secp256k1`), and the CCM, OCB, XTS and `chacha20-poly1305` ciphers. `dh` keys can be generated from a `group` or a `prime` and passed to `diffieHellman()`, but not imported, exported or cloned. The `DiffieHellman` class (`createDiffieHellman()`, `getDiffieHellman()`) works.
+🟡 `argon2()`, `argon2Sync()`, `encapsulate()`, `decapsulate()` and `parsePKCS12()` are implemented. Custom engines (`setEngine()`), `createMac()` and private keys given as a `URL` throw, `setFips()` is a no-op and `secureHeapUsed()` returns `undefined`. Bun's crypto is backed by BoringSSL, which lacks the `ed448`, `x448`, `rsa-pss`, `dsa`, `slh-dsa-*` and `ml-kem-512` key types, EC curves other than P-224/256/384/521 (no `secp256k1`), the OCB, SIV and XTS modes, and the ARIA, Camellia, SM3 and SM4 algorithms. Bun does not read `openssl.cnf`. `dh` keys can be generated from a `group` or a `prime` and passed to `diffieHellman()`, but not imported, exported or cloned. The `DiffieHellman` class (`createDiffieHellman()`, `getDiffieHellman()`) works.
 
 ### [`node:domain`](https://nodejs.org/api/domain.html)
 
-🟡 Missing `Domain` `members`. A domain only catches errors thrown synchronously inside `run()`/`bind()` or emitted by emitters passed to `add()`. Bun does not route errors from timers, `process.nextTick`, promises and other async callbacks to the domain.
+🟢 Fully implemented.
 
 ### [`node:http2`](https://nodejs.org/api/http2.html)
 
-🟢 Client & server are implemented. 94% of Node.js's test suite passes. The `maxDeflateDynamicTableSize`, `peerMaxConcurrentStreams` and `streamResetBurst`/`streamResetRate` options are accepted but ignored.
+🟢 Client & server are implemented. 99% of Node.js's test suite passes. The `maxDeflateDynamicTableSize`, `peerMaxConcurrentStreams` and `streamResetBurst`/`streamResetRate` options are accepted but ignored.
 
 ### [`node:module`](https://nodejs.org/api/module.html)
 
-🟡 Missing `Module#load()`, `registerHooks`, `findPackageJSON`, `stripTypeScriptTypes`, `getSourceMapsSupport`/`setSourceMapsSupport`. Overriding `require.cache`, `require.extensions` and `module._resolveFilename` is supported. `syncBuiltinESMExports`, `module._load`, `module._pathCache` and `module.register` are no-ops (we recommend [`Bun.plugin`](/runtime/plugins) instead). `findSourceMap` always returns `undefined`.
+🟡 Missing `Module#load()`. Overriding `require.cache`, `require.extensions` and `module._resolveFilename` is supported. `module._pathCache` is a no-op. `registerHooks` and `register` work where Bun stands in for `node` (`bun --bun`). Otherwise `registerHooks` is missing and `register` is a no-op (we recommend [`Bun.plugin`](/runtime/plugins) instead). `findPackageJSON` and `stripTypeScriptTypes` are implemented, but not available in an executable compiled ahead of time. `require()` of an ES module accepts more than in Node.js, unless you pass `--require-module`. `findSourceMap` finds the maps of files that were loaded with source maps enabled. `builtinModules` also lists `bun`, `bun:*`, `ws` and `undici`. Bun's [module resolution](/runtime/module-resolution) accepts more than Node's: imports without an extension, of a directory, and of JSON without an import attribute.
 
 ### [`node:net`](https://nodejs.org/api/net.html)
 
-🟢 Fully implemented, including `BlockList`, `SocketAddress`, `autoSelectFamily`, Unix domain sockets and `server.listen({ fd })`. `new net.Socket({ fd })` cannot read from an existing file descriptor (only write-only wrapping works). `server.listen(handle)` only accepts `{ fd }`. Missing `blockList.toJSON()`/`fromJSON()`.
+🟢 Fully implemented, including `BlockList`, `BoundSocket`, `SocketAddress`, `autoSelectFamily`, Unix domain sockets and `server.listen({ fd })`. `server.listen(handle)` accepts `{ fd }`, a `BoundSocket` and a `net.Server` that listens on TCP.
 
 ### [`node:perf_hooks`](https://nodejs.org/api/perf_hooks.html)
 
-🟡 `monitorEventLoopDelay()`, `createHistogram()`, `timerify()` and `PerformanceObserver` (`mark`, `measure`, `function`, `net`, `http` and `http2` entries) are implemented. Bun never emits `gc`, `dns` or `resource` entries. `eventLoopUtilization()` always returns zeros, and `performance.nodeTiming` holds placeholder values. The Node-specific additions to the global `performance` object only appear once `node:perf_hooks` has been imported.
+🟢 Fully implemented. The Node-specific additions to the global `performance` object only appear once `node:perf_hooks` has been imported.
 
 ### [`node:process`](https://nodejs.org/api/process.html)
 
@@ -151,15 +151,15 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:tls`](https://nodejs.org/api/tls.html)
 
-🟡 Missing `pskCallback`, OCSP stapling (`requestOCSP`) and the server `'newSession'`/`'resumeSession'` events. Bun uses BoringSSL, so `tlsSocket.renegotiate()` always fails and `getSharedSigalgs()` returns no information.
+🟡 `pskCallback` works up to TLS 1.2. The handshake does not wait for the callback of `'newSession'`. Bun uses BoringSSL, so `tlsSocket.renegotiate()` always fails and `getSharedSigalgs()` returns no information.
 
 ### [`node:util`](https://nodejs.org/api/util.html)
 
-🟢 Fully implemented. Missing `diff` (experimental in Node.js), `transferableAbortSignal` and `transferableAbortController`. `debuglog()` ignores its `callback` argument and the returned function has no `enabled` property.
+🟢 Fully implemented.
 
 ### [`node:v8`](https://nodejs.org/api/v8.html)
 
-🟡 `writeHeapSnapshot`, `getHeapSnapshot`, `getHeapStatistics`, `getHeapSpaceStatistics`, `GCProfiler` and `startupSnapshot` are implemented. The heap statistics describe JavaScriptCore's single heap, and `setFlagsFromString` ignores the flags it is given. `serialize` and `deserialize` use JavaScriptCore's wire format instead of V8's. Missing `queryObjects`, `startCpuProfile`, `startHeapProfile`, `Serializer`/`Deserializer`, `takeCoverage`/`stopCoverage` and `promiseHooks`. For profiling, use [`bun:jsc`](/project/benchmarking#javascript-heap-stats) instead.
+🟡 Heap snapshots, heap statistics, CPU and heap profiles, `GCProfiler`, `promiseHooks`, `queryObjects()` and code coverage (`takeCoverage()`, `NODE_V8_COVERAGE`) are implemented. The heap statistics describe JavaScriptCore's heap, and `getCppHeapStatistics()` is always empty. `setFlagsFromString()` only acts on `--expose-gc`. Bun cannot build a startup snapshot, so `startupSnapshot.isBuildingSnapshot()` is always `false`. `serialize()`, `deserialize()` and the serializer classes use V8's wire format, which `deserialize()` of `bun:jsc` does not read. For profiling, see also [`bun:jsc`](/project/benchmarking#javascript-heap-stats).
 
 ### [`node:vm`](https://nodejs.org/api/vm.html)
 
@@ -167,19 +167,19 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:wasi`](https://nodejs.org/api/wasi.html)
 
-🟡 Partially implemented. `WASI` supports `args`, `env`, `preopens`, `wasiImport` and `start()`, and `bun ./program.wasm` runs a WASI command directly. Missing `getImportObject()` (use `wasiImport`), `initialize()` and the `sock_accept` import. Bun ignores the `version`, `returnOnExit`, `stdin`, `stdout` and `stderr` options, so `proc_exit` exits the Bun process.
+🟡 Partially implemented. The `WASI` class and its options are implemented, and `bun ./program.wasm` runs a WASI command directly. The `sock_*`, `fd_advise` and `fd_allocate` imports report that they are not supported.
 
 ### [`node:worker_threads`](https://nodejs.org/api/worker_threads.html)
 
-🟡 `Worker` ignores the `resourceLimits` and `trackUnmanagedFds` options. Some `execArgv` flags take effect in the worker, for example `--no-addons`, `--stack-trace-limit` and `--tls-min-v1.3`. Others, for example `--conditions` and `--no-deprecation`, only set `process.execArgv`. `worker.performance.eventLoopUtilization()` is a stub. Missing `moveMessagePortToContext` and `locks`.
+🟡 `Worker` ignores `resourceLimits.codeRangeSizeMb`. The heap of a worker has no limit unless `resourceLimits` or `--max-old-space-size` sets one. Some `execArgv` flags take effect in the worker, for example `--no-addons`, `--enable-source-maps`, `--no-deprecation` and `--tls-min-v1.3`. Others, for example `--conditions` and `--frozen-intrinsics`, only set `process.execArgv`. An `http.Server` cannot be transferred. In an executable compiled ahead of time, web streams, sockets and servers cannot be transferred.
 
 ### [`node:inspector`](https://nodejs.org/api/inspector.html)
 
-🟡 Partially implemented. `Session` supports the `Profiler` domain (including precise coverage), `Runtime.enable` and `NodeTracing`, from both `node:inspector` and `node:inspector/promises`. After `open()`, `Session` also forwards `Debugger` configuration commands such as `Debugger.enable` and `Debugger.setBreakpointByUrl` to the inspector server. Their results, such as `breakpointId`, are not returned. Other `Session` commands such as `Runtime.evaluate` and the `HeapProfiler` domain are not implemented. `open()`, `url()`, `close()` and `waitForDebugger()` are implemented. `open()` serves the `Debugger` and `Runtime` domains and throws in workers. Missing `Network`.
+🟡 `Session`, `open()`, `url()`, `close()`, `waitForDebugger()`, `console`, `Network`, `NetworkResources` and `DOMStorage` are implemented, also in workers. Bun translates the Chrome DevTools Protocol for JavaScriptCore's inspector: most of the `Runtime`, `Debugger`, `Profiler`, `HeapProfiler`, `Network`, `NodeWorker`, `NodeRuntime` and `NodeTracing` domains work. Missing `HeapProfiler.startSampling`, `Runtime.queryObjects`, `Debugger.setScriptSource` and `Schema.getDomains`. `Runtime.getHeapUsage` returns zeros. In a `Session` and with `--inspect`, `Runtime.evaluate` and `Debugger.evaluateOnCallFrame` with `throwOnSideEffect` refuse everything but a read such as `a.b[0]`, which runs getters. See [Debugging](/runtime/debugger#chrome-devtools-protocol).
 
 ### [`node:repl`](https://nodejs.org/api/repl.html)
 
-🟡 Mostly implemented. `bun --interactive` starts a Node.js-compatible REPL. The REPL does not show result previews (they need V8's inspector-based side-effect-free eval). Tab-completion skips `let`/`const`/`class` bindings, and some V8-specific error-message and stack-frame wording differs.
+🟡 Mostly implemented. `bun --interactive` starts a Node.js-compatible REPL. It previews fewer expressions than Node.js does: only those that Bun can prove to have no side effects. Some V8-specific error-message and stack-frame wording differs.
 
 ### [`node:sqlite`](https://nodejs.org/api/sqlite.html)
 
@@ -187,7 +187,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:test`](https://nodejs.org/api/test.html)
 
-🟡 Partially implemented. The in-process API works when test files run under `bun test`: tests, suites, subtests, hooks, `t.plan()`, `t.assert`, `assert.register()`, `t.waitFor()`, `getTestContext()`, `expectFailure`, and `t.mock` (function/method/getter/setter/property mocks and mock timers). `run()` requires an explicit `files` list and runs each file in a `bun test` child process. Most of its options (`globPatterns`, `watch`, `coverage`, `shard`, `only`, `testNamePatterns`, ...) throw `ERR_NOT_IMPLEMENTED`. Missing `node:test/reporters`, snapshot testing, `mock.module()`, `t.runOnly()`, code coverage, `--test-only`, test-level `signal` abort, and Node's `--test` CLI runner mode. `test.only()` / `{only: true}` are accepted but do not filter. `concurrency` is validated but subtests always run serially. Use [`bun:test`](/test) instead.
+🟢 Fully implemented. Test files run with `bun <file>`, with `bun --test` and the `--test-*` flags of Node.js, and under `bun test`. Under `bun test`, `concurrency` and `only` have no effect, snapshots are read but not written, and `t.runOnly()` and `run({ isolation: "none" })` throw `ERR_NOT_IMPLEMENTED`. Code coverage leaves out files with JSX or with TypeScript syntax that generates code, such as `enum`.
 
 ### [`node:trace_events`](https://nodejs.org/api/tracing.html)
 
@@ -195,11 +195,27 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:quic`](https://github.com/nodejs/node/blob/main/doc/api/quic.md)
 
-🟢 Implemented: `listen()`, `connect()`, `QuicEndpoint`, `QuicSession` and `QuicStream`. 99% of Node.js's test suite passes. The API is experimental in Node.js, and importing it emits an `ExperimentalWarning` in Bun too.
+🟢 Implemented: `listen()`, `connect()`, `QuicEndpoint`, `QuicSession` and `QuicStream`. 99% of Node.js's test suite passes. The API is experimental in Node.js, and importing it emits an `ExperimentalWarning` in Bun too. The `tokenSecret` and `resetTokenSecret` options have no effect.
+
+### [`node:dtls`](https://github.com/nodejs/node/blob/main/doc/api/dtls.md)
+
+🟢 Implemented. Needs `--experimental-dtls`, as in Node.js. The cipher suites are those of BoringSSL: there are no CCM or DHE suites, the PSK suites are `ECDHE-PSK-CHACHA20-POLY1305` and those with AES-CBC-SHA, and `@SECLEVEL` is refused. A PSK identity has at most 128 bytes and a key 256. A peer that asks to renegotiate ends the session, and a message that arrives before the last flight of the handshake is dropped. `onkeylog` is not called for the step at which a handshake fails. Servers that share `ticketKeys` resume each other's sessions only if their `cert`, `ca`, `psk` and verification options are the same. `bun build --compile --aot` does not support the module.
 
 ### [`node:sea`](https://nodejs.org/api/single-executable-applications.html)
 
-🔴 Not implemented. Use [`bun build --compile`](/compiler/executables) to build single-file executables instead.
+🔴 The module exists, but `isSea()` always returns `false` and the asset functions throw. Use [`bun build --compile`](/compiler/executables) to build single-file executables instead.
+
+### [`node:vfs`](https://nodejs.org/api/vfs.html)
+
+🟢 Implemented. Needs `--experimental-vfs`, as in Node.js.
+
+### [`node:bench`](https://nodejs.org/api/bench.html)
+
+🟢 Implemented. Needs `--experimental-bench`, as in Node.js.
+
+### [`node:ffi`](https://nodejs.org/api/ffi.html)
+
+🔴 Not implemented. Use [`bun:ffi`](/runtime/ffi) instead.
 
 ## Node.js globals
 
@@ -215,7 +231,7 @@ The following list covers the globals implemented by Node.js and Bun's compatibi
 
 ### [`Blob`](https://developer.mozilla.org/en-US/docs/Web/API/Blob)
 
-🟢 Fully implemented. The `endings` constructor option is ignored, and `blob.stream()` does not support BYOB readers.
+🟢 Fully implemented.
 
 ### [`Buffer`](https://nodejs.org/api/buffer.html#class-buffer)
 
@@ -305,6 +321,10 @@ The following list covers the globals implemented by Node.js and Bun's compatibi
 
 🟢 Fully implemented.
 
+### [`EventSource`](https://developer.mozilla.org/en-US/docs/Web/API/EventSource)
+
+🟢 Implemented. The global needs `--experimental-eventsource`, as in Node.js.
+
 ### [`EventTarget`](https://developer.mozilla.org/en-US/docs/Web/API/EventTarget)
 
 🟢 Fully implemented.
@@ -319,7 +339,7 @@ The following list covers the globals implemented by Node.js and Bun's compatibi
 
 ### [`File`](https://developer.mozilla.org/en-US/docs/Web/API/File)
 
-🟢 Fully implemented. `File` objects report `Blob` as their `constructor` and `Symbol.toStringTag`.
+🟢 Fully implemented.
 
 ### [`FormData`](https://developer.mozilla.org/en-US/docs/Web/API/FormData)
 
@@ -351,11 +371,11 @@ The following list covers the globals implemented by Node.js and Bun's compatibi
 
 ### [`module`](https://nodejs.org/api/globals.html#module)
 
-🟢 Fully implemented. Missing `module.isPreloading`.
+🟢 Fully implemented.
 
 ### [`navigator`](https://nodejs.org/api/globals.html#navigator)
 
-🟡 `userAgent`, `platform` and `hardwareConcurrency` are implemented. Missing `language`, `languages` and `locks`. The `Navigator` class is not a global.
+🟡 `userAgent`, `platform`, `hardwareConcurrency` and `locks` are implemented. Missing `language` and `languages`. The `Navigator` class is not a global.
 
 ### [`PerformanceEntry`](https://developer.mozilla.org/en-US/docs/Web/API/PerformanceEntry)
 
@@ -371,7 +391,7 @@ The following list covers the globals implemented by Node.js and Bun's compatibi
 
 ### [`PerformanceObserver`](https://developer.mozilla.org/en-US/docs/Web/API/PerformanceObserver)
 
-🟡 Observing `mark` and `measure` entries works. Bun only delivers Node-only entry types (`function`, `http`, `net`, ...) to the `node:perf_hooks` `PerformanceObserver`, and never emits `gc`, `dns` or `resource` entries.
+🟡 Observing `mark`, `measure` and `resource` entries works. Bun only delivers Node-only entry types (`function`, `gc`, `http`, `net`, ...) to the `node:perf_hooks` `PerformanceObserver`.
 
 ### [`PerformanceObserverEntryList`](https://developer.mozilla.org/en-US/docs/Web/API/PerformanceObserverEntryList)
 
@@ -379,15 +399,15 @@ The following list covers the globals implemented by Node.js and Bun's compatibi
 
 ### [`PerformanceResourceTiming`](https://developer.mozilla.org/en-US/docs/Web/API/PerformanceResourceTiming)
 
-🟡 The class exists, but no entries are ever created: `fetch()` does not record resource timing and `performance.markResourceTiming()` is a no-op.
+🟡 `fetch()` only records resource timing once `node:perf_hooks` has been loaded.
 
 ### [`performance`](https://developer.mozilla.org/en-US/docs/Web/API/performance)
 
-🟡 `now()`, `timeOrigin`, `mark()`, `measure()` and `getEntries()` are implemented. The Node.js additions (`eventLoopUtilization()`, `nodeTiming`, `timerify()`) only exist once `node:perf_hooks` has been loaded. `eventLoopUtilization()` always returns zeros and `nodeTiming` holds placeholder values.
+🟡 `now()`, `timeOrigin`, `mark()`, `measure()` and `getEntries()` are implemented. The Node.js additions (`eventLoopUtilization()`, `nodeTiming`, `timerify()`) only exist once `node:perf_hooks` has been loaded.
 
 ### [`process`](https://nodejs.org/api/process.html)
 
-🟡 Mostly implemented. `process.binding` (internal Node.js bindings some packages rely on) is partially implemented: `buffer`, `config`, `constants`, `crypto/x509`, `fs`, `http_parser`, `natives`, `tty_wrap`, `util` and `uv` are available, the rest throw. Setting `process.title` is a no-op on macOS & Linux. `getActiveResourcesInfo()`, `_getActiveHandles()` and `_getActiveRequests()` always return an empty array, `setSourceMapsEnabled()` is a no-op, and `process.report.writeReport()` writes nothing. Missing `sourceMapsEnabled` and `addUncaughtExceptionCaptureCallback`.
+🟡 Mostly implemented. `process.binding` (internal Node.js bindings some packages rely on) is partially implemented: `buffer`, `config`, `constants`, `crypto/x509`, `fs`, `http_parser`, `inspector`, `natives`, `stream_wrap`, `tty_wrap`, `util` and `uv` are available, the rest throw. `getActiveResourcesInfo()`, `_getActiveHandles()` and `_getActiveRequests()` leave out stdio, the pipes of child processes, `MessagePort`s, DNS requests and what Bun's own APIs open, and are empty in an executable compiled ahead of time. The `libuv` section of `process.report` is empty on Windows. `process.versions` only lists some of the dependencies of Node.js. `--enable-source-maps` and `setSourceMapsEnabled()` have [some differences from Node.js](/runtime/debugger#source-maps-of-files-that-another-tool-built). For `process.permission`, see [Permission model](#permission-model).
 
 ### [`queueMicrotask()`](https://developer.mozilla.org/en-US/docs/Web/API/queueMicrotask)
 
@@ -395,7 +415,7 @@ The following list covers the globals implemented by Node.js and Bun's compatibi
 
 ### [`QuotaExceededError`](https://developer.mozilla.org/en-US/docs/Web/API/QuotaExceededError)
 
-🔴 Not implemented.
+🟢 Fully implemented.
 
 ### [`ReadableByteStreamController`](https://developer.mozilla.org/en-US/docs/Web/API/ReadableByteStreamController)
 
@@ -403,7 +423,7 @@ The following list covers the globals implemented by Node.js and Bun's compatibi
 
 ### [`ReadableStream`](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStream)
 
-🟢 Fully implemented. Streams cannot be transferred with `postMessage()` or `structuredClone()`.
+🟢 Fully implemented.
 
 ### [`ReadableStreamBYOBReader`](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStreamBYOBReader)
 
@@ -447,19 +467,19 @@ The following list covers the globals implemented by Node.js and Bun's compatibi
 
 ### [`structuredClone()`](https://developer.mozilla.org/en-US/docs/Web/API/structuredClone)
 
-🟢 Fully implemented. Only `ArrayBuffer` and `MessagePort` can be transferred, and cloned `Error`s lose their `cause`.
+🟢 Fully implemented. Cloned `Error`s lose their `cause`.
 
 ### [`Storage`](https://developer.mozilla.org/en-US/docs/Web/API/Storage)
 
-🔴 Not implemented. Bun has no `Storage`, `localStorage` or `sessionStorage` globals.
+🟡 The globals only exist with `--webstorage` or `--localstorage-file`, and when Bun [runs as `node`](#running-as-node). As in Node.js, `localStorage` is `undefined` without `--localstorage-file`.
 
 ### [`SubtleCrypto`](https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto)
 
-🟢 Fully implemented, including `supports()`, `getPublicKey()`, the `encapsulate*()`/`decapsulate*()` methods, `ML-DSA`, `ML-KEM-768`/`ML-KEM-1024`, `SHA3-*` and `ChaCha20-Poly1305`. Missing the `Ed448`, `X448`, `AES-OCB`, `Argon2*`, `cSHAKE*`, `KMAC*`, `KT128`/`KT256`, `TurboSHAKE*` and `ML-KEM-512` algorithms (all experimental in Node.js).
+🟢 Fully implemented, including `supports()`, `getPublicKey()`, the `encapsulate*()`/`decapsulate*()` methods, `ML-DSA`, `ML-KEM-768`/`ML-KEM-1024`, `SHA3-*`, `TurboSHAKE*`, `KT128`/`KT256` and `ChaCha20-Poly1305`. Missing the `Ed448`, `X448`, `AES-OCB`, `Argon2*`, `cSHAKE*`, `KMAC*`, `ML-KEM-512` and hybrid ML-KEM algorithms (all experimental in Node.js).
 
 ### [`DOMException`](https://developer.mozilla.org/en-US/docs/Web/API/DOMException)
 
-🟢 Fully implemented. Instances are not native errors (`Error.isError()` returns `false`).
+🟢 Fully implemented.
 
 ### [`TextDecoder`](https://developer.mozilla.org/en-US/docs/Web/API/TextDecoder)
 
@@ -479,7 +499,7 @@ The following list covers the globals implemented by Node.js and Bun's compatibi
 
 ### [`TransformStream`](https://developer.mozilla.org/en-US/docs/Web/API/TransformStream)
 
-🟢 Fully implemented. Cannot be transferred with `postMessage()` or `structuredClone()`.
+🟢 Fully implemented.
 
 ### [`TransformStreamDefaultController`](https://developer.mozilla.org/en-US/docs/Web/API/TransformStreamDefaultController)
 
@@ -499,7 +519,7 @@ The following list covers the globals implemented by Node.js and Bun's compatibi
 
 ### [`WebAssembly`](https://nodejs.org/api/globals.html#webassembly)
 
-🟢 Fully implemented. Memory64 is disabled by default (set `BUN_JSC_useWasmMemory64=1` to enable it).
+🟢 Fully implemented. Memory64 is disabled by default (set `BUN_JSC_useWasmMemory64=1` to enable it). `import source` and `import.source()` of a `.wasm` file give a `WebAssembly.Module`. A plain `import` gives the path of the file and does not instantiate it.
 
 ### [`WebSocket`](https://developer.mozilla.org/en-US/docs/Web/API/WebSocket)
 
@@ -507,7 +527,7 @@ The following list covers the globals implemented by Node.js and Bun's compatibi
 
 ### [`WritableStream`](https://developer.mozilla.org/en-US/docs/Web/API/WritableStream)
 
-🟢 Fully implemented. Cannot be transferred with `postMessage()` or `structuredClone()`.
+🟢 Fully implemented.
 
 ### [`WritableStreamDefaultController`](https://developer.mozilla.org/en-US/docs/Web/API/WritableStreamDefaultController)
 
@@ -516,3 +536,62 @@ The following list covers the globals implemented by Node.js and Bun's compatibi
 ### [`WritableStreamDefaultWriter`](https://developer.mozilla.org/en-US/docs/Web/API/WritableStreamDefaultWriter)
 
 🟢 Fully implemented.
+
+## Command-line options
+
+Bun accepts the [command-line options of Node.js](https://nodejs.org/api/cli.html). `bun <file>`, `bun run <file>` and `bun test` also read them from `NODE_OPTIONS`. An option that Node.js does not allow there ends the process with exit code `9`. Standalone executables do not read `NODE_OPTIONS`.
+
+- `--max-old-space-size`, `--max-old-space-size-percentage` and `--max-heap-size` limit JavaScriptCore's heap. Without them, the heap has no limit.
+- Most other V8 options are accepted and have no effect. So are `--build-snapshot`, `--snapshot-blob`, `--experimental-sea-config`, `--secure-heap`, `--openssl-config`, `--icu-data-dir` and `--use-strict`.
+- Where Bun has an option of the same name, such as `--check`, `-c` or `-i`, `bun` keeps its own meaning.
+
+## Permission model
+
+`--permission` turns on the [permission model](https://nodejs.org/api/permissions.html#permission-model) of Node.js. It covers the `node:` modules, the Web APIs and Bun's own APIs.
+
+```sh
+bun --permission --allow-fs-read=./data --allow-net index.ts
+```
+
+| Flag                      | Allows                                                     |
+| ------------------------- | ---------------------------------------------------------- |
+| `--allow-fs-read=<path>`  | Reading a path                                             |
+| `--allow-fs-write=<path>` | Writing a path                                             |
+| `--allow-net`             | Network access                                             |
+| `--allow-child-process`   | Child processes, including `Bun.spawn()` and the Bun shell |
+| `--allow-worker`          | Worker threads                                             |
+| `--allow-addons`          | Native addons                                              |
+| `--allow-ffi`             | `bun:ffi`                                                  |
+| `--allow-inspector`       | The inspector                                              |
+| `--allow-wasi`            | WASI                                                       |
+
+As in Node.js, it keeps trusted code from changing what it did not mean to change. It does not protect against malicious code.
+
+- Bun does not load `.env` files by itself, auto-install packages or use the transpiler cache.
+- SQLite database files need the file system permissions, which Node.js does not ask for.
+- Commands such as `bun install` and `bun build` refuse the flag. So do `--aot` and executables that were compiled ahead of time or trimmed.
+- A worker thread has the permissions of the process, whatever its `execArgv` holds.
+- `--permission-audit` reports what would be refused, and allows it.
+
+## Running as `node`
+
+With [`--bun`](/runtime#bun), or through a link named `node`, Bun follows Node.js where `bun` has a behavior of its own:
+
+- The command line is Node's: `-v`, `-h`, `-c`, `-i`, `--run`, a script on stdin. An unknown option is an error.
+- `process.execPath` is the link, so child processes run as `node` too. `spawn(process.execPath, ["install"])` still runs Bun's command. In the text of a shell command, only the link that `--bun` makes does.
+- Uncaught errors are printed in Node's format. A top-level `await` that never settles exits with code `13`.
+- `console` formats values like Node's. Stack frames are named like V8's, there are no proper tail calls, and the common error messages of the engine have V8's text. The others keep JavaScriptCore's.
+- Importing a `.wasm` file instantiates it.
+- Workers are stopped and joined at exit.
+- A file without module syntax is CommonJS. `require()` refuses an ES module graph with top-level `await`.
+- `fetch()` sends Node's default headers and follows the dispatchers of `undici`. It reads `HTTP_PROXY` and `HTTPS_PROXY` as it does in `bun`.
+- `--inspect` listens on port `9229`, and `SIGUSR1` starts the inspector.
+- `node:quic` needs `--experimental-quic`.
+- `console` is Node's: it formats with `util.inspect()` and writes through `process.stdout` and `process.stderr`.
+- Errors of the engine have V8's messages, and stack frames are named like V8's. The parts of Bun that are native code have no `node:internal` frames.
+- There are no proper tail calls.
+- Importing a `.wasm` file instantiates it.
+- Workers are stopped and waited for at exit.
+- `navigator.userAgent` is `Node.js/<major version>`. Use `process.versions.bun` to detect Bun.
+
+TypeScript, JSX, Bun's module resolution and the `Bun` global stay available.

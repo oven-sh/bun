@@ -4,6 +4,7 @@ use crate::common::bytes::U16s;
 use crate::common::charstr::{CharStrings, SmallChars, Span};
 use crate::common::maps::Map;
 use crate::common::memory::{self, Appendable};
+use crate::common::resource::ResourceValue;
 use crate::common::sorting::sort_in_place_by;
 use crate::common::uinvchar::invariant_prefix;
 use crate::common::umutex::OnceBox;
@@ -134,13 +135,13 @@ fn invariant_bytes(text: U16s) -> SmallChars {
 }
 
 /// Returns `None` for the empty string, which stands for the legacy name.
-fn bcp_name_of(entry: &UResourceBundle) -> Result<Option<SmallChars>, UErrorCode> {
-    let text = entry.get_string()?;
+fn bcp_name_of(value: ResourceValue) -> Result<Option<SmallChars>, UErrorCode> {
+    let text = value.get_string()?;
     Ok((!text.is_empty()).then(|| invariant_bytes(text)))
 }
 
-fn key_of(entry: &UResourceBundle) -> &'static CStr {
-    entry.get_data_key().map_or(c"", DataKey::as_c_str)
+fn c_str_of(key: Option<DataKey>) -> &'static CStr {
+    key.map_or(c"", DataKey::as_c_str)
 }
 
 /// Returns the name for a resource key. Keys of time zones have ':' in place of '/'.
@@ -158,9 +159,13 @@ fn name_from_key(key: &CStr, is_zone: bool) -> SmallChars {
 fn add_aliases(
     types: &mut NameMap,
     select: NameSelector,
-    mut aliases: UResourceBundle,
+    aliases: &UResourceBundle,
     is_zone: bool,
 ) -> Result<(), UErrorCode> {
+    // The aliases of a key without types are not read.
+    if types.entries.is_empty() {
+        return Ok(());
+    }
     let mut last_entry = Map::default();
     memory::try_map_reserve(&mut last_entry, types.entries.len())?;
     for (entry, &names) in types.entries.iter().enumerate() {
@@ -171,15 +176,14 @@ fn add_aliases(
         );
     }
     let mut found = Vec::new();
-    // The aliases of a key without types are not read.
-    while !last_entry.is_empty() && aliases.has_next() {
-        let alias = &aliases.get_next_resource()?;
-        let target = alias.get_string()?;
+    for entry in aliases.entries() {
+        let (alias, target) = entry?;
+        let target = target.get_string()?;
         let name = invariant_bytes(target);
         if name.len() == target.len()
             && let Some(&entry) = last_entry.get(&*name)
         {
-            found.add((key_of(alias), entry));
+            found.add((c_str_of(alias), entry));
         }
     }
     drop(last_entry);
@@ -191,7 +195,7 @@ fn add_aliases(
 // ICU4C: uloc_keytype.cpp, initFromResourceBundle
 fn load() -> Result<KeyTypeData, UErrorCode> {
     let data = ures_open_direct(None, b"keyTypeData")?;
-    let mut key_map = data.get_by_key(b"keyMap")?;
+    let key_map = data.get_by_key(b"keyMap")?;
     let type_map = data.get_by_key(b"typeMap")?;
     let [type_alias, bcp_type_alias] =
         [&b"typeAlias"[..], b"bcpTypeAlias"].map(|table| data.get_by_key(table).ok());
@@ -200,30 +204,30 @@ fn load() -> Result<KeyTypeData, UErrorCode> {
 
     let mut keys = NameMap::try_with_capacity(key_map.get_size())?;
     let mut types_of_keys = memory::try_with_capacity(key_map.get_size())?;
-    while key_map.has_next() {
-        let entry = &key_map.get_next_resource()?;
-        let (key, bcp) = (key_of(entry), bcp_name_of(entry)?);
+    for entry in key_map.entries() {
+        let (key, value) = entry?;
+        let (key, bcp) = (c_str_of(key), bcp_name_of(value)?);
         let legacy = key.to_bytes();
         let is_zone = legacy == b"timezone";
-        let mut types_of_key = type_map.get_by_key(legacy)?;
+        let types_of_key = type_map.get_by_key(legacy)?;
         let mut types = NameMap::try_with_capacity(types_of_key.get_size())?;
-        while types_of_key.has_next() {
-            let entry = &types_of_key.get_next_resource()?;
-            let key = key_of(entry);
+        for entry in types_of_key.entries() {
+            let (key, value) = entry?;
+            let key = c_str_of(key);
             // Special types name a syntax. Values that match are well-formed, so the fallbacks return them unchanged.
             if !matches!(
                 key.to_bytes(),
                 b"CODEPOINTS" | b"REORDER_CODE" | b"RG_KEY_VALUE"
             ) {
-                let bcp = bcp_name_of(entry)?;
+                let bcp = bcp_name_of(value)?;
                 types.push(key, &name_from_key(key, is_zone), bcp.as_deref())?;
             }
         }
         if let Some(aliases) = aliases_of(&type_alias, legacy) {
-            add_aliases(&mut types, LEGACY, aliases, is_zone)?;
+            add_aliases(&mut types, LEGACY, &aliases, is_zone)?;
         }
         if let Some(aliases) = aliases_of(&bcp_type_alias, bcp.as_deref().unwrap_or(legacy)) {
-            add_aliases(&mut types, BCP, aliases, false)?;
+            add_aliases(&mut types, BCP, &aliases, false)?;
         }
         keys.push(key, legacy, bcp.as_deref())?;
         types_of_keys.add(types.sorted());

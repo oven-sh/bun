@@ -64,7 +64,7 @@ impl SimpleModifier {
             .temp_sub_string(2, self.prefix_length.into())
     }
 
-    fn suffix(&self) -> &[u16] {
+    pub(crate) fn suffix(&self) -> &[u16] {
         let start = Self::suffix_offset(self.prefix_length) + 1;
         self.formatter
             .compiled_pattern()

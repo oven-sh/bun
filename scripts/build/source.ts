@@ -282,8 +282,6 @@ export interface DirectBuild {
    * tracks exactly the ones it reads. Absolute.
    */
   consumerOutputs?: string[];
-  /** Libraries that join bun's link beside the objects: a step's outputs, or files outside the graph. Absolute. */
-  libs?: string[];
   /**
    * Fail the build if any object of this dep still has an undefined
    * reference to one of these symbols (llvm-nm over the objects, once they
@@ -433,7 +431,7 @@ export interface ResolvedDep {
   name: DepName;
   /**
    * Absolute paths to .a/.lib files for link(). Populated by prebuilt
-   * deps, by `direct` deps when `cfg.archiveDeps` is on, and by DirectBuild.libs.
+   * deps, and by `direct` deps when `cfg.archiveDeps` is on.
    */
   libs: string[];
   /**
@@ -1165,14 +1163,14 @@ function emitDirect(
   if (cfg.archiveDeps) {
     const lib = ar(n, cfg, join("deps", name, `${cfg.libPrefix}${name}${cfg.libSuffix}`), objects, checks);
     n.phony(name, [lib]);
-    return { libs: [lib, ...(spec.libs ?? [])], objects: [], headerOutputs: [lib], checks };
+    return { libs: [lib], objects: [], headerOutputs: [lib], checks };
   }
   n.phony(name, [...objects, ...checks]);
   // headerOutputs: what downstream needs to wait on for HEADERS to be
   // ready. For no-archive direct deps that's the codegen header
   // plus the fetch stamp — not the .o files.
   return {
-    libs: spec.libs ?? [],
+    libs: [],
     objects,
     headerOutputs: sourceStamp === undefined ? implicit : [...implicit, sourceStamp],
     checks,

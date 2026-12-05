@@ -190,18 +190,13 @@ impl TimeZoneGenericNames {
             (NameType::ShortGeneric, NameType::ShortStandard)
         };
         let names = &self.time_zone_names;
-        let own = names.time_zone_display_name(tzid, generic_type);
-        if !own.is_empty() {
-            return name.add_each(own.iter());
-        }
-
-        let Some(mzid) = zonemeta::get_metazone_id(tzid, date) else {
-            return;
+        let (mz_name, mzid) = match names.display_name_and_meta_zone(tzid, generic_type, date) {
+            (mz_name, Some(mzid)) => (mz_name, mzid),
+            (own, None) => return name.add_each(own.iter()),
         };
         let Ok(offsets) = tz.get_offset(date, false) else {
             return;
         };
-        let mz_name = names.meta_zone_display_name(mzid, generic_type);
         let use_standard = offsets.dst_savings == 0
             && !tz
                 .get_previous_transition(date, true)

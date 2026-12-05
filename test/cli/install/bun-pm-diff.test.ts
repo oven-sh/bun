@@ -515,6 +515,24 @@ diffme@1.0.0 → diffme@2.0.0
     });
   });
 
+  test("a package.json with a comment is read as `bun pm pack` publishes it too", async () => {
+    using dir = tempDir("pm-diff-jsonc-workspace", {
+      "package.json": `{"name":"ws-root","workspaces":["packages/*"]}`,
+      "packages/a/package.json": `{/**/"name":"ws-a","version":"1.0.0","files":["index.js"],"dependencies":{"ws-b":"workspace:*",},}`,
+      "packages/a/index.js": "",
+      "packages/a/unpublished.js": "",
+      "packages/b/package.json": `{"name":"ws-b","version":"2.0.0"}`,
+      "out/.keep": "",
+    });
+    const member = join(String(dir), "packages", "a");
+    const { stdout, exitCode } = await diff([await pack(member, join(String(dir), "out")), ".", "--json"], member);
+    const { files, notes } = JSON.parse(stdout);
+    // pack writes package.json without the comment.
+    expect({ files: files.map((file: any) => file.path), notes }).toEqual({ files: ["package.json"], notes: [] });
+    expect(files[0].patch).toContain(`"ws-b":"2.0.0"`);
+    expect(exitCode).toBe(0);
+  });
+
   test("a workspace: version that doesn't resolve, or a folder outside of any project, is left as written", async () => {
     const pkg = JSON.stringify({ name: "lonely", version: "1.0.0", dependencies: { gone: "workspace:^" } });
     using dir = tempDir("pm-diff-unresolved", {

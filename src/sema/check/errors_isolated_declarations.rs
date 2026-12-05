@@ -14,7 +14,7 @@ use super::enclosing_declaration::Enclosing;
 use super::sink::held;
 use super::*;
 use crate::bind::{Decl, MemberOwner, Parent, PatParent};
-use crate::util::SharedSort;
+use crate::util::{FxHashSet, SharedSort, is_listed};
 use smallvec::SmallVec;
 use std::ops::ControlFlow;
 
@@ -1613,17 +1613,43 @@ impl<'p, 's> Checker<'p, 's> {
                 _ => break,
             };
         }
-        self.iso_has_type_of_literal_in(file, of, ty, &mut SmallVec::new())
+        // Without a literal in `of`, no type is identified by one. The type arguments aren't read then: to resolve
+        // them can report TS2589, which typescript-go, which reads none here, doesn't.
+        if matches!(
+            *self.data(ty),
+            TypeData::Ref { .. } | TypeData::Tuple { .. }
+        ) && !self.iso_has_literal_in(file, of)
+        {
+            return false;
+        }
+        let (mut seen, mut listed) = (SmallVec::new(), FxHashSet::default());
+        self.iso_has_type_of_literal_in(file, of, ty, &mut seen, &mut listed)
     }
 
-    /// True if `ty` is identified by the type of an object literal in `of`. `seen` has the references on the way to
-    /// `ty`, whose type arguments can refer back to them.
+    /// True if `node` is an object literal or a class expression, or has one in it that isn't inside of what
+    /// `is_checked_once`. Those are the literals that `iso_has_type_of_literal_in` can find a type of.
+    fn iso_has_literal_in(&self, file: FileId, node: Node) -> bool {
+        let hir = self.hir(file);
+        match hir.kind(node) {
+            Kind::ObjectLiteralExpression | Kind::ClassExpression => true,
+            kind if is_checked_once(kind) => false,
+            _ => {
+                self.is_stack_low_for_printing()
+                    || hir.for_each_child(node, &mut |child| self.iso_has_literal_in(file, child))
+            }
+        }
+    }
+
+    /// True if `ty` is identified by the type of an object literal in `of`. `seen` has every reference whose type
+    /// arguments this query has read, and `listed` is for `is_listed`. A reference is only read once: the answer for
+    /// it doesn't depend on how it was reached.
     fn iso_has_type_of_literal_in(
         &mut self,
         file: FileId,
         of: Node,
         ty: TypeId,
-        seen: &mut SmallVec<[TypeId; 8]>,
+        seen: &mut SmallVec<[TypeId; 16]>,
+        listed: &mut FxHashSet<TypeId>,
     ) -> bool {
         let (literal_file, literal) = match *self.data(ty) {
             TypeData::Anon {
@@ -1637,43 +1663,28 @@ impl<'p, 's> Checker<'p, 's> {
                 _ => return false,
             },
             TypeData::Ref { .. } | TypeData::Tuple { .. } => {
-                if seen.contains(&ty) {
+                if is_listed(seen, listed, ty) {
                     return false;
                 }
                 seen.push(ty);
                 let arguments = self.type_arguments(ty);
                 // Two unions are compared by `compareTypesIdentical`, but not inside another type.
-                let found = arguments.iter().any(|&argument| {
-                    let members = self.parts(argument).to_vec();
-                    (members.iter())
-                        .any(|&member| self.iso_has_type_of_literal_in(file, of, member, seen))
+                return arguments.iter().any(|&argument| {
+                    (self.parts(argument).iter()).any(|&member| {
+                        self.iso_has_type_of_literal_in(file, of, member, seen, listed)
+                    })
                 });
-                seen.pop();
-                return found;
             }
             _ => return false,
         };
         if literal_file != file {
             return false;
         }
-        // A call's resolved signature and a function's return type are cached, so what's inside them isn't checked
-        // again.
         let hir = self.hir(file);
         let mut node = hir.node(literal);
         while node.is_some() && node != of {
             node = hir.parent(node);
-            if matches!(
-                hir.kind(node),
-                Kind::CallExpression
-                    | Kind::NewExpression
-                    | Kind::TaggedTemplateExpression
-                    | Kind::FunctionExpression
-                    | Kind::ArrowFunction
-                    | Kind::MethodDeclaration
-                    | Kind::GetAccessor
-                    | Kind::SetAccessor
-                    | Kind::ClassExpression
-            ) {
+            if is_checked_once(hir.kind(node)) {
                 return false;
             }
         }
@@ -2117,6 +2128,22 @@ impl<'p, 's> Checker<'p, 's> {
         }
         false
     }
+}
+
+/// A call's resolved signature and a function's return type are cached, so what's inside them isn't checked again.
+fn is_checked_once(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::CallExpression
+            | Kind::NewExpression
+            | Kind::TaggedTemplateExpression
+            | Kind::FunctionExpression
+            | Kind::ArrowFunction
+            | Kind::MethodDeclaration
+            | Kind::GetAccessor
+            | Kind::SetAccessor
+            | Kind::ClassExpression
+    )
 }
 
 /// `IsStatement`

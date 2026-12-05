@@ -13224,13 +13224,11 @@ describe.concurrent("nativePluginRules", () => {
       timeout,
     );
 
-    test(
-      "a disable comment applies to whichever rule runs",
-      async () => {
+    test.each([[[]], [["--no-native-plugin-rules"]]])(
+      "a disable comment applies to whichever rule runs %j",
+      async args => {
         const disabled = { "a.js": `/* eslint-disable react/jsx-key */\n${files["a.js"]}` };
-        const expected = { "no-debugger": "built in" };
-        expect(await whichRan({ ...files, ...disabled })).toEqual(expected);
-        expect(await whichRan({ ...files, ...disabled }, ["--no-native-plugin-rules"])).toEqual(expected);
+        expect(await whichRan({ ...files, ...disabled }, args)).toEqual({ "no-debugger": "built in" });
       },
       timeout,
     );

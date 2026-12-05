@@ -174,7 +174,7 @@ fn call_macro(
 }
 
 // `bun_js_parser` cannot name `Transpiler` or JSC types, so it calls this, which is resolved at link time.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_js_parser)]
 fn __bun_macro_context_call(
     ctx: MacroContext<'_>,
     bump: &bun_alloc::Arena,
@@ -186,8 +186,6 @@ fn __bun_macro_context_call(
     caller: Expr,
     function_name: &[u8],
 ) -> Result<Expr, bun_js_parser::Error> {
-    // ABI: the `extern "Rust"` declaration in bun_js_parser names
-    // `bun_js_parser::Error`; keep both sides byte-identical.
     let caller_loc = caller.loc;
     let _blocking = bun_core::blocking::allow();
     call_macro(

@@ -17,6 +17,9 @@
 pub mod data_url;
 pub mod dir_info;
 pub mod error;
+
+pub enum LinkedSignatures {}
+
 #[path = "fs.rs"]
 mod fs_full;
 mod import_meta_glob;
@@ -59,9 +62,7 @@ pub use result::{
     DebugLogs, DirEntryResolveQueueItem, ExternalKind, FlushMode, LoadResult, MatchResult,
     MatchStatus, PathPair, Result, ResultFlags, ResultUnion,
 };
-pub use standalone_module_graph::{
-    BytecodeModule, LINKED_BYTECODE_REGION_COUNT, StandaloneModuleGraph,
-};
+pub use standalone_module_graph::{LINKED_BYTECODE_REGION_COUNT, StandaloneModuleGraph};
 
 /// `bun_resolver::fs` namespace; re-exports from `fs_full` plus the
 /// in-tree types (`FileSystem`, `RealFS`, `Entry`, ...).

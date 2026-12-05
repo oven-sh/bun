@@ -8033,7 +8033,7 @@ pub fn fetch_cache_directory_path() -> Vec<u8> {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// OUTPUT_SINK — bun_core's stderr vtable, installed by us at init (B-0 hook).
+// The `__bun_sys_*` functions that bun_core declares.
 // ──────────────────────────────────────────────────────────────────────────
 
 /// Writes all of `bytes` to stdout or stderr, for a caller that has to know whether they got there. `Output` doesn't say.
@@ -8059,7 +8059,8 @@ pub fn write_all_to_stdio(fd: Fd, mut bytes: &[u8]) -> Maybe<()> {
 }
 
 #[cfg(unix)]
-fn sink_tty_winsize(fd: Fd) -> Option<bun_core::Winsize> {
+#[bun_core::define_linked(bun_core)]
+fn __bun_sys_tty_winsize(fd: Fd) -> Option<bun_core::Winsize> {
     let mut ws: libc::winsize = bun_core::ffi::zeroed();
     // SAFETY: TIOCGWINSZ writes exactly `sizeof(winsize)` into the stack-local
     // `ws`; `fd` is a plain int (bad fd → ENOTTY/EBADF, never UB).
@@ -8075,7 +8076,8 @@ fn sink_tty_winsize(fd: Fd) -> Option<bun_core::Winsize> {
     })
 }
 #[cfg(windows)]
-fn sink_tty_winsize(fd: Fd) -> Option<bun_core::Winsize> {
+#[bun_core::define_linked(bun_core)]
+fn __bun_sys_tty_winsize(fd: Fd) -> Option<bun_core::Winsize> {
     let (col, row) = windows::console::window_size(fd.native())?;
     Some(bun_core::Winsize {
         row,
@@ -8085,23 +8087,28 @@ fn sink_tty_winsize(fd: Fd) -> Option<bun_core::Winsize> {
     })
 }
 #[cfg(not(any(unix, windows)))]
-fn sink_tty_winsize(_fd: Fd) -> Option<bun_core::Winsize> {
+#[bun_core::define_linked(bun_core)]
+fn __bun_sys_tty_winsize(_fd: Fd) -> Option<bun_core::Winsize> {
     None
 }
 
-// Backs `bun_core::OutputSink[Sys]` — stderr/open/write.
-bun_core::link_impl_OutputSink! {
-    Sys for extern () => |_this| {
-        stderr() => bun_core::output::File(Fd::stderr()),
-        create_file(cwd, path) =>
-            File::make_openat(cwd, path, O::WRONLY | O::CREAT | O::TRUNC, 0o664)
-                .map(File::into_raw)
-                .map_err(|_| bun_core::Error::Unexpected),
-        write_all_quiet(fd, bytes) => write_all_to_stdio(fd, bytes).is_ok(),
-        tty_winsize(fd) => sink_tty_winsize(fd),
-        is_terminal(fd) => isatty(fd),
-        read(fd, buf) => read(fd, buf).map_err(|_| bun_core::Error::Unexpected),
-    }
+#[bun_core::define_linked(bun_core)]
+fn __bun_sys_create_file(cwd: Fd, path: &[u8]) -> bun_core::CrateResult<Fd> {
+    File::make_openat(cwd, path, O::WRONLY | O::CREAT | O::TRUNC, 0o664)
+        .map(File::into_raw)
+        .map_err(|_| bun_core::Error::Unexpected)
+}
+#[bun_core::define_linked(bun_core)]
+fn __bun_sys_write_all_to_stdio(fd: Fd, bytes: &[u8]) -> bun_core::CrateResult<()> {
+    write_all_to_stdio(fd, bytes).or(Err(bun_core::Error::Unexpected))
+}
+#[bun_core::define_linked(bun_core)]
+fn __bun_sys_isatty(fd: Fd) -> bool {
+    isatty(fd)
+}
+#[bun_core::define_linked(bun_core)]
+fn __bun_sys_read(fd: Fd, buf: &mut [u8]) -> bun_core::CrateResult<usize> {
+    read(fd, buf).map_err(|_| bun_core::Error::Unexpected)
 }
 
 // (former `__bun_uws_stat_file` provider deleted — body moved DOWN into

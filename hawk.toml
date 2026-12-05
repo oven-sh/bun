@@ -367,64 +367,64 @@ reason = "external code table: mirrors the DOM exception code numbering shared w
 
 [[override]]
 lint = "hawk::dead_public"
-crate = "bun_jsc"
-item = "regular_expression::Flags::HasIndices"
+crate = "bun_yarr"
+item = "Flags::HasIndices"
 kind = "enum_variant"
 level = "expect"
 reason = "external code table: regular-expression flag bits shared with JSC"
 
 [[override]]
 lint = "hawk::dead_public"
-crate = "bun_jsc"
-item = "regular_expression::Flags::Global"
+crate = "bun_yarr"
+item = "Flags::Global"
 kind = "enum_variant"
 level = "expect"
 reason = "external code table: regular-expression flag bits shared with JSC"
 
 [[override]]
 lint = "hawk::dead_public"
-crate = "bun_jsc"
-item = "regular_expression::Flags::IgnoreCase"
+crate = "bun_yarr"
+item = "Flags::IgnoreCase"
 kind = "enum_variant"
 level = "expect"
 reason = "external code table: regular-expression flag bits shared with JSC"
 
 [[override]]
 lint = "hawk::dead_public"
-crate = "bun_jsc"
-item = "regular_expression::Flags::Multiline"
+crate = "bun_yarr"
+item = "Flags::Multiline"
 kind = "enum_variant"
 level = "expect"
 reason = "external code table: regular-expression flag bits shared with JSC"
 
 [[override]]
 lint = "hawk::dead_public"
-crate = "bun_jsc"
-item = "regular_expression::Flags::DotAll"
+crate = "bun_yarr"
+item = "Flags::DotAll"
 kind = "enum_variant"
 level = "expect"
 reason = "external code table: regular-expression flag bits shared with JSC"
 
 [[override]]
 lint = "hawk::dead_public"
-crate = "bun_jsc"
-item = "regular_expression::Flags::Unicode"
+crate = "bun_yarr"
+item = "Flags::Unicode"
 kind = "enum_variant"
 level = "expect"
 reason = "external code table: regular-expression flag bits shared with JSC"
 
 [[override]]
 lint = "hawk::dead_public"
-crate = "bun_jsc"
-item = "regular_expression::Flags::UnicodeSets"
+crate = "bun_yarr"
+item = "Flags::UnicodeSets"
 kind = "enum_variant"
 level = "expect"
 reason = "external code table: regular-expression flag bits shared with JSC"
 
 [[override]]
 lint = "hawk::dead_public"
-crate = "bun_jsc"
-item = "regular_expression::Flags::Sticky"
+crate = "bun_yarr"
+item = "Flags::Sticky"
 kind = "enum_variant"
 level = "expect"
 reason = "external code table: regular-expression flag bits shared with JSC"

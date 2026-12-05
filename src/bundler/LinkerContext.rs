@@ -856,6 +856,10 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         let mapping_start = j.len;
         let mut prev_end_state = SourceMapState::default();
         let mut prev_column_offset: i32 = 0;
+        // A name index is a delta from the name index before it, and each
+        // chunk counts its names from zero.
+        let mut total_names: i32 = 0;
+        let mut prev_name_index: i32 = 0;
         let source_map_chunks = results.items_source_map_chunk();
         let offsets = results.items_generated_offset();
         debug_assert_eq!(source_map_chunks.len(), offsets.len());
@@ -880,12 +884,34 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 start_state.generated_column += prev_column_offset;
             }
 
-            SourceMap::append_source_map_chunk(
-                &mut j,
-                prev_end_state,
-                start_state,
-                &chunk.buffer.list,
-            )?;
+            let mappings: &[u8] = &chunk.buffer.list;
+            match chunk.names.as_deref() {
+                None => {
+                    SourceMap::append_source_map_chunk(
+                        &mut j,
+                        prev_end_state,
+                        start_state,
+                        mappings,
+                    )?;
+                }
+                Some(names) => {
+                    let first_name_offset = names.first_name_offset as usize;
+                    SourceMap::append_source_map_chunk(
+                        &mut j,
+                        prev_end_state,
+                        start_state,
+                        &mappings[..first_name_offset],
+                    )?;
+                    let first_name = SourceMap::vlq::decode(mappings, first_name_offset);
+                    j.push_cloned(
+                        SourceMap::VLQ::encode(total_names + first_name.value - prev_name_index)
+                            .slice(),
+                    );
+                    j.push_static(&mappings[first_name.start..]);
+                    prev_name_index = total_names + names.last_name_index as i32;
+                    total_names += names.count as i32;
+                }
+            }
 
             prev_end_state = chunk.end_state;
             prev_end_state.source_index = mapping_source_index;
@@ -905,9 +931,23 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             write!(&mut buf, "{}", DebugIDFormatter { id: isolated_hash })
                 .expect("infallible: in-memory write");
             j.push_owned(buf.into_boxed_slice());
+        }
+        if total_names == 0 {
             j.push_static(b"\",\n  \"names\": []\n}");
         } else {
-            j.push_static(b"\",\n  \"names\": []\n}");
+            j.push_static(b"\",\n  \"names\": [");
+            let mut is_first = true;
+            for names in source_map_chunks
+                .iter()
+                .filter_map(|chunk| chunk.names.as_deref())
+            {
+                if !is_first {
+                    j.push_static(b", ");
+                }
+                is_first = false;
+                j.push_static(&names.quoted.list);
+            }
+            j.push_static(b"]\n}");
         }
 
         let done = j.done()?;

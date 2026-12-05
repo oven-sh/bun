@@ -1349,7 +1349,8 @@ describe("bundler", () => {
     snapshotSourceMap: {
       "entry.js.map": {
         files: ["../node_modules/react/index.js", "../entry.js"],
-        mappingsExactMatch: "inBACA,WAAW,IAAQ,EAAE,ICDrB,aACA,QAAQ,IAAI,CAAK",
+        // `react` is printed as `e`: its two segments have a fifth field, the index of its name.
+        mappingsExactMatch: "inBACA,WAAW,IAAQ,EAAE,ICDrB,IAAAA,SACA,QAAQ,IAAIA,CAAK",
       },
     },
   });

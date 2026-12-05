@@ -902,6 +902,29 @@ describe.concurrent("the .aot.ts file that bun build --library writes", () => {
     expect(code(transpiled)).toBe(code(new Bun.Transpiler({ loader: "js", target: "node" }).transformSync(javascript)));
   });
 
+  // `{ helper2 }` is printed as `{ helper2: helper22 }`. The source map has a
+  // segment at `helper22`, and the type of the parameter is found through it.
+  test("keeps the type of a destructured parameter whose binding is renamed", async () => {
+    using dir = tempDir(
+      "library-typed-file-renamed-binding",
+      library({
+        "src/one.ts": `export const helper: number = 1;\n`,
+        "src/two.ts": `export const helper: number = 2;\n`,
+        "src/index.ts": `import { helper } from "./one";
+import { helper as other } from "./two";
+export function take({ helper2, extra }: { helper2: number; extra: string }): string {
+  return extra + helper2 + helper + other;
+}
+`,
+      }),
+    );
+    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(typedFile(dir)).toContain(
+      "function take({ helper2: helper22, extra }: { helper2: number; extra: string }): string {",
+    );
+  });
+
   test.each([
     ["strict", { strict: true }, { strict: true }],
     ["nothing", {}, { strict: true }],

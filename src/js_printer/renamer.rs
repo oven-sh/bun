@@ -102,6 +102,26 @@ impl<'a> Renamer<'a> {
             RenamerKind::Minify(r) => r.name_for_symbol(self.symbols, ref_),
         }
     }
+
+    /// `name_for_symbol`, and the name the symbol has in its source.
+    pub fn name_and_original_for_symbol(&self, ref_: Ref) -> (&'a [u8], &'a [u8]) {
+        match self.kind {
+            RenamerKind::Number(r, cross_chunk_names) => {
+                let (name, resolved) = r.name_and_ref(self.symbols, cross_chunk_names, ref_);
+                let symbol = &self.symbols.symbols_for_source[resolved.source_index() as usize]
+                    [resolved.inner_index() as usize];
+                (name, symbol.original_name.slice())
+            }
+            RenamerKind::NoOp(source) => {
+                let name = original_name_for_symbol(self.symbols, source, ref_);
+                (name, name)
+            }
+            RenamerKind::Minify(r) => {
+                let (name, symbol) = r.name_and_symbol(self.symbols, ref_);
+                (name, symbol.original_name.slice())
+            }
+        }
+    }
 }
 
 fn original_name_for_symbol<'a>(
@@ -252,13 +272,22 @@ impl MinifyRenamer {
     }
 
     fn name_for_symbol<'a>(&'a self, symbols: &'a symbol::Map, ref_: Ref) -> &'a [u8] {
+        self.name_and_symbol(symbols, ref_).0
+    }
+
+    #[inline(always)]
+    fn name_and_symbol<'a>(
+        &'a self,
+        symbols: &'a symbol::Map,
+        ref_: Ref,
+    ) -> (&'a [u8], &'a Symbol) {
         let ref_ = symbols.follow(ref_);
         let symbol: &Symbol = symbols.get_const(ref_).unwrap();
 
         let ns = symbol.slot_namespace();
         if ns == SlotNamespace::MustNotBeRenamed {
             // SAFETY: `original_name` is an AST-arena slice that outlives the renamer.
-            return symbol.original_name.slice();
+            return (symbol.original_name.slice(), symbol);
         }
 
         let i = match symbol
@@ -268,11 +297,11 @@ impl MinifyRenamer {
         {
             Some(i) => i,
             // SAFETY: as above.
-            None => return symbol.original_name.slice(),
+            None => return (symbol.original_name.slice(), symbol),
         };
 
         // This has to be a pointer because the string might be stored inline
-        self.slots[ns][i].name.slice()
+        (self.slots[ns][i].name.slice(), symbol)
     }
 
     pub fn accumulate_symbol_use_counts(
@@ -950,6 +979,17 @@ impl<'a> NumberRenamer<'a> {
         cross_chunk_names: &CrossChunkNames<'r>,
         ref_: Ref,
     ) -> &'r [u8] {
+        self.name_and_ref(symbols, cross_chunk_names, ref_).0
+    }
+
+    /// The name, and the ref that `ref_` links to.
+    #[inline(always)]
+    fn name_and_ref<'r>(
+        &'r self,
+        symbols: &'r symbol::Map,
+        cross_chunk_names: &CrossChunkNames<'r>,
+        ref_: Ref,
+    ) -> (&'r [u8], Ref) {
         if ref_.is_source_contents_slice() {
             unreachable!("Unexpected unbound symbol!\n{}", ref_);
         }
@@ -963,10 +1003,10 @@ impl<'a> NumberRenamer<'a> {
             let symbol = &symbols.symbols_for_source[source_index as usize][inner_index as usize];
             if symbol.slot_namespace() == SlotNamespace::Default {
                 if let Some(&name) = cross_chunk_names.get(&resolved) {
-                    return name;
+                    return (name, resolved);
                 }
             }
-            return symbol.original_name.slice();
+            return (symbol.original_name.slice(), resolved);
         };
         let renamed_list = &self.names[row];
 
@@ -976,14 +1016,13 @@ impl<'a> NumberRenamer<'a> {
                 // `StoreStr::slice` centralises the deref; allocated from
                 // `self.arena` (or a bundler worker arena) or borrows an AST-arena `original_name`, both
                 // of which outlive `self`.
-                return renamed.slice();
+                return (renamed.slice(), resolved);
             }
         }
 
         // SAFETY: `original_name` is an AST-arena slice that outlives the renamer.
-        symbols.symbols_for_source[source_index as usize][inner_index as usize]
-            .original_name
-            .slice()
+        let symbol = &symbols.symbols_for_source[source_index as usize][inner_index as usize];
+        (symbol.original_name.slice(), resolved)
     }
 }
 

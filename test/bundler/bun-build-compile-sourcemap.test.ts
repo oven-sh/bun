@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
-import { join } from "path";
+import { basename, join } from "path";
+import { SourceMapConsumer } from "source-map";
 
 describe("Bun.build compile with sourcemap", () => {
   const helperFiles = {
@@ -124,6 +125,59 @@ main();`,
     expect(mapContent.sources).toBeArray();
     expect(mapContent.sources.length).toBeGreaterThan(0);
     expect(mapContent.mappings).toBeString();
+  });
+
+  // The executable reads the map in a form that has no names. The .map file
+  // beside it keeps them, and the name indices must not shift the positions
+  // that the executable decodes.
+  test("compile with minify: the external .map file has names and the executable still maps its frames", async () => {
+    using dir = tempDir("build-compile-sourcemap-names", helperFiles);
+
+    const result = await Bun.build({
+      entrypoints: [join(String(dir), "app.js")],
+      compile: { outfile: join(String(dir), "app") },
+      sourcemap: "external",
+      minify: true,
+    });
+    expect(result.success).toBe(true);
+
+    const mapPath = result.outputs.find((o: any) => o.kind === "sourcemap")!.path;
+    const map = JSON.parse(await Bun.file(mapPath).text());
+    // One table for each file: helper.js, then app.js.
+    expect(map.names).toEqual(["helperFunction", "main", "helperFunction"]);
+
+    // Every named segment points at that name in its source. Decoded by the
+    // "source-map" package, not by Bun.
+    const named: string[] = [];
+    await SourceMapConsumer.with(map, null, consumer => {
+      consumer.eachMapping(m => {
+        if (m.name == null) return;
+        const line = map.sourcesContent[map.sources.indexOf(m.source)].split("\n")[m.originalLine - 1];
+        expect(line.slice(m.originalColumn)).toStartWith(m.name);
+        named.push(`${m.name} at ${basename(m.source)}:${m.originalLine}:${m.originalColumn}`);
+      });
+    });
+    expect(named).toEqual([
+      "helperFunction at helper.js:1:16",
+      "main at app.js:3:9",
+      "helperFunction at app.js:4:2",
+      "main at app.js:7:0",
+    ]);
+
+    await using proc = Bun.spawn({
+      cmd: [result.outputs.find((o: any) => o.kind === "entry-point")!.path],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    // `new Error` in helper.js, the call in `main`, and the call of `main`.
+    expect(stderr).toContain("helper.js:2:13");
+    expect(stderr).toContain("app.js:4:3");
+    expect(stderr).toContain("app.js:7:1");
+    expect(exitCode).not.toBe(0);
   });
 
   test("compile without sourcemap does not write .map file", async () => {

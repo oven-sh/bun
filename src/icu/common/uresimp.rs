@@ -6,8 +6,8 @@ use crate::common::utypes::*;
 
 pub(crate) use crate::common::uresbund::{
     ROOT_LOCALE_NAME, Tree, UResourceBundle, ures_get_all_children_with_fallback,
-    ures_get_all_items_with_fallback, ures_get_calendar_type, ures_get_keyword_values, ures_open,
-    ures_open_direct, ures_open_no_default,
+    ures_get_all_items_with_fallback, ures_get_calendar_type, ures_get_keyword_values,
+    ures_is_removed, ures_lacks_file, ures_open, ures_open_direct, ures_open_no_default,
 };
 
 pub(crate) const U_ICUDATA_LANG: &[u8] = b"icudt79l-lang";

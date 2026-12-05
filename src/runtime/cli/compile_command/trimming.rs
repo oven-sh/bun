@@ -190,10 +190,6 @@ fn decide_without_plan(
     template: &ZStr,
     without_tools: Option<TrimPlan>,
 ) -> Trimming {
-    let (edges, has_edges) = match with_executable_image(template, bun_trim::read_feature_edges) {
-        Ok(Ok(edges)) => (edges, true),
-        Ok(Err(_)) | Err(_) => (FeatureEdges::default(), false),
-    };
     // A report without `--trim` shows what `--trim` would do.
     let request = if trim.is_enabled() {
         Cow::Borrowed(trim)
@@ -208,8 +204,15 @@ fn decide_without_plan(
         settings,
         request: &request,
     };
+    let decided = with_executable_image(template, |image| {
+        bun_trim::decide_for_executable(&input, image)
+    });
+    let (decision, has_edges) = match decided {
+        Ok(Ok(decision)) => (decision, true),
+        Ok(Err(_)) | Err(_) => (bun_trim::decide(&input, &FeatureEdges::default()), false),
+    };
     Trimming::Decided {
-        decision: bun_trim::decide(&input, &edges),
+        decision,
         has_edges,
         without_tools,
     }

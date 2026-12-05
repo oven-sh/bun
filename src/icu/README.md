@@ -26,7 +26,8 @@ WebKit without `BUN_ICU_ROOT`.
 A `static_assert` in `bun_icu_decompress.cpp` fails.
 
 1. Record `test/js/web/intl/intl-golden` with the new ICU4C, and set `version` in its `observe.ts`. To get such a Bun, link
-   ICU's `code` libraries (`scripts/build/deps/webkit.ts`) and set `--cfg=bun_system_icu` (`scripts/build/rust.ts`).
+   ICU's `code` libraries (`scripts/build/deps/webkit.ts`), and set `--cfg=bun_system_icu` (`scripts/build/rust.ts`) and
+   `BUN_SYSTEM_ICU` (`scripts/build/flags.ts`).
 2. Port the changes of the files named in the `ICU4C:` comments, tables included, and copy `data/`.
 3. Set the version in the `static_assert`, `capi/uversion.rs`, `lib.rs`, the licence pages, and the names of the symbols
    and items (`git grep -E '_79|icudt79' src/icu test/js/web/intl`).
@@ -81,6 +82,7 @@ the flag when it returns.
   the call.
 - Call `fail_on_oom` or `oom_checked` before storing a value or an error without allocating.
 - `best_effort` is for what may be left out, such as inserting a finished value into a cache.
+- An item that `--trim` removed ends the process. Inside `unless_removed` it sets the flag.
 - Open files through `sys/file.rs`. The path buffers and errors of `bun_sys` end the process.
 
 ## Indexing

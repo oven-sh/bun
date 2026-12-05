@@ -122,6 +122,7 @@ pub fn decide(input: &TrimInput<'_>, edges: &FeatureEdges) -> Decision {
         unretained,
         retained: collect_retained(&present, retained.reasons),
         requirements,
+        locale_fallback: None,
     }
 }
 

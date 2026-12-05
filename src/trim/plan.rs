@@ -3,7 +3,7 @@ use core::ops::Range;
 use core::mem::offset_of;
 
 use bun_exe_format::builtins::Image;
-use bun_exe_format::image::KnownSection;
+use bun_exe_format::image::{ExecutableFormat, KnownSection};
 use bun_exe_format::section::find_known_section;
 use bun_removable_features::{
     Feature, FeatureSet, RemovableFeatureState, Removal, RuntimeRequirement,
@@ -12,7 +12,7 @@ use bun_removable_features::{
 
 use crate::decide::{CREATES_REALMS, STARTS_WORKERS, decide};
 use crate::error::{TrimError, TrimInternalError, TrimRequestError};
-use crate::locales::resolve_wanted_groups;
+use crate::locales::{DefaultLocale, resolve_wanted_groups};
 use crate::model::{
     Decision, EntryPointNeeds, FeatureEdges, IcuPackage, ModuleText, OptionRequirement,
     PlannedIcuPackage, PlannedRange, RefusedEntryPoint, RemovableRange, RetainReason, SetIndex,
@@ -25,7 +25,7 @@ pub fn plan(input: &TrimInput<'_>, executable: &mut Image<'_>) -> Result<TrimPla
         return Ok(TrimPlan::empty());
     }
     let table = read_trim_table(executable)?;
-    let decision = decide(input, &edges_and_needs_of_builtins(&table));
+    let mut decision = decide(input, &edges_and_needs_of_builtins(&table));
     let is_kept = |feature: &Feature| !decision.unused.contains(*feature);
     if let Some(missing) = read_removed_features(executable)?.iter().find(is_kept) {
         return Err(TrimRequestError::MissingFromTemplate(missing).into());
@@ -39,20 +39,7 @@ pub fn plan(input: &TrimInput<'_>, executable: &mut Image<'_>) -> Result<TrimPla
         return Err(TrimRequestError::TemplateWithoutProgramFeature(feature).into());
     }
 
-    // Unseen code can ask for any locale, and `--trim-without` alone does not look at the program.
-    let follows_used_locales =
-        input.request.removes_unused && !can_run_unseen_code(input.used, &decision.requirements);
-    let unknown_locales = UsedLocales::Unknown(None);
-    let used_locales = if follows_used_locales {
-        &input.used.locales
-    } else {
-        &unknown_locales
-    };
-    let wanted = resolve_wanted_groups(
-        used_locales,
-        input.request.locales.as_deref(),
-        &table.icu_languages,
-    )?;
+    let wanted = decide_locales(input, &table, executable, &mut decision)?;
     let runs_library_text = is_template
         || can_run_library_text(input.used, &decision.requirements)
         || can_start_worker_without_image(input.used, &decision);
@@ -67,6 +54,63 @@ pub fn plan(input: &TrimInput<'_>, executable: &mut Image<'_>) -> Result<TrimPla
         icu_packages: Vec::new(),
         ..plan
     })
+}
+
+/// The decision of `plan`, for a report on an executable that is not built.
+pub fn decide_for_executable(
+    input: &TrimInput<'_>,
+    executable: &mut Image<'_>,
+) -> Result<Decision, TrimError> {
+    let table = read_trim_table(executable)?;
+    let mut decision = decide(input, &edges_and_needs_of_builtins(&table));
+    // The build of the executable reports a requested locale without data.
+    let _ = decide_locales(input, &table, executable, &mut decision);
+    Ok(decision)
+}
+
+fn decide_locales(
+    input: &TrimInput<'_>,
+    table: &TrimTable,
+    executable: &mut Image<'_>,
+    decision: &mut Decision,
+) -> Result<WantedLocaleGroups, TrimRequestError> {
+    // Unseen code can ask for any locale, and `--trim-without` alone does not look at the program.
+    let follows_used_locales =
+        input.request.removes_unused && !can_run_unseen_code(input.used, &decision.requirements);
+    let unknown_locales = UsedLocales::Unknown(None);
+    let used_locales = if follows_used_locales {
+        &input.used.locales
+    } else {
+        &unknown_locales
+    };
+    let mut magic = [0; ExecutableFormat::MAGIC_SIZE];
+    let format = (executable.read)(0, &mut magic).then(|| ExecutableFormat::from_magic(&magic));
+    let wanted;
+    (wanted, decision.locale_fallback) = resolve_wanted_groups(
+        used_locales,
+        input.request.locales.as_deref(),
+        &table.icu_languages,
+        &default_locale(format.flatten(), table),
+        &decision.unused,
+    )?;
+    Ok(wanted)
+}
+
+/// `WTF::defaultLanguage()` is the display language of Windows and macOS. Elsewhere it takes native code, which is unseen, to change it from en-US.
+fn default_locale(format: Option<ExecutableFormat>, table: &TrimTable) -> DefaultLocale {
+    if format == Some(ExecutableFormat::Elf) {
+        return DefaultLocale::English;
+    }
+    let groups_with_collator = table
+        .icu_packages
+        .iter()
+        .flat_map(|package| &package.runs)
+        .filter(|run| table.sets[usize::from(run.set.0)].contains(Feature::IntlCollation))
+        .filter_map(|run| run.locale_group)
+        .collect();
+    DefaultLocale::OfSystem {
+        groups_with_collator,
+    }
 }
 
 /// What the cut that made a template took out of it.
@@ -120,10 +164,6 @@ fn can_start_worker_without_image(used: &UsedFeatures, decision: &Decision) -> b
         && !features_running_uncompiled_code()
             .iter()
             .any(|feature| removed.contains(feature))
-}
-
-pub fn read_feature_edges(executable: &mut Image<'_>) -> Result<FeatureEdges, TrimError> {
-    read_trim_table(executable).map(|table| edges_and_needs_of_builtins(&table))
 }
 
 fn edges_and_needs_of_builtins(table: &TrimTable) -> FeatureEdges {

@@ -1,9 +1,11 @@
-use crate::generated_bindgen::text_decoder::{TextDecodeOptions, TextDecoderOptions};
+use crate::generated_bindgen::text_decoder::{
+    TextDecodeOptions, TextDecoderInspectOptions, TextDecoderOptions,
+};
 use crate::webcore::EncodingLabel;
 use crate::webcore::jsc::{self as jsc, JSGlobalObject, JSString, JSValue};
 use bun_core::strings;
 use bun_jsc::HostReturn as _;
-use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope};
+use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsWrapper};
 use core::mem::MaybeUninit;
 use std::collections::TryReserveError;
 
@@ -11,6 +13,10 @@ use jsc::StringJsc as _;
 
 use strings::{u16_is_lead, u16_is_trail};
 const UNICODE_REPLACEMENT_U16: u16 = strings::UNICODE_REPLACEMENT as u16;
+
+pub(crate) fn get_encoding_from_label(label: &[u8]) -> Option<&'static [u8]> {
+    EncodingLabel::which(label).map(EncodingLabel::get_label)
+}
 
 #[derive(Default, Clone, Copy)]
 struct Buffered {
@@ -474,6 +480,40 @@ impl TextDecoder {
 
     pub(crate) fn get_ignore_bom(&self) -> bool {
         self.ignore_bom
+    }
+
+    /// https://github.com/nodejs/node/blob/v26.12.1/lib/internal/encoding.js#L581
+    pub(crate) fn inspect_custom<'a>(
+        &self,
+        this_value: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+        depth: JsLocal<'a>,
+        options: &TextDecoderInspectOptions,
+    ) -> bindgen::Result<'a, JsLocal<'a, JSString>> {
+        let (depth, name) = (depth.to_js(), this_value.class_name(heap)?);
+        let encoding = bstr::BStr::new(self.encoding.get_label());
+        let (fatal, ignore_bom) = (self.fatal, self.ignore_bom);
+        let text = if depth.is_number() && depth.as_number() < 0.0 {
+            // Node returns `this`, which is then printed like this because it has own properties.
+            let (on, off) = if options.colors {
+                ("\x1b[36m", "\x1b[39m")
+            } else {
+                ("", "")
+            };
+            if name.eq_ascii(b"TextDecoder") {
+                format!("{on}[TextDecoder]{off}")
+            } else {
+                format!("{on}[{name} [TextDecoder]]{off}")
+            }
+        } else if options.show_hidden {
+            let flags = 2 * u8::from(fatal) + 4 * u8::from(ignore_bom);
+            format!(
+                "{name} {{\n  encoding: '{encoding}',\n  fatal: {fatal},\n  ignoreBOM: {ignore_bom},\n  Symbol(flags): {flags},\n  Symbol(handle): undefined\n}}"
+            )
+        } else {
+            format!("{name} {{ encoding: '{encoding}', fatal: {fatal}, ignoreBOM: {ignore_bom} }}")
+        };
+        heap.create_utf8_string(text.as_bytes())
     }
 }
 

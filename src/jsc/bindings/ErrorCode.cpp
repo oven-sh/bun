@@ -107,6 +107,32 @@ namespace Bun {
 using namespace JSC;
 using namespace WTF;
 
+// Only in src/node_errors.h of Node.js: plain errors with a `code`.
+static bool isThrownOnlyByNativeCryptoOfNode(WTF::ASCIILiteral code)
+{
+    static constexpr WTF::ASCIILiteral codes[] = {
+        "ERR_CRYPTO_INVALID_AUTH_TAG"_s,
+        "ERR_CRYPTO_INVALID_CURVE"_s,
+        "ERR_CRYPTO_INVALID_IV"_s,
+        "ERR_CRYPTO_INVALID_KEYLEN"_s,
+        "ERR_CRYPTO_INVALID_KEYPAIR"_s,
+        "ERR_CRYPTO_INVALID_KEYTYPE"_s,
+        "ERR_CRYPTO_INVALID_MESSAGELEN"_s,
+        "ERR_CRYPTO_INVALID_SCRYPT_PARAMS"_s,
+        "ERR_CRYPTO_JWK_UNSUPPORTED_CURVE"_s,
+        "ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE"_s,
+        "ERR_CRYPTO_OPERATION_FAILED"_s,
+        "ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH"_s,
+        "ERR_CRYPTO_UNKNOWN_CIPHER"_s,
+        "ERR_CRYPTO_UNKNOWN_DH_GROUP"_s,
+        "ERR_CRYPTO_UNSUPPORTED_OPERATION"_s,
+        "ERR_OSSL_EVP_INVALID_DIGEST"_s,
+        "ERR_TLS_INVALID_PROTOCOL_METHOD"_s,
+        "ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED"_s,
+    };
+    return std::ranges::any_of(codes, [&](auto candidate) { return candidate == code; });
+}
+
 static JSC::JSObject* createErrorPrototype(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::ErrorType type, WTF::ASCIILiteral name, WTF::ASCIILiteral code)
 {
     JSC::JSObject* prototype;
@@ -143,6 +169,9 @@ static JSC::JSObject* createErrorPrototype(JSC::VM& vm, JSC::JSGlobalObject* glo
 
     prototype->putDirect(vm, vm.propertyNames->name, jsString(vm, String(name)), 0);
     prototype->putDirect(vm, WebCore::builtinNames(vm).codePublicName(), jsString(vm, String(code)), 0);
+    // Node's UnhandledPromiseRejection is no NodeError.
+    if (code == "ERR_UNHANDLED_REJECTION"_s || isThrownOnlyByNativeCryptoOfNode(code))
+        return prototype;
     prototype->putDirect(vm, vm.propertyNames->toString, JSC::JSFunction::create(vm, globalObject, 0, "toString"_s, NodeError_proto_toString, JSC::ImplementationVisibility::Private), 0);
 
     return prototype;
@@ -201,6 +230,15 @@ static Structure* createErrorStructure(JSC::VM& vm, JSGlobalObject* globalObject
     return ErrorInstance::createStructure(vm, globalObject, prototype);
 }
 
+static JSObject* withOwnCode(JSC::VM& vm, ErrorInstance* error, WTF::ASCIILiteral code)
+{
+    const auto& name = WebCore::builtinNames(vm).codePublicName();
+    // A script can redefine the one on the prototype.
+    JSValue cached = error->getPrototypeDirect().getObject()->getDirect(vm, name);
+    error->putDirect(vm, name, cached && cached.isString() ? cached : jsString(vm, String(code)), 0);
+    return error;
+}
+
 JSObject* ErrorCodeCache::createError(VM& vm, Zig::GlobalObject* globalObject, ErrorCode code, JSValue message, JSValue options)
 {
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
@@ -231,7 +269,7 @@ JSObject* ErrorCodeCache::createError(VM& vm, Zig::GlobalObject* globalObject, E
                 return object;
         }
     }
-    return JSC::ErrorInstance::create(vm, structure, messageString, cause, nullptr, JSC::RuntimeType::TypeNothing, data.type, true);
+    return withOwnCode(vm, JSC::ErrorInstance::create(vm, structure, messageString, cause, nullptr, JSC::RuntimeType::TypeNothing, data.type, true), data.code);
 }
 
 NEVER_INLINE JSObject* createError(VM& vm, Zig::GlobalObject* globalObject, ErrorCode code, const String& message)
@@ -259,7 +297,7 @@ JSObject* createError(VM& vm, JSC::JSGlobalObject* globalObject, ErrorCode code,
     String messageString = message.isUndefined() ? String() : message.toWTFString(globalObject);
     if (scope.exception() && !vm.hasPendingTerminationException())
         (void)scope.tryClearException();
-    return JSC::ErrorInstance::create(vm, structure, messageString, JSValue(), nullptr, JSC::RuntimeType::TypeNothing, errors[static_cast<size_t>(code)].type, true);
+    return withOwnCode(vm, JSC::ErrorInstance::create(vm, structure, messageString, JSValue(), nullptr, JSC::RuntimeType::TypeNothing, errors[static_cast<size_t>(code)].type, true), errors[static_cast<size_t>(code)].code);
 }
 
 JSC::JSObject* createError(VM& vm, Zig::GlobalObject* globalObject, ErrorCode code, JSValue message, JSValue options)
@@ -485,6 +523,32 @@ static void appendInspectedObject(JSC::JSGlobalObject* globalObject, MessageBuil
     builder.append(isEmpty ? "}"_s : " }"_s);
 }
 
+// Bun.inspect() puts strings in double quotes, util.inspect() only those with a single quote in them.
+static void appendWithSingleQuotes(MessageBuilder& builder, StringView inspected)
+{
+    unsigned position = 0;
+    for (size_t open; (open = inspected.find('"', position)) != notFound;) {
+        unsigned close = open + 1;
+        while (close < inspected.length() && inspected[close] != '"')
+            close += inspected[close] == '\\' ? 2 : 1;
+        if (close >= inspected.length())
+            break;
+        auto contents = inspected.substring(open + 1, close - open - 1);
+        const char quote = contents.contains('\'') ? '"' : '\'';
+        builder.append(inspected.substring(position, open - position), quote);
+        for (unsigned i = 0; i < contents.length(); ++i) {
+            if (quote == '\'' && contents[i] == '\\' && contents[i + 1] == '"')
+                continue;
+            builder.append(contents[i]);
+            if (contents[i] == '\\')
+                builder.append(contents[++i]);
+        }
+        builder.append(quote);
+        position = close + 1;
+    }
+    builder.append(inspected.substring(position));
+}
+
 void JSValueToStringSafe(JSC::JSGlobalObject* globalObject, MessageBuilder& builder, JSValue arg, bool quotesLikeInspect = false)
 {
     ASSERT(!arg.isEmpty());
@@ -555,7 +619,11 @@ void JSValueToStringSafe(JSC::JSGlobalObject* globalObject, MessageBuilder& buil
     }
 
     // Node renders objects inline in error messages ("Received { abc: 123 }").
-    builder.append(Bun__inspect_singleline(defaultGlobalObject(globalObject), arg).transferToWTFString());
+    auto inspected = Bun__inspect_singleline(defaultGlobalObject(globalObject), arg).transferToWTFString();
+    if (quotesLikeInspect)
+        appendWithSingleQuotes(builder, inspected);
+    else
+        builder.append(inspected);
 }
 
 // A proxy whose handler has no "get" hands a read on to its target. Null where script would run.
@@ -638,7 +706,7 @@ static void describeObjectWithoutScript(JSC::VM& vm, JSC::JSGlobalObject* global
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto name = constructorNameOf(vm, globalObject, object);
     RETURN_IF_EXCEPTION(scope, );
-    if (!name.isNull()) {
+    if (!name.isEmpty()) {
         builder.append("an instance of "_s, name);
         return;
     }
@@ -667,6 +735,7 @@ void determineSpecificType(JSC::VM& vm, JSC::JSGlobalObject* globalObject, Messa
         if (d != d) return builder.append("type number (NaN)"_s);
         if (d == infinity) return builder.append("type number (Infinity)"_s);
         if (d == -infinity) return builder.append("type number (-Infinity)"_s);
+        if (d == 0 && std::signbit(d)) return builder.append("type number (-0)"_s);
         builder.append("type number ("_s);
         builder.append(d);
         builder.append(')');
@@ -704,6 +773,8 @@ void determineSpecificType(JSC::VM& vm, JSC::JSGlobalObject* globalObject, Messa
     }
     if (cell->isCallable()) {
         builder.append("function "_s);
+        if (auto* function = dynamicDowncast<JSFunction>(cell); function && function->rareData() && function->rareData()->hasReifiedName() && !function->getDirect(vm, vm.propertyNames->name))
+            return;
         auto name = Zig::functionName(vm, cell->getObject());
 
         if (!name.isEmpty()) {
@@ -718,47 +789,19 @@ void determineSpecificType(JSC::VM& vm, JSC::JSGlobalObject* globalObject, Messa
 
         StringView view = str;
 
-        const bool needsEllipsis = jsString->length() > 28;
-        // node checks for the presence of a single quote.
-        // - if it does not exist, use single quotes.
-        // - if it exists, json stringify (use double quotes).
-        // https://github.com/nodejs/node/blob/c3ed292d17c34578fd7806cb42da82bbe0cca103/lib/internal/errors.js#L1030
-        const bool needsEscape = str->contains('\'');
-        if (needsEllipsis) {
-            view = str->substring(0, 25);
-        }
+        const bool needsEllipsis = view.length() > 28;
+        if (needsEllipsis)
+            view = view.left(25);
+        auto ellipsis = needsEllipsis ? "..."_s : ""_s;
         builder.append("type string ("_s);
-        if (needsEscape) [[unlikely]] {
-            builder.append('"');
-            if (view.is8Bit()) {
-                const auto span = view.span<Latin1Character>();
-                for (const auto c : span) {
-                    if (c == '"') {
-                        builder.append("\\\""_s);
-                    } else {
-                        builder.append(c);
-                    }
-                }
-            } else {
-                const auto span = view.span<char16_t>();
-                for (const auto c : span) {
-                    if (c == '"') {
-                        builder.append("\\\""_s);
-                    } else {
-                        builder.append(c);
-                    }
-                }
-            }
+        if (view.contains('\'')) [[unlikely]] {
+            StringBuilder quoted;
+            quoted.appendQuotedJSONString(makeString(view, ellipsis));
+            builder.append(quoted.toString());
         } else {
             builder.append('\'');
             builder.append(view);
-        }
-        if (needsEllipsis) {
-            builder.append("..."_s);
-        }
-        if (needsEscape) [[unlikely]] {
-            builder.append('"');
-        } else {
+            builder.append(ellipsis);
             builder.append('\'');
         }
         builder.append(')');
@@ -772,27 +815,30 @@ void determineSpecificType(JSC::VM& vm, JSC::JSGlobalObject* globalObject, Messa
     if (cell->isObject()) {
         auto constructor = value.get(globalObject, vm.propertyNames->constructor);
         RETURN_IF_EXCEPTION(scope, void());
+        JSValue customInspect = jsUndefined();
         if (constructor.toBoolean(globalObject)) {
             auto name = constructor.get(globalObject, vm.propertyNames->name);
             RETURN_IF_EXCEPTION(scope, void());
-            auto str = name.toString(globalObject);
-            RETURN_IF_EXCEPTION(scope, void());
-            builder.append("an instance of "_s);
-            auto view = str->view(globalObject);
-            RETURN_IF_EXCEPTION(scope, );
-            builder.append(view);
-            return;
-        }
-        // In an executable: util.inspect(value, { depth: -1 }) of a plain object, as in Node: its own custom inspect function runs, and nothing that it holds is printed.
-        if (vm.hasCompiledCode() && (cell->type() == JSC::FinalObjectType || cell->type() == JSC::CompiledObjectType)) {
-            auto customInspect = value.get(globalObject, Identifier::fromUid(vm.symbolRegistry().symbolForKey("nodejs.util.inspect.custom"_s)));
-            RETURN_IF_EXCEPTION(scope, void());
-            if (!customInspect.isCallable()) {
-                auto description = describeObjectWithoutConstructorName(vm, globalObject, cell->getObject());
-                RETURN_IF_EXCEPTION(scope, void());
-                builder.append(description);
+            if (name.isString() && asString(name)->length()) {
+                builder.append("an instance of "_s);
+                auto view = asString(name)->view(globalObject);
+                RETURN_IF_EXCEPTION(scope, );
+                builder.append(view);
                 return;
             }
+        } else {
+            auto* inspected = cell->getObject();
+            while (auto* proxy = dynamicDowncast<JSC::ProxyObject>(inspected))
+                inspected = proxy->target();
+            customInspect = inspected->get(globalObject, Identifier::fromUid(vm.symbolRegistry().symbolForKey("nodejs.util.inspect.custom"_s)));
+            RETURN_IF_EXCEPTION(scope, void());
+        }
+        // util.inspect(value, { depth: -1 }), as in Node: nothing that the object holds is printed, except by its custom inspect function.
+        if (!customInspect.isCallable()) {
+            auto description = describeObjectWithoutConstructorName(vm, globalObject, cell->getObject());
+            RETURN_IF_EXCEPTION(scope, void());
+            builder.append(description);
+            return;
         }
     }
 
@@ -929,6 +975,18 @@ void addParameter(WTF::StringBuilder& result, const StringView& arg_name)
     }
 }
 
+// Matches Node's classRegExp /^[A-Z][a-zA-Z0-9]*$/.
+static bool isClassName(StringView type)
+{
+    if (type.isEmpty() || !isASCIIUpper(type[0]))
+        return false;
+    for (unsigned i = 1; i < type.length(); i++) {
+        if (!isASCIIAlphanumeric(type[i]))
+            return false;
+    }
+    return true;
+}
+
 WTF::String ERR_INVALID_ARG_TYPE(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, const StringView& arg_name, const StringView& expected_type, JSValue actual_value)
 {
     MessageBuilder result;
@@ -952,6 +1010,8 @@ WTF::String ERR_INVALID_ARG_TYPE(JSC::ThrowScope& scope, JSC::JSGlobalObject* gl
         }
         if (hasUppercase)
             result.append("an "_s);
+    } else if (isClassName(expected_type) && expected_type != "Function"_s && expected_type != "Object"_s) {
+        result.append("an instance of "_s);
     } else {
         result.append("of type "_s);
     }
@@ -972,18 +1032,6 @@ static bool isPrimitiveTypeName(const WTF::String& type)
         || type == "boolean"_s || type == "bigint"_s || type == "symbol"_s;
 }
 
-// Matches Node's classRegExp /^[A-Z][a-zA-Z0-9]*$/.
-static bool isClassName(const WTF::String& type)
-{
-    if (type.isEmpty() || !isASCIIUpper(type[0]))
-        return false;
-    for (unsigned i = 1; i < type.length(); i++) {
-        if (!isASCIIAlphanumeric(type[i]))
-            return false;
-    }
-    return true;
-}
-
 // Port of Node's ERR_INVALID_ARG_TYPE list rendering: expected entries are
 // grouped into primitive type names ("of type ..."), class names ("an
 // instance of ..."), and everything else.
@@ -991,6 +1039,7 @@ static bool isClassName(const WTF::String& type)
 WTF::String ERR_INVALID_ARG_TYPE(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, const StringView& arg_name, ArgList expected_types, JSValue actual_value)
 {
     MessageBuilder result;
+    result.reserveCapacity(128);
 
     result.append("The "_s);
     addParameter(result, arg_name);
@@ -1128,7 +1177,7 @@ JSC::EncodedJSValue INVALID_ARG_TYPE(JSC::ThrowScope& throwScope, JSC::JSGlobalO
     return {};
 }
 
-JSC::EncodedJSValue INVALID_ARG_TYPE(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, WTF::ASCIILiteral arg_name, std::span<const WTF::ASCIILiteral> expected_types, JSC::JSValue val_actual_value)
+JSC::EncodedJSValue INVALID_ARG_TYPE(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, WTF::StringView arg_name, std::span<const WTF::ASCIILiteral> expected_types, JSC::JSValue val_actual_value)
 {
     auto& vm = JSC::getVM(globalObject);
     JSC::MarkedArgumentBuffer types;
@@ -1345,7 +1394,7 @@ JSC::EncodedJSValue INVALID_ARG_VALUE_RangeError(JSC::ThrowScope& throwScope, JS
 
     auto* structure = createErrorStructure(vm, globalObject, ErrorType::RangeError, "RangeError"_s, "ERR_INVALID_ARG_VALUE"_s);
     auto error = JSC::ErrorInstance::create(vm, structure, message, jsUndefined(), nullptr, JSC::RuntimeType::TypeNothing, ErrorType::RangeError, true);
-    throwScope.throwException(globalObject, error);
+    throwScope.throwException(globalObject, withOwnCode(vm, error, "ERR_INVALID_ARG_VALUE"_s));
     throwScope.release();
     return {};
 }
@@ -1353,8 +1402,7 @@ JSC::EncodedJSValue INVALID_ARG_VALUE(JSC::ThrowScope& throwScope, JSC::JSGlobal
 {
     MessageBuilder builder;
     builder.append("The argument '"_s);
-    auto& vm = JSC::getVM(globalObject);
-    determineSpecificType(vm, globalObject, builder, name);
+    JSValueToStringSafe(globalObject, builder, name);
     RELEASE_RETURN_IF_EXCEPTION(throwScope, {});
 
     builder.append("' "_s);
@@ -1590,8 +1638,9 @@ JSC::EncodedJSValue SOCKET_BAD_PORT(JSC::ThrowScope& throwScope, JSC::JSGlobalOb
     builder.append(" should be "_s);
     builder.append(op);
     builder.append(" 0 and < 65536. Received "_s);
-    JSValueToStringSafe(globalObject, builder, port);
+    determineSpecificType(JSC::getVM(globalObject), globalObject, builder, port);
     RELEASE_RETURN_IF_EXCEPTION(throwScope, {});
+    builder.append('.');
 
     throwScope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_SOCKET_BAD_PORT, builder));
     throwScope.release();
@@ -1930,6 +1979,20 @@ JSC::EncodedJSValue INVALID_THIS(JSC::ThrowScope& scope, JSC::JSGlobalObject* gl
     return {};
 }
 
+JSC::EncodedJSValue PRIVATE_MEMBER_RECEIVER(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, ASCIILiteral member)
+{
+    JSC::throwTypeError(globalObject, scope, makeString("Cannot read private member "_s, member, " from an object whose class did not declare it"_s));
+    scope.release();
+    return {};
+}
+
+JSC::EncodedJSValue PRIVATE_METHOD_RECEIVER(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, ASCIILiteral className)
+{
+    JSC::throwTypeError(globalObject, scope, makeString("Receiver must be an instance of class "_s, className));
+    scope.release();
+    return {};
+}
+
 JSC::EncodedJSValue DLOPEN_DISABLED(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, ASCIILiteral message)
 {
     scope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_DLOPEN_DISABLED, message));
@@ -2039,7 +2102,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionMakeAbortError, (JSC::JSGlobalObject * lexica
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto message = callFrame->argument(0);
     auto options = callFrame->argument(1);
-    if (!options.isUndefined() && options.isCell() && !options.asCell()->isObject()) return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "options"_s, "object"_s, options);
+    if (!options.isUndefinedOrNull() && !options.isObject()) return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "options"_s, "object"_s, options);
 
     if (message.isUndefined() && options.isUndefined()) {
         return JSValue::encode(Bun::createError(vm, lexicalGlobalObject, Bun::ErrorCode::ABORT_ERR, JSValue(Bun::commonStrings(vm).OperationWasAbortedString())));
@@ -2186,6 +2249,9 @@ static constexpr SimpleErrorMessage simpleErrorMessages[] = {
     { ErrorCode::ERR_ZIP_INVALID_ARCHIVE, 1, { "invalid ZIP archive: "_s, ""_s, ""_s } },
     { ErrorCode::ERR_ZIP_NOT_WRITABLE, 0, { "this archive was not opened for writing"_s, ""_s, ""_s } },
     { ErrorCode::ERR_ZIP_UNSUPPORTED_FEATURE, 1, { "unsupported ZIP feature: "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_SOCKET_HANDLE_ADOPTED, 0, { "The bound socket has already been adopted by a server or socket"_s, ""_s, ""_s } },
+    { ErrorCode::ERR_WORKER_HANDLE_NOT_TRANSFERABLE, 1, { ""_s, " cannot be transferred in its current state; it must be a freshly created or accepted handle that has not started reading and has no pending writes"_s, ""_s } },
+    { ErrorCode::ERR_INVALID_FD, 1, { "\"fd\" must be a positive integer: "_s, ""_s, ""_s } },
 };
 
 static JSC::EncodedJSValue makeSimpleErrorMessage(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame, JSC::ThrowScope& scope, const SimpleErrorMessage& entry)
@@ -2193,9 +2259,14 @@ static JSC::EncodedJSValue makeSimpleErrorMessage(JSC::JSGlobalObject* globalObj
     MessageBuilder builder;
     builder.append(entry.pieces[0]);
     for (unsigned i = 0; i < entry.argumentCount; ++i) {
-        auto string = callFrame->argument(i + 1).toWTFString(globalObject);
-        RETURN_IF_EXCEPTION(scope, {});
-        builder.append(string);
+        JSValue argument = callFrame->argument(i + 1);
+        if (argument.isSymbol()) [[unlikely]] {
+            JSValueToStringSafe(globalObject, builder, argument);
+        } else {
+            auto string = argument.toWTFString(globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            builder.append(string);
+        }
         builder.append(entry.pieces[i + 1]);
     }
     return JSC::JSValue::encode(createError(globalObject, entry.code, builder));
@@ -2404,6 +2475,29 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Bun::jsFunctionMakeErrorWithCode, __att
         }
     }
 
+    case Bun::ErrorCode::ERR_INVALID_RETURN_PROPERTY_VALUE: {
+        auto expected = callFrame->argument(1).toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        auto hook = callFrame->argument(2).toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        auto property = callFrame->argument(3).toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+
+        MessageBuilder messageBuilder;
+        messageBuilder.append("Expected "_s);
+        messageBuilder.append(expected);
+        messageBuilder.append(" to be returned for the \""_s);
+        messageBuilder.append(property);
+        messageBuilder.append("\" from the \""_s);
+        messageBuilder.append(hook);
+        messageBuilder.append("\" hook but got "_s);
+        determineSpecificType(JSC::getVM(globalObject), globalObject, messageBuilder, callFrame->argument(4));
+        RETURN_IF_EXCEPTION(scope, {});
+        messageBuilder.append('.');
+
+        return JSC::JSValue::encode(createError(globalObject, error, messageBuilder));
+    }
+
     case Bun::ErrorCode::ERR_INVALID_RETURN_VALUE: {
         auto arg0 = callFrame->argument(1);
         auto str0 = arg0.toString(globalObject);
@@ -2594,7 +2688,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Bun::jsFunctionMakeErrorWithCode, __att
     case ErrorCode::ERR_STREAM_CANNOT_PIPE:
         return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_STREAM_CANNOT_PIPE, "Cannot pipe, not readable"_s));
     case ErrorCode::ERR_STREAM_WRITE_AFTER_END:
-        return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_STREAM_WRITE_AFTER_END, "write after end"_s));
+    case ErrorCode::ERR_STREAM_WRITE_AFTER_END_TypeError:
+        return JSC::JSValue::encode(createError(globalObject, error, "write after end"_s));
     case ErrorCode::ERR_STREAM_UNSHIFT_AFTER_END_EVENT:
         return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_STREAM_UNSHIFT_AFTER_END_EVENT, "stream.unshift() after end event"_s));
     case ErrorCode::ERR_STREAM_PUSH_AFTER_EOF:

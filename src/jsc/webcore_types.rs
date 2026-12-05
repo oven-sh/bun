@@ -576,6 +576,8 @@ pub mod store {
         pub mime_type: MimeType,
         ref_count: bun_ptr::ThreadSafeRefCount<Store>,
         pub is_all_ascii: IsAllAscii,
+        /// Where each part of `new Blob(parts)` ends: a chunk of its stream holds bytes of one part.
+        pub part_ends: std::sync::OnceLock<Box<[SizeType]>>,
     }
 
     /// Tri-state "are the bytes all ASCII", learned lazily by whichever
@@ -866,6 +868,7 @@ pub mod store {
                 mime_type,
                 ref_count: bun_ptr::ThreadSafeRefCount::init(),
                 is_all_ascii: IsAllAscii::default(),
+                part_ends: std::sync::OnceLock::new(),
             }
         }
 

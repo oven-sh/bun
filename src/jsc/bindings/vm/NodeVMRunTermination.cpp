@@ -2,6 +2,8 @@
 
 #include "BunClientData.h"
 #include "ErrorCode.h"
+#include "InternalModuleRegistry.h"
+#include "NodeAsyncHooks.h"
 #include "SigintWatcher.h"
 
 #include <JavaScriptCore/TopExceptionScope.h>
@@ -13,12 +15,28 @@ using namespace JSC;
 
 static thread_local NodeVMRunTermination* s_innermostRunOnThisThread = nullptr;
 
+// Of internal/shared, once that is loaded.
+static JSObject* asyncWrap(JSGlobalObject* realm)
+{
+    VM& vm = realm->vm();
+    JSValue shared = defaultGlobalObject(realm)->internalModuleRegistry()->internalField(InternalModuleRegistry::InternalShared).get();
+    if (vm.hasCompiledCode() || !shared || !shared.isObject())
+        return nullptr;
+    JSValue value = asObject(shared)->getDirect(vm, Identifier::fromString(vm, "asyncWrap"_s));
+    return value ? value.getObject() : nullptr;
+}
+
 NodeVMRunTermination::NodeVMRunTermination(JSGlobalObject* realm, std::optional<Seconds> timeout, bool breakOnSigint)
     : m_vm(realm->vm())
     , m_realm(realm)
     , m_timeout(timeout)
     , m_enclosing(std::exchange(s_innermostRunOnThisThread, this))
 {
+    if (breakOnSigint || m_timeout) {
+        m_asyncIdStackLength = emitAsyncHooksEvent(defaultGlobalObject(realm), AsyncHooksEvent::ScriptStart);
+        if (auto* wrap = asyncWrap(realm))
+            m_untrackedResource = wrap->getDirect(m_vm, Identifier::fromString(m_vm, "untrackedResource"_s));
+    }
     if (breakOnSigint) {
         // Requested from the signal thread by then: the exception object it needs must exist.
         m_vm.ensureTerminationException();
@@ -71,6 +89,9 @@ void NodeVMRunTermination::finish(ThrowScope& scope)
         if (top.exception())
             top.clearException();
     }
+    if (auto* wrap = asyncWrap(m_realm))
+        wrap->putDirect(vm, Identifier::fromString(vm, "untrackedResource"_s), m_untrackedResource ? m_untrackedResource : jsUndefined());
+    emitAsyncHooksEvent(defaultGlobalObject(m_realm), AsyncHooksEvent::ScriptCutShort, m_asyncIdStackLength ? m_asyncIdStackLength : jsUndefined());
 
     if (timedOut())
         throwError(m_realm, scope, ErrorCode::ERR_SCRIPT_EXECUTION_TIMEOUT, makeString("Script execution timed out after "_s, m_timeout->milliseconds(), "ms"_s));

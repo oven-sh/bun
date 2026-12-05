@@ -154,11 +154,13 @@ declare namespace NodeJS {
     domain?: $Node.Domain | null;
     // Bun::Process (src/jsc/bindings/BunProcess.cpp): what builtins use of the `process` that native code hands them.
     on(event: string | symbol, listener: (...args: any[]) => void): this;
+    removeListener(event: string | symbol, listener: (...args: any[]) => void): this;
     nextTick(callback: Function, ...args: unknown[]): void;
     exit(code?: number | string | null): never;
     /** Set once `exit()` has begun. */
     _exiting?: boolean;
     readonly pid: number;
+    readonly platform: string;
     argv0: string;
     noDeprecation?: boolean;
     traceDeprecation?: boolean;
@@ -463,6 +465,8 @@ interface AbortSignal extends EventTarget {
   readonly reason: unknown;
   onabort: ((event: object) => void) | null;
   throwIfAborted(): void;
+  /** In compiled programs alone. */
+  $callAbortListener?: (signal: AbortSignal, listener: (event?: object) => void) => void;
 }
 declare var AbortSignal: {
   prototype: AbortSignal;
@@ -595,6 +599,8 @@ interface ReadableStream<R = any> {
   getReader(options: { mode: "byob" }): import("node:stream/web").ReadableStreamBYOBReader;
   getReader(options?: { mode?: undefined }): ReadableStreamDefaultReader<R>;
   cancel(reason?: unknown): Promise<void>;
+  pipeTo(destination: object, options?: object): Promise<void>;
+  pipeThrough<T>(transform: { readable: ReadableStream<T>; writable: object }, options?: object): ReadableStream<T>;
   [Symbol.asyncIterator](): AsyncIteratorObject<R, undefined, unknown>;
 }
 
@@ -621,6 +627,8 @@ interface MessagePort extends EventTarget {
   ref(): void;
   unref(): void;
   hasRef(): boolean;
+  onmessage: ((event: any) => void) | null;
+  onmessageerror: ((event: any) => void) | null;
   // `node:worker_threads` adds these to the prototype. A listener gets the event's `data`, `error` or `detail`.
   on(event: string, listener: (...args: any[]) => void): this;
   once(event: string, listener: (...args: any[]) => void): this;
@@ -872,8 +880,9 @@ declare namespace $Node {
   interface SerializedIPCHandle {
     cmd: "NODE_HANDLE";
     msg: unknown;
-    type: "net.Server" | "net.Socket" | "dgram.Socket" | "dgram.Native";
+    type: "net.Server" | "net.Socket" | "net.BoundSocket" | "net.Native" | "dgram.Socket" | "dgram.Native";
     dgramType?: "udp4" | "udp6";
+    key?: string;
   }
 
   // src/jsc/bindings/sqlite/JSSQLStatement.cpp. `bun:sqlite` wraps them.
@@ -1123,6 +1132,7 @@ declare namespace $Node {
     readonly writeQueueSize: number;
     readonly fd: number;
     readonly listener: ListenerHandle | undefined;
+    _secureContext?: unknown;
     readonly authorized: boolean;
     readonly alpnProtocol: string | false | null;
     readonly localFamily: "IPv4" | "IPv6" | undefined;
@@ -1134,6 +1144,8 @@ declare namespace $Node {
 
     /** `true`: all of it was taken. `false`: the rest waits for `drain`. A negative number: -errno. */
     $write(data: string | ArrayBufferView | ArrayBuffer, encoding?: string): boolean | number;
+    $holdLoop(): void;
+    $releaseLoop(): void;
     $end(data?: string | ArrayBufferView | ArrayBuffer, encoding?: string): boolean;
     write(data: string | ArrayBufferView | ArrayBuffer, byteOffset?: number, byteLength?: number): number;
     end(data?: string | ArrayBufferView | ArrayBuffer, byteOffset?: number, byteLength?: number): number;
@@ -1149,7 +1161,7 @@ declare namespace $Node {
     timeout(seconds: number): void;
     // `new net.Socket({ handle })` keeps any object as its handle, so `node:net` asks for these four before it calls them.
     setNoDelay?(enabled?: boolean): boolean;
-    setKeepAlive?(enabled?: boolean, initialDelayMilliseconds?: number): boolean;
+    setKeepAlive?(enabled?: boolean, initialDelay?: number, interval?: number, count?: number): boolean;
     /** 0 or -errno. */
     setTypeOfService?(tos: number): number;
     /** The value or -errno. */
@@ -1266,6 +1278,8 @@ declare namespace $Node {
     ): number | false;
     sendTrailers(streamId: number, headers: object, sensitiveNames: object): undefined;
     noTrailers(streamId: number): undefined;
+    /** The state of the stream, or 0 if the frame has left. */
+    endLastDataFrame(streamId: number): number;
     setStreamReading(streamId: number, reading: boolean): undefined;
     getStreamContext(streamId: number): unknown;
     setStreamContext(streamId: number, context: unknown): undefined;
@@ -1336,7 +1350,10 @@ declare namespace $Node {
   interface NativeSecureContext {
     addCACert(pem: string | ArrayBufferView): void;
     getTicketKeys(): ArrayBuffer | ArrayBufferView;
+    setCertificateCompression(packed: number): boolean;
+    setOptions(options: number): void;
     setSessionIdContext(name: string): void;
+    enableTicketKeyCallback(): void;
     setTicketKeys(keys: ArrayBuffer | SharedArrayBuffer | ArrayBufferView): void;
   }
   interface NativeSecureContextConstructor {
@@ -1369,6 +1386,7 @@ declare namespace $Node {
     addAddress(address: string | SocketAddress, family?: string): void;
     addRange(start: string | SocketAddress, end: string | SocketAddress, family?: string): void;
     addSubnet(network: string | SocketAddress, prefix: number, family?: string): void;
+    removeSubnet(network: string | SocketAddress, prefix: number, family?: string): void;
     check(address: string | SocketAddress, family?: string): boolean;
     readonly rules: string[];
   }
@@ -1376,6 +1394,7 @@ declare namespace $Node {
     new (): BlockList;
     prototype: BlockList;
     isBlockList(value: unknown): value is BlockList;
+    PRIVATE_RANGES: readonly string[];
   }
 
   /** What `node:net` passes to `Bun.listen`. */
@@ -1412,7 +1431,6 @@ interface $BunModules {
   "bun:sqlite": $ModuleValue<typeof import("./bun/sqlite")>;
   "internal/abort_listener": $ModuleValue<typeof import("./internal/abort_listener")>;
   "internal/assert/assertion_error": $ModuleValue<typeof import("./internal/assert/assertion_error")>;
-  "internal/assert/calltracker": $ModuleValue<typeof import("./internal/assert/calltracker")>;
   "internal/assert/myers_diff": $ModuleValue<typeof import("./internal/assert/myers_diff")>;
   "internal/assert/utils": $ModuleValue<typeof import("./internal/assert/utils")>;
   "internal/async_context_frame": $ModuleValue<typeof import("./internal/async_context_frame")>;
@@ -1428,6 +1446,9 @@ interface $BunModules {
   "internal/debugger": $ModuleValue<typeof import("./internal/debugger")>;
   "internal/dgram": $ModuleValue<typeof import("./internal/dgram")>;
   "internal/dns": $ModuleValue<typeof import("./internal/dns")>;
+  "internal/dtls/dtls": $ModuleValue<typeof import("./internal/dtls/dtls")>;
+  "internal/dtls/stats": $ModuleValue<typeof import("./internal/dtls/stats")>;
+  "internal/dtls/symbols": $ModuleValue<typeof import("./internal/dtls/symbols")>;
   "internal/errors": $ModuleValue<typeof import("./internal/errors")>;
   "internal/fifo": $ModuleValue<typeof import("./internal/fifo")>;
   "internal/fixed_queue": $ModuleValue<typeof import("./internal/fixed_queue")>;
@@ -1435,6 +1456,7 @@ interface $BunModules {
   "internal/fs/binding": $ModuleValue<typeof import("./internal/fs/binding")>;
   "internal/fs/cp": $ModuleValue<typeof import("./internal/fs/cp")>;
   "internal/fs/cp-sync": $ModuleValue<typeof import("./internal/fs/cp-sync")>;
+  "internal/fs/file_blob": $ModuleValue<typeof import("./internal/fs/file_blob")>;
   "internal/fs/file_handles": $ModuleValue<typeof import("./internal/fs/file_handles")>;
   "internal/fs/glob": $ModuleValue<typeof import("./internal/fs/glob")>;
   "internal/fs/streams": $ModuleValue<typeof import("./internal/fs/streams")>;
@@ -1445,12 +1467,20 @@ interface $BunModules {
   "internal/http/FakeSocket": $ModuleValue<typeof import("./internal/http/FakeSocket")>;
   "internal/inspector/cdp": $ModuleValue<typeof import("./internal/inspector/cdp")>;
   "internal/linkedlist": $ModuleValue<typeof import("./internal/linkedlist")>;
+  "internal/net/accepted_transport": $ModuleValue<typeof import("./internal/net/accepted_transport")>;
   "internal/net/isIP": $ModuleValue<typeof import("./internal/net/isIP")>;
   "internal/net/server_abort_signal": $ModuleValue<typeof import("./internal/net/server_abort_signal")>;
   "internal/net/symbols": $ModuleValue<typeof import("./internal/net/symbols")>;
   "internal/primordials": $ModuleValue<typeof import("./internal/primordials")>;
+  "internal/socket_list": $ModuleValue<typeof import("./internal/socket_list")>;
+  "internal/system_error": $ModuleValue<typeof import("./internal/system_error")>;
+  "internal/process/active_resources": $ModuleValue<typeof import("./internal/process/active_resources")>;
   "internal/process/next_tick_queue": $ModuleValue<typeof import("./internal/process/next_tick_queue")>;
   "internal/process/tick_ring": $ModuleValue<typeof import("./internal/process/tick_ring")>;
+  "internal/source_map/source_map_cache": $ModuleValue<typeof import("./internal/source_map/source_map_cache")>;
+  "internal/v8/serdes": $ModuleValue<typeof import("./internal/v8/serdes")>;
+  "internal/v8/coverage": $ModuleValue<typeof import("./internal/v8/coverage")>;
+  "internal/errors/unhandled_error_event": $ModuleValue<typeof import("./internal/errors/unhandled_error_event")>;
   "internal/process/pre_execution": $ModuleValue<typeof import("./internal/process/pre_execution")>;
   "internal/promisify": $ModuleValue<typeof import("./internal/promisify")>;
   "internal/quic/binding": $ModuleValue<typeof import("./internal/quic/binding")>;
@@ -1511,6 +1541,7 @@ interface $BunModules {
   "internal/streams/iter/transform": $ModuleValue<typeof import("./internal/streams/iter/transform")>;
   "internal/streams/iter/types": $ModuleValue<typeof import("./internal/streams/iter/types")>;
   "internal/streams/iter/utils": $ModuleValue<typeof import("./internal/streams/iter/utils")>;
+  "internal/streams/iter/webidl": $ModuleValue<typeof import("./internal/streams/iter/webidl")>;
   "internal/streams/lazy_transform": $ModuleValue<typeof import("./internal/streams/lazy_transform")>;
   "internal/streams/legacy": $ModuleValue<typeof import("./internal/streams/legacy")>;
   "internal/streams/native-readable": $ModuleValue<typeof import("./internal/streams/native-readable")>;
@@ -1523,9 +1554,35 @@ interface $BunModules {
   "internal/streams/utils": $ModuleValue<typeof import("./internal/streams/utils")>;
   "internal/streams/writable": $ModuleValue<typeof import("./internal/streams/writable")>;
   "internal/test/binding": $ModuleValue<typeof import("./internal/test/binding")>;
+  "internal/bench_runner/harness": any;
+  "internal/bench_runner/reporter/json": any;
+  "internal/bench_runner/reporter/spec": any;
+  "internal/bench_runner/runner": any;
+  "internal/errors/error_source": $ModuleValue<typeof import("./internal/errors/error_source")>;
+  "internal/error_serdes": any;
+  "internal/watch_mode/files_watcher": any;
+  "internal/test_runner/assert": any;
+  "internal/test_runner/bun_test": any;
+  "internal/test_runner/coverage": any;
+  "internal/test_runner/harness": any;
+  "internal/test_runner/main": any;
+  "internal/test_runner/mock/mock": any;
+  "internal/test_runner/reporter/dot": any;
+  "internal/test_runner/reporter/junit": any;
+  "internal/test_runner/reporter/lcov": any;
+  "internal/test_runner/reporter/spec": any;
+  "internal/test_runner/reporter/tap": any;
+  "internal/test_runner/reporter/v8-serializer": any;
+  "internal/test_runner/runner": any;
+  "internal/test_runner/shims": any;
+  "internal/test_runner/snapshot": any;
+  "internal/test_runner/tag_filter": any;
+  "internal/test_runner/test": any;
+  "internal/test_runner/utils": any;
   "internal/test_runner/mock_timers": $ModuleValue<typeof import("./internal/test_runner/mock_timers")>;
   "internal/timers": $ModuleValue<typeof import("./internal/timers")>;
   "internal/tls": $ModuleValue<typeof import("./internal/tls")>;
+  "internal/tls_callbacks": $ModuleValue<typeof import("./internal/tls_callbacks")>;
   "internal/trace_event_recorder": $ModuleValue<typeof import("./internal/trace_event_recorder")>;
   "internal/trace_events": $ModuleValue<typeof import("./internal/trace_events")>;
   "internal/tty": $ModuleValue<typeof import("./internal/tty")>;
@@ -1533,13 +1590,18 @@ interface $BunModules {
   "internal/url": $ModuleValue<typeof import("./internal/url")>;
   "internal/util/colors": $ModuleValue<typeof import("./internal/util/colors")>;
   "internal/util/comparisons": $ModuleValue<typeof import("./internal/util/comparisons")>;
+  "internal/util/debounce": $ModuleValue<typeof import("./internal/util/debounce")>;
+  "internal/locks": $ModuleValue<typeof import("./internal/locks")>;
   "internal/util/debuglog": $ModuleValue<typeof import("./internal/util/debuglog")>;
   "internal/util/deprecate": $ModuleValue<typeof import("./internal/util/deprecate")>;
   "internal/util/inspect": $ModuleValue<typeof import("./internal/util/inspect")>;
   "internal/util/mime": $ModuleValue<typeof import("./internal/util/mime")>;
+  "internal/util/throttle": $ModuleValue<typeof import("./internal/util/throttle")>;
   "internal/validate_function": $ModuleValue<typeof import("./internal/validate_function")>;
   "internal/validators": $ModuleValue<typeof import("./internal/validators")>;
+  "internal/webidl": $ModuleValue<typeof import("./internal/webidl")>;
   "internal/webstreams_adapters": $ModuleValue<typeof import("./internal/webstreams_adapters")>;
+  "internal/worker/js_transferable": $ModuleValue<typeof import("./internal/worker/js_transferable")>;
   "internal/worker/messaging": $ModuleValue<typeof import("./internal/worker/messaging")>;
   "internal/worker/stdio": $ModuleValue<typeof import("./internal/worker/stdio")>;
   "internal/zip": $ModuleValue<typeof import("./internal/zip")>;
@@ -1571,6 +1633,7 @@ interface $BunModules {
   "node:dns": $ModuleValue<typeof import("./node/dns")>;
   "node:dns/promises": $ModuleValue<typeof import("./node/dns.promises")>;
   "node:domain": $ModuleValue<typeof import("./node/domain")>;
+  "node:dtls": $ModuleValue<typeof import("./node/dtls")>;
   "node:events": $ModuleValue<typeof import("./node/events")>;
   "node:fs": $ModuleValue<typeof import("./node/fs")>;
   "node:fs/promises": $ModuleValue<typeof import("./node/fs.promises")>;
@@ -1597,6 +1660,9 @@ interface $BunModules {
   "node:stream/promises": $ModuleValue<typeof import("./node/stream.promises")>;
   "node:stream/web": $ModuleValue<typeof import("./node/stream.web")>;
   "node:test": $ModuleValue<typeof import("./node/test")>;
+  "node:test/reporters": $ModuleValue<typeof import("./node/test.reporters")>;
+  "node:bench": $ModuleValue<typeof import("./node/bench")>;
+  "node:bench/reporters": $ModuleValue<typeof import("./node/bench.reporters")>;
   "node:timers": $ModuleValue<typeof import("./node/timers")>;
   "node:timers/promises": $ModuleValue<typeof import("./node/timers.promises")>;
   "node:tls": $ModuleValue<typeof import("./node/tls")>;
@@ -1730,6 +1796,10 @@ declare namespace $Node {
     mtime: Date;
     ctime: Date;
     birthtime: Date;
+    atimeInstant: Temporal.Instant;
+    mtimeInstant: Temporal.Instant;
+    ctimeInstant: Temporal.Instant;
+    birthtimeInstant: Temporal.Instant;
     isBlockDevice(): boolean;
     isCharacterDevice(): boolean;
     isDirectory(): boolean;
@@ -1810,7 +1880,7 @@ declare namespace $Node {
         signal?: AbortSignal;
       }
     | null;
-  type FileData = string | AnyView;
+  type FileData = string | AnyView | ArrayBufferLike;
 
   /** The operations of the native binding that answer a promise. Each has a callback arm: see `NodeJSFS`. */
   interface NodeJSFSPromises {
@@ -2019,6 +2089,7 @@ declare namespace $Node {
     ): $Bindgen.StatWatcher;
     readonly Dirent: new (name: string, type: number, path: string) => Dirent;
     readonly Stats: new (...fields: number[]) => Stats;
+    readonly BigIntStats: new (...fields: bigint[]) => BigIntStats;
   }
 
   interface WatchOptions {
@@ -2107,6 +2178,7 @@ declare namespace $Bindgen {
       writeResult: Uint32Array,
       writeCallback: (uncounted?: number, fullChunk?: Buffer) => void,
       dictionary: $Node.AnyView | undefined,
+      rejectGarbageAfterEnd?: boolean,
     ): void;
   }
   interface NativeBrotli extends CompressionStream {
@@ -2124,6 +2196,7 @@ declare namespace $Bindgen {
       writeResult: Uint32Array,
       writeCallback: (uncounted?: number, fullChunk?: Buffer) => void,
       dictionary?: $Node.AnyView,
+      rejectGarbageAfterEnd?: boolean,
     ): void;
   }
   interface CompressionStreamConstructor<T> {
@@ -2174,7 +2247,6 @@ interface Buffer<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends
   hexSlice(start?: number, end?: number): string;
   latin1Slice(start?: number, end?: number): string;
   ucs2Slice(start?: number, end?: number): string;
-  utf16leSlice(start?: number, end?: number): string;
   utf8Slice(start?: number, end?: number): string;
   asciiWrite(string: string, offset?: number, length?: number): number;
   base64Write(string: string, offset?: number, length?: number): number;
@@ -2182,7 +2254,6 @@ interface Buffer<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends
   hexWrite(string: string, offset?: number, length?: number): number;
   latin1Write(string: string, offset?: number, length?: number): number;
   ucs2Write(string: string, offset?: number, length?: number): number;
-  utf16leWrite(string: string, offset?: number, length?: number): number;
   utf8Write(string: string, offset?: number, length?: number): number;
   readBigInt64BE(offset?: number): bigint;
   readBigInt64LE(offset?: number): bigint;
@@ -2420,6 +2491,8 @@ declare namespace $Node {
     onabort: ((event: number) => void) | undefined;
     pause(): boolean;
     resume(): boolean;
+    joinNextChunk(): undefined;
+    endWrittenElsewhere(): undefined;
     notifyWhenReadParsed(): boolean;
     setTrailers(trailers: string): void;
     /** The turn of a pipelined response: it takes the connection and sends what it held. False if it can't be sent. */
@@ -2440,6 +2513,8 @@ declare namespace $Node {
     readonly response: NodeHTTPResponse | null;
     readonly closeError: (Error & { errno: number; code: string }) | undefined;
     readonly peerEnded: boolean;
+    /** It closed behind `end()` with every byte sent. */
+    readonly drainedAtClose: boolean;
     /** The FIN of `end()` has left, rather than waiting for queued bytes. */
     readonly finSent: boolean;
     /** A close can wait for ciphertext that the peer doesn't take. */
@@ -2454,6 +2529,7 @@ declare namespace $Node {
     detachParserAfterRead(): void;
     /** Whether the connection ended in the middle of a message. */
     finishParsing(): boolean;
+    parseHeard(chunk: Uint8Array): void;
     closeIfIdle(): boolean;
     /** Defines the first three accessors of `from` on `to`. */
     copyAccessors(to: object, from: object): void;
@@ -2705,7 +2781,10 @@ interface Worker extends EventTarget {
   getHeapStatistics(): Promise<Record<string, number | boolean>>;
   startCpuProfileInternal(): Promise<void>;
   stopCpuProfileInternal(): Promise<string>;
+  heapProfileInternal(interval: number, stackDepth: number): Promise<boolean>;
+  heapProfileInternal(): Promise<string | false>;
   cpuUsageInternal(): Promise<{ user: number; system: number }>;
+  loopTimesInternal(): { idle: number; active: number } | null;
 }
 
 // node:crypto. src/jsc/bindings/node/crypto/*.cpp (JSSign, JSVerify, JSHash, JSHmac, JSCipher ..)
@@ -2776,6 +2855,8 @@ declare namespace $Bindgen {
     getCertificate(): Uint8Array | undefined;
     getPeerCertificate(): Uint8Array | undefined;
     getEphemeralKey(): object | undefined;
+    getServername(): string | false | null;
+    getAlpnProtocol(): string | null;
     updateKey(): boolean;
     /** `undefined`: the session is closed. */
     openStream(direction: number, body?: unknown): QuicStream | undefined;

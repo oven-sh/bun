@@ -15,6 +15,7 @@ pub struct ByteBlobLoader {
     pub(crate) chunk_size: blob::SizeType,
     pub(crate) remain: Cell<blob::SizeType>,
     pub(crate) done: Cell<bool>,
+    splits_at_parts: bool,
 
     /// https://github.com/oven-sh/bun/issues/14988
     /// Necessary for converting a ByteBlobLoader from a Blob -> back into a Blob
@@ -30,6 +31,7 @@ impl Default for ByteBlobLoader {
             chunk_size: 1024 * 1024 * 2,
             remain: Cell::new(1024 * 1024 * 2),
             done: Cell::new(false),
+            splits_at_parts: false,
             content_type: JsCell::new(blob::BlobContentType::default()),
         }
     }
@@ -153,18 +155,27 @@ impl ByteBlobLoader {
             .min(1024 * 1024 * 2),
             remain: Cell::new(size),
             done: Cell::new(false),
+            splits_at_parts: user_chunk_size == 0,
             content_type: JsCell::new(content_type),
         }
     }
 
-    /// The bytes `drain_internal_buffer` and `on_pull` have yet to hand over.
+    /// The bytes `drain_internal_buffer` and `on_pull` have yet to hand over, up to the end of the part they begin in.
     fn remaining(&self) -> &[u8] {
         let Some(store) = self.store.get() else {
             return &[];
         };
         let view = store.shared_view();
-        let view = &view[(self.offset.get() as usize).min(view.len())..];
-        &view[..view.len().min(self.remain.get() as usize)]
+        let offset = self.offset.get();
+        let mut remain = self.remain.get();
+        if self.splits_at_parts
+            && let Some(ends) = store.part_ends.get()
+            && let Some(end) = ends.get(ends.partition_point(|&end| end <= offset))
+        {
+            remain = remain.min(end - offset);
+        }
+        let view = &view[(offset as usize).min(view.len())..];
+        &view[..view.len().min(remain as usize)]
     }
 
     pub(crate) fn to_any_blob(&self, global: &JSGlobalObject) -> Option<blob::Any> {

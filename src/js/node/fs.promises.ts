@@ -8,7 +8,13 @@ const {
   validateObject,
   validateAbortSignal,
   validateEncoding,
+  validateOneOf,
+  warnOnNonPortableTemplate,
 } = require("internal/validators");
+
+const { asyncWrap: asyncResources, optionOf } = require("internal/shared");
+// An async function that awaits has a frame in the stack of the error.
+const isInStackTraces: boolean = $bindgen("node_options_binding.bind.ts", "startedAsNode")();
 
 const constants = $processBindingConstants.fs;
 
@@ -17,15 +23,19 @@ var SymbolAsyncDispose = Symbol.asyncDispose;
 var ObjectFreeze = Object.freeze;
 
 const kFd = Symbol("kFd");
+const kAsyncId = Symbol("kAsyncId");
 const kRefs = Symbol("kRefs");
 const kClosePromise = Symbol("kClosePromise");
 const kCloseResolve = Symbol("kCloseResolve");
 const kCloseReject = Symbol("kCloseReject");
 const kRef = Symbol("kRef");
 const kUnref = Symbol("kUnref");
-const kTransfer = Symbol("kTransfer");
-const kTransferList = Symbol("kTransferList");
-const kDeserialize = Symbol("kDeserialize");
+const kCloseReason = Symbol("kCloseReason");
+const transferable = require("internal/worker/js_transferable");
+const { kOwnedDescriptor, markTransferMode } = transferable;
+const kTransfer: typeof transferable.kTransfer = transferable.kTransfer;
+const kTransferList: typeof transferable.kTransferList = transferable.kTransferList;
+const kDeserialize: typeof transferable.kDeserialize = transferable.kDeserialize;
 const kEmptyObject = ObjectFreeze(Object.create(null));
 const kFlag = Symbol("kFlag");
 const kLocked = Symbol("kLocked");
@@ -38,132 +48,96 @@ const kIterDefaultChunkSize = 131072;
 
 let Interface: $BunModules["node:readline"]["Interface"] | undefined; // lazy value for require("node:readline").Interface.
 
-function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { ignore?: unknown } = {}) {
-  type Event = {
-    __proto__?: null;
-    eventType: string;
-    filename: string | Buffer | Error | undefined;
+// https://github.com/nodejs/node/blob/v26.12.1/lib/internal/fs/watchers.js#L380
+async function* watch(
+  filename: string | Buffer | URL,
+  options: $Node.WatchOptions & { ignore?: unknown; maxQueue?: number; overflow?: string } = kEmptyObject,
+) {
+  type Event = { __proto__?: null; eventType: string; filename: string | Buffer | undefined };
+
+  if (typeof options === "string") options = { encoding: options };
+  validateObject(options, "options");
+  let path = require("internal/validators").getValidatedFsPath(filename);
+  if (typeof path !== "string") path = Buffer.from(path).toString();
+
+  const {
+    persistent = true,
+    recursive = false,
+    encoding = "utf8",
+    maxQueue = 2048,
+    overflow = "ignore",
+  } = {
+    persistent: optionOf(options, "persistent"),
+    recursive: optionOf(options, "recursive"),
+    encoding: optionOf(options, "encoding"),
+    maxQueue: optionOf(options, "maxQueue"),
+    overflow: optionOf(options, "overflow"),
   };
+  const { signal, ignore } = options;
 
-  if (typeof filename !== "string") {
-    if (Buffer.isBuffer(filename)) {
-      filename = filename.toString();
-    } else {
-      const path = require("internal/url").toPathIfFileURL(filename);
-      if (typeof path !== "string") throw $ERR_INVALID_ARG_TYPE("filename", ["string", "Buffer", "URL"], filename);
-      filename = path;
-    }
-  }
-  let nextEventResolve: (() => void) | null = null;
-  if (typeof options === "string") {
-    options = { encoding: options };
-  }
-  const queue = $createFIFO() as InstanceType<typeof import("internal/fifo").default<Event>>;
-  const ignoreMatcher = require("internal/fs/watch").createIgnoreMatcher(options?.ignore);
-  const signal = options?.signal;
+  validateBoolean(persistent, "options.persistent");
+  validateBoolean(recursive, "options.recursive");
+  validateInteger(maxQueue, "options.maxQueue");
+  validateOneOf(overflow, "options.overflow", ["ignore", "error"]);
   validateAbortSignal(signal, "options.signal");
-  function makeAbortError() {
-    return $makeAbortError(undefined, { cause: signal!.reason });
+  const ignoreMatcher = require("internal/fs/watch").createIgnoreMatcher(ignore);
+
+  if (encoding && (encoding as string) !== "buffer" && !Buffer.isEncoding(encoding)) {
+    throw $ERR_INVALID_ARG_VALUE("encoding", encoding, "is invalid encoding");
   }
 
-  // node never creates the native handle when the signal is already
-  // aborted (its async generator throws on first next() before opening
-  // it); creating one here would leak it, since the "abort" event never
-  // fires for a pre-aborted signal.
-  if (signal?.aborted) {
-    return {
-      [Symbol.asyncIterator]() {
-        let closed = false;
-        return {
-          async next() {
-            if (closed) return { value: undefined, done: true };
-            closed = true;
-            throw makeAbortError();
-          },
-          return() {
-            closed = true;
-            return { value: undefined, done: true };
-          },
-        };
-      },
-    };
-  }
+  if (signal?.aborted) throw $makeAbortError(undefined, { cause: signal.reason });
 
-  const watcher = fs.watch(filename, options || {}, (eventType, filename) => {
-    if (eventType !== "close" && eventType !== "error" && filename != null && ignoreMatcher?.(filename)) {
+  let { promise, resolve } = Promise.withResolvers<void>();
+  const queue = $createFIFO() as InstanceType<typeof import("internal/fifo").default<Event | Error>>;
+  let closed = false;
+
+  const watcher = fs.watch(path, { persistent, recursive, encoding }, (eventType, filename) => {
+    if (eventType === "close") {
+      closed = true;
+    } else if (eventType === "error") {
+      queue.push(filename as Error);
+    } else if (filename != null && ignoreMatcher?.(filename)) {
+      return;
+    } else if (queue.size() < maxQueue) {
+      queue.push({ __proto__: null, eventType, filename: filename as string | Buffer | undefined });
+    } else if (overflow === "error") {
+      while (queue.isNotEmpty()) queue.shift();
+      queue.push($ERR_FS_WATCH_QUEUE_OVERFLOW(`fs.watch() queued more than ${maxQueue} events`));
+    } else {
+      process.emitWarning("fs.watch maxQueue exceeded");
       return;
     }
-    queue.push({ __proto__: null, eventType, filename });
-    if (nextEventResolve) {
-      const resolve = nextEventResolve;
-      nextEventResolve = null;
-      resolve();
-    }
+    resolve();
   });
 
-  function onAbort() {
+  function oncancel() {
     watcher.close();
-    if (nextEventResolve) {
-      const resolve = nextEventResolve;
-      nextEventResolve = null;
-      resolve();
+    resolve();
+  }
+
+  try {
+    signal?.addEventListener(
+      "abort",
+      oncancel,
+      require("internal/shared").resistStopPropagation({ __proto__: null, once: true }),
+    );
+
+    while (!signal?.aborted) {
+      await promise;
+      ({ promise, resolve } = Promise.withResolvers<void>());
+      while (queue.isNotEmpty()) {
+        const item = queue.shift()!;
+        if (!("eventType" in item)) throw item;
+        yield item;
+      }
+      if (closed && !signal?.aborted) return;
     }
+    throw $makeAbortError(undefined, { cause: signal.reason });
+  } finally {
+    watcher.close();
+    signal?.removeEventListener("abort", oncancel);
   }
-  signal?.addEventListener("abort", onAbort, { once: true });
-  // {once: true} only auto-removes when the event fires; detach explicitly on
-  // the other exit paths so a long-lived signal doesn't retain this closure.
-  function removeAbortListener() {
-    signal?.removeEventListener("abort", onAbort);
-  }
-
-  return {
-    [Symbol.asyncIterator]() {
-      let closed = false;
-      return {
-        async next() {
-          while (!closed) {
-            if (signal?.aborted) {
-              closed = true;
-              throw makeAbortError();
-            }
-            let event: Event;
-            while ((event = queue.shift()!)) {
-              if (event.eventType === "close") {
-                closed = true;
-                removeAbortListener();
-                return { value: undefined, done: true };
-              }
-              if (event.eventType === "error") {
-                closed = true;
-                watcher.close();
-                removeAbortListener();
-                throw event.filename;
-              }
-              return { value: event, done: false };
-            }
-            const { promise, resolve } = Promise.withResolvers<void>();
-            nextEventResolve = resolve;
-            await promise;
-          }
-          return { value: undefined, done: true };
-        },
-
-        return() {
-          if (!closed) {
-            watcher.close();
-            closed = true;
-            removeAbortListener();
-            if (nextEventResolve) {
-              const resolve = nextEventResolve;
-              nextEventResolve = null;
-              resolve();
-            }
-          }
-          return { value: undefined, done: true };
-        },
-      };
-    },
-  };
 }
 
 // attempt to use the native code version if possible
@@ -309,11 +283,44 @@ async function* glob(pattern, options) {
   yield* new (require("internal/fs/glob").Glob)(pattern, options).glob();
 }
 
+function isCustomIterable(data) {
+  return (
+    !$isTypedArrayView(data) &&
+    typeof data !== "string" &&
+    ($isCallable(data?.[Symbol.iterator]) || $isCallable(data?.[Symbol.asyncIterator]))
+  );
+}
+
+async function raceWithSignal<T>(signal: AbortSignal, start: () => Promise<T>) {
+  validateAbortSignal(signal, "options.signal");
+  if (signal.aborted) throw $makeAbortError(undefined, { cause: signal.reason });
+  const operation = start();
+  const { promise, reject } = Promise.withResolvers<never>();
+  using _ = EventEmitter.addAbortListener(signal, () => reject($makeAbortError(undefined, { cause: signal.reason })));
+  return await Promise.race([operation, promise]);
+}
+
+function statWrap<F extends (target: any, options?: any) => Promise<unknown>>(fn: F, name: string): F {
+  return asyncWrap(
+    function (target, options) {
+      if (options === undefined) return fn.$call(fs, target);
+      validateObject(options, "options");
+      const signal = optionOf(options, "signal");
+      if (signal === undefined) return fn.$call(fs, target, options);
+      return raceWithSignal(signal, () => fn.$call(fs, target, options));
+    } as F,
+    name,
+  );
+}
+
 const exports = {
   access: asyncWrap(fs.access, "access"),
   appendFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _appendFile>) {
     fileHandleOrFdOrPath = fileHandleOrFdOrPath?.[kFd] ?? fileHandleOrFdOrPath;
-    return _appendFile(fileHandleOrFdOrPath, ...args);
+    if (isCustomIterable(args[0])) {
+      return writeFileAsyncIterator(fileHandleOrFdOrPath, args[0], args[1], "a", undefined);
+    }
+    return request(_appendFile(fileHandleOrFdOrPath, ...args));
   },
   close: asyncWrap(fs.close, "close"),
   copyFile: asyncWrap(fs.copyFile, "copyFile"),
@@ -329,7 +336,7 @@ const exports = {
   chmod: asyncWrap(fs.chmod, "chmod"),
   fchmod: asyncWrap(fs.fchmod, "fchmod"),
   fchown: asyncWrap(fs.fchown, "fchown"),
-  fstat: asyncWrap(fs.fstat, "fstat"),
+  fstat: statWrap(fs.fstat, "fstat"),
   fsync: asyncWrap(fs.fsync, "fsync"),
   fdatasync: asyncWrap(fs.fdatasync, "fdatasync"),
   ftruncate: asyncWrap(fs.ftruncate, "ftruncate"),
@@ -343,13 +350,17 @@ const exports = {
         },
   lchown: asyncWrap(fs.lchown, "lchown"),
   link: asyncWrap(fs.link, "link"),
-  lstat: asyncWrap(fs.lstat, "lstat"),
+  lstat: statWrap(fs.lstat, "lstat"),
   mkdir: asyncWrap(fs.mkdir, "mkdir"),
-  mkdtemp: asyncWrap(fs.mkdtemp, "mkdtemp"),
+  mkdtemp: async function mkdtemp(prefix, options?) {
+    warnOnNonPortableTemplate(prefix);
+    return request(fs.mkdtemp(prefix, options));
+  } as typeof fs.mkdtemp,
   mkdtempDisposable: async function mkdtempDisposable(prefix, options) {
+    warnOnNonPortableTemplate(prefix);
     const path = await fs.mkdtemp(prefix, options);
     // Stash the full path in case of process.chdir()
-    const fullPath = require("node:path").resolve(path);
+    const fullPath = $bindgen("node_path.bind.ts", "resolveWithRealCwd")(path);
     async function remove() {
       // force makes repeated removal a no-op; real failures (EACCES) still throw
       await fs.rm(fullPath, { recursive: true, force: true });
@@ -362,33 +373,33 @@ const exports = {
     // Buffer/URL toString cannot leak the fd, and the registry never retains
     // the caller's object.
     const pathForDiag = typeof path === "string" ? path : path == null ? undefined : String(path);
-    return new private_symbols.FileHandle(await fs.open(path, flags, mode), flags, pathForDiag);
+    return new private_symbols.FileHandle(await request(fs.open(path, flags, mode)), flags, pathForDiag);
   },
   read: asyncWrap(fs.read, "read"),
   write: asyncWrap(fs.write, "write"),
   readdir: asyncWrap(fs.readdir, "readdir"),
   readFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _readFile>) {
     fileHandleOrFdOrPath = fileHandleOrFdOrPath?.[kFd] ?? fileHandleOrFdOrPath;
-    return _readFile(fileHandleOrFdOrPath, ...args);
+    if (typeof fileHandleOrFdOrPath === "number" && (args[0] as any)?.signal?.aborted === false) {
+      // Node asks for the size first, so what aborts in this turn of the event loop comes before the read.
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    return request(_readFile(fileHandleOrFdOrPath, ...args));
   },
   writeFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _writeFile>) {
     fileHandleOrFdOrPath = fileHandleOrFdOrPath?.[kFd] ?? fileHandleOrFdOrPath;
-    if (
-      !$isTypedArrayView(args[0]) &&
-      typeof args[0] !== "string" &&
-      ($isCallable(args[0]?.[Symbol.iterator]) || $isCallable(args[0]?.[Symbol.asyncIterator]))
-    ) {
+    if (isCustomIterable(args[0])) {
       $debug("fs.promises.writeFile async iterator slow path!");
       // Node accepts an arbitrary async iterator here
       // @ts-expect-error
       return writeFileAsyncIterator(fileHandleOrFdOrPath, ...args);
     }
-    return _writeFile(fileHandleOrFdOrPath, ...args);
+    return request(_writeFile(fileHandleOrFdOrPath, ...args));
   },
   readlink: asyncWrap(fs.readlink, "readlink"),
   realpath: asyncWrap(fs.realpathNative, "realpath"),
   rename: asyncWrap(fs.rename, "rename"),
-  stat: asyncWrap(fs.stat, "stat"),
+  stat: statWrap(fs.stat, "stat"),
   symlink: asyncWrap(fs.symlink, "symlink"),
   truncate: asyncWrap(fs.truncate, "truncate"),
   unlink: asyncWrap(fs.unlink, "unlink"),
@@ -420,22 +431,32 @@ const exports = {
         });
       }
     }
-    return fs.rm(path, options);
+    // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/fs/rimraf.js
+    for (let retries = 0; ;) {
+      try {
+        return await request(fs.rm(path, options));
+      } catch (err: any) {
+        if (retries >= (optionOf(options, "maxRetries") ?? 0) || !rmRetryErrorCodes.includes(err?.code)) throw err;
+      }
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, ++retries * (options!.retryDelay ?? 100));
+      await promise;
+    }
   },
   rmdir: async function rmdir(path, options) {
-    // Node 26 removed `recursive` (DEP0147), but packages still pass it. Keep it working through `rm`.
-    if (options?.recursive) return exports.rm(path, options);
+    if (options?.recursive !== undefined)
+      throw $ERR_INVALID_ARG_VALUE("options.recursive", options.recursive, "is no longer supported");
     return fs.rmdir(path, options);
   },
   writev: async (fd, buffers, position) => {
-    var bytesWritten = await fs.writev(fd, buffers, position);
+    var bytesWritten = await request(fs.writev(fd, buffers, position));
     return {
       bytesWritten,
       buffers,
     };
   },
   readv: async (fd, buffers, position) => {
-    var bytesRead = await fs.readv(fd, buffers, position);
+    var bytesRead = await request(fs.readv(fd, buffers, position));
 
     return {
       bytesRead,
@@ -452,14 +473,31 @@ const exports = {
 };
 export default exports;
 
+const rmRetryErrorCodes = ["EBUSY", "EMFILE", "ENFILE", "ENOTEMPTY", "EPERM"];
+
+function request<P extends Promise<unknown>>(promise: P): P {
+  asyncResources.hooks?.trackPromiseRequest(promise, false);
+  return promise;
+}
+
+async function closeFileHandle(fd: number) {
+  const promise = fs.close(fd);
+  asyncResources.hooks?.trackPromiseRequest(promise, true);
+  return promise;
+}
+
 // TODO: remove this in favor of just returning js functions that don't check `this`
 function asyncWrap<F extends (...args: any[]) => Promise<unknown>>(fn: F, name: string): F;
 function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
-  const wrapped = async function (...args: unknown[]) {
-    return fn.$apply(fs, args);
-  };
-  Object.defineProperty(wrapped, "name", { value: name });
-  Object.defineProperty(wrapped, "length", { value: fn.length });
+  const wrapped = isInStackTraces
+    ? async function (...args: unknown[]) {
+        return await request(fn.$apply(fs, args));
+      }
+    : async function (...args: unknown[]) {
+        return request(fn.$apply(fs, args));
+      };
+  Object.defineProperty(wrapped, "name", { __proto__: null, value: name });
+  Object.defineProperty(wrapped, "length", { __proto__: null, value: fn.length });
   return wrapped;
 }
 
@@ -478,7 +516,6 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
     futimes,
     write,
     writev,
-    close,
   } = exports;
   let isArrayBufferView: ((value: unknown) => value is ArrayBufferView) | undefined;
 
@@ -488,18 +525,23 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
   class FileHandle extends EventEmitter {
     constructor(fd: number, flag?: string | number, path?: string) {
       super();
-      this[kFd] = fd ? fd : -1;
+      this[kFd] = fd ?? -1;
       this[kRefs] = 1;
       this[kClosePromise] = null;
       this[kFlag] = flag;
+      if (!isTransferable) makeTransferable();
       if (this[kFd] !== -1) {
         (fileHandleRegistry ??= new FinalizationRegistry(onFileHandleCollected)).register(this, { fd, path }, this);
+        const { hooks } = asyncResources;
+        if (hooks !== undefined) this[kAsyncId] = hooks.initFileHandle(this);
       }
     }
 
     getAsyncId() {
-      throw new Error("BUN TODO FileHandle.getAsyncId");
+      return (this[kAsyncId] ??= require("internal/async_hooks_tick").newAsyncId());
     }
+
+    declare [kAsyncId]: number | undefined;
 
     get fd() {
       return this[kFd];
@@ -512,25 +554,29 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
     [kClosePromise]: Promise<void> | null | undefined;
     [kRefs]: number;
     declare [kLocked]: boolean | undefined;
-    // needs to exist for https://github.com/nodejs/node/blob/8641d941893/test/parallel/test-worker-message-port-transfer-fake-js-transferable.js to pass
-    [Symbol("messaging_transfer_symbol")]() {}
+    declare [kCloseReason]: string | undefined;
 
-    async appendFile(data, options?: BufferEncoding | { encoding?: BufferEncoding | null; flush?: boolean } | null) {
+    async appendFile(
+      data,
+      options?: BufferEncoding | { encoding?: BufferEncoding | null; flush?: boolean; signal?: AbortSignal } | null,
+    ) {
       const fd = this[kFd];
-      throwEBADFIfNecessary("writeFile", fd);
+      throwEBADFIfNecessary("writeFile", fd, this);
       let encoding: BufferEncoding = "utf8";
       let flush = false;
+      let signal: AbortSignal | undefined;
       if (options == null || typeof options === "function") {
       } else if (typeof options === "string") {
         encoding = options;
       } else {
         encoding = options?.encoding ?? encoding;
         flush = options?.flush ?? flush;
+        signal = options?.signal ?? undefined;
       }
 
       try {
         this[kRef]();
-        return await writeFile(fd, data, { encoding, flush, flag: this[kFlag] });
+        return await writeFile(fd, data, { encoding, flush, flag: this[kFlag], signal });
       } finally {
         this[kUnref]();
       }
@@ -538,7 +584,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
     async chmod(mode) {
       const fd = this[kFd];
-      throwEBADFIfNecessary("fchmod", fd);
+      throwEBADFIfNecessary("fchmod", fd, this);
 
       try {
         this[kRef]();
@@ -550,7 +596,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
     async chown(uid, gid) {
       const fd = this[kFd];
-      throwEBADFIfNecessary("fchown", fd);
+      throwEBADFIfNecessary("fchown", fd, this);
 
       try {
         this[kRef]();
@@ -562,7 +608,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
     async datasync() {
       const fd = this[kFd];
-      throwEBADFIfNecessary("fdatasync", fd);
+      throwEBADFIfNecessary("fdatasync", fd, this);
 
       try {
         this[kRef]();
@@ -574,7 +620,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
     async sync() {
       const fd = this[kFd];
-      throwEBADFIfNecessary("fsync", fd);
+      throwEBADFIfNecessary("fsync", fd, this);
 
       try {
         this[kRef]();
@@ -586,7 +632,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
     async read(bufferOrParams?, offset?, length?, position?) {
       const fd = this[kFd];
-      throwEBADFIfNecessary("read", fd);
+      throwEBADFIfNecessary("read", fd, this);
 
       let buffer = bufferOrParams;
       if (!types.isArrayBufferView(buffer)) {
@@ -629,7 +675,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
     async readv(buffers, position) {
       const fd = this[kFd];
-      throwEBADFIfNecessary("readv", fd);
+      throwEBADFIfNecessary("readv", fd, this);
 
       try {
         this[kRef]();
@@ -641,7 +687,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
     async readFile(options) {
       const fd = this[kFd];
-      throwEBADFIfNecessary("readFile", fd);
+      throwEBADFIfNecessary("readFile", fd, this);
 
       try {
         this[kRef]();
@@ -661,7 +707,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
     async stat(options) {
       const fd = this[kFd];
-      throwEBADFIfNecessary("fstat", fd);
+      throwEBADFIfNecessary("fstat", fd, this);
 
       try {
         this[kRef]();
@@ -673,7 +719,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
     async truncate(len = 0) {
       const fd = this[kFd];
-      throwEBADFIfNecessary("ftruncate", fd);
+      throwEBADFIfNecessary("ftruncate", fd, this);
 
       try {
         this[kRef]();
@@ -685,7 +731,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
     async utimes(atime, mtime) {
       const fd = this[kFd];
-      throwEBADFIfNecessary("futimes", fd);
+      throwEBADFIfNecessary("futimes", fd, this);
 
       try {
         this[kRef]();
@@ -703,7 +749,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
     ): Promise<{ buffer: T; bytesWritten: number }>;
     async write(buffer, offset, length, position) {
       const fd = this[kFd];
-      throwEBADFIfNecessary("write", fd);
+      throwEBADFIfNecessary("write", fd, this);
 
       if (buffer?.byteLength === 0) return { __proto__: null, bytesWritten: 0, buffer };
 
@@ -739,7 +785,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
     async writev(buffers, position) {
       const fd = this[kFd];
-      throwEBADFIfNecessary("writev", fd);
+      throwEBADFIfNecessary("writev", fd, this);
 
       try {
         this[kRef]();
@@ -754,7 +800,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       options: BufferEncoding | { encoding?: BufferEncoding | null; signal?: AbortSignal } | null = "utf8",
     ) {
       const fd = this[kFd];
-      throwEBADFIfNecessary("writeFile", fd);
+      throwEBADFIfNecessary("writeFile", fd, this);
       let encoding: BufferEncoding = "utf8";
       let signal: AbortSignal | undefined = undefined;
 
@@ -792,7 +838,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
       if (--this[kRefs] === 0) {
         this[kFd] = -1;
-        this[kClosePromise] = PromisePrototypeFinally.$call(close(fd), () => {
+        this[kClosePromise] = PromisePrototypeFinally.$call(closeFileHandle(fd), () => {
           this[kClosePromise] = undefined;
         });
       } else {
@@ -888,7 +934,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
           let bytesRead;
           try {
-            ({ bytesRead } = await handle.read(view, view.byteOffset, view.byteLength));
+            ({ bytesRead } = await handle.read(view, 0, view.byteLength));
           } catch (err) {
             if (done) return;
             await ondone();
@@ -917,7 +963,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
     createReadStream(options = kEmptyObject) {
       const fd = this[kFd];
-      throwEBADFIfNecessary("createReadStream", fd);
+      throwEBADFIfNecessary("createReadStream", fd, this);
       return new (require("internal/fs/streams").ReadStream)(undefined, {
         highWaterMark: 64 * 1024,
         ...options,
@@ -927,7 +973,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
     createWriteStream(options = kEmptyObject) {
       const fd = this[kFd];
-      throwEBADFIfNecessary("createWriteStream", fd);
+      throwEBADFIfNecessary("createWriteStream", fd, this);
       return new (require("internal/fs/streams").WriteStream)(undefined, {
         highWaterMark: 64 * 1024,
         ...options,
@@ -968,48 +1014,15 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         validateAbortSignal(signal, "options.signal");
       }
 
-      if (signal?.aborted) {
-        // Don't lock the handle: with transforms, the pull pipeline's
-        // pre-abort branch returns a rejecting iterator without ever
-        // consuming the source, so the unlock in its finally would never
-        // run. Reject on first next() like the source itself would.
-        return {
-          __proto__: null,
-          [Symbol.asyncIterator]() {
-            let done = false;
-            return {
-              __proto__: null,
-              async next() {
-                if (done) return { value: undefined, done: true };
-                done = true;
-                if (autoClose) await handle.close();
-                throw signal.reason ?? new DOMException("The operation was aborted", "AbortError");
-              },
-              async return() {
-                if (!done) {
-                  done = true;
-                  if (autoClose) await handle.close();
-                }
-                return { value: undefined, done: true };
-              },
-            };
-          },
-        };
-      }
-
-      this[kLocked] = true;
-
       const source = {
         __proto__: null,
         async *[Symbol.asyncIterator]() {
-          // The fd was captured when pull() was called; the handle may have
-          // been closed in between (an unstarted source doesn't hold a ref).
-          if (handle[kFd] === -1) throw $ERR_INVALID_STATE("The FileHandle is closed");
+          lockForIteration(handle, fd);
           handle[kRef]();
           try {
             while (remaining !== 0) {
               if (signal?.aborted) {
-                throw signal.reason ?? new DOMException("The operation was aborted", "AbortError");
+                throw signal.reason;
               }
               const toRead = remaining > 0 ? Math.min(readSize, remaining) : readSize;
               const buf: Buffer = Buffer.allocUnsafe(toRead);
@@ -1068,41 +1081,35 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         validateInteger(readSize, "options.chunkSize", 1);
       }
 
-      this[kLocked] = true;
-
       const fsSync = require("node:fs");
+
+      function cleanup() {
+        handle[kLocked] = false;
+        handle[kUnref]();
+        if (autoClose) {
+          handle[kCloseSync]();
+        }
+      }
 
       const source = {
         __proto__: null,
         [Symbol.iterator]() {
-          // The fd was captured when pullSync() was called; the handle may
-          // have been closed in between (an unstarted source doesn't hold a
-          // ref).
-          if (handle[kFd] === -1) throw $ERR_INVALID_STATE("The FileHandle is closed");
-          // Acquire the ref per iteration (like pull()'s async generator), so
-          // an iterable that is never consumed doesn't pin the handle open;
-          // cleanup is idempotent so a stray next() after return() can't
-          // double-unref.
-          handle[kRef]();
+          let started = false;
           let done = false;
-          let cleanedUp = false;
-          function cleanup() {
-            if (cleanedUp) return;
-            cleanedUp = true;
-            handle[kLocked] = false;
-            handle[kUnref]();
-            if (autoClose) {
-              handle[kCloseSync]();
-            }
-          }
           return {
             __proto__: null,
             next() {
-              if (done || remaining === 0) {
-                if (!done) {
-                  done = true;
-                  cleanup();
-                }
+              if (done) {
+                return { value: undefined, done: true };
+              }
+              if (!started) {
+                lockForIteration(handle, fd);
+                handle[kRef]();
+                started = true;
+              }
+              if (remaining === 0) {
+                done = true;
+                cleanup();
                 return { value: undefined, done: true };
               }
               const toRead = remaining > 0 ? Math.min(readSize, remaining) : readSize;
@@ -1128,7 +1135,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
             return() {
               if (!done) {
                 done = true;
-                cleanup();
+                if (started) cleanup();
               }
               return { value: undefined, done: true };
             },
@@ -1150,7 +1157,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       if (this[kClosePromise]) throw $ERR_INVALID_STATE("The FileHandle is closing");
       if (this[kLocked]) throw $ERR_INVALID_STATE("The FileHandle is locked");
 
-      const { toUint8Array, convertChunks } = require("internal/streams/iter/utils");
+      const { toWriterUint8Array, convertChunks, getWriterSignal } = require("internal/streams/iter/utils");
 
       validateObject(options, "options");
       const { autoClose = false, chunkSize: syncWriteThreshold = kIterDefaultChunkSize } = options;
@@ -1161,22 +1168,15 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       let totalBytesWritten = 0;
       let closed = false;
       let closing = false;
-      let pendingEndPromise: Promise<number> | null = null;
-      let error: unknown = null;
-      // Count of in-flight async writes (write() doesn't serialize callers,
-      // so several can be on the threadpool at once).
+      let pendingEnd: PromiseWithResolvers<number> | null = null;
+      let endingCleanup = false;
+      let errored = false;
+      let error: unknown;
       let asyncPending = 0;
-      // Set when end()/fail() must tear down while an async write is still on
-      // the threadpool: writeAll/writevAll run it from their finally so the
-      // fd is never closed under an in-flight write.
-      let deferredTeardown: (() => void) | null = null;
-      function runDeferredTeardown() {
-        if (deferredTeardown !== null) {
-          const teardown = deferredTeardown;
-          deferredTeardown = null;
-          teardown();
-        }
-      }
+      let released = false;
+      const pendingWrites = new Set<{ reject(reason: unknown): void }>();
+      // One write at a time, in call order: without `start` they all go to the position of the descriptor.
+      let writeQueue: Promise<unknown> = Promise.$resolve();
 
       validateBoolean(autoClose, "options.autoClose");
 
@@ -1191,8 +1191,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       }
 
       this[kLocked] = true;
-      // Acquire the ref on first actual write (like pull/pullSync defer it to
-      // iteration) so an unused writer can't pin the handle and hang close().
+      // Taken at the first write, so that an unused writer does not hang close().
       let refAcquired = false;
       function acquireRef() {
         if (!refAcquired) {
@@ -1217,88 +1216,135 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         position: number,
         signal: AbortSignal | undefined,
       ) {
-        asyncPending++;
-        try {
-          let retries = 0;
-          while (length > 0) {
-            const bytesWritten = (await write(fd, buf, offset, length, position >= 0 ? position : null)) || 0;
+        let retries = 0;
+        while (length > 0) {
+          const bytesWritten = (await write(fd, buf, offset, length, position >= 0 ? position : null)) || 0;
 
-            signal?.throwIfAborted();
+          signal?.throwIfAborted();
 
-            if (bytesWritten === 0) {
-              if (++retries > 5) {
-                throw $ERR_OPERATION_FAILED("write failed after retries");
-              }
-            } else {
-              retries = 0;
+          if (bytesWritten === 0) {
+            if (++retries > 5) {
+              throw $ERR_OPERATION_FAILED("write failed after retries");
             }
+          } else {
+            retries = 0;
+          }
 
-            totalBytesWritten += bytesWritten;
-            offset += bytesWritten;
-            length -= bytesWritten;
-            if (position >= 0) position += bytesWritten;
-          }
-        } catch (err) {
-          // A failed/aborted write may have hit the disk partially and the
-          // cursor/limit were advanced optimistically; the writer's state is
-          // no longer trustworthy, so poison it like fail() does.
-          if (!closed && !error) error = err;
-          throw err;
-        } finally {
-          if (--asyncPending === 0) {
-            runDeferredTeardown();
-          }
+          totalBytesWritten += bytesWritten;
+          offset += bytesWritten;
+          length -= bytesWritten;
+          if (position >= 0) position += bytesWritten;
         }
       }
 
       // Writev with retry. On partial write, concatenates remaining
       // buffers and falls back to writeAll.
       async function writevAll(buffers: Uint8Array[], position: number, signal: AbortSignal | undefined) {
-        asyncPending++;
-        try {
-          let totalSize = 0;
-          for (let i = 0; i < buffers.length; i++) {
-            totalSize += buffers[i].byteLength;
-          }
+        let totalSize = 0;
+        for (let i = 0; i < buffers.length; i++) {
+          totalSize += buffers[i].byteLength;
+        }
 
-          let retries = 0;
-          while (totalSize > 0) {
-            const { bytesWritten } = await writev(fd, buffers, position >= 0 ? position : null);
+        let retries = 0;
+        while (totalSize > 0) {
+          const { bytesWritten } = await writev(fd, buffers, position >= 0 ? position : null);
 
-            signal?.throwIfAborted();
+          signal?.throwIfAborted();
 
-            if (bytesWritten === 0) {
-              // Retry the writev as-is on a zero-byte write (up to 5 times)
-              // instead of degrading to the concat fallback below.
-              if (++retries > 5) {
-                throw $ERR_OPERATION_FAILED("writev failed after retries");
-              }
-              continue;
+          if (bytesWritten === 0) {
+            // Retry the writev as-is on a zero-byte write (up to 5 times)
+            // instead of degrading to the concat fallback below.
+            if (++retries > 5) {
+              throw $ERR_OPERATION_FAILED("writev failed after retries");
             }
-            retries = 0;
-
-            totalBytesWritten += bytesWritten;
-            totalSize -= bytesWritten;
-            if (position >= 0) position += bytesWritten;
-
-            if (totalSize > 0) {
-              // Partial write - concatenate remaining and use writeAll.
-              const remaining = Buffer.concat(buffers);
-              const wrote = bytesWritten;
-              await writeAll(remaining, wrote, remaining.length - wrote, position, signal);
-              return;
-            }
+            continue;
           }
-        } catch (err) {
-          // See writeAll: the optimistic cursor/limit accounting is invalid
-          // after a failure, so subsequent writes must reject.
-          if (!closed && !error) error = err;
-          throw err;
-        } finally {
-          if (--asyncPending === 0) {
-            runDeferredTeardown();
+          retries = 0;
+
+          totalBytesWritten += bytesWritten;
+          totalSize -= bytesWritten;
+          if (position >= 0) position += bytesWritten;
+
+          if (totalSize > 0) {
+            // Partial write - concatenate remaining and use writeAll.
+            const remaining = Buffer.concat(buffers);
+            const wrote = bytesWritten;
+            await writeAll(remaining, wrote, remaining.length - wrote, position, signal);
+            return;
           }
         }
+      }
+
+      function releaseAfterFailure() {
+        if (!errored || asyncPending !== 0 || released) return;
+        released = true;
+        handle[kLocked] = false;
+        releaseRef();
+        if (autoClose) {
+          handle[kCloseSync]();
+        }
+      }
+
+      function finishEnd() {
+        if (!closing || errored || asyncPending !== 0 || endingCleanup) return;
+        endingCleanup = true;
+        cleanup().$then(
+          () => {
+            endingCleanup = false;
+            if (errored) return;
+            closing = false;
+            closed = true;
+            pendingEnd!.resolve(totalBytesWritten);
+            pendingEnd = null;
+          },
+          error => {
+            endingCleanup = false;
+            if (errored) return;
+            closing = false;
+            closed = true;
+            pendingEnd!.reject(error);
+            pendingEnd = null;
+          },
+        );
+      }
+
+      function ignoreWriteQueueResult() {}
+
+      // Run `start` once every previously queued write has settled.
+      function enqueueWrite(start, signal) {
+        const operation = writeQueue.$then(() => {
+          // A failed writer must not touch the file again, and a write whose
+          // signal aborted while it was queued must not be started.
+          if (errored) throw error;
+          signal?.throwIfAborted();
+          return start();
+        });
+        writeQueue = operation.$then(ignoreWriteQueueResult, ignoreWriteQueueResult);
+        return operation;
+      }
+
+      function trackOperation(operation) {
+        const { promise, resolve, reject } = Promise.withResolvers();
+        const pending = { __proto__: null, reject };
+        pendingWrites.add(pending);
+        asyncPending++;
+        operation.$then(
+          value => {
+            const active = pendingWrites.delete(pending);
+            asyncPending--;
+            releaseAfterFailure();
+            if (active) resolve(value);
+            finishEnd();
+          },
+          error => {
+            const active = pendingWrites.delete(pending);
+            asyncPending--;
+            releaseAfterFailure();
+            if (active) reject(error);
+            finishEnd();
+          },
+        );
+        return promise;
       }
 
       // Synchronous write with retry. Throws on I/O error.
@@ -1320,85 +1366,47 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         }
       }
 
-      function returnTotalBytesWritten() {
-        return totalBytesWritten;
-      }
-
       async function cleanup() {
-        if (closed) return;
-        closed = true;
+        if (released) return;
+        released = true;
         handle[kLocked] = false;
-        if (asyncPending) {
-          const { promise, resolve, reject } = Promise.withResolvers();
-          deferredTeardown = function deferredCleanupTeardown() {
-            releaseRef();
-            if (autoClose) {
-              handle.close().$then(resolve, reject);
-            } else {
-              resolve(undefined);
-            }
-          };
-          return promise;
-        }
         releaseRef();
         if (autoClose) {
           await handle.close();
         }
       }
 
+      function refuseWrite(signal: AbortSignal | undefined) {
+        if (errored) return Promise.$reject(error);
+        if (closed) return Promise.$reject($ERR_INVALID_STATE_TypeError("The writer is closed"));
+        if (closing) return Promise.$reject($ERR_INVALID_STATE_TypeError("The writer is closing"));
+        if (handle[kFd] === -1) return Promise.$reject($ERR_INVALID_STATE("The FileHandle is closed"));
+        if (signal?.aborted) return Promise.$reject(signal.reason);
+      }
+
       return {
         __proto__: null,
         write(chunk, options = kEmptyObject) {
-          if (error) {
-            return Promise.$reject(error);
+          chunk = toWriterUint8Array(chunk);
+          const signal = getWriterSignal(options);
+          const refusal = refuseWrite(signal);
+          if (refusal) return refusal;
+          const length = chunk.byteLength;
+          if (bytesRemaining >= 0 && length > bytesRemaining) {
+            return Promise.$reject($ERR_OUT_OF_RANGE("write", `<= ${bytesRemaining} bytes`, length));
           }
-          if (closed) {
-            return Promise.$reject($ERR_INVALID_STATE_TypeError("The writer is closed"));
-          }
-          if (handle[kFd] === -1) {
-            // The handle was closed before this writer took its ref.
-            return Promise.$reject($ERR_INVALID_STATE("The FileHandle is closed"));
-          }
-          validateObject(options, "options");
-          const { signal } = options;
-          if (signal !== undefined) {
-            validateAbortSignal(signal, "options.signal");
-            if (signal.aborted) {
-              return Promise.$reject(signal.reason);
-            }
-          }
-          chunk = toUint8Array(chunk);
-          let chunkByteLength;
-          if (bytesRemaining >= 0 && (chunkByteLength = chunk.byteLength) > bytesRemaining) {
-            return Promise.$reject($ERR_OUT_OF_RANGE("write", `<= ${bytesRemaining} bytes`, chunkByteLength));
-          }
-          if (bytesRemaining > 0) bytesRemaining -= chunkByteLength;
-          chunkByteLength ??= chunk.byteLength;
+          if (bytesRemaining > 0) bytesRemaining -= length;
           const position = pos;
-          if (pos >= 0) pos += chunkByteLength;
+          if (pos >= 0) pos += length;
           acquireRef();
-          return writeAll(chunk, 0, chunkByteLength, position, signal);
+          return trackOperation(enqueueWrite(() => writeAll(chunk, 0, length, position, signal), signal));
         },
 
         writev(chunks, options = kEmptyObject) {
-          if (error) {
-            return Promise.$reject(error);
-          }
-          if (closed) {
-            return Promise.$reject($ERR_INVALID_STATE_TypeError("The writer is closed"));
-          }
-          if (handle[kFd] === -1) {
-            return Promise.$reject($ERR_INVALID_STATE("The FileHandle is closed"));
-          }
-          validateObject(options, "options");
-          const { signal } = options;
-          if (signal !== undefined) {
-            validateAbortSignal(signal, "options.signal");
-            if (signal?.aborted) {
-              return Promise.$reject(signal.reason);
-            }
-          }
           chunks = convertChunks(chunks);
+          const signal = getWriterSignal(options);
+          const refusal = refuseWrite(signal);
+          if (refusal) return refusal;
           let totalSize = 0;
           for (let i = 0; i < chunks.length; i++) {
             totalSize += chunks[i].byteLength;
@@ -1410,13 +1418,13 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
           const position = pos;
           if (pos >= 0) pos += totalSize;
           acquireRef();
-          return writevAll(chunks, position, signal);
+          return trackOperation(enqueueWrite(() => writevAll(chunks, position, signal), signal));
         },
 
         writeSync(chunk) {
-          if (error || closed || asyncPending) return false;
+          chunk = toWriterUint8Array(chunk);
+          if (errored || closed || closing || asyncPending) return false;
           if (handle[kFd] === -1) throw $ERR_INVALID_STATE("The FileHandle is closed");
-          chunk = toUint8Array(chunk);
           const length = chunk.byteLength;
           if (length > syncWriteThreshold) return false;
           if (length === 0) return true;
@@ -1451,9 +1459,9 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         },
 
         writevSync(chunks) {
-          if (error || closed || asyncPending) return false;
-          if (handle[kFd] === -1) throw $ERR_INVALID_STATE("The FileHandle is closed");
           chunks = convertChunks(chunks);
+          if (errored || closed || closing || asyncPending) return false;
+          if (handle[kFd] === -1) throw $ERR_INVALID_STATE("The FileHandle is closed");
           let totalSize = 0;
           for (let i = 0; i < chunks.length; i++) {
             totalSize += chunks[i].byteLength;
@@ -1495,33 +1503,32 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         },
 
         end(options = kEmptyObject) {
-          if (error) {
+          const signal = getWriterSignal(options);
+          if (errored) {
             return Promise.$reject(error);
           }
           if (closed) {
             return Promise.$resolve(totalBytesWritten);
           }
           if (closing) {
-            return pendingEndPromise;
+            return pendingEnd!.promise;
           }
-          validateObject(options, "options");
-          const { signal } = options;
-          if (signal !== undefined) {
-            validateAbortSignal(signal, "options.signal");
-            if (signal.aborted) {
-              return Promise.$reject(signal.reason);
-            }
+          if (signal?.aborted) {
+            return Promise.$reject(signal.reason);
           }
           closing = true;
-          pendingEndPromise = cleanup().$then(returnTotalBytesWritten);
-          return pendingEndPromise;
+          pendingEnd = Promise.withResolvers<number>();
+          finishEnd();
+          return pendingEnd.promise;
         },
 
         endSync() {
-          if (error) return -1;
+          if (errored) return -1;
           if (closed) return totalBytesWritten;
+          if (closing) return -1;
           if (asyncPending) return -1;
           closed = true;
+          released = true;
           handle[kLocked] = false;
           releaseRef();
           if (autoClose) {
@@ -1531,29 +1538,25 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         },
 
         fail(reason?: unknown) {
-          if (closed || error) return;
-          error = reason ?? $ERR_INVALID_STATE("Failed");
+          if (closed || errored) return;
+          errored = true;
+          error = reason;
+          closing = false;
           closed = true;
-          handle[kLocked] = false;
-          function teardown() {
-            releaseRef();
-            if (autoClose) {
-              handle[kCloseSync]();
-            }
+          pendingEnd?.reject(reason);
+          pendingEnd = null;
+          for (const pending of pendingWrites) {
+            pending.reject(reason);
           }
-          if (asyncPending) {
-            // an async write is still using the fd - tear down after it lands
-            deferredTeardown = teardown;
-            return;
-          }
-          teardown();
+          pendingWrites.clear();
+          releaseAfterFailure();
         },
 
         [SymbolAsyncDispose](this: { fail(reason?: unknown): void }) {
           if (closing) {
-            return pendingEndPromise ?? Promise.$resolve();
+            return pendingEnd?.promise ?? Promise.$resolve();
           }
-          if (!closed && !error) {
+          if (!closed && !errored) {
             this.fail();
           }
           return Promise.$resolve();
@@ -1574,39 +1577,8 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       const fd = this[kFd];
       this[kFd] = -1;
       fileHandleRegistry?.unregister(this);
-      require("node:fs").closeSync(fd);
+      fs.closeSync(fd);
       this.emit("close");
-    }
-
-    [kTransfer]() {
-      if (this[kClosePromise] || this[kRefs] > 1) {
-        throw new DOMException("Cannot transfer FileHandle while in use", "DataCloneError");
-      }
-
-      const fd = this[kFd];
-      const flag = this[kFlag];
-      this[kFd] = -1;
-      fileHandleRegistry?.unregister(this);
-      return {
-        data: { fd, flag },
-        deserializeInfo: "internal/fs/promises:FileHandle",
-      };
-    }
-
-    [kTransferList]() {
-      return [];
-    }
-
-    [kDeserialize]({ fd, flag }) {
-      this[kFd] = fd;
-      this[kFlag] = flag;
-      if (fd !== -1) {
-        (fileHandleRegistry ??= new FinalizationRegistry(onFileHandleCollected)).register(
-          this,
-          { fd, path: undefined },
-          this,
-        );
-      }
     }
 
     [kRef]() {
@@ -1621,17 +1593,72 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         // in flight).
         const fd = this[kFd];
         this[kFd] = -1;
-        (fd !== -1 ? close(fd) : Promise.$resolve()).$then(this[kCloseResolve], this[kCloseReject]);
+        (fd !== -1 ? closeFileHandle(fd) : Promise.$resolve()).$then(this[kCloseResolve], this[kCloseReject]);
       }
     }
   }
-  private_symbols.FileHandle = FileHandle;
+
+  // In the class, members under the keys of another module would keep it in every compiled program that loads this one.
+  let isTransferable = false;
+  function makeTransferable() {
+    isTransferable = true;
+    const methods = {
+      [kTransfer](this: $Node.FileHandle) {
+        if (this[kClosePromise] || this[kRefs] > 1) {
+          throw new DOMException("Cannot transfer FileHandle while in use", "DataCloneError");
+        }
+
+        const fd = this[kFd];
+        const flag = this[kFlag];
+        this[kFd] = -1;
+        this[kCloseReason] = "The FileHandle has been transferred";
+        fileHandleRegistry?.unregister(this);
+        return {
+          data: { fd, flag },
+          deserializeInfo: "internal/fs/promises:FileHandle",
+          [kOwnedDescriptor]: fd,
+        };
+      },
+      [kTransferList]() {
+        return [];
+      },
+      [kDeserialize](this: $Node.FileHandle, { fd, flag }) {
+        this[kFd] = fd;
+        this[kFlag] = flag;
+        if (fd !== -1) {
+          (fileHandleRegistry ??= new FinalizationRegistry(onFileHandleCollected)).register(
+            this,
+            { fd, path: undefined },
+            this,
+          );
+        }
+      },
+    };
+    for (const key of [kTransfer, kTransferList, kDeserialize]) {
+      Object.defineProperty(FileHandle.prototype, key, {
+        __proto__: null,
+        value: methods[key],
+        writable: true,
+        configurable: true,
+      });
+    }
+    markTransferMode(FileHandle.prototype, false, true);
+  }
+  private_symbols.FileHandle = FileHandle as unknown as $Node.FileHandleConstructor;
   const fileHandles = require("internal/fs/file_handles");
   fileHandles.internals = private_symbols;
   fileHandles.whenLoaded?.(private_symbols);
 }
 
-function throwEBADFIfNecessary(fn: string, fd) {
+// An iterable that is never consumed must not keep the handle locked.
+function lockForIteration(handle, fd: number) {
+  if (handle[kFd] === -1 || handle[kFd] !== fd) throw $ERR_INVALID_STATE("The FileHandle is closed");
+  if (handle[kClosePromise]) throw $ERR_INVALID_STATE("The FileHandle is closing");
+  if (handle[kLocked]) throw $ERR_INVALID_STATE("The FileHandle is locked");
+  handle[kLocked] = true;
+}
+
+function throwEBADFIfNecessary(fn: string, fd, handle) {
   if (fd === undefined) {
     // A FileHandle method invoked with a foreign receiver (fn.call({})); node's
     // fsCall asserts on the missing internal slot before touching the fd.
@@ -1640,9 +1667,8 @@ function throwEBADFIfNecessary(fn: string, fd) {
     );
   }
   if (fd === -1) {
-    const err: any = new Error("Bad file descriptor");
+    const err: any = new Error(handle[kCloseReason] ?? "file closed");
     err.code = "EBADF";
-    err.name = "SystemError";
     err.syscall = fn;
     throw err;
   }
@@ -1692,7 +1718,7 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
   let signal: AbortSignal | null = null;
   if (typeof optionsOrEncoding === "object") {
     encoding = optionsOrEncoding?.encoding ?? (encoding || "utf8");
-    flag = optionsOrEncoding?.flag ?? (flag || "w");
+    flag = optionOf(optionsOrEncoding, "flag") || flag || "w";
     mode = optionsOrEncoding?.mode ?? (mode || 0o666);
     signal = optionsOrEncoding?.signal ?? null;
     if (signal?.aborted) {

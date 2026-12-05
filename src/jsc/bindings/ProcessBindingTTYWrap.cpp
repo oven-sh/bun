@@ -170,11 +170,6 @@ JSC_DEFINE_HOST_FUNCTION(jsTTYSetMode, (JSC::JSGlobalObject * globalObject, Call
         throwTypeError(globalObject, scope, "state must be a Uint8Array of rawModeStateSize bytes"_s);
         return {};
     }
-#if OS(WINDOWS)
-    // Some input sequences, such as bracketed paste, only arrive with ENABLE_VIRTUAL_TERMINAL_INPUT.
-    if (mode_)
-        mode_ = UV_TTY_MODE_RAW_VT;
-#endif
     int err = Bun__ttySetMode(fdToUse, mode_, state->typedVector(), 1);
     return JSValue::encode(jsNumber(err));
 }

@@ -15,22 +15,24 @@ export const URLPatternInit = b.dictionary(
   { webIDL: true, toJS: true },
 );
 
-export const URLPatternInput = b.union({ init: URLPatternInit, string: b.string.usv });
+export const URLPatternInput = b.union({ init: URLPatternInit, string: b.string.wellFormed });
+
+export const URLPatternBaseURL = b.union({ string: b.string.wellFormed, undefined: b.undefined, null: b.null });
 
 export const URLPatternOptions = b.dictionary({ ignoreCase: b.bool.loose.default(false) }, { webIDL: true });
 
-export const URLPatternComponentResult = b.dictionary({ input: b.string.local, groups: b.object });
+export const URLPatternComponentResult = b.dictionary({ groups: b.object, input: b.string.local });
 
 export const URLPatternResult = b.dictionary({
-  inputs: b.jsArray,
-  protocol: URLPatternComponentResult,
-  username: URLPatternComponentResult,
-  password: URLPatternComponentResult,
-  hostname: URLPatternComponentResult,
-  port: URLPatternComponentResult,
-  pathname: URLPatternComponentResult,
-  search: URLPatternComponentResult,
   hash: URLPatternComponentResult,
+  hostname: URLPatternComponentResult,
+  inputs: b.jsArray,
+  password: URLPatternComponentResult,
+  pathname: URLPatternComponentResult,
+  port: URLPatternComponentResult,
+  protocol: URLPatternComponentResult,
+  search: URLPatternComponentResult,
+  username: URLPatternComponentResult,
 });
 
 const RegExp = b.cell("JSC::RegExp", "JavaScriptCore/RegExp.h", "bindgen::JsRegExp<'a>");
@@ -39,7 +41,7 @@ const input = URLPatternInput.nullable;
 const options = URLPatternOptions.nullable.default({});
 const constructs = { capability: "heap", throws: true, passStructure: true, fresh: true } as const;
 const matches = {
-  args: { input, baseURL: b.string.usv.optional },
+  args: { input, baseURL: URLPatternBaseURL },
   capability: "heap",
   throws: true,
   passThis: true,
@@ -50,7 +52,7 @@ export const URLPattern = b.class({
   webIDL: true,
   construct: [
     { args: { input, options }, ...constructs },
-    { args: { input, baseURL: b.string.usv.owned, options }, ...constructs, rustName: "constructor_with_base_url" },
+    { args: { input, baseURL: URLPatternBaseURL, options }, ...constructs, rustName: "constructor_with_base_url" },
   ],
   internalFields: {
     protocolRegExp: RegExp,

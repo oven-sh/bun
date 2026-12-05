@@ -22,6 +22,9 @@ const STEPS_PER_ITEM = 32;
 function myersDiff(actual, expected) {
   const actualLength = actual.length;
   const expectedLength = expected.length;
+  if (actualLength + expectedLength > 2 ** 31 - 1) {
+    throw $ERR_OUT_OF_RANGE("myersDiff input size", "< 2^31", actualLength + expectedLength);
+  }
   let previous = new Int32Array(1);
   let previousLow = 1;
   const trace = [previous];
@@ -130,4 +133,4 @@ function diff(actual, expected) {
   return myersDiff(actual, expected);
 }
 
-export default { diff };
+export default { diff, myersDiff };

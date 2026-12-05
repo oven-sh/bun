@@ -97,6 +97,9 @@ private:
 JSC::JSValue createNodeWorkerThreadsBinding(Zig::GlobalObject* globalObject);
 JSC::JSValue createNodeWorkerConstructor(Zig::GlobalObject* globalObject);
 
+JSC::JSValue createNodeWorkerBootstrapBinding(Zig::GlobalObject*);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionPostMessage);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionTransferMessagePort);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionMoveMessagePortToVMContext);
 
 } // namespace WebCore

@@ -46,4 +46,8 @@ template<> struct JSDOMWrapperConverterTraits<AbortSignal> {
     using WrapperClass = JSAbortSignal;
 };
 
+JSC_DECLARE_HOST_FUNCTION(jsFunctionIsAbortSignal);
+// Unlike AbortController.abort(), keeps an `undefined` reason.
+JSC_DECLARE_HOST_FUNCTION(jsFunctionAbortSignalWithReason);
+
 } // namespace WebCore

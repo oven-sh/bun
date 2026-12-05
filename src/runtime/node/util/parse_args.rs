@@ -199,6 +199,9 @@ fn get_default_args(global: &JSGlobalObject) -> JsResult<ArgsSlice> {
                     || str.eq_ascii(b"--eval")
                     || str.eq_ascii(b"-p")
                     || str.eq_ascii(b"--print")
+                    || str.eq_ascii(b"-pe")
+                    || str.starts_with_ascii(b"--eval=")
+                    || str.starts_with_ascii(b"--print=")
                 {
                     return Ok(ArgsSlice {
                         array: argv,

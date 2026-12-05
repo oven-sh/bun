@@ -174,8 +174,8 @@ trim-feature websocket : WebSocket
   about "The `WebSocket` client. WebSockets in `Bun.serve()` don't need it."
   saves 0.2 0.0
 
-trim-feature udp : Udp
-  about "`Bun.udpSocket()` and `node:dgram`."
+trim-feature udp : Udp NodeDtls
+  about "`Bun.udpSocket()`, `node:dgram` and `node:dtls`."
   saves 0.0 0.0
 
 trim-feature worker : Worker WorkerConstructor

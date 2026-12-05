@@ -163,6 +163,7 @@ public:
     IsoSubspace* m_subspaceForCookieMapIterator { nullptr };
 
     IsoSubspace* m_subspaceForDOMException { nullptr };
+    IsoSubspace* m_subspaceForQuotaExceededError { nullptr };
     IsoSubspace* m_subspaceForDOMURL { nullptr };
     IsoSubspace* m_subspaceForJSSign { nullptr };
     IsoSubspace* m_subspaceForJSVerify { nullptr };
@@ -179,6 +180,8 @@ public:
     IsoSubspace* m_subspaceForJSPrivateKeyObject { nullptr };
 
     IsoSubspace* m_subspaceForJSConnectionsList { nullptr };
+    IsoSubspace* m_subspaceForJSV8Serializer { nullptr };
+    IsoSubspace* m_subspaceForJSV8Deserializer { nullptr };
 };
 } // namespace WebCore
 

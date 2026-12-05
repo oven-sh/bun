@@ -3,23 +3,28 @@
 // New Streams API - Consumers & Utilities
 //
 // bytes(), text(), arrayBuffer() - collect entire stream
+// dump() - consume entire stream, retaining nothing
 // tap(), tapSync() - observe without modifying
 // merge() - temporal combining of sources
 // ondrain() - backpressure drain utility
 
-const { validateAbortSignal, validateFunction, validateInteger, validateObject } = require("internal/validators");
+const { SafePromiseAllReturnVoid } = require("internal/primordials");
+const { validateFunction } = require("internal/validators");
 
 const { from, fromSync, isAsyncIterable, isSyncIterable } = require("internal/streams/iter/from");
 
-const { concatBytes } = require("internal/streams/iter/utils");
+const {
+  concatBytes,
+  getProtocolMethod,
+  recordChunk,
+  validateRecordedChunks,
+  yieldAbortable,
+} = require("internal/streams/iter/utils");
 
 const { drainableProtocol, toAsyncStreamable, toStreamable } = require("internal/streams/iter/types");
-// A symbol that a pattern takes out of `require(..)` is a plain `symbol` for the type checker: `x[key as Keys["key"]]` says which.
-type Keys = typeof import("internal/streams/iter/types").default;
+const { converters } = require("internal/streams/iter/webidl");
 
 const { isAnyArrayBuffer, isSharedArrayBuffer } = require("node:util/types");
-
-const SymbolAsyncIterator: typeof Symbol.asyncIterator = Symbol.asyncIterator;
 
 // =============================================================================
 // Type Guards
@@ -51,23 +56,20 @@ function isMergeOptions(value) {
 function collectSync(source, limit) {
   // Normalize source via fromSync() - accepts strings, ArrayBuffers, protocols, etc.
   const normalized = fromSync(source);
-  const chunks: Uint8Array[] = [];
+  const chunks = [];
+  const checks = [];
   let totalBytes = 0;
 
   for (const batch of normalized) {
     for (let i = 0; i < batch.length; i++) {
-      const chunk = batch[i];
-      if (limit !== undefined) {
-        totalBytes += chunk.byteLength;
-        if (totalBytes > limit) {
-          throw $ERR_OUT_OF_RANGE("totalBytes", `<= ${limit}`, totalBytes);
-        }
+      totalBytes += recordChunk(chunks, checks, batch[i]);
+      if (limit !== undefined && totalBytes > limit) {
+        throw $ERR_OUT_OF_RANGE("totalBytes", `<= ${limit}`, totalBytes);
       }
-      chunks.push(chunk);
     }
   }
 
-  return chunks;
+  return validateRecordedChunks(chunks, checks);
 }
 
 /**
@@ -82,93 +84,54 @@ async function collectAsync(source, signal: AbortSignal | undefined, limit: numb
 
   // Normalize source via from() - accepts strings, ArrayBuffers, protocols, etc.
   const normalized = from(source);
-  const chunks: Uint8Array[] = [];
+  const chunks = [];
+  const checks = [];
 
   // Fast path: no signal and no limit
   if (!signal && limit === undefined) {
     for await (const batch of normalized) {
       for (let i = 0; i < batch.length; i++) {
-        chunks.push(batch[i]);
+        recordChunk(chunks, checks, batch[i]);
       }
     }
-    return chunks;
+    return validateRecordedChunks(chunks, checks);
   }
 
   // Slow path: with signal or limit checks
   let totalBytes = 0;
+  const iterable = signal ? yieldAbortable(normalized, signal) : normalized;
 
-  for await (const batch of normalized) {
+  for await (const batch of iterable) {
     signal?.throwIfAborted();
     for (let i = 0; i < batch.length; i++) {
-      const chunk = batch[i];
-      if (limit !== undefined) {
-        totalBytes += chunk.byteLength;
-        if (totalBytes > limit) {
-          throw $ERR_OUT_OF_RANGE("totalBytes", `<= ${limit}`, totalBytes);
-        }
+      totalBytes += recordChunk(chunks, checks, batch[i]);
+      if (limit !== undefined && totalBytes > limit) {
+        throw $ERR_OUT_OF_RANGE("totalBytes", `<= ${limit}`, totalBytes);
       }
-      chunks.push(chunk);
     }
   }
 
-  return chunks;
+  return validateRecordedChunks(chunks, checks);
 }
 
 /**
  * Convert a Uint8Array to its backing ArrayBuffer, slicing if necessary.
- * Handles both ArrayBuffer and SharedArrayBuffer backing stores.
  * @param {Uint8Array} data
- * @returns {ArrayBuffer|SharedArrayBuffer}
+ * @returns {ArrayBuffer}
  */
 function toArrayBuffer(data: Uint8Array) {
   const byteOffset = data.byteOffset;
   const byteLength = data.byteLength;
   const buffer = data.buffer;
   if (isSharedArrayBuffer(buffer)) {
-    if (byteOffset === 0 && byteLength === buffer.byteLength) {
-      return buffer;
-    }
-    return buffer.slice(byteOffset, byteOffset + byteLength);
+    const copy = new Uint8Array(byteLength);
+    copy.set(data);
+    return copy.buffer;
   }
   if (byteOffset === 0 && byteLength === buffer.byteLength) {
     return buffer;
   }
   return buffer.slice(byteOffset, byteOffset + byteLength);
-}
-
-// =============================================================================
-// Shared option validation
-// =============================================================================
-
-function validateBaseConsumerOptions(options) {
-  validateObject(options, "options");
-  const limit = options.limit;
-  if (limit !== undefined) {
-    validateInteger(limit, "options.limit", 0);
-  }
-  const encoding = options.encoding;
-  if (encoding !== undefined) {
-    if (typeof encoding !== "string") {
-      throw $ERR_INVALID_ARG_TYPE("options.encoding", "string", encoding);
-    }
-    try {
-      new TextDecoder(encoding);
-    } catch {
-      throw $ERR_INVALID_ARG_VALUE_RangeError("options.encoding", encoding);
-    }
-  }
-}
-
-function validateConsumerOptions(options) {
-  validateBaseConsumerOptions(options);
-  const { signal } = options;
-  if (signal !== undefined) {
-    validateAbortSignal(signal, "options.signal");
-  }
-}
-
-function validateSyncConsumerOptions(options) {
-  validateBaseConsumerOptions(options);
 }
 
 // =============================================================================
@@ -191,7 +154,10 @@ const kNullPrototype: ConsumerOptions = { __proto__: null };
  * @returns {Uint8Array}
  */
 function bytesSync(source, options = kNullPrototype) {
-  validateSyncConsumerOptions(options);
+  options = converters.ConsumeSyncOptions(options, {
+    __proto__: null,
+    context: "options",
+  });
   return concatBytes(collectSync(source, options.limit));
 }
 
@@ -202,9 +168,17 @@ function bytesSync(source, options = kNullPrototype) {
  * @returns {string}
  */
 function textSync(source, options = kNullPrototype) {
-  validateSyncConsumerOptions(options);
+  options = converters.TextConsumeSyncOptions(options, {
+    __proto__: null,
+    context: "options",
+  });
+  try {
+    new TextDecoder(options.encoding);
+  } catch {
+    throw $ERR_INVALID_ARG_VALUE_RangeError("options.encoding", options.encoding);
+  }
   const data = concatBytes(collectSync(source, options.limit));
-  const decoder = new TextDecoder(options.encoding ?? "utf-8", {
+  const decoder = new TextDecoder(options.encoding, {
     __proto__: null,
     fatal: true,
   });
@@ -218,7 +192,10 @@ function textSync(source, options = kNullPrototype) {
  * @returns {ArrayBuffer}
  */
 function arrayBufferSync(source, options = kNullPrototype) {
-  validateSyncConsumerOptions(options);
+  options = converters.ConsumeSyncOptions(options, {
+    __proto__: null,
+    context: "options",
+  });
   return toArrayBuffer(concatBytes(collectSync(source, options.limit)));
 }
 
@@ -229,8 +206,40 @@ function arrayBufferSync(source, options = kNullPrototype) {
  * @returns {Uint8Array[]}
  */
 function arraySync(source, options = kNullPrototype) {
-  validateSyncConsumerOptions(options);
+  options = converters.ConsumeSyncOptions(options, {
+    __proto__: null,
+    context: "options",
+  });
   return collectSync(source, options.limit);
+}
+
+/**
+ * Read a sync source to completion, discarding every chunk.
+ * @param {Iterable<Uint8Array[]>} source
+ * @param {{ limit?: number }} [options]
+ * @returns {undefined}
+ */
+function dumpSync(source, options = kNullPrototype) {
+  options = converters.ConsumeSyncOptions(options, {
+    __proto__: null,
+    context: "options",
+  });
+
+  const limit = options.limit;
+  const normalized = fromSync(source);
+  let totalBytes = 0;
+
+  for (const batch of normalized) {
+    // With no limit, just iterate through the stream completely.
+    if (limit === undefined) continue;
+    // Otherwise, calculate totalBytes and track the limit.
+    for (let i = 0; i < batch.length; i++) {
+      totalBytes += batch[i].byteLength;
+      if (totalBytes > limit) {
+        throw $ERR_OUT_OF_RANGE("totalBytes", `<= ${limit}`, totalBytes);
+      }
+    }
+  }
 }
 
 // =============================================================================
@@ -244,7 +253,10 @@ function arraySync(source, options = kNullPrototype) {
  * @returns {Promise<Uint8Array>}
  */
 async function bytes(source, options = kNullPrototype) {
-  validateConsumerOptions(options);
+  options = converters.ConsumeOptions(options, {
+    __proto__: null,
+    context: "options",
+  });
   const chunks = await collectAsync(source, options.signal, options.limit);
   return concatBytes(chunks);
 }
@@ -256,10 +268,18 @@ async function bytes(source, options = kNullPrototype) {
  * @returns {Promise<string>}
  */
 async function text(source, options = kNullPrototype) {
-  validateConsumerOptions(options);
+  options = converters.TextConsumeOptions(options, {
+    __proto__: null,
+    context: "options",
+  });
+  try {
+    new TextDecoder(options.encoding);
+  } catch {
+    throw $ERR_INVALID_ARG_VALUE_RangeError("options.encoding", options.encoding);
+  }
   const chunks = await collectAsync(source, options.signal, options.limit);
   const data = concatBytes(chunks);
-  const decoder = new TextDecoder(options.encoding ?? "utf-8", {
+  const decoder = new TextDecoder(options.encoding, {
     __proto__: null,
     fatal: true,
   });
@@ -273,7 +293,10 @@ async function text(source, options = kNullPrototype) {
  * @returns {Promise<ArrayBuffer>}
  */
 async function arrayBuffer(source, options = kNullPrototype) {
-  validateConsumerOptions(options);
+  options = converters.ConsumeOptions(options, {
+    __proto__: null,
+    context: "options",
+  });
   const chunks = await collectAsync(source, options.signal, options.limit);
   return toArrayBuffer(concatBytes(chunks));
 }
@@ -285,8 +308,47 @@ async function arrayBuffer(source, options = kNullPrototype) {
  * @returns {Promise<Uint8Array[]>}
  */
 async function array(source, options = kNullPrototype) {
-  validateConsumerOptions(options);
+  options = converters.ConsumeOptions(options, {
+    __proto__: null,
+    context: "options",
+  });
   return collectAsync(source, options.signal, options.limit);
+}
+
+/**
+ * Read an async or sync source to completion, discarding every chunk.
+ * @param {AsyncIterable<Uint8Array[]>|Iterable<Uint8Array[]>} source
+ * @param {{ signal?: AbortSignal, limit?: number }} [options]
+ * @returns {Promise<undefined>}
+ */
+async function dump(source, options = kNullPrototype) {
+  options = converters.ConsumeOptions(options, {
+    __proto__: null,
+    context: "options",
+  });
+  const signal = options.signal;
+  const limit = options.limit;
+
+  signal?.throwIfAborted();
+
+  const abortableSource = signal && isAsyncIterable(source) ? yieldAbortable(source, signal) : source;
+  const normalized = from(abortableSource);
+  const iterable = signal ? yieldAbortable(normalized, signal) : normalized;
+
+  let totalBytes = 0;
+
+  for await (const batch of iterable) {
+    signal?.throwIfAborted();
+    // With no limit, just iterate through the stream completely.
+    if (limit === undefined) continue;
+    // Otherwise, calculate totalBytes and track the limit.
+    for (let i = 0; i < batch.length; i++) {
+      totalBytes += batch[i].byteLength;
+      if (totalBytes > limit) {
+        throw $ERR_OUT_OF_RANGE("totalBytes", `<= ${limit}`, totalBytes);
+      }
+    }
+  }
 }
 
 // =============================================================================
@@ -333,28 +395,28 @@ function ondrain(drainable: import("internal/streams/iter/types").Writer | null 
     return null;
   }
 
-  if (!(drainableProtocol in drainable) || typeof drainable[drainableProtocol] !== "function") {
-    return null;
-  }
-
-  return drainable[drainableProtocol as Keys["drainableProtocol"]]!();
+  const protocol = getProtocolMethod(drainable, drainableProtocol);
+  return protocol === undefined ? null : protocol.$call(drainable);
 }
 
 // =============================================================================
 // Merge Utility
 // =============================================================================
 
+const kNoMergeError = Symbol("kNoMergeError");
+
 /**
  * Merge multiple async iterables by yielding values in temporal order.
  * @param {...(AsyncIterable<Uint8Array[]>|object)} args
  * @returns {AsyncIterable<Uint8Array[]>}
  */
-interface MergeFailure {
+interface MergeReadyItem {
   __proto__?: null;
-  error: unknown;
+  kind: string;
+  iterator?: AsyncIterator<Uint8Array[]>;
+  value?: Uint8Array[];
+  reason?: unknown;
 }
-
-type MergeReadyItem = (Uint8Array[] & { error?: undefined }) | MergeFailure;
 
 function merge(...args: unknown[]) {
   let sources: unknown[];
@@ -368,25 +430,29 @@ function merge(...args: unknown[]) {
     sources = args;
   }
 
-  if (options?.signal !== undefined) {
-    validateAbortSignal(options.signal, "options.signal");
-  }
+  options = converters.MergeOptions(options, {
+    __proto__: null,
+    context: "options",
+  });
 
   // Normalize each source via from()
   const normalized = sources.map(source => from(source));
 
   return {
     __proto__: null,
-    async *[SymbolAsyncIterator]() {
-      const signal = options?.signal;
+    async *[Symbol.asyncIterator]() {
+      const { signal } = options!;
 
       signal?.throwIfAborted();
 
       if (normalized.length === 0) return;
 
       if (normalized.length === 1) {
-        for await (const batch of normalized[0]) {
-          signal?.throwIfAborted();
+        const source =
+          signal !== undefined && isAsyncIterable(sources[0])
+            ? from(yieldAbortable(sources[0], signal))
+            : yieldAbortable(normalized[0], signal);
+        for await (const batch of source) {
           yield batch;
         }
         return;
@@ -397,29 +463,54 @@ function merge(...args: unknown[]) {
       // async tick per batch. Each source has at most one pending .next()
       // at a time. Every batch from every source is preserved.
       const ready: MergeReadyItem[] = [];
+      const pendingPulls = new Set();
       let activeCount = normalized.length;
       let waitResolve: (() => void) | null = null;
+      let onAbort;
+      let stopped = false;
+
+      if (signal) {
+        onAbort = () => {
+          if (waitResolve) {
+            waitResolve();
+            waitResolve = null;
+          }
+        };
+        signal.addEventListener("abort", onAbort, {
+          __proto__: null,
+          once: true,
+        });
+      }
 
       // Called when a source's .next() settles. Pushes the result into
       // the ready queue and wakes the consumer if it's waiting.
-      const onSettled = (iterator: AsyncIterator<Uint8Array[]>, result: IteratorResult<Uint8Array[]>) => {
+      const onSettled = (iterator, result) => {
+        pendingPulls.delete(iterator);
+        if (stopped) return;
         if (result.done) {
           activeCount--;
         } else {
-          ready.push(result.value);
-          // Immediately request the next value from this source
-          // (at most one pending .next() per source)
-          iterator.next().then(
-            r => onSettled(iterator, r),
-            err => {
-              ready.push({ __proto__: null, error: err });
-              if (waitResolve) {
-                waitResolve();
-                waitResolve = null;
-              }
-            },
-          );
+          ready.push({
+            __proto__: null,
+            kind: "value",
+            iterator,
+            value: result.value,
+          });
         }
+        if (waitResolve) {
+          waitResolve();
+          waitResolve = null;
+        }
+      };
+
+      const onRejected = (iterator, reason) => {
+        pendingPulls.delete(iterator);
+        if (stopped) return;
+        ready.push({
+          __proto__: null,
+          kind: "error",
+          reason,
+        });
         if (waitResolve) {
           waitResolve();
           waitResolve = null;
@@ -429,56 +520,92 @@ function merge(...args: unknown[]) {
       // Start one .next() per source
       const iterators: AsyncIterator<Uint8Array[]>[] = [];
       for (let i = 0; i < normalized.length; i++) {
-        const iterator = normalized[i][SymbolAsyncIterator]();
+        const iterator = normalized[i][Symbol.asyncIterator]();
         iterators.push(iterator);
-        iterator.next().then(
+        pendingPulls.add(iterator);
+        iterator.next().$then(
           r => onSettled(iterator, r),
-          err => {
-            ready.push({ __proto__: null, error: err });
-            if (waitResolve) {
-              waitResolve();
-              waitResolve = null;
-            }
-          },
+          reason => onRejected(iterator, reason),
         );
       }
 
+      let primaryError: unknown = kNoMergeError;
       try {
         while (activeCount > 0 || ready.length > 0) {
           signal?.throwIfAborted();
 
           // Drain ready queue synchronously
           while (ready.length > 0) {
-            const item = ready.shift();
-            if (item?.error) {
-              throw item.error;
+            const item = ready.shift()!;
+            if (item.kind === "error") {
+              throw item.reason;
             }
-            yield item;
+            yield item.value;
+            pendingPulls.add(item.iterator);
+            item.iterator!.next().$then(
+              r => onSettled(item.iterator, r),
+              reason => onRejected(item.iterator, reason),
+            );
           }
 
           // If sources are still active, wait for the next settlement
           if (activeCount > 0) {
             await new Promise<void>(resolve => {
               waitResolve = resolve;
+              if (signal?.aborted) {
+                waitResolve = null;
+                resolve();
+              }
             });
           }
         }
+      } catch (err) {
+        primaryError = err;
       } finally {
-        // Clean up: return all iterators
-        await Promise.all(
-          iterators.map(async iterator => {
-            if (iterator.return) {
-              try {
-                await iterator.return();
-              } catch {
-                // Ignore return errors
-              }
-            }
-          }),
-        );
+        stopped = true;
+        if (onAbort !== undefined) {
+          signal!.removeEventListener("abort", onAbort);
+        }
+        // Clean up: return all iterators. Cleanup errors are not
+        // swallowed - a broken iterator.return() (e.g., failing to
+        // release a resource) should be visible to the caller.
+        await cleanupIterators(iterators, primaryError, pendingPulls);
       }
     },
   };
+}
+
+async function cleanupIterators(iterators, primaryError, pendingPulls) {
+  let cleanupError: unknown = kNoMergeError;
+  await SafePromiseAllReturnVoid(iterators, async iterator => {
+    if (iterator.return) {
+      try {
+        const result = iterator.return();
+        if (pendingPulls.has(iterator)) {
+          $pokePromiseAsHandled(result);
+        } else {
+          await result;
+        }
+      } catch (err) {
+        // Keep the first cleanup error encountered.
+        if (cleanupError === kNoMergeError) cleanupError = err;
+      }
+    }
+  });
+  if (cleanupError !== kNoMergeError) {
+    if (primaryError !== kNoMergeError) {
+      // Both a primary error and a cleanup error occurred.
+      // Wrap in SuppressedError so neither is lost:
+      // .error = primaryError, .suppressed = cleanupError.
+      // eslint-disable-next-line no-restricted-syntax
+      throw new SuppressedError(primaryError, cleanupError);
+    }
+    // No primary error - the cleanup error is the only error.
+    throw cleanupError;
+  }
+  if (primaryError !== kNoMergeError) {
+    throw primaryError;
+  }
 }
 
 export default {
@@ -488,6 +615,8 @@ export default {
   arraySync,
   bytes,
   bytesSync,
+  dump,
+  dumpSync,
   merge,
   ondrain,
   tap,

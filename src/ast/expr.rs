@@ -2029,6 +2029,7 @@ impl Data {
                     options: el.options.deep_clone_no_detach(bump, stack_check)?,
                     import_record_index: el.import_record_index,
                     namespace_ref: el.namespace_ref,
+                    phase_source: el.phase_source,
                 });
                 Ok(Data::EImport(StoreRef::from_bump(item)))
             }

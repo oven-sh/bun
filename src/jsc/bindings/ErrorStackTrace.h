@@ -263,4 +263,26 @@ String functionName(JSC::VM& vm, JSC::CodeBlock* codeBlock);
 String functionName(JSC::VM& vm, JSC::JSObject* callee);
 String functionName(JSC::VM& vm, const JSC::StackFrame& frame, unsigned int* flags);
 
+// Names come from JS. Past `String::MaxLength`, `makeString` calls `CRASH()` and `tryMakeString` returns null.
+template<typename... Parts> String joinedOr(const String& fallback, const Parts&... parts)
+{
+    String joined = tryMakeString(parts...);
+    return joined.isNull() ? fallback : joined;
+}
+
+// What V8's CallSiteInfo answers. Neither allocates in the heap nor runs script.
+struct FrameNames {
+    String typeName;
+    String methodName;
+    // What is in front of the location. Empty: the location stands alone.
+    String displayName;
+    String sourceURL;
+    String evalOrigin;
+    std::optional<uint64_t> promiseIndex;
+    bool isEngineBuiltin { false };
+};
+FrameNames frameNames(JSC::VM&, const JSC::StackFrame&);
+// Frames that the same call does not have in Node.js.
+bool isLeftOutByV8(JSC::VM&, const WTF::Vector<JSC::StackFrame>&, size_t index);
+
 }

@@ -2,6 +2,8 @@ use bun_ast::Target;
 use bun_ast::import_record;
 use bun_core::ZStr;
 use bun_core::zstr;
+use core::cell::Cell;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, strum::IntoStaticStr)]
 pub enum HardcodedModule {
@@ -79,6 +81,8 @@ pub enum HardcodedModule {
     NodeReadline,
     #[strum(serialize = "node:readline/promises")]
     NodeReadlinePromises,
+    #[strum(serialize = "node:sea")]
+    NodeSea,
     #[strum(serialize = "node:sqlite")]
     NodeSqlite,
     #[strum(serialize = "node:stream")]
@@ -97,6 +101,12 @@ pub enum HardcodedModule {
     NodeStringDecoder,
     #[strum(serialize = "node:test")]
     NodeTest,
+    #[strum(serialize = "node:test/reporters")]
+    NodeTestReporters,
+    #[strum(serialize = "node:bench")]
+    NodeBench,
+    #[strum(serialize = "node:bench/reporters")]
+    NodeBenchReporters,
     #[strum(serialize = "node:timers")]
     NodeTimers,
     #[strum(serialize = "node:timers/promises")]
@@ -145,8 +155,12 @@ pub enum HardcodedModule {
     NodeInspectorPromises,
     #[strum(serialize = "node:http2")]
     NodeHttp2,
+    #[strum(serialize = "node:dtls")]
+    NodeDtls,
     #[strum(serialize = "node:quic")]
     NodeQuic,
+    #[strum(serialize = "node:vfs")]
+    NodeVfs,
     #[strum(serialize = "node:diagnostics_channel")]
     NodeDiagnosticsChannel,
     #[strum(serialize = "node:dgram")]
@@ -244,7 +258,9 @@ bun_core::comptime_string_map! {
         b"node:fs/promises" => HardcodedModule::NodeFsPromises,
         b"node:http" => HardcodedModule::NodeHttp,
         b"node:http2" => HardcodedModule::NodeHttp2,
+        b"node:dtls" => HardcodedModule::NodeDtls,
         b"node:quic" => HardcodedModule::NodeQuic,
+        b"node:vfs" => HardcodedModule::NodeVfs,
         b"node:https" => HardcodedModule::NodeHttps,
         b"node:inspector" => HardcodedModule::NodeInspector,
         b"node:inspector/promises" => HardcodedModule::NodeInspectorPromises,
@@ -252,6 +268,9 @@ bun_core::comptime_string_map! {
         b"node:net" => HardcodedModule::NodeNet,
         b"node:readline" => HardcodedModule::NodeReadline,
         b"node:test" => HardcodedModule::NodeTest,
+        b"node:test/reporters" => HardcodedModule::NodeTestReporters,
+        b"node:bench" => HardcodedModule::NodeBench,
+        b"node:bench/reporters" => HardcodedModule::NodeBenchReporters,
         b"node:os" => HardcodedModule::NodeOs,
         b"node:path" => HardcodedModule::NodePath,
         b"node:path/posix" => HardcodedModule::NodePathPosix,
@@ -262,6 +281,7 @@ bun_core::comptime_string_map! {
         b"node:querystring" => HardcodedModule::NodeQuerystring,
         b"node:readline/promises" => HardcodedModule::NodeReadlinePromises,
         b"node:repl" => HardcodedModule::NodeRepl,
+        b"node:sea" => HardcodedModule::NodeSea,
         b"node:sqlite" => HardcodedModule::NodeSqlite,
         b"node:stream" => HardcodedModule::NodeStream,
         b"node:stream/consumers" => HardcodedModule::NodeStreamConsumers,
@@ -459,9 +479,15 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
     node_entry!("node:worker_threads"),
     node_entry!("node:zlib"),
     // New Node.js builtins only resolve from the prefixed one.
+    node_entry_only_prefix!("node:sea"),
     node_entry_only_prefix!("node:sqlite"),
     node_entry_only_prefix!("node:test"),
+    node_entry_only_prefix!("node:test/reporters"),
+    node_entry_only_prefix!("node:bench"),
+    node_entry_only_prefix!("node:bench/reporters"),
+    node_entry_only_prefix!("node:dtls"),
     node_entry_only_prefix!("node:quic"),
+    node_entry_only_prefix!("node:vfs"),
     //
     node_entry!("assert"),
     node_entry!("assert/strict"),
@@ -865,43 +891,93 @@ pub fn set_expose_internals_enabled(enabled: bool) {
     EXPOSE_INTERNALS.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
-static STREAM_ITER_ENABLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// `--experimental-stream-iter` (node parity): `stream/iter` resolves as a
-/// builtin only when the flag was passed on the CLI as an exec argument.
-/// Set once during CLI parsing (`cli/Arguments.rs`), which owns the
-/// exec-arg/script-positional distinction — a raw argv scan here would also
-/// match the flag appearing after the script name, where node treats it as
-/// a script argument.
-pub fn stream_iter_enabled() -> bool {
-    STREAM_ITER_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+/// An option of Node.js that a builtin module needs.
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum Gate {
+    Bench,
+    Dtls,
+    Quic,
+    Sqlite,
+    StreamIter,
+    Vfs,
 }
 
-pub fn set_stream_iter_enabled(enabled: bool) {
-    STREAM_ITER_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+/// `builtinModulePolicies` in `lib/internal/bootstrap/realm.js`: the id, whether it needs `node:`, its option.
+pub const POLICIES: [(&str, bool, Option<Gate>); 11] = [
+    ("bench", true, Some(Gate::Bench)),
+    ("bench/reporters", true, Some(Gate::Bench)),
+    ("dtls", true, Some(Gate::Dtls)),
+    ("sea", true, None),
+    ("sqlite", true, Some(Gate::Sqlite)),
+    ("quic", true, Some(Gate::Quic)),
+    ("stream/iter", false, Some(Gate::StreamIter)),
+    ("test", true, None),
+    ("test/reporters", true, None),
+    ("vfs", true, Some(Gate::Vfs)),
+    ("zlib/iter", false, Some(Gate::StreamIter)),
+];
+
+static OPEN_GATES: AtomicU8 = AtomicU8::new(Gate::Quic.bit() | Gate::Sqlite.bit());
+
+thread_local! {
+    static OPEN_GATES_OF_WORKER: Cell<Option<u8>> = const { Cell::new(None) };
 }
 
-/// Read by C++ (`createStreamIterEnabledFlag`, NodeModuleModule.cpp) so JS
-/// builtins can consult the write-once CLI bit instead of the user-mutable
-/// `process.execArgv`.
+impl Gate {
+    const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+
+    pub const fn option(self) -> &'static str {
+        match self {
+            Self::Bench => "--experimental-bench",
+            Self::Dtls => "--experimental-dtls",
+            Self::Quic => "--experimental-quic",
+            Self::Sqlite => "--experimental-sqlite",
+            Self::StreamIter => "--experimental-stream-iter",
+            Self::Vfs => "--experimental-vfs",
+        }
+    }
+
+    pub fn is_open(self) -> bool {
+        let open = OPEN_GATES_OF_WORKER.get();
+        open.unwrap_or_else(|| OPEN_GATES.load(Ordering::Relaxed)) & self.bit() != 0
+    }
+
+    /// While the command line is parsed.
+    pub fn set_open(self, is_open: bool) {
+        match is_open {
+            true => OPEN_GATES.fetch_or(self.bit(), Ordering::Relaxed),
+            false => OPEN_GATES.fetch_and(!self.bit(), Ordering::Relaxed),
+        };
+    }
+
+    /// On the thread of a Worker that has options of its own.
+    pub fn set_for_worker(is_open: impl Fn(Self) -> bool) {
+        let gates = POLICIES.iter().filter_map(|policy| policy.2);
+        let open = gates.filter(|gate| is_open(*gate));
+        OPEN_GATES_OF_WORKER.set(Some(open.fold(0, |bits, gate| bits | gate.bit())));
+    }
+
+    /// Of the name of a builtin module.
+    pub fn of(name: &[u8]) -> Option<Self> {
+        let unprefixed = name.strip_prefix(b"node:");
+        let id = unprefixed.unwrap_or(name);
+        let (_, needs_prefix, gate) = POLICIES.iter().find(|policy| policy.0.as_bytes() == id)?;
+        gate.filter(|_| !needs_prefix || unprefixed.is_some())
+    }
+}
+
+/// `BuiltinGate` in isBuiltinModule.h
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__streamIterEnabled() -> bool {
-    stream_iter_enabled()
+extern "C" fn Bun__isBuiltinGateOpen(gate: Gate) -> bool {
+    gate.is_open()
 }
 
-/// True when `name` is a stream/iter specifier that must stay invisible
-/// because `--experimental-stream-iter` was not passed.
-fn stream_iter_alias_gated(name: &[u8]) -> bool {
-    is_stream_iter_alias(name) && !stream_iter_enabled()
-}
-
-/// A stream/iter specifier: a builtin only with `--experimental-stream-iter`.
-fn is_stream_iter_alias(name: &[u8]) -> bool {
-    name == b"stream/iter"
-        || name == b"node:stream/iter"
-        || name == b"zlib/iter"
-        || name == b"node:zlib/iter"
+/// The ids of the modules of Node.js, without `node:`.
+pub fn node_builtin_ids() -> impl Iterator<Item = &'static [u8]> {
+    (NODE_ALIASES.iter().copied().flatten()).filter_map(|(name, _)| name.strip_prefix(b"node:"))
 }
 
 fn build_alias_map(tables: &[&[AliasKv]]) -> bun_collections::HashMap<&'static [u8], Alias> {
@@ -942,23 +1018,17 @@ impl Alias {
     }
 
     pub fn get(name: &[u8], target: Target, cfg: Cfg) -> Option<Alias> {
-        // Without `--experimental-stream-iter` the aliases stay invisible so
-        // the bare specifier falls through to filesystem resolution
-        // ("Cannot find module") and the node:-prefixed one reports
-        // "No such built-in module", matching node.
-        if stream_iter_alias_gated(name) {
-            return None;
-        }
-        if target.is_bun() {
-            if cfg.rewrite_jest_for_tests {
-                return lookup(&BUN_TEST_ALIAS_MAP, name);
-            } else {
-                return lookup(&BUN_ALIAS_MAP, name);
+        let map = if !target.is_bun() {
+            if !target.is_node() {
+                return None;
             }
-        } else if target.is_node() {
-            return lookup(&NODE_ALIAS_MAP, name);
-        }
-        None
+            &NODE_ALIAS_MAP
+        } else if cfg.rewrite_jest_for_tests {
+            &BUN_TEST_ALIAS_MAP
+        } else {
+            &BUN_ALIAS_MAP
+        };
+        lookup(map, name).filter(|_| Gate::of(name).is_none_or(Gate::is_open))
     }
 
     /// Programs import `bun:fs` (#16883), so `bun:` + a bare Node builtin name means that builtin.
@@ -972,7 +1042,7 @@ impl Alias {
     #[inline(never)]
     fn bare_node_builtin(name: &[u8]) -> Option<&[u8]> {
         (!name.starts_with(b"node:")
-            && !is_stream_iter_alias(name)
+            && !matches!(Gate::of(name), Some(Gate::StreamIter))
             && lookup(&NODE_ALIAS_MAP, name).is_some())
         .then_some(name)
     }

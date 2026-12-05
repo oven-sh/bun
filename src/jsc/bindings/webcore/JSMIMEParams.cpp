@@ -225,96 +225,49 @@ __attribute__((minsize)) bool parseMIMEParamsString(JSGlobalObject* globalObject
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     size_t position = 0;
-    size_t length = input.length();
+    size_t length = findStartEndingWhitespace(input);
+    input = input.left(length);
+    auto skipToSemicolon = [&] {
+        position = std::min(input.find(';', position), length);
+    };
 
-    while (position < length) {
-        // Skip whitespace and the semicolon separator
+    // https://mimesniff.spec.whatwg.org/#parse-a-mime-type, step 11
+    for (; position < length; position++) {
         position += findEndBeginningWhitespace(input.substring(position));
-        if (position >= length) break; // End of string after whitespace
 
-        // Find the end of the parameter name (next ';' or '=')
-        size_t nameEnd = position;
-        while (nameEnd < length) {
-            char16_t c = input[nameEnd];
-            if (c == ';' || c == '=') break;
-            nameEnd++;
+        size_t nameStart = position;
+        while (position < length && input[position] != ';' && input[position] != '=')
+            position++;
+        StringView nameView = input.substring(nameStart, position - nameStart);
+
+        if (position < length) {
+            if (input[position] == ';')
+                continue;
+            position++;
         }
+        if (position >= length)
+            break;
 
-        StringView nameView = input.substring(position, nameEnd - position);
-        String name = nameView.convertToASCIILowercase();
-        position = nameEnd;
-
-        StringView valueView;
         String valueStr;
-
-        // Check if there's a value part (an '=' sign)
-        if (position < length && input[position] == '=') {
-            position++; // Skip '='
-
-            if (position < length && input[position] == '"') {
-                // Quoted string value
-                position++; // Skip opening quote
-                size_t valueStart = position;
-                bool escaped = false;
-                while (position < length) {
-                    char16_t c = input[position];
-                    if (escaped) {
-                        escaped = false;
-                    } else if (c == '\\') {
-                        escaped = true;
-                    } else if (c == '"') {
-                        break; // Found closing quote
-                    }
-                    position++;
-                }
-                valueView = input.substring(valueStart, position - valueStart);
-                valueStr = removeBackslashes(valueView);
-
-                if (position < length && input[position] == '"') {
-                    position++; // Skip closing quote
-                } else {
-                    // Node.js behavior seems to allow this, just consuming until the end or next semicolon
-                    valueStr = removeBackslashes(valueView);
-                    size_t semicolonPos = input.find(';', position);
-                    position = (semicolonPos == notFound) ? length : semicolonPos;
-                }
-            } else {
-                // Token value (potentially empty)
-                size_t valueEnd = position;
-                while (valueEnd < length && input[valueEnd] != ';') {
-                    valueEnd++;
-                }
-                valueView = input.substring(position, valueEnd - position);
-                // Trim trailing whitespace
-                size_t trimmedEnd = findStartEndingWhitespace(valueView);
-                valueStr = valueView.substring(0, trimmedEnd).toString();
-                position = valueEnd;
-                if (valueStr.isEmpty()) {
-                    continue; // skip adding this parameter
-                }
-            }
+        if (input[position] == '"') {
+            size_t valueStart = ++position;
+            while (position < length && input[position] != '"')
+                position += input[position] == '\\' ? 2 : 1;
+            position = std::min(position, length);
+            valueStr = removeBackslashes(input.substring(valueStart, position - valueStart));
+            skipToSemicolon();
         } else {
-            // Parameter name without a value (e.g., ";foo;") - Node ignores these.
-            // Skip until the next semicolon or end of string.
-            size_t semicolonPos = input.find(';', position);
-            position = (semicolonPos == notFound) ? length : semicolonPos;
-            // Skip the potential ';'
-            if (position < length && input[position] == ';') position++;
-            continue; // Skip adding this parameter
+            size_t valueStart = position;
+            skipToSemicolon();
+            StringView valueView = input.substring(valueStart, position - valueStart);
+            valueStr = valueView.left(findStartEndingWhitespace(valueView)).toString();
+            if (valueStr.isEmpty())
+                continue;
         }
 
-        // Validate name and value according to HTTP token/quoted-string rules
-        int invalidNameIndex = findFirstInvalidHTTPTokenChar(name);
-        if (name.isEmpty() || invalidNameIndex != -1) {
-            // invalid name
-            continue; // skip adding this parameter
-        }
-
-        int invalidValueIndex = findFirstInvalidHTTPQuotedStringChar(valueStr);
-        if (invalidValueIndex != -1) {
-            // invalid value
-            continue; // skip adding this parameter
-        }
+        if (nameView.isEmpty() || findFirstInvalidHTTPTokenChar(nameView) != -1 || findFirstInvalidHTTPQuotedStringChar(valueStr) != -1)
+            continue;
+        String name = nameView.convertToASCIILowercase();
 
         // Add to map only if the name doesn't exist yet (first one wins)
         JSValue nameJS = jsString(vm, name);
@@ -323,11 +276,6 @@ __attribute__((minsize)) bool parseMIMEParamsString(JSGlobalObject* globalObject
         if (!has) {
             JSC__JSMap__set(map, globalObject, JSValue::encode(nameJS), JSValue::encode(jsString(vm, valueStr)));
             RETURN_IF_EXCEPTION(scope, false);
-        }
-
-        // Skip the potential trailing semicolon
-        if (position < length && input[position] == ';') {
-            position++;
         }
     }
 
@@ -409,7 +357,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMIMEParamsProtoFuncGet, (JSGlobalObject * globalObjec
 
     // 2. Get argument
     JSValue nameValue = callFrame->argument(0);
-    String name = nameValue.toWTFString(globalObject);
+    String name = nameValue.toWTFString(globalObject).convertToASCIILowercase();
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
 
     // 3. Perform operation on the map
@@ -438,7 +386,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMIMEParamsProtoFuncHas, (JSGlobalObject * globalObjec
     }
 
     JSValue nameValue = callFrame->argument(0);
-    String name = nameValue.toWTFString(globalObject);
+    String name = nameValue.toWTFString(globalObject).convertToASCIILowercase();
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
 
     JSMap* map = thisObject->jsMap();
@@ -463,7 +411,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMIMEParamsProtoFuncSet, (JSGlobalObject * globalObjec
     JSValue nameValue = callFrame->argument(0);
     JSValue valueValue = callFrame->argument(1);
 
-    String nameStr = nameValue.toWTFString(globalObject);
+    String nameStr = nameValue.toWTFString(globalObject).convertToASCIILowercase();
     RETURN_IF_EXCEPTION(scope, {});
     String valueStr = valueValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
@@ -502,7 +450,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMIMEParamsProtoFuncDelete, (JSGlobalObject * globalOb
     }
 
     JSValue nameValue = callFrame->argument(0);
-    String name = nameValue.toWTFString(globalObject);
+    String name = nameValue.toWTFString(globalObject).convertToASCIILowercase();
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
 
     JSMap* map = thisObject->jsMap();

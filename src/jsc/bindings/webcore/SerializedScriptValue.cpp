@@ -35,6 +35,7 @@
 #include "CryptoKeyAKP.h"
 #include "CryptoKeyEC.h"
 #include "CryptoKeyHMAC.h"
+#include "OpenSSLUtilities.h"
 #include "CryptoKeyOKP.h"
 #include "CryptoKeyRSA.h"
 #include "CryptoKeyRSAComponents.h"
@@ -43,8 +44,15 @@
 #include "JSDOMBinding.h"
 #include "JSDOMConvertBufferSource.h"
 #include "JSDOMException.h"
+#include "JSQuotaExceededError.h"
 #include "JSDOMGlobalObject.h"
+#include "ErrorStackTrace.h"
+#include "InternalModuleRegistry.h"
+#include "JSMessageChannel.h"
 #include "JSMessagePort.h"
+#include "streams/JSReadableStream.h"
+#include "streams/JSTransformStream.h"
+#include "streams/JSWritableStream.h"
 #include "OpenSSLUtilities.h"
 #include "ScriptExecutionContext.h"
 #include "WebCoreJSClientData.h"
@@ -69,6 +77,7 @@
 #include <JavaScriptCore/JSSetInlines.h>
 #include <JavaScriptCore/JSSetIterator.h>
 #include <JavaScriptCore/JSTypedArrays.h>
+#include <JavaScriptCore/AOTCompiledCallee.h>
 #include <JavaScriptCore/AOTHost.h>
 #include <JavaScriptCore/JSWebAssemblyMemory.h>
 #include <JavaScriptCore/JSWebAssemblyModule.h>
@@ -79,6 +88,8 @@
 #include <JavaScriptCore/PropertyNameArray.h>
 #include <JavaScriptCore/RegExp.h>
 #include <JavaScriptCore/RegExpObject.h>
+#include <JavaScriptCore/ProxyObject.h>
+#include <JavaScriptCore/SymbolObject.h>
 #include <JavaScriptCore/TypedArrayInlines.h>
 #include <JavaScriptCore/TypedArrays.h>
 #include <JavaScriptCore/WasmModule.h>
@@ -96,6 +107,7 @@
 #include "blob.h"
 #include "GeneratedBlob.h"
 #include "GeneratedBlockList.h"
+#include "GeneratedSocketAddress.h"
 #include "GeneratedHistogram.h"
 #include "JSX509Certificate.h"
 #include "ncrypto.h"
@@ -203,6 +215,10 @@ enum SerializationTag {
     Bun__KeyObjectTag = 252,
     Bun__nodenet_BlockList = 251,
     Bun__NodePerformanceHooksHistogramTag = 250,
+    Bun__JSTransferableTag = 249,
+    Bun__DOMExceptionWithStackTag = 248,
+    Bun__nodenet_SocketAddress = 247,
+    Bun__QuotaExceededErrorTag = 246,
 
     ErrorTag = 255
 };
@@ -213,6 +229,8 @@ extern "C" void Blob__onStructuredCloneSerialize(void* blob, CloneSerializer*);
 extern "C" JSC::EncodedJSValue Blob__onStructuredCloneDeserialize(JSC::JSGlobalObject*, const uint8_t** ptr, const uint8_t* end);
 extern "C" void BlockList__onStructuredCloneSerialize(void* blockList, CloneSerializer*);
 extern "C" JSC::EncodedJSValue BlockList__onStructuredCloneDeserialize(JSC::JSGlobalObject*, const uint8_t** ptr, const uint8_t* end);
+extern "C" void SocketAddress__onStructuredCloneSerialize(void* socketAddress, CloneSerializer*);
+extern "C" JSC::EncodedJSValue SocketAddress__onStructuredCloneDeserialize(JSC::JSGlobalObject*, const uint8_t** ptr, const uint8_t* end);
 extern "C" JSC::EncodedJSValue Histogram__fromStructuredClone(JSC::JSGlobalObject*, uint64_t id);
 
 enum ArrayBufferViewSubtag {
@@ -328,8 +346,9 @@ enum class CryptoKeyClassSubtag {
     Raw = 4,
     OKP = 5,
     AKP = 6,
+    HMACWithBitLength = 7,
 };
-const uint8_t cryptoKeyClassSubtagMaximumValue = 6;
+const uint8_t cryptoKeyClassSubtagMaximumValue = 7;
 
 enum class CryptoKeyAsymmetricTypeSubtag {
     Public = 0,
@@ -497,6 +516,7 @@ static constexpr unsigned StringDataIs8BitFlag = 0x80000000;
  *    | WasmMemoryTag <value:uint32_t>
  *    | RTCDataChannelTransferTag <identifier:uint32_t>
  *    | DOMExceptionTag <message:String> <name:String>
+ *    | Bun__DOMExceptionWithStackTag <message:String> <name:String> <stack:String>
  *    | WebCodecsEncodedVideoChunkTag <identifier:uint32_t>
  *
  * Inside certificate, data is serialized in this format as per spec:
@@ -644,6 +664,151 @@ static bool tryMaterializeAsFinalObject(JSC::VM& vm, JSC::JSObject* object)
 #endif
 }
 
+enum JSTransferMode : int32_t {
+    Transferable = 1 << 0,
+    Cloneable = 1 << 1,
+};
+
+static constexpr auto unsupportedTypeMessage = "Cannot clone object of unsupported type."_s;
+static constexpr auto transferNeededMessage = "Object that needs transfer was found in message but not listed in transferList"_s;
+
+// The modules that implement the protocol are not exposed to native code in an executable that is compiled ahead of time.
+static std::optional<int32_t> jsTransferMode(JSGlobalObject& lexicalGlobalObject, JSObject& object)
+{
+    auto& vm = lexicalGlobalObject.vm();
+    if (vm.hasCompiledCode())
+        return std::nullopt;
+    if (object.type() != FinalObjectType) {
+        if (object.inherits<JSReadableStream>() || object.inherits<JSWritableStream>() || object.classInfo() == JSTransformStream::info())
+            return JSTransferMode::Transferable;
+    }
+    if (!defaultGlobalObject(&lexicalGlobalObject)->hasJSTransferables)
+        return std::nullopt;
+    // A class is marked through its prototype.
+    for (JSObject* link = &object; link && link != lexicalGlobalObject.objectPrototype() && link->type() != ProxyObjectType; link = link->getPrototypeDirect().getObject()) {
+        if (!link->structure()->hasNonEnumerableProperties())
+            continue;
+        if (JSValue mode = link->getDirect(vm, builtinNames(vm).transferModePrivateName()); mode && mode.isInt32())
+            return mode.asInt32();
+    }
+    return std::nullopt;
+}
+
+bool isJSTransferable(JSGlobalObject& lexicalGlobalObject, JSObject& object)
+{
+    return jsTransferMode(lexicalGlobalObject, object) == JSTransferMode::Transferable;
+}
+
+void markTransferMode(JSGlobalObject& lexicalGlobalObject, JSObject& object, JSValue mode)
+{
+    auto& vm = lexicalGlobalObject.vm();
+    if (object.type() == WebAssemblyGCObjectType)
+        return;
+    defaultGlobalObject(&lexicalGlobalObject)->hasJSTransferables = true;
+    object.putDirect(vm, builtinNames(vm).transferModePrivateName(), mode, PropertyAttribute::DontEnum | 0);
+}
+
+JSMessagePort* toJSMessagePort(VM& vm, JSObject& object)
+{
+    if (auto* port = dynamicDowncast<JSMessagePort>(&object))
+        return port;
+    if (object.type() != FinalObjectType || !object.structure()->hasNonEnumerableProperties())
+        return nullptr;
+    JSValue port = object.getDirect(vm, builtinNames(vm).transferModePrivateName());
+    return port ? dynamicDowncast<JSMessagePort>(port) : nullptr;
+}
+
+static JSValue callTransferHook(JSGlobalObject& lexicalGlobalObject, ASCIILiteral name, JSValue first, JSValue second = jsUndefined())
+{
+    auto* globalObject = defaultGlobalObject(&lexicalGlobalObject);
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue hooks = Bun::DeclaredModuleLoad::requireNamedAtRunTime(globalObject, Bun::InternalModuleRegistry::InternalWorkerTransferHooks, Bun::ErrorCode::MODULE_NOT_FOUND);
+    RETURN_IF_EXCEPTION(scope, {});
+    JSValue hook = hooks.get(globalObject, Identifier::fromString(vm, name));
+    RETURN_IF_EXCEPTION(scope, {});
+    MarkedArgumentBuffer args;
+    args.append(first);
+    args.append(second);
+    RELEASE_AND_RETURN(scope, JSC::call(globalObject, hook, jsUndefined(), args, "transfer hook is not a function"_s));
+}
+
+static JSValue dataPropertyWithoutSideEffects(JSGlobalObject& globalObject, JSObject& object, PropertyName name)
+{
+    PropertySlot slot(&object, PropertySlot::InternalMethodType::VMInquiry, &globalObject.vm());
+    if (object.getPropertySlot(&globalObject, name, slot) && !slot.isTaintedByOpaqueObject() && slot.isValue())
+        return slot.getValue(&globalObject, name);
+    return jsUndefined();
+}
+
+// The message of Node.js. May throw.
+static String messageForUncloneableValue(JSGlobalObject& globalObject, JSValue value)
+{
+    auto& vm = globalObject.vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto couldNotBeCloned = [](auto... description) { return Zig::joinedOr(unsupportedTypeMessage, description..., " could not be cloned."_s); };
+
+    if (value.isSymbol())
+        return couldNotBeCloned(asSymbol(value)->tryGetDescriptiveString().value_or("Symbol()"_s));
+
+    JSObject* object = asObject(value);
+    if (object->isCallable()) {
+        while (auto* proxy = dynamicDowncast<ProxyObject>(object))
+            object = proxy->target();
+        if (auto* function = dynamicDowncast<JSFunction>(object)) {
+            auto* source = function->toString(&globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            String text = source->value(&globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            return couldNotBeCloned(text);
+        }
+#if ENABLE(AOT)
+        if (isCompiledCalleeType(object->type())) {
+            JSValue source = JSC::AOT::CompiledCallee::sourceText(&globalObject, object);
+            RETURN_IF_EXCEPTION(scope, {});
+            String text = source.toWTFString(&globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            return couldNotBeCloned(text);
+        }
+#endif
+        return couldNotBeCloned("function "_s, getCalculatedDisplayName(vm, object), "() { [native code] }"_s);
+    }
+
+    switch (object->type()) {
+    case ProxyObjectType:
+    case GlobalObjectType:
+    case GlobalProxyType:
+    case DirectArgumentsType:
+    case ScopedArgumentsType:
+    case ClonedArgumentsType:
+        return couldNotBeCloned("#<Object>"_s);
+    default:
+        break;
+    }
+
+    JSValue tagValue = dataPropertyWithoutSideEffects(globalObject, *object, vm.propertyNames->toStringTagSymbol);
+    RETURN_IF_EXCEPTION(scope, {});
+    String tag = tagValue.isString() ? tagValue.toWTFString(&globalObject) : "Object"_s;
+    RETURN_IF_EXCEPTION(scope, {});
+
+    bool isOfEngine = (object->type() != ObjectType && object->type() <= LastJSCObjectType) || object->inherits<SymbolObject>()
+        || tag.startsWith("Intl."_s) || tag.startsWith("Temporal."_s) || tag.startsWith("WebAssembly."_s) || tag == "WeakRef"_s || tag == "FinalizationRegistry"_s;
+    if (!isOfEngine)
+        return unsupportedTypeMessage;
+
+    JSValue toString = dataPropertyWithoutSideEffects(globalObject, *object, vm.propertyNames->toString);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (auto* realm = object->realmMayBeNull(); realm && toString == realm->objectProtoToStringFunction()) {
+        JSValue constructor = dataPropertyWithoutSideEffects(globalObject, *object, vm.propertyNames->constructor);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (constructor.isCallable() && constructor != realm->objectConstructor()) {
+            if (String name = getCalculatedDisplayName(vm, asObject(constructor)); !name.isEmpty())
+                return couldNotBeCloned("#<"_s, name, '>');
+        }
+    }
+    return couldNotBeCloned("[object "_s, tag, ']');
+}
+
 class CloneBase {
     WTF_FORBID_HEAP_ALLOCATION;
 
@@ -757,6 +922,7 @@ public:
         Vector<uint8_t>& out, SerializationContext context, ArrayBufferContentsArray& sharedBuffers,
         Vector<std::unique_ptr<SerializedBlockList>>& serializedBlockLists,
         Vector<SerializedHistogram>& serializedHistograms,
+        MarkedArgumentBuffer& jsTransferables, Vector<SerializedJSTransferable>& serializedJSTransferables, const auto& canStillTransfer, String& dataCloneErrorMessage,
         SerializationForStorage forStorage, SerializationForCrossProcessTransfer forTransfer)
     {
         CloneSerializer serializer(lexicalGlobalObject, messagePorts, arrayBuffers,
@@ -764,8 +930,14 @@ public:
             wasmModules,
             wasmMemoryHandles,
 #endif
-            out, context, sharedBuffers, forStorage, forTransfer);
+            out, context, sharedBuffers, jsTransferables, forStorage, forTransfer);
+        auto scope = DECLARE_THROW_SCOPE(lexicalGlobalObject->vm());
         auto code = serializer.serialize(value);
+        RETURN_IF_EXCEPTION(scope, SerializationReturnCode::ExistingExceptionError);
+        scope.release();
+        if (code == SerializationReturnCode::SuccessfullyCompleted && !jsTransferables.isEmpty()) [[unlikely]]
+            code = canStillTransfer() ? serializer.serializeJSTransferables(serializedJSTransferables) : SerializationReturnCode::ExistingExceptionError;
+        dataCloneErrorMessage = WTF::move(serializer.m_dataCloneErrorMessage);
         serializedBlockLists = WTF::move(serializer.m_serializedBlockLists);
         serializedHistograms = WTF::move(serializer.m_serializedHistograms);
         return code;
@@ -779,7 +951,7 @@ private:
         WasmModuleArray& wasmModules,
         WasmMemoryHandleArray& wasmMemoryHandles,
 #endif
-        Vector<uint8_t>& out, SerializationContext context, ArrayBufferContentsArray& sharedBuffers, SerializationForStorage forStorage, SerializationForCrossProcessTransfer forTransfer)
+        Vector<uint8_t>& out, SerializationContext context, ArrayBufferContentsArray& sharedBuffers, MarkedArgumentBuffer& jsTransferables, SerializationForStorage forStorage, SerializationForCrossProcessTransfer forTransfer)
         : CloneBase(lexicalGlobalObject)
         , m_buffer(out)
         , m_emptyIdentifier(Identifier::fromString(lexicalGlobalObject->vm(), emptyString()))
@@ -791,7 +963,11 @@ private:
 #endif
         , m_forStorage(forStorage)
         , m_forTransfer(forTransfer)
+        , m_jsTransferables(jsTransferables)
+        , m_transferredJSTransferableCount(jsTransferables.size())
     {
+        for (uint32_t i = 0; i < m_transferredJSTransferableCount; ++i)
+            m_jsTransferableIndices.add(asObject(jsTransferables.at(i)), i);
         write(CurrentVersion);
         fillTransferMap(messagePorts, m_transferredMessagePorts);
         fillTransferMap(arrayBuffers, m_transferredArrayBuffers);
@@ -802,7 +978,7 @@ private:
     {
         if (input.isEmpty())
             return;
-        JSDOMGlobalObject* globalObject = uncheckedDowncast<JSDOMGlobalObject>(m_lexicalGlobalObject);
+        JSDOMGlobalObject* globalObject = defaultGlobalObject(m_lexicalGlobalObject);
         for (size_t i = 0; i < input.size(); i++) {
             JSC::JSValue value = toJS(m_lexicalGlobalObject, globalObject, input[i].get());
             JSC::JSObject* obj = value.getObject();
@@ -812,6 +988,73 @@ private:
     }
 
     SerializationReturnCode serialize(JSValue in);
+
+    // The data of each object follows the value. It can hold more objects to clone.
+    SerializationReturnCode serializeJSTransferables(Vector<SerializedJSTransferable>& serialized)
+    {
+        auto scope = DECLARE_THROW_SCOPE(m_lexicalGlobalObject->vm());
+        for (uint32_t i = 0; i < m_jsTransferables.size(); ++i) {
+            JSValue result = callTransferHook(*m_lexicalGlobalObject, i < m_transferredJSTransferableCount ? "transfer"_s : "clone"_s, m_jsTransferables.at(i));
+            RETURN_IF_EXCEPTION(scope, SerializationReturnCode::ExistingExceptionError);
+            MarkedArgumentBuffer fields;
+            for (unsigned field = 0; field < 4; ++field) {
+                fields.append(result.get(m_lexicalGlobalObject, field));
+                RETURN_IF_EXCEPTION(scope, SerializationReturnCode::ExistingExceptionError);
+            }
+            SerializedJSTransferable entry;
+            if (fields.at(2).isAnyInt())
+                entry.descriptor = fields.at(2).asAnyInt();
+            entry.isSocket = fields.at(3).isTrue();
+            entry.deserializeInfo = fields.at(1).toWTFString(m_lexicalGlobalObject).isolatedCopy();
+            RETURN_IF_EXCEPTION(scope, SerializationReturnCode::ExistingExceptionError);
+            serialized.append(WTF::move(entry));
+            auto code = serialize(fields.at(0));
+            RETURN_IF_EXCEPTION(scope, SerializationReturnCode::ExistingExceptionError);
+            if (code != SerializationReturnCode::SuccessfullyCompleted)
+                return code;
+        }
+        return SerializationReturnCode::SuccessfullyCompleted;
+    }
+
+    SerializationReturnCode dataCloneError(const String& message)
+    {
+        m_dataCloneErrorMessage = message;
+        return SerializationReturnCode::DataCloneError;
+    }
+
+    SerializationReturnCode uncloneableValueError(JSValue value)
+    {
+        auto scope = DECLARE_THROW_SCOPE(m_lexicalGlobalObject->vm());
+        String message = messageForUncloneableValue(*m_lexicalGlobalObject, value);
+        RETURN_IF_EXCEPTION(scope, SerializationReturnCode::ExistingExceptionError);
+        return dataCloneError(message);
+    }
+
+    void dumpJSTransferable(JSObject* object, int32_t mode, SerializationReturnCode& code)
+    {
+        auto entry = m_jsTransferableIndices.find(object);
+        if (entry == m_jsTransferableIndices.end()) {
+            if (!mode || (mode & JSTransferMode::Transferable)) {
+                code = dataCloneError(mode ? transferNeededMessage : unsupportedTypeMessage);
+                return;
+            }
+            entry = m_jsTransferableIndices.add(object, m_jsTransferables.size()).iterator;
+            m_jsTransferables.appendWithCrashOnOverflow(object);
+        }
+        write(Bun__JSTransferableTag);
+        write(entry->value);
+    }
+
+    void dumpMessagePort(JSObject* port, SerializationReturnCode& code)
+    {
+        auto index = m_transferredMessagePorts.find(port);
+        if (index == m_transferredMessagePorts.end()) {
+            code = dataCloneError(transferNeededMessage);
+            return;
+        }
+        write(MessagePortReferenceTag);
+        write(index->value);
+    }
 
     bool isArray(JSValue value)
     {
@@ -1086,18 +1329,28 @@ private:
         return dumpIfTerminal(toJSArrayBuffer(*arrayBuffer), code);
     }
 
-    void dumpDOMException(JSObject* obj, SerializationReturnCode& code)
+    void dumpDOMException(JSDOMException* exception)
     {
-        if (auto* exception = JSDOMException::toWrapped(m_lexicalGlobalObject->vm(), obj)) {
-            if (!startObjectInternal(obj)) // handle duplicates
-                return;
-            write(DOMExceptionTag);
-            write(exception->message());
-            write(exception->name());
+        auto& vm = m_lexicalGlobalObject->vm();
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        if (!startObjectInternal(exception)) // handle duplicates
             return;
-        }
 
-        code = SerializationReturnCode::DataCloneError;
+        JSValue stackValue = exception->get(m_lexicalGlobalObject, vm.propertyNames->stack);
+        RETURN_IF_EXCEPTION(scope, );
+        String stack = stackValue.isString() ? stackValue.toWTFString(m_lexicalGlobalObject) : String();
+        RETURN_IF_EXCEPTION(scope, );
+
+        if (auto* quotaExceededError = dynamicDowncast<JSQuotaExceededError>(exception)) {
+            write(Bun__QuotaExceededErrorTag);
+            write(quotaExceededError->quota().value_or(PNaN));
+            write(quotaExceededError->requested().value_or(PNaN));
+        } else {
+            write(Bun__DOMExceptionWithStackTag);
+            write(exception->wrapped().name());
+        }
+        write(exception->wrapped().message());
+        writeNullableString(stack);
     }
 
     bool dumpIfTerminal(JSValue value, SerializationReturnCode& code)
@@ -1120,7 +1373,7 @@ private:
         }
 
         if (value.isSymbol()) {
-            code = SerializationReturnCode::DataCloneError;
+            code = uncloneableValueError(value);
             return true;
         }
 
@@ -1137,8 +1390,9 @@ private:
             if (!obj->inherits<JSArrayBuffer>() && !obj->inherits<JSArrayBufferView>()
                 && !(obj->inherits<JSMessagePort>() && m_transferredMessagePorts.contains(obj))
                 && obj->structure()->hasNonEnumerableProperties()
+                && !m_jsTransferableIndices.contains(obj)
                 && obj->getDirect(vm, builtinNames(vm).isUncloneablePrivateName())) {
-                code = SerializationReturnCode::DataCloneError;
+                code = dataCloneError(unsupportedTypeMessage);
                 return true;
             }
         }
@@ -1191,6 +1445,11 @@ private:
                 write(RegExpTag);
                 write(regExp->regExp()->pattern());
                 write(String(JSC::Yarr::flagsString(regExp->regExp()->flags()).span()));
+                return true;
+            }
+            if (auto* exception = dynamicDowncast<JSDOMException>(obj)) {
+                dumpDOMException(exception);
+                RETURN_IF_EXCEPTION(scope, false);
                 return true;
             }
             if (auto* errorInstance = dynamicDowncast<ErrorInstance>(obj)) {
@@ -1267,24 +1526,30 @@ private:
                 writeNullableString(stack);
                 return true;
             }
-            if (obj->inherits<JSMessagePort>()) {
-                auto index = m_transferredMessagePorts.find(obj);
-                if (index != m_transferredMessagePorts.end()) {
-                    write(MessagePortReferenceTag);
-                    write(index->value);
+            if (auto* port = toJSMessagePort(vm, *obj)) {
+                dumpMessagePort(port, code);
+                return true;
+            }
+            // In Node.js the ports are properties of the instance.
+            if (auto* channel = dynamicDowncast<JSMessageChannel>(obj)) {
+                if (!startObject(channel))
                     return true;
+                for (auto [name, port] : { std::pair { "port1"_s, &channel->wrapped().port1() }, std::pair { "port2"_s, &channel->wrapped().port2() } }) {
+                    write(Identifier::fromString(vm, name));
+                    JSValue wrapper = toJS(m_lexicalGlobalObject, channel->globalObject(), *port);
+                    RETURN_IF_EXCEPTION(scope, false);
+                    dumpMessagePort(asObject(wrapper), code);
+                    if (code != SerializationReturnCode::SuccessfullyCompleted)
+                        return true;
                 }
-                // MessagePort present in the message but not listed in the
-                // transfer list: node throws a DataCloneError with this message.
-                WebCore::propagateException(*m_lexicalGlobalObject, scope, Exception { DataCloneError, "Object that needs transfer was found in message but not listed in transferList"_s });
-                code = SerializationReturnCode::ExistingExceptionError;
+                endObject();
                 return true;
             }
             if (auto* arrayBuffer = toPossiblySharedArrayBuffer(vm, obj)) {
                 if (arrayBuffer->isDetached()) {
                     // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
                     // IsDetachedBuffer(value) => throw a "DataCloneError" DOMException (not a TypeError).
-                    code = SerializationReturnCode::DataCloneError;
+                    code = dataCloneError("An ArrayBuffer is detached and could not be cloned."_s);
                     return true;
                 }
                 auto index = m_transferredArrayBuffers.find(obj);
@@ -1361,12 +1626,13 @@ private:
                 WasmMemoryHandleArray dummyMemoryHandles;
 #endif
                 ArrayBufferContentsArray dummySharedBuffers;
+                MarkedArgumentBuffer dummyJSTransferables;
                 CloneSerializer rawKeySerializer(m_lexicalGlobalObject, dummyMessagePorts, dummyArrayBuffers,
 #if ENABLE(WEBASSEMBLY)
                     dummyModules,
                     dummyMemoryHandles,
 #endif
-                    serializedKey, SerializationContext::Default, dummySharedBuffers, m_forStorage, m_forTransfer);
+                    serializedKey, SerializationContext::Default, dummySharedBuffers, dummyJSTransferables, m_forStorage, m_forTransfer);
                 rawKeySerializer.write(key);
                 write(serializedKey);
                 return true;
@@ -1401,9 +1667,12 @@ private:
                 return true;
             }
 #endif
-            if (obj->inherits<JSDOMException>()) {
-                dumpDOMException(obj, code);
-                return true;
+
+            if (m_context == SerializationContext::WorkerPostMessage && m_forStorage == SerializationForStorage::No && m_forTransfer == SerializationForCrossProcessTransfer::No) {
+                if (auto mode = jsTransferMode(*m_lexicalGlobalObject, *obj)) [[unlikely]] {
+                    dumpJSTransferable(obj, *mode, code);
+                    return true;
+                }
             }
 
             // write bun types
@@ -1432,6 +1701,19 @@ private:
                 write(Bun__nodenet_BlockList);
                 BlockList__onStructuredCloneSerialize(blockList->wrapped(), this);
                 m_serializedBlockLists.constructAndAppend(static_cast<SerializedBlockList*>(blockList->wrapped()));
+                return true;
+            }
+
+            if (auto* socketAddress = dynamicDowncast<Bun::Bindgen::Generated::JSSocketAddress>(obj)) {
+                if (!startObjectInternal(socketAddress)) // handle duplicates
+                    return true;
+                if (m_forTransfer == SerializationForCrossProcessTransfer::Yes || m_forStorage == SerializationForStorage::Yes) {
+                    write(ObjectTag);
+                    write(TerminatorTag);
+                    return true;
+                }
+                write(Bun__nodenet_SocketAddress);
+                SocketAddress__onStructuredCloneSerialize(socketAddress->payload(), this);
                 return true;
             }
 
@@ -1801,6 +2083,10 @@ private:
         case CryptoAlgorithmIdentifier::ML_KEM_1024:
             write(CryptoAlgorithmIdentifierTag::ML_KEM_1024);
             break;
+        case CryptoAlgorithmIdentifier::TurboSHAKE128:
+        case CryptoAlgorithmIdentifier::TurboSHAKE256:
+        case CryptoAlgorithmIdentifier::KT128:
+        case CryptoAlgorithmIdentifier::KT256:
         case CryptoAlgorithmIdentifier::None: {
             RELEASE_ASSERT_NOT_REACHED();
             break;
@@ -1887,7 +2173,11 @@ private:
 
         switch (key->keyClass()) {
         case CryptoKeyClass::HMAC:
-            write(CryptoKeyClassSubtag::HMAC);
+            if (auto lengthBits = downcast<CryptoKeyHMAC>(*key).lengthBits(); lengthBits % 8) {
+                write(CryptoKeyClassSubtag::HMACWithBitLength);
+                write(static_cast<uint32_t>(lengthBits));
+            } else
+                write(CryptoKeyClassSubtag::HMAC);
             write(downcast<CryptoKeyHMAC>(*key).key());
             write(downcast<CryptoKeyHMAC>(*key).hashAlgorithmIdentifier());
             break;
@@ -1910,10 +2200,8 @@ private:
             }
             case CryptoKey::Type::Private: {
                 write(CryptoKeyAsymmetricTypeSubtag::Private);
-                // Use the standard complied method is not very efficient, but simple/reliable.
-                auto result = downcast<CryptoKeyEC>(*key).exportPkcs8();
-                ASSERT(!result.hasException());
-                write(result.releaseReturnValue());
+                // Not exportPkcs8(): the clone keeps the encoding that the key came with.
+                write(marshalEVPKey(downcast<CryptoKeyEC>(*key).platformKey(), false).value_or(Vector<uint8_t> {}));
                 break;
             }
             default:
@@ -1992,6 +2280,11 @@ private:
 #endif
     SerializationForStorage m_forStorage;
     SerializationForCrossProcessTransfer m_forTransfer;
+    // The transferred ones come first.
+    MarkedArgumentBuffer& m_jsTransferables;
+    const uint32_t m_transferredJSTransferableCount;
+    ObjectPool m_jsTransferableIndices;
+    String m_dataCloneErrorMessage;
 };
 
 extern "C" void WebCore__CloneSerializer__write(CloneSerializer* serializer, const uint8_t* data, uint32_t length)
@@ -2087,8 +2380,8 @@ SerializationReturnCode CloneSerializer::serialize(JSValue in)
             // All supported objects other than plain Object have been handled; throw
             // DataCloneError otherwise. NapiPrototype, ObjectPrototype, and process.env
             // are allowed (Node supports structuredClone(process.env) as a plain object).
-            if (inObject->classInfo() != JSFinalObject::info() && inObject->classInfo() != Zig::NapiPrototype::info() && inObject->classInfo() != JSC::ObjectPrototype::info() && !Bun::isProcessEnvClassInfo(inObject->classInfo()) && !isCompiledObject(inObject) && !tryMaterializeAsFinalObject(vm, inObject))
-                return SerializationReturnCode::DataCloneError;
+            if (inObject->classInfo() != JSFinalObject::info() && inObject->classInfo() != Zig::NapiPrototype::info() && inObject->classInfo() != JSC::ObjectPrototype::info() && !Bun::isProcessEnv(m_lexicalGlobalObject, inObject) && !isCompiledObject(inObject) && !tryMaterializeAsFinalObject(vm, inObject))
+                RELEASE_AND_RETURN(scope, uncloneableValueError(inObject));
             inputObjectStack.append(inObject);
             indexStack.append(0);
             propertyStack.append(PropertyNameArrayBuilder(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude));
@@ -2334,7 +2627,8 @@ public:
         ,
         WasmModuleArray* wasmModules, WasmMemoryHandleArray* wasmMemoryHandles
 #endif
-    )
+        ,
+        std::span<SerializedJSTransferable> jsTransferables = {}, const ArgList* portsInVMContext = nullptr)
     {
         if (!buffer.size())
             return std::make_pair(jsNull(), SerializationReturnCode::UnspecifiedError);
@@ -2346,6 +2640,9 @@ public:
         );
         if (!deserializer.isValid())
             return std::make_pair(JSValue(), SerializationReturnCode::ValidationError);
+        deserializer.m_portsInVMContext = portsInVMContext;
+        if (!jsTransferables.empty()) [[unlikely]]
+            return deserializer.deserializeWithJSTransferables(jsTransferables);
         return deserializer.deserialize();
     }
 
@@ -3120,7 +3417,7 @@ private:
         return true;
     }
 
-    bool readHMACKey(bool extractable, CryptoKeyUsageBitmap usages, RefPtr<CryptoKey>& result)
+    bool readHMACKey(uint32_t lengthBits, bool extractable, CryptoKeyUsageBitmap usages, RefPtr<CryptoKey>& result)
     {
         Vector<uint8_t> keyData;
         if (!read(keyData))
@@ -3128,7 +3425,7 @@ private:
         CryptoAlgorithmIdentifier hash;
         if (!readHashAlgorithm(hash))
             return false;
-        result = CryptoKeyHMAC::importRaw(0, hash, WTF::move(keyData), extractable, usages);
+        result = CryptoKeyHMAC::importRaw(lengthBits, hash, WTF::move(keyData), extractable, usages);
         return true;
     }
 
@@ -3408,9 +3705,15 @@ private:
         RefPtr<CryptoKey> result;
         switch (cryptoKeyClass) {
         case CryptoKeyClassSubtag::HMAC:
-            if (!readHMACKey(extractable, usages, result))
+            if (!readHMACKey(0, extractable, usages, result))
                 return false;
             break;
+        case CryptoKeyClassSubtag::HMACWithBitLength: {
+            uint32_t lengthBits;
+            if (!read(lengthBits) || !readHMACKey(lengthBits, extractable, usages, result))
+                return false;
+            break;
+        }
         case CryptoKeyClassSubtag::AES:
             if (!readAESKey(extractable, usages, result))
                 return false;
@@ -3599,6 +3902,38 @@ private:
         return wrapper;
     }
 
+    JSValue readDOMExceptionWithStack()
+    {
+        CachedStringRef name, message;
+        String stack;
+        if (!readStringData(name) || !readStringData(message) || !readNullableString(stack)) {
+            fail();
+            return JSValue();
+        }
+        auto exception = DOMException::create(message->string(), name->string());
+        JSValue wrapper = getJSValue(exception.get());
+        uncheckedDowncast<JSDOMException>(wrapper)->setStack(m_globalObject->vm(), stack);
+        addTerminalToObjectPool(wrapper);
+        return wrapper;
+    }
+
+    JSValue readQuotaExceededError()
+    {
+        double quota, requested;
+        CachedStringRef message;
+        String stack;
+        if (!read(quota) || !read(requested) || !readStringData(message) || !readNullableString(stack)) {
+            fail();
+            return JSValue();
+        }
+        auto& vm = m_globalObject->vm();
+        auto amount = [](double value) { return std::isnan(value) ? std::nullopt : std::optional(value); };
+        auto* error = JSQuotaExceededError::create(vm, getDOMStructure<JSQuotaExceededError>(vm, *uncheckedDowncast<JSDOMGlobalObject>(m_globalObject)), message->string(), amount(quota), amount(requested));
+        error->setStack(vm, stack);
+        addTerminalToObjectPool(error);
+        return error;
+    }
+
     JSValue readBigInt()
     {
         uint8_t sign = 0;
@@ -3653,10 +3988,82 @@ private:
         return bigInt;
     }
 
+    void throwContextUnavailableError()
+    {
+        auto& vm = m_lexicalGlobalObject->vm();
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        // Bun::createError() makes its errors in the realm of the thread.
+        auto* error = JSC::createError(m_lexicalGlobalObject, "A message object could not be deserialized successfully in the target vm.Context"_s);
+        error->putDirect(vm, builtinNames(vm).codePublicName(), jsNontrivialString(vm, "ERR_MESSAGE_TARGET_CONTEXT_UNAVAILABLE"_s));
+        throwException(m_lexicalGlobalObject, scope, error);
+        fail();
+    }
+
+    DeserializationResult deserializeWithJSTransferables(std::span<SerializedJSTransferable> jsTransferables)
+    {
+        auto& vm = m_lexicalGlobalObject->vm();
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        const DeserializationResult existingException { JSValue(), SerializationReturnCode::ExistingExceptionError };
+        if (m_portsInVMContext) {
+            scope.release();
+            throwContextUnavailableError();
+            return existingException;
+        }
+
+        for (auto& entry : jsTransferables) {
+            JSValue object = callTransferHook(*m_lexicalGlobalObject, "create"_s, jsString(vm, entry.deserializeInfo.isolatedCopy()));
+            RETURN_IF_EXCEPTION(scope, existingException);
+            m_jsTransferables.appendWithCrashOnOverflow(object);
+        }
+
+        auto result = deserialize();
+        RETURN_IF_EXCEPTION(scope, existingException);
+        if (result.second != SerializationReturnCode::SuccessfullyCompleted)
+            return result;
+        m_gcBuffer.appendWithCrashOnOverflow(result.first);
+
+        MarkedArgumentBuffer dataOfTransferables;
+        for (size_t i = 0; i < jsTransferables.size(); ++i) {
+            auto data = deserialize();
+            RETURN_IF_EXCEPTION(scope, existingException);
+            if (data.second != SerializationReturnCode::SuccessfullyCompleted)
+                return data;
+            dataOfTransferables.appendWithCrashOnOverflow(data.first);
+        }
+
+        for (size_t i = 0; i < jsTransferables.size(); ++i) {
+            // Nobody could close it: it ends with the message.
+            if (jsTransferables[i].descriptor >= 0 && !m_referencedJSTransferables.get(i))
+                continue;
+            jsTransferables[i].descriptor = -1;
+            callTransferHook(*m_lexicalGlobalObject, "deserialize"_s, m_jsTransferables.at(i), dataOfTransferables.at(i));
+            RETURN_IF_EXCEPTION(scope, existingException);
+        }
+        return result;
+    }
+
     JSValue readTerminal()
     {
         const uint8_t* preTagPtr = m_ptr;
         SerializationTag tag = readTag();
+        if (m_portsInVMContext) [[unlikely]] {
+            switch (tag) {
+            case CryptoKeyTag:
+            case DOMExceptionTag:
+            case Bun__DOMExceptionWithStackTag:
+            case Bun__QuotaExceededErrorTag:
+            case Bun__BlobTag:
+            case Bun__nodenet_BlockList:
+            case Bun__nodenet_SocketAddress:
+            case Bun__X509CertificateTag:
+            case Bun__KeyObjectTag:
+            case Bun__NodePerformanceHooksHistogramTag:
+                throwContextUnavailableError();
+                return JSValue();
+            default:
+                break;
+            }
+        }
         // if (!isTypeExposedToGlobalObject(*m_globalObject, tag))
         //     return JSValue();
 
@@ -3819,11 +4226,22 @@ private:
         case MessagePortReferenceTag: {
             uint32_t index;
             bool indexSuccessfullyRead = read(index);
-            if (!indexSuccessfullyRead || index >= m_messagePorts.size()) {
+            if (!indexSuccessfullyRead || index >= (m_portsInVMContext ? m_portsInVMContext->size() : m_messagePorts.size())) {
                 fail();
                 return JSValue();
             }
+            if (m_portsInVMContext) [[unlikely]]
+                return m_portsInVMContext->at(index);
             return getJSValue(m_messagePorts[index].get());
+        }
+        case Bun__JSTransferableTag: {
+            uint32_t index;
+            if (!read(index) || index >= m_jsTransferables.size()) {
+                fail();
+                return JSValue();
+            }
+            m_referencedJSTransferables.set(index);
+            return m_jsTransferables.at(index);
         }
 #if ENABLE(WEBASSEMBLY)
         case WasmModuleTag: {
@@ -3985,12 +4403,19 @@ private:
 #endif
         case DOMExceptionTag:
             return readDOMException();
+        case Bun__DOMExceptionWithStackTag:
+            return readDOMExceptionWithStack();
+        case Bun__QuotaExceededErrorTag:
+            return readQuotaExceededError();
 
         case Bun__BlobTag:
             return readBunType(Blob__onStructuredCloneDeserialize);
 
         case Bun__nodenet_BlockList:
             return readBunType(BlockList__onStructuredCloneDeserialize);
+
+        case Bun__nodenet_SocketAddress:
+            return readBunType(SocketAddress__onStructuredCloneDeserialize);
 
         case Bun__X509CertificateTag:
             return readX509Certificate();
@@ -4031,6 +4456,9 @@ private:
     std::optional<ObjectFinisher> m_objectFinisher { m_globalObject->aotInstance() ? std::make_optional<ObjectFinisher>() : std::nullopt };
 #endif
     const Vector<RefPtr<MessagePort>>& m_messagePorts;
+    const ArgList* m_portsInVMContext { nullptr };
+    MarkedArgumentBuffer m_jsTransferables;
+    BitVector m_referencedJSTransferables;
     ArrayBufferContentsArray* m_arrayBufferContents;
     Vector<RefPtr<JSC::ArrayBuffer>> m_arrayBuffers;
     Vector<String> m_blobURLs;
@@ -4446,11 +4874,11 @@ void markAsUntransferable(VM& vm, JSObject& object)
 }
 
 // Serializing runs user code (getters, Proxy traps) that can invalidate entries create() accepted; runs before anything is detached.
-static std::optional<Exception> transferListChangedDuringSerialization(VM& vm, const Vector<JSC::Strong<JSC::JSObject>>& transferList, const Vector<RefPtr<JSC::ArrayBuffer>>& arrayBuffers, const Vector<RefPtr<MessagePort>>& messagePorts)
+static std::optional<Exception> transferListChangedDuringSerialization(VM& vm, const Vector<JSC::Strong<JSC::JSObject>>& transferList, const Vector<RefPtr<JSC::ArrayBuffer>>& arrayBuffers, std::span<const RefPtr<MessagePort>> messagePorts)
 {
     for (auto& transferable : transferList) {
         if (transferable->getDirect(vm, builtinNames(vm).isUntransferablePrivateName()))
-            return Exception { DataCloneError, "Cannot transfer object marked as untransferable"_s };
+            return Exception { DataCloneError, "Cannot transfer object of unsupported type."_s };
     }
     for (auto& arrayBuffer : arrayBuffers) {
         if (arrayBuffer->isDetached())
@@ -4484,7 +4912,7 @@ static ExceptionOr<std::unique_ptr<ArrayBufferContentsArray>> transferArrayBuffe
     return contents;
 }
 
-static void maybeThrowExceptionIfSerializationFailed(JSGlobalObject& lexicalGlobalObject, SerializationReturnCode code)
+static void maybeThrowExceptionIfSerializationFailed(JSGlobalObject& lexicalGlobalObject, SerializationReturnCode code, const String& dataCloneErrorMessage = {})
 {
     auto& vm = lexicalGlobalObject.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -4499,7 +4927,7 @@ static void maybeThrowExceptionIfSerializationFailed(JSGlobalObject& lexicalGlob
         throwTypeError(&lexicalGlobalObject, scope, "Unable to deserialize data."_s);
         break;
     case SerializationReturnCode::DataCloneError:
-        throwDataCloneError(lexicalGlobalObject, scope);
+        throwException(&lexicalGlobalObject, scope, createDOMException(&lexicalGlobalObject, ExceptionCode::DataCloneError, dataCloneErrorMessage));
         break;
     case SerializationReturnCode::ExistingExceptionError:
     case SerializationReturnCode::UnspecifiedError:
@@ -4641,7 +5069,7 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
                 if (auto* jsArray = dynamicDowncast<JSArray>(object)) {
                     canUseArrayFastPath = true;
                     array = jsArray;
-                } else if (isObjectFastPathCandidate(structure)) {
+                } else if (isObjectFastPathCandidate(structure) && !jsTransferMode(lexicalGlobalObject, *object)) {
                     canUseObjectFastPath = true;
                 }
 #if ENABLE(AOT)
@@ -4735,7 +5163,7 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
                             break;
                         }
                         auto* objStructure = obj->structure();
-                        if (!isObjectFastPathCandidate(objStructure)) {
+                        if (!isObjectFastPathCandidate(objStructure) || jsTransferMode(lexicalGlobalObject, *obj)) {
 #if ENABLE(AOT)
                             if (isCompiledObject(obj)) {
                                 WTF::Vector<SimpleInMemoryPropertyTableEntry> fields;
@@ -4869,24 +5297,25 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
     }
 
     Vector<RefPtr<JSC::ArrayBuffer>> arrayBuffers;
+    MarkedArgumentBuffer jsTransferables;
     HashSet<JSC::JSObject*> uniqueTransferables;
     for (auto& transferable : transferList) {
         // markAsUntransferable marker: a DontEnum JSC private name (see markAsUncloneable).
         if (transferable->getDirect(vm, builtinNames(vm).isUntransferablePrivateName()))
-            return Exception { DataCloneError, "Cannot transfer object marked as untransferable"_s };
+            return Exception { DataCloneError, "Cannot transfer object of unsupported type."_s };
         if (!uniqueTransferables.add(transferable.get()).isNewEntry) {
             if (toPossiblySharedArrayBuffer(vm, transferable.get())) {
                 return Exception { DataCloneError, "Transfer list contains duplicate ArrayBuffer"_s };
-            } else if (JSMessagePort::toWrapped(vm, transferable.get())) {
-                return Exception { DataCloneError, "Transfer list contains duplicate MessagePort"_s };
             } else {
-                return Exception { DataCloneError, "Duplicate transferable for structured clone"_s };
+                return Exception { DataCloneError, Zig::joinedOr("Transfer list contains a duplicate"_s, "Transfer list contains duplicate "_s, JSObject::calculatedClassName(transferable.get())) };
             }
         }
 
         if (auto arrayBuffer = toPossiblySharedArrayBuffer(vm, transferable.get())) {
-            if (arrayBuffer->isDetached() || arrayBuffer->isShared())
-                return Exception { DataCloneError };
+            if (arrayBuffer->isShared())
+                return Exception { DataCloneError, "Found invalid value in transferList."_s };
+            if (arrayBuffer->isDetached())
+                return Exception { DataCloneError, "Cannot transfer object of unsupported type."_s };
             if (arrayBuffer->isWasmMemory()) {
                 throwVMTypeError(&lexicalGlobalObject, scope, errorMessageForTransfer(arrayBuffer));
                 RELEASE_AND_RETURN(scope, Exception { ExistingExceptionError });
@@ -4900,14 +5329,39 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
             arrayBuffers.append(WTF::move(arrayBuffer));
             continue;
         }
-        if (auto port = JSMessagePort::toWrapped(vm, transferable.get())) {
-            if (port->isDetached() || port->isClosing())
+        if (auto* port = toJSMessagePort(vm, *transferable.get())) {
+            if (port->wrapped().isDetached() || port->wrapped().isClosing())
                 return Exception { DataCloneError, "MessagePort in transfer list is already detached"_s };
-            messagePorts.append(WTF::move(port));
+            messagePorts.append(&port->wrapped());
+            continue;
+        }
+        if (context == SerializationContext::WorkerPostMessage && isJSTransferable(lexicalGlobalObject, *transferable.get())) {
+            jsTransferables.appendWithCrashOnOverflow(transferable.get());
             continue;
         }
 
-        return Exception { DataCloneError };
+        return Exception { DataCloneError, "Found invalid value in transferList."_s };
+    }
+
+    const size_t listedPortCount = messagePorts.size();
+    MarkedArgumentBuffer nestedPorts;
+    for (size_t i = 0; i < jsTransferables.size(); ++i) {
+        JSValue nestedList = callTransferHook(lexicalGlobalObject, "transferList"_s, jsTransferables.at(i));
+        RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+        auto* nestedArray = dynamicDowncast<JSArray>(nestedList);
+        for (unsigned j = 0; nestedArray && j < nestedArray->length(); ++j) {
+            JSObject* nested = nestedArray->get(&lexicalGlobalObject, j).getObject();
+            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+            if (!nested)
+                continue;
+            if (!uniqueTransferables.add(nested).isNewEntry)
+                return Exception { DataCloneError, "The transfer list is invalid."_s };
+            if (auto* port = toJSMessagePort(vm, *nested)) {
+                nestedPorts.appendWithCrashOnOverflow(port);
+                messagePorts.append(&port->wrapped());
+            } else if (isJSTransferable(lexicalGlobalObject, *nested))
+                jsTransferables.appendWithCrashOnOverflow(nested);
+        }
     }
 
     Vector<uint8_t> buffer;
@@ -4918,19 +5372,29 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
     std::unique_ptr<ArrayBufferContentsArray> sharedBuffers = makeUnique<ArrayBufferContentsArray>();
     Vector<std::unique_ptr<SerializedBlockList>> serializedBlockLists;
     Vector<SerializedHistogram> serializedHistograms;
+    Vector<SerializedJSTransferable> serializedJSTransferables;
+    String dataCloneErrorMessage;
+    auto canStillTransfer = [&] {
+        auto exception = transferListChangedDuringSerialization(vm, transferList, arrayBuffers, messagePorts.span().first(listedPortCount));
+        if (!exception)
+            return true;
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        propagateException(lexicalGlobalObject, scope, WTF::move(*exception));
+        return false;
+    };
     auto code = CloneSerializer::serialize(&lexicalGlobalObject, value, messagePorts, arrayBuffers,
 #if ENABLE(WEBASSEMBLY)
         wasmModules,
         wasmMemoryHandles,
 #endif
-        buffer, context, *sharedBuffers, serializedBlockLists, serializedHistograms, forStorage, forTransfer);
+        buffer, context, *sharedBuffers, serializedBlockLists, serializedHistograms, jsTransferables, serializedJSTransferables, canStillTransfer, dataCloneErrorMessage, forStorage, forTransfer);
 
     // Serialize may throw an exception. This code looks weird, but we'll rethrow it
     // in maybeThrowExceptionIfSerializationFailed (since that may also throw other
     // different errors), and then re-check if we have an exception after the call.
     // If so, we'll throw it again.
     if (scope.exception() || throwExceptions == SerializationErrorMode::Throwing) [[unlikely]]
-        maybeThrowExceptionIfSerializationFailed(lexicalGlobalObject, code);
+        maybeThrowExceptionIfSerializationFailed(lexicalGlobalObject, code, dataCloneErrorMessage);
 
     // If we rethrew an exception just now, or we failed with a status code other than success,
     // we should exit right now.
@@ -4940,7 +5404,7 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
     // Most calls have no transfer list; this keeps them at one branch.
     std::unique_ptr<ArrayBufferContentsArray> arrayBufferContentsArray;
     if (!transferList.isEmpty()) {
-        if (auto exception = transferListChangedDuringSerialization(vm, transferList, arrayBuffers, messagePorts)) [[unlikely]]
+        if (auto exception = transferListChangedDuringSerialization(vm, transferList, arrayBuffers, messagePorts.span())) [[unlikely]]
             RELEASE_AND_RETURN(scope, WTF::move(*exception));
         auto transferred = transferArrayBuffers(vm, arrayBuffers);
         if (transferred.hasException())
@@ -4957,6 +5421,7 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
         ));
     result->m_serializedBlockLists = WTF::move(serializedBlockLists);
     result->m_serializedHistograms = WTF::move(serializedHistograms);
+    result->m_jsTransferables = WTF::move(serializedJSTransferables);
     return result;
 }
 
@@ -5273,7 +5738,8 @@ NEVER_INLINE JSValue SerializedScriptValue::deserialize(JSGlobalObject& lexicalG
                                                                                ,
         m_wasmModulesArray.get(), m_wasmMemoryHandlesArray.get()
 #endif
-    );
+                                      ,
+        m_jsTransferables.mutableSpan());
     if (didFail)
         *didFail = result.second != SerializationReturnCode::SuccessfullyCompleted;
     // Whatever the deserializer itself threw (a Blob/File/native record that failed to rehydrate, OOM) is the error.
@@ -5283,6 +5749,28 @@ NEVER_INLINE JSValue SerializedScriptValue::deserialize(JSGlobalObject& lexicalG
         RETURN_IF_EXCEPTION(scope, {});
     }
 
+    return result.first ? result.first : jsNull();
+}
+
+NEVER_INLINE JSValue SerializedScriptValue::deserializeInVMContext(JSGlobalObject& context, const ArgList& ports)
+{
+    BUN_REMOVABLE_DEFINITION(StructuredClone, &SerializedScriptValue::deserializeInVMContext);
+    if (m_fastPath != FastPath::None)
+        return deserialize(context, &context, SerializationErrorMode::Throwing);
+
+    auto scope = DECLARE_THROW_SCOPE(context.vm());
+    Vector<RefPtr<MessagePort>> noPorts;
+    DeserializationResult result = CloneDeserializer::deserialize(&context, &context, noPorts,
+        m_arrayBufferContentsArray.get(), m_data, {}, {}, m_sharedBufferContentsArray.get()
+#if ENABLE(WEBASSEMBLY)
+                                                              ,
+        m_wasmModulesArray.get(), m_wasmMemoryHandlesArray.get()
+#endif
+                                      ,
+        m_jsTransferables.mutableSpan(), &ports);
+    RETURN_IF_EXCEPTION(scope, {});
+    maybeThrowExceptionIfSerializationFailed(context, result.second);
+    RETURN_IF_EXCEPTION(scope, {});
     return result.first ? result.first : jsNull();
 }
 

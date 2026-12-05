@@ -399,6 +399,13 @@ pub struct ParseOptions<'a> {
     pub unknown_long_flags_are_errors: bool,
     pub ignored_long_flags: IgnoredLongFlags,
     pub unknown_long_flags: Option<&'a mut Vec<UnknownLongFlag<'static>>>,
+    /// Flags, each in one word, that are read before the arguments of the process.
+    pub preset_args: &'static [&'static [u8]],
+    /// `preset_args` stand for the arguments of the process.
+    pub reads_only_preset_args: bool,
+    /// For a command that takes Node's flags: whether the argument after a flag that no param
+    /// names is its value. `_` in the name of a flag then also stands for `-`.
+    pub node_flag_takes_value: Option<fn(&[u8]) -> bool>,
 }
 
 /// Long flags, written without the dashes, that are skipped instead of failing the parse when
@@ -483,6 +490,11 @@ impl<Id: 'static> Args<Id> {
         self.clap.flag(name)
     }
 
+    /// `long` has no dashes in front, and need not be known.
+    pub fn clear_flag(&mut self, long: &[u8]) {
+        self.clap.clear_flag(long);
+    }
+
     pub fn option(&self, name: &'static [u8]) -> Option<&'static [u8]> {
         self.clap.option(name)
     }
@@ -518,7 +530,7 @@ pub fn parse<Id: 'static>(
     params: &'static [Param<Id>],
     opt: ParseOptions<'_>,
 ) -> crate::Result<Args<Id>> {
-    let mut iter = args::OsIterator::init();
+    let mut iter = args::OsIterator::init(opt.preset_args);
 
     let clap = parse_ex::<Id, _>(
         params,
@@ -531,6 +543,9 @@ pub fn parse<Id: 'static>(
             unknown_long_flags_are_errors: opt.unknown_long_flags_are_errors,
             ignored_long_flags: opt.ignored_long_flags,
             unknown_long_flags: opt.unknown_long_flags,
+            preset_args: &[],
+            reads_only_preset_args: false,
+            node_flag_takes_value: opt.node_flag_takes_value,
         },
     )?;
     Ok(Args { clap })
@@ -543,7 +558,10 @@ pub fn parse_with_table<Id: 'static>(
     table: &'static ConvertedTable,
     opt: ParseOptions<'_>,
 ) -> crate::Result<Args<Id>> {
-    let mut iter = args::OsIterator::init();
+    let mut iter = args::OsIterator::init(opt.preset_args);
+    if opt.reads_only_preset_args {
+        iter.remain = &[];
+    }
     let clap = ComptimeClap::<Id>::parse_with_table(
         table,
         &mut iter,
@@ -555,6 +573,9 @@ pub fn parse_with_table<Id: 'static>(
             unknown_long_flags_are_errors: opt.unknown_long_flags_are_errors,
             ignored_long_flags: opt.ignored_long_flags,
             unknown_long_flags: opt.unknown_long_flags,
+            preset_args: &[],
+            reads_only_preset_args: false,
+            node_flag_takes_value: opt.node_flag_takes_value,
         },
     )?;
     Ok(Args { clap })

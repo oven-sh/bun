@@ -121,11 +121,19 @@ void HTTPHeaderMap::set(const String& name, const String& value)
 {
     HTTPHeaderName headerName;
     if (findHTTPHeaderName(name, headerName)) {
-        set(headerName, value);
+        set(headerName, name, value);
         return;
     }
 
     setUncommonHeader(name, value);
+}
+
+void HTTPHeaderMap::set(HTTPHeaderName name, const String& spelling, const String& value)
+{
+    size_t count = m_commonHeaders.size();
+    set(name, value);
+    if (m_commonHeaders.size() != count)
+        m_commonHeaders.last().wasCapitalized = isASCIIUpper(spelling[0]);
 }
 
 void HTTPHeaderMap::setUncommonHeader(const String& name, const String& value)

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/fs.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 391a2c740c17c25977978983b86383138f13e17050b6604e60e5d49a7aad8ea1.
+// Written against that file with the SHA-256 9f7ffb18252ca8ffe6e9c54a9e6fc06818574fa62243cce914e782495cc0f20e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:fs"
@@ -12,11 +12,18 @@ type StatsType = $Node.Stats;
 type Callback<Results extends unknown[] = []> = (error: Error | null, ...results: Partial<Results>) => unknown;
 const types = require("node:util/types");
 const {
+  parseFileMode,
+  validateAbortSignal,
+  validateBuffer,
   validateFunction,
   validateInteger,
+  validateObject,
+  validateString,
   validateEncoding,
+  getValidatedFsPath,
   getValidatedPath,
   throwIfNullBytesInFileName,
+  warnOnNonPortableTemplate,
 } = require("internal/validators");
 
 const kEmptyObject = Object.freeze(Object.create(null));
@@ -30,10 +37,18 @@ const nativeExistsSync =
   IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME
     ? ($bindgen("node_fs_binding.bind.ts", "existsSync") as (path: unknown) => boolean)
     : undefined;
+const appendFileWithoutFlushSync =
+  IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME
+    ? ($bindgen("node_fs_binding.bind.ts", "appendFileSync") as (
+        path: unknown,
+        data: unknown,
+        options: unknown,
+      ) => void)
+    : fs.appendFileSync.bind(fs);
 
 const constants = $processBindingConstants.fs;
 
-const { guardCallback, kCustomPromisifyArgsSymbol } = require("internal/shared");
+const { asyncWrap, guardCallback, kCustomPromisifyArgsSymbol, optionOf } = require("internal/shared");
 
 // Captured at load: a process.nextTick that user code replaces later (fake timers) must not hold back fs callbacks.
 const nextTick = process.nextTick;
@@ -41,7 +56,8 @@ const nextTick = process.nextTick;
 // guardCallback reroutes a throw inside the user callback to the
 // uncaughtException path.
 function wrapFsCallback(callback: (...args: any[]) => unknown) {
-  return guardCallback(callback);
+  const { hooks } = asyncWrap;
+  return hooks === undefined ? guardCallback(callback) : hooks.wrapRequest("FSREQCALLBACK", callback);
 }
 
 // Validates and returns the wrapped callback.
@@ -68,9 +84,99 @@ function settleCallbackWithNull(promise: Promise<unknown>, callback: Callback) {
   );
 }
 
-function openAsBlob(path, options?) {
-  return Promise.$resolve(Bun.file(path, options));
+// The callback of a stat that `signal` cuts short. Undefined if the signal has aborted already.
+function bindSignalToCallback(signal: AbortSignal, callback: (...args: any[]) => unknown) {
+  validateAbortSignal(signal, "options.signal");
+  if (signal.aborted) {
+    nextTick(callback, $makeAbortError(undefined, { cause: signal.reason }));
+    return;
+  }
+  let aborted = false;
+  function onAbort() {
+    aborted = true;
+    callback($makeAbortError(undefined, { cause: signal.reason }));
+  }
+  signal.addEventListener("abort", onAbort, require("internal/shared").resistStopPropagation({ __proto__: null }));
+  return function (err: Error | null, result: unknown) {
+    signal.removeEventListener("abort", onAbort);
+    if (!aborted) callback(err, result);
+  };
 }
+
+// With `flush`, Node syncs through the functions that this module exports.
+// The compiler follows require() by the name that is read. To name `exports` would keep every export in the program.
+function writeFileAndFlush(path, data, options, flag: string, callback: (err: Error | null) => unknown) {
+  const signal = optionOf(options, "signal");
+  const withoutFlush = { encoding: optionOf(options, "encoding"), signal, flag, flush: false };
+  if (typeof path === "number") {
+    fs.writeFileCb(err => (err ? callback(err) : require("node:fs").fsync(path, callback)), path, data, withoutFlush);
+    return;
+  }
+  if (typeof data !== "string" && !types.isArrayBufferView(data) && !types.isAnyArrayBuffer(data)) {
+    throw $ERR_INVALID_ARG_TYPE("data", ["string", "Buffer", "TypedArray", "DataView"], data);
+  }
+  validateAbortSignal(signal, "options.signal");
+  if (signal?.aborted) {
+    nextTick(callback, $makeAbortError(undefined, { cause: signal.reason }));
+    return;
+  }
+  require("node:fs").open(path, flag, optionOf(options, "mode"), (openErr: Error | null, fd: number) => {
+    if (openErr) return callback(openErr);
+    function finish(err: Error | null) {
+      require("node:fs").close(fd, (closeErr: Error | null) =>
+        callback(require("internal/errors").aggregateTwoErrors(closeErr ?? undefined, err!) ?? null),
+      );
+    }
+    try {
+      fs.writeFileCb(err => (err ? finish(err) : require("node:fs").fsync(fd, finish)), fd, data, withoutFlush);
+    } catch (err) {
+      finish(err as Error);
+    }
+  });
+}
+
+function writeFileAndFlushSync(path, data, options, flag: string) {
+  if (typeof data !== "string" && !types.isArrayBufferView(data) && !types.isAnyArrayBuffer(data)) {
+    throw $ERR_INVALID_ARG_TYPE("data", ["string", "Buffer", "TypedArray", "DataView"], data);
+  }
+  const encoding = optionOf(options, "encoding");
+  validateEncodingOption(encoding);
+  const isUserFd = typeof path === "number";
+  const fd = isUserFd ? path : require("node:fs").openSync(path, flag, optionOf(options, "mode"));
+  try {
+    fs.writeFileSync(fd, data, { encoding, flag, flush: false });
+    require("node:fs").fsyncSync(fd);
+  } finally {
+    if (!isUserFd) require("node:fs").closeSync(fd);
+  }
+}
+
+function validateEncodingOption(encoding) {
+  if (encoding && encoding !== "buffer" && !Buffer.isEncoding(encoding)) {
+    throw $ERR_INVALID_ARG_VALUE("encoding", encoding, "is invalid encoding");
+  }
+}
+
+function validateBlobOptions(options) {
+  validateObject(options, "options");
+  let type = optionOf(options, "type");
+  if (type === undefined) type = "";
+  validateString(type, "options.type");
+  return type;
+}
+
+function openAsBlob(path, options = kEmptyObject) {
+  const type = validateBlobOptions(options);
+  return Promise.$resolve(require("internal/fs/file_blob").createBlobFromFilePath(getValidatedFsPath(path), type));
+}
+
+function openAsBlobSync(path, options = kEmptyObject) {
+  const type = validateBlobOptions(options);
+  return require("internal/fs/file_blob").createBlobFromFilePath(getValidatedFsPath(path), type);
+}
+
+const kMaxUserId = 2 ** 32 - 1;
+let showExistsDeprecation = true;
 
 interface WriteSyncErrorContext {
   errno?: number;
@@ -95,7 +201,10 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
 
     callback = ensureCallback(callback);
 
-    fs.appendFileCb(callback, path, data, options);
+    if (optionOf(options, "flush") === true) {
+      validateEncodingOption(optionOf(options, "encoding"));
+      writeFileAndFlush(path, data, options, optionOf(options, "flag") || "a", callback);
+    } else fs.appendFileCb(callback, path, data, options);
   },
   close = function close(fd: number, callback?: Callback) {
     if ($isCallable(callback)) {
@@ -122,11 +231,10 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
       callback = options;
       options = undefined;
     }
+    if (options?.recursive !== undefined)
+      throw $ERR_INVALID_ARG_VALUE("options.recursive", options.recursive, "is no longer supported");
     callback = ensureCallback(callback);
-
-    // Node 26 removed `recursive` (DEP0147), but packages still pass it. Keep it working through `rm`.
-    if (options?.recursive) settleCallback(require("node:fs/promises").rm(path, options), callback);
-    else fs.rmdirCb(callback, path, options);
+    fs.rmdirCb(callback, path, options);
   },
   copyFile = function copyFile(src, dest, mode, callback?) {
     if ($isCallable(mode)) {
@@ -153,16 +261,25 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
     fs.chownCb(callback, path, uid, gid);
   },
   chmod = function chmod(path, mode, callback) {
+    if (!$isCallable(callback)) {
+      getValidatedFsPath(path);
+      parseFileMode(mode, "mode");
+    }
     callback = ensureCallback(callback);
 
     fs.chmodCb(callback, path, mode);
   },
   fchmod = function fchmod(fd, mode, callback) {
+    if (!$isCallable(callback)) parseFileMode(mode, "mode");
     callback = ensureCallback(callback);
 
     fs.fchmodCb(callback, fd, mode);
   },
   fchown = function fchown(fd, uid, gid, callback) {
+    if (!$isCallable(callback)) {
+      validateInteger(uid, "uid", -1, kMaxUserId);
+      validateInteger(gid, "gid", -1, kMaxUserId);
+    }
     callback = ensureCallback(callback);
 
     fs.fchownCb(callback, fd, uid, gid);
@@ -173,7 +290,11 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
       options = undefined;
     }
 
-    callback = wrapFsCallback(callback);
+    callback = ensureCallback(callback);
+
+    const signal = optionOf(options, "signal");
+    if (signal !== undefined && !(callback = bindSignalToCallback(signal, callback))) return;
+
     fs.fstatCb(callback, fd, options);
   },
   fsync = function fsync(fd, callback) {
@@ -187,6 +308,7 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
       len = 0;
     }
 
+    if (!$isCallable(callback)) validateInteger(len, "len");
     callback = ensureCallback(callback);
 
     fs.ftruncateCb(callback, fd, len);
@@ -232,6 +354,7 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
 
     callback = ensureCallback(callback);
 
+    warnOnNonPortableTemplate(prefix);
     fs.mkdtempCb(callback, prefix, options);
   },
   open = function open(path, flags, mode?, callback?) {
@@ -269,8 +392,9 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
       if (argc === 4) {
         // This is fs.read(fd, buffer, options, callback)
         // validateObject(params, 'options', kValidateObjectAllowNullable);
-        if (typeof params !== "object" || $isArray(params)) {
-          throw $ERR_INVALID_ARG_TYPE("options", "object", params);
+        if (typeof offsetOrOptions !== "object" || $isArray(offsetOrOptions)) {
+          validateBuffer(buffer);
+          throw $ERR_INVALID_ARG_TYPE("options", "object", offsetOrOptions);
         }
         callback = length;
         params = offsetOrOptions;
@@ -296,10 +420,11 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
       }
       ({ offset = 0, length = buffer?.byteLength - offset, position = null } = params ?? {});
     }
-    if (!callback) {
-      throw $ERR_INVALID_ARG_TYPE("callback", "function", callback);
+    if (!$isCallable(callback)) {
+      validateInteger(fd, "fd", 0, 2 ** 31 - 1);
+      validateBuffer(buffer);
     }
-    callback = wrapFsCallback(callback);
+    callback = ensureCallback(callback);
     fs.readCb(
       (err, bytesRead) => (err ? callback!(err, 0, buffer) : callback!(null, bytesRead, buffer)),
       fd,
@@ -381,7 +506,10 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
     callback ||= options;
     callback = ensureCallback(callback);
 
-    fs.writeFileCb(callback, path, data, options);
+    if (optionOf(options, "flush") === true) {
+      validateEncodingOption(optionOf(options, "encoding"));
+      writeFileAndFlush(path, data, options, optionOf(options, "flag") || "w", callback);
+    } else fs.writeFileCb(callback, path, data, options);
   },
   readlink = function readlink(path, options, callback?) {
     if ($isCallable(options)) {
@@ -406,6 +534,12 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
 
     callback = ensureCallback(callback);
 
+    const signal = optionOf(options, "signal");
+    if (signal !== undefined) {
+      getValidatedFsPath(path);
+      if (!(callback = bindSignalToCallback(signal, callback))) return;
+    }
+
     fs.lstatCb(callback, path, options);
   },
   stat = function stat(path, options, callback?) {
@@ -416,10 +550,10 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
 
     callback = ensureCallback(callback);
 
-    const signal = options?.signal;
-    if (signal?.aborted) {
-      nextTick(callback, $makeAbortError(undefined, { cause: signal.reason }));
-      return;
+    const signal = optionOf(options, "signal");
+    if (signal !== undefined) {
+      getValidatedFsPath(path);
+      if (!(callback = bindSignalToCallback(signal, callback))) return;
     }
 
     fs.statCb(callback, path, options);
@@ -461,6 +595,7 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
       len = 0;
     }
 
+    if (!$isCallable(callback)) validateInteger(len, "len");
     callback = ensureCallback(callback);
     fs.truncateCb(callback, path, len);
   },
@@ -480,10 +615,11 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
     fs.lutimesCb(callback, path, atime, mtime);
   },
   accessSync = fs.accessSync.bind(fs),
-  appendFileSync =
-    IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME
-      ? ($bindgen("node_fs_binding.bind.ts", "appendFileSync") as never)
-      : fs.appendFileSync.bind(fs),
+  appendFileSync = function appendFileSync(path, data, options?) {
+    if (optionOf(options, "flush") === true)
+      writeFileAndFlushSync(path, data, options, optionOf(options, "flag") || "a");
+    else appendFileWithoutFlushSync(path, data, options);
+  },
   closeSync =
     IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME
       ? ($bindgen("node_fs_binding.bind.ts", "closeSync") as never)
@@ -492,11 +628,26 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
   // This behavior - never throwing -- matches Node.js behavior.
   // https://github.com/nodejs/node/blob/c82f3c9e80f0eeec4ae5b7aedd1183127abda4ad/lib/fs.js#L275C1-L295C1
   existsSync = function existsSync(_path: string) {
+    if (showExistsDeprecation && typeof _path !== "string") {
+      try {
+        getValidatedFsPath(_path);
+      } catch (err: any) {
+        if (err?.code === "ERR_INVALID_ARG_TYPE") {
+          showExistsDeprecation = false;
+          process.emitWarning(
+            "Passing invalid argument types to fs.existsSync is deprecated",
+            "DeprecationWarning",
+            "DEP0187",
+          );
+        }
+      }
+    }
     try {
       return IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME
         ? nativeExistsSync!(_path)
         : fs.existsSync.$apply(fs, arguments);
-    } catch {
+    } catch (error: any) {
+      if (!IS_COMPILED_AHEAD_OF_TIME && error?.code === "ERR_ACCESS_DENIED") throw error;
       return false;
     }
   },
@@ -511,7 +662,10 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
     IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME
       ? ($bindgen("node_fs_binding.bind.ts", "fstatSync") as never)
       : fs.fstatSync.bind(fs),
-  fsyncSync = fs.fsyncSync.bind(fs),
+  fsyncSync =
+    IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME
+      ? ($bindgen("node_fs_binding.bind.ts", "fsyncSync") as never)
+      : fs.fsyncSync.bind(fs),
   ftruncateSync = fs.ftruncateSync.bind(fs),
   futimesSync = fs.futimesSync.bind(fs),
   lchmodSync = constants.O_SYMLINK !== undefined ? fs.lchmodSync.bind(fs) : undefined, // lchmod is only available on macOS
@@ -522,21 +676,28 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
       ? ($bindgen("node_fs_binding.bind.ts", "lstatSync") as never)
       : fs.lstatSync.bind(fs),
   mkdirSync = fs.mkdirSync.bind(fs),
-  mkdtempSync = fs.mkdtempSync.bind(fs),
+  mkdtempSync = function mkdtempSync(prefix, options?) {
+    warnOnNonPortableTemplate(prefix);
+    return fs.mkdtempSync(prefix, options);
+  } as typeof fs.mkdtempSync,
   mkdtempDisposableSync = function mkdtempDisposableSync(prefix, options?) {
     const path = mkdtempSync(prefix, options);
     // Stash the full path in case of process.chdir()
-    const fullPath = require("node:path").resolve(path);
+    const fullPath = $bindgen("node_path.bind.ts", "resolveWithRealCwd")(path);
     function remove() {
       // force makes repeated removal a no-op; real failures (EACCES) still throw
       fs.rmSync(fullPath, { recursive: true, force: true });
     }
     return { path, remove, [Symbol.dispose]: remove };
   },
-  openSync = fs.openSync.bind(fs),
+  openSync =
+    IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME
+      ? ($bindgen("node_fs_binding.bind.ts", "openSync") as never)
+      : fs.openSync.bind(fs),
   readSync = function readSync(fd, buffer, offsetOrOptions?, length?, position?) {
     let offset = offsetOrOptions;
     if (arguments.length <= 3 || typeof offsetOrOptions === "object") {
+      if (!$isTypedArrayView(buffer)) validateBuffer(buffer);
       if (offsetOrOptions !== undefined) {
         // validateObject(offsetOrOptions, 'options', kValidateObjectAllowNullable);
         if (typeof offsetOrOptions !== "object" || $isArray(offsetOrOptions)) {
@@ -586,7 +747,11 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
       ? ($bindgen("node_fs_binding.bind.ts", "readFileSync") as never)
       : fs.readFileSync.bind(fs),
   fdatasyncSync = fs.fdatasyncSync.bind(fs),
-  writeFileSync = fs.writeFileSync.bind(fs),
+  writeFileSync = function writeFileSync(path, data, options?) {
+    if (optionOf(options, "flush") === true)
+      writeFileAndFlushSync(path, data, options, optionOf(options, "flag") || "w");
+    else fs.writeFileSync(path, data, options);
+  },
   readlinkSync = fs.readlinkSync.bind(fs),
   renameSync = fs.renameSync.bind(fs),
   statSync =
@@ -596,7 +761,10 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
   statfsSync = fs.statfsSync.bind(fs),
   symlinkSync = fs.symlinkSync.bind(fs),
   truncateSync = fs.truncateSync.bind(fs),
-  unlinkSync = fs.unlinkSync.bind(fs),
+  unlinkSync =
+    IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME
+      ? ($bindgen("node_fs_binding.bind.ts", "unlinkSync") as never)
+      : fs.unlinkSync.bind(fs),
   utimesSync = fs.utimesSync.bind(fs),
   lutimesSync = fs.lutimesSync.bind(fs),
   rmSync = function rmSync(path, options?) {
@@ -627,8 +795,8 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
     return fs.rmSync(path, options);
   },
   rmdirSync = function rmdirSync(path, options?) {
-    // Node 26 removed `recursive` (DEP0147), but packages still pass it. Keep it working through `rm`.
-    if (options?.recursive) return rmSync(path, options);
+    if (options?.recursive !== undefined)
+      throw $ERR_INVALID_ARG_VALUE("options.recursive", options.recursive, "is no longer supported");
     return fs.rmdirSync(path, options);
   },
   writev = function writev<T extends ArrayBufferView>(
@@ -674,7 +842,7 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
   },
   readvSync = fs.readvSync.bind(fs),
   Dirent = fs.Dirent,
-  Stats = fs.Stats,
+  Stats = require("internal/util/deprecate").deprecate(fs.Stats, "fs.Stats constructor is deprecated.", "DEP0180"),
   watch = function watch(path, options?, listener?) {
     return require("internal/fs/watch").watch(path, options, listener);
   },
@@ -708,7 +876,7 @@ exists[kCustomPromisifiedSymbol] = {
   },
 }.exists;
 function defineCustomPromisifyArgs(target, args) {
-  Object.defineProperty(target, kCustomPromisifyArgsSymbol, { value: args, enumerable: false });
+  Object.defineProperty(target, kCustomPromisifyArgsSymbol, { __proto__: null, value: args, enumerable: false });
 }
 defineCustomPromisifyArgs(read, ["bytesRead", "buffer"]);
 defineCustomPromisifyArgs(readv, ["bytesRead", "buffers"]);
@@ -735,6 +903,10 @@ function createWriteStream(path, options?) {
 const splitRootWindowsRe = /^(?:[a-zA-Z]:|[\\/]{2}[^\\/]+[\\/][^\\/]+)?[\\/]*/;
 function splitRootWindows(str: string) {
   return splitRootWindowsRe.exec(str)![0];
+}
+const namespacedDriveRootRe = /^\\\\\?\\([a-zA-Z]:\\)$/;
+function getRealpathRootLstatPath(path: string) {
+  return namespacedDriveRootRe.exec(path)?.[1] ?? path;
 }
 function nextPartWindows(p: string, i: number) {
   for (; i < p.length; ++i) {
@@ -807,7 +979,7 @@ const realpathSync: RealpathSync =
         pos = current.length;
 
         // On windows, check that the root exists. On unix there is no need.
-        let lastStat: StatsType = lstatSync(base, { throwIfNoEntry: true });
+        let lastStat: StatsType = lstatSync(getRealpathRootLstatPath(base), { throwIfNoEntry: true });
         if (lastStat === undefined) return;
         knownHard.$add(base);
 
@@ -840,7 +1012,7 @@ const realpathSync: RealpathSync =
           }
 
           let resolvedLink: string;
-          lastStat = fs.lstatSync(base, { throwIfNoEntry: true });
+          lastStat = lstatSync(base, { throwIfNoEntry: true });
           if (lastStat === undefined) return;
 
           if (!lastStat.isSymbolicLink()) {
@@ -861,7 +1033,7 @@ const realpathSync: RealpathSync =
 
           // On windows, check that the root exists. On unix there is no need.
           if (!knownHard.$has(base)) {
-            lastStat = fs.lstatSync(base, { throwIfNoEntry: true });
+            lastStat = lstatSync(getRealpathRootLstatPath(base), { throwIfNoEntry: true });
             if (lastStat === undefined) return;
             knownHard.$add(base);
           }
@@ -927,7 +1099,7 @@ const realpath: Realpath =
 
         // On windows, check that the root exists. On unix there is no need.
         if (!knownHard.has(base)) {
-          lstat(base, (err, s) => {
+          lstat(getRealpathRootLstatPath(base), (err, s) => {
             lastStat = s;
             if (err) return callback(err);
             knownHard.add(base);
@@ -1007,7 +1179,7 @@ const realpath: Realpath =
 
           // On windows, check that the root exists. On unix there is no need.
           if (!knownHard.has(base)) {
-            lstat(base, err => {
+            lstat(getRealpathRootLstatPath(base), err => {
               if (err) return callback(err);
               knownHard.add(base);
               LOOP();
@@ -1034,7 +1206,6 @@ realpathSync.native = fs.realpathNativeSync.bind(fs);
 // using filter and other options uses a lazily loaded js fallback ported from node.js
 function cpSync(src, dest, options?) {
   const { cpSyncFn, validateCpOptions, tryNativeFastPathSync } = require("internal/fs/cp-sync");
-  const { getValidatedFsPath } = require("internal/validators");
   options = validateCpOptions(options);
   src = getValidatedFsPath(src, "src");
   dest = getValidatedFsPath(dest, "dest");
@@ -1061,7 +1232,6 @@ function cp(src, dest, options, callback) {
 
   // node's callback form throws synchronously on invalid options/paths
   const { validateCpOptions } = require("internal/fs/cp-sync");
-  const { getValidatedFsPath } = require("internal/validators");
   options = validateCpOptions(options);
   src = getValidatedFsPath(src, "src");
   dest = getValidatedFsPath(dest, "dest");
@@ -1333,11 +1503,13 @@ function globSync(pattern: string | string[], options?) {
   return Array.from(require("internal/fs/glob").globSync(pattern, options ?? kEmptyObject));
 }
 
+const ReflectDefineProperty = Reflect.defineProperty;
+
 // The stream classes are accessors on `exports` so that loading node:fs does not load node:stream. The first read, or
 // an assignment, replaces the accessor with a data property. Once user code has sealed or frozen `exports` the accessor
 // is not configurable: Reflect.defineProperty returns false instead of throwing and the accessor stays in place.
 function materializeStream<T>(name: string, value: T): T {
-  Reflect.defineProperty(exports, name, { value, writable: true, configurable: true });
+  ReflectDefineProperty(exports, name, { __proto__: null, value, writable: true, configurable: true });
   return value;
 }
 
@@ -1434,6 +1606,7 @@ var exports = {
   writevSync,
   _toUnixTimestamp,
   openAsBlob,
+  openAsBlobSync,
   // Dir
   Dirent,
   opendir,
@@ -1484,6 +1657,7 @@ export default exports;
 // Preserve the names
 function setName(fn, value) {
   Object.$defineProperty(fn, "name", {
+    __proto__: null,
     value,
     enumerable: false,
     configurable: true,
@@ -1513,7 +1687,6 @@ setName(fchown, "fchown");
 setName(fchownSync, "fchownSync");
 setName(fstat, "fstat");
 setName(fsync, "fsync");
-setName(fsyncSync, "fsyncSync");
 setName(ftruncate, "ftruncate");
 setName(ftruncateSync, "ftruncateSync");
 setName(futimes, "futimes");
@@ -1533,7 +1706,6 @@ setName(mkdtemp, "mkdtemp");
 setName(mkdtempSync, "mkdtempSync");
 setName(mkdtempDisposableSync, "mkdtempDisposableSync");
 setName(open, "open");
-setName(openSync, "openSync");
 setName(read, "read");
 setName(readFile, "readFile");
 setName(readSync, "readSync");
@@ -1558,7 +1730,6 @@ setName(symlinkSync, "symlinkSync");
 setName(truncate, "truncate");
 setName(truncateSync, "truncateSync");
 setName(unlink, "unlink");
-setName(unlinkSync, "unlinkSync");
 setName(unwatchFile, "unwatchFile");
 setName(utimes, "utimes");
 setName(utimesSync, "utimesSync");
@@ -1573,14 +1744,20 @@ setName(writevSync, "writevSync");
 setName(fdatasync, "fdatasync");
 setName(fdatasyncSync, "fdatasyncSync");
 setName(openAsBlob, "openAsBlob");
+setName(openAsBlobSync, "openAsBlobSync");
 setName(opendir, "opendir");
 if (!(IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME)) {
   setName(appendFileSync, "appendFileSync");
   setName(chmodSync, "chmodSync");
   setName(closeSync, "closeSync");
   setName(fstatSync, "fstatSync");
+  setName(fsyncSync, "fsyncSync");
   setName(lstatSync, "lstatSync");
+  setName(openSync, "openSync");
   setName(readFileSync, "readFileSync");
   setName(readdirSync, "readdirSync");
   setName(statSync, "statSync");
+  setName(unlinkSync, "unlinkSync");
 }
+
+// `fsModule` serves internal/worker/bootstrap, which a compiled program leaves out.

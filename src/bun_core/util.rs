@@ -3277,6 +3277,40 @@ fn raw_os_argv() -> Option<&'static [*const core::ffi::c_char]> {
     Some(unsafe { core::slice::from_raw_parts(p, n) })
 }
 
+/// What `ps` shows. Like libuv, writes over the arguments of the process, and cuts `title` to their length.
+#[cfg(not(any(windows, target_os = "freebsd")))]
+pub fn set_process_title(title: &[u8]) {
+    let copies = argv_storage();
+    let Some(raw @ [first, ..]) = raw_os_argv() else {
+        return;
+    };
+    let mut capacity = 0;
+    for (&argument, copy) in raw.iter().zip(copies) {
+        if argument != first.wrapping_add(capacity) {
+            break;
+        }
+        capacity += copy.as_bytes().len() + 1;
+    }
+    // SAFETY: the kernel lays these strings out one after the other in writable memory, and only `argv_storage` reads them.
+    let area = unsafe { core::slice::from_raw_parts_mut(first.cast::<u8>().cast_mut(), capacity) };
+    let length = title.len().min(capacity - 1);
+    area[..length].copy_from_slice(&title[..length]);
+    area[length..].fill(0);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: `area` ends in a NUL.
+    unsafe {
+        libc::prctl(libc::PR_SET_NAME, area.as_ptr());
+    }
+}
+
+/// The kernel keeps its own copy of the arguments.
+#[cfg(target_os = "freebsd")]
+pub fn set_process_title(title: &[u8]) {
+    let title = ZBox::from_bytes(title);
+    // SAFETY: `%s` takes a string that ends in a NUL.
+    unsafe { libc::setproctitle(c"%s".as_ptr(), title.as_ptr()) };
+}
+
 fn argv_storage() -> &'static [ZBox] {
     ARGV_STORAGE.get_or_init(|| {
         // Windows: the CRT-provided `char** argv` captured by `init_argv` is
@@ -3428,6 +3462,14 @@ pub(crate) fn set_bun_options_argc(n: usize) {
     BUN_OPTIONS_ARGC.store(n, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Takes the words of `BUN_OPTIONS` out of `argv` again (single-threaded startup).
+#[cold]
+pub fn ignore_bun_options() {
+    static VIEW: Once<&'static [&'static ZStr]> = Once::new();
+    set_argv(VIEW.get_or_init(|| Vec::from_iter(argv_storage().iter().map(ZBox::as_zstr)).leak()));
+    set_bun_options_argc(0);
+}
+
 /// Trait for arg types accepted by [`append_options_env`].
 pub trait OptionsEnvArg {
     fn from_slice(s: &[u8]) -> Self;
@@ -3453,13 +3495,39 @@ impl OptionsEnvArg for &'static ZStr {
 }
 
 pub fn is_bootstrap_flag(argument: &[u8]) -> bool {
-    const PREFIXES: [&[u8]; 4] = [
+    const PREFIXES: [&[u8]; 11] = [
+        b"--heapsnapshot-",
+        b"--report-",
+        b"--report_",
+        b"--experimental-loader",
+        b"--experimental-vfs",
+        b"--loader",
         b"--trace-event",
         b"--trace-env",
         b"--trace-exit",
+        b"--trace-sync-io",
         b"--stack-trace-limit",
     ];
     PREFIXES.iter().any(|prefix| argument.starts_with(prefix))
+        || argument == b"--test"
+        || argument == b"--no-async-context-frame"
+        || argument == b"--entry-url"
+        || argument == b"--bench"
+        || argument == b"--experimental-test-coverage"
+        || argument == b"--experimental-eventsource"
+        || argument == b"--no-experimental-websocket"
+}
+
+static HAS_PRESET_BOOTSTRAP_FLAG: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// `NODE_OPTIONS` or a config file holds a flag that [`is_bootstrap_flag`] accepts.
+pub fn has_preset_bootstrap_flag() -> bool {
+    HAS_PRESET_BOOTSTRAP_FLAG.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_has_preset_bootstrap_flag() {
+    HAS_PRESET_BOOTSTRAP_FLAG.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// The bootstrap flag that native code carries out where `internal/process/pre_execution` cannot be loaded.

@@ -1,4 +1,4 @@
-// Finds the top-level functions of a bundled internal module so that InternalModuleRegistry.cpp can fill JSC's
+// Finds the top-level functions and methods of a bundled internal module so that InternalModuleRegistry.cpp can fill JSC's
 // SourceProviderCache before the module is parsed. The parser then skips their bodies until they are called.
 
 type TokenKind =
@@ -20,17 +20,33 @@ interface Token {
   text: string;
 }
 
+interface Name {
+  start: number;
+  length: number;
+}
+
+/** Mirrors `LazyFunctionKind` in InternalModuleRegistry.cpp. */
+export const LazyFunctionKind = { Function: 0, Method: 1, BaseConstructor: 2, DerivedConstructor: 3 } as const;
+type LazyFunctionKind = (typeof LazyFunctionKind)[keyof typeof LazyFunctionKind];
+
 export interface LazyFunction {
   parametersStart: number;
   closeBrace: number;
   parameterCount: number;
+  kind: LazyFunctionKind;
   containsTaggedTemplate: boolean;
+  containsSuper: boolean;
+  /** An async function that awaits: JSC shows the frame of its body in place of its own. */
+  awaits: boolean;
+  /** It stands for every lazy function in capturing the variables of the module. */
+  ownsCapturedNames: boolean;
+  /** It stands for every lazy method of its class in capturing the name of that class. JSC captures all private names. */
+  capturedClassName: Name | null;
 }
 
 export interface LazyFunctionTable {
-  capturedNames: { start: number; length: number }[];
+  capturedNames: Name[];
   functions: LazyFunction[];
-  capturedNamesOwner: number;
 }
 
 const keywords = new Set(
@@ -244,6 +260,8 @@ function countParameters(tokens: Token[], match: Int32Array, open: number) {
 }
 
 const modulePrefix = '(function (){"use strict";';
+const tokensBeforeObjectLiteral = new Set("= ( , [ : ? || && ?? ||= &&= ??= ... return var let const".split(" "));
+const tokensAfterMemberName = new Set("( = ; , : }".split(" "));
 
 export function findLazyFunctions(source: string): LazyFunctionTable | null {
   if (!source.startsWith(modulePrefix)) return null;
@@ -253,138 +271,258 @@ export function findLazyFunctions(source: string): LazyFunctionTable | null {
   if (tokens[bodyOpen].text !== "{" || match[bodyOpen] !== tokens.length - 2)
     throw new Error("unexpected module wrapper");
 
-  const functions: (LazyFunction & { expressionName: string | null })[] = [];
+  /** `hiddenName` is bound between the function and the module: the name of the function expression or of the class. */
+  const functions: (LazyFunction & { hiddenName: string | null; prefix: string; privateNames: Set<string> })[] = [];
   const namesOutside = new Map<string, number>();
   const namesInside = new Set<string>();
 
-  let arrowBodyEnd = -1;
-  for (let index = bodyOpen + 1; index < match[bodyOpen]; index++) {
-    const token = tokens[index];
+  const isPunctuator = (index: number, text: string) =>
+    tokens[index].kind === "punctuator" && tokens[index].text === text;
 
-    if (token.text === "=>" && token.kind === "punctuator" && tokens[index + 1].text !== "{") {
-      let end = index + 1;
-      while (!closesBracket(tokens[end]) && tokens[end].text !== "," && tokens[end].text !== ";")
-        end = opensBracket(tokens[end]) ? match[end] + 1 : end + 1;
-      arrowBodyEnd = Math.max(arrowBodyEnd, end);
-    }
-
-    if (token.kind === "punctuator" && token.text === "(") {
-      const isLoopHead = tokens[index - 1].text === "for" || tokens[index - 1].text === "await";
-      const isArrowParameters = tokens[match[index] + 1].text === "=>";
-      if (isLoopHead || isArrowParameters) {
-        for (let inner = index; inner <= match[index]; inner++)
-          if (isVariableReference(tokens, inner) && !namesOutside.has(tokens[inner].text))
-            namesOutside.set(tokens[inner].text, tokens[inner].start);
-        index = match[index];
-        continue;
-      }
-    }
-
-    const isClassKeyword = token.kind === "keyword" && token.text === "class" && !isPropertyName(tokens, index);
-    if ((token.kind === "punctuator" && token.text === "{") || token.kind === "templateHead" || isClassKeyword) {
-      let open = index;
-      while (tokens[open].text !== "{" && tokens[open].kind !== "templateHead")
-        open = opensBracket(tokens[open]) ? match[open] + 1 : open + 1;
-      for (let inner = index; inner <= match[open]; inner++)
-        if (isVariableReference(tokens, inner) && !namesOutside.has(tokens[inner].text))
-          namesOutside.set(tokens[inner].text, tokens[inner].start);
-      index = match[open];
-      continue;
-    }
-
-    const isFunctionKeyword = token.kind === "keyword" && token.text === "function" && !isPropertyName(tokens, index);
-    if (isFunctionKeyword) {
-      let cursor = index + 1;
-      const isGenerator = tokens[cursor].text === "*";
-      if (isGenerator) cursor++;
-      const isAsync = tokens[index - 1].kind === "identifier" && tokens[index - 1].text === "async";
-      let name: Token | null = null;
-      if (tokens[cursor].text !== "(") name = tokens[cursor++];
-      const parametersOpen = cursor;
-      if (tokens[parametersOpen].text !== "(")
-        throw new Error(`expected parameters at ${tokens[parametersOpen].start}`);
-      const functionBodyOpen = match[parametersOpen] + 1;
-      if (tokens[functionBodyOpen].text !== "{")
-        throw new Error(`expected a body at ${tokens[functionBodyOpen].start}`);
-      const functionBodyClose = match[functionBodyOpen];
-
-      const previous = tokens[index - (isAsync ? 2 : 1)];
-      const isDeclaration =
-        previous.text === ";" || previous.text === "}" || previous.text === "{" || previous.kind === "string";
-      if (name && isDeclaration && !namesOutside.has(name.text)) namesOutside.set(name.text, name.start);
-
-      const isSkippable =
-        !isGenerator &&
-        !isAsync &&
-        index > arrowBodyEnd &&
-        tokens[functionBodyClose].start - tokens[parametersOpen].start > 16;
-      if (!isSkippable) {
-        for (let inner = parametersOpen; inner <= functionBodyClose; inner++)
-          if (isVariableReference(tokens, inner) && !namesOutside.has(tokens[inner].text))
-            namesOutside.set(tokens[inner].text, tokens[inner].start);
-        index = functionBodyClose;
-        continue;
-      }
-
-      let containsTaggedTemplate = false;
-      for (let inner = parametersOpen; inner <= functionBodyClose; inner++) {
-        if (isVariableReference(tokens, inner)) namesInside.add(tokens[inner].text);
-        const kind = tokens[inner].kind;
-        if (kind === "template" || kind === "templateHead") {
-          const before = tokens[inner - 1];
-          if (
-            before.kind === "identifier" ||
-            before.kind === "template" ||
-            before.kind === "templateTail" ||
-            before.text === ")" ||
-            before.text === "]" ||
-            before.text === "this" ||
-            before.text === "super"
-          )
-            containsTaggedTemplate = true;
-        }
-      }
-      functions.push({
-        parametersStart: tokens[parametersOpen].start,
-        closeBrace: tokens[functionBodyClose].start,
-        parameterCount: countParameters(tokens, match, parametersOpen),
-        containsTaggedTemplate,
-        expressionName: name && !isDeclaration ? name.text : null,
-      });
-      index = functionBodyClose;
-      continue;
-    }
-
-    if (isVariableReference(tokens, index) && !namesOutside.has(token.text)) namesOutside.set(token.text, token.start);
+  function noteOutside(first: number, last: number) {
+    for (let index = first; index <= last; index++)
+      if (isVariableReference(tokens, index) && !namesOutside.has(tokens[index].text))
+        namesOutside.set(tokens[index].text, tokens[index].start);
   }
 
+  function endOfArrowExpression(arrow: number) {
+    let end = arrow + 1;
+    while (!closesBracket(tokens[end]) && tokens[end].text !== "," && tokens[end].text !== ";")
+      end = opensBracket(tokens[end]) ? match[end] + 1 : end + 1;
+    return end;
+  }
+
+  function awaitsOutsideInnerFunctions(open: number) {
+    for (let index = open; index < match[open]; index++) {
+      if (tokens[index].kind !== "identifier" || isPropertyName(tokens, index)) continue;
+      if (tokens[index].text === "await") return true;
+      if (tokens[index].text !== "async" || /^[:,;=.)\]}]/.test(tokens[index + 1].text)) continue;
+      while (!isPunctuator(index, "{") && !isPunctuator(index, "=>"))
+        index = opensBracket(tokens[index]) ? match[index] + 1 : index + 1;
+      if (isPunctuator(index, "=>") && isPunctuator(index + 1, "{")) index++;
+      index = isPunctuator(index, "{") ? match[index] : endOfArrowExpression(index);
+    }
+    return false;
+  }
+
+  /** The index of the brace that closes the function. */
+  function visitFunction(
+    parametersOpen: number,
+    kind: LazyFunctionKind,
+    prefix: string,
+    hiddenName: string | null,
+    isInArrowFunction = false,
+  ) {
+    if (tokens[parametersOpen].text !== "(") throw new Error(`expected parameters at ${tokens[parametersOpen].start}`);
+    const open = match[parametersOpen] + 1;
+    if (tokens[open].text !== "{") throw new Error(`expected a body at ${tokens[open].start}`);
+    const close = match[open];
+    if (isInArrowFunction || tokens[close].start - tokens[parametersOpen].start <= 16) {
+      noteOutside(parametersOpen, close);
+      return close;
+    }
+
+    let containsTaggedTemplate = false;
+    let containsSuper = false;
+    const privateNames = new Set<string>();
+    for (let inner = parametersOpen; inner <= close; inner++) {
+      const { kind, text } = tokens[inner];
+      if (isVariableReference(tokens, inner)) namesInside.add(text);
+      else if (kind === "identifier" && text[0] === "#") privateNames.add(text);
+      else if (kind === "keyword" && text === "super") containsSuper = true;
+      else if (kind === "template" || kind === "templateHead") {
+        const before = tokens[inner - 1];
+        if (
+          (before.kind === "identifier" &&
+            (!keywordsBeforeExpression.has(before.text) || isPropertyName(tokens, inner - 1))) ||
+          before.kind === "template" ||
+          before.kind === "templateTail" ||
+          before.text === ")" ||
+          before.text === "]" ||
+          before.text === "this" ||
+          before.text === "super"
+        )
+          containsTaggedTemplate = true;
+      }
+    }
+    functions.push({
+      parametersStart: tokens[parametersOpen].start,
+      closeBrace: tokens[close].start,
+      parameterCount: countParameters(tokens, match, parametersOpen),
+      kind,
+      containsTaggedTemplate,
+      containsSuper: containsSuper && kind !== LazyFunctionKind.Function,
+      awaits: prefix === "async " && awaitsOutsideInnerFunctions(open),
+      ownsCapturedNames: false,
+      capturedClassName: null,
+      hiddenName,
+      prefix,
+      privateNames,
+    });
+    return close;
+  }
+
+  /** Reads `async`, `*`, `get`, `set` and the name of a member of a class or of an object literal. */
+  function readMemberHead(index: number) {
+    const isModifier = (text: string) =>
+      tokens[index].kind === "identifier" &&
+      tokens[index].text === text &&
+      !tokensAfterMemberName.has(tokens[index + 1].text);
+    let prefix = "";
+    if (isModifier("async")) ((prefix = "async "), index++);
+    if (isPunctuator(index, "*")) ((prefix += "*"), index++);
+    if (!prefix && (isModifier("get") || isModifier("set"))) index++;
+    const name = index;
+    if (isPunctuator(index, "[")) noteOutside(index, (index = match[index]));
+    return { prefix, name, next: index + 1 };
+  }
+
+  function endOfMember(index: number, close: number, separator: string) {
+    while (index < close && !isPunctuator(index, separator))
+      index = opensBracket(tokens[index]) ? match[index] + 1 : index + 1;
+    return index;
+  }
+
+  function visitObjectLiteral(open: number) {
+    const close = match[open];
+    for (let index = open + 1; index < close; index++) {
+      if (isPunctuator(index, "...")) {
+        visitCode(index, (index = endOfMember(index, close, ",")));
+        continue;
+      }
+      const { prefix, name, next } = readMemberHead(index);
+      if (isPunctuator(next, "(")) {
+        index = visitFunction(next, LazyFunctionKind.Method, prefix, null) + 1;
+        continue;
+      }
+      index = endOfMember(next, close, ",");
+      visitCode(isPunctuator(next, ":") ? next : name, index);
+    }
+  }
+
+  function visitClass(keyword: number, open: number) {
+    const close = match[open];
+    const className = tokens[keyword + 1].kind === "identifier" ? tokens[keyword + 1] : null;
+    const isDerived = tokens[keyword + (className ? 2 : 1)].text === "extends";
+    const first = functions.length;
+    noteOutside(keyword, open);
+    for (let index = open + 1; index < close; index++) {
+      if (isPunctuator(index, ";")) continue;
+      const isStatic = tokens[index].text === "static" && !tokensAfterMemberName.has(tokens[index + 1].text);
+      if (isStatic) index++;
+      if (isStatic && isPunctuator(index, "{")) {
+        noteOutside(index, (index = match[index]));
+        continue;
+      }
+      const { prefix, name, next } = readMemberHead(index);
+      if (!isPunctuator(next, "(")) {
+        noteOutside(next, (index = endOfMember(next, close, ";")));
+        continue;
+      }
+      const isConstructor = !isStatic && /^["']?constructor["']?$/.test(tokens[name].text);
+      const kind = !isConstructor
+        ? LazyFunctionKind.Method
+        : isDerived
+          ? LazyFunctionKind.DerivedConstructor
+          : LazyFunctionKind.BaseConstructor;
+      index = visitFunction(next, kind, prefix, className?.text ?? null);
+    }
+    if (!className || first === functions.length) return;
+    for (let index = open; index < close; index++) {
+      if (tokens[index].text === className.text && isVariableReference(tokens, index)) {
+        functions[first].capturedClassName = { start: className.start, length: className.text.length };
+        return;
+      }
+    }
+  }
+
+  function visitCode(first: number, end: number) {
+    let arrowBodyEnd = -1;
+    for (let index = first; index < end; index++) {
+      const token = tokens[index];
+
+      if (isPunctuator(index, "=>") && tokens[index + 1].text !== "{")
+        arrowBodyEnd = Math.max(arrowBodyEnd, endOfArrowExpression(index));
+      const isInArrowFunction = index <= arrowBodyEnd;
+
+      if (isPunctuator(index, "(")) {
+        const isLoopHead = tokens[index - 1].text === "for" || tokens[index - 1].text === "await";
+        const isArrowParameters = tokens[match[index] + 1].text === "=>";
+        if (isLoopHead || isArrowParameters) {
+          noteOutside(index, (index = match[index]));
+          continue;
+        }
+      }
+
+      const isClassKeyword = token.kind === "keyword" && token.text === "class" && !isPropertyName(tokens, index);
+      if (isPunctuator(index, "{") || token.kind === "templateHead" || isClassKeyword) {
+        let open = index;
+        while (tokens[open].text !== "{" && tokens[open].kind !== "templateHead")
+          open = opensBracket(tokens[open]) ? match[open] + 1 : open + 1;
+        if (isInArrowFunction || tokens[open].kind === "templateHead") noteOutside(index, match[open]);
+        else if (isClassKeyword) visitClass(index, open);
+        else if (tokensBeforeObjectLiteral.has(tokens[index - 1].text)) visitObjectLiteral(open);
+        else noteOutside(index, match[open]);
+        index = match[open];
+        continue;
+      }
+
+      if (token.kind === "keyword" && token.text === "function" && !isPropertyName(tokens, index)) {
+        let cursor = index + 1;
+        const isGenerator = tokens[cursor].text === "*";
+        if (isGenerator) cursor++;
+        const isAsync = tokens[index - 1].kind === "identifier" && tokens[index - 1].text === "async";
+        const name = tokens[cursor].text === "(" ? null : tokens[cursor++];
+        const previous = tokens[index - (isAsync ? 2 : 1)];
+        const isDeclaration =
+          previous.text === ";" || previous.text === "}" || previous.text === "{" || previous.kind === "string";
+        if (name && isDeclaration) noteOutside(cursor - 1, cursor - 1);
+        index = visitFunction(
+          cursor,
+          LazyFunctionKind.Function,
+          (isAsync ? "async " : "") + (isGenerator ? "*" : ""),
+          name && !isDeclaration ? name.text : null,
+          isInArrowFunction,
+        );
+        continue;
+      }
+
+      noteOutside(index, index);
+    }
+  }
+
+  visitCode(bodyOpen + 1, match[bodyOpen]);
+
   if (!functions.length) return null;
-  const capturedNames = [...namesOutside]
-    .filter(([name]) => namesInside.has(name))
-    .map(([name, start]) => ({ start, length: name.length }))
-    .sort((a, b) => a.start - b.start);
-  const captured = new Set(capturedNames.map(({ start, length }) => source.slice(start, start + length)));
-  const capturedNamesOwner = functions.findIndex(fn => fn.expressionName === null || !captured.has(fn.expressionName));
-  if (capturedNamesOwner < 0) return null;
+  const captured = [...namesOutside].filter(([name]) => namesInside.has(name));
+  const isHidden = (fn: (typeof functions)[number]) => captured.some(([name]) => name === fn.hiddenName);
+  const owner = functions.find(fn => !isHidden(fn)) ?? functions[0];
+  owner.ownsCapturedNames = true;
+  if (isHidden(owner)) {
+    const second = functions.find(fn => fn.hiddenName !== owner.hiddenName);
+    if (second) second.ownsCapturedNames = true;
+  }
 
   for (const fn of functions) {
     const text = source.slice(fn.parametersStart, fn.closeBrace + 1).replaceAll("@", "$");
+    const isConstructor = fn.kind >= LazyFunctionKind.BaseConstructor;
+    const fields = [...fn.privateNames].map(name => name + ";").join("");
     let parsed: Function;
     try {
-      parsed = new Function(`"use strict"; return function ${text}`)();
+      parsed = new Function(
+        `return class extends Object { ${fields} ${isConstructor ? "constructor" : fn.prefix + "method"}${text} }`,
+      )();
     } catch (error) {
       throw new Error(`lazy function at ${fn.parametersStart} does not parse on its own: ${error}`);
     }
-    if (parsed.length !== fn.parameterCount)
-      throw new Error(
-        `lazy function at ${fn.parametersStart} has ${parsed.length} parameters, not ${fn.parameterCount}`,
-      );
+    const { length } = isConstructor ? parsed : parsed.prototype.method;
+    if (length !== fn.parameterCount)
+      throw new Error(`lazy function at ${fn.parametersStart} has ${length} parameters, not ${fn.parameterCount}`);
   }
 
   return {
-    capturedNames,
-    functions: functions.map(({ expressionName, ...fn }) => fn),
-    capturedNamesOwner,
+    capturedNames: captured.map(([name, start]) => ({ start, length: name.length })).sort((a, b) => a.start - b.start),
+    functions: functions.map(({ hiddenName, prefix, privateNames, ...fn }) => fn),
   };
 }
 
@@ -396,20 +534,31 @@ export function encodeLazyFunctionTable(table: LazyFunctionTable | null): number
     for (; value >= 0x80; value >>>= 7) bytes.push((value & 0x7f) | 0x80);
     bytes.push(value);
   };
-  writeVarint(table.capturedNames.length);
-  let previous = 0;
-  for (const { start, length } of table.capturedNames) {
-    writeVarint(start - previous);
-    writeVarint(length);
-    previous = start;
-  }
+  const writeNames = (names: Name[]) => {
+    writeVarint(names.length);
+    let previous = 0;
+    for (const { start, length } of names) {
+      writeVarint(start - previous);
+      writeVarint(length);
+      previous = start;
+    }
+  };
+  writeNames(table.capturedNames);
   writeVarint(table.functions.length);
-  writeVarint(table.capturedNamesOwner);
-  previous = 0;
+  let previous = 0;
   for (const fn of table.functions) {
     writeVarint(fn.parametersStart - previous);
     writeVarint(fn.closeBrace - fn.parametersStart);
-    writeVarint((fn.parameterCount << 1) | (fn.containsTaggedTemplate ? 1 : 0));
+    writeVarint(
+      (fn.parameterCount << 7) |
+        (fn.awaits ? 64 : 0) |
+        (fn.kind << 4) |
+        (fn.capturedClassName ? 8 : 0) |
+        (fn.ownsCapturedNames ? 4 : 0) |
+        (fn.containsSuper ? 2 : 0) |
+        (fn.containsTaggedTemplate ? 1 : 0),
+    );
+    if (fn.capturedClassName) writeNames([fn.capturedClassName]);
     previous = fn.closeBrace;
   }
   return bytes;

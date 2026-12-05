@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 63e54d9471f76ebf36398bcca65446692bb7c7ac6fe099d9afdd652ca26ca4ee.
+// Written against that file with the SHA-256 2a927bbad0c4db04c173a72e0cc6ae9d50d83faf1b11b193ed29397491ec975f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -9,24 +9,18 @@ declare const self: EventTarget & {
 type WebWorker = globalThis.Worker;
 
 const EventEmitter = require("node:events");
-const { SafeMap } = require("internal/primordials");
-const { throwNotImplemented, warnNotImplementedOnce, builtinChannel } = require("internal/shared");
-const {
-  validateString,
-  validateObject,
-  validateInteger,
-  validateNumber,
-  validateBoolean,
-} = require("internal/validators");
+const { NodeEventTarget, kCreateEvent, defineMethodsOfStandIn } = require("internal/event_target");
+const { throwNotImplemented, builtinChannel, asyncWrap, optionOf } = require("internal/shared");
+const { validateString, validateObject, validateInteger, validateNumber } = require("internal/validators");
 
 // node's name handling (lib/internal/worker.js): truthy → validateString + trim,
-// falsy (undefined/null/0/"") → default "". So {name: 0|null} is silently ignored.
+// falsy (undefined/null/0/"") → the default. So {name: 0|null} is silently ignored.
 function normalizeWorkerName(rawName: string | null | undefined) {
   if (rawName) {
     validateString(rawName, "options.name");
     return rawName.trim();
   }
-  return "";
+  return "WorkerThread";
 }
 
 const { isAbsolute: pathIsAbsolute } = require("node:path");
@@ -120,220 +114,34 @@ interface NodeWorkerOptions {
   workerData?: unknown;
   /** For the native constructor: what `env: SHARE_ENV` becomes. */
   shareEnv?: boolean;
-  // What `packJSTransferables` leaves on the options it answers.
-  [kRestoreJSTransferables]?: () => void;
-  [kFinalizeJSTransferables]?: () => void;
+}
+
+interface PackedTransfer {
+  restore: (() => void) | undefined;
+  finalize: (() => void) | undefined;
 }
 
 // Used to ensure that Blobs created to hold the source code for `eval: true` Workers get cleaned up
 // after their Worker exits
 let urlRevokeRegistry: FinalizationRegistry<string> | undefined = undefined;
 
-type Listener = (...args: any[]) => unknown;
-type EventListener = (event: any) => unknown;
-
-function injectFakeEmitter(Class: { prototype: EventTarget }) {
-  // Per-instance registry mapping each event to (user listener -> wrapper), so
-  // listenerCount/eventNames/removeAllListeners work over EventTarget's opaque
-  // internal map and off() can find the wrapper a given listener registered.
-  // SafeMap: its prototype is a frozen, null-proto snapshot of Map.prototype, so
-  // .get/.set/.size/.values()/iteration all bypass a user-replaced Map.prototype.
-  // (It has no @get/@set private names, so the $-intrinsics don't apply to it.)
-  // Keyed by a module-local symbol, not a WeakMap — WeakMap has neither defence.
-  const kListenerRegistry = Symbol("listenerRegistry");
-  type Registry = Map<string, Map<Listener, EventListener>>;
-  type Target = EventTarget & {
-    [kListenerRegistry]?: Registry;
-    [kMaxListeners]?: number;
-    /** Throws: the native function requires a listener. */
-    removeEventListener(type: string): void;
-  };
-  function registryFor(target: Target, create: boolean): Registry | undefined {
-    let map = target[kListenerRegistry];
-    if (!map && create) target[kListenerRegistry] = map = new SafeMap();
-    return map;
-  }
-
-  function messageEventHandler(event: MessageEvent) {
-    return event.data;
-  }
-
-  function errorEventHandler(event: ErrorEvent) {
-    return event.error;
-  }
-
-  function customEventHandler(event: { detail: unknown }) {
-    return event.detail;
-  }
-
-  function wrapped<E>(run: (event: E) => unknown, listener: Listener): EventListener {
-    return function (event: E) {
-      return listener(run(event));
-    };
-  }
-
-  function functionForEventType(event: string, listener: Listener) {
-    switch (event) {
-      case "error":
-      case "messageerror": {
-        return wrapped(errorEventHandler, listener);
-      }
-
-      case "message": {
-        return wrapped(messageEventHandler, listener);
-      }
-
-      default: {
-        return wrapped(customEventHandler, listener);
-      }
-    }
-  }
-
-  function EventClass(eventName: string) {
-    if (eventName === "error" || eventName === "messageerror") {
-      return ErrorEvent;
-    }
-
-    return MessageEvent;
-  }
-
-  // EventTarget dedupes on (type, callback), so in node the FIRST registration of
-  // a listener wins outright -- including its once-ness -- and later adds of the
-  // same function are no-ops. Keying wrappers per listener reproduces that.
-  function register(
-    target: Target,
-    event: string,
-    listener: Listener,
-    wrapper: EventListener,
-    options: AddEventListenerOptions | undefined,
-  ) {
-    const map = registryFor(target, true)!;
-    let byListener = map.get(event);
-    if (!byListener) map.set(event, (byListener = new SafeMap()));
-    if (byListener.has(listener)) return false;
-    target.addEventListener(event, wrapper, options);
-    byListener.set(listener, wrapper);
-    return true;
-  }
-
-  function on(this: Target, event: string, listener: Listener) {
-    register(this, event, listener, functionForEventType(event, listener), undefined);
-    return this;
-  }
-
-  function off(this: Target, event: string, listener?: Listener) {
-    if (listener) {
-      const byListener = registryFor(this, false)?.get(event);
-      const wrapper = byListener?.get(listener) ?? listener;
-      this.removeEventListener(event, wrapper);
-      byListener?.delete(listener);
-    } else {
-      this.removeEventListener(event);
-    }
-    return this;
-  }
-
-  function once(this: Target, event: string, listener: Listener) {
-    const wrapper = functionForEventType(event, listener);
-    const target = this;
-    // EventTarget drops a {once:true} listener natively, without telling the
-    // registry — so purge it here or listenerCount()/eventNames() keep counting
-    // a listener that already fired.
-    function onceWrapper(ev: unknown) {
-      registryFor(target, false)?.get(event)?.delete(listener);
-      return wrapper(ev);
-    }
-    register(this, event, listener, onceWrapper, { once: true });
-    return this;
-  }
-
-  function emit(this: Target, event: string, ...args: any[]) {
-    switch (event) {
-      case "error":
-      case "messageerror":
-      case "message":
-        this.dispatchEvent(new (EventClass(event))(event, ...args));
-        break;
-      default:
-        // Non-standard events surface as CustomEvent (detail = first arg) to
-        // addEventListener and as the raw argument to .on(), matching node.
-        this.dispatchEvent(new CustomEvent(event, { detail: args[0] }));
-        break;
-    }
-    return this;
-  }
-
-  const kMaxListeners = Symbol("kMaxListeners");
-  function setMaxListeners(this: Target, n: number) {
-    this[kMaxListeners] = n;
-    return this;
-  }
-  function getMaxListeners(this: Target) {
-    return this[kMaxListeners] ?? 10;
-  }
-  function listenerCount(this: Target, type: string) {
-    return registryFor(this, false)?.get(type)?.size ?? 0;
-  }
-  function eventNames(this: Target) {
-    const map = registryFor(this, false);
-    if (!map) return [];
-    const out: string[] = [];
-    for (const [k, v] of map) if (v.size > 0) out.push(k);
-    return out;
-  }
-  function removeAllListeners(this: Target, type?: string) {
-    const map = registryFor(this, false);
-    if (!map) return this;
-    const removeType = (t: string) => {
-      const byListener = map.get(t);
-      if (byListener) {
-        for (const w of byListener.values()) this.removeEventListener(t, w);
-        map.delete(t);
-      }
-    };
-    if (arguments.length === 0) {
-      // removeType only deletes `t`, and a Map iterator tolerates deleting the
-      // entry it just yielded — so no snapshot copy is needed here.
-      for (const t of map.keys()) removeType(t);
-    } else {
-      removeType(type!);
-    }
-    return this;
-  }
-
-  // node inherits these from NodeEventTarget.prototype (a curated subset of
-  // EventEmitter, not EventEmitter itself); use an intermediate prototype so
-  // Object.getOwnPropertyNames(MessagePort.prototype) matches node.
-  const proto = Class.prototype;
-  const inherited = Object.create(Object.getPrototypeOf(proto));
-  const emitterMethods: [string, Function][] = [
-    ["on", on],
-    ["off", off],
-    ["once", once],
-    ["emit", emit],
-    ["addListener", on],
-    ["removeListener", off],
-    ["listenerCount", listenerCount],
-    ["eventNames", eventNames],
-    ["removeAllListeners", removeAllListeners],
-    ["setMaxListeners", setMaxListeners],
-    ["getMaxListeners", getMaxListeners],
-  ];
-  for (const [methodName, value] of emitterMethods) {
-    Object.defineProperty(inherited, methodName, { value, writable: true, enumerable: false, configurable: true });
-  }
-  Object.setPrototypeOf(proto, inherited);
-}
-
-injectFakeEmitter(_MessagePort);
-
 const MessagePort = _MessagePort;
+Object.setPrototypeOf(MessagePort.prototype, NodeEventTarget.prototype);
+
+Object.defineProperty(MessagePort.prototype, kCreateEvent, {
+  __proto__: null,
+  value: function (data: unknown, type: string) {
+    if (type !== "message" && type !== "messageerror") return new CustomEvent(type, { detail: data });
+    return new MessageEvent(type, { data });
+  },
+});
 
 // node's close(cb) registers cb as a one-time "close" listener before the native close.
 // closedMessagePorts lets moveMessagePortToContext report ERR_CLOSED_MESSAGE_PORT.
 const closedMessagePorts = new WeakSet();
 const nativeMessagePortClose = MessagePort.prototype.close;
 Object.defineProperty(MessagePort.prototype, "close", {
+  __proto__: null,
   value: function close(this: MessagePort, cb?: () => void) {
     closedMessagePorts.add(this);
     // node's mechanism is literally `this.once('close', cb)`, so cb interleaves
@@ -352,8 +160,11 @@ Object.defineProperty(MessagePort.prototype, "close", {
 // still active). Symbol-keyed so it does not appear in getOwnPropertyNames.
 const kInspectCustom = Symbol.for("nodejs.util.inspect.custom");
 Object.defineProperty(MessagePort.prototype, kInspectCustom, {
-  value: function (this: MessagePort, _depth: unknown, _options: unknown) {
-    return `MessagePort [EventTarget] { active: ${_isMessagePortActive(this)}, refed: ${this.hasRef()} }`;
+  __proto__: null,
+  value: function (this: MessagePort, depth: number | null, options: object, inspect: Function) {
+    if (depth !== null && depth < 0) return "[MessagePort]";
+    const state = _isMessagePortActive(this) ? { active: true, refed: this.hasRef() } : { active: false };
+    return `MessagePort ${inspect(Object.assign(state, this), { ...options, depth })}`;
   },
   writable: true,
   enumerable: false,
@@ -361,6 +172,32 @@ Object.defineProperty(MessagePort.prototype, kInspectCustom, {
 });
 
 let resourceLimits = {};
+
+// A heap size that is not set is not limited, but by the memory of the machine.
+function parseResourceLimits(limits) {
+  const isObject = typeof limits === "object" && limits !== null;
+  const old = isObject ? optionOf(limits, "maxOldGenerationSizeMb") : undefined;
+  const young = isObject ? optionOf(limits, "maxYoungGenerationSizeMb") : undefined;
+  const code = isObject ? optionOf(limits, "codeRangeSizeMb") : undefined;
+  const stack = isObject ? optionOf(limits, "stackSizeMb") : undefined;
+  return {
+    maxYoungGenerationSizeMb: typeof young === "number" && young > 0 ? young : -1,
+    maxOldGenerationSizeMb: typeof old === "number" ? Math.max(old, 2) : -1,
+    codeRangeSizeMb: typeof code === "number" && code > 0 ? code : -1,
+    stackSizeMb: typeof stack === "number" && stack > 0 ? Math.max(stack, 192 / 1024) : 4,
+  };
+}
+
+function reportResourceLimits(limits) {
+  const { maxYoungGenerationSizeMb, maxOldGenerationSizeMb, codeRangeSizeMb, stackSizeMb } = limits;
+  return {
+    maxYoungGenerationSizeMb: Math.max(maxYoungGenerationSizeMb, 0),
+    maxOldGenerationSizeMb:
+      maxOldGenerationSizeMb > 0 ? maxOldGenerationSizeMb : Math.floor(process.constrainedMemory() / 1024 / 1024),
+    codeRangeSizeMb: Math.max(codeRangeSizeMb, 0),
+    stackSizeMb,
+  };
+}
 
 const BUN_WORKER_STDIO_KEY = "@@bunWorkerThreadsStdio";
 const BUN_WORKER_MESSAGING_KEY = "@@bunWorkerThreadsMessaging";
@@ -389,6 +226,7 @@ function setupWorkerStdio(stdio) {
   (globalThis as unknown as { console: unknown }).console = new Console(stdoutStream, stderrStream);
 }
 
+// SerializedScriptValue.cpp does not call internal/worker/transfer_hooks in a compiled program.
 // Emulation of Node's JSTransferable protocol (kTransfer/kTransferList/kDeserialize) for
 // objects like FileHandle that are not natively transferable in Bun. On send, each such
 // object in the transferList is replaced inside workerData by a serializable marker object;
@@ -472,10 +310,7 @@ function unpackJSTransferables(value: unknown, memo?: Map<object, unknown>): unk
   return value;
 }
 
-const kRestoreJSTransferables = Symbol("kRestoreJSTransferables");
-const kFinalizeJSTransferables = Symbol("kFinalizeJSTransferables");
-
-function packJSTransferables(options: NodeWorkerOptions): NodeWorkerOptions {
+function packJSTransferables(options: NodeWorkerOptions, transfer: PackedTransfer): NodeWorkerOptions {
   const transferList = options?.transferList;
   if (!transferList || !$isArray(transferList) || transferList.length === 0) return options;
   // Avoid loading node:fs for transfer lists that only contain native transferables.
@@ -494,7 +329,7 @@ function packJSTransferables(options: NodeWorkerOptions): NodeWorkerOptions {
   }
   if (!hasCandidate) return options;
 
-  const { kTransfer, kTransferList, kDeserialize } = require("node:fs").promises.$data;
+  const { FileHandle, kTransfer, kTransferList, kDeserialize } = require("node:fs").promises.$data;
   let replacements: Map<object, object> | undefined;
   const nativeTransferList: unknown[] = [];
   // kTransfer() neuters the handle (extracts the bare fd); if anything later
@@ -512,7 +347,7 @@ function packJSTransferables(options: NodeWorkerOptions): NodeWorkerOptions {
   }
   try {
     for (const item of transferList) {
-      if (item !== null && typeof item === "object" && typeof item[kTransfer] === "function") {
+      if (item instanceof FileHandle) {
         if (replacements?.has(item)) {
           // node (and the HTML spec) reject duplicate transferList entries;
           // without this the second kTransfer() would read the already
@@ -601,7 +436,7 @@ function packJSTransferables(options: NodeWorkerOptions): NodeWorkerOptions {
     restoreNeutered();
     throw e;
   }
-  packed[kRestoreJSTransferables] = restoreNeutered;
+  transfer.restore = restoreNeutered;
   // A handle in transferList but never referenced from workerData is still
   // detached from this thread (fd === -1, like node), but no marker will
   // deserialize it on the worker side - close the orphaned fd instead of
@@ -609,7 +444,7 @@ function packJSTransferables(options: NodeWorkerOptions): NodeWorkerOptions {
   // only after WebWorker construction succeeds: if construction throws, the
   // rollback above must still find the fd open to restore the handle (node
   // leaves the handle fully usable in that case).
-  packed[kFinalizeJSTransferables] = function finalizeJSTransferables() {
+  transfer.finalize = function finalizeJSTransferables() {
     for (const { 0: item, 1: data } of neutered) {
       if (!usedMarkers.has(item) && typeof (data as any)?.fd === "number" && (data as any).fd >= 0) {
         try {
@@ -651,6 +486,7 @@ if (
   const stdioPorts = workerData[BUN_WORKER_STDIO_KEY];
   const controlPort = workerData[BUN_WORKER_MESSAGING_KEY];
   const transferredParentPort: MessagePort | undefined = workerData[BUN_WORKER_PARENT_PORT_KEY];
+  resourceLimits = reportResourceLimits(workerData.resourceLimits);
   workerData = workerData.data;
   if (stdioPorts) setupWorkerStdio(stdioPorts);
   if (controlPort) messaging.setupMainThreadPort(controlPort, _setEntryEvaluatedHook);
@@ -679,6 +515,7 @@ function receiveMessageOnPort(port: MessagePort) {
 function fakeParentPort() {
   const fake = Object.create(MessagePort.prototype);
   Object.defineProperty(fake, "onmessage", {
+    __proto__: null,
     get() {
       return self.onmessage;
     },
@@ -688,6 +525,7 @@ function fakeParentPort() {
   });
 
   Object.defineProperty(fake, "onmessageerror", {
+    __proto__: null,
     get() {
       return self.onmessageerror;
     },
@@ -698,54 +536,55 @@ function fakeParentPort() {
 
   const postMessage = $newCppFunction("Worker.cpp", "jsFunctionPostMessage", 1);
   Object.defineProperty(fake, "postMessage", {
+    __proto__: null,
     value(...args: [any, any]) {
       return postMessage.$apply(null, args);
     },
   });
 
   Object.defineProperty(fake, "close", {
+    __proto__: null,
     value() {},
   });
 
   Object.defineProperty(fake, "start", {
+    __proto__: null,
     value() {},
   });
 
   Object.defineProperty(fake, "unref", {
+    __proto__: null,
     value() {},
   });
 
   Object.defineProperty(fake, "ref", {
+    __proto__: null,
     value() {},
   });
 
   Object.defineProperty(fake, "hasRef", {
+    __proto__: null,
     value() {
       return false;
     },
   });
 
   Object.defineProperty(fake, "setEncoding", {
+    __proto__: null,
     value() {},
   });
 
   Object.defineProperty(fake, "addEventListener", {
+    __proto__: null,
     value: self.addEventListener.bind(self),
   });
 
   Object.defineProperty(fake, "removeEventListener", {
+    __proto__: null,
     value: self.removeEventListener.bind(self),
   });
 
-  Object.defineProperty(fake, "removeListener", {
-    value: self.removeEventListener.bind(self),
-    enumerable: false,
-  });
-
-  Object.defineProperty(fake, "addListener", {
-    value: self.addEventListener.bind(self),
-    enumerable: false,
-  });
+  defineMethodsOfStandIn(fake, self);
 
   return fake;
 }
@@ -761,7 +600,13 @@ function applyWorkerProcessOverrides() {
   // node defaults debugPort to 9229 in workers (still settable). Per-object property:
   // the static accessor's setter writes a process-global shared across threads.
   try {
-    Object.defineProperty(proc, "debugPort", { value: 9229, writable: true, configurable: true, enumerable: true });
+    Object.defineProperty(proc, "debugPort", {
+      __proto__: null,
+      value: 9229,
+      writable: true,
+      configurable: true,
+      enumerable: true,
+    });
   } catch {}
   // process.umask(setMask) is unsupported in workers; the getter still works.
   const realUmask: (this: unknown, mask?: number) => number = proc.umask;
@@ -836,6 +681,7 @@ function markAsUncloneable(obj) {
   _markAsUncloneable(obj);
 }
 
+// The port of a context is made of text that is evaluated there.
 function moveMessagePortToContext(port, _context) {
   if (port instanceof MessagePort) {
     if (closedMessagePorts.has(port)) {
@@ -849,11 +695,38 @@ function moveMessagePortToContext(port, _context) {
 
 const workerThreadsChannel = builtinChannel("worker_threads");
 
+// A compiled program evaluates no text and calls no JSTransferable hooks, so internal/worker/bootstrap is left out.
+class WorkerHandle {
+  isRefed: boolean | undefined = true;
+
+  hasRef() {
+    return this.isRefed;
+  }
+}
+
+class ProfileHandle {
+  #stop: () => Promise<string>;
+  #promise: Promise<string> | undefined;
+
+  constructor(stop: () => Promise<string>) {
+    this.#stop = stop;
+  }
+
+  stop() {
+    return (this.#promise ??= this.#stop());
+  }
+
+  async [Symbol.asyncDispose]() {
+    await this.stop();
+  }
+}
+
 class Worker extends EventEmitter {
   #worker: WebWorker;
   #performance;
   #name: string;
   #exited = false;
+  #resourceLimits;
   #stdinPort: MessagePort | undefined;
   #stdoutPort: MessagePort | undefined;
   // node's kPublicPort: parent end of the parentPort channel.
@@ -869,6 +742,8 @@ class Worker extends EventEmitter {
   // Resolves that promise. #onClose calls it, so a terminate() from a listener that #onClose itself calls is answered too.
   #resolveOnExit: ((exitCode: number) => void) | undefined = undefined;
   #urlToRevoke = "";
+  // The WORKER resource of node:async_hooks.
+  #handle: WorkerHandle | undefined = undefined;
   // threadId captured for cleaning up the messaging control port on close.
   #messagingThreadId: number | undefined = undefined;
 
@@ -902,15 +777,18 @@ class Worker extends EventEmitter {
       filename = validateWorkerFilename(filename);
     }
 
+    this.#handle = asyncWrap.hooks?.initHandle(new WorkerHandle(), "WORKER");
+
     let portToMain;
+    const transfer: PackedTransfer = { restore: undefined, finalize: undefined };
     try {
       // Neuter transferred FileHandles only AFTER name/filename validation so a
       // validation throw above leaves them intact (matching node, which validates
       // before processing the transferList). Past this point every throw goes
-      // through the catch below, which calls kRestoreJSTransferables — and revokes
+      // through the catch below, which calls transfer.restore — and revokes
       // the eval blob URL when packJSTransferables itself throws (duplicate
       // transferList entry or a busy FileHandle's kTransfer()).
-      options = packJSTransferables(options);
+      options = packJSTransferables(options, transfer);
 
       // Captured stdio: one control MessageChannel per requested stream; the parent keeps
       // one end, the other rides in workerData and the worker rebinds its stdio to it.
@@ -953,6 +831,7 @@ class Worker extends EventEmitter {
         [BUN_WORKER_MESSAGING_KEY]: portToWorker,
         [BUN_WORKER_PARENT_PORT_KEY]: parentPortForWorker,
         data: options.workerData,
+        resourceLimits: (this.#resourceLimits = parseResourceLimits(optionOf(options, "resourceLimits"))),
       };
       // stdout/stderr always create channels (stdin only when requested), so the
       // worker always receives a stdio control object.
@@ -963,6 +842,7 @@ class Worker extends EventEmitter {
         // use it verbatim (native cannot distinguish omitted from explicit "").
         name: this.#name,
         workerData: workerDataWrapper,
+        resourceLimits: this.#resourceLimits,
         transferList: options.transferList
           ? [...options.transferList, portToWorker, parentPortForWorker, ...stdioTransfer]
           : [portToWorker, parentPortForWorker, ...stdioTransfer],
@@ -992,10 +872,11 @@ class Worker extends EventEmitter {
     } catch (e) {
       // Restore any transferList handles that were already neutered by
       // packJSTransferables, so their fds aren't orphaned.
-      options[kRestoreJSTransferables]?.();
+      transfer.restore?.();
       if (this.#urlToRevoke) {
         URL.revokeObjectURL(this.#urlToRevoke);
       }
+      if (this.#handle) asyncWrap.hooks!.destroyResource(this.#handle);
       throw e;
     }
     // threadId is only assigned once the WebWorker exists; register the hub-side
@@ -1004,12 +885,17 @@ class Worker extends EventEmitter {
     messaging.registerMainThreadPort(this.#messagingThreadId, portToMain);
     // The transfer is committed - release fds that were transferred but are
     // not referenced from workerData (nothing will deserialize them).
-    options[kFinalizeJSTransferables]?.();
+    transfer.finalize?.();
     // Tracing active (CLI flag or dynamic enable): record the Node-style
     // `[worker N] <name>` thread-name metadata event. No-op when tracing is
     // off — the agent module is a tiny one-time load.
     require("internal/trace_events").emitWorkerThreadName(options.name, this.#worker.threadId);
-    this.#worker.addEventListener("close", this.#onClose.bind(this), { once: true });
+    const onClose = this.#onClose.bind(this);
+    this.#worker.addEventListener(
+      "close",
+      this.#handle ? asyncWrap.hooks!.bindCallback(this.#handle, onClose) : onClose,
+      { once: true },
+    );
     this.#worker.addEventListener("error", this.#onError.bind(this));
     this.#worker.addEventListener("open", this.#onOpen.bind(this), {
       once: true,
@@ -1055,14 +941,22 @@ class Worker extends EventEmitter {
     return this.#exited ? null : this.#name;
   }
 
+  get resourceLimits() {
+    return this.#exited ? {} : reportResourceLimits(this.#resourceLimits);
+  }
+
   ref() {
     // node's ref()/unref() touch the handle and the public port; stdio ports'
     // ref state tracks in-flight I/O.
+    if (this.#exited) return;
+    if (this.#handle) this.#handle.isRefed = true;
     this.#worker.ref();
     this.#publicPort.ref();
   }
 
   unref() {
+    if (this.#exited) return;
+    if (this.#handle) this.#handle.isRefed = false;
     this.#worker.unref();
     this.#publicPort.unref();
   }
@@ -1088,14 +982,12 @@ class Worker extends EventEmitter {
 
   get performance() {
     return (this.#performance ??= {
-      eventLoopUtilization() {
-        warnNotImplementedOnce("worker_threads.Worker.performance");
-        return {
-          idle: 0,
-          active: 0,
-          utilization: 0,
-        };
-      },
+      eventLoopUtilization: (utilization1, utilization2) =>
+        require("internal/perf/event_loop_utilization").internalEventLoopUtilization(
+          this.#worker.loopTimesInternal(),
+          utilization1,
+          utilization2,
+        ),
     });
   }
 
@@ -1164,57 +1056,35 @@ class Worker extends EventEmitter {
     // so a fresh non-overlapping run gets a fresh profile.
     this.#pendingCpuProfileStop = undefined;
     return this.#worker.startCpuProfileInternal().then(() => {
-      return { stop: () => (this.#pendingCpuProfileStop ??= this.#worker.stopCpuProfileInternal()) };
+      return new ProfileHandle(() => (this.#pendingCpuProfileStop ??= this.#worker.stopCpuProfileInternal()));
     });
   }
   #pendingCpuProfileStop: Promise<string> | undefined;
 
-  cpuUsage(prevValue?: { user: number; system: number }) {
-    let prevUser = 0;
-    let prevSystem = 0;
-    if (prevValue) {
-      validateObject(prevValue, "prevValue");
-      ({ user: prevUser, system: prevSystem } = prevValue);
-      validateNumber(prevUser, "prevValue.user");
-      if (prevUser < 0 || !Number.isFinite(prevUser))
-        throw $ERR_OUT_OF_RANGE("prevValue.user", ">= 0 and a finite number", prevUser);
-      validateNumber(prevSystem, "prevValue.system");
-      if (prevSystem < 0 || !Number.isFinite(prevSystem))
-        throw $ERR_OUT_OF_RANGE("prevValue.system", ">= 0 and a finite number", prevSystem);
+  cpuUsage(prev?: { user: number; system: number }) {
+    if (prev) {
+      validateObject(prev, "prev");
+      validateNumber(prev.user, "prev.user", 0, Number.MAX_SAFE_INTEGER);
+      validateNumber(prev.system, "prev.system", 0, Number.MAX_SAFE_INTEGER);
     }
     return this.#worker
       .cpuUsageInternal()
       .then((abs: { user: number; system: number }) =>
-        prevValue ? { user: abs.user - prevUser, system: abs.system - prevSystem } : abs,
+        prev ? { user: abs.user - prev.user, system: abs.system - prev.system } : abs,
       );
   }
 
   startHeapProfile(options?: object) {
-    if (options !== undefined && options !== null) {
-      validateObject(options, "options");
-      const {
-        sampleInterval,
-        stackDepth,
-        forceGC,
-        includeObjectsCollectedByMajorGC,
-        includeObjectsCollectedByMinorGC,
-      } = options as any;
-      if (sampleInterval !== undefined) validateInteger(sampleInterval, "options.sampleInterval", 1);
-      if (stackDepth !== undefined) validateInteger(stackDepth, "options.stackDepth", 0);
-      if (forceGC !== undefined) validateBoolean(forceGC, "options.forceGC");
-      if (includeObjectsCollectedByMajorGC !== undefined)
-        validateBoolean(includeObjectsCollectedByMajorGC, "options.includeObjectsCollectedByMajorGC");
-      if (includeObjectsCollectedByMinorGC !== undefined)
-        validateBoolean(includeObjectsCollectedByMinorGC, "options.includeObjectsCollectedByMinorGC");
-    }
-    if (this.#exited) {
-      return Promise.$reject($ERR_WORKER_NOT_RUNNING("Worker instance not running"));
-    }
-    // Bun has no allocation-sampling heap profiler; yield a valid but empty
-    // v8 sampling-heap-profile so the handle/stop() shape matches node.
-    const empty =
-      '{"head":{"callFrame":{"functionName":"(root)","scriptId":"0","url":"","lineNumber":-1,"columnNumber":-1},"selfSize":0,"id":1,"children":[]},"samples":[]}';
-    return Promise.$resolve({ stop: () => Promise.$resolve(empty) });
+    const { sampleInterval, stackDepth } = require("internal/v8/heap_profile").normalizeHeapProfileOptions(options);
+    return this.#worker.heapProfileInternal(sampleInterval, stackDepth).then(didStart => {
+      if (!didStart) throw $ERR_HEAP_PROFILE_HAVE_BEEN_STARTED("Heap profile has been started");
+      return new ProfileHandle(() =>
+        this.#worker.heapProfileInternal().then(profile => {
+          if (profile === false) throw $ERR_HEAP_PROFILE_NOT_STARTED("Heap profile not started");
+          return profile;
+        }),
+      );
+    });
   }
 
   #onClose(e) {
@@ -1259,12 +1129,20 @@ class Worker extends EventEmitter {
           this.emit("message", entry.message);
         }
       } finally {
+        this.removeAllListeners("message");
+        this.removeAllListeners("messageerror");
+        this.#publicPort.unref();
         this.#publicPort.close();
         this.#onExitPromise = e.code;
         try {
           this.emit("exit", e.code);
+          this.removeAllListeners();
         } finally {
           this.#resolveOnExit?.(e.code);
+          if (this.#handle) {
+            this.#handle.isRefed = undefined;
+            asyncWrap.hooks!.destroyResource(this.#handle);
+          }
         }
       }
     }
@@ -1353,4 +1231,7 @@ export default {
   SHARE_ENV,
   threadId,
   threadName,
+  get locks() {
+    return require("internal/locks").locks;
+  },
 };

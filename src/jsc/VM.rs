@@ -22,6 +22,7 @@ unsafe extern "C" {
     safe fn JSC__VM__setStartupJITDeferralScale(vm: &VM, scale: f64);
     safe fn JSC__VM__executionForbidden(vm: &VM) -> bool;
     safe fn JSC__VM__notifyNeedTermination(vm: &VM);
+    safe fn JSC__VM__notifyNeedInterrupt(vm: &VM);
     safe fn JSC__VM__isEntered(vm: &VM) -> bool;
     safe fn JSC__VM__isTerminatingScript(vm: &VM) -> bool;
     safe fn JSC__VM__terminationException(vm: &VM) -> JSValue;
@@ -115,6 +116,10 @@ impl VM {
     /// Fires NeedTermination Trap. Thread safe. See jsc's "VMTraps.h" for explaination on traps.
     pub(crate) fn notify_need_termination(&self) {
         JSC__VM__notifyNeedTermination(self)
+    }
+
+    pub(crate) fn notify_need_interrupt(&self) {
+        JSC__VM__notifyNeedInterrupt(self)
     }
 
     /// A script frame is on this VM's stack (JSC::VM::isEntered — a VMEntryScope is live).

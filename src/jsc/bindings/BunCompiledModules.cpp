@@ -966,8 +966,10 @@ bool requireCompiledModule(Zig::GlobalObject* globalObject, JSCommonJSModule* ta
         // For a data file that failed to parse, the executable has the error message instead of a module.
         BunString pathOfForm = Bun::toString(path);
         JSValue refused = hasImportAttributes ? JSValue() : JSValue::decode(Bun__compiledProgramErrorOfRefusedData(globalObject, &pathOfForm));
-        if (refused)
+        if (refused) {
+            nameRequiredJSONFileInError(vm, refused, path);
             throwException(globalObject, scope, refused);
+        }
         return false;
     }
     // In a test run willSetExtensionLoader() already removed files of this kind from the program.
@@ -996,7 +998,14 @@ bool requireCompiledModule(Zig::GlobalObject* globalObject, JSCommonJSModule* ta
     bool isFirstRequire = requirer && !AOT::parentModuleObject(globalObject, *module);
     RETURN_IF_EXCEPTION(scope, false);
     requireCompiledModuleInto(globalObject, target, *module, key);
-    RETURN_IF_EXCEPTION(scope, false);
+    if (auto* exception = scope.exception()) [[unlikely]] {
+        // The engine keeps the error, for imports too.
+        auto* error = path.endsWith(".json"_s) ? dynamicDowncast<ErrorInstance>(exception->value()) : nullptr;
+        JSValue message = error && error->errorType() == ErrorType::SyntaxError ? error->getDirect(vm, vm.propertyNames->message) : JSValue();
+        if (message && message.isString() && scope.tryClearException())
+            throwSyntaxError(globalObject, scope, makeString(path, ": "_s, asString(message)->tryGetValue().data));
+        return false;
+    }
     // As in `bun run`, where `loaded` stays false for an ES module.
     target->hasEvaluated = !AOT::isESModule(*module);
     if (requirer && target->compiledModuleLoadedInto != JSCommonJSModule::noCompiledModule) {
@@ -2475,9 +2484,10 @@ const AOT::ModuleHost compiledModuleHost = {
     &isESModuleInNode,
     &didEvictImporter,
     &mayFactoryRequestModules,
+    &reportThrowOfMainModule,
 };
 // A member missing from the initializer is null, which tells the engine that the host does not support it.
-static_assert(sizeof(AOT::ModuleHost) == 71 * sizeof(void*));
+static_assert(sizeof(AOT::ModuleHost) == 72 * sizeof(void*));
 
 void recordRefusedLoad(JSGlobalObject*, const String& path);
 bool recordAddonLoadedFromDisk(JSGlobalObject*, const String& path);

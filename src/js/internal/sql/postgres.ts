@@ -146,7 +146,7 @@ function arrayLiteral(values: ArrayLike<unknown>, kind: ArrayKind): string {
     else if (typeof value !== "object") literal += quoteElement(String(value));
     else if (value instanceof Date) literal += quoteElement(value.toISOString());
     else if (ArrayBuffer.isView(value)) literal += hex(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
-    else if (value instanceof ArrayBuffer || value instanceof SharedArrayBuffer) literal += hex(Buffer.from(value));
+    else if (require("node:util/types").isAnyArrayBuffer(value)) literal += hex(Buffer.from(value));
     else literal += jsonElement(value);
   }
   return literal + "}";

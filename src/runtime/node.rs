@@ -22,6 +22,9 @@ pub(crate) use types::{
 #[path = "node/path.rs"]
 pub(crate) mod path;
 
+#[path = "node/path_ffi.rs"]
+mod path_ffi;
+
 #[path = "node/node_os.rs"]
 pub(crate) mod os;
 #[cfg(windows)]
@@ -86,6 +89,8 @@ pub(crate) mod fs;
 pub(crate) mod memory_pressure;
 #[path = "node/node_fs_binding.rs"]
 pub(crate) mod node_fs_binding;
+#[path = "node/node_fs_permission.rs"]
+mod node_fs_permission;
 #[path = "node/node_fs_stat_watcher.rs"]
 pub(crate) mod node_fs_stat_watcher;
 #[path = "node/node_fs_watcher.rs"]
@@ -100,6 +105,13 @@ pub(crate) mod win_watcher;
 #[path = "node/buffer.rs"]
 pub(crate) mod buffer;
 
+#[path = "node/node_timing.rs"]
+pub(crate) mod node_timing;
+
+#[cfg(not(windows))]
+#[path = "node/process_report.rs"]
+mod process_report;
+
 #[path = "node/histogram.rs"]
 pub(crate) mod histogram;
 
@@ -112,6 +124,9 @@ pub(crate) mod node_net_binding;
 #[path = "node/node_quic_binding.rs"]
 pub(crate) mod node_quic_binding;
 
+#[path = "node/dtls/mod.rs"]
+pub(crate) mod dtls;
+
 #[path = "node/quic/mod.rs"]
 pub(crate) mod quic;
 
@@ -121,8 +136,14 @@ pub(crate) mod node_http_binding;
 #[path = "node/node_http_parser.rs"]
 pub(crate) mod node_http_parser;
 
+#[path = "node/node_module_binding.rs"]
+pub(crate) mod node_module_binding;
+
 #[path = "node/node_util_binding.rs"]
 pub(crate) mod node_util_binding;
+
+#[path = "node/node_options_binding.rs"]
+pub(crate) mod node_options_binding;
 
 #[path = "node/node_assert.rs"]
 pub(crate) mod node_assert;

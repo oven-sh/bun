@@ -337,7 +337,7 @@ const joinedParts = [
   b.readsContents(),
   b.runsTransitively("OwnValues", "PrototypeChain", "ToPrimitive", b.named("length")),
 ];
-const blobOptions = [b.runsTransitively("ToPrimitive", b.named("type"))];
+const blobOptions = [b.runs("PrototypeChain"), b.runsTransitively("ToPrimitive", b.named("endings", "type"))];
 
 const blobConstruction = [
   {
@@ -408,9 +408,19 @@ const measuredNumber = {
   implementation: b.hostCall,
 } satisfies b.GetterField;
 
+const nameOfBlob = {
+  getter: b.union(b.string, b.null, b.instance("String")),
+  capability: "heap",
+  throws: true,
+  uses: { this: stateUpdate },
+  reads: externalState,
+  writes: externalState,
+  implementation: { how: "CachedGetter", cppClass: "JSBlob", member: "m_name" },
+} satisfies b.GetterField;
+
 const membersOfBlob = {
-  arrayBuffer: readsBlob(b.instance("ArrayBuffer").fresh),
-  bytes: readsBlob(b.instance("Uint8Array").exactly.fresh),
+  arrayBuffer: { ...readsBlob(b.instance("ArrayBuffer").fresh), this: b.any },
+  bytes: { ...readsBlob(b.instance("Uint8Array").exactly.fresh), this: b.any },
   delete: removesFile,
   exists: readsBlob(b.bool),
   formData: readsFormData,
@@ -426,13 +436,7 @@ const membersOfBlob = {
   lastModified: measuredNumber,
   // The setter keeps undefined, null, a string or a String object and ignores any other value.
   name: {
-    getter: b.union(b.string, b.null, b.instance("String")),
-    capability: "heap",
-    throws: true,
-    uses: { this: stateUpdate },
-    reads: externalState,
-    writes: externalState,
-    implementation: { how: "CachedGetter", cppClass: "JSBlob", member: "m_name" },
+    ...nameOfBlob,
     setter: {
       value: b.any,
       capability: "js",
@@ -468,7 +472,14 @@ const membersOfBlob = {
     reads: externalState,
     writes: externalState,
   },
-  text: readsBlob(b.string),
+  text: { ...readsBlob(b.string), this: b.any },
+  textStream: {
+    ...nativeOnly,
+    returns: b.instance("ReadableStream").fresh,
+    uses: { this: stateUpdate },
+    reads: externalState,
+    writes: externalState,
+  },
   type: {
     getter: b.string,
     capability: "heap",
@@ -564,6 +575,20 @@ export default b.declarations(
 
   b.construction("%Blob%", blobConstruction),
   declareMethods("Blob", membersOfBlob),
+
+  b.class("File", {
+    extends: "Blob",
+    instanceCppClass: b.cppClass("Bun::JSFile", "JSDOMFile.h"),
+    prototypeCppExpression:
+      "globalObject->m_JSFileStructure.getInitializedOnMainThread(globalObject)->storedPrototypeObject()",
+    instanceStructureCppExpression: "globalObject->m_JSFileStructure.getConcurrently()",
+    lockedMembers: ["prototype"],
+    proto: {
+      lastModified: measuredNumber,
+      name: nameOfBlob,
+      "@@toStringTag": b.property(b.enumeration(["File"])),
+    },
+  }),
 
   // What Bun.file makes of an "s3://" path, and an S3Client of a key.
   b.class("%S3File%", {

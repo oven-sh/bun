@@ -23,6 +23,16 @@ pub fn script_execution_status(this: &VirtualMachine) -> i32 {
     this.script_execution_status() as i32
 }
 
+// HOST_EXPORT(Bun__VM__defersCheckpoint, c)
+pub fn defers_checkpoint(global: &JSGlobalObject) -> bool {
+    global.bun_vm().event_loop().defers_checkpoint()
+}
+
+// HOST_EXPORT(Bun__VM__setGCPerformanceEntriesWait, c)
+pub fn set_gc_performance_entries_wait(this: &VirtualMachine, wait: bool) {
+    this.gc_performance_entries_wait.set(wait);
+}
+
 // HOST_EXPORT(Bun__getVM, c)
 pub fn get_vm() -> *mut VirtualMachine {
     VirtualMachine::get_mut_ptr()
@@ -34,6 +44,11 @@ pub fn read_origin_timer(vm: &VirtualMachine) -> u64 {
     if let Some(overridden) = vm.overridden_performance_now.get() {
         return overridden;
     }
+    read_origin_timer_without_fake_timers(vm)
+}
+
+// HOST_EXPORT(Bun__readOriginTimerWithoutFakeTimers, c)
+pub fn read_origin_timer_without_fake_timers(vm: &VirtualMachine) -> u64 {
     vm.origin_timer.elapsed().as_nanos() as u64
 }
 
@@ -85,6 +100,11 @@ pub fn report_unhandled_error(global: &JSGlobalObject, value: JSValue) {
     }
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn Bun__exitAfterCallerOnUncaughtError(global: &JSGlobalObject, value: JSValue) {
+    let _ = (global.bun_vm()).uncaught_exception_exit_after_caller(global, value);
+}
+
 /// `ScriptExecutionContext::postTask` — the context addresses the thread's VM
 /// directly because it outlives the `Zig::GlobalObject` it was created with.
 // HOST_EXPORT(Bun__VM__queueTask, c)
@@ -122,6 +142,14 @@ pub fn handle_rejected_promise(
 
     jsc_vm.unhandled_rejection_owned(global, result, promise.to_js(), rejection_owner);
     jsc_vm.auto_garbage_collect();
+}
+
+// HOST_EXPORT(Bun__didHandleRejectedPromises, c)
+/// What the listeners queued runs now: nothing else may be left to turn the loop.
+pub fn did_handle_rejected_promises(global: &JSGlobalObject) {
+    if !crate::virtual_machine::isBunTest.load(core::sync::atomic::Ordering::Relaxed) {
+        global.bun_vm().drain_microtasks();
+    }
 }
 
 /// `Bun__handleHandledPromise`'s hop to the next turn of the loop.

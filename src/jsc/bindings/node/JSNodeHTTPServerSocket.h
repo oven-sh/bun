@@ -41,6 +41,8 @@ public:
     unsigned detachesParserAfterRead : 1 = 0;
     /* Set by onClose() for the peerEnded / closeError getters: the peer's FIN, the error of a failed read. */
     unsigned peer_ended : 1 = 0;
+    /* Set by onClose(). A socket that is shut down gets no writable event for its last bytes. */
+    unsigned drainedAtClose : 1 = 0;
     int closeReadError = 0;
     /* req.socket._handle, a NewSocket<SSL> in src/runtime/socket/node_http_socket.rs. This holds the connection's ref on it. */
     void* m_socketHandle = nullptr;
@@ -110,6 +112,7 @@ public:
     bool onPeerEnded();
     /* Node's parser.finish(), for the socket's 'end' listener. Returns whether the stream ended inside a message. */
     bool finishParsing();
+    void parseHeard(std::span<const uint8_t> chunk);
     void onUpgradeBodyEnded();
     void onHandshake(int success, us_bun_verify_error_t verifyError);
     /* Hands the connection to the socket handle for good, for the request of the current response. Returns false if it's closed. */

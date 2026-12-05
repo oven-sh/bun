@@ -102,6 +102,11 @@ fn get_argv0(
     }
 
     let argv0_to_use: &[u8] = arg0.slice();
+    crate::permission::check(
+        global_this,
+        crate::permission::Scope::ChildProcess,
+        argv0_to_use,
+    )?;
 
     // This mimicks libuv's behavior, which mimicks execvpe
     // Only resolve from $PATH when the command is not an absolute path.
@@ -122,7 +127,12 @@ fn get_argv0(
         b""
     };
 
-    let actual_argv0: ZBox = if path_to_use.is_empty() {
+    // The link is in a temporary directory, which may be gone.
+    let actual_argv0: ZBox = if crate::cli::node_options::is_link_named_node(argv0_to_use)
+        && let Ok(executable) = bun_core::self_exe_path()
+    {
+        ZBox::from_bytes(executable.as_bytes())
+    } else if path_to_use.is_empty() {
         ZBox::from_bytes(argv0_to_use)
     } else {
         let Some(resolved) = bun_which::which_for_spawn(path_to_use, cwd, argv0_to_use) else {
@@ -220,6 +230,15 @@ fn get_argv(
         }
         argv.push(owned);
         arg_index += 1;
+    }
+
+    if crate::cli::node_options::is_link_named_node(argv[0].as_bytes())
+        && bun_core::self_exe_path().is_ok_and(|it| it.as_bytes() == argv0_result.argv0.as_bytes())
+    {
+        let words: Vec<&[u8]> = argv[1..].iter().map(ZBox::as_bytes).collect();
+        if crate::cli::command::names_command(&words, cwd) {
+            argv[0] = ZBox::from_bytes(argv0_result.argv0.as_bytes());
+        }
     }
 
     Ok(Argv {
@@ -380,6 +399,7 @@ fn spawn_maybe_sync(
     let mut windows_hide: bool = false;
     #[cfg(windows)]
     let mut windows_verbatim_arguments: bool = false;
+    let mut is_of_child_process = false;
     let mut abort_signal: Option<bun_jsc::AbortSignalRef> = None;
     let mut terminal_info = SpawnedTerminal::default();
     let terminal_slot;
@@ -682,6 +702,12 @@ fn spawn_maybe_sync(
                 }
             }
 
+            if cfg!(windows) || is_sync {
+                is_of_child_process = args
+                    .fast_get(cx.global(), bun_jsc::BuiltinName::internal)?
+                    .is_some();
+            }
+
             if let Some(timeout_value) = args.get(cx.global(), "timeout")? {
                 'brk: {
                     if timeout_value != JSValue::NULL {
@@ -904,11 +930,22 @@ fn spawn_maybe_sync(
 
             env_array.push(Some(CStrRef::from(match ipc_mode {
                 IPC::Mode::Json => c"NODE_CHANNEL_SERIALIZATION_MODE=json",
-                IPC::Mode::Advanced => c"NODE_CHANNEL_SERIALIZATION_MODE=advanced",
+                IPC::Mode::Advanced | IPC::Mode::V8 | IPC::Mode::V8BetweenBuns => {
+                    c"NODE_CHANNEL_SERIALIZATION_MODE=advanced"
+                }
             })));
+            match ipc_mode {
+                IPC::Mode::V8 => env_array.push(Some(CStrRef::from(c"BUN_CHANNEL_V8=1"))),
+                IPC::Mode::V8BetweenBuns => {
+                    env_array.push(Some(CStrRef::from(c"BUN_CHANNEL_V8=2")))
+                }
+                IPC::Mode::Advanced | IPC::Mode::Json => {}
+            }
         }
     }
 
+    let stdin_is_pipe_at_its_end =
+        cfg!(unix) && is_sync && is_of_child_process && matches!(stdio[0], Stdio::Pipe);
     if is_sync {
         for (i, io) in stdio.iter_mut().enumerate() {
             io.to_sync(i as u32);
@@ -980,6 +1017,7 @@ fn spawn_maybe_sync(
         uid,
         gid,
         stdin: match stdio[0].as_spawn_option(0) {
+            _ if stdin_is_pipe_at_its_end => SpawnOptionsStdio::Buffer,
             stdio::ResultT::Result(opt) => opt,
             stdio::ResultT::Err(e) => return Err(e.throw_js(cx.global())),
         },
@@ -1094,7 +1132,7 @@ fn spawn_maybe_sync(
     // Use the isolated loop for spawnSync operations
     //
     // `to_process_handle` closes what is left in the result.
-    let spawned_stdin = spawned.stdin.take();
+    let spawned_stdin = spawned.stdin.take().filter(|_| !stdin_is_pipe_at_its_end);
     let spawned_stdout = spawned.stdout.take();
     let spawned_stderr = spawned.stderr.take();
     let mut spawned_extra_pipes = core::mem::take(&mut spawned.extra_pipes);
@@ -1258,6 +1296,11 @@ fn spawn_maybe_sync(
 
     promise_for_stream.ensure_still_alive();
     subprocess.update_flags(|f| {
+        #[cfg(windows)]
+        f.set(
+            Subprocess::Flags::REPORTS_WHOLE_EXIT_CODE,
+            is_of_child_process,
+        );
         f.set(
             Subprocess::Flags::IS_STDIN_A_READABLE_STREAM,
             promise_for_stream != JSValue::ZERO,

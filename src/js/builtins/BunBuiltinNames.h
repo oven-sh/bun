@@ -43,16 +43,21 @@ using namespace JSC;
     macro(asUint8Array) \
     macro(asymmetricMatch) \
     macro(atimeMs) \
+    macro(atimeNs) \
     macro(attributes) \
     macro(autoAllocateChunkSize) \
     macro(bareStandardStreamPrototypes) \
     macro(basename) \
     macro(birthtimeMs) \
+    macro(birthtimeNs) \
     macro(blob) \
     macro(body) \
+    macro(boundFd) \
     macro(bunNativePtr) \
     macro(bytes) \
+    macro(callAbortListener) \
     macro(cancel) \
+    macro(capturedFrames) \
     macro(checks) \
     macro(close) \
     macro(cmd) \
@@ -62,6 +67,8 @@ using namespace JSC;
     macro(createInternalModuleById) \
     macro(createUninitializedArrayBuffer) \
     macro(ctimeMs) \
+    macro(ctimeNs) \
+    macro(cwd) \
     macro(data) \
     macro(decode) \
     macro(defaultTimeout) \
@@ -90,6 +97,7 @@ using namespace JSC;
     macro(fatal) \
     macro(fd) \
     macro(fdIsWriteOnly) \
+    macro(fetchRoute) \
     macro(filename) \
     macro(flush) \
     macro(format) \
@@ -98,6 +106,7 @@ using namespace JSC;
     macro(handleEvent) \
     macro(headers) \
     macro(highWaterMark) \
+    macro(holdLoop) \
     macro(host) \
     macro(hostDefinedImportType) \
     macro(hostname) \
@@ -106,6 +115,7 @@ using namespace JSC;
     macro(importer) \
     macro(inherits) \
     macro(initialExports) \
+    macro(inspectWithoutUtil) \
     macro(internal) \
     macro(internalMessage) \
     macro(internalModuleRegistry) \
@@ -113,6 +123,7 @@ using namespace JSC;
     macro(isAbortSignal) \
     macro(isAbsolute) \
     macro(isEqualNode) \
+    macro(isModuleHooksThread) \
     macro(isOpen) \
     macro(isPrepared) \
     macro(isUncloneable) \
@@ -120,6 +131,7 @@ using namespace JSC;
     macro(join) \
     macro(json) \
     macro(kResistStopPropagation) \
+    macro(kWeakHandler) \
     macro(lazy) \
     macro(lightStandardStreams) \
     macro(lineText) \
@@ -139,6 +151,7 @@ using namespace JSC;
     macro(mode) \
     macro(moduleGraph) \
     macro(mtimeMs) \
+    macro(mtimeNs) \
     macro(napiDlopenHandle) \
     macro(napiWrappedContents) \
     macro(natives) \
@@ -152,6 +165,7 @@ using namespace JSC;
     macro(originalLine) \
     macro(overridableRequire) \
     macro(ownReadableState) \
+    macro(ownsNetHandle) \
     macro(parse) \
     macro(partitioned) \
     macro(path) \
@@ -160,6 +174,7 @@ using namespace JSC;
     macro(peekPromiseStatus) \
     macro(pokePromiseAsHandled) \
     macro(port) \
+    macro(prepareStackTrace) \
     macro(prev) \
     macro(preventAbort) \
     macro(preventCancel) \
@@ -172,6 +187,7 @@ using namespace JSC;
     macro(readableType) \
     macro(redirect) \
     macro(relative) \
+    macro(releaseLoop) \
     macro(removeAbortAlgorithmFromSignal) \
     macro(requestListener) \
     macro(require) \
@@ -182,6 +198,7 @@ using namespace JSC;
     macro(requireCommonJS) \
     macro(requireESM) \
     macro(requireMap) \
+    macro(requireMock) \
     macro(requireNativeModule) \
     macro(resolveSync) \
     macro(resumeUnlessFlowing) \
@@ -208,6 +225,7 @@ using namespace JSC;
     macro(toClass) \
     macro(toNamespacedPath) \
     macro(traceRequire) \
+    macro(transferMode) \
     macro(transform) \
     macro(type) \
     macro(updateRef) \

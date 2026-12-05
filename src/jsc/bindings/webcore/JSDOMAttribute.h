@@ -42,7 +42,9 @@ public:
 
         auto* thisObject = castThisValue<JSClass>(lexicalGlobalObject, JSC::JSValue::decode(thisValue));
         if (!thisObject) [[unlikely]] {
-            if constexpr (shouldThrow == CastedThisErrorBehavior::Throw)
+            if constexpr (HasReceiverError<JSClass>)
+                return JSClass::throwReceiverError(&lexicalGlobalObject, throwScope, ReceiverUse::Set, attributeName.publicName());
+            else if constexpr (shouldThrow == CastedThisErrorBehavior::Throw)
                 return JSC::throwVMDOMAttributeSetterTypeError(&lexicalGlobalObject, throwScope, JSClass::info(), attributeName);
             else
                 return false;
@@ -63,7 +65,9 @@ public:
         } else {
             auto* thisObject = castThisValue<JSClass>(lexicalGlobalObject, JSC::JSValue::decode(thisValue));
             if (!thisObject) [[unlikely]] {
-                if constexpr (shouldThrow == CastedThisErrorBehavior::Throw)
+                if constexpr (HasReceiverError<JSClass>)
+                    return JSClass::throwReceiverError(&lexicalGlobalObject, throwScope, ReceiverUse::Get, attributeName.publicName());
+                else if constexpr (shouldThrow == CastedThisErrorBehavior::Throw)
                     return JSC::throwVMDOMAttributeGetterTypeError(&lexicalGlobalObject, throwScope, JSClass::info(), attributeName);
                 else if constexpr (shouldThrow == CastedThisErrorBehavior::RejectPromise)
                     RELEASE_AND_RETURN(throwScope, rejectPromiseWithGetterTypeError(lexicalGlobalObject, JSClass::info(), attributeName));
@@ -73,6 +77,17 @@ public:
 
             RELEASE_AND_RETURN(throwScope, (JSC::JSValue::encode(getter(lexicalGlobalObject, *thisObject))));
         }
+    }
+
+    // For the classes whose getters throw ERR_INVALID_THIS in Node.js. The property must not be a DOMAttribute, or the engine checks first.
+    template<Getter getter>
+    static JSC::EncodedJSValue getOrThrowInvalidThis(JSC::JSGlobalObject& lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName)
+    {
+        auto throwScope = DECLARE_THROW_SCOPE(JSC::getVM(&lexicalGlobalObject));
+        auto* thisObject = castThisValue<JSClass>(lexicalGlobalObject, JSC::JSValue::decode(thisValue));
+        if (!thisObject) [[unlikely]]
+            return throwValueOfThisError(lexicalGlobalObject, throwScope, JSClass::info()->className);
+        RELEASE_AND_RETURN(throwScope, (JSC::JSValue::encode(getter(lexicalGlobalObject, *thisObject))));
     }
 
     template<StaticGetter getter, CastedThisErrorBehavior shouldThrow = CastedThisErrorBehavior::Throw>

@@ -16,13 +16,16 @@ const {
   unlinkSync,
   utimesSync,
 } = require("node:fs");
-const { dirname, isAbsolute, join, parse, resolve, sep } = require("node:path");
+const { dirname, isAbsolute, parse, sep } = require("node:path");
+const join = $bindgen("node_path.bind.ts", "joinWithOriginalNormalize");
+const resolve = $bindgen("node_path.bind.ts", "resolveWithRealCwd");
 
 const { EEXIST, EISDIR, EINVAL, ENOTDIR } = $processBindingConstants.os.errno;
 
 const ArrayPrototypeEvery = Array.prototype.every;
 const ArrayPrototypeFilter = Array.prototype.filter;
 const StringPrototypeSplit: (this: string, separator: string, limit?: number) => string[] = String.prototype.split;
+const StringPrototypeToWellFormed = String.prototype.toWellFormed;
 
 // COPYFILE_EXCL | COPYFILE_FICLONE | COPYFILE_FICLONE_FORCE
 const kMaxCopyMode = 7;
@@ -47,75 +50,44 @@ interface SystemErrorContext {
   code: string;
 }
 
-interface SystemError extends Error {
-  info?: SystemErrorContext;
-  errno?: number;
-  syscall?: string;
-  path?: string;
-  dest?: string;
-}
-
-function decorateSystemError(err: SystemError, prefix: string, context: SystemErrorContext) {
-  const { syscall, code, message: ctxMessage, path, dest, errno } = context;
-  let message = `${prefix}: ${syscall} returned ${code} (${ctxMessage})`;
-  if (path !== undefined) message += ` ${path}`;
-  if (dest !== undefined) message += ` => ${dest}`;
-  err.message = message;
-  err.name = "SystemError";
-  err.info = context;
-  err.errno = errno;
-  err.syscall = syscall;
-  if (path !== undefined) err.path = path;
-  if (dest !== undefined) err.dest = dest;
-  return err;
+function systemError(code: string, prefix: string, context: SystemErrorContext) {
+  return new (require("internal/system_error").SystemError)(code, prefix, context);
 }
 
 function fsCpDirToNonDirError(context: SystemErrorContext) {
-  return decorateSystemError(
-    $ERR_FS_CP_DIR_TO_NON_DIR(context.message),
-    "Cannot overwrite non-directory with directory",
-    context,
-  );
+  return systemError("ERR_FS_CP_DIR_TO_NON_DIR", "Cannot overwrite non-directory with directory", context);
 }
 
 function fsCpEExistError(context: SystemErrorContext) {
-  return decorateSystemError($ERR_FS_CP_EEXIST(context.message), "Target already exists", context);
+  return systemError("ERR_FS_CP_EEXIST", "Target already exists", context);
 }
 
 function fsCpEinvalError(context: SystemErrorContext) {
-  return decorateSystemError($ERR_FS_CP_EINVAL(context.message), "Invalid src or dest", context);
+  return systemError("ERR_FS_CP_EINVAL", "Invalid src or dest", context);
 }
 
 function fsCpFifoPipeError(context: SystemErrorContext) {
-  return decorateSystemError($ERR_FS_CP_FIFO_PIPE(context.message), "Cannot copy a FIFO pipe", context);
+  return systemError("ERR_FS_CP_FIFO_PIPE", "Cannot copy a FIFO pipe", context);
 }
 
 function fsCpNonDirToDirError(context: SystemErrorContext) {
-  return decorateSystemError(
-    $ERR_FS_CP_NON_DIR_TO_DIR(context.message),
-    "Cannot overwrite directory with non-directory",
-    context,
-  );
+  return systemError("ERR_FS_CP_NON_DIR_TO_DIR", "Cannot overwrite directory with non-directory", context);
 }
 
 function fsCpSocketError(context: SystemErrorContext) {
-  return decorateSystemError($ERR_FS_CP_SOCKET(context.message), "Cannot copy a socket file", context);
+  return systemError("ERR_FS_CP_SOCKET", "Cannot copy a socket file", context);
 }
 
 function fsCpSymlinkToSubdirectoryError(context: SystemErrorContext) {
-  return decorateSystemError(
-    $ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY(context.message),
-    "Cannot overwrite symlink in subdirectory of self",
-    context,
-  );
+  return systemError("ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY", "Cannot overwrite symlink in subdirectory of self", context);
 }
 
 function fsCpUnknownError(context: SystemErrorContext) {
-  return decorateSystemError($ERR_FS_CP_UNKNOWN(context.message), "Cannot copy an unknown file type", context);
+  return systemError("ERR_FS_CP_UNKNOWN", "Cannot copy an unknown file type", context);
 }
 
 function fsEisdirError(context: SystemErrorContext) {
-  return decorateSystemError($ERR_FS_EISDIR(context.message), "Path is a directory", context);
+  return systemError("ERR_FS_EISDIR", "Path is a directory", context);
 }
 
 function getValidMode(mode: number | null | undefined) {
@@ -164,8 +136,12 @@ function areIdentical(srcStat: AnyStats, destStat: AnyStats) {
   return destStat.ino && destStat.dev && destStat.ino === srcStat.ino && destStat.dev === srcStat.dev;
 }
 
+// The file system gets U+FFFD in place of a lone surrogate.
 const normalizePathToArray = (path: string) =>
-  ArrayPrototypeFilter.$call(StringPrototypeSplit.$call(resolve(path), sep), Boolean);
+  ArrayPrototypeFilter.$call(
+    StringPrototypeSplit.$call(StringPrototypeToWellFormed.$call(resolve(path)), sep),
+    Boolean,
+  );
 
 // Return true if dest is a subdir of src, otherwise false.
 // It only checks the path strings.
@@ -481,12 +457,14 @@ function onDir(srcStat: Stats, destStat: BigIntStats | null | undefined, src: st
       code: "EEXIST",
     });
   }
-  return copyDir(src, dest, opts);
+  copyDir(src, dest, opts);
+  if (opts.preserveTimestamps) setDestTimestamps(src, dest);
 }
 
 function mkDirAndCopy(srcMode: number, src: string, dest: string, opts: CpOptions) {
   mkdirSync(dest);
   copyDir(src, dest, opts);
+  if (opts.preserveTimestamps) setDestTimestamps(src, dest);
   return setDestMode(dest, srcMode);
 }
 
@@ -505,8 +483,13 @@ function onLink(destStat: BigIntStats | null | undefined, src: string, dest: str
   if (!opts.verbatimSymlinks && !isAbsolute(resolvedSrc)) {
     resolvedSrc = resolve(dirname(src), resolvedSrc);
   }
+  let srcIsDir = false;
+  try {
+    srcIsDir = statSync(src).isDirectory();
+  } catch {}
+  const symlinkType = srcIsDir ? "dir" : "file";
   if (!destStat) {
-    return symlinkSync(resolvedSrc, dest);
+    return symlinkSync(resolvedSrc, dest, symlinkType);
   }
   let resolvedDest: string;
   try {
@@ -516,17 +499,13 @@ function onLink(destStat: BigIntStats | null | undefined, src: string, dest: str
     // Windows may throw UNKNOWN error. If dest already exists,
     // fs throws error anyway, so no need to guard against it here.
     if (err.code === "EINVAL" || err.code === "UNKNOWN") {
-      return symlinkSync(resolvedSrc, dest);
+      return symlinkSync(resolvedSrc, dest, symlinkType);
     }
     throw err;
   }
   if (!isAbsolute(resolvedDest)) {
     resolvedDest = resolve(dirname(dest), resolvedDest);
   }
-  let srcIsDir = false;
-  try {
-    srcIsDir = statSync(src).isDirectory();
-  } catch {}
   if (srcIsDir && isSrcSubdir(resolvedSrc, resolvedDest)) {
     throw fsCpEinvalError({
       message: `cannot copy ${resolvedSrc} to a subdirectory of self ${resolvedDest}`,
@@ -548,12 +527,12 @@ function onLink(destStat: BigIntStats | null | undefined, src: string, dest: str
       code: "EINVAL",
     });
   }
-  return copyLink(resolvedSrc, dest);
+  return copyLink(resolvedSrc, dest, symlinkType);
 }
 
-function copyLink(resolvedSrc: string, dest: string) {
+function copyLink(resolvedSrc: string, dest: string, symlinkType: "dir" | "file") {
   unlinkSync(dest);
-  return symlinkSync(resolvedSrc, dest);
+  return symlinkSync(resolvedSrc, dest, symlinkType);
 }
 
 export default {

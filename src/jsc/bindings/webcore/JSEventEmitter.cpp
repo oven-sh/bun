@@ -115,7 +115,7 @@ template<> const ClassInfo JSEventEmitterDOMConstructor::s_info = { "EventEmitte
 template<> void JSEventEmitterDOMConstructor::initializeProperties(VM& vm, JSDOMGlobalObject& globalObject)
 {
     putDirect(vm, vm.propertyNames->length, jsNumber(0), JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontEnum);
-    JSString* nameString = jsNontrivialString(vm, "EventEmitter"_s);
+    JSString* nameString = jsNontrivialString(vm, "process"_s);
     m_originalName.set(vm, this, nameString);
     putDirect(vm, vm.propertyNames->name, nameString, JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontEnum);
     putDirect(vm, JSC::Identifier::fromString(vm, "defaultMaxListeners"_s), jsNumber(10), 0);
@@ -186,7 +186,7 @@ inline JSC::EncodedJSValue JSEventEmitter::addListener(JSC::JSGlobalObject* lexi
     args.append(argument0.value());
     args.append(argument1.value());
 
-    JSValue::encode(toJS<IDLBoolean>(*lexicalGlobalObject, throwScope, [&]() -> decltype(auto) { return impl.emitForBindings(WTF::move(newListenerEventType), WTF::move(args)); }));
+    impl.emitPropagatingExceptions(newListenerEventType, args);
     RETURN_IF_EXCEPTION(throwScope, {});
 
     // then, add the listener

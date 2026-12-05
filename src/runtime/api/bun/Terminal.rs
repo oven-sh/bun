@@ -431,6 +431,7 @@ impl Terminal {
         options: JsLocal<'a>,
     ) -> JsResult<JsWrapper<'a, Self>> {
         let global_object = cx.global();
+        crate::permission::check(global_object, crate::permission::Scope::ChildProcess, b"")?;
         let options = options.to_js();
 
         if !options.is_object() {

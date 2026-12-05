@@ -3,7 +3,7 @@
 // Usage: require('stream/iter') or require('node:stream/iter')
 // Requires: --experimental-stream-iter (gated at module resolution)
 
-process.emitWarning("stream/iter is an experimental feature and might change at any time", "ExperimentalWarning");
+require("internal/shared").emitExperimentalWarning("stream/iter");
 
 // Protocol symbols
 const {
@@ -33,6 +33,8 @@ const {
   arrayBufferSync,
   array,
   arraySync,
+  dump,
+  dumpSync,
   tap,
   tapSync,
   merge,
@@ -69,12 +71,14 @@ const Stream = Object.freeze({
   text,
   arrayBuffer,
   array,
+  dump,
 
   // Consumers (sync)
   bytesSync,
   textSync,
   arrayBufferSync,
   arraySync,
+  dumpSync,
 
   // Combining
   merge,
@@ -133,12 +137,14 @@ export default {
   text,
   arrayBuffer,
   array,
+  dump,
 
   // Consumers (sync)
   bytesSync,
   textSync,
   arrayBufferSync,
   arraySync,
+  dumpSync,
 
   // Combining
   merge,

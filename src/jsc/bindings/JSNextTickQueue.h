@@ -34,5 +34,8 @@ public:
     // Teardown: whatever was queued no longer runs (field 0 = scheduled flag, field 2 = the JS
     // drain function). The queued callbacks go with the heap.
     void discard(JSC::VM& vm);
+
+    // A tick threw and a handler took the exception: the rest of the checkpoint waits for the next callback.
+    bool wasInterrupted { false };
 };
 }

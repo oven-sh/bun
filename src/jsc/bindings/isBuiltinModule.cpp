@@ -1,4 +1,5 @@
 #include "root.h"
+#include "isBuiltinModule.h"
 
 static constexpr ASCIILiteral builtinModuleNamesSortedLength[] = {
     "fs"_s,
@@ -44,7 +45,6 @@ static constexpr ASCIILiteral builtinModuleNamesSortedLength[] = {
     "_tls_wrap"_s,
     "constants"_s,
     "inspector"_s,
-    "node:quic"_s,
     "node:test"_s,
     "bun:sqlite"_s,
     "path/posix"_s,
@@ -56,7 +56,7 @@ static constexpr ASCIILiteral builtinModuleNamesSortedLength[] = {
     "_tls_common"_s,
     "async_hooks"_s,
     "fs/promises"_s,
-    "node:sqlite"_s,
+    "node:sea"_s,
     "querystring"_s,
     "_http_client"_s,
     "_http_common"_s,
@@ -79,6 +79,7 @@ static constexpr ASCIILiteral builtinModuleNamesSortedLength[] = {
     "_stream_transform"_s,
     "readline/promises"_s,
     "inspector/promises"_s,
+    "node:test/reporters"_s,
     "_stream_passthrough"_s,
     "diagnostics_channel"_s,
 };
@@ -87,6 +88,19 @@ namespace Bun {
 
 bool isBuiltinModule(const String& namePossiblyWithNodePrefix)
 {
+    if (namePossiblyWithNodePrefix == "node:bench"_s || namePossiblyWithNodePrefix == "node:bench/reporters"_s)
+        return Bun__isBuiltinGateOpen(BuiltinGate::Bench);
+    if (namePossiblyWithNodePrefix == "node:dtls"_s)
+        return Bun__isBuiltinGateOpen(BuiltinGate::Dtls);
+    if (namePossiblyWithNodePrefix == "node:vfs"_s)
+        return Bun__isBuiltinGateOpen(BuiltinGate::Vfs);
+    if (namePossiblyWithNodePrefix == "node:sqlite"_s)
+        return Bun__isBuiltinGateOpen(BuiltinGate::Sqlite);
+    if (namePossiblyWithNodePrefix == "node:quic"_s)
+        return Bun__isBuiltinGateOpen(BuiltinGate::Quic);
+    if (namePossiblyWithNodePrefix == "stream/iter"_s || namePossiblyWithNodePrefix == "node:stream/iter"_s || namePossiblyWithNodePrefix == "zlib/iter"_s || namePossiblyWithNodePrefix == "node:zlib/iter"_s)
+        return Bun__isBuiltinGateOpen(BuiltinGate::StreamIter);
+
     // First check the original name as-is
     for (auto& builtinModule : builtinModuleNamesSortedLength) {
         if (namePossiblyWithNodePrefix == builtinModule)

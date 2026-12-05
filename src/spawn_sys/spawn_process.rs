@@ -574,6 +574,14 @@ pub fn spawn_process_posix(
     argv: CStrList<'_>,
     envp: Option<CStrList<'_>>,
 ) -> crate::Result<bun_sys::Result<SpawnResult>> {
+    if bun_sys::permission::refuses(bun_sys::permission::Scope::ChildProcess, b"") {
+        return Ok(Err(bun_sys::Error::from_code(
+            bun_sys::E::EACCES,
+            bun_sys::Tag::posix_spawn,
+        )));
+    }
+    let with_flags = bun_sys::permission::environment_for_child(argv, envp);
+    let envp = with_flags.as_ref().map(|it| it.as_list()).or(envp);
     bun_analytics::features::spawn.fetch_add(1, Ordering::Relaxed);
     let mut actions = PosixSpawnActions::init()?;
 

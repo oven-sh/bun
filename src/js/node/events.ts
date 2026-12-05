@@ -33,7 +33,7 @@ const {
   validateString,
 } = require("internal/validators");
 const { addAbortListener } = require("internal/abort_listener");
-const { resistStopPropagation } = require("internal/shared");
+const { resistStopPropagation, domainHooks } = require("internal/shared");
 
 const types = require("node:util/types");
 let inspect: ((value: unknown, opts?: object) => string) | undefined;
@@ -102,7 +102,8 @@ declare class EventEmitter {
 
 // EventEmitter must be a standard function because some old code will do weird tricks like `EventEmitter.$apply(this)`.
 function EventEmitter(opts) {
-  if (this._events === undefined || this._events === this.__proto__._events) {
+  if (domainHooks.bindEmitter !== undefined) domainHooks.bindEmitter(this);
+  if (this._events === undefined || this._events === ($getPrototypeOf(this) as any)._events) {
     this._events = Object.create(null);
     this._eventsCount = 0;
     this[kShapeMode] = false;
@@ -127,7 +128,7 @@ function EventEmitter(opts) {
     }
   }
 }
-Object.defineProperty(EventEmitter, "name", { value: "EventEmitter", configurable: true });
+Object.defineProperty(EventEmitter, "name", { __proto__: null, value: "EventEmitter", configurable: true });
 const EventEmitterPrototype = (EventEmitter.prototype = {} as EventEmitter);
 
 EventEmitterPrototype.setMaxListeners = function setMaxListeners(n) {
@@ -135,14 +136,14 @@ EventEmitterPrototype.setMaxListeners = function setMaxListeners(n) {
   this._maxListeners = n;
   return this;
 };
-Object.defineProperty(EventEmitterPrototype.setMaxListeners, "name", { value: "setMaxListeners" });
+Object.defineProperty(EventEmitterPrototype.setMaxListeners, "name", { __proto__: null, value: "setMaxListeners" });
 
 EventEmitterPrototype.constructor = EventEmitter;
 
 EventEmitterPrototype.getMaxListeners = function getMaxListeners() {
   return _getMaxListeners(this);
 };
-Object.defineProperty(EventEmitterPrototype.getMaxListeners, "name", { value: "getMaxListeners" });
+Object.defineProperty(EventEmitterPrototype.getMaxListeners, "name", { __proto__: null, value: "getMaxListeners" });
 
 function emitError(emitter, args) {
   var { _events: events } = emitter;
@@ -163,7 +164,8 @@ function emitError(emitter, args) {
   let er: Error | undefined;
   if (args.length > 0) er = args[0];
 
-  if (Error.isError(er)) {
+  if (er instanceof Error) {
+    require("internal/errors/unhandled_error_event").record(er, emitter);
     throw er; // Unhandled 'error' event
   }
 
@@ -195,10 +197,20 @@ function applyHandlers(handlers, emitter, args) {
 }
 
 function addCatch(emitter, promise, type, args) {
-  promise.then(undefined, function (err) {
-    // The callback is called with nextTick to avoid a follow-up rejection from this promise.
-    process.nextTick(emitUnhandledRejectionOrErr, emitter, err, type, args);
-  });
+  if (!emitter[kCapture]) return;
+
+  // `then` can be a getter that throws on second use.
+  try {
+    const then = promise.then;
+    if (typeof then === "function") {
+      then.$call(promise, undefined, function (err) {
+        // The callback is called with nextTick to avoid a follow-up rejection from this promise.
+        process.nextTick(emitUnhandledRejectionOrErr, emitter, err, type, args);
+      });
+    }
+  } catch (err) {
+    emitter.emit("error", err);
+  }
 }
 
 function emitUnhandledRejectionOrErr(emitter, err, type, args) {
@@ -208,11 +220,12 @@ function emitUnhandledRejectionOrErr(emitter, err, type, args) {
     // If the error handler throws, it is not catchable and it will end up in 'uncaughtException'.
     // We restore the previous value of kCapture in case the uncaughtException is present
     // and the exception is handled.
+    const prev = emitter[kCapture];
     try {
       emitter[kCapture] = false;
       emitter.emit("error", err);
     } finally {
-      emitter[kCapture] = true;
+      emitter[kCapture] = prev;
     }
   }
 }
@@ -274,12 +287,13 @@ const emitWithoutRejectionCapture = function emit(type, ...args) {
   return true;
 };
 
-const emitWithRejectionCapture = function emit(type, ...args) {
+const emitAndCaptureRejections = function emit(type, ...args) {
   $debug(`${this.constructor?.name || "EventEmitter"}.emit`, type);
-  if (type === "error") {
-    return emitError(this, args);
-  }
   var { _events: events } = this;
+  if (type === "error") {
+    if (events?.error === undefined) return emitError(this, args);
+    if (events[kErrorMonitor] !== undefined) this.emit(kErrorMonitor, ...args);
+  }
   if (events === undefined) return false;
   var handler = events[type];
   if (handler === undefined) return false;
@@ -303,7 +317,7 @@ const emitWithRejectionCapture = function emit(type, ...args) {
         result = handler.$apply(this, args);
         break;
     }
-    if (result !== undefined && $isPromise(result)) {
+    if (result !== undefined && result !== null) {
       addCatch(this, result, type, args);
     }
     return true;
@@ -331,11 +345,17 @@ const emitWithRejectionCapture = function emit(type, ...args) {
         result = listener.$apply(this, args);
         break;
     }
-    if (result !== undefined && $isPromise(result)) {
+    if (result !== undefined && result !== null) {
       addCatch(this, result, type, args);
     }
   }
   return true;
+};
+
+const emitWithRejectionCapture = function emit(_type) {
+  const emitInDomain = domainHooks.emit;
+  if (emitInDomain !== undefined) return emitInDomain(emitAndCaptureRejections, this, arguments);
+  return emitAndCaptureRejections.$apply(this, arguments);
 };
 
 EventEmitterPrototype.emit = emitWithoutRejectionCapture;
@@ -346,6 +366,9 @@ function _addListener(target, type, fn, prepend) {
   if (!events) {
     events = target._events = Object.create(null);
     target._eventsCount = 0;
+    // Its constructor did not call EventEmitter.
+    if (EventEmitterPrototype[kCapture] && target.emit === EventEmitterPrototype.emit)
+      target.emit = emitWithRejectionCapture;
   } else if (events.newListener !== undefined) {
     target.emit("newListener", type, fn.listener ?? fn);
     // A newListener handler can replace `_events` (e.g. a once wrapper's
@@ -418,8 +441,8 @@ function overflowWarning(emitter, type, handlers) {
 // plus onceWrapper.bind(state): one allocation instead of two per once().
 function _onceWrap(target, type, listener) {
   let fired = false;
-  // Named `onceWrapper` so inspect/rawListeners() output tracks node's.
-  const wrapped = function onceWrapper() {
+  // Named `wrapper` so inspect/rawListeners() output tracks node's.
+  const wrapped = function wrapper() {
     if (!fired) {
       fired = true;
       // Drop closure refs so anything that retains the fired wrapper (a cached
@@ -443,7 +466,7 @@ EventEmitterPrototype.once = function once(type, fn) {
   this.on(type, _onceWrap(this, type, fn));
   return this;
 };
-Object.defineProperty(EventEmitterPrototype.once, "name", { value: "once" });
+Object.defineProperty(EventEmitterPrototype.once, "name", { __proto__: null, value: "once" });
 
 EventEmitterPrototype.prependOnceListener = function prependOnceListener(type, fn) {
   checkListener(fn);
@@ -582,10 +605,18 @@ EventEmitterPrototype.listenerCount = function listenerCount(type, method) {
   }
   return handlers.length;
 };
-Object.defineProperty(EventEmitterPrototype.listenerCount, "name", { value: "listenerCount" });
+Object.defineProperty(EventEmitterPrototype.listenerCount, "name", { __proto__: null, value: "listenerCount" });
 
 EventEmitterPrototype.eventNames = function eventNames() {
-  return this._eventsCount > 0 ? Reflect.ownKeys(this._events) : [];
+  if (this._eventsCount === 0) return [];
+  const events = this._events;
+  const keys = Reflect.ownKeys(events);
+  const names: (string | symbol)[] = [];
+  for (let i = 0; i < keys.length; i++) {
+    // Removed listeners leave the key in place with an `undefined` value.
+    if (events[keys[i]] !== undefined) $arrayPush(names, keys[i]);
+  }
+  return names;
 };
 
 EventEmitterPrototype[kCapture] = false;
@@ -639,11 +670,11 @@ async function once(emitter, type, options = kEmptyObject) {
 
   return promise;
 }
-Object.defineProperty(once, "name", { value: "once" });
+Object.defineProperty(once, "name", { __proto__: null, value: "once" });
 
 const AsyncIteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype);
 function createIterResult(value, done) {
-  return { value, done };
+  return { done, value };
 }
 function on(emitter, event, options = kEmptyObject) {
   // Parameters validation
@@ -706,7 +737,7 @@ function on(emitter, event, options = kEmptyObject) {
 
       throw(err) {
         if (!err || !(err instanceof Error)) {
-          throw $ERR_INVALID_ARG_TYPE("EventEmitter.AsyncIterator", "Error", err);
+          throw $ERR_INVALID_ARG_TYPE("EventEmitter.AsyncIterator", ["Error"], err);
         }
         errorHandler(err);
       },
@@ -791,7 +822,7 @@ function on(emitter, event, options = kEmptyObject) {
     return Promise.$resolve(doneResult);
   }
 }
-Object.defineProperty(on, "name", { value: "on" });
+Object.defineProperty(on, "name", { __proto__: null, value: "on" });
 
 function listenersController() {
   const listeners: [emitter: unknown, event: string | symbol, handler: Function, flags: unknown][] = [];
@@ -816,6 +847,17 @@ const getEventListenersForEventTarget = $newCppFunction(
   1,
 );
 
+const getMaxListenersOfEventTarget = $newCppFunction(
+  "JSEventTargetNode.cpp",
+  "jsFunctionEventTargetGetMaxListeners",
+  1,
+);
+const setMaxListenersOfEventTarget = $newCppFunction(
+  "JSEventTargetNode.cpp",
+  "jsFunctionEventTargetSetMaxListeners",
+  2,
+);
+
 function getEventListeners(emitter, type) {
   if ($isCallable(emitter?.listeners)) {
     return emitter.listeners(type);
@@ -829,12 +871,12 @@ function setMaxListeners(n = defaultMaxListeners, ...eventTargets) {
   validateNumber(n, "setMaxListeners", 0);
   if (eventTargets.length === 0) {
     defaultMaxListeners = n;
+    setMaxListenersOfEventTarget(undefined, n);
   } else {
     for (let i = 0; i < eventTargets.length; i++) {
       const target = eventTargets[i];
       if (types.isEventTarget(target)) {
-        target[kMaxEventTargetListeners] = n;
-        target[kMaxEventTargetListenersWarned] = false;
+        setMaxListenersOfEventTarget(target, n);
       } else if (typeof target.setMaxListeners === "function") {
         target.setMaxListeners(n);
       } else {
@@ -843,7 +885,7 @@ function setMaxListeners(n = defaultMaxListeners, ...eventTargets) {
     }
   }
 }
-Object.defineProperty(setMaxListeners, "name", { value: "setMaxListeners" });
+Object.defineProperty(setMaxListeners, "name", { __proto__: null, value: "setMaxListeners" });
 
 const jsEventTargetGetEventListenersCount = $newCppFunction(
   "JSEventTarget.cpp",
@@ -862,7 +904,7 @@ function listenerCount(emitter, type) {
 
   throw $ERR_INVALID_ARG_TYPE("emitter", ["EventEmitter", "EventTarget"], emitter);
 }
-Object.defineProperty(listenerCount, "name", { value: "listenerCount" });
+Object.defineProperty(listenerCount, "name", { __proto__: null, value: "listenerCount" });
 
 function eventTargetAgnosticRemoveListener(emitter, name, listener, flags?) {
   if (typeof emitter.removeListener === "function") {
@@ -902,12 +944,11 @@ function getMaxListeners(emitterOrTarget) {
   if (typeof emitterOrTarget?.getMaxListeners === "function") {
     return _getMaxListeners(emitterOrTarget);
   } else if (types.isEventTarget(emitterOrTarget)) {
-    emitterOrTarget[kMaxEventTargetListeners] ??= defaultMaxListeners;
-    return emitterOrTarget[kMaxEventTargetListeners];
+    return getMaxListenersOfEventTarget(emitterOrTarget);
   }
   throw $ERR_INVALID_ARG_TYPE("emitter", ["EventEmitter", "EventTarget"], emitterOrTarget);
 }
-Object.defineProperty(getMaxListeners, "name", { value: "getMaxListeners" });
+Object.defineProperty(getMaxListeners, "name", { __proto__: null, value: "getMaxListeners" });
 
 let EventEmitterReferencingAsyncResource;
 function lazyLoadAsyncResource() {
@@ -926,6 +967,10 @@ function lazyLoadAsyncResource() {
       }
     };
   }
+}
+
+function noAsyncResource() {
+  return new TypeError("Cannot read private member #asyncResource from an object whose class did not declare it");
 }
 
 class EventEmitterAsyncResource extends EventEmitter {
@@ -954,22 +999,23 @@ class EventEmitterAsyncResource extends EventEmitter {
     delete (this as { emit? }).emit;
   }
 
-  // No explicit receiver guards: like node v26 (lib/events.js), the private
-  // field access itself brand-checks `this` and throws a TypeError on a wrong
-  // receiver, so an ERR_INVALID_THIS guard before it would be unreachable.
   get asyncId() {
+    if (!(#asyncResource in this)) throw noAsyncResource();
     return this.#asyncResource.asyncId();
   }
 
   get triggerAsyncId() {
+    if (!(#asyncResource in this)) throw noAsyncResource();
     return this.#asyncResource.triggerAsyncId();
   }
 
   get asyncResource() {
+    if (!(#asyncResource in this)) throw noAsyncResource();
     return this.#asyncResource;
   }
 
   emit(event, ...args) {
+    if (!(#asyncResource in this)) throw noAsyncResource();
     const asyncResource = this.#asyncResource;
     // The base EventEmitter picks its emit variant by stamping an own property;
     // that own property is deleted in the constructor above, so pick per-call
@@ -982,12 +1028,14 @@ class EventEmitterAsyncResource extends EventEmitter {
   }
 
   emitDestroy() {
+    if (!(#asyncResource in this)) throw noAsyncResource();
     this.#asyncResource.emitDestroy();
   }
 }
 
 Object.defineProperties(EventEmitter, {
   captureRejections: {
+    __proto__: null,
     get() {
       return EventEmitterPrototype[kCapture];
     },
@@ -999,6 +1047,7 @@ Object.defineProperties(EventEmitter, {
     enumerable: true,
   },
   defaultMaxListeners: {
+    __proto__: null,
     enumerable: true,
     get: () => {
       return defaultMaxListeners;
@@ -1006,15 +1055,18 @@ Object.defineProperties(EventEmitter, {
     set: arg => {
       validateNumber(arg, "defaultMaxListeners", 0);
       defaultMaxListeners = arg;
+      setMaxListenersOfEventTarget(undefined, arg);
     },
   },
   kMaxEventTargetListeners: {
+    __proto__: null,
     value: kMaxEventTargetListeners,
     enumerable: false,
     configurable: false,
     writable: false,
   },
   kMaxEventTargetListenersWarned: {
+    __proto__: null,
     value: kMaxEventTargetListenersWarned,
     enumerable: false,
     configurable: false,

@@ -32,6 +32,7 @@
 #include "JavaScriptCore/StackFrame.h"
 #include "JavaScriptCore/VM.h"
 #include "ZigGlobalObject.h"
+#include "JSDOMException.h"
 #include "helpers.h"
 #include "JavaScriptCore/JSObjectInlines.h"
 
@@ -531,7 +532,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
         except.type = 8;
     }
     if (except.type == SYNTAX_ERROR_CODE) {
-        except.message = Bun::toStringRef(err->sanitizedMessageString(global));
+        except.message = Bun::toStringRef(Bun::sanitizedErrorMessage(global, err));
     } else {
         // This one intentionally calls getters.
         JSC::JSValue message = obj->getIfPropertyExists(global, vm.propertyNames->message);
@@ -545,7 +546,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
             if (!scope.clearExceptionExceptTermination()) [[unlikely]]
                 return;
         } else {
-            except.message = Bun::toStringRef(err->sanitizedMessageString(global));
+            except.message = Bun::toStringRef(Bun::sanitizedErrorMessage(global, err));
         }
     }
 
@@ -553,7 +554,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
         return;
     }
 
-    except.name = Bun::toStringRef(err->sanitizedNameString(global));
+    except.name = Bun::toStringRef(Bun::sanitizedErrorName(global, err));
     if (!scope.clearExceptionExceptTermination()) [[unlikely]] {
         return;
     }

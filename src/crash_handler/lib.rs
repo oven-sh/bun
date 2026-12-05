@@ -1691,6 +1691,14 @@ mod draft {
         bun_core::CRASH_HANDLER_SIGNALS.contains(&signal)
     }
 
+    /// # Safety
+    /// `frames` must be valid for `len` writes.
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn CrashHandler__captureStackTrace(frames: *mut usize, len: usize) -> usize {
+        // SAFETY: caller contract.
+        bun_core::capture_stack_trace(0, unsafe { core::slice::from_raw_parts_mut(frames, len) })
+    }
+
     static IS_RELOADING_PROCESS: AtomicBool = AtomicBool::new(false);
 
     /// On Linux, `execve` must not wait for a lock that the crashed thread may hold.

@@ -44,7 +44,15 @@ String lowercaseHeaderName(const String&);
 class HTTPHeaderMap {
 public:
     struct CommonHeader {
+        CommonHeader(HTTPHeaderName key, const String& value)
+            : key(key)
+            , value(value)
+        {
+        }
+
         HTTPHeaderName key;
+        // For util.inspect(), which shows a name as script spelled it.
+        bool wasCapitalized { false };
         String value;
 
         bool operator==(const CommonHeader& other) const { return key == other.key && value == other.value; }
@@ -148,6 +156,7 @@ public:
 
     WEBCORE_EXPORT String get(const StringView name) const;
     WEBCORE_EXPORT void set(const String& name, const String& value);
+    void set(HTTPHeaderName, const String& spelling, const String& value);
     WEBCORE_EXPORT void add(const String& name, const String& value);
     WEBCORE_EXPORT bool contains(const StringView) const;
     WEBCORE_EXPORT int64_t indexOf(StringView name) const;

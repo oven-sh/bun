@@ -24,13 +24,24 @@ function getDeprecationWarningEmitter<Arg = void>(
   };
 }
 
-function deprecate<T extends abstract new (...args: never[]) => unknown>(fn: T, msg: string, code?: string): T;
+function deprecate<T extends abstract new (...args: never[]) => unknown>(
+  fn: T,
+  msg: string,
+  code?: string,
+  modifyPrototype?: boolean,
+): T;
 function deprecate<Args extends unknown[], Result>(
   fn: (...args: Args) => Result,
   msg: string,
   code?: string,
+  modifyPrototype?: boolean,
 ): (...args: Args) => Result;
-function deprecate(fn: (this: unknown, ...args: unknown[]) => unknown, msg: string, code?: string) {
+function deprecate(
+  fn: (this: unknown, ...args: unknown[]) => unknown,
+  msg: string,
+  code?: string,
+  modifyPrototype = true,
+) {
   // Lazy-load to avoid a circular dependency.
   if (code !== undefined) validateString(code, "code");
 
@@ -44,6 +55,16 @@ function deprecate(fn: (this: unknown, ...args: unknown[]) => unknown, msg: stri
       return Reflect.construct(fn, args, new.target);
     }
     return fn.$apply(this, args);
+  }
+
+  if (!modifyPrototype) {
+    // Builtin-compiled functions lack an own "prototype".
+    Object.defineProperty(deprecated, "prototype", {
+      __proto__: null,
+      value: { constructor: deprecated },
+      writable: true,
+    });
+    return deprecated;
   }
 
   // The wrapper will keep the same prototype as fn to maintain prototype chain

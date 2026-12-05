@@ -551,14 +551,23 @@ fn lies_below_embedded_file(path: &[u8]) -> bool {
     (bun_paths::ancestors(path).skip(1)).any(|parent| graph.contains_file(parent))
 }
 
+/// How a recursive `readdir` spells its root.
+fn root_to_show<'a>(path: &'a PathLike<'_>, opened: &'a [u8]) -> &'a [u8] {
+    match path {
+        PathLike::Joined(path) if crate::permission::is_enabled() => &path.written,
+        _ => opened,
+    }
+}
+
 /// An error names each path as the caller wrote it, and nothing lies below a file: ENOTDIR, which Windows reports as ENOENT.
 pub(crate) fn error_for_caller(
     paths: [Option<&PathLike<'_>>; 2],
     mut err: sys::Error,
 ) -> sys::Error {
-    if standalone_module_graph().is_none() {
+    if standalone_module_graph().is_none() && !crate::permission::is_enabled() {
         return err;
     }
+    let is_prefix = err.syscall == sys::Tag::mkdtemp;
     if cfg!(not(windows))
         && err.get_errno() == E::ENOENT
         && (lies_below_embedded_file(&err.path) || lies_below_embedded_file(&err.dest))
@@ -573,7 +582,7 @@ pub(crate) fn error_for_caller(
             // Some calls on Windows hand the system the path behind `\\?\`.
             let joined = paths::without_nt_prefix(shown);
             if let Some(below) = joined.strip_prefix(path.joined.as_slice())
-                && (below.is_empty() || bun_paths::is_sep(below[0]))
+                && (below.is_empty() || bun_paths::is_sep(below[0]) || is_prefix)
             {
                 *shown = [path.written.as_slice(), below].concat().into_boxed_slice();
             }
@@ -687,6 +696,20 @@ fn read_file_in_graph(
         } else {
             Ok(ret::ReadFileWithOptions::null_terminated(contents))
         });
+    }
+    if graph.find_dir(path) {
+        return Some(Err(sys::Error::from_code(E::EISDIR, sys::Tag::read)));
+    }
+    None
+}
+
+/// As `read_file_in_graph`, for `read_file_into`: the bytes where they are.
+fn embedded_file_contents<'a>(
+    graph: &'a bun_standalone_graph::Graph,
+    path: &[u8],
+) -> Option<Maybe<&'a [u8]>> {
+    if let Some(file) = graph.find_data(path) {
+        return Some(Ok(file.utf8_contents()));
     }
     if graph.find_dir(path) {
         return Some(Err(sys::Error::from_code(E::EISDIR, sys::Tag::read)));
@@ -836,26 +859,6 @@ fn with_path_like(err: sys::Error, p: &PathOrFileDescriptor) -> sys::Error {
     match p {
         PathOrFileDescriptor::Path(p) => err.with_path(p.slice()),
         PathOrFileDescriptor::Fd(fd) => sys::Error { fd: *fd, ..err },
-    }
-}
-
-/// `node::Encoding` → `bun_core::NodeEncoding`. Both are `#[repr(u8)]` with the
-/// identical discriminant layout (`Utf8..Buffer`); `webcore::encoding` was ported
-/// against the upstream copy, so adapt at the boundary instead of changing
-/// either definition.
-#[inline]
-fn encoding_to_node(e: Encoding) -> bun_core::NodeEncoding {
-    use bun_core::NodeEncoding as N;
-    match e {
-        Encoding::Utf8 => N::Utf8,
-        Encoding::Ucs2 => N::Ucs2,
-        Encoding::Utf16le => N::Utf16le,
-        Encoding::Latin1 => N::Latin1,
-        Encoding::Ascii => N::Ascii,
-        Encoding::Base64 => N::Base64,
-        Encoding::Base64url => N::Base64url,
-        Encoding::Hex => N::Hex,
-        Encoding::Buffer => N::Buffer,
     }
 }
 
@@ -1116,6 +1119,15 @@ mod _async_tasks {
         }
         /// Runs on the JS thread before the result reaches JS. See [`PinnedArrayBuffer::write_back`].
         fn write_back(&mut self, _bytes_read: u64) {}
+        /// JS thread, for a result that [`FsReturn::continues_on_js_thread`]. The operation is dispatched again after it.
+        #[inline]
+        fn continue_on_js_thread(
+            &mut self,
+            _global: &JSGlobalObject,
+            _flavor: Flavor,
+        ) -> JsResult<()> {
+            Ok(())
+        }
         fn paths(&self) -> [Option<&PathLike<'static>>; 2] {
             [None, None]
         }
@@ -1245,6 +1257,24 @@ mod _async_tasks {
         fn signal(&self) -> Option<&AbortSignal> {
             self.signal.as_deref()
         }
+        #[inline]
+        fn write_back(&mut self, _bytes_read: u64) {
+            if let Some(destination) = &mut self.destination {
+                destination.write_back();
+            }
+        }
+        #[inline]
+        fn continue_on_js_thread(
+            &mut self,
+            global: &JSGlobalObject,
+            flavor: Flavor,
+        ) -> JsResult<()> {
+            let signal = self.signal.as_deref();
+            match &mut self.destination {
+                Some(destination) => destination.continue_on_js_thread(global, signal, flavor),
+                None => Ok(()),
+            }
+        }
         fn paths(&self) -> [Option<&PathLike<'static>>; 2] {
             [path_of(&self.path), None]
         }
@@ -1300,6 +1330,11 @@ mod _async_tasks {
         fn bytes_read(&self) -> u64 {
             0
         }
+        /// Whether the operation has stopped for [`FsArgument::continue_on_js_thread`].
+        #[inline]
+        fn continues_on_js_thread(&self) -> bool {
+            false
+        }
     }
     impl FsReturn for JSValue {
         #[inline]
@@ -1347,6 +1382,25 @@ mod _async_tasks {
         #[inline]
         fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
             self.into_js(global)
+        }
+    }
+    impl FsReturn for ret::ReadFile {
+        #[inline]
+        fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+            match self {
+                Self::Contents(contents) => contents.into_js(global),
+                Self::TooLarge(size) => Err(global
+                    .err(
+                        bun_jsc::ErrorCode::FS_FILE_TOO_LARGE,
+                        format_args!("File size ({size}) is greater than 2 GiB"),
+                    )
+                    .throw()),
+                into_buffer => into_buffer.into_buffer_to_js(global),
+            }
+        }
+        #[inline]
+        fn continues_on_js_thread(&self) -> bool {
+            matches!(self, Self::NeedsDestination)
         }
     }
     impl FsReturn for ret::Read {
@@ -1397,6 +1451,18 @@ mod _async_tasks {
     {
     }
 
+    thread_local! {
+        static PENDING_CALLBACKS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+        static PENDING_PROMISES: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    }
+
+    impl Drop for FsCompletion {
+        fn drop(&mut self) {
+            let pending = self.pending();
+            pending.set(pending.get() - 1);
+        }
+    }
+
     /// How an async fs operation reports its result: a promise, or the `node:fs` callback, called from the completion.
     #[derive(bun_jsc::JsAffine)]
     pub(crate) enum FsCompletion {
@@ -1406,13 +1472,31 @@ mod _async_tasks {
 
     impl FsCompletion {
         pub(crate) fn new(global: &JSGlobalObject, callback: Option<JSValue>) -> Self {
-            match callback {
+            let completion = match callback {
                 Some(callback) => Self::Callback(bun_jsc::Strong::create(
                     callback.with_async_context_if_needed(global),
                     global,
                 )),
                 None => Self::Promise(JSPromiseStrong::init(global)),
+            };
+            let pending = completion.pending();
+            pending.set(pending.get() + 1);
+            completion
+        }
+
+        fn pending(&self) -> &'static std::thread::LocalKey<core::cell::Cell<u32>> {
+            match self {
+                Self::Promise(_) => &PENDING_PROMISES,
+                Self::Callback(_) => &PENDING_CALLBACKS,
             }
+        }
+
+        pub(crate) fn pending_callbacks() -> u32 {
+            PENDING_CALLBACKS.get()
+        }
+
+        pub(crate) fn pending_promises() -> u32 {
+            PENDING_PROMISES.get()
         }
 
         /// What the binding returns to its JS caller.
@@ -1457,24 +1541,30 @@ mod _async_tasks {
             global: &JSGlobalObject,
             value: JsResult<JSValue>,
         ) -> JsResult<()> {
+            // The error value is built exactly as `JSPromise::reject` builds it.
+            let (error, was_thrown) = match value {
+                Ok(error) => (error, false),
+                Err(bun_jsc::JsError::OutOfMemory) => (global.create_out_of_memory_error(), false),
+                Err(bun_jsc::JsError::Terminated) => {
+                    return Err(bun_jsc::JsError::Terminated);
+                }
+                Err(bun_jsc::JsError::Thrown) => {
+                    let exception = global.take_exception(bun_jsc::JsError::Thrown);
+                    if exception.is_termination_exception() {
+                        return Err(bun_jsc::top_exception_scope::thrown(global));
+                    }
+                    (exception.to_error().unwrap_or(exception), true)
+                }
+            };
             match self {
-                Self::Promise(promise) => promise.get().reject(global, value),
-                // The error value is built exactly as `JSPromise::reject` builds it.
+                Self::Promise(promise) => {
+                    // Thrown at the top of the event loop, it has no frame of the caller. See `error_to_js`.
+                    if was_thrown {
+                        error.attach_async_stack_from_promise(global, promise.get());
+                    }
+                    promise.get().reject(global, Ok(error))
+                }
                 Self::Callback(callback) => {
-                    let error = match value {
-                        Ok(error) => error,
-                        Err(bun_jsc::JsError::OutOfMemory) => global.create_out_of_memory_error(),
-                        Err(bun_jsc::JsError::Terminated) => {
-                            return Err(bun_jsc::JsError::Terminated);
-                        }
-                        Err(bun_jsc::JsError::Thrown) => {
-                            let exception = global.take_exception(bun_jsc::JsError::Thrown);
-                            if exception.is_termination_exception() {
-                                return Err(bun_jsc::top_exception_scope::thrown(global));
-                            }
-                            exception.to_error().unwrap_or(exception)
-                        }
-                    };
                     Self::call(global, callback.get(), &[error]);
                     Ok(())
                 }
@@ -1541,9 +1631,23 @@ mod _async_tasks {
                 result, mut args, ..
             } = this;
             let global_object = cx.global();
+            move_waiting_descriptors();
+            if matches!(&result, Ok(result) if result.continues_on_js_thread()) {
+                return match args.continue_on_js_thread(global_object, Flavor::Async) {
+                    // The same task, completion and tracker: `dispatch` below runs once, when the operation settles.
+                    Ok(()) => {
+                        bun_jsc::Job::<Self>::schedule(cx, Self { result, args }, js);
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let _dispatch = js.tracker.dispatch(global_object);
+                        drop(args);
+                        js.completion.reject(global_object, Err(err))
+                    }
+                };
+            }
             let _dispatch = js.tracker.dispatch(global_object);
 
-            move_waiting_descriptors();
             if let Ok(result) = &result {
                 args.write_back(result.bytes_read());
             }
@@ -2282,6 +2386,7 @@ mod _async_tasks {
     pub(crate) struct AsyncReaddirRecursiveTask {
         pub(crate) tag: ret::ReaddirTag,
         pub(crate) encoding: Encoding,
+        dirent_buffers: Option<ret::DirentBuffers>,
         pub(crate) subtask_count: AtomicUsize,
 
         /// Set once `pending_err` is. From then on `enqueue` schedules nothing
@@ -2304,6 +2409,7 @@ mod _async_tasks {
 
         /// This is used when joining the file paths for error messages.
         pub(crate) root_path: ZBox,
+        pub(crate) shown_root: Box<[u8]>,
 
         state: bun_threading::Guarded<ReaddirState>,
     }
@@ -2333,15 +2439,14 @@ mod _async_tasks {
             match NodeFS::readdir_open(FD::cwd(), &this.root_path) {
                 Ok(fd) => this.root_fd = fd,
                 Err(err) => {
-                    this.state.get_mut().pending_err =
-                        Some(err.with_path(this.root_path.as_bytes()));
+                    this.state.get_mut().pending_err = Some(err.with_path(&this.shown_root));
                     return Some(done);
                 }
             }
             let state = this.state.get_mut();
             state.done = Some(done);
             state.root_dir = Some(sys::File::from_fd(this.root_fd));
-            this.perform_work(&this.root_path, true);
+            this.perform_work(&this.root_path, Box::default(), true);
             (this.subtask_count.fetch_sub(1, Ordering::AcqRel) == 1).then(|| this.finish_scan())
         }
 
@@ -2351,19 +2456,24 @@ mod _async_tasks {
             cx: &bun_jsc::JsThread<'_>,
         ) -> bun_jsc::JsResult<()> {
             let global_object = cx.global();
+            let dirent_buffers = this.dirent_buffers;
             let state = this.state.get_mut();
             let success = state.pending_err.is_none();
             let completion = &js.completion;
-            let converted = if let Some(err) = &state.pending_err {
+            let converted = if let Some(err) = &mut state.pending_err {
+                err.syscall = sys::Tag::scandir;
                 completion.error_to_js(global_object, err)
             } else {
                 let res = match core::mem::replace(
                     &mut state.result_list,
                     ResultListEntryValue::Files(Vec::new()),
                 ) {
-                    ResultListEntryValue::WithFileTypes(v) => {
-                        ret::Readdir::WithFileTypes(v.into_boxed_slice())
-                    }
+                    ResultListEntryValue::WithFileTypes(v) => match dirent_buffers {
+                        None => ret::Readdir::WithFileTypes(v.into_boxed_slice()),
+                        Some(buffers) => {
+                            ret::Readdir::WithFileTypesAndBuffers(v.into(), buffers, None)
+                        }
+                    },
                     ResultListEntryValue::Buffers(v) => ret::Readdir::Buffers(v.into_boxed_slice()),
                     ResultListEntryValue::Files(v) => ret::Readdir::Files(v.into_boxed_slice()),
                 };
@@ -2385,6 +2495,7 @@ mod _async_tasks {
     pub(crate) struct ResultListEntry {
         pub(crate) next: bun_threading::Link<ResultListEntry>, // INTRUSIVE: UnboundedQueue link
         pub value: ResultListEntryValue,
+        order: Box<[u32]>,
     }
 
     bun_core::intrusive_field!(ResultListEntry, next: bun_threading::Link<Self>);
@@ -2392,6 +2503,8 @@ mod _async_tasks {
     pub(super) struct ReaddirSubtask {
         pub readdir_task: bun_ptr::ParentRef<AsyncReaddirRecursiveTask>,
         pub basename: ZBox,
+        /// The index of each component of `basename` in its parent.
+        order: Box<[u32]>,
         pub task: WorkPoolTask,
     }
 
@@ -2401,9 +2514,9 @@ mod _async_tasks {
         // `owned_task!` requires `fn run_owned(self: Box<Self>)`; clippy::boxed_local
         // is a false positive on this macro contract.
         #[allow(clippy::boxed_local)]
-        fn run_owned(self: Box<Self>) {
+        fn run_owned(mut self: Box<Self>) {
             let scan = self.readdir_task;
-            scan.perform_work(&self.basename, false);
+            scan.perform_work(&self.basename, core::mem::take(&mut self.order), false);
             // No `&self` here: another thread can free `scan` after this. `AcqRel` publishes every subtask's results to the last.
             if scan.subtask_count.fetch_sub(1, Ordering::AcqRel) == 1 {
                 scan.finish_scan().finish();
@@ -2412,7 +2525,7 @@ mod _async_tasks {
     }
 
     impl AsyncReaddirRecursiveTask {
-        pub(crate) fn enqueue(&self, basename: &ZStr) {
+        pub(crate) fn enqueue(&self, basename: &ZStr, parent_order: &[u32], index: usize) {
             if self.has_error.load(Ordering::Relaxed) {
                 return;
             }
@@ -2424,6 +2537,7 @@ mod _async_tasks {
                 // `self` lives in its heap `Job`, and the `subtask_count` just bumped keeps it alive.
                 readdir_task: bun_ptr::ParentRef::new(self),
                 basename: basename.to_zbox(),
+                order: parent_order.iter().copied().chain([index as u32]).collect(),
                 task: WorkPoolTask::default(),
             });
         }
@@ -2436,7 +2550,7 @@ mod _async_tasks {
             callback: Option<JSValue>,
         ) -> JSValue {
             let tag = args.tag();
-            let encoding = args.encoding;
+            let encoding = args.entry_encoding();
             let result_list = match tag {
                 ret::ReaddirTag::Files => ResultListEntryValue::Files(Vec::new()),
                 ret::ReaddirTag::WithFileTypes => ResultListEntryValue::WithFileTypes(Vec::new()),
@@ -2452,8 +2566,10 @@ mod _async_tasks {
                 AsyncReaddirRecursiveTask {
                     tag,
                     encoding,
+                    dirent_buffers: args.dirent_buffers(),
                     subtask_count: AtomicUsize::new(1),
                     has_error: AtomicBool::new(false),
+                    shown_root: super::root_to_show(&args.path, root_path.as_bytes()).into(),
                     root_path,
                     result_list_count: AtomicUsize::new(0),
                     result_list_queue: UnboundedQueue::default(),
@@ -2473,7 +2589,7 @@ mod _async_tasks {
             value
         }
 
-        fn perform_work(&self, basename: &ZStr, is_root: bool) {
+        fn perform_work(&self, basename: &ZStr, order: Box<[u32]>, is_root: bool) {
             if self.has_error.load(Ordering::Relaxed) {
                 return;
             }
@@ -2491,6 +2607,7 @@ mod _async_tasks {
                     let res = NodeFS::readdir_with_entries_recursive_async::<$T>(
                         self,
                         basename,
+                        &order,
                         &mut entries,
                         is_root,
                     );
@@ -2510,7 +2627,7 @@ mod _async_tasks {
                             self.has_error.store(true, Ordering::Relaxed);
                         }
                         Ok(()) => {
-                            self.write_results::<$T>(&mut entries);
+                            self.write_results::<$T>(&mut entries, order);
                         }
                     }
                 }};
@@ -2522,7 +2639,7 @@ mod _async_tasks {
             }
         }
 
-        fn write_results<T: IntoResultListEntry>(&self, result: &mut Vec<T>) {
+        fn write_results<T: IntoResultListEntry>(&self, result: &mut Vec<T>, order: Box<[u32]>) {
             if !result.is_empty() {
                 // `result` is already a heap `Vec`, so cloning would be a redundant
                 // alloc+memcpy; just take ownership and trim the over-reservation
@@ -2535,6 +2652,7 @@ mod _async_tasks {
                 self.result_list_queue.push(Box::new(ResultListEntry {
                     next: bun_threading::Link::new(),
                     value: ResultListEntryValue::from_vec(clone),
+                    order,
                 }));
             }
         }
@@ -2548,8 +2666,13 @@ mod _async_tasks {
                 let count = self.result_list_count.load(Ordering::Relaxed);
                 state.result_list.reserve_exact(count);
             }
-            for mut entry in self.result_list_queue.pop_batch() {
-                if success {
+            let mut lists: Vec<_> = self.result_list_queue.pop_batch().collect();
+            if success {
+                // Breadth first, whichever subtask finished first.
+                lists.sort_unstable_by(|a, b| {
+                    (a.order.len(), &a.order).cmp(&(b.order.len(), &b.order))
+                });
+                for entry in &mut lists {
                     state.result_list.append_from(&mut entry.value);
                 }
             }
@@ -2602,7 +2725,8 @@ mod _async_tasks {
     }
 } // mod _async_tasks
 pub(crate) use _async_tasks::{
-    AsyncCpTask, AsyncReaddirRecursiveTask, FsArgument, FsReturn, ShellAsyncCpTask, async_,
+    AsyncCpTask, AsyncReaddirRecursiveTask, FsArgument, FsCompletion, FsReturn, ShellAsyncCpTask,
+    async_,
 };
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -2614,6 +2738,26 @@ pub(crate) use _async_tasks::{
 // cost of instruction cache misses.
 pub(crate) mod args {
     use super::*;
+    use crate::node::types::throw_invalid_path_type;
+
+    fn get_recursive(ctx: &JSGlobalObject, options: JSValue) -> JsResult<Option<JSValue>> {
+        Ok(options
+            .get(ctx, "recursive")?
+            .filter(|value| !value.is_undefined()))
+    }
+
+    fn validate_recursive(ctx: &JSGlobalObject, value: JSValue) -> JsResult<bool> {
+        if value.is_boolean() {
+            return Ok(value == JSValue::TRUE);
+        }
+        let received = JSGlobalObject::determine_specific_type(ctx, value)?;
+        Err(validators::throw_err_invalid_arg_type_with_message(
+            ctx,
+            format_args!(
+                "The \"options.recursive\" property must be of type boolean. Received {received}"
+            ),
+        ))
+    }
 
     pub(crate) struct Rename<'a> {
         pub(crate) old_path: PathLike<'a>,
@@ -2655,9 +2799,8 @@ pub(crate) mod args {
             ctx: &JSGlobalObject,
             arguments: &mut ArgumentsSlice,
         ) -> JsResult<Self> {
-            let path = PathOrFileDescriptor::from_js(ctx, arguments)?.ok_or_else(|| {
-                ctx.throw_invalid_arguments(format_args!("path must be a string or TypedArray"))
-            })?;
+            let path = PathOrFileDescriptor::from_js(ctx, arguments)?
+                .ok_or_else(|| throw_invalid_path_type(ctx, arguments, "path"))?;
             // Node treats an explicit `undefined` len the same as a missing one: 0.
             let len_value = arguments.next_eat().unwrap_or(JSValue::UNDEFINED);
             let len: u64 = if len_value.is_undefined() {
@@ -3385,8 +3528,8 @@ pub(crate) mod args {
             if let Some(val) = arguments.next() {
                 arguments.eat();
                 if val.is_object() {
-                    if let Some(b) = val.get_boolean_strict(ctx, "recursive")? {
-                        recursive = b;
+                    if let Some(value) = get_recursive(ctx, val)? {
+                        recursive = validate_recursive(ctx, value)?;
                     }
                     if let Some(mode_) = val.get(ctx, "mode")? {
                         mode = node::mode_from_js(ctx, mode_)?.unwrap_or(mode);
@@ -3417,13 +3560,15 @@ pub(crate) mod args {
             ctx: &JSGlobalObject,
             arguments: &mut ArgumentsSlice,
         ) -> JsResult<Self> {
-            let prefix = PathLike::from_js(ctx, arguments)?.ok_or_else(|| {
-                ctx.throw_invalid_argument_type_value(
-                    b"prefix",
-                    b"string, Buffer, or URL",
-                    arguments.next().unwrap_or(JSValue::UNDEFINED),
-                )
-            })?;
+            let mut prefix = PathLike::from_js_required(ctx, arguments, "prefix")?;
+            if let PathLike::Joined(path) = &mut prefix
+                && crate::permission::is_enabled()
+                && bun_core::working_directory_in_executable().is_none()
+            {
+                // What gets appended is part of the last name.
+                path.joined = crate::permission::resolve(&[&path.written[..], b"X"].concat());
+                path.joined.pop();
+            }
             let encoding = parse_encoding_arg(ctx, arguments, Encoding::Utf8)?;
             Ok(MkdirTemp { prefix, encoding })
         }
@@ -3437,16 +3582,26 @@ pub(crate) mod args {
     }
     impl Readdir<'_> {
         pub(crate) fn tag(&self) -> ret::ReaddirTag {
-            match self.encoding {
-                Encoding::Buffer => ret::ReaddirTag::Buffers,
-                _ => {
-                    if self.with_file_types {
-                        ret::ReaddirTag::WithFileTypes
-                    } else {
-                        ret::ReaddirTag::Files
-                    }
-                }
+            match (self.with_file_types, self.encoding) {
+                (true, _) => ret::ReaddirTag::WithFileTypes,
+                (false, Encoding::Buffer) => ret::ReaddirTag::Buffers,
+                (false, _) => ret::ReaddirTag::Files,
             }
+        }
+
+        /// How the strings of the result are decoded. A `Dirent` keeps the bytes of what becomes a Buffer in a string.
+        pub(crate) fn entry_encoding(&self) -> Encoding {
+            match (self.with_file_types, self.encoding) {
+                (true, Encoding::Buffer) if cfg!(windows) => Encoding::Utf8,
+                (true, Encoding::Buffer) => Encoding::Latin1,
+                (_, encoding) => encoding,
+            }
+        }
+
+        pub(crate) fn dirent_buffers(&self) -> Option<ret::DirentBuffers> {
+            let names = self.encoding == Encoding::Buffer;
+            let root = matches!(self.path, PathLike::Buffer(_));
+            (self.with_file_types && (names || root)).then_some(ret::DirentBuffers { names, root })
         }
     }
     impl Readdir<'static> {
@@ -3469,8 +3624,10 @@ pub(crate) mod args {
                     _ => {
                         if val.is_object() {
                             encoding = get_encoding(val, ctx, encoding)?;
-                            if let Some(r) = val.get_boolean_strict(ctx, "recursive")? {
-                                recursive = r;
+                            if let Some(value) = get_recursive(ctx, val)?
+                                && !value.is_null()
+                            {
+                                recursive = validate_recursive(ctx, value)?;
                             }
                             if let Some(w) = val.get_boolean_strict(ctx, "withFileTypes")? {
                                 with_file_types = w;
@@ -3497,6 +3654,7 @@ pub(crate) mod args {
             arguments: &mut ArgumentsSlice,
         ) -> JsResult<Close> {
             let fd = FD::from_js_required(ctx, arguments)?;
+            bun_jsc::web_worker::forget_unmanaged_fd(ctx.bun_vm(), fd.crt());
             Ok(Close { fd })
         }
     }
@@ -3715,15 +3873,29 @@ pub(crate) mod args {
                             break 'parse;
                         }
                         let length = current.to_int64();
-                        let max_len = ((buf_len as u64 - args.offset) as i64).min(i32::MAX as i64);
-                        if length > max_len || length < 0 {
+                        let remaining = (buf_len as u64 - args.offset) as i64;
+                        if length > remaining || length < 0 || length > i32::MAX as i64 {
+                            let field_name = b"length";
                             return Err(ctx.throw_range_error(
                                 length as f64,
-                                bun_jsc::RangeErrorOptions {
-                                    field_name: b"length",
-                                    min: 0,
-                                    max: max_len,
-                                    ..Default::default()
+                                if length > remaining {
+                                    bun_jsc::RangeErrorOptions {
+                                        field_name,
+                                        max: remaining,
+                                        ..Default::default()
+                                    }
+                                } else if length < 0 {
+                                    bun_jsc::RangeErrorOptions {
+                                        field_name,
+                                        min: 0,
+                                        ..Default::default()
+                                    }
+                                } else {
+                                    bun_jsc::RangeErrorOptions {
+                                        field_name,
+                                        msg: b">= 0 && <= 2147483647",
+                                        ..Default::default()
+                                    }
                                 },
                             ));
                         }
@@ -3859,6 +4031,48 @@ pub(crate) mod args {
             } else {
                 0.0
             };
+            // if (position == null) {
+            //   position = -1;
+            // } else {
+            //   validatePosition(position, 'position', length);
+            // }
+            let position_value = arguments.next_eat().unwrap_or(JSValue::NULL);
+            let position_int: i64 = if position_value.is_undefined_or_null() {
+                -1
+            } else if position_value.is_number() {
+                validators::validate_integer(
+                    ctx,
+                    position_value,
+                    "position",
+                    Some(-1),
+                    Some(bun_jsc::MAX_SAFE_INTEGER),
+                )?
+            } else if let Some(position) = bun_jsc::JSBigInt::from_js(&position_value) {
+                // const maxPosition = 2n ** 63n - 1n - BigInt(length)
+                let max_position = i64::MAX - (length_float as i64).max(0);
+                if position.order(-1i64) == core::cmp::Ordering::Less
+                    || position.order(max_position) == core::cmp::Ordering::Greater
+                {
+                    let position_bytes = position.to_string(ctx)?.to_owned_slice();
+                    return Err(ctx.throw_range_error(
+                        &position_bytes[..],
+                        bun_jsc::RangeErrorOptions {
+                            field_name: b"position",
+                            min: -1,
+                            max: max_position,
+                            ..Default::default()
+                        },
+                    ));
+                }
+                position.to_int64()
+            } else {
+                return Err(ctx.throw_invalid_argument_type_value(
+                    b"position",
+                    b"bigint or integer",
+                    position_value,
+                ));
+            };
+
             // `to_number` can run JS that detaches the buffer, so the view is read after it.
             let mut buffer = if arguments.will_be_async {
                 ReadBuffer::PinnedBuffer(
@@ -3892,9 +4106,12 @@ pub(crate) mod args {
 
             let buf_len = buffer.slice().len();
             if buf_len == 0 {
+                let received = JSGlobalObject::inspect_for_error_message(ctx, buffer_value)?;
                 return Err(validators::throw_err_invalid_arg_value(
                     ctx,
-                    format_args!("The argument 'buffer' is empty and cannot be written."),
+                    format_args!(
+                        "The argument 'buffer' is empty and cannot be written. Received {received}"
+                    ),
                 ));
             }
             // validateOffsetLengthRead(offset, length, buffer.byteLength);
@@ -3947,48 +4164,6 @@ pub(crate) mod args {
             }
             let length: u64 = length_int as u64;
 
-            // if (position == null) {
-            //   position = -1;
-            // } else {
-            //   validatePosition(position, 'position', length);
-            // }
-            let position_value = arguments.next_eat().unwrap_or(JSValue::NULL);
-            let position_int: i64 = if position_value.is_undefined_or_null() {
-                -1
-            } else if position_value.is_number() {
-                validators::validate_integer(
-                    ctx,
-                    position_value,
-                    "position",
-                    Some(-1),
-                    Some(bun_jsc::MAX_SAFE_INTEGER),
-                )?
-            } else if let Some(position) = bun_jsc::JSBigInt::from_js(&position_value) {
-                // const maxPosition = 2n ** 63n - 1n - BigInt(length)
-                let max_position = i64::MAX - length_int;
-                if position.order(-1i64) == core::cmp::Ordering::Less
-                    || position.order(max_position) == core::cmp::Ordering::Greater
-                {
-                    let position_bytes = position.to_string(ctx)?.to_owned_slice();
-                    return Err(ctx.throw_range_error(
-                        &position_bytes[..],
-                        bun_jsc::RangeErrorOptions {
-                            field_name: b"position",
-                            min: -1,
-                            max: max_position,
-                            ..Default::default()
-                        },
-                    ));
-                }
-                position.to_int64()
-            } else {
-                return Err(ctx.throw_invalid_argument_type_value(
-                    b"position",
-                    b"number or bigint",
-                    position_value,
-                ));
-            };
-
             // Bun needs `null` to tell the native function if to use pread or read
             let position: Option<ReadPosition> = if position_int >= 0 {
                 Some(position_int)
@@ -4025,6 +4200,8 @@ pub(crate) mod args {
         pub(crate) limit_size_for_javascript: bool,
         pub(crate) flag: FileSystemFlags,
         pub(crate) signal: Option<PendingAbortSignal>,
+        /// The `buffer` option. Boxed: few calls pass it.
+        pub(crate) destination: Option<Box<ReadFileDestination>>,
     }
     impl Default for ReadFile<'_> {
         fn default() -> Self {
@@ -4036,8 +4213,196 @@ pub(crate) mod args {
                 limit_size_for_javascript: false,
                 flag: FileSystemFlags::R,
                 signal: None,
+                destination: None,
             }
         }
+    }
+
+    /// The `buffer` option of `readFile`: https://github.com/nodejs/node/blob/v26.4.0/lib/internal/fs/utils.js#L1039-L1083
+    pub(crate) struct ReadFileDestination {
+        /// `None` until the function has returned it.
+        pub(crate) view: Option<PinnedArrayBuffer>,
+        /// `options` and its `buffer`, where that is a function. Only the JS thread reads them.
+        function: Option<(bun_jsc::ProtectedJSValue, bun_jsc::ProtectedJSValue)>,
+        /// The file that one dispatch has opened, for the next one to read and close.
+        pub(crate) opened: core::cell::Cell<Option<ReadFileOpened>>,
+        /// For a view whose bytes a pin does not keep mapped while a job fills them.
+        pub(crate) aside: Option<ReadFileAside>,
+        /// Whether `continue_on_js_thread` has run: the view is then as long as it was after `fstat`.
+        pub(crate) has_continued: bool,
+    }
+
+    /// What `readFile` has open, and the size that `fstat` reports for a regular file (0 for any other).
+    pub(crate) struct ReadFileOpened {
+        pub(crate) source: ReadFileSource,
+        pub(crate) size: u64,
+    }
+
+    /// What a job has read for a view that `ArrayBuffer::can_be_freed_while_pinned`, and where `write_back` copies it.
+    pub(crate) struct ReadFileAside {
+        /// The view, or the `WebAssembly.Memory` that it is a view of: `grow()` detaches the view and keeps the offset valid.
+        target: bun_jsc::ProtectedJSValue,
+        offset: usize,
+        pub(crate) bytes: core::cell::Cell<Vec<u8>>,
+    }
+
+    impl ReadFileDestination {
+        /// Whether the view came from a function: Node names the property differently in its errors.
+        #[inline]
+        pub(crate) fn is_from_function(&self) -> bool {
+            self.function.is_some()
+        }
+
+        #[cold]
+        fn from_js(
+            ctx: &JSGlobalObject,
+            options: JSValue,
+            buffer: JSValue,
+            will_be_async: bool,
+        ) -> JsResult<Box<Self>> {
+            let function = if buffer.is_callable() {
+                let function = if will_be_async {
+                    buffer.with_async_context_if_needed(ctx)
+                } else {
+                    buffer
+                };
+                Some((options.protected(), function.protected()))
+            } else if is_array_buffer_view(buffer) {
+                None
+            } else {
+                return Err(throw_invalid_buffer_option(
+                    ctx,
+                    "\"options.buffer\" property must be of type function or an instance of Buffer, TypedArray, or DataView",
+                    buffer,
+                ));
+            };
+            Ok(Box::new(Self {
+                view: None,
+                function,
+                opened: core::cell::Cell::new(None),
+                aside: None,
+                has_continued: false,
+            }))
+        }
+
+        /// Pins and roots `view`.
+        fn keep_view(
+            &mut self,
+            ctx: &JSGlobalObject,
+            view: JSValue,
+            will_be_async: bool,
+        ) -> JsResult<()> {
+            // A pin holds against a `transfer()` while a job reads only for a view that has its ArrayBuffer (`pinStorage` in bindings.cpp).
+            if will_be_async && !view.materialize_array_buffer_view_buffer() {
+                return Err(ctx.throw_out_of_memory());
+            }
+            let pinned =
+                PinnedArrayBuffer::root(ctx, view).ok_or_else(|| ctx.throw_out_of_memory())?;
+            if will_be_async && pinned.byte_len != 0 && pinned.can_be_freed_while_pinned() {
+                let (target, offset) = pinned.find_wasm_memory().unwrap_or((view, 0));
+                self.aside = Some(ReadFileAside {
+                    target: target.protected(),
+                    offset,
+                    bytes: core::cell::Cell::new(Vec::new()),
+                });
+            }
+            self.view = Some(pinned);
+            Ok(())
+        }
+
+        /// JS thread, after a job: copies what it read aside into the view.
+        #[inline]
+        pub(super) fn write_back(&mut self) {
+            if let Some(aside) = &mut self.aside {
+                let bytes = aside.bytes.take();
+                ArrayBuffer::write_to_live(aside.target.value(), aside.offset, &bytes);
+            }
+        }
+
+        /// Closes a file that the first dispatch opened: for `Flavor::Async`, off this thread.
+        fn close_opened(&mut self, flavor: Flavor) {
+            if let Some(ReadFileOpened {
+                source: ReadFileSource::Disk(sys::MaybeOwnedFile::Owned(file)),
+                ..
+            }) = self.opened.take()
+            {
+                match flavor {
+                    Flavor::Sync => drop(file),
+                    Flavor::Async => bun_io::Closer::close(file),
+                }
+            }
+        }
+
+        /// JS thread, between two dispatches: keeps the view that `options.buffer(size)` returns, or takes the length of the view again.
+        #[cold]
+        pub(super) fn continue_on_js_thread(
+            &mut self,
+            global: &JSGlobalObject,
+            signal: Option<&AbortSignal>,
+            flavor: Flavor,
+        ) -> JsResult<()> {
+            let Some(opened) = self.opened.get_mut() else {
+                return Ok(());
+            };
+            let size = opened.size;
+            self.has_continued = true;
+            // As Node's promise form, which calls no function once the signal has aborted: https://github.com/nodejs/node/blob/v26.4.0/lib/internal/fs/promises.js#L1227-L1244
+            let aborted = match flavor {
+                Flavor::Async => {
+                    signal.and_then(|signal| signal.node_abort_error_if_aborted(global))
+                }
+                Flavor::Sync => None,
+            };
+            let kept = match (aborted, &self.function, self.view.take()) {
+                (Some(abort_error), ..) => Err(global.throw_value(abort_error)),
+                // The old pin keeps the view until the new one has it.
+                (None, _, Some(pinned)) => {
+                    self.aside = None;
+                    self.keep_view(global, pinned.value, flavor == Flavor::Async)
+                }
+                (None, Some((options, function)), None) => function
+                    .value()
+                    .call(global, options.value(), &[JSValue::js_number(size as f64)])
+                    .and_then(|view| {
+                        if !is_array_buffer_view(view) {
+                            return Err(throw_invalid_buffer_option(
+                                global,
+                                "\"options.buffer()\" property must be an instance of Buffer, TypedArray, or DataView",
+                                view,
+                            ));
+                        }
+                        self.keep_view(global, view, flavor == Flavor::Async)
+                    }),
+                (None, None, None) => Ok(()),
+            };
+            if kept.is_err() {
+                self.close_opened(flavor);
+            }
+            kept
+        }
+    }
+
+    #[inline]
+    fn is_array_buffer_view(value: JSValue) -> bool {
+        let ty = value.js_type();
+        ty.is_array_buffer_like() && ty != bun_jsc::JSType::ArrayBuffer
+    }
+
+    /// ERR_INVALID_ARG_TYPE with Node's text for the `buffer` option.
+    #[cold]
+    fn throw_invalid_buffer_option(
+        ctx: &JSGlobalObject,
+        expectation: &str,
+        value: JSValue,
+    ) -> bun_jsc::JsError {
+        let received = match JSGlobalObject::determine_specific_type(ctx, value) {
+            Ok(received) => received,
+            Err(err) => return err,
+        };
+        validators::throw_err_invalid_arg_type_with_message(
+            ctx,
+            format_args!("The {expectation}. Received {received}"),
+        )
     }
     impl ReadFile<'static> {
         pub(crate) fn from_js(
@@ -4046,24 +4411,21 @@ pub(crate) mod args {
         ) -> JsResult<Self> {
             // `Drop` on `path` covers every
             // `?`-propagated JsError below.
-            let path = PathOrFileDescriptor::from_js(ctx, arguments)?.ok_or_else(|| {
-                ctx.throw_invalid_arguments(format_args!(
-                    "path must be a string or a file descriptor"
-                ))
-            })?;
+            let mut path = PathOrFileDescriptor::from_js(ctx, arguments)?
+                .ok_or_else(|| throw_invalid_path_type(ctx, arguments, "path"))?;
             let mut encoding = Encoding::Buffer;
             let mut flag = FileSystemFlags::R;
             let mut abort_signal = None;
+            let mut destination = None;
             if let Some(arg) = arguments.next() {
                 arguments.eat();
                 if arg.is_string() {
                     encoding = Encoding::assert(arg, ctx, encoding)?;
-                } else if arg.is_object() {
+                // `fs.readFile(path, callback)` passes the callback here. Node's `getOptions` takes a function for no options.
+                } else if arg.is_object() && !arg.is_callable() {
+                    // In Node's order: the encoding, the signal, the buffer, the flag.
                     encoding = get_encoding(arg, ctx, encoding)?;
-                    if let Some(flag_) = arg.get_truthy(ctx, "flag")? {
-                        flag = FileSystemFlags::from_js(ctx, flag_)?.unwrap_or(flag);
-                    }
-                    if let Some(value) = arg.get_truthy(ctx, "signal")? {
+                    if let Some(value) = arg.fast_get_truthy(ctx, bun_jsc::BuiltinName::signal)? {
                         if let Some(signal) = AbortSignal::ref_from_js(value) {
                             abort_signal = Some(PendingAbortSignal::new(signal));
                         } else {
@@ -4074,6 +4436,31 @@ pub(crate) mod args {
                             ));
                         }
                     }
+                    let buffer = arg.get_common_string(ctx, bun_jsc::CommonString::Buffer)?;
+                    if let Some(buffer) = buffer {
+                        destination = Some(ReadFileDestination::from_js(
+                            ctx,
+                            arg,
+                            buffer,
+                            arguments.will_be_async,
+                        )?);
+                        // Errors name the path after the function has run.
+                        if buffer.is_callable()
+                            && let PathOrFileDescriptor::Path(path @ PathLike::Buffer(_)) =
+                                &mut path
+                        {
+                            *path = path.owned_copy();
+                        }
+                    }
+                    if let Some(flag_) = arg.get_truthy(ctx, "flag")? {
+                        flag = FileSystemFlags::from_js(ctx, flag_)?.unwrap_or(flag);
+                    }
+                    // The getter of `flag` can detach the view, so its bytes are taken after it.
+                    if let (Some(destination), Some(view)) = (&mut destination, buffer)
+                        && !destination.is_from_function()
+                    {
+                        destination.keep_view(ctx, view, arguments.will_be_async)?;
+                    }
                 }
             }
             Ok(ReadFile {
@@ -4082,6 +4469,7 @@ pub(crate) mod args {
                 flag,
                 limit_size_for_javascript: true,
                 signal: abort_signal,
+                destination,
                 ..Default::default()
             })
         }
@@ -4119,14 +4507,9 @@ pub(crate) mod args {
         ) -> JsResult<Self> {
             // `Drop` on `path` covers every
             // `?`-propagated JsError below.
-            let path = PathOrFileDescriptor::from_js(ctx, arguments)?.ok_or_else(|| {
-                ctx.throw_invalid_arguments(format_args!(
-                    "path must be a string or a file descriptor"
-                ))
-            })?;
-            let data_value = arguments
-                .next_eat()
-                .ok_or_else(|| ctx.throw_invalid_arguments(format_args!("data is required")))?;
+            let path = PathOrFileDescriptor::from_js(ctx, arguments)?
+                .ok_or_else(|| throw_invalid_path_type(ctx, arguments, "path"))?;
+            let data_value = arguments.next_eat().unwrap_or(JSValue::UNDEFINED);
             let mut encoding = Encoding::Buffer;
             let mut flag = default_flag;
             let mut mode: Mode = DEFAULT_PERMISSION;
@@ -4176,8 +4559,20 @@ pub(crate) mod args {
             };
             // String objects not allowed (typeof new String("hi") === "object")
             // https://github.com/nodejs/node/blob/6f946c95b9da75c70e868637de8161bc8d048379/lib/internal/fs/utils.js#L916
-            let data = StringOrBuffer::from_js_with_encoding_maybe_async(ctx, data_value, encoding, flavor, StringObjects::Reject)?
-                .ok_or_else(|| validators::throw_err_invalid_arg_type_with_message(ctx, format_args!("The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView")))?;
+            let data = StringOrBuffer::from_js_with_encoding_maybe_async(
+                ctx,
+                data_value,
+                encoding,
+                flavor,
+                StringObjects::Reject,
+            )?
+            .ok_or_else(|| {
+                ctx.throw_invalid_argument_type_value(
+                    b"data",
+                    b"string or an instance of Buffer, TypedArray, or DataView",
+                    data_value,
+                )
+            })?;
             Ok(WriteFile {
                 file: path,
                 flag,
@@ -4448,9 +4843,59 @@ pub(crate) mod ret {
 
     pub(crate) enum Readdir {
         WithFileTypes(Box<[Dirent]>),
+        /// The value is the Buffer that the arguments root, if they are still there.
+        WithFileTypesAndBuffers(Box<[Dirent]>, DirentBuffers, Option<JSValue>),
         Buffers(Box<[Buffer]>),
         Files(Box<[BunString]>),
     }
+
+    /// What is a Buffer in a `Dirent`, besides every `parentPath` below the root.
+    #[derive(Clone, Copy)]
+    pub(crate) struct DirentBuffers {
+        pub(crate) names: bool,
+        pub(crate) root: bool,
+    }
+
+    impl DirentBuffers {
+        #[cold]
+        fn to_js(
+            self,
+            global: &JSGlobalObject,
+            items: Box<[Dirent]>,
+            root: Option<JSValue>,
+        ) -> JsResult<JSValue> {
+            let to_buffer = |text: &BunString, holds_bytes: bool| {
+                if holds_bytes && !cfg!(windows) && text.is_8bit() {
+                    ArrayBuffer::create_buffer(global, text.latin1())
+                } else {
+                    ArrayBuffer::create_buffer(global, &text.to_utf8())
+                }
+            };
+            let array = JSValue::create_empty_array(global, items.len())?;
+            // The entries of the root come first.
+            let root_path = items.first().map(|item| item.path.clone());
+            let mut is_in_root = true;
+            for (i, item) in items.into_vec().into_iter().enumerate() {
+                is_in_root = is_in_root && root_path.as_ref().is_some_and(|it| it.eql(&item.path));
+                let (name, path) = (item.name.clone(), item.path.clone());
+                let dirent = item.into_js(global, None)?;
+                array.put_index(global, i as u32, dirent)?;
+                if self.names {
+                    dirent.put(global, b"name", to_buffer(&name, true)?);
+                }
+                if self.root || !is_in_root {
+                    let path = match root {
+                        Some(root) if is_in_root => root,
+                        _ => to_buffer(&path, self.names && !is_in_root)?,
+                    };
+                    dirent.put(global, b"path", path);
+                    dirent.put(global, b"parentPath", path);
+                }
+            }
+            Ok(array)
+        }
+    }
+
     impl Readdir {
         pub(crate) fn to_js(self, global_object: &JSGlobalObject) -> JsResult<JSValue> {
             match self {
@@ -4462,6 +4907,9 @@ pub(crate) mod ret {
                         array.put_index(global_object, i as u32, res)?;
                     }
                     Ok(array)
+                }
+                Readdir::WithFileTypesAndBuffers(items, buffers, root) => {
+                    buffers.to_js(global_object, items, root)
                 }
                 Readdir::Buffers(mut items) => {
                     // Node returns `Buffer[]` for `{ encoding: "buffer" }`, not
@@ -4485,7 +4933,138 @@ pub(crate) mod ret {
         }
     }
 
-    pub(crate) type ReadFile = StringOrBuffer<'static>;
+    /// What `readFile` answers to `node:fs`.
+    pub(crate) enum ReadFile {
+        /// Without the `buffer` option: the bytes or the text, which the operation owns.
+        Contents(StringOrBuffer<'static>),
+        /// The `buffer` option, which the arguments root: only the JS thread reads `view`.
+        IntoBuffer {
+            view: JSValue,
+            from_function: bool,
+            filled: ReadFileFilled,
+        },
+        /// The file is open and `options.buffer(size)` is to be called.
+        NeedsDestination,
+        /// The size of a file that is over `IO_MAX_LENGTH`.
+        TooLarge(u64),
+    }
+
+    /// Node's `kIoMaxLength`.
+    pub(crate) const IO_MAX_LENGTH: u64 = i32::MAX as u64;
+
+    pub(crate) enum ReadFileFilled {
+        /// The first `bytes_read` bytes of the view are the file. `file_size` is 0 for a file without a size.
+        Read {
+            bytes_read: usize,
+            file_size: u64,
+            encoding: Encoding,
+        },
+        /// The file does not fit in the `byte_len` bytes of the view. `file_size` is `None` for a file without a size.
+        TooSmall {
+            byte_len: usize,
+            file_size: Option<u64>,
+        },
+    }
+
+    impl From<StringOrBuffer<'static>> for ReadFile {
+        #[inline]
+        fn from(contents: StringOrBuffer<'static>) -> Self {
+            Self::Contents(contents)
+        }
+    }
+
+    impl ReadFile {
+        #[cold]
+        pub(super) fn into_buffer_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+            unsafe extern "C" {
+                safe fn JSBuffer__prefixOfView(
+                    global: &JSGlobalObject,
+                    view: JSValue,
+                    length: usize,
+                ) -> JSValue;
+            }
+            let Self::IntoBuffer {
+                view,
+                from_function,
+                filled,
+            } = self
+            else {
+                unreachable!("the binding calls `options.buffer` and dispatches again")
+            };
+            // Throws for a view that is detached, as Node's `Buffer.from(view.buffer, ..)` and `subarray` do.
+            let prefix_of_view = |length: usize| {
+                bun_jsc::host_fn::from_js_host_call(global, || {
+                    JSBuffer__prefixOfView(global, view, length)
+                })
+            };
+            // https://github.com/nodejs/node/blob/v26.4.0/lib/internal/fs/utils.js#L1074-L1091
+            let too_small = |byte_len: usize, file_size: Option<u64>| {
+                let name = if from_function {
+                    "options.buffer().byteLength"
+                } else {
+                    "options.buffer.byteLength"
+                };
+                match file_size {
+                    Some(size) => validators::throw_err_invalid_arg_value(
+                        global,
+                        format_args!(
+                            "The property '{name}' is smaller than the file size of {size} bytes. Received {byte_len}"
+                        ),
+                    ),
+                    None => validators::throw_err_invalid_arg_value(
+                        global,
+                        format_args!(
+                            "The property '{name}' is too small to contain the entire file. Received {byte_len}"
+                        ),
+                    ),
+                }
+            };
+            // The view as it is now: JS that ran while a job read can have detached or shrunk it.
+            let mut live = view.as_array_buffer(global).unwrap_or_default();
+            match filled {
+                ReadFileFilled::TooSmall {
+                    byte_len,
+                    file_size,
+                } => {
+                    // Node makes a Buffer of another kind of view before it compares the sizes.
+                    if live.is_detached() && !view.is_buffer(global) {
+                        prefix_of_view(0)?;
+                    }
+                    Err(too_small(byte_len, file_size))
+                }
+                ReadFileFilled::Read {
+                    bytes_read,
+                    file_size,
+                    encoding,
+                } => {
+                    if !live.is_detached() && live.byte_len < bytes_read {
+                        return Err(too_small(
+                            live.byte_len,
+                            (file_size != 0).then_some(file_size),
+                        ));
+                    }
+                    let buffer = prefix_of_view(bytes_read)?;
+                    if encoding == Encoding::Buffer {
+                        return Ok(buffer);
+                    }
+                    // Decoded here and not by the job: JS can write the bytes while a job reads them.
+                    live.narrow(0, bytes_read);
+                    let text = if live.shared {
+                        let Some(snapshot) = live.try_copy_bytes() else {
+                            return Err(global.throw_out_of_memory());
+                        };
+                        webcore::encoding::to_bun_string(&snapshot, encoding)
+                    } else {
+                        webcore::encoding::to_bun_string(live.byte_slice(), encoding)
+                    };
+                    if text.is_dead() {
+                        return Err(global.throw_out_of_memory());
+                    }
+                    StringOrBuffer::String(Utf8WithString::js_only(text)).into_js(global)
+                }
+            }
+        }
+    }
 
     pub(crate) enum ReadFileWithOptions {
         String(Box<[u8]>),
@@ -4493,6 +5072,8 @@ pub(crate) mod ret {
         Buffer(Buffer),
         /// `None` if the file is empty.
         NullTerminated(Option<bun_core::SensitiveCString>),
+        /// Only with `limit_size_for_javascript`.
+        TooLarge(u64),
     }
 
     impl ReadFileWithOptions {
@@ -5448,7 +6029,15 @@ impl NodeFS {
         if args.always_return_none {
             self.mkdir_recursive_os_path_impl::<Ctx, false>(ctx, path, args.mode)
         } else {
-            self.mkdir_recursive_os_path_impl::<Ctx, true>(ctx, path, args.mode)
+            let first = self.mkdir_recursive_os_path_impl::<Ctx, true>(ctx, path, args.mode)?;
+            if crate::permission::is_enabled()
+                && let StringOrUndefined::String(first) = &first
+                && let Some(below) = args.path.slice().strip_prefix(first.to_utf8().slice())
+                && let Some(written) = args.path.as_written().strip_suffix(below)
+            {
+                return Ok(StringOrUndefined::String(BunString::clone_utf8(written)));
+            }
+            Ok(first)
         }
     }
 
@@ -5599,6 +6188,11 @@ impl NodeFS {
         #[cfg(not(windows))]
         let result = sys::mkdtemp(&mut name);
         match result {
+            Ok(name) if crate::permission::is_enabled() => {
+                let suffix = &name[name.len() - "XXXXXX".len()..];
+                let name = [args.prefix.as_written(), suffix].concat();
+                Ok(encode_path_result(&name, args.encoding))
+            }
             Ok(name) => Ok(encode_path_result(name, args.encoding)),
             // As Node, whose async forms name what libc tried.
             Err(err) if flavor == Flavor::Sync || cfg!(windows) => {
@@ -5845,37 +6439,42 @@ impl NodeFS {
     pub(crate) fn readdir(&mut self, args: &args::Readdir, flavor: Flavor) -> Maybe<ret::Readdir> {
         if flavor != Flavor::Sync && args.recursive {
             debug_assert!(
-                standalone_module_graph()
-                    .is_some_and(|graph| graph.owns_directory(args.path.slice())),
+                crate::permission::is_enabled()
+                    || standalone_module_graph()
+                        .is_some_and(|graph| graph.owns_directory(args.path.slice())),
                 "async recursive readdir must go through AsyncReaddirRecursiveTask"
             );
         }
         let maybe = match args.tag() {
-            ret::ReaddirTag::Buffers => Self::readdir_inner::<Buffer>(
-                &mut self.sync_error_buf,
-                args,
-                args.recursive,
-                flavor,
-            ),
-            ret::ReaddirTag::WithFileTypes => Self::readdir_inner::<Dirent>(
-                &mut self.sync_error_buf,
-                args,
-                args.recursive,
-                flavor,
-            ),
-            ret::ReaddirTag::Files => Self::readdir_inner::<BunString>(
-                &mut self.sync_error_buf,
-                args,
-                args.recursive,
-                flavor,
-            ),
+            ret::ReaddirTag::Buffers => {
+                Self::readdir_inner::<Buffer>(&mut self.sync_error_buf, args, args.recursive)
+            }
+            ret::ReaddirTag::WithFileTypes => {
+                Self::readdir_inner::<Dirent>(&mut self.sync_error_buf, args, args.recursive)
+            }
+            ret::ReaddirTag::Files => {
+                Self::readdir_inner::<BunString>(&mut self.sync_error_buf, args, args.recursive)
+            }
         };
         match maybe {
             Err(err) => Err(sys::Error {
                 syscall: sys::Tag::scandir,
                 errno: err.errno,
-                path: args.path.slice().into(),
+                path: match args.recursive && !err.path.is_empty() {
+                    true => err.path,
+                    false => args.path.slice().into(),
+                },
                 ..Default::default()
+            }),
+            Ok(ret::Readdir::WithFileTypes(items)) => Ok(match args.dirent_buffers() {
+                None => ret::Readdir::WithFileTypes(items),
+                Some(buffers) => {
+                    let root = match &args.path {
+                        PathLike::Buffer(buffer) => Some(buffer.value),
+                        _ => None,
+                    };
+                    ret::Readdir::WithFileTypesAndBuffers(items, buffers, root)
+                }
             }),
             Ok(result) => Ok(result),
         }
@@ -5894,8 +6493,9 @@ impl NodeFS {
         }
 
         let mut dirent_path = BunString::DEAD;
+        let encoding = args.entry_encoding();
 
-        let mut iterator = DirIterator::iterate(fd);
+        let mut iterator = Scandir::new(fd);
         loop {
             let current = match iterator.next() {
                 Err(err) => return Err(err.with_path(args.path.slice())),
@@ -5904,27 +6504,24 @@ impl NodeFS {
             };
 
             if T::IS_DIRENT && dirent_path.is_empty() {
-                dirent_path = webcore::encoding::to_bun_string(
-                    match &args.path {
-                        PathLike::Joined(path) => &path.written,
-                        _ => basename,
-                    },
-                    encoding_to_node(args.encoding),
-                );
+                dirent_path = BunString::clone_utf8(match &args.path {
+                    PathLike::Joined(path) => &path.written,
+                    _ => basename,
+                });
             }
 
-            let utf8_name = current.name.slice_u8();
+            let utf8_name = current.name.as_bytes();
             // On filesystems that return DT_UNKNOWN (e.g. FUSE, bind mounts),
             // fall back to lstat to determine the real file kind.
             let kind = if T::IS_DIRENT && current.kind == sys::FileKind::Unknown {
-                match sys::lstatat(fd, current.name.as_zstr()) {
+                match sys::lstatat(fd, current.name) {
                     Ok(st) => sys::kind_from_mode(st.st_mode as Mode),
                     Err(_) => current.kind,
                 }
             } else {
                 current.kind
             };
-            T::append_entry(entries, utf8_name, &dirent_path, kind, args.encoding);
+            T::append_entry(entries, utf8_name, &dirent_path, kind, encoding);
         }
 
         Ok(())
@@ -5951,10 +6548,7 @@ impl NodeFS {
             };
 
             if T::IS_DIRENT && dirent_path.is_empty() {
-                dirent_path = webcore::encoding::to_bun_string(
-                    &path_to_show(basename),
-                    encoding_to_node(args.encoding),
-                );
+                dirent_path = BunString::clone_utf8(&path_to_show(basename));
             }
 
             let utf16_name = current.name.slice();
@@ -6004,10 +6598,11 @@ impl NodeFS {
     pub(crate) fn readdir_with_entries_recursive_async<T: ReaddirEntry>(
         async_task: &AsyncReaddirRecursiveTask,
         basename: &ZStr,
+        order: &[u32],
         entries: &mut Vec<T>,
         is_root: bool,
     ) -> Maybe<()> {
-        let root_basename = async_task.root_path.as_bytes();
+        let root_basename = &*async_task.shown_root;
         let subdir;
         let dir: &sys::File = if is_root {
             sys::File::borrow(&async_task.root_fd)
@@ -6024,7 +6619,7 @@ impl NodeFS {
             }
         };
 
-        let mut iterator = DirIterator::iterate(dir.fd());
+        let mut iterator = Scandir::new(dir.fd());
         let below_root = if is_root { b"" } else { basename.as_bytes() };
         let mut dirent_path = BunString::EMPTY;
         let mut entry_path = Path::from(below_root);
@@ -6038,7 +6633,7 @@ impl NodeFS {
                     return Err(Self::readdir_error(root_basename, basename, is_root, &err));
                 }
             };
-            let utf8_name = current.name.slice_u8();
+            let utf8_name = current.name.as_bytes();
 
             let name_to_copy_z: &ZStr = &entry_path.push_scoped(utf8_name);
             let name_to_copy = name_to_copy_z.as_bytes();
@@ -6060,19 +6655,19 @@ impl NodeFS {
                         // usage of openat, but then we risk leaving too many
                         // file descriptors open.
                         if utf8_name.len() + 1 + name_to_copy.len() > paths::MAX_PATH_BYTES { break 'enqueue; }
-                        async_task.enqueue(name_to_copy_z);
+                        async_task.enqueue(name_to_copy_z, order, entries.len());
                     }
                     // Some filesystems (e.g., Docker bind mounts, FUSE, NFS) return
                     // DT_UNKNOWN for d_type. Use lstatat to determine the actual type.
                     sys::FileKind::Unknown => {
                         if utf8_name.len() + 1 + name_to_copy.len() > paths::MAX_PATH_BYTES { break 'enqueue; }
                         // Lazy stat to determine the actual kind (lstatat to not follow symlinks)
-                        match sys::lstatat(dir, current.name.as_zstr()) {
+                        match sys::lstatat(dir, current.name) {
                             Ok(st) => {
                                 let real_kind = sys::kind_from_mode(st.st_mode as Mode);
                                 effective_kind = real_kind;
                                 if matches!(real_kind, sys::FileKind::Directory | sys::FileKind::SymLink) {
-                                    async_task.enqueue(name_to_copy_z);
+                                    async_task.enqueue(name_to_copy_z, order, entries.len());
                                 }
                             }
                             Err(_) => {} // Skip entries we can't stat
@@ -6083,10 +6678,14 @@ impl NodeFS {
             }
 
             if T::IS_DIRENT && dirent_path.is_empty() {
-                let joined = Path::join(&[root_basename, name_to_copy]);
-                dirent_path = BunString::clone_utf8(paths::dirname_or_root(&joined));
+                dirent_path = match is_root {
+                    true => BunString::clone_utf8(root_basename),
+                    false => webcore::encoding::to_bun_string(
+                        &Path::join(&[root_basename, below_root]),
+                        async_task.encoding,
+                    ),
+                };
             }
-            // async path: uses raw `BunString::clone_utf8` — do not apply encoding.
             T::append_entry_recursive(
                 entries,
                 utf8_name,
@@ -6094,7 +6693,6 @@ impl NodeFS {
                 &dirent_path,
                 effective_kind,
                 async_task.encoding,
-                false,
             );
         }
 
@@ -6121,6 +6719,7 @@ impl NodeFS {
             .map_err(|err| err.with_path(args.path.slice()))?;
 
         let mut entry_path = Path::new();
+        let encoding = args.entry_encoding();
 
         while let Some(item) = stack.pop_front() {
             let is_root = first_is_root && item.is_empty();
@@ -6135,13 +6734,14 @@ impl NodeFS {
                 match sys::openat(root.fd(), ZStr::from_slice_with_nul(&item), flags, 0) {
                     Ok(fd) => Some(sys::File::from_fd(fd)),
                     Err(err) if Self::readdir_skips_subdir(err.get_errno()) => continue,
-                    // TODO: propagate file path (removed previously because it leaked the path)
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        return Err(err.with_path(&Path::join(&[args.path.slice(), &entry_path])));
+                    }
                 }
             };
             let fd = subdir.as_ref().unwrap_or(&root).fd();
 
-            let mut iterator = DirIterator::iterate(fd);
+            let mut iterator = Scandir::new(fd);
             let mut dirent_path = BunString::DEAD;
 
             loop {
@@ -6153,7 +6753,7 @@ impl NodeFS {
                         return Err(err.with_path(args.path.slice()));
                     }
                 };
-                let utf8_name = current.name.slice_u8();
+                let utf8_name = current.name.as_bytes();
 
                 let name_to_copy: &[u8] = &entry_path.push_scoped(utf8_name);
 
@@ -6179,7 +6779,7 @@ impl NodeFS {
                         // DT_UNKNOWN for d_type. Use lstatat to determine the actual type.
                         sys::FileKind::Unknown => {
                             if utf8_name.len() + 1 + name_to_copy.len() > paths::MAX_PATH_BYTES { break 'enqueue; }
-                            match sys::lstatat(fd, current.name.as_zstr()) {
+                            match sys::lstatat(fd, current.name) {
                                 Ok(st) => {
                                     let real_kind = sys::kind_from_mode(st.st_mode as Mode);
                                     effective_kind = real_kind;
@@ -6198,21 +6798,24 @@ impl NodeFS {
                 }
 
                 if T::IS_DIRENT && dirent_path.is_empty() {
-                    let joined = Path::join(&[root_basename.as_bytes(), name_to_copy]);
-                    dirent_path = webcore::encoding::to_bun_string(
-                        &path_to_show(paths::dirname_or_root(&joined)),
-                        encoding_to_node(args.encoding),
-                    );
+                    let shown_root = root_to_show(&args.path, root_basename.as_bytes());
+                    dirent_path = if is_root {
+                        BunString::clone_utf8(&path_to_show(shown_root))
+                    } else {
+                        let joined = Path::join(&[shown_root, name_to_copy]);
+                        webcore::encoding::to_bun_string(
+                            &path_to_show(paths::dirname_or_root(&joined)),
+                            encoding,
+                        )
+                    };
                 }
-                // sync path: uses `webcore::encoding::to_bun_string(.., args.encoding)`.
                 T::append_entry_recursive(
                     entries,
                     utf8_name,
                     name_to_copy,
                     &dirent_path,
                     effective_kind,
-                    args.encoding,
-                    true,
+                    encoding,
                 );
             }
         }
@@ -6247,19 +6850,12 @@ impl NodeFS {
         buf: &mut Path,
         args: &args::Readdir,
         recursive: bool,
-        flavor: Flavor,
     ) -> Maybe<ret::Readdir> {
         let path = args.path.slice_z(buf);
 
         if let Some(graph) = standalone_module_graph() {
             if graph.owns_directory(path.as_bytes()) {
-                return Self::readdir_standalone::<T>(
-                    graph,
-                    path.as_bytes(),
-                    args,
-                    recursive,
-                    flavor,
-                );
+                return Self::readdir_standalone::<T>(graph, path.as_bytes(), args, recursive);
             }
         }
 
@@ -6299,7 +6895,6 @@ impl NodeFS {
         path: &[u8],
         args: &args::Readdir,
         recursive: bool,
-        flavor: Flavor,
     ) -> Maybe<ret::Readdir> {
         let Some(list) = graph.readdir(path, recursive) else {
             let code = if graph.contains_file(path) || graph.is_source_file(path) {
@@ -6311,7 +6906,7 @@ impl NodeFS {
         };
 
         let mut entries: Vec<T> = Vec::with_capacity(list.len());
-        Self::append_embedded_entries(list, args, recursive, flavor, &mut entries);
+        Self::append_embedded_entries(list, args, recursive, &mut entries);
         Ok(T::into_readdir(entries))
     }
 
@@ -6319,7 +6914,6 @@ impl NodeFS {
         list: Vec<(Box<[u8]>, bool)>,
         args: &args::Readdir,
         recursive: bool,
-        flavor: Flavor,
         entries: &mut Vec<T>,
     ) {
         let input_path = args.path.as_written();
@@ -6351,11 +6945,197 @@ impl NodeFS {
                     &name,
                     dirent_path,
                     kind,
-                    args.encoding,
-                    flavor == Flavor::Sync,
+                    args.entry_encoding(),
                 );
             } else {
-                T::append_entry(entries, &name, &root_path, kind, args.encoding);
+                T::append_entry(entries, &name, &root_path, kind, args.entry_encoding());
+            }
+        }
+    }
+
+    /// `readFile` for `node:fs`: into the `buffer` option, where the caller gave one.
+    #[inline]
+    pub(crate) fn read_file_for_js(
+        &mut self,
+        args: &args::ReadFile,
+        flavor: Flavor,
+    ) -> Maybe<ret::ReadFile> {
+        match &args.destination {
+            None => self.read_file_as(args, flavor, ret::ReadFile::TooLarge),
+            Some(destination) => self.read_file_into(args, destination, flavor),
+        }
+    }
+
+    /// `fstat` first, and no byte past the size it reports: https://github.com/nodejs/node/blob/v26.4.0/lib/fs.js#L485-L602
+    #[cold]
+    fn read_file_into(
+        &mut self,
+        args: &args::ReadFile,
+        destination: &args::ReadFileDestination,
+        flavor: Flavor,
+    ) -> Maybe<ret::ReadFile> {
+        let opened = match destination.opened.take() {
+            Some(opened) => opened,
+            None => {
+                let source = self.open_for_read_file_into(args)?;
+                if args.aborted() {
+                    return Err(abort_err());
+                }
+                let size = match &source {
+                    ReadFileSource::Embedded(contents) => contents.len() as u64,
+                    ReadFileSource::Disk(file) => {
+                        let stat = sys::fstat(file.fd())?;
+                        if sys::S::ISREG(stat.st_mode as u32) {
+                            stat.st_size.max(0) as u64
+                        } else {
+                            0
+                        }
+                    }
+                };
+                if size > ret::IO_MAX_LENGTH {
+                    return Ok(ret::ReadFile::TooLarge(size));
+                }
+                args::ReadFileOpened { source, size }
+            }
+        };
+        let Some(view) = &destination.view else {
+            destination.opened.set(Some(opened));
+            return Ok(ret::ReadFile::NeedsDestination);
+        };
+        let byte_len = view.byte_len;
+        // Node takes the length of the view after `fstat`, and JS can have made a buffer longer since the call.
+        if flavor == Flavor::Async
+            && opened.size > byte_len as u64
+            && view.resizable
+            && !destination.has_continued
+        {
+            destination.opened.set(Some(opened));
+            return Ok(ret::ReadFile::NeedsDestination);
+        }
+        let args::ReadFileOpened { source, size } = opened;
+        let into_buffer = |filled| ret::ReadFile::IntoBuffer {
+            view: view.value,
+            from_function: destination.is_from_function(),
+            filled,
+        };
+
+        if size > byte_len as u64 {
+            return Ok(into_buffer(ret::ReadFileFilled::TooSmall {
+                byte_len,
+                file_size: Some(size),
+            }));
+        }
+        // A file without a size is read until it ends or the view is full.
+        let end = if size == 0 { byte_len } else { size as usize };
+
+        // The descriptor is `Copy`; the pin keeps the bytes for as long as `args` lives.
+        let mut bytes = **view;
+        let mut sink = match &destination.aside {
+            None => ReadFileSink::View(BorrowedBuf::from(&mut bytes.byte_slice_mut()[..end])),
+            Some(_) => ReadFileSink::Aside {
+                bytes: Vec::new(),
+                limit: end,
+                // A file with a size gets its bytes at once. One without gets them as it is read.
+                step: if size == 0 { 64 << 10 } else { end },
+            },
+        };
+        let out_of_memory = |err| with_path_like(err, &args.path);
+        let mut did_not_fit = false;
+        match &source {
+            ReadFileSource::Embedded(contents) => sink
+                .read_with(|mut spare| {
+                    spare.append(contents);
+                    Ok(contents.len())
+                })
+                .map(drop)
+                .map_err(out_of_memory)?,
+            ReadFileSource::Disk(file) => {
+                let mut ended = false;
+                while !ended && sink.len() < end {
+                    if args.aborted() {
+                        return Err(abort_err());
+                    }
+                    ended = sink
+                        .read_with(|spare| read_descriptor(file.fd(), spare))
+                        .map_err(out_of_memory)?
+                        == 0;
+                }
+                if size == 0 && !ended {
+                    let mut one = [0u8; 1];
+                    did_not_fit =
+                        read_descriptor(file.fd(), BorrowedBuf::from(&mut one[..]).unfilled())?
+                            != 0;
+                }
+            }
+        }
+        // Closes a file that this opened, on the thread that read it.
+        drop(source);
+        let bytes_read = sink.len();
+        if let (ReadFileSink::Aside { bytes, .. }, Some(aside)) = (sink, &destination.aside) {
+            aside.bytes.set(bytes);
+        }
+        // As in Node, the view then holds the part of the file that it has room for.
+        if did_not_fit {
+            return Ok(into_buffer(ret::ReadFileFilled::TooSmall {
+                byte_len,
+                file_size: None,
+            }));
+        }
+
+        if args.limit_size_for_javascript
+            && args.encoding != Encoding::Buffer
+            && let Some(err) = Self::should_throw_out_of_memory_early_for_javascript(
+                args.encoding,
+                bytes_read,
+                sys::Tag::read,
+            )
+        {
+            return Err(with_path_like(err, &args.path));
+        }
+        Ok(into_buffer(ret::ReadFileFilled::Read {
+            bytes_read,
+            file_size: size,
+            encoding: args.encoding,
+        }))
+    }
+
+    /// Opens what `read_file_into` reads, as `read_file_with_options` does.
+    fn open_for_read_file_into(&mut self, args: &args::ReadFile) -> Maybe<ReadFileSource> {
+        match &args.path {
+            PathOrFileDescriptor::Path(p) => {
+                let path = p.slice_z(&mut self.sync_error_buf);
+                let read_in = |graph: &'static bun_standalone_graph::Graph| {
+                    embedded_file_contents(graph, path.as_bytes())
+                };
+
+                // A flag that creates the file would put on the disk what only the graph has.
+                let graph_in_front = if (args.flag.as_int() & sys::O::CREAT) != 0 {
+                    standalone_module_graph()
+                } else {
+                    graph_before_disk(path.as_bytes())
+                };
+                if let Some(result) = graph_in_front.and_then(read_in) {
+                    return result.map(ReadFileSource::Embedded);
+                }
+
+                match sys::open(
+                    path,
+                    args.flag.as_int() | sys::O::NOCTTY,
+                    DEFAULT_PERMISSION,
+                ) {
+                    Err(err) => {
+                        if let Some(result) = graph_after_disk(path.as_bytes()).and_then(read_in) {
+                            return result.map(ReadFileSource::Embedded);
+                        }
+                        Err(err.with_path(p.slice()))
+                    }
+                    Ok(fd) => Ok(ReadFileSource::Disk(sys::MaybeOwnedFile::Owned(
+                        sys::File::from_fd(fd),
+                    ))),
+                }
+            }
+            PathOrFileDescriptor::Fd(fd) => {
+                Ok(ReadFileSource::Disk(sys::MaybeOwnedFile::Borrowed(*fd)))
             }
         }
     }
@@ -6364,12 +7144,26 @@ impl NodeFS {
         &mut self,
         args: &args::ReadFile,
         flavor: Flavor,
-    ) -> Maybe<ret::ReadFile> {
+    ) -> Maybe<StringOrBuffer<'static>> {
+        debug_assert!(!args.limit_size_for_javascript);
+        self.read_file_as(args, flavor, |_| unreachable!())
+    }
+
+    /// `read_file`, which makes the contents where `T` holds them: `ret::ReadFile` costs no move.
+    #[inline]
+    fn read_file_as<T: From<StringOrBuffer<'static>>>(
+        &mut self,
+        args: &args::ReadFile,
+        flavor: Flavor,
+        too_large: impl FnOnce(u64) -> T,
+    ) -> Maybe<T> {
         let result = self.read_file_with_options(args, flavor, ReadFileStringType::Default);
         match result {
             Err(err) => Err(err),
             Ok(result) => match result {
-                ret::ReadFileWithOptions::Buffer(buffer) => Ok(StringOrBuffer::Buffer(buffer)),
+                ret::ReadFileWithOptions::Buffer(buffer) => {
+                    Ok(StringOrBuffer::Buffer(buffer).into())
+                }
                 ret::ReadFileWithOptions::TranscodedString(str) => {
                     if str.is_dead() {
                         return Err(with_path_like(
@@ -6377,7 +7171,7 @@ impl NodeFS {
                             &args.path,
                         ));
                     }
-                    Ok(StringOrBuffer::String(Utf8WithString::js_only(str)))
+                    Ok(StringOrBuffer::String(Utf8WithString::js_only(str)).into())
                 }
                 ret::ReadFileWithOptions::String(s) => {
                     let str = if s.is_empty() {
@@ -6394,8 +7188,9 @@ impl NodeFS {
                             &args.path,
                         ));
                     }
-                    Ok(StringOrBuffer::String(Utf8WithString::js_only(str)))
+                    Ok(StringOrBuffer::String(Utf8WithString::js_only(str)).into())
                 }
+                ret::ReadFileWithOptions::TooLarge(size) => Ok(too_large(size)),
                 _ => unreachable!(),
             },
         }
@@ -6570,6 +7365,10 @@ impl NodeFS {
             .min(max_size as i64) // Only used in DOMFormData
             .max(temporary_read_buffer_before_stat_call.len() as i64)
             .max(0) as u64;
+
+        if args.limit_size_for_javascript && !size_unknown && size > ret::IO_MAX_LENGTH {
+            return Ok(ret::ReadFileWithOptions::TooLarge(size));
+        }
 
         if args.limit_size_for_javascript &&
             // assume that anything more than 40 bits is not trustworthy.
@@ -6903,12 +7702,10 @@ impl NodeFS {
             let path = match variant {
                 RealpathVariant::Native => args.path.slice_z(inbuf),
                 RealpathVariant::Emulated => {
-                    let parts = [args.path.slice()];
-                    let len = bun_node_path::resolve_buf_len(false, &parts);
-                    let mut bufs = vec![0u8; 2 * len];
-                    let (buf, buf2) = bufs.split_at_mut(len);
-                    let resolved = bun_node_path::resolve_posix_t(&parts, buf, buf2);
-                    inbuf.set(resolved);
+                    // A copy, because another thread may be writing to a `Buffer`.
+                    inbuf.set(args.path.slice());
+                    let resolved = bun_node_path::utf8::posix::resolve([inbuf.as_bytes()]);
+                    inbuf.set(&resolved);
                     inbuf
                 }
             };
@@ -7037,7 +7834,11 @@ impl NodeFS {
     pub(crate) fn rm(&mut self, args: &args::Rm, flavor: Flavor) -> Maybe<ret::Rm> {
         let path = args.path.slice();
         let was_there = !args.force || is_on_disk_at(FD::cwd(), path);
-        let result = self.rm_on_disk(args, flavor);
+        let result = match flavor {
+            Flavor::Sync => self.rm_on_disk_with_retries(args),
+            // `fs.promises.rm` retries from a timer.
+            Flavor::Async => self.rm_on_disk(args),
+        };
         match (&result, was_there) {
             (Ok(()), true) => forget_in_executable(args.path.slice()),
             (Ok(()), false) => forget_unasked_files(args.path.slice()),
@@ -7046,7 +7847,35 @@ impl NodeFS {
         result
     }
 
-    fn rm_on_disk(&mut self, args: &args::Rm, _: Flavor) -> Maybe<ret::Rm> {
+    /// <https://github.com/nodejs/node/blob/v26.12.1/src/node_file.cc#L1802>
+    fn rm_on_disk_with_retries(&mut self, args: &args::Rm) -> Maybe<ret::Rm> {
+        let mut retries = 0;
+        loop {
+            let Err(error) = self.rm_on_disk(args) else {
+                return Ok(());
+            };
+            let errno = error.get_errno();
+            let can_pass = matches!(
+                errno,
+                E::EBUSY | E::EMFILE | E::ENFILE | E::ENOTEMPTY | E::EPERM
+            ) || (cfg!(windows) && errno == E::EACCES);
+            if can_pass && retries < args.max_retries {
+                retries += 1;
+                let delay = u64::from(retries) * u64::from(args.retry_delay);
+                std::thread::sleep(core::time::Duration::from_millis(delay));
+                continue;
+            }
+            // To `std::filesystem`, a sharing violation is a denied permission.
+            if cfg!(windows) && matches!(errno, E::EBUSY | E::EACCES) {
+                return Err(
+                    sys::Error::from_code(E::EPERM, sys::Tag::rm).with_path(args.path.slice())
+                );
+            }
+            return Err(error);
+        }
+    }
+
+    fn rm_on_disk(&mut self, args: &args::Rm) -> Maybe<ret::Rm> {
         if let Some(error) = change_in_executable(args.path.slice(), sys::Tag::rm) {
             return match args.force && error.get_errno() == E::ENOENT {
                 true => Ok(()),
@@ -7231,21 +8060,27 @@ impl NodeFS {
                 return Err(sys::Error {
                     errno: e.errno,
                     path: path.slice().into(),
-                    syscall: sys::Tag::truncate,
+                    syscall: sys::Tag::open,
                     ..Default::default()
                 });
             };
             let file = sys::File::from_fd(fd);
-            return match sys::ftruncate(file.fd(), len_i64) {
-                Ok(r) => Ok(r),
-                Err(err) => Err(err.with_path_and_syscall(path.slice(), sys::Tag::truncate)),
-            };
+            return sys::ftruncate(file.fd(), len_i64);
         }
         #[cfg(not(windows))]
         {
             let _ = flags;
-            sys::truncate(path.slice_z(&mut self.sync_error_buf), len_i64)
-                .map_err(|err| err.with_path(path.slice()))
+            // Node opens the file and calls ftruncate(2).
+            sys::truncate(path.slice_z(&mut self.sync_error_buf), len_i64).map_err(|err| match err
+                .get_errno()
+            {
+                E::EFBIG | E::EINVAL | E::EIO | E::EINTR => sys::Error {
+                    syscall: sys::Tag::ftruncate,
+                    path: Default::default(),
+                    ..err
+                },
+                _ => err.with_path_and_syscall(path.slice(), sys::Tag::open),
+            })
         }
     }
 
@@ -8186,7 +9021,7 @@ node_fs_ops! {
     Open => open, args::Open<'static>, ret::Open;
     Read => read, args::Read, ret::Read;
     Readdir => readdir, args::Readdir<'static>, ret::Readdir;
-    ReadFile => read_file, args::ReadFile<'static>, ret::ReadFile;
+    ReadFile => read_file_for_js, args::ReadFile<'static>, ret::ReadFile;
     Readlink => readlink, args::Readlink<'static>, ret::Readlink;
     Readv => readv, args::Readv, ret::Readv;
     Realpath => realpath, args::Realpath<'static>, ret::Realpath;
@@ -8211,6 +9046,53 @@ pub(crate) enum RealpathVariant {
     Emulated,
 }
 
+/// Where `read_file_into` reads to.
+enum ReadFileSink<'a> {
+    /// The bytes of the view.
+    View(BorrowedBuf<'a, u8>),
+    /// Bytes of its own, of which `ReadFileAside` says why: up to `limit`, and `step` more each time that they are full.
+    Aside {
+        bytes: Vec<u8>,
+        limit: usize,
+        step: usize,
+    },
+}
+
+impl ReadFileSink<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::View(filled) => filled.len(),
+            Self::Aside { bytes, .. } => bytes.len(),
+        }
+    }
+
+    /// Appends what `read` writes to its cursor, which has no room once the sink is full.
+    fn read_with(
+        &mut self,
+        read: impl FnOnce(BorrowedCursor<'_, u8>) -> Maybe<usize>,
+    ) -> Maybe<usize> {
+        match self {
+            Self::View(filled) => read(filled.unfilled()),
+            Self::Aside { bytes, limit, step } => {
+                let room = *limit - bytes.len();
+                if bytes.capacity() == bytes.len()
+                    && bytes.try_reserve_exact(room.min(*step)).is_err()
+                {
+                    return Err(sys::Error::from_code(E::ENOMEM, sys::Tag::read));
+                }
+                append_with(bytes, room, read)
+            }
+        }
+    }
+}
+
+/// Where `readFile` reads from, for its `buffer` option.
+pub(crate) enum ReadFileSource {
+    /// The bytes that the graph of the executable holds for the path.
+    Embedded(&'static [u8]),
+    Disk(sys::MaybeOwnedFile),
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) enum ReadFileStringType {
     Default,
@@ -8222,6 +9104,81 @@ pub(crate) trait MkdirCtx {
     fn on_create_dir(&mut self, _path: &OSPathSliceZ) {}
 }
 impl MkdirCtx for () {}
+
+/// The entries of a directory in the order of `uv_fs_scandir`: sorted by name, except on Windows.
+struct Scandir {
+    /// Each with its NUL.
+    names: Vec<u8>,
+    entries: std::vec::IntoIter<ScannedName>,
+    error: Option<sys::Error>,
+}
+
+struct ScannedName {
+    /// The first bytes, big-endian: they decide most comparisons.
+    prefix: u128,
+    start: usize,
+    len: u32,
+    kind: sys::FileKind,
+}
+
+impl ScannedName {
+    fn of<'a>(&self, names: &'a [u8]) -> &'a [u8] {
+        &names[self.start..][..self.len as usize]
+    }
+}
+
+struct ScandirEntry<'a> {
+    name: &'a ZStr,
+    kind: sys::FileKind,
+}
+
+impl Scandir {
+    fn new(fd: FD) -> Self {
+        let mut names = Vec::with_capacity(1024);
+        let mut entries = Vec::with_capacity(32);
+        let mut iterator = DirIterator::iterate(fd);
+        let error = loop {
+            match iterator.next() {
+                Ok(Some(entry)) => {
+                    let name = entry.name.slice_u8();
+                    let mut prefix = [0; 16];
+                    let prefix_len = name.len().min(prefix.len());
+                    prefix[..prefix_len].copy_from_slice(&name[..prefix_len]);
+                    entries.push(ScannedName {
+                        prefix: u128::from_be_bytes(prefix),
+                        start: names.len(),
+                        len: name.len() as u32 + 1,
+                        kind: entry.kind,
+                    });
+                    names.extend_from_slice(name);
+                    names.push(0);
+                }
+                Ok(None) => break None,
+                Err(err) => break Some(err),
+            }
+        };
+        if !cfg!(windows) {
+            entries.sort_unstable_by(|a, b| {
+                (a.prefix.cmp(&b.prefix)).then_with(|| a.of(&names).cmp(b.of(&names)))
+            });
+        }
+        Self {
+            names,
+            entries: entries.into_iter(),
+            error,
+        }
+    }
+
+    fn next(&mut self) -> Maybe<Option<ScandirEntry<'_>>> {
+        match self.entries.next() {
+            Some(entry) => Ok(Some(ScandirEntry {
+                name: ZStr::from_slice_with_nul(entry.of(&self.names)),
+                kind: entry.kind,
+            })),
+            None => self.error.take().map_or(Ok(None), Err),
+        }
+    }
+}
 
 /// Trait abstracting over the three readdir entry types.
 ///
@@ -8259,10 +9216,6 @@ pub(crate) trait ReaddirEntry: Sized {
     );
     /// Recursive readdir: `utf8_name` is the bare entry name, `name_to_copy`
     /// is the path *relative to the recursion root* (what Node returns).
-    /// `apply_encoding` distinguishes the sync path (which honours
-    /// `args.encoding` via `webcore::encoding::to_bun_string`) from
-    /// the async path (which uses raw
-    /// `BunString::clone_utf8` and ignores the requested encoding).
     fn append_entry_recursive(
         entries: &mut Vec<Self>,
         utf8_name: &[u8],
@@ -8270,7 +9223,6 @@ pub(crate) trait ReaddirEntry: Sized {
         dirent_path: &BunString,
         kind: sys::FileKind,
         encoding: Encoding,
-        apply_encoding: bool,
     );
 }
 impl ReaddirEntry for BunString {
@@ -8315,13 +9267,8 @@ impl ReaddirEntry for BunString {
         _dirent_path: &BunString,
         _kind: sys::FileKind,
         encoding: Encoding,
-        apply_encoding: bool,
     ) {
-        entries.push(if apply_encoding {
-            webcore::encoding::to_bun_string(name_to_copy, encoding)
-        } else {
-            BunString::clone_utf8(name_to_copy)
-        });
+        entries.push(webcore::encoding::to_bun_string(name_to_copy, encoding));
     }
 }
 impl ReaddirEntry for Dirent {
@@ -8367,14 +9314,9 @@ impl ReaddirEntry for Dirent {
         dirent_path: &BunString,
         kind: sys::FileKind,
         encoding: Encoding,
-        apply_encoding: bool,
     ) {
         entries.push(Dirent {
-            name: if apply_encoding {
-                webcore::encoding::to_bun_string(utf8_name, encoding)
-            } else {
-                BunString::clone_utf8(utf8_name)
-            },
+            name: webcore::encoding::to_bun_string(utf8_name, encoding),
             path: dirent_path.clone(),
             kind,
         });
@@ -8408,7 +9350,6 @@ impl ReaddirEntry for Buffer {
         _dirent_path: &BunString,
         _kind: sys::FileKind,
         _encoding: Encoding,
-        _apply_encoding: bool,
     ) {
         entries.push(Buffer::from_string(name_to_copy).expect("oom"));
     }
@@ -8466,15 +9407,31 @@ fn map_anyerror_to_errno_rm_tree(err: &crate::Error) -> E {
 
 // `rm` non-recursive unlink/rmdir fallback — narrower table; anything not
 // listed here falls through to EFAULT.
-//
-// `bun_sys::unlink`/`rmdir` yield a raw errno. Notably raw EPERM —
-// like EISDIR/ENOTDIR/ENOTEMPTY — intentionally falls through to EFAULT here.
 fn map_rm_errno_narrow(e: E) -> E {
     match e {
-        E::EACCES => E::EACCES,
+        E::EACCES | E::EPERM => e,
         E::ELOOP | E::ENAMETOOLONG | E::ENOMEM | E::EROFS | E::EBUSY | E::ENOENT => e,
         _ => E::EFAULT,
     }
+}
+
+/// The message that carried this descriptor to another thread was dropped. `descriptor` is the number that JavaScript saw.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__closeTransferredDescriptor(descriptor: i64, is_socket: bool) {
+    #[cfg(windows)]
+    if is_socket {
+        let _ = FD::from_system(descriptor as usize as *mut core::ffi::c_void)
+            .close_allowing_standard_io(None);
+        return;
+    }
+    let _ = is_socket;
+    let Ok(descriptor) = i32::try_from(descriptor) else {
+        return;
+    };
+    let fd = FD::from_crt(descriptor);
+    #[cfg(not(windows))]
+    bun_standalone_graph::forget_descriptor(fd);
+    let _ = fd.close_allowing_standard_io(None);
 }
 
 /// # Safety

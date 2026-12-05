@@ -219,10 +219,17 @@ private:
     // Where this module's cache entry starts (non-zero: one payload shared by every module, JSC::BytecodeLinkEncoder).
     uint32_t m_entryOffset { 0 };
 };
+// Mirrors `OwnSourceMapBinding` in bun_jsc.
+enum class BunOwnSourceMapBinding : uint8_t {
+    None = 0,
+    NotKept = 1,
+    Kept = 2,
+};
 typedef struct ResolvedSource {
     Bun::OwnedString source_code;
     Bun::OwnedString source_url;
     bool isCommonJSModule;
+    BunOwnSourceMapBinding own_source_map;
     // `bun build --compile`: StringImpl::hash() of source_code computed at build time (0 = unknown).
     uint32_t source_code_hash;
     JSC::EncodedJSValue cjsCustomExtension;
@@ -242,7 +249,7 @@ typedef struct ResolvedSource {
     // validated against). If empty, origin is derived from source_url.
     Bun::OwnedString origin_path;
 } ResolvedSource;
-static_assert(sizeof(ResolvedSource) == 136 && OBJECT_OFFSETOF(ResolvedSource, is_prelinked_module) == 77 && OBJECT_OFFSETOF(ResolvedSource, depends_on_more_than_source) == 78 && OBJECT_OFFSETOF(ResolvedSource, is_static) == 79 && OBJECT_OFFSETOF(ResolvedSource, bytecode_cache) == 80 && sizeof(ResolvedSourceBytecode) == 24 && OBJECT_OFFSETOF(ResolvedSource, module_info) == 104, "ResolvedSource layout is mirrored in src/jsc/ResolvedSource.rs");
+static_assert(sizeof(ResolvedSource) == 136 && OBJECT_OFFSETOF(ResolvedSource, own_source_map) == 49 && OBJECT_OFFSETOF(ResolvedSource, is_prelinked_module) == 77 && OBJECT_OFFSETOF(ResolvedSource, depends_on_more_than_source) == 78 && OBJECT_OFFSETOF(ResolvedSource, is_static) == 79 && OBJECT_OFFSETOF(ResolvedSource, bytecode_cache) == 80 && sizeof(ResolvedSourceBytecode) == 24 && OBJECT_OFFSETOF(ResolvedSource, module_info) == 104, "ResolvedSource layout is mirrored in src/jsc/ResolvedSource.rs");
 inline constexpr uint32_t ResolvedSourceTagPackageJSONTypeModule = 1;
 using ErrorableResolvedSource = Errorable<ResolvedSource>;
 static_assert(sizeof(ErrorableResolvedSource) == 144 && alignof(ErrorableResolvedSource) == 8, "ErrorableResolvedSource layout is mirrored in src/jsc/Errorable.rs");
@@ -300,6 +307,7 @@ typedef struct ZigStackFrame {
     ZigStackFrameCode code_type;
     bool is_async;
     bool remapped;
+    bool by_own_source_map;
     int32_t jsc_stack_frame_index;
 
     ZigStackFrame()
@@ -307,6 +315,7 @@ typedef struct ZigStackFrame {
         , code_type {}
         , is_async(false)
         , remapped(false)
+        , by_own_source_map(false)
         , jsc_stack_frame_index(-1)
     {
     }
@@ -445,6 +454,7 @@ extern "C" bool Bun__transpileVirtualModule(
     const BunString* referrer,
     const EncodedSlice* sourceCode,
     BunLoaderType loader,
+    uint8_t moduleType,
     ErrorableResolvedSource* result);
 
 extern "C" JSC::JSPromise* Bun__transpileFile(
@@ -472,6 +482,17 @@ extern "C" bool Bun__resolveAndFetchBuiltinModule(
 extern "C" bool Bun__VM__useIsolationSourceProviderCache(void* bunVM);
 extern "C" bool Bun__VM__isMainModule(void* bunVM, const BunString* key);
 extern "C" bool Bun__VM__isTestEntryPoint(void* bunVM, const BunString* key);
+
+// Mirrors `SourceMapsSupport` in bun_jsc: what `module.getSourceMapsSupport()` answers.
+typedef struct BunSourceMapsSupport {
+    bool enabled;
+    bool nodeModules;
+    bool generatedCode;
+} BunSourceMapsSupport;
+extern "C" BunSourceMapsSupport Bun__VM__sourceMapsSupport(void* bunVM);
+extern "C" void Bun__VM__setSourceMapsSupport(void* bunVM, BunSourceMapsSupport);
+extern "C" bool Bun__VM__sourceMapsApplyTo(void* bunVM, const BunString* key);
+extern "C" void Bun__VM__forgetOwnSourceMap(void* bunVM, const BunString* key);
 
 // Used in process.version
 extern "C" const char* Bun__version;
@@ -541,7 +562,14 @@ bool Bun__deepMatch(
     Bun::DeepMatchState& state,
     bool isMatchingObjectContaining);
 
-extern "C" void Bun__remapStackFramePositions(void*, ZigStackFrame*, size_t);
+// Mirrors `PositionSpace` in bun_jsc: the file that a reader of a stack position wants the position in.
+enum class BunPositionSpace : uint8_t {
+    // Through the maps that Bun wrote and no further.
+    Loaded = 0,
+    // On through the own source map of a runtime-transpiled module, while process.sourceMapsEnabled is on. Otherwise the same as Loaded. `Error.stack` and a printed error read this one.
+    Original = 1,
+};
+extern "C" void Bun__remapStackFramePositions(void*, ZigStackFrame*, size_t, BunPositionSpace);
 
 inline Bun::OwnedString::~OwnedString()
 {

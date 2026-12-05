@@ -73,6 +73,12 @@ const withoutOperands = {
 // A property with a value for whoever asks for its descriptor. Native code makes the value at the first read and puts it there.
 const createdOnFirstRead = b.property(b.any, { createdOnFirstRead: { capability: "js", throws: true } });
 
+// The console writes to what the program stores there (BunProcess.cpp Process::stdioWriteStream).
+const streamOfConsole = b.property(b.any, {
+  createdOnFirstRead: { capability: "js", throws: true },
+  setter: { value: b.any, capability: "js", throws: true, uses: { value: [b.everything] }, implementation: b.generic },
+});
+
 export default b.declarations(
   ["Console", "_stdout", "_stderr"].flatMap(name =>
     b.extend(`console.${name}`, { mutability: "ConstantUnlessWritten" }),
@@ -109,8 +115,8 @@ export default b.declarations(
       implementation: b.hostCall,
     },
     Console: createdOnFirstRead,
-    _stdout: createdOnFirstRead,
-    _stderr: createdOnFirstRead,
+    _stdout: streamOfConsole,
+    _stderr: streamOfConsole,
     write: {
       this: b.any,
       args: { chunks: b.any.rest },

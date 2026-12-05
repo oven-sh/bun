@@ -399,6 +399,20 @@ const calledFunctionsByPath: Readonly<Record<b.BuiltinPath, readonly b.CalledFun
   "node:module._initPaths": [heldAs(b.functionIn("builtins/NodeModuleObject", "_initPaths"), "node:module._initPaths")],
   "node:module._cache": requireCacheFunctions,
   "node:module._extensions": functionsOfDefaultLoaders,
+  "native:NewCppFunction:BunProcess.cpp:jsFunctionGetEnvUnlessOfProcess": [
+    {
+      ...b.functionUsed(
+        processInternal("getEnvAsString"),
+        b.calledByHost({
+          times: "Repeatedly",
+          this: b.undefined,
+          args: [processObject, b.string],
+          result: [b.inspectedByHost],
+        }),
+      ),
+      when: b.whenProgramStores("process.env"),
+    },
+  ],
   "process._rawDebug": [heldAs(processInternal("rawDebug"), "process._rawDebug")],
   "process.allowedNodeEnvironmentFlags": builtBy(
     "buildAllowedNodeEnvironmentFlags",
@@ -475,7 +489,11 @@ const interpretedAsyncFiles = "%InterpretedAsyncFiles%";
 const asyncFunctionsOfInterpreter = [b.functionIn("DisposableStackPrototype", "getAsyncDisposeMethod")];
 
 // The overload for a delay that fits a timer says that it runs no code.
-const timersWithOtherDelays = ["setInterval", "setTimeout"].map(path => ({ path, when: b.whenCallRunsOtherCode }));
+const timersWithOtherDelays = [
+  "setInterval",
+  "setTimeout",
+  "native:NewCppFunction:node/NodeTimers.cpp:functionSetTimeout",
+].map(path => ({ path, when: b.whenCallRunsOtherCode }));
 
 // Each takes its callback first, and queues it with the error where it fails before anything is scheduled.
 const fsMethodsTakingCallback = [
@@ -642,8 +660,11 @@ const nativeCalls = [
     otherMentions: [
       { file: "src/jsc/JSGlobalObject.rs", times: 3 },
       { file: "src/jsc/VirtualMachine.rs" },
-      { file: inBindings("BunProcess.cpp"), times: 6 },
+      // One is behind a listening inspector, and is left out of a compiled program.
+      { file: inBindings("BunProcess.cpp"), times: 7 },
       { file: inBindings("BunProcess.h"), times: 2 },
+      // DEP0005 is left out of a compiled program.
+      { file: inBindings("JSBuffer.cpp") },
       { file: inBindings("webcore/MessagePort.cpp") },
     ],
     callers: [
@@ -663,6 +684,11 @@ const nativeCalls = [
         caller: "maybeEmitEnvNonstringDeprecation",
         onBehalfOf: environmentObjects,
       },
+      {
+        file: inBindings("NodeRequireModule.cpp"),
+        caller: "willImportWithDefaultLoaderOfVM",
+        onBehalfOf: ["native:Cpp:NodeVM.cpp:Bun::createNodeVMBinding"],
+      },
       { file: inBindings("ProcessBindingUV.cpp"), caller: "jsErrname", onBehalfOf: ["process.binding"] },
       {
         file: inBindings("node/crypto/JSKeyObjectConstructor.cpp"),
@@ -678,6 +704,14 @@ const nativeCalls = [
         file: inBindings("webcore/JSEventTarget.cpp"),
         caller: "jsEventTargetPrototypeFunction_addEventListenerBody",
         onBehalfOf: ["EventTarget.prototype.addEventListener", "addEventListener"],
+      },
+      {
+        file: inBindings("webcore/JSEventTarget.cpp"),
+        caller: "warnIfMaxListenersExceeded",
+        onBehalfOf: [
+          "EventTarget.prototype.addEventListener",
+          "native:Cpp:JSEventTargetNode.cpp:createNodeEventTargetBinding",
+        ],
       },
       {
         file: inBindings("webcore/MessagePort.cpp"),
@@ -729,7 +763,7 @@ const nativeCalls = [
       },
       {
         file: inBindings("webcore/JSEventListener.cpp"),
-        caller: "jsFunctionEmitUncaughtExceptionNextTick",
+        caller: "queueUncaughtExceptionNextTick",
         onBehalfOf: eventTargetSources,
         calls: queuedByNativeCode(reportsExceptionCell, b.nativeMemory),
       },
@@ -778,9 +812,12 @@ const nativeCalls = [
     ],
     calls: environmentObjectMade(),
     otherMentions: [
-      { file: inBindings("JSEnvironmentVariableMap.cpp"), times: 2 },
+      { file: inBindings("BunProcess.cpp"), times: 2 },
+      { file: inBindings("JSEnvironmentVariableMap.cpp"), times: 3 },
       { file: inBindings("JSEnvironmentVariableMap.h") },
       { file: inBindings("JSPropertyIterator.cpp") },
+      // Only for an executable that was started as `node`.
+      { file: inBindings("NodeCommandLine.cpp") },
       { file: inBindings("ZigGlobalObject.cpp"), times: 4 },
       { file: inBindings("ZigGlobalObject.h") },
     ],
@@ -830,7 +867,8 @@ const callsOfInspect = b.nativeCalls({
   through: ["utilInspectFunction"],
   calls: [],
   otherMentions: [
-    { file: inBindings("UtilInspect.cpp") },
+    // The second is inspectLikeNode(), which no compiled program reaches.
+    { file: inBindings("UtilInspect.cpp"), times: 2 },
     { file: inBindings("ZigGlobalObject.cpp"), times: 2 },
     { file: inBindings("ZigGlobalObject.h") },
     { file: inBindings("webcore/JSBroadcastChannel.cpp") },
@@ -978,7 +1016,7 @@ export default b.declarations(
       stack: b.nativeMemory,
     },
   }),
-  // It reports what the promise of a listener was rejected with, as an exception that nobody has caught.
+  // It reports what a listener threw or what its promise was rejected with, as an exception that nobody has caught.
   b.hostFunction(reportsExceptionCell, "JSEventListener.cpp", "jsFunctionEmitUncaughtException", {
     args: { exception: b.any.optional },
     returns: b.undefined,

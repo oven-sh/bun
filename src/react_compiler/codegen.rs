@@ -1937,6 +1937,7 @@ fn codegen_base_instruction_value(
                         options: it.next().unwrap_or(Expr::EMPTY),
                         import_record_index: orig.import_record_index,
                         namespace_ref: orig.namespace_ref,
+                        phase_source: orig.phase_source,
                     },
                     loc,
                 ));

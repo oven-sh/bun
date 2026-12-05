@@ -169,6 +169,7 @@ impl FileSystemRouter {
         }
         let global = cx.global();
         Valid::no_null_bytes(options.dir, "dir", "a string", global)?;
+        crate::permission::check(global, crate::permission::Scope::FileSystemRead, b"")?;
 
         // An absolute path is normalized too: a route's name is cut from the resolver's spelling.
         let mut resolved = path::Path::resolve(&[global.bun_vm().top_level_dir(), options.dir]);

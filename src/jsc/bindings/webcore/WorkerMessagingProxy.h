@@ -91,6 +91,10 @@ public:
     // Queued while Pending, posted while Running, refused (false) once Closing.
     bool postTaskToWorkerGlobalScope(Function<void(ScriptExecutionContext&)>&&);
     void setKeepAlive(bool);
+    bool keepsParentAlive() const;
+    void requestInterrupt();
+    // In milliseconds. False unless the event loop of the thread is running.
+    bool eventLoopUtilization(double& idle, double& active);
     void workerObjectDestroyed();
     // The parent context is exiting: the thread has been asked to stop; wait for it and release what
     // workerGlobalScopeDestroyedInternal() would have released. Parent thread.
@@ -112,8 +116,10 @@ public:
     void postErrorToWorkerObject(Zig::GlobalObject&, const String& message, JSC::JSValue error);
     // The worker's heap is full, so the parent makes the error. Touches no heap of the worker: safe inside an allocation.
     void postOutOfMemoryErrorToWorkerObject();
+    void postHeapSizeLimitErrorToWorkerObject();
     // Parent thread: the thread was to start after the constructor had returned, and could not. What the constructor throws otherwise.
     void postFailedToStartErrorToWorkerObject();
+    void postInitFailedErrorToWorkerObject(String&& reason);
     // The thread's global scope, VM and per-thread state are gone; only the OS thread remains.
     // stoppedByParent: it stopped because it was asked to and never called process.exit() itself.
     void workerGlobalScopeDestroyed(int32_t exitCode, bool stoppedByParent);
@@ -121,6 +127,8 @@ public:
 
     // -- Either thread ---------------------------------------------------------------------------
     WorkerOptions& options() { return m_options; }
+    // worker_threads `trackUnmanagedFds`. Worker thread only.
+    HashSet<int, DefaultHash<int>, WTF::SignedWithZeroKeyHashTraits<int>> unmanagedFds;
     ScriptExecutionContextIdentifier workerContextIdentifier() const { return m_workerContextIdentifier; }
 
     struct MessageInbox {

@@ -1,3 +1,6 @@
+if (!IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")())
+  require("internal/process/permission").check("ffi");
+
 const FFIType = {
   "0": 0,
   "1": 1,

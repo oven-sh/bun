@@ -2813,7 +2813,8 @@ impl ThreadSafeFunction {
 
             match step {
                 DispatchStep::Call { item } => {
-                    // One call's microtasks are drained before the next call (https://github.com/nodejs/node/pull/38506).
+                    // One call's microtasks are drained before the next call (https://github.com/nodejs/node/pull/38506), also if it threw.
+                    event_loop.will_run_callback();
                     is_stopped = (!is_first && event_loop.drain_microtasks().is_err())
                         || this.call(js, item).is_err();
                     is_first = false;

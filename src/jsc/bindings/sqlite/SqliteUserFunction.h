@@ -3,6 +3,7 @@
 // It calls SQLite, so include it after the SQLite header of the module (lazy_sqlite3.h on macOS).
 
 #include "root.h"
+#include "BunPermission.h"
 #include "OutPtr.h"
 #include "SqliteColumnNames.h"
 #include "SqlitePtr.h"
@@ -33,6 +34,27 @@ inline bool loadSQLite(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope
 #endif
     Bun__initializeSQLite();
     return true;
+}
+
+inline bool isVacuuming(sqlite3* db)
+{
+    for (auto* statement = sqlite3_next_stmt(db, nullptr); statement; statement = sqlite3_next_stmt(db, statement)) {
+        const char* sql = sqlite3_sql(statement);
+        if (sql && sqlite3_stmt_busy(statement) && WTF::StringView::fromLatin1(sql).trim(isASCIIWhitespace<char16_t>).startsWithIgnoringASCIICase("vacuum"_s))
+            return true;
+    }
+    return false;
+}
+
+// For sqlite3_set_authorizer() under --permission. VACUUM attaches what it writes to, which has a name only after INTO.
+inline int authorizeFileAccess(void* db, int action, const char* argument, const char*, const char*, const char*)
+{
+    bool needsFileSystem = false;
+    if (action == SQLITE_ATTACH)
+        needsFileSystem = !argument || *argument || !db || !isVacuuming(static_cast<sqlite3*>(db));
+    else if (action == SQLITE_PRAGMA)
+        needsFileSystem = WTF::StringView::fromLatin1(argument).endsWithIgnoringASCIICase("_store_directory"_s);
+    return needsFileSystem && Bun__Permission__refusesFileSystem() ? SQLITE_DENY : SQLITE_OK;
 }
 
 // SQLite TEXT / column names / errmsg can carry non-UTF-8 bytes (a Latin-1
@@ -73,7 +95,8 @@ inline WTF::UTF8CString tryUTF8(JSC::JSGlobalObject* globalObject, JSC::ThrowSco
 
 inline bool SqliteColumnNames::changed(sqlite3_stmt* stmt)
 {
-    if (!sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_REPREPARE, 1) && !m_bytes.isEmpty())
+    int reprepareCount = sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_REPREPARE, 0);
+    if (std::exchange(m_reprepareCount, reprepareCount) == reprepareCount && !m_bytes.isEmpty())
         return false;
     WTF::Vector<char, 512> bytes;
     for (int i = 0, count = sqlite3_column_count(stmt); i < count; ++i) {

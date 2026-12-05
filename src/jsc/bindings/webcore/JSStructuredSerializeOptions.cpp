@@ -76,6 +76,8 @@ Vector<JSC::Strong<JSC::JSObject>> convertTransferList(JSGlobalObject& lexicalGl
         if (!element.isObject()) {
             if (badElement == BadTransferElement::ThrowDataCloneError)
                 propagateException(lexicalGlobalObject, throwScope, Exception { DataCloneError, "Found invalid value in transferList."_s });
+            else if (badElement == BadTransferElement::ThrowStructuredCloneError)
+                Bun::throwError(&lexicalGlobalObject, throwScope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, makeString("Failed to execute 'structuredClone': transfer in Options["_s, result.size(), "] is not an object."_s));
             else
                 throwTypeError(&lexicalGlobalObject, throwScope);
             return {};

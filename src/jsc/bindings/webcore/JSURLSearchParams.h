@@ -51,4 +51,6 @@ using URLSearchParamsIteratorBase = JSDOMIteratorBase<JSURLSearchParams, URLSear
 template<> const JSC::ClassInfo URLSearchParamsIteratorBase::s_info;
 JSC::JSObject* urlSearchParamsIteratorPrototype(JSDOMGlobalObject&);
 
+JSC_DECLARE_HOST_FUNCTION(jsFunctionPreviewURLSearchParamsIterator);
+
 } // namespace WebCore

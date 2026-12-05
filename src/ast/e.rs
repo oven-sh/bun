@@ -2374,6 +2374,8 @@ pub struct Import {
     /// linker can tree-shake unused exports of the importee. `Ref::NONE` when
     /// not bundling or the specifier is non-constant.
     pub namespace_ref: Ref,
+    /// `import.source(...)`. Never has an import record.
+    pub phase_source: bool,
     // TODO:
     // Comments inside "import()" expressions have special meaning for Webpack.
     // Preserving comments inside these expressions makes it possible to use

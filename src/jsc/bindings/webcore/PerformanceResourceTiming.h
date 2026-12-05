@@ -31,56 +31,66 @@
 
 #pragma once
 
-#include "NetworkLoadMetrics.h"
 #include "PerformanceEntry.h"
-#include "ResourceTiming.h"
+#include "SerializedScriptValue.h"
 #include <wtf/Ref.h>
 #include <wtf/text/WTFString.h>
 
 namespace WebCore {
 
-class PerformanceServerTiming;
-class ResourceTiming;
+// In the order of toJSON().
+#define FOR_EACH_RESOURCE_TIMING_ATTRIBUTE(macro)                                                                   \
+    macro(initiatorType)                                                                                            \
+        macro(nextHopProtocol)                                                                                      \
+            macro(workerStart)                                                                                      \
+                macro(redirectStart)                                                                                \
+                    macro(redirectEnd)                                                                              \
+                        macro(fetchStart)                                                                           \
+                            macro(domainLookupStart)                                                                \
+                                macro(domainLookupEnd)                                                              \
+                                    macro(connectStart)                                                             \
+                                        macro(connectEnd)                                                           \
+                                            macro(secureConnectionStart)                                            \
+                                                macro(requestStart)                                                 \
+                                                    macro(finalResponseHeadersStart)                                \
+                                                        macro(firstInterimResponseStart)                            \
+                                                            macro(responseStart)                                    \
+                                                                macro(responseEnd)                                  \
+                                                                    macro(transferSize)                             \
+                                                                        macro(encodedBodySize)                      \
+                                                                            macro(decodedBodySize)                  \
+                                                                                macro(deliveryType)                 \
+                                                                                    macro(responseStatus)           \
+                                                                                        macro(renderBlockingStatus) \
+                                                                                            macro(contentType)      \
+                                                                                                macro(contentEncoding)
 
-class PerformanceResourceTiming : public PerformanceEntry {
+// https://github.com/nodejs/node/blob/v26.12.1/lib/internal/perf/resource_timing.js
+class PerformanceResourceTiming final : public PerformanceEntry {
 public:
-    static Ref<PerformanceResourceTiming> create(MonotonicTime timeOrigin, ResourceTiming&&);
+    // performance.markResourceTiming() does not validate what it is given, and the attributes answer it as is.
+    using Value = Variant<std::monostate, double, String, Ref<SerializedScriptValue>>;
 
-    const String& initiatorType() const { return m_resourceTiming.initiatorType(); }
-    const String& nextHopProtocol() const;
+    struct Attributes {
+#define DECLARE_ATTRIBUTE(name) Value name;
+        FOR_EACH_RESOURCE_TIMING_ATTRIBUTE(DECLARE_ATTRIBUTE)
+#undef DECLARE_ATTRIBUTE
+    };
 
-    double workerStart() const;
-    double redirectStart() const;
-    double redirectEnd() const;
-    double fetchStart() const;
-    double domainLookupStart() const;
-    double domainLookupEnd() const;
-    double connectStart() const;
-    double connectEnd() const;
-    double secureConnectionStart() const;
-    double requestStart() const;
-    double responseStart() const;
-    double responseEnd() const;
-    uint64_t transferSize() const;
-    uint64_t encodedBodySize() const;
-    uint64_t decodedBodySize() const;
+    static Ref<PerformanceResourceTiming> create(const String& url, double startTime, double endTime, Attributes&&);
+    ~PerformanceResourceTiming();
 
-    size_t memoryCost() const;
+    const Attributes& attributes() const { return m_attributes; }
 
-    const Vector<Ref<PerformanceServerTiming>>& serverTiming() const { return m_serverTiming; }
+    size_t memoryCost() const { return sizeof(PerformanceResourceTiming); }
 
     Type performanceEntryType() const override { return Type::Resource; }
     ASCIILiteral entryType() const override { return "resource"_s; }
 
-protected:
-    PerformanceResourceTiming(MonotonicTime timeOrigin, ResourceTiming&&);
-    ~PerformanceResourceTiming();
+private:
+    PerformanceResourceTiming(const String& url, double startTime, double endTime, Attributes&&);
 
-    bool isLoadedFromServiceWorker() const { return m_resourceTiming.isLoadedFromServiceWorker(); }
-
-    MonotonicTime m_timeOrigin;
-    ResourceTiming m_resourceTiming;
-    Vector<Ref<PerformanceServerTiming>> m_serverTiming;
+    Attributes m_attributes;
 };
 
 } // namespace WebCore

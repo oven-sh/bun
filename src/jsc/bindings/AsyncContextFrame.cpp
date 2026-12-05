@@ -2,6 +2,7 @@
 #include "ZigGlobalObject.h"
 #include "AsyncContextFrame.h"
 #include "BunClientData.h"
+#include "BunProcess.h"
 #include "ModuleGraph.h"
 #include <JavaScriptCore/InternalFieldTuple.h>
 
@@ -150,10 +151,50 @@ extern "C" JSC::EncodedJSValue AsyncContextFrame__callbackOf(JSC::EncodedJSValue
     return stored;
 }
 
+extern "C" JSC::EncodedJSValue AsyncContextFrame__withoutStores(JSGlobalObject* globalObject, JSC::EncodedJSValue stored)
+{
+    JSValue value = JSValue::decode(stored);
+    if (!value.isCell() || value.asCell()->type() == JSFunctionType) [[likely]]
+        return stored;
+    auto* wrapper = dynamicDowncast<AsyncContextFrame>(value);
+    if (!wrapper)
+        return stored;
+    auto* global = defaultGlobalObject(globalObject);
+    JSValue graphFrame = Bun::asyncContextWithoutStores(global, wrapper->context.get());
+    if (graphFrame.isUndefined())
+        return JSValue::encode(wrapper->callback.get());
+    return JSValue::encode(AsyncContextFrame::create(global->vm(), global->AsyncContextFrameStructure(), wrapper->callback.get(), graphFrame));
+}
+
+extern "C" JSC::EncodedJSValue AsyncContextFrame__withCurrentStores(JSGlobalObject* globalObject, JSC::EncodedJSValue stored)
+{
+    auto* global = defaultGlobalObject(globalObject);
+    JSValue callback = JSValue::decode(stored);
+    JSValue context = globalObject->m_asyncContextData.get()->getInternalField(0);
+    if (auto* wrapper = dynamicDowncast<AsyncContextFrame>(callback)) {
+        if (wrapper->context.get() != Bun::asyncContextWithoutStores(global, context))
+            return stored;
+        callback = wrapper->callback.get();
+    } else {
+        context = Bun::asyncContextWithoutModuleGraphs(global, context);
+    }
+    if (context.isUndefined())
+        return stored;
+    return JSValue::encode(AsyncContextFrame::create(global->vm(), global->AsyncContextFrameStructure(), callback, context));
+}
+
 extern "C" bool AsyncContextFrame__isOfStoppedGraph(JSGlobalObject* globalObject, JSC::EncodedJSValue stored)
 {
     auto* wrapper = dynamicDowncast<AsyncContextFrame>(JSValue::decode(stored));
     return wrapper && Bun::shouldDropCallbackOfStoppedModuleGraph(defaultGlobalObject(globalObject), wrapper->context.get());
+}
+
+void AsyncContextFrame::noteContextOfThrow(JSGlobalObject* globalObject)
+{
+    auto* zigGlobalObject = defaultGlobalObject(globalObject);
+    auto* exception = globalObject->vm().exceptionForInspection();
+    if (exception && zigGlobalObject->hasProcessObject())
+        zigGlobalObject->processObject()->noteAsyncContextOfThrow(exception, globalObject->m_asyncContextData.get()->getInternalField(0));
 }
 
 #define ASYNCCONTEXTFRAME_CALL_IMPL(...)                                                                                   \
@@ -176,6 +217,8 @@ extern "C" bool AsyncContextFrame__isOfStoppedGraph(JSGlobalObject* globalObject
     }                                                                                                                      \
     auto result = JSC::profiledCall(__VA_ARGS__);                                                                          \
     if (asyncContextData) {                                                                                                \
+        if (vm.exceptionForInspection()) [[unlikely]]                                                                      \
+            noteContextOfThrow(global);                                                                                    \
         asyncContextData->putInternalField(vm, 0, restoreAsyncContext);                                                    \
     }                                                                                                                      \
     return result;

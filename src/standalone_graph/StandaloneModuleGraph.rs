@@ -699,7 +699,7 @@ mod pe {
     /// collapsing to `&[u8]` here would freeze it to read-only and make the
     /// later `from_bytes` writable subslices UB under Stacked Borrows.
     pub(super) fn get_data() -> Option<(*mut u8, usize)> {
-        // SAFETY: `from_executable` is the only caller. It runs once, on the main thread at
+        // SAFETY: `payload_of_executable` is the only caller. It runs once, on the main thread at
         // startup, so nothing races the first call.
         let length = unsafe { Bun__getStandaloneModuleGraphPELength() };
         if length == 0 {
@@ -3351,6 +3351,23 @@ pub fn to_executable(
 impl StandaloneModuleGraph {
     /// Loads the embedded graph and sets it globally. `Option` is outermost so that plain `bun` tests one tag.
     pub fn from_executable() -> Option<crate::Result<&'static StandaloneModuleGraph>> {
+        let (base, len) = Self::payload_of_executable()?;
+        Self::from_payload(base, len, None).transpose()
+    }
+
+    /// `compile_exec_argv` without loading the graph.
+    #[cold]
+    pub fn exec_argv_of_executable() -> Option<&'static [u8]> {
+        let (base, len) = Self::payload_of_executable()?;
+        let StringPointer { offset, length } = Self::read_offsets(base, len)?.compile_exec_argv_ptr;
+        if offset as usize + length as usize > len {
+            return None;
+        }
+        // SAFETY: in-bounds (checked above) and read-only, as in `from_bytes`.
+        Some(unsafe { core::slice::from_raw_parts(base.add(offset as usize), length as usize) })
+    }
+
+    fn payload_of_executable() -> Option<(*mut u8, usize)> {
         #[cfg(target_os = "macos")]
         let data = macho::get_data();
         #[cfg(windows)]
@@ -3364,9 +3381,8 @@ impl StandaloneModuleGraph {
             target_os = "android",
             target_os = "freebsd"
         )))]
-        let data: Option<(*mut u8, usize)> = None;
-        let (base, len) = data?;
-        Self::from_payload(base, len, None).transpose()
+        let data = None;
+        data
     }
 
     /// For an executable that can run nothing but its embedded program, and found none.

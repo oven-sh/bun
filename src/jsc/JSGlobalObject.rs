@@ -1057,6 +1057,10 @@ impl JSGlobalObject {
         crate::from_js_host_call_generic(self, || JSC__JSGlobalObject__handleRejectedPromises(self))
     }
 
+    pub fn has_rejected_promises(&self) -> bool {
+        JSC__JSGlobalObject__hasRejectedPromises(self)
+    }
+
     // The `readableStreamTo*` consumers throw `ERR_INVALID_ARG_TYPE` when
     // `value` is not a `ReadableStream` and propagate what the consumer throws.
     pub fn readable_stream_to_array_buffer(&self, value: JSValue) -> JsResult<JSValue> {
@@ -1350,7 +1354,9 @@ extern "C" fn Bun__resolveWithOnResolve(
     specifier: &BunString,
     source: &BunString,
     query: &mut BunString,
+    loads: bool,
 ) -> bool {
+    use crate::virtual_machine::ResolveMode;
     crate::mark_binding();
     // Skip plugins when an `onResolve` callback is the caller, or a catch-all filter would recurse forever.
     if global.bun_vm().is_in_on_resolve.get() {
@@ -1367,7 +1373,11 @@ extern "C" fn Bun__resolveWithOnResolve(
         specifier_path.as_ref().unwrap_or(specifier),
         source_path.as_ref().unwrap_or(source),
         Some(query),
-        crate::virtual_machine::ResolveMode::EsmResolve,
+        if loads {
+            ResolveMode::Esm
+        } else {
+            ResolveMode::EsmResolve
+        },
         true,
     ) {
         Ok(None) => return false,
@@ -1474,6 +1484,7 @@ unsafe extern "C" {
     safe fn JSC__JSGlobalObject__generateHeapSnapshot(this: &JSGlobalObject) -> JSValue;
 
     safe fn JSC__JSGlobalObject__handleRejectedPromises(this: &JSGlobalObject);
+    safe fn JSC__JSGlobalObject__hasRejectedPromises(this: &JSGlobalObject) -> bool;
 
     safe fn ZigGlobalObject__readableStreamToArrayBuffer(
         this: &JSGlobalObject,

@@ -15,6 +15,7 @@
 
 extern "C" void Bun__NodeHTTPResponse_setClosed(void* zigResponse);
 extern "C" void Bun__NodeHTTPResponse_onReadParsed(void* zigResponse);
+extern "C" void Bun__NodeHTTP__drainMicrotasks();
 extern "C" void Bun__NodeHTTPResponse_spillPendingWrite(void* zigResponse);
 extern "C" uint64_t Bun__NodeHTTPResponse_bufferedAmount(void* zigResponse);
 extern "C" void Bun__NodeHTTPResponse_updateParked(void* zigResponse);
@@ -346,6 +347,15 @@ bool JSNodeHTTPServerSocket::finishParsing()
     return is_ssl ? reinterpret_cast<uWS::HttpResponse<true>*>(socket)->finishParsing() : reinterpret_cast<uWS::HttpResponse<false>*>(socket)->finishParsing();
 }
 
+void JSNodeHTTPServerSocket::parseHeard(std::span<const uint8_t> chunk)
+{
+    if (isClosed()) {
+        return;
+    }
+    std::string_view bytes { reinterpret_cast<const char*>(chunk.data()), chunk.size() };
+    is_ssl ? uWS::HttpContext<true>::parseHeard(socket, bytes) : uWS::HttpContext<false>::parseHeard(socket, bytes);
+}
+
 void JSNodeHTTPServerSocket::onUpgradeBodyEnded()
 {
     if (!m_socketHandle) {
@@ -501,8 +511,11 @@ static void notifyResponsesOnClose(JSNodeHTTPServerSocket* socket)
     }
 }
 
+extern "C" bool Bun__NodeHTTPServerSocket__hasUnsentBytes(us_socket_t*, bool ssl);
+
 void JSNodeHTTPServerSocket::onClose(int readError, bool peerEnded)
 {
+    this->drainedAtClose = ended && socket && !Bun__NodeHTTPServerSocket__hasUnsentBytes(socket, is_ssl) && !us_socket_ssl_spill_dropped(socket);
     this->socket = nullptr;
     if (m_socketHandle) {
         Bun__NodeHTTPSocket__forgetConnection(m_socketHandle, is_ssl);
@@ -860,6 +873,7 @@ void JSNodeHTTPServerSocket::onReadParsed()
     if (auto* res = currentResponse()) {
         Bun__NodeHTTPResponse_onReadParsed(res->wrapped());
     }
+    Bun__NodeHTTP__drainMicrotasks();
 }
 
 // Every read restarts the socket's inactivity timer, and no listener hears of this one.

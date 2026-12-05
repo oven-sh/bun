@@ -50,6 +50,8 @@ template<> struct JSDOMWrapperConverterTraits<EventTarget> {
 };
 template<> JSC::JSValue toJS<EventTarget>(JSC::JSGlobalObject*, JSDOMGlobalObject*, EventTarget&);
 
+void warnIfMaxListenersExceeded(JSC::JSGlobalObject&, JSC::JSObject& target, EventTarget&, const AtomString& type);
+
 } // namespace WebCore
 
 JSC_DECLARE_HOST_FUNCTION(jsEventTargetGetEventListenersCount);

@@ -587,6 +587,7 @@ impl Expect {
             reported.outer = vm.unhandled_rejection_scope();
             vm.on_unhandled_rejection_ctx.set(Some((&raw mut reported).cast()));
             vm.on_unhandled_rejection.set(FirstReport::take);
+            vm.unhandled_rejections_quiet.set(true);
             let returned = match value.call(global_this, JSValue::UNDEFINED, &[]) {
                 Ok(v) => v,
                 Err(err) => global_this.take_exception(err),

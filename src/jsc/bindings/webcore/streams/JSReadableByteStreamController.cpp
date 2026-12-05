@@ -98,7 +98,7 @@ static JSC::JSArrayBufferView* constructViewOfType(JSC::JSGlobalObject* globalOb
 }
 
 // The [[pullAlgorithm]] dispatch. The reachable kind set on a byte controller is exactly
-// {JavaScript, Nothing, ByteTeeBranch}; the switch is total over SourceKind.
+// {JavaScript, Nothing, ByteTeeBranch, Native}; the switch is total over SourceKind.
 // Returns nullptr with no exception pending when the pull completed synchronously with a
 // non-thenable result: the caller queues the upon-fulfillment handler without a wrapper promise.
 static JSC::JSPromise* performByteControllerPullAlgorithm(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSReadableByteStreamController* controller)
@@ -122,11 +122,12 @@ static JSC::JSPromise* performByteControllerPullAlgorithm(JSC::VM& vm, JSC::JSGl
         return nullptr;
     case SourceKind::ByteTeeBranch:
         RELEASE_AND_RETURN(scope, byteTeePullAlgorithm(globalObject, uncheckedDowncast<JSStreamTeeState>(controller->m_algorithms.algorithmContext.get()), controller->m_algorithms.teeBranchIndex));
+    case SourceKind::Native:
+        RELEASE_AND_RETURN(scope, blobByteSourcePull(globalObject, controller));
     case SourceKind::Transform:
     case SourceKind::TeeBranch:
     case SourceKind::FromIterable:
     case SourceKind::CrossRealm:
-    case SourceKind::Native:
     case SourceKind::TextDecode:
         break;
     }
@@ -156,11 +157,12 @@ static JSC::JSPromise* performByteControllerCancelAlgorithm(JSC::VM& vm, JSC::JS
         RELEASE_AND_RETURN(scope, promiseFulfilledWith(globalObject, JSC::jsUndefined()));
     case SourceKind::ByteTeeBranch:
         RELEASE_AND_RETURN(scope, byteTeeCancelAlgorithm(globalObject, uncheckedDowncast<JSStreamTeeState>(controller->m_algorithms.algorithmContext.get()), controller->m_algorithms.teeBranchIndex, reason));
+    case SourceKind::Native:
+        RELEASE_AND_RETURN(scope, blobByteSourceCancel(globalObject, controller, reason));
     case SourceKind::Transform:
     case SourceKind::TeeBranch:
     case SourceKind::FromIterable:
     case SourceKind::CrossRealm:
-    case SourceKind::Native:
     case SourceKind::TextDecode:
         break;
     }
@@ -507,7 +509,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_enqueue
         return Bun::ERR::INVALID_ARG_INSTANCE(scope, globalObject, "buffer"_s, "Buffer, TypedArray, or DataView"_s, callFrame->uncheckedArgument(0));
     JSC::ArrayBuffer* viewedBuffer = chunk->possiblySharedBuffer();
     if (viewedBuffer && viewedBuffer->isShared()) [[unlikely]]
-        return throwVMTypeError(globalObject, scope, "ReadableByteStreamController.enqueue does not accept a view over a SharedArrayBuffer"_s);
+        return Bun::ERR::INVALID_ARG_VALUE(scope, globalObject, "chunk"_s, chunk, "must not be backed by a SharedArrayBuffer"_s);
     if (!chunk->byteLength())
         return Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: chunk ArrayBuffer is zero-length or detached"_s);
     if (!viewedBuffer || !viewedBuffer->byteLength())
@@ -617,7 +619,7 @@ void readableByteStreamControllerClose(JSGlobalObject* globalObject, JSReadableB
     if (!controller->m_pendingPullIntos.isEmpty()) {
         JSPullIntoDescriptor* firstPendingPullInto = controller->m_pendingPullIntos.first().get();
         if (firstPendingPullInto->m_bytesFilled % firstPendingPullInto->elementSize()) {
-            JSObject* error = createTypeError(globalObject, "Cannot close a ReadableByteStreamController while a BYOB read request is partially filled"_s);
+            JSObject* error = Bun::createError(globalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Cannot close a ReadableByteStreamController while a BYOB read request is partially filled"_s);
             readableByteStreamControllerError(globalObject, controller, error);
             RETURN_IF_EXCEPTION(scope, void());
             throwException(globalObject, scope, error);
@@ -679,7 +681,7 @@ void readableByteStreamControllerEnqueue(JSGlobalObject* globalObject, JSReadabl
     if (!controller->m_pendingPullIntos.isEmpty()) {
         JSPullIntoDescriptor* firstPendingPullInto = controller->m_pendingPullIntos.first().get();
         if (firstPendingPullInto->m_buffer->isDetached()) {
-            throwTypeError(globalObject, scope, "Cannot enqueue after the pending BYOB request's buffer has been detached"_s);
+            Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Cannot enqueue after the pending BYOB request's buffer has been detached"_s);
             return;
         }
         readableByteStreamControllerInvalidateBYOBRequest(controller);
@@ -1016,7 +1018,7 @@ void readableByteStreamControllerPullInto(JSGlobalObject* globalObject, JSReadab
             RELEASE_AND_RETURN(scope, readIntoRequest->chunkSteps(globalObject, filledView));
         }
         if (controller->m_closeRequested) {
-            JSObject* error = createTypeError(globalObject, "Cannot read into a view after close has been requested on the ReadableByteStreamController"_s);
+            JSObject* error = Bun::createError(globalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Cannot read into a view after close has been requested on the ReadableByteStreamController"_s);
             readableByteStreamControllerError(globalObject, controller, error);
             RETURN_IF_EXCEPTION(scope, void());
             RELEASE_AND_RETURN(scope, readIntoRequest->errorSteps(globalObject, error));
@@ -1040,17 +1042,17 @@ void readableByteStreamControllerRespond(JSGlobalObject* globalObject, JSReadabl
     ReadableStreamState state = controller->m_stream->m_state;
     if (state == ReadableStreamState::Closed) {
         if (bytesWritten) {
-            throwTypeError(globalObject, scope, "A closed byte stream's BYOB request can only be responded to with 0 bytes written"_s);
+            Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_VALUE, "A closed byte stream's BYOB request can only be responded to with 0 bytes written"_s);
             return;
         }
     } else {
         ASSERT(state == ReadableStreamState::Readable);
         if (!bytesWritten) {
-            throwTypeError(globalObject, scope, "A readable byte stream's BYOB request cannot be responded to with 0 bytes written"_s);
+            Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_VALUE, "A readable byte stream's BYOB request cannot be responded to with 0 bytes written"_s);
             return;
         }
         if (static_cast<uint64_t>(firstDescriptor->m_bytesFilled) + bytesWritten > static_cast<uint64_t>(firstDescriptor->m_byteLength)) {
-            throwRangeError(globalObject, scope, "The number of bytes written exceeds the remaining length of the BYOB request's view"_s);
+            Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_VALUE_RangeError, "The number of bytes written exceeds the remaining length of the BYOB request's view"_s);
             return;
         }
     }
@@ -1161,13 +1163,13 @@ void readableByteStreamControllerRespondWithNewView(JSGlobalObject* globalObject
     size_t viewByteLength = view->byteLength();
     if (state == ReadableStreamState::Closed) {
         if (viewByteLength) {
-            throwTypeError(globalObject, scope, "A closed byte stream's BYOB request can only be responded to with a zero-length view"_s);
+            Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "A closed byte stream's BYOB request can only be responded to with a zero-length view"_s);
             return;
         }
     } else {
         ASSERT(state == ReadableStreamState::Readable);
         if (!viewByteLength) {
-            throwTypeError(globalObject, scope, "A readable byte stream's BYOB request cannot be responded to with a zero-length view"_s);
+            Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "A readable byte stream's BYOB request cannot be responded to with a zero-length view"_s);
             return;
         }
     }

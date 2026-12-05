@@ -91,9 +91,13 @@ impl INotifyWatcher {
         }
     }
 
-    pub(crate) fn watch_dir(&self, pathname: &ZStr) -> bun_sys::Result<EventListIndex> {
+    pub(crate) fn watch_dir(
+        &self,
+        pathname: &ZStr,
+        reports_every_change: bool,
+    ) -> bun_sys::Result<EventListIndex> {
         use bun_sys::linux::IN;
-        let watch_dir_mask = IN::EXCL_UNLINK
+        let mut watch_dir_mask = IN::EXCL_UNLINK
             | IN::DELETE
             | IN::DELETE_SELF
             | IN::CREATE
@@ -101,6 +105,9 @@ impl INotifyWatcher {
             | IN::ONLYDIR
             | IN::MOVED_TO
             | IN::MODIFY;
+        if reports_every_change {
+            watch_dir_mask |= IN::ATTRIB | IN::MOVED_FROM;
+        }
         let rc = bun_sys::linux::inotify_add_watch(self.fd.fd().native(), pathname, watch_dir_mask);
         bun_core::scoped_log!(watcher, "inotify_add_watch({}) = {}", self.fd.fd(), rc);
         if rc < 0 {

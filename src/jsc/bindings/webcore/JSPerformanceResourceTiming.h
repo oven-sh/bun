@@ -28,6 +28,7 @@ namespace WebCore {
 
 class JSPerformanceResourceTiming final : public JSDOMInterface<JSPerformanceResourceTiming, PerformanceResourceTiming, JSPerformanceEntry> {
 public:
+    using Base = JSPerformanceEntry;
     using JSDOMInterface::JSDOMInterface;
 
     DECLARE_INFO;
@@ -35,6 +36,7 @@ public:
 
     static JSC::JSObject* createPrototype(JSC::VM&, JSDOMGlobalObject&);
     static JSC::JSValue getConstructor(JSC::VM&, const JSC::JSGlobalObject*);
+    using Base::isReachableFromOpaqueRoots;
 };
 
 template<> struct JSDOMWrapperConverterTraits<PerformanceResourceTiming> {

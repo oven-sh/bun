@@ -49,6 +49,7 @@
 #include <wtf/StdLibExtras.h>
 #include <wtf/Vector.h>
 #include "ErrorCode.h"
+#include "ZigGlobalObject.h"
 
 namespace WebCore {
 
@@ -83,6 +84,13 @@ bool EventTarget::addEventListener(const AtomString& eventType, Ref<EventListene
     auto* registeredListener = ensureEventTargetData().eventListenerMap.add(eventType, listener.copyRef(), { options.capture, passive.value_or(false), options.once, options.resistStopPropagation });
     if (!registeredListener)
         return false;
+
+    if (options.weakOwner) [[unlikely]] {
+        if (auto* context = scriptExecutionContext(); context && is<JSEventListener>(listener.get())) {
+            downcast<JSEventListener>(listener.get()).retainByWeakOwner(*defaultGlobalObject(context->globalObject()), *options.weakOwner);
+            ensureEventTargetData().hasWeakListeners = true;
+        }
+    }
 
     if (options.signal) {
         uint32_t algorithmIdentifier = options.signal->addAlgorithm([weakThis = WeakPtr { *this }, eventType, listener = WeakPtr { listener }, capture = options.capture](JSC::JSValue) {
@@ -133,6 +141,20 @@ bool EventTarget::removeEventListener(const AtomString& eventType, EventListener
     auto* data = eventTargetData();
     if (!data)
         return false;
+
+    if (data->hasWeakListeners) [[unlikely]] {
+        auto* context = scriptExecutionContext();
+        auto* listeners = data->eventListenerMap.find(eventType);
+        if (context && context->globalObject() && listeners) {
+            for (auto& registered : *listeners) {
+                if (registered->callback() == listener && registered->useCapture() == options.capture) {
+                    if (registered->callback().isWeak())
+                        Ref { downcast<JSEventListener>(registered->callback()) }->releaseFromWeakOwner(*defaultGlobalObject(context->globalObject()));
+                    break;
+                }
+            }
+        }
+    }
 
     // InspectorInstrumentation::willRemoveEventListener(*this, eventType, listener, options.capture);
 
@@ -189,6 +211,65 @@ bool EventTarget::hasActiveEventListeners(const AtomString& eventType) const
 {
     auto* data = eventTargetData();
     return data && data->eventListenerMap.containsActive(eventType);
+}
+
+bool EventTarget::hasStrongEventListeners(const AtomString& eventType) const
+{
+    auto* data = eventTargetData();
+    auto* listeners = data ? data->eventListenerMap.find(eventType) : nullptr;
+    if (!listeners)
+        return false;
+    return !data->hasWeakListeners || listeners->containsIf([](auto& registered) { return !registered->callback().isWeak(); });
+}
+
+void EventTarget::removeCollectedEventListeners(const AtomString& eventType)
+{
+    auto* listeners = eventTargetData()->eventListenerMap.find(eventType);
+    if (!listeners)
+        return;
+    for (auto& registered : EventListenerVector { *listeners }) {
+        if (registered->callback().isWeak() && !registered->callback().jsFunction())
+            removeEventListener(eventType, registered->callback(), registered->useCapture());
+    }
+}
+
+void EventTarget::removeAllEventListeners(const AtomString& eventType)
+{
+    for (auto& registered : EventListenerVector { eventListeners(eventType) })
+        removeEventListener(eventType, registered->callback(), registered->useCapture());
+}
+
+double EventTarget::maxListeners()
+{
+    auto& data = ensureEventTargetData();
+    if (!data.maxListeners) {
+        auto* context = scriptExecutionContext();
+        bool hasNoLimit = eventTargetInterface() == AbortSignalEventTargetInterfaceType || eventTargetInterface() == DOMWindowEventTargetInterfaceType || !context || !context->globalObject();
+        data.maxListeners = hasNoLimit ? 0 : defaultGlobalObject(context->globalObject())->defaultMaxEventTargetListeners;
+    }
+    return *data.maxListeners;
+}
+
+void EventTarget::setMaxListeners(double maxListeners)
+{
+    auto& data = ensureEventTargetData();
+    data.maxListeners = maxListeners;
+    data.warnedOfMaxListeners = false;
+}
+
+std::optional<size_t> EventTarget::takeExceededMaxListeners(const AtomString& eventType)
+{
+    auto* data = eventTargetData();
+    if (!data || data->warnedOfMaxListeners)
+        return std::nullopt;
+    double max = maxListeners();
+    if (max <= 0)
+        return std::nullopt;
+    size_t count = eventListeners(eventType).size();
+    if (count <= max)
+        return std::nullopt;
+    data->warnedOfMaxListeners = true;
+    return count;
 }
 
 ExceptionOr<bool> EventTarget::dispatchEventForBindings(Event& event)
@@ -309,14 +390,21 @@ void EventTarget::innerInvokeEventListeners(Event& event, EventListenerVector li
 
 Vector<AtomString> EventTarget::eventTypes()
 {
-    if (auto* data = eventTargetData())
-        return data->eventListenerMap.eventTypes();
-    return {};
+    auto* data = eventTargetData();
+    if (!data)
+        return {};
+    if (data->hasWeakListeners) [[unlikely]] {
+        for (auto& eventType : data->eventListenerMap.eventTypes())
+            removeCollectedEventListeners(eventType);
+    }
+    return data->eventListenerMap.eventTypes();
 }
 
 const EventListenerVector& EventTarget::eventListeners(const AtomString& eventType)
 {
     auto* data = eventTargetData();
+    if (data && data->hasWeakListeners) [[unlikely]]
+        removeCollectedEventListeners(eventType);
     auto* listenerVector = data ? data->eventListenerMap.find(eventType) : nullptr;
     static NeverDestroyed<EventListenerVector> emptyVector;
     return listenerVector ? *listenerVector : emptyVector.get();

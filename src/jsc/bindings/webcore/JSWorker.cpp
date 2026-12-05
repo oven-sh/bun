@@ -19,7 +19,9 @@
 */
 
 #include "config.h"
+#include "BunPermission.h"
 #include "JSWorker.h"
+#include "BunHeapSampler.h"
 #include "CodeGenerationFromStrings.h"
 
 #include "BunCPUProfiler.h"
@@ -78,7 +80,9 @@ static JSC_DECLARE_HOST_FUNCTION(jsWorkerPrototypeFunction_getHeapSnapshot);
 static JSC_DECLARE_HOST_FUNCTION(jsWorkerPrototypeFunction_getHeapStatistics);
 static JSC_DECLARE_HOST_FUNCTION(jsWorkerPrototypeFunction_startCpuProfileInternal);
 static JSC_DECLARE_HOST_FUNCTION(jsWorkerPrototypeFunction_stopCpuProfileInternal);
+static JSC_DECLARE_HOST_FUNCTION(jsWorkerPrototypeFunction_heapProfileInternal);
 static JSC_DECLARE_HOST_FUNCTION(jsWorkerPrototypeFunction_cpuUsageInternal);
+static JSC_DECLARE_HOST_FUNCTION(jsWorkerPrototypeFunction_loopTimesInternal);
 
 // Attributes
 
@@ -131,7 +135,10 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
     if (callFrame->argumentCount() == 3) {
         nodeWorkerObject = callFrame->argument(2);
         options.kind = WorkerOptions::Kind::Node;
+        options.isModuleHooksThread = nodeWorkerObject.isObject() && asObject(nodeWorkerObject)->getDirect(vm, builtinNames(vm).isModuleHooksThreadPrivateName());
     }
+    Bun::Permission::check(lexicalGlobalObject, Bun::Permission::Scope::WorkerThreads);
+    RETURN_IF_EXCEPTION(throwScope, {});
     JSValue workerData = jsUndefined();
     Vector<JSC::Strong<JSC::JSObject>> transferList;
 
@@ -164,6 +171,20 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
         RETURN_IF_EXCEPTION(throwScope, {});
         if (eval) {
             options.evalMode = eval.toBoolean(lexicalGlobalObject);
+        }
+
+        if (options.kind == WorkerOptions::Kind::Node) {
+            auto resourceLimits = optionsObject->getIfPropertyExists(lexicalGlobalObject, Identifier::fromString(vm, "resourceLimits"_s));
+            RETURN_IF_EXCEPTION(throwScope, {});
+            if (resourceLimits && resourceLimits.isObject()) {
+                auto& limits = options.resourceLimits;
+                for (auto [name, limit] : { std::pair { "maxOldGenerationSizeMb"_s, &limits.maxOldGenerationSize }, std::pair { "maxYoungGenerationSizeMb"_s, &limits.maxYoungGenerationSize }, std::pair { "stackSizeMb"_s, &limits.stackSize } }) {
+                    JSValue value = asObject(resourceLimits)->get(lexicalGlobalObject, Identifier::fromString(vm, name));
+                    RETURN_IF_EXCEPTION(throwScope, {});
+                    if (value.isNumber())
+                        *limit = value.asNumber();
+                }
+            }
         }
 
         auto preloadModulesValue = optionsObject->getIfPropertyExists(lexicalGlobalObject, Identifier::fromString(vm, "preload"_s));
@@ -261,6 +282,8 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
                     env.add(key.impl()->isolatedCopy(), str);
                 }
 
+                if (envValue && envValue.isCell() && options.kind == WorkerOptions::Kind::Node)
+                    options.nodeOptions.emplace(env.get("NODE_OPTIONS"_s));
                 options.env.emplace(WTF::move(env));
             }
         }
@@ -360,6 +383,7 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
     options.workerDataAndEnvironmentData = serialized.releaseReturnValue();
     options.dataMessagePorts = WTF::move(transferredPorts);
 
+    bool isModuleHooksThread = options.isModuleHooksThread;
     auto object = Worker::create(*context, WTF::move(scriptUrl), WTF::move(options));
     if constexpr (IsExceptionOr<decltype(object)>)
         RETURN_IF_EXCEPTION(throwScope, {});
@@ -370,6 +394,8 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
 
     // Emit the 'worker' event on the process. If we are constructing a `node:worker_threads`
     // worker, we emit the event with the worker_threads Worker object instead of the Web Worker.
+    if (isModuleHooksThread)
+        return JSValue::encode(jsValue);
     JSValue workerToEmit = jsValue;
     if (nodeWorkerObject) {
         workerToEmit = nodeWorkerObject;
@@ -420,7 +446,9 @@ static const HashTableValue JSWorkerPrototypeTableValues[] = {
     { "getHeapStatistics"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, jsWorkerPrototypeFunction_getHeapStatistics, 0 } },
     { "startCpuProfileInternal"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::DontEnum), NoIntrinsic, { HashTableValue::NativeFunctionType, jsWorkerPrototypeFunction_startCpuProfileInternal, 0 } },
     { "stopCpuProfileInternal"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::DontEnum), NoIntrinsic, { HashTableValue::NativeFunctionType, jsWorkerPrototypeFunction_stopCpuProfileInternal, 0 } },
+    { "heapProfileInternal"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::DontEnum), NoIntrinsic, { HashTableValue::NativeFunctionType, jsWorkerPrototypeFunction_heapProfileInternal, 0 } },
     { "cpuUsageInternal"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::DontEnum), NoIntrinsic, { HashTableValue::NativeFunctionType, jsWorkerPrototypeFunction_cpuUsageInternal, 0 } },
+    { "loopTimesInternal"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::DontEnum), NoIntrinsic, { HashTableValue::NativeFunctionType, jsWorkerPrototypeFunction_loopTimesInternal, 0 } },
 };
 
 template<> const ClassInfo JSWorkerPrototype::s_info = { "Worker"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSWorkerPrototype) };
@@ -670,6 +698,7 @@ static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_getHeapSnapshotBody(
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto& worker = castedThis->wrapped();
 
+    bool exposesNumericValues = false;
     if (!options.isUndefined()) {
         Bun::V::validateObject(scope, globalObject, options, "options"_s);
         RETURN_IF_EXCEPTION(scope, {});
@@ -684,6 +713,7 @@ static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_getHeapSnapshotBody(
         if (!exposeNumericValues.isUndefined()) {
             Bun::V::validateBoolean(scope, globalObject, exposeNumericValues, "options.exposeNumericValues"_s);
             RETURN_IF_EXCEPTION(scope, {});
+            exposesNumericValues = exposeNumericValues.isTrue();
         }
     }
 
@@ -704,12 +734,13 @@ static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_getHeapSnapshotBody(
     uint64_t reqId = worker.contextProxy().registerCrossVMRequest(vm, promise);
     auto parentId = globalObject->scriptExecutionContext()->identifier();
     auto parentLoopKind = globalObject->scriptExecutionContext()->currentLoopKind();
-    bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([reqId, parentId, parentLoopKind, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext& workerCtx) mutable {
+    bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([reqId, parentId, parentLoopKind, exposesNumericValues, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext& workerCtx) mutable {
         auto& vm = workerCtx.vm();
         vm.ensureHeapProfiler();
         auto& heapProfiler = *vm.heapProfiler();
         heapProfiler.clearSnapshots();
         JSC::BunV8HeapSnapshotBuilder builder(heapProfiler);
+        builder.setExposesNumericValues(exposesNumericValues);
         String snapshot = builder.json();
         heapProfiler.clearSnapshots();
 
@@ -825,6 +856,39 @@ static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_stopCpuProfileIntern
     return JSValue::encode(promise);
 }
 
+// (interval, stackDepth) starts, and answers whether it did. () stops, and answers the profile.
+static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_heapProfileInternalBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSWorker>::ClassParameter castedThis)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto& vm = JSC::getVM(globalObject);
+    auto& worker = castedThis->wrapped();
+    bool starts = callFrame->argument(0).isNumber() && callFrame->argument(1).isNumber();
+    size_t interval = starts ? clampTo<size_t>(callFrame->argument(0).asNumber(), 1) : 0;
+    unsigned stackDepth = starts ? clampTo<unsigned>(callFrame->argument(1).asNumber()) : 0;
+    auto* promise = JSC::JSPromise::create(vm, globalObject->promiseStructure());
+    uint64_t reqId = worker.contextProxy().registerCrossVMRequest(vm, promise);
+    auto parentId = globalObject->scriptExecutionContext()->identifier();
+    auto parentLoopKind = globalObject->scriptExecutionContext()->currentLoopKind();
+    bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([=, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext& workerCtx) mutable {
+        bool didStart = false;
+        WTF::String profile;
+        if (starts) {
+            didStart = Bun::startSamplingHeap(workerCtx.vm(), interval, stackDepth);
+        } else {
+            profile = Bun::samplingHeapProfile(workerCtx.vm());
+            Bun::stopSamplingHeap(workerCtx.vm());
+        }
+        ScriptExecutionContext::postTaskTo(parentId, parentLoopKind, [reqId, didStart, protectedProxy = WTF::move(protectedProxy), profile = WTF::move(profile).isolatedCopy()](ScriptExecutionContext& parentCtx) {
+            resolveCrossVMRequest(protectedProxy.get(), reqId, parentCtx, [&](VM& vm, JSGlobalObject*) -> JSValue { return profile.isNull() ? jsBoolean(didStart) : jsString(vm, profile); });
+        });
+    });
+    if (!accepted) {
+        worker.contextProxy().takeCrossVMRequest(reqId);
+        rejectWorkerNotRunning(vm, globalObject, promise);
+    }
+    return JSValue::encode(promise);
+}
+
 static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_cpuUsageInternalBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSWorker>::ClassParameter castedThis)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -879,6 +943,25 @@ static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_cpuUsageInternalBody
     return JSValue::encode(promise);
 }
 
+static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_loopTimesInternalBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame*, typename IDLOperation<JSWorker>::ClassParameter castedThis)
+{
+    double idle = 0;
+    double active = 0;
+    if (!castedThis->wrapped().contextProxy().eventLoopUtilization(idle, active))
+        return JSValue::encode(jsNull());
+    auto& vm = JSC::getVM(lexicalGlobalObject);
+    JSObject* times = constructEmptyObject(lexicalGlobalObject);
+    times->putDirect(vm, Identifier::fromString(vm, "idle"_s), jsNumber(idle));
+    times->putDirect(vm, Identifier::fromString(vm, "active"_s), jsNumber(active));
+    return JSValue::encode(times);
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsWorkerPrototypeFunction_loopTimesInternal, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+{
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Worker, jsWorkerPrototypeFunction_loopTimesInternal);
+    return IDLOperation<JSWorker>::call<jsWorkerPrototypeFunction_loopTimesInternalBody>(*lexicalGlobalObject, *callFrame, "loopTimesInternal");
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsWorkerPrototypeFunction_cpuUsageInternal, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Worker, jsWorkerPrototypeFunction_cpuUsageInternal);
@@ -889,6 +972,12 @@ JSC_DEFINE_HOST_FUNCTION(jsWorkerPrototypeFunction_startCpuProfileInternal, (JSG
 {
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Worker, jsWorkerPrototypeFunction_startCpuProfileInternal);
     return IDLOperation<JSWorker>::call<jsWorkerPrototypeFunction_startCpuProfileInternalBody>(*lexicalGlobalObject, *callFrame, "startCpuProfileInternal");
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsWorkerPrototypeFunction_heapProfileInternal, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+{
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Worker, jsWorkerPrototypeFunction_heapProfileInternal);
+    return IDLOperation<JSWorker>::call<jsWorkerPrototypeFunction_heapProfileInternalBody>(*lexicalGlobalObject, *callFrame, "heapProfileInternal");
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsWorkerPrototypeFunction_stopCpuProfileInternal, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))

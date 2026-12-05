@@ -13,6 +13,7 @@
 #include "JSReadRequest.h"
 #include "JSReadStreamIntoSinkOperation.h"
 #include "JSReadableStream.h"
+#include "JSReadableByteStreamController.h"
 #include "JSReadableStreamDefaultController.h"
 #include "JSReadableStreamDefaultReader.h"
 #include "JSTransformStream.h"
@@ -533,6 +534,70 @@ void materializeNativeSource(JSGlobalObject* globalObject, JSReadableStream* str
     RETURN_IF_EXCEPTION(scope, );
     nativeSourceStart(globalObject, controller);
     RETURN_IF_EXCEPTION(scope, );
+}
+
+void materializeBlobSourceAsByteStream(JSGlobalObject* globalObject, JSReadableStream* stream)
+{
+    if (stream->m_bunMode != BunStreamMode::NativePending || stream->m_nativeTextMode || stream->nativeHandleDetached() || stream->m_state != ReadableStreamState::Readable)
+        return;
+    auto* handle = dynamicDowncast<JSBlobInternalReadableStreamSource>(stream->m_nativePtr.get());
+    if (!handle)
+        return;
+    auto& vm = getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    stream->m_bunMode = BunStreamMode::Default;
+
+    MarkedArgumentBuffer startArgs;
+    invokeMethod(vm, globalObject, handle, builtinNames(vm).startPublicName(), startArgs);
+    RETURN_IF_EXCEPTION(scope, );
+
+    auto* controller = WebCore::JSReadableByteStreamController::create(vm, WebCore::getDOMStructure<WebCore::JSReadableByteStreamController>(vm, *defaultGlobalObject(globalObject)));
+    controller->m_algorithms.kind = SourceKind::Native;
+    controller->m_algorithms.algorithmContext.set(vm, controller, handle);
+    RELEASE_AND_RETURN(scope, setUpReadableByteStreamController(globalObject, stream, controller, jsUndefined(), 0, std::nullopt));
+}
+
+JSPromise* blobByteSourcePull(JSGlobalObject* globalObject, JSReadableByteStreamController* controller)
+{
+    return promiseFromSteps(globalObject, [&] -> JSPromise* {
+        auto& vm = getVM(globalObject);
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        auto* handle = uncheckedDowncast<JSBlobInternalReadableStreamSource>(controller->m_algorithms.algorithmContext.get());
+        if (size_t size = std::min(Bun__ByteBlobLoader__remaining(handle->wrapped()), nativeSourceDefaultChunkSize)) {
+            auto* chunk = JSC::JSUint8Array::createUninitialized(globalObject, globalObject->typedArrayStructure(JSC::TypeUint8, false), size);
+            RETURN_IF_EXCEPTION(scope, nullptr);
+            MarkedArgumentBuffer pullArgs;
+            pullArgs.append(chunk);
+            ASSERT(!pullArgs.hasOverflowed());
+            JSValue result = invokeMethod(vm, globalObject, handle, builtinNames(vm).pullPublicName(), pullArgs);
+            RETURN_IF_EXCEPTION(scope, nullptr);
+            if (auto* neverSettles = dynamicDowncast<JSPromise>(result))
+                return neverSettles;
+            readableByteStreamControllerEnqueue(globalObject, controller, chunk);
+            RETURN_IF_EXCEPTION(scope, nullptr);
+        } else {
+            readableByteStreamControllerClose(globalObject, controller);
+            RETURN_IF_EXCEPTION(scope, nullptr);
+            auto* request = readableByteStreamControllerGetBYOBRequest(globalObject, controller);
+            RETURN_IF_EXCEPTION(scope, nullptr);
+            if (request) {
+                readableByteStreamControllerRespond(globalObject, controller, 0);
+                RETURN_IF_EXCEPTION(scope, nullptr);
+            }
+        }
+        RELEASE_AND_RETURN(scope, promiseFulfilledWith(globalObject, JSC::jsUndefined()));
+    });
+}
+
+JSPromise* blobByteSourceCancel(JSGlobalObject* globalObject, JSReadableByteStreamController* controller, JSValue reason)
+{
+    return promiseFromSteps(globalObject, [&] -> JSPromise* {
+        auto& vm = getVM(globalObject);
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        invokeNativeHandleCancel(vm, globalObject, asObject(controller->m_algorithms.algorithmContext.get()), reason);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        RELEASE_AND_RETURN(scope, promiseFulfilledWith(globalObject, JSC::jsUndefined()));
+    });
 }
 
 JSValue nativeSourceStart(JSGlobalObject* globalObject, JSReadableStreamDefaultController* controller)

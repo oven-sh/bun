@@ -216,7 +216,7 @@ const replaceableFunction = (callback: b.UseSpec, call: b.FunctionField) =>
     call,
   });
 
-// constructStdioWriteStream() in BunProcess.cpp: where the code that makes the stream throws, as it does when the stack is full, it reports the error and the property is undefined from then on.
+// constructStdioWriteStream() in BunProcess.cpp: where the code that makes the stream throws, as it does when the stack is full, the read throws, and the next one tries again.
 // runtime-dependencies.builtins.ts says what makes the stream and puts it in the cell.
 const standardStream = (cell: string) => ({
   createdOnFirstRead: { capability: "heap" as const, throws: true, uses: { this: [b.returnedFrom(cell)] } },
@@ -284,10 +284,7 @@ const systemCall = {
   implementation: b.hostCall,
 } as const;
 
-const changesId = [
-  { ...systemCall, args: { id: numberOrString }, returns: b.f64 },
-  refusal(["id"]),
-] satisfies b.FunctionField[];
+const changesId = [{ ...systemCall, args: { id: numberOrString } }, refusal(["id"])] satisfies b.FunctionField[];
 
 const usageRecord = {
   ...systemCall,
@@ -398,6 +395,15 @@ const nativeState = (getter: b.TableType, setter: b.SetterOptions) =>
     setter: { ...setter, implementation: b.generic },
   }) satisfies b.GetterField;
 
+const reportSetting = (type: b.TableType) =>
+  nativeState(type, {
+    value: b.any,
+    capability: "js",
+    throws: true,
+    uses: { value: [formattedInErrorMessage] },
+    writes: externalState,
+  });
+
 const ignoresValue = {
   value: b.any,
   capability: "heap",
@@ -442,8 +448,8 @@ const setByCommandLineFlag = [
   "traceProcessWarnings",
 ];
 
-const functionsDoingNothing = ["_linkedBinding", "_tickCallback"];
-const functionsCreatingEmptyArray = ["_getActiveHandles", "_getActiveRequests", "getActiveResourcesInfo"];
+const functionsDoingNothing = ["_tickCallback"];
+const functionsCreatingEmptyArray = ["_getActiveHandles", "_getActiveRequests"];
 const functionsMeasuringNumber = [
   "availableMemory",
   "constrainedMemory",
@@ -506,7 +512,10 @@ export default b.declarations(
         returns: b.bool,
         capability: "js",
         throws: true,
-        uses: { pid: [b.runs("ToPrimitive"), formattedInErrorMessage], signal: [formattedInErrorMessage] },
+        uses: {
+          pid: [b.runs("ToPrimitive"), formattedInErrorMessage],
+          signal: [b.runs("ToPrimitive"), formattedInErrorMessage],
+        },
         implementation: b.hostCall,
       },
       _kill: replaceableFunction(calledWithSignal, b.otherwise),
@@ -569,9 +578,14 @@ export default b.declarations(
         uses: { value: b.inspected },
         writes: externalState,
       }),
+      sourceMapsEnabled: { getter: b.bool, capability: "none", reads: externalState, implementation: b.generic },
 
       ...declareEach(functionsDoingNothing, doesNothing),
       ...declareEach(functionsCreatingEmptyArray, createsEmptyArray),
+      getActiveResourcesInfo: {
+        ...createsEmptyArray,
+        returns: b.instance("Array").holding({ element: b.string }).fresh,
+      },
       ...declareEach(functionsMeasuringNumber, measuresNumber),
       ...declareEach(functionsChangingId, changesId),
       ...declareEach(functionsMeasuringUsageSincePrevious, usageSincePrevious),
@@ -589,7 +603,6 @@ export default b.declarations(
       setgroups: {
         ...systemCall,
         args: { groups: b.any.optional },
-        returns: b.f64,
         capability: "js",
         runsOnlyOperandCode: true,
         uses: { groups: [b.readsContents(), formattedInErrorMessage] },
@@ -616,6 +629,14 @@ export default b.declarations(
         capability: "js",
         throws: true,
         uses: { module: [b.everything], filename: [b.runs("ToPrimitive")] },
+        implementation: b.hostCall,
+      },
+      _linkedBinding: {
+        args: { name: b.any.optional },
+        returns: b.never,
+        capability: "js",
+        throws: true,
+        uses: { name: [b.runs("ToPrimitive")] },
         implementation: b.hostCall,
       },
       binding: [
@@ -658,6 +679,14 @@ export default b.declarations(
         },
         refusal(["callback"]),
       ],
+      addUncaughtExceptionCaptureCallback: [
+        {
+          ...systemCall,
+          args: { callback: b.callable },
+          uses: { callback: [b.retained, calledWithUncaughtException] },
+        },
+        refusal(["callback"]),
+      ],
       hasUncaughtExceptionCaptureCallback: {
         returns: b.bool,
         capability: "none",
@@ -692,14 +721,30 @@ export default b.declarations(
     },
   ),
   b.namespace("process.report", {
-    getReport: { returns: b.object, capability: "js", throws: true, implementation: b.generic },
-    writeReport: {
-      args: { fileName: b.any.optional },
-      returns: b.union(b.operand("fileName"), b.undefined),
-      capability: "none",
-      uses: { fileName: b.inspected },
+    getReport: {
+      args: { err: b.any.optional },
+      returns: b.object,
+      capability: "js",
+      throws: true,
+      uses: { err: [b.readsContents(), formattedInErrorMessage] },
       implementation: b.generic,
     },
+    writeReport: {
+      args: { file: b.any.optional, err: b.any.optional },
+      returns: b.string,
+      capability: "js",
+      throws: true,
+      uses: {
+        file: [b.readsContents(), formattedInErrorMessage],
+        err: [b.readsContents(), formattedInErrorMessage],
+      },
+      implementation: b.generic,
+    },
+    ...declareEach(["directory", "filename", "signal"], reportSetting(b.string)),
+    ...declareEach(
+      ["compact", "excludeEnv", "excludeNetwork", "reportOnFatalError", "reportOnSignal", "reportOnUncaughtException"],
+      reportSetting(b.bool),
+    ),
   }),
   b.class("%EventEmitter%", {
     instanceCppClass: b.cppClass("WebCore::JSEventEmitter", "JSEventEmitter.h"),

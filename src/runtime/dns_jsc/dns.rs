@@ -44,6 +44,7 @@ use super::answer_jsc::{self, Api};
 use super::options_jsc;
 use crate::generated_bindgen::dns::LookupOptions;
 use crate::generated_bindgen::dns_internals::{ReqWrap, js_ChannelWrap};
+use crate::permission;
 use crate::timer::{EventLoopTimer, EventLoopTimerState, EventLoopTimerTag};
 
 // `sockaddr_storage` / `addrinfo` / `AF_*` / `AI_*` are absent from `libc` on
@@ -282,6 +283,11 @@ mod lib_c {
             let port_z = bun_fmt::itoa_z(&mut port_buf, query.port.into());
 
             let debug_timer = Output::DebugTimer::start();
+            #[cfg(unix)]
+            // SAFETY: the `errno` of this thread.
+            unsafe {
+                *bun_core::ffi::errno_ptr() = 0;
+            }
             let result = AddrInfoList::lookup(Some(&host), Some(port_z), hints.as_ref());
             let status = *result.as_ref().err().unwrap_or(&0);
             *self = result.into();
@@ -1617,7 +1623,9 @@ pub(crate) mod internal {
         DNS_CACHE_SIZE.store(guard.cache.len(), Ordering::Relaxed);
         drop(guard);
 
-        if host.is_some_and(|h| !bun_dns::is_valid_hostname(h)) {
+        if host.is_some_and(|h| !bun_dns::is_valid_hostname(h))
+            || crate::permission::refuses(crate::permission::Scope::Net, b"")
+        {
             bun_output::scoped_log!(
                 dns,
                 "getaddrinfo({}) = cache miss (not a hostname)",
@@ -2157,6 +2165,7 @@ macro_rules! record_fns {
             req: (ReqWrap<'a>, JsLocal<'a>),
             name: &[u8],
         ) -> JsResult<c_int> {
+            permission::check_again(cx.global(), permission::Scope::Net, b"")?;
             let lookup = DNSLookup::with_request(cx.global(), req, Order::Verbatim);
             self.resolve_record(RecordType::$record, name, lookup);
             Ok(0)
@@ -2197,6 +2206,7 @@ impl Resolver {
                 "non-empty string",
             ));
         }
+        permission::check(global_this, permission::Scope::Net, b"")?;
         let (lookup, promise) = DNSLookup::with_promise(global_this);
         global_resolver(global_this).resolve_record(record, name, lookup);
         Ok(promise)
@@ -2238,6 +2248,7 @@ impl Resolver {
             ));
         }
 
+        permission::check(global_this, permission::Scope::Net, b"")?;
         let (lookup, promise) = DNSLookup::with_promise(global_this);
         global_resolver(global_this).resolve_record(record_type, name, lookup);
         Ok(promise)
@@ -2257,6 +2268,7 @@ impl Resolver {
             Some(ip) => client.reverse(ip, query),
             None => vec![(query, Err(Error::ENOTIMP))],
         };
+        permission::check(global_this, permission::Scope::Net, b"")?;
         let (lookup, promise) = DNSLookup::with_promise(global_this);
         global_resolver(global_this).ask(QueryKind::Addr, wyhash(ip), ip, lookup, send);
         Ok(promise)
@@ -2272,6 +2284,7 @@ impl Resolver {
         let Some(ip) = parse_address(&name) else {
             return Ok(UV_EINVAL);
         };
+        permission::check_again(cx.global(), permission::Scope::Net, b"")?;
         let lookup = DNSLookup::with_request(cx.global(), req, Order::Verbatim);
         let send = |client: &mut Client, query| client.reverse(ip, query);
         self.ask(QueryKind::Addr, wyhash(&name), &name, lookup, send);
@@ -2318,6 +2331,7 @@ impl Resolver {
             }
         };
 
+        permission::check(global_this, permission::Scope::Net, b"")?;
         let (lookup, promise) = DNSLookup::with_promise(global_this);
         global_resolver(global_this).do_lookup(name, port, options, lookup);
         Ok(promise)
@@ -2355,6 +2369,7 @@ impl Resolver {
             DNS_ORDER_IPV6_FIRST => Order::Ipv6first,
             _ => Order::Verbatim,
         };
+        permission::check_again(cx.global(), permission::Scope::Net, b"")?;
         let lookup = DNSLookup::with_request(cx.global(), req, order);
         global_resolver(cx.global()).do_lookup(&host, 0, options, lookup);
         Ok(0)
@@ -2376,6 +2391,7 @@ impl Resolver {
             address.set_scope_id(crate::socket::socket_address::scope_index(zone));
         }
         let global_this = cx.global();
+        permission::check_again(global_this, permission::Scope::Net, ip)?;
         let vm = global_this.bun_vm();
         bun_jsc::Job::<ServiceLookup>::schedule(
             // As in `NodeRequest::complete`.
@@ -2626,6 +2642,7 @@ impl Resolver {
         let (kind, hash) = (QueryKind::NameInfo, wyhash(addr_s) ^ u64::from(port));
         // An IPv4-mapped address has no name in ip6.arpa.
         let send = |client: &mut Client, query| client.name_info(ip.to_canonical(), port, query);
+        permission::check(global_this, permission::Scope::Net, b"")?;
         let (lookup, promise) = DNSLookup::with_promise(global_this);
         global_resolver(global_this).ask(kind, hash, addr_s, lookup, send);
         Ok(promise)

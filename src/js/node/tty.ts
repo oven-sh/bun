@@ -10,7 +10,7 @@ const {
   rawModeStateSize,
 }: {
   /** The errno, or 0. */
-  setRawMode(fd: number | null, flag: boolean, state: Uint8Array): number;
+  setRawMode(fd: number | null, mode: number, state: Uint8Array): number;
   isatty(fd: unknown): boolean;
   /** Fills `size` with [columns, rows]. */
   getWindowSize(fd: number | null, size: number[]): boolean;
@@ -37,7 +37,8 @@ declare global {
       [kRawModeState]?: Uint8Array;
       ref(): this;
       unref(): this;
-      setRawMode(flag: boolean): this;
+      rawMode: false | "raw" | "io";
+      setRawMode(mode: boolean | "raw" | "io"): this;
     }
 
     interface TTYWriteStream extends WriteStream {
@@ -56,14 +57,35 @@ declare global {
   }
 }
 
+function validateFd(fd: number): void {
+  if (fd >> 0 !== fd || fd < 0) throw $ERR_INVALID_FD(fd);
+  if (isatty(fd)) return;
+  try {
+    require("node:fs").fstatSync(fd);
+  } catch {
+    const { SystemError } = require("internal/system_error");
+    const { UV_EBADF, UV_EINVAL } = process.binding("uv");
+    throw new SystemError(
+      "ERR_TTY_INIT_FAILED",
+      "TTY initialization failed",
+      process.platform === "win32"
+        ? { code: "EBADF", message: "bad file descriptor", errno: UV_EBADF, syscall: "uv_tty_init" }
+        : { code: "EINVAL", message: "invalid argument", errno: UV_EINVAL, syscall: "uv_tty_init" },
+    );
+  }
+}
+
 function ReadStream(this: $Node.TTYReadStream, fd: number | null): void {
   if (!(this instanceof ReadStream)) {
     return new ReadStream(fd) as any;
   }
+  // process.stdin
+  if (fd !== null) validateFd(fd);
   require("internal/fs/streams").ReadStream.$apply(this as any, ["", { fd }]);
   this.isRaw = false;
+  this.rawMode = false;
   // Only set isTTY to true if the fd is actually a TTY
-  this.isTTY = isatty(fd);
+  this.isTTY = isatty(fd ?? 0);
 }
 
 // The class stands below fs.ReadStream, and internal/fs/streams loads node:stream. So it is put there when it is first read.
@@ -74,6 +96,7 @@ function setUpReadStream() {
 }
 
 const prototypeOfReadStream = {
+  __proto__: null,
   get() {
     const Prototype = Object.create(require("internal/fs/streams").ReadStream.prototype);
 
@@ -97,8 +120,15 @@ const prototypeOfReadStream = {
       return this;
     };
 
-    Prototype.setRawMode = function (this: $Node.TTYReadStream, flag: boolean) {
-      flag = !!flag;
+    Prototype.setRawMode = function (this: $Node.TTYReadStream, mode: boolean | "raw" | "io") {
+      let rawMode: false | "raw" | "io";
+      if (mode === "io" || mode === "raw") {
+        rawMode = mode;
+      } else if (typeof mode === "string") {
+        throw $ERR_INVALID_ARG_VALUE("mode", mode, "must be true, false, 'raw', or 'io'");
+      } else {
+        rawMode = mode ? "raw" : false;
+      }
 
       if (process.platform === "win32" && this.fd !== 0) {
         this.emit("error", new Error("setRawMode failed because it was called on something that is not a TTY"));
@@ -106,13 +136,14 @@ const prototypeOfReadStream = {
       }
 
       const state = (this[kRawModeState] ??= new Uint8Array(rawModeStateSize));
-      const err = ttySetMode(this.fd, flag, state);
+      const err = ttySetMode(this.fd, rawMode === "io" ? 2 : rawMode === "raw" ? 3 : 0, state);
       if (err) {
-        this.emit("error", new Error("setRawMode failed with errno: " + err));
+        this.emit("error", new (require("internal/shared").ErrnoException)(err, "setRawMode"));
         return this;
       }
 
-      this.isRaw = flag;
+      this.isRaw = rawMode !== false;
+      this.rawMode = rawMode;
 
       return this;
     };
@@ -122,7 +153,7 @@ const prototypeOfReadStream = {
       require("internal/fs/streams").ReadStream.prototype._destroy.$call(this, err, cb);
     };
 
-    Object.defineProperty(ReadStream, "prototype", { value: Prototype });
+    Object.defineProperty(ReadStream, "prototype", { __proto__: null, value: Prototype });
 
     return Prototype;
   },
@@ -133,6 +164,7 @@ const prototypeOfReadStream = {
 type Self = $Node.TTYWriteStream;
 function WriteStream(this: Self, fd: number): void {
   if (!(this instanceof WriteStream)) return new WriteStream(fd) as any;
+  validateFd(fd);
 
   require("internal/fs/streams").WriteStream.$call(this as any, null, { fd, $fastPath: true, autoClose: false });
   this.columns = undefined;
@@ -149,9 +181,10 @@ function WriteStream(this: Self, fd: number): void {
 }
 
 Object.defineProperty(WriteStream, "prototype", {
+  __proto__: null,
   get() {
     const Prototype = Object.create(require("internal/fs/streams").WriteStream.prototype);
-    Object.defineProperty(WriteStream, "prototype", { value: Prototype });
+    Object.defineProperty(WriteStream, "prototype", { __proto__: null, value: Prototype });
 
     WriteStream.prototype._destroy = function (this: $Node.TTYWriteStream, err: Error | null, cb: DoneCallback) {
       // Ending a FileSink never closes the stream's fd, so only a stream without one has to skip the close.
@@ -249,7 +282,7 @@ function isStdio(fd: number | null) {
 }
 
 function materializeReadStream<T>(value: T): T {
-  Reflect.defineProperty(tty, "ReadStream", { value, writable: true, configurable: true });
+  Reflect.defineProperty(tty, "ReadStream", { __proto__: null, value, writable: true, configurable: true });
   return value;
 }
 

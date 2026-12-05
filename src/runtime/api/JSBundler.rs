@@ -1854,6 +1854,7 @@ pub(crate) mod js_bundler {
     /// `Bun.build(config)`
     pub(crate) fn build(cx: &mut JsScope<'_>, config: JsLocal<'_>) -> JsResult<JSValue> {
         let global_this = cx.global();
+        crate::permission::check_whole_file_system(global_this)?;
         let config = config.to_js();
         if !config.is_object() {
             return Err(global_this.throw_invalid_arguments(format_args!(

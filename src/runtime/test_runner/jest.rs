@@ -570,6 +570,11 @@ pub(crate) fn file_generation() -> u32 {
     })
 }
 
+/// Whether `node:test` registers with `bun test` instead of running Node's runner.
+pub(crate) fn is_bun_test() -> bool {
+    Jest::runner().is_some()
+}
+
 /// Reached only from `node:test` (`t.skip()` / `t.todo()` at runtime): overrides
 /// the running sequence's result so bun:test reports skip/todo instead of pass.
 /// `done`'s bound `DoneCallback` names the intended sequence so a

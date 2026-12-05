@@ -50,6 +50,20 @@ pub(crate) trait FdArgExt: FdJsc {
 }
 impl FdArgExt for Fd {}
 
+/// For the argument that `PathLike::from_js` left at the head of `arguments`.
+#[cold]
+pub(crate) fn throw_invalid_path_type(
+    ctx: &JSGlobalObject,
+    arguments: &mut ArgumentsSlice,
+    name: &str,
+) -> jsc::JsError {
+    ctx.throw_invalid_argument_type_value(
+        name,
+        b"string or an instance of Buffer or URL",
+        arguments.next().unwrap_or(JSValue::UNDEFINED),
+    )
+}
+
 // LAYERING: `bun_sys::SystemError → JSValue` bridge (reshapes the T1 data
 // struct into the `#[repr(C)]` FFI layout and forwards to C++). Re-exported so
 // `system_error.to_error_instance(ctx)` resolves via the canonical impl.
@@ -738,8 +752,8 @@ pub(crate) trait PathLikeExt {
     where
         Self: Sized;
 
-    /// `from_js` + Node's `ERR_INVALID_ARG_VALUE` "<name> must be a string
-    /// or TypedArray" throw on `None`. Collapses the open-coded
+    /// `from_js` + the `ERR_INVALID_ARG_TYPE` of Node's `validatePath` on
+    /// `None`. Collapses the open-coded
     /// `?.ok_or_else(|| ctx.throw_invalid_arguments(...))?` repeated 22× in
     /// `node_fs.rs::args::*::from_js`.
     #[inline]
@@ -751,9 +765,7 @@ pub(crate) trait PathLikeExt {
     where
         Self: Sized,
     {
-        Self::from_js(ctx, arguments)?.ok_or_else(|| {
-            ctx.throw_invalid_arguments(format_args!("{name} must be a string or TypedArray"))
-        })
+        Self::from_js(ctx, arguments)?.ok_or_else(|| throw_invalid_path_type(ctx, arguments, name))
     }
 
     fn from_js_with_allocator(
@@ -867,10 +879,7 @@ impl PathLikeExt for PathLike<'_> {
         let Some(arg) = arguments.next() else {
             return Ok(None);
         };
-        if arg.js_type() == jsc::JSType::String
-            && bun_core::working_directory_in_executable().is_none()
-            && !bun_standalone_graph::has_written_files()
-        {
+        if arg.js_type() == jsc::JSType::String && !may_mean_another_path() {
             let str = arg.to_bun_string(ctx)?;
             arguments.eat();
             let path = path_like_from_string(ctx, str, arguments.will_be_async)?;
@@ -884,9 +893,8 @@ impl PathLikeExt for PathLike<'_> {
         arguments: &mut ArgumentsSlice,
         name: &str,
     ) -> JsResult<PathLike<'static>> {
-        Self::from_js_resolved_by(ctx, arguments, RelativePaths::StayAsWritten)?.ok_or_else(|| {
-            ctx.throw_invalid_arguments(format_args!("{name} must be a string or TypedArray"))
-        })
+        Self::from_js_resolved_by(ctx, arguments, RelativePaths::StayAsWritten)?
+            .ok_or_else(|| throw_invalid_path_type(ctx, arguments, name))
     }
 
     fn from_js_resolved_by(
@@ -911,12 +919,13 @@ impl PathLikeExt for PathLike<'_> {
                 .ok_or_else(|| ctx.throw_out_of_memory())?;
                 // The path is read after this call returns. By then a later argument's getter can
                 // shrink the buffer or grow its `WebAssembly.Memory`, which frees the pages.
-                let is_ok =
-                    if cfg!(windows) && will_be_async && buffer.slice().len() < MAX_PATH_BYTES {
-                        buffer.snapshot(ctx)
-                    } else {
-                        buffer.copy_if_freeable_while_pinned(ctx)
-                    };
+                // The path that is used has to be the one that the permission model checks.
+                let copies = (cfg!(windows) && will_be_async) || crate::permission::is_enabled();
+                let is_ok = if copies && buffer.slice().len() < MAX_PATH_BYTES {
+                    buffer.snapshot(ctx)
+                } else {
+                    buffer.copy_if_freeable_while_pinned(ctx)
+                };
                 if !is_ok {
                     return Err(ctx.throw_out_of_memory());
                 }
@@ -964,13 +973,9 @@ impl PathLikeExt for PathLike<'_> {
                                 .throw());
                         }
                     };
+                    // The path of a `file:` URL is never empty. What it encodes is not UTF-8.
                     if str.is_empty() {
-                        return Err(ctx
-                            .err(
-                                jsc::ErrorCode::INVALID_ARG_VALUE,
-                                format_args!("URL must be a non-empty \"file:\" path"),
-                            )
-                            .throw());
+                        return Err(ctx.throw_value(jsc::cpp::Bun__createURIMalformedError(ctx)));
                     }
                     arguments.eat();
                     from_string(str)?
@@ -1015,15 +1020,18 @@ fn join_onto_working_directory_in_executable(path: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Whether `find_path_meant` may find another path than the one that is written.
+#[inline]
 fn may_mean_another_path() -> bool {
-    bun_standalone_graph::has_written_files()
-        || bun_core::working_directory_in_executable().is_some()
+    bun_core::working_directory_in_executable().is_some()
+        || bun_standalone_graph::has_written_files()
+        || crate::permission::is_enabled()
 }
 
 /// The path that `path` means, where the system would take it for another: a relative one starts at the working directory of the program, and a file of the executable that the program has written is on the disk.
 fn find_path_meant(path: &[u8], relative_paths: RelativePaths) -> Option<PathLike<'static>> {
     let joined = match relative_paths {
-        RelativePaths::StartAtWorkingDirectory => join_onto_working_directory_in_executable(path),
+        RelativePaths::StartAtWorkingDirectory => join_onto_working_directory_in_executable(path)
+            .or_else(|| bun_sys::permission::pin(path)),
         RelativePaths::StayAsWritten => None,
     };
     let on_disk = bun_standalone_graph::find_written_file(joined.as_deref().unwrap_or(path));

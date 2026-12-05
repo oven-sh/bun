@@ -45,6 +45,7 @@
 //! a pointer to it.
 
 use crate::JsCell;
+use bun_watcher::dependencies::{Notice, notify};
 use core::cell::{Cell, OnceCell};
 use core::ffi::c_void;
 use core::marker::PhantomData;
@@ -57,6 +58,8 @@ use bun_core::{EncodedSlice, String as BunString, Timespec, TimespecMockMode, WT
 use bun_event_loop::EventLoopTimer::{EventLoopTimer, Tag as TimerTag};
 use bun_io::KeepAlive;
 
+use crate::bun_cpu_profiler::CPUProfilerConfig;
+use crate::bun_heap_profiler::HeapProfilerConfig;
 use crate::virtual_machine::{self, VirtualMachine, runtime_hooks};
 use crate::{self as jsc, EncodedSliceJsc as _, JSGlobalObject, JSValue, JsError, LogJsc};
 
@@ -85,12 +88,17 @@ pub struct WebWorker {
     /// Created by `node:worker_threads`' `Worker` (as opposed to the Web `Worker`
     /// constructor): loads `node:worker_threads` before preloads and the entry point.
     is_node_worker: bool,
+    cpu_profiler: Option<CPUProfilerConfig>,
+    heap_profiler: Option<HeapProfilerConfig>,
+    node_timing: Option<virtual_machine::NodeWorkerTiming>,
     /// Borrowed from the proxy's `WorkerOptions` (alive as long as the proxy).
     argv_ptr: *const WTFStringImpl,
     argv_len: usize,
     exec_argv_ptr: *const WTFStringImpl,
     exec_argv_len: usize,
     inherit_exec_argv: bool,
+    /// The `NODE_OPTIONS` that hold here in place of the process's.
+    node_options: Option<Box<[u8]>>,
     unresolved_specifier: Box<[u8]>,
     /// The specifier is a `data:` or `blob:` URL, or a file on disk, that the build has not seen: the Worker runs it and nothing of the compiled program.
     runs_apart_from_compiled_program: bool,
@@ -105,6 +113,8 @@ pub struct WebWorker {
     requested_terminate: AtomicBool,
     /// `shutdown()` has begun.
     is_shutting_down: AtomicBool,
+    /// What `--watch` was told last.
+    is_settled: AtomicBool,
     /// The thread runs no more script and waits for nothing more: it frees what it holds,
     /// reports to the parent and returns.
     is_returning: AtomicBool,
@@ -139,6 +149,8 @@ pub struct WebWorker {
     /// parent) while its VM was live — as opposed to the thread stopping itself,
     /// or being stopped before it started. Written under the `vm_handle` lock.
     terminated_by_parent: AtomicBool,
+    /// Also once the worker is ending on its own.
+    parent_requested_stop: AtomicBool,
 }
 
 /// Copied from the parent VM on its thread at `new Worker()`; consumed by
@@ -259,8 +271,13 @@ unsafe extern "C" {
         message: BunString,
         err: JSValue,
     );
+    safe fn WebWorker__reportErrorLikeNode(global: &JSGlobalObject, error: JSValue) -> bool;
     safe fn WebWorker__postOutOfMemoryError(proxy: *mut c_void);
+    safe fn WebWorker__postHeapSizeLimitError(proxy: *mut c_void);
+    safe fn WebWorker__stackSizeInMegabytes(proxy: *mut c_void) -> f64;
+    safe fn Bun__exposeGCToWorker(global: &JSGlobalObject);
     safe fn WebWorker__postFailedToStartError(proxy: *mut c_void);
+    safe fn WebWorker__postInitFailedError(proxy: *mut c_void, reason: BunString);
     /// The address space a compiled program's thread needs for its tables, taken
     /// by the thread that starts it. False: there is none. `*pages` may be null.
     safe fn Bun__AOT__tryReservePagesForNewThread(
@@ -292,12 +309,30 @@ pub(crate) fn join_child_workers(children: Vec<*mut WebWorker>) {
     }
 }
 
+pub(crate) fn stop_and_join_child_workers(children: Vec<*mut WebWorker>) {
+    for &child in &children {
+        // SAFETY: as in `join_child_workers`.
+        WebWorker::request_termination(unsafe { &*child });
+    }
+    join_child_workers(children);
+}
+
 /// The heap of the thread that `vm` runs on is full, and the RangeError has found
 /// no place where compiled code can be handed it. A worker ends alone, as by an
 /// uncaught error: 'error' on the parent, exit code 1. The main thread goes on.
 /// Called inside an allocation: nothing here touches the JS heap or runs script.
 #[unsafe(no_mangle)]
 extern "C" fn WebWorker__endForExhaustedHeap(vm: &VirtualMachine) {
+    end_with_error(vm, WebWorker__postOutOfMemoryError);
+}
+
+/// `resourceLimits` or `--max-old-space-size`.
+#[unsafe(no_mangle)]
+extern "C" fn WebWorker__endForHeapSizeLimit(vm: &VirtualMachine) {
+    end_with_error(vm, WebWorker__postHeapSizeLimitError);
+}
+
+fn end_with_error(vm: &VirtualMachine, post_error: extern "C" fn(*mut c_void)) {
     let Some(worker) = vm.worker_ref() else {
         return;
     };
@@ -305,8 +340,39 @@ extern "C" fn WebWorker__endForExhaustedHeap(vm: &VirtualMachine) {
         return;
     }
     vm.exit_handler.exit_code.set(1);
-    WebWorker__postOutOfMemoryError(worker.messaging_proxy);
+    post_error(worker.messaging_proxy);
     worker.exit();
+}
+
+/// From the bootstrap of a node:worker_threads Worker, ahead of the load of its entry point.
+///
+/// # Safety
+/// `preloads_ptr` points at `preloads_len` strings.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn WebWorker__configureNodeEntryPoint(
+    vm: &VirtualMachine,
+    is_builtin: bool,
+    preloads_ptr: *const BunString,
+    preloads_len: usize,
+) {
+    if is_builtin {
+        vm.main_entry_point
+            .set(virtual_machine::MainEntryPoint::NodeWorker);
+    }
+    // SAFETY: fn contract.
+    let preloads = unsafe { bun_core::ffi::slice(preloads_ptr, preloads_len) };
+    vm.preload.with_mut(|list| {
+        list.extend(
+            preloads
+                .iter()
+                .map(|preload| preload.to_owned_slice().into_boxed_slice()),
+        );
+    });
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn WebWorker__parentRequestedStop(vm: &VirtualMachine) -> bool {
+    (vm.worker_ref()).is_some_and(|worker| worker.parent_requested_stop.load(Ordering::Relaxed))
 }
 
 /// The messaging proxy of the worker running on `vm`'s thread, or null on the
@@ -317,6 +383,45 @@ extern "C" fn WebWorker__getMessagingProxy(vm: &VirtualMachine) -> *mut c_void {
     vm.worker_ref()
         .map(|w| w.messaging_proxy)
         .unwrap_or(core::ptr::null_mut())
+}
+
+/// `fd` is being closed or has another owner now, so `trackUnmanagedFds` leaves it alone at the end of the thread.
+pub fn forget_unmanaged_fd(vm: &VirtualMachine, fd: i32) {
+    unsafe extern "C" {
+        fn WebWorker__forgetUnmanagedFd(proxy: *mut c_void, fd: i32);
+    }
+    if let Some(worker) = vm.worker_ref() {
+        // SAFETY: the proxy outlives the thread of its worker, which is this one.
+        unsafe { WebWorker__forgetUnmanagedFd(worker.messaging_proxy, fd) };
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn WebWorker__forEachChildMessagingProxy(
+    vm: &VirtualMachine,
+    context: *mut c_void,
+    callback: extern "C" fn(*mut c_void, *mut c_void),
+) {
+    for &child in vm.child_workers.get().iter() {
+        // SAFETY: registered children are live until this thread releases them, which `callback` does not do.
+        callback(context, unsafe { (*child).messaging_proxy });
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn WebWorker__eventLoopUtilization(
+    worker: &WebWorker,
+    idle: &mut f64,
+    active: &mut f64,
+) -> bool {
+    let timing = worker.node_timing.as_ref();
+    let Some(times) =
+        timing.and_then(|timing| timing.utilization.idle_and_active(timing.origin_timer))
+    else {
+        return false;
+    };
+    (*idle, *active) = times;
+    true
 }
 
 impl Drop for WebWorker {
@@ -370,6 +475,10 @@ impl WebWorker {
         Some(unsafe { bun_core::ffi::slice(self.exec_argv_ptr, self.exec_argv_len) })
     }
 
+    pub fn node_options(&self) -> Option<&[u8]> {
+        self.node_options.as_deref()
+    }
+
     /// Worker thread: its teardown has joined its own children, and what it had on other threads is back.
     pub(crate) fn will_wait_for_nothing_more(&self) {
         self.is_returning.store(true, Ordering::Release);
@@ -406,6 +515,7 @@ impl WebWorker {
         inherit_exec_argv: bool,
         exec_argv_ptr: *const WTFStringImpl,
         exec_argv_len: usize,
+        node_options: Option<&BunString>,
         preload_modules_ptr: *const BunString,
         preload_modules_len: usize,
     ) -> Option<bun_ptr::RefPtr<WebWorker>> {
@@ -487,6 +597,58 @@ impl WebWorker {
         // Everything the worker thread needs from this VM is copied here, on
         // its own thread; the worker never dereferences `parent`.
         let mut transform_options = (*parent.transpiler.get().options.transform_options).clone();
+        let parent_node_options = parent.worker_ref().and_then(WebWorker::node_options);
+        let own_node_options = node_options
+            .filter(|_| parent.standalone_module_graph.is_none() && bun_core::env_var::is_trusted())
+            .map(BunString::to_owned_slice)
+            .filter(|text| {
+                let of_process = || {
+                    bun_core::getenv_z(bun_core::env_var::NODE_OPTIONS.key()).unwrap_or_default()
+                };
+                text != parent_node_options.unwrap_or_else(of_process)
+            })
+            .filter(|text| {
+                let of_file = bun_dotenv::env_loader::NODE_OPTIONS_OF_DEFAULT_FILE.get();
+                of_file.filter(|it| !it.is_empty()).is_none_or(|of_file| {
+                    // As `process.env` decodes it.
+                    let of_file = BunString::clone_utf8(of_file).to_owned_slice();
+                    !bun_core::strings::contains(text, &of_file)
+                })
+            })
+            .map(Vec::into_boxed_slice);
+        if is_node_worker && (own_node_options.is_some() || !inherit_exec_argv) {
+            let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+            // SAFETY: caller passed valid (ptr,len) borrowed from C++ WorkerOptions.
+            let exec_argv = unsafe { bun_core::ffi::slice(exec_argv_ptr, exec_argv_len) };
+            // SAFETY: the hook only reads the strings, which the caller keeps alive.
+            let refusal = unsafe {
+                (hooks.check_node_worker_options)(own_node_options.as_deref(), exec_argv)
+            };
+            if let Some(message) = refusal {
+                *error_message = BunString::clone_utf8(&message);
+                *error_is_invalid_exec_argv = true;
+                return None;
+            }
+        }
+        let node_options = own_node_options.or_else(|| parent_node_options.map(Box::from));
+        let (mut cpu_profiler, mut heap_profiler) = (None, None);
+        if inherit_exec_argv && is_node_worker {
+            // Under the name that the parent was given, one profile would overwrite the other.
+            let parent_cpu_profiler = parent.cpu_profiler_config.take();
+            cpu_profiler = parent_cpu_profiler.clone().map(|config| CPUProfilerConfig {
+                name: Box::default(),
+                ..config
+            });
+            parent.cpu_profiler_config.set(parent_cpu_profiler);
+            let parent_heap_profiler = parent.heap_profiler_config.take();
+            heap_profiler = (parent_heap_profiler.clone())
+                .filter(|config| config.sampling_interval.is_some())
+                .map(|config| HeapProfilerConfig {
+                    name: Box::default(),
+                    ..config
+                });
+            parent.heap_profiler_config.set(parent_heap_profiler);
+        }
         if !inherit_exec_argv {
             let hooks = runtime_hooks().expect("RuntimeHooks not installed");
             // SAFETY: caller passed valid (ptr,len) borrowed from C++ WorkerOptions;
@@ -512,6 +674,9 @@ impl WebWorker {
                 transform_options.allow_addons = Some(parent_allows_addons && flags.allow_addons);
                 let parent_allows_ffi_cc = transform_options.allow_ffi_cc.unwrap_or(true);
                 transform_options.allow_ffi_cc = Some(parent_allows_ffi_cc && flags.allow_ffi_cc);
+                // As in Node, an `execArgv` stands in for the parent's flag: one without it turns the switch off.
+                transform_options.enable_source_maps = flags.enable_source_maps;
+                (cpu_profiler, heap_profiler) = (flags.cpu_profiler, flags.heap_profiler);
             }
         }
         // The worker's `process.env` starts as a copy of the parent's now (as in
@@ -550,11 +715,19 @@ impl WebWorker {
             mini,
             eval_mode,
             is_node_worker,
+            cpu_profiler,
+            heap_profiler,
+            node_timing: is_node_worker.then(|| virtual_machine::NodeWorkerTiming {
+                origin_timer: parent.origin_timer,
+                origin_timestamp: parent.origin_timestamp,
+                utilization: Default::default(),
+            }),
             argv_ptr,
             argv_len,
             exec_argv_ptr,
             exec_argv_len,
             inherit_exec_argv,
+            node_options,
             unresolved_specifier: spec_slice.slice().to_vec().into_boxed_slice(),
             runs_apart_from_compiled_program,
             preloads,
@@ -566,6 +739,7 @@ impl WebWorker {
             ref_count: bun_ptr::ThreadSafeRefCount::init(),
             requested_terminate: AtomicBool::new(false),
             is_shutting_down: AtomicBool::new(false),
+            is_settled: AtomicBool::new(true),
             is_returning: AtomicBool::new(false),
             vm_handle: bun_threading::Guarded::new(None),
             vm: Cell::new(core::ptr::null_mut()),
@@ -577,6 +751,7 @@ impl WebWorker {
             status: Cell::new(Status::Start),
             exit_called: AtomicBool::new(false),
             terminated_by_parent: AtomicBool::new(false),
+            parent_requested_stop: AtomicBool::new(false),
         });
         let worker_ref = bun_ptr::ParentRef::from(worker.as_non_null());
 
@@ -626,17 +801,32 @@ impl WebWorker {
         Some(worker)
     }
 
+    fn tell_watcher(&self, notice: Notice) {
+        let settles = matches!(notice, Notice::Settled);
+        let was_settled = self.is_settled.swap(settles, Ordering::Relaxed);
+        if !settles {
+            notify(notice);
+        }
+        if !was_settled {
+            notify(Notice::Settled);
+        }
+    }
+
     /// Spawn the thread and hand it `thread_start`, which stays where it is unless that succeeds. Parent thread.
     /// A worker that `can_wait` for the room of workers that are ending does not take the last of the room.
     fn try_start(&self, can_wait: bool) -> StartOutcome {
         let Some(table_pages) = ReservedPages::try_new(can_wait) else {
             return StartOutcome::NoRoom;
         };
+        self.tell_watcher(Notice::Starting);
         let needs_room = !table_pages.0.is_null();
         let start = bun_core::heap::into_raw(self.thread_start.take().expect("not started"));
         let owned = OwnedByThread { start, table_pages };
+        let stack_size = (bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize).max(
+            (WebWorker__stackSizeInMegabytes(self.messaging_proxy) * 1024.0 * 1024.0) as usize,
+        );
         let spawn = std::thread::Builder::new()
-            .stack_size(bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize)
+            .stack_size(stack_size)
             .spawn(move || {
                 let owned = owned;
                 // SAFETY: the box given up above; the parent takes it back only if no thread runs.
@@ -842,6 +1032,7 @@ impl WebWorker {
         // that breaks out of its loop because it saw the flag then blocks in
         // shutdown() (unpublish) until `terminated_by_parent` and the stop are
         // set here, instead of racing past with neither.
+        this.parent_requested_stop.store(true, Ordering::Relaxed);
         let handle = this.vm_handle.lock();
         if this.set_requested_terminate() {
             return;
@@ -863,11 +1054,25 @@ impl WebWorker {
         }
     }
 
+    /// Parent thread.
+    #[unsafe(export_name = "WebWorker__hasRef")]
+    extern "C" fn has_ref(this: &WebWorker) -> bool {
+        this.parent_poll_ref.is_active()
+    }
+
+    #[unsafe(export_name = "WebWorker__requestInterrupt")]
+    extern "C" fn request_interrupt(this: &WebWorker) {
+        if let Some(handle) = &*this.vm_handle.lock() {
+            handle.request_interrupt();
+        }
+    }
+
     /// The parent is releasing this thread: drop the keep-alive on the parent's
     /// loop and forget it as a child. Parent thread.
     #[unsafe(export_name = "WebWorker__releaseParentPollRef")]
     pub(crate) extern "C" fn release_parent_poll_ref(this: &WebWorker) {
         this.parent_poll_ref.unref(bun_io::js_vm_ctx());
+        this.tell_watcher(Notice::Settled);
         // SAFETY: parent thread; `parent` outlives its children (it joins them).
         let children = unsafe { (*this.parent).child_workers.get_mut() };
         if let Some(i) = children.iter().position(|&c| core::ptr::eq(c, this)) {
@@ -893,6 +1098,10 @@ impl WebWorker {
     /// The C++ `WorkerMessagingProxy`, handed to `Zig__GlobalObject__create` so
     /// the worker's global is born knowing its options (env, argv, workerData).
     #[inline]
+    pub(crate) fn node_timing(&self) -> Option<virtual_machine::NodeWorkerTiming> {
+        self.node_timing.clone()
+    }
+
     pub(crate) fn messaging_proxy(&self) -> *mut c_void {
         self.messaging_proxy
     }
@@ -942,6 +1151,15 @@ impl WebWorker {
         let dot_slash = OnceCell::new();
 
         if !self.has_requested_terminate() {
+            if let Err(errno) = bun_uws::Loop::try_get() {
+                self.exit_called.store(true, Ordering::Relaxed);
+                WebWorker__postInitFailedError(
+                    self.messaging_proxy,
+                    BunString::static_(<&'static str>::from(errno)),
+                );
+                self.shutdown();
+                return 1;
+            }
             let options = virtual_machine::Options {
                 args: transform_options,
                 env_loader: Some(NonNull::from(&mut env_loader)),
@@ -959,6 +1177,13 @@ impl WebWorker {
             };
             // Never released: `shutdown()` destroys the `JSC::VM`, and the lock with it.
             JSC__VM__getAPILock(vm.global().vm());
+            Bun__exposeGCToWorker(vm.global());
+            if let Some(config) = &self.cpu_profiler {
+                vm.start_cpu_profiler(config.clone());
+            }
+            if let Some(config) = &self.heap_profiler {
+                vm.start_heap_profiler(config.clone());
+            }
             self.spin(&dot_slash);
         }
         self.shutdown()
@@ -1020,6 +1245,11 @@ impl WebWorker {
             return Ok(vm);
         }
 
+        if (self.node_options().is_some() || self.exec_argv().is_some())
+            && crate::virtual_machine::standalone_module_graph().is_none()
+        {
+            (hooks.gate_builtins_of_worker)(vm);
+        }
         vm.load_extra_env();
         Ok(vm)
     }
@@ -1101,6 +1331,7 @@ impl WebWorker {
                 WebWorker__entrySettled(global);
                 return;
             }
+            crate::debugger::worker_will_load_entry_point(vm, self.execution_context_id, path);
         }
 
         // `path` borrows the resolver's process-lifetime string store, the
@@ -1142,10 +1373,8 @@ impl WebWorker {
                 return EntryOutcome::Continue;
             }
             entry_rejection_seen = true;
-            // As in run_command: only an ESM entry reports the origin "unhandledRejection".
-            let is_rejection = !vm.entry_point_is_commonjs();
             let handled =
-                vm.uncaught_exception(vm.global(), promise.result(vm.jsc_vm()), is_rejection);
+                vm.uncaught_exception_of_entry_point(vm.global(), promise.result(vm.jsc_vm()));
             if handled && !self.has_requested_terminate() {
                 EntryOutcome::Continue
             } else {
@@ -1182,6 +1411,9 @@ impl WebWorker {
         vm.tick();
         let mut stopped_by_entry = matches!(observe_entry(vm), EntryOutcome::Stop);
 
+        if !stopped_by_entry && vm.is_event_loop_alive() {
+            self.tell_watcher(Notice::Settled);
+        }
         while !stopped_by_entry && vm.is_event_loop_alive() {
             vm.tick();
             if self.has_requested_terminate() {
@@ -1236,6 +1468,7 @@ impl WebWorker {
     fn shutdown(&self) -> i32 {
         jsc::mark_binding();
         self.is_shutting_down.store(true, Ordering::Release);
+        self.tell_watcher(Notice::Ending);
         self.set_status(Status::Terminated);
         bun_analytics::features::workers_terminated.fetch_add(1, Ordering::Relaxed);
         log!("[{}] shutdown", self.execution_context_id);
@@ -1333,46 +1566,13 @@ impl WebWorker {
     }
 }
 
-fn on_unhandled_rejection(
-    vm: &VirtualMachine,
-    _: &JSGlobalObject,
-    error_instance_or_exception: JSValue,
-) {
-    // Prevent recursion
-    vm.on_unhandled_rejection
-        .set(VirtualMachine::on_quiet_unhandled_rejection_handler);
-
-    // The stop was already requested (terminate(), or the worker's own exit):
-    // whatever rejects or throws from here on is a consequence of stopping —
-    // a cancelled lookup, an aborted request — and is not the worker's error
-    // to report. Node: terminate() wins; no 'error' event.
-    if !vm.script_allowed() {
-        return;
-    }
-
-    // The realm that raised the error may be a node:vm context.
-    let global_object = vm.global();
-
-    let mut error_instance = error_instance_or_exception
-        .to_error()
-        .unwrap_or(error_instance_or_exception);
-
-    // A parse failure rejects with a BuildMessage, which doesn't survive structured
-    // clone. Node reports a SyntaxError; build a real one from the formatted parse
-    // error so the subtype reaches the parent intact.
-    if let Some(syntax_error) = error_instance
-        .as_class_ref::<crate::BuildMessage>()
-        .map(|bm| EncodedSlice::utf8(&bm.msg.data.text).to_syntax_error_instance(global_object))
-    {
-        error_instance = syntax_error;
-    }
-
+/// False if the worker was terminated meanwhile.
+fn dispatch_error(
+    worker: &WebWorker,
+    global_object: &JSGlobalObject,
+    mut error_instance: JSValue,
+) -> bool {
     let mut array: Vec<u8> = Vec::new();
-
-    // `worker_ref()` is the safe BACKREF accessor — `vm.worker` points at the
-    // heap `WebWorker` owned by C++ that outlives `vm`. `&WebWorker` (not
-    // `&mut`) — see worker-thread `&self` note.
-    let worker = vm.worker_ref().expect("Assertion failure: no worker");
 
     let format_result = jsc::console_object::format2(
         jsc::console_object::MessageLevel::Debug,
@@ -1392,7 +1592,7 @@ fn on_unhandled_rejection(
     }
     // Formatting ran script; if this worker was terminated meanwhile there is no error to dispatch.
     if error_instance.is_termination_exception() {
-        return;
+        return false;
     }
     jsc::mark_binding();
     // We RETURN through
@@ -1417,6 +1617,57 @@ fn on_unhandled_rejection(
     .is_err()
     {
         let _ = global_object.try_take_exception();
+    }
+    true
+}
+
+fn on_unhandled_rejection(
+    vm: &VirtualMachine,
+    _: &JSGlobalObject,
+    error_instance_or_exception: JSValue,
+) {
+    // Prevent recursion
+    vm.on_unhandled_rejection
+        .set(VirtualMachine::on_quiet_unhandled_rejection_handler);
+
+    // The stop was already requested (terminate(), or the worker's own exit):
+    // whatever rejects or throws from here on is a consequence of stopping —
+    // a cancelled lookup, an aborted request — and is not the worker's error
+    // to report. Node: terminate() wins; no 'error' event.
+    if !vm.script_allowed() {
+        return;
+    }
+
+    if vm.exit_handler.exit_code.get() == 0 {
+        vm.exit_handler.exit_code.set(1);
+    }
+
+    // The realm that raised the error may be a node:vm context.
+    let global_object = vm.global();
+
+    let mut error_instance = error_instance_or_exception
+        .to_error()
+        .unwrap_or(error_instance_or_exception);
+
+    // A parse failure rejects with a BuildMessage, which doesn't survive structured
+    // clone. Node reports a SyntaxError; build a real one from the formatted parse
+    // error so the subtype reaches the parent intact.
+    if let Some(syntax_error) = error_instance
+        .as_class_ref::<crate::BuildMessage>()
+        .map(|bm| EncodedSlice::utf8(&bm.msg.data.text).to_syntax_error_instance(global_object))
+    {
+        error_instance = syntax_error;
+    }
+
+    // `worker_ref()` is the safe BACKREF accessor — `vm.worker` points at the
+    // heap `WebWorker` owned by C++ that outlives `vm`. `&WebWorker` (not
+    // `&mut`) — see worker-thread `&self` note.
+    let worker = vm.worker_ref().expect("Assertion failure: no worker");
+
+    if !WebWorker__reportErrorLikeNode(global_object, error_instance)
+        && !dispatch_error(worker, global_object, error_instance)
+    {
+        return;
     }
     // node runs the worker's process 'exit' handlers on an uncaught exception (code 1;
     // they may change process.exitCode). Run them before arming termination — a pending
@@ -1477,6 +1728,13 @@ fn resolve_entry_point_specifier<'s>(
             Some(entry) => crate::compiled_program::module_key(entry),
             None => str,
         });
+    }
+
+    // The disk does not have it. The Worker mounts what `--vfs-load` names before it imports the file.
+    if bun_resolve_builtins::Gate::Vfs.is_open()
+        && bun_paths::ancestors(str).any(crate::resolver_jsc::is_vfs_root)
+    {
+        return Ok(str);
     }
 
     // A program compiled ahead of time whose build ran below the embedded root: a relative specifier names what lay in

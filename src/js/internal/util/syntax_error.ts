@@ -1,0 +1,89 @@
+const syntaxErrorMessages: [v8: string, jsc: RegExp][] = [
+  ["Cannot use import statement outside a module", /^.*import call expects .*$/s],
+  ["Unexpected token 'export'", /^.*export declarations? .*$/is],
+  ["Missing initializer in const declaration", /^.*const declared variable .* must have an initializer.*$/s],
+  ["Unexpected end of input", /^Unexpected end of script.*$/s],
+  ["Unexpected identifier $1", /^Unexpected identifier ('.+?')(?:\. .*)?$/s],
+  ["Unexpected identifier '$1'", /^Unexpected private name (\S+?)(?:\. .*)?$/s],
+  ["Unexpected token $1", /^Unexpected (?:token|keyword) ('.+?')(?:\. .*)?$/s],
+  ["Unexpected number", /^Unexpected number '.*$/s],
+  ["Unexpected string", /^Unexpected string literal .*$/s],
+  ["Unexpected strict mode reserved word", /^Unexpected use of reserved word '.+?' in strict mode.*$/s],
+  ["Unexpected reserved word", /^Unexpected use of reserved word .*$/s],
+  [
+    "Invalid or unexpected token",
+    /^(?:Unexpected EOF|Invalid character|Unrecognized token|No identifiers allowed directly after numeric).*$/s,
+  ],
+  ["Invalid regular expression: missing /", /^Unterminated regular expression literal .*$/s],
+  ["Illegal return statement", /^Return statements are only valid inside functions.*$/s],
+  ["Illegal break statement", /^'break' is only valid inside .*$/s],
+  ["Illegal continue statement: no surrounding iteration statement", /^'continue' is only valid inside .*$/s],
+  ["Undefined label $1", /^Cannot use the undeclared label ('.+').*$/s],
+  [
+    "Identifier $1 has already been declared",
+    /^(?:Cannot declare .* (?:twice|that shadows .* variable)|Can't create duplicate variable.*?):? ('.+?').*$/s,
+  ],
+  [
+    "Duplicate parameter name not allowed in this context",
+    /^Cannot declare a parameter named .* already been declared.*$/s,
+  ],
+  [
+    "Unexpected eval or arguments in strict mode",
+    /^Cannot (?:modify|declare|name) .*'(?:eval|arguments)' in strict mode.*$/s,
+  ],
+  ["Delete of an unqualified identifier in strict mode.", /^Cannot delete unqualified property .*$/s],
+  ["Strict mode code may not include a with statement", /^'with' statements are not valid in strict mode.*$/s],
+  ["Octal literals are not allowed in strict mode.", /^Decimal integer literals with a leading zero .*$/s],
+  [
+    "In strict mode code, functions can only be declared at top level or inside a block.",
+    /^Function declarations are only allowed inside blocks? .* in strict mode.*$/s,
+  ],
+  [
+    "Invalid left-hand side expression in prefix operation",
+    /^(?:The prefix-(?:in|de)crement|Prefix (?:\+\+|--)) operator .*$/s,
+  ],
+  ["Invalid left-hand side expression in postfix operation", /^Postfix (?:\+\+|--) operator applied to value .*$/s],
+  ["Invalid left-hand side in assignment", /^Left (?:hand )?side of (?:assignment|operator '.+?') .*$/s],
+];
+
+/** Words a syntax error of JSC the way V8 does. */
+function rewordSyntaxError(error: Error) {
+  const { message, stack } = error;
+  if (typeof message !== "string") return;
+  for (let i = 0; i < syntaxErrorMessages.length; i++) {
+    const { 0: v8, 1: jsc } = syntaxErrorMessages[i];
+    if (!jsc.test(message)) continue;
+    const reworded = message.replace(jsc, v8);
+    error.message = reworded;
+    error.stack = stack?.replaceAll(`SyntaxError: ${message}`, () => `SyntaxError: ${reworded}`);
+    return;
+  }
+}
+
+function declares(source: string, name: string, compile: (source: string) => unknown) {
+  if (!source.includes(name)) return false;
+  try {
+    compile(`${source}\n;let ${name}`);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/** For a script that runs in the global scope. Node.js has none of these globals, so the names are the script's to declare. */
+function compileAroundGlobalsOfBun<Script>(source: string, name: string, compile: (source: string) => Script) {
+  const script = compile(source);
+  for (const global of ["onmessage", "onerror"]) {
+    if (declares(source, global, compile)) delete globalThis[global];
+  }
+  if (!declares(source, "Bun", compile)) return script;
+  // Built-in modules read the global `Bun`. A `var` of the name stores to the parameter of a catch clause; a function can't.
+  const evaluate = `eval(${JSON.stringify(`${source}\n//# sourceURL=${name.replaceAll(" ", "%20")}`)})`;
+  return compile(
+    new RegExp("\\bfunction[\\s*]+Bun\\b").test(source)
+      ? `(() => ${evaluate})()`
+      : `try { throw undefined; } catch (Bun) { ${evaluate}; }`,
+  );
+}
+
+export default { compileAroundGlobalsOfBun, rewordSyntaxError };

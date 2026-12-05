@@ -1,8 +1,16 @@
 // Hardcoded module "node:v8"
 
 // This is a stub! None of this is actually implemented yet.
-const { hideFromStack, throwNotImplemented } = require("internal/shared");
-const { validateString, validateOneOf } = require("internal/validators");
+const { cpuProfiler, hideFromStack, throwNotImplemented, kEmptyObject } = require("internal/shared");
+const {
+  getValidatedFsPath,
+  validateBoolean,
+  validateFunction,
+  validateNumber,
+  validateObject,
+  validateOneOf,
+  validateString,
+} = require("internal/validators");
 const { isDataView, isAnyArrayBuffer } = require("node:util/types");
 const jsc: typeof import("bun:jsc") = require("bun:jsc");
 interface GCEvent {
@@ -21,20 +29,36 @@ const {
   startGCProfiler,
   stopGCProfiler,
   discardGCProfiler,
+  queryObjects: objectsInheritingFrom,
+  heapSnapshotFilename,
 }: {
   isStringOneByteRepresentation(content: string): boolean;
   /** The session's id. */
   startGCProfiler(): number;
   stopGCProfiler(session: number): GCEvent[];
   discardGCProfiler(session: number): void;
+  queryObjects(prototype: unknown): object[];
+  heapSnapshotFilename(): string;
 } = $cpp("NodeV8.cpp", "Bun::createNodeV8Binding");
 
 const setNewContextsHaveGC = $newCppFunction("NodeVM.cpp", "jsFunctionSetNewContextsHaveGC", 1);
 
+const writeHeapSnapshotsNearHeapLimit = $newCppFunction("NodeV8.cpp", "jsFunctionSetHeapSnapshotNearHeapLimit", 2);
+const writeHeapProfilesNearHeapLimit = $newCppFunction("NodeV8.cpp", "jsFunctionSetHeapProfileNearHeapLimit", 2);
+const generateHeapSnapshotWithNumericValues = $newCppFunction(
+  "NodeV8.cpp",
+  "jsFunctionGenerateHeapSnapshotWithNumericValues",
+  0,
+);
+/** Under --max-old-space-size or resourceLimits, `old` and `young` are what counts toward the limit. Else `limit` and `young` are 0. */
+const getHeapSizes: () => Record<
+  "limit" | "old" | "oldCapacity" | "young" | "capacity" | "external" | "contexts",
+  number
+> = $newCppFunction("NodeV8.cpp", "jsFunctionGetHeapSizes", 0);
+
 const DateNow = Date.now;
 const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const Uint8ArrayCtor = Uint8Array;
-const BufferAllocUnsafe = Buffer.allocUnsafe;
 const TypedArrayProto = Object.getPrototypeOf(Uint8ArrayCtor.prototype);
 type ViewGetter<T> = (this: ArrayBufferView) => T;
 const TypedArrayPrototypeGetBuffer: ViewGetter<ArrayBufferLike> = ObjectGetOwnPropertyDescriptor(
@@ -49,8 +73,6 @@ const TypedArrayPrototypeGetByteLength: ViewGetter<number> = ObjectGetOwnPropert
   TypedArrayProto,
   "byteLength",
 )!.get!;
-const TypedArrayPrototypeSet: (this: Uint8Array, array: ArrayLike<number>, offset?: number) => void =
-  TypedArrayProto.set;
 const DataViewPrototypeGetBuffer: ViewGetter<ArrayBufferLike> = ObjectGetOwnPropertyDescriptor(
   DataView.prototype,
   "buffer",
@@ -69,18 +91,15 @@ function notimpl(message) {
   throwNotImplemented("node:v8 " + message);
 }
 
-class Deserializer {
-  constructor() {
-    notimpl("Deserializer");
-  }
-}
-class Serializer {
-  constructor() {
-    notimpl("Serializer");
-  }
-}
-class DefaultDeserializer extends Deserializer {}
-class DefaultSerializer extends Serializer {}
+const {
+  DefaultDeserializer,
+  DefaultSerializer,
+  Deserializer,
+  Serializer,
+  deserialize: deserializeV8,
+  serialize,
+} = require("internal/v8/serdes");
+
 // JSC manages one undivided heap, so a record carries a single space instead
 // of V8's thirteen, and counters JSC does not track are reported as 0 rather
 // than invented.
@@ -177,21 +196,22 @@ function cachedDataVersionTag() {
   versionTag ??= Bun.hash.crc32(`bun ${Bun.version}-${Bun.revision}${versionTagFlags}`);
   return versionTag;
 }
-var HeapSnapshotReadable_: (new () => $Node.Readable) | undefined;
-function getHeapSnapshot() {
+var HeapSnapshotReadable_: (new (snapshot: string) => $Node.Readable) | undefined;
+function getHeapSnapshot(options?) {
+  const generate = heapSnapshotGenerator(options);
   if (!HeapSnapshotReadable_) {
     const Readable = require("node:stream").Readable;
     class HeapSnapshotReadable extends Readable {
-      constructor() {
+      constructor(snapshot: string) {
         super();
-        this.push(Bun.generateHeapSnapshot("v8"));
+        this.push(snapshot);
         this.push(null);
       }
     }
     HeapSnapshotReadable_ = HeapSnapshotReadable;
   }
 
-  return new HeapSnapshotReadable_();
+  return new HeapSnapshotReadable_(generate());
 }
 
 let totalmem_ = -1;
@@ -204,8 +224,9 @@ function totalmem() {
 }
 
 function getHeapStatistics() {
-  const stats = jsc.heapStats();
+  const sizes = getHeapSizes();
   const memory = jsc.memoryUsage();
+  const used = sizes.old + sizes.young;
 
   // These numbers need to be plausible, even if incorrect
   // From npm's codebase:
@@ -213,25 +234,25 @@ function getHeapStatistics() {
   // > static #heapLimit = Math.floor(getHeapStatistics().heap_size_limit)
   //
   return {
-    total_heap_size: stats.heapSize,
-    total_heap_size_executable: stats.heapSize >> 1,
+    total_heap_size: used,
+    total_heap_size_executable: used >> 1,
     total_physical_size: memory.peak,
-    total_available_size: totalmem() - stats.heapSize,
-    used_heap_size: stats.heapSize,
-    total_allocated_bytes: stats.heapCapacity,
-    heap_size_limit: Math.min(memory.peak * 10, totalmem()),
-    malloced_memory: stats.heapSize,
+    total_available_size: Math.max((sizes.limit || totalmem()) - used, 0),
+    used_heap_size: used,
+    total_allocated_bytes: sizes.capacity,
+    heap_size_limit: sizes.limit || Math.min(memory.peak * 10, totalmem()),
+    malloced_memory: used,
     peak_malloced_memory: memory.peak,
 
     // -- Copied from Node:
     does_zap_garbage: 0,
-    number_of_native_contexts: stats.globalObjectCount,
+    number_of_native_contexts: sizes.contexts,
     number_of_detached_contexts: 0,
     total_global_handles_size: 8192,
     used_global_handles_size: 2208,
     // ---- End of copied from Node
 
-    external_memory: stats.extraMemorySize,
+    external_memory: sizes.external,
   };
 }
 // V8 divides its heap into fixed spaces; JSC manages one undivided heap, so
@@ -253,13 +274,14 @@ const kHeapSpaces = [
   "trusted_large_object_space",
 ];
 function getHeapSpaceStatistics() {
-  const stats = jsc.heapStats();
+  const sizes = getHeapSizes();
   const spaces = [];
   for (let i = 0; i < kHeapSpaces.length; i++) {
     const space_name = kHeapSpaces[i];
     const isHeap = space_name === "old_space";
-    const used = isHeap ? stats.heapSize : 0;
-    const size = isHeap ? stats.heapCapacity : 0;
+    const young = space_name === "new_space" ? sizes.young : 0;
+    const used = isHeap ? sizes.old : young;
+    const size = isHeap ? sizes.oldCapacity : young;
     $arrayPush(spaces, {
       space_name,
       space_size: size,
@@ -307,9 +329,8 @@ function getCppHeapStatistics(type = "detailed") {
     detail_level: type,
   };
 }
-// Buffer-bearing payloads are framed as MAGIC + version + SSV([value, buffers]) so deserialize
-// can restore Buffer prototypes (see internal/serialization_buffers). Leading 0xFF cannot collide
-// with bare SSV output; Buffer-free payloads stay bare SSV so older readers keep working.
+// Earlier versions of serialize() wrote the format of bun:jsc, which never starts with 0xFF, and
+// MAGIC + version + that format of [value, buffers] where there were Buffers.
 const kBufferEnvelopeMagic = [0xff, 0x42, 0x55, 0x4e, 0x01]; // 0xFF "BUN" v1
 
 function hasBufferEnvelopeMagic(view: Uint8Array) {
@@ -341,91 +362,132 @@ function deserialize(value) {
   } else if (isAnyArrayBuffer(value)) {
     view = new Uint8ArrayCtor(value);
   } else {
-    // Let jsc.deserialize validate and reject non-buffer input itself.
-    return jsc.deserialize(value);
+    return deserializeV8(value);
   }
   if (hasBufferEnvelopeMagic(view)) {
     const envelope = jsc.deserialize(Uint8ArrayPrototypeSubarray.$call(view, kBufferEnvelopeMagic.length));
     return require("internal/serialization_buffers").restoreBuffers(envelope);
   }
+  if (view[0] === 0xff) return deserializeV8(view);
   return jsc.deserialize(value as ArrayBuffer);
 }
 function takeCoverage() {
-  notimpl("takeCoverage");
+  require("internal/shared").v8Coverage.take?.();
 }
 function stopCoverage() {
-  notimpl("stopCoverage");
-}
-function serialize(arg1) {
-  const tagged = require("internal/serialization_buffers").tagBuffers(arg1);
-  if (tagged === null) {
-    return jsc.serialize(arg1, { binaryType: "nodebuffer" });
-  }
-  const payload = jsc.serialize(tagged, { binaryType: "nodebuffer" });
-  const framed = BufferAllocUnsafe(kBufferEnvelopeMagic.length + TypedArrayPrototypeGetByteLength.$call(payload));
-  for (let i = 0; i < kBufferEnvelopeMagic.length; i++) framed[i] = kBufferEnvelopeMagic[i];
-  TypedArrayPrototypeSet.$call(framed, payload, kBufferEnvelopeMagic.length);
-  return framed;
+  require("internal/shared").v8Coverage.stop?.();
 }
 
-function getDefaultHeapSnapshotPath() {
-  const date = new Date();
-
-  const worker_threads = require("node:worker_threads");
-  const thread_id = worker_threads.threadId;
-
-  const yyyy = date.getFullYear();
-  const mm = date.getMonth().toString().padStart(2, "0");
-  const dd = date.getDate().toString().padStart(2, "0");
-  const hh = date.getHours().toString().padStart(2, "0");
-  const MM = date.getMinutes().toString().padStart(2, "0");
-  const ss = date.getSeconds().toString().padStart(2, "0");
-
-  // 'Heap-${yyyymmdd}-${hhmmss}-${pid}-${thread_id}.heapsnapshot'
-  return `Heap-${yyyy}${mm}${dd}-${hh}${MM}${ss}-${process.pid}-${thread_id}.heapsnapshot`;
+// The options choose among details that only V8 writes.
+function heapSnapshotGenerator(options = kEmptyObject): () => string {
+  validateObject(options, "options");
+  const { exposeInternals = false, exposeNumericValues = false } = options;
+  validateBoolean(exposeInternals, "options.exposeInternals");
+  validateBoolean(exposeNumericValues, "options.exposeNumericValues");
+  return exposeNumericValues ? generateHeapSnapshotWithNumericValues : () => Bun.generateHeapSnapshot("v8");
 }
 
-function writeHeapSnapshot(path, _options) {
-  if (path !== undefined) {
-    if (typeof path !== "string") {
-      throw $ERR_INVALID_ARG_TYPE("path", "string", path);
-    }
+function writeHeapSnapshot(path?, options?) {
+  if (path !== undefined) path = getValidatedFsPath(path, "path");
+  else if (!IS_COMPILED_AHEAD_OF_TIME) require("internal/process/permission").check("fs.write", process.cwd());
+  const generate = heapSnapshotGenerator(options);
+  path ??= heapSnapshotFilename();
 
-    if (!path) {
-      throw $ERR_INVALID_ARG_VALUE("path", path, "must be a non-empty string");
-    }
-  } else {
-    path = getDefaultHeapSnapshotPath();
-  }
-
-  require("node:fs").writeFileSync(path, Bun.generateHeapSnapshot("v8"), "utf-8");
+  require("node:fs").writeFileSync(path, generate(), "utf-8");
 
   return path;
 }
-function setHeapSnapshotNearHeapLimit() {
-  notimpl("setHeapSnapshotNearHeapLimit");
+function checkDiagnosticDirectory() {
+  if (IS_COMPILED_AHEAD_OF_TIME) return;
+  const directory = require("internal/options").getOptionValue("--diagnostic-dir") || process.cwd();
+  require("internal/process/permission").check("fs.write", directory);
+  return directory;
 }
+function setHeapSnapshotNearHeapLimit(limit) {
+  require("internal/validators").validateUint32(limit, "limit", true);
+  writeHeapSnapshotsNearHeapLimit(limit, checkDiagnosticDirectory());
+}
+function setHeapProfileNearHeapLimit(limit) {
+  require("internal/validators").validateUint32(limit, "limit", true);
+  writeHeapProfilesNearHeapLimit(limit, checkDiagnosticDirectory());
+}
+
+const startCPUProfiler = $newCppFunction("JSInspectorProfiler.cpp", "jsFunction_startCPUProfiler", 0);
+const stopCPUProfiler = $newCppFunction("JSInspectorProfiler.cpp", "jsFunction_stopCPUProfiler", 0);
+const setCPUSamplingInterval = $newCppFunction("JSInspectorProfiler.cpp", "jsFunction_setCPUSamplingInterval", 1);
+const isCPUProfilerRunning = $newCppFunction("JSInspectorProfiler.cpp", "jsFunction_isCPUProfilerRunning", 0);
+
+class SyncProfileHandle {
+  #stop: (() => string) | undefined;
+
+  constructor(stop: () => string) {
+    this.#stop = stop;
+  }
+
+  stop() {
+    const stop = this.#stop;
+    this.#stop = undefined;
+    return stop?.();
+  }
+
+  [Symbol.dispose]() {
+    this.stop();
+  }
+}
+class SyncCPUProfileHandle extends SyncProfileHandle {}
+class SyncHeapProfileHandle extends SyncProfileHandle {}
+
+function startCpuProfile(options = kEmptyObject) {
+  validateObject(options, "options");
+  const { sampleInterval, maxBufferSize } = options;
+  if (sampleInterval !== undefined) validateNumber(sampleInterval, "options.sampleInterval", 0, 0x7fffffff / 1000);
+  if (maxBufferSize !== undefined) validateNumber(maxBufferSize, "options.maxBufferSize", 1, 0xffffffff);
+  // JSC has one sampling profiler for each VM.
+  if (isCPUProfilerRunning()) throw $ERR_CPU_PROFILE_TOO_MANY("There are too many CPU profiles");
+  setCPUSamplingInterval(sampleInterval ? Math.max(Math.floor(sampleInterval * 1000), 1) : 1000);
+  startCPUProfiler();
+  cpuProfiler.isOfV8 = true;
+  return new SyncCPUProfileHandle(() => {
+    cpuProfiler.isOfV8 = false;
+    return stopCPUProfiler();
+  });
+}
+
+function startHeapProfile(options?) {
+  const { startSampling, stopSampling, normalizeHeapProfileOptions } = require("internal/v8/heap_profile");
+  const { sampleInterval, stackDepth } = normalizeHeapProfileOptions(options);
+  if (!startSampling(sampleInterval, stackDepth)) {
+    throw $ERR_HEAP_PROFILE_HAVE_BEEN_STARTED("Heap profile has been started");
+  }
+  return new SyncHeapProfileHandle(stopSampling);
+}
+
+let didWarnOfQueryObjects = false;
+function queryObjects(ctor, options = kEmptyObject) {
+  validateFunction(ctor, "constructor");
+  validateObject(options, "options");
+  const format = options.format || "count";
+  if (format !== "count" && format !== "summary") {
+    throw $ERR_INVALID_ARG_VALUE("options.format", format);
+  }
+  if (!didWarnOfQueryObjects) {
+    didWarnOfQueryObjects = true;
+    process.emitWarning(
+      "v8.queryObjects() is an experimental feature and might change at any time",
+      "ExperimentalWarning",
+    );
+  }
+  const objects = objectsInheritingFrom(ctor.prototype);
+  if (format === "count") return objects.length;
+  const { inspect } = require("node:util");
+  return objects.map(object => inspect(object, { depth: 0 }));
+}
+
 function throwNotBuildingSnapshot() {
   throw $ERR_NOT_BUILDING_SNAPSHOT("Operation cannot be invoked when not building startup snapshot");
 }
 
-const promiseHooks = {
-    createHook: () => {
-      notimpl("createHook");
-    },
-    onInit: () => {
-      notimpl("onInit");
-    },
-    onBefore: () => {
-      notimpl("onBefore");
-    },
-    onAfter: () => {
-      notimpl("onAfter");
-    },
-    onSettled: () => {
-      notimpl("onSettled");
-    },
-  },
+const promiseHooks = require("internal/promise_hooks"),
   startupSnapshot = {
     addDeserializeCallback: throwNotBuildingSnapshot,
     addSerializeCallback: throwNotBuildingSnapshot,
@@ -451,6 +513,10 @@ export default {
   serialize,
   writeHeapSnapshot,
   setHeapSnapshotNearHeapLimit,
+  setHeapProfileNearHeapLimit,
+  startCpuProfile,
+  startHeapProfile,
+  queryObjects,
   promiseHooks,
   startupSnapshot,
   Deserializer,
@@ -475,8 +541,8 @@ hideFromStack(
   serialize,
   writeHeapSnapshot,
   setHeapSnapshotNearHeapLimit,
-  Deserializer,
-  Serializer,
-  DefaultDeserializer,
-  DefaultSerializer,
+  setHeapProfileNearHeapLimit,
+  startCpuProfile,
+  startHeapProfile,
+  queryObjects,
 );

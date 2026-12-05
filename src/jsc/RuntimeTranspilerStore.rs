@@ -3,7 +3,7 @@
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use bun_alloc::Arena;
 use bun_ast::ASTMemoryAllocator;
@@ -32,7 +32,7 @@ use crate::event_loop::{ConcurrentTaskItem as ConcurrentTask, EventLoop};
 use crate::resolved_source::PrintedAst;
 use crate::resolved_source_tag::ResolvedSourceTag;
 use crate::runtime_transpiler_cache::{ModuleType as CacheModuleType, RuntimeTranspilerCache};
-use crate::saved_source_map::SavedSourceMap;
+use crate::saved_source_map::{SavedSourceMap, SourceMapsSupport};
 use crate::strong::Optional as StrongOptional;
 use crate::task::report_error_or_terminate;
 use crate::virtual_machine::{RuntimeSourceMapHandler, VirtualMachine, process_fetch_log};
@@ -153,15 +153,6 @@ fn dump_source_string_failiable(
     Ok(())
 }
 
-// `pub`: also consumed cross-crate by bun_runtime's ModuleLoader transpile path
-// (runtime/jsc_hooks.rs). The one-shot AtomicBool
-// must stay shared between that path and this store — whichever transpiles the
-// main module first consumes it.
-pub fn set_break_point_on_first_line() -> bool {
-    static SET_BREAK_POINT: AtomicBool = AtomicBool::new(true);
-    SET_BREAK_POINT.swap(false, Ordering::SeqCst)
-}
-
 // ──────────────────────────────────────────────────────────────────────────
 // RuntimeTranspilerStore
 // ──────────────────────────────────────────────────────────────────────────
@@ -264,6 +255,8 @@ impl RuntimeTranspilerStore {
         // `Transpiler::find_aot_package_config` of `path`.
         aot_package_config: Option<std::sync::Arc<bun_resolver::tsconfig_json::TSConfigJSON>>,
         module_loader: JSValue,
+        // The source maps switch of `vm` now.
+        source_maps_support: SourceMapsSupport,
     ) -> *mut c_void {
         let path_text = Box::<[u8]>::from(path.text);
         let promise = JSInternalPromise::create(global_object);
@@ -309,6 +302,7 @@ impl RuntimeTranspilerStore {
                 _keep_alive: JsKeepAlive::active(),
                 resolved_source,
                 generation_number: self.generation_number.load(Ordering::SeqCst),
+                source_maps_support,
                 has_plugins: global_object.has_plugins(),
                 parse_error: None,
                 work_task: WorkPoolTask {
@@ -367,6 +361,8 @@ pub struct TranspilerJob {
     pub global_this: BackRef<JSGlobalObject>,
     _keep_alive: JsKeepAlive,
     pub(crate) generation_number: u32,
+    /// The source maps switch when the JS thread asked for the module. The pool thread gives it to `put_mappings`.
+    pub(crate) source_maps_support: SourceMapsSupport,
     /// Macros load through `Bun.plugin()` callbacks, which the pool thread's VM lacks, so the JS thread must run them.
     has_plugins: bool,
     pub(crate) log: bun_ast::Log,
@@ -584,6 +580,7 @@ impl TranspilerJob {
         let path = bun_paths::fs::Path::init(&this.path_text);
         let specifier = path.text;
         let loader = this.loader;
+        let source_maps_support = this.source_maps_support;
         let this_tag = this.resolved_source.tag;
 
         let mut cache = RuntimeTranspilerCache::default();
@@ -661,10 +658,8 @@ impl TranspilerJob {
             allow_commonjs: true,
             inject_jest_globals: transpiler.options.rewrite_jest_for_tests,
             is_test_entry_point: false,
-            set_breakpoint_on_first_line: debugger()
-                .is_some_and(|d| d.set_breakpoint_on_first_line)
-                && is_main
-                && set_break_point_on_first_line(),
+            set_breakpoint_on_first_line: is_main
+                && debugger().is_some_and(|d| d.take_breakpoint_on_first_line()),
             runtime_transpiler_cache: if !RuntimeTranspilerCache::is_disabled() {
                 Some(&mut cache)
             } else {
@@ -723,6 +718,8 @@ impl TranspilerJob {
                 MutableString {
                     list: core::mem::take(&mut entry.sourcemap).into_vec(),
                 },
+                entry.metadata.source_mapping_url,
+                source_maps_support,
             );
 
             if bun_core::env::DUMP_SOURCE {
@@ -740,9 +737,23 @@ impl TranspilerJob {
                 None
             };
 
+            let own_source_map = crate::saved_source_map::own_source_map_binding(
+                &parse_result.source,
+                entry.metadata.source_mapping_url,
+                source_maps_support,
+            );
+            if let Some(watcher) = &transpiler.resolver.watcher {
+                crate::saved_source_map::watch_own_source_map(
+                    watcher,
+                    &parse_result.source,
+                    entry.metadata.source_mapping_url,
+                    own_source_map,
+                );
+            }
             this.resolved_source = ResolvedSource {
                 source_code: core::mem::take(&mut entry.output_code),
                 is_commonjs_module: entry.metadata.module_type == CacheModuleType::Cjs,
+                own_source_map,
                 module_info,
                 tag: this_tag,
                 ..Default::default()
@@ -813,7 +824,20 @@ impl TranspilerJob {
             **source_code_printer = BufferPrinter::init(writer);
         }
 
-        let printed_ast = PrintedAst::new(&parse_result.ast);
+        let own_source_map = crate::saved_source_map::own_source_map_binding(
+            &parse_result.source,
+            parse_result.ast.source_mapping_url,
+            source_maps_support,
+        );
+        if let Some(watcher) = &transpiler.resolver.watcher {
+            crate::saved_source_map::watch_own_source_map(
+                watcher,
+                &parse_result.source,
+                parse_result.ast.source_mapping_url,
+                own_source_map,
+            );
+        }
+        let printed_ast = PrintedAst::new(&parse_result.ast, own_source_map);
         let is_commonjs_module = printed_ast.is_commonjs_module;
         let mut module_info: Option<Box<analyze_transpiled_module::ModuleInfo>> =
             if use_isolation_source_provider_cache
@@ -841,6 +865,8 @@ impl TranspilerJob {
                 source_mappings,
                 debugger: debugger(),
                 cache: &cache,
+                source_mapping_url: parse_result.ast.source_mapping_url,
+                support: source_maps_support,
             };
             transpiler.print_with_source_map(
                 // Same per-call `arena` that `transpiler.set_arena(&arena)`

@@ -32,6 +32,7 @@
 #include "Event.h"
 #include "EventNames.h"
 #include "JSDOMException.h"
+#include "JSDOMExceptionHandling.h"
 #include "JavaScriptCore/JSCJSValue.h"
 #include "ScriptExecutionContext.h"
 #include "WebCoreOpaqueRoot.h"
@@ -119,12 +120,17 @@ AbortSignal::~AbortSignal()
         impl->clear();
 }
 
+static JSValue createDefaultAbortReason(JSC::JSGlobalObject& globalObject)
+{
+    return createDOMException(&globalObject, ExceptionCode::AbortError, "This operation was aborted"_s);
+}
+
 JSValue AbortSignal::jsReason(JSC::JSGlobalObject& globalObject)
 {
     JSValue existingValue = m_reason.getValue(jsUndefined());
     if (existingValue.isUndefined()) {
         if (m_commonReason != CommonAbortReason::None) {
-            existingValue = toJS(&globalObject, m_commonReason);
+            existingValue = m_commonReason == CommonAbortReason::UserAbort ? createDefaultAbortReason(globalObject) : toJS(&globalObject, m_commonReason);
             m_commonReason = CommonAbortReason::None;
             m_reason.set(globalObject.vm(), wrapper(), existingValue);
         }
@@ -252,6 +258,10 @@ void AbortSignal::signalAbort(JSC::JSGlobalObject* globalObject, CommonAbortReas
     // timeout signal the wrapper is collectible at that point, so protect
     // `this` before the allocation rather than only inside signalAbort(JSValue).
     Ref protectedThis { *this };
+    if (reason == CommonAbortReason::UserAbort)
+        return signalAbort(createDefaultAbortReason(*globalObject));
+    if (reason == CommonAbortReason::Timeout && hasActiveTimeoutTimer())
+        return signalAbort(createDOMException(globalObject, ExceptionCode::TimeoutError, "The operation was aborted due to timeout"_s));
     m_commonReason = reason;
     signalAbort(toJS(globalObject, reason));
 }
@@ -279,7 +289,7 @@ void AbortSignal::cleanNativeBindings(void* ref)
 void AbortSignal::eventListenersDidChange()
 {
     bool hadListeners = hasAbortEventListener();
-    bool hasListeners = hasEventListeners(eventNames().abortEvent) or !m_native_callbacks.isEmpty();
+    bool hasListeners = hasStrongEventListeners(eventNames().abortEvent) or !m_native_callbacks.isEmpty();
     setHasAbortEventListener(hasListeners);
     if (hasListeners != hadListeners) {
         if (hasListeners)

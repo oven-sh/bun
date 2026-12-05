@@ -7,6 +7,8 @@
 #include "ErrorCode.h"
 #include "JSAbortSignal.h"
 #include "JSDirectStreamSource.h"
+#include "JSReadableStreamDefaultController.h"
+#include "JSStreamTeeState.h"
 #include "JSStreamsRuntime.h"
 #include "JSDOMBinding.h"
 #include "JSDOMConvertNumbers.h"
@@ -77,7 +79,7 @@ static ConvertedQueuingStrategy convertQueuingStrategy(JSC::VM& vm, JSGlobalObje
     if (strategy.isUndefinedOrNull())
         return result;
     if (!strategy.isObject()) {
-        throwTypeError(globalObject, scope, "ReadableStream constructor takes an object as second argument, if any"_s);
+        Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "ReadableStream constructor takes an object as second argument, if any"_s);
         return result;
     }
     auto* strategyObject = asObject(strategy);
@@ -96,7 +98,7 @@ static ConvertedQueuingStrategy convertQueuingStrategy(JSC::VM& vm, JSGlobalObje
     RETURN_IF_EXCEPTION(scope, result);
     if (!size.isUndefined()) {
         if (!size.isCallable()) {
-            throwTypeError(globalObject, scope, "The queuing strategy's 'size' property must be a function"_s);
+            Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "The queuing strategy's 'size' property must be a function"_s);
             return result;
         }
         result.dict.size = size;
@@ -135,7 +137,7 @@ static ConvertedUnderlyingSource convertUnderlyingSource(JSC::VM& vm, JSGlobalOb
     RETURN_IF_EXCEPTION(scope, result);
     if (!cancel.isUndefined()) {
         if (!cancel.isCallable()) {
-            throwTypeError(globalObject, scope, "The underlying source's 'cancel' property must be a function"_s);
+            Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "The underlying source's 'cancel' property must be a function"_s);
             return result;
         }
         result.dict.cancel = cancel;
@@ -145,7 +147,7 @@ static ConvertedUnderlyingSource convertUnderlyingSource(JSC::VM& vm, JSGlobalOb
     RETURN_IF_EXCEPTION(scope, result);
     if (!pull.isUndefined()) {
         if (!pull.isCallable()) {
-            throwTypeError(globalObject, scope, "The underlying source's 'pull' property must be a function"_s);
+            Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "The underlying source's 'pull' property must be a function"_s);
             return result;
         }
         result.dict.pull = pull;
@@ -155,7 +157,7 @@ static ConvertedUnderlyingSource convertUnderlyingSource(JSC::VM& vm, JSGlobalOb
     RETURN_IF_EXCEPTION(scope, result);
     if (!start.isUndefined()) {
         if (!start.isCallable()) {
-            throwTypeError(globalObject, scope, "The underlying source's 'start' property must be a function"_s);
+            Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "The underlying source's 'start' property must be a function"_s);
             return result;
         }
         result.dict.start = start;
@@ -172,7 +174,7 @@ static ConvertedUnderlyingSource convertUnderlyingSource(JSC::VM& vm, JSGlobalOb
         } else if (typeString == "direct"_s)
             result.type = BunUnderlyingSourceType::Direct;
         else
-            Bun::throwTypeErrorOrOutOfMemory(globalObject, scope, tryMakeString("'"_s, typeString, "' is not a valid underlying source 'type'; expected \"bytes\", \"direct\", or undefined"_s));
+            Bun::ERR::INVALID_ARG_VALUE(scope, globalObject, "source.type"_s, type);
     }
     return result;
 }
@@ -191,7 +193,7 @@ static ConvertedStreamPipeOptions convertStreamPipeOptions(JSC::VM& vm, JSGlobal
     if (options.isUndefinedOrNull())
         return result;
     if (!options.isObject()) {
-        throwTypeError(globalObject, scope, "The pipe options must be an object"_s);
+        Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "The pipe options must be an object"_s);
         return result;
     }
     auto* optionsObject = asObject(options);
@@ -216,7 +218,7 @@ static ConvertedStreamPipeOptions convertStreamPipeOptions(JSC::VM& vm, JSGlobal
     if (!signal.isUndefined()) {
         auto* abortSignal = dynamicDowncast<JSAbortSignal>(signal);
         if (!abortSignal) {
-            throwTypeError(globalObject, scope, "The pipe options' 'signal' property must be an AbortSignal"_s);
+            Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "The pipe options' 'signal' property must be an AbortSignal"_s);
             return result;
         }
         result.signal = abortSignal;
@@ -262,7 +264,7 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSReadableStreamConstruc
     if (underlyingSource.isUndefined())
         underlyingSource = jsNull();
     else if (!underlyingSource.isObject())
-        return throwVMTypeError(lexicalGlobalObject, scope, "ReadableStream constructor takes an object as first argument"_s);
+        return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "ReadableStream constructor takes an object as first argument"_s);
 
     // WebIDL converts the strategy ARGUMENT before the constructor steps convert the source.
     auto strategy = convertQueuingStrategy(vm, lexicalGlobalObject, callFrame->argument(1));
@@ -286,7 +288,7 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSReadableStreamConstruc
         JSValue close = asObject(underlyingSource)->get(lexicalGlobalObject, builtinNames(vm).closePublicName());
         RETURN_IF_EXCEPTION(scope, {});
         if (!close.isUndefined() && !close.isCallable())
-            return throwVMTypeError(lexicalGlobalObject, scope, "The underlying source's 'close' property must be a function"_s);
+            return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "The underlying source's 'close' property must be a function"_s);
         auto* directSource = JSDirectStreamSource::create(vm, JSStreamsRuntime::from(lexicalGlobalObject)->directStreamSourceStructure(defaultGlobalObject(lexicalGlobalObject)), underlyingSource,
             source.dict.pull ? source.dict.pull.getObject() : nullptr, source.dict.cancel ? source.dict.cancel.getObject() : nullptr, close.isUndefined() ? nullptr : close.getObject());
         // A direct stream has no controller yet; materializeIfNeeded() builds it on first use.
@@ -296,7 +298,7 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSReadableStreamConstruc
     }
     case BunUnderlyingSourceType::Bytes: {
         if (strategy.dict.size)
-            return throwVMRangeError(lexicalGlobalObject, scope, "The queuing strategy of a readable byte stream cannot have a size function"_s);
+            return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_VALUE_RangeError, "The queuing strategy of a readable byte stream cannot have a size function"_s);
         double highWaterMark = extractHighWaterMark(lexicalGlobalObject, strategy.dict, 0);
         RETURN_IF_EXCEPTION(scope, {});
         setUpReadableByteStreamControllerFromUnderlyingSource(lexicalGlobalObject, stream, underlyingSource, source.dict, highWaterMark);
@@ -531,7 +533,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_cancel, (JSGlobalObje
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->thisValue());
     if (!stream) [[unlikely]]
-        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "ReadableStream.prototype.cancel can only be called on a ReadableStream"_s))));
+        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_THIS, "Value of \"this\" must be of type ReadableStream"_s))));
     if (isReadableStreamLocked(stream))
         RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: ReadableStream is locked"_s))));
     auto* promise = readableStreamCancel(lexicalGlobalObject, stream, callFrame->argument(0));
@@ -565,7 +567,6 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_getReader, (JSGlobalO
     }
 
     if (isBYOB) {
-        // A BYOB reader never materializes Bun's lazy modes.
         auto* reader = acquireReadableStreamBYOBReader(lexicalGlobalObject, stream);
         RETURN_IF_EXCEPTION(scope, {});
         return JSValue::encode(reader);
@@ -589,18 +590,18 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_pipeThrough, (JSGloba
     // ReadableWritablePair { required ReadableStream readable; required WritableStream writable; }
     JSValue transform = callFrame->argument(0);
     if (!transform.isObject())
-        return throwVMTypeError(lexicalGlobalObject, scope, "pipeThrough() expects an object with 'readable' and 'writable' properties"_s);
+        return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "pipeThrough() expects an object with 'readable' and 'writable' properties"_s);
     auto* transformObject = asObject(transform);
     JSValue readableValue = transformObject->get(lexicalGlobalObject, builtinNames(vm).readablePublicName());
     RETURN_IF_EXCEPTION(scope, {});
     auto* transformReadable = dynamicDowncast<JSReadableStream>(readableValue);
     if (!transformReadable)
-        return throwVMTypeError(lexicalGlobalObject, scope, "The transform's 'readable' property must be a ReadableStream"_s);
+        return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "The transform's 'readable' property must be a ReadableStream"_s);
     JSValue writableValue = transformObject->get(lexicalGlobalObject, builtinNames(vm).writablePublicName());
     RETURN_IF_EXCEPTION(scope, {});
     auto* transformWritable = dynamicDowncast<JSWritableStream>(writableValue);
     if (!transformWritable)
-        return throwVMTypeError(lexicalGlobalObject, scope, "The transform's 'writable' property must be a WritableStream"_s);
+        return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "The transform's 'writable' property must be a WritableStream"_s);
 
     auto options = convertStreamPipeOptions(vm, lexicalGlobalObject, callFrame->argument(1));
     RETURN_IF_EXCEPTION(scope, {});
@@ -622,10 +623,10 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_pipeTo, (JSGlobalObje
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->thisValue());
     if (!stream) [[unlikely]]
-        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "ReadableStream.prototype.pipeTo can only be called on a ReadableStream"_s))));
+        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_THIS, "Value of \"this\" must be of type ReadableStream"_s))));
     auto* destination = dynamicDowncast<JSWritableStream>(callFrame->argument(0));
     if (!destination)
-        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "ReadableStream.prototype.pipeTo requires a WritableStream destination"_s))));
+        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "ReadableStream.prototype.pipeTo requires a WritableStream destination"_s))));
 
     // WebIDL: a promise-returning operation turns an argument-conversion failure into a rejection.
     RELEASE_AND_RETURN(scope, JSValue::encode(promiseFromSteps(lexicalGlobalObject, [&] -> JSPromise* {
@@ -640,15 +641,13 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_pipeTo, (JSGlobalObje
     })));
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_tee, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+static EncodedJSValue teeIntoArray(JSGlobalObject* lexicalGlobalObject, JSReadableStream* stream, bool structuredCloneForBranch2)
 {
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* stream = dynamicDowncast<JSReadableStream>(callFrame->thisValue());
-    if (!stream) [[unlikely]]
-        return Bun::ERR::INVALID_THIS(scope, lexicalGlobalObject, "ReadableStream"_s);
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(lexicalGlobalObject));
     auto branches = readableStreamTee(lexicalGlobalObject, stream, /* cloneForBranch2 */ false);
     RETURN_IF_EXCEPTION(scope, {});
+    if (structuredCloneForBranch2 && branches.first->m_controllerKind == ControllerKind::Default)
+        uncheckedDowncast<JSStreamTeeState>(uncheckedDowncast<JSReadableStreamDefaultController>(branches.first->m_controller.get())->m_algorithms.algorithmContext.get())->m_structuredCloneForBranch2 = true;
     auto* array = constructEmptyArray(lexicalGlobalObject, nullptr, 2);
     RETURN_IF_EXCEPTION(scope, {});
     array->putDirectIndex(lexicalGlobalObject, 0, branches.first);
@@ -656,6 +655,28 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_tee, (JSGlobalObject 
     array->putDirectIndex(lexicalGlobalObject, 1, branches.second);
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(array);
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_tee, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+{
+    auto& vm = JSC::getVM(lexicalGlobalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* stream = dynamicDowncast<JSReadableStream>(callFrame->thisValue());
+    if (!stream) [[unlikely]]
+        return Bun::ERR::INVALID_THIS(scope, lexicalGlobalObject, "ReadableStream"_s);
+    RELEASE_AND_RETURN(scope, teeIntoArray(lexicalGlobalObject, stream, false));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamTee, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(lexicalGlobalObject));
+    auto* stream = dynamicDowncast<JSReadableStream>(callFrame->argument(0));
+    if (!stream) [[unlikely]]
+        return Bun::ERR::INVALID_ARG_INSTANCE(scope, lexicalGlobalObject, "stream"_s, "ReadableStream"_s, callFrame->argument(0));
+    JSValue cloneForBranch2 = callFrame->argument(1);
+    if (!cloneForBranch2.isUndefined() && !cloneForBranch2.isBoolean()) [[unlikely]]
+        return Bun::ERR::INVALID_ARG_TYPE(scope, lexicalGlobalObject, "cloneForBranch2"_s, "boolean"_s, cloneForBranch2);
+    RELEASE_AND_RETURN(scope, teeIntoArray(lexicalGlobalObject, stream, cloneForBranch2.isTrue()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_values, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
@@ -671,7 +692,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_values, (JSGlobalObje
     JSValue options = callFrame->argument(0);
     if (!options.isUndefinedOrNull()) {
         if (!options.isObject())
-            return throwVMTypeError(lexicalGlobalObject, scope, "values() options must be an object"_s);
+            return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "values() options must be an object"_s);
         JSValue preventCancelValue = asObject(options)->get(lexicalGlobalObject, builtinNames(vm).preventCancelPublicName());
         RETURN_IF_EXCEPTION(scope, {});
         if (!preventCancelValue.isUndefined())

@@ -201,12 +201,6 @@ pub struct EVP_MD_CTX {
 // All-zero is exactly the state `EVP_MD_CTX_init` writes (S021).
 unsafe impl bun_core::ffi::Zeroable for EVP_MD_CTX {}
 
-/// The first field of `struct ssl_early_callback_ctx`, valid only inside a `select_certificate_cb`.
-#[repr(C)]
-pub struct SSL_CLIENT_HELLO {
-    pub ssl: *mut SSL,
-}
-
 /// `struct hmac_ctx_st`.
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -983,8 +977,6 @@ pub const SSL_TLSEXT_ERR_ALERT_FATAL: c_int = 2;
 pub const SSL_TLSEXT_ERR_NOACK: c_int = 3;
 
 pub const OPENSSL_NPN_NEGOTIATED: c_int = 1;
-/// `enum ssl_select_cert_result_t::ssl_select_cert_success`.
-pub const ssl_select_cert_success: c_int = 1;
 
 /// `enum ssl_renegotiate_mode_t` — passed to `SSL_set_renegotiate_mode`.
 pub(crate) type ssl_renegotiate_mode_t = c_uint;
@@ -1117,10 +1109,6 @@ unsafe extern "C" {
         ctx: *mut SSL_CTX,
         cb: Option<unsafe extern "C" fn(ssl: *const SSL, line: CStrRef<'_>)>,
     );
-    pub fn SSL_CTX_set_select_certificate_cb(
-        ctx: *mut SSL_CTX,
-        cb: Option<unsafe extern "C" fn(client_hello: *const SSL_CLIENT_HELLO) -> c_int>,
-    );
     pub fn SSL_CTX_set_early_data_enabled(ctx: *mut SSL_CTX, enabled: c_int);
     pub fn SSL_get_SSL_CTX(ssl: *const SSL) -> *mut SSL_CTX;
     pub safe fn SSL_set_tlsext_host_name(ssl: &SSL, name: CStrRef<'_>) -> c_int;
@@ -1142,7 +1130,7 @@ unsafe extern "C" {
         ctx: &SSL_CTX,
         cb: Option<
             unsafe extern "C" fn(
-                ssl: &SSL,
+                ssl: &mut SSL,
                 out: *mut *const u8,
                 out_len: *mut u8,
                 in_: *const u8,

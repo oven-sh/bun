@@ -77,6 +77,8 @@ pub struct Watcher {
     cwd: &'static [u8],
     /// Cleared when the `OwnedWatcher` drops, polled by `watch_loop`.
     pub(crate) running: bun_core::AtomicCell<bool>,
+    #[cfg(not(windows))]
+    reports_every_change: bun_core::AtomicCell<bool>,
 }
 
 /// Ends the watcher thread when it drops. The context is not called after that.
@@ -149,12 +151,20 @@ impl Watcher {
             state: Guarded::new(State::new(thread)),
             cwd: top_level_dir,
             running: bun_core::AtomicCell::new(true),
+            #[cfg(not(windows))]
+            reports_every_change: bun_core::AtomicCell::new(false),
         });
 
         // Initialize trace file if BUN_WATCHER_TRACE env var is set
         WatcherTrace::init();
 
         Ok(OwnedWatcher(this))
+    }
+
+    /// Also times, modes and files that are moved away, for what is added from now on.
+    pub fn report_every_change(&self) {
+        #[cfg(not(windows))]
+        self.reports_every_change.store(true);
     }
 
     /// Hands `watch_events[..event_count]` to the trace writer and to `on_file_update`.
@@ -282,6 +292,9 @@ impl Watcher {
         event.filter = EVFILT_VNODE as _;
 
         event.fflags = (NOTE_WRITE | NOTE_RENAME | NOTE_DELETE) as _;
+        if self.reports_every_change.load() {
+            event.fflags |= libc::NOTE_ATTRIB;
+        }
 
         // id
         event.ident = usize::try_from(file.fd().native()).expect("int cast");
@@ -378,7 +391,10 @@ impl Watcher {
                 file_path
             };
             self.platform
-                .watch_dir(&bun_paths::Path::from(trimmed))
+                .watch_dir(
+                    &bun_paths::Path::from(trimmed),
+                    self.reports_every_change.load(),
+                )
                 .map_err(|e| e.with_path(file_path))?
         };
 
@@ -466,7 +482,7 @@ impl Watcher {
     }
 
     #[inline]
-    fn top_level_dir(&self) -> &[u8] {
+    pub fn top_level_dir(&self) -> &[u8] {
         self.cwd
     }
 

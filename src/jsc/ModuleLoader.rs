@@ -113,6 +113,7 @@ pub struct TranspileExtra<'a> {
     /// `Cell`s so the `.wasm` re-entry can change them and recurse.
     pub loader: core::cell::Cell<bun_ast::Loader>,
     pub module_type: core::cell::Cell<bun_bundler::options::ModuleType>,
+    pub is_commonjs_require: bool,
 }
 
 unsafe extern "Rust" {
@@ -247,6 +248,11 @@ pub fn alias_cfg() -> bun_resolve_builtins::Cfg {
 #[inline]
 pub fn bun_aliases_get(name: &[u8]) -> Option<bun_resolve_builtins::Alias> {
     HardcodedModule::Alias::get(name, bun_ast::Target::Bun, alias_cfg())
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__exposesInternals() -> bool {
+    bun_resolve_builtins::expose_internals_enabled()
 }
 
 /// Node's `--expose-internals`.

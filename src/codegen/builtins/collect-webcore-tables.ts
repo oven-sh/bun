@@ -87,7 +87,7 @@ export function prototypeBehindGlobalListsAllMembers(global: string): true | und
   const isWholeTableRead =
     rows.length === Array.from(table.matchAll(rowPattern)).length &&
     rows.every(row =>
-      /HashTableValue::(?:NativeFunction|GetterSetter)Type|HashTableValue::ConstantType, -?\d+ \}/.test(row),
+      /HashTableValue::(?:NativeFunction|GetterSetter|Accessor)Type|HashTableValue::ConstantType, -?\d+ \}/.test(row),
     );
   return isWholeTableRead && linesOf(body).every(line => read.has(line)) ? true : undefined;
 }
@@ -565,7 +565,7 @@ export function collectWebCoreTables(
           declare(file, b.static(path, b.constant(Number(symbol))));
           continue;
         }
-        if (kind !== "NativeFunction" && kind !== "GetterSetter") {
+        if (kind !== "NativeFunction" && kind !== "GetterSetter" && kind !== "Accessor") {
           tables.leftUndescribed.push(path);
           continue;
         }
@@ -576,7 +576,7 @@ export function collectWebCoreTables(
           declare(file, [
             listedMember(
               path,
-              kind === "GetterSetter" ? "Accessor" : side === "Prototype" ? "Method" : "Function",
+              kind !== "NativeFunction" ? "Accessor" : side === "Prototype" ? "Method" : "Function",
               kind === "NativeFunction" ? Number(second) : null,
             ),
           ]);

@@ -37,6 +37,7 @@ pub(crate) fn register(
 ) -> JsResult<JSValue> {
     let global = cx.global();
     let invalid = |message: &str| global.throw_invalid_arguments(format_args!("{message}"));
+    crate::permission::check(global, crate::permission::Scope::ChildProcess, b"")?;
     let title = parse_title(global, title)?;
     let schedule = super::cron::parse_expression(global, schedule)?;
     let script = match path {
@@ -85,6 +86,7 @@ pub(crate) fn register(
 
 pub(crate) fn remove(cx: &mut JsScope<'_>, title: &[u8]) -> JsResult<JSValue> {
     let global = cx.global();
+    crate::permission::check(global, crate::permission::Scope::ChildProcess, b"")?;
     let title = parse_title(global, title)?;
     Ok(OsJob::start(global, backend::remove(&title)))
 }

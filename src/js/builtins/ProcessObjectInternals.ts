@@ -28,6 +28,7 @@ const enum BunProcessStdinFdType {
   file = 0,
   pipe = 1,
   socket = 2,
+  closed = 3,
 }
 
 export function getStdioWriteStream(
@@ -50,6 +51,16 @@ export function getStdioWriteStream(
       stream._refreshSize();
     });
     stream._type = "tty";
+  } else if (fdType === BunProcessStdinFdType.closed) {
+    const { Writable } = require("node:stream");
+    stream = new Writable({
+      write(_chunk, _encoding, callback) {
+        callback();
+      },
+    });
+    stream.fd = fd;
+    stream._isStdio = true;
+    return [stream, undefined];
   } else {
     const fs = require("node:fs");
     stream = new fs.WriteStream(null, { autoClose: false, fd, $fastPath: true });
@@ -94,6 +105,10 @@ export function getStdioWriteStream(
   if (isTTY || fdType !== BunProcessStdinFdType.file) {
     const setStdioBlocking = $bindgen("node_process.bind.ts", "setStdioBlocking");
     stream._handle = { fd, setBlocking: (blocking: boolean) => setStdioBlocking(fd, !!blocking) };
+    // A handle that is only written to holds the loop while a write is under way, whatever these say.
+    stream.ref = stream.unref = function () {
+      return this;
+    };
   }
 
   // This is undefined if a FileSink couldn't be opened for the fd. The stream then writes through node:fs.
@@ -122,6 +137,12 @@ export function getStdinStream(
   fdType: BunProcessStdinFdType,
 ) {
   $assert(fd === 0);
+  if (!isTTY && fdType === BunProcessStdinFdType.closed) {
+    const ended = require("internal/worker/stdio").makeEndedReadable();
+    ended.fd = fd;
+    return ended;
+  }
+
   const native = Bun.stdin.stream();
   const source = native.$bunNativePtr;
 
@@ -130,11 +151,14 @@ export function getStdinStream(
   let needsInternalReadRefresh = false;
   // if true, while the stream is own()ed it will not
   let forceUnref = false;
+  let isHandleClosed = false;
 
-  function own() {
+  // Takes the native reader and refs the event loop. The caller has checked `destroyed`.
+  function acquire() {
     // After EOF there is nothing left to read: no acquisition path ('readable'
     // listeners, resume(), ref(), an explicit read()) may take the reader back.
     if (stream_reachedEof) return;
+    if (isHandleClosed) return failToRead();
     $debug("ref();", reader ? "already has reader" : "getting reader");
     // Attaching a reader also undoes the pause that disown() left on the source.
     reader ??= native.getReader();
@@ -163,12 +187,27 @@ export function getStdinStream(
     }
   }
 
+  function failToRead() {
+    const { ErrnoException } = require("internal/shared");
+    stream.destroy(new ErrnoException(process.platform === "win32" ? -4071 : -22 /* UV_EINVAL */, "read"));
+  }
+
+  function own() {
+    if (!stream.destroyed) acquire();
+  }
+
+  const socketLike = isTTY || fdType !== BunProcessStdinFdType.file;
   const ReadStream = isTTY ? require("node:tty").ReadStream : require("node:fs").ReadStream;
-  const stream = new ReadStream(null, { fd, autoClose: false });
+  const stream = new ReadStream(null, socketLike ? { fd } : { fd, autoClose: false });
+  if (socketLike) {
+    // Node builds these kinds as a net.Socket, which is constructed from the start. The first read and a first-tick destroy() then wait on no listener that removeAllListeners() can drop.
+    stream._readableState.constructed = true;
+    // https://github.com/nodejs/node/blob/v26.3.0/lib/net.js#L415: with emitClose off, finished() settles on 'end'. _destroy emits 'close'.
+    stream._readableState.emitClose = false;
+  }
 
   const originalOn = stream.on;
 
-  let stream_destroyed = false;
   let stream_reachedEof = false;
   stream.addListener = stream.on = function (event, listener) {
     // Streams don't generally required to present any data when only
@@ -188,15 +227,36 @@ export function getStdinStream(
 
   stream.fd = fd;
 
-  // The descriptor belongs to the process and children inherit it. Destroying
-  // stdin, which the 'end' handler below does, must not close it.
+  function destroyAfterEnd() {
+    stream.destroy();
+  }
+
+  // A net.Socket emits 'close' with hadError when its handle closes: https://github.com/nodejs/node/blob/v26.3.0/lib/net.js#L346-L350.
+  function emitClose() {
+    stream.emit("close", false);
+  }
+
+  // Both in one tick, as in the stream layer: when 'error' throws because nothing listens, no 'close' listener runs after it. Node exits there.
+  function emitErrorAndClose(err) {
+    const state = stream._readableState;
+    state.errorEmitted = true;
+    stream.emit("error", err);
+    state.closeEmitted = true;
+    stream.emit("close", true);
+  }
+
+  // fd 0 belongs to the process and children inherit it, so it stays open. The reader is released here and not from a listener, which removeAllListeners() drops.
   stream._destroy = function (this: StdinStream, err: Error | null, cb: $Node.ErrorCallback) {
+    disown();
+    // Queued ahead of the stream layer's own tick, which then finds the error emitted.
+    if (socketLike && err) process.nextTick(emitErrorAndClose, err);
     cb(err);
+    if (socketLike && !err) process.nextTick(emitClose);
   };
 
   // tty.ReadStream is supposed to extend from net.Socket.
   // but we haven't made that work yet. Until then, we need to manually add some of net.Socket's methods
-  if (isTTY || fdType !== BunProcessStdinFdType.file) {
+  if (socketLike) {
     stream.ref = function () {
       forceUnref = false;
       own();
@@ -210,6 +270,26 @@ export function getStdinStream(
     };
   }
 
+  if (socketLike && !isTTY) {
+    const setStdioBlocking = $bindgen("node_process.bind.ts", "setStdioBlocking");
+    stream._handle = {
+      fd,
+      setBlocking: (blocking: boolean) => setStdioBlocking(fd, !!blocking),
+      ref() {
+        if (!isHandleClosed) stream.ref!();
+      },
+      unref() {
+        if (!isHandleClosed) stream.unref!();
+      },
+      close(callback?: () => void) {
+        if (isHandleClosed) return;
+        isHandleClosed = true;
+        disown();
+        if (callback) setImmediate(callback);
+      },
+    };
+  }
+
   const originalPause = stream.pause;
   stream.pause = function () {
     return originalPause.$call(this);
@@ -217,7 +297,9 @@ export function getStdinStream(
 
   const originalResume = stream.resume;
   stream.resume = function () {
-    own();
+    // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/streams/readable.js#L1245. Readable.prototype.resume here is narrower.
+    if (this.destroyed) return this;
+    acquire();
     return originalResume.$call(this);
   };
 
@@ -227,7 +309,7 @@ export function getStdinStream(
     // An explicit read() must acquire the native reader: _read() without one only
     // records needsInternalReadRefresh, which own() replays. Owning afterwards so a
     // throwing size never refs stdin; read(0) kicks never own (pause() relies on it).
-    if (size !== 0 && reader === undefined && !stream_destroyed) {
+    if (size !== 0 && reader === undefined) {
       own();
     }
     return ret;
@@ -284,6 +366,8 @@ export function getStdinStream(
 
     if (reader) {
       internalRead(this);
+    } else if (isHandleClosed) {
+      failToRead();
     } else {
       // The stream has not been ref()ed yet. If it is ever ref()ed,
       // run internalRead()
@@ -291,16 +375,6 @@ export function getStdinStream(
     }
   }
   stream._read = triggerRead;
-
-  stream.on("resume", () => {
-    if (stream.isPaused()) return; // fake resume
-    // After EOF, _undestroy() would clear `ended` and 'end' would never be emitted.
-    if (stream_reachedEof) return;
-    $debug('on("resume");');
-    own();
-    stream._undestroy();
-    stream_destroyed = false;
-  });
 
   stream._readableState.reading = false;
 
@@ -315,26 +389,12 @@ export function getStdinStream(
     });
   });
 
-  // The stream is created with autoClose: false so autoDestroy is off; match
-  // Node by destroying stdin once 'end' has emitted ('close' follows 'end').
-  stream.on("end", () => {
-    if (!stream_destroyed) {
-      stream_destroyed = true;
-      process.nextTick(() => {
-        stream.destroy();
-      });
-    }
-  });
-
-  stream.on("close", () => {
-    if (!stream_destroyed) {
-      stream_destroyed = true;
-      process.nextTick(() => {
-        stream.destroy();
-        disown();
-      });
-    }
-  });
+  if (!socketLike) {
+    // Node does not destroy file stdin after 'end'. Bun does, and 'close' follows. An emit('end') by the user has readableEnded false.
+    stream.on("end", () => {
+      if (stream.readableEnded) process.nextTick(destroyAfterEnd);
+    });
+  }
 
   return stream;
 }
@@ -745,18 +805,29 @@ export function createOnWarning(
     if (!trace && !traceWarningHelperShown) {
       traceWarningHelperShown = true;
       const argv0 = processObject.argv0 || "node";
+      let program = "node";
       // A string goes to the native path.basename(), so a path.basename() that the program replaced is not called.
-      // Anything else goes to node:path, which throws unless the program replaced basename().
-      const program =
-        typeof argv0 !== "string"
-          ? require("node:path").basename(argv0)
-          : (process.platform === "win32"
-              ? $bindgen("node_path.bind.ts", "basenameWin32")
-              : $bindgen("node_path.bind.ts", "basenamePosix"))(argv0);
+      if (typeof argv0 === "string") {
+        program = (
+          process.platform === "win32"
+            ? $bindgen("node_path.bind.ts", "basenameWin32")
+            : $bindgen("node_path.bind.ts", "basenamePosix")
+        )(argv0);
+      } else {
+        // Throws unless the program replaced basename(). In Node process.argv0 is read-only, so this cannot throw there.
+        try {
+          program = require("node:path").basename(argv0);
+        } catch {}
+      }
       msg += `\n(Use \`${program} --trace-warnings ...\` to show where the warning was created)`;
     }
     writeOut(msg);
   };
+}
+
+export function getEnvAsString(processObject: typeof process, name: string) {
+  const value = processObject.env[name];
+  return value ? `${value}` : null;
 }
 
 export function loadEnvFile(path) {
@@ -783,67 +854,63 @@ export function loadEnvFile(path) {
 }
 
 export function createProcessFinalization(process) {
-  let entries: Array<{ ref: WeakRef<object>; fn: Function; evt: string }> = [];
-  let installed = false;
+  type FinalizationEvent = "exit" | "beforeExit";
+  type FinalizationCallback = (obj: object, event: FinalizationEvent) => void;
+  type Entry = { ref: WeakRef<object>; fn: FinalizationCallback };
+  // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/process/finalization.js
+  let registry: FinalizationRegistry<Entry> | null = null;
+  const entries = { exit: new Set<Entry>(), beforeExit: new Set<Entry>() };
+  const listeners = { exit: () => callEntries("exit"), beforeExit: () => callEntries("beforeExit") };
+  const events: FinalizationEvent[] = ["exit", "beforeExit"];
 
-  // Node uses validateObject(obj, "obj", kValidateObjectAllowFunction): the
-  // ref may be a function (any WeakRef-compatible target), and the argument
-  // is named "obj" in error messages.
-  function validateRef(obj) {
-    if (obj === null || (typeof obj !== "object" && typeof obj !== "function")) {
+  function uninstall(event: FinalizationEvent) {
+    if (entries[event].size > 0) return;
+    process.removeListener(event, listeners[event]);
+    if (entries.exit.size === 0 && entries.beforeExit.size === 0) registry = null;
+  }
+
+  function callEntries(event: FinalizationEvent) {
+    for (const { ref, fn } of entries[event]) {
+      const obj = ref.deref();
+      if (obj !== undefined) fn(obj, event);
+    }
+    entries[event].clear();
+  }
+
+  function clear(entry: Entry) {
+    for (const event of events) {
+      if (entries[event].delete(entry)) uninstall(event);
+    }
+  }
+
+  function registerFor(event: FinalizationEvent, obj: unknown, fn: FinalizationCallback) {
+    if (obj === null || $isArray(obj) || (typeof obj !== "object" && typeof obj !== "function")) {
       throw $ERR_INVALID_ARG_TYPE("obj", "object", obj);
     }
-  }
-
-  function runFinalization(event) {
-    // Node clears refs[event] before invoking, so each registration fires
-    // at most once even if beforeExit runs again. Splitting first also lets
-    // a callback re-register for a later event without re-firing now.
-    const toRun: typeof entries = [];
-    entries = entries.filter(e => {
-      if (e.evt !== event) return true;
-      toRun.push(e);
-      return false;
-    });
-    for (const entry of toRun) {
-      const obj = entry.ref.deref();
-      if (obj !== undefined) entry.fn(obj, event);
-    }
-  }
-
-  function ensureInstalled() {
-    if (installed) return;
-    installed = true;
-    // process.on (append), not prependListener: Node's install() uses
-    // process.on so a user exit listener added before the first
-    // finalization.register() fires before the finalization callback.
-    process.on("exit", () => runFinalization("exit"));
-    process.on("beforeExit", () => runFinalization("beforeExit"));
-  }
-
-  function registerWithEvent(ref, fn, evt) {
-    validateRef(ref);
-    // Node does not validate `fn` here; a non-callable fn only throws at
-    // exit/beforeExit time when it's invoked.
-    ensureInstalled();
-    entries.push({ ref: new WeakRef(ref), fn, evt });
+    if (entries[event].size === 0) process.on(event, listeners[event]);
+    const entry: Entry = { ref: new WeakRef(obj as object), fn };
+    registry ||= new FinalizationRegistry(clear);
+    registry.register(obj as object, entry);
+    entries[event].add(entry);
   }
 
   return {
-    register(ref, fn) {
-      registerWithEvent(ref, fn, "exit");
+    register(obj: unknown, fn: FinalizationCallback) {
+      registerFor("exit", obj, fn);
     },
-    registerBeforeExit(ref, fn) {
-      registerWithEvent(ref, fn, "beforeExit");
+    registerBeforeExit(obj: unknown, fn: FinalizationCallback) {
+      registerFor("beforeExit", obj, fn);
     },
-    unregister(ref) {
-      validateRef(ref);
-      // Node also drops entries whose target was already collected, so a dead
-      // registration stops pinning its callback.
-      entries = entries.filter(entry => {
-        const target = entry.ref.deref();
-        return target !== undefined && target !== ref;
-      });
+    unregister(obj: object) {
+      if (!registry) return;
+      registry.unregister(obj);
+      for (const event of events) {
+        for (const entry of entries[event]) {
+          const target = entry.ref.deref();
+          if (!target || target === obj) entries[event].delete(entry);
+        }
+        uninstall(event);
+      }
     },
   };
 }
@@ -851,40 +918,7 @@ export function createProcessFinalization(process) {
 export function buildAllowedNodeEnvironmentFlags() {
   // https://github.com/nodejs/node/blob/main/lib/internal/process/per_thread.js buildAllowedFlags:
   // a frozen Set whose has() normalizes _→-, missing dashes, and =value suffixes.
-  const canonical = [
-    "--conditions",
-    "--diagnostic-dir",
-    "--disable-warning",
-    "--dns-result-order",
-    "--enable-source-maps",
-    "--import",
-    "--inspect",
-    "--inspect-brk",
-    "--inspect-port",
-    "--max-http-header-size",
-    "--no-addons",
-    "--no-deprecation",
-    "--no-warnings",
-    "--pending-deprecation",
-    "--perf-basic-prof",
-    "--perf-basic-prof-only-functions",
-    "--perf-prof",
-    "--perf-prof-unwinding-info",
-    "--preserve-symlinks",
-    "--preserve-symlinks-main",
-    "--redirect-warnings",
-    "--require",
-    "-r",
-    "--stack-trace-limit",
-    "--throw-deprecation",
-    "--title",
-    "--trace-deprecation",
-    "--trace-warnings",
-    "--use-bundled-ca",
-    "--use-openssl-ca",
-    "--use-system-ca",
-    "--zero-fill-buffers",
-  ];
+  const canonical: string[] = $bindgen("node_options_binding.bind.ts", "allowedEnvironmentFlags")();
   const canonicalSet = new Set(canonical);
 
   class NodeEnvironmentFlagsSet extends Set {

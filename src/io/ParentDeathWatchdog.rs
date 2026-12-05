@@ -250,6 +250,33 @@ pub fn enable() {
     }
 }
 
+#[cfg(target_os = "macos")]
+static ENDS_WITH_PARENT: AtomicBool = AtomicBool::new(false);
+
+/// For the program that `--watch` runs, where its parent cannot ask for that at the spawn. Descendants are left alone.
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cold]
+pub fn end_with_parent() {
+    #[cfg(target_os = "macos")]
+    {
+        ORIGINAL_PPID.store(getppid(), Ordering::Relaxed);
+        ENDS_WITH_PARENT.store(true, Ordering::Relaxed);
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        let mut signal = libc::SIGKILL;
+        // SAFETY: the command reads one `int`.
+        unsafe {
+            libc::procctl(
+                libc::P_PID,
+                0,
+                libc::PROC_PDEATHSIG_CTL,
+                (&raw mut signal).cast(),
+            )
+        };
+    }
+}
+
 /// Windows-only primitive; POSIX cleanup is the exit-time tree walk above.
 #[inline]
 pub fn ensure_kill_on_close_job() {}
@@ -265,7 +292,7 @@ pub fn install_on_event_loop(handle: EventLoopCtx) {
     #[cfg(target_os = "macos")]
     {
         let (enabled, original_ppid) = (
-            ENABLED.load(Ordering::Relaxed),
+            ENABLED.load(Ordering::Relaxed) || ENDS_WITH_PARENT.load(Ordering::Relaxed),
             ORIGINAL_PPID.load(Ordering::Relaxed),
         );
         if !enabled || original_ppid <= 1 {

@@ -406,6 +406,15 @@ impl Process {
         self.pidfd.set(None);
     }
 
+    #[cfg(unix)]
+    pub fn keeps_event_loop_alive(&self) -> bool {
+        match self.poller.get() {
+            Poller::Fd(poll) => poll.has_flag(bun_io::file_poll::Flags::KeepsEventLoopAlive),
+            Poller::WaiterThread(keep_alive) => keep_alive.is_active(),
+            Poller::Detached => false,
+        }
+    }
+
     pub fn disable_keeping_event_loop_alive(&self) {
         #[cfg(unix)]
         {
@@ -1251,6 +1260,12 @@ mod spawn_process_body {
         use bun_sys::{E, Error, O, Tag};
         use w::{PipeDirection, PipeMode, PipePair};
         use windows_process::{Command, Console, Descriptor, Invocation};
+
+        if bun_sys::permission::refuses(bun_sys::permission::Scope::ChildProcess, b"") {
+            return Err(Error::from_code(E::EACCES, Tag::posix_spawn));
+        }
+        let with_flags = bun_sys::permission::environment_for_child(argv, envp);
+        let envp = with_flags.as_ref().map(|it| it.as_list()).or(envp);
 
         bun_analytics::features::spawn.fetch_add(1, Ordering::Relaxed);
 

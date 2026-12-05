@@ -1,7 +1,7 @@
 //! `node:http`'s native binding: the server's options, and the `ws` package's server transport.
 
-use bun_jsc::bindgen::{Callable, JsBytes, JsHeap, JsLocal, JsScope};
-use bun_jsc::{JSValue, JsResult};
+use bun_jsc::bindgen::{BufferSource, Callable, JsBytes, JsHeap, JsLocal, JsScope};
+use bun_jsc::{ArrayBuffer, JSValue, JsResult};
 use bun_uws_sys::{Opcode, WebSocketBehavior};
 use bun_websocket::deflate::Params;
 
@@ -19,6 +19,35 @@ macro_rules! with_server {
             BunServer::DebugHttps($s) => $body,
         }
     };
+}
+
+pub(crate) fn websocket_mask<'a>(
+    heap: &JsHeap<'a>,
+    source: JsLocal<'a, BufferSource>,
+    key: JsLocal<'a, BufferSource>,
+    output: JsLocal<'a, BufferSource>,
+    offset: usize,
+    length: usize,
+) {
+    // SAFETY: it only says where the bytes of the views are.
+    let global = unsafe { heap.global() };
+    let [source, key, mut output] =
+        [source, key, output].map(|view| ArrayBuffer::from_typed_array(global, view.to_js()));
+    let Some(&key) = key.byte_slice().first_chunk::<4>() else {
+        return;
+    };
+    let room = output.byte_len.saturating_sub(offset);
+    let length = length.min(source.byte_len).min(room);
+    if length == 0 {
+        return;
+    }
+    // SAFETY: both ranges are inside their views, and `copy` takes ranges that overlap.
+    unsafe { core::ptr::copy(source.ptr, output.ptr.add(offset), length) };
+    bun_highway::fill_with_skip_mask_inplace(
+        key,
+        &mut output.byte_slice_mut()[offset..][..length],
+        false,
+    );
 }
 
 pub(crate) fn set_server_app_flags(

@@ -448,6 +448,14 @@ impl VmHandle {
         }
     }
 
+    /// Has running script call `shellTimeoutCheckCallback` at its next safepoint. Any thread.
+    pub fn request_interrupt(&self) {
+        if let Some(_a) = self.0.enter() {
+            // SAFETY: as in `request_termination`.
+            unsafe { (*(*self.0.hot.vm).jsc_vm.get().cast_const()).notify_need_interrupt() };
+        }
+    }
+
     /// Wake the VM's loop (no-op once closed). Any thread.
     pub fn wake(&self) {
         self.0.wake();

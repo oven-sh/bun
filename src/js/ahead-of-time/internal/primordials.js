@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/primordials.js, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 dc9515751b0719840243a4f428b908ab6192265e608b94f1456beb14fcfcc581.
+// Written against that file with the SHA-256 9ca66613ef67e6d4f59f0a95263d2e483df70beed32a5f37a86bb75cd732f556.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 const ObjectSetPrototypeOf = Object.setPrototypeOf;
@@ -154,6 +154,7 @@ if (
   if (CAN_REPLACE_BUILT_INS) ReflectOwnKeys(MapPrototype);
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(MapPrototype, "clear");
   ReflectDefineProperty(SafeMapPrototype, "clear", {
+    __proto__: null,
     value: MapPrototype.clear,
     writable: true,
     enumerable: false,
@@ -161,6 +162,7 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(MapPrototype, "delete");
   ReflectDefineProperty(SafeMapPrototype, "delete", {
+    __proto__: null,
     value: MapPrototype.delete,
     writable: true,
     enumerable: false,
@@ -169,13 +171,14 @@ if (
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(MapPrototype, "entries");
   // A method that makes an iterator has a class of its own, also where two names hold one method.
   const SafeMapEntries = createSafeIterator(MapPrototypeEntries, MapIteratorPrototypeNext);
-  const safeMapEntries = { value: undefined, writable: true, enumerable: false, configurable: true };
+  const safeMapEntries = { __proto__: null, value: undefined, writable: true, enumerable: false, configurable: true };
   safeMapEntries.value = function () {
     return new SafeMapEntries(this);
   };
   ReflectDefineProperty(SafeMapPrototype, "entries", safeMapEntries);
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(MapPrototype, "forEach");
   ReflectDefineProperty(SafeMapPrototype, "forEach", {
+    __proto__: null,
     value: MapPrototype.forEach,
     writable: true,
     enumerable: false,
@@ -183,6 +186,7 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(MapPrototype, "get");
   ReflectDefineProperty(SafeMapPrototype, "get", {
+    __proto__: null,
     value: MapPrototype.get,
     writable: true,
     enumerable: false,
@@ -190,6 +194,7 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(MapPrototype, "has");
   ReflectDefineProperty(SafeMapPrototype, "has", {
+    __proto__: null,
     value: MapPrototype.has,
     writable: true,
     enumerable: false,
@@ -197,13 +202,14 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(MapPrototype, "keys");
   const SafeMapKeys = createSafeIterator(MapPrototypeKeys, MapIteratorPrototypeNext);
-  const safeMapKeys = { value: undefined, writable: true, enumerable: false, configurable: true };
+  const safeMapKeys = { __proto__: null, value: undefined, writable: true, enumerable: false, configurable: true };
   safeMapKeys.value = function () {
     return new SafeMapKeys(this);
   };
   ReflectDefineProperty(SafeMapPrototype, "keys", safeMapKeys);
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(MapPrototype, "set");
   ReflectDefineProperty(SafeMapPrototype, "set", {
+    __proto__: null,
     value: MapPrototype.set,
     writable: true,
     enumerable: false,
@@ -211,6 +217,7 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(MapPrototype, "getOrInsert");
   ReflectDefineProperty(SafeMapPrototype, "getOrInsert", {
+    __proto__: null,
     value: MapPrototype.getOrInsert,
     writable: true,
     enumerable: false,
@@ -218,28 +225,39 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(MapPrototype, "getOrInsertComputed");
   ReflectDefineProperty(SafeMapPrototype, "getOrInsertComputed", {
+    __proto__: null,
     value: MapPrototype.getOrInsertComputed,
     writable: true,
     enumerable: false,
     configurable: true,
   });
-  ReflectDefineProperty(SafeMapPrototype, "size", ReflectGetOwnPropertyDescriptor(MapPrototype, "size"));
+  ReflectDefineProperty(SafeMapPrototype, "size", {
+    __proto__: null,
+    ...ReflectGetOwnPropertyDescriptor(MapPrototype, "size"),
+  });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(MapPrototype, "values");
   const SafeMapValues = createSafeIterator(MapPrototypeValues, MapIteratorPrototypeNext);
-  const safeMapValues = { value: undefined, writable: true, enumerable: false, configurable: true };
+  const safeMapValues = { __proto__: null, value: undefined, writable: true, enumerable: false, configurable: true };
   safeMapValues.value = function () {
     return new SafeMapValues(this);
   };
   ReflectDefineProperty(SafeMapPrototype, "values", safeMapValues);
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(MapPrototype, SymbolIterator);
   const SafeMapSymbolIterator = createSafeIterator(MapPrototype[SymbolIterator], MapIteratorPrototypeNext);
-  const safeMapSymbolIterator = { value: undefined, writable: true, enumerable: false, configurable: true };
+  const safeMapSymbolIterator = {
+    __proto__: null,
+    value: undefined,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  };
   safeMapSymbolIterator.value = function () {
     return new SafeMapSymbolIterator(this);
   };
   ReflectDefineProperty(SafeMapPrototype, SymbolIterator, safeMapSymbolIterator);
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(MapPrototype, SymbolToStringTag);
   ReflectDefineProperty(SafeMapPrototype, SymbolToStringTag, {
+    __proto__: null,
     value: MapPrototype[SymbolToStringTag],
     writable: false,
     enumerable: false,
@@ -248,12 +266,16 @@ if (
   if (CAN_REPLACE_BUILT_INS) ReflectOwnKeys(Map);
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(Map, "groupBy");
   ReflectDefineProperty(SafeMap, "groupBy", {
+    __proto__: null,
     value: Map.groupBy,
     writable: true,
     enumerable: false,
     configurable: true,
   });
-  ReflectDefineProperty(SafeMap, SymbolSpecies, ReflectGetOwnPropertyDescriptor(Map, SymbolSpecies));
+  ReflectDefineProperty(SafeMap, SymbolSpecies, {
+    __proto__: null,
+    ...ReflectGetOwnPropertyDescriptor(Map, SymbolSpecies),
+  });
   defineOwnPropertiesLeftOut(SafeMapPrototype, MapPrototype, makersOfSafeIteratorsOfMap);
   defineOwnPropertiesLeftOut(SafeMap, Map, undefined);
   sealClass(SafeMap);
@@ -301,6 +323,7 @@ if (
   if (CAN_REPLACE_BUILT_INS) ReflectOwnKeys(SetPrototype);
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(SetPrototype, "add");
   ReflectDefineProperty(SafeSetPrototype, "add", {
+    __proto__: null,
     value: SetPrototype.add,
     writable: true,
     enumerable: false,
@@ -308,6 +331,7 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(SetPrototype, "clear");
   ReflectDefineProperty(SafeSetPrototype, "clear", {
+    __proto__: null,
     value: SetPrototype.clear,
     writable: true,
     enumerable: false,
@@ -315,6 +339,7 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(SetPrototype, "delete");
   ReflectDefineProperty(SafeSetPrototype, "delete", {
+    __proto__: null,
     value: SetPrototype.delete,
     writable: true,
     enumerable: false,
@@ -322,13 +347,14 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(SetPrototype, "entries");
   const SafeSetEntries = createSafeIterator(SetPrototypeEntries, SetIteratorPrototypeNext);
-  const safeSetEntries = { value: undefined, writable: true, enumerable: false, configurable: true };
+  const safeSetEntries = { __proto__: null, value: undefined, writable: true, enumerable: false, configurable: true };
   safeSetEntries.value = function () {
     return new SafeSetEntries(this);
   };
   ReflectDefineProperty(SafeSetPrototype, "entries", safeSetEntries);
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(SetPrototype, "forEach");
   ReflectDefineProperty(SafeSetPrototype, "forEach", {
+    __proto__: null,
     value: SetPrototype.forEach,
     writable: true,
     enumerable: false,
@@ -336,6 +362,7 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(SetPrototype, "has");
   ReflectDefineProperty(SafeSetPrototype, "has", {
+    __proto__: null,
     value: SetPrototype.has,
     writable: true,
     enumerable: false,
@@ -343,21 +370,25 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(SetPrototype, "keys");
   const SafeSetKeys = createSafeIterator(SetPrototype.keys, SetIteratorPrototypeNext);
-  const safeSetKeys = { value: undefined, writable: true, enumerable: false, configurable: true };
+  const safeSetKeys = { __proto__: null, value: undefined, writable: true, enumerable: false, configurable: true };
   safeSetKeys.value = function () {
     return new SafeSetKeys(this);
   };
   ReflectDefineProperty(SafeSetPrototype, "keys", safeSetKeys);
-  ReflectDefineProperty(SafeSetPrototype, "size", ReflectGetOwnPropertyDescriptor(SetPrototype, "size"));
+  ReflectDefineProperty(SafeSetPrototype, "size", {
+    __proto__: null,
+    ...ReflectGetOwnPropertyDescriptor(SetPrototype, "size"),
+  });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(SetPrototype, "values");
   const SafeSetValues = createSafeIterator(SetPrototypeValues, SetIteratorPrototypeNext);
-  const safeSetValues = { value: undefined, writable: true, enumerable: false, configurable: true };
+  const safeSetValues = { __proto__: null, value: undefined, writable: true, enumerable: false, configurable: true };
   safeSetValues.value = function () {
     return new SafeSetValues(this);
   };
   ReflectDefineProperty(SafeSetPrototype, "values", safeSetValues);
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(SetPrototype, "union");
   ReflectDefineProperty(SafeSetPrototype, "union", {
+    __proto__: null,
     value: SetPrototype.union,
     writable: true,
     enumerable: false,
@@ -365,6 +396,7 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(SetPrototype, "intersection");
   ReflectDefineProperty(SafeSetPrototype, "intersection", {
+    __proto__: null,
     value: SetPrototype.intersection,
     writable: true,
     enumerable: false,
@@ -372,6 +404,7 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(SetPrototype, "difference");
   ReflectDefineProperty(SafeSetPrototype, "difference", {
+    __proto__: null,
     value: SetPrototype.difference,
     writable: true,
     enumerable: false,
@@ -379,6 +412,7 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(SetPrototype, "symmetricDifference");
   ReflectDefineProperty(SafeSetPrototype, "symmetricDifference", {
+    __proto__: null,
     value: SetPrototype.symmetricDifference,
     writable: true,
     enumerable: false,
@@ -386,6 +420,7 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(SetPrototype, "isSubsetOf");
   ReflectDefineProperty(SafeSetPrototype, "isSubsetOf", {
+    __proto__: null,
     value: SetPrototype.isSubsetOf,
     writable: true,
     enumerable: false,
@@ -393,6 +428,7 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(SetPrototype, "isSupersetOf");
   ReflectDefineProperty(SafeSetPrototype, "isSupersetOf", {
+    __proto__: null,
     value: SetPrototype.isSupersetOf,
     writable: true,
     enumerable: false,
@@ -400,6 +436,7 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(SetPrototype, "isDisjointFrom");
   ReflectDefineProperty(SafeSetPrototype, "isDisjointFrom", {
+    __proto__: null,
     value: SetPrototype.isDisjointFrom,
     writable: true,
     enumerable: false,
@@ -407,20 +444,30 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(SetPrototype, SymbolIterator);
   const SafeSetSymbolIterator = createSafeIterator(SetPrototype[SymbolIterator], SetIteratorPrototypeNext);
-  const safeSetSymbolIterator = { value: undefined, writable: true, enumerable: false, configurable: true };
+  const safeSetSymbolIterator = {
+    __proto__: null,
+    value: undefined,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  };
   safeSetSymbolIterator.value = function () {
     return new SafeSetSymbolIterator(this);
   };
   ReflectDefineProperty(SafeSetPrototype, SymbolIterator, safeSetSymbolIterator);
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(SetPrototype, SymbolToStringTag);
   ReflectDefineProperty(SafeSetPrototype, SymbolToStringTag, {
+    __proto__: null,
     value: SetPrototype[SymbolToStringTag],
     writable: false,
     enumerable: false,
     configurable: true,
   });
   if (CAN_REPLACE_BUILT_INS) ReflectOwnKeys(Set);
-  ReflectDefineProperty(SafeSet, SymbolSpecies, ReflectGetOwnPropertyDescriptor(Set, SymbolSpecies));
+  ReflectDefineProperty(SafeSet, SymbolSpecies, {
+    __proto__: null,
+    ...ReflectGetOwnPropertyDescriptor(Set, SymbolSpecies),
+  });
   defineOwnPropertiesLeftOut(SafeSetPrototype, SetPrototype, makersOfSafeIteratorsOfSet);
   defineOwnPropertiesLeftOut(SafeSet, Set, undefined);
   sealClass(SafeSet);
@@ -443,6 +490,7 @@ if (
   if (CAN_REPLACE_BUILT_INS) ReflectOwnKeys(WeakMapPrototype);
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(WeakMapPrototype, "delete");
   ReflectDefineProperty(SafeWeakMapPrototype, "delete", {
+    __proto__: null,
     value: WeakMapPrototype.delete,
     writable: true,
     enumerable: false,
@@ -450,6 +498,7 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(WeakMapPrototype, "get");
   ReflectDefineProperty(SafeWeakMapPrototype, "get", {
+    __proto__: null,
     value: WeakMapPrototype.get,
     writable: true,
     enumerable: false,
@@ -457,6 +506,7 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(WeakMapPrototype, "has");
   ReflectDefineProperty(SafeWeakMapPrototype, "has", {
+    __proto__: null,
     value: WeakMapPrototype.has,
     writable: true,
     enumerable: false,
@@ -464,6 +514,7 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(WeakMapPrototype, "set");
   ReflectDefineProperty(SafeWeakMapPrototype, "set", {
+    __proto__: null,
     value: WeakMapPrototype.set,
     writable: true,
     enumerable: false,
@@ -471,6 +522,7 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(WeakMapPrototype, "getOrInsert");
   ReflectDefineProperty(SafeWeakMapPrototype, "getOrInsert", {
+    __proto__: null,
     value: WeakMapPrototype.getOrInsert,
     writable: true,
     enumerable: false,
@@ -478,6 +530,7 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(WeakMapPrototype, "getOrInsertComputed");
   ReflectDefineProperty(SafeWeakMapPrototype, "getOrInsertComputed", {
+    __proto__: null,
     value: WeakMapPrototype.getOrInsertComputed,
     writable: true,
     enumerable: false,
@@ -485,6 +538,7 @@ if (
   });
   if (CAN_REPLACE_BUILT_INS) ReflectGetOwnPropertyDescriptor(WeakMapPrototype, SymbolToStringTag);
   ReflectDefineProperty(SafeWeakMapPrototype, SymbolToStringTag, {
+    __proto__: null,
     value: WeakMapPrototype[SymbolToStringTag],
     writable: false,
     enumerable: false,

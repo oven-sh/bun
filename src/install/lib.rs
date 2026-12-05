@@ -359,14 +359,7 @@ pub mod ShellCompletions {
 // ──────────────────────────────────────────────────────────────────────────
 pub struct RunCommand;
 
-/// Canonical `PRETEND_TO_BE_NODE` flag.
-/// Set once during single-threaded startup by `Command::which()`
-/// in `bun_runtime::cli` when argv[0] basename == "node"; read by both the
-/// runtime CLI and the install-tier `RunCommand` helpers below. Lives in
-/// `bun_install` (not `bun_runtime`) so both crates can address the SAME
-/// static without a dep-cycle — `bun_runtime::cli` re-exports it.
-pub static PRETEND_TO_BE_NODE: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+pub use bun_options_types::node_module_flags::PRETEND_TO_BE_NODE;
 
 #[cfg(not(windows))]
 use bun_core::ZStr;
@@ -400,6 +393,31 @@ impl RunCommand {
         DIR.get_or_init(|| {
             bun_core::ZBox::from_bytes(format!("{TMP}/bun-node-{}{SUFFIX}", bun_sys::c::getuid()))
         })
+    }
+
+    #[cfg(not(windows))]
+    fn owns_bun_node_dir() -> bool {
+        bun_sys::lstat(Self::bun_node_dir()).is_ok_and(|st| {
+            bun_sys::kind_from_mode(st.st_mode as bun_sys::Mode) == bun_sys::FileKind::Directory
+                && st.st_uid == bun_sys::c::getuid()
+                && (st.st_mode as bun_sys::Mode) & 0o022 == 0
+        })
+    }
+
+    /// Whether `path` is the link that [`Self::create_fake_temporary_node_executable`] makes.
+    pub fn is_own_link_named_node(path: &[u8]) -> bool {
+        #[cfg(windows)]
+        {
+            let _ = path;
+            false
+        }
+        #[cfg(not(windows))]
+        {
+            // Spares the common `node` the work of naming the directory.
+            path.starts_with(b"/")
+                && path.strip_suffix(b"/node") == Some(Self::bun_node_dir().as_bytes())
+                && Self::owns_bun_node_dir()
+        }
     }
 
     /// Under `%TEMP%`, or beside bun.exe when that is another drive, which no hard link reaches.
@@ -560,14 +578,7 @@ impl RunCommand {
             // with no group/other write bits.
             match bun_sys::mkdir(dir, 0o700) {
                 Ok(()) => {}
-                Err(e) if e.get_errno() == bun_sys::E::EEXIST => match bun_sys::lstat(dir) {
-                    Ok(st)
-                        if bun_sys::kind_from_mode(st.st_mode as bun_sys::Mode)
-                            == bun_sys::FileKind::Directory
-                            && st.st_uid == bun_sys::c::getuid()
-                            && (st.st_mode as bun_sys::Mode) & 0o022 == 0 => {}
-                    _ => return Ok(()),
-                },
+                Err(e) if e.get_errno() == bun_sys::E::EEXIST && Self::owns_bun_node_dir() => {}
                 Err(_) => return Ok(()),
             }
 

@@ -29,7 +29,6 @@ import {
   Method,
   OptionalType,
   RefType,
-  RestType,
   Signature,
   Type,
   memberIdentifier,
@@ -276,11 +275,6 @@ function computeContentProtocols(containers: readonly Type[]): ProtocolSpec[] {
   return [...protocols, ...(names.size > 0 ? [b.named(...names)] : [])];
 }
 
-/** The wrapper hands the argument to `stringOfStringObject`, which runs the `toString` of a `String` object, whatever else the type accepts. */
-function convertsStringObject(type: Type): boolean {
-  return (type instanceof RestType ? type.element : type).cppPrepare("") !== null;
-}
-
 /** `.otherAsNull` takes anything, and converts what the type inside it takes. */
 function convertedTypeOf(type: Type): TypeSpec {
   const isIgnoringOthers = type instanceof OptionalType && type.modifier === "otherAsNull";
@@ -288,8 +282,7 @@ function convertedTypeOf(type: Type): TypeSpec {
 }
 
 function computeConversionUses(type: Type): UseSpec[] {
-  const runsToString = acceptsStringObject(convertedTypeOf(type)) || convertsStringObject(type);
-  const ownConversion = runsToString ? [b.runs("ToPrimitive")] : [];
+  const ownConversion = acceptsStringObject(convertedTypeOf(type)) ? [b.runs("ToPrimitive")] : [];
   const containers = findContainers(type);
   if (containers.length === 0) return ownConversion;
   const contentProtocols = computeContentProtocols(containers);
@@ -839,8 +832,8 @@ function collectClassMember(type: ClassType, member: ClassMember, path: BuiltinP
   if (methods.some(method => method.privateSymbol !== undefined)) return [];
   if (isStatic) return collectFunction(member, path, null, signature => methodSymbolName(type, signature as Method));
   if (!hasInstanceReceiver(type)) return collectFunction(member, path, null, () => null);
-  // The host function answers undefined for a receiver that is no instance, and the thunk takes an instance.
-  if (methods[0].invalidThis === "undefined")
+  // The host function answers undefined or a rejected promise for a receiver that is no instance, and the thunk takes an instance.
+  if (methods[0].invalidThis === "undefined" || methods[0].rejects)
     return collectFunction(member, path, b.any.parameter, () => null, type.name);
   // The thunk of a function that `protoCaller` calls takes other arguments, and its host function reads the callee, which a frame of values lacks.
   if (type.protoCaller !== undefined) return collectFunction(member, path, type.parameterType, () => null, type.name);

@@ -7,4 +7,9 @@ export default [
   "WritableStream",
   "TransformStream",
   "ArrayBuffer",
+  "TextDecoder",
+  "AbortController",
+  "AbortSignal",
+  "Event",
+  "URL",
 ];

@@ -233,16 +233,8 @@ function createScript(code: string, options?: ScriptOptions) {
   return new Script(code, options);
 }
 
-let emittedExperimentalWarnings: Set<string> | undefined;
-function emitExperimentalWarning(feature: string) {
-  emittedExperimentalWarnings ??= new Set();
-  if (emittedExperimentalWarnings.$has(feature)) return;
-  emittedExperimentalWarnings.$add(feature);
-  process.emitWarning(`${feature} is an experimental feature and might change at any time`, "ExperimentalWarning");
-}
-
 function measureMemory(options: { mode?: string; execution?: string } = kEmptyObject) {
-  emitExperimentalWarning("vm.measureMemory");
+  require("internal/shared").emitExperimentalWarning("vm.measureMemory");
   validateObject(options, "options");
   const { mode = "summary", execution = "default" } = options as { mode?: string; execution?: string };
   validateOneOf(mode, "options.mode", ["summary", "detailed"]);
@@ -480,6 +472,8 @@ class SourceTextModule extends Module {
   #error: unknown = kNoError;
   #statusOverride: string | undefined;
   #moduleRequests: readonly ModuleRequest[];
+  /** The specifier and the attributes of each request, as one string. */
+  #requestKeys: string[];
   declare [kDependencySpecifiers]: readonly string[] | undefined;
 
   constructor(sourceText: string, options: SourceTextModuleOptions = kEmptyObject) {
@@ -524,16 +518,16 @@ class SourceTextModule extends Module {
 
     // Parse eagerly so a SyntaxError surfaces from the constructor and
     // moduleRequests is available immediately, matching Node where ModuleWrap
-    // compiles the module during construction. JSC has no source-phase
-    // imports, so every request is an evaluation-phase request.
-    const requests = this[kNative].createModuleRecord();
+    // compiles the module during construction.
+    const requests = this[kNative].createModuleRecord() as (ModuleRequest & { key: string })[];
+    this.#requestKeys = ArrayPrototypeMap.$call(requests, request => request.key) as string[];
     this.#moduleRequests = ObjectFreeze(
-      ArrayPrototypeMap.$call(requests, (request: { specifier: string; attributes: object }) =>
+      ArrayPrototypeMap.$call(requests, (request: ModuleRequest) =>
         ObjectFreeze({
           __proto__: null,
           specifier: request.specifier,
-          attributes: request.attributes,
-          phase: "evaluation",
+          attributes: ObjectFreeze(request.attributes),
+          phase: request.phase,
         }),
       ) as ModuleRequest[],
     );
@@ -552,8 +546,7 @@ class SourceTextModule extends Module {
     const moduleRequests = this.#moduleRequests;
 
     // Iterates the module requests and links with the linker.
-    // Specifiers should be aligned with the moduleRequests array in order.
-    const specifiers = Array(moduleRequests.length);
+    // Modules should be aligned with the moduleRequests array in order.
     const modulePromises = Array(moduleRequests.length);
     // Iterates with index to avoid calling into userspace with `Symbol.iterator`.
     for (let idx = 0; idx < moduleRequests.length; idx++) {
@@ -583,12 +576,11 @@ class SourceTextModule extends Module {
         return mod[kNative];
       });
       modulePromises[idx] = modulePromise;
-      specifiers[idx] = specifier;
     }
 
     try {
       const moduleNatives = await require("internal/primordials").SafePromiseAllReturnArrayLike(modulePromises);
-      this[kNative].link(specifiers, moduleNatives, 0);
+      this.#link(moduleNatives);
     } catch (e) {
       this.#error = e;
       throw e;
@@ -609,7 +601,6 @@ class SourceTextModule extends Module {
     if (moduleCount !== requestCount) {
       throw $ERR_MODULE_LINK_MISMATCH(`Expected ${requestCount} modules, got ${moduleCount}`);
     }
-    const specifiers = Array(moduleCount);
     const moduleNatives = Array(moduleCount);
     for (let idx = 0; idx < moduleCount; idx++) {
       const mod = modules[idx];
@@ -619,10 +610,28 @@ class SourceTextModule extends Module {
       if (mod.context !== this.context) {
         throw $ERR_VM_MODULE_DIFFERENT_CONTEXT();
       }
-      specifiers[idx] = moduleRequests[idx].specifier;
       moduleNatives[idx] = mod[kNative];
     }
-    this[kNative].link(specifiers, moduleNatives, 0);
+    this.#link(moduleNatives);
+  }
+
+  #link(moduleNatives: $Node.NodeVMModule[]) {
+    const keys = this.#requestKeys;
+    const firstIndexes = new Map<string, number>();
+    for (let idx = 0; idx < keys.length; idx++) {
+      const first = firstIndexes.$get(keys[idx]);
+      if (first === undefined) {
+        firstIndexes.$set(keys[idx], idx);
+      } else if (moduleNatives[first] !== moduleNatives[idx]) {
+        const { specifier, attributes } = this.#moduleRequests[idx];
+        let text = "";
+        for (const name in attributes) text += `${text ? ", " : ", {"}${name}: ${attributes[name]}`;
+        throw $ERR_MODULE_LINK_MISMATCH(
+          `Module request 'ModuleCacheKey("${specifier}"${text}${text && "}"})' at index ${idx} must be linked to the same module requested at index ${first}`,
+        );
+      }
+    }
+    this[kNative].link(keys, moduleNatives, 0);
   }
 
   instantiate() {
@@ -757,8 +766,6 @@ function importModuleDynamicallyWrap(this: unknown, importModuleDynamically: Imp
     attributes: object,
     phase?: string,
   ) => {
-    // JSC has no source-phase imports, so every dynamic import is an
-    // evaluation-phase request (Node passes the phase name as 4th argument).
     const m: unknown = await importModuleDynamically.$call(
       this,
       specifier,
@@ -767,6 +774,7 @@ function importModuleDynamicallyWrap(this: unknown, importModuleDynamically: Imp
       phase ?? "evaluation",
     );
     if (isModuleNamespaceObject(m)) {
+      if (phase === "source") throw $ERR_VM_MODULE_NOT_MODULE();
       return m;
     }
     if (!isModule(m)) {
@@ -774,6 +782,9 @@ function importModuleDynamicallyWrap(this: unknown, importModuleDynamically: Imp
     }
     if (m.status === "errored") {
       throw m.error;
+    }
+    if (phase === "source") {
+      throw $ERR_SOURCE_PHASE_NOT_DEFINED(`Source phase import object is not defined for module '${m.identifier}'`);
     }
     return m.namespace;
   };
@@ -793,6 +804,10 @@ function getConstructorOf(obj: object | null): { name: string } | undefined {
     obj = ObjectGetPrototypeOf(obj);
   }
 }
+
+const { loaded } = require("internal/shared");
+loaded.Script = Script;
+loaded.onScript?.(Script);
 
 export default {
   createContext,

@@ -1,6 +1,8 @@
 feature NodeQuic "node:quic"
   c-function us_quic_loop_process us_quic_loop_flush_if_pending
 
+feature NodeDtls "node:dtls"
+
 feature NodeHttp2 "node:http2"
 
 feature NodeAssert "the diffs in node:assert errors"
@@ -61,3 +63,13 @@ feature Undici "undici"
 feature NodeEvents "node:events"
 
 feature NodeRepl "node:repl"
+
+feature NodeModuleHooks "module.registerHooks and module.register"
+
+feature NodeAsyncHooks "async_hooks.createHook, v8.promiseHooks and node:domain"
+
+feature NodeWasi "node:wasi"
+
+feature NodeOptions "what Node.js modules read of the options and permissions of the process"
+
+feature WebLocks "navigator.locks"

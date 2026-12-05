@@ -5,6 +5,11 @@
 
 #include "config.h"
 #include "ErrorStackTrace.h"
+#include "JSCommonJSModule.h"
+#include "NodeVMScript.h"
+#include <JavaScriptCore/GetterSetter.h>
+#include <JavaScriptCore/JSGenerator.h>
+#include <JavaScriptCore/StructureInlines.h>
 #include "JavaScriptCore/CallData.h"
 #include "JavaScriptCore/CodeType.h"
 #include "JavaScriptCore/Error.h"
@@ -116,6 +121,8 @@ JSCStackTrace JSCStackTrace::fromExisting(JSC::VM& vm, const WTF::Vector<JSC::St
 
     newFrames.reserveInitialCapacity(frameCount);
     for (size_t i = 0; i < frameCount; i++) {
+        if (JSC::Options::useReceiverInStackTrace() && isLeftOutByV8(vm, existingFrames, i)) [[unlikely]]
+            continue;
         if (!isImplementationVisibilityPrivate(existingFrames.at(i))) {
             newFrames.constructAndAppend(vm, existingFrames.at(i));
         }
@@ -139,6 +146,8 @@ static bool severalEntriesResumedAsyncFunctions(JSC::VM& vm)
     }
     return false;
 }
+
+static bool isBodyOf(JSC::JSCell* callee, JSValue);
 
 void JSCStackTrace::getFramesForCaller(JSC::VM& vm, JSC::CallFrame* callFrame, JSC::JSCell* owner, JSC::JSValue caller, WTF::Vector<JSC::StackFrame>& stackTrace, size_t stackTraceLimit)
 {
@@ -180,6 +189,8 @@ void JSCStackTrace::getFramesForCaller(JSC::VM& vm, JSC::CallFrame* callFrame, J
                 return true;
         }
 #endif
+        if (JSC::Options::useReceiverInStackTrace() && frame.callee() && isBodyOf(frame.callee(), caller)) [[unlikely]]
+            return true;
         if (!nameOfCaller)
             nameOfCaller = Zig::functionName(vm, callerObject);
         const WTF::String& callerName = *nameOfCaller;
@@ -283,6 +294,10 @@ JSC::LineColumn lineAndColumn(const JSC::StackFrame& frame)
 {
     if (auto* executable = suspendedFunctionWithoutCode(frame)) [[unlikely]]
         return { static_cast<unsigned>(executable->firstLine()), executable->startColumn() };
+    if (JSC::Options::useReceiverInStackTrace() && frame.codeBlock() && frame.hasBytecodeIndex()) [[unlikely]] {
+        auto position = Bun::getAdjustedPositionForBytecode(frame.codeBlock(), frame.bytecodeIndex());
+        return { static_cast<unsigned>(position.line().oneBasedInt()), static_cast<unsigned>(position.column().oneBasedInt()) };
+    }
     return frame.computeLineAndColumn();
 }
 
@@ -462,7 +477,9 @@ String sourceURL(const JSC::SourceOrigin& origin)
         return String();
     }
 
-    return origin.string();
+    // What node:vm makes of an empty file name.
+    const String& string = origin.string();
+    return string == "file:///"_s ? String() : string;
 }
 
 String sourceURL(JSC::SourceProvider* sourceProvider)
@@ -679,6 +696,18 @@ String functionName(JSC::VM& vm, JSC::JSObject* object)
         }
     }
 
+    // The accessors of built-in modules read as they do in Node.js.
+    if (jstype == JSC::JSFunctionType && !functionName.isEmpty()) {
+        auto* function = uncheckedDowncast<JSC::JSFunction>(object);
+        if (function->isBuiltinFunction()) {
+            auto parseMode = function->jsExecutable()->parseMode();
+            if (parseMode == SourceParseMode::GetterMode)
+                return joinedOr(functionName, "get "_s, functionName);
+            if (parseMode == SourceParseMode::SetterMode)
+                return joinedOr(functionName, "set "_s, functionName);
+        }
+    }
+
     return functionName;
 }
 
@@ -774,5 +803,264 @@ String functionName(JSC::VM& vm, const JSC::StackFrame& frame, unsigned int* fla
     }
 
     return functionName;
+}
+
+// Bounds the objects, properties and characters that naming one frame looks at.
+static constexpr unsigned maximumStepsPerName = 256;
+
+static JSC::JSObject* nextInPrototypeChain(JSC::JSObject* object, unsigned& steps)
+{
+    if (object->type() == JSC::ProxyObjectType || ++steps >= maximumStepsPerName)
+        return nullptr;
+    return object->getPrototypeDirect().getObject();
+}
+
+static JSValue dataPropertyWithoutGC(JSC::JSObject* object, JSC::PropertyName name)
+{
+    for (unsigned steps = 0; object; object = nextInPrototypeChain(object, steps)) {
+        unsigned attributes;
+        PropertyOffset offset = object->structure()->getConcurrently(name.uid(), attributes);
+        if (offset != invalidOffset)
+            return attributes & (PropertyAttribute::Accessor | PropertyAttribute::CustomAccessorOrValue) ? JSValue() : object->getDirect(offset);
+    }
+    return {};
+}
+
+static String typeNameOfReceiver(JSC::VM& vm, JSValue receiver)
+{
+    if (receiver.isString())
+        return "String"_s;
+    if (receiver.isNumber())
+        return "Number"_s;
+    if (receiver.isBoolean())
+        return "Boolean"_s;
+    if (receiver.isSymbol())
+        return "Symbol"_s;
+    if (receiver.isBigInt())
+        return "BigInt"_s;
+    JSC::JSObject* object = asObject(receiver);
+    if (object->type() == JSC::ProxyObjectType)
+        return "Proxy"_s;
+    if (object->isCallable()) {
+        auto* function = dynamicDowncast<JSC::JSFunction>(object);
+        bool isClass = !function || function->isHostOrBuiltinFunction() || function->jsExecutable()->isClassConstructorFunction();
+        String name = isClass ? functionName(vm, object) : String();
+        return name.isEmpty() ? "Function"_s : name;
+    }
+    if (auto* generator = dynamicDowncast<JSC::JSGenerator>(object)) {
+        JSValue body = generator->internalField(static_cast<unsigned>(JSC::JSGenerator::Field::Next)).get();
+        if (String name = body.isObject() ? functionName(vm, asObject(body)) : String(); !name.isEmpty())
+            return name;
+    }
+    // What the functions of node:fs are bound to.
+    if (object->classInfo()->className == "NodeJSFS"_s)
+        return "Object"_s;
+    JSValue constructor = dataPropertyWithoutGC(object, vm.propertyNames->constructor);
+    String name = constructor && constructor.isObject() ? functionName(vm, asObject(constructor)) : String();
+    if (!name.isEmpty() && name != "Object"_s)
+        return name;
+    if (JSValue tag = dataPropertyWithoutGC(object, vm.propertyNames->toStringTagSymbol); tag && tag.isString())
+        return asString(tag)->tryGetValueWithoutGC().data;
+    return "Object"_s;
+}
+
+// What an async function or a generator does after it has started is a function of its own.
+static NEVER_INLINE bool isBodyOf(JSC::JSCell* callee, JSValue value)
+{
+    BUN_REMOVABLE_DEFINITION(Tools, isBodyOf);
+    auto* body = dynamicDowncast<JSC::JSFunction>(callee);
+    auto* function = value ? dynamicDowncast<JSC::JSFunction>(value) : nullptr;
+    if (!body || !function || body->isHostFunction() || function->isHostFunction() || !isGeneratorOrAsyncFunctionBodyParseMode(body->jsExecutable()->parseMode()))
+        return false;
+    auto& source = function->jsExecutable()->source();
+    if (source.provider() != body->jsExecutable()->source().provider() || source.endOffset() != body->jsExecutable()->source().endOffset())
+        return false;
+    for (JSC::JSScope* scope = body->scope(); scope; scope = scope->next()) {
+        if (scope == function->scope())
+            return true;
+    }
+    return false;
+}
+
+static String methodNameOfCallee(JSC::JSObject* receiver, JSC::JSCell* callee, StringView functionName)
+{
+    if (functionName.startsWith("get "_s) || functionName.startsWith("set "_s))
+        functionName = functionName.substring(4);
+    auto holdsCallee = [&](JSC::JSObject* object, PropertyOffset offset, unsigned attributes) {
+        JSValue value = object->getDirect(offset);
+        if (attributes & PropertyAttribute::Accessor) {
+            auto* accessor = uncheckedDowncast<JSC::GetterSetter>(value);
+            return accessor->getterConcurrently() == callee || accessor->setterConcurrently() == callee;
+        }
+        return value == JSValue(callee) || (!(attributes & PropertyAttribute::CustomAccessorOrValue) && isBodyOf(callee, value));
+    };
+    unsigned steps = 0;
+    if (RefPtr key = functionName.toExistingAtomString().releaseImpl()) {
+        for (JSC::JSObject* object = receiver; object; object = nextInPrototypeChain(object, steps)) {
+            unsigned attributes;
+            PropertyOffset offset = object->structure()->getConcurrently(key.get(), attributes);
+            if (offset != invalidOffset && holdsCallee(object, offset, attributes))
+                return functionName.toString();
+        }
+    }
+    String found;
+    bool isAmbiguous = false;
+    for (JSC::JSObject* object = receiver; object && !isAmbiguous; object = nextInPrototypeChain(object, steps)) {
+        object->structure()->forEachPropertyConcurrently([&](const PropertyTableEntry& entry) {
+            if (++steps >= maximumStepsPerName)
+                return false;
+            if (entry.key()->isSymbol() || (entry.attributes() & PropertyAttribute::DontEnum) || !holdsCallee(object, entry.offset(), entry.attributes()))
+                return true;
+            isAmbiguous = !found.isNull();
+            found = entry.key();
+            return !isAmbiguous;
+        });
+    }
+    return isAmbiguous ? String() : found;
+}
+
+static bool isIdentifierName(StringView name)
+{
+    if (isASCIIDigit(name[0]))
+        return false;
+    for (auto character : name.codeUnits()) {
+        if (isASCII(character) && !isASCIIAlphanumeric(character) && character != '_' && character != '$')
+            return false;
+    }
+    return true;
+}
+
+// FuncNameInferrer, for `a.b.c = function () {}`.
+static String inferredName(JSC::FunctionExecutable* executable)
+{
+    StringView source = executable->source().provider()->source();
+    unsigned end = executable->functionStart();
+    unsigned lowest = end - std::min(end, maximumStepsPerName);
+    auto skipSpaces = [&] {
+        while (end > lowest && isASCIIWhitespace(source[end - 1]))
+            end--;
+    };
+    skipSpaces();
+    if (end < 2 || source[end - 1] != '=' || StringView("=!<>"_s).contains(source[end - 2]))
+        return {};
+    end--;
+    skipSpaces();
+    unsigned start = end;
+    while (start > lowest && (isASCIIAlphanumeric(source[start - 1]) || source[start - 1] == '_' || source[start - 1] == '$' || source[start - 1] == '.'))
+        start--;
+    StringView path = source.substring(start, end - start);
+    if (path.startsWith("this."_s))
+        path = path.substring(5);
+    if (path.startsWith('.'))
+        path = path.substring(1);
+    return makeStringByReplacingAll(path.toString(), ".prototype."_s, "."_s);
+}
+
+static bool isRequire(JSC::JSCell* callee)
+{
+    auto* function = callee ? dynamicDowncast<JSC::JSFunction>(callee) : nullptr;
+    if (!function || !function->isHostFunction())
+        return false;
+    return function->nativeFunction() == JSC::toTagged(Bun::jsFunctionRequireCommonJS) || function->nativeFunction() == JSC::toTagged(Bun::jsFunctionRequireNativeModule);
+}
+
+NEVER_INLINE bool isLeftOutByV8(JSC::VM& vm, const WTF::Vector<JSC::StackFrame>& frames, size_t index)
+{
+    BUN_REMOVABLE_DEFINITION(Tools, isLeftOutByV8);
+    auto& frame = frames[index];
+    // hideFromStack(), which is hideStackFrames() in Node.js.
+    if (auto* codeBlock = frame.codeBlock())
+        return codeBlock->unlinkedCodeBlock()->isBuiltinFunction() && functionName(vm, frame, nullptr) == "::bunternal::"_s;
+    // What putDirectNativeFunction() names a function under a private name.
+    if (!frame.isWasmFrame() && !isRequire(frame.callee()) && functionName(vm, frame, nullptr) == "anonymous"_s)
+        return true;
+    auto* caller = index + 1 < frames.size() ? frames[index + 1].codeBlock() : nullptr;
+    if (!caller || !frame.callee())
+        return false;
+    if (caller->instructionAt(frames[index + 1].bytecodeIndex())->opcodeID() == op_call_direct_eval)
+        return functionName(vm, frame, nullptr) == "eval"_s;
+    bool isBindingOfNodeVM = frame.callee()->inherits<Bun::NodeVMScriptConstructor>() || functionName(vm, frame, nullptr).startsWith("runIn"_s);
+    return isBindingOfNodeVM && sourceURL(vm, frames[index + 1]) == "node:vm"_s;
+}
+
+static bool endsWithWord(StringView name, StringView word)
+{
+    if (!name.endsWith(word))
+        return false;
+    unsigned start = name.length() - word.length();
+    return !start || name[start - 1] == '.' || name[start - 1] == ' ';
+}
+
+NEVER_INLINE FrameNames frameNames(JSC::VM& vm, const JSC::StackFrame& frame)
+{
+    BUN_REMOVABLE_DEFINITION(Tools, frameNames);
+    FrameNames names;
+    unsigned flags = 0;
+    String name = functionName(vm, frame, &flags);
+    JSC::CodeBlock* codeBlock = frame.codeBlock();
+    JSC::JSCell* callee = frame.callee();
+    JSValue receiver = frame.thisValue();
+    names.isEngineBuiltin = !frame.isWasmFrame() && (!hasSourcePosition(frame) || ((flags & FunctionNameFlags::Builtin) && sourceURL(vm, frame).isEmpty()));
+
+    if (callee && callee->inherits<JSC::JSPromise>()) {
+        static constexpr std::array combinators { "all"_s, "allSettled"_s, "any"_s };
+        auto packed = static_cast<uint64_t>(receiver.asNumber());
+        names.promiseIndex = packed / 4;
+        names.typeName = "Promise"_s;
+        names.methodName = combinators[packed % 4];
+        names.displayName = makeString("async Promise."_s, names.methodName);
+        return names;
+    }
+    if (isRequire(callee)) {
+        names.displayName = "require"_s;
+        return names;
+    }
+    if (names.isEngineBuiltin && name == "processTicksAndRejections"_s) {
+        names.isEngineBuiltin = false;
+        names.displayName = "process.processTicksAndRejections"_s;
+        names.sourceURL = "node:internal/process/task_queues"_s;
+        return names;
+    }
+    if (String url = (flags & FunctionNameFlags::Builtin) ? sourceURL(vm, frame) : String(); url.startsWith("internal:"_s))
+        names.sourceURL = makeString("node:internal/"_s, StringView(url).substring(9));
+
+    if (auto* provider = codeBlock ? codeBlock->source().provider() : nullptr; provider && !provider->evalOrigin().isNull() && provider->sourceURLDirective().isEmpty()) {
+        names.evalOrigin = provider->evalOrigin();
+        names.sourceURL = joinedOr(names.evalOrigin, names.evalOrigin, ", <anonymous>"_s);
+        if (name.isEmpty() || name == "anonymous"_s)
+            name = "eval"_s;
+    }
+    if (auto* executable = codeBlock ? dynamicDowncast<JSC::FunctionExecutable>(codeBlock->ownerExecutable()) : nullptr) {
+        if (name.isEmpty())
+            name = inferredName(executable);
+        else if ((executable->isGetter() || executable->isSetter()) && !name.contains(' '))
+            name = joinedOr(name, executable->isGetter() ? "get "_s : "set "_s, name);
+    }
+
+    bool isConstructor = codeBlock ? codeBlock->isConstructor() : callee && callee->inherits<JSC::InternalFunction>() && receiver && receiver.isObject() && asObject(receiver)->isCallable();
+    if (isConstructor) {
+        names.displayName = joinedOr(name, "new "_s, name.isEmpty() ? "<anonymous>"_s : name);
+        return names;
+    }
+    if (flags & FunctionNameFlags::Eval) {
+        names.displayName = "eval"_s;
+        return names;
+    }
+    if (!receiver || receiver.isUndefinedOrNull() || (receiver.isObject() && (asObject(receiver)->type() == JSC::GlobalProxyType || asObject(receiver)->isGlobalObject()))) {
+        names.displayName = name;
+        return names;
+    }
+
+    names.typeName = typeNameOfReceiver(vm, receiver);
+    if (receiver.isObject())
+        names.methodName = names.typeName == "Timeout"_s && !(flags & FunctionNameFlags::Builtin) && codeBlock ? "_onTimeout"_s : methodNameOfCallee(asObject(receiver), callee, name);
+    if (name.isEmpty()) {
+        names.displayName = joinedOr(names.typeName, names.typeName, '.', names.methodName.isEmpty() ? "<anonymous>"_s : names.methodName);
+        return names;
+    }
+    bool showsType = isIdentifierName(name) && !name.startsWith(names.typeName);
+    bool showsMethod = !names.methodName.isEmpty() && !endsWithWord(name, names.methodName);
+    names.displayName = joinedOr(name, showsType ? names.typeName : String(), showsType ? "."_s : ""_s, name, showsMethod ? " [as "_s : ""_s, showsMethod ? names.methodName : String(), showsMethod ? "]"_s : ""_s);
+    return names;
 }
 }

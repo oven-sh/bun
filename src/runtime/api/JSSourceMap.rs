@@ -1,94 +1,245 @@
 //! This implements the JavaScript SourceMap class from Node.js.
+//! https://github.com/nodejs/node/blob/v26.12.1/lib/internal/source_map/source_map.js
 
-use core::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-
-use bstr::BStr;
-
-use bun_core::{self as bstring, strings};
-use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsStructure, JsWrapper};
-use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _, bun_string_jsc};
-use bun_sourcemap::{Mapping, Ordinal, ParsedSourceMap, mapping};
+use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
+use bun_jsc::{JSGlobalObject, JSValue, JsResult, bun_string_jsc};
 
 use crate::generated_bindgen::sourcemap::js_SourceMap as js;
 
-pub(crate) struct JSSourceMap {
-    sourcemap: Arc<ParsedSourceMap>,
-    sources: Box<[bstring::String]>,
-    names: Box<[bstring::String]>,
+const NO_VALUE: u32 = u32::MAX;
+
+struct Entry {
+    generated_line: f64,
+    generated_column: f64,
+    /// NaN for a segment that has a generated column only.
+    original_line: f64,
+    original_column: f64,
+    /// Indices into the array in the `values` field.
+    source: u32,
+    name: u32,
 }
 
-/// TODO: when we implement --enable-source-map CLI flag, set this to true.
-// Mutable global; AtomicBool for safe mutation.
-static ENABLE_SOURCE_MAPS: AtomicBool = AtomicBool::new(false);
+pub(crate) struct JSSourceMap {
+    entries: Box<[Entry]>,
+}
 
-pub(crate) fn find_source_map<'a>(
-    cx: &mut JsScope<'a>,
-    path: JsLocal<'a>,
-) -> JsResult<Option<JsWrapper<'a, JSSourceMap>>> {
-    // Node.js doesn't enable source maps by default.
-    // In Bun, we do use them for almost all files since we transpile almost all files
-    // If we enable this by default, we don't have a `payload` object since we don't internally create one.
-    // This causes Next.js to emit errors like the below on start:
-    //       .next/server/chunks/ssr/[root-of-the-server]__012ba519._.js: Invalid source map. Only conformant source maps can be used to filter stack frames. Cause: TypeError: payload is not an Object. (evaluating '"sections" in payload')
-    if !ENABLE_SOURCE_MAPS.load(Ordering::Relaxed) {
-        return Ok(None);
-    }
-
+/// `[id, url, lineLengths]` of the `sourceMappingURL` comment that was kept for the module at `path`, or `true` if `known_id` is its id.
+pub(crate) fn own_source_map(
+    cx: &mut JsScope<'_>,
+    path: &bun_core::String,
+    known_id: f64,
+) -> JsResult<JSValue> {
     let global = cx.global();
-    let source_url_value = path.to_js();
-    if !source_url_value.is_string() {
-        return Ok(None);
+    let source_mappings = &global.bun_vm().source_mappings;
+    let path_utf8 = path.to_utf8();
+    let Some(chained) = source_mappings.own_source_map(path_utf8.slice()) else {
+        return Ok(JSValue::UNDEFINED);
+    };
+    if Bun__wasCommonJSModuleCollected(global, path) {
+        source_mappings.forget_own_source_map(path_utf8.slice());
+        return Ok(JSValue::UNDEFINED);
+    }
+    let own = chained.own();
+    if f64::from(own.id()) == known_id {
+        return Ok(JSValue::TRUE);
+    }
+    let url = bun_string_jsc::create_utf8_for_js(global, own.url())?;
+    let line_lengths =
+        JSValue::create_array_from_iter(global, own.line_lengths().iter(), |length| {
+            Ok(JSValue::js_number(f64::from(*length)))
+        })?;
+    JSValue::create_array_from_slice(
+        global,
+        &[JSValue::js_number(f64::from(own.id())), url, line_lengths],
+    )
+}
+
+/// `[json, baseURL]`
+pub(crate) fn read_source_map(
+    cx: &mut JsScope<'_>,
+    module_url: &bun_core::String,
+    url: &bun_core::String,
+) -> JsResult<JSValue> {
+    let global = cx.global();
+    let Some((json, base)) =
+        bun_jsc::saved_source_map::read_own_source_map(module_url.clone(), url.to_utf8().slice())
+    else {
+        return Ok(JSValue::UNDEFINED);
+    };
+    let json = bun_string_jsc::create_utf8_for_js(global, &json)?;
+    let base = bun_string_jsc::create_utf8_for_js(global, base.to_utf8().slice())?;
+    JSValue::create_array_from_slice(global, &[json, base])
+}
+
+struct Mappings<'a> {
+    text: &'a [u8],
+    position: usize,
+}
+
+impl Mappings<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.text.get(self.position).copied()
     }
 
-    let mut source_url_string = bun_core::String::from_js(source_url_value, global)?;
-    let mut source_url_slice = source_url_string.to_utf8();
-
-    {
-        let source_url = source_url_slice.slice();
-        if source_url.starts_with(b"node:")
-            || source_url.starts_with(b"bun:")
-            || source_url.starts_with(b"data:")
-        {
-            return Ok(None);
-        }
+    fn is_at_separator(&self) -> bool {
+        matches!(self.peek(), Some(b',' | b';'))
     }
 
-    if let Some(source_url_index) = strings::index_of(source_url_slice.slice(), b"://") {
-        if &source_url_slice.slice()[..source_url_index] == b"file" {
-            let path = bun_url::path_from_file_url(&source_url_string);
-
-            if path.is_dead() {
-                return Err(global.throw_value(global.err_invalid_url(format_args!(
-                    "Invalid URL: {}",
-                    BStr::new(source_url_slice.slice())
-                ))));
+    /// What is not a base64 digit, the end of the text too, is read as a zero.
+    fn decode_vlq(&mut self) -> f64 {
+        let mut result: u32 = 0;
+        let mut shift: u32 = 0;
+        loop {
+            let digit = u32::from(match self.peek() {
+                Some(c @ b'A'..=b'Z') => c - b'A',
+                Some(c @ b'a'..=b'z') => c - b'a' + 26,
+                Some(c @ b'0'..=b'9') => c - b'0' + 52,
+                Some(b'+') => 62,
+                Some(b'/') => 63,
+                _ => 0,
+            });
+            self.position += 1;
+            result = result.wrapping_add((digit & 31).wrapping_shl(shift));
+            shift = shift.wrapping_add(5);
+            if digit & 32 == 0 {
+                break;
             }
-
-            // Replace the file:// URL with the absolute path.
-            drop(source_url_slice);
-            source_url_string = path;
-            source_url_slice = source_url_string.to_utf8();
         }
+        let magnitude = (result >> 1) as i32;
+        f64::from(if result & 1 == 0 {
+            magnitude
+        } else {
+            -magnitude | i32::MIN
+        })
+    }
+}
+
+/// A run of the `values` array.
+#[derive(Clone, Copy)]
+struct Run {
+    start: u32,
+    len: u32,
+}
+
+impl Run {
+    fn append(global: &JSGlobalObject, values: JSValue, list: JSValue) -> JsResult<Run> {
+        let start = values.get_length(global)? as u32;
+        let len = list.get_length(global)?.min(u64::from(NO_VALUE - start)) as u32;
+        for i in 0..len {
+            values.put_index(global, start + i, list.get_index(global, i)?)?;
+        }
+        Ok(Run { start, len })
     }
 
-    let source_url = source_url_slice.slice();
+    fn at(self, index: f64) -> u32 {
+        if index >= 0.0 && index < f64::from(self.len) {
+            self.start + index as u32
+        } else {
+            NO_VALUE
+        }
+    }
+}
 
-    let vm = global.bun_vm();
-    let Some(source_map) = vm.source_mappings.get(source_url) else {
-        return Ok(None);
-    };
-    drop(source_url_slice);
-    let fake_sources_array: Box<[bstring::String]> = Box::new([source_url_string]);
+fn member(global: &JSGlobalObject, object: JSValue, name: &str) -> JsResult<JSValue> {
+    if object.is_undefined_or_null() {
+        return Err(global.throw_type_error(format_args!(
+            "Cannot read properties of {} (reading '{name}')",
+            if object.is_null() {
+                "null"
+            } else {
+                "undefined"
+            },
+        )));
+    }
+    if !object.is_object() {
+        return Ok(JSValue::UNDEFINED);
+    }
+    Ok(object.get(global, name)?.unwrap_or(JSValue::UNDEFINED))
+}
 
-    // `SavedSourceMap::get` hands back a +1 ref as an `Arc<ParsedSourceMap>`;
-    // `Drop` on the field releases it — no manual `deref_()` needed.
-    let this = JSSourceMap {
-        sourcemap: source_map,
-        sources: fake_sources_array,
-        names: Box::default(),
+fn parse_map(
+    global: &JSGlobalObject,
+    map: JSValue,
+    mut line: f64,
+    mut column: f64,
+    values: JSValue,
+    entries: &mut Vec<Entry>,
+) -> JsResult<()> {
+    let sources = member(global, map, "sources")?;
+    member(global, sources, "length")?;
+    let sources = Run::append(global, values, sources)?;
+    let names = member(global, map, "names")?;
+    let names = if names.is_object() {
+        Run::append(global, values, names)?
+    } else {
+        Run { start: 0, len: 0 }
     };
-    Ok(Some(this.into_js(&cx.heap)))
+
+    let mappings = member(global, map, "mappings")?;
+    if mappings.is_undefined_or_null() {
+        return Err(global.throw_type_error(format_args!(
+            "String.prototype.charAt called on null or undefined"
+        )));
+    }
+    if !mappings.is_string() {
+        return Ok(());
+    }
+    let mappings = mappings.to_bun_string(global)?;
+    let mappings = mappings.to_utf8();
+    let mut mappings = Mappings {
+        text: mappings.slice(),
+        position: 0,
+    };
+
+    let (mut source, mut original_line, mut original_column, mut name) = (0.0, 0.0, 0.0, 0.0);
+    loop {
+        if mappings.peek() == Some(b',') {
+            mappings.position += 1;
+        } else {
+            while mappings.peek() == Some(b';') {
+                line += 1.0;
+                column = 0.0;
+                mappings.position += 1;
+            }
+            if mappings.peek().is_none() {
+                return Ok(());
+            }
+        }
+
+        column += mappings.decode_vlq();
+        let mut entry = Entry {
+            generated_line: line,
+            generated_column: column,
+            original_line: f64::NAN,
+            original_column: f64::NAN,
+            source: NO_VALUE,
+            name: NO_VALUE,
+        };
+        if !mappings.is_at_separator() {
+            source += mappings.decode_vlq();
+            original_line += mappings.decode_vlq();
+            original_column += mappings.decode_vlq();
+            entry.source = sources.at(source);
+            entry.original_line = original_line;
+            entry.original_column = original_column;
+            if !mappings.is_at_separator() {
+                name += mappings.decode_vlq();
+                entry.name = names.at(name);
+            }
+        }
+        entries.push(entry);
+    }
+}
+
+fn value_at(global: &JSGlobalObject, this_value: JSValue, index: u32) -> JsResult<JSValue> {
+    match js::values_get_cached(this_value) {
+        Some(values) if index != NO_VALUE => values.get_index(global, index),
+        _ => Ok(JSValue::UNDEFINED),
+    }
+}
+
+fn clone_payload(global: &JSGlobalObject, payload: JSValue) -> JsResult<JSValue> {
+    bun_jsc::call_zero_is_throw(global, || Bun__cloneSourceMapPayload(global, payload))
 }
 
 impl JSSourceMap {
@@ -99,213 +250,192 @@ impl JSSourceMap {
         options: JsLocal<'a>,
     ) -> JsResult<JsWrapper<'a, Self>> {
         let global = cx.global();
-        let payload = payload.to_js();
         let options = options.to_js();
+        let line_lengths = if options.is_undefined() {
+            options
+        } else {
+            member(global, options, "lineLengths")?
+        };
 
+        let payload = payload.to_js();
         global.validate_object("payload", payload, Default::default())?;
+        let payload = clone_payload(global, payload)?;
 
-        let mut line_lengths = JSValue::ZERO;
-        if options.is_object() {
-            // Node doesn't check it further than this.
-            if let Some(lengths) = options.get_if_property_exists(global, b"lineLengths")? {
-                if lengths.js_type().is_array() {
-                    line_lengths = lengths;
-                }
+        let values = JSValue::create_empty_array(global, 0)?;
+        let mut entries = Vec::new();
+        let sections = member(global, payload, "sections")?;
+        if sections.to_boolean() {
+            let count = if sections.is_object() {
+                sections.get_length(global)?
+            } else {
+                0
+            };
+            for i in 0..count {
+                let section = sections.get_index(global, i as u32)?;
+                let map = member(global, section, "map")?;
+                let offset = member(global, section, "offset")?;
+                let line = member(global, offset, "line")?.to_number(global)?;
+                let column = member(global, offset, "column")?.to_number(global)?;
+                parse_map(global, map, line, column, values, &mut entries)?;
             }
+        } else {
+            parse_map(global, payload, 0.0, 0.0, values, &mut entries)?;
         }
-
-        // Parse the payload to create a proper sourcemap
-
-        // Extract mappings string from payload
-        let Some(mappings_value) = payload.get_stringish_allow_empty(global, b"mappings")? else {
-            return Err(
-                global.throw_invalid_arguments(format_args!("payload 'mappings' must be a string"))
-            );
-        };
-
-        let mappings_str = mappings_value.to_utf8();
-
-        let mut names: Vec<bstring::String> = Vec::new();
-        let mut sources: Vec<bstring::String> = Vec::new();
-
-        if let Some(sources_value) = payload.get_array(global, b"sources")? {
-            let mut iter = sources_value.array_iterator(global)?;
-            while let Some(source) = iter.next()? {
-                let source_str = source.to_bun_string(global)?;
-                sources.push(source_str);
-            }
-        }
-
-        if let Some(names_value) = payload.get_array(global, b"names")? {
-            let mut iter = names_value.array_iterator(global)?;
-            while let Some(name) = iter.next()? {
-                let name_str = name.to_bun_string(global)?;
-                names.push(name_str);
-            }
-        }
-
-        // Parse the VLQ mappings
-        let parse_result = mapping::parse(
-            mappings_str.slice(),
-            None,                                            // estimated_mapping_count
-            i32::try_from(sources.len()).expect("int cast"), // sources_count
-            mapping::ParseOptions {
-                allow_names: true,
-                sort: true,
-            },
-        );
-
-        let mapping_list = match parse_result {
-            Ok(parsed) => parsed,
-            Err(fail) => {
-                if let Some(loc) = fail.loc.to_nullable() {
-                    return Err(global.throw_value(global.create_syntax_error_instance(
-                        format_args!("{} at {}", fail.err.message(), loc.start),
-                    )));
-                }
-                return Err(global.throw_value(
-                    global.create_syntax_error_instance(format_args!("{}", fail.err.message())),
-                ));
-            }
-        };
+        entries.sort_by(|a, b| {
+            (a.generated_line.total_cmp(&b.generated_line))
+                .then(a.generated_column.total_cmp(&b.generated_column))
+        });
+        let has_line_lengths = line_lengths.is_array() && line_lengths.get_length(global)? > 0;
 
         let this_value = structure.create(
             &cx.heap,
             JSSourceMap {
-                sourcemap: Arc::new(mapping_list),
-                sources: sources.into_boxed_slice(),
-                names: names.into_boxed_slice(),
+                entries: entries.into_boxed_slice(),
             },
         );
 
         let global = cx.global();
-        js::payload_set_cached(this_value.to_js(), global, payload);
-        if !line_lengths.is_empty() {
-            js::line_lengths_set_cached(this_value.to_js(), global, line_lengths);
+        js::own_payload_set_cached(this_value.to_js(), global, payload);
+        js::values_set_cached(this_value.to_js(), global, values);
+        if has_line_lengths {
+            js::own_line_lengths_set_cached(this_value.to_js(), global, line_lengths);
         }
 
         Ok(this_value)
     }
 
     pub(crate) fn estimated_size(&self) -> usize {
-        self.sources.len() * core::mem::size_of::<bstring::String>() + self.sourcemap.memory_cost()
+        core::mem::size_of_val(&*self.entries)
     }
 
-    fn mapping_name_to_js(&self, global: &JSGlobalObject, mapping: &Mapping) -> JsResult<JSValue> {
-        let name_index = mapping.name_index;
-        if name_index >= 0 {
-            if let Some(name) = self.sourcemap.mappings.get_name(name_index) {
-                return bun_string_jsc::create_utf8_for_js(global, name);
+    pub(crate) fn get_payload<'a>(
+        &self,
+        this_value: JsWrapper<'a, Self>,
+        cx: &mut JsScope<'a>,
+    ) -> JsResult<JSValue> {
+        match js::own_payload_get_cached(this_value.to_js()) {
+            Some(payload) => clone_payload(cx.global(), payload),
+            None => Ok(JSValue::UNDEFINED),
+        }
+    }
+
+    pub(crate) fn get_line_lengths<'a>(
+        &self,
+        this_value: JsWrapper<'a, Self>,
+        cx: &mut JsScope<'a>,
+    ) -> JsResult<JSValue> {
+        let Some(lengths) = js::own_line_lengths_get_cached(this_value.to_js()) else {
+            return Ok(JSValue::UNDEFINED);
+        };
+        let global = cx.global();
+        let copy = JSValue::create_empty_array(global, 0)?;
+        Run::append(global, copy, lengths)?;
+        Ok(copy)
+    }
+
+    /// The last entry that does not start after the position.
+    fn find(&self, line: f64, column: f64) -> Option<&Entry> {
+        let is_before = |entry: &Entry| {
+            line < entry.generated_line
+                || (line == entry.generated_line && column < entry.generated_column)
+        };
+        let (mut first, mut count) = (0, self.entries.len());
+        while count > 1 {
+            let step = count >> 1;
+            if is_before(&self.entries[first + step]) {
+                count = step;
             } else {
-                let index = usize::try_from(name_index).expect("int cast");
-                if index < self.names.len() {
-                    return self.names[index].to_js(global);
-                }
+                first += step;
+                count -= step;
             }
         }
-        Ok(JSValue::UNDEFINED)
+        (self.entries.get(first)).filter(|entry| first != 0 || !is_before(entry))
     }
 
-    fn source_name_to_js(&self, global: &JSGlobalObject, mapping: &Mapping) -> JsResult<JSValue> {
-        let source_index = mapping.source_index;
-        if source_index >= 0 && source_index < i32::try_from(self.sources.len()).expect("int cast")
-        {
-            return self.sources[usize::try_from(source_index).expect("int cast")].to_js(global);
-        }
-        Ok(JSValue::UNDEFINED)
-    }
-
-    pub(crate) fn find_origin(
+    pub(crate) fn find_origin<'a>(
         &self,
-        cx: &mut JsScope<'_>,
-        line_number: JsLocal<'_>,
-        column_number: JsLocal<'_>,
+        this_value: JsWrapper<'a, Self>,
+        cx: &mut JsScope<'a>,
+        line_number: JsLocal<'a>,
+        column_number: JsLocal<'a>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
-        let [line_number, column_number] = get_line_column(global, line_number, column_number)?;
-        if line_number < 0 || column_number < 0 {
-            return Ok(JSValue::create_empty_object(global, 0));
-        }
-
-        let Some(mapping) = self.sourcemap.find_mapping(
-            Ordinal::from_zero_based(line_number),
-            Ordinal::from_zero_based(column_number),
-        ) else {
+        let line_number = line_number.to_js().to_number(global)?;
+        let column_number = column_number.to_js().to_number(global)?;
+        let Some(entry) = self.find(line_number - 1.0, column_number - 1.0) else {
             return Ok(JSValue::create_empty_object(global, 0));
         };
-        let name = self.mapping_name_to_js(global, &mapping)?;
-        let source = self.source_name_to_js(global, &mapping)?;
+        let source = value_at(global, this_value.to_js(), entry.source)?;
+        if source.is_undefined() {
+            return Ok(JSValue::create_empty_object(global, 0));
+        }
         Ok(Bun__createNodeModuleSourceMapOriginObject(
             global,
-            name,
-            JSValue::js_number(mapping.original.lines.zero_based() as f64),
-            JSValue::js_number(mapping.original.columns.zero_based() as f64),
+            value_at(global, this_value.to_js(), entry.name)?,
             source,
+            JSValue::js_number(entry.original_line + (line_number - entry.generated_line)),
+            JSValue::js_number(entry.original_column + (column_number - entry.generated_column)),
         ))
     }
 
-    pub(crate) fn find_entry(
+    pub(crate) fn find_entry<'a>(
         &self,
-        cx: &mut JsScope<'_>,
-        line_offset: JsLocal<'_>,
-        column_offset: JsLocal<'_>,
+        this_value: JsWrapper<'a, Self>,
+        cx: &mut JsScope<'a>,
+        line_offset: JsLocal<'a>,
+        column_offset: JsLocal<'a>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
-        let [line_offset, column_offset] = get_line_column(global, line_offset, column_offset)?;
-        if line_offset < 0 || column_offset < 0 {
-            return Ok(JSValue::create_empty_object(global, 0));
-        }
-
-        let Some(mapping) = self.sourcemap.find_mapping(
-            Ordinal::from_zero_based(line_offset),
-            Ordinal::from_zero_based(column_offset),
-        ) else {
+        let line_offset = line_offset.to_js().to_number(global)?;
+        let column_offset = column_offset.to_js().to_number(global)?;
+        let Some(entry) = self.find(line_offset, column_offset) else {
             return Ok(JSValue::create_empty_object(global, 0));
         };
-
-        let name = self.mapping_name_to_js(global, &mapping)?;
-        let source = self.source_name_to_js(global, &mapping)?;
+        let original = |position: f64| {
+            if position.is_nan() {
+                JSValue::UNDEFINED
+            } else {
+                JSValue::js_number(position)
+            }
+        };
+        let source = value_at(global, this_value.to_js(), entry.source)?;
+        let name = value_at(global, this_value.to_js(), entry.name)?;
         Ok(Bun__createNodeModuleSourceMapEntryObject(
             global,
-            JSValue::js_number(mapping.generated.lines.zero_based() as f64),
-            JSValue::js_number(mapping.generated.columns.zero_based() as f64),
-            JSValue::js_number(mapping.original.lines.zero_based() as f64),
-            JSValue::js_number(mapping.original.columns.zero_based() as f64),
+            JSValue::js_number(entry.generated_line),
+            JSValue::js_number(entry.generated_column),
             source,
+            original(entry.original_line),
+            original(entry.original_column),
             name,
         ))
     }
-}
-
-fn get_line_column(
-    global: &JSGlobalObject,
-    line_number: JsLocal<'_>,
-    column_number: JsLocal<'_>,
-) -> JsResult<[i32; 2]> {
-    Ok([
-        // Node.js does no validations.
-        line_number.to_js().coerce_to_i32(global)?,
-        column_number.to_js().coerce_to_i32(global)?,
-    ])
 }
 
 // Hand-written in `src/jsc/modules/NodeModuleModule.cpp`.
 unsafe extern "C" {
+    safe fn Bun__cloneSourceMapPayload(globalObject: &JSGlobalObject, payload: JSValue) -> JSValue;
+
+    safe fn Bun__wasCommonJSModuleCollected(
+        globalObject: &JSGlobalObject,
+        filename: &bun_core::String,
+    ) -> bool;
+
     safe fn Bun__createNodeModuleSourceMapOriginObject(
         globalObject: &JSGlobalObject,
         name: JSValue,
-        line: JSValue,
-        column: JSValue,
-        source: JSValue,
+        file_name: JSValue,
+        line_number: JSValue,
+        column_number: JSValue,
     ) -> JSValue;
 
     safe fn Bun__createNodeModuleSourceMapEntryObject(
         globalObject: &JSGlobalObject,
         generatedLine: JSValue,
         generatedColumn: JSValue,
+        source: JSValue,
         originalLine: JSValue,
         originalColumn: JSValue,
-        source: JSValue,
         name: JSValue,
     ) -> JSValue;
 }

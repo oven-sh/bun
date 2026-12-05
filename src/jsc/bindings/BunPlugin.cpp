@@ -829,7 +829,7 @@ __attribute__((minsize)) static void findLoadedESModule(Zig::GlobalObject* globa
     // Registered under several import types (with and without `type: "json"`, say): a patch would only reach one, so treat it as stale.
     using Type = JSC::ScriptFetchParameters::Type;
     unsigned types = 0;
-    for (Type type : { Type::JavaScript, Type::HostDefined, Type::JSON, Type::Text, Type::WebAssembly, Type::None })
+    for (Type type : { Type::JavaScript, Type::HostDefined, Type::JSON, Type::Text, Type::WebAssembly, Type::Source, Type::None })
         types += !!loader->getRegisteredMayBeNull(specifierIdent, type);
     if (types > 1)
         return;

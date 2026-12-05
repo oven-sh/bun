@@ -1,9 +1,13 @@
 // Hardcoded module "node:child_process"
 const EventEmitter = require("node:events");
-const { kHandle, builtinChannel } = require("internal/shared");
+const { asyncWrap, kHandle, builtinChannel, ErrnoException, reportUncaughtException } = require("internal/shared");
+const activeResources = IS_COMPILED_AHEAD_OF_TIME ? undefined : require("internal/process/active_resources");
 const {
   validateBoolean,
   validateFunction,
+  validateInt32,
+  validateInteger,
+  validateNumber,
   validateString,
   validateAbortSignal,
   validateArray,
@@ -36,13 +40,16 @@ const ArrayPrototypeSplice = Array.prototype.splice;
 
 var ArrayBufferIsView = ArrayBuffer.isView;
 
-var NumberIsInteger = Number.isInteger;
 var ObjectHasOwn = Object.hasOwn;
 var StringPrototypeIncludes = String.prototype.includes;
 const StringPrototypeIndexOf = String.prototype.indexOf;
 const StringPrototypeSlice = String.prototype.slice;
 var StringPrototypeStartsWith = String.prototype.startsWith;
 var Uint8ArrayPrototypeIncludes = Uint8Array.prototype.includes;
+
+// Not the globals, which user code can replace: https://github.com/nodejs/node/blob/v26.12.1/lib/child_process.js#L76
+const setTimeout: typeof globalThis.setTimeout = $newCppFunction("node/NodeTimers.cpp", "functionSetTimeout", 1);
+const clearTimeout: typeof globalThis.clearTimeout = $newCppFunction("node/NodeTimers.cpp", "functionClearTimeout", 1);
 
 const MAX_BUFFER = 1024 * 1024;
 
@@ -176,7 +183,7 @@ function spawn(file, args, options) {
           child.emit("error", err);
         }
       }
-    }, timeout).unref();
+    }, timeout);
 
     const clear = () => {
       if (timeoutId) {
@@ -184,6 +191,7 @@ function spawn(file, args, options) {
         timeoutId = null;
       }
     };
+    // Node clears on 'close' alone (https://github.com/nodejs/node/blob/v26.12.1/lib/child_process.js#L874-L880). Here 'exit' is not always followed by 'close'.
     child.once("exit", clear);
     child.once("close", clear);
   }
@@ -261,7 +269,6 @@ function execFile(file, args, options?, callback?: ExecCallback) {
   const child = spawn(file, args, {
     cwd: options.cwd,
     env: options.env,
-    timeout: options.timeout,
     killSignal: options.killSignal,
     uid: options.uid,
     gid: options.gid,
@@ -367,7 +374,9 @@ function execFile(file, args, options?, callback?: ExecCallback) {
     timeoutId = setTimeout(function delayedKill() {
       timeoutId = null;
       kill();
-    }, optionsTimeout).unref();
+    }, optionsTimeout);
+    // Past 'exit' the deadline only bounds the wait for 'close', which Bun can lose, so it stops holding the process.
+    child.once("exit", () => timeoutId?.unref());
   }
 
   function addOnDataListener(child_buffer: $Node.Readable, _buffer: (string | Buffer)[], kind: string) {
@@ -455,7 +464,7 @@ function exec(command, options, callback) {
 const kCustomPromisifySymbol = Symbol.for("nodejs.util.promisify.custom");
 
 const customPromiseExecFunction = (orig: (...args: any[]) => ChildProcess) => {
-  return (...args: unknown[]) => {
+  const promisified = (...args: unknown[]) => {
     const { resolve, reject, promise }: ExecPromiseWithResolvers = Promise.withResolvers();
 
     promise.child = orig(...args, (err, stdout, stderr) => {
@@ -470,6 +479,7 @@ const customPromiseExecFunction = (orig: (...args: any[]) => ChildProcess) => {
 
     return promise;
   };
+  return Object.defineProperty(promisified, "name", { __proto__: null, value: orig.name, configurable: true });
 };
 
 Object.defineProperty(exec, kCustomPromisifySymbol, {
@@ -518,6 +528,13 @@ execFile[kCustomPromisifySymbol][kCustomPromisifySymbol] = execFile[kCustomPromi
  *   error: Error;
  *   }}
  */
+// Bun.spawn() reports the low byte of an exit code, which has 32 bits on Windows.
+// Bun.spawnSync() makes /dev/null of a "pipe" for stdin.
+function asOfChildProcess<T extends object>(options: T): T {
+  $putByIdDirectPrivate(options as any, "internal", true);
+  return options;
+}
+
 function spawnSync(file, args, options?): SpawnSyncResult {
   options = {
     __proto__: null,
@@ -545,27 +562,25 @@ function spawnSync(file, args, options?): SpawnSyncResult {
     };
   }
 
-  const maxBuffer = options.maxBuffer;
-  const encoding = options.encoding;
-
   $debug("spawnSync", options);
 
   // Validate the timeout, if present.
   validateTimeout(options.timeout);
 
   // Validate maxBuffer, if present.
-  validateMaxBuffer(maxBuffer);
+  validateMaxBuffer(options.maxBuffer);
 
   // Validate and translate the kill signal, if present.
   options.killSignal = sanitizeKillSignal(options.killSignal);
 
+  const { encoding } = options;
   const stdio = options.stdio || "pipe";
   const bunStdio = getBunStdioFromOptions(stdio);
 
   var { input } = options;
   if (input) {
     if (ArrayBufferIsView(input)) {
-      bunStdio[0] = input;
+      bunStdio[0] = input.byteLength === 0 ? "pipe" : input;
     } else if (typeof input === "string") {
       bunStdio[0] = Buffer.from(input, encoding || "utf8");
     } else {
@@ -587,29 +602,32 @@ function spawnSync(file, args, options?): SpawnSyncResult {
       exitCode: number | null;
       stdout?: Buffer | number | null;
       stderr?: Buffer | number | null;
-    } = Bun.spawnSync({
-      // normalizeSpawnargs has already prepended argv0 to the spawnargs array
-      // Bun.spawn() expects cmd[0] to be the command to run, and argv0 to replace the first arg when running the command,
-      // so we have to set argv0 to spawnargs[0] and cmd[0] to file
-      cmd: [options.file, ...Array.prototype.slice.$call(options.args, 1)],
-      // The normalized env (kBunEnv) is built from the live process.env when
-      // options.env is not given, so runtime mutations of process.env reach
-      // the child like in Node.js.
-      env: options[kBunEnv] || options.env || undefined,
-      cwd: options.cwd || undefined,
-      stdio: bunStdio,
-      detached: options.detached,
-      uid: options.uid,
-      gid: options.gid,
-      cgroup: options.cgroup,
-      windowsVerbatimArguments: options.windowsVerbatimArguments,
-      windowsHide: options.windowsHide,
-      argv0: options.args[0],
-      timeout: options.timeout,
-      killSignal: options.killSignal,
-      maxBuffer: options.maxBuffer,
-    });
+    } = Bun.spawnSync(
+      asOfChildProcess({
+        // normalizeSpawnargs has already prepended argv0 to the spawnargs array
+        // Bun.spawn() expects cmd[0] to be the command to run, and argv0 to replace the first arg when running the command,
+        // so we have to set argv0 to spawnargs[0] and cmd[0] to file
+        cmd: [options.file, ...Array.prototype.slice.$call(options.args, 1)],
+        // The normalized env (kBunEnv) is built from the live process.env when
+        // options.env is not given, so runtime mutations of process.env reach
+        // the child like in Node.js.
+        env: options[kBunEnv] || options.env || undefined,
+        cwd: options.cwd || undefined,
+        stdio: bunStdio,
+        detached: options.detached,
+        uid: options.uid,
+        gid: options.gid,
+        cgroup: options.cgroup,
+        windowsVerbatimArguments: options.windowsVerbatimArguments,
+        windowsHide: options.windowsHide,
+        argv0: options.args[0],
+        timeout: options.timeout,
+        killSignal: options.killSignal,
+        maxBuffer: options.maxBuffer,
+      }),
+    );
   } catch (err: any) {
+    if (err?.code === "ERR_ACCESS_DENIED") throw err;
     error = err;
     stdout = null;
     stderr = null;
@@ -637,7 +655,7 @@ function spawnSync(file, args, options?): SpawnSyncResult {
   };
 
   if (error) {
-    result.error = error;
+    result.error = errnoExceptionOf(error, "spawnSync " + options.file, options.file);
   }
 
   const output = result.output;
@@ -654,33 +672,29 @@ function spawnSync(file, args, options?): SpawnSyncResult {
   result.stdout = output?.[1];
   result.stderr = output?.[2];
 
-  if (exitedDueToTimeout && error == null) {
-    result.error = new SystemError(
-      "spawnSync " + options.file + " ETIMEDOUT",
-      options.file,
-      "spawnSync " + options.file,
-      etimedoutErrorCode(),
-      "ETIMEDOUT",
-    );
-  }
-  if (exitedDueToMaxBuffer && error == null) {
-    result.error = new SystemError(
-      "spawnSync " + options.file + " ENOBUFS (stdout or stderr buffer reached maxBuffer size limit)",
-      options.file,
-      "spawnSync " + options.file,
-      enobufsErrorCode(),
-      "ENOBUFS",
-    );
+  if (error == null && (exitedDueToTimeout || exitedDueToMaxBuffer)) {
+    const errno = exitedDueToMaxBuffer ? enobufsErrorCode() : etimedoutErrorCode();
+    result.error = new ErrnoException(errno, "spawnSync " + options.file) as any;
+    result.error!.path = options.file;
   }
 
   const resultError = result.error;
   if (resultError) {
-    resultError.syscall = "spawnSync " + options.file;
     resultError.spawnargs = ArrayPrototypeSlice.$call(options.args, 1);
   }
 
   return result;
 }
+
+// What Bun.spawn() threw, as Node words it.
+function errnoExceptionOf(error, syscall: string, path?: string) {
+  const errno = process.binding("uv")[`UV_${error?.code}`];
+  if (errno === undefined) return error;
+  const exception: NodeJS.ErrnoException = new ErrnoException(errno, syscall);
+  if (path !== undefined) exception.path = path;
+  return exception;
+}
+
 const etimedoutErrorCode: () => number = $bindgen("node_util_binding.bind.ts", "etimedoutErrorCode");
 const enobufsErrorCode: () => number = $bindgen("node_util_binding.bind.ts", "enobufsErrorCode");
 
@@ -947,6 +961,25 @@ function normalizeExecArgs(command, options, callback) {
 }
 
 const kBunEnv = Symbol("bunEnv");
+const hasPermissionModel: boolean = !IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")();
+
+function isPermissionFlag(token: string) {
+  return /^--permission(?:-audit)?(?:=|$)/.test(token);
+}
+
+function copyPermissionModelFlagsToEnv(env, key: string, args: string[]) {
+  if (args.includes("--permission") || args.includes("--permission-audit")) return;
+  if (env[key] && env[key].split(/\s+/).some(isPermissionFlag)) return;
+
+  const flagsToCopy = [...require("internal/process/permission").availableFlags(), "--permission"];
+  for (const arg of process.execArgv) {
+    for (const flag of flagsToCopy) {
+      if (arg.startsWith(flag)) env[key] = env[key] ? env[key] + " " + arg : arg;
+    }
+  }
+}
+
+let emittedDEP0190Already = false;
 function normalizeSpawnArguments(file, args, options?) {
   validateString(file, "file");
   validateArgumentNullCheck(file, "file");
@@ -985,14 +1018,14 @@ function normalizeSpawnArguments(file, args, options?) {
 
   // Validate the uid, if present.
   const uid = options.uid;
-  if (uid != null && !isInt32(uid)) {
-    throw $ERR_INVALID_ARG_TYPE("options.uid", "int32", uid);
+  if (uid != null) {
+    validateInt32(uid, "options.uid");
   }
 
   // Validate the gid, if present.
   const gid = options.gid;
-  if (gid != null && !isInt32(gid)) {
-    throw $ERR_INVALID_ARG_TYPE("options.gid", "int32", gid);
+  if (gid != null) {
+    validateInt32(gid, "options.gid");
   }
 
   // Validate the shell, if present.
@@ -1023,9 +1056,21 @@ function normalizeSpawnArguments(file, args, options?) {
   // Handle shell
   if (shell) {
     validateArgumentNullCheck(shell, "options.shell");
+    if (args.length > 0 && !emittedDEP0190Already) {
+      process.emitWarning(
+        "Passing args to a child process with shell option true can lead to security " +
+          "vulnerabilities, as the arguments are not escaped, only concatenated.",
+        "DeprecationWarning",
+        "DEP0190",
+      );
+      emittedDEP0190Already = true;
+    }
+
     const command = ArrayPrototypeJoin.$call([file, ...args], " ");
+    // As the program has it now: `process.platform` is a constant in this file.
+    const { platform } = process;
     // Set the shell, switches, and commands.
-    if (process.platform === "win32") {
+    if (platform === "win32") {
       if (typeof shell === "string") file = shell;
       else file = process.env.comspec || "cmd.exe";
       // '/d /s /c' is used only for cmd.exe.
@@ -1037,7 +1082,7 @@ function normalizeSpawnArguments(file, args, options?) {
       }
     } else {
       if (typeof shell === "string") file = shell;
-      else if (process.platform === "android") file = "sh";
+      else if (platform === "android") file = "/system/bin/sh";
       else file = "/bin/sh";
       args = ["-c", command];
     }
@@ -1057,12 +1102,26 @@ function normalizeSpawnArguments(file, args, options?) {
     ArrayPrototypeUnshift.$call(args, file);
   }
 
-  const env = options.env || process.env;
+  let env = options.env || process.env;
   const bunEnv = {};
 
-  // // process.env.NODE_V8_COVERAGE always propagates, making it possible to
-  // // collect coverage for programs that spawn with white-listed environment.
-  // copyProcessEnvToEnv(env, "NODE_V8_COVERAGE", options.env);
+  if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel) {
+    env = options.env || { ...env };
+    copyPermissionModelFlagsToEnv(env, "NODE_OPTIONS", args);
+  }
+
+  // process.env.NODE_V8_COVERAGE always propagates, making it possible to
+  // collect coverage for programs that spawn with white-listed environment.
+  const coverageDirectory = process.env.NODE_V8_COVERAGE;
+  if (
+    coverageDirectory &&
+    options.env &&
+    Object.hasOwn(process.env, "NODE_V8_COVERAGE") &&
+    !Object.hasOwn(options.env, "NODE_V8_COVERAGE") &&
+    coverageDirectory !== process.env.BUN_INTERNAL_DOTENV_V8_COVERAGE
+  ) {
+    env.NODE_V8_COVERAGE = coverageDirectory;
+  }
 
   let envKeys: string[] = [];
   for (const key in env) {
@@ -1159,6 +1218,9 @@ type StdioStream = $Node.Readable | $Node.Writable | $Node.Socket;
 
 class ChildProcess extends EventEmitter {
   #handle: $Bindgen.Subprocess | null | undefined;
+  #processWrap: any;
+  #hasRef = true;
+  #isHandleClosed = false;
   #closesNeeded = 1;
   #closesGot = 0;
 
@@ -1187,6 +1249,7 @@ class ChildProcess extends EventEmitter {
   }
 
   #handleOnExit(exitCode, signalCode, err) {
+    if (this.#isHandleClosed) return;
     if (typeof signalCode === "string") {
       this.signalCode = signalCode;
     } else {
@@ -1213,13 +1276,13 @@ class ChildProcess extends EventEmitter {
 
       if (stdout === undefined) {
         this.#stdout = this.#getBunSpawnIo(1, true);
-      } else if (stdout && this.#stdioOptions[1] === "pipe" && !stdout.destroyed && stdout.readable) {
+      } else if (stdout && this.#stdioOptions[1] === "pipe" && isLeftToFlush(stdout)) {
         stdout.resume?.();
       }
 
       if (stderr === undefined) {
         this.#stderr = this.#getBunSpawnIo(2, true);
-      } else if (stderr && this.#stdioOptions[2] === "pipe" && !stderr.destroyed && stderr.readable) {
+      } else if (stderr && this.#stdioOptions[2] === "pipe" && isLeftToFlush(stderr)) {
         stderr.resume?.();
       }
     }
@@ -1320,12 +1383,15 @@ class ChildProcess extends EventEmitter {
               return stream;
             }
 
-            const pipe = require("internal/streams/native-readable").constructNativeReadable(
-              value as ReadableStream,
-              {},
-            );
+            const pipe: $Node.Readable & { _handle?: OutputPipe | null } =
+              require("internal/streams/native-readable").constructNativeReadable(value as ReadableStream, {});
+            pipe._handle = new OutputPipe(pipe);
+            pipe._read = readOutputPipe;
             this.#closesNeeded++;
-            pipe.once("close", () => this.#maybeClose());
+            pipe.once("close", () => {
+              pipe._handle = null;
+              this.#maybeClose();
+            });
             if (autoResume) pipe.resume();
             return pipe;
           }
@@ -1419,6 +1485,30 @@ class ChildProcess extends EventEmitter {
     return this.#handle;
   }
 
+  get _handle() {
+    const handle = this.#handle;
+    if (!handle || this.exitCode !== null || this.signalCode !== null) return null;
+    if (this.#processWrap === undefined) {
+      this.#processWrap = require("internal/handle_wrap").addHandleWrapMethods(
+        {
+          pid: handle.pid,
+          kill(signal: number) {
+            if (handle.killed) return process.binding("uv").UV_ESRCH;
+            handle.kill(signal);
+            return 0;
+          },
+        },
+        (hasRef: boolean) => (hasRef ? handle.ref() : handle.unref()),
+        () => {
+          handle.unref();
+          this.#isHandleClosed = true;
+        },
+      );
+      if (!this.#hasRef) this.#processWrap.unref();
+    }
+    return this.#processWrap;
+  }
+
   spawn(options) {
     validateObject(options, "options");
 
@@ -1482,43 +1572,65 @@ class ChildProcess extends EventEmitter {
 
     try {
       const spawnargs = options.args ?? [];
-      this.#handle = Bun.spawn({
-        cmd: [options.file, ...Array.prototype.slice.$call(spawnargs, 1)],
-        stdio: bunStdio,
-        cwd: options.cwd || undefined,
-        env: options[kBunEnv] || parseEnvPairs(options.envPairs) || process.env,
-        detached: !!options.detached,
-        uid: options.uid,
-        gid: options.gid,
-        cgroup: options.cgroup,
-        onExit: (handle, exitCode, signalCode, err) => {
-          this.#handle = handle as unknown as $Bindgen.Subprocess;
-          this.pid = this.#handle!.pid;
-          $debug("ChildProcess: onExit", exitCode, signalCode, err, this.pid);
+      this.#handle = Bun.spawn(
+        asOfChildProcess({
+          cmd: [options.file, ...Array.prototype.slice.$call(spawnargs, 1)],
+          stdio: bunStdio,
+          cwd: options.cwd || undefined,
+          env: options[kBunEnv] || parseEnvPairs(options.envPairs) || process.env,
+          detached: !!options.detached,
+          uid: options.uid,
+          gid: options.gid,
+          cgroup: options.cgroup,
+          onExit: (handle, exitCode, signalCode, err) => {
+            this.#handle = handle as unknown as $Bindgen.Subprocess;
+            this.pid = this.#handle!.pid;
+            $debug("ChildProcess: onExit", exitCode, signalCode, err, this.pid);
 
-          if (hasSocketsToEagerlyLoad) {
-            process.nextTick(() => {
-              void this.stdio;
-              $debug("ChildProcess: onExit", exitCode, signalCode, err, this.pid);
-            });
-          }
+            if (hasSocketsToEagerlyLoad) {
+              process.nextTick(() => {
+                void this.stdio;
+                $debug("ChildProcess: onExit", exitCode, signalCode, err, this.pid);
+              });
+            }
 
-          process.nextTick(
-            (exitCode, signalCode, err) => this.#handleOnExit(exitCode, signalCode, err),
-            exitCode,
-            signalCode,
-            err,
-          );
-        },
-        lazy: true,
-        ipc: has_ipc ? this.#emitIpcMessage.bind(this) : undefined,
-        onDisconnect: has_ipc ? ok => this.#onDisconnect(ok) : undefined,
-        serialization,
-        argv0: spawnargs[0],
-        windowsHide: !!options.windowsHide,
-        windowsVerbatimArguments: !!options.windowsVerbatimArguments,
-      }) as unknown as $Bindgen.Subprocess;
+            process.nextTick(
+              (exitCode, signalCode, err) => {
+                const { hooks } = asyncWrap;
+                if (hooks === undefined) return this.#handleOnExit(exitCode, signalCode, err);
+                hooks.makeCallback(handle, this.#handleOnExit, this, [exitCode, signalCode, err]);
+                hooks.destroyResource(handle);
+              },
+              exitCode,
+              signalCode,
+              err,
+            );
+          },
+          lazy: true,
+          ipc: has_ipc ? this.#emitIpcMessage.bind(this) : undefined,
+          onDisconnect: has_ipc ? ok => this.#onDisconnect(ok) : undefined,
+          serialization:
+            serialization !== "advanced"
+              ? serialization
+              : this.spawnfile === process.execPath
+                ? "v8-between-buns"
+                : "v8",
+          argv0: spawnargs[0],
+          windowsHide: !!options.windowsHide,
+          windowsVerbatimArguments: !!options.windowsVerbatimArguments,
+        }),
+      ) as unknown as $Bindgen.Subprocess;
       this.pid = this.#handle!.pid;
+
+      activeResources?.track(this, "ProcessWrap", isRunning);
+
+      const { hooks } = asyncWrap;
+      if (hooks !== undefined) {
+        hooks.initHandle(this.#handle, "PROCESSWRAP");
+        for (let i = 0; i < 3; i++) {
+          if (this.#stdioOptions[i] === "pipe") hooks.initPipe(this.stdio![i]);
+        }
+      }
 
       if ($isJSArray(stdio)) stopReadingSharedStdio(stdio);
 
@@ -1536,6 +1648,7 @@ class ChildProcess extends EventEmitter {
         this.disconnect = this.#disconnect;
         this.channel = new Control();
         Object.defineProperty(this, "_channel", {
+          __proto__: null,
           get() {
             return this.channel;
           },
@@ -1578,7 +1691,7 @@ class ChildProcess extends EventEmitter {
           this.emit("close", (ex as SystemError).errno ?? -1);
         });
       } else {
-        if (exCode !== undefined) {
+        if (exCode !== undefined && exCode !== "ERR_ACCESS_DENIED") {
           // Node throws errors that are not in the deferred list above
           // synchronously, with `syscall: "spawn"` (no file appended).
           (ex as SystemError).syscall = "spawn";
@@ -1590,7 +1703,12 @@ class ChildProcess extends EventEmitter {
   }
 
   #emitIpcMessage(message, _, handle) {
-    this.emit(isInternalIpcMessage(message) ? "internalMessage" : "message", message, handle);
+    if (handle) require("internal/socket_list").didReceive(this, handle);
+    try {
+      this.emit(isInternalIpcMessage(message) ? "internalMessage" : "message", message, handle);
+    } catch (err) {
+      reportUncaughtException(err);
+    }
   }
 
   #send(message: unknown, handle?, options?, callback?: (error: Error | null) => unknown) {
@@ -1625,6 +1743,8 @@ class ChildProcess extends EventEmitter {
       }
       return false;
     }
+
+    if (handle && handle instanceof require("node:net").Socket) require("internal/socket_list").willSend(this, handle);
 
     // We still need this send function because
     return this.#handle.send(message, handle, options, err => {
@@ -1690,11 +1810,15 @@ class ChildProcess extends EventEmitter {
   }
 
   ref() {
-    if (this.#handle) this.#handle.ref();
+    this.#hasRef = true;
+    (this.#processWrap ?? this.#handle)?.ref();
+    activeResources?.setHasRef(this, true);
   }
 
   unref() {
-    if (this.#handle) this.#handle.unref();
+    this.#hasRef = false;
+    (this.#processWrap ?? this.#handle)?.unref();
+    activeResources?.setHasRef(this, false);
   }
 
   // Static initializer to make stdio properties enumerable on the prototype
@@ -1702,11 +1826,13 @@ class ChildProcess extends EventEmitter {
   static {
     Object.defineProperties(this.prototype, {
       stdin: {
+        __proto__: null,
         get: function (this: ChildProcess) {
           if (this.#handle === undefined) return undefined;
           const value = (this.#stdin ??= this.#getBunSpawnIo(0, false));
           // Define as own enumerable property on first access
           Object.defineProperty(this, "stdin", {
+            __proto__: null,
             value: value,
             enumerable: true,
             configurable: true,
@@ -1718,11 +1844,13 @@ class ChildProcess extends EventEmitter {
         configurable: true,
       },
       stdout: {
+        __proto__: null,
         get: function (this: ChildProcess) {
           if (this.#handle === undefined) return undefined;
           const value = (this.#stdout ??= this.#getBunSpawnIo(1, false));
           // Define as own enumerable property on first access
           Object.defineProperty(this, "stdout", {
+            __proto__: null,
             value: value,
             enumerable: true,
             configurable: true,
@@ -1734,11 +1862,13 @@ class ChildProcess extends EventEmitter {
         configurable: true,
       },
       stderr: {
+        __proto__: null,
         get: function (this: ChildProcess) {
           if (this.#handle === undefined) return undefined;
           const value = (this.#stderr ??= this.#getBunSpawnIo(2, false));
           // Define as own enumerable property on first access
           Object.defineProperty(this, "stderr", {
+            __proto__: null,
             value: value,
             enumerable: true,
             configurable: true,
@@ -1750,11 +1880,13 @@ class ChildProcess extends EventEmitter {
         configurable: true,
       },
       stdio: {
+        __proto__: null,
         get: function (this: ChildProcess) {
           if (this.#handle === undefined) return undefined;
           const value = (this.#stdioObject ??= this.#createStdioObject());
           // Define as own enumerable property on first access
           Object.defineProperty(this, "stdio", {
+            __proto__: null,
             value: value,
             enumerable: true,
             configurable: true,
@@ -1790,6 +1922,53 @@ function isInternalIpcMessage(message) {
   return StringPrototypeStartsWith.$call(cmd, INTERNAL_IPC_PREFIX);
 }
 
+const kIsUsedAsStdio = Symbol("kIsUsedAsStdio");
+
+// `_handle` of the stdout and the stderr of a child.
+class OutputPipe {
+  #stream;
+  #read;
+
+  constructor(stream) {
+    this.#stream = stream;
+    this.#read = stream._read;
+  }
+
+  get fd() {
+    return this.#stream.$bunNativePtr?.getFd?.() ?? -1;
+  }
+
+  readStart(size?: number) {
+    this.#read.$call(this.#stream, size);
+    return 0;
+  }
+
+  readStop() {
+    this.#stream.$bunNativePtr?.setFlowing?.(false);
+    return 0;
+  }
+
+  ref() {
+    this.#stream.ref();
+  }
+
+  unref() {
+    this.#stream.unref();
+  }
+}
+
+function readOutputPipe(this: { _handle: OutputPipe }, size: number) {
+  this._handle.readStart(size);
+}
+
+function isRunning(child: ChildProcess) {
+  return child.exitCode === null && child.signalCode === null;
+}
+
+function isLeftToFlush(stream) {
+  return !stream.destroyed && stream.readable && !stream[kIsUsedAsStdio];
+}
+
 function streamFdOf(item): number | undefined {
   const itemFd = ObjectHasOwn(item, "fd") ? item.fd : undefined;
   if (typeof itemFd === "number") return itemFd;
@@ -1802,7 +1981,7 @@ function streamFdOf(item): number | undefined {
 
   const handle = item._handle;
   const handleFd = handle ? handle.fd : undefined;
-  if (typeof handleFd === "number") return handleFd;
+  if (typeof handleFd === "number" && (handleFd >= 0 || !(handle instanceof OutputPipe))) return handleFd;
 
   if (item.destroyed) return undefined;
 
@@ -1820,6 +1999,14 @@ function stopReadingSharedStdio(stdio) {
   for (let i = 0; i < stdio.length; i++) {
     const stream = stdio[i];
     if (typeof stream !== "object" || stream === null) continue;
+    const handle = stream._handle;
+    if (handle instanceof OutputPipe) {
+      handle.readStop();
+      stream.pause();
+      stream._readableState.reading = false;
+      stream[kIsUsedAsStdio] = true;
+      continue;
+    }
     const readStop = stream[require("internal/net/symbols").kReadStop];
     if (typeof readStop !== "function") continue;
     readStop.$call(stream);
@@ -1845,6 +2032,11 @@ function nodeToBun(item: string, index: number): Bun.Spawn.NodeStdio[number] {
     throw new Error(
       `Passing a stream.${kind} without an underlying file descriptor as stdio[${index}] is not yet implemented in Bun`,
     );
+  }
+  if (typeof item === "object" && process.platform !== "win32") {
+    // A server, its handle, or `{ fd }`.
+    const { fd } = (item as any)._handle ?? (item as any).handle ?? item;
+    if (typeof fd === "number" && fd >= 0) return fd;
   }
   const result = nodeToBunLookup[item];
   if (result === undefined) {
@@ -1975,8 +2167,8 @@ class Control extends EventEmitter {
 //------------------------------------------------------------------------------
 
 function validateMaxBuffer(maxBuffer) {
-  if (maxBuffer != null && !(typeof maxBuffer === "number" && maxBuffer >= 0)) {
-    throw $ERR_OUT_OF_RANGE("options.maxBuffer", "a positive number", maxBuffer);
+  if (maxBuffer != null) {
+    validateNumber(maxBuffer, "options.maxBuffer", 0);
   }
 }
 
@@ -1996,13 +2188,9 @@ function validateArgumentsNullCheck(args, propName) {
 }
 
 function validateTimeout(timeout) {
-  if (timeout != null && !(NumberIsInteger(timeout) && timeout >= 0)) {
-    throw $ERR_OUT_OF_RANGE("timeout", "an unsigned integer", timeout);
+  if (timeout != null) {
+    validateInteger(timeout, "timeout", 0);
   }
-}
-
-function isInt32(value) {
-  return value === (value | 0);
 }
 
 function nullCheck(path, propName, throwError = true) {

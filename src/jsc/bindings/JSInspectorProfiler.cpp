@@ -3,6 +3,12 @@
 #include "BunCPUProfiler.h"
 #include "JSDOMOperation.h"
 #include "NodeValidator.h"
+#include "BunClientData.h"
+#include "InternalModuleRegistry.h"
+#include "JSCommonJSModule.h"
+#include "ZigGlobalObject.h"
+#include "ZigSourceProvider.h"
+#include "headers.h"
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/VM.h>
 #include <JavaScriptCore/Error.h>
@@ -83,6 +89,119 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_stopPreciseCoverage, (JSGlobalObject*, CallF
     return JSValue::encode(jsUndefined());
 }
 
+static Vector<Ref<JSC::SourceProvider>> providersOfLiveScripts(VM& vm)
+{
+    Vector<Ref<JSC::SourceProvider>> providers;
+    HashSet<SourceID> seenSourceIDs;
+    {
+        HeapIterationScope iterationScope(vm.heap);
+        vm.heap.forEachScriptExecutableSpace([&](auto& spaceAndSet) {
+            spaceAndSet.space.forEachLiveCell([&](HeapCell* cell, HeapCell::Kind) {
+                auto* executable = static_cast<ScriptExecutable*>(cell);
+                auto* provider = executable->source().provider();
+                if (!provider)
+                    return;
+                if (!seenSourceIDs.add(provider->asID()).isNewEntry)
+                    return;
+                providers.append(*provider);
+            });
+        });
+    }
+    return providers;
+}
+
+extern "C" void Bun__VM__startV8Coverage(void* bunVM);
+extern "C" void Bun__logUnhandledException(JSC::EncodedJSValue exception);
+
+JSC_DECLARE_HOST_FUNCTION(jsFunction_startV8Coverage);
+JSC_DEFINE_HOST_FUNCTION(jsFunction_startV8Coverage, (JSGlobalObject * globalObject, CallFrame*))
+{
+    auto& vm = globalObject->vm();
+    if (!vm.controlFlowProfiler())
+        vm.enableControlFlowProfiler();
+    WebCore::clientData(vm)->keepsModulesForCoverage = true;
+    Bun__VM__startV8Coverage(bunVM(globalObject));
+    return JSValue::encode(jsUndefined());
+}
+
+extern "C" BunString CodeCoverage__takeV8Functions(JSC::VM*, int sourceID, const BunString* sourceURL, const BunString* compiled, const BunString* written, bool isTranspiled, uint32_t lengthOfPrefix);
+
+// `describe(url, isTranspiled, text)` answers the URL to report and the text that the offsets are for, or undefined.
+// Returns the JSON of a ScriptCoverage[].
+JSC_DECLARE_HOST_FUNCTION(jsFunction_collectV8Coverage);
+JSC_DEFINE_HOST_FUNCTION(jsFunction_collectV8Coverage, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue describe = callFrame->argument(0);
+    auto providers = WebCore::clientData(vm)->modulesKeptForCoverage;
+    size_t moduleCount = providers.size();
+    providers.appendVector(providersOfLiveScripts(vm));
+
+    StringBuilder result { WTF::OverflowPolicy::RecordOverflow };
+    result.append('[');
+    HashSet<SourceID> seenSourceIDs;
+    for (size_t i = 0; i < providers.size(); i++) {
+        auto& provider = providers[i].get();
+        if (provider.sourceURL().isEmpty() || !seenSourceIDs.add(provider.asID()).isNewEntry)
+            continue;
+        bool isTranspiled = i < moduleCount && !static_cast<Zig::SourceProvider&>(provider).m_alreadyBundled;
+        String compiled = provider.source().toStringWithoutCopying();
+        // Module.prototype._compile()
+        unsigned lengthOfPrefix = !isTranspiled && compiled.startsWith(Bun::commonJSDefaultWrapperStart) ? Bun::commonJSDefaultWrapperStart.length() : 0;
+        unsigned lengthOfSuffix = lengthOfPrefix && compiled.endsWith(Bun::commonJSDefaultWrapperEnd) ? Bun::commonJSDefaultWrapperEnd.length() + 1 : 0;
+
+        MarkedArgumentBuffer arguments;
+        arguments.append(jsString(vm, provider.sourceURL()));
+        arguments.append(jsBoolean(isTranspiled));
+        arguments.append(jsString(vm, StringView(compiled).substring(lengthOfPrefix, compiled.length() - lengthOfPrefix - lengthOfSuffix).toString()));
+        JSValue description = JSC::call(globalObject, describe, jsUndefined(), arguments, "describe is not a function"_s);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (description.isUndefined())
+            continue;
+        std::array<String, 2> urlAndText;
+        for (unsigned index = 0; index < urlAndText.size(); index++) {
+            JSValue value = description.get(globalObject, index);
+            RETURN_IF_EXCEPTION(scope, {});
+            urlAndText[index] = value.toWTFString(globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+
+        BunString sourceURL = Bun::toString(provider.sourceURL());
+        BunString compiledText = Bun::toString(compiled);
+        BunString writtenText = Bun::toString(urlAndText[1]);
+        String functions = CodeCoverage__takeV8Functions(&vm, provider.asID(), &sourceURL, &compiledText, &writtenText, isTranspiled, lengthOfPrefix).transferToWTFString();
+        if (functions.isEmpty())
+            continue;
+        result.append(result.length() > 1 ? ","_s : ""_s, "{\"scriptId\":\""_s, provider.asID(), "\",\"url\":"_s);
+        result.appendQuotedJSONString(urlAndText[0]);
+        result.append(",\"functions\":["_s, functions, "]}"_s);
+    }
+    result.append(']');
+    if (result.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
+    return JSValue::encode(jsString(vm, result.toString()));
+}
+
+extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__endV8Coverage(Zig::GlobalObject* globalObject)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    JSValue coverage = Bun::DeclaredModuleLoad::requireForCommandLine(globalObject, Bun::InternalModuleRegistry::InternalV8Coverage);
+    if (!scope.exception()) {
+        JSValue endCoverage = coverage.get(globalObject, Identifier::fromString(vm, "endCoverage"_s));
+        if (!scope.exception())
+            JSC::call(globalObject, endCoverage, ArgList(), "endCoverage is not a function"_s);
+    }
+    if (auto* exception = scope.exception()) [[unlikely]] {
+        // The VM is already on its way out.
+        if (scope.tryClearException())
+            Bun__logUnhandledException(JSC::JSValue::encode(exception));
+    }
+}
+
 // Returns a JSON string describing every script the control flow profiler has
 // data for: [{ url, scriptId, sourceLength, blocks: [[start, end, count]],
 // functions: [[start, end, executed]] }]. The JS layer in node/inspector.ts
@@ -100,22 +219,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_collectPreciseCoverage, (JSGlobalObject * gl
     // reported, and offsets index the transpiled source for Bun-loaded modules;
     // Bun appends an inline //# sourceMappingURL, so consumers that read the
     // script source (v8-to-istanbul) can remap.
-    Vector<Ref<JSC::SourceProvider>> providers;
-    HashSet<SourceID> seenSourceIDs;
-    {
-        HeapIterationScope iterationScope(vm.heap);
-        vm.heap.forEachScriptExecutableSpace([&](auto& spaceAndSet) {
-            spaceAndSet.space.forEachLiveCell([&](HeapCell* cell, HeapCell::Kind) {
-                auto* executable = static_cast<ScriptExecutable*>(cell);
-                auto* provider = executable->source().provider();
-                if (!provider)
-                    return;
-                if (!seenSourceIDs.add(provider->asID()).isNewEntry)
-                    return;
-                providers.append(*provider);
-            });
-        });
-    }
+    auto providers = providersOfLiveScripts(vm);
 
     auto scripts = JSON::Array::create();
     for (auto& provider : providers) {

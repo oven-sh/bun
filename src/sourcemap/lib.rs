@@ -81,11 +81,7 @@ pub enum SourceMapLoadHint {
 pub enum ParseUrlResultHint {
     MappingsOnly,
     SourceOnly(u32),
-    All {
-        line: i32,
-        column: i32,
-        include_names: bool,
-    },
+    All { line: i32, column: i32 },
 }
 
 #[derive(Default)]
@@ -93,6 +89,17 @@ pub struct ParseUrl {
     pub map: Option<std::sync::Arc<ParsedSourceMap>>,
     pub mapping: Option<Mapping>,
     pub source_contents: Option<Box<[u8]>>,
+}
+
+/// Whose rules [`parse_json`] and [`parse_url`] read a source map by.
+#[derive(Clone, Copy)]
+pub enum ParsePolicy<'a> {
+    /// A map that Bun wrote, for a file that starts with `// @bun`: `sourcesContent` has an entry for each source, and a source is named as the map writes it.
+    Bun,
+    /// The map that a loaded file's `sourceMappingURL` comment names, read as Node.js reads it for `--enable-source-maps`: `version` is not looked at, `sourcesContent` can be missing, and `sourceRoot` goes before each source with nothing between them. `resolve_source` turns the result into the name to show, and an empty name is a source that no stack frame is renamed to.
+    Node {
+        resolve_source: &'a dyn Fn(&[u8]) -> Box<[u8]>,
+    },
 }
 
 pub type ParseResult = core::result::Result<ParsedSourceMap, ParseFail>;
@@ -448,7 +455,7 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
                     };
 
                     // Parse the JSON source map
-                    match parse_json(json_slice, result) {
+                    match parse_json(json_slice, result, ParsePolicy::Bun) {
                         Ok(parsed) => {
                             break 'parsed (SourceMapLoadHint::IsExternalMap, parsed);
                         }
@@ -473,7 +480,7 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
                         let Some(data) = provider.get_external_data(source_filename) else {
                             break 'fallback_to_normal;
                         };
-                        match parse_json(data, result) {
+                        match parse_json(data, result, ParsePolicy::Bun) {
                             Ok(parsed) => {
                                 break 'parsed (SourceMapLoadHint::IsExternalMap, parsed);
                             }
@@ -501,14 +508,11 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
                 load_path.extend_from_slice(b".map");
                 let load_path: &bun_core::ZStr = &load_path;
 
-                // `bun_sys::File::read_from` returns an owned `Vec<u8>`,
-                // freed on scope exit by `Vec`'s Drop.
-                let data = match bun_sys::File::read_from(bun_core::Fd::cwd(), load_path) {
-                    Ok(data) => data,
-                    Err(_) => break 'try_external,
+                let Some(data) = read_file_that_a_map_names(load_path.as_bytes()) else {
+                    break 'try_external;
                 };
 
-                match parse_json(&data, result) {
+                match parse_json(&data, result, ParsePolicy::Bun) {
                     Ok(parsed) => break 'parsed (SourceMapLoadHint::IsExternalMap, parsed),
                     Err(err) => {
                         // Print warning even if this came from non-visible code like
@@ -834,14 +838,68 @@ pub(crate) fn parse_url(
         return Err(crate::Error::UnsupportedFormat);
     };
 
-    parse_json(json_bytes, hint)
+    parse_json(json_bytes, hint, ParsePolicy::Bun)
+}
+
+/// What the regular file at `path` has in it. A source map names the file, so it can be a FIFO, a device, or a path with a NUL from a `%00`.
+pub fn read_file_that_a_map_names(path: &[u8]) -> Option<Vec<u8>> {
+    if bun_core::strings::contains_char(path, 0) {
+        return None;
+    }
+    // NONBLOCK: a FIFO must not block the open. On Windows it would make the handle overlapped.
+    #[cfg(unix)]
+    let flags = bun_sys::O::RDONLY | bun_sys::O::NONBLOCK;
+    #[cfg(not(unix))]
+    let flags = bun_sys::O::RDONLY;
+    let file = bun_sys::File::openat(bun_sys::Fd::cwd(), path, flags, 0).ok()?;
+    if file.kind().ok()? != bun_sys::FileKind::File {
+        return None;
+    }
+    file.read_to_end().ok()
+}
+
+/// The JSON of a `data:` URL as Node.js takes it (`sourceMapFromDataUrl`): the media type is `application/json` in those letters, the data is base64 if the last parameter says so, and it ends at a second comma, so JSON with a comma in it is cut there.
+pub fn json_of_data_url_for_node<'a>(
+    arena: &'a bun_alloc::Arena,
+    url: &'a [u8],
+) -> crate::Result<&'a [u8]> {
+    use bun_core::strings;
+
+    const SCHEME: &[u8] = b"data:";
+    if !strings::has_prefix_case_insensitive(url, SCHEME) {
+        return Err(crate::Error::UnsupportedFormat);
+    }
+    // Node.js splits `URL.pathname`, which stops at a query or a fragment.
+    let path = &url[SCHEME.len()..];
+    let path = &path[..strings::index_of_any(path, b"?#").unwrap_or(path.len())];
+    let Some((format, after_comma)) = strings::split_once_char(path, b',') else {
+        return Err(crate::Error::UnsupportedFormat);
+    };
+    let data = strings::split_once_char(after_comma, b',').map_or(after_comma, |(data, _)| data);
+    let content_type = strings::split_once_char(format, b';').map_or(format, |(first, _)| first);
+    if content_type != b"application/json" {
+        return Err(crate::Error::UnsupportedFormat);
+    }
+    let last_parameter =
+        &format[strings::last_index_of_char(format, b';').map_or(0, |at| at + 1)..];
+    if last_parameter != b"base64" {
+        return Ok(data);
+    }
+    // `Buffer.from(data, "base64")`, which skips what is not base64.
+    let bytes = arena.alloc_slice_fill_default::<u8>(bun_base64::decode_lenient_len(data.len()));
+    let len = bun_base64::decode_lenient(bytes, data, false);
+    Ok(&bytes[..len])
 }
 
 /// Parses a JSON source-map
 ///
 /// `source` must be in UTF-8 and can be freed after this call.
 /// The mappings are owned by the global allocator.
-pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Result<ParseUrl> {
+pub fn parse_json(
+    source: &[u8],
+    hint: ParseUrlResultHint,
+    policy: ParsePolicy<'_>,
+) -> crate::Result<ParseUrl> {
     use crate::mapping::SourceMap as SourceMapLog;
     use bun_ast::StoreResetGuard as DataStoreScope;
     use std::sync::Arc;
@@ -863,7 +921,9 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
     };
     let json = parsed.root;
 
-    if let Some(version) = json.get(b"version") {
+    if matches!(policy, ParsePolicy::Bun)
+        && let Some(version) = json.get(b"version")
+    {
         match version.data.as_e_number() {
             Some(n) if n.value() == 3.0 => {}
             _ => return Err(crate::Error::UnsupportedVersion),
@@ -878,15 +938,14 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
         return Err(crate::Error::InvalidSourceMap);
     };
 
-    let sources_content = match json
-        .get(b"sourcesContent")
-        .ok_or(crate::Error::InvalidSourceMap)?
-        .data
-    {
-        bun_ast::ExprData::EArrayJSON(arr) => arr,
+    let sources_content = match json.get(b"sourcesContent").map(|contents| contents.data) {
+        Some(bun_ast::ExprData::EArrayJSON(arr)) => Some(arr),
+        _ if matches!(policy, ParsePolicy::Node { .. }) => None,
         _ => return Err(crate::Error::InvalidSourceMap),
     };
-    let sources_content = sources_content.get();
+    let sources_content = sources_content
+        .as_ref()
+        .map_or(&[][..], |contents| contents.get().items());
 
     let sources_paths = match json
         .get(b"sources")
@@ -898,7 +957,7 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
     };
     let sources_paths = sources_paths.get();
 
-    if sources_content.items().len() != sources_paths.items().len() {
+    if matches!(policy, ParsePolicy::Bun) && sources_content.len() != sources_paths.items().len() {
         return Err(crate::Error::InvalidSourceMap);
     }
 
@@ -906,31 +965,49 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
 
     // `Vec<Box<[u8]>>` drops automatically on error.
     let source_paths_slice: Option<Vec<Box<[u8]>>> = if !source_only {
-        let mut v: Vec<Box<[u8]>> = Vec::with_capacity(sources_content.items().len());
-        for item in sources_paths.items() {
-            let Some(s) = item.as_str() else {
-                return Err(crate::Error::InvalidSourceMap);
-            };
-            v.push(Box::<[u8]>::from(s));
+        let mut v: Vec<Box<[u8]>> = Vec::with_capacity(sources_paths.items().len());
+        match policy {
+            ParsePolicy::Bun => {
+                for item in sources_paths.items() {
+                    let Some(s) = item.as_str() else {
+                        return Err(crate::Error::InvalidSourceMap);
+                    };
+                    v.push(Box::<[u8]>::from(s));
+                }
+            }
+            ParsePolicy::Node { resolve_source } => {
+                let source_root = json.get(b"sourceRoot");
+                let source_root = source_root
+                    .as_ref()
+                    .and_then(|root| root.as_utf8_string_literal())
+                    .unwrap_or(b"");
+                let mut rooted: Vec<u8> = Vec::new();
+                for item in sources_paths.items() {
+                    // Node.js names a `null` source "null". Here it has no name.
+                    let Some(source) = item.as_str() else {
+                        v.push(Box::default());
+                        continue;
+                    };
+                    rooted.clear();
+                    rooted.extend_from_slice(source_root);
+                    rooted.extend_from_slice(source);
+                    v.push(resolve_source(&rooted));
+                }
+            }
         }
         Some(v)
     } else {
         None
     };
 
+    let include_names = matches!(policy, ParsePolicy::Node { .. });
     let map: Option<Arc<ParsedSourceMap>> = if !source_only {
         let mut map_data = match mapping::parse(
             mappings_vlq,
             None,
             i32::MAX,
             mapping::ParseOptions {
-                allow_names: matches!(
-                    hint,
-                    ParseUrlResultHint::All {
-                        include_names: true,
-                        ..
-                    }
-                ),
+                allow_names: include_names,
                 sort: true,
             },
         ) {
@@ -938,11 +1015,7 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
             Err(fail) => return Err(fail.err),
         };
 
-        if let ParseUrlResultHint::All {
-            include_names: true,
-            ..
-        } = hint
-        {
+        if include_names {
             if matches!(map_data.mappings.r#impl, mapping::ListValue::WithNames(_)) {
                 if let Some(names) = json.get(b"names") {
                     if let bun_ast::ExprData::EArrayJSON(arr) = names.data {
@@ -952,13 +1025,9 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
                         let mut names_buffer: Vec<u8> = Vec::new();
 
                         for item in arr.items() {
-                            let Some(str) = item.as_str() else {
-                                return Err(crate::Error::InvalidSourceMap);
-                            };
-
                             names_list.push(bun_semver::String::init_append_if_needed(
                                 &mut names_buffer,
-                                str,
+                                item.as_str().unwrap_or_default(),
                             )?);
                         }
 
@@ -971,6 +1040,7 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
 
         let mut psm = map_data;
         psm.external_source_names = source_paths_slice.unwrap();
+        psm.has_resolved_source_names = matches!(policy, ParsePolicy::Node { .. });
         Some(Arc::new(psm))
     } else {
         None
@@ -979,7 +1049,7 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
 
     let (found_mapping, source_index): (Option<Mapping>, Option<u32>) = match hint {
         ParseUrlResultHint::SourceOnly(index) => (None, Some(index)),
-        ParseUrlResultHint::All { line, column, .. } => 'brk: {
+        ParseUrlResultHint::All { line, column } => 'brk: {
             let Some(m) = map.as_ref().unwrap().find_mapping(
                 Ordinal::from_zero_based(line),
                 Ordinal::from_zero_based(column),
@@ -995,9 +1065,9 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
     let content_slice: Option<Box<[u8]>> = match source_index {
         Some(idx)
             if !matches!(hint, ParseUrlResultHint::MappingsOnly)
-                && (idx as usize) < sources_content.items().len() =>
+                && (idx as usize) < sources_content.len() =>
         'content: {
-            let item = &sources_content.items()[idx as usize];
+            let item = &sources_content[idx as usize];
             let Some(str) = item.as_str() else {
                 break 'content None;
             };

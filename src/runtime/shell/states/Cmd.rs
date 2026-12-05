@@ -711,6 +711,13 @@ impl Cmd {
                     }
                 } else if let Some(req) = jsval.as_class_ref::<crate::webcore::Response>() {
                     req.get_body_value().to_blob_if_possible();
+                    if let crate::webcore::body::Value::Locked(pending) = req.get_body_value()
+                        && pending.had_reader_before_body
+                    {
+                        return Err(global.throw_type_error(format_args!(
+                            "Body object should not be disturbed or locked"
+                        )));
+                    }
                     if flags.stdin() {
                         let b = req.get_body_value().use_as_any_blob();
                         stdio[STDIN_NO].extract_blob(global, b, STDIN_NO as i32)?;

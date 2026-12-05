@@ -8,6 +8,7 @@ use bun_core::{ZStr, strings};
 use bun_js_parser::{self as js_parser, lexer as js_lexer};
 use bun_lint::utils::text::natural_compare;
 use bun_jsc::virtual_machine::VirtualMachine;
+use bun_sys::permission;
 use bun_sys::{self};
 
 use super::bun_test::{BunTest, EntryId, ScopeId, TestScheduleEntry};
@@ -674,6 +675,9 @@ impl Snapshots {
     #[optimize(size)]
     fn write_sorted(&self, file: &File) -> Result<(), Error> {
         let path: &ZStr = &snapshot_file_path(file.test_file);
+        if permission::refuses(permission::Scope::FileSystemWrite, path) {
+            return Err(Error::FailedToWriteSnapshotFile);
+        }
         if self.values.is_empty() {
             return match bun_sys::unlink(path) {
                 Err(err) if err.get_errno() != bun_sys::Errno::ENOENT => Err(Error::FailedToWriteSnapshotFile),
@@ -1149,7 +1153,10 @@ impl Snapshots {
         let dir_path = bun_paths::dirname_or_root(current.test_file.path);
 
         if !self.snapshot_dir_path.is_some_and(|cached| strings::eql_long(dir_path, cached)) {
-            match bun_sys::mkdir(&Path::from(bun_paths::dirname_or_root(&path)), 0o777) {
+            let snapshots = bun_paths::dirname_or_root(&path);
+            // Opening the file reports the refusal.
+            let is_refused = permission::refuses(permission::Scope::FileSystemWrite, &path);
+            match if is_refused { Ok(()) } else { bun_sys::mkdir(&Path::from(snapshots), 0o777) } {
                 Err(err) if err.get_errno() != bun_sys::Errno::EEXIST => return Err(err),
                 _ => self.snapshot_dir_path = Some(dir_path),
             }

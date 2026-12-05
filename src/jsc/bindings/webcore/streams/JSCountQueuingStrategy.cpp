@@ -7,6 +7,7 @@
 #include "JSDOMGlobalObjectInlines.h"
 #include "JSDOMPrototype.h"
 #include "JSDOMWrapperCache.h"
+#include "ErrorCode.h"
 #include "JSStreamsRuntime.h"
 #include "WebCoreJSClientData.h"
 #include "WebStreamsInspectCustom.h"
@@ -56,16 +57,16 @@ static double convertQueuingStrategyInit(JSC::VM& vm, JSGlobalObject* globalObje
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (!init.isObject()) {
         if (!init.isUndefinedOrNull()) {
-            throwTypeError(globalObject, scope, "The QueuingStrategyInit argument must be an object"_s);
+            Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "The QueuingStrategyInit argument must be an object"_s);
             return 0;
         }
-        throwTypeError(globalObject, scope, "QueuingStrategyInit requires a 'highWaterMark' member"_s);
+        Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_MISSING_OPTION, "QueuingStrategyInit requires a 'highWaterMark' member"_s);
         return 0;
     }
     JSValue highWaterMark = asObject(init)->get(globalObject, builtinNames(vm).highWaterMarkPublicName());
     RETURN_IF_EXCEPTION(scope, 0);
     if (highWaterMark.isUndefined()) {
-        throwTypeError(globalObject, scope, "QueuingStrategyInit requires a 'highWaterMark' member"_s);
+        Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_MISSING_OPTION, "QueuingStrategyInit requires a 'highWaterMark' member"_s);
         return 0;
     }
     RELEASE_AND_RETURN(scope, highWaterMark.toNumber(globalObject));
@@ -176,7 +177,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsCountQueuingStrategyPrototypeGetter_highWaterMark, (J
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* strategy = dynamicDowncast<JSCountQueuingStrategy>(JSValue::decode(thisValue));
     if (!strategy) [[unlikely]]
-        return Bun::ERR::INVALID_THIS(scope, lexicalGlobalObject, "CountQueuingStrategy"_s);
+        return Bun::ERR::PRIVATE_MEMBER_RECEIVER(scope, lexicalGlobalObject, "#state"_s);
     return JSValue::encode(jsDoubleNumber(strategy->m_highWaterMark));
 }
 
@@ -186,7 +187,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsCountQueuingStrategyPrototypeGetter_size, (JSGlobalOb
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* strategy = dynamicDowncast<JSCountQueuingStrategy>(JSValue::decode(thisValue));
     if (!strategy) [[unlikely]]
-        return Bun::ERR::INVALID_THIS(scope, lexicalGlobalObject, "CountQueuingStrategy"_s);
+        return Bun::ERR::PRIVATE_MEMBER_RECEIVER(scope, lexicalGlobalObject, "#countSizeFunction"_s);
     // The same per-realm function object for every instance of this's realm.
     auto* globalObject = strategy->globalObject();
     return JSValue::encode(JSStreamsRuntime::from(globalObject)->countQueuingStrategySizeFunction(defaultGlobalObject(globalObject)));

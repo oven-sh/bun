@@ -165,9 +165,16 @@ static NODE_PATH_TO_USE_SET_ONCE: bun_core::RwLock<Option<Box<[u8]>>> = bun_core
 // PORTING.md §Concurrency: OnceLock — set once from CLI flag, read many.
 pub static HAS_NO_CLEAR_SCREEN_CLI_FLAG: OnceLock<bool> = OnceLock::new();
 
+/// It is for the programs that this one starts.
+pub static NODE_OPTIONS_OF_DEFAULT_FILE: OnceLock<Box<[u8]>> = OnceLock::new();
+
 /// Compares like [`HashTable`] keys, which are ASCII case-insensitive on Windows.
 fn is_ipc_channel_key(key: &[u8]) -> bool {
-    const KEYS: [&[u8]; 2] = [b"NODE_CHANNEL_FD", b"NODE_CHANNEL_SERIALIZATION_MODE"];
+    const KEYS: [&[u8]; 3] = [
+        b"NODE_CHANNEL_FD",
+        b"NODE_CHANNEL_SERIALIZATION_MODE",
+        b"BUN_CHANNEL_V8",
+    ];
     KEYS.iter().any(|&k| {
         if cfg!(windows) {
             strings::eql_case_insensitive_ascii(key, k, true)
@@ -621,19 +628,17 @@ impl Loader {
         // Create a reusable buffer for parsing multiple files.
         let mut value_buffer: Vec<u8> = Vec::new();
 
-        if !env_files.is_empty() {
-            self.load_explicit_files(env_files, &mut value_buffer)?;
-        } else {
-            // Do not automatically load .env files in `bun run <script>`
-            // Instead, it is the responsibility of the script's instance of `bun` to load .env,
-            // so that if the script runner is NODE_ENV=development, but the script is
-            // "NODE_ENV=production bun ...", there should be no development env loaded.
-            //
-            // See https://github.com/oven-sh/bun/issues/9635#issuecomment-2021350123
-            // for more details on how this edge case works.
-            if !skip_default_env {
-                self.load_default_files(suffix, dir, &mut value_buffer)?;
-            }
+        self.load_explicit_files(env_files, &mut value_buffer)?;
+
+        // Do not automatically load .env files in `bun run <script>`
+        // Instead, it is the responsibility of the script's instance of `bun` to load .env,
+        // so that if the script runner is NODE_ENV=development, but the script is
+        // "NODE_ENV=production bun ...", there should be no development env loaded.
+        //
+        // See https://github.com/oven-sh/bun/issues/9635#issuecomment-2021350123
+        // for more details on how this edge case works.
+        if !skip_default_env {
+            self.load_default_files(suffix, dir, &mut value_buffer)?;
         }
 
         if !self.quiet && !self.quiet_loaded_files && self.loaded_count() > loaded_before {
@@ -820,7 +825,17 @@ impl Loader {
                 }
             }
             ReadEnvFile::Bytes(buf) => {
+                let had_options = self.map.get(b"NODE_OPTIONS").is_some();
+                let had_coverage = self.map.get(b"NODE_V8_COVERAGE").is_some();
                 Parser::parse_bytes::<OVERRIDE, false, true>(&buf, &mut self.map, value_buffer)?;
+                if !had_options && let Some(value) = self.map.get(b"NODE_OPTIONS") {
+                    let _ = NODE_OPTIONS_OF_DEFAULT_FILE.set(value.into());
+                }
+                if !had_coverage && let Some(value) = self.map.get(b"NODE_V8_COVERAGE") {
+                    // Tells this process and its children that the value is for other programs.
+                    let value = value.to_vec();
+                    self.map.put(b"BUN_INTERNAL_DOTENV_V8_COVERAGE", &value)?;
+                }
             }
         }
 

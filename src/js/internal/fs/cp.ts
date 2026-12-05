@@ -27,7 +27,10 @@ const {
   unlink,
   utimes,
 } = require("node:fs/promises");
-const { dirname, isAbsolute, join, parse, resolve } = require("node:path");
+const { mkdir: mkdirWithCallback } = require("node:fs");
+const { dirname, isAbsolute, parse } = require("node:path");
+const join = $bindgen("node_path.bind.ts", "joinWithOriginalNormalize");
+const resolve = $bindgen("node_path.bind.ts", "resolveWithRealCwd");
 
 const PromisePrototypeThen = $Promise.prototype.$then;
 const PromiseReject = Promise.$reject;
@@ -202,7 +205,11 @@ async function tryNativeFastPath(src: string, dest: string, opts: CpOptions & { 
     // node's walker: dest must not exist (no merge semantics) and the tree
     // must contain only regular files and directories.
     return {
-      ok: process.platform === "darwin" && !destStat && (await treeContainsOnlyFilesAndDirs(src)),
+      ok:
+        process.platform === "darwin" &&
+        !destStat &&
+        require("internal/shared").asyncWrap.hooks === undefined &&
+        (await treeContainsOnlyFilesAndDirs(src)),
       checked,
     };
   }
@@ -347,7 +354,7 @@ async function setDestTimestamps(src: string, dest: string) {
   return utimes(dest, updatedSrcStat.atime, updatedSrcStat.mtime);
 }
 
-function onDir(srcStat: Stats, destStat: DestinationStats, src: string, dest: string, opts: CpOptions) {
+async function onDir(srcStat: Stats, destStat: DestinationStats, src: string, dest: string, opts: CpOptions) {
   if (!destStat) return mkDirAndCopy(srcStat.mode, src, dest, opts);
   if (opts.errorOnExist && !opts.force) {
     throw fsCpEExistError({
@@ -358,12 +365,22 @@ function onDir(srcStat: Stats, destStat: DestinationStats, src: string, dest: st
       code: "EEXIST",
     });
   }
-  return copyDir(src, dest, opts);
+  await copyDir(src, dest, opts);
+  if (opts.preserveTimestamps) await setDestTimestamps(src, dest);
+}
+
+function mkdirAsRequest(path: string) {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  mkdirWithCallback(path, err => (err ? reject(err) : resolve()));
+  return promise;
 }
 
 async function mkDirAndCopy(srcMode: number, src: string, dest: string, opts: CpOptions) {
-  await mkdir(dest);
+  // Where Node hands the tree to one request, which async hooks are told of.
+  if (!opts.filter && !opts.dereference) await mkdirAsRequest(dest);
+  else await mkdir(dest);
   await copyDir(src, dest, opts);
+  if (opts.preserveTimestamps) await setDestTimestamps(src, dest);
   return setDestMode(dest, srcMode);
 }
 
@@ -383,8 +400,13 @@ async function onLink(destStat: DestinationStats, src: string, dest: string, opt
   if (!opts.verbatimSymlinks && !isAbsolute(resolvedSrc)) {
     resolvedSrc = resolve(dirname(src), resolvedSrc);
   }
+  let srcIsDir = false;
+  try {
+    srcIsDir = (await stat(src)).isDirectory();
+  } catch {}
+  const symlinkType = srcIsDir ? "dir" : "file";
   if (!destStat) {
-    return symlink(resolvedSrc, dest);
+    return symlink(resolvedSrc, dest, symlinkType);
   }
   let resolvedDest;
   try {
@@ -394,17 +416,13 @@ async function onLink(destStat: DestinationStats, src: string, dest: string, opt
     // Windows may throw UNKNOWN error. If dest already exists,
     // fs throws error anyway, so no need to guard against it here.
     if (err.code === "EINVAL" || err.code === "UNKNOWN") {
-      return symlink(resolvedSrc, dest);
+      return symlink(resolvedSrc, dest, symlinkType);
     }
     throw err;
   }
   if (!isAbsolute(resolvedDest)) {
     resolvedDest = resolve(dirname(dest), resolvedDest);
   }
-  // stat(src) follows the link; a dangling src symlink throws ENOENT here,
-  // same as before (both gated checks below only apply to directories).
-  const srcStat = await stat(src);
-  const srcIsDir = srcStat.isDirectory();
   if (srcIsDir && isSrcSubdir(resolvedSrc, resolvedDest)) {
     throw fsCpEinvalError({
       message: `cannot copy ${resolvedSrc} to a subdirectory of self ${resolvedDest}`,
@@ -426,12 +444,12 @@ async function onLink(destStat: DestinationStats, src: string, dest: string, opt
       code: "EINVAL",
     });
   }
-  return copyLink(resolvedSrc, dest);
+  return copyLink(resolvedSrc, dest, symlinkType);
 }
 
-async function copyLink(resolvedSrc: string, dest: string) {
+async function copyLink(resolvedSrc: string, dest: string, symlinkType: "dir" | "file") {
   await unlink(dest);
-  return symlink(resolvedSrc, dest);
+  return symlink(resolvedSrc, dest, symlinkType);
 }
 
 export default { cpFn, tryNativeFastPath };

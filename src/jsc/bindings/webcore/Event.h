@@ -31,6 +31,7 @@
 #include "EventOptions.h"
 #include "ExceptionOr.h"
 #include "ScriptWrappable.h"
+#include <JavaScriptCore/JSCJSValue.h>
 #include <wtf/MonotonicTime.h>
 #include <wtf/TypeCasts.h>
 #include <wtf/text/AtomString.h>
@@ -115,6 +116,10 @@ public:
     // https://dom.spec.whatwg.org/#dispatch-flag
     bool isBeingDispatched() const { return eventPhase(); }
 
+    // What a listener of NodeEventTarget's on() gets. Whoever dispatches keeps the value alive; it is dropped after the dispatch.
+    JSC::JSValue nodeValue() const { return m_nodeValue; }
+    void setNodeValue(JSC::JSValue value) { m_nodeValue = value; }
+
 protected:
     explicit Event(EventInterface, IsTrusted = IsTrusted::No);
     Event(EventInterface, const AtomString& type, CanBubble, IsCancelable, IsComposed = IsComposed::No);
@@ -147,6 +152,8 @@ private:
     const EventPath* m_eventPath { nullptr };
     RefPtr<EventTarget> m_target;
     MonotonicTime m_createTime;
+    mutable std::optional<double> m_timeStamp;
+    JSC::JSValue m_nodeValue;
 };
 
 inline void Event::preventDefault()

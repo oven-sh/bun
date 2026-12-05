@@ -90,7 +90,9 @@ bun_core::declare_scope!(cache, visible);
 /// prologue of the file first.
 /// Version 53: The name of a Node.js builtin in `import()` is printed as it is written.
 /// Version 54: `return new Error()` keeps its `new`, and `const x = f(); return x` its variable.
-const EXPECTED_VERSION: u32 = 54;
+/// Version 55: An entry has the place of the URL of the source's `sourceMappingURL` comment.
+/// Version 56: ModuleInfo has a fetch kind for `import source`.
+const EXPECTED_VERSION: u32 = 56;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a
@@ -154,6 +156,9 @@ pub struct Metadata {
     pub(crate) esm_record_byte_offset: u64,
     pub(crate) esm_record_byte_length: u64,
     pub(crate) esm_record_hash: u64,
+
+    /// `Ast::source_mapping_url` of the source, which a hit gives `SavedSourceMap::put_mappings` as the print did.
+    pub source_mapping_url: bun_ast::Range,
 }
 
 impl Default for Metadata {
@@ -174,13 +179,58 @@ impl Default for Metadata {
             esm_record_byte_offset: 0,
             esm_record_byte_length: 0,
             esm_record_hash: 0,
+            source_mapping_url: bun_ast::Range::NONE,
         }
     }
 }
 
 impl Metadata {
-    // 1×u32 + 2×u8 (enum reprs) + 12×u64 = 4 + 2 + 96 = 102
-    pub(crate) const SIZE: usize = 4 + 1 + 1 + 12 * 8;
+    // 1×u32 + 2×u8 (enum reprs) + 12×u64 + 2×i32 = 4 + 2 + 96 + 8 = 110
+    pub(crate) const SIZE: usize = 4 + 1 + 1 + 12 * 8 + 2 * 4;
+
+    fn of(
+        input_byte_length: u64,
+        input_hash: u64,
+        features_hash: u64,
+        sourcemap: &[u8],
+        esm_record: &[u8],
+        source_mapping_url: bun_ast::Range,
+        output_code: &BunString,
+        exports_kind: ExportsKind,
+    ) -> Metadata {
+        let output_bytes = output_code.byte_slice();
+        let mut metadata = Metadata {
+            input_byte_length,
+            input_hash,
+            features_hash,
+            module_type: match exports_kind {
+                ExportsKind::Cjs => ModuleType::Cjs,
+                _ => ModuleType::Esm,
+            },
+            output_encoding: if output_code.is_utf16() {
+                Encoding::UTF16
+            } else if output_code.is_utf8() {
+                Encoding::UTF8
+            } else {
+                Encoding::LATIN1
+            },
+            sourcemap_byte_length: sourcemap.len() as u64,
+            output_byte_offset: Metadata::SIZE as u64,
+            output_byte_length: output_bytes.len() as u64,
+            sourcemap_byte_offset: (Metadata::SIZE + output_bytes.len()) as u64,
+            esm_record_byte_offset: (Metadata::SIZE + output_bytes.len() + sourcemap.len()) as u64,
+            esm_record_byte_length: esm_record.len() as u64,
+            source_mapping_url,
+            ..Default::default()
+        };
+
+        metadata.output_hash = hash(output_bytes);
+        metadata.sourcemap_hash = hash(sourcemap);
+        if !esm_record.is_empty() {
+            metadata.esm_record_hash = hash(esm_record);
+        }
+        metadata
+    }
 
     pub(crate) fn encode<W: bun_io::Write>(&self, writer: &mut W) -> crate::CrateResult<()> {
         writer.write_int_le::<u32>(self.cache_version)?;
@@ -203,6 +253,9 @@ impl Metadata {
         writer.write_int_le::<u64>(self.esm_record_byte_offset)?;
         writer.write_int_le::<u64>(self.esm_record_byte_length)?;
         writer.write_int_le::<u64>(self.esm_record_hash)?;
+
+        writer.write_int_le::<i32>(self.source_mapping_url.loc.start)?;
+        writer.write_int_le::<i32>(self.source_mapping_url.len)?;
         Ok(())
     }
 
@@ -240,6 +293,9 @@ impl Metadata {
         self.esm_record_byte_length = reader.read_int_le::<u64>()?;
         self.esm_record_hash = reader.read_int_le::<u64>()?;
 
+        self.source_mapping_url.loc.start = reader.read_int_le::<i32>()?;
+        self.source_mapping_url.len = reader.read_int_le::<i32>()?;
+
         self.module_type = match module_type_raw {
             1 => ModuleType::Esm,
             2 => ModuleType::Cjs,
@@ -275,6 +331,7 @@ impl Entry {
         features_hash: u64,
         sourcemap: &[u8],
         esm_record: &[u8],
+        source_mapping_url: bun_ast::Range,
         output_code: &BunString,
         exports_kind: ExportsKind,
     ) -> crate::CrateResult<()> {
@@ -295,36 +352,16 @@ impl Entry {
         {
             let mut metadata_buf = [0u8; Metadata::SIZE];
             let metadata_bytes_len: usize = {
-                let mut metadata = Metadata {
+                let metadata = Metadata::of(
                     input_byte_length,
                     input_hash,
                     features_hash,
-                    module_type: match exports_kind {
-                        ExportsKind::Cjs => ModuleType::Cjs,
-                        _ => ModuleType::Esm,
-                    },
-                    output_encoding: if output_code.is_utf16() {
-                        Encoding::UTF16
-                    } else if output_code.is_utf8() {
-                        Encoding::UTF8
-                    } else {
-                        Encoding::LATIN1
-                    },
-                    sourcemap_byte_length: sourcemap.len() as u64,
-                    output_byte_offset: Metadata::SIZE as u64,
-                    output_byte_length: output_bytes.len() as u64,
-                    sourcemap_byte_offset: (Metadata::SIZE + output_bytes.len()) as u64,
-                    esm_record_byte_offset: (Metadata::SIZE + output_bytes.len() + sourcemap.len())
-                        as u64,
-                    esm_record_byte_length: esm_record.len() as u64,
-                    ..Default::default()
-                };
-
-                metadata.output_hash = hash(output_bytes);
-                metadata.sourcemap_hash = hash(sourcemap);
-                if !esm_record.is_empty() {
-                    metadata.esm_record_hash = hash(esm_record);
-                }
+                    sourcemap,
+                    esm_record,
+                    source_mapping_url,
+                    output_code,
+                    exports_kind,
+                );
 
                 let mut metadata_stream = bun_io::FixedBufferStream::new_mut(&mut metadata_buf[..]);
                 metadata.encode(&mut metadata_stream)?;
@@ -379,6 +416,33 @@ impl Entry {
         let base = destination_path.substring(destination_path.len() - base_len);
         tmpfile.finish(base).map_err(|(err, _)| err)?;
         Ok(())
+    }
+
+    /// `bytes` is what `put` gave the compile cache of Node.js, which has checked that they are whole.
+    fn from_bytes(bytes: &[u8], feature_hashes: [u64; 3]) -> Option<Entry> {
+        let mut metadata = Metadata::default();
+        let mut reader = bun_io::FixedBufferStream::new(bytes.get(..Metadata::SIZE)?);
+        metadata.decode(&mut reader).ok()?;
+        if !feature_hashes.contains(&metadata.features_hash) {
+            return None;
+        }
+        let part = |offset: u64, len: u64| bytes.get(offset as usize..)?.get(..len as usize);
+        let output_code = part(metadata.output_byte_offset, metadata.output_byte_length)?;
+        let sourcemap = part(
+            metadata.sourcemap_byte_offset,
+            metadata.sourcemap_byte_length,
+        )?;
+        let esm_record = part(
+            metadata.esm_record_byte_offset,
+            metadata.esm_record_byte_length,
+        )?;
+        bun_sourcemap::InternalSourceMap::new(sourcemap)?;
+        Some(Entry {
+            output_code: BunString::clone_latin1(output_code),
+            sourcemap: sourcemap.into(),
+            esm_record: esm_record.into(),
+            metadata,
+        })
     }
 
     pub(crate) fn load(&mut self, file: &sys::File, stat_size: u64) -> crate::CrateResult<()> {
@@ -538,6 +602,8 @@ pub struct RuntimeTranspilerCache {
     /// `None` if the output is not to be saved.
     parsed: Option<ParsedForCache>,
     pub entry: Option<Entry>,
+    /// The path of a TypeScript file whose entry is kept in the compile cache of Node.js.
+    pub node_compile_cache_path: Option<Box<[u8]>>,
 }
 
 #[derive(Default)]
@@ -696,6 +762,7 @@ impl RuntimeTranspilerCache {
         features_hash: u64,
         sourcemap: &[u8],
         esm_record: &[u8],
+        source_mapping_url: bun_ast::Range,
         source_code: &BunString,
         exports_kind: ExportsKind,
     ) -> crate::CrateResult<()> {
@@ -723,6 +790,7 @@ impl RuntimeTranspilerCache {
             features_hash,
             sourcemap,
             esm_record,
+            source_mapping_url,
             source_code,
             exports_kind,
         )
@@ -749,12 +817,13 @@ impl RuntimeTranspilerCache {
         output_code: &[u8],
         sourcemap: &[u8],
         module_info: Option<&ModuleInfo>,
+        source_mapping_url: bun_ast::Range,
     ) -> bun_js_printer::Result<()> {
         let Some(parsed) = &self.parsed else {
             return Ok(());
         };
         // `Entry::load` rejects an entry with no sourcemap.
-        if Self::is_disabled() || sourcemap.is_empty() {
+        if sourcemap.is_empty() || (Self::is_disabled() && self.node_compile_cache_path.is_none()) {
             return Ok(());
         }
 
@@ -765,18 +834,38 @@ impl RuntimeTranspilerCache {
                 .serialize(&mut esm_record)
                 .map_err(|_| bun_js_printer::Error::WriteFailed)?;
         }
+        let features_hash = if parsed.imports_vitest {
+            self.key.vitest_features_hash
+        } else if parsed.uses_test_api {
+            self.key.test_features_hash
+        } else {
+            self.key.features_hash
+        };
+        if let Some(path) = &self.node_compile_cache_path {
+            let mut metadata = [0u8; Metadata::SIZE];
+            Metadata::of(
+                self.key.input_byte_length,
+                self.key.input_hash,
+                features_hash,
+                sourcemap,
+                &esm_record,
+                source_mapping_url,
+                &StringView::ascii(output_code),
+                parsed.exports_kind,
+            )
+            .encode(&mut bun_io::FixedBufferStream::new_mut(&mut metadata[..]))
+            .map_err(|_| bun_js_printer::Error::WriteFailed)?;
+            let bytes = [&metadata[..], output_code, sourcemap, &esm_record].concat();
+            crate::node_compile_cache::save_transpiled(path, bytes.into_boxed_slice());
+            return Ok(());
+        }
         let result = Self::to_file(
             self.key.input_byte_length,
             self.key.input_hash,
-            if parsed.imports_vitest {
-                self.key.vitest_features_hash
-            } else if parsed.uses_test_api {
-                self.key.test_features_hash
-            } else {
-                self.key.features_hash
-            },
+            features_hash,
             sourcemap,
             &esm_record,
+            source_mapping_url,
             &StringView::ascii(output_code),
             parsed.exports_kind,
         );
@@ -808,11 +897,11 @@ impl bun_js_parser::TranspilerCache for RuntimeTranspilerCache {
         }
 
         // The React Compiler costs several times more than the rest of transpiling, even for a small file.
-        if source.contents.len() < MINIMUM_CACHE_SIZE && !parser_options.runs_react_compiler() {
-            return CacheLookup::Skipped;
-        }
-
-        if IS_DISABLED.load(Ordering::Relaxed) {
+        let is_worth_a_file =
+            source.contents.len() >= MINIMUM_CACHE_SIZE || parser_options.runs_react_compiler();
+        if (!is_worth_a_file || IS_DISABLED.load(Ordering::Relaxed))
+            && self.node_compile_cache_path.is_none()
+        {
             return CacheLookup::Skipped;
         }
 
@@ -844,11 +933,20 @@ impl bun_js_parser::TranspilerCache for RuntimeTranspilerCache {
             vitest_features_hash,
         };
 
-        self.entry = match Self::from_file(
-            input_hash,
-            [features_hash, test_features_hash, vitest_features_hash],
-            source.contents.len() as u64,
-        ) {
+        let feature_hashes = [features_hash, test_features_hash, vitest_features_hash];
+        if let Some(path) = &self.node_compile_cache_path {
+            self.entry =
+                crate::node_compile_cache::fetch_transpiled(path, &source.contents, |bytes| {
+                    Entry::from_bytes(bytes, feature_hashes)
+                });
+            return match self.entry {
+                Some(_) => CacheLookup::Hit,
+                None => self.miss(),
+            };
+        }
+
+        self.entry = match Self::from_file(input_hash, feature_hashes, source.contents.len() as u64)
+        {
             Ok(e) => Some(e),
             Err(err) => {
                 bun_core::scoped_log!(

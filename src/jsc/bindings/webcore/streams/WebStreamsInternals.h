@@ -604,6 +604,10 @@ void pipeToReadRequestErrorSteps(JSC::JSGlobalObject*, JSStreamPipeToOperation*,
 
 // lazyLoadStream: installs the Native default controller (or the empty fast path).
 void materializeNativeSource(JSC::JSGlobalObject*, JSReadableStream*); // userJS: yes — BunStreamSource.cpp
+// For a BYOB reader: a blob in memory goes on a BYTE controller (SourceKind::Native, context = the handle).
+void materializeBlobSourceAsByteStream(JSC::JSGlobalObject*, JSReadableStream*); // userJS: no — BunStreamSource.cpp
+JSC::JSPromise* blobByteSourcePull(JSC::JSGlobalObject*, JSReadableByteStreamController*); // userJS: yes (read requests) — BunStreamSource.cpp
+JSC::JSPromise* blobByteSourceCancel(JSC::JSGlobalObject*, JSReadableByteStreamController*, JSC::JSValue reason); // userJS: no — BunStreamSource.cpp
 // process.stdin pauses the file source it shares with Bun.stdin.stream(); the next reader makes it read again.
 void resumeNativeSource(JSReadableStream*); // userJS: no (a paused source reads at once; a pull that settles reacts in a microtask, as in nativeSourcePull) — BunStreamSource.cpp
 void nativeSourceReaderReleased(JSC::JSObject* handle); // userJS: no — BunStreamSource.cpp

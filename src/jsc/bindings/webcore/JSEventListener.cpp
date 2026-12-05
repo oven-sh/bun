@@ -20,7 +20,11 @@
 #include "config.h"
 #include "JSEventListener.h"
 
+#include <JavaScriptCore/JSMapInlines.h>
+#include <JavaScriptCore/JSWeakMapInlines.h>
+
 #include "BunProcess.h"
+#include "ZigGlobalObject.h"
 #include "EventNames.h"
 #include "JSDOMConvertNullable.h"
 #include "JSDOMConvertStrings.h"
@@ -40,6 +44,8 @@
 #include <JavaScriptCore/Watchdog.h>
 #include <wtf/Ref.h>
 #include <wtf/Scope.h>
+
+extern "C" bool isBunTest;
 
 namespace WebCore {
 using namespace JSC;
@@ -73,6 +79,7 @@ void JSEventListener::invalidate()
 {
     m_jsFunction.clear();
     m_wrapper.clear();
+    m_weakOwner.clear();
     m_isInitialized = false;
     m_isolatedWorld = nullptr;
 }
@@ -109,6 +116,53 @@ void JSEventListener::replaceJSFunctionForAttributeListener(JSObject* function, 
     }
 }
 
+void JSEventListener::retainByWeakOwner(Zig::GlobalObject& globalObject, JSObject& owner)
+{
+    BUN_BEGIN_REMOVABLE_ENTRY_POINT(AbortSignal, ReturnDefault, void)
+    auto& vm = globalObject.vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* function = m_jsFunction.get();
+    auto* owners = globalObject.weakEventListenerOwners();
+    auto* retained = dynamicDowncast<JSMap>(owners->get(&owner));
+    if (!retained) {
+        retained = JSMap::create(vm, globalObject.mapStructure());
+        owners->set(vm, &owner, retained);
+    }
+    JSValue count = retained->get(&globalObject, function);
+    RETURN_IF_EXCEPTION(scope, );
+    retained->set(&globalObject, function, jsNumber(count.isInt32() ? count.asInt32() + 1 : 1));
+    RETURN_IF_EXCEPTION(scope, );
+    m_weakOwner = Weak { &owner };
+    m_isWeak = true;
+    BUN_END_REMOVABLE_ENTRY_POINT
+}
+
+NEVER_INLINE void JSEventListener::releaseFromWeakOwner(Zig::GlobalObject& globalObject)
+{
+    BUN_REMOVABLE_DEFINITION(AbortSignal, &JSEventListener::releaseFromWeakOwner);
+    auto* function = m_jsFunction.get();
+    auto* owner = m_weakOwner.get();
+    m_weakOwner.clear();
+    if (!function || !owner)
+        return;
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject.vm());
+    if (scope.exception())
+        return;
+    auto* owners = globalObject.weakEventListenerOwners();
+    auto* retained = dynamicDowncast<JSMap>(owners->get(owner));
+    if (!retained)
+        return;
+    JSValue count = retained->get(&globalObject, function);
+    CLEAR_AND_RETURN_IF_EXCEPTION(scope, );
+    if (count.isInt32() && count.asInt32() > 1)
+        retained->set(&globalObject, function, jsNumber(count.asInt32() - 1));
+    else
+        retained->remove(&globalObject, function);
+    CLEAR_AND_RETURN_IF_EXCEPTION(scope, );
+    if (!retained->size())
+        owners->remove(owner);
+}
+
 JSValue eventHandlerAttribute(EventTarget& eventTarget, const AtomString& eventType, DOMWrapperWorld& isolatedWorld)
 {
     if (auto* jsListener = eventTarget.attributeEventListener(eventType, isolatedWorld)) {
@@ -128,6 +182,9 @@ inline void JSEventListener::visitJSFunctionImpl(Visitor& visitor)
     if (!m_wrapper)
         return;
 
+    if (m_isWeak) [[unlikely]]
+        return;
+
     visitor.append(m_jsFunction);
 }
 
@@ -136,17 +193,39 @@ void JSEventListener::visitJSFunction(SlotVisitor& visitor) { visitJSFunctionImp
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionEmitUncaughtException, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
-    auto exception = callFrame->argument(0);
-    reportException(lexicalGlobalObject, exception);
+    Bun__reportUnhandledError(lexicalGlobalObject, JSValue::encode(callFrame->argument(0)));
     return JSValue::encode(JSC::jsUndefined());
 }
-JSC_DEFINE_HOST_FUNCTION(jsFunctionEmitUncaughtExceptionNextTick, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+
+// Node defers a listener throw via process.nextTick so the dispatch loop and post-dispatch code
+// complete first: https://github.com/nodejs/node/blob/main/lib/internal/event_target.js (emitUncaughtException)
+static void queueUncaughtExceptionNextTick(JSC::JSGlobalObject* lexicalGlobalObject, JSValue exception)
 {
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     Bun::Process* process = globalObject->processObject();
-    auto exception = callFrame->argument(0);
-    auto func = JSFunction::create(globalObject->vm(), globalObject, 1, String(), jsFunctionEmitUncaughtException, JSC::ImplementationVisibility::Private);
+    auto func = JSFunction::create(vm, globalObject, 1, String(), jsFunctionEmitUncaughtException, JSC::ImplementationVisibility::Private);
     process->queueNextTick(lexicalGlobalObject, func, exception);
+    (void)scope.tryClearException();
+}
+
+static void reportThrowOfListener(JSC::JSGlobalObject* lexicalGlobalObject, JSValue exception)
+{
+    // The test runner wants to know which test, or which `expect(fn).toThrow()`, it came from.
+    if (isBunTest)
+        return reportException(lexicalGlobalObject, exception);
+    if (auto* thrown = dynamicDowncast<JSC::Exception>(exception)) {
+        if (getVM(lexicalGlobalObject).isTerminationException(thrown))
+            return;
+        exception = thrown->value();
+    }
+    queueUncaughtExceptionNextTick(lexicalGlobalObject, exception);
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionEmitUncaughtExceptionNextTick, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+{
+    queueUncaughtExceptionNextTick(lexicalGlobalObject, callFrame->argument(0));
     return JSC::JSValue::encode(JSC::jsUndefined());
 }
 
@@ -193,13 +272,13 @@ void JSEventListener::handleEvent(ScriptExecutionContext& scriptExecutionContext
             auto* exception = scope.exception();
             (void)scope.tryClearException();
             event.target()->uncaughtExceptionInEventHandler();
-            reportException(lexicalGlobalObject, exception);
+            reportThrowOfListener(lexicalGlobalObject, exception);
             return;
         }
         callData = getCallData(handleEventFunction);
         if (callData.type == CallData::Type::None) {
             event.target()->uncaughtExceptionInEventHandler();
-            reportException(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "'handleEvent' property of event listener should be callable"_s));
+            reportThrowOfListener(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "'handleEvent' property of event listener should be callable"_s));
             return;
         }
     }
@@ -208,7 +287,8 @@ void JSEventListener::handleEvent(ScriptExecutionContext& scriptExecutionContext
     Bun::ModuleGraphContextScope moduleGraphContext(scriptExecutionContext);
 
     MarkedArgumentBuffer args;
-    args.append(toJS(lexicalGlobalObject, globalObject, &event));
+    JSValue nodeValue = m_isNodeStyle ? event.nodeValue() : JSValue();
+    args.append(nodeValue ? nodeValue : toJS(lexicalGlobalObject, globalObject, &event));
     ASSERT(!args.hasOverflowed());
 
     // JSExecState::instrumentFunction(&scriptExecutionContext, callData);
@@ -229,7 +309,7 @@ void JSEventListener::handleEvent(ScriptExecutionContext& scriptExecutionContext
     auto handleExceptionIfNeeded = [&](JSC::Exception* exception) -> bool {
         if (exception) {
             event.target()->uncaughtExceptionInEventHandler();
-            reportException(lexicalGlobalObject, exception);
+            reportThrowOfListener(lexicalGlobalObject, exception);
             return true;
         }
         return false;
@@ -246,7 +326,7 @@ void JSEventListener::handleEvent(ScriptExecutionContext& scriptExecutionContext
             auto* exception = scope.exception();
             (void)scope.tryClearException();
             event.target()->uncaughtExceptionInEventHandler();
-            reportException(lexicalGlobalObject, exception);
+            reportThrowOfListener(lexicalGlobalObject, exception);
             return;
         }
         if (then.isCallable()) {
@@ -258,7 +338,7 @@ void JSEventListener::handleEvent(ScriptExecutionContext& scriptExecutionContext
                 auto* exception = scope.exception();
                 (void)scope.tryClearException();
                 event.target()->uncaughtExceptionInEventHandler();
-                reportException(lexicalGlobalObject, exception);
+                reportThrowOfListener(lexicalGlobalObject, exception);
                 return;
             }
         }

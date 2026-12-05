@@ -14,8 +14,8 @@ export const HTTPParser = b.class({
     input: b.any,
   },
   proto: {
-    close: {},
-    free: { rustName: "ignore" },
+    close: { passThis: true },
+    free: { passThis: true },
     remove: { passThis: true, capability: "js", throws: true },
     execute: { ...runsCallbacks, args: { input: b.any } },
     finish: runsCallbacks,
@@ -34,8 +34,8 @@ export const HTTPParser = b.class({
     },
     pause: {},
     resume: {},
-    consume: { rustName: "ignore" },
-    unconsume: { rustName: "ignore" },
+    consume: { builtin: true, length: 0 },
+    unconsume: { builtin: true, length: 0 },
     getCurrentBuffer: { returns: b.any, passThis: true, capability: "js", throws: true },
     duration: { returns: b.f64.optional },
     headersCompleted: { returns: b.bool.optional },
@@ -50,4 +50,10 @@ export const HTTPParser = b.class({
     setConnections: { args: { list: b.any }, returns: b.any, capability: "heap" },
     updateConnections: { args: { isListed: b.bool, isActive: b.bool }, throws: true },
   },
+});
+
+export const isHTTPParser = b.fn({
+  rustPath: "crate::node::node_http_parser::is_http_parser",
+  args: { value: b.any },
+  returns: b.bool,
 });

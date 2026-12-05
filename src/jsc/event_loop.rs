@@ -12,6 +12,7 @@
 use core::cell::{Cell, OnceCell, UnsafeCell};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering};
+use std::collections::VecDeque;
 
 use bun_core::scoped::{ScopedCell as _, ScopedFlag as _};
 use bun_io as Async;
@@ -73,6 +74,8 @@ pub struct EventLoop {
     /// (link-time `__bun_run_immediate_task`) casts it back.
     immediate_tasks: Cell<Vec<*mut ()>>,
     next_immediate_tasks: Cell<Vec<*mut ()>>,
+    /// Node's `Environment::SetImmediate`: ahead of `immediate_tasks`. Unlike there, one that is set during the phase does not wait for the poll.
+    native_immediates: Cell<VecDeque<*mut ()>>,
     /// Tasks that asked to run on the *next* loop iteration — after I/O and
     /// timers have had a turn — rather than in the current drain, which runs
     /// until the queue is empty (a task that re-posts itself there never lets
@@ -82,6 +85,8 @@ pub struct EventLoop {
     outermost_tasks: Cell<Vec<Task>>,
     /// The last checkpoint may have left `deferred_tasks` unrun. Counts as a yielded task, as `tick()` always runs a checkpoint.
     owes_checkpoint: Cell<bool>,
+    /// See [`EventLoop::defer_checkpoint`].
+    defers_checkpoint: Cell<bool>,
 
     pub(crate) concurrent_tasks: ConcurrentQueue,
     /// See `TaskTag::is_plugin_request`: as other threads post them, and as this thread has taken them.
@@ -134,9 +139,11 @@ impl EventLoop {
             global_is_going: Cell::new(false),
             immediate_tasks: Cell::default(),
             next_immediate_tasks: Cell::default(),
+            native_immediates: Cell::default(),
             yield_tasks: Cell::default(),
             outermost_tasks: Cell::default(),
             owes_checkpoint: Cell::new(false),
+            defers_checkpoint: Cell::new(false),
             concurrent_tasks: ConcurrentQueue::default(),
             concurrent_plugin_requests: ConcurrentQueue::default(),
             plugin_requests: UnsafeCell::new(Queue::init()),
@@ -181,12 +188,15 @@ mod drain_result {
     pub(super) const STOPPED: u8 = 1;
     /// A (non-termination) exception is pending: no checkpoint ran.
     pub(super) const PENDING_EXCEPTION: u8 = 2;
+    /// A tick threw, and [`super::EventLoop::defer_checkpoint`] followed.
+    pub(super) const INTERRUPTED: u8 = 3;
 }
 
 // `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle; C++ mutating
 // the microtask queue through it is interior mutation invisible to Rust.
 unsafe extern "C" {
     safe fn JSC__JSGlobalObject__drainMicrotasks(global: &JSGlobalObject) -> u8;
+    safe fn Bun__leaveAsyncContextOfCallback(global: &JSGlobalObject);
     safe fn Bun__noteEntryEvaluation(global: &JSGlobalObject);
 }
 
@@ -199,7 +209,9 @@ impl JSGlobalObject {
     pub fn drain_microtasks_and_next_ticks(&self) -> Result<(), Stopped> {
         jsc::mark_binding();
         match JSC__JSGlobalObject__drainMicrotasks(self) {
-            drain_result::SUCCESS | drain_result::PENDING_EXCEPTION => Ok(()),
+            drain_result::SUCCESS | drain_result::PENDING_EXCEPTION | drain_result::INTERRUPTED => {
+                Ok(())
+            }
             drain_result::STOPPED => Err(Stopped),
             _ => unreachable!(),
         }
@@ -342,6 +354,24 @@ impl EventLoop {
         let count = self.entered_event_loop_count.get();
         bun_core::scoped_log!(EventLoop, "enter() = {}", count);
         self.entered_event_loop_count.set(count + 1);
+        self.defers_checkpoint.set(false);
+    }
+
+    /// Node runs no ticks and no microtasks after a callback whose exception a handler took. They run
+    /// after the next callback, at the latest after the immediates.
+    pub(crate) fn defer_checkpoint(&self) {
+        self.defers_checkpoint.set(true);
+        self.owes_checkpoint.set(true);
+    }
+
+    pub fn defers_checkpoint(&self) -> bool {
+        self.defers_checkpoint.get()
+    }
+
+    /// For a callback that is not called between `enter()` and `exit()`.
+    #[inline]
+    pub fn will_run_callback(&self) {
+        self.defers_checkpoint.set(false);
     }
 
     /// "exit" a microtask context in the event loop. See `enter`.
@@ -436,6 +466,10 @@ impl EventLoop {
         if vm.suppress_microtask_drain.get() {
             return Ok(());
         }
+        if self.defers_checkpoint.get() {
+            Bun__leaveAsyncContextOfCallback(global_object);
+            return Ok(());
+        }
 
         jsc::mark_binding();
         if self.drain_microtasks_once(vm, global_object, jsc_vm)? {
@@ -455,7 +489,8 @@ impl EventLoop {
         jsc_vm.release_weak_refs();
 
         match JSC__JSGlobalObject__drainMicrotasks(global_object) {
-            drain_result::SUCCESS => {}
+            drain_result::SUCCESS => self.defers_checkpoint.set(false),
+            drain_result::INTERRUPTED => return Ok(false),
             drain_result::STOPPED => return Err(Stopped),
             // The exception is on its way to a fold, which drains after taking
             // it; the deferred tasks wait for that checkpoint too.
@@ -526,6 +561,11 @@ impl EventLoop {
         self.drain_microtasks_with_global(global, jsc_vm)
     }
 
+    /// For a callback whose checkpoint comes later.
+    pub fn leave_async_context_of_callback(&self) {
+        Bun__leaveAsyncContextOfCallback(self.global_ref());
+    }
+
     // should be called after exit()
     pub fn maybe_drain_microtasks(&self) -> Result<(), Stopped> {
         if self.entered_event_loop_count.get() == 0
@@ -566,6 +606,46 @@ impl EventLoop {
         this_value: JSValue,
         arguments: &[JSValue],
     ) {
+        self.run_callback_folding(
+            context,
+            callback,
+            global_object,
+            this_value,
+            arguments,
+            crate::task::report_error_or_terminate,
+        );
+    }
+
+    /// `run_callback` for a caller that goes on after the report of what the callback threw (see
+    /// `VirtualMachine::uncaught_exception_keep_alive`).
+    pub fn run_callback_keep_alive(
+        &self,
+        context: crate::ContextId,
+        callback: JSValue,
+        global_object: &JSGlobalObject,
+        this_value: JSValue,
+        arguments: &[JSValue],
+    ) {
+        self.run_callback_folding(
+            context,
+            callback,
+            global_object,
+            this_value,
+            arguments,
+            crate::task::report_error_or_terminate_keep_alive,
+        );
+    }
+
+    #[inline]
+    fn run_callback_folding(
+        &self,
+        context: crate::ContextId,
+        callback: JSValue,
+        global_object: &JSGlobalObject,
+        this_value: JSValue,
+        arguments: &[JSValue],
+        fold: fn(&JSGlobalObject, crate::JsError) -> Result<(), Stopped>,
+    ) {
         // The gate for native code entering user JS from outside the task
         // queue (all 50+ callers funnel through here): not once teardown has
         // forbidden script (Node's `can_call_into_js`), and not with an
@@ -579,7 +659,7 @@ impl EventLoop {
         if let Err(err) = callback.call(global_object, this_value, arguments) {
             // A top-level call: reported (or, for the VM's termination, taken) here; the caller reads
             // the gate, not a pending exception, to know the VM has stopped.
-            let _ = crate::task::report_error_or_terminate(global_object, err);
+            let _ = fold(global_object, err);
         }
     }
 
@@ -787,7 +867,9 @@ impl EventLoop {
     pub fn tick(&self) {
         jsc::mark_binding();
         crate::top_scope!(scope, self.global_ref());
+        let defers_checkpoint = self.defers_checkpoint.get();
         let _entered = self.enter_scope_without_checkpoint();
+        self.defers_checkpoint.set(defers_checkpoint);
         // `Err(Stopped)`: a fold or checkpoint met the VM's termination; the turn is over.
         let _ = self.tick_turn(&mut scope);
     }
@@ -960,8 +1042,9 @@ impl EventLoop {
     /// immediate's keep-alive on this loop, so the loop must still exist.
     fn release_pending_immediates(&self) {
         drop(self.next_immediate_tasks.take());
-        for task in self.immediate_tasks.take() {
-            // SAFETY: `task` came from `enqueue_immediate_task`.
+        let native = self.native_immediates.take();
+        for task in self.immediate_tasks.take().into_iter().chain(native) {
+            // SAFETY: `task` came from `enqueue_immediate_task` or `enqueue_native_immediate`.
             unsafe { __bun_cancel_pending_immediate(task) };
         }
     }
@@ -979,7 +1062,29 @@ impl EventLoop {
 
     /// How many immediates wait for the next [`tick_immediate_tasks`](Self::tick_immediate_tasks).
     pub fn immediate_task_count(&self) -> usize {
-        self.immediate_tasks.len()
+        self.immediate_tasks.len() + self.native_immediate_count()
+    }
+
+    /// See [`EventLoop::native_immediates`]. `task` is as for [`enqueue_immediate_task`](Self::enqueue_immediate_task).
+    pub fn enqueue_native_immediate(&self, task: *mut ()) {
+        // SAFETY: `push_back` only allocates.
+        unsafe { &mut *self.native_immediates.as_ptr() }.push_back(task);
+    }
+
+    fn native_immediate_count(&self) -> usize {
+        // SAFETY: no borrow of the queue outlives a call on it.
+        unsafe { &*self.native_immediates.as_ptr() }.len()
+    }
+
+    fn run_native_immediates(&self, vm: &VirtualMachine) {
+        // SAFETY: the borrow ends before the task runs.
+        while let Some(task) = unsafe { &mut *self.native_immediates.as_ptr() }.pop_front() {
+            // SAFETY: the queue held a ref, which `__bun_run_immediate_task` consumes.
+            let exception_thrown = unsafe { __bun_run_immediate_task(task, vm) };
+            if self.defers_checkpoint.take() || exception_thrown {
+                let _ = self.maybe_drain_microtasks();
+            }
+        }
     }
 
     /// See [`EventLoop::yield_tasks`].
@@ -1031,6 +1136,11 @@ impl EventLoop {
     /// un-drained current batch (busy-spin hazard).
     pub fn tick_immediate_tasks(&self) {
         let virtual_machine = self.vm_ref();
+        // Before the batch is taken: the hand-off queues the immediate that calls the observers.
+        if virtual_machine.gc_performance_entries_wait.get() {
+            Self::hand_off_gc_performance_entries(virtual_machine);
+        }
+        self.run_native_immediates(virtual_machine);
         let mut to_run_now = self
             .immediate_tasks
             .replace(self.next_immediate_tasks.take());
@@ -1042,9 +1152,10 @@ impl EventLoop {
         }
 
         // make sure microtasks are drained if the last task had an exception
-        if exception_thrown {
+        if self.defers_checkpoint.take() || exception_thrown {
             let _ = self.maybe_drain_microtasks();
         }
+        self.run_native_immediates(virtual_machine);
 
         if to_run_now.capacity() > 1024 * 128 {
             // once in a while, deinit the array to free up memory
@@ -1055,6 +1166,29 @@ impl EventLoop {
 
         // Frees the buffer that a nested call left here.
         self.next_immediate_tasks.set(to_run_now);
+    }
+
+    /// Gives the records of collections to `node:perf_hooks`, under the rule of an unref'd `setImmediate`: a collection keeps no loop alive.
+    #[cold]
+    #[inline(never)]
+    fn hand_off_gc_performance_entries(vm: &VirtualMachine) {
+        bun_removable_features::removable_definition!(
+            PerformanceTimeline,
+            Self::hand_off_gc_performance_entries
+        );
+        // A macro runs on a loop of its own, which ends with the macro: what the hand-off queues there would never run.
+        if vm.macro_mode.get() || !vm.is_event_loop_alive_excluding_immediates() {
+            return;
+        }
+        let global = vm.global();
+        // Not with a termination pending (the deadline of a `node:vm` run in a nested wait): the records wait.
+        let EnterJs::Entered(_context) = Self::enter_js(crate::ContextId::NONE, global) else {
+            return;
+        };
+        let event_loop = vm.event_loop();
+        event_loop.enter();
+        let _ = crate::cpp::Bun__GCPerformanceEntries__handOff(global);
+        event_loop.exit();
     }
 
     pub fn ensure_waker(&self) {
@@ -1104,11 +1238,12 @@ impl EventLoop {
     /// `JsResult` function crosses explicitly with [`jsc::Stopped::throw`] (which, with
     /// the termination already pending, is just `Thrown`).
     pub fn wait_for_promise(&self, promise: jsc::AnyPromise) -> Result<(), jsc::Stopped> {
+        self.wait_until(|| promise.status() != PromiseStatus::Pending)
+    }
+
+    pub(crate) fn wait_until(&self, is_done: impl Fn() -> bool) -> Result<(), jsc::Stopped> {
         let jsc_vm = self.vm_ref().jsc_vm();
-        if promise.status() != PromiseStatus::Pending {
-            return Ok(());
-        }
-        while promise.status() == PromiseStatus::Pending {
+        while !is_done() {
             if jsc_vm.execution_forbidden()
                 || !self.vm_ref().script_allowed()
                 || self.global_ref().has_pending_termination_exception()
@@ -1116,7 +1251,7 @@ impl EventLoop {
                 return Err(jsc::Stopped);
             }
             self.tick();
-            if promise.status() == PromiseStatus::Pending {
+            if !is_done() {
                 self.auto_tick();
             }
         }
@@ -1393,7 +1528,7 @@ pub fn event_loop_run_callback2(
     arg1: JSValue,
 ) {
     // The webview backends' callbacks: a WebView has no context of its own.
-    global.bun_vm().event_loop().run_callback(
+    global.bun_vm().event_loop().run_callback_keep_alive(
         crate::ContextId::NONE,
         callback,
         global,

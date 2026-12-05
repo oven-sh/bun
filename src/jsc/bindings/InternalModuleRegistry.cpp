@@ -7,6 +7,7 @@
 #include <JavaScriptCore/VMTrapsInlines.h>
 #include <JavaScriptCore/JSModuleLoader.h>
 #include <JavaScriptCore/Debugger.h>
+#include <wtf/HashCountedSet.h>
 #include <atomic>
 #include <utility>
 
@@ -102,6 +103,25 @@ static uint32_t readVarint(const uint8_t*& cursor)
             return value;
     }
 }
+
+template<size_t capacity>
+static void readNames(JSC::VM& vm, std::span<const Latin1Character> text, const uint8_t*& cursor, Vector<Identifier, capacity>& names)
+{
+    uint32_t count = readVarint(cursor);
+    names.reserveCapacity(count);
+    for (uint32_t i = 0, start = 0; i < count; ++i) {
+        start += readVarint(cursor);
+        uint32_t length = readVarint(cursor);
+        names.append(Identifier::fromString(vm, text.subspan(start, length)));
+    }
+}
+
+enum class LazyFunctionKind : uint8_t {
+    Function,
+    Method,
+    BaseConstructor,
+    DerivedConstructor,
+};
 #endif
 
 // src/codegen/lazy-function-table.ts
@@ -119,18 +139,11 @@ static unsigned prefillSourceProviderCache(JSC::VM& vm, const SourceCode& source
 
     StringView view = source.provider()->source();
     auto text = view.span8();
-    uint32_t capturedNameCount = readVarint(cursor);
     Vector<Identifier, 128> capturedNames;
-    capturedNames.reserveInitialCapacity(capturedNameCount);
-    for (uint32_t i = 0, start = 0; i < capturedNameCount; ++i) {
-        start += readVarint(cursor);
-        uint32_t length = readVarint(cursor);
-        capturedNames.append(Identifier::fromString(vm, text.subspan(start, length)));
-    }
+    readNames(vm, text, cursor, capturedNames);
 
     JSC::SourceProviderCache* cache = vm.addSourceProviderCache(source.provider());
     uint32_t functionCount = readVarint(cursor);
-    uint32_t capturedNamesOwner = readVarint(cursor);
     for (uint32_t i = 0, offset = 0; i < functionCount; ++i) {
         uint32_t parametersStart = offset + readVarint(cursor);
         uint32_t closeBrace = parametersStart + readVarint(cursor);
@@ -141,14 +154,24 @@ static unsigned prefillSourceProviderCache(JSC::VM& vm, const SourceCode& source
         parameters.lastTokenStartOffset = closeBrace;
         parameters.lastTokenEndOffset = closeBrace + 1;
         parameters.endFunctionOffset = closeBrace;
-        parameters.parameterCount = bits >> 1;
+        auto kind = static_cast<LazyFunctionKind>((bits >> 4) & 3);
+        parameters.parameterCount = bits >> 7;
+        parameters.implementationVisibility = bits & 64 ? ImplementationVisibility::Private : ImplementationVisibility::Public;
         parameters.containsTaggedTemplate = bits & 1;
+        parameters.needsSuperBinding = bits & 2;
         parameters.lexicallyScopedFeatures = JSC::StrictModeLexicallyScopedFeature;
-        parameters.constructorKind = JSC::ConstructorKind::None;
-        parameters.expectedSuperBinding = JSC::SuperBinding::NotNeeded;
-        if (i == capturedNamesOwner) {
+        parameters.constructorKind = kind == LazyFunctionKind::BaseConstructor ? JSC::ConstructorKind::Base
+            : kind == LazyFunctionKind::DerivedConstructor                     ? JSC::ConstructorKind::Extends
+                                                                               : JSC::ConstructorKind::None;
+        parameters.expectedSuperBinding = kind == LazyFunctionKind::Function ? JSC::SuperBinding::NotNeeded : JSC::SuperBinding::Needed;
+        if (bits & 4) {
             for (auto& name : capturedNames)
                 parameters.usedVariables.append(name.impl());
+        }
+        Vector<Identifier, 1> className;
+        if (bits & 8) {
+            readNames(vm, text, cursor, className);
+            parameters.usedVariables.append(className[0].impl());
         }
         cache->add(parametersStart, JSC::SourceProviderCacheItem::create(parameters));
     }
@@ -347,7 +370,7 @@ InternalModuleRegistry::InternalModuleRegistry(VM& vm, Structure* structure)
 {
     // Initialize all internal fields to jsUndefined() using setWithoutWriteBarrier
     // to avoid triggering write barriers during construction
-    for (uint8_t i = 0; i < BUN_INTERNAL_MODULE_COUNT; i++) {
+    for (unsigned i = 0; i < BUN_INTERNAL_MODULE_COUNT; i++) {
         this->internalField(static_cast<Field>(i)).setWithoutWriteBarrier(jsUndefined());
     }
 }
@@ -380,6 +403,32 @@ Structure* InternalModuleRegistry::createStructure(VM& vm, JSGlobalObject* globa
     return Structure::create(vm, globalObject, jsNull(), TypeInfo(InternalFieldTupleType, StructureFlags), info(), 0, 0);
 }
 
+static void appendToModuleLoadList(JSGlobalObject* globalObject, JSArray* list, uint32_t id)
+{
+    if (id >= InternalModuleRegistryConstants::moduleCount)
+        return;
+    auto name = StringView::fromLatin1(publicModuleName(id));
+    if (name.startsWith("node:"_s))
+        list->push(globalObject, jsString(globalObject->vm(), makeString("NativeModule "_s, name.substring(5))));
+}
+
+JSArray* createModuleLoadList(Zig::GlobalObject* globalObject)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    JSArray* list = constructEmptyArray(globalObject, nullptr);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (globalObject->vm().hasCompiledCode()) [[unlikely]]
+        return list;
+    for (uint32_t id = 0; id < InternalModuleRegistryConstants::moduleCount; id++) {
+        if (JSValue module = globalObject->internalModuleRegistry()->internalField(static_cast<InternalModuleRegistry::Field>(id)).get(); !module || module.isUndefined())
+            continue;
+        appendToModuleLoadList(globalObject, list, id);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+    }
+    globalObject->m_moduleLoadList = JSC::Weak<JSArray>(list);
+    return list;
+}
+
 JSValue InternalModuleRegistry::requireId(JSGlobalObject* globalObject, VM& vm, Field id)
 {
     auto throwScope = DECLARE_THROW_SCOPE(vm);
@@ -389,6 +438,10 @@ JSValue InternalModuleRegistry::requireId(JSGlobalObject* globalObject, VM& vm, 
         value = createInternalModuleById(globalObject, vm, id);
         RETURN_IF_EXCEPTION(throwScope, {});
         internalField(id).set(vm, this, value);
+        if (auto* list = defaultGlobalObject(globalObject)->m_moduleLoadList.get()) [[unlikely]] {
+            appendToModuleLoadList(globalObject, list, id);
+            RETURN_IF_EXCEPTION(throwScope, {});
+        }
         if (vm.hasCompiledCode()) [[unlikely]]
             JSC::AOT::hostDidLoadBuiltinModule(globalObject, id, value);
     }
@@ -476,6 +529,10 @@ JSC_DEFINE_HOST_FUNCTION(InternalModuleRegistry::jsCreateInternalModuleById, (JS
     auto mod = registry->createInternalModuleById(lexicalGlobalObject, vm, static_cast<Field>(id));
     RETURN_IF_EXCEPTION(throwScope, {});
     registry->internalField(static_cast<Field>(id)).set(vm, registry, mod);
+    if (auto* list = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject)->m_moduleLoadList.get()) [[unlikely]] {
+        appendToModuleLoadList(lexicalGlobalObject, list, id);
+        RETURN_IF_EXCEPTION(throwScope, {});
+    }
     return JSValue::encode(mod);
 }
 
@@ -603,7 +660,13 @@ namespace Bun {
 // bun:internal-for-testing: the bytecode `bun build --compile --bytecode` would embed for a builtin module, and the
 // external string table it would embed beside it -- either for internal module number `index` (null past the last
 // one), or for `source` written in builtin syntax under `name`.
-static bool collectCapturedVariables(JSC::VM& vm, const SourceCode& source, const String& moduleName, HashSet<RefPtr<UniquedStringImpl>>& captured)
+// The name of a class is bound twice: in the module, and as a constant around the body of the class.
+struct CapturedVariables {
+    HashCountedSet<RefPtr<UniquedStringImpl>> constants;
+    HashCountedSet<RefPtr<UniquedStringImpl>> others;
+};
+
+static bool collectCapturedVariables(JSC::VM& vm, const SourceCode& source, const String& moduleName, CapturedVariables& captured)
 {
     UnlinkedFunctionExecutable* executable = createInternalModuleExecutable(vm, source, moduleName);
     ParserError error;
@@ -617,7 +680,7 @@ static bool collectCapturedVariables(JSC::VM& vm, const SourceCode& source, cons
         ConcurrentJSLocker locker(table->m_lock);
         for (auto it = table->begin(locker), end = table->end(locker); it != end; ++it) {
             if (it->value.varOffset().isScope())
-                captured.add(it->key);
+                (it->value.isReadOnly() ? captured.constants : captured.others).add(it->key);
         }
     }
     return true;
@@ -634,13 +697,15 @@ static String checkLazyFunctionTable(JSC::VM& vm, uint32_t id, unsigned& lazyFun
     if (!lazyFunctionCount)
         return {};
 
-    HashSet<RefPtr<UniquedStringImpl>> capturedWhenParsed;
-    HashSet<RefPtr<UniquedStringImpl>> capturedWhenPrefilled;
+    CapturedVariables capturedWhenParsed;
+    CapturedVariables capturedWhenPrefilled;
     if (!collectCapturedVariables(vm, parsed, moduleName, capturedWhenParsed) || !collectCapturedVariables(vm, prefilled, moduleName, capturedWhenPrefilled))
         return makeString(moduleName, ": does not parse"_s);
-    for (auto& name : capturedWhenParsed) {
-        if (!capturedWhenPrefilled.contains(name))
-            return makeString(moduleName, ": "_s, StringView(name.get()), " is captured, and the lazy function table does not say so"_s);
+    for (auto kind : { &CapturedVariables::constants, &CapturedVariables::others }) {
+        for (auto& [name, count] : capturedWhenParsed.*kind) {
+            if ((capturedWhenPrefilled.*kind).count(name) < count)
+                return makeString(moduleName, ": "_s, StringView(name.get()), " is captured, and the lazy function table does not say so"_s);
+        }
     }
 
     JSC::SourceProviderCache* parsedCache = vm.addSourceProviderCache(parsed.provider());
@@ -662,7 +727,7 @@ static String checkLazyFunctionTable(JSC::VM& vm, uint32_t id, unsigned& lazyFun
             || expected->taintedByWithScope != actual->taintedByWithScope
             || expected->usesEval != actual->usesEval
             || expected->usesImportMeta != actual->usesImportMeta
-            || expected->needsSuperBinding != actual->needsSuperBinding
+            || ((expected->needsSuperBinding || (expected->innerArrowFunctionFeatures & JSC::SuperPropertyInnerArrowFunctionFeature)) && expected->expectedSuperBinding == static_cast<unsigned>(JSC::SuperBinding::Needed) && !actual->needsSuperBinding && !(actual->innerArrowFunctionFeatures & JSC::SuperPropertyInnerArrowFunctionFeature))
             || expected->expectedSuperBinding != actual->expectedSuperBinding
             || expected->constructorKind != actual->constructorKind
             || expected->implementationVisibility != actual->implementationVisibility

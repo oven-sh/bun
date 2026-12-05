@@ -81,6 +81,7 @@ const socketOptionNames = [
 // A socket is one object for as long as it lives.
 export const socket = b.nativeCell(socketsCell);
 export const newSocket = b.union(b.instance("TCPSocket"), b.instance("TLSSocket")).fresh;
+const bytesIfAny = b.union(b.instance("Buffer"), b.undefined).fresh;
 const receivedChunk = b.union(b.instance("Buffer"), b.instance("Uint8Array").exactly, b.instance("ArrayBuffer")).fresh;
 
 // socket_body.rs: the error is one that native code makes of a number of the system or of TLS, what another handler has thrown (call_error_handler), or nothing.
@@ -99,6 +100,7 @@ const socketHandlerArguments: Readonly<Record<string, readonly b.PlaceLike[]>> =
   alpnCallback: [socket, b.union(b.string, b.undefined), b.instance("Buffer").fresh],
   // The status of the write: 0, or a negative error number.
   writeComplete: [socket, b.f64],
+  tlsCallback: [socket, b.f64, bytesIfAny, bytesIfAny],
 };
 
 // The data of the listener for a socket that it accepted, the socket's own for one that was upgraded, undefined where there is none.

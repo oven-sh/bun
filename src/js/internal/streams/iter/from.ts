@@ -8,9 +8,6 @@
 const { isAnyArrayBuffer, isPromise, isTypedArray, isUint8Array } = require("node:util/types");
 
 const { kValidatedSource, toStreamable, toAsyncStreamable } = require("internal/streams/iter/types");
-// A symbol that a pattern takes out of `require(..)` is a plain `symbol` for the type checker: `x[key as Keys["key"]]` says which.
-type Keys = typeof import("internal/streams/iter/types").default;
-type Streamable = import("internal/streams/iter/types").Streamable;
 
 interface Source {
   __proto__?: null;
@@ -18,12 +15,88 @@ interface Source {
 }
 type SyncSource = Iterable<Uint8Array[]> & { __proto__?: null };
 
-const { hasProtocol, toUint8Array } = require("internal/streams/iter/utils");
+const { getProtocolMethod, toUint8Array } = require("internal/streams/iter/utils");
 
 // Maximum number of chunks to yield per batch from from()/fromSync().
 // Bounds peak memory when arrays flow through transforms, which must
 // allocate output for the entire batch at once.
 const FROM_BATCH_SIZE = 128;
+const kNormalizationCancelled = Symbol("kNormalizationCancelled");
+// Yielded by normalizeAsyncValue() (only when `emitFlush` is true) right
+// before it waits on a promise or on a nested async iterable. Callers that
+// batch chunks yield whatever they have collected so far, so that chunks that
+// are already available are not held back until the wait completes.
+const kFlushBatch = Symbol("kFlushBatch");
+
+function createNormalizationContext() {
+  return {
+    __proto__: null,
+    cancelled: false,
+    reason: undefined,
+    resolve: null,
+    suppressCleanup: false,
+  };
+}
+
+function cancelNormalization(context, reason, suppressCleanup = false) {
+  if (context.cancelled) return;
+  context.cancelled = true;
+  context.reason = reason;
+  context.suppressCleanup = suppressCleanup;
+  context.resolve?.(kNormalizationCancelled);
+}
+
+function throwIfNormalizationCancelled(context) {
+  if (context?.cancelled) throw context.reason;
+}
+
+async function waitForNormalization(value, context) {
+  if (context === undefined) return value;
+  const { promise, resolve } = Promise.withResolvers();
+  if (context.cancelled) {
+    resolve(kNormalizationCancelled);
+  } else {
+    context.resolve = resolve;
+  }
+  try {
+    const result = await Promise.race([Promise.$resolve(value), promise]);
+    throwIfNormalizationCancelled(context);
+    return result;
+  } finally {
+    if (context.resolve === resolve) context.resolve = null;
+  }
+}
+
+function createNormalizationIterator(createIterator) {
+  const context = createNormalizationContext();
+  const iterator = createIterator(context);
+  return {
+    __proto__: null,
+    next(value) {
+      return iterator.next.$call(iterator, value);
+    },
+    return(value) {
+      cancelNormalization(context, new DOMException("Aborted", "AbortError"));
+      return iterator.return.$call(iterator, value);
+    },
+    throw(error) {
+      cancelNormalization(context, error, true);
+      return iterator.throw.$call(iterator, error);
+    },
+    [Symbol.asyncIterator]() {
+      return this;
+    },
+  };
+}
+
+function createNormalizationSource(createIterator) {
+  return {
+    __proto__: null,
+    [Symbol.asyncIterator]() {
+      return createNormalizationIterator(createIterator);
+    },
+  };
+}
 
 // =============================================================================
 // Type Guards and Detection
@@ -105,8 +178,9 @@ function* normalizeSyncValue(value): Generator<Uint8Array, void, unknown> {
   }
 
   // Handle ToStreamable protocol
-  if (hasProtocol(value, toStreamable)) {
-    const result = value[toStreamable]();
+  const streamableMethod = getProtocolMethod(value, toStreamable);
+  if (streamableMethod !== undefined) {
+    const result = streamableMethod.$call(value);
     yield* normalizeSyncValue(result);
     return;
   }
@@ -213,6 +287,93 @@ function* normalizeSyncSource(source) {
   }
 }
 
+function yieldNormalizationAbortable(source, context) {
+  if (context === undefined) return source;
+  return {
+    __proto__: null,
+    [Symbol.asyncIterator]() {
+      const iteratorMethod = source[Symbol.asyncIterator];
+      const iterator = iteratorMethod.$call(source);
+      const nextMethod = iterator.next;
+      let completed = false;
+      let closed = false;
+      let reading = false;
+
+      async function closeSource(suppressError) {
+        if (closed) return;
+        closed = true;
+        completed = true;
+
+        if (suppressError) {
+          try {
+            const returnMethod = iterator.return;
+            if (typeof returnMethod === "function") {
+              const cleanup = Promise.$resolve().$then(() => returnMethod.$call(iterator));
+              $pokePromiseAsHandled(cleanup);
+            }
+          } catch {
+            // Cancellation has precedence over source cleanup errors.
+          }
+          return;
+        }
+
+        const returnMethod = iterator.return;
+        if (typeof returnMethod === "function") {
+          const result = await returnMethod.$call(iterator);
+          if ((typeof result !== "object" && typeof result !== "function") || result === null) {
+            throw $ERR_INVALID_RETURN_VALUE("an object", "iterator.return()", result);
+          }
+        }
+      }
+
+      return {
+        __proto__: null,
+        async next() {
+          if (completed) {
+            return { __proto__: null, done: true, value: undefined };
+          }
+          throwIfNormalizationCancelled(context);
+          reading = true;
+
+          try {
+            const next = nextMethod.$call(iterator);
+            const result = await waitForNormalization(next, context);
+            if ((typeof result !== "object" && typeof result !== "function") || result === null) {
+              throw $ERR_INVALID_RETURN_VALUE("an object", "iterator.next()", result);
+            }
+            if (result.done) {
+              reading = false;
+              throwIfNormalizationCancelled(context);
+              completed = true;
+              closed = true;
+              return { __proto__: null, done: true, value: result.value };
+            }
+            const value = result.value;
+            reading = false;
+            throwIfNormalizationCancelled(context);
+            return { __proto__: null, done: false, value };
+          } catch (error) {
+            if (context.cancelled) await closeSource(true);
+            reading = false;
+            throw error;
+          }
+        },
+        async return(value) {
+          await closeSource(context.suppressCleanup || (context.cancelled && reading));
+          return { __proto__: null, done: true, value };
+        },
+        async throw(error) {
+          await closeSource(context.suppressCleanup || (context.cancelled && reading));
+          throw error;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+    },
+  };
+}
+
 // =============================================================================
 // Async Normalization (for from and async contexts)
 // =============================================================================
@@ -223,11 +384,19 @@ function* normalizeSyncSource(source) {
  * and protocol conversions.
  * @yields {Uint8Array}
  */
-async function* normalizeAsyncValue(value): AsyncGenerator<Uint8Array, void, unknown> {
+async function* normalizeAsyncValue(
+  value,
+  allowNestedAsyncStreamables = true,
+  context?,
+  emitFlush = false,
+): AsyncGenerator<any, void, unknown> {
+  throwIfNormalizationCancelled(context);
+
   // Handle promises first
   if (isPromise(value)) {
-    const resolved = await value;
-    yield* normalizeAsyncValue(resolved);
+    if (emitFlush) yield kFlushBatch;
+    const resolved = await waitForNormalization(value, context);
+    yield* normalizeAsyncValue(resolved, allowNestedAsyncStreamables, context, emitFlush);
     return;
   }
 
@@ -237,28 +406,45 @@ async function* normalizeAsyncValue(value): AsyncGenerator<Uint8Array, void, unk
     return;
   }
 
+  const hasDisallowedAsyncIterator = !allowNestedAsyncStreamables && isAsyncIterable(value);
+  const asyncStreamableMethod = hasDisallowedAsyncIterator ? undefined : getProtocolMethod(value, toAsyncStreamable);
+  if (hasDisallowedAsyncIterator || (!allowNestedAsyncStreamables && asyncStreamableMethod !== undefined)) {
+    throw $ERR_INVALID_ARG_TYPE(
+      "value",
+      ["string", "ArrayBuffer", "ArrayBufferView", "Iterable", "toStreamable"],
+      value,
+    );
+  }
+
   // Handle ToAsyncStreamable protocol (check before ToStreamable)
-  if (hasProtocol(value, toAsyncStreamable)) {
-    const result = value[toAsyncStreamable]();
+  if (asyncStreamableMethod !== undefined) {
+    const result = asyncStreamableMethod.$call(value);
     if (isPromise(result)) {
-      yield* normalizeAsyncValue(await result);
+      if (emitFlush) yield kFlushBatch;
+      yield* normalizeAsyncValue(
+        await waitForNormalization(result, context),
+        allowNestedAsyncStreamables,
+        context,
+        emitFlush,
+      );
     } else {
-      yield* normalizeAsyncValue(result);
+      yield* normalizeAsyncValue(result, allowNestedAsyncStreamables, context, emitFlush);
     }
     return;
   }
 
   // Handle ToStreamable protocol
-  if (hasProtocol(value, toStreamable)) {
-    const result = value[toStreamable]();
-    yield* normalizeAsyncValue(result);
+  const streamableMethod = getProtocolMethod(value, toStreamable);
+  if (streamableMethod !== undefined) {
+    const result = streamableMethod.$call(value);
+    yield* normalizeAsyncValue(result, allowNestedAsyncStreamables, context, emitFlush);
     return;
   }
 
   // Handle arrays (which are also iterable, but check first for efficiency)
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {
-      yield* normalizeAsyncValue(value[i]);
+      yield* normalizeAsyncValue(value[i], allowNestedAsyncStreamables, context, emitFlush);
     }
     return;
   }
@@ -266,8 +452,11 @@ async function* normalizeAsyncValue(value): AsyncGenerator<Uint8Array, void, unk
   // Handle async iterables (check before sync iterables since some objects
   // have both)
   if (isAsyncIterable(value)) {
-    for await (const item of value) {
-      yield* normalizeAsyncValue(item);
+    const iterable = yieldNormalizationAbortable(value, context);
+    if (emitFlush) yield kFlushBatch;
+    for await (const item of iterable) {
+      yield* normalizeAsyncValue(item, allowNestedAsyncStreamables, context, emitFlush);
+      if (emitFlush) yield kFlushBatch;
     }
     return;
   }
@@ -275,7 +464,7 @@ async function* normalizeAsyncValue(value): AsyncGenerator<Uint8Array, void, unk
   // Handle sync iterables
   if (isSyncIterable(value)) {
     for (const item of value) {
-      yield* normalizeAsyncValue(item);
+      yield* normalizeAsyncValue(item, allowNestedAsyncStreamables, context, emitFlush);
     }
     return;
   }
@@ -293,15 +482,16 @@ async function* normalizeAsyncValue(value): AsyncGenerator<Uint8Array, void, unk
  * @param {AsyncIterable|Iterable} source
  * @yields {Uint8Array[]}
  */
-async function* normalizeAsyncSource(source) {
+async function* normalizeAsyncSource(source, context) {
+  throwIfNormalizationCancelled(context);
+
   // Prefer async iteration if available
   if (isAsyncIterable(source)) {
-    for await (const value of source) {
+    const iterable = yieldNormalizationAbortable(source, context);
+    for await (const value of iterable) {
       // Fast path 1: value is already a Uint8Array[] batch
       if (isUint8ArrayBatch(value)) {
-        if (value.length > 0) {
-          yield value;
-        }
+        yield* yieldBoundedBatch(value);
         continue;
       }
       // Fast path 2: value is a single Uint8Array (very common)
@@ -309,10 +499,23 @@ async function* normalizeAsyncSource(source) {
         yield [value];
         continue;
       }
-      // Slow path: normalize the value
-      const batch: Uint8Array[] = [];
-      for await (const chunk of normalizeAsyncValue(value)) {
+      // Slow path: normalize the value. Chunks are batched, but whatever has
+      // been collected is yielded before waiting on async content (such as a
+      // nested async iterable), so data is not held back until it ends.
+      let batch: Uint8Array[] = [];
+      for await (const chunk of normalizeAsyncValue(value, true, context, true)) {
+        if (chunk === kFlushBatch) {
+          if (batch.length > 0) {
+            yield batch;
+            batch = [];
+          }
+          continue;
+        }
         batch.push(chunk);
+        if (batch.length === FROM_BATCH_SIZE) {
+          yield batch;
+          batch = [];
+        }
       }
       if (batch.length > 0) {
         yield batch;
@@ -326,6 +529,7 @@ async function* normalizeAsyncSource(source) {
     let batch: Uint8Array[] = [];
 
     for (const value of source) {
+      throwIfNormalizationCancelled(context);
       // Fast path 1: value is already a Uint8Array[] batch
       if (isUint8ArrayBatch(value)) {
         // Flush any accumulated batch first
@@ -351,7 +555,14 @@ async function* normalizeAsyncSource(source) {
         batch = [];
       }
       let asyncBatch: Uint8Array[] = [];
-      for await (const chunk of normalizeAsyncValue(value)) {
+      for await (const chunk of normalizeAsyncValue(value, false, context, true)) {
+        if (chunk === kFlushBatch) {
+          if (asyncBatch.length > 0) {
+            yield asyncBatch;
+            asyncBatch = [];
+          }
+          continue;
+        }
         asyncBatch.push(chunk);
         if (asyncBatch.length === FROM_BATCH_SIZE) {
           yield asyncBatch;
@@ -373,6 +584,12 @@ async function* normalizeAsyncSource(source) {
   throw $ERR_INVALID_ARG_TYPE("source", ["Iterable", "AsyncIterable"], source);
 }
 
+async function* normalizeAsyncStreamableResult(result, context) {
+  const resolved = await waitForNormalization(result, context);
+  const source = resolved?.[kValidatedSource] ? resolved : from(resolved);
+  yield* yieldNormalizationAbortable(source, context);
+}
+
 // =============================================================================
 // Public API: from() and fromSync()
 // =============================================================================
@@ -384,7 +601,7 @@ async function* normalizeAsyncSource(source) {
  */
 function fromSync(input): SyncSource {
   if (input == null) {
-    throw $ERR_INVALID_ARG_TYPE("input", "a non-null value", input);
+    throw $ERR_INVALID_ARG_TYPE("input", ["a non-null value"], input);
   }
 
   // Check for primitives first (ByteInput)
@@ -396,6 +613,13 @@ function fromSync(input): SyncSource {
         yield [chunk];
       },
     };
+  }
+
+  // Check toStreamable protocol (takes precedence over iteration protocols).
+  // toAsyncStreamable is ignored entirely in fromSync.
+  const streamableMethod = getProtocolMethod(input, toStreamable);
+  if (streamableMethod !== undefined) {
+    return fromSync(streamableMethod.$call(input));
   }
 
   // Fast path: Uint8Array[] - yield in bounded sub-batches.
@@ -433,22 +657,18 @@ function fromSync(input): SyncSource {
     }
   }
 
-  // Check toStreamable protocol (takes precedence over iteration protocols).
-  // toAsyncStreamable is ignored entirely in fromSync.
-  if (typeof input[toStreamable] === "function") {
-    return fromSync((input as Streamable)[toStreamable as Keys["toStreamable"]]!());
-  }
+  const isIterable = isSyncIterable(input);
 
-  // Reject explicit async inputs
-  if (isAsyncIterable(input)) {
-    throw $ERR_INVALID_ARG_TYPE("input", "a synchronous input (not AsyncIterable)", input);
+  // Reject explicit async-only inputs
+  if (!isIterable && isAsyncIterable(input)) {
+    throw $ERR_INVALID_ARG_TYPE("input", ["a synchronous input, not an async iterable"], input);
   }
-  if (typeof input === "object" && input !== null && typeof input.then === "function") {
-    throw $ERR_INVALID_ARG_TYPE("input", "a synchronous input (not Promise)", input);
+  if (!isIterable && typeof input === "object" && input !== null && typeof input.then === "function") {
+    throw $ERR_INVALID_ARG_TYPE("input", ["a synchronous input, not a promise"], input);
   }
 
   // Must be a SyncStreamable
-  if (!isSyncIterable(input)) {
+  if (!isIterable) {
     throw $ERR_INVALID_ARG_TYPE(
       "input",
       ["string", "ArrayBuffer", "ArrayBufferView", "Iterable", "toStreamable"],
@@ -471,12 +691,7 @@ function fromSync(input): SyncSource {
  */
 function from(input): Source {
   if (input == null) {
-    throw $ERR_INVALID_ARG_TYPE("input", "a non-null value", input);
-  }
-
-  // Fast path: validated source already yields valid Uint8Array[] batches
-  if (input[kValidatedSource]) {
-    return input;
+    throw $ERR_INVALID_ARG_TYPE("input", ["a non-null value"], input);
   }
 
   // Check for primitives first (ByteInput)
@@ -488,6 +703,33 @@ function from(input): Source {
         yield [chunk];
       },
     };
+  }
+
+  // Check toAsyncStreamable protocol (takes precedence over toStreamable and
+  // iteration protocols)
+  const asyncStreamableMethod = getProtocolMethod(input, toAsyncStreamable);
+  if (asyncStreamableMethod !== undefined) {
+    let result = asyncStreamableMethod.$call(input);
+    if (isPromise(result)) {
+      result = result.$then(undefined, undefined);
+      $pokePromiseAsHandled(result);
+    }
+    // Synchronous validated source (e.g. Readable batched iterator)
+    if (result?.[kValidatedSource]) {
+      return result;
+    }
+    return createNormalizationSource(context => normalizeAsyncStreamableResult(result, context));
+  }
+
+  // Check toStreamable protocol (takes precedence over iteration protocols)
+  const streamableMethod = getProtocolMethod(input, toStreamable);
+  if (streamableMethod !== undefined) {
+    return from(streamableMethod.$call(input));
+  }
+
+  // Fast path: validated source already yields valid Uint8Array[] batches
+  if (input[kValidatedSource]) {
+    return input;
   }
 
   // Fast path: Uint8Array[] - yield in bounded sub-batches.
@@ -524,34 +766,6 @@ function from(input): Source {
     }
   }
 
-  // Check toAsyncStreamable protocol (takes precedence over toStreamable and
-  // iteration protocols)
-  if (typeof input[toAsyncStreamable] === "function") {
-    const result = (input as Streamable)[toAsyncStreamable as Keys["toAsyncStreamable"]]!() as Source | undefined;
-    // Synchronous validated source (e.g. Readable batched iterator)
-    if (result?.[kValidatedSource]) {
-      return result;
-    }
-    return {
-      __proto__: null,
-      async *[Symbol.asyncIterator]() {
-        // The result may be a Promise. Check validated on both the Promise
-        // itself (if tagged) and the resolved value.
-        const resolved = await result;
-        if (resolved?.[kValidatedSource]) {
-          yield* resolved[Symbol.asyncIterator]();
-          return;
-        }
-        yield* from(resolved)[Symbol.asyncIterator]();
-      },
-    };
-  }
-
-  // Check toStreamable protocol (takes precedence over iteration protocols)
-  if (typeof input[toStreamable] === "function") {
-    return from((input as Streamable)[toStreamable as Keys["toStreamable"]]!());
-  }
-
   // Must be a Streamable (sync or async iterable)
   if (!isSyncIterable(input) && !isAsyncIterable(input)) {
     throw $ERR_INVALID_ARG_TYPE(
@@ -561,7 +775,7 @@ function from(input): Source {
     );
   }
 
-  return normalizeAsyncSource(input);
+  return createNormalizationIterator(context => normalizeAsyncSource(input, context));
 }
 
 // =============================================================================
@@ -573,7 +787,6 @@ export default {
   from,
   fromSync,
   isAsyncIterable,
-  isPrimitiveChunk,
   isSyncIterable,
   isUint8ArrayBatch,
   normalizeAsyncValue,

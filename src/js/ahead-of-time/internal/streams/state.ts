@@ -482,6 +482,7 @@ function ReadableState(this: ReadableState, options?, stream?, isDuplex?) {
 ReadableState.prototype = {};
 definePropertiesWhereBunRunDoes(ReadableState.prototype, {
   objectMode: {
+    __proto__: null,
     enumerable: false,
     get(this: ReadableState) {
       return (this[kState] & Flag.ObjectMode) !== 0;
@@ -492,6 +493,7 @@ definePropertiesWhereBunRunDoes(ReadableState.prototype, {
     },
   },
   ended: {
+    __proto__: null,
     enumerable: false,
     get(this: ReadableState) {
       return (this[kState] & ReadableFlag.Ended) !== 0;
@@ -502,6 +504,7 @@ definePropertiesWhereBunRunDoes(ReadableState.prototype, {
     },
   },
   endEmitted: {
+    __proto__: null,
     enumerable: false,
     get(this: ReadableState) {
       return (this[kState] & ReadableFlag.EndEmitted) !== 0;
@@ -512,6 +515,7 @@ definePropertiesWhereBunRunDoes(ReadableState.prototype, {
     },
   },
   reading: {
+    __proto__: null,
     enumerable: false,
     get(this: ReadableState) {
       return (this[kState] & ReadableFlag.Reading) !== 0;
@@ -523,6 +527,7 @@ definePropertiesWhereBunRunDoes(ReadableState.prototype, {
   },
   // Stream is still being constructed and cannot be destroyed until construction finished or failed.
   constructed: {
+    __proto__: null,
     enumerable: false,
     get(this: ReadableState) {
       return (this[kState] & Flag.Constructed) !== 0;
@@ -534,6 +539,7 @@ definePropertiesWhereBunRunDoes(ReadableState.prototype, {
   },
   // A flag to be able to tell if the event 'readable'/'data' is emitted immediately, or on a later tick.  We set this to true at first, because any actions that shouldn't happen until "later" should generally also not happen before the first read call.
   sync: {
+    __proto__: null,
     enumerable: false,
     get(this: ReadableState) {
       return (this[kState] & ReadableFlag.Sync) !== 0;
@@ -548,6 +554,7 @@ definePropertiesWhereBunRunDoes(ReadableState.prototype, {
   emittedReadable: makeBitMapDescriptor(ReadableFlag.EmittedReadable),
   readableListening: makeBitMapDescriptor(ReadableFlag.ReadableListening),
   resumeScheduled: {
+    __proto__: null,
     enumerable: false,
     get(this: ReadableState) {
       return (this[kState] & ReadableFlag.ResumeScheduled) !== 0;
@@ -559,6 +566,7 @@ definePropertiesWhereBunRunDoes(ReadableState.prototype, {
   },
   // True if the error was already emitted and should not be thrown again.
   errorEmitted: {
+    __proto__: null,
     enumerable: false,
     get(this: ReadableState) {
       return (this[kState] & Flag.ErrorEmitted) !== 0;
@@ -569,6 +577,7 @@ definePropertiesWhereBunRunDoes(ReadableState.prototype, {
     },
   },
   emitClose: {
+    __proto__: null,
     enumerable: false,
     get(this: ReadableState) {
       return (this[kState] & Flag.EmitClose) !== 0;
@@ -579,6 +588,7 @@ definePropertiesWhereBunRunDoes(ReadableState.prototype, {
     },
   },
   autoDestroy: {
+    __proto__: null,
     enumerable: false,
     get(this: ReadableState) {
       return (this[kState] & Flag.AutoDestroy) !== 0;
@@ -590,6 +600,7 @@ definePropertiesWhereBunRunDoes(ReadableState.prototype, {
   },
   // Has it been destroyed.
   destroyed: {
+    __proto__: null,
     enumerable: false,
     get(this: ReadableState) {
       return (this[kState] & Flag.Destroyed) !== 0;
@@ -601,6 +612,7 @@ definePropertiesWhereBunRunDoes(ReadableState.prototype, {
   },
   // Indicates whether the stream has finished destroying.
   closed: {
+    __proto__: null,
     enumerable: false,
     get(this: ReadableState) {
       return (this[kState] & Flag.Closed) !== 0;
@@ -612,6 +624,7 @@ definePropertiesWhereBunRunDoes(ReadableState.prototype, {
   },
   // True if close has been emitted or would have been emitted depending on emitClose.
   closeEmitted: {
+    __proto__: null,
     enumerable: false,
     get(this: ReadableState) {
       return (this[kState] & Flag.CloseEmitted) !== 0;
@@ -637,6 +650,7 @@ definePropertiesWhereBunRunDoes(ReadableState.prototype, {
       }
     : makeBitMapDescriptor(ReadableFlag.ReadingMore),
   dataEmitted: {
+    __proto__: null,
     enumerable: false,
     get(this: ReadableState) {
       return (this[kState] & ReadableFlag.DataEmitted) !== 0;
@@ -858,6 +872,7 @@ WritableState.prototype = {} as { getBuffer?(this: WritableState): (BufferedWrit
 definePropertiesWhereBunRunDoes(WritableState.prototype, {
   // Object stream flag to indicate whether or not this stream contains buffers or objects.
   objectMode: {
+    __proto__: null,
     enumerable: false,
     get(this: WritableState) {
       return (this[kState] & Flag.ObjectMode) !== 0;
@@ -870,6 +885,7 @@ definePropertiesWhereBunRunDoes(WritableState.prototype, {
 
   // if _final has been called.
   finalCalled: {
+    __proto__: null,
     enumerable: false,
     get(this: WritableState) {
       return (this[kState] & WritableFlag.FinalCalled) !== 0;
@@ -882,6 +898,7 @@ definePropertiesWhereBunRunDoes(WritableState.prototype, {
 
   // drain event flag.
   needDrain: {
+    __proto__: null,
     enumerable: false,
     get(this: WritableState) {
       return (this[kState] & WritableFlag.NeedDrain) !== 0;
@@ -894,6 +911,7 @@ definePropertiesWhereBunRunDoes(WritableState.prototype, {
 
   // At the start of calling end()
   ending: {
+    __proto__: null,
     enumerable: false,
     get(this: WritableState) {
       return (this[kState] & WritableFlag.Ending) !== 0;
@@ -906,6 +924,7 @@ definePropertiesWhereBunRunDoes(WritableState.prototype, {
 
   // When end() has been called, and returned.
   ended: {
+    __proto__: null,
     enumerable: false,
     get(this: WritableState) {
       return (this[kState] & WritableFlag.Ended) !== 0;
@@ -918,6 +937,7 @@ definePropertiesWhereBunRunDoes(WritableState.prototype, {
 
   // When 'finish' is emitted.
   finished: {
+    __proto__: null,
     enumerable: false,
     get(this: WritableState) {
       return (this[kState] & WritableFlag.Finished) !== 0;
@@ -930,6 +950,7 @@ definePropertiesWhereBunRunDoes(WritableState.prototype, {
 
   // Has it been destroyed.
   destroyed: {
+    __proto__: null,
     enumerable: false,
     get(this: WritableState) {
       return (this[kState] & Flag.Destroyed) !== 0;
@@ -942,6 +963,7 @@ definePropertiesWhereBunRunDoes(WritableState.prototype, {
 
   // Should we decode strings into buffers before passing to _write? this is here so that some node-core streams can optimize string handling at a lower level.
   decodeStrings: {
+    __proto__: null,
     enumerable: false,
     get(this: WritableState) {
       return (this[kState] & WritableFlag.DecodeStrings) !== 0;
@@ -957,6 +979,7 @@ definePropertiesWhereBunRunDoes(WritableState.prototype, {
 
   // A flag to be able to tell if the onwrite cb is called immediately, or on a later tick.  We set this to true at first, because any actions that shouldn't happen until "later" should generally also not happen before the first write call.
   sync: {
+    __proto__: null,
     enumerable: false,
     get(this: WritableState) {
       return (this[kState] & WritableFlag.Sync) !== 0;
@@ -972,6 +995,7 @@ definePropertiesWhereBunRunDoes(WritableState.prototype, {
 
   // Stream is still being constructed and cannot be destroyed until construction finished or failed.
   constructed: {
+    __proto__: null,
     enumerable: false,
     get(this: WritableState) {
       return (this[kState] & Flag.Constructed) !== 0;
@@ -984,6 +1008,7 @@ definePropertiesWhereBunRunDoes(WritableState.prototype, {
 
   // Emit prefinish if the only thing we're waiting for is _write cbs.
   prefinished: {
+    __proto__: null,
     enumerable: false,
     get(this: WritableState) {
       return (this[kState] & WritableFlag.Prefinished) !== 0;
@@ -996,6 +1021,7 @@ definePropertiesWhereBunRunDoes(WritableState.prototype, {
 
   // True if the error was already emitted and should not be thrown again.
   errorEmitted: {
+    __proto__: null,
     enumerable: false,
     get(this: WritableState) {
       return (this[kState] & Flag.ErrorEmitted) !== 0;
@@ -1008,6 +1034,7 @@ definePropertiesWhereBunRunDoes(WritableState.prototype, {
 
   // Should close be emitted on destroy. Defaults to true.
   emitClose: {
+    __proto__: null,
     enumerable: false,
     get(this: WritableState) {
       return (this[kState] & Flag.EmitClose) !== 0;
@@ -1020,6 +1047,7 @@ definePropertiesWhereBunRunDoes(WritableState.prototype, {
 
   // Should .destroy() be called after 'finish' (and potentially 'end').
   autoDestroy: {
+    __proto__: null,
     enumerable: false,
     get(this: WritableState) {
       return (this[kState] & Flag.AutoDestroy) !== 0;
@@ -1032,6 +1060,7 @@ definePropertiesWhereBunRunDoes(WritableState.prototype, {
 
   // Indicates whether the stream has finished destroying.
   closed: {
+    __proto__: null,
     enumerable: false,
     get(this: WritableState) {
       return (this[kState] & Flag.Closed) !== 0;
@@ -1044,6 +1073,7 @@ definePropertiesWhereBunRunDoes(WritableState.prototype, {
 
   // True if close has been emitted or would have been emitted depending on emitClose.
   closeEmitted: {
+    __proto__: null,
     enumerable: false,
     get(this: WritableState) {
       return (this[kState] & Flag.CloseEmitted) !== 0;

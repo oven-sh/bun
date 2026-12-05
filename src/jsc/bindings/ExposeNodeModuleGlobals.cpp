@@ -14,6 +14,7 @@
 
 #include "ZigGlobalObject.h"
 #include "InternalModuleRegistry.h"
+#include "NodeCommandLine.h"
 
 #pragma push_macro("assert")
 #undef assert
@@ -41,6 +42,7 @@
     v(punycode,               Bun::InternalModuleRegistry::NodePunycode) \
     v(querystring,            Bun::InternalModuleRegistry::NodeQuerystring) \
     v(readline,               Bun::InternalModuleRegistry::NodeReadline) \
+    v(repl,                   Bun::InternalModuleRegistry::NodeRepl) \
     v(stream,                 Bun::InternalModuleRegistry::NodeStream) \
     v(sys,                    Bun::InternalModuleRegistry::NodeUtil) \
     v(timers,                 Bun::InternalModuleRegistry::NodeTimers) \
@@ -71,7 +73,39 @@ namespace ExposeNodeModuleGlobalGetters {
 FOREACH_EXPOSED_BUILTIN_IMR(DECL_GETTER)
 #undef DECL_GETTER    
 
+JSC_DECLARE_CUSTOM_SETTER(replaceModuleGlobal);
+JSC_DEFINE_CUSTOM_SETTER(replaceModuleGlobal, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName name))
+{
+    auto* object = JSC::JSValue::decode(thisValue).getObject();
+    return object && object->createDataProperty(lexicalGlobalObject, name, JSC::JSValue::decode(value), false);
+}
+
+JSC_DECLARE_CUSTOM_GETTER(webStorageGlobal);
+JSC_DEFINE_CUSTOM_GETTER(webStorageGlobal, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue, JSC::PropertyName name))
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(lexicalGlobalObject));
+    auto exports = Bun::DeclaredModuleLoad::requireForCommandLine(defaultGlobalObject(lexicalGlobalObject), Bun::InternalModuleRegistry::InternalWebstorage);
+    RETURN_IF_EXCEPTION(scope, {});
+    RELEASE_AND_RETURN(scope, JSC::JSValue::encode(exports.get(lexicalGlobalObject, name)));
+}
+
 } // namespace ExposeNodeModuleGlobalGetters
+
+extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__exposeWebStorage(Zig::GlobalObject* globalObject, bool hasLocalStorageFile)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto expose = [&](ASCIILiteral name, bool isEnumerable) {
+        auto identifier = JSC::Identifier::fromString(vm, name);
+        if (globalObject->getDirect(vm, identifier))
+            return;
+        globalObject->putDirectCustomAccessor(vm, identifier,
+            JSC::CustomGetterSetter::create(vm, ExposeNodeModuleGlobalGetters::webStorageGlobal, ExposeNodeModuleGlobalGetters::replaceModuleGlobal),
+            JSC::PropertyAttribute::CustomAccessor | (isEnumerable ? JSC::PropertyAttribute::None : JSC::PropertyAttribute::DontEnum));
+    };
+    expose("Storage"_s, false);
+    expose("localStorage"_s, hasLocalStorageFile);
+    expose("sessionStorage"_s, true);
+}
 
 extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__ExposeNodeModuleGlobals(Zig::GlobalObject* globalObject)
 {
@@ -80,16 +114,20 @@ extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__ExposeNodeModuleGlobals(Zig::Global
     struct Entry {
         ASCIILiteral name;
         JSC::EncodedJSValue (JIT_OPERATION_ATTRIBUTES* getter)(JSC::JSGlobalObject*, JSC::EncodedJSValue, JSC::PropertyName);
+        bool isOfBun;
     };
-#define EXPOSED_BUILTIN_ENTRY(id, field) { #id##_s, ExposeNodeModuleGlobalGetters::id },
+#define EXPOSED_BUILTIN_ENTRY(id, field) { #id##_s, ExposeNodeModuleGlobalGetters::id, std::string_view(#field).contains("Registry::Bun") },
     static const Entry entries[] = { FOREACH_EXPOSED_BUILTIN_IMR(EXPOSED_BUILTIN_ENTRY) };
 #undef EXPOSED_BUILTIN_ENTRY
+    // Accessors, as in Node.js: who lists, describes or seals the globals loads no module.
     for (auto& entry : entries) {
+        if (Bun__pretendsToBeNode ? entry.isOfBun : entry.name == "repl"_s)
+            continue;
         globalObject->putDirectCustomAccessor(
             vm,
             JSC::Identifier::fromString(vm, entry.name),
-            JSC::CustomGetterSetter::create(vm, entry.getter, nullptr),
-            0 | JSC::PropertyAttribute::CustomValue);
+            JSC::CustomGetterSetter::create(vm, entry.getter, ExposeNodeModuleGlobalGetters::replaceModuleGlobal),
+            JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::DontEnum);
     }
 }
 
@@ -104,7 +142,26 @@ extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__preExecutionBootstrap(Zig::GlobalOb
     Bun::DeclaredModuleLoad::requireForCommandLine(globalObject, Bun::InternalModuleRegistry::InternalProcessPreExecution);
     if (auto* exception = scope.exception()) [[unlikely]] {
         CLEAR_IF_EXCEPTION(scope);
-        Bun__reportError(globalObject, JSC::JSValue::encode(exception));
+        Bun__reportUnhandledError(globalObject, JSC::JSValue::encode(exception));
+    }
+}
+
+// Mounts what `--vfs-load` names. Answers the path of the entry point in there, or undefined.
+extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue Bun__finishVfsMounts(Zig::GlobalObject* globalObject)
+{
+    return JSC::JSValue::encode(Bun::DeclaredModuleLoad::requireForCommandLine(globalObject, Bun::InternalModuleRegistry::InternalVfsLoad));
+}
+
+extern "C" [[ZIG_EXPORT(nothrow)]] NEVER_INLINE void Bun__freezeIntrinsics(Zig::GlobalObject* globalObject)
+{
+    BUN_REMOVABLE_DEFINITION(Tools, Bun__freezeIntrinsics);
+    BUN_REMOVABLE_DEFINITION(RuntimeTranspiler, Bun__freezeIntrinsics);
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    Bun::DeclaredModuleLoad::requireForCommandLine(globalObject, Bun::InternalModuleRegistry::InternalFreezeIntrinsics);
+    if (auto* exception = scope.exception()) [[unlikely]] {
+        CLEAR_IF_EXCEPTION(scope);
+        Bun__reportUnhandledError(globalObject, JSC::JSValue::encode(exception));
     }
 }
 
@@ -163,7 +220,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__applyStackTraceLimitOption(Zig::Glo
     apply();
     if (auto* exception = scope.exception()) [[unlikely]] {
         CLEAR_IF_EXCEPTION(scope);
-        Bun__reportError(globalObject, JSValue::encode(exception));
+        Bun__reportUnhandledError(globalObject, JSValue::encode(exception));
     }
 }
 

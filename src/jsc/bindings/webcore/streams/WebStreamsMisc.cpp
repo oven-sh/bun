@@ -9,6 +9,7 @@
 #include "BunClientData.h"
 #include "JSBuffer.h"
 #include "JSDOMConvertNumbers.h"
+#include "ErrorCode.h"
 #include "JSStreamsRuntime.h"
 #include <JavaScriptCore/ArrayBuffer.h>
 #include <JavaScriptCore/Error.h>
@@ -39,7 +40,7 @@ double extractHighWaterMark(JSGlobalObject* globalObject, const QueuingStrategyD
         return defaultHWM;
     double highWaterMark = *strategy.highWaterMark;
     if (std::isnan(highWaterMark) || highWaterMark < 0) {
-        throwRangeError(globalObject, scope, "The queuing strategy's highWaterMark must be a non-negative, non-NaN number"_s);
+        Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_VALUE_RangeError, "The queuing strategy's highWaterMark must be a non-negative, non-NaN number"_s);
         return 0;
     }
     return highWaterMark;
@@ -320,7 +321,7 @@ static bool checkDictionaryReceiver(JSC::VM& vm, JSGlobalObject* globalObject, J
     if (value.isUndefinedOrNull())
         return false;
     if (!value.isObject()) {
-        throwTypeError(globalObject, scope, message);
+        Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, message);
         return false;
     }
     return true;
@@ -335,7 +336,7 @@ static JSValue getCallbackMember(JSC::VM& vm, JSGlobalObject* globalObject, JSOb
     if (value.isUndefined())
         return JSValue();
     if (!value.isCallable()) {
-        throwTypeError(globalObject, scope, message);
+        Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, message);
         return {};
     }
     return value;

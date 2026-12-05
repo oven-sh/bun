@@ -191,6 +191,19 @@ static void convertOptions(JSGlobalObject* lexicalGlobalObject, JSObject* object
     if (auto* tls = tlsValue.getObject()) {
         convertTLS(globalObject, tls, options.tls, "tls.checkServerIdentity"_s);
         RETURN_IF_EXCEPTION(throwScope, );
+    } else {
+        JSValue dispatcherValue = get(object, Identifier::fromString(vm, "dispatcher"_s));
+        RETURN_IF_EXCEPTION(throwScope, );
+        if (auto* dispatcher = dispatcherValue.getObject()) {
+            // The `connect` option of an Agent of src/js/thirdparty/undici.ts.
+            JSValue connectValue = get(dispatcher, Identifier::fromUid(vm.symbolRegistry().symbolForKey("::bunundiciconnect::"_s)));
+            RETURN_IF_EXCEPTION(throwScope, );
+            if (auto* connect = connectValue.getObject()) {
+                convertTLS(globalObject, connect, options.tls, "connect.checkServerIdentity"_s);
+                RETURN_IF_EXCEPTION(throwScope, );
+                options.proxyTLS.emplace();
+            }
+        }
     }
 
     // Mirrors npm ws's `const opts = { perMessageDeflate: true, ...options }; if (opts.perMessageDeflate)`:

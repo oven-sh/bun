@@ -40,9 +40,7 @@ const {
   TypedArrayPrototypeGetSymbolToStringTag,
 } = primordials;
 
-const ArrayFrom = Array.from;
 const ArrayPrototypeFilter = Array.prototype.filter;
-const ArrayPrototypeFlat = Array.prototype.flat;
 const ArrayPrototypeForEach = Array.prototype.forEach;
 const ArrayPrototypeIncludes = Array.prototype.includes;
 const ArrayPrototypeIndexOf: (this: ArrayLike<unknown>, searchElement?: unknown, fromIndex?: number) => number =
@@ -63,8 +61,6 @@ const ErrorPrototypeToString = Error.prototype.toString;
 const FunctionPrototypeToString = Function.prototype.toString;
 const JSONStringify = JSON.stringify;
 const MapPrototypeEntries = Map.prototype.entries;
-const MapPrototypeValues = Map.prototype.values;
-const MapPrototypeKeys = Map.prototype.keys;
 const MathFloor = Math.floor;
 const MathMax = Math.max;
 const MathRound = Math.round;
@@ -98,17 +94,19 @@ const RegExpPrototypeSymbolReplace = RegExp.prototype[Symbol.replace] as (
 ) => string;
 const RegExpPrototypeSymbolSplit = RegExp.prototype[Symbol.split];
 const RegExpPrototypeToString = RegExp.prototype.toString;
-const SetPrototypeEntries = Set.prototype.entries;
 const SetPrototypeValues = Set.prototype.values;
 const StringPrototypeCharCodeAt = String.prototype.charCodeAt as (this: string, index?: number) => number;
 const StringPrototypeIncludes = String.prototype.includes;
 const StringPrototypeIndexOf = String.prototype.indexOf;
+const FunctionPrototypeSymbolHasInstance = Function.prototype[Symbol.hasInstance];
 const StringPrototypeLastIndexOf = String.prototype.lastIndexOf;
 const StringPrototypeMatch = String.prototype.match;
 const StringPrototypeNormalize = String.prototype.normalize;
 const StringPrototypePadEnd = String.prototype.padEnd;
 const StringPrototypePadStart = String.prototype.padStart;
 const StringPrototypeRepeat = String.prototype.repeat;
+const StringPrototypeReplace: (this: string, searchValue: string | RegExp, replacer: () => string) => string =
+  String.prototype.replace;
 const StringPrototypeReplaceAll: (this: string, searchValue: string | RegExp, replaceValue: string) => string =
   String.prototype.replaceAll;
 const StringPrototypeSlice = String.prototype.slice;
@@ -139,6 +137,8 @@ const extractedSplitNewLinesFastPathStringsOnly: (value: string) => string[] | u
   "node_util_binding.bind.ts",
   "extractedSplitNewLinesFastPathStringsOnly",
 );
+const getDuplicateErrorFrameRanges = $bindgen("node_util_binding.bind.ts", "getDuplicateErrorFrameRanges");
+const sizeOfBlobToShow = $bindgen("node_util_binding.bind.ts", "sizeOfBlobToShow");
 
 const isAsyncFunction = (v: unknown) =>
   typeof v === "function" && StringPrototypeStartsWith.$call(FunctionPrototypeToString.$call(v), "async");
@@ -156,6 +156,7 @@ const {
   isBooleanObject,
   isBoxedPrimitive,
   isDataView,
+  isEventTarget,
   isExternal,
   isMap,
   isModuleNamespaceObject,
@@ -171,7 +172,6 @@ const {
   isTypedArray,
 } = require("node:util/types");
 
-// previewEntries() reads internal fields of whatever these two accept, so a script must not be able to replace them.
 const isMapIterator = $newCppFunction("NodeUtilTypesModule.cpp", "jsFunctionIsMapIterator", 1);
 const isSetIterator = $newCppFunction("NodeUtilTypesModule.cpp", "jsFunctionIsSetIterator", 1);
 
@@ -220,7 +220,7 @@ const isUndetectableObject = (v: unknown) => typeof v === "undefined" && v !== u
 
 // This is used for detecting stack overflows during inspection.
 // It will probably never need to be changed, but it's here just in case JSC does change the message.
-const ERROR_STACK_OVERFLOW_MSG = "Maximum call stack size exceeded.";
+const ERROR_STACK_OVERFLOW_MSG = "Maximum call stack size exceeded";
 
 // These options must stay in sync with `getUserOptions`. So if any option will
 // be added or removed, `getUserOptions` must also be updated accordingly.
@@ -316,7 +316,6 @@ const keyStrRegExp = /^[a-zA-Z_][a-zA-Z_0-9]*$/;
 const numberRegExp = /^(0|[1-9][0-9]*)$/;
 
 const coreModuleRegExp = /^ {4}at (?:[^/\\(]+ \(|)node:(.+):\d+:\d+\)?$/;
-const nodeModulesRegExp = /[/\\]node_modules[/\\](.+?)(?=[/\\])/g;
 
 const classRegExp = /^(\s+[^(]*?)\s*{/;
 const stripCommentsRegExp = /(\/\/.*?\n)|(\/\*(.|\n)*?\*\/)/g;
@@ -567,6 +566,8 @@ function inspect(value: unknown, opts?: boolean | InspectOptions | null) {
     sorted: inspectDefaultOptions.sorted,
     getters: inspectDefaultOptions.getters,
     numericSeparator: inspectDefaultOptions.numericSeparator,
+    circular: undefined,
+    userOptions: undefined,
   };
   const argc = arguments.length;
   if (argc > 1) {
@@ -1135,7 +1136,8 @@ function getConstructorName(obj, ctx: Context, recurseTimes: number, protoProps?
     }
   }
 
-  if (firstProto === null) {
+  // The prototype that Bun gives a namespace object is only there to hold `__esModule`.
+  if (firstProto === null || isModuleNamespaceObject(tmp)) {
     return null;
   }
 
@@ -1223,7 +1225,11 @@ function getPrefix(constructor: string | null, tag: string, fallback: string, si
     return `[${fallback}${size}: null prototype] `;
   }
 
-  if (tag !== "" && constructor !== tag) {
+  if (tag !== "") {
+    const dot = StringPrototypeLastIndexOf.$call(tag, ".");
+    if (constructor === (dot >= 1 ? StringPrototypeSlice.$call(tag, dot + 1) : tag)) {
+      return `${tag}${size} `;
+    }
     return `${constructor}${size} [${tag}] `;
   }
   return `${constructor}${size} `;
@@ -1232,6 +1238,12 @@ function getPrefix(constructor: string | null, tag: string, fallback: string, si
 // Look up the keys of the object.
 function getKeys(value, showHidden: boolean) {
   let keys: Key[];
+  if (isNativeError(value)) {
+    // The first look writes the stack, which throws if the message or the name has no string form.
+    try {
+      void ObjectPrototypeHasOwnProperty.$call(value, "stack");
+    } catch {}
+  }
   const symbols = ObjectGetOwnPropertySymbols(value);
   if (showHidden) {
     keys = ObjectGetOwnPropertyNames(value);
@@ -1294,15 +1306,23 @@ function formatValue(ctx: Context, value, recurseTimes: number, typedArray?: boo
   const context = value;
   // Always check for proxies to prevent side effects and to prevent triggering
   // any proxy handlers.
-  const proxy = getProxyDetails(value, !!ctx.showProxy);
+  let proxies = 0;
+  let proxy = getProxyDetails(value, !!ctx.showProxy);
   if (proxy !== undefined) {
-    if (proxy === null || proxy[0] === null) {
-      return ctx.stylize("<Revoked Proxy>", "special");
-    }
     if (ctx.showProxy) {
+      if (proxy[0] === null) {
+        return ctx.stylize("<Revoked Proxy>", "special");
+      }
       return formatProxy(ctx, proxy, recurseTimes);
     }
-    value = proxy;
+    do {
+      if (proxy === null) {
+        return wrapInProxies(ctx, ctx.stylize("<Revoked Proxy>", "special"), proxies);
+      }
+      value = proxy;
+      proxy = getProxyDetails(value, false);
+      proxies += 1;
+    } while (proxy !== undefined);
   }
 
   // Provide a hook for user-specified inspect functions.
@@ -1319,7 +1339,7 @@ function formatValue(ctx: Context, value, recurseTimes: number, typedArray?: boo
       // This makes sure the recurseTimes are reported as before while using
       // a counter internally.
       const depth = ctx.depth === null ? null : ctx.depth - recurseTimes;
-      const isCrossContext = proxy !== undefined || !(context instanceof Object);
+      const isCrossContext = proxies !== 0 || !FunctionPrototypeSymbolHasInstance.$call(Object, context);
       const ret = (maybeCustom as CustomInspect).$call(context, depth, getUserOptions(ctx, isCrossContext), inspect);
       // If the custom inspection method returned `this`, don't go into infinite recursion.
       if (ret !== context) {
@@ -1348,8 +1368,84 @@ function formatValue(ctx: Context, value, recurseTimes: number, typedArray?: boo
     return ctx.stylize(`[Circular *${index}]`, "special");
   }
 
-  return formatRaw(ctx, value, recurseTimes, typedArray);
+  return wrapInProxies(ctx, formatRaw(ctx, value, recurseTimes, typedArray), proxies);
 }
+
+function wrapInProxies(ctx: Context, formatted: string, proxies: number) {
+  if (proxies === 0) return formatted;
+  const opening = StringPrototypeRepeat.$call(ctx.stylize("Proxy(", "special"), proxies);
+  return `${opening}${formatted}${StringPrototypeRepeat.$call(ctx.stylize(")", "special"), proxies)}`;
+}
+
+// The getter farthest up the chain. To name the class would keep it in every compiled program that prints.
+function readNativeGetter(value: object, name: string) {
+  let get: (() => unknown) | undefined;
+  for (let holder = ObjectGetPrototypeOf(value); holder !== null; holder = ObjectGetPrototypeOf(holder)) {
+    get = ObjectGetOwnPropertyDescriptor(holder, name)?.get ?? get;
+  }
+  return get?.$call(value);
+}
+
+function isURL(value: object, tag: string) {
+  return tag === "URL" && $inheritsURL(value);
+}
+
+// The native classes that have an [inspect.custom]() method in Node.js.
+function formatEventObject(ctx: Context, value, recurseTimes: number, tag: string): string | undefined {
+  const isTooDeep = ctx.depth !== null && recurseTimes > ctx.depth!;
+  let shown: object;
+  let name: string | undefined;
+  if (tag === "AbortSignal" || tag === "AbortController") {
+    const isSignal = tag === "AbortSignal";
+    if (!(isSignal ? $inheritsAbortSignal(value) : $inheritsAbortController(value))) return;
+    const member = readNativeGetter(value, isSignal ? "aborted" : "signal");
+    if (isTooDeep) return ctx.stylize(`[${value.constructor.name}]`, "special");
+    shown = isSignal ? { aborted: member } : { signal: member };
+  } else if (tag === "Blob" || tag === "File") {
+    if ((isTooDeep && tag === "File") || !$inheritsBlob(value)) return;
+    if (isTooDeep) return ctx.stylize("[Blob]", "special");
+    const size = sizeOfBlobToShow(value);
+    const type = readNativeGetter(value, "type");
+    shown =
+      tag === "Blob"
+        ? { size, type }
+        : {
+            size,
+            type,
+            name: readNativeGetter(value, "name"),
+            lastModified: readNativeGetter(value, "lastModified"),
+          };
+    name = tag;
+  } else if (isEventTarget(value)) {
+    if (tag === "Performance") return;
+    shown = {};
+  } else if (StringPrototypeEndsWith.$call(tag, "Event")) {
+    if (!$inheritsEvent(value)) return;
+    shown = {
+      type: readNativeGetter(value, "type"),
+      defaultPrevented: readNativeGetter(value, "defaultPrevented"),
+      cancelable: readNativeGetter(value, "cancelable"),
+      timeStamp: readNativeGetter(value, "timeStamp"),
+    };
+  } else {
+    return;
+  }
+  name ??= value.constructor.name as string;
+  if (isTooDeep) return name;
+  const options = getUserOptions(ctx, false);
+  const text = inspect(shown, {
+    ...options,
+    depth: typeof options.depth === "number" ? options.depth - 1 : options.depth,
+  });
+  return StringPrototypeReplaceAll.$call(
+    `${name} ${text}`,
+    "\n",
+    `\n${StringPrototypeRepeat.$call(" ", ctx.indentationLvl)}`,
+  );
+}
+
+const startedAsNode: boolean = $bindgen("node_options_binding.bind.ts", "startedAsNode")();
+const kShownLikeNode = new SafeSet(["BuildMessage", "FormData", "Request", "ResolveMessage", "Response"]);
 
 function formatRaw(ctx: Context, value, recurseTimes: number, typedArray?: boolean): string {
   let keys!: Key[];
@@ -1364,7 +1460,10 @@ function formatRaw(ctx: Context, value, recurseTimes: number, typedArray?: boole
     protoProps = undefined;
   }
 
-  let tag = value[SymbolToStringTag];
+  let tag = "";
+  try {
+    tag = value[SymbolToStringTag];
+  } catch {}
   // Only list the tag in case it's non-enumerable / not an own property.
   // Otherwise we'd print this twice.
   if (
@@ -1376,6 +1475,12 @@ function formatRaw(ctx: Context, value, recurseTimes: number, typedArray?: boole
       ))
   ) {
     tag = "";
+  }
+  if (!IS_COMPILED_AHEAD_OF_TIME && startedAsNode && ctx.customInspect && kShownLikeNode.has(tag)) {
+    const text = require("internal/util/inspect_like_node")(value, tag, getUserOptions(ctx, false));
+    if (text !== undefined) {
+      return StringPrototypeReplaceAll.$call(text, "\n", `\n${StringPrototypeRepeat.$call(" ", ctx.indentationLvl)}`);
+    }
   }
   let base = "";
   let formatter: Formatter = getEmptyFormatArray;
@@ -1463,6 +1568,10 @@ function formatRaw(ctx: Context, value, recurseTimes: number, typedArray?: boole
         const output = formatIterator(iteratorBraces, ctx, value, recurseTimes);
         return output;
       };
+    } else if (tag === "URLSearchParams Iterator" && (keys = previewURLSearchParamsIterator(value)!) !== undefined) {
+      return formatURLSearchParamsIterator(ctx, keys, recurseTimes);
+    } else if (tag === "Headers" && ctx.customInspect && (keys = previewHeaders(value)!) !== undefined) {
+      return `Headers ${formatValue(ctx, keys, 0)}`;
     } else {
       noIterator = true;
     }
@@ -1487,8 +1596,9 @@ function formatRaw(ctx: Context, value, recurseTimes: number, typedArray?: boole
       base = RegExpPrototypeToString.$call(constructor !== null ? value : new RegExp(value));
       const prefix = getPrefix(constructor, tag, "RegExp");
       if (prefix !== "RegExp ") base = `${prefix}${base}`;
+      base = ctx.stylize(base, "regexp");
       if ((keys.length === 0 && protoProps === undefined) || (recurseTimes > ctx.depth! && ctx.depth !== null)) {
-        return ctx.stylize(base, "regexp");
+        return base;
       }
     } else if (isDate(value)) {
       // Make dates with properties first say the date
@@ -1542,7 +1652,16 @@ function formatRaw(ctx: Context, value, recurseTimes: number, typedArray?: boole
       if (keys.length === 0 && protoProps === undefined) {
         return base;
       }
+    } else if (isURL(value, tag) && !(recurseTimes > ctx.depth! && ctx.depth !== null)) {
+      base = value.href;
+      if (keys.length === 0 && protoProps === undefined) {
+        return base;
+      }
     } else {
+      if (tag !== "" && ctx.customInspect) {
+        const formatted = formatEventObject(ctx, value, recurseTimes, tag);
+        if (formatted !== undefined) return formatted;
+      }
       if (keys.length === 0 && protoProps === undefined) {
         if (isExternal(value)) {
           const address = "0"; //getExternalValue(value).toString(16);
@@ -1588,7 +1707,7 @@ function formatRaw(ctx: Context, value, recurseTimes: number, typedArray?: boole
       ArrayPrototypePush.$apply(output, protoProps);
     }
   } catch (err) {
-    if (err instanceof RangeError && err.message === ERROR_STACK_OVERFLOW_MSG) {
+    if (err instanceof RangeError && StringPrototypeStartsWith.$call(err.message, ERROR_STACK_OVERFLOW_MSG)) {
       const constructorName = StringPrototypeSlice.$call(getCtxStyle(value, constructor, tag), 0, -1);
       ctx.seen.pop();
       ctx.indentationLvl = indentationLvl;
@@ -1597,7 +1716,7 @@ function formatRaw(ctx: Context, value, recurseTimes: number, typedArray?: boole
         "special",
       );
     }
-    throw new AssertionError("handleMaxCallStackSize assertion failed: " + String(err), true);
+    throw err;
   }
   const circular = ctx.circular;
   if (circular !== undefined) {
@@ -1818,8 +1937,27 @@ function identicalSequenceRange(a: string[], b: string[]) {
   return { len: 0, offset: 0 };
 }
 
-function getStackString(error: Error): string {
-  return error.stack ? String(error.stack) : ErrorPrototypeToString.$call(error);
+function getStackString(ctx: Context, error: Error): string {
+  let stack;
+  try {
+    stack = error.stack;
+  } catch {
+    // If stack is getter that throws, we ignore the error.
+  }
+  if (stack) {
+    if (typeof stack === "string") {
+      return stack;
+    }
+    const level = ctx.seen.length;
+    if (ctx.depth !== null && level > ctx.depth!) return ErrorPrototypeToString.$call(error);
+    ctx.seen.push(error);
+    ctx.indentationLvl += 4;
+    const result = formatValue(ctx, stack, level);
+    ctx.indentationLvl -= 4;
+    ctx.seen.pop();
+    return `${ErrorPrototypeToString.$call(error)}\n    ${result}`;
+  }
+  return ErrorPrototypeToString.$call(error);
 }
 
 function getStackFrames(ctx: Context, err: Error, stack: string) {
@@ -1834,7 +1972,7 @@ function getStackFrames(ctx: Context, err: Error, stack: string) {
 
   // Remove stack frames identical to frames in cause.
   if (cause != null && (isNativeError(cause) || cause instanceof Error)) {
-    const causeStack = getStackString(cause);
+    const causeStack = getStackString(ctx, cause);
     const causeStackStart = StringPrototypeIndexOf.$call(causeStack, "\n    at");
     if (causeStackStart !== -1) {
       const causeFrames = StringPrototypeSplit.$call(StringPrototypeSlice.$call(causeStack, causeStackStart + 1), "\n");
@@ -1846,6 +1984,23 @@ function getStackFrames(ctx: Context, err: Error, stack: string) {
       }
     }
   }
+  // Remove recursive repetitive stack frames in long stacks
+  if (frames.length > 10) {
+    const ranges = getDuplicateErrorFrameRanges(ArrayPrototypeJoin.$call(frames, "\n"));
+
+    while (ranges.length !== 0) {
+      const duplicateRanges = ranges.pop()!;
+      const length = ranges.pop()!;
+      const offset = ranges.pop()!;
+
+      const msg =
+        `    ... collapsed ${length * duplicateRanges} duplicate lines ` +
+        "matching above " +
+        (duplicateRanges > 1 ? `${length} lines ${duplicateRanges} times...` : "lines ...");
+      frames.splice(offset, length * duplicateRanges, ctx.stylize(msg, "undefined"));
+    }
+  }
+
   return frames;
 }
 
@@ -1853,6 +2008,14 @@ function improveStack(stack: string, constructor: string | null, name: string, t
   // A stack trace may contain arbitrary data. Only manipulate the output
   // for "regular errors" (errors that "look normal") for now.
   let len = name.length;
+
+  if (typeof name !== "string") {
+    stack = StringPrototypeReplace.$call(
+      stack,
+      `${name}`,
+      () => `${name} [${StringPrototypeSlice.$call(getPrefix(constructor, tag, "Error"), 0, -1)}]`,
+    );
+  }
 
   if (
     constructor === null ||
@@ -1885,27 +2048,17 @@ function improveStack(stack: string, constructor: string | null, name: string, t
   return stack;
 }
 
-function removeDuplicateErrorKeys(ctx: Context, keys: Key[], err: Error, stack: string) {
-  if (!ctx.showHidden && keys.length !== 0) {
-    for (const name of ["name", "message", "stack"]) {
-      const index = ArrayPrototypeIndexOf.$call(keys, name);
-      // Only hide the property in case it's part of the original stack
-      if (index !== -1 && StringPrototypeIncludes.$call(stack, err[name])) {
-        ArrayPrototypeSplice.$call(keys, index, 1);
-      }
-    }
-  }
-}
-
+// The name ends at the separator that stands in front of `node_modules`, the second one if it has a scope.
+const nodeModulesRegExp = /([\\/])node_modules[\\/]((?:@(?:(?!\1).)*\1)?(?:(?!\1).)*)/gs;
 function markNodeModules(ctx: Context, line: string) {
   let tempLine = "";
   let nodeModule: RegExpExecArray | null;
   let pos = 0;
   while ((nodeModule = nodeModulesRegExp.exec(line)) !== null) {
-    // '/node_modules/'.length === 14
-    tempLine += StringPrototypeSlice.$call(line, pos, nodeModule.index + 14);
-    tempLine += ctx.stylize(nodeModule[1], "module");
-    pos = nodeModule.index + nodeModule[0].length;
+    const end = nodeModule.index + nodeModule[0].length;
+    tempLine += StringPrototypeSlice.$call(line, pos, end - nodeModule[2].length);
+    tempLine += ctx.stylize(nodeModule[2], "module");
+    pos = end;
   }
   if (pos !== 0) {
     line = tempLine + StringPrototypeSlice.$call(line, pos);
@@ -1950,28 +2103,103 @@ function safeGetCWD() {
 }
 
 function formatError(err, constructor: string | null, tag: string, ctx: Context, keys: Key[]) {
-  const name = err.name != null ? String(err.name) : "Error";
-  let stack = getStackString(err);
+  let message, name, stack;
+  try {
+    stack = getStackString(ctx, err);
+  } catch {
+    return ObjectPrototypeToString.$call(err);
+  }
+
+  let messageIsGetterThatThrows = false;
+  try {
+    message = err.message;
+  } catch {
+    messageIsGetterThatThrows = true;
+  }
+  let nameIsGetterThatThrows = false;
+  try {
+    name = err.name;
+  } catch {
+    nameIsGetterThatThrows = true;
+  }
+  // V8 fails to write the stack of such an error.
+  if (typeof message !== "string" || typeof name !== "string") {
+    try {
+      void `${name}${message}`;
+    } catch {
+      return ObjectPrototypeToString.$call(err);
+    }
+  }
+
+  if (!ctx.showHidden && keys.length !== 0) {
+    const index = ArrayPrototypeIndexOf.$call(keys, "stack");
+    if (index !== -1) {
+      ArrayPrototypeSplice.$call(keys, index, 1);
+    }
+
+    if (!messageIsGetterThatThrows) {
+      const index = ArrayPrototypeIndexOf.$call(keys, "message");
+      // Only hide the property if it's a string and if it's part of the original stack
+      if (index !== -1 && (typeof message !== "string" || StringPrototypeIncludes.$call(stack, message))) {
+        ArrayPrototypeSplice.$call(keys, index, 1);
+      }
+    }
+
+    if (!nameIsGetterThatThrows) {
+      const index = ArrayPrototypeIndexOf.$call(keys, "name");
+      // Only hide the property if it's a string and if it's part of the original stack
+      if (index !== -1 && (typeof name !== "string" || StringPrototypeIncludes.$call(stack, name))) {
+        ArrayPrototypeSplice.$call(keys, index, 1);
+      }
+    }
+  }
+  name ??= "Error";
 
   //! temp fix for Bun losing the error name from inherited errors + extraneous ": " with no message
-  stack = stack.replace(/^Error: /, `${name}${err.message ? ": " : ""}`);
+  if (typeof name === "string") {
+    stack = StringPrototypeReplace.$call(stack, /^Error: /, () => `${name}${message ? ": " : ""}`);
+  }
 
-  removeDuplicateErrorKeys(ctx, keys, err, stack);
-
-  if ("cause" in err && (keys.length === 0 || !ArrayPrototypeIncludes.$call(keys, "cause"))) {
+  if (
+    ObjectPrototypeHasOwnProperty.$call(err, "cause") &&
+    (keys.length === 0 || !ArrayPrototypeIncludes.$call(keys, "cause"))
+  ) {
     ArrayPrototypePush.$call(keys, "cause");
   }
 
   // Print errors aggregated into AggregateError
-  if ($isJSArray(err.errors) && (keys.length === 0 || !ArrayPrototypeIncludes.$call(keys, "errors"))) {
-    ArrayPrototypePush.$call(keys, "errors");
+  try {
+    const errors = err.errors;
+    if (
+      $isJSArray(errors) &&
+      ObjectPrototypeHasOwnProperty.$call(err, "errors") &&
+      (keys.length === 0 || !ArrayPrototypeIncludes.$call(keys, "errors"))
+    ) {
+      ArrayPrototypePush.$call(keys, "errors");
+    }
+  } catch {
+    // If errors is a getter that throws, we ignore the error.
+  }
+
+  // Print the wrapped errors of a SuppressedError.
+  if (
+    ObjectPrototypeHasOwnProperty.$call(err, "error") &&
+    (keys.length === 0 || !ArrayPrototypeIncludes.$call(keys, "error"))
+  ) {
+    ArrayPrototypePush.$call(keys, "error");
+  }
+  if (
+    ObjectPrototypeHasOwnProperty.$call(err, "suppressed") &&
+    (keys.length === 0 || !ArrayPrototypeIncludes.$call(keys, "suppressed"))
+  ) {
+    ArrayPrototypePush.$call(keys, "suppressed");
   }
 
   stack = improveStack(stack, constructor, name, tag);
 
   // Ignore the error message if it's contained in the stack.
-  let pos = (err.message && StringPrototypeIndexOf.$call(stack, err.message)) || -1;
-  if (pos !== -1) pos += err.message.length;
+  let pos = (message && StringPrototypeIndexOf.$call(stack, message)) || -1;
+  if (pos !== -1) pos += message.length;
   // Wrap the error in brackets in case it has no stack trace.
   const stackStart = StringPrototypeIndexOf.$call(stack, "\n    at", pos);
   if (stackStart === -1) {
@@ -2145,28 +2373,33 @@ function addNumericSeparatorEnd(integerString: string) {
 const remainingText = (remaining: number) => `... ${remaining} more item${remaining > 1 ? "s" : ""}`;
 
 function formatNumber(fn: Stylize, number: number, numericSeparator: boolean) {
+  // Format -0 as '-0'. Checking `number === -0` won't distinguish 0 from -0.
+  // String(-0) === '0', so this must be checked before any String() conversion.
+  if (ObjectIs(number, -0)) {
+    return fn("-0", "number");
+  }
   if (!numericSeparator) {
-    // Format -0 as '-0'. Checking `number === -0` won't distinguish 0 from -0.
-    if (ObjectIs(number, -0)) {
-      return fn("-0", "number");
-    }
     return fn(`${number}`, "number");
   }
+
+  const numberString = String(number);
   const integer = MathTrunc(number);
-  const string = String(integer);
+
   if (integer === number) {
-    if (!NumberIsFinite(number) || StringPrototypeIncludes.$call(string, "e")) {
-      return fn(string, "number");
+    if (!NumberIsFinite(number) || StringPrototypeIncludes.$call(numberString, "e")) {
+      return fn(numberString, "number");
     }
-    return fn(`${addNumericSeparator(string)}`, "number");
+    return fn(addNumericSeparator(numberString), "number");
   }
-  if (NumberIsNaN(number)) {
-    return fn(string, "number");
+  if (NumberIsNaN(number) || StringPrototypeIncludes.$call(numberString, "e")) {
+    return fn(numberString, "number");
   }
-  return fn(
-    `${addNumericSeparator(string)}.${addNumericSeparatorEnd(StringPrototypeSlice.$call(String(number), string.length + 1))}`,
-    "number",
-  );
+
+  const decimalIndex = StringPrototypeIndexOf.$call(numberString, ".");
+  const integerPart = StringPrototypeSlice.$call(numberString, 0, decimalIndex);
+  const fractionalPart = StringPrototypeSlice.$call(numberString, decimalIndex + 1);
+
+  return fn(`${addNumericSeparator(integerPart)}.${addNumericSeparatorEnd(fractionalPart)}`, "number");
 }
 
 function formatBigInt(fn: Stylize, bigint: bigint, numericSeparator: boolean) {
@@ -2477,9 +2710,21 @@ function formatPromise(ctx: Context, value, recurseTimes: number) {
   return output;
 }
 
+function formatURLSearchParamsIterator(ctx: Context, values: unknown[], recurseTimes: number) {
+  if (recurseTimes > ctx.depth! && ctx.depth !== null) return ctx.stylize("[Object]", "special");
+  const hasBreak = StringPrototypeIncludes.$call(formatValue(ctx, values, recurseTimes + 1), "\n");
+  const output = ArrayPrototypeMap.$call(values, value => formatValue(ctx, value, recurseTimes + 1));
+  const joined = hasBreak
+    ? `\n  ${ArrayPrototypeJoin.$call(output, ",\n  ")}`
+    : ` ${ArrayPrototypeJoin.$call(output, ", ")}`;
+  return `URLSearchParams Iterator {${joined} }`;
+}
+
 function formatExtraProperties(ctx: Context, value, recurseTimes: number, key: string, typedArray?: boolean) {
+  // The getter throws for a detached DataView, and formatRaw() then retries with a fallback value.
+  const extraValue = value[key];
   ctx.indentationLvl += 2;
-  const str = formatValue(ctx, value[key], recurseTimes, typedArray);
+  const str = formatValue(ctx, extraValue, recurseTimes, typedArray);
   ctx.indentationLvl -= 2;
 
   // These entries are mainly getters. Should they be formatted like getters?
@@ -2519,22 +2764,22 @@ function formatProperty(
         (ctx.getters === "get" && desc.set === undefined) ||
         (ctx.getters === "set" && desc.set !== undefined))
     ) {
+      ctx.indentationLvl += 2;
       try {
         const tmp = descGet.$call(original);
-        ctx.indentationLvl += 2;
         if (tmp === null) {
           str = `${s(`[${label}:`, sp)} ${s("null", "null")}${s("]", sp)}`;
-        } else if (typeof tmp === "object") {
+        } else if (typeof tmp === "object" || typeof tmp === "function") {
           str = `${s(`[${label}]`, sp)} ${formatValue(ctx, tmp, recurseTimes)}`;
         } else {
           const primitive = formatPrimitive(s, tmp, ctx);
           str = `${s(`[${label}:`, sp)} ${primitive}${s("]", sp)}`;
         }
-        ctx.indentationLvl -= 2;
       } catch (err) {
-        const message = `<Inspection threw (${(err as Error).message})>`;
+        const message = `<Inspection threw (${formatValue(ctx, err, recurseTimes)})>`;
         str = `${s(`[${label}:`, sp)} ${message}${s("]", sp)}`;
       }
+      ctx.indentationLvl -= 2;
     } else {
       str = ctx.stylize(`[${label}]`, sp);
     }
@@ -2570,6 +2815,9 @@ function isBelowBreakLength(ctx: Context, output: string[], start: number, base:
   // TODO(BridgeAR): Add unicode support. Use the readline getStringWidth
   // function. Check the performance overhead and make it an opt-in in case it's
   // significant.
+  if (ctx.breakLength === Infinity) {
+    return !StringPrototypeIncludes.$call(base + ArrayPrototypeJoin.$call(output, ""), "\n");
+  }
   let totalLength = output.length + start;
   if (totalLength + output.length > ctx.breakLength) return false;
   for (let i = 0; i < output.length; i++) {
@@ -2889,18 +3137,9 @@ function getStringWidth(str: string, removeControlChars = true) {
 // node's ansi matcher (from chalk/ansi-regex): only complete sequences are stripped —
 // Bun.stripANSI also eats bare/invalid ESC/CSI prefixes, which node keeps.
 // https://github.com/nodejs/node/blob/main/lib/internal/util/inspect.js
+const csiSource = "[\\u001B\\u009B][[\\]()#;?]*" + "(?:\\d{1,4}(?:[;:]\\d{0,4})*)?" + "[\\dA-PR-TZcf-nq-uy=><~]";
 let ansi: RegExp | undefined;
-function getAnsiRegExp() {
-  return (ansi ??= new RegExp(
-    "[\\u001B\\u009B][[\\]()#;?]*" +
-      "(?:(?:(?:(?:;[-a-zA-Z\\d\\/\\#&.:=?%@~_]+)*" +
-      "|[a-zA-Z\\d]+(?:;[-a-zA-Z\\d\\/\\#&.:=?%@~_]*)*)?" +
-      "(?:\\u0007|\\u001B\\u005C|\\u009C))" +
-      "|(?:(?:\\d{1,4}(?:;\\d{0,4})*)?" +
-      "[\\dA-PR-TZcf-nq-uy=><~]))",
-    "g",
-  ));
-}
+let csi: RegExp | undefined;
 
 function stripVTControlCharacters(str: string) {
   if (typeof str !== "string") throw $ERR_INVALID_ARG_TYPE("str", "string", str);
@@ -2908,7 +3147,20 @@ function stripVTControlCharacters(str: string) {
   if (StringPrototypeIndexOf.$call(str, "\u001B") === -1 && StringPrototypeIndexOf.$call(str, "\u009B") === -1) {
     return str;
   }
-  return RegExpPrototypeSymbolReplace.$call(getAnsiRegExp(), str, "");
+  ansi ??= new RegExp("(?:\\u001B\\][\\s\\S]*?(?:\\u0007|\\u001B\\u005C|\\u009C))|" + csiSource, "g");
+  // After the last terminator no OSC is complete, and each would be searched to the end of the text.
+  const lastST = StringPrototypeLastIndexOf.$call(str, "\u001B\u005C");
+  const end = MathMax(
+    StringPrototypeLastIndexOf.$call(str, "\u0007") + 1,
+    StringPrototypeLastIndexOf.$call(str, "\u009C") + 1,
+    lastST === -1 ? 0 : lastST + 2,
+  );
+  if (end === str.length) return RegExpPrototypeSymbolReplace.$call(ansi, str, "");
+  csi ??= new RegExp(csiSource, "g");
+  return (
+    RegExpPrototypeSymbolReplace.$call(ansi, StringPrototypeSlice.$call(str, 0, end), "") +
+    RegExpPrototypeSymbolReplace.$call(csi, StringPrototypeSlice.$call(str, end), "")
+  );
 }
 
 // utils
@@ -2916,6 +3168,20 @@ const getOwnNonIndexProperties: (value: object, filter: number) => Key[] = $newC
   "UtilInspect.cpp",
   "jsFunctionGetOwnNonIndexProperties",
   2,
+);
+const previewEntries: {
+  (value: object): unknown[];
+  (value: object, isIterator: true): [entries: unknown[], isKeyValue: boolean];
+} = $newCppFunction("UtilInspect.cpp", "jsFunctionPreviewEntries", 2);
+const previewURLSearchParamsIterator: (value: object) => Key[] | undefined = $newCppFunction(
+  "JSURLSearchParams.cpp",
+  "jsFunctionPreviewURLSearchParamsIterator",
+  1,
+);
+const previewHeaders: (value: object) => Key[] | undefined = $newCppFunction(
+  "JSFetchHeaders.cpp",
+  "jsFunctionPreviewFetchHeaders",
+  1,
 );
 function getPromiseDetails(promise: Promise<unknown>): [state: symbol, result: unknown] {
   const state = $peekPromiseStatus(promise);
@@ -2933,48 +3199,29 @@ function getProxyDetails(proxy: unknown, withHandler = true) {
   if (withHandler) return [target, handler];
   else return target;
 }
-function previewEntries(val: object): unknown[];
-function previewEntries(val: object, isIterator: true): [entries: unknown[], isKeyValue: boolean];
-function previewEntries(val, isIterator = false) {
-  if (isIterator) {
-    // the Map or Set instance this iterator belongs to
-    const iteratedObject = $getInternalField(val, 1 /*iteratorFieldIteratedObject*/);
-    // for Maps: 0 = keys, 1 = values,      2 = entries
-    // for Sets:           1 = keys|values, 2 = entries
-    const kind = $getInternalField(val, 3 /*iteratorFieldKind*/);
-    const isEntries = kind === 2;
-    // TODO(bun): improve performance by not using Array.from and instead using the iterator directly to only get the first
-    // few entries which will actually be displayed (this requires changing some logic in the call sites of this function)
-    if ($isMap(iteratedObject)) {
-      if (isEntries) return [ArrayPrototypeFlat.$call(ArrayFrom(iteratedObject)), true];
-      else if (kind === 1) return [ArrayFrom(MapPrototypeValues.$call(iteratedObject)), false];
-      else return [ArrayFrom(MapPrototypeKeys.$call(iteratedObject)), false];
-    } else if ($isSet(iteratedObject)) {
-      if (isEntries) return [ArrayPrototypeFlat.$call(ArrayFrom(SetPrototypeEntries.$call(iteratedObject))), true];
-      else return [ArrayFrom(iteratedObject), false];
-    }
-    // TODO(bun): This function is currently only called for Map and Set iterators
-    // perhaps we should add support for other iterators in the future? (e.g. ArrayIterator and StringIterator)
-    else throw new Error("previewEntries(): Invalid iterator received");
-  }
-  // TODO(bun): are there any JSC APIs for viewing the contents of these in JS?
-  if (isWeakMap(val)) return [];
-  if (isWeakSet(val)) return [];
-  else throw new Error("previewEntries(): Invalid object received");
-}
+const getSourceConstructorName: (value: object) => string | undefined = $newCppFunction(
+  "UtilInspect.cpp",
+  "jsFunctionGetSourceConstructorName",
+  1,
+);
 function internalGetConstructorName(val): string {
   if (!val || typeof val !== "object") throw new Error("Invalid object");
-  const ctorName = val.constructor?.name;
+  const ctorName = getSourceConstructorName(val) ?? val.constructor?.name;
   if (ctorName) return ctorName;
   const str = ObjectPrototypeToString.$call(val);
   const m = StringPrototypeMatch.$call(str, /^\[object ([^\]]+)\]/); // e.g. [object Boolean]
   return m ? m[1] : "Object";
 }
 
+require("internal/shared").loaded.inspect = inspect;
+
 export default {
   inspect,
   format,
   formatWithOptions,
+  getProxyDetails,
   getStringWidth,
+  previewEntries,
   stripVTControlCharacters,
+  stylizeWithColor,
 };

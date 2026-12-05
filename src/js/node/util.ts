@@ -8,16 +8,20 @@ const {
   validateObject,
   validateInteger,
 } = require("internal/validators");
-const { resistStopPropagation, ErrnoException } = require("internal/shared");
+const { resistStopPropagation, ErrnoException, ExceptionWithHostPort, kEmptyObject } = require("internal/shared");
 const { MIMEType, MIMEParams } = require("internal/util/mime");
-const { deprecate } = require("internal/util/deprecate");
+const { deprecate: internalDeprecate } = require("internal/util/deprecate");
 
 const internalErrorName: (err: number) => string = $bindgen("node_util_binding.bind.ts", "internalErrorName");
 const internalErrorEntries: () => { code: number; name: string }[] = $bindgen(
   "node_util_binding.bind.ts",
   "internalErrorEntries",
 );
-const parseEnv: (content: string) => Record<string, string> = $bindgen("node_util_binding.bind.ts", "parseEnv");
+const parseEnvContent: (content: string) => Record<string, string> = $bindgen("node_util_binding.bind.ts", "parseEnv");
+
+function parseEnv(content: string): Record<string, string> {
+  return Object.setPrototypeOf(parseEnvContent(content), null);
+}
 
 const NumberIsSafeInteger = Number.isSafeInteger;
 const ObjectKeys = Object.keys;
@@ -29,6 +33,7 @@ type InspectModule = $BunModules["internal/util/inspect"];
 
 interface UtilModule {
   _errnoException: typeof _errnoException;
+  _exceptionWithHostPort: typeof _exceptionWithHostPort;
   _extend: typeof _extend;
   callbackify: typeof callbackify;
   convertProcessSignalToExitCode: typeof convertProcessSignalToExitCode;
@@ -45,10 +50,14 @@ interface UtilModule {
   inherits: typeof inherits;
   inspect: InspectModule["inspect"];
   isDeepStrictEqual: typeof isDeepStrictEqual;
+  isPartialDeepStrictEqual: typeof isPartialDeepStrictEqual;
+  markPromiseAsHandled: typeof markPromiseAsHandled;
   promisify: typeof promisify;
   setTraceSigInt: typeof setTraceSigInt;
   stripVTControlCharacters: InspectModule["stripVTControlCharacters"];
   toUSVString: typeof toUSVString;
+  transferableAbortSignal: typeof transferableAbortSignal;
+  transferableAbortController: typeof transferableAbortController;
   aborted: typeof aborted;
   types: typeof types;
   parseEnv: typeof parseEnv;
@@ -58,6 +67,8 @@ interface UtilModule {
   MIMEType: typeof MIMEType;
   MIMEParams: typeof MIMEParams;
   diff: typeof diff;
+  debounce: $BunModules["internal/util/debounce"];
+  throttle: $BunModules["internal/util/throttle"];
   isArray: typeof $isArray;
   isBoolean: typeof isBoolean;
   isBuffer: typeof isBuffer;
@@ -76,6 +87,10 @@ interface UtilModule {
   log: typeof log;
 }
 
+function deprecate(fn, msg: string, code?: string, { modifyPrototype }: { modifyPrototype?: boolean } = kEmptyObject) {
+  return internalDeprecate(fn, msg, code, modifyPrototype);
+}
+
 function isBuffer(value) {
   return Buffer.isBuffer(value);
 }
@@ -86,56 +101,24 @@ function isFunction(value) {
 // Node semantics (includes the [[Prototype]] identity check Bun.deepEquals omits) plus the
 // skipPrototype third argument, which is public API in node v26.3.0 (fn.length === 3).
 // https://github.com/nodejs/node/blob/main/lib/internal/util/comparisons.js
-const { isDeepStrictEqual } = require("internal/util/comparisons");
+const { isDeepStrictEqual, isPartialStrictEqual: isPartialDeepStrictEqual } = require("internal/util/comparisons");
+
+function markPromiseAsHandled(promise: Promise<unknown>) {
+  if (!$isPromise(promise)) {
+    throw $ERR_INVALID_ARG_TYPE("promise", ["Promise"], promise);
+  }
+  $pokePromiseAsHandled(promise);
+}
+
+function _exceptionWithHostPort(err: number, syscall: string, address: string, port?: number, additional?: string) {
+  const error = new ExceptionWithHostPort(err, syscall, address, port, additional);
+  Error.captureStackTrace(error, _exceptionWithHostPort);
+  return error;
+}
 
 const parseArgs = $bindgen("parse_args.bind.ts", "parseArgs");
 
-var debugs: Record<string, (...args: unknown[]) => void> = {};
-var debugEnvRegex = /^$/;
-const NODE_DEBUG = Bun.env.NODE_DEBUG;
-if (NODE_DEBUG) {
-  debugEnv = NODE_DEBUG;
-  debugEnv = debugEnv
-    .replace(/[|\\{}()[\]^$+?.]/g, "\\$&")
-    .replace(/\*/g, ".*")
-    .replace(/,/g, "$|^")
-    .toUpperCase();
-  debugEnvRegex = new RegExp("^" + debugEnv + "$", "i");
-}
-var debugEnv: string;
-// Emits a warning when the user enables NODE_DEBUG=http or NODE_DEBUG=http2,
-// like Node.js's internal/util/debuglog.
-function emitWarningIfNeeded(set: string) {
-  if ("HTTP" === set || "HTTP2" === set) {
-    process.emitWarning(
-      "Setting the NODE_DEBUG environment variable " +
-        "to '" +
-        set.toLowerCase() +
-        "' can expose sensitive " +
-        "data (such as passwords, tokens and authentication headers) " +
-        "in the resulting log.",
-    );
-  }
-}
-
-/** Node also takes a callback that is given the logger once it is made. It is ignored here. */
-function debuglog(set: string, callback?: (fn: (...args: unknown[]) => void) => void): (...args: unknown[]) => void;
-function debuglog(set: string) {
-  set = set.toUpperCase();
-  if (!debugs[set]) {
-    if (debugEnvRegex.test(set)) {
-      var pid = process.pid;
-      emitWarningIfNeeded(set);
-      debugs[set] = function () {
-        var msg = require("internal/util/inspect").format.$apply(undefined, arguments as unknown as unknown[]);
-        console.error("%s %d: %s", set, pid, msg);
-      };
-    } else {
-      debugs[set] = function () {};
-    }
-  }
-  return debugs[set];
-}
+const { debuglog } = require("internal/util/debuglog");
 
 function isBoolean(arg) {
   return typeof arg === "boolean";
@@ -233,9 +216,10 @@ interface FalsyValueRejectionError extends Error {
 
 function callbackifyOnRejected(reason: unknown, cb: (reason: unknown) => void) {
   if (!reason) {
-    var newReason: FalsyValueRejectionError = new Error("Promise was rejected with a falsy value");
+    const newReason: FalsyValueRejectionError = $ERR_FALSY_VALUE_REJECTION("Promise was rejected with falsy value");
+    Error.captureStackTrace(newReason, callbackifyOnRejected);
     newReason.reason = reason;
-    newReason.code = "ERR_FALSY_VALUE_REJECTION";
+    Error.captureStackTrace(newReason, callbackifyOnRejected);
     reason = newReason;
   }
   return cb(reason);
@@ -621,6 +605,21 @@ function prepareCallSites(_err: Error, callSites: NodeJS.CallSite[]) {
   return result;
 }
 
+function reconstructCallSite(callSite: CallSiteObject) {
+  const { scriptName, lineNumber, columnNumber } = callSite;
+  const sourceMap = require("node:module").findSourceMap(scriptName);
+  if (!sourceMap) return;
+  const entry = sourceMap.findEntry(lineNumber - 1, columnNumber - 1);
+  if (!entry?.originalSource) return;
+  return {
+    functionName: entry.name || callSite.functionName,
+    scriptName: entry.originalSource,
+    lineNumber: entry.originalLine + 1,
+    column: entry.originalColumn + 1,
+    columnNumber: entry.originalColumn + 1,
+  } as Omit<CallSiteObject, "scriptId"> as CallSiteObject;
+}
+
 function validateSourceMapOption(options) {
   const { sourceMap } = options;
   if (sourceMap !== undefined) {
@@ -656,6 +655,7 @@ function getCallSites(frameCount = 10, options) {
   // Error.prepareStackTrace is never invoked, and so Error.stackTraceLimit
   // does not influence the number of frames returned.
   const target: { stack?: CallSiteObject[] } = {};
+  let callSites: CallSiteObject[];
   const savedPrepareStackTrace = Error.prepareStackTrace;
   const savedStackTraceLimit = Error.stackTraceLimit;
   try {
@@ -666,13 +666,19 @@ function getCallSites(frameCount = 10, options) {
       Error.stackTraceLimit = frameCount;
     } catch {}
     Error.captureStackTrace(target, getCallSites);
-    return target.stack;
+    callSites = target.stack!;
   } finally {
     Error.prepareStackTrace = savedPrepareStackTrace;
     try {
       Error.stackTraceLimit = savedStackTraceLimit;
     } catch {}
   }
+  if (options.sourceMap === true || (process.sourceMapsEnabled && options.sourceMap !== false)) {
+    for (let i = 0; i < callSites.length; i++) {
+      callSites[i] = reconstructCallSite(callSites[i]) ?? callSites[i];
+    }
+  }
+  return callSites;
 }
 
 let lazySignals;
@@ -705,18 +711,14 @@ function createAbortedListener(promise: Promise<void>) {
   return () => onAbortedCallback(promise);
 }
 
-function aborted(signal: AbortSignal, resource: object) {
+async function aborted(signal: AbortSignal, resource: object) {
   if (!$isObject(signal) || !(signal instanceof AbortSignal)) {
-    throw $ERR_INVALID_ARG_TYPE("signal", "AbortSignal", signal);
+    const error: TypeError & { code?: string } = new TypeError("signal is not of type AbortSignal.");
+    error.code = "ERR_INVALID_ARG_TYPE";
+    throw error;
   }
-
-  if (!$isObject(resource)) {
-    throw $ERR_INVALID_ARG_TYPE("resource", "object", resource);
-  }
-
-  if (signal.aborted) {
-    return Promise.$resolve();
-  }
+  if (!$isObject(resource)) throw $ERR_INVALID_ARG_TYPE("resource", "object", resource);
+  if (signal.aborted) return;
 
   const promise = $newPromise<void>();
   const listener = createAbortedListener(promise);
@@ -744,6 +746,14 @@ function aborted(signal: AbortSignal, resource: object) {
   return promise;
 }
 
+function transferableAbortSignal(signal: AbortSignal) {
+  return require("internal/abort_controller").transferableAbortSignal(signal);
+}
+
+function transferableAbortController() {
+  return require("internal/abort_controller").transferableAbortController();
+}
+
 function setTraceSigInt(enable) {
   // Node validates the argument before the worker check (lib/util.js), so a
   // bad type throws ERR_INVALID_ARG_TYPE even inside a worker.
@@ -760,7 +770,7 @@ function setTraceSigInt(enable) {
 var cjs_exports: UtilModule = {
   // This is in order of `node --print 'Object.keys(util)'`
   _errnoException,
-  // _exceptionWithHostPort,
+  _exceptionWithHostPort,
   _extend,
   callbackify,
   convertProcessSignalToExitCode,
@@ -771,7 +781,13 @@ var cjs_exports: UtilModule = {
     return require("internal/util/inspect").format;
   },
   set format(value) {
-    Object.defineProperty(cjs_exports, "format", { value, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(cjs_exports, "format", {
+      __proto__: null,
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   },
   styleText,
   get formatWithOptions() {
@@ -779,6 +795,7 @@ var cjs_exports: UtilModule = {
   },
   set formatWithOptions(value) {
     Object.defineProperty(cjs_exports, "formatWithOptions", {
+      __proto__: null,
       value,
       writable: true,
       enumerable: true,
@@ -794,9 +811,17 @@ var cjs_exports: UtilModule = {
     return require("internal/util/inspect").inspect;
   },
   set inspect(value) {
-    Object.defineProperty(cjs_exports, "inspect", { value, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(cjs_exports, "inspect", {
+      __proto__: null,
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   },
   isDeepStrictEqual,
+  isPartialDeepStrictEqual,
+  markPromiseAsHandled,
   promisify,
   setTraceSigInt,
   get stripVTControlCharacters() {
@@ -804,6 +829,7 @@ var cjs_exports: UtilModule = {
   },
   set stripVTControlCharacters(value) {
     Object.defineProperty(cjs_exports, "stripVTControlCharacters", {
+      __proto__: null,
       value,
       writable: true,
       enumerable: true,
@@ -811,8 +837,8 @@ var cjs_exports: UtilModule = {
     });
   },
   toUSVString,
-  // transferableAbortSignal,
-  // transferableAbortController,
+  transferableAbortSignal,
+  transferableAbortController,
   aborted,
   types,
   parseEnv,
@@ -822,6 +848,12 @@ var cjs_exports: UtilModule = {
   MIMEType,
   MIMEParams,
   diff,
+  get debounce() {
+    return require("internal/util/debounce");
+  },
+  get throttle() {
+    return require("internal/util/throttle");
+  },
 
   // Deprecated in Node.js 22, removed in 23
   isArray: $isArray,

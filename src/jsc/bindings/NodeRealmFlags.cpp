@@ -1,0 +1,212 @@
+#include "NodeRealmFlags.h"
+
+#include "ErrorCode.h"
+#include "InternalModuleRegistry.h"
+#include "ZigGlobalObject.h"
+#include "isBuiltinModule.h"
+#include <JavaScriptCore/GetterSetter.h>
+#include <JavaScriptCore/Lookup.h>
+#include <JavaScriptCore/ObjectPrototype.h>
+
+extern "C" uint8_t Bun__Node__DisableProto;
+
+namespace Bun {
+
+using namespace JSC;
+
+JSC_DEFINE_HOST_FUNCTION(throwProtoAccess, (JSGlobalObject * globalObject, CallFrame*))
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    return throwError(globalObject, scope, ErrorCode::ERR_PROTO_ACCESS, "Accessing Object.prototype.__proto__ has been disallowed with --disable-proto=throw"_s);
+}
+
+void applyDisableProtoFlag(JSGlobalObject* globalObject)
+{
+    if (!Bun__Node__DisableProto) [[likely]]
+        return;
+    auto& vm = globalObject->vm();
+    auto* prototype = globalObject->objectPrototype();
+    JSCell::deleteProperty(prototype, globalObject, vm.propertyNames->underscoreProto);
+    if (Bun__Node__DisableProto == 1)
+        return;
+    auto* thrower = JSFunction::create(vm, globalObject, 0, String(), throwProtoAccess, ImplementationVisibility::Public);
+    prototype->putDirectAccessor(globalObject, vm.propertyNames->underscoreProto, GetterSetter::create(vm, globalObject, thrower, thrower), PropertyAttribute::Accessor | PropertyAttribute::DontEnum);
+}
+
+// [Exposed=*] in Web IDL, and what the table of Bun's global object takes over from the engine.
+static bool isExposedInShadowRealm(StringView name)
+{
+    static constexpr ASCIILiteral names[] = {
+        "AbortController"_s,
+        "AbortSignal"_s,
+        "ByteLengthQueuingStrategy"_s,
+        "CompressionStream"_s,
+        "CountQueuingStrategy"_s,
+        "CustomEvent"_s,
+        "DecompressionStream"_s,
+        "DOMException"_s,
+        "Event"_s,
+        "EventTarget"_s,
+        "QuotaExceededError"_s,
+        "TextDecoder"_s,
+        "TextDecoderStream"_s,
+        "TextEncoder"_s,
+        "TextEncoderStream"_s,
+        "URL"_s,
+        "URLSearchParams"_s,
+    };
+    return name.startsWith("Readable"_s) || name.startsWith("TransformStream"_s) || name.startsWith("WritableStream"_s)
+        || std::ranges::any_of(names, [&](auto exposed) { return name == exposed; });
+}
+
+NEVER_INLINE void restrictShadowRealmLikeNode(Zig::GlobalObject* globalObject)
+{
+    BUN_REMOVABLE_DEFINITION(Tools, restrictShadowRealmLikeNode);
+    BUN_REMOVABLE_DEFINITION(RuntimeTranspiler, restrictShadowRealmLikeNode);
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    globalObject->isShadowRealmLikeNode = true;
+    VM::DeletePropertyModeScope ignoresConfigurable(vm, VM::DeletePropertyMode::IgnoreConfigurable);
+    auto remove = [&](ASCIILiteral name) {
+        JSCell::deleteProperty(globalObject, globalObject, Identifier::fromString(vm, name));
+        CLEAR_IF_EXCEPTION(scope);
+    };
+    for (auto& value : *Zig::GlobalObject::info()->staticPropHashTable) {
+        if (!isExposedInShadowRealm(value.m_key) && !JSGlobalObject::info()->staticPropHashTable->entry(Identifier::fromString(vm, value.m_key)))
+            remove(value.m_key);
+    }
+    for (auto name : { "self"_s, "onmessage"_s, "onerror"_s })
+        remove(name);
+}
+
+static bool isEnumerableInNode(StringView name)
+{
+    static constexpr ASCIILiteral names[] = {
+        "atob"_s,
+        "btoa"_s,
+        "clearImmediate"_s,
+        "clearInterval"_s,
+        "clearTimeout"_s,
+        "crypto"_s,
+        "fetch"_s,
+        "global"_s,
+        "navigator"_s,
+        "performance"_s,
+        "queueMicrotask"_s,
+        "setImmediate"_s,
+        "setInterval"_s,
+        "setTimeout"_s,
+        "structuredClone"_s,
+    };
+    return std::ranges::any_of(names, [&](auto enumerable) { return name == enumerable; });
+}
+
+static JSC_DECLARE_CUSTOM_GETTER(reifyHiddenGlobal);
+JSC_DEFINE_CUSTOM_GETTER(reifyHiddenGlobal, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue holder, PropertyName name))
+{
+    auto& vm = lexicalGlobalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* globalObject = asObject(JSValue::decode(holder));
+    auto* entry = Zig::GlobalObject::info()->staticPropHashTable->entry(name);
+    reifyStaticProperty(vm, Zig::GlobalObject::info(), name, *entry, *globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    JSValue value = globalObject->getDirect(vm, name);
+    globalObject->putDirect(vm, name, value, attributesForStructure(entry->attributes()) | PropertyAttribute::DontEnum);
+    return JSValue::encode(value);
+}
+
+static JSC_DECLARE_CUSTOM_SETTER(replaceHiddenGlobal);
+JSC_DEFINE_CUSTOM_SETTER(replaceHiddenGlobal, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue holder, EncodedJSValue value, PropertyName name))
+{
+    asObject(JSValue::decode(holder))->putDirect(lexicalGlobalObject->vm(), name, JSValue::decode(value), static_cast<unsigned>(PropertyAttribute::DontEnum));
+    return true;
+}
+
+static JSC_DECLARE_CUSTOM_GETTER(reifyNavigatorOfNode);
+JSC_DEFINE_CUSTOM_GETTER(reifyNavigatorOfNode, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue holder, PropertyName name))
+{
+    auto& vm = lexicalGlobalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(asObject(JSValue::decode(holder)));
+    JSValue module = DeclaredModuleLoad::requireForCommandLine(globalObject, InternalModuleRegistry::InternalNavigator);
+    RETURN_IF_EXCEPTION(scope, {});
+    bool isClass = name == Identifier::fromString(vm, "Navigator"_s);
+    JSValue value = module.get(globalObject, isClass ? name : Identifier::fromString(vm, "createNavigator"_s));
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!isClass) {
+        MarkedArgumentBuffer arguments;
+        arguments.append(globalObject->m_navigatorObject.get(globalObject));
+        value = call(globalObject, value, getCallData(value), jsUndefined(), arguments);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    globalObject->putDirect(vm, name, value, isClass ? static_cast<unsigned>(PropertyAttribute::DontEnum) : 0);
+    return JSValue::encode(value);
+}
+
+static JSC_DECLARE_CUSTOM_SETTER(replaceEnumerableGlobal);
+JSC_DEFINE_CUSTOM_SETTER(replaceEnumerableGlobal, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue holder, EncodedJSValue value, PropertyName name))
+{
+    asObject(JSValue::decode(holder))->putDirect(lexicalGlobalObject->vm(), name, JSValue::decode(value), 0);
+    return true;
+}
+
+// Started as `node`: what for-in and Object.keys() list of the global object, and its tag.
+extern "C" [[ZIG_EXPORT(nothrow)]] NEVER_INLINE void Bun__enumerateGlobalsLikeNode(Zig::GlobalObject* globalObject)
+{
+    BUN_REMOVABLE_DEFINITION(Tools, Bun__enumerateGlobalsLikeNode);
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    if (globalObject->getDirect(vm, vm.propertyNames->toStringTagSymbol))
+        return;
+    globalObject->putDirect(vm, vm.propertyNames->toStringTagSymbol, jsNontrivialString(vm, "global"_s), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
+
+    auto hideOwn = [&](const Identifier& name) {
+        unsigned attributes;
+        JSValue own = globalObject->getDirect(vm, name, attributes);
+        if (!own)
+            return false;
+        attributes |= PropertyAttribute::DontEnum;
+        if (own.isGetterSetter())
+            globalObject->putDirectNonIndexAccessor(vm, name, uncheckedDowncast<GetterSetter>(own), attributes);
+        else if (own.isCustomGetterSetter()) {
+            JSCell::deleteProperty(globalObject, globalObject, name);
+            scope.assertNoException();
+            globalObject->putDirectCustomAccessor(vm, name, own, attributes);
+        } else
+            globalObject->putDirect(vm, name, own, attributes);
+        return true;
+    };
+    auto* lazy = CustomGetterSetter::create(vm, reifyHiddenGlobal, replaceHiddenGlobal);
+    for (auto& value : *Zig::GlobalObject::info()->staticPropHashTable) {
+        if (value.attributes() & PropertyAttribute::DontEnum || isEnumerableInNode(value.m_key))
+            continue;
+        auto name = Identifier::fromString(vm, value.m_key);
+        if (!hideOwn(name))
+            globalObject->putDirectCustomAccessor(vm, name, lazy, attributesForStructure(value.attributes()) | PropertyAttribute::DontEnum | PropertyAttribute::CustomValue);
+    }
+    for (auto name : { "self"_s, "onmessage"_s, "onerror"_s })
+        hideOwn(Identifier::fromString(vm, name));
+
+    if (auto name = Identifier::fromString(vm, "navigator"_s); !globalObject->getDirect(vm, name)) {
+        globalObject->putDirectCustomAccessor(vm, name, CustomGetterSetter::create(vm, reifyNavigatorOfNode, replaceEnumerableGlobal), PropertyAttribute::CustomValue | 0);
+        globalObject->putDirectCustomAccessor(vm, Identifier::fromString(vm, "Navigator"_s), CustomGetterSetter::create(vm, reifyNavigatorOfNode, replaceHiddenGlobal), PropertyAttribute::DontEnum | PropertyAttribute::CustomValue);
+    }
+}
+
+NEVER_INLINE void throwIfNotAllowedInShadowRealm(Zig::GlobalObject* globalObject, const String& specifier, JSValue referrer)
+{
+    BUN_REMOVABLE_DEFINITION(Tools, throwIfNotAllowedInShadowRealm);
+    BUN_REMOVABLE_DEFINITION(RuntimeTranspiler, throwIfNotAllowedInShadowRealm);
+    if (!isBuiltinModule(specifier))
+        return;
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    if (specifier.contains(':')) {
+        throwError(globalObject, scope, ErrorCode::ERR_UNKNOWN_BUILTIN_MODULE, makeString("No such built-in module: "_s, specifier));
+        return;
+    }
+    String importer = referrer.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, );
+    throwError(globalObject, scope, ErrorCode::ERR_MODULE_NOT_FOUND, makeString("Cannot find package '"_s, specifier, "' imported from "_s, importer));
+}
+
+} // namespace Bun

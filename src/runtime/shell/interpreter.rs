@@ -1128,6 +1128,12 @@ impl Interpreter {
 
     pub(crate) fn run(&self) -> bun_sys::Result<()> {
         log!("Interpreter(0x{:x}) run", std::ptr::from_ref(self) as usize);
+        if crate::permission::refuses(crate::permission::Scope::ChildProcess, b"") {
+            return Err(bun_sys::Error::from_code(
+                bun_sys::E::EACCES,
+                bun_sys::Tag::posix_spawn,
+            ));
+        }
         self.setup_io_before_run()?;
 
         let shell = self.root_shell.as_ptr();
@@ -2236,6 +2242,8 @@ pub(crate) fn create_shell_interpreter<'a>(
     parsed_shell_script: JsLocal<'a>,
 ) -> crate::jsc::JsResult<JsWrapper<'a, Interpreter>> {
     use crate::shell::parsed_shell_script::{self, ParsedShellScript};
+
+    crate::permission::check(cx.global(), crate::permission::Scope::ChildProcess, b"")?;
 
     let global = cx.global();
     let parsed_shell_script_js = parsed_shell_script.to_js();

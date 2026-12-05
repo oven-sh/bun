@@ -1156,6 +1156,7 @@ impl JSBundleCompletionTask {
             main_fields: Vec::new(),
             extension_order: Vec::new(),
             env_files: Vec::new(),
+            env_files_add_to_defaults: false,
             conditions: config.conditions.keys().to_vec(),
             // Use the config value, which `configure_bundler` reapplies anyway.
             ignore_dce_annotations: config.ignore_dce_annotations,

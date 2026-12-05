@@ -38,6 +38,53 @@ use crate::ZStr;
 /// below only read the process environment.
 pub use kind::boolean::string_is_truthy;
 
+/// The condition of `SafeGetenv` in Node.js.
+#[cold]
+pub fn is_trusted() -> bool {
+    static IS_TRUSTED: crate::Once<bool> = crate::Once::new();
+    *IS_TRUSTED.get_or_init(|| {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use libc::{AT_EGID, AT_EUID, AT_GID, AT_SECURE, AT_UID};
+            const CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+            const ONLY_NET_BIND_SERVICE: [u32; 2] = [1 << 10, 0];
+            // SAFETY: it only reads the vector that the kernel gave the process.
+            let at = |name| unsafe { libc::getauxval(name) };
+            if at(AT_SECURE) == 0 {
+                return true;
+            }
+            let mut header = [CAPABILITY_VERSION_3, 0];
+            // Twice effective, permitted, inheritable.
+            let mut sets = [[0u32; 3]; 2];
+            // SAFETY: the layouts of `__user_cap_header_struct` and of two `__user_cap_data_struct`.
+            let result = unsafe { libc::syscall(libc::SYS_capget, &raw mut header, &raw mut sets) };
+            result == 0
+                && sets.map(|set| set[1]) == ONLY_NET_BIND_SERVICE
+                && (at(AT_UID), at(AT_GID)) == (at(AT_EUID), at(AT_EGID))
+        }
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+        // SAFETY: none has a precondition.
+        unsafe {
+            libc::getuid() == libc::geteuid() && libc::getgid() == libc::getegid()
+        }
+        #[cfg(windows)]
+        true
+    })
+}
+
+fn read(key: &ZStr) -> Option<&'static [u8]> {
+    crate::getenv_z(key).filter(|_| {
+        let is_guarded = matches!(
+            key.as_bytes(),
+            b"NODE_OPTIONS"
+                | b"NODE_PRESERVE_SYMLINKS"
+                | b"NODE_USE_ENV_PROXY"
+                | b"NODE_V8_COVERAGE"
+        );
+        !is_guarded || is_trusted()
+    })
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Declarations
 // ──────────────────────────────────────────────────────────────────────────────
@@ -202,14 +249,20 @@ new!(pub LOCALDOMAIN: string, "LOCALDOMAIN", {});
 // `MIMALLOC_VERBOSE`, documented here: https://microsoft.github.io/mimalloc/environment.html
 new!(pub MI_VERBOSE: boolean, "MI_VERBOSE", { default: false });
 new!(pub NO_COLOR: boolean, "NO_COLOR", { default: false });
+// Set by `node:child_process`: NODE_CHANNEL_SERIALIZATION_MODE=advanced means what it means to Node.js. "2": both ends are Bun.
+new!(pub BUN_CHANNEL_V8: string, "BUN_CHANNEL_V8", {});
 new!(pub NODE_CHANNEL_FD: string, "NODE_CHANNEL_FD", {});
 new!(pub NODE_CHANNEL_SERIALIZATION_MODE: string, "NODE_CHANNEL_SERIALIZATION_MODE", {});
 // A string, not a boolean: node suppresses warnings only when the value is
 // exactly "1" (lib/internal/process/pre_execution.js).
 new!(pub NODE_NO_WARNINGS: string, "NODE_NO_WARNINGS", {});
+new!(pub NODE_V8_COVERAGE: string, "NODE_V8_COVERAGE", {});
 new!(pub NODE_COMPILE_CACHE: string, "NODE_COMPILE_CACHE", {});
 new!(pub NODE_COMPILE_CACHE_PORTABLE: string, "NODE_COMPILE_CACHE_PORTABLE", {});
+new!(pub NODE_COMPILE_CACHE_READONLY: string, "NODE_COMPILE_CACHE_READONLY", {});
+new!(pub NODE_DEBUG: string, "NODE_DEBUG", {});
 new!(pub NODE_DEBUG_NATIVE: string, "NODE_DEBUG_NATIVE", {});
+new!(pub NODE_EXTRA_CA_CERTS: string, "NODE_EXTRA_CA_CERTS", {});
 new!(pub NODE_DISABLE_COMPILE_CACHE: string, "NODE_DISABLE_COMPILE_CACHE", {});
 // Set by `bunx` for the `bun add` it spawns, to the directory that `bun add` installs into.
 // A command that inherits it but runs in any other directory ignores it.
@@ -223,8 +276,13 @@ new!(pub BUN_INTERNAL_CHECK_SCRIPTS: string, "BUN_INTERNAL_CHECK_SCRIPTS", {});
 // child's CLI entrypoint checks this before anything else and hands off to
 // C++ Bun__WebView__hostMain. Never returns — no JSC, no VM.
 new!(pub BUN_INTERNAL_WEBVIEW_HOST: string, "BUN_INTERNAL_WEBVIEW_HOST", {});
+new!(pub NODE_OPTIONS: string, "NODE_OPTIONS", {});
+new!(pub BUN_INTERNAL_WATCHER_PID: unsigned, "BUN_INTERNAL_WATCHER_PID", {});
+new!(pub BUN_INTERNAL_WATCHER_FD: unsigned, "BUN_INTERNAL_WATCHER_FD", {});
 new!(pub NODE_PENDING_DEPRECATION: string, "NODE_PENDING_DEPRECATION", {});
+new!(pub NODE_PRESERVE_SYMLINKS: string, "NODE_PRESERVE_SYMLINKS", {});
 new!(pub NODE_PRESERVE_SYMLINKS_MAIN: boolean, "NODE_PRESERVE_SYMLINKS_MAIN", { default: false });
+new!(pub NODE_USE_ENV_PROXY: string, "NODE_USE_ENV_PROXY", {});
 new!(pub NODE_USE_SYSTEM_CA: boolean, "NODE_USE_SYSTEM_CA", { default: false });
 new!(pub npm_lifecycle_event: string, "npm_lifecycle_event", {});
 new!(pub npm_package_json: string, "npm_package_json", {});
@@ -766,7 +824,7 @@ macro_rules! platform_specific_new {
                     CacheOutput::Unknown => {
                         $crate::hint::cold();
 
-                        let env_var = $crate::getenv_z(k);
+                        let env_var = $crate::env_var::read(k);
                         let maybe_reloaded = CACHE.deser_and_invalidate(env_var);
 
                         if let Some(v) = maybe_reloaded {
@@ -845,7 +903,7 @@ macro_rules! platform_specific_new {
             /// Fails if the current platform is unsupported.
             fn get_force_reload() -> Option<K::ValueType> {
                 assert_platform_supported();
-                let env_var = $crate::getenv_z(key());
+                let env_var = $crate::env_var::read(key());
                 let maybe_reloaded = CACHE.deser_and_invalidate(env_var);
 
                 if let Some(v) = maybe_reloaded {

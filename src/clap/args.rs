@@ -53,18 +53,19 @@ impl<'a> ArgIter<'a> for SliceIterator<'a> {
 pub struct OsIterator {
     // `remain` borrows the process-global argv, so nothing is allocated per-call.
     pub(crate) remain: &'static [&'static [u8]],
+    preset: &'static [&'static [u8]],
 }
 
 impl OsIterator {
-    pub(crate) fn init() -> OsIterator {
-        let mut res = OsIterator { remain: os_argv() };
+    pub(crate) fn init(preset: &'static [&'static [u8]]) -> OsIterator {
+        let mut remain = os_argv();
         // Consume argv[0] (the executable path).
-        let _ = res.next();
-        res
+        let _ = pop_first(&mut remain);
+        OsIterator { remain, preset }
     }
 
     pub(crate) fn next(&mut self) -> Option<&'static [u8]> {
-        pop_first(&mut self.remain)
+        pop_first(&mut self.preset).or_else(|| pop_first(&mut self.remain))
     }
 }
 

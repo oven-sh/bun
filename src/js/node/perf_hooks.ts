@@ -7,10 +7,19 @@ const {
   PerformanceNodeEntry,
   kEmptyObject,
 } = require("internal/shared");
-const { validateFunction, validateInteger, validateObject } = require("internal/validators");
+const {
+  validateBoolean,
+  validateFunction,
+  validateInteger,
+  validateNumber,
+  validateObject,
+} = require("internal/validators");
+const { isUint8Array } = require("node:util/types");
 
 const createRecordable = $bindgen("histogram.bind.ts", "createRecordable");
 const createInterval = $bindgen("histogram.bind.ts", "createInterval");
+const createSlidingWindow = $bindgen("histogram.bind.ts", "createSlidingWindow");
+const importRecordable = $bindgen("histogram.bind.ts", "importRecordable");
 const isHistogram = $bindgen("histogram.bind.ts", "isHistogram");
 
 const NumberMAX_SAFE_INTEGER = Number.MAX_SAFE_INTEGER;
@@ -37,6 +46,7 @@ var constants = {
   NODE_PERFORMANCE_GC_INCREMENTAL: 8,
   NODE_PERFORMANCE_GC_MAJOR: 4,
   NODE_PERFORMANCE_GC_MINOR: 1,
+  NODE_PERFORMANCE_GC_MINOR_MARK_SWEEP: 2,
   NODE_PERFORMANCE_GC_WEAKCB: 16,
   NODE_PERFORMANCE_MILESTONE_BOOTSTRAP_COMPLETE: 7,
   NODE_PERFORMANCE_MILESTONE_ENVIRONMENT: 2,
@@ -48,67 +58,85 @@ var constants = {
   NODE_PERFORMANCE_MILESTONE_V8_START: 4,
 };
 
-// PerformanceEntry is not a valid constructor, so we have to fake it.
+const milestone = $bindgen("node_timing.bind.ts", "milestone");
+const loopCounters = $bindgen("node_timing.bind.ts", "loopCounters");
+const loopTimes = $bindgen("node_timing.bind.ts", "loopTimes");
+$bindgen("node_timing.bind.ts", "didLoadPerfHooks")();
+
+const ownGetter = (get: () => unknown, enumerable = true) => ({ __proto__: null, enumerable, configurable: true, get });
+const ownValue = (value: unknown) => ({ __proto__: null, enumerable: true, configurable: true, value });
+
+function uvMetricsInfo() {
+  const counters = loopCounters();
+  return { loopCount: Number(counters[0]), events: Number(counters[1]), eventsWaiting: Number(counters[2]) };
+}
+
+function uvMetricsInfoBigInt() {
+  const counters = loopCounters();
+  return { loopCount: counters[0], events: counters[1], eventsWaiting: counters[2] };
+}
+
+// https://github.com/nodejs/node/blob/v26.12.1/lib/internal/perf/nodetiming.js
 class PerformanceNodeTiming {
-  bootstrapComplete: number = 0;
-  environment: number = 0;
-  idleTime: number = 0;
-  loopExit: number = 0;
-  loopStart: number = 0;
-  nodeStart: number = 0;
-  v8Start: number = 0;
+  declare startTime: number;
+  declare duration: number;
+  declare nodeStart: number;
+  declare v8Start: number;
+  declare environment: number;
+  declare bootstrapComplete: number;
+  declare loopStart: number;
+  declare loopExit: number;
+  declare idleTime: number;
 
-  // we have to fake the properties since it's not real
-  get name() {
-    return "node";
+  constructor() {
+    Object.defineProperties(this, {
+      name: ownValue("node"),
+      entryType: ownValue("node"),
+      startTime: ownValue(0),
+      duration: ownGetter(() => performance.now()),
+      // The indices are those of `Milestone` in src/jsc/node_timing.rs.
+      nodeStart: ownGetter(() => milestone(0)),
+      v8Start: ownGetter(() => milestone(1)),
+      environment: ownGetter(() => milestone(2)),
+      loopStart: ownGetter(() => milestone(4)),
+      loopExit: ownGetter(() => milestone(5)),
+      bootstrapComplete: ownGetter(() => milestone(3)),
+      idleTime: ownGetter(() => loopTimes()?.idle ?? 0),
+      uvMetricsInfo: ownGetter(uvMetricsInfo),
+      uvMetricsInfoBigInt: ownGetter(uvMetricsInfoBigInt, false),
+    });
   }
 
-  get entryType() {
-    return "node";
-  }
-
-  get startTime() {
-    return this.nodeStart;
-  }
-
-  get duration() {
-    return performance.now();
+  [Symbol.for("nodejs.util.inspect.custom")](depth: number, options: import("node:util").InspectOptions) {
+    if (depth < 0) return this;
+    const opts = { ...options, depth: options.depth == null ? null : options.depth - 1 };
+    const { inspect } = require("node:util");
+    return `PerformanceNodeTiming ${inspect(this.toJSON(), opts)}`;
   }
 
   toJSON() {
     return {
-      name: this.name,
-      entryType: this.entryType,
+      name: "node",
+      entryType: "node",
       startTime: this.startTime,
       duration: this.duration,
-      bootstrapComplete: this.bootstrapComplete,
-      environment: this.environment,
-      idleTime: this.idleTime,
-      loopExit: this.loopExit,
-      loopStart: this.loopStart,
       nodeStart: this.nodeStart,
       v8Start: this.v8Start,
+      bootstrapComplete: this.bootstrapComplete,
+      environment: this.environment,
+      loopStart: this.loopStart,
+      loopExit: this.loopExit,
+      idleTime: this.idleTime,
     };
   }
 }
 Object.setPrototypeOf(PerformanceNodeTiming.prototype, PerformanceEntry.prototype);
 Object.setPrototypeOf(PerformanceNodeTiming, PerformanceEntry);
 
-function createPerformanceNodeTiming() {
-  const object = Object.create(PerformanceNodeTiming.prototype);
+const { internalEventLoopUtilization } = require("internal/perf/event_loop_utilization");
 
-  object.bootstrapComplete = object.environment = object.nodeStart = object.v8Start = performance.timeOrigin;
-  object.loopStart = object.idleTime = 1;
-  object.loopExit = -1;
-  return object;
-}
-
-function eventLoopUtilization(_utilization1, _utilization2) {
-  return {
-    idle: 0,
-    active: 0,
-    utilization: 0,
-  };
+function eventLoopUtilization(utilization1?, utilization2?) {
+  return internalEventLoopUtilization(loopTimes(), utilization1, utilization2);
 }
 
 const kNodeObserver = Symbol("kNodeObserver");
@@ -131,6 +159,7 @@ class PerformanceObserverForNodeTypes extends PerformanceObserver {
   declare [kObserverCallback]: ObserverCallback;
 
   constructor(callback: ObserverCallback) {
+    validateFunction(callback, "callback");
     super(callback);
     this[kObserverCallback] = callback;
   }
@@ -140,11 +169,15 @@ class PerformanceObserverForNodeTypes extends PerformanceObserver {
     return [...new Set([...(PerformanceObserver.supportedEntryTypes ?? []), ...kNodeEntryTypes])].sort();
   }
 
-  observe(options?: PerformanceObserverInit) {
+  observe(options: PerformanceObserverInit = kEmptyObject) {
+    validateObject(options, "options");
+    const { entryTypes } = options;
+    if (entryTypes !== undefined && options.type == null && !$isArray(entryTypes)) {
+      throw $ERR_INVALID_ARG_TYPE("options.entryTypes", "string[]", entryTypes);
+    }
     let requested: string[] | undefined;
     let isTypeMode = false;
     if (options != null && typeof options === "object") {
-      const entryTypes = options.entryTypes;
       let type: string | undefined;
       if (entryTypes !== undefined && Array.isArray(entryTypes)) {
         requested = entryTypes;
@@ -156,8 +189,15 @@ class PerformanceObserverForNodeTypes extends PerformanceObserver {
     if (requested) {
       const nodeTypes = requested.filter(type => kNodeEntryTypes.has(type));
       let registration = this[kNodeObserver];
-      if (nodeTypes.length > 0 && !registration) {
-        registration = this[kNodeObserver] = new NodeEntryObserver(this[kObserverCallback], this);
+      let webTypes: string[] | undefined;
+      let namesGC = false;
+      if (nodeTypes.length > 0) {
+        webTypes = requested.filter(type => !kNodeEntryTypes.has(type));
+        namesGC = nodeTypes.includes("gc");
+        // The native class knows no 'gc' type. It makes its checks for a request that names 'gc' once, before anything here changes: with the web types of the request, or with the request as it is where it has none.
+        if (namesGC) super.observe(webTypes.length > 0 ? { ...options, entryTypes: webTypes } : options);
+        registration ??= this[kNodeObserver] = new NodeEntryObserver(this[kObserverCallback], this);
+        if (namesGC) require("internal/perf_hooks/gc").observeGC(registration);
       }
       if (registration) {
         if (isTypeMode) {
@@ -171,8 +211,7 @@ class PerformanceObserverForNodeTypes extends PerformanceObserver {
         }
       }
       if (nodeTypes.length > 0) {
-        const webTypes = requested.filter(type => !kNodeEntryTypes.has(type));
-        if (webTypes.length === 0) {
+        if (webTypes!.length === 0) {
           // observe({entryTypes}) replaces the whole observed set: a
           // previously-subscribed web type must stop firing when the new set
           // is node-only. The native impl rejects an empty entryTypes array,
@@ -187,7 +226,7 @@ class PerformanceObserverForNodeTypes extends PerformanceObserver {
         // A non-empty webTypes set alongside a node type is only possible in
         // entryTypes mode (observe({type}) requests exactly one type), so the
         // forwarded subscription is always an entryTypes one.
-        return super.observe({ ...options, entryTypes: webTypes });
+        return namesGC ? undefined : super.observe({ ...options, entryTypes: webTypes });
       }
     }
     return super.observe(options);
@@ -200,6 +239,7 @@ class PerformanceObserverForNodeTypes extends PerformanceObserver {
   }
 }
 Object.defineProperty(PerformanceObserverForNodeTypes, "name", {
+  __proto__: null,
   value: "PerformanceObserver",
   configurable: true,
 });
@@ -264,7 +304,111 @@ function processTimerifyComplete(name: string, start: number, args: unknown[], h
   }
 }
 
-const nodeTiming = createPerformanceNodeTiming();
+interface HistogramLayout {
+  lowest?: number | bigint;
+  highest?: number | bigint;
+  figures?: number;
+}
+
+// https://github.com/nodejs/node/blob/v26.12.1/lib/internal/histogram.js
+function validateHistogramOptions(lowest: number | bigint, highest: number | bigint, figures: number) {
+  if (typeof lowest !== "bigint") {
+    validateInteger(lowest, "options.lowest", 1, NumberMAX_SAFE_INTEGER);
+  } else if (lowest < 1n || lowest > kInt64Max) {
+    throw $ERR_OUT_OF_RANGE("options.lowest", `>= 1n && <= ${kInt64Max}n`, lowest);
+  }
+  if (typeof highest !== "bigint") {
+    validateInteger(highest, "options.highest", 1, NumberMAX_SAFE_INTEGER);
+  } else if (highest < 1n || highest > kInt64Max) {
+    throw $ERR_OUT_OF_RANGE("options.highest", `>= 1n && <= ${kInt64Max}n`, highest);
+  }
+  const minimumHighest = 2n * BigInt(lowest);
+  if (BigInt(highest) < minimumHighest) {
+    throw $ERR_OUT_OF_RANGE("options.highest", `>= 2 * options.lowest (${minimumHighest}n)`, highest);
+  }
+  validateInteger(figures, "options.figures", 1, 5);
+}
+
+function checkHistogramCreated<T>(histogram: T | null, lowest: number | bigint, figures: number): T {
+  if (histogram === null) {
+    throw $ERR_INVALID_ARG_VALUE("options.lowest", lowest, `is too large for ${figures} significant figures`);
+  }
+  return histogram;
+}
+
+function createHistogram(options: HistogramLayout & { halfLife?: number; threshold?: number } = kEmptyObject) {
+  validateObject(options, "options");
+  const { lowest = 1, highest = NumberMAX_SAFE_INTEGER, figures = 3, halfLife = 0, threshold = 0 } = options;
+  validateHistogramOptions(lowest, highest, figures);
+  validateNumber(halfLife, "options.halfLife");
+  if (halfLife < 0) throw $ERR_OUT_OF_RANGE("options.halfLife", ">= 0", halfLife);
+  validateNumber(threshold, "options.threshold");
+  if (threshold < 0) throw $ERR_OUT_OF_RANGE("options.threshold", ">= 0", threshold);
+  return checkHistogramCreated(createRecordable(lowest, highest, figures, halfLife, threshold), lowest, figures);
+}
+
+function createSlidingWindowHistogram(
+  options: HistogramLayout & { chunks: number; chunkDuration?: number; recordsPerChunk?: number },
+) {
+  validateObject(options, "options");
+  const { chunks, chunkDuration, recordsPerChunk, lowest = 1, highest = NumberMAX_SAFE_INTEGER, figures = 3 } = options;
+  validateInteger(chunks, "options.chunks", 1, 1024);
+  validateHistogramOptions(lowest, highest, figures);
+
+  const timeBased = chunkDuration !== undefined;
+  if (timeBased === (recordsPerChunk !== undefined)) {
+    throw $ERR_INVALID_ARG_VALUE(
+      "options",
+      options,
+      'must specify exactly one of "chunkDuration" or "recordsPerChunk"',
+    );
+  }
+
+  let rotateAt: bigint;
+  if (timeBased) {
+    // The duration in nanoseconds fits 64 bits.
+    validateInteger(chunkDuration, "options.chunkDuration", 1, 18_446_744_073_709);
+    rotateAt = BigInt(chunkDuration) * 1_000_000n;
+  } else {
+    validateInteger(recordsPerChunk, "options.recordsPerChunk", 1, NumberMAX_SAFE_INTEGER);
+    rotateAt = BigInt(recordsPerChunk!);
+  }
+  return checkHistogramCreated(
+    createSlidingWindow(lowest, highest, figures, chunks, timeBased, rotateAt),
+    lowest,
+    figures,
+  );
+}
+
+function importHistogram(data: Uint8Array) {
+  if (!isUint8Array(data)) throw $ERR_INVALID_ARG_TYPE("data", "Uint8Array", data);
+  const histogram = importRecordable(data);
+  if (histogram === null) throw $ERR_INVALID_ARG_VALUE("data", data, "is not a valid histogram export");
+  return histogram;
+}
+
+// https://github.com/nodejs/node/blob/v26.12.1/lib/internal/perf/event_loop_delay.js
+function monitorEventLoopDelay(
+  options: HistogramLayout & { samplePerIteration?: boolean; resolution?: number } = kEmptyObject,
+) {
+  validateObject(options, "options");
+
+  const { samplePerIteration = false, resolution = 10 } = options;
+  validateBoolean(samplePerIteration, "options.samplePerIteration");
+  validateInteger(resolution, "options.resolution", 1);
+
+  const { lowest = samplePerIteration ? 1 : 1000, highest = kInt64Max, figures = 3 } = options;
+  validateHistogramOptions(lowest, highest, figures);
+
+  return checkHistogramCreated(
+    createInterval(lowest, highest, figures, resolution, samplePerIteration),
+    lowest,
+    figures,
+  );
+}
+
+const nodeTiming = new PerformanceNodeTiming();
+const PerformancePrototypeToJSON = Performance.prototype.toJSON;
 
 // Node augments the real `performance` object (not a forwarding shim), so
 // timerify/eventLoopUtilization/nodeTiming go on Performance.prototype,
@@ -291,6 +435,15 @@ Object.defineProperties(Performance.prototype, {
     writable: true,
     value: eventLoopUtilization,
   },
+  toJSON: {
+    __proto__: null,
+    configurable: true,
+    enumerable: true,
+    writable: true,
+    value: function toJSON(this: Performance) {
+      return { nodeTiming, ...PerformancePrototypeToJSON.$call(this), eventLoopUtilization: eventLoopUtilization() };
+    },
+  },
 });
 
 export default {
@@ -305,40 +458,9 @@ export default {
   PerformanceObserverEntryList,
   PerformanceNodeTiming,
   eventLoopUtilization,
-  // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/perf/event_loop_delay.js#L81
-  monitorEventLoopDelay: function monitorEventLoopDelay(options: { resolution?: number } = kEmptyObject) {
-    validateObject(options, "options");
-
-    const { resolution = 10 } = options;
-    validateInteger(resolution, "options.resolution", 1);
-
-    return createInterval(resolution);
-  },
-  // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/histogram.js#L367
-  createHistogram: function createHistogram(
-    options: { lowest?: number | bigint; highest?: number | bigint; figures?: number } = kEmptyObject,
-  ) {
-    validateObject(options, "options");
-    const { lowest = 1, highest = NumberMAX_SAFE_INTEGER, figures = 3 } = options;
-    if (typeof lowest !== "bigint") {
-      validateInteger(lowest, "options.lowest", 1, NumberMAX_SAFE_INTEGER);
-    } else if (lowest < 1n || lowest > kInt64Max) {
-      throw $ERR_OUT_OF_RANGE("options.lowest", `>= 1n && <= ${kInt64Max}n`, lowest);
-    }
-    if (typeof highest !== "bigint") {
-      validateInteger(highest, "options.highest", 2 * Number(lowest), NumberMAX_SAFE_INTEGER);
-    } else if (highest < 2n * BigInt(lowest)) {
-      throw $ERR_INVALID_ARG_VALUE_RangeError("options.highest", highest);
-    } else if (highest > kInt64Max) {
-      throw $ERR_OUT_OF_RANGE("options.highest", `<= ${kInt64Max}n`, highest);
-    }
-    validateInteger(figures, "options.figures", 1, 5);
-
-    const histogram = createRecordable(lowest, highest, figures);
-    if (histogram === null) {
-      throw $ERR_INVALID_ARG_VALUE("options.lowest", lowest, `is too large for ${figures} significant figures`);
-    }
-    return histogram;
-  },
+  monitorEventLoopDelay,
+  createHistogram,
+  createSlidingWindowHistogram,
+  importHistogram,
   PerformanceResourceTiming,
 };

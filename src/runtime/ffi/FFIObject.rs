@@ -718,6 +718,9 @@ pub(crate) fn to_buffer<'a>(
 }
 
 pub(crate) fn getter(global_object: &JSGlobalObject, _: &JSObject) -> JSValue {
+    if crate::permission::refuses(crate::permission::Scope::Ffi, b"") {
+        return JSValue::UNDEFINED;
+    }
     to_js(global_object)
 }
 

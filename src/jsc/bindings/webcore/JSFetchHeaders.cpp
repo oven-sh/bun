@@ -659,6 +659,28 @@ FetchHeaders* JSFetchHeaders::toWrappedAsInit(JSC::JSValue value)
         object = asObject(prototype);
     }
 }
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionPreviewFetchHeaders, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* headers = dynamicDowncast<JSFetchHeaders>(callFrame->argument(0));
+    if (!headers)
+        return JSValue::encode(jsUndefined());
+    auto& map = headers->wrapped().internalHeaders();
+    JSObject* entries = constructEmptyObject(globalObject);
+    for (auto& header : map.commonHeaders()) {
+        auto& name = header.wasCapitalized ? WTF::httpHeaderNameDefaultCaseStringImpl(header.key) : WTF::httpHeaderNameStringImpl(header.key);
+        entries->putDirect(vm, Identifier::fromString(vm, name), jsString(vm, header.value));
+    }
+    for (auto& header : map.uncommonHeaders()) {
+        entries->putDirectMayBeIndex(globalObject, Identifier::fromString(vm, header.key), jsString(vm, header.value));
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    if (!map.getSetCookieHeaders().isEmpty())
+        entries->putDirect(vm, Identifier::fromString(vm, "set-cookie"_s), jsString(vm, map.get(HTTPHeaderName::SetCookie)));
+    return JSValue::encode(entries);
+}
 }
 
 extern "C" WebCore::FetchHeaders* WebCore__FetchHeaders__castAsInit(JSC::EncodedJSValue value)

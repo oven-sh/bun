@@ -10,6 +10,7 @@
 #include "GlobalEventScope.h"
 #include "EventLoopTask.h"
 #include "Performance.h"
+#include "WebLocks.h"
 #include "ZigGlobalObject.h"
 #include "ModuleGraph.h"
 #include <wtf/SetForScope.h>
@@ -235,6 +236,7 @@ void ScriptExecutionContext::stopActiveDOMObjects()
     if (m_activeDOMObjectsAreStopped)
         return;
     m_activeDOMObjectsAreStopped = true;
+    Bun::releaseWebLocksOfContext(m_identifier);
 
     forEachActiveDOMObject([](auto& activeDOMObject) {
         activeDOMObject.stop();

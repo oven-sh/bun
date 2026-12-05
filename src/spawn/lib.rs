@@ -44,6 +44,8 @@ pub use bun_spawn_sys::ffi;
 pub use bun_spawn_sys::RusageFields;
 #[cfg(unix)]
 pub use bun_spawn_sys::posix_spawn::posix_spawn::LARGEST_REAPED_CHILD;
+#[cfg(unix)]
+pub use bun_spawn_sys::posix_spawn::posix_spawn::wait4;
 pub use process::{
     Exited, PidT, Process, ProcessHandle, Rusage, SpawnOptions, SpawnResult, SpawnResultExt,
     Status, Stdio, spawn_process, spawn_process_z,

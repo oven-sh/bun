@@ -66,11 +66,16 @@ export const highwayStringsForTesting: (
     | "indexOfAny"
     | "lastIndexOfAny"
     | "indexOfUntidySlash"
-    | "indexOfUntidySlashOrNonAscii"
+    | "indexOfUntidyBackslash"
+    | "indexOfUntidyBackslashOrSlashOrColon"
     | "lastIndexOfSlash"
     | "lastIndexOfSlashOrDot"
+    | "lastIndexOfBackslash"
+    | "lastIndexOfSlashOrBackslash"
+    | "lastIndexOfSlashOrBackslashOrDot"
     | "commonPrefixLength"
     | "countSlashes"
+    | "countBackslashes"
     | "memmem"
     | "memrmem"
     | "memmem16"
@@ -104,6 +109,7 @@ export const internalSourceMap = {
   fromVLQ: $bindgen("InternalSourceMap.bind.ts", "fromVLQ") as (vlq: string) => Uint8Array,
   toVLQ: $bindgen("InternalSourceMap.bind.ts", "toVLQ"),
   find: $bindgen("InternalSourceMap.bind.ts", "find"),
+  parseMappings: $bindgen("InternalSourceMap.bind.ts", "parseMappings"),
 };
 
 const shellLex = $bindgen("shell_body.bind.ts", "shellLex");
@@ -622,25 +628,72 @@ export const exposedInternals = {
   "internal/streams/add-abort-signal": require("internal/streams/add-abort-signal"),
   "internal/util/debuglog": require("internal/util/debuglog"),
   "internal/async_context_frame": require("internal/async_context_frame"),
-  "internal/async_hooks": require("internal/async_hooks"),
+  get "internal/async_hooks"() {
+    const hooks = require("internal/async_hooks");
+    hooks.activate();
+    return hooks;
+  },
   "internal/webstreams/adapters": require("internal/webstreams_adapters"),
   "internal/dgram": require("internal/dgram"),
+  get "internal/deps/undici/undici"() {
+    return require("./thirdparty/undici");
+  },
+  get "internal/navigator"() {
+    return require("internal/navigator");
+  },
+  get "internal/priority_queue"() {
+    return require("internal/priority_queue");
+  },
+  get "internal/net"() {
+    const { Socket, _normalizeArgs } = require("node:net");
+    const symbols = [...Object.getOwnPropertySymbols(Socket.prototype), ...Object.getOwnPropertySymbols(new Socket())];
+    return {
+      ...Object.fromEntries(symbols.map(symbol => [symbol.description, symbol])),
+      ...require("internal/net/isIP"),
+      ...require("internal/net/loopback"),
+      normalizedArgsSymbol: Object.getOwnPropertySymbols(_normalizeArgs([]))[0],
+    };
+  },
   "internal/primordials": require("internal/primordials"),
   // Bun's real implementations, under the names node's tests import them by.
   "internal/validators": require("internal/validators"),
   "internal/util/inspect": require("internal/util/inspect"),
+  "internal/options": require("internal/options"),
   "internal/freelist": require("internal/freelist"),
   // Node's internal/fixed_queue module IS the FixedQueue class.
   "internal/fixed_queue": require("internal/fixed_queue").FixedQueue,
-  "internal/assert/myers_diff": require("internal/assert/myers_diff"),
-  // Bun's internal/errors only carries aggregateTwoErrors, and DNSException is in
-  // internal/dns; the ERR_* hierarchy is native, not a JS `codes` table.
-  "internal/errors": {
-    ...require("internal/errors"),
-    get DNSException() {
-      return require("internal/dns").DNSException;
-    },
+  "internal/assert/myers_diff": { myersDiff: require("internal/util/diff").myersDiff },
+  // The ERR_* hierarchy is native: `codes` has the ones that vendored tests make.
+  get "internal/errors"() {
+    const { SystemError, kIsNodeError } = require("internal/system_error");
+    const codes: Record<string, Function> = {
+      ERR_INVALID_ARG_TYPE: function (name, expected, actual) {
+        return $ERR_INVALID_ARG_TYPE(name, expected, actual);
+      },
+      ERR_IPC_CHANNEL_CLOSED: function () {
+        return $ERR_IPC_CHANNEL_CLOSED();
+      },
+      ERR_OUT_OF_RANGE: function (name, range, value) {
+        return $ERR_OUT_OF_RANGE(name, range, value);
+      },
+    };
+    return {
+      ...require("internal/errors"),
+      DNSException: require("internal/dns").DNSException,
+      AbortError: function (message, options) {
+        return $makeAbortError(message, options);
+      },
+      SystemError,
+      kIsNodeError,
+      codes,
+      E(code: string, prefix: string) {
+        codes[code] = SystemError.bind(undefined, code, prefix);
+      },
+    };
   },
+  "internal/encoding": { getEncodingFromLabel: $bindgen("TextDecoder.bind.ts", "getEncodingFromLabel") },
+  "internal/socket_list": require("internal/socket_list"),
+  "internal/util/colors": require("internal/util/colors"),
   // normalizeEncoding wraps the same Rust binding node:crypto and the
   // webstream adapters call; the rest are node's own JS helpers, ported
   // verbatim from lib/internal/util.js where Bun has no native equivalent.
@@ -648,21 +701,27 @@ export const exposedInternals = {
     normalizeEncoding: nodeNormalizeEncoding,
     // Bun always has crypto support compiled in.
     assertCrypto() {},
+    customInspectSymbol: Symbol.for("nodejs.util.inspect.custom"),
+    customPromisifyArgs: require("internal/shared").kCustomPromisifyArgsSymbol,
+    emitExperimentalWarning: require("internal/shared").emitExperimentalWarning,
     getCIDR,
     isError: nodeIsError,
+    sleep(msec: number) {
+      require("internal/validators").validateUint32(msec, "msec");
+      Bun.sleepSync(msec);
+    },
     assignFunctionName,
     kEnumerableProperty: Object.freeze({ __proto__: null, enumerable: true }),
     kEmptyObject: nodeKEmptyObject,
     WeakReference,
   },
-  // Bun's EventTarget/Event/CustomEvent are the native (global) ones; node
-  // keeps them in internal/event_target. kWeakHandler is Bun's real weak
-  // listener symbol from internal/shared. Bun has no NodeEventTarget.
-  "internal/event_target": {
-    Event: globalThis.Event,
-    CustomEvent: globalThis.CustomEvent,
-    EventTarget: globalThis.EventTarget,
-    kWeakHandler: require("internal/shared").kWeakHandler,
+  "internal/perf/observe": { hasObserver: require("internal/shared").hasObserver },
+  get "internal/event_target"() {
+    return require("internal/event_target");
+  },
+  get "internal/worker/js_transferable"() {
+    require("internal/worker/transfer_streams");
+    return require("internal/worker/js_transferable");
   },
   // ChildProcess is the real class exec()/spawn() instantiate, so vendored
   // tests can monkeypatch its prototype; getValidStdio is ported from node.
@@ -673,12 +732,52 @@ export const exposedInternals = {
       getValidStdio: nodeGetValidStdio,
     });
   },
+  get "internal/crypto/keys"() {
+    return { getCryptoKeyHandle: require("node:crypto").KeyObject.from };
+  },
+  "internal/crypto/util": { kHandle: require("internal/shared").kHandle },
+  get "internal/tls/common"() {
+    const { SecureContext, createSecureContext } = require("node:tls");
+    return {
+      SecureContext,
+      createSecureContext,
+      translatePeerCertificate: require("internal/tls").translatePeerCertificate,
+    };
+  },
+  get "internal/crypto/x509"() {
+    return {
+      X509Certificate: require("node:crypto").X509Certificate,
+      isX509Certificate: (process.binding("crypto/x509") as any).isX509Certificate,
+    };
+  },
+  get "internal/repl/highlight"() {
+    return require("internal/repl/highlight");
+  },
   "internal/fs/utils": {
     // Both are the REAL parsers the fs entry points use (FileSystemFlags::from_js
     // and args::Rm::from_js), not JS reimplementations -- vendored tests assert
     // the production behavior through these.
     stringToFlags: $bindgen("node_fs_binding.bind.ts", "stringToFlagsForTesting"),
     validateRmOptionsSync: $bindgen("node_fs_binding.bind.ts", "rmOptionsForTesting"),
+    BigIntStats: require("internal/fs/binding").BigIntStats,
+    get vfsState() {
+      return require("internal/vfs/util").vfsState;
+    },
+  },
+  get "internal/vfs/fd"() {
+    return require("internal/vfs/fd");
+  },
+  get "internal/vfs/file_handle"() {
+    return require("internal/vfs/file_handle");
+  },
+  get "internal/vfs/providers/memory"() {
+    return require("internal/vfs/providers/memory");
+  },
+  get "internal/vfs/router"() {
+    return require("internal/vfs/router");
+  },
+  get "internal/vfs/stats"() {
+    return require("internal/vfs/stats");
   },
   // internalBinding() is served by the registered "internal/test/binding"
   // module (src/js/internal/test/binding.ts), not from here.
@@ -690,20 +789,20 @@ export const exposedInternals = {
 // The stream's closed promise is settled from every terminal transition, so its
 // status is the state. A WritableStream mid-`erroring` still reports "writable":
 // erroring is not terminal, and nothing observable distinguishes the two here.
-export function getWebStreamState(stream: ReadableStream | WritableStream): {
-  state: string;
-  storedError: unknown;
-} {
+export function getWebStreamState(stream: ReadableStream | WritableStream) {
   const closed = $webStreamClosedPromise(stream);
-  switch (Bun.peek.status(closed)) {
-    case "fulfilled":
-      return { state: "closed", storedError: undefined };
-    case "rejected":
-      return { state: "errored", storedError: Bun.peek(closed) };
-    default:
-      return { state: $inheritsWritableStream(stream) ? "writable" : "readable", storedError: undefined };
-  }
+  const status = Bun.peek.status(closed);
+  const isWritable = $inheritsWritableStream(stream);
+  const [controller, holder] = webStreamParts(stream);
+  return {
+    state: status === "fulfilled" ? "closed" : status === "rejected" ? "errored" : isWritable ? "writable" : "readable",
+    storedError: status === "rejected" ? (Bun.peek(closed) as unknown) : undefined,
+    controller,
+    [isWritable ? "writer" : "reader"]: holder,
+  };
 }
+
+const webStreamParts = $newCppFunction("InternalForTesting.cpp", "jsFunction_webStreamParts", 1);
 
 export const arrayBufferViewHasBuffer = $newCppFunction(
   "InternalForTesting.cpp",
@@ -891,6 +990,13 @@ export const describeRejectedValuesWithoutScript: () => void = $newCppFunction(
   "InternalForTesting.cpp",
   "jsFunction_describeRejectedValuesWithoutScript",
   0,
+);
+
+/** What `node:perf_hooks` sets while it has an observer of `gc` entries: the function that native code calls for each collection. */
+export const setGCPerformanceEntryListener: (listener: unknown) => void = $newCppFunction(
+  "GCPerformanceEntries.cpp",
+  "jsFunctionSetGCPerformanceEntryListener",
+  1,
 );
 
 /** Where the compiler's table of built-ins and this realm disagree, one message each. Empty: they agree, or this Bun has no compiler. */

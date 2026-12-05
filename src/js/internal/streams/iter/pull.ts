@@ -6,7 +6,6 @@
 // Pull-through pipelines with transforms. Data flows on-demand from source
 // through transforms to consumer.
 
-const { validateAbortSignal } = require("internal/validators");
 const { isAnyArrayBuffer, isPromise, isUint8Array } = require("node:util/types");
 
 const {
@@ -15,30 +14,23 @@ const {
   fromSync,
   isSyncIterable,
   isAsyncIterable,
-  isPrimitiveChunk,
   isUint8ArrayBatch,
-  normalizeAsyncValue,
 } = require("internal/streams/iter/from");
 
 const {
-  isPullOptions,
-  isTransform,
+  abortSignal,
+  createBatchEntry,
   isTransformObject,
   parsePullArgs,
+  snapshotTransform,
   toUint8Array,
-  wrapError,
+  validateBatchEntry,
+  validateByteView,
+  yieldAbortable,
 } = require("internal/streams/iter/utils");
+const { converters } = require("internal/streams/iter/webidl");
 
-const {
-  drainableProtocol,
-  kSyncWriteAcceptedOnFalse,
-  kValidatedSource,
-  kValidatedTransform,
-  toAsyncStreamable,
-  toStreamable,
-} = require("internal/streams/iter/types");
-// A symbol that a pattern takes out of `require(..)` is a plain `symbol` for the type checker: `x[key as Keys["key"]]` says which.
-type Keys = typeof import("internal/streams/iter/types").default;
+const { kValidatedTransform } = require("internal/streams/iter/types");
 
 // =============================================================================
 // Type Guards and Helpers
@@ -56,15 +48,10 @@ function hasMethod(value, name) {
  * Parse pipeTo/pipeToSync arguments: [...transforms, writer, options?]
  * @param {Array} args
  * @param {string} requiredMethod - 'write' for pipeTo, 'writeSync' for pipeToSync
- * @returns {{ transforms: Array, writer: object, options: object }}
+ * @returns {{ transforms: Array, writer: object, options: unknown }}
  */
 type Writer = import("internal/streams/iter/types").Writer;
 type Batch = Uint8Array[];
-type StatefulSyncTransform = (source: Iterable<Batch | null>) => Iterable<unknown>;
-type StatefulAsyncTransform = (
-  source: AsyncIterable<Batch | null>,
-  options: { __proto__?: null; signal: AbortSignal },
-) => AsyncIterable<unknown>;
 
 interface PipeToOptions {
   signal?: AbortSignal;
@@ -82,8 +69,8 @@ function parsePipeToArgs(args: unknown[], requiredMethod: string) {
 
   // Check if last arg is options
   const last = args[args.length - 1];
-  if (isPullOptions(last) && !hasMethod(last, requiredMethod)) {
-    options = last as PipeToOptions;
+  if (snapshotTransform(last) === undefined && !hasMethod(last, requiredMethod)) {
+    options = last as PipeToOptions | undefined;
     writerIndex = args.length - 2;
   }
 
@@ -98,9 +85,11 @@ function parsePipeToArgs(args: unknown[], requiredMethod: string) {
 
   const transforms = args.slice(0, writerIndex);
   for (let i = 0; i < transforms.length; i++) {
-    if (!isTransform(transforms[i])) {
+    const transform = snapshotTransform(transforms[i]);
+    if (transform === undefined) {
       throw $ERR_INVALID_ARG_TYPE(`transforms[${i}]`, ["Function", "Object with transform()"], transforms[i]);
     }
+    transforms[i] = transform;
   }
 
   return {
@@ -109,23 +98,6 @@ function parsePipeToArgs(args: unknown[], requiredMethod: string) {
     writer,
     options,
   };
-}
-
-function canUseSyncIterablePipeToFastPath(source, transforms, signal) {
-  if (
-    signal !== undefined ||
-    transforms.length !== 0 ||
-    isPrimitiveChunk(source) ||
-    Array.isArray(source) ||
-    source?.[kValidatedSource] ||
-    !isSyncIterable(source) ||
-    isAsyncIterable(source)
-  ) {
-    return false;
-  }
-
-  // Preserve from()'s top-level protocol precedence for custom iterables.
-  return typeof source[toAsyncStreamable] !== "function" && typeof source[toStreamable] !== "function";
 }
 
 // =============================================================================
@@ -264,7 +236,32 @@ function* processTransformResultSync(result) {
  * @param {Array<Uint8Array[]>} target
  * @param {*} result
  */
-function appendTransformResultSync(target: Batch[], result) {
+function appendTransformResultSync(target, result) {
+  if (result === null) {
+    return;
+  }
+  if (isUint8ArrayBatch(result)) {
+    if (result.length > 0) {
+      target.push(result);
+    }
+    return;
+  }
+  if (isUint8Array(result)) {
+    target.push([result]);
+    return;
+  }
+  if (typeof result === "string") {
+    target.push([toUint8Array(result)]);
+    return;
+  }
+  if (isAnyArrayBuffer(result)) {
+    target.push([new Uint8Array(result)]);
+    return;
+  }
+  if (ArrayBuffer.isView(result)) {
+    target.push([arrayBufferViewToUint8Array(result)]);
+    return;
+  }
   for (const batch of processTransformResultSync(result)) {
     target.push(batch);
   }
@@ -357,12 +354,51 @@ async function* processTransformResultAsync(result): AsyncGenerator<Batch, void,
  * Append normalized transform result batches to an array (async).
  * @param {Array<Uint8Array[]>} target
  * @param {*} result
- * @returns {Promise<void>}
+ * @returns {Promise<void>|undefined}
  */
-async function appendTransformResultAsync(target: Batch[], result) {
+function appendTransformResultAsync(target, result) {
+  if (result === null) {
+    return;
+  }
+  if (isUint8ArrayBatch(result)) {
+    if (result.length > 0) {
+      target.push(result);
+    }
+    return;
+  }
+  if (isUint8Array(result)) {
+    target.push([result]);
+    return;
+  }
+  if (typeof result === "string") {
+    target.push([toUint8Array(result)]);
+    return;
+  }
+  if (isAnyArrayBuffer(result)) {
+    target.push([new Uint8Array(result)]);
+    return;
+  }
+  if (ArrayBuffer.isView(result)) {
+    target.push([arrayBufferViewToUint8Array(result)]);
+    return;
+  }
+  return appendTransformResultAsyncSlow(target, result);
+}
+
+async function appendTransformResultAsyncSlow(target, result) {
   for await (const batch of processTransformResultAsync(result)) {
     target.push(batch);
   }
+}
+
+function normalizeTransformResultFast(result) {
+  if (isUint8ArrayBatch(result)) {
+    return result.length === 0 ? null : result;
+  }
+  if (isUint8Array(result)) return [result];
+  if (typeof result === "string") return [toUint8Array(result)];
+  if (isAnyArrayBuffer(result)) return [new Uint8Array(result)];
+  if (ArrayBuffer.isView(result)) return [arrayBufferViewToUint8Array(result)];
 }
 
 // =============================================================================
@@ -386,7 +422,17 @@ function* applyFusedStatelessSyncTransforms(source, run: StatelessTransform[]) {
         current = null;
         break;
       }
-      current = result;
+      if (i === run.length - 1) {
+        current = result;
+        continue;
+      }
+      current = normalizeTransformResultFast(result);
+      if (current === undefined) {
+        const normalized = [];
+        appendTransformResultSync(normalized, result);
+        current = normalized.length === 0 ? null : normalized[0];
+      }
+      if (current === null) break;
     }
     if (current === null) continue;
     // Inline normalization with Uint8Array[] batch as the fast path,
@@ -430,9 +476,10 @@ function* withFlushSync(source) {
   yield null;
 }
 
-function* applyStatefulSyncTransform(source, transform: StatefulSyncTransform) {
-  const output = transform(withFlushSync(source));
+function* applyStatefulSyncTransform(source, transform, receiver) {
+  const output = transform.$call(receiver, withFlushSync(source));
   for (const item of output) {
+    if (item === null) continue;
     const batch: Uint8Array[] = [];
     for (const chunk of flattenTransformYieldSync(item)) {
       batch.push(chunk);
@@ -461,7 +508,7 @@ function* createSyncPipeline(source, transforms) {
         current = applyFusedStatelessSyncTransforms(current, statelessRun);
         statelessRun = [];
       }
-      current = applyStatefulSyncTransform(current, transform.transform);
+      current = applyStatefulSyncTransform(current, transform.transform, transform.receiver);
     } else {
       statelessRun.push(transform);
     }
@@ -494,21 +541,24 @@ async function* applyFusedStatelessAsyncTransforms(source, run: StatelessTransfo
   for await (const chunks of source) {
     let current = chunks;
     for (let i = 0; i < run.length; i++) {
-      const result = run[i](current, { __proto__: null, signal });
+      let result = run[i](current, { __proto__: null, signal });
+      if (isPromise(result)) result = await result;
       if (result === null) {
         current = null;
         break;
       }
-      if (isPromise(result)) {
-        const resolved = await result;
-        if (resolved === null) {
-          current = null;
-          break;
-        }
-        current = resolved;
-      } else {
+      if (i === run.length - 1) {
         current = result;
+        continue;
       }
+      current = normalizeTransformResultFast(result);
+      if (current === undefined) {
+        const normalized = [];
+        const pendingResult = appendTransformResultAsync(normalized, result);
+        if (pendingResult !== undefined) await pendingResult;
+        current = normalized.length === 0 ? null : normalized[0];
+      }
+      if (current === null) break;
     }
     if (current === null) continue;
     // Normalize the final output
@@ -532,9 +582,15 @@ async function* applyFusedStatelessAsyncTransforms(source, run: StatelessTransfo
   for (let i = 0; i < run.length; i++) {
     const next = [];
     for (let j = 0; j < pending.length; j++) {
-      await appendTransformResultAsync(next, run[i](pending[j], { __proto__: null, signal }));
+      const pendingResult = appendTransformResultAsync(next, run[i](pending[j], { __proto__: null, signal }));
+      if (pendingResult !== undefined) {
+        await pendingResult;
+      }
     }
-    await appendTransformResultAsync(next, run[i](null, { __proto__: null, signal }));
+    const flushResult = appendTransformResultAsync(next, run[i](null, { __proto__: null, signal }));
+    if (flushResult !== undefined) {
+      await flushResult;
+    }
     pending = next;
   }
   for (let i = 0; i < pending.length; i++) {
@@ -551,13 +607,10 @@ async function* withFlushAsync(source) {
   yield null;
 }
 
-async function* applyStatefulAsyncTransform(
-  source,
-  transform: StatefulAsyncTransform,
-  options: { __proto__?: null; signal: AbortSignal },
-) {
-  const output = transform(withFlushAsync(source), options);
+async function* applyStatefulAsyncTransform(source, transform, receiver, options) {
+  const output = transform.$call(receiver, withFlushAsync(source), options);
   for await (const item of output) {
+    if (item === null) continue;
     // Fast path: item is already a Uint8Array[] batch (e.g. compression transforms)
     if (isUint8ArrayBatch(item)) {
       if (item.length > 0) {
@@ -587,12 +640,8 @@ async function* applyStatefulAsyncTransform(
  * skips isUint8ArrayBatch validation (transform guarantees valid output).
  * @yields {Uint8Array[]}
  */
-async function* applyValidatedStatefulAsyncTransform(
-  source,
-  transform: StatefulAsyncTransform,
-  options: { __proto__?: null; signal: AbortSignal },
-) {
-  const output = transform(source, options) as AsyncIterable<Batch>;
+async function* applyValidatedStatefulAsyncTransform(source, transform, receiver, options) {
+  const output = transform.$call(receiver, source, options);
   for await (const batch of output) {
     if (batch.length > 0) {
       yield batch;
@@ -612,16 +661,13 @@ async function* createAsyncPipeline(source, transforms, signal: AbortSignal | un
   // Check for abort
   signal?.throwIfAborted();
 
-  const normalized = source;
-
   // Fast path: no transforms, just yield normalized source directly
   if (transforms.length === 0) {
-    for await (const batch of normalized) {
-      signal?.throwIfAborted();
-      yield batch;
-    }
+    yield* yieldAbortable(source, signal);
     return;
   }
+
+  const normalized = yieldAbortable(source, signal);
 
   // Create internal controller for transform cancellation.
   // Note: if signal was already aborted, we threw above - no need to check here.
@@ -629,7 +675,7 @@ async function* createAsyncPipeline(source, transforms, signal: AbortSignal | un
   let abortHandler: (() => void) | undefined;
   if (signal) {
     abortHandler = () => {
-      controller.abort(signal.reason ?? $makeAbortError());
+      abortSignal(controller.signal, signal.reason);
     };
     signal.addEventListener("abort", abortHandler, {
       __proto__: null,
@@ -637,55 +683,59 @@ async function* createAsyncPipeline(source, transforms, signal: AbortSignal | un
     });
   }
 
-  // Apply transforms - fuse consecutive stateless transforms into a single
-  // generator layer to avoid unnecessary async generator ticks.
-  //
-  // INVARIANT: Each transform invocation MUST receive its own fresh options
-  // object ({ __proto__: null, signal }). Transforms may mutate the options
-  // object, so sharing a single object across invocations would allow one
-  // transform to corrupt the options seen by another. The signal is shared
-  // across calls (mutations to it are acceptable), but the containing options
-  // object must be unique per call. This is enforced inside
-  // applyFusedStatelessAsyncTransforms and applyStatefulAsyncTransform, which
-  // accept the signal directly and create the options object per invocation.
-  // DO NOT pass a pre-built options object.
-  let current = normalized;
-  const transformSignal = controller.signal;
-  let statelessRun: StatelessTransform[] = [];
-
-  for (let i = 0; i < transforms.length; i++) {
-    const transform = transforms[i];
-    if (isTransformObject(transform)) {
-      // Flush any accumulated stateless run before the stateful transform
-      if (statelessRun.length > 0) {
-        current = applyFusedStatelessAsyncTransforms(current, statelessRun, transformSignal);
-        statelessRun = [];
-      }
-      const opts = { __proto__: null, signal: transformSignal };
-      if (transform[kValidatedTransform]) {
-        current = applyValidatedStatefulAsyncTransform(current, transform.transform, opts);
-      } else {
-        current = applyStatefulAsyncTransform(current, transform.transform, opts);
-      }
-    } else {
-      statelessRun.push(transform);
-    }
-  }
-  // Flush remaining stateless run
-  if (statelessRun.length > 0) {
-    current = applyFusedStatelessAsyncTransforms(current, statelessRun, transformSignal);
-  }
-
   let completed = false;
   try {
+    // Apply transforms - fuse consecutive stateless transforms into a single
+    // generator layer to avoid unnecessary async generator ticks.
+    //
+    // INVARIANT: Each transform invocation MUST receive its own fresh options
+    // object ({ __proto__: null, signal }). Transforms may mutate the options
+    // object, so sharing a single object across invocations would allow one
+    // transform to corrupt the options seen by another. The signal is shared
+    // across calls (mutations to it are acceptable), but the containing options
+    // object must be unique per call. This is enforced inside
+    // applyFusedStatelessAsyncTransforms and applyStatefulAsyncTransform, which
+    // accept the signal directly and create the options object per invocation.
+    // DO NOT pass a pre-built options object.
+    let current = normalized;
+    const transformSignal = controller.signal;
+    let statelessRun: StatelessTransform[] = [];
+
+    for (let i = 0; i < transforms.length; i++) {
+      const transform = transforms[i];
+      if (isTransformObject(transform)) {
+        // Flush any accumulated stateless run before the stateful transform
+        if (statelessRun.length > 0) {
+          current = applyFusedStatelessAsyncTransforms(current, statelessRun, transformSignal);
+          statelessRun = [];
+        }
+        const opts = { __proto__: null, signal: transformSignal };
+        if (transform[kValidatedTransform]) {
+          current = applyValidatedStatefulAsyncTransform(current, transform.transform, transform.receiver, opts);
+        } else {
+          current = applyStatefulAsyncTransform(current, transform.transform, transform.receiver, opts);
+        }
+      } else {
+        statelessRun.push(transform);
+      }
+    }
+    // Flush remaining stateless run
+    if (statelessRun.length > 0) {
+      current = applyFusedStatelessAsyncTransforms(current, statelessRun, transformSignal);
+    }
+
     for await (const batch of current) {
       controller.signal.throwIfAborted();
       yield batch;
     }
+    // A transform can abort while completing without producing a final batch,
+    // for example when an async flush resolves to null. In that case the loop
+    // body has no opportunity to observe the abort.
+    controller.signal.throwIfAborted();
     completed = true;
   } catch (error) {
     if (!controller.signal.aborted) {
-      controller.abort(wrapError(error));
+      abortSignal(controller.signal, error);
     }
     throw error;
   } finally {
@@ -712,15 +762,18 @@ async function* createAsyncPipeline(source, transforms, signal: AbortSignal | un
  * @returns {Iterable<Uint8Array[]>}
  */
 function pullSync(source, ...transforms) {
+  const normalized = fromSync(source);
   for (let i = 0; i < transforms.length; i++) {
-    if (!isTransform(transforms[i])) {
+    const transform = snapshotTransform(transforms[i]);
+    if (transform === undefined) {
       throw $ERR_INVALID_ARG_TYPE(`transforms[${i}]`, ["Function", "Object with transform()"], transforms[i]);
     }
+    transforms[i] = transform;
   }
   return {
     __proto__: null,
     *[Symbol.iterator]() {
-      yield* createSyncPipeline(fromSync(source), transforms);
+      yield* createSyncPipeline(normalized, transforms);
     },
   };
 }
@@ -733,26 +786,173 @@ function pullSync(source, ...transforms) {
  * @returns {AsyncIterable<Uint8Array[]>}
  */
 function pull(source, ...args) {
-  const { transforms, options } = parsePullArgs(args);
-  const signal = options?.signal;
-  if (signal !== undefined) {
-    validateAbortSignal(signal, "options.signal");
-    // Eagerly check abort at call time per spec
-    if (signal.aborted) {
-      return {
-        __proto__: null,
-        // eslint-disable-next-line require-yield
-        async *[Symbol.asyncIterator]() {
-          throw signal.reason;
-        },
-      };
+  const parsed = parsePullArgs(args);
+  const { transforms } = parsed;
+  const options = converters.PullOptions(parsed.options, {
+    __proto__: null,
+    context: "options",
+  });
+  const { signal } = options;
+  const normalized = from(source);
+
+  return {
+    __proto__: null,
+    [Symbol.asyncIterator]() {
+      if (signal === undefined) {
+        const controller = new AbortController();
+        async function* pipeline() {
+          yield* createAsyncPipeline(normalized, transforms, controller.signal);
+        }
+        const iterator = pipeline();
+        return {
+          __proto__: null,
+          next(value) {
+            return iterator.next(value);
+          },
+          return(value) {
+            controller.abort(new DOMException("Aborted", "AbortError"));
+            return iterator.return(value);
+          },
+          throw(error) {
+            abortSignal(controller.signal, error);
+            return iterator.throw(error);
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+      }
+      return createAbortablePullIterator(normalized, transforms, signal);
+    },
+  };
+}
+
+// Once `signal` aborts the pipeline, the pull that observed it rejects and
+// so does every later pull, with the abort reason. That includes the case of
+// an already-aborted signal, where the pipeline is never started. A plain
+// async generator would instead complete after throwing, so later pulls
+// would report a clean end of the stream.
+function createAbortablePullIterator(source, transforms, signal) {
+  let aborted = signal.aborted;
+  let controller;
+  let iterator;
+  if (!aborted) {
+    controller = new AbortController();
+    const iteratorSignal = AbortSignal.any([signal, controller.signal]);
+    async function* pipeline() {
+      yield* createAsyncPipeline(source, transforms, iteratorSignal);
     }
+    iterator = pipeline();
+  }
+
+  function onRejected(error) {
+    if (signal.aborted) aborted = true;
+    throw error;
   }
 
   return {
     __proto__: null,
-    async *[Symbol.asyncIterator]() {
-      yield* createAsyncPipeline(from(source), transforms, signal);
+    next(value) {
+      if (aborted) return Promise.$reject(signal.reason);
+      return iterator.next(value).$then(undefined, onRejected);
+    },
+    return(value) {
+      if (aborted) {
+        return Promise.$resolve({ __proto__: null, done: true, value });
+      }
+      controller.abort(new DOMException("Aborted", "AbortError"));
+      return iterator.return(value);
+    },
+    throw(error) {
+      if (aborted) return Promise.$reject(error);
+      abortSignal(controller.signal, error);
+      return iterator.throw(error).$then(undefined, onRejected);
+    },
+    [Symbol.asyncIterator]() {
+      return this;
+    },
+  };
+}
+
+// Keep ownership of a bonded consumer outside the transform pipeline so it can
+// be detached even when the pipeline never starts or terminates early.
+function pullWithConsumerCleanup(source, transforms, signal) {
+  const sourceIterator = source[Symbol.asyncIterator]();
+  const pipelineSource = {
+    __proto__: null,
+    [Symbol.asyncIterator]() {
+      return sourceIterator;
+    },
+  };
+  let sourceClosed = false;
+  let abortHandler;
+
+  function closeSource(method, value?) {
+    if (sourceClosed) return;
+    sourceClosed = true;
+    if (abortHandler !== undefined) {
+      signal.removeEventListener("abort", abortHandler);
+    }
+    const close = sourceIterator[method] ?? sourceIterator.return;
+    if (typeof close === "function") {
+      const result = close.$call(sourceIterator, value);
+      const cleanup = Promise.$resolve(result).$then(undefined, undefined);
+      $pokePromiseAsHandled(cleanup);
+    }
+  }
+
+  if (signal?.aborted) {
+    closeSource("throw", signal.reason);
+    return {
+      __proto__: null,
+      // eslint-disable-next-line require-yield
+      async *[Symbol.asyncIterator]() {
+        throw signal.reason;
+      },
+    };
+  }
+
+  const pipeline =
+    signal === undefined
+      ? pull(pipelineSource, ...transforms)
+      : pull(pipelineSource, ...transforms, { __proto__: null, signal });
+
+  if (signal !== undefined) {
+    abortHandler = () => closeSource("throw", signal.reason);
+    signal.addEventListener("abort", abortHandler, { __proto__: null, once: true });
+    if (signal.aborted) abortHandler();
+  }
+
+  return {
+    __proto__: null,
+    [Symbol.asyncIterator]() {
+      const iterator = pipeline[Symbol.asyncIterator]();
+      return {
+        __proto__: null,
+        next(value) {
+          return iterator.next(value).$then(
+            result => {
+              if (result.done) closeSource("return");
+              return result;
+            },
+            error => {
+              closeSource("throw", error);
+              throw error;
+            },
+          );
+        },
+        return(value) {
+          closeSource("return", value);
+          return iterator.return(value);
+        },
+        throw(error) {
+          closeSource("throw", error);
+          return iterator.throw(error);
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
     },
   };
 }
@@ -768,11 +968,17 @@ function pull(source, ...args) {
  * @returns {number} Total bytes written
  */
 function pipeToSync(source, ...args) {
-  const { transforms, writer, options } = parsePipeToArgs(args, "writeSync");
+  const parsed = parsePipeToArgs(args, "writeSync");
+  const { transforms, writer } = parsed;
+  const options = converters.PipeToSyncOptions(parsed.options, {
+    __proto__: null,
+    context: "options",
+  });
+  const hasWritevSync = typeof writer.writevSync === "function";
+  const endSync = writer.endSync;
 
-  // Handle transform-writer
-  if (isTransformObject(writer)) {
-    transforms.push(writer);
+  if (!options.preventClose && typeof endSync !== "function") {
+    throw $ERR_INVALID_ARG_TYPE("writer.endSync", ["Function"], endSync);
   }
 
   // Normalize source and create pipeline
@@ -780,39 +986,67 @@ function pipeToSync(source, ...args) {
   const pipeline = transforms.length > 0 ? createSyncPipeline(normalized, transforms) : normalized;
 
   let totalBytes = 0;
-  const hasWritevSync = typeof writer.writevSync === "function";
-  const hasEndSync = typeof writer.endSync === "function";
+  let closedSync = true;
 
   try {
     for (const batch of pipeline) {
-      let batchLength;
-      if (hasWritevSync && (batchLength = batch.length) > 1) {
-        writer.writevSync!(batch);
-        for (let i = 0; i < batchLength; i++) {
-          totalBytes += batch[i].byteLength;
+      const entry = createBatchEntry(batch);
+      if (hasWritevSync && batch.length > 1) {
+        const accepted = writer.writevSync!(validateBatchEntry(entry));
+        validateBatchEntry(entry);
+        if (accepted === false) {
+          throw $ERR_OUT_OF_RANGE("write", "within byte budget", "budget exhausted");
         }
+        totalBytes += entry.byteLength;
       } else {
-        for (let i = 0; i < (batchLength ??= batch.length); i++) {
-          const chunk = batch[i];
-          writer.writeSync!(chunk);
-          totalBytes += chunk.byteLength;
+        for (let i = 0; i < entry.views.length; i++) {
+          const view = entry.views[i];
+          const chunk = validateByteView(view);
+          const accepted = writer.writeSync!(chunk);
+          validateByteView(view);
+          if (accepted === false) {
+            throw $ERR_OUT_OF_RANGE("write", "within byte budget", "budget exhausted");
+          }
+          totalBytes += view.byteLength;
         }
       }
     }
 
-    if (!options?.preventClose) {
-      if (!hasEndSync || writer.endSync!() < 0) {
-        writer.end?.();
-      }
+    if (!options.preventClose) {
+      closedSync = endSync!.$call(writer) >= 0;
     }
   } catch (error) {
-    if (!options?.preventFail) {
-      writer.fail?.(wrapError(error));
+    if (!options.preventFail) {
+      failWriterQuietly(writer, error);
+    }
+    throw error;
+  }
+
+  // endSync() returning -1 only means that the writer cannot close
+  // synchronously; every chunk was accepted. pipeToSync() never falls back to
+  // the async end(), so report it. By default the writer is left as it is so
+  // that the caller can still close it (e.g. with `await writer.end!()`);
+  // `failOnIncompleteClose` fails it instead, for callers that cannot.
+  if (!closedSync) {
+    const error = $ERR_INVALID_STATE("Writer could not be closed synchronously");
+    if (options.failOnIncompleteClose && !options.preventFail) {
+      failWriterQuietly(writer, error);
     }
     throw error;
   }
 
   return totalBytes;
+}
+
+// Call writer.fail!(error) on a best-effort basis. The error that made the
+// pipe fail is what the caller must see; an exception from fail() itself
+// must not replace it.
+function failWriterQuietly(writer, error) {
+  try {
+    writer.fail?.(error);
+  } catch {
+    // Ignored, see above.
+  }
 }
 
 /**
@@ -822,63 +1056,55 @@ function pipeToSync(source, ...args) {
  * @returns {Promise<number>} Total bytes written
  */
 async function pipeTo(source, ...args) {
-  const { transforms, writer, options } = parsePipeToArgs(args, "write");
-  if (options?.signal !== undefined) {
-    validateAbortSignal(options.signal, "options.signal");
+  const parsed = parsePipeToArgs(args, "write");
+  const { transforms, writer } = parsed;
+  const options = converters.PipeToOptions(parsed.options, {
+    __proto__: null,
+    context: "options",
+  });
+  const { signal } = options;
+
+  function failWriter(error) {
+    if (!options.preventFail) {
+      failWriterQuietly(writer, error);
+    }
   }
 
-  // Handle transform-writer
-  if (isTransformObject(writer)) {
-    transforms.push(writer);
+  try {
+    signal?.throwIfAborted();
+  } catch (error) {
+    failWriter(error);
+    throw error;
   }
-
-  const signal = options?.signal;
-
-  // Check for abort
-  signal?.throwIfAborted();
 
   const hasWriteSync = typeof writer.writeSync === "function";
-  const useSyncIterableFastPath = hasWriteSync && canUseSyncIterablePipeToFastPath(source, transforms, signal);
-  const normalized = useSyncIterableFastPath ? undefined : from(source);
+  const normalized = from(source);
 
   let totalBytes = 0;
   const hasWritev = typeof writer.writev === "function";
   const hasWritevSync = typeof writer.writevSync === "function";
   const hasEndSync = typeof writer.endSync === "function";
-  const syncFalseCanBeAccepted = writer[kSyncWriteAcceptedOnFalse] === true;
-
-  function syncFalseWasAccepted() {
-    return syncFalseCanBeAccepted && writer.desiredSize === 0;
-  }
-
-  function waitForSyncBackpressure() {
-    const ondrain = writer[drainableProtocol as Keys["drainableProtocol"]];
-    return ondrain?.$call(writer);
-  }
-
-  async function writeBatchAfterAcceptedBackpressure(batch, startIndex) {
-    await waitForSyncBackpressure();
-    await writeBatchAsyncFallback(batch, startIndex);
-  }
 
   // Async fallback for writeBatch when sync write fails partway through.
   // Continues writing from batch[startIndex] using async write().
-  async function writeBatchAsyncFallback(batch, startIndex) {
-    for (let i = startIndex; i < batch.length; i++) {
-      const chunk = batch[i];
-      if (hasWriteSync && writer.writeSync!(chunk)) {
-        // Sync retry succeeded
-      } else if (syncFalseWasAccepted()) {
-        totalBytes += chunk.byteLength;
-        await waitForSyncBackpressure();
-        continue;
-      } else {
-        const result = writer.write(chunk, signal ? { __proto__: null, signal } : undefined);
-        if (result !== undefined) {
-          await result;
+  async function writeBatchAsyncFallback(entry, startIndex) {
+    for (let i = startIndex; i < entry.views.length; i++) {
+      const view = entry.views[i];
+      if (hasWriteSync) {
+        const chunk = validateByteView(view);
+        if (writer.writeSync!(chunk)) {
+          validateByteView(view);
+          totalBytes += view.byteLength;
+          continue;
         }
+        validateByteView(view);
       }
-      totalBytes += chunk.byteLength;
+      const result = writer.write(validateByteView(view), signal ? { __proto__: null, signal } : undefined);
+      if (result !== undefined) {
+        await result;
+      }
+      validateByteView(view);
+      totalBytes += view.byteLength;
     }
   }
 
@@ -886,71 +1112,44 @@ async function pipeTo(source, ...args) {
   // Returns undefined on sync success, or a Promise when async fallback
   // is required. Callers must check: const p = writeBatch(b); if (p) await p;
   function writeBatch(batch) {
-    let batchLength;
-    if (hasWritev && (batchLength = batch.length) > 1) {
-      if (!hasWritevSync || !writer.writevSync!(batch)) {
-        if (hasWritevSync && syncFalseWasAccepted()) {
-          for (let i = 0; i < batchLength; i++) {
-            totalBytes += batch[i].byteLength;
-          }
-          return waitForSyncBackpressure();
-        }
+    const entry = createBatchEntry(batch);
+    if (hasWritev && batch.length > 1) {
+      if (!hasWritevSync || !writer.writevSync!(validateBatchEntry(entry))) {
+        validateBatchEntry(entry);
         const opts = signal ? { __proto__: null, signal } : undefined;
-        return writer.writev!(batch, opts).then(() => {
-          for (let i = 0; i < batch.length; i++) {
-            totalBytes += batch[i].byteLength;
-          }
+        const writevResult = writer.writev!(validateBatchEntry(entry), opts);
+        if (writevResult === undefined) {
+          validateBatchEntry(entry);
+          totalBytes += entry.byteLength;
+          return;
+        }
+        return Promise.$resolve(writevResult).$then(() => {
+          validateBatchEntry(entry);
+          totalBytes += entry.byteLength;
         });
       }
-      for (let i = 0; i < batch.length; i++) {
-        totalBytes += batch[i].byteLength;
-      }
+      validateBatchEntry(entry);
+      totalBytes += entry.byteLength;
       return;
     }
-    for (let i = 0; i < batch.length; i++) {
-      const chunk = batch[i];
+    for (let i = 0; i < entry.views.length; i++) {
+      const view = entry.views[i];
+      const chunk = validateByteView(view);
       if (!hasWriteSync || !writer.writeSync!(chunk)) {
-        if (hasWriteSync && syncFalseWasAccepted()) {
-          totalBytes += chunk.byteLength;
-          return writeBatchAfterAcceptedBackpressure(batch, i + 1);
-        }
+        if (hasWriteSync) validateByteView(view);
         // Sync path failed at index i - fall back to async for the rest.
-        // Count bytes for chunks already written synchronously (0..i-1).
-        return writeBatchAsyncFallback(batch, i);
+        return writeBatchAsyncFallback(entry, i);
       }
-      totalBytes += chunk.byteLength;
+      validateByteView(view);
+      totalBytes += view.byteLength;
     }
   }
 
   try {
-    if (useSyncIterableFastPath) {
-      // Avoid from()'s async sync-iterable batching path. This keeps writes
-      // incremental for synchronous sources while preserving async
-      // normalization for non-primitive yielded values.
-      for (const value of source) {
-        if (isUint8ArrayBatch(value)) {
-          if (value.length > 0) {
-            const p = writeBatch(value);
-            if (p) await p;
-          }
-          continue;
-        }
-        if (isUint8Array(value)) {
-          const p = writeBatch([value]);
-          if (p) await p;
-          continue;
-        }
-
-        const batch = await Array.fromAsync(normalizeAsyncValue(value));
-        if (batch.length > 0) {
-          const p = writeBatch(batch);
-          if (p) await p;
-        }
-      }
-    } else if (transforms.length === 0) {
+    if (transforms.length === 0) {
       // Fast path: no transforms - iterate normalized source directly
       if (signal) {
-        for await (const batch of normalized!) {
+        for await (const batch of yieldAbortable(normalized, signal)) {
           signal.throwIfAborted();
           const p = writeBatch(batch);
           if (p) await p;
@@ -978,15 +1177,13 @@ async function pipeTo(source, ...args) {
       }
     }
 
-    if (!options?.preventClose) {
+    if (!options.preventClose) {
       if (!hasEndSync || writer.endSync!() < 0) {
         await writer.end?.(signal ? { __proto__: null, signal } : undefined);
       }
     }
   } catch (error) {
-    if (!options?.preventFail) {
-      writer.fail?.(wrapError(error));
-    }
+    failWriter(error);
     throw error;
   }
 
@@ -998,4 +1195,5 @@ export default {
   pipeToSync,
   pull,
   pullSync,
+  pullWithConsumerCleanup,
 };

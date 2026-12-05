@@ -1,6 +1,7 @@
 use bun_jsc::bindgen::{JsScope, JsWrapper};
-use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSValue, JsCell, JsThread, ScriptTimer, WrapperGuard};
+use bun_jsc::event_loop::EventLoop;
+use bun_jsc::virtual_machine::{AsyncHooksEvent, VirtualMachine};
+use bun_jsc::{JSValue, JsCell, JsThread, ScriptTimer, Stopped, WrapperGuard};
 use bun_ptr::{RefCount, RefPtr};
 
 use crate::generated_bindgen::timer::js_Immediate as js;
@@ -36,6 +37,7 @@ impl ImmediateObject {
         callback: JSValue,
         arguments: JSValue,
         clock: Clock,
+        enqueue: impl FnOnce(&EventLoop, *mut ()),
     ) -> JSValue {
         let (vm, global) = (cx.vm(), cx.global());
         let tag = EventLoopTimerTag::ImmediateObject;
@@ -55,7 +57,7 @@ impl ImmediateObject {
 
         let mut armed = Armed::new(this, vm);
         match queued {
-            Some(queued) => vm.enqueue_immediate_task(queued.into_raw().cast()),
+            Some(queued) => enqueue(vm.event_loop(), queued.into_raw().cast()),
             None => {
                 let timers = timer_all_of(vm);
                 let min_delay = i64::from(timers.fake_timers.min_delay_ms());
@@ -90,14 +92,19 @@ impl ImmediateObject {
         // It runs once, and can outlive that.
         let threw = js::callback_take_cached(this, vm.global()).is_some_and(|callback| {
             let arguments = js::arguments_take_cached(this, vm.global());
-            js_timer::call(vm, self.id, this, callback, arguments, thrown)
+            let before = AsyncHooksEvent::ImmediateBefore;
+            js_timer::call(vm, self.id, before, this, callback, arguments, thrown)
         });
         self.phase.set(Phase::Done);
+        vm.emit_async_hooks_event(AsyncHooksEvent::TimerDestroy, this);
         threw
     }
 
     /// `queued` is the queue's ref. Returns whether the microtask checkpoint is still owed.
     pub(crate) fn run(queued: RefPtr<Self>, vm: &VirtualMachine) -> bool {
+        if vm.event_loop().defers_checkpoint() && queued.run_checkpoint_if_builtin(vm).is_err() {
+            return true;
+        }
         let Some(armed) = queued.dequeue() else {
             return false;
         };
@@ -112,8 +119,23 @@ impl ImmediateObject {
         vm.event_loop().enter();
         let threw = queued.call(vm, this, None);
         drop(queued);
-        let stopped = vm.event_loop().exit_maybe_drain_microtasks(!threw).is_err();
+        // A deferred checkpoint still leaves the async context of the callback.
+        let drains = !threw || vm.event_loop().defers_checkpoint();
+        let stopped = vm.event_loop().exit_maybe_drain_microtasks(drains).is_err();
         stopped || threw
+    }
+
+    /// Built-in modules stand in for libuv's close phase with immediates, and that follows the checkpoint.
+    #[cold]
+    fn run_checkpoint_if_builtin(&self, vm: &VirtualMachine) -> Result<(), Stopped> {
+        let Phase::Live(armed) = self.phase.get() else {
+            return Ok(());
+        };
+        if js::callback_get_cached(armed.this()).is_some_and(js_timer::is_callback_of_program) {
+            return Ok(());
+        }
+        vm.event_loop().will_run_callback();
+        vm.event_loop().maybe_drain_microtasks()
     }
 
     pub(crate) fn release_unrun(&self) {
@@ -151,6 +173,20 @@ impl ImmediateObject {
         self.phase.set(Phase::Done);
     }
 
+    /// `cancel` on behalf of script. One that is in its callback is destroyed when that returns.
+    pub(super) fn clear(&self, vm: &VirtualMachine) {
+        let queued = match self.phase.get() {
+            Phase::Live(armed) => Some(armed.this()),
+            _ => None,
+        };
+        self.cancel();
+        if let Some(this) = queued {
+            js::callback_set_cached(this, vm.global(), JSValue::ZERO);
+            js::arguments_set_cached(this, vm.global(), JSValue::ZERO);
+            vm.emit_async_hooks_event(AsyncHooksEvent::TimerDestroy, this);
+        }
+    }
+
     pub(crate) fn do_ref(&self, this_value: JsWrapper<'_, Self>) -> JSValue {
         self.phase.with_mut(|phase| {
             if let Phase::Live(armed) = phase {
@@ -182,7 +218,7 @@ impl ImmediateObject {
         self.id
     }
 
-    pub(crate) fn dispose(&self, _cx: &mut JsScope<'_>) {
-        self.cancel();
+    pub(crate) fn dispose(&self, cx: &mut JsScope<'_>) {
+        self.clear(cx.global().bun_vm());
     }
 }

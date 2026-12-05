@@ -6,7 +6,18 @@
 //
 // Eventually we will implement this in native code, but this is just a quick hack to get WASI working.
 
+const {
+  validateArray,
+  validateBoolean,
+  validateFunction,
+  validateInt32,
+  validateObject,
+  validateString,
+} = require("internal/validators");
+const { kEmptyObject, optionOf } = require("internal/shared");
+
 const nodeFsConstants: typeof $processBindingConstants.fs & { O_RSYNC?: number } = $processBindingConstants.fs;
+const fillRandom = $bindgen("CryptoInternals.bind.ts", "fillRandom");
 
 interface WASIBindings {
   hrtime: () => bigint;
@@ -19,9 +30,14 @@ interface WASIBindings {
 }
 
 interface WASIConfig {
-  args?: string[];
-  env?: Record<string, string>;
-  preopens?: Record<string, string>;
+  version?: string;
+  args?: unknown[];
+  env?: Record<string, unknown>;
+  preopens?: Record<string, unknown>;
+  stdin?: number;
+  stdout?: number;
+  stderr?: number;
+  returnOnExit?: boolean;
   bindings?: WASIBindings;
   sleep?: (ms: number) => void;
   getStdin?: () => Buffer | undefined;
@@ -112,6 +128,7 @@ const WASI_ENOTDIR = 54;
 const WASI_ENOTEMPTY = 55;
 const WASI_ENOTRECOVERABLE = 56;
 const WASI_ENOTSOCK = 57;
+const WASI_ENOTSUP = 58;
 const WASI_ENOTTY = 59;
 const WASI_ENXIO = 60;
 const WASI_EOVERFLOW = 61;
@@ -194,6 +211,8 @@ const WASI_RIGHT_FD_FILESTAT_SET_TIMES = BigInt(8388608);
 const WASI_RIGHT_PATH_SYMLINK = BigInt(16777216);
 const WASI_RIGHT_PATH_REMOVE_DIRECTORY = BigInt(33554432);
 const WASI_RIGHT_PATH_UNLINK_FILE = BigInt(67108864);
+const WASI_SUBSCRIPTION_CLOCK_ABSTIME = 1;
+const WASI_EVENT_FD_READWRITE_HANGUP = 1;
 const WASI_RIGHT_POLL_FD_READWRITE = BigInt(134217728);
 const WASI_RIGHT_SOCK_SHUTDOWN = BigInt(268435456);
 const RIGHTS_ALL =
@@ -411,6 +430,7 @@ const SIGNAL_MAP = {
 };
 
 let fs: $BunModules["node:fs"];
+var warnedAboutSleep = false;
 var SC_OPEN_MAX = 32768;
 
 var STDIN_DEFAULT_RIGHTS =
@@ -461,6 +481,28 @@ var wrap =
       throw e;
     }
   };
+// https://github.com/nodejs/node/blob/v26.3.0/deps/uvwasi/include/wasi_serdes.h#L105-L126
+const SIZE_U32 = 4;
+const SIZE_U64 = 8;
+const SIZE_IOVEC = 8;
+const SIZE_PRESTAT = 8;
+const SIZE_DIRENT = 24;
+const SIZE_FDSTAT = 24;
+const SIZE_EVENT = 32;
+const SIZE_SUBSCRIPTION = 48;
+const SIZE_FILESTAT = 64;
+// A wasm i32 arrives as a signed number. Like node, EINVAL for anything else: https://github.com/nodejs/node/blob/1d5f8e6cba0cd5a7f939165a0bd0ca6c09e13ad1/src/node_wasi.cc#L300-L304
+var isU32 = (value: unknown): value is number =>
+  typeof value === "number" && (value === (value | 0) || value === value >>> 0);
+var toU32 = (value: unknown) => {
+  if (!isU32(value)) {
+    throw new WASIError(WASI_EINVAL);
+  }
+  return value >>> 0;
+};
+// As in uvwasi, but an empty range at the end of memory is in bounds, as it is for memory.fill: https://github.com/nodejs/node/blob/v26.3.0/deps/uvwasi/src/wasi_serdes.c#L254-L256
+var boundsErrno = (size: number, ptr: unknown, len: number) =>
+  !isU32(ptr) ? WASI_EINVAL : len <= size - (ptr >>> 0) ? WASI_ESUCCESS : WASI_EOVERFLOW;
 var stat = (wasi: WASI, fd: number) => {
   const entry = wasi.FD_MAP.get(fd);
   if (!entry) {
@@ -540,9 +582,19 @@ var translateFileAttributes = (wasi: WASI, fd: number | undefined, stats: $Node.
       };
   }
 };
-var warnedAboutSleep = false;
 
-var defaultConfig: Required<Pick<WASIConfig, "args" | "env" | "preopens" | "bindings" | "sleep">> | undefined;
+// `fds` holds pairs of a file descriptor and 1 to wait until it is writable or 0 until it is readable.
+// The second of each pair becomes 0 if that has not happened, or else 1 along with these bits.
+const POLL_HANGUP = 2;
+const POLL_ERROR = 4;
+const POLL_INVALID = 8;
+const pollFileDescriptors: (fds: Int32Array, timeoutMs: number) => number = $newCppFunction(
+  "NodeWASI.cpp",
+  "Bun::jsFunctionWASIPoll",
+  2,
+);
+
+var defaultConfig: Required<Pick<WASIConfig, "bindings" | "sleep">> | undefined;
 function getDefaults() {
   if (defaultConfig) return defaultConfig;
 
@@ -554,16 +606,25 @@ function getDefaults() {
     kill: signal => {
       process.kill(process.pid, signal);
     },
-    randomFillSync: array => crypto.getRandomValues(array),
+    randomFillSync: array => {
+      fillRandom(array);
+      return array;
+    },
     isTTY: fd => require("node:tty").isatty(fd),
     fs: require("node:fs"),
-    path: require("node:path"),
+    path: {
+      __proto__: require("node:path"),
+      join: $bindgen("node_path.bind.ts", "joinWithOriginalNormalize"),
+      resolve: $bindgen("node_path.bind.ts", "resolveWithRealCwd"),
+      // Both arguments are resolved.
+      relative:
+        process.platform === "win32"
+          ? $bindgen("node_path.bind.ts", "tryRelativeWin32")
+          : $bindgen("node_path.bind.ts", "tryRelativePosix"),
+    } as unknown as WASIBindings["path"],
   };
 
   return (defaultConfig = {
-    args: [],
-    env: {},
-    preopens: {},
     bindings: defaultBindings,
     sleep: ms => {
       Bun.sleepSync(ms);
@@ -571,9 +632,46 @@ function getDefaults() {
   });
 }
 
+const kExitCode = Symbol("kExitCode");
+const kSetMemory = Symbol("kSetMemory");
+const kStarted = Symbol("kStarted");
+const kInstance = Symbol("kInstance");
+const kBindingName = Symbol("kBindingName");
+
+// The getter is the brand check that holds for a memory of another realm.
+const memoryBufferGetter = Object.getOwnPropertyDescriptor(WebAssembly.Memory.prototype, "buffer")!.get!;
+function isWebAssemblyMemory(memory: unknown): memory is WebAssembly.Memory {
+  try {
+    memoryBufferGetter.$call(memory);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function validateUndefined(value: unknown, name: string) {
+  if (value !== undefined) throw $ERR_INVALID_ARG_TYPE(name, ["undefined"], value);
+}
+
+// WebAssembly cannot catch this value, so it unwinds to start(), which returns the exit code.
+function wasiReturnOnProcExit(this: WASI, rval: number) {
+  this[kExitCode] = rval;
+  throw kExitCode;
+}
+
+let hasWarned = false;
+
+type WASIInstance = { exports: { memory?: WebAssembly.Memory; _start?: () => void; _initialize?: () => void } };
+
+// https://github.com/nodejs/node/blob/v26.12.1/lib/wasi.js
 class WASI {
+  declare [kExitCode]: number;
+  declare [kSetMemory]: (memory: unknown) => void;
+  declare [kStarted]: boolean;
+  declare [kInstance]: WASIInstance | undefined;
+  declare [kBindingName]: string;
   declare lastStdin: number;
-  declare sleep: ((ms: number) => void) | undefined;
+  declare sleep: (ms: number) => void;
   declare getStdin: ((this: WASI) => Buffer | undefined) | undefined;
   declare sendStdout: ((data: Uint8Array) => void) | undefined;
   declare sendStderr: ((data: Uint8Array) => void) | undefined;
@@ -585,17 +683,62 @@ class WASI {
   declare wasiImport: Record<string, (...args: any[]) => any>;
   declare stdinBuffer: Buffer | undefined;
 
-  constructor(wasiConfig: WASIConfig = {}) {
+  constructor(wasiConfig: WASIConfig = kEmptyObject) {
+    // Here and not on load, because `bun -e` and the REPL load this module by looking at globalThis.
+    if (!hasWarned && !Bun.main.endsWith(".wasm")) {
+      hasWarned = true;
+      process.emitWarning("WASI is an experimental feature and might change at any time", "ExperimentalWarning");
+    }
+    validateObject(wasiConfig, "options");
+    const { version } = wasiConfig;
+    validateString(version, "options.version");
+    switch (version) {
+      case "unstable":
+        this[kBindingName] = "wasi_unstable";
+        break;
+      case "preview1":
+        this[kBindingName] = "wasi_snapshot_preview1";
+        break;
+      default:
+        throw $ERR_INVALID_ARG_VALUE("options.version", version, "unsupported WASI version");
+    }
+
+    const { args: argsOption, env: envOption, preopens: preopensOption } = wasiConfig;
+    if (argsOption !== undefined) validateArray(argsOption, "options.args");
+    const args: string[] = (argsOption || []).map(String);
+
+    const env: Record<string, string> = { __proto__: null } as any;
+    if (envOption !== undefined) {
+      validateObject(envOption, "options.env");
+      for (const [key, value] of Object.entries(envOption)) {
+        if (value !== undefined) env[key] = `${value}`;
+      }
+    }
+
+    if (preopensOption !== undefined) validateObject(preopensOption, "options.preopens");
+    const preopens = Object.entries(preopensOption ?? kEmptyObject).map(([key, value]) => [key, String(value)]);
+
+    const {
+      stdin = 0,
+      stdout = 1,
+      stderr = 2,
+    } = {
+      stdin: optionOf(wasiConfig, "stdin"),
+      stdout: optionOf(wasiConfig, "stdout"),
+      stderr: optionOf(wasiConfig, "stderr"),
+    };
+    validateInt32(stdin, "options.stdin", 0);
+    validateInt32(stdout, "options.stdout", 0);
+    validateInt32(stderr, "options.stderr", 0);
+    if (!IS_COMPILED_AHEAD_OF_TIME) require("internal/process/permission").check("wasi");
+
     const defaultConfig = getDefaults();
     this.lastStdin = 0;
     this.sleep = wasiConfig.sleep || defaultConfig.sleep;
     this.getStdin = wasiConfig.getStdin;
     this.sendStdout = wasiConfig.sendStdout;
     this.sendStderr = wasiConfig.sendStderr;
-    let preopens: Record<string, string> = wasiConfig.preopens ?? defaultConfig.preopens;
-    this.env = wasiConfig.env ?? defaultConfig.env;
-
-    const args = wasiConfig.args ?? defaultConfig.args;
+    this.env = env;
     this.memory = void 0 as unknown as WebAssembly.Memory;
     this.view = void 0 as unknown as DataView;
     this.bindings = wasiConfig.bindings || defaultConfig.bindings;
@@ -605,7 +748,7 @@ class WASI {
       [
         WASI_STDIN_FILENO,
         {
-          real: 0,
+          real: stdin,
           filetype: WASI_FILETYPE_CHARACTER_DEVICE,
           rights: {
             base: STDIN_DEFAULT_RIGHTS,
@@ -617,7 +760,7 @@ class WASI {
       [
         WASI_STDOUT_FILENO,
         {
-          real: 1,
+          real: stdout,
           filetype: WASI_FILETYPE_CHARACTER_DEVICE,
           rights: {
             base: STDOUT_DEFAULT_RIGHTS,
@@ -629,7 +772,7 @@ class WASI {
       [
         WASI_STDERR_FILENO,
         {
-          real: 2,
+          real: stderr,
           filetype: WASI_FILETYPE_CHARACTER_DEVICE,
           rights: {
             base: STDERR_DEFAULT_RIGHTS,
@@ -640,8 +783,20 @@ class WASI {
       ],
     ]);
     const path = bindings.path;
-    for (const [k, v] of Object.entries(preopens)) {
-      const real = fs.openSync(v, nodeFsConstants.O_RDONLY);
+    for (const [k, v] of preopens) {
+      let real: number;
+      try {
+        real = fs.openSync(v, nodeFsConstants.O_RDONLY | (nodeFsConstants.O_DIRECTORY || 0));
+      } catch (openError: any) {
+        for (const [fd, opened] of this.FD_MAP) {
+          if (fd > WASI_STDERR_FILENO) fs.closeSync(opened.real);
+        }
+        const code = `UVWASI_${openError?.code || "EIO"}`;
+        const err: any = new Error(`${code}, uvwasi_init`);
+        err.code = code;
+        err.syscall = "uvwasi_init";
+        throw err;
+      }
       const newfd = this.getUnusedFileDescriptor();
       this.FD_MAP.set(newfd, {
         real,
@@ -651,61 +806,69 @@ class WASI {
           inheriting: RIGHTS_DIRECTORY_INHERITING,
         },
         fakePath: k,
-        path: v,
+        path: require("node:util/types").isStringObject(v) ? String(v) : v,
       });
     }
-    const getiovs = (iovs: number, iovsLen: number) => {
-      this.refreshMemory();
-
+    // The buffer that this.view is a view of.
+    let viewBuffer: ArrayBuffer;
+    const MEMORY_SIZE = () => {
+      const { buffer } = this.memory;
+      if (buffer !== viewBuffer || !this.view) {
+        this.refreshMemory();
+        viewBuffer = buffer;
+      }
+      return buffer.byteLength;
+    };
+    // What node checks before a hostcall does anything: https://github.com/nodejs/node/blob/v26.3.0/src/node_wasi.cc#L22-L27
+    const CHECK_BOUNDS = (size: number, ptr: number, len: number) => {
+      const errno = boundsErrno(size, ptr, len);
+      if (errno !== WASI_ESUCCESS) {
+        throw new WASIError(errno);
+      }
+      return ptr >>> 0;
+    };
+    const getiovs = (size: number, iovs: number, iovsLen: number) => {
+      iovsLen = toU32(iovsLen);
+      iovs = CHECK_BOUNDS(size, iovs, iovsLen * SIZE_IOVEC);
       const { view, memory } = this;
       const { buffer } = memory;
-      const { byteLength } = buffer;
 
       if (iovsLen === 1) {
-        const ptr = iovs;
-        const buf = view.getUint32(ptr, true);
-        let bufLen = view.getUint32(ptr + 4, true);
-
-        if (bufLen > byteLength - buf) {
-          console.log({
-            buf,
-            bufLen,
-            total_memory: byteLength,
-          });
-          bufLen = Math.min(bufLen, Math.max(0, byteLength - buf));
-        }
-        try {
-          return [new Uint8Array(buffer, buf, bufLen)];
-        } catch (err) {
-          console.warn("WASI.getiovs -- invalid buffer", err);
-          throw new WASIError(WASI_EINVAL);
-        }
+        const buf = view.getUint32(iovs, true);
+        const bufLen = view.getUint32(iovs + 4, true);
+        CHECK_BOUNDS(size, buf, bufLen);
+        return [new Uint8Array(buffer, buf, bufLen)];
       }
 
       // Avoid referencing Array because materializing the Array constructor can show up in profiling
       const buffers: Uint8Array[] = [];
       buffers.length = iovsLen;
 
-      for (let i = 0, ptr = iovs; i < iovsLen; i++, ptr += 8) {
+      for (let i = 0, ptr = iovs; i < iovsLen; i++, ptr += SIZE_IOVEC) {
         const buf = view.getUint32(ptr, true);
-        let bufLen = view.getUint32(ptr + 4, true);
-
-        if (bufLen > byteLength - buf) {
-          console.log({
-            buf,
-            bufLen,
-            total_memory: byteLength,
-          });
-          bufLen = Math.min(bufLen, Math.max(0, byteLength - buf));
-        }
-        try {
-          buffers[i] = new Uint8Array(buffer, buf, bufLen);
-        } catch (err) {
-          console.warn("WASI.getiovs -- invalid buffer", err);
-          throw new WASIError(WASI_EINVAL);
-        }
+        const bufLen = view.getUint32(ptr + 4, true);
+        CHECK_BOUNDS(size, buf, bufLen);
+        buffers[i] = new Uint8Array(buffer, buf, bufLen);
       }
       return buffers;
+    };
+    const writeStringTable = (strings: string[], tablePtr: number, bufPtr: number) => {
+      let bufSize = 0;
+      for (const string of strings) {
+        bufSize += Buffer.byteLength(string);
+      }
+      const size = MEMORY_SIZE();
+      const errno = boundsErrno(size, bufPtr, bufSize) || boundsErrno(size, tablePtr, strings.length * SIZE_U32);
+      if (errno) return errno;
+      bufPtr >>>= 0;
+      tablePtr >>>= 0;
+      const bytes = Buffer.from(this.memory.buffer);
+      for (const string of strings) {
+        this.view.setUint32(tablePtr, bufPtr, true);
+        tablePtr += SIZE_U32;
+        bufPtr += bytes.write(string, bufPtr);
+      }
+      return WASI_ESUCCESS;
     };
     const CHECK_FD = (fd: number, rights: bigint) => {
       const stats = stat(this, fd);
@@ -787,36 +950,31 @@ class WASI {
     };
     this.wasiImport = {
       args_get: (argv: number, argvBuf: number) => {
-        this.refreshMemory();
-        let coffset = argv;
-        let offset = argvBuf;
-        args.forEach(a => {
-          this.view.setUint32(coffset, offset, true);
-          coffset += 4;
-          offset += Buffer.from(this.memory.buffer).write(`${a}\0`, offset);
-        });
-        return WASI_ESUCCESS;
+        const strings = args.map(a => `${a}\0`);
+        return writeStringTable(strings, argv, argvBuf);
       },
       args_sizes_get: (argc: number, argvBufSize: number) => {
-        this.refreshMemory();
+        const memorySize = MEMORY_SIZE();
+        const errno = boundsErrno(memorySize, argc, SIZE_U32) || boundsErrno(memorySize, argvBufSize, SIZE_U32);
+        if (errno) return errno;
+        argc >>>= 0;
+        argvBufSize >>>= 0;
         this.view.setUint32(argc, args.length, true);
         const size = args.reduce((acc, a) => acc + Buffer.byteLength(a) + 1, 0);
         this.view.setUint32(argvBufSize, size, true);
         return WASI_ESUCCESS;
       },
       environ_get: (environ: number, environBuf: number) => {
-        this.refreshMemory();
-        let coffset = environ;
-        let offset = environBuf;
-        Object.entries(this.env).forEach(([key, value]) => {
-          this.view.setUint32(coffset, offset, true);
-          coffset += 4;
-          offset += Buffer.from(this.memory.buffer).write(`${key}=${value}\0`, offset);
-        });
-        return WASI_ESUCCESS;
+        const strings = Object.entries(this.env).map(([key, value]) => `${key}=${value}\0`);
+        return writeStringTable(strings, environ, environBuf);
       },
       environ_sizes_get: (environCount: number, environBufSize: number) => {
-        this.refreshMemory();
+        const memorySize = MEMORY_SIZE();
+        const errno =
+          boundsErrno(memorySize, environCount, SIZE_U32) || boundsErrno(memorySize, environBufSize, SIZE_U32);
+        if (errno) return errno;
+        environCount >>>= 0;
+        environBufSize >>>= 0;
         const envProcessed = Object.entries(this.env).map(([key, value]) => `${key}=${value}\0`);
         const size = envProcessed.reduce((acc, e) => acc + Buffer.byteLength(e), 0);
         this.view.setUint32(environCount, envProcessed.length, true);
@@ -824,6 +982,9 @@ class WASI {
         return WASI_ESUCCESS;
       },
       clock_res_get: (clockId: number, resolution: number) => {
+        const errno = boundsErrno(MEMORY_SIZE(), resolution, SIZE_U64);
+        if (errno) return errno;
+        resolution >>>= 0;
         let res;
         switch (clockId) {
           case WASI_CLOCK_MONOTONIC:
@@ -844,7 +1005,9 @@ class WASI {
         return WASI_ESUCCESS;
       },
       clock_time_get: (clockId: number, _precision: bigint, time: number) => {
-        this.refreshMemory();
+        const errno = boundsErrno(MEMORY_SIZE(), time, SIZE_U64);
+        if (errno) return errno;
+        time >>>= 0;
         const n = now(clockId);
         if (n === null) {
           return WASI_EINVAL;
@@ -872,8 +1035,8 @@ class WASI {
         return WASI_ESUCCESS;
       }),
       fd_fdstat_get: wrap((fd: number, bufPtr: number) => {
+        bufPtr = CHECK_BOUNDS(MEMORY_SIZE(), bufPtr, SIZE_FDSTAT);
         const stats = CHECK_FD(fd, BigInt(0));
-        this.refreshMemory();
         if (stats.filetype == null) {
           throw Error("stats.filetype must be set");
         }
@@ -908,8 +1071,10 @@ class WASI {
         return WASI_ESUCCESS;
       }),
       fd_filestat_get: wrap((fd: number, bufPtr: number) => {
+        bufPtr = CHECK_BOUNDS(MEMORY_SIZE(), bufPtr, SIZE_FILESTAT);
         const stats = CHECK_FD(fd, WASI_RIGHT_FD_FILESTAT_GET);
         const rstats = this.fstatSync(stats.real);
+        // fstatSync is a binding of the host, and it may have grown the memory.
         this.refreshMemory();
         this.view.setBigUint64(bufPtr, BigInt(rstats.dev), true);
         bufPtr += 8;
@@ -964,22 +1129,26 @@ class WASI {
         return WASI_ESUCCESS;
       }),
       fd_prestat_get: wrap((fd: number, bufPtr: number) => {
+        bufPtr = CHECK_BOUNDS(MEMORY_SIZE(), bufPtr, SIZE_PRESTAT);
         const stats = CHECK_FD(fd, BigInt(0));
-        this.refreshMemory();
         this.view.setUint8(bufPtr, WASI_PREOPENTYPE_DIR);
         this.view.setUint32(bufPtr + 4, Buffer.byteLength(stats.fakePath ?? stats.path ?? ""), true);
         return WASI_ESUCCESS;
       }),
       fd_prestat_dir_name: wrap((fd: number, pathPtr: number, pathLen: number) => {
+        pathLen = toU32(pathLen);
+        pathPtr = CHECK_BOUNDS(MEMORY_SIZE(), pathPtr, pathLen);
         const stats = CHECK_FD(fd, BigInt(0));
-        this.refreshMemory();
         Buffer.from(this.memory.buffer).write(stats.fakePath ?? stats.path ?? "", pathPtr, pathLen, "utf8");
         return WASI_ESUCCESS;
       }),
       fd_pwrite: wrap((fd: number, iovs: number, iovsLen: number, offset: bigint, nwritten: number) => {
+        const size = MEMORY_SIZE();
+        nwritten = CHECK_BOUNDS(size, nwritten, SIZE_U32);
+        const buffers = getiovs(size, iovs, iovsLen);
         const stats = CHECK_FD(fd, WASI_RIGHT_FD_WRITE | WASI_RIGHT_FD_SEEK);
         let written = 0;
-        getiovs(iovs, iovsLen).forEach(iov => {
+        buffers.forEach(iov => {
           let w = 0;
           while (w < iov.byteLength) {
             w += fs.writeSync(stats.real, iov, w, iov.byteLength - w, Number(offset) + written + w);
@@ -990,11 +1159,14 @@ class WASI {
         return WASI_ESUCCESS;
       }),
       fd_write: wrap((fd: number, iovs: number, iovsLen: number, nwritten: number) => {
+        const size = MEMORY_SIZE();
+        nwritten = CHECK_BOUNDS(size, nwritten, SIZE_U32);
+        const buffers = getiovs(size, iovs, iovsLen);
         const stats = CHECK_FD(fd, WASI_RIGHT_FD_WRITE);
         const IS_STDOUT = fd == WASI_STDOUT_FILENO;
         const IS_STDERR = fd == WASI_STDERR_FILENO;
         let written = 0;
-        getiovs(iovs, iovsLen).forEach(iov => {
+        buffers.forEach(iov => {
           if (iov.byteLength == 0) return;
           if (IS_STDOUT && this.sendStdout != null) {
             this.sendStdout(iov);
@@ -1022,9 +1194,12 @@ class WASI {
         return WASI_ESUCCESS;
       }),
       fd_pread: wrap((fd: number, iovs: number, iovsLen: number, offset: bigint, nread: number) => {
+        const size = MEMORY_SIZE();
+        nread = CHECK_BOUNDS(size, nread, SIZE_U32);
+        const buffers = getiovs(size, iovs, iovsLen);
         const stats = CHECK_FD(fd, WASI_RIGHT_FD_READ | WASI_RIGHT_FD_SEEK);
         let read = 0;
-        outer: for (const iov of getiovs(iovs, iovsLen)) {
+        outer: for (const iov of buffers) {
           let r = 0;
           while (r < iov.byteLength) {
             const length = iov.byteLength - r;
@@ -1040,10 +1215,13 @@ class WASI {
         return WASI_ESUCCESS;
       }),
       fd_read: wrap((fd: number, iovs: number, iovsLen: number, nread: number) => {
+        const size = MEMORY_SIZE();
+        nread = CHECK_BOUNDS(size, nread, SIZE_U32);
+        const buffers = getiovs(size, iovs, iovsLen);
         const stats = CHECK_FD(fd, WASI_RIGHT_FD_READ);
         const IS_STDIN = fd == WASI_STDIN_FILENO;
         let read = 0;
-        outer: for (const iov of getiovs(iovs, iovsLen)) {
+        outer: for (const iov of buffers) {
           let r = 0;
           while (r < iov.byteLength) {
             let length = iov.byteLength - r;
@@ -1097,32 +1275,31 @@ class WASI {
         return WASI_ESUCCESS;
       }),
       fd_readdir: wrap((fd: number, bufPtr: number, bufLen: number, cookie: bigint, bufusedPtr: number) => {
+        const size = MEMORY_SIZE();
+        bufLen = toU32(bufLen);
+        bufPtr = CHECK_BOUNDS(size, bufPtr, bufLen);
+        bufusedPtr = CHECK_BOUNDS(size, bufusedPtr, SIZE_U32);
         const stats = CHECK_FD(fd, WASI_RIGHT_FD_READDIR);
-        this.refreshMemory();
         const entries = fs.readdirSync(stats.path, { withFileTypes: true });
+        const bytes = Buffer.from(this.memory.buffer);
         const startPtr = bufPtr;
+        const endPtr = bufPtr + bufLen;
         for (let i = Number(cookie); i < entries.length; i += 1) {
-          const entry = entries[i];
-          let nameLength = Buffer.byteLength(entry.name);
-          if (bufPtr - startPtr > bufLen) {
+          // A header that does not fit fills the buffer and a name is cut: https://github.com/nodejs/node/blob/v26.3.0/deps/uvwasi/src/uvwasi.c#L1511-L1530
+          if (endPtr - bufPtr < SIZE_DIRENT) {
+            bufPtr = endPtr;
             break;
           }
+          const entry = entries[i];
+          const name = Buffer.from(entry.name);
+          // Node leaves d_ino 0, and wasi-libc then calls path_filestat_get for each entry: https://github.com/nodejs/node/blob/v26.3.0/deps/uvwasi/src/uvwasi.c#L1480-L1482
+          const rstats = fs.lstatSync(path.resolve(stats.path, entry.name));
           this.view.setBigUint64(bufPtr, BigInt(i + 1), true);
           bufPtr += 8;
-          if (bufPtr - startPtr > bufLen) {
-            break;
-          }
-          const rstats = fs.lstatSync(path.resolve(stats.path, entry.name));
           this.view.setBigUint64(bufPtr, BigInt(rstats.ino), true);
           bufPtr += 8;
-          if (bufPtr - startPtr > bufLen) {
-            break;
-          }
-          this.view.setUint32(bufPtr, nameLength, true);
+          this.view.setUint32(bufPtr, name.length, true);
           bufPtr += 4;
-          if (bufPtr - startPtr > bufLen) {
-            break;
-          }
           let filetype;
           switch (true) {
             case rstats.isBlockDevice():
@@ -1153,28 +1330,23 @@ class WASI {
           this.view.setUint8(bufPtr, filetype);
           bufPtr += 1;
           bufPtr += 3;
-          if (bufPtr + nameLength >= startPtr + bufLen) {
-            break;
-          }
-          let memory_buffer: Buffer = Buffer.from(this.memory.buffer);
-          memory_buffer.write(entry.name, bufPtr);
-          bufPtr += nameLength;
+          bufPtr += name.copy(bytes, bufPtr, 0, endPtr - bufPtr);
         }
-        const bufused = bufPtr - startPtr;
-        this.view.setUint32(bufusedPtr, Math.min(bufused, bufLen), true);
+        this.view.setUint32(bufusedPtr, bufPtr - startPtr, true);
         return WASI_ESUCCESS;
       }),
       fd_renumber: wrap((from: number, to: number) => {
         const fromEntry = CHECK_FD(from, BigInt(0));
         const toEntry = CHECK_FD(to, BigInt(0));
-        fs.closeSync(fromEntry.real);
-        this.FD_MAP.set(from, toEntry);
-        this.FD_MAP.delete(to);
+        if (from === to) return WASI_ESUCCESS;
+        fs.closeSync(toEntry.real);
+        this.FD_MAP.set(to, fromEntry);
+        this.FD_MAP.delete(from);
         return WASI_ESUCCESS;
       }),
       fd_seek: wrap((fd: number, offset: bigint, whence: number, newOffsetPtr: number) => {
+        newOffsetPtr = CHECK_BOUNDS(MEMORY_SIZE(), newOffsetPtr, SIZE_U64);
         const stats = CHECK_FD(fd, WASI_RIGHT_FD_SEEK);
-        this.refreshMemory();
         switch (whence) {
           case WASI_WHENCE_CUR:
             stats.offset = (stats.offset ? stats.offset : BigInt(0)) + BigInt(offset);
@@ -1194,8 +1366,8 @@ class WASI {
         return WASI_ESUCCESS;
       }),
       fd_tell: wrap((fd: number, offsetPtr: number) => {
+        offsetPtr = CHECK_BOUNDS(MEMORY_SIZE(), offsetPtr, SIZE_U64);
         const stats = CHECK_FD(fd, WASI_RIGHT_FD_TELL);
-        this.refreshMemory();
         if (!stats.offset) {
           stats.offset = BigInt(0);
         }
@@ -1208,21 +1380,25 @@ class WASI {
         return WASI_ESUCCESS;
       }),
       path_create_directory: wrap((fd: number, pathPtr: number, pathLen: number) => {
+        pathLen = toU32(pathLen);
+        pathPtr = CHECK_BOUNDS(MEMORY_SIZE(), pathPtr, pathLen);
         const stats = CHECK_FD(fd, WASI_RIGHT_PATH_CREATE_DIRECTORY);
         if (!stats.path) {
           return WASI_EINVAL;
         }
-        this.refreshMemory();
         const p: string = Buffer.from(this.memory.buffer, pathPtr, pathLen).toString();
         fs.mkdirSync(RESOLVE_PATH(stats, p));
         return WASI_ESUCCESS;
       }),
       path_filestat_get: wrap((fd: number, flags: number, pathPtr: number, pathLen: number, bufPtr: number) => {
+        const size = MEMORY_SIZE();
+        pathLen = toU32(pathLen);
+        pathPtr = CHECK_BOUNDS(size, pathPtr, pathLen);
+        bufPtr = CHECK_BOUNDS(size, bufPtr, SIZE_FILESTAT);
         const stats = CHECK_FD(fd, WASI_RIGHT_PATH_FILESTAT_GET);
         if (!stats.path) {
           return WASI_EINVAL;
         }
-        this.refreshMemory();
         const p: string = Buffer.from(this.memory.buffer, pathPtr, pathLen).toString();
         const resolved = RESOLVE_PATH(stats, p);
         let rstats: $Node.Stats;
@@ -1258,11 +1434,12 @@ class WASI {
           stMtim: bigint,
           fstflags: number,
         ) => {
+          pathLen = toU32(pathLen);
+          pathPtr = CHECK_BOUNDS(MEMORY_SIZE(), pathPtr, pathLen);
           const stats = CHECK_FD(fd, WASI_RIGHT_PATH_FILESTAT_SET_TIMES);
           if (!stats.path) {
             return WASI_EINVAL;
           }
-          this.refreshMemory();
           const rstats = this.fstatSync(stats.real);
           let atim: Date | number = rstats.atime;
           let mtim: Date | number = rstats.mtime;
@@ -1300,12 +1477,16 @@ class WASI {
           newPath: number,
           newPathLen: number,
         ) => {
+          const size = MEMORY_SIZE();
+          oldPathLen = toU32(oldPathLen);
+          oldPath = CHECK_BOUNDS(size, oldPath, oldPathLen);
+          newPathLen = toU32(newPathLen);
+          newPath = CHECK_BOUNDS(size, newPath, newPathLen);
           const ostats = CHECK_FD(oldFd, WASI_RIGHT_PATH_LINK_SOURCE);
           const nstats = CHECK_FD(newFd, WASI_RIGHT_PATH_LINK_TARGET);
           if (!ostats.path || !nstats.path) {
             return WASI_EINVAL;
           }
-          this.refreshMemory();
           const op: string = Buffer.from(this.memory.buffer, oldPath, oldPathLen).toString();
           const np: string = Buffer.from(this.memory.buffer, newPath, newPathLen).toString();
           fs.linkSync(RESOLVE_PATH(ostats, op), RESOLVE_PATH(nstats, np));
@@ -1325,6 +1506,10 @@ class WASI {
           fdPtr: number,
         ) => {
           try {
+            const size = MEMORY_SIZE();
+            pathLen = toU32(pathLen);
+            pathPtr = CHECK_BOUNDS(size, pathPtr, pathLen);
+            fdPtr = CHECK_BOUNDS(size, fdPtr, SIZE_U32);
             const stats = CHECK_FD(dirfd, WASI_RIGHT_PATH_OPEN);
             fsRightsBase = BigInt.asUintN(64, BigInt(fsRightsBase));
             fsRightsInheriting = BigInt.asUintN(64, BigInt(fsRightsInheriting));
@@ -1383,7 +1568,6 @@ class WASI {
             if (write && (noflags & (nodeFsConstants.O_APPEND | nodeFsConstants.O_TRUNC)) === 0) {
               neededInheriting |= WASI_RIGHT_FD_SEEK;
             }
-            this.refreshMemory();
             const p: string = Buffer.from(this.memory.buffer, pathPtr, pathLen).toString();
             if (p == "dev/tty") {
               this.view.setUint32(fdPtr, WASI_STDIN_FILENO, true);
@@ -1447,6 +1631,10 @@ class WASI {
                 throw new WASIError(WASI_ENOTCAPABLE);
               }
             }
+            // Windows has no O_DIRECTORY.
+            if (process.platform === "win32" && (oflags & WASI_O_DIRECTORY) !== 0 && !fs.statSync(full).isDirectory()) {
+              throw new WASIError(WASI_ENOTDIR);
+            }
             let isDirectory;
             if (write) {
               try {
@@ -1482,37 +1670,48 @@ class WASI {
       ),
       path_readlink: wrap(
         (fd: number, pathPtr: number, pathLen: number, buf: number, bufLen: number, bufused: number) => {
+          const size = MEMORY_SIZE();
+          pathLen = toU32(pathLen);
+          pathPtr = CHECK_BOUNDS(size, pathPtr, pathLen);
+          bufLen = toU32(bufLen);
+          buf = CHECK_BOUNDS(size, buf, bufLen);
+          bufused = CHECK_BOUNDS(size, bufused, SIZE_U32);
           const stats = CHECK_FD(fd, WASI_RIGHT_PATH_READLINK);
           if (!stats.path) {
             return WASI_EINVAL;
           }
-          this.refreshMemory();
           const p: string = Buffer.from(this.memory.buffer, pathPtr, pathLen).toString();
           const full = RESOLVE_PATH(stats, p);
-          const r = fs.readlinkSync(full);
+          let r = fs.readlinkSync(full);
+          if (process.platform === "win32") r = r.replaceAll("\\", "/");
           const used = Buffer.from(this.memory.buffer).write(r, buf, bufLen);
           this.view.setUint32(bufused, used, true);
           return WASI_ESUCCESS;
         },
       ),
       path_remove_directory: wrap((fd: number, pathPtr: number, pathLen: number) => {
+        pathLen = toU32(pathLen);
+        pathPtr = CHECK_BOUNDS(MEMORY_SIZE(), pathPtr, pathLen);
         const stats = CHECK_FD(fd, WASI_RIGHT_PATH_REMOVE_DIRECTORY);
         if (!stats.path) {
           return WASI_EINVAL;
         }
-        this.refreshMemory();
         const p: string = Buffer.from(this.memory.buffer, pathPtr, pathLen).toString();
         fs.rmdirSync(RESOLVE_PATH(stats, p));
         return WASI_ESUCCESS;
       }),
       path_rename: wrap(
         (oldFd: number, oldPath: number, oldPathLen: number, newFd: number, newPath: number, newPathLen: number) => {
+          const size = MEMORY_SIZE();
+          oldPathLen = toU32(oldPathLen);
+          oldPath = CHECK_BOUNDS(size, oldPath, oldPathLen);
+          newPathLen = toU32(newPathLen);
+          newPath = CHECK_BOUNDS(size, newPath, newPathLen);
           const ostats = CHECK_FD(oldFd, WASI_RIGHT_PATH_RENAME_SOURCE);
           const nstats = CHECK_FD(newFd, WASI_RIGHT_PATH_RENAME_TARGET);
           if (!ostats.path || !nstats.path) {
             return WASI_EINVAL;
           }
-          this.refreshMemory();
           const op: string = Buffer.from(this.memory.buffer, oldPath, oldPathLen).toString();
           const np: string = Buffer.from(this.memory.buffer, newPath, newPathLen).toString();
           fs.renameSync(RESOLVE_PATH(ostats, op), RESOLVE_PATH(nstats, np));
@@ -1520,134 +1719,136 @@ class WASI {
         },
       ),
       path_symlink: wrap((oldPath: number, oldPathLen: number, fd: number, newPath: number, newPathLen: number) => {
+        const size = MEMORY_SIZE();
+        oldPathLen = toU32(oldPathLen);
+        oldPath = CHECK_BOUNDS(size, oldPath, oldPathLen);
+        newPathLen = toU32(newPathLen);
+        newPath = CHECK_BOUNDS(size, newPath, newPathLen);
         const stats = CHECK_FD(fd, WASI_RIGHT_PATH_SYMLINK);
         if (!stats.path) {
           return WASI_EINVAL;
         }
-        this.refreshMemory();
         const op: string = Buffer.from(this.memory.buffer, oldPath, oldPathLen).toString();
         const np: string = Buffer.from(this.memory.buffer, newPath, newPathLen).toString();
         fs.symlinkSync(op, RESOLVE_PATH(stats, np));
         return WASI_ESUCCESS;
       }),
       path_unlink_file: wrap((fd: number, pathPtr: number, pathLen: number) => {
+        pathLen = toU32(pathLen);
+        pathPtr = CHECK_BOUNDS(MEMORY_SIZE(), pathPtr, pathLen);
         const stats = CHECK_FD(fd, WASI_RIGHT_PATH_UNLINK_FILE);
         if (!stats.path) {
           return WASI_EINVAL;
         }
-        this.refreshMemory();
         const p: string = Buffer.from(this.memory.buffer, pathPtr, pathLen).toString();
         fs.unlinkSync(RESOLVE_PATH(stats, p));
         return WASI_ESUCCESS;
       }),
       poll_oneoff: (sin: number, sout: number, nsubscriptions: number, neventsPtr: number) => {
+        if (!isU32(nsubscriptions)) return WASI_EINVAL;
+        nsubscriptions >>>= 0;
+        const size = MEMORY_SIZE();
+        const errno =
+          boundsErrno(size, sin, nsubscriptions * SIZE_SUBSCRIPTION) ||
+          boundsErrno(size, sout, nsubscriptions * SIZE_EVENT) ||
+          boundsErrno(size, neventsPtr, SIZE_U32);
+        if (errno) return errno;
+        sin >>>= 0;
+        sout >>>= 0;
+        neventsPtr >>>= 0;
+        if (nsubscriptions === 0) return WASI_EINVAL;
         const startNs = BigInt(bindings.hrtime());
-        let nevents = 0;
-        let waitTimeNs = BigInt(0);
-        let fd = -1;
-        let fd_type = "read";
-        let fd_timeout_ms: number | bigint = 0;
-        this.refreshMemory();
-        let last_sin = sin;
-        for (let i = 0; i < nsubscriptions; i += 1) {
+        let clock: { userdata: bigint; waitNs: bigint } | undefined;
+        const ready: { userdata: bigint; errno: number; type: number; flags: number }[] = [];
+        const waiting: { userdata: bigint; type: number; real: number }[] = [];
+        for (let i = 0; i < nsubscriptions; i++, sin += SIZE_SUBSCRIPTION) {
           const userdata = this.view.getBigUint64(sin, true);
-          sin += 8;
-          const type = this.view.getUint8(sin);
-          sin += 1;
-          sin += 7;
+          const type = this.view.getUint8(sin + 8);
           switch (type) {
             case WASI_EVENTTYPE_CLOCK: {
-              const clockid = this.view.getUint32(sin, true);
-              sin += 4;
-              sin += 4;
-              const timeout = this.view.getBigUint64(sin, true);
-              sin += 8;
-              sin += 8;
-              const subclockflags = this.view.getUint16(sin, true);
-              sin += 2;
-              sin += 6;
-              const absolute = subclockflags === 1;
-              if (!absolute) {
-                fd_timeout_ms = timeout / BigInt(1e6);
-              }
-              let e = WASI_ESUCCESS;
-              const t = now(clockid);
+              const t = now(this.view.getUint32(sin + 16, true));
               if (t == null) {
-                e = WASI_EINVAL;
-              } else {
-                const tNS = BigInt(t);
-                const end = absolute ? timeout : tNS + timeout;
-                const waitNs = end - tNS;
-                if (waitNs > waitTimeNs) {
-                  waitTimeNs = waitNs;
-                }
+                ready.push({ userdata, errno: WASI_EINVAL, type, flags: 0 });
+                break;
               }
-              this.view.setBigUint64(sout, userdata, true);
-              sout += 8;
-              this.view.setUint16(sout, e, true);
-              sout += 2;
-              this.view.setUint8(sout, WASI_EVENTTYPE_CLOCK);
-              sout += 1;
-              sout += 5;
-              nevents += 1;
+              const timeout = this.view.getBigUint64(sin + 24, true);
+              const isAbsolute = this.view.getUint16(sin + 40, true) === WASI_SUBSCRIPTION_CLOCK_ABSTIME;
+              const waitNs = isAbsolute ? timeout - BigInt(t) : timeout;
+              if (clock === undefined || waitNs < clock.waitNs) clock = { userdata, waitNs };
               break;
             }
             case WASI_EVENTTYPE_FD_READ:
             case WASI_EVENTTYPE_FD_WRITE: {
-              fd = this.view.getUint32(sin, true);
-              fd_type = type == WASI_EVENTTYPE_FD_READ ? "read" : "write";
-              sin += 4;
-              sin += 28;
-              this.view.setBigUint64(sout, userdata, true);
-              sout += 8;
-              this.view.setUint16(sout, WASI_ENOSYS, true);
-              sout += 2;
-              this.view.setUint8(sout, type);
-              sout += 1;
-              sout += 5;
-              nevents += 1;
-              if (fd == WASI_STDIN_FILENO && WASI_EVENTTYPE_FD_READ == type) {
-                this.shortPause();
+              const fd = this.view.getUint32(sin + 16, true);
+              const entry = this.FD_MAP.get(fd);
+              if (!entry) {
+                ready.push({ userdata, errno: WASI_EBADF, type, flags: 0 });
+              } else if ((entry.rights.base & WASI_RIGHT_POLL_FD_READWRITE) === BigInt(0)) {
+                ready.push({ userdata, errno: WASI_ENOTCAPABLE, type, flags: 0 });
+              } else if (
+                (fd === WASI_STDIN_FILENO && this.getStdin) ||
+                (fd === WASI_STDOUT_FILENO && this.sendStdout) ||
+                (fd === WASI_STDERR_FILENO && this.sendStderr)
+              ) {
+                ready.push({ userdata, errno: WASI_ESUCCESS, type, flags: 0 });
+              } else if (process.platform === "win32") {
+                ready.push({ userdata, errno: WASI_ENOSYS, type, flags: 0 });
+              } else {
+                waiting.push({ userdata, type, real: entry.real });
               }
               break;
             }
             default:
               return WASI_EINVAL;
           }
-          if (sin - last_sin != 48) {
-            console.warn("*** BUG in wasi-js in poll_oneoff ", {
-              i,
-              sin,
-              last_sin,
-              diff: sin - last_sin,
+        }
+
+        const remainingNs = () => clock!.waitNs - (BigInt(bindings.hrtime()) - startNs);
+        const waitingCount = waiting.length;
+        if (process.platform !== "win32" && waitingCount > 0) {
+          const fds = new Int32Array(waitingCount * 2);
+          for (;;) {
+            for (let i = 0; i < waitingCount; i++) {
+              fds[i * 2] = waiting[i].real;
+              fds[i * 2 + 1] = waiting[i].type === WASI_EVENTTYPE_FD_WRITE ? 1 : 0;
+            }
+            let timeoutMs = -1;
+            if (ready.length > 0) timeoutMs = 0;
+            else if (clock) timeoutMs = Math.min(Math.max(Math.ceil(Number(remainingNs()) / 1e6), 0), 0x7fffffff);
+            const count = pollFileDescriptors(fds, timeoutMs);
+            if (count < 0) return WASI_EIO;
+            if (count > 0 || ready.length > 0 || (clock && remainingNs() <= 0)) break;
+          }
+          for (let i = 0; i < waiting.length; i++) {
+            const result = fds[i * 2 + 1];
+            if (result === 0) continue;
+            const { userdata, type } = waiting[i];
+            ready.push({
+              userdata,
+              errno: result & POLL_INVALID ? WASI_EBADF : result & POLL_ERROR ? WASI_EIO : WASI_ESUCCESS,
+              type,
+              flags: result & POLL_HANGUP ? WASI_EVENT_FD_READWRITE_HANGUP : 0,
             });
           }
-          last_sin = sin;
+        } else if (ready.length === 0) {
+          const waitTimeNs = remainingNs();
+          if (waitTimeNs >= 1e6) this.sleep.$call(this, nsToMs(waitTimeNs));
         }
-        this.view.setUint32(neventsPtr, nevents, true);
-        if (nevents == 2 && fd >= 0) {
-          const r = this.wasiImport.sock_pollSocket(fd, fd_type, fd_timeout_ms);
-          if (r != WASI_ENOSYS) {
-            return r;
-          }
+        if (ready.length === 0) {
+          ready.push({ userdata: clock!.userdata, errno: WASI_ESUCCESS, type: WASI_EVENTTYPE_CLOCK, flags: 0 });
         }
-        if (waitTimeNs > 0) {
-          waitTimeNs -= BigInt(bindings.hrtime()) - startNs;
-          if (waitTimeNs >= 1e6) {
-            const sleep = this.sleep;
-            if (sleep == null && !warnedAboutSleep) {
-              warnedAboutSleep = true;
-              console.log("(100% cpu burning waiting for stdin: please define a way to sleep!) ");
-            }
-            if (sleep != null) {
-              const ms = nsToMs(waitTimeNs);
-              sleep.$call(this, ms);
-            } else {
-              const end = BigInt(bindings.hrtime()) + waitTimeNs;
-              while (BigInt(bindings.hrtime()) < end) {}
-            }
-          }
+
+        // sleep is a binding of the host, and it may have grown the memory.
+        this.refreshMemory();
+        for (const { userdata, errno, type, flags } of ready) {
+          new Uint8Array(this.memory.buffer, sout, SIZE_EVENT).fill(0);
+          this.view.setBigUint64(sout, userdata, true);
+          this.view.setUint16(sout + 8, errno, true);
+          this.view.setUint8(sout + 10, type);
+          this.view.setUint16(sout + 24, flags, true);
+          sout += SIZE_EVENT;
         }
+        this.view.setUint32(neventsPtr, ready.length, true);
         return WASI_ESUCCESS;
       },
       proc_exit: (rval: number) => {
@@ -1662,16 +1863,23 @@ class WASI {
         return WASI_ESUCCESS;
       },
       random_get: (bufPtr: number, bufLen: number) => {
-        this.refreshMemory();
-        // getRandomValues takes one integer-typed view and ignores any further
-        // arguments, so a bare `buffer, bufPtr, bufLen` randomized all of linear
-        // memory rather than the requested window.
-        crypto.getRandomValues(new Uint8Array(this.memory.buffer, bufPtr, bufLen));
+        if (!isU32(bufLen)) return WASI_EINVAL;
+        bufLen >>>= 0;
+        const errno = boundsErrno(MEMORY_SIZE(), bufPtr, bufLen);
+        if (errno) return errno;
+        bufPtr >>>= 0;
+        // Not `crypto.getRandomValues`: a system call does not take the argument rules of a Web API.
+        fillRandom(new Uint8Array(this.memory.buffer, bufPtr, bufLen));
         return WASI_ESUCCESS;
       },
       sched_yield() {
         return WASI_ESUCCESS;
       },
+      sock_accept: wrap((fd: number, _flags: number, fdPtr: number) => {
+        CHECK_BOUNDS(MEMORY_SIZE(), fdPtr, SIZE_U32);
+        CHECK_FD(fd, BigInt(0));
+        return WASI_ENOTSUP;
+      }),
       sock_recv() {
         return WASI_ENOSYS;
       },
@@ -1684,10 +1892,34 @@ class WASI {
       sock_fcntlSetFlags(_fd: number, _flags: number) {
         return WASI_ENOSYS;
       },
-      sock_pollSocket(_fd: number, _eventtype: string, _timeout_ms: number | bigint) {
-        return WASI_ENOSYS;
-      },
     };
+
+    const { wasiImport } = this;
+    const self = this;
+    for (const key of Object.keys(wasiImport)) {
+      const hostFunction = wasiImport[key];
+      wasiImport[key] = function () {
+        if (self.memory === undefined) throw $ERR_WASI_NOT_STARTED("wasi.start() has not been called");
+        return hostFunction.$apply(undefined, arguments);
+      };
+    }
+
+    let returnOnExit = optionOf(wasiConfig, "returnOnExit");
+    if (returnOnExit === undefined) returnOnExit = true;
+    validateBoolean(returnOnExit, "options.returnOnExit");
+    if (returnOnExit) wasiImport.proc_exit = wasiReturnOnProcExit.bind(this);
+
+    this[kSetMemory] = memory => {
+      if (!isWebAssemblyMemory(memory)) {
+        const err: any = new TypeError(`"instance.exports.memory" property must be a WebAssembly.Memory object`);
+        err.code = "ERR_INVALID_ARG_TYPE";
+        throw err;
+      }
+      this.setMemory(memory);
+    };
+    this[kStarted] = false;
+    this[kExitCode] = 0;
+    this[kInstance] = undefined;
   }
   fstatSync(real_fd: number) {
     if (real_fd <= 2) {
@@ -1737,31 +1969,57 @@ class WASI {
     return fd;
   }
   refreshMemory() {
-    if (!this.view || this.view.buffer.byteLength === 0) {
-      this.view = new DataView(this.memory.buffer);
+    const buffer = this.memory.buffer;
+    if (!this.view || this.view.buffer !== buffer) {
+      this.view = new DataView(buffer);
     }
   }
   setMemory(memory: WebAssembly.Memory) {
     this.memory = memory;
   }
-  start(
-    instance: { exports: { memory?: WebAssembly.Memory; _start?: () => void } | null },
-    memory?: WebAssembly.Memory | null,
+  finalizeBindings(
+    instance: WASIInstance,
+    { memory = instance?.exports?.memory }: { memory?: WebAssembly.Memory } = kEmptyObject,
   ) {
-    const exports2 = instance.exports;
-    if (exports2 === null || typeof exports2 !== "object") {
-      throw new Error(`instance.exports must be an Object. Received ${exports2}.`);
+    if (this[kStarted]) throw $ERR_WASI_ALREADY_STARTED("WASI instance has already started");
+
+    validateObject(instance, "instance");
+    validateObject(instance.exports, "instance.exports");
+
+    this[kSetMemory](memory);
+
+    this[kInstance] = instance;
+    this[kStarted] = true;
+  }
+  start(instance: WASIInstance, memory?: WebAssembly.Memory | null) {
+    this.finalizeBindings(instance, memory == null ? undefined : { memory });
+
+    const { _start, _initialize } = this[kInstance]!.exports;
+
+    validateFunction(_start, "instance.exports._start");
+    validateUndefined(_initialize, "instance.exports._initialize");
+
+    try {
+      _start!();
+    } catch (err) {
+      if (err !== kExitCode) throw err;
     }
-    if (memory == null) {
-      memory = exports2.memory;
-      if (!(memory instanceof WebAssembly.Memory)) {
-        throw new Error(`instance.exports.memory must be a WebAssembly.Memory. Recceived ${memory}.`);
-      }
+
+    return this[kExitCode];
+  }
+  initialize(instance: WASIInstance) {
+    this.finalizeBindings(instance);
+
+    const { _start, _initialize } = this[kInstance]!.exports;
+
+    validateUndefined(_start, "instance.exports._start");
+    if (_initialize !== undefined) {
+      validateFunction(_initialize, "instance.exports._initialize");
+      _initialize();
     }
-    this.setMemory(memory);
-    if (exports2._start) {
-      exports2._start();
-    }
+  }
+  getImportObject() {
+    return { [this[kBindingName]]: this.wasiImport };
   }
   getImports(module2: WebAssembly.Module) {
     let namespace: string | null = null;

@@ -77,6 +77,7 @@ public:
     /* --- bun --- */
 
     GCClient::IsoSubspace* m_clientSubspaceForDOMException { nullptr };
+    GCClient::IsoSubspace* m_clientSubspaceForQuotaExceededError { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForDOMFormData { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForDOMFormDataIterator { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForDOMURL { nullptr };
@@ -176,5 +177,7 @@ public:
     GCClient::IsoSubspace* m_clientSubspaceForBunRequest { nullptr };
 
     GCClient::IsoSubspace* m_clientSubspaceForJSConnectionsList { nullptr };
+    GCClient::IsoSubspace* m_clientSubspaceForJSV8Serializer { nullptr };
+    GCClient::IsoSubspace* m_clientSubspaceForJSV8Deserializer { nullptr };
 };
 } // namespace WebCore

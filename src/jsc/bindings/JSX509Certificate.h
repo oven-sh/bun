@@ -129,7 +129,7 @@ public:
     static JSUint8Array* computeRaw(ncrypto::X509View view, JSGlobalObject*);
     static bool computeIsCA(ncrypto::X509View view, JSGlobalObject*);
     static JSValue computeInfoAccess(ncrypto::X509View view, JSGlobalObject*);
-    static JSString* computeSubjectAltName(ncrypto::X509View view, JSGlobalObject*);
+    static JSString* computeSubjectAltName(ncrypto::X509View view, JSGlobalObject*, bool legacy);
     static JSObject* computePublicKey(ncrypto::X509View view, JSGlobalObject*);
 
     // Convert the certificate to PEM format

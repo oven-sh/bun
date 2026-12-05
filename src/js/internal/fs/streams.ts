@@ -3,12 +3,7 @@ import type { FileSink } from "bun";
 const { Readable, Writable, finished } = require("node:stream");
 const fs = require("node:fs");
 const { read, write, fsync, writev } = fs;
-const { FileHandle, kRef, kUnref, kFd } = (require("node:fs/promises") as any).$data as {
-  FileHandle: { new (): FileHandle };
-  readonly kRef: unique symbol;
-  readonly kUnref: unique symbol;
-  readonly kFd: unique symbol;
-};
+const fileHandles = require("internal/fs/file_handles");
 type FileHandle = import("node:fs/promises").FileHandle & {
   on(event: any, listener: any): FileHandle;
 };
@@ -48,12 +43,23 @@ const kIoDone = Symbol("kIoDone");
 const kWriteStreamFastPath = Symbol("kWriteStreamFastPath");
 const kFs = Symbol("kFs");
 
-const {
-  read: fileHandlePrototypeRead,
-  write: fileHandlePrototypeWrite,
-  fsync: fileHandlePrototypeFsync,
-  writev: fileHandlePrototypeWritev,
-} = FileHandle.prototype;
+let FileHandle: { new (): FileHandle } | undefined;
+let kRef: symbol, kUnref: symbol, kFd: symbol;
+let fileHandlePrototypeRead, fileHandlePrototypeWrite, fileHandlePrototypeFsync, fileHandlePrototypeWritev;
+
+function takeFileHandleInternals(internals) {
+  ({ FileHandle, kRef, kUnref, kFd } = internals);
+  ({
+    read: fileHandlePrototypeRead,
+    write: fileHandlePrototypeWrite,
+    fsync: fileHandlePrototypeFsync,
+    writev: fileHandlePrototypeWritev,
+  } = internals.FileHandle.prototype);
+}
+
+const { internals } = fileHandles;
+if (internals) takeFileHandleInternals(internals);
+else fileHandles.whenLoaded = takeFileHandleInternals;
 
 const fileHandleStreamFs = (fh: FileHandle) => ({
   // try to use the basic fs.read/write/fsync if available, since they are less
@@ -99,7 +105,7 @@ function getValidatedPath(p: any) {
     if (typeof path !== "string") throw $ERR_INVALID_ARG_TYPE("path", "string or URL", p);
     return path;
   }
-  return require("node:path").resolve(p);
+  return p;
 }
 
 function copyObject(source) {
@@ -191,7 +197,7 @@ function ReadStream(this: FSStream, path, options): void {
     }
     this.fd = fd;
     this[kFs] = customFs || fs;
-  } else if (typeof fd === "object" && fd instanceof FileHandle) {
+  } else if (typeof fd === "object" && FileHandle !== undefined && fd instanceof FileHandle) {
     if (options.fs) {
       throw $ERR_METHOD_NOT_IMPLEMENTED("FileHandle with fs");
     }
@@ -246,9 +252,11 @@ const readStreamPrototype = ReadStream.prototype;
 
 Object.defineProperty(readStreamPrototype, "autoClose", {
   get() {
+    if (!Object.hasOwn(this, kFs)) throw $ERR_INVALID_THIS("ReadStream");
     return this._readableState.autoDestroy;
   },
   set(val) {
+    if (!Object.hasOwn(this, kFs)) throw $ERR_INVALID_THIS("ReadStream");
     this._readableState.autoDestroy = val;
   },
 });
@@ -445,7 +453,7 @@ function WriteStream(this: FSStream, path: string | null | undefined, options?: 
     }
     this.fd = fd;
     this[kFs] = customFs || fs;
-  } else if (typeof fd === "object" && fd instanceof FileHandle) {
+  } else if (typeof fd === "object" && FileHandle !== undefined && fd instanceof FileHandle) {
     if (options.fs) {
       throw $ERR_METHOD_NOT_IMPLEMENTED("FileHandle with fs");
     }
@@ -846,9 +854,11 @@ writeStreamPrototype.destroySoon = writeStreamPrototype.end;
 
 Object.defineProperty(writeStreamPrototype, "autoClose", {
   get() {
+    if (!Object.hasOwn(this, kFs)) throw $ERR_INVALID_THIS("WriteStream");
     return this._writableState.autoDestroy;
   },
   set(val) {
+    if (!Object.hasOwn(this, kFs)) throw $ERR_INVALID_THIS("WriteStream");
     this._writableState.autoDestroy = val;
   },
 });

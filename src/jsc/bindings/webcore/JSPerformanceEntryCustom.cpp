@@ -35,6 +35,7 @@
 #include "JSDOMBinding.h"
 #include "JSPerformanceMark.h"
 #include "JSPerformanceMeasure.h"
+#include "JSPerformanceResourceTiming.h"
 #include "PerformanceMark.h"
 #include "PerformanceMeasure.h"
 
@@ -48,6 +49,8 @@ template<> JSValue toJSNewlyCreated<PerformanceEntry>(JSGlobalObject*, JSDOMGlob
         return createWrapper<PerformanceMark>(globalObject, WTF::move(entry));
     case PerformanceEntry::Type::Measure:
         return createWrapper<PerformanceMeasure>(globalObject, WTF::move(entry));
+    case PerformanceEntry::Type::Resource:
+        return createWrapper<PerformanceResourceTiming>(globalObject, WTF::move(entry));
     default: {
     }
     }

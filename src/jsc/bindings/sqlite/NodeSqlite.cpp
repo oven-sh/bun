@@ -42,6 +42,7 @@ static constexpr bool lazy_sqlite3_has_session = true;
 #endif
 
 #include "NodeSqlite.h"
+#include "BunPermission.h"
 #include "SqliteUserFunction.h"
 
 #include "ZigGlobalObject.h"
@@ -77,8 +78,11 @@ static constexpr bool lazy_sqlite3_has_session = true;
 #include <wtf/Lock.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/StdLibExtras.h>
+#include <wtf/URL.h>
 #include <wtf/text/MakeString.h>
+#include <charconv>
 #include <limits>
+#include <string>
 
 // The SQLite session-extension constants (SQLITE_CHANGESET_*) are only
 // defined in the amalgamation header when SQLITE_ENABLE_SESSION is set at
@@ -228,6 +232,15 @@ static ALWAYS_INLINE void putNodeInstanceGetter(VM& vm, JSObject* target, ASCIIL
         }                                                                         \
     } while (0)
 
+static constexpr ASCIILiteral inAuthorizerMessage = "database cannot be accessed from an authorizer callback"_s;
+
+// https://www.sqlite.org/c3ref/set_authorizer.html: the callback must not modify its connection.
+#define REQUIRE_NOT_IN_AUTHORIZER(db)                                        \
+    do {                                                                     \
+        if ((db)->isInAuthorizer()) [[unlikely]]                             \
+            return throwNodeState(globalObject, scope, inAuthorizerMessage); \
+    } while (0)
+
 #define REQUIRE_STMT(self)                                                                \
     do {                                                                                  \
         if ((self)->isFinalized()) {                                                      \
@@ -239,10 +252,10 @@ static ALWAYS_INLINE void putNodeInstanceGetter(VM& vm, JSObject* target, ASCIIL
 // invoked from this statement's own step() re-enters that path,
 // sqlite3_reset corrupts the running VDBE and sqlite3_step segfaults (Node
 // v26.3.0 crashes here too). Refuse before touching the handle.
-#define REQUIRE_STMT_IDLE(self)                                                               \
-    do {                                                                                      \
-        if ((self)->isStepping()) [[unlikely]]                                                \
-            return throwNodeState(globalObject, scope, "statement is currently executing"_s); \
+#define REQUIRE_STMT_IDLE(self)                                                                  \
+    do {                                                                                         \
+        if ((self)->isStepping()) [[unlikely]]                                                   \
+            return throwNodeState(globalObject, scope, "statement is already being executed"_s); \
     } while (0)
 
 // Pin the owning database for the duration of a StatementSync call that
@@ -292,6 +305,42 @@ static inline int findLimitId(const WTF::String& name)
     return -1;
 }
 
+// V8's IsInt32().
+static std::optional<int32_t> exactInt32(JSValue value)
+{
+    if (value.isInt32())
+        return value.asInt32();
+    if (!value.isNumber())
+        return std::nullopt;
+    double number = value.asNumber();
+    if (std::trunc(number) != number || number < INT32_MIN || number > INT32_MAX || (!number && std::signbit(number)))
+        return std::nullopt;
+    return static_cast<int32_t>(number);
+}
+
+static std::optional<int32_t> readFunctionLength(JSGlobalObject* globalObject, ThrowScope& scope, JSObject* function, ASCIILiteral name)
+{
+    JSValue length = function->get(globalObject, getVM(globalObject).propertyNames->length);
+    RETURN_IF_EXCEPTION(scope, std::nullopt);
+    auto result = exactInt32(length);
+    if (!result)
+        Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, makeString("The \""_s, name, ".length\" property must be an integer."_s));
+    return result;
+}
+
+static JSValue sqliteIntegerToJS(JSGlobalObject* globalObject, int64_t value, bool useBigInts)
+{
+    auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
+    if (useBigInts)
+        RELEASE_AND_RETURN(scope, JSBigInt::createFrom(globalObject, value));
+    if (value > JSC::maxSafeInteger() || value < -JSC::maxSafeInteger()) {
+        Bun::throwError(globalObject, scope, ErrorCode::ERR_OUT_OF_RANGE,
+            makeString("Value is too large to be represented as a JavaScript number: "_s, value));
+        return {};
+    }
+    return jsNumber(static_cast<double>(value));
+}
+
 static bool readBoolOption(JSGlobalObject* globalObject, ThrowScope& scope, JSObject* options, ASCIILiteral name, bool& out)
 {
     auto& vm = getVM(globalObject);
@@ -317,23 +366,22 @@ static bool readBoolOption(JSGlobalObject* globalObject, ThrowScope& scope, JSOb
 // exception IS the signal.
 #define CHECK_UDF_EXCEPTION(scope) RETURN_IF_EXCEPTION(scope, {})
 
+// A statement that failed for a reason of its own reports that, not what the cleanup after it threw.
+#define CHECK_STEP_EXCEPTION(scope, db, r)                                                                          \
+    do {                                                                                                            \
+        if (std::exchange((db)->m_didCleanupThrow, false) && r != SQLITE_OK && r != SQLITE_ROW && r != SQLITE_DONE) \
+            (void)scope.tryClearException();                                                                        \
+        CHECK_UDF_EXCEPTION(scope);                                                                                 \
+    } while (0)
+
 template<typename Source>
 static inline JSValue sqliteToJS(JSGlobalObject* globalObject, Source source, bool useBigInts)
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     switch (source.type()) {
-    case SQLITE_INTEGER: {
-        int64_t v = source.int64();
-        if (useBigInts)
-            RELEASE_AND_RETURN(scope, JSBigInt::createFrom(globalObject, v));
-        if (v > JSC::maxSafeInteger() || v < -JSC::maxSafeInteger()) {
-            Bun::throwError(globalObject, scope, ErrorCode::ERR_OUT_OF_RANGE,
-                makeString("Value is too large to be represented as a JavaScript number: "_s, v));
-            return {};
-        }
-        return jsNumber(static_cast<double>(v));
-    }
+    case SQLITE_INTEGER:
+        RELEASE_AND_RETURN(scope, sqliteIntegerToJS(globalObject, source.int64(), useBigInts));
     case SQLITE_FLOAT:
         return jsDoubleNumber(source.real());
     case SQLITE_TEXT: {
@@ -372,7 +420,7 @@ static SqliteFromJS sqliteFromJS(JSGlobalObject* globalObject, ThrowScope& scope
         auto utf8 = Bun::UTF8View::tryCreate(globalObject, scope, str);
         RETURN_IF_EXCEPTION(scope, SqliteFromJS::Done);
         r = sink.text(utf8->span());
-    } else if (value.isNull()) {
+    } else if (value.isUndefinedOrNull()) {
         r = sink.null();
     } else if (value.isBigInt()) {
         // toBigInt64 truncates; detect loss by round-tripping.
@@ -384,6 +432,8 @@ static SqliteFromJS sqliteFromJS(JSGlobalObject* globalObject, ThrowScope& scope
         r = sink.int64(v);
     } else if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(value)) {
         r = sink.blob(view->span());
+    } else if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(value)) {
+        r = sink.blob(buffer->impl()->span());
     } else {
         return SqliteFromJS::Unsupported;
     }
@@ -393,6 +443,7 @@ static SqliteFromJS sqliteFromJS(JSGlobalObject* globalObject, ThrowScope& scope
 // What function() and aggregate() give to SqliteUserFunction.h.
 struct NodeSqliteCallbacks {
     JSGlobalObject* globalObject;
+    JSDatabaseSync* database;
     bool useBigInts;
 
     JSValue toJS(sqlite3_value* value) const { return sqliteToJS(globalObject, SqliteArgument { value }, useBigInts); }
@@ -402,7 +453,7 @@ struct NodeSqliteCallbacks {
     {
         auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
         int r;
-        switch (sqliteFromJS(globalObject, scope, SqliteResult { ctx }, value.isUndefined() ? jsNull() : value, r)) {
+        switch (sqliteFromJS(globalObject, scope, SqliteResult { ctx }, value, r)) {
         case SqliteFromJS::Done:
             break;
         case SqliteFromJS::BigIntTooLarge:
@@ -414,9 +465,11 @@ struct NodeSqliteCallbacks {
         }
     }
 
-    // Every entry point holds a JSDatabaseSync::BusyScope already.
-    struct CallbackScope {
-        explicit CallbackScope(const NodeSqliteCallbacks&) {}
+    struct CallbackScope : JSDatabaseSync::CallbackScope {
+        explicit CallbackScope(const NodeSqliteCallbacks& callbacks)
+            : JSDatabaseSync::CallbackScope(callbacks.database)
+        {
+        }
     };
     static constexpr bool undefinedKeepsAccumulator = false;
     static JSValue thisOfStartAndResult() { return jsNull(); }
@@ -498,9 +551,9 @@ static JSValue rowToArray(JSGlobalObject* globalObject, ThrowScope& scope, sqlit
 // JSDatabaseSync
 // ─────────────────────────────────────────────────────────────────────────────
 
-const ClassInfo JSDatabaseSync::s_info = { "DatabaseSync"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSDatabaseSync) };
-const ClassInfo JSDatabaseSyncPrototype::s_info = { "DatabaseSync"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSDatabaseSyncPrototype) };
-const ClassInfo JSDatabaseSyncConstructor::s_info = { "DatabaseSync"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSDatabaseSyncConstructor) };
+const ClassInfo JSDatabaseSync::s_info = { "Database"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSDatabaseSync) };
+const ClassInfo JSDatabaseSyncPrototype::s_info = { "Database"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSDatabaseSyncPrototype) };
+const ClassInfo JSDatabaseSyncConstructor::s_info = { "Database"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSDatabaseSyncConstructor) };
 
 JSDatabaseSync* JSDatabaseSync::create(VM& vm, Structure* structure, WTF::String&& location, DatabaseSyncOpenConfiguration&& config)
 {
@@ -685,7 +738,7 @@ void JSDatabaseSync::publishFinishedQueries(JSStatementSync* statement)
     if (!scope.tryClearException())
         return;
 
-    WTF::SetForScope publishing { m_isPublishing, true };
+    CallbackScope publishing { this };
     std::optional<JSStatementSync::SteppingScope> stepping;
     if (statement)
         stepping.emplace(statement);
@@ -771,7 +824,6 @@ void JSDatabaseSync::deleteTrackedSessions()
         // can never see a live changeset().
         ASSERT(!record->inUse);
         record->handle = nullptr;
-        record->dbGone = true;
     }
     m_sessions.clear();
 }
@@ -787,6 +839,8 @@ void JSDatabaseSync::sweepOrphanedSessions()
         return;
     m_sessions.removeAllMatching([](auto& record) { return record->hasOneRef(); });
 }
+
+static int nodeSqliteAuthorizerCallback(void* userData, int actionCode, const char*, const char*, const char*, const char*);
 
 bool JSDatabaseSync::open(JSGlobalObject* globalObject, ThrowScope& scope)
 {
@@ -812,6 +866,9 @@ bool JSDatabaseSync::open(JSGlobalObject* globalObject, ThrowScope& scope)
 
     auto utf8 = tryUTF8(globalObject, scope, m_location);
     RETURN_IF_EXCEPTION(scope, false);
+    Bun::Permission::checkSQLiteLocation(globalObject, utf8, m_config.readOnly);
+    RETURN_IF_EXCEPTION(scope, false);
+
     SqlitePtr<sqlite3> db;
     int r = sqlite3_open_v2(utf8.legacyCStringPointer(), outPtr(db), flags, nullptr);
     if (r != SQLITE_OK) {
@@ -859,7 +916,11 @@ bool JSDatabaseSync::open(JSGlobalObject* globalObject, ThrowScope& scope)
         return false;
     }
 
-    if (m_config.allowExtension) {
+    if (m_enableLoadExtension) {
+        if (Bun__Permission__isEnabled()) [[unlikely]] {
+            Bun::throwError(globalObject, scope, ErrorCode::ERR_LOAD_SQLITE_EXTENSION, "Cannot load SQLite extensions when the permission model is enabled."_s);
+            return false;
+        }
         if (!LAZY_SQLITE_HAS_LOAD_EXTENSION()) [[unlikely]] {
             Bun::throwError(globalObject, scope, ErrorCode::ERR_LOAD_SQLITE_EXTENSION,
                 "the loaded SQLite library was built with SQLITE_OMIT_LOAD_EXTENSION.\n"
@@ -872,6 +933,9 @@ bool JSDatabaseSync::open(JSGlobalObject* globalObject, ThrowScope& scope)
             return false;
         }
     }
+
+    if (m_authorizer || Bun__Permission__isEnabled())
+        sqlite3_set_authorizer(db.get(), nodeSqliteAuthorizerCallback, this);
 
     m_db = WTF::move(db);
     registerOpenDatabase(this, globalObject);
@@ -906,6 +970,7 @@ JSC_DECLARE_HOST_FUNCTION(jsDatabaseSyncEnableLoadExtension);
 JSC_DECLARE_HOST_FUNCTION(jsDatabaseSyncLoadExtension);
 JSC_DECLARE_HOST_FUNCTION(jsDatabaseSyncFunction);
 JSC_DECLARE_HOST_FUNCTION(jsDatabaseSyncAggregate);
+JSC_DECLARE_HOST_FUNCTION(jsDatabaseSyncCreateModule);
 JSC_DECLARE_HOST_FUNCTION(jsDatabaseSyncCreateSession);
 JSC_DECLARE_HOST_FUNCTION(jsDatabaseSyncApplyChangeset);
 JSC_DECLARE_HOST_FUNCTION(jsDatabaseSyncEnableDefensive);
@@ -915,13 +980,13 @@ JSC_DECLARE_HOST_FUNCTION(jsDatabaseSyncDeserialize);
 JSC_DECLARE_HOST_FUNCTION(jsDatabaseSyncCreateTagStore);
 JSC_DECLARE_HOST_FUNCTION(jsDatabaseSyncDispose);
 
-#define THIS_DATABASE()                                                                       \
-    auto& vm = JSC::getVM(globalObject);                                                      \
-    auto scope = DECLARE_THROW_SCOPE(vm);                                                     \
-    JSDatabaseSync* self = dynamicDowncast<JSDatabaseSync>(callFrame->thisValue());           \
-    if (!self) [[unlikely]] {                                                                 \
-        throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "DatabaseSync"_s); \
-        return {};                                                                            \
+#define THIS_DATABASE()                                                                   \
+    auto& vm = JSC::getVM(globalObject);                                                  \
+    auto scope = DECLARE_THROW_SCOPE(vm);                                                 \
+    JSDatabaseSync* self = dynamicDowncast<JSDatabaseSync>(callFrame->thisValue());       \
+    if (!self) [[unlikely]] {                                                             \
+        throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "Database"_s); \
+        return {};                                                                        \
     }
 
 JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncOpen, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -936,10 +1001,8 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncClose, (JSGlobalObject * globalObject, Ca
 {
     THIS_DATABASE();
     REQUIRE_DB_OPEN(self);
-    if (self->isPublishing()) [[unlikely]]
+    if (self->isInCallback()) [[unlikely]]
         return throwNodeState(globalObject, scope, "database cannot be closed while in a callback"_s);
-    // Node allows re-entrant close(); option-reading paths REQUIRE_DB_OPEN
-    // again before the sqlite call.
     self->closeInternal();
     CHECK_UDF_EXCEPTION(scope);
     return JSValue::encode(jsUndefined());
@@ -950,7 +1013,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncDispose, (JSGlobalObject * globalObject, 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSDatabaseSync* self = dynamicDowncast<JSDatabaseSync>(callFrame->thisValue());
-    if (self && self->isOpen() && !self->isPublishing()) {
+    if (self && self->isOpen() && !self->isInCallback()) {
         self->closeInternal();
         CHECK_UDF_EXCEPTION(scope);
     }
@@ -962,6 +1025,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncExec, (JSGlobalObject * globalObject, Cal
     THIS_DATABASE();
     JSDatabaseSync::BusyScope busy { self };
     REQUIRE_DB_OPEN(self);
+    REQUIRE_NOT_IN_AUTHORIZER(self);
     JSValue sqlVal = callFrame->argument(0);
     if (!sqlVal.isString()) {
         return throwNodeArgType(globalObject, scope, "sql"_s, "a string"_s);
@@ -975,7 +1039,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncExec, (JSGlobalObject * globalObject, Cal
     // frame's BusyScope unwinds, so read the error from it.
     sqlite3* conn = self->connection();
     int r = sqlite3_exec(conn, utf8.legacyCStringPointer(), nullptr, nullptr, nullptr);
-    CHECK_UDF_EXCEPTION(scope);
+    CHECK_STEP_EXCEPTION(scope, self, r);
     if (r != SQLITE_OK) {
         throwSqliteError(globalObject, scope, conn);
         return {};
@@ -988,6 +1052,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncPrepare, (JSGlobalObject * globalObject, 
     THIS_DATABASE();
     JSDatabaseSync::BusyScope busy { self };
     REQUIRE_DB_OPEN(self);
+    REQUIRE_NOT_IN_AUTHORIZER(self);
     JSValue sqlVal = callFrame->argument(0);
     if (!sqlVal.isString()) {
         return throwNodeArgType(globalObject, scope, "sql"_s, "a string"_s);
@@ -1003,6 +1068,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncPrepare, (JSGlobalObject * globalObject, 
     bool returnArrays = cfg.returnArrays;
     bool allowBare = cfg.allowBareNamedParameters;
     bool allowUnknown = cfg.allowUnknownNamedParameters;
+    bool persistent = false;
 
     JSValue optsVal = callFrame->argument(1);
     if (!optsVal.isUndefined()) {
@@ -1011,10 +1077,11 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncPrepare, (JSGlobalObject * globalObject, 
                 "The \"options\" argument must be an object."_s);
         }
         JSObject* opts = optsVal.getObject();
-        if (!readBoolOption(globalObject, scope, opts, "readBigInts"_s, readBigInts)) return {};
         if (!readBoolOption(globalObject, scope, opts, "returnArrays"_s, returnArrays)) return {};
+        if (!readBoolOption(globalObject, scope, opts, "readBigInts"_s, readBigInts)) return {};
         if (!readBoolOption(globalObject, scope, opts, "allowBareNamedParameters"_s, allowBare)) return {};
         if (!readBoolOption(globalObject, scope, opts, "allowUnknownNamedParameters"_s, allowUnknown)) return {};
+        if (!readBoolOption(globalObject, scope, opts, "persistent"_s, persistent)) return {};
         // An options getter above may have re-entered close(); re-check
         // before handing SQLite the connection.
         REQUIRE_DB_OPEN(self);
@@ -1027,7 +1094,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncPrepare, (JSGlobalObject * globalObject, 
     // length and avoids narrowing a size_t into int. Capture the connection
     // before the call for the error path (see jsDatabaseSyncExec).
     sqlite3* conn = self->connection();
-    int r = sqlite3_prepare_v2(conn, utf8.legacyCStringPointer(), -1, outPtr(stmt), nullptr);
+    int r = sqlite3_prepare_v3(conn, utf8.legacyCStringPointer(), -1, persistent ? SQLITE_PREPARE_PERSISTENT : 0, outPtr(stmt), nullptr);
     // prepare() runs the authorizer callback (if any), which may
     // throw — surface that over SQLite's generic "not authorized".
     CHECK_UDF_EXCEPTION(scope);
@@ -1035,9 +1102,8 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncPrepare, (JSGlobalObject * globalObject, 
         throwSqliteError(globalObject, scope, conn);
         return {};
     }
-    // sqlite3_prepare_v2 returns SQLITE_OK with *ppStmt == nullptr for empty /
-    // comment-only input — Node returns a StatementSync whose accessors throw
-    // ERR_INVALID_STATE "statement has been finalized" via REQUIRE_STMT.
+    if (!stmt)
+        return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_VALUE, "The SQL query contains no statements."_s);
 
     auto* zigGlobal = defaultGlobalObject(globalObject);
     auto* structure = zigGlobal->m_JSStatementSyncClassStructure.get(zigGlobal);
@@ -1075,6 +1141,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncEnableLoadExtension, (JSGlobalObject * gl
 {
     THIS_DATABASE();
     REQUIRE_DB_OPEN(self);
+    REQUIRE_NOT_IN_AUTHORIZER(self);
     JSValue arg0 = callFrame->argument(0);
     if (!arg0.isBoolean()) {
         return throwNodeArgType(globalObject, scope, "allow"_s, "a boolean"_s);
@@ -1107,6 +1174,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncLoadExtension, (JSGlobalObject * globalOb
     if (!self->allowLoadExtension() || !self->enableLoadExtensionIsOn()) {
         return throwNodeState(globalObject, scope, "extension loading is not allowed"_s);
     }
+    REQUIRE_NOT_IN_AUTHORIZER(self);
     JSValue pathVal = callFrame->argument(0);
     if (!pathVal.isString()) {
         return throwNodeArgType(globalObject, scope, "path"_s, "a string"_s);
@@ -1145,6 +1213,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncFunction, (JSGlobalObject * globalObject,
 {
     THIS_DATABASE();
     REQUIRE_DB_OPEN(self);
+    REQUIRE_NOT_IN_AUTHORIZER(self);
     JSDatabaseSync::BusyScope busy { self };
 
     JSValue nameVal = callFrame->argument(0);
@@ -1183,10 +1252,9 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncFunction, (JSGlobalObject * globalObject,
 
     int argc = -1;
     if (!varargs) {
-        JSValue lenVal = fn->get(globalObject, vm.propertyNames->length);
+        auto length = readFunctionLength(globalObject, scope, fn, "function"_s);
         RETURN_IF_EXCEPTION(scope, {});
-        argc = lenVal.toInt32(globalObject);
-        RETURN_IF_EXCEPTION(scope, {});
+        argc = *length;
     }
 
     int textRep = SQLITE_UTF8;
@@ -1198,7 +1266,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncFunction, (JSGlobalObject * globalObject,
     REQUIRE_DB_OPEN(self);
     auto nameUtf8 = tryUTF8(globalObject, scope, name);
     RETURN_IF_EXCEPTION(scope, {});
-    int r = SqliteUserFunction<NodeSqliteCallbacks>::create(self->connection(), nameUtf8.legacyCStringPointer(), argc, textRep, { globalObject, useBigIntArgs }, fn);
+    int r = SqliteUserFunction<NodeSqliteCallbacks>::create(self->connection(), nameUtf8.legacyCStringPointer(), argc, textRep, { globalObject, self, useBigIntArgs }, fn);
     if (r != SQLITE_OK) {
         throwSqliteReturnCodeError(globalObject, scope, self->connection(), r);
         return {};
@@ -1211,6 +1279,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncAggregate, (JSGlobalObject * globalObject
 {
     THIS_DATABASE();
     REQUIRE_DB_OPEN(self);
+    REQUIRE_NOT_IN_AUTHORIZER(self);
     JSDatabaseSync::BusyScope busy { self };
 
     JSValue nameVal = callFrame->argument(0);
@@ -1267,16 +1336,14 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncAggregate, (JSGlobalObject * globalObject
     JSObject* stepFn = stepV.getObject();
     int argc = -1;
     if (!varargs) {
-        JSValue lenVal = stepFn->get(globalObject, vm.propertyNames->length);
+        auto stepLength = readFunctionLength(globalObject, scope, stepFn, "options.step"_s);
         RETURN_IF_EXCEPTION(scope, {});
         // First parameter of step() is the accumulator, not a SQL argument.
-        argc = std::max(0, lenVal.toInt32(globalObject) - 1);
-        RETURN_IF_EXCEPTION(scope, {});
+        argc = std::max(1, *stepLength) - 1;
         if (inverseFn) {
-            JSValue ilenVal = inverseFn->get(globalObject, vm.propertyNames->length);
+            auto inverseLength = readFunctionLength(globalObject, scope, inverseFn, "options.inverse"_s);
             RETURN_IF_EXCEPTION(scope, {});
-            argc = std::max(argc, std::max(0, ilenVal.toInt32(globalObject) - 1));
-            RETURN_IF_EXCEPTION(scope, {});
+            argc = std::max(argc, std::max(1, *inverseLength) - 1);
         }
     }
 
@@ -1287,12 +1354,414 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncAggregate, (JSGlobalObject * globalObject
     REQUIRE_DB_OPEN(self);
     auto nameUtf8 = tryUTF8(globalObject, scope, name);
     RETURN_IF_EXCEPTION(scope, {});
-    int r = SqliteUserAggregate<NodeSqliteCallbacks>::create(self->connection(), nameUtf8.legacyCStringPointer(), argc, textRep, { globalObject, useBigIntArgs }, startV, stepFn, inverseFn, resultFn);
+    int r = SqliteUserAggregate<NodeSqliteCallbacks>::create(self->connection(), nameUtf8.legacyCStringPointer(), argc, textRep, { globalObject, self, useBigIntArgs }, startV, stepFn, inverseFn, resultFn);
     if (r != SQLITE_OK) {
         throwSqliteReturnCodeError(globalObject, scope, self->connection(), r);
         return {};
     }
     self->m_callbacks.set(vm, self, name, argc, { startV, stepFn, inverseFn, resultFn });
+    return JSValue::encode(jsUndefined());
+}
+
+// What createModule() registers: a read-only table whose rows come from an iterator. Its hidden columns are the arguments of `rows`.
+struct NodeSqliteVirtualTableModule {
+    WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(NodeSqliteVirtualTableModule);
+
+    NodeSqliteCallbacks callbacks;
+    // In the SqliteCallbackRoots of the database.
+    JSObject* rows;
+    std::string schema;
+    WTF::Vector<int> hiddenColumns;
+    // For each column its index in a row, or -1 if it is hidden.
+    WTF::Vector<int> indexInRow;
+    bool directOnly;
+
+    static int create(sqlite3* db, const char* name, std::unique_ptr<NodeSqliteVirtualTableModule>&& module)
+    {
+        static constexpr sqlite3_module methods {
+            .iVersion = 1,
+            .xCreate = xCreate,
+            .xConnect = xCreate,
+            .xBestIndex = xBestIndex,
+            .xDisconnect = xDisconnect,
+            .xDestroy = xDisconnect,
+            .xOpen = xOpen,
+            .xClose = xClose,
+            .xFilter = xFilter,
+            .xNext = xNext,
+            .xEof = xEof,
+            .xColumn = xColumn,
+            .xRowid = xRowid,
+        };
+        return sqlite3_create_module_v2(db, name, &methods, module.release(), [](void* module) { delete static_cast<NodeSqliteVirtualTableModule*>(module); });
+    }
+
+private:
+    struct Table : sqlite3_vtab {
+        WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(Table);
+        NodeSqliteVirtualTableModule* module;
+    };
+
+    struct Cursor : sqlite3_vtab_cursor {
+        WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(Cursor);
+        Strong<JSObject> iterator;
+        Strong<Unknown> row;
+        // What the query constrained each hidden column to.
+        WTF::Vector<sqlite3_value*> hiddenValues;
+        sqlite3_int64 rowid { 0 };
+        bool done { true };
+
+        NodeSqliteVirtualTableModule& module() const { return *static_cast<Table*>(pVtab)->module; }
+        void releaseHiddenValues()
+        {
+            for (auto& value : hiddenValues)
+                sqlite3_value_free(std::exchange(value, nullptr));
+        }
+        int fail(const char* message)
+        {
+            sqlite3_free(pVtab->zErrMsg);
+            pVtab->zErrMsg = sqlite3_mprintf("%s", message);
+            return SQLITE_ERROR;
+        }
+        // So that the `finally` blocks of a generator run when SQLite stops early.
+        // True if that threw.
+        bool closeIterator()
+        {
+            if (!iterator || sqliteScriptIsForbidden)
+                return false;
+            auto* globalObject = module().callbacks.globalObject;
+            auto& vm = getVM(globalObject);
+            auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+            if (scope.exception())
+                return false;
+            NodeSqliteCallbacks::CallbackScope inCallback { module().callbacks };
+            JSValue method = iterator->get(globalObject, vm.propertyNames->returnKeyword);
+            if (!scope.exception() && method.isCallable())
+                JSC::call(globalObject, method, JSC::getCallData(method), iterator.get(), ArgList());
+            return scope.exception();
+        }
+    };
+
+    static int xCreate(sqlite3* db, void* module, int, const char* const*, sqlite3_vtab** out, char** error)
+    {
+        auto* self = static_cast<NodeSqliteVirtualTableModule*>(module);
+        if (int r = sqlite3_declare_vtab(db, self->schema.c_str()); r != SQLITE_OK) {
+            *error = sqlite3_mprintf("%s", sqlite3_errmsg(db));
+            return r;
+        }
+        if (self->directOnly)
+            sqlite3_vtab_config(db, SQLITE_VTAB_DIRECTONLY);
+        *out = new Table { {}, self };
+        return SQLITE_OK;
+    }
+
+    static int xBestIndex(sqlite3_vtab* table, sqlite3_index_info* info)
+    {
+        auto& self = *static_cast<Table*>(table)->module;
+        int argumentCount = 0;
+        // The arguments of `rows` that xFilter gets a value for, in the order of its argv.
+        std::string arguments;
+        for (size_t argument = 0; argument < self.hiddenColumns.size(); argument++) {
+            bool isConstrained = false;
+            bool isUsable = false;
+            for (int i = 0; i < info->nConstraint && !isUsable; i++) {
+                auto& constraint = info->aConstraint[i];
+                if (constraint.iColumn != self.hiddenColumns[argument] || constraint.op != SQLITE_INDEX_CONSTRAINT_EQ)
+                    continue;
+                isConstrained = true;
+                if (!constraint.usable)
+                    continue;
+                isUsable = true;
+                info->aConstraintUsage[i].argvIndex = ++argumentCount;
+                info->aConstraintUsage[i].omit = 1;
+                if (!arguments.empty())
+                    arguments += ',';
+                arguments += std::to_string(argument);
+            }
+            // https://www.sqlite.org/vtab.html#enforcing_required_parameters_on_table_valued_functions
+            if (isConstrained && !isUsable)
+                return SQLITE_CONSTRAINT;
+        }
+        if (!arguments.empty()) {
+            info->idxStr = sqlite3_mprintf("%s", arguments.c_str());
+            if (!info->idxStr)
+                return SQLITE_NOMEM;
+            info->needToFreeIdxStr = 1;
+        }
+        info->idxNum = argumentCount;
+        // Each argument has to make the plan cheaper, or the planner may choose the one without any.
+        double estimatedRows = std::max(1000.0 / std::pow(10.0, argumentCount), 1.0);
+        info->estimatedRows = static_cast<sqlite3_int64>(estimatedRows);
+        info->estimatedCost = estimatedRows;
+        return SQLITE_OK;
+    }
+
+    static int xDisconnect(sqlite3_vtab* table)
+    {
+        delete static_cast<Table*>(table);
+        return SQLITE_OK;
+    }
+
+    static int xOpen(sqlite3_vtab* table, sqlite3_vtab_cursor** out)
+    {
+        auto* cursor = new Cursor {};
+        cursor->hiddenValues.fill(nullptr, static_cast<Table*>(table)->module->indexInRow.size());
+        *out = cursor;
+        return SQLITE_OK;
+    }
+
+    static int xClose(sqlite3_vtab_cursor* base)
+    {
+        auto* cursor = static_cast<Cursor*>(base);
+        // SQLite no longer keeps the table for this cursor, so the script may drop it.
+        auto* database = cursor->module().callbacks.database;
+        if (cursor->closeIterator())
+            database->m_didCleanupThrow = true;
+        cursor->releaseHiddenValues();
+        delete cursor;
+        return SQLITE_OK;
+    }
+
+    static int xFilter(sqlite3_vtab_cursor* base, int, const char* indexString, int argc, sqlite3_value** argv)
+    {
+        if (sqliteScriptIsForbidden) [[unlikely]]
+            return SQLITE_ERROR;
+        auto* cursor = static_cast<Cursor*>(base);
+        auto& self = cursor->module();
+        auto* globalObject = self.callbacks.globalObject;
+        auto& vm = getVM(globalObject);
+        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+        NodeSqliteCallbacks::CallbackScope inCallback { self.callbacks };
+
+        // The inner table of a join is filtered again with the same cursor.
+        cursor->closeIterator();
+        if (scope.exception()) [[unlikely]]
+            return SQLITE_ERROR;
+        cursor->rowid = 0;
+        cursor->done = false;
+        cursor->iterator.clear();
+        cursor->row.clear();
+        cursor->releaseHiddenValues();
+
+        std::string_view remaining = indexString ? indexString : "";
+        for (int i = 0; i < argc; i++) {
+            size_t argument = 0;
+            auto [end, error] = std::from_chars(remaining.data(), remaining.data() + remaining.size(), argument);
+            if (error != std::errc() || argument >= self.hiddenColumns.size())
+                return SQLITE_ERROR;
+            remaining.remove_prefix(std::min<size_t>(end - remaining.data() + 1, remaining.size()));
+            auto& value = cursor->hiddenValues[self.hiddenColumns[argument]];
+            value = sqlite3_value_dup(argv[i]);
+            if (!value)
+                return SQLITE_NOMEM;
+        }
+
+        MarkedArgumentBuffer arguments;
+        for (int column : self.hiddenColumns) {
+            auto* value = cursor->hiddenValues[column];
+            JSValue argument = value ? self.callbacks.toJS(value) : jsNull();
+            if (scope.exception()) [[unlikely]]
+                return SQLITE_ERROR;
+            arguments.append(argument);
+        }
+        if (arguments.hasOverflowed()) [[unlikely]]
+            return SQLITE_NOMEM;
+
+        JSValue result = JSC::call(globalObject, self.rows, JSC::getCallData(self.rows), jsUndefined(), arguments);
+        if (scope.exception()) [[unlikely]]
+            return SQLITE_ERROR;
+        if (!result.isObject())
+            return cursor->fail("The \"options.rows\" function must return an iterable object");
+        JSValue method = result.get(globalObject, vm.propertyNames->iteratorSymbol);
+        if (scope.exception()) [[unlikely]]
+            return SQLITE_ERROR;
+        if (method.isCallable()) {
+            result = JSC::call(globalObject, method, JSC::getCallData(method), result, ArgList());
+            if (scope.exception()) [[unlikely]]
+                return SQLITE_ERROR;
+            if (!result.isObject())
+                return cursor->fail("The \"options.rows\" iterable's Symbol.iterator method must return an object");
+        }
+        cursor->iterator.set(vm, result.getObject());
+        return xNext(base);
+    }
+
+    static int xNext(sqlite3_vtab_cursor* base)
+    {
+        if (sqliteScriptIsForbidden) [[unlikely]]
+            return SQLITE_ERROR;
+        auto* cursor = static_cast<Cursor*>(base);
+        auto* globalObject = cursor->module().callbacks.globalObject;
+        auto& vm = getVM(globalObject);
+        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+        if (scope.exception()) [[unlikely]]
+            return SQLITE_ERROR;
+        NodeSqliteCallbacks::CallbackScope inCallback { cursor->module().callbacks };
+
+        JSValue method = cursor->iterator->get(globalObject, vm.propertyNames->next);
+        if (scope.exception()) [[unlikely]]
+            return SQLITE_ERROR;
+        if (!method.isCallable())
+            return cursor->fail("The \"options.rows\" iterator must have a next() method");
+        JSValue result = JSC::call(globalObject, method, JSC::getCallData(method), cursor->iterator.get(), ArgList());
+        if (scope.exception()) [[unlikely]]
+            return SQLITE_ERROR;
+        if (!result.isObject())
+            return cursor->fail("The \"options.rows\" iterator's next() method must return an object");
+        JSValue done = result.get(globalObject, vm.propertyNames->done);
+        if (scope.exception()) [[unlikely]]
+            return SQLITE_ERROR;
+        cursor->done = done.toBoolean(globalObject);
+        if (cursor->done) {
+            cursor->row.clear();
+            return SQLITE_OK;
+        }
+        cursor->rowid++;
+        JSValue row = result.get(globalObject, vm.propertyNames->value);
+        if (scope.exception()) [[unlikely]]
+            return SQLITE_ERROR;
+        cursor->row.set(vm, row);
+        return SQLITE_OK;
+    }
+
+    static int xEof(sqlite3_vtab_cursor* base) { return static_cast<Cursor*>(base)->done; }
+
+    static int xColumn(sqlite3_vtab_cursor* base, sqlite3_context* context, int column)
+    {
+        auto* cursor = static_cast<Cursor*>(base);
+        auto& self = cursor->module();
+        if (column < 0 || static_cast<size_t>(column) >= self.indexInRow.size()) {
+            sqlite3_result_null(context);
+            return SQLITE_OK;
+        }
+        if (self.indexInRow[column] < 0) {
+            // `omit` is a hint: SQLite may check the constraint again.
+            if (auto* value = cursor->hiddenValues[column])
+                sqlite3_result_value(context, value);
+            else
+                sqlite3_result_null(context);
+            return SQLITE_OK;
+        }
+        if (sqliteScriptIsForbidden) [[unlikely]]
+            return SQLITE_ERROR;
+        auto* globalObject = self.callbacks.globalObject;
+        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(getVM(globalObject));
+        if (scope.exception()) [[unlikely]]
+            return SQLITE_ERROR;
+        NodeSqliteCallbacks::CallbackScope inCallback { self.callbacks };
+
+        JSValue row = cursor->row.get();
+        if (!row.isObject()) {
+            sqlite3_result_null(context);
+            return SQLITE_OK;
+        }
+        JSValue value = row.get(globalObject, static_cast<unsigned>(self.indexInRow[column]));
+        if (!scope.exception()) [[likely]]
+            self.callbacks.setResult(context, value);
+        return scope.exception() ? SQLITE_ERROR : SQLITE_OK;
+    }
+
+    static int xRowid(sqlite3_vtab_cursor* base, sqlite3_int64* rowid)
+    {
+        *rowid = static_cast<Cursor*>(base)->rowid;
+        return SQLITE_OK;
+    }
+};
+
+JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncCreateModule, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    THIS_DATABASE();
+    REQUIRE_DB_OPEN(self);
+    REQUIRE_NOT_IN_AUTHORIZER(self);
+    JSDatabaseSync::BusyScope busy { self };
+
+    JSValue nameVal = callFrame->argument(0);
+    if (!nameVal.isString())
+        return throwNodeArgType(globalObject, scope, "name"_s, "a string"_s);
+    JSValue optsVal = callFrame->argument(1);
+    if (!optsVal.isObject())
+        return throwNodeArgType(globalObject, scope, "options"_s, "an object"_s);
+    auto name = nameVal.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    JSObject* opts = optsVal.getObject();
+
+    JSValue columnsVal = opts->get(globalObject, Identifier::fromString(vm, "columns"_s));
+    RETURN_IF_EXCEPTION(scope, {});
+    auto* columns = dynamicDowncast<JSArray>(columnsVal);
+    if (!columns)
+        return throwNodeArgType(globalObject, scope, "options.columns"_s, "an array"_s);
+    unsigned columnCount = columns->length();
+    if (!columnCount)
+        return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_VALUE, "The \"options.columns\" array must not be empty."_s);
+
+    JSValue rows = opts->get(globalObject, Identifier::fromString(vm, "rows"_s));
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!rows.isCallable())
+        return throwNodeArgType(globalObject, scope, "options.rows"_s, "a function"_s);
+
+    bool directOnly = false;
+    bool useBigIntArgs = false;
+    if (!readBoolOption(globalObject, scope, opts, "directOnly"_s, directOnly)) return {};
+    if (!readBoolOption(globalObject, scope, opts, "useBigIntArguments"_s, useBigIntArgs)) return {};
+
+    std::unique_ptr<NodeSqliteVirtualTableModule> module { new NodeSqliteVirtualTableModule { { globalObject, self, useBigIntArgs }, rows.getObject(), "CREATE TABLE x(", {}, {}, directOnly } };
+    int visibleColumns = 0;
+    for (unsigned i = 0; i < columnCount; i++) {
+        JSValue column = columns->get(globalObject, i);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!column.isObject())
+            return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, "Each column in \"options.columns\" must be an object."_s);
+        JSValue columnName = column.get(globalObject, vm.propertyNames->name);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!columnName.isString())
+            return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, "The column \"name\" property must be a string."_s);
+        JSValue columnType = column.get(globalObject, vm.propertyNames->type);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!columnType.isString())
+            return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, "The column \"type\" property must be a string."_s);
+        JSValue hidden = column.get(globalObject, Identifier::fromString(vm, "hidden"_s));
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!hidden.isUndefined() && !hidden.isBoolean())
+            return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, "The column \"hidden\" property must be a boolean."_s);
+
+        auto type = columnType.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (type != "INTEGER"_s && type != "TEXT"_s && type != "REAL"_s && type != "BLOB"_s && type != "ANY"_s)
+            return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_VALUE, "The column \"type\" property must be one of 'INTEGER', 'TEXT', 'REAL', 'BLOB', or 'ANY'."_s);
+        auto nameString = columnName.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        auto nameBytes = tryUTF8(globalObject, scope, nameString);
+        RETURN_IF_EXCEPTION(scope, {});
+
+        module->schema += i ? ", \"" : "\"";
+        for (auto byte : nameBytes.span()) {
+            if (byte == '"')
+                module->schema += '"';
+            module->schema += static_cast<char>(byte);
+        }
+        module->schema += "\" ";
+        for (auto character : StringView(type).codeUnits())
+            module->schema += static_cast<char>(character);
+        if (hidden.isTrue()) {
+            module->schema += " HIDDEN";
+            module->hiddenColumns.append(i);
+            module->indexInRow.append(-1);
+        } else
+            module->indexInRow.append(visibleColumns++);
+    }
+    module->schema += ')';
+
+    // An options getter above may have re-entered close().
+    REQUIRE_DB_OPEN(self);
+    auto nameUtf8 = tryUTF8(globalObject, scope, name);
+    RETURN_IF_EXCEPTION(scope, {});
+    int r = NodeSqliteVirtualTableModule::create(self->connection(), nameUtf8.legacyCStringPointer(), WTF::move(module));
+    if (r != SQLITE_OK) {
+        throwSqliteReturnCodeError(globalObject, scope, self->connection(), r);
+        return {};
+    }
+    // The tables that were made with a module keep it when another one takes its name.
+    self->m_callbacks.add(vm, self, rows);
     return JSValue::encode(jsUndefined());
 }
 
@@ -1308,6 +1777,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncCreateSession, (JSGlobalObject * globalOb
 {
     THIS_DATABASE();
     REQUIRE_DB_OPEN(self);
+    REQUIRE_NOT_IN_AUTHORIZER(self);
     if (!lazy_sqlite3_has_session) [[unlikely]]
         return throwSessionUnavailable(globalObject, scope);
     JSDatabaseSync::BusyScope busy { self };
@@ -1399,13 +1869,7 @@ static int applyChangesetXConflict(void* pCtx, int eConflict, sqlite3_changeset_
     // sees "bad parameter or other API misuse". ToInt32 coercion would
     // instead turn {} into 0 (== SQLITE_CHANGESET_OMIT) and silently
     // swallow the bug.
-    if (ret.isInt32()) return ret.asInt32();
-    if (ret.isNumber()) {
-        double d = ret.asNumber();
-        if (std::isfinite(d) && std::trunc(d) == d && d >= INT32_MIN && d <= INT32_MAX)
-            return static_cast<int>(d);
-    }
-    return -1;
+    return exactInt32(ret).value_or(-1);
 }
 
 static int applyChangesetXFilter(void* pCtx, const char* zTab)
@@ -1432,6 +1896,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncApplyChangeset, (JSGlobalObject * globalO
 {
     THIS_DATABASE();
     REQUIRE_DB_OPEN(self);
+    REQUIRE_NOT_IN_AUTHORIZER(self);
     if (!lazy_sqlite3_has_session) [[unlikely]]
         return throwSessionUnavailable(globalObject, scope);
     JSDatabaseSync::BusyScope busy { self };
@@ -1467,6 +1932,9 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncApplyChangeset, (JSGlobalObject * globalO
         }
     }
 
+    // An options getter above may have re-entered close().
+    REQUIRE_DB_OPEN(self);
+
     // The option getters above can run user JS; if one of them detached the
     // input, span() below would be {nullptr, 0} and the call would "apply"
     // an empty changeset and report success — reject instead (same guard as
@@ -1490,7 +1958,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncApplyChangeset, (JSGlobalObject * globalO
     // instead of letting it wrap to a small or negative count.
     if (span.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
         return Bun::throwError(globalObject, scope, ErrorCode::ERR_OUT_OF_RANGE,
-            "The \"changeset\" argument is too large for SQLite."_s);
+            "The changeset is too large."_s);
     }
     WTF::Vector<uint8_t> owned;
     if (!owned.tryAppend(span)) {
@@ -1498,9 +1966,8 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncApplyChangeset, (JSGlobalObject * globalO
             "Failed to allocate memory for changeset"_s);
     }
     // sqlite3changeset_apply declares pChangeset as `void*` (non-const)
-    // for historical reasons; the buffer is not written to. An options
-    // getter above may have re-entered close(); re-check first.
-    REQUIRE_DB_OPEN(self);
+    // for historical reasons; the buffer is not written to.
+    JSDatabaseSync::CallbackScope inCallback { self };
     int r = sqlite3changeset_apply(self->connection(),
         static_cast<int>(owned.size()), owned.mutableSpan().data(),
         applyChangesetXFilter, applyChangesetXConflict, &ctx);
@@ -1523,6 +1990,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncEnableDefensive, (JSGlobalObject * global
 {
     THIS_DATABASE();
     REQUIRE_DB_OPEN(self);
+    REQUIRE_NOT_IN_AUTHORIZER(self);
     JSValue arg0 = callFrame->argument(0);
     if (!arg0.isBoolean()) {
         return throwNodeArgType(globalObject, scope, "active"_s, "a boolean"_s);
@@ -1534,6 +2002,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncEnableDefensive, (JSGlobalObject * global
         throwSqliteReturnCodeError(globalObject, scope, self->connection(), r);
         return {};
     }
+    self->config().enableDefensive = enable;
     return JSValue::encode(jsUndefined());
 }
 
@@ -1548,9 +2017,15 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncEnableDefensive, (JSGlobalObject * global
 // CHECK_UDF_EXCEPTION observes to surface it over "not authorized".
 static int nodeSqliteAuthorizerCallback(void* userData, int actionCode, const char* p1, const char* p2, const char* p3, const char* p4)
 {
+    auto* db = static_cast<JSDatabaseSync*>(userData);
+    if (Bun__Permission__isEnabled()) [[unlikely]] {
+        if (!std::exchange(db->m_isAboutToDeserialize, false) && authorizeFileAccess(db->connection(), actionCode, p1, p2, p3, p4) != SQLITE_OK)
+            return SQLITE_DENY;
+        if (!db->m_authorizer)
+            return SQLITE_OK;
+    }
     if (sqliteScriptIsForbidden) [[unlikely]]
         return SQLITE_DENY;
-    auto* db = static_cast<JSDatabaseSync*>(userData);
     auto* globalObject = db->globalObject();
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
@@ -1576,6 +2051,8 @@ static int nodeSqliteAuthorizerCallback(void* userData, int actionCode, const ch
     args.append(toJS(p3));
     args.append(toJS(p4));
 
+    JSDatabaseSync::CallbackScope inCallback { db };
+    WTF::SetForScope inAuthorizer { db->m_isInAuthorizer, true };
     auto callData = JSC::getCallData(fn);
     JSValue result = JSC::call(globalObject, fn, callData, jsUndefined(), args);
     if (scope.exception()) [[unlikely]] {
@@ -1604,18 +2081,11 @@ static int nodeSqliteAuthorizerCallback(void* userData, int actionCode, const ch
         return SQLITE_DENY;
     };
 
-    if (!result.isInt32()) {
-        if (result.isNumber()) {
-            double d = result.asNumber();
-            if (std::isfinite(d) && std::trunc(d) == d && d >= INT32_MIN && d <= INT32_MAX) {
-                result = jsNumber(static_cast<int32_t>(d));
-            }
-        }
-        if (!result.isInt32()) {
-            return fail(true, "Authorizer callback must return an integer authorization code"_s);
-        }
+    auto integer = exactInt32(result);
+    if (!integer) {
+        return fail(true, "Authorizer callback must return an integer authorization code"_s);
     }
-    int32_t code = result.asInt32();
+    int32_t code = *integer;
     if (code != SQLITE_OK && code != SQLITE_DENY && code != SQLITE_IGNORE) {
         return fail(false, "Authorizer callback returned a invalid authorization code"_s);
     }
@@ -1626,9 +2096,11 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncSetAuthorizer, (JSGlobalObject * globalOb
 {
     THIS_DATABASE();
     REQUIRE_DB_OPEN(self);
+    REQUIRE_NOT_IN_AUTHORIZER(self);
     JSValue arg0 = callFrame->argument(0);
     if (arg0.isNull()) {
-        sqlite3_set_authorizer(self->connection(), nullptr, nullptr);
+        if (!Bun__Permission__isEnabled()) [[likely]]
+            sqlite3_set_authorizer(self->connection(), nullptr, nullptr);
         self->m_authorizer.clear();
         return JSValue::encode(jsUndefined());
     }
@@ -1649,6 +2121,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncSerialize, (JSGlobalObject * globalObject
     THIS_DATABASE();
     JSDatabaseSync::BusyScope busy { self };
     REQUIRE_DB_OPEN(self);
+    REQUIRE_NOT_IN_AUTHORIZER(self);
 
     WTF::String dbName = "main"_s;
     JSValue arg0 = callFrame->argument(0);
@@ -1694,7 +2167,10 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncDeserialize, (JSGlobalObject * globalObje
     // deserialize() tears down every prepared statement on the connection
     // (they all refer to schema that's about to be replaced), so refuse
     // while anything is mid-execution.
-    if (self->isBusy() || self->isPublishing()) {
+    if (self->isInCallback()) {
+        return throwNodeState(globalObject, scope, "database cannot be deserialized while in a callback"_s);
+    }
+    if (self->isBusy()) {
         return throwNodeState(globalObject, scope, "cannot deserialize database while a statement is executing"_s);
     }
     JSDatabaseSync::BusyScope busy { self };
@@ -1703,7 +2179,8 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncDeserialize, (JSGlobalObject * globalObje
     if (!buf) {
         return throwNodeArgType(globalObject, scope, "buffer"_s, "a Uint8Array"_s);
     }
-    if (buf->span().size() == 0) {
+    size_t byteLength = buf->span().size();
+    if (byteLength == 0) {
         return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_VALUE,
             "The \"buffer\" argument must not be empty."_s);
     }
@@ -1741,13 +2218,12 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncDeserialize, (JSGlobalObject * globalObje
     // a hostile getter can buf.buffer.transfer() + GC, freeing the
     // backing store that an earlier span would still point into
     // (same buffer-detach UAF class applyChangeset guards against
-    // by copying before its callbacks). A post-detach span() is
-    // {nullptr, 0}, which the emptiness re-check catches.
+    // by copying before its callbacks).
     auto span = buf->span();
-    if (buf->isDetached() || span.size() == 0) {
-        return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_VALUE,
-            "The \"buffer\" argument must not be empty."_s);
+    if (span.size() < byteLength) {
+        return throwNodeState(globalObject, scope, "The \"buffer\" argument was resized while reading \"options\""_s);
     }
+    span = span.first(byteLength);
     SqlitePtr<unsigned char> owned { static_cast<unsigned char*>(sqlite3_malloc64(span.size())) };
     if (!owned) {
         return Bun::throwError(globalObject, scope, ErrorCode::ERR_MEMORY_ALLOCATION_FAILED,
@@ -1761,6 +2237,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncDeserialize, (JSGlobalObject * globalObje
     sqlite3* conn = self->connection();
     self->finalizeStatements();
 
+    WTF::SetForScope isAboutToDeserialize { self->m_isAboutToDeserialize, true };
     int r = sqlite3_deserialize(conn, dbNameUtf8.legacyCStringPointer(), owned.release(),
         static_cast<sqlite3_int64>(span.size()), static_cast<sqlite3_int64>(span.size()),
         SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE);
@@ -1780,7 +2257,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncDeserialize, (JSGlobalObject * globalObje
     // The schema swap succeeded. Node leaves sessions attached here, but
     // their preupdate hook would keep recording writes against the new
     // database content until close() — free them like finishDeferredClose()
-    // does; the wrappers observe dbGone through the shared record.
+    // does.
     self->deleteTrackedSessions();
     return JSValue::encode(jsUndefined());
 }
@@ -1789,13 +2266,15 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncCreateTagStore, (JSGlobalObject * globalO
 {
     THIS_DATABASE();
     REQUIRE_DB_OPEN(self);
-    // Node: `int capacity = args[0].As<Number>()->Value()` then passed as
-    // size_t to LRUCache. No clamp: -1 wraps to SIZE_MAX (unlimited), 0 stays 0.
-    // JSC::toInt32 avoids the double→int UB Node has for NaN/±Inf/>2^31.
+    REQUIRE_NOT_IN_AUTHORIZER(self);
     int capacity = 1000;
     JSValue arg0 = callFrame->argument(0);
-    if (arg0.isNumber()) {
-        capacity = JSC::toInt32(arg0.asNumber());
+    if (!arg0.isUndefined()) {
+        if (!arg0.isNumber())
+            return throwNodeArgType(globalObject, scope, "maxSize"_s, "a positive integer"_s);
+        capacity = exactInt32(arg0).value_or(0);
+        if (capacity <= 0)
+            return Bun::throwError(globalObject, scope, ErrorCode::ERR_OUT_OF_RANGE, "The \"maxSize\" argument must be a positive integer."_s);
     }
     auto* zigGlobal = defaultGlobalObject(globalObject);
     auto* structure = zigGlobal->m_JSNodeSqliteTagStoreClassStructure.get(zigGlobal);
@@ -1855,6 +2334,7 @@ static const HashTableValue JSDatabaseSyncPrototypeTableValues[] = {
     { "setAuthorizer"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, jsDatabaseSyncSetAuthorizer, 1 } },
     { "serialize"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, jsDatabaseSyncSerialize, 0 } },
     { "deserialize"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, jsDatabaseSyncDeserialize, 1 } },
+    { "createModule"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, jsDatabaseSyncCreateModule, 2 } },
     { "createTagStore"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, jsDatabaseSyncCreateTagStore, 0 } },
 };
 
@@ -1864,7 +2344,6 @@ void JSDatabaseSyncPrototype::finishCreation(VM& vm, JSGlobalObject* globalObjec
     Bun::reifyStaticPropertyTable(vm, JSDatabaseSync::info(), JSDatabaseSyncPrototypeTableValues, *this);
     // Symbol.dispose — swallow errors if not open, matching Node.js.
     putDirectNativeFunction(vm, globalObject, vm.propertyNames->disposeSymbol, 0, jsDatabaseSyncDispose, ImplementationVisibility::Public, NoIntrinsic, 0);
-    Bun::putToStringTagWithoutTransition(vm, this, info());
 }
 
 // ─── DatabaseSync constructor ───────────────────────────────────────────────
@@ -1900,36 +2379,24 @@ static bool validateDatabasePath(JSGlobalObject* globalObject, ThrowScope& scope
         }
         return rejectNul(out);
     }
-    // URL-like object: must have href+protocol and protocol "file:"
     if (pathVal.isObject()) {
-        JSObject* obj = pathVal.getObject();
-        JSValue href = obj->get(globalObject, Identifier::fromString(vm, "href"_s));
+        JSValue href = pathVal.getObject()->get(globalObject, Identifier::fromString(vm, "href"_s));
         RETURN_IF_EXCEPTION(scope, false);
-        JSValue proto = obj->get(globalObject, Identifier::fromString(vm, "protocol"_s));
-        RETURN_IF_EXCEPTION(scope, false);
-        if (href.isString() && proto.isString()) {
-            auto protoStr = proto.toWTFString(globalObject);
+        if (href.isString()) {
+            // With its query: open() sets SQLITE_OPEN_URI, so SQLite reads ?mode=ro and the like.
+            out = href.toWTFString(globalObject);
             RETURN_IF_EXCEPTION(scope, false);
-            if (protoStr != "file:"_s) {
+            if (!rejectNul(out))
+                return false;
+            if (!WTF::URL(out).isValid()) {
+                Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_URL, "Invalid URL"_s);
+                return false;
+            }
+            if (!out.startsWith("file:"_s)) {
                 Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_URL_SCHEME, "The URL must be of scheme file:"_s);
                 return false;
             }
-            auto hrefStr = href.toWTFString(globalObject);
-            RETURN_IF_EXCEPTION(scope, false);
-            // Pass the full href — including any ?query — straight
-            // through. open() sets SQLITE_OPEN_URI (as Node does), so
-            // sqlite3ParseUri handles percent-decoding and honours
-            // ?mode=ro / ?cache=shared etc. Reducing to a plain
-            // filesystem path here would silently drop those, which
-            // is exactly what test-sqlite.js's "URI query params"
-            // suite checks for. This mirrors Node's
-            // ValidateDatabasePath, which returns the href verbatim.
-            if (!hrefStr.startsWith("file:"_s)) {
-                Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_URL_SCHEME, "The URL must be of scheme file:"_s);
-                return false;
-            }
-            out = hrefStr;
-            return rejectNul(out);
+            return true;
         }
     }
     Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE,
@@ -2063,7 +2530,7 @@ JSDatabaseSyncConstructor* JSDatabaseSyncConstructor::create(VM& vm, JSGlobalObj
 
 void JSDatabaseSyncConstructor::finishCreation(VM& vm, JSGlobalObject*, JSObject* prototype)
 {
-    Base::finishCreation(vm, 1, "DatabaseSync"_s, PropertyAdditionMode::WithoutStructureTransition);
+    Base::finishCreation(vm, 1, "Database"_s, PropertyAdditionMode::WithoutStructureTransition);
     putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     ASSERT(inherits(info()));
 }
@@ -2072,9 +2539,9 @@ void JSDatabaseSyncConstructor::finishCreation(VM& vm, JSGlobalObject*, JSObject
 // JSStatementSync
 // ─────────────────────────────────────────────────────────────────────────────
 
-const ClassInfo JSStatementSync::s_info = { "StatementSync"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSStatementSync) };
-const ClassInfo JSStatementSyncPrototype::s_info = { "StatementSync"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSStatementSyncPrototype) };
-const ClassInfo JSStatementSyncConstructor::s_info = { "StatementSync"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSStatementSyncConstructor) };
+const ClassInfo JSStatementSync::s_info = { "Statement"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSStatementSync) };
+const ClassInfo JSStatementSyncPrototype::s_info = { "Statement"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSStatementSyncPrototype) };
+const ClassInfo JSStatementSyncConstructor::s_info = { "Statement"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSStatementSyncConstructor) };
 
 JSStatementSync* JSStatementSync::create(VM& vm, Structure* structure, JSDatabaseSync* db, SqlitePtr<sqlite3_stmt>&& stmt)
 {
@@ -2250,7 +2717,13 @@ GCClient::IsoSubspace* JSStatementSync::subspaceForImpl(VM& vm)
 bool JSStatementSync::bindValue(JSGlobalObject* globalObject, ThrowScope& scope, int index, JSValue value)
 {
     int r = SQLITE_OK;
-    switch (sqliteFromJS(globalObject, scope, SqliteParameter { m_stmt.get(), index }, value, r)) {
+    SqliteParameter parameter { m_stmt.get(), index };
+    auto outcome = SqliteFromJS::Done;
+    if (value.isBoolean())
+        r = parameter.int64(value.asBoolean());
+    else
+        outcome = sqliteFromJS(globalObject, scope, parameter, value, r);
+    switch (outcome) {
     case SqliteFromJS::Done:
         break;
     case SqliteFromJS::BigIntTooLarge:
@@ -2284,7 +2757,7 @@ bool JSStatementSync::bindParams(JSGlobalObject* globalObject, ThrowScope& scope
     // ("0", "1", …) through the named-param path.
     if (argc > 0) {
         JSValue arg0 = callFrame->argument(0);
-        if (arg0.isObject() && !dynamicDowncast<JSArrayBufferView>(arg0)) {
+        if (arg0.isObject() && !arg0.inherits<JSArrayBufferView>() && !arg0.inherits<JSArrayBuffer>()) {
             JSObject* named = arg0.getObject();
             if (m_allowBareNamedParams && !m_bareNamedParams.has_value()) {
                 // Build into a local first so a mid-loop failure (conflicting
@@ -2372,6 +2845,8 @@ JSC_DECLARE_HOST_FUNCTION(jsStatementSyncGet);
 JSC_DECLARE_HOST_FUNCTION(jsStatementSyncAll);
 JSC_DECLARE_HOST_FUNCTION(jsStatementSyncIterate);
 JSC_DECLARE_HOST_FUNCTION(jsStatementSyncColumns);
+JSC_DECLARE_HOST_FUNCTION(jsStatementSyncStat);
+JSC_DECLARE_HOST_FUNCTION(jsStatementSyncResetStats);
 JSC_DECLARE_HOST_FUNCTION(jsStatementSyncClose);
 JSC_DECLARE_HOST_FUNCTION(jsStatementSyncDispose);
 JSC_DECLARE_HOST_FUNCTION(jsStatementSyncSetReadBigInts);
@@ -2379,13 +2854,13 @@ JSC_DECLARE_HOST_FUNCTION(jsStatementSyncSetReturnArrays);
 JSC_DECLARE_HOST_FUNCTION(jsStatementSyncSetAllowBareNamedParameters);
 JSC_DECLARE_HOST_FUNCTION(jsStatementSyncSetAllowUnknownNamedParameters);
 
-#define THIS_STATEMENT()                                                                       \
-    auto& vm = JSC::getVM(globalObject);                                                       \
-    auto scope = DECLARE_THROW_SCOPE(vm);                                                      \
-    JSStatementSync* self = dynamicDowncast<JSStatementSync>(callFrame->thisValue());          \
-    if (!self) [[unlikely]] {                                                                  \
-        throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "StatementSync"_s); \
-        return {};                                                                             \
+#define THIS_STATEMENT()                                                                   \
+    auto& vm = JSC::getVM(globalObject);                                                   \
+    auto scope = DECLARE_THROW_SCOPE(vm);                                                  \
+    JSStatementSync* self = dynamicDowncast<JSStatementSync>(callFrame->thisValue());      \
+    if (!self) [[unlikely]] {                                                              \
+        throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "Statement"_s); \
+        return {};                                                                         \
     }
 
 struct StatementResetter {
@@ -2405,14 +2880,14 @@ struct StatementResetter {
 
 static EncodedJSValue statementStepRun(VM& vm, JSGlobalObject* globalObject, ThrowScope& scope, JSStatementSync* self)
 {
-    StatementResetter resetter { self->statement() };
     JSStatementSync::SteppingScope stepping { self };
+    StatementResetter resetter { self->statement() };
     int r = sqlite3_step(self->statement());
     // As Node: the rows are not read. A write has made all its changes before its
     // first row, and sqlite3_changes64() has them once the statement is reset.
     if (r == SQLITE_ROW)
         r = resetter.resetNow();
-    CHECK_UDF_EXCEPTION(scope);
+    CHECK_STEP_EXCEPTION(scope, self->database(), r);
     // Don't go through self->connection(): a named-parameter getter or UDF
     // callback may have called db.close() since the caller's liveness
     // check, in which case the wrapper's m_db is now null (deferred close)
@@ -2426,41 +2901,33 @@ static EncodedJSValue statementStepRun(VM& vm, JSGlobalObject* globalObject, Thr
         throwSqliteError(globalObject, scope, db);
         return {};
     }
-    JSObject* result = constructEmptyObject(globalObject, globalObject->objectPrototype(), 2);
+    JSValue rowid = sqliteIntegerToJS(globalObject, sqlite3_last_insert_rowid(db), self->useBigInts());
     RETURN_IF_EXCEPTION(scope, {});
-    sqlite3_int64 changes = sqlite3_changes64(db);
-    sqlite3_int64 rowid = sqlite3_last_insert_rowid(db);
-    if (self->useBigInts()) {
-        JSValue changesValue = JSBigInt::createFrom(globalObject, static_cast<int64_t>(changes));
-        RETURN_IF_EXCEPTION(scope, {});
-        Bun::putDirectNamed(vm, result, "changes"_s, changesValue);
-        JSValue rowidValue = JSBigInt::createFrom(globalObject, static_cast<int64_t>(rowid));
-        RETURN_IF_EXCEPTION(scope, {});
-        Bun::putDirectNamed(vm, result, "lastInsertRowid"_s, rowidValue);
-    } else {
-        Bun::putDirectNamed(vm, result, "changes"_s, jsNumber(static_cast<double>(changes)));
-        Bun::putDirectNamed(vm, result, "lastInsertRowid"_s, jsNumber(static_cast<double>(rowid)));
-    }
+    JSValue changes = sqliteIntegerToJS(globalObject, sqlite3_changes64(db), self->useBigInts());
+    RETURN_IF_EXCEPTION(scope, {});
+    JSObject* result = constructEmptyObject(globalObject, globalObject->objectPrototype(), 2);
+    Bun::putDirectNamed(vm, result, "changes"_s, changes);
+    Bun::putDirectNamed(vm, result, "lastInsertRowid"_s, rowid);
     return JSValue::encode(result);
 }
 
 static EncodedJSValue statementStepGet(JSGlobalObject* globalObject, ThrowScope& scope, JSStatementSync* self)
 {
-    StatementResetter resetter { self->statement() };
     JSStatementSync::SteppingScope stepping { self };
+    StatementResetter resetter { self->statement() };
     int r = sqlite3_step(self->statement());
-    CHECK_UDF_EXCEPTION(scope);
-    if (r == SQLITE_DONE) return JSValue::encode(jsUndefined());
-    if (r != SQLITE_ROW) {
+    CHECK_STEP_EXCEPTION(scope, self->database(), r);
+    if (r != SQLITE_ROW && r != SQLITE_DONE) {
         throwSqliteError(globalObject, scope, sqlite3_db_handle(self->statement()));
         return {};
     }
-    int numCols = sqlite3_column_count(self->statement());
-    if (numCols == 0) return JSValue::encode(jsUndefined());
-    JSValue row = self->returnArrays()
-        ? rowToArray(globalObject, scope, self->statement(), numCols, self->useBigInts())
-        : rowToObjectCached(globalObject, scope, self, numCols, self->useBigInts());
-    RETURN_IF_EXCEPTION(scope, {});
+    JSValue row = jsUndefined();
+    if (int numCols = sqlite3_column_count(self->statement()); numCols && r == SQLITE_ROW) {
+        row = self->returnArrays()
+            ? rowToArray(globalObject, scope, self->statement(), numCols, self->useBigInts())
+            : rowToObjectCached(globalObject, scope, self, numCols, self->useBigInts());
+        RETURN_IF_EXCEPTION(scope, {});
+    }
     r = resetter.resetNow();
     CHECK_UDF_EXCEPTION(scope);
     if (r != SQLITE_OK) {
@@ -2472,8 +2939,8 @@ static EncodedJSValue statementStepGet(JSGlobalObject* globalObject, ThrowScope&
 
 static EncodedJSValue statementStepAll(JSGlobalObject* globalObject, ThrowScope& scope, JSStatementSync* self)
 {
-    StatementResetter resetter { self->statement() };
     JSStatementSync::SteppingScope stepping { self };
+    StatementResetter resetter { self->statement() };
     JSArray* rows = constructEmptyArray(globalObject, nullptr, 0);
     RETURN_IF_EXCEPTION(scope, {});
     int r;
@@ -2492,7 +2959,7 @@ static EncodedJSValue statementStepAll(JSGlobalObject* globalObject, ThrowScope&
         rows->push(globalObject, row);
         RETURN_IF_EXCEPTION(scope, {});
     }
-    CHECK_UDF_EXCEPTION(scope);
+    CHECK_STEP_EXCEPTION(scope, self->database(), r);
     if (r != SQLITE_DONE) {
         throwSqliteError(globalObject, scope, sqlite3_db_handle(self->statement()));
         return {};
@@ -2505,7 +2972,9 @@ JSC_DEFINE_HOST_FUNCTION(jsStatementSyncRun, (JSGlobalObject * globalObject, Cal
     THIS_STATEMENT();
     BUSY_SCOPE_STMT(self);
     REQUIRE_STMT(self);
+    REQUIRE_NOT_IN_AUTHORIZER(self->database());
     REQUIRE_STMT_IDLE(self);
+    JSStatementSync::SteppingScope stepping { self };
     self->reset();
     CHECK_UDF_EXCEPTION(scope);
     if (!self->bindParams(globalObject, scope, callFrame)) return {};
@@ -2517,7 +2986,9 @@ JSC_DEFINE_HOST_FUNCTION(jsStatementSyncGet, (JSGlobalObject * globalObject, Cal
     THIS_STATEMENT();
     BUSY_SCOPE_STMT(self);
     REQUIRE_STMT(self);
+    REQUIRE_NOT_IN_AUTHORIZER(self->database());
     REQUIRE_STMT_IDLE(self);
+    JSStatementSync::SteppingScope stepping { self };
     self->reset();
     CHECK_UDF_EXCEPTION(scope);
     if (!self->bindParams(globalObject, scope, callFrame)) return {};
@@ -2529,7 +3000,9 @@ JSC_DEFINE_HOST_FUNCTION(jsStatementSyncAll, (JSGlobalObject * globalObject, Cal
     THIS_STATEMENT();
     BUSY_SCOPE_STMT(self);
     REQUIRE_STMT(self);
+    REQUIRE_NOT_IN_AUTHORIZER(self->database());
     REQUIRE_STMT_IDLE(self);
+    JSStatementSync::SteppingScope stepping { self };
     self->reset();
     CHECK_UDF_EXCEPTION(scope);
     if (!self->bindParams(globalObject, scope, callFrame)) return {};
@@ -2541,7 +3014,9 @@ JSC_DEFINE_HOST_FUNCTION(jsStatementSyncIterate, (JSGlobalObject * globalObject,
     THIS_STATEMENT();
     BUSY_SCOPE_STMT(self);
     REQUIRE_STMT(self);
+    REQUIRE_NOT_IN_AUTHORIZER(self->database());
     REQUIRE_STMT_IDLE(self);
+    JSStatementSync::SteppingScope stepping { self };
     self->reset();
     CHECK_UDF_EXCEPTION(scope);
     if (!self->bindParams(globalObject, scope, callFrame)) return {};
@@ -2557,7 +3032,9 @@ JSC_DEFINE_HOST_FUNCTION(jsStatementSyncIterate, (JSGlobalObject * globalObject,
 static EncodedJSValue closeStatement(JSGlobalObject* globalObject, ThrowScope& scope, JSStatementSync* self)
 {
     if (self->m_busyDepth || self->isStepping()) [[unlikely]]
-        return throwNodeState(globalObject, scope, "statement is currently executing"_s);
+        return throwNodeState(globalObject, scope, "statement is already being executed"_s);
+    if (self->database()->isInAuthorizer() && sqlite3_stmt_busy(self->statement())) [[unlikely]]
+        return throwNodeState(globalObject, scope, inAuthorizerMessage);
     JSDatabaseSync::BusyScope busy { self->database() };
     self->database()->finalizeStatement(*self);
     CHECK_UDF_EXCEPTION(scope);
@@ -2603,6 +3080,52 @@ JSC_DEFINE_HOST_FUNCTION(jsStatementSyncColumns, (JSGlobalObject * globalObject,
         RETURN_IF_EXCEPTION(scope, {});
     }
     return JSValue::encode(out);
+}
+
+static constexpr std::pair<ASCIILiteral, int> kStatusMapping[] = {
+    { "fullscanStep"_s, SQLITE_STMTSTATUS_FULLSCAN_STEP },
+    { "sort"_s, SQLITE_STMTSTATUS_SORT },
+    { "autoindex"_s, SQLITE_STMTSTATUS_AUTOINDEX },
+    { "vmStep"_s, SQLITE_STMTSTATUS_VM_STEP },
+    { "reprepare"_s, SQLITE_STMTSTATUS_REPREPARE },
+    { "run"_s, SQLITE_STMTSTATUS_RUN },
+    { "filterMiss"_s, SQLITE_STMTSTATUS_FILTER_MISS },
+    { "filterHit"_s, SQLITE_STMTSTATUS_FILTER_HIT },
+    { "memused"_s, SQLITE_STMTSTATUS_MEMUSED },
+};
+
+// The library that macOS loads can be older than the header.
+static bool hasStatusCounter(int id)
+{
+    return (id != SQLITE_STMTSTATUS_FILTER_MISS && id != SQLITE_STMTSTATUS_FILTER_HIT) || sqlite3_libversion_number() >= 3038000;
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsStatementSyncStat, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    THIS_STATEMENT();
+    REQUIRE_STMT(self);
+    JSValue counter = callFrame->argument(0);
+    if (!counter.isString())
+        return throwNodeArgType(globalObject, scope, "counter"_s, "a string"_s);
+    auto name = counter.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    for (auto& [candidate, id] : kStatusMapping) {
+        if (name == candidate && hasStatusCounter(id))
+            return JSValue::encode(jsNumber(sqlite3_stmt_status(self->statement(), id, 0)));
+    }
+    return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_VALUE, "The \"counter\" argument is not a valid statistic name."_s);
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsStatementSyncResetStats, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    THIS_STATEMENT();
+    REQUIRE_STMT(self);
+    for (auto& [name, id] : kStatusMapping) {
+        if (id != SQLITE_STMTSTATUS_MEMUSED && hasStatusCounter(id))
+            sqlite3_stmt_status(self->statement(), id, 1);
+    }
+    self->didResetReprepareCount();
+    return JSValue::encode(jsUndefined());
 }
 
 #define DEFINE_STMT_BOOL_SETTER(fnName, setter, argName)                                     \
@@ -2661,6 +3184,8 @@ static const HashTableValue JSStatementSyncPrototypeTableValues[] = {
     { "all"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, jsStatementSyncAll, 0 } },
     { "iterate"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, jsStatementSyncIterate, 0 } },
     { "columns"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, jsStatementSyncColumns, 0 } },
+    { "stat"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, jsStatementSyncStat, 1 } },
+    { "resetStats"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, jsStatementSyncResetStats, 0 } },
     { "close"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, jsStatementSyncClose, 0 } },
     { "setReadBigInts"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, jsStatementSyncSetReadBigInts, 1 } },
     { "setReturnArrays"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, jsStatementSyncSetReturnArrays, 1 } },
@@ -2673,7 +3198,6 @@ void JSStatementSyncPrototype::finishCreation(VM& vm, JSGlobalObject* globalObje
     Base::finishCreation(vm);
     Bun::reifyStaticPropertyTable(vm, JSStatementSync::info(), JSStatementSyncPrototypeTableValues, *this);
     putDirectNativeFunction(vm, globalObject, vm.propertyNames->disposeSymbol, 0, jsStatementSyncDispose, ImplementationVisibility::Public, NoIntrinsic, 0);
-    Bun::putToStringTagWithoutTransition(vm, this, info());
 }
 
 JSC_HOST_CALL_ATTRIBUTES EncodedJSValue JSStatementSyncConstructor::call(JSGlobalObject* globalObject, CallFrame*)
@@ -2699,7 +3223,7 @@ JSStatementSyncConstructor* JSStatementSyncConstructor::create(VM& vm, JSGlobalO
 
 void JSStatementSyncConstructor::finishCreation(VM& vm, JSGlobalObject*, JSObject* prototype)
 {
-    Base::finishCreation(vm, 0, "StatementSync"_s, PropertyAdditionMode::WithoutStructureTransition);
+    Base::finishCreation(vm, 0, "Statement"_s, PropertyAdditionMode::WithoutStructureTransition);
     putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     ASSERT(inherits(info()));
 }
@@ -2708,8 +3232,8 @@ void JSStatementSyncConstructor::finishCreation(VM& vm, JSGlobalObject*, JSObjec
 // JSStatementSyncIterator
 // ─────────────────────────────────────────────────────────────────────────────
 
-const ClassInfo JSStatementSyncIterator::s_info = { "StatementSyncIterator"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSStatementSyncIterator) };
-const ClassInfo JSStatementSyncIteratorPrototype::s_info = { "StatementSyncIterator"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSStatementSyncIteratorPrototype) };
+const ClassInfo JSStatementSyncIterator::s_info = { "StatementIterator"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSStatementSyncIterator) };
+const ClassInfo JSStatementSyncIteratorPrototype::s_info = { "StatementIterator"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSStatementSyncIteratorPrototype) };
 
 JSStatementSyncIterator* JSStatementSyncIterator::create(VM& vm, Structure* structure, JSStatementSync* stmt)
 {
@@ -2755,25 +3279,19 @@ JSC_DEFINE_HOST_FUNCTION(jsStatementSyncIteratorNext, (JSGlobalObject * globalOb
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* self = dynamicDowncast<JSStatementSyncIterator>(callFrame->thisValue());
     if (!self) [[unlikely]] {
-        throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "StatementSyncIterator"_s);
+        throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "StatementIterator"_s);
         return {};
     }
-    // Once exhausted, next() doesn't touch the statement — so keep
-    // returning {done:true} regardless of whether the db has since been
-    // closed (matches the iterator protocol's "exhausted is permanent").
+    JSStatementSync* stmt = self->statement();
+    BUSY_SCOPE_STMT(stmt);
+    REQUIRE_STMT(stmt);
     if (self->done()) {
         return JSValue::encode(createIterResult(vm, globalObject, true, jsNull()));
     }
-    JSStatementSync* stmt = self->statement();
-    JSDatabaseSync::BusyScope busy { stmt ? stmt->database() : nullptr, stmt };
-    if (!stmt || stmt->isFinalized()) {
-        return throwNodeState(globalObject, scope, "statement has been finalized"_s);
-    }
+    REQUIRE_NOT_IN_AUTHORIZER(stmt->database());
+    REQUIRE_STMT_IDLE(stmt);
     if (self->capturedGeneration() != stmt->resetGeneration()) {
         return throwNodeState(globalObject, scope, "iterator was invalidated"_s);
-    }
-    if (stmt->isStepping()) [[unlikely]] {
-        return throwNodeState(globalObject, scope, "statement is currently executing"_s);
     }
     JSStatementSync::SteppingScope stepping { stmt };
 
@@ -2786,7 +3304,7 @@ JSC_DEFINE_HOST_FUNCTION(jsStatementSyncIteratorNext, (JSGlobalObject * globalOb
         // the iterator instead.
         sqlite3_reset(stmt->statement());
         self->setDone();
-        CHECK_UDF_EXCEPTION(scope);
+        CHECK_STEP_EXCEPTION(scope, stmt->database(), r);
         throwSqliteError(globalObject, scope, sqlite3_db_handle(stmt->statement()));
         return {};
     }
@@ -2799,8 +3317,9 @@ JSC_DEFINE_HOST_FUNCTION(jsStatementSyncIteratorNext, (JSGlobalObject * globalOb
         RETURN_IF_EXCEPTION(scope, {});
         return JSValue::encode(createIterResult(vm, globalObject, false, row));
     }
-    sqlite3_reset(stmt->statement());
     self->setDone();
+    sqlite3_reset(stmt->statement());
+    CHECK_UDF_EXCEPTION(scope);
     return JSValue::encode(createIterResult(vm, globalObject, true, jsNull()));
 }
 
@@ -2810,27 +3329,21 @@ JSC_DEFINE_HOST_FUNCTION(jsStatementSyncIteratorReturn, (JSGlobalObject * global
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* self = dynamicDowncast<JSStatementSyncIterator>(callFrame->thisValue());
     if (!self) [[unlikely]] {
-        throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "StatementSyncIterator"_s);
+        throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "StatementIterator"_s);
         return {};
     }
-    // return() is the iterator-protocol cleanup hook (called implicitly by
-    // for-of's IteratorClose on break/return). Cleanup must be tolerant of
-    // already-closed state — throwing here would turn a benign
-    // `for (r of stmt.iterate()) { db.close(); break; }` into an exception.
-    // Deliberate divergence: Node v26.3.0 throws ERR_INVALID_STATE on a
-    // finalized statement here; we treat it as a no-op so IteratorClose
-    // after db.close() doesn't surface a spurious error (matches this
-    // module's own [Symbol.dispose]() convention).
     JSStatementSync* stmt = self->statement();
+    REQUIRE_STMT(stmt);
+    if (!self->done()) {
+        REQUIRE_NOT_IN_AUTHORIZER(stmt->database());
+        REQUIRE_STMT_IDLE(stmt);
+    }
     // Only reset the statement if this iterator still owns it: when a later
     // iterate()/run()/get()/all() bumped the reset generation, the statement
     // was already reset and may be mid-iteration under a newer iterator —
     // resetting again would silently rewind that iterator's cursor.
-    // (Deliberate divergence: Node v26.3.0 resets unconditionally here.)
-    // isStepping() — this iterator's own sqlite3_step is on the C stack (a
-    // UDF re-entered return()); sqlite3_reset on a running VDBE is misuse.
-    bool ownsRun = !self->done() && stmt && !stmt->isFinalized() && !stmt->isStepping()
-        && self->capturedGeneration() == stmt->resetGeneration();
+    // (Deliberate divergence: Node resets unconditionally here.)
+    bool ownsRun = !self->done() && self->capturedGeneration() == stmt->resetGeneration();
     self->setDone();
     if (ownsRun) {
         BUSY_SCOPE_STMT(stmt);
@@ -2876,17 +3389,15 @@ void JSNodeSqliteSession::finishCreation(VM& vm, JSDatabaseSync* db)
 
 bool JSNodeSqliteSession::isStale() const
 {
-    // The database frees every tracked session handle out from under the
-    // wrappers when it closes or deserialize()s, and marks the shared record dbGone.
     auto* db = m_database.get();
-    return db == nullptr || !db->isOpen() || m_record->dbGone;
+    return db == nullptr || !db->isOpen();
 }
 
 void JSNodeSqliteSession::deleteSession()
 {
     // Both callers throw if SQLite may still be using this handle.
     ASSERT(!m_record->inUse);
-    ASSERT(!m_database->isBusy());
+    ASSERT(!m_database->isInCallback());
     m_database->untrackSession(m_record.ptr());
     m_record->handle = nullptr;
 }
@@ -2933,6 +3444,7 @@ static EncodedJSValue sessionChangesetCommon(JSGlobalObject* globalObject, CallF
     if (!record->handle) {
         return throwNodeState(globalObject, scope, "session is not open"_s);
     }
+    REQUIRE_NOT_IN_AUTHORIZER(db);
     if (record->inUse) {
         return throwNodeState(globalObject, scope, "session is already generating a changeset"_s);
     }
@@ -2972,7 +3484,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSessionClose, (JSGlobalObject * globalObject, CallFra
     if (self->record()->inUse) {
         return throwNodeState(globalObject, scope, "session is currently in use"_s);
     }
-    if (self->database()->isBusy() || self->database()->isPublishing()) {
+    if (self->database()->isInCallback()) {
         return throwNodeState(globalObject, scope, "session cannot be closed while in a callback"_s);
     }
     self->deleteSession();
@@ -2990,7 +3502,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSessionDispose, (JSGlobalObject * globalObject, CallF
     if (self->record()->inUse) {
         return throwNodeState(globalObject, scope, "session is currently in use"_s);
     }
-    if (self->database()->isBusy() || self->database()->isPublishing()) {
+    if (self->database()->isInCallback()) {
         return throwNodeState(globalObject, scope, "session cannot be closed while in a callback"_s);
     }
     self->deleteSession();
@@ -3044,7 +3556,7 @@ void JSNodeSqliteSessionConstructor::finishCreation(VM& vm, JSGlobalObject*, JSO
 // JSNodeSqliteLimits — property-interceptor wrapper over sqlite3_limit()
 // ─────────────────────────────────────────────────────────────────────────────
 
-const ClassInfo JSNodeSqliteLimits::s_info = { "DatabaseSyncLimits"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSNodeSqliteLimits) };
+const ClassInfo JSNodeSqliteLimits::s_info = { "DatabaseLimits"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSNodeSqliteLimits) };
 
 JSNodeSqliteLimits* JSNodeSqliteLimits::create(VM& vm, Structure* structure, JSDatabaseSync* db)
 {
@@ -3121,6 +3633,10 @@ bool JSNodeSqliteLimits::put(JSCell* cell, JSGlobalObject* globalObject, Propert
                 throwNodeState(globalObject, scope, "database is not open"_s);
                 return false;
             }
+            if (db->isInAuthorizer()) [[unlikely]] {
+                throwNodeState(globalObject, scope, inAuthorizerMessage);
+                return false;
+            }
             // Node accepts either a non-negative int32 or +Infinity
             // (which resets to the compile-time maximum by passing the
             // largest possible value — sqlite3_limit clamps). Reject
@@ -3148,6 +3664,7 @@ bool JSNodeSqliteLimits::put(JSCell* cell, JSGlobalObject* globalObject, Propert
                 return false;
             }
             sqlite3_limit(db->connection(), id, newValue);
+            db->config().initialLimits[static_cast<size_t>(id)] = newValue;
             return true;
         }
     }
@@ -3230,6 +3747,10 @@ JSStatementSync* JSNodeSqliteTagStore::prepare(JSGlobalObject* globalObject, Thr
         throwNodeState(globalObject, scope, "database is not open"_s);
         return nullptr;
     }
+    if (db->isInAuthorizer()) [[unlikely]] {
+        throwNodeState(globalObject, scope, inAuthorizerMessage);
+        return nullptr;
+    }
 
     JSValue arg0 = callFrame->argument(0);
     if (!arg0.isObject() || !isArray(globalObject, arg0)) {
@@ -3300,8 +3821,6 @@ JSStatementSync* JSNodeSqliteTagStore::prepare(JSGlobalObject* globalObject, Thr
         // SQLITE_PREPARE_PERSISTENT: TagStore-cached statements are exactly
         // the "retained for a long time and probably reused many times" case
         // the flag is documented for; it keeps them out of lookaside memory.
-        // Intentional divergence from Node (which uses prepare_v2) — the
-        // hint is allocator-only, not observable behavior.
         sqlite3* conn = db->connection();
         int r = sqlite3_prepare_v3(conn, utf8.legacyCStringPointer(), -1, SQLITE_PREPARE_PERSISTENT, outPtr(stmt), nullptr);
         // prepare() runs the authorizer callback (if any), which may
@@ -3315,7 +3834,7 @@ JSStatementSync* JSNodeSqliteTagStore::prepare(JSGlobalObject* globalObject, Thr
             return nullptr;
         }
         if (!stmt) {
-            throwNodeState(globalObject, scope, "The supplied SQL string contains no statements"_s);
+            Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_VALUE, "The SQL query contains no statements."_s);
             return nullptr;
         }
         auto* zigGlobal = defaultGlobalObject(globalObject);
@@ -3332,8 +3851,6 @@ JSStatementSync* JSNodeSqliteTagStore::prepare(JSGlobalObject* globalObject, Thr
             e.sql = sqlStr;
             e.stmt.set(vm, this, stmtObj);
             m_order.insert(0, std::move(e));
-            // Node's LRUCache::Put inserts then evicts with `size > capacity`,
-            // so capacity=0 prepares but never caches.
             if (m_order.size() > m_capacity) m_order.removeLast();
         }
     }
@@ -3342,7 +3859,7 @@ JSStatementSync* JSNodeSqliteTagStore::prepare(JSGlobalObject* globalObject, Thr
     // whose step() is on the C stack; resetting it would segfault the VDBE
     // (see REQUIRE_STMT_IDLE).
     if (stmtObj->isStepping()) [[unlikely]] {
-        throwNodeState(globalObject, scope, "statement is currently executing"_s);
+        throwNodeState(globalObject, scope, "statement is already being executed"_s);
         return nullptr;
     }
 
@@ -3353,24 +3870,17 @@ JSStatementSync* JSNodeSqliteTagStore::prepare(JSGlobalObject* globalObject, Thr
     // here would spuriously re-throw a cached statement's stale error.
     // StatementSync's run/get/all correctly ignore it for the same
     // reason.
-    //
-    // Deliberate divergence from Node v26.3.0: Node's SQLTagStore calls raw
-    // sqlite3_reset and never bumps the statement's reset_generation_, so an
-    // iterator from tag.iterate`…` silently re-yields from row 1 after any
-    // other tag call on the same SQL hits the LRU cache and resets it.
-    // reset() bumps it, so that iterator throws ERR_INVALID_STATE instead of
-    // returning wrong rows.
     sqlite3_stmt* stmt = stmtObj->statement();
     stmtObj->reset();
     RETURN_IF_EXCEPTION(scope, nullptr);
     sqlite3_clear_bindings(stmt);
     int paramCount = sqlite3_bind_parameter_count(stmt);
-    for (int i = 0; i < static_cast<int>(nParams) && i < paramCount; ++i) {
+    if (paramCount != static_cast<int>(nParams)) {
+        Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_VALUE, "SQLite parameters must be bound using template literal placeholders."_s);
+        return nullptr;
+    }
+    for (int i = 0; i < paramCount; ++i) {
         JSValue v = callFrame->argument(static_cast<size_t>(i) + 1);
-        // Reuse StatementSync's canonical JS→SQLite bridge so BigInt
-        // overflow, int32 fast path, and undefined rejection stay in
-        // sync with stmt.run(...) — a hand-rolled copy here previously
-        // drifted and silently truncated 2n**64n to 0.
         if (!stmtObj->bindValue(globalObject, scope, i + 1, v))
             return nullptr;
     }
@@ -3469,7 +3979,6 @@ void JSNodeSqliteTagStorePrototype::finishCreation(VM& vm, JSGlobalObject*)
 {
     Base::finishCreation(vm);
     Bun::reifyStaticPropertyTable(vm, JSNodeSqliteTagStore::info(), JSNodeSqliteTagStorePrototypeTableValues, *this);
-    Bun::putToStringTagWithoutTransition(vm, this, info());
 }
 
 const ClassInfo JSNodeSqliteTagStoreConstructor::s_info = { "SQLTagStore"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSNodeSqliteTagStoreConstructor) };
@@ -3564,11 +4073,8 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeSqliteBackup, (JSGlobalObject * globalObject, Cal
             }
             rate = rateV.toInt32(globalObject);
             RETURN_IF_EXCEPTION(scope, {});
-            // sqlite3_backup_step(_, 0) copies zero pages and returns
-            // SQLITE_OK without advancing — on the JS thread that's an
-            // infinite busy-spin. Negative means "all remaining", which
-            // is fine.
-            if (rate == 0) rate = 1;
+            if (rate <= 0)
+                return Bun::throwError(globalObject, scope, ErrorCode::ERR_OUT_OF_RANGE, "The \"options.rate\" argument must be a positive integer."_s);
         }
         JSValue sourceV = opts->get(globalObject, Identifier::fromString(vm, "source"_s));
         RETURN_IF_EXCEPTION(scope, {});
@@ -3619,6 +4125,10 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeSqliteBackup, (JSGlobalObject * globalObject, Cal
     auto rejectWithPending = [&]() -> EncodedJSValue {
         RELEASE_AND_RETURN(scope, JSValue::encode(JSPromise::rejectedPromiseWithCaughtException(globalObject, scope)));
     };
+
+    Bun::Permission::checkSQLiteLocation(globalObject, destPathUtf8, false);
+    if (scope.exception()) [[unlikely]]
+        return rejectWithPending();
 
     SqlitePtr<sqlite3> dest;
     // The source db is already open (so this can never be the process's first

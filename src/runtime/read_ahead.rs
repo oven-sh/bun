@@ -319,7 +319,12 @@ pub(crate) fn load(
         ..Default::default()
     };
     let list = module.mappings.clone();
-    let _ = (vm.source_mappings).put_mappings(&source, MutableString { list });
+    let _ = (vm.source_mappings).put_mappings(
+        &source,
+        MutableString { list },
+        bun_ast::Range::NONE,
+        vm.source_mappings.source_maps_support(),
+    );
     Some(ResolvedSource {
         source_url: specifier.create_if_different(path.text),
         tag,
@@ -543,6 +548,10 @@ impl ReadAhead {
             };
             let resolver = &mut tools.transpiler.resolver;
             let resolved = resolver.resolve(directory, specifier, import_kind).ok()?;
+            let findings = core::mem::take(&mut resolver.findings);
+            if findings.folder_with_unreadable_package_json.is_some() {
+                return None;
+            }
             shared().set(resolved.path_const()?.text);
         }
         let path = Path::init(shared().get().filter(|_| kind != b'f')?);
@@ -668,7 +677,8 @@ fn transpile(
             (transpiler.linker)
                 .link::<false, true>(&transpiler.options, path, &mut parsed, &origin, format)
                 .ok()?;
-            let printed = PrintedAst::new(&parsed.ast);
+            let printed = PrintedAst::new(&parsed.ast, Default::default());
+            let source_mapping_url = parsed.ast.source_mapping_url;
             let chunk = Cell::new(None);
             tools.printer.ctx.reset();
             let format = bun_js_printer::Format::EsmAscii;
@@ -677,7 +687,7 @@ fn transpile(
                 .ok()?;
             let code = tools.printer.ctx.get_written();
             let mappings = chunk.take().map_or_else(Vec::new, |it| it.buffer.list);
-            cache.put(code, &mappings, None).ok()?;
+            cache.put(code, &mappings, None, source_mapping_url).ok()?;
             (String::clone_latin1(code), printed, mappings)
         }
     };

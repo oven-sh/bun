@@ -959,8 +959,14 @@ JSValue createSharedEnvironmentVariablesMap(Zig::GlobalObject* globalObject)
     return JSSharedEnvMap::create(vm, structure);
 }
 
-bool isProcessEnvClassInfo(const JSC::ClassInfo* classInfo)
+bool isProcessEnv([[maybe_unused]] JSGlobalObject* globalObject, JSObject* object)
 {
+#if OS(WINDOWS)
+    // The Proxy that windowsEnv() makes.
+    if (object == defaultGlobalObject(globalObject)->m_processEnvObject.get())
+        return true;
+#endif
+    const auto* classInfo = object->classInfo();
     return classInfo == JSEnvironmentVariableMap::info() || classInfo == JSSharedEnvMap::info();
 }
 

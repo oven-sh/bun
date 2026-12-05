@@ -15,6 +15,7 @@
 
 use bun_core::WTFStringImplExt as _;
 use bun_options_types::LoaderExt as _;
+use bun_options_types::node_module_flags::INPUT_TYPE;
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr;
@@ -678,6 +679,8 @@ fn import_preload<'a>(
     // resolves them internally, so `bun --import node:*` works like Node's.
     let module_name = if normalized.starts_with(b"node:") {
         bun_core::StringView::from_bytes(normalized)
+    } else if vm.has_module_hooks.get() {
+        bun_core::StringView::from_bytes(preload_slice)
     } else {
         // ── resolve ─────────────────────────────────────────────────────
         // SAFETY: nothing up the stack borrows the resolver.
@@ -728,6 +731,9 @@ fn import_preload<'a>(
             .text;
         vm.preload_hash
             .set(bun_watcher::Watcher::get_hash(path_text));
+        if vm.is_main_thread.get() {
+            crate::permission::grant_preload(preload_slice, path_text);
+        }
         let imports_vitest =
             crate::test_runner::jest::compiled_entry_point_imports_vitest(path_text);
         // SAFETY: nothing up the stack borrows the options.
@@ -747,8 +753,11 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
     // is the literal `VirtualMachine::ensure_debugger` body — it owns the "is a debugger
     // configured?" guard and the `block_until_connected` branch, then
     // delegates to those two fns.
-    if vm.debugger.get().is_none() {
+    if vm.debugger.get().is_none() || vm.worker_ref().is_some() {
         return;
+    }
+    if crate::permission::refuses(crate::permission::Scope::Inspector, b"") {
+        return crate::permission::refuse_debugger(vm);
     }
     // `Debugger::create` can fail (OOM / thread-spawn). The hook signature is
     // `()`, so log via `Output::err` (same shape as the `Transpiler::init`
@@ -758,6 +767,11 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
         bun_core::Output::err("Debugger", "{}", format_args!("create failed: {e:?}"));
         return;
     }
+    // Hold until the inspector server is up even without a connection wait:
+    // Node binds synchronously, so the banner precedes script output and
+    // process.debugPort is resolved before the first user statement.
+    bun_jsc::debugger::Debugger::wait_for_thread_startup();
+    bun_jsc::debugger::Debugger::give_up_if_not_listening();
     if block_until_connected {
         bun_jsc::debugger::Debugger::wait_for_debugger_if_necessary(vm);
     }
@@ -837,9 +851,19 @@ fn auto_tick(vm: &VirtualMachine) {
             let have_timeout =
                 (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
             let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
-            loop_.tick_with_timeout(if have_timeout { Some(&timespec) } else { None }, now_ns);
+            let timeout = have_timeout.then_some(&timespec);
+            if state.timer.event_loop_delay.samples_iterations() {
+                state.timer.event_loop_delay.before_poll(timeout);
+            }
+            loop_.tick_with_timeout(timeout, now_ns);
         } else {
+            if state.timer.event_loop_delay.samples_iterations() {
+                state.timer.event_loop_delay.before_poll(Some(&timespec));
+            }
             loop_.tick_without_idle();
+        }
+        if state.timer.event_loop_delay.samples_iterations() {
+            state.timer.event_loop_delay.after_poll(vm);
         }
     }
 
@@ -862,8 +886,8 @@ fn run_pending_test_step(global: &JSGlobalObject) {
 }
 
 /// `eventLoop().autoTickActive()`. Same shape as
-/// [`auto_tick`] but: no `runImminentGCTimer`, no `handleRejectedPromises` at
-/// the tail, and no debug sleep-timer logging. Used by `bun_main` /
+/// [`auto_tick`] but: no `runImminentGCTimer`
+/// and no debug sleep-timer logging. Used by `bun_main` /
 /// `on_before_exit` drain loops where blocking when the loop is idle would
 /// hang shutdown.
 fn auto_tick_active(vm: &VirtualMachine) {
@@ -903,9 +927,19 @@ fn auto_tick_active(vm: &VirtualMachine) {
             let have_timeout =
                 (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
             let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
-            loop_.tick_with_timeout(if have_timeout { Some(&timespec) } else { None }, now_ns);
+            let timeout = have_timeout.then_some(&timespec);
+            if state.timer.event_loop_delay.samples_iterations() {
+                state.timer.event_loop_delay.before_poll(timeout);
+            }
+            loop_.tick_with_timeout(timeout, now_ns);
         } else {
+            if state.timer.event_loop_delay.samples_iterations() {
+                state.timer.event_loop_delay.before_poll(Some(&timespec));
+            }
             loop_.tick_without_idle();
+        }
+        if state.timer.event_loop_delay.samples_iterations() {
+            state.timer.event_loop_delay.after_poll(vm);
         }
     }
 
@@ -913,6 +947,10 @@ fn auto_tick_active(vm: &VirtualMachine) {
     state.timer.drain_timers(vm);
 
     vm.on_after_event_loop();
+    // A listener can keep the loop alive.
+    if vm.global().has_rejected_promises() {
+        let _ = vm.global().handle_rejected_promises();
+    }
 }
 
 /// `printException` / `printErrorlikeObject` — formats `value` to stderr via
@@ -931,7 +969,21 @@ fn print_exception(
 
     let global = vm_ref.global();
 
-    if let Some(exception) = value.as_exception(vm_ref.jsc_vm()) {
+    if crate::cli::node_options::is_node() && vm_ref.print_error_like_node(value) {
+        return;
+    }
+
+    unsafe extern "C" {
+        /// A `node:repl` server was started.
+        safe fn Bun__hasAuxiliaryCaptureCallbacks(global: &JSGlobalObject) -> bool;
+    }
+    if (crate::permission::is_enabled() || Bun__hasAuxiliaryCaptureCallbacks(global))
+        && exception_list.is_none()
+        && let Some(text) = inspect_like_node(global, value)
+    {
+        let _ = writer.write_all(text.to_utf8().slice());
+        let _ = writer.write_all(b"\n");
+    } else if let Some(exception) = value.as_exception(vm_ref.jsc_vm()) {
         // SAFETY: `as_exception` returned a live `*mut Exception` owned by the
         // JSC heap; we only read through it for the duration of this call.
         let exception = unsafe { &*exception };
@@ -954,6 +1006,24 @@ fn print_exception(
     }
 
     let _ = writer.flush();
+}
+
+/// `util.inspect(error)`, which is how Node prints an uncaught error.
+#[cold]
+fn inspect_like_node(global: &JSGlobalObject, value: JSValue) -> Option<bun_core::String> {
+    unsafe extern "C" {
+        safe fn Bun__inspectUncaughtError(
+            global: &JSGlobalObject,
+            value: JSValue,
+            colors: bool,
+        ) -> bun_core::String;
+    }
+    if crate::test_runner::jest::Jest::runner().is_some() {
+        return None;
+    }
+    let colors = bun_core::Output::enable_ansi_colors_stderr();
+    let text = Bun__inspectUncaughtError(global, value, colors);
+    (!text.is_empty()).then_some(text)
 }
 
 /// `vm.timer.insert(timer)` — the heap lives in
@@ -1167,6 +1237,8 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     load_standalone_sourcemap,
     apply_standalone_runtime_flags,
     parse_worker_exec_argv_flags,
+    check_node_worker_options: crate::node::node_options_binding::check_worker_options,
+    gate_builtins_of_worker: crate::node::node_options_binding::gate_builtins_of_worker,
     stop_watches_for_vm_teardown,
     cron_clear_all_reload: crate::api::cron::CronJob::stop_all_for_reload,
     retroactively_report_discovered_tests,
@@ -1213,19 +1285,26 @@ unsafe fn apply_standalone_runtime_flags(
 unsafe fn parse_worker_exec_argv_flags(
     exec_argv: &[bun_core::WTFStringImpl],
 ) -> Option<WorkerExecArgvFlags> {
+    use crate::cli::arguments::AUTO_PARAMS;
+    use crate::cli::startup_options::{index_of_long, visit_option_words};
+    const ENABLE_SOURCE_MAPS_PARAM: usize = index_of_long(AUTO_PARAMS, b"enable-source-maps");
+
     let mut flags = WorkerExecArgvFlags {
         allow_addons: true,
         allow_ffi_cc: true,
+        enable_source_maps: false,
         invalid: None,
+        cpu_profiler: None,
+        heap_profiler: None,
     };
+    // SAFETY: per fn contract: each entry that is not null is a live `WTFStringImpl*`.
+    let words = exec_argv
+        .iter()
+        .filter(|arg| !arg.is_null())
+        .map(|&arg| unsafe { &*arg }.to_owned_slice_z());
+    let words: Vec<_> = words.collect();
+    let words: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
     if crate::cli::startup_options::may_refuse_options() {
-        // SAFETY: per fn contract: each entry that is not null is a live `WTFStringImpl*`.
-        let words = exec_argv
-            .iter()
-            .filter(|arg| !arg.is_null())
-            .map(|&arg| unsafe { &*arg }.to_owned_slice_z());
-        let words: Vec<_> = words.collect();
-        let words: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
         crate::cli::startup_options::warn_of_ignored_options(&words);
     }
     for (index, &arg) in exec_argv.iter().enumerate() {
@@ -1252,7 +1331,85 @@ unsafe fn parse_worker_exec_argv_flags(
             flags.invalid.get_or_insert(index);
         }
     }
+    let mut profilers = WorkerProfilerOptions::default();
+    let mut read = 0;
+    // Once more behind each word that the parser rejects.
+    while read < words.len()
+        && let Some(count) = visit_option_words(&words[read..], |option| match option.index {
+            ENABLE_SOURCE_MAPS_PARAM => flags.enable_source_maps = true,
+            index => profilers.set(index, option.value.unwrap_or_default()),
+        })
+    {
+        read += count;
+    }
+    if !bun_removable_features::is_removed(bun_removable_features::Feature::Profilers) {
+        flags.cpu_profiler = profilers.cpu_config();
+        flags.heap_profiler = profilers.heap_config();
+    }
     Some(flags)
+}
+
+#[derive(Default)]
+struct WorkerProfilerOptions {
+    cpu: bool,
+    cpu_name: Box<[u8]>,
+    cpu_dir: Option<Box<[u8]>>,
+    cpu_interval: Option<u32>,
+    heap: bool,
+    heap_name: Box<[u8]>,
+    heap_dir: Option<Box<[u8]>>,
+    heap_interval: Option<usize>,
+    diagnostic_dir: Box<[u8]>,
+}
+
+impl WorkerProfilerOptions {
+    fn set(&mut self, param: usize, value: &[u8]) {
+        use crate::cli::arguments::AUTO_PARAMS;
+        use crate::cli::startup_options::index_of_long;
+        use bun_core::strings::parse_int;
+        const CPU_PROF: usize = index_of_long(AUTO_PARAMS, b"cpu-prof");
+        const CPU_PROF_NAME: usize = index_of_long(AUTO_PARAMS, b"cpu-prof-name");
+        const CPU_PROF_DIR: usize = index_of_long(AUTO_PARAMS, b"cpu-prof-dir");
+        const CPU_PROF_INTERVAL: usize = index_of_long(AUTO_PARAMS, b"cpu-prof-interval");
+        const HEAP_PROF: usize = index_of_long(AUTO_PARAMS, b"heap-prof");
+        const HEAP_PROF_NAME: usize = index_of_long(AUTO_PARAMS, b"heap-prof-name");
+        const HEAP_PROF_DIR: usize = index_of_long(AUTO_PARAMS, b"heap-prof-dir");
+        const HEAP_PROF_INTERVAL: usize = index_of_long(AUTO_PARAMS, b"heap-prof-interval");
+        const DIAGNOSTIC_DIR: usize = index_of_long(AUTO_PARAMS, b"diagnostic-dir");
+        match param {
+            CPU_PROF => self.cpu = true,
+            CPU_PROF_NAME => self.cpu_name = value.into(),
+            CPU_PROF_DIR => self.cpu_dir = Some(value.into()),
+            CPU_PROF_INTERVAL => self.cpu_interval = parse_int(value, 10).ok(),
+            HEAP_PROF => self.heap = true,
+            HEAP_PROF_NAME => self.heap_name = value.into(),
+            HEAP_PROF_DIR => self.heap_dir = Some(value.into()),
+            HEAP_PROF_INTERVAL => self.heap_interval = parse_int(value, 10).ok(),
+            DIAGNOSTIC_DIR => self.diagnostic_dir = value.into(),
+            _ => {}
+        }
+    }
+
+    fn cpu_config(&self) -> Option<bun_jsc::bun_cpu_profiler::CPUProfilerConfig> {
+        self.cpu
+            .then(|| bun_jsc::bun_cpu_profiler::CPUProfilerConfig {
+                name: self.cpu_name.clone(),
+                dir: (self.cpu_dir.as_ref().unwrap_or(&self.diagnostic_dir)).clone(),
+                md_format: false,
+                json_format: true,
+                interval: self.cpu_interval.unwrap_or(1000),
+            })
+    }
+
+    fn heap_config(&self) -> Option<bun_jsc::bun_heap_profiler::HeapProfilerConfig> {
+        self.heap
+            .then(|| bun_jsc::bun_heap_profiler::HeapProfilerConfig {
+                name: self.heap_name.clone(),
+                dir: (self.heap_dir.as_ref().unwrap_or(&self.diagnostic_dir)).clone(),
+                text_format: false,
+                sampling_interval: self.heap_interval,
+            })
+    }
 }
 
 /// Drops the owners of polls, which are slots of `RareData`: it is freed before the runtime state.
@@ -1331,7 +1488,9 @@ fn stop_dns_for_vm_teardown() -> SweepResult {
     };
     let mut result = SweepResult::Idle;
     if let Some(resolver) = state.dns_resolver.get() {
-        result = result.and(resolver.close_client_for_terminate());
+        result = result.and(bun_removable_features::removable_body_behind_value!(Dns, {
+            resolver.close_client_for_terminate()
+        }));
     }
     #[cfg(target_os = "macos")]
     crate::dns_jsc::dns_sd::SharedConnection::close_for_terminate();
@@ -1864,6 +2023,15 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
             let _ast_alloc_scope = bun_alloc::ast_alloc::ScopedAstAlloc::with_spill(arena_heap);
 
             let mut cache = RuntimeTranspilerCache::default();
+            if bun_jsc::node_compile_cache::is_enabled()
+                && loader.is_typescript()
+                && path.is_file()
+                && bun_paths::is_absolute(path.text)
+                && jsc_vm.debugger.get().is_none()
+                && !jsc_vm.has_module_hooks.get()
+            {
+                cache.node_compile_cache_path = Some(path.text.into());
+            }
 
             // ── Swap `vm.transpiler.log` (and linker/resolver/pm logs) ──────
             // `parse_maybe_return_file_only` writes diagnostics
@@ -1966,15 +2134,8 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 use bun_bundler::transpiler::{AlreadyBundled, ParseOptions, ParseResult};
                 use bun_jsc::resolved_source::Tag as ResolvedSourceTag;
 
-                // Keep the one-shot
-                // `set_break_point_on_first_line()` last so it is only
-                // consumed when the other conditions hold.
                 let set_breakpoint_on_first_line = is_main
-                    && jsc_vm
-                        .debugger
-                        .get()
-                        .is_some_and(|d| d.set_breakpoint_on_first_line)
-                    && bun_jsc::runtime_transpiler_store::set_break_point_on_first_line();
+                    && (jsc_vm.debugger.get()).is_some_and(|d| d.take_breakpoint_on_first_line());
 
                 let options = &jsc_vm.transpiler.get().options;
                 let mut parse_options = ParseOptions {
@@ -2000,7 +2161,9 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     set_breakpoint_on_first_line,
                     runtime_transpiler_cache: if !DATA_ONLY
                         && !disable_transpilying
-                        && !RuntimeTranspilerCache::is_disabled_by_env()
+                        && (cache.node_compile_cache_path.is_some()
+                            || !(jsc_vm.has_module_hooks.get()
+                                || RuntimeTranspilerCache::is_disabled_by_env()))
                     {
                         Some(&mut cache)
                     } else {
@@ -2063,6 +2226,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // the parsed source as virtual.
                 if parse_result.loader == L::Wasm {
                     let wasm_extra = TranspileExtra {
+                        is_commonjs_require: false,
                         path: *path,
                         loader: Cell::new(L::Wasm),
                         module_type: Cell::new(ModuleType::Unknown),
@@ -2236,12 +2400,24 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     });
                 }
 
-                // Empty .cjs/.cts: synthetic `(function(){})`.
-                if parse_result.empty && matches!(loader, L::Js | L::Ts) {
+                // Empty CommonJS: synthetic `(function(){})`.
+                if parse_result.empty && loader.is_java_script_like() {
                     let ext = bun_paths::extension(source.path.text);
-                    if ext == b".cjs" || ext == b".cts" {
+                    if ext == b".cjs"
+                        || ext == b".cts"
+                        || module_type == ModuleType::Cjs
+                        || (module_type == ModuleType::Unknown
+                            && (args.extra.is_commonjs_require || is_main))
+                    {
+                        const EMPTY: &str = "(function(){})";
+                        let node_compile_cache_blob = if path.is_file() {
+                            bun_jsc::node_compile_cache::fetch(path.text, true, EMPTY.as_bytes())
+                        } else {
+                            None
+                        };
                         return Ok(ResolvedSource {
-                            source_code: bun_core::String::static_("(function(){})"),
+                            bytecode_cache: node_compile_cache_blob.unwrap_or_default(),
+                            source_code: bun_core::String::static_(EMPTY),
                             source_url: input_specifier.create_if_different(path.text),
                             is_commonjs_module: true,
                             tag: ResolvedSourceTag::Javascript,
@@ -2255,11 +2431,15 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     use bun_jsc::runtime_transpiler_cache::ModuleType as CacheModuleType;
                     // Register the cached sourcemap so error
                     // stacks remap to original positions even on a cache hit.
+                    let own_source_map =
+                        bind_own_source_map(jsc_vm, source, entry.metadata.source_mapping_url);
                     let _ = jsc_vm.source_mappings.put_mappings(
                         source,
                         bun_core::MutableString {
                             list: core::mem::take(&mut entry.sourcemap).into_vec(),
                         },
+                        entry.metadata.source_mapping_url,
+                        jsc_vm.source_mappings.source_maps_support(),
                     );
                     // Rebuild the cached ESM record for the
                     // isolation source-provider cache (same shape as
@@ -2323,6 +2503,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         source_code,
                         source_url: input_specifier.create_if_different(path.text),
                         is_commonjs_module,
+                        own_source_map,
                         module_info,
                         tag,
                         bytecode_cache: node_compile_cache_blob.unwrap_or_default(),
@@ -2333,6 +2514,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // Link import records.
                 // SAFETY: `options` is only read and `linker` is JS-thread-exclusive.
                 unsafe {
+                    (*transpiler).linker.has_module_hooks = jsc_vm.has_module_hooks.get();
                     (*transpiler).linker.link::<false, true>(
                         &(*transpiler).options,
                         path,
@@ -2342,7 +2524,11 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     )?;
                 }
 
-                let printed_ast = bun_jsc::resolved_source::PrintedAst::new(&parse_result.ast);
+                let source_mapping_url = parse_result.ast.source_mapping_url;
+                let printed_ast = bun_jsc::resolved_source::PrintedAst::new(
+                    &parse_result.ast,
+                    bind_own_source_map(jsc_vm, &parse_result.source, source_mapping_url),
+                );
                 let is_commonjs_module = printed_ast.is_commonjs_module;
                 // Collect the ESM record while printing, for the isolation
                 // source-provider cache (same shape as `RuntimeTranspilerStore`).
@@ -2374,7 +2560,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     });
                 printer.ctx.reset();
                 {
-                    let mapper = jsc_vm.source_map_handler(&cache);
+                    let mapper = jsc_vm.source_map_handler(&cache, source_mapping_url);
                     let print_result = jsc_vm.transpiler.get().print_with_source_map(
                         // The arena of the AST, not that of the VM's transpiler.
                         &arena_guard.1,
@@ -2696,6 +2882,21 @@ fn maybe_watch_file(
     let _ = watcher.add_file(input_file.take(), path.text, hash);
 }
 
+/// What the source maps switch asks of the `sourceMappingURL` comment at `url`. A map that is kept is watched.
+fn bind_own_source_map(
+    jsc_vm: &VirtualMachine,
+    source: &bun_ast::Source,
+    url: bun_ast::Range,
+) -> bun_jsc::resolved_source::OwnSourceMapBinding {
+    use bun_jsc::saved_source_map::{own_source_map_binding, watch_own_source_map};
+    let support = jsc_vm.source_mappings.source_maps_support();
+    let binding = own_source_map_binding(source, url, support);
+    if let Some(watcher) = jsc_vm.bun_watcher.get() {
+        watch_own_source_map(watcher, source, url, binding);
+    }
+    binding
+}
+
 /// Like `maybe_watch_file`, for a file the transpiler didn't open itself.
 fn auto_watch_file(jsc_vm: &VirtualMachine, path_text: &[u8]) {
     let Some(watcher) = jsc_vm.bun_watcher.get() else {
@@ -2729,6 +2930,7 @@ impl bun_bundler::css_module_graph::Host for CssModuleHost<'_> {
 
     fn watch(&mut self, path: &[u8]) {
         auto_watch_file(self.0, path);
+        bun_watcher::dependencies::report(path);
     }
 
     fn intern(&mut self, path: &[u8]) -> Option<&'static [u8]> {
@@ -2849,24 +3051,6 @@ fn get_hardcoded_module(
                 ..ResolvedSource::default()
             })
         }
-        HardcodedModule::NodeStreamIter => {
-            // Gated behind `--experimental-stream-iter` (node parity: the
-            // module resolves only when the flag was passed on the CLI;
-            // without it `node:stream/iter` reports "No such built-in
-            // module" and bare `stream/iter` falls through to filesystem
-            // resolution).
-            if !bun_resolve_builtins::stream_iter_enabled() {
-                return None;
-            }
-            Some(js_synthetic_module(b"node:stream/iter"))
-        }
-        HardcodedModule::NodeZlibIter => {
-            // Same `--experimental-stream-iter` gate as `node:stream/iter`.
-            if !bun_resolve_builtins::stream_iter_enabled() {
-                return None;
-            }
-            Some(js_synthetic_module(b"node:zlib/iter"))
-        }
         HardcodedModule::BunInternalForTesting
         | HardcodedModule::InternalClusterRoundRobinHandle
         | HardcodedModule::NodeInternalRepl
@@ -2923,6 +3107,9 @@ fn get_hardcoded_module(
         // InternalModuleRegistry by tag, with no Rust-side source text.
         other => {
             let name: &'static str = other.into();
+            if bun_resolve_builtins::Gate::of(name.as_bytes()).is_some_and(|it| !it.is_open()) {
+                return None;
+            }
             Some(js_synthetic_module(name.as_bytes()))
         }
     }
@@ -3168,6 +3355,28 @@ fn normalize_specifier_for_loader<'a>(
 }
 
 /// Result of [`get_loader_and_virtual_source`] — mirrors
+#[cold]
+fn access_denied_error(
+    vm: &VirtualMachine,
+    global: &JSGlobalObject,
+    module: &LoaderResult<'_>,
+) -> Option<JSValue> {
+    let path = module.path.text;
+    if module.virtual_source.is_some()
+        || !module.path.is_file()
+        || module.specifier.starts_with(node_fallbacks::IMPORT_PATH)
+        || bun_standalone_graph::Graph::get_ref().is_some_and(|graph| graph.find(path).is_some())
+    {
+        return None;
+    }
+    if vm.main() == Some(module.specifier) && vm.is_main_thread.get() && !vm.has_loaded.get() {
+        crate::permission::grant_entry_point(path);
+    }
+    crate::permission::Denial::of_path(crate::permission::Scope::FileSystemRead, path)?
+        .report(global)
+        .unwrap_or_else(|err| Some(global.take_exception(err)))
+}
+
 /// `options.LoaderResult`.
 struct LoaderResult<'a> {
     loader: Option<Loader>,
@@ -3195,7 +3404,8 @@ fn get_loader_and_virtual_source<'a>(
 
     // A `data:` URL has no file name. What follows its last "." is part of the module's text.
     let mut loader: Option<Loader> = if path.text.starts_with(b"data:") {
-        None
+        (path.text.starts_with(b"data:text/javascript") && crate::cli::node_options::is_node())
+            .then_some(Loader::Js)
     } else {
         loader_for_path(&path, &jsc_vm.transpiler.get().options.loaders)
     };
@@ -3218,7 +3428,11 @@ fn get_loader_and_virtual_source<'a>(
             && bun_paths::is_sep(specifier[specifier.len() - STDIN.len() - 1]);
         if is_eval || is_stdin {
             virtual_source = Some(eval_source);
-            loader = Some(Loader::Tsx);
+            loader = Some(match INPUT_TYPE.get() {
+                None => Loader::Tsx,
+                Some(input_type) if input_type.is_typescript => Loader::Ts,
+                Some(_) => Loader::Js,
+            });
         }
     }
 
@@ -3371,6 +3585,107 @@ pub(crate) fn module_type_of(
     }
     // For JSX/TSX and other extensions, let the file contents decide.
     ModuleType::Unknown
+}
+
+/// The `BunLoaderType` that the name of a file selects, or 255 for a function in `require.extensions`.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__defaultLoaderOfPath(
+    global: &JSGlobalObject,
+    path: &bun_core::String,
+    is_require: bool,
+) -> u8 {
+    use bun_jsc::node_module_module::{CustomLoader, find_longest_registered_extension};
+    use bun_options_types::LoaderExt as _;
+    let vm = global.bun_vm();
+    let path = path.to_utf8();
+    if is_require
+        && let Some(CustomLoader::Custom(_)) = find_longest_registered_extension(vm, path.slice())
+    {
+        return u8::MAX;
+    }
+    loader_for_path(
+        &Fs::Path::init(path.slice()),
+        &vm.transpiler.get().options.loaders,
+    )
+    .map_or(bun_options_types::schema::api::Loader::_none, |loader| {
+        loader.to_api()
+    }) as u8
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__hasImportSuffix(
+    global: &JSGlobalObject,
+    key: &bun_core::String,
+) -> bool {
+    let vm = global.bun_vm();
+    let key = key.to_utf8();
+    let (path, _, query) = normalize_specifier_for_loader(&vm.origin, key.slice());
+    let loader = loader_for_path(&Fs::Path::init(path), &vm.transpiler.get().options.loaders);
+    options::ImportSuffix::find(query, loader).is_some()
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__VM__didAbandonImport(vm: &VirtualMachine) {
+    vm.has_abandoned_import.set(true);
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__VM__setHasModuleHooks(vm: &VirtualMachine, has_module_hooks: bool) {
+    vm.has_module_hooks.set(has_module_hooks);
+}
+
+/// Answers what `Bun__VM__restoreResolverConditions` takes.
+///
+/// # Safety
+/// `conditions` points to `len` strings.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn Bun__VM__replaceResolverConditions(
+    vm: &VirtualMachine,
+    conditions: *const bun_core::String,
+    len: usize,
+) -> *mut [bun_resolver::package_json::ConditionsMap; 2] {
+    let mut replacement: Box<[bun_resolver::package_json::ConditionsMap; 2]> = Default::default();
+    // SAFETY: the caller's.
+    for condition in unsafe { bun_core::ffi::slice(conditions, len) } {
+        let condition = condition.to_utf8();
+        for map in replacement.iter_mut() {
+            map.insert(condition.slice(), ());
+        }
+    }
+    swap_resolver_conditions(vm, &mut replacement);
+    bun_core::heap::into_raw(replacement)
+}
+
+/// # Safety
+/// `previous` is what `Bun__VM__replaceResolverConditions` answered.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn Bun__VM__restoreResolverConditions(
+    vm: &VirtualMachine,
+    previous: *mut [bun_resolver::package_json::ConditionsMap; 2],
+) {
+    // SAFETY: the caller's.
+    swap_resolver_conditions(vm, &mut *unsafe { bun_core::heap::take(previous) });
+}
+
+fn swap_resolver_conditions(
+    vm: &VirtualMachine,
+    [import, require]: &mut [bun_resolver::package_json::ConditionsMap; 2],
+) {
+    vm.transpiler.with_mut(|transpiler| {
+        let conditions = &mut transpiler.resolver.opts.conditions;
+        core::mem::swap(&mut conditions.import, import);
+        core::mem::swap(&mut conditions.require, require);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__VM__resolverConditions(global: &JSGlobalObject) -> JSValue {
+    use bun_jsc::HostReturn as _;
+    let conditions = &global.bun_vm().transpiler.get().resolver.opts.conditions;
+    JSValue::create_array_from_iter(global, conditions.import.keys().iter(), |condition| {
+        bun_jsc::bun_string_jsc::create_utf8_for_js(global, condition)
+    })
+    .or_pending_exception()
 }
 
 /// C++ entry point: whether the extension, or else `"type"` in package.json, makes the file an ES module.
@@ -3675,6 +3990,13 @@ fn transpile_file<const DATA_ONLY: bool>(
     };
     let had_blob = lr.is_blob;
 
+    if crate::permission::is_enabled()
+        && let Some(error) = access_denied_error(jsc_vm, global, &lr)
+    {
+        *ret = ErrorableResolvedSource::err(error);
+        return ptr::null_mut();
+    }
+
     // ── force_loader / require.extensions override ──────────────────────────
     if let Some(loader_type) = force_loader_type {
         // Note: `@branchHint(.unlikely)` dropped (no stable Rust equiv).
@@ -3712,7 +4034,33 @@ fn transpile_file<const DATA_ONLY: bool>(
         return ptr::null_mut();
     }
 
-    let module_type = module_type_of(&lr.path, lr.package_json);
+    let module_type = match INPUT_TYPE.get() {
+        Some(input_type) if lr.is_main && lr.virtual_source.is_some() => match input_type.is_module
+        {
+            true => ModuleType::Esm,
+            false => ModuleType::Cjs,
+        },
+        _ => module_type_of(&lr.path, lr.package_json),
+    };
+    if INPUT_TYPE.get().is_some()
+        && lr.is_main
+        && lr.virtual_source.is_none()
+        && module_type == ModuleType::Esm
+        && jsc_vm.is_main_thread.get()
+        && !jsc_vm.is_in_preload.get()
+    {
+        *ret = ErrorableResolvedSource::err(
+            global
+                .err(
+                    bun_jsc::ErrCode::ERR_INPUT_TYPE_NOT_ALLOWED,
+                    format_args!(
+                        "--input-type can only be used with string input via --eval, --print, or STDIN"
+                    ),
+                )
+                .to_js(),
+        );
+        return ptr::null_mut();
+    }
     let pkg_name: Option<&[u8]> = lr
         .package_json
         .and_then(|pkg| (!pkg.name.is_empty()).then_some(&*pkg.name));
@@ -3726,6 +4074,7 @@ fn transpile_file<const DATA_ONLY: bool>(
 
     if !DATA_ONLY
         && crate::read_ahead::is_enabled(jsc_vm)
+        && !jsc_vm.source_mappings.source_maps_support().enabled
         && let Some(loader) = lr.loader.filter(|it| it.is_java_script_like())
         && lr.virtual_source.is_none()
         && !lr.is_main
@@ -3767,6 +4116,10 @@ fn transpile_file<const DATA_ONLY: bool>(
             && concurrent_loader.is_java_script_like()
             && !lr.is_main
             && store_enabled
+            // The hooks are to see `require("fs")` as it was written.
+            && !jsc_vm.has_module_hooks.get()
+            // Node.js runs no tick while it imports one.
+            && !(lr.path.text.ends_with(b".cjs") && crate::cli::node_options::is_node())
             // With the Node compile cache enabled, transpile on-thread so the
             // fetch hook sees every module.
             && !bun_jsc::node_compile_cache::is_enabled()
@@ -3794,6 +4147,7 @@ fn transpile_file<const DATA_ONLY: bool>(
                 lr.package_json,
                 aot_package_config,
                 module_loader,
+                jsc_vm.source_mappings.source_maps_support(),
             );
         }
     }
@@ -3867,6 +4221,7 @@ fn transpile_file<const DATA_ONLY: bool>(
 
     // ── `ModuleLoader.transpileSourceCode(...)` ─────────────────────────────
     let extra = TranspileExtra {
+        is_commonjs_require,
         path: lr.path,
         loader: Cell::new(synchronous_loader),
         module_type: Cell::new(module_type),
@@ -3941,6 +4296,7 @@ pub(crate) fn transpile_as_loaded(
     }
     let _reset_arena = ArenaResetGuard::new(jsc_vm);
     let extra = TranspileExtra {
+        is_commonjs_require: false,
         path: fs_path,
         loader: Cell::new(loader),
         module_type: Cell::new(ModuleType::Unknown),
@@ -4027,6 +4383,7 @@ pub(crate) extern "C" fn Bun__transpileVirtualModule(
     referrer_str: &bun_core::String,
     source_code: &bun_core::EncodedSlice,
     loader_: bun_options_types::schema::api::Loader,
+    forced_module_type: u8,
     ret: &mut ErrorableResolvedSource,
 ) -> bool {
     use bun_options_types::schema::api;
@@ -4068,14 +4425,16 @@ pub(crate) extern "C" fn Bun__transpileVirtualModule(
     // Reset the module loader's arena on scope exit.
     let _reset_arena = ArenaResetGuard::new(jsc_vm);
 
-    let module_type = if loader.is_java_script_like() {
-        module_type_of(&path, package_json_of(jsc_vm, &path))
-    } else {
-        ModuleType::Unknown
+    let module_type = match forced_module_type {
+        1 => ModuleType::Cjs,
+        2 => ModuleType::Esm,
+        _ if loader.is_java_script_like() => module_type_of(&path, package_json_of(jsc_vm, &path)),
+        _ => ModuleType::Unknown,
     };
 
     // ── `ModuleLoader.transpileSourceCode(...)` ─────────────────────────────
     let extra = TranspileExtra {
+        is_commonjs_require: false,
         path,
         loader: Cell::new(loader),
         module_type: Cell::new(module_type),
@@ -4313,7 +4672,10 @@ pub(crate) extern "C" fn Bun__resolveAndFetchBuiltinModule(
 ) -> bool {
     bun_jsc::mark_binding();
     let spec_utf8 = specifier.to_utf8();
-    if let Some((_, tag)) = bun_jsc::module_loader::exposed_internal_tag(spec_utf8.slice()) {
+    if bun_options_types::node_module_flags::EXPOSE_INTERNALS
+        .load(core::sync::atomic::Ordering::Relaxed)
+        && let Some((_, tag)) = bun_jsc::module_loader::exposed_internal_tag(spec_utf8.slice())
+    {
         // The `InternalModuleRegistryFlag` consumer reads only `tag`.
         *ret = ErrorableResolvedSource::ok(ResolvedSource {
             tag,

@@ -30,7 +30,8 @@ namespace WebCore {
 // `notIterableMessage`. A non-object *element* differs by caller: node's
 // port.postMessage() reports DataCloneError, its structuredClone() a TypeError.
 enum class BadTransferElement : uint8_t { ThrowTypeError,
-    ThrowDataCloneError };
+    ThrowDataCloneError,
+    ThrowStructuredCloneError };
 Vector<JSC::Strong<JSC::JSObject>> convertTransferList(JSC::JSGlobalObject&, JSC::JSValue, ASCIILiteral notIterableMessage, BadTransferElement);
 
 template<> StructuredSerializeOptions convertDictionary<StructuredSerializeOptions>(JSC::JSGlobalObject&, JSC::JSValue);

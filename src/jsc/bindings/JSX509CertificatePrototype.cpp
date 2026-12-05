@@ -6,6 +6,7 @@
 #include "ZigGlobalObject.h"
 #include "ncrypto.h"
 #include "JSX509Certificate.h"
+#include "streams/WebStreamsInspectCustom.h"
 #include "JSX509CertificatePrototype.h"
 #include "ErrorCode.h"
 #include "NodeValidator.h"
@@ -34,6 +35,7 @@ static JSC_DECLARE_HOST_FUNCTION(jsX509CertificateProtoFuncCheckPrivateKey);
 static JSC_DECLARE_HOST_FUNCTION(jsX509CertificateProtoFuncToJSON);
 static JSC_DECLARE_HOST_FUNCTION(jsX509CertificateProtoFuncToLegacyObject);
 static JSC_DECLARE_HOST_FUNCTION(jsX509CertificateProtoFuncToString);
+static JSC_DECLARE_HOST_FUNCTION(jsX509CertificateProtoFuncInspectCustom);
 static JSC_DECLARE_HOST_FUNCTION(jsX509CertificateProtoFuncVerify);
 
 static JSC_DECLARE_CUSTOM_GETTER(jsX509CertificateGetter_ca);
@@ -93,7 +95,43 @@ void JSX509CertificatePrototype::finishCreation(VM& vm)
 {
     Base::finishCreation(vm);
     Bun::reifyStaticPropertyTable(vm, JSX509Certificate::info(), JSX509CertificatePrototypeTableValues, *this);
+    Bun::WebStreams::installInspectCustom(vm, this, jsX509CertificateProtoFuncInspectCustom);
     Bun::putToStringTagWithoutTransition(vm, this, info());
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsX509CertificateProtoFuncInspectCustom, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    static constexpr std::pair<ASCIILiteral, GetValueFunc::Ptr> members[] = {
+        { "subject"_s, jsX509CertificateGetter_subject },
+        { "subjectAltName"_s, jsX509CertificateGetter_subjectAltName },
+        { "issuer"_s, jsX509CertificateGetter_issuer },
+        { "infoAccess"_s, jsX509CertificateGetter_infoAccess },
+        { "validFrom"_s, jsX509CertificateGetter_validFrom },
+        { "validTo"_s, jsX509CertificateGetter_validTo },
+        { "validFromDate"_s, jsX509CertificateGetter_validFromDate },
+        { "validToDate"_s, jsX509CertificateGetter_validToDate },
+        { "fingerprint"_s, jsX509CertificateGetter_fingerprint },
+        { "fingerprint256"_s, jsX509CertificateGetter_fingerprint256 },
+        { "fingerprint512"_s, jsX509CertificateGetter_fingerprint512 },
+        { "keyUsage"_s, jsX509CertificateGetter_keyUsage },
+        { "serialNumber"_s, jsX509CertificateGetter_serialNumber },
+        { "signatureAlgorithm"_s, jsX509CertificateGetter_signatureAlgorithm },
+        { "signatureAlgorithmOid"_s, jsX509CertificateGetter_signatureAlgorithmOid },
+    };
+
+    JSValue thisValue = callFrame->thisValue();
+    JSObject* data = constructEmptyObject(globalObject);
+    for (auto& [name, getter] : members) {
+        auto identifier = Identifier::fromString(vm, name);
+        JSValue value = JSValue::decode(getter(globalObject, JSValue::encode(thisValue), identifier));
+        RETURN_IF_EXCEPTION(scope, {});
+        data->putDirect(vm, identifier, value);
+    }
+
+    RELEASE_AND_RETURN(scope, Bun::WebStreams::customInspect(globalObject, callFrame, thisValue, "X509Certificate"_s, data));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsX509CertificateProtoFuncToString, (JSGlobalObject * globalObject, CallFrame* callFrame))

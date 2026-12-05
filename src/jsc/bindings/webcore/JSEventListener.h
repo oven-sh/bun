@@ -32,6 +32,10 @@
 #include <wtf/TypeCasts.h>
 #include <wtf/text/WTFString.h>
 
+namespace Zig {
+class GlobalObject;
+}
+
 namespace WebCore {
 
 class JSEventListener : public EventListener, public JSVMClientDataClient {
@@ -47,6 +51,13 @@ public:
     bool isAttribute() const final { return m_isAttribute; }
 
     bool wasCreatedFromMarkup() const { return m_wasCreatedFromMarkup; }
+
+    // From here on `owner` keeps the function alive, and the target does not. May throw.
+    void retainByWeakOwner(Zig::GlobalObject&, JSC::JSObject& owner);
+    void releaseFromWeakOwner(Zig::GlobalObject&);
+    bool isWeak() const final { return m_isWeak; }
+    // NodeEventTarget's on() and once(): the function gets Event::nodeValue() in place of the event.
+    void setIsNodeStyle() { m_isNodeStyle = true; }
 
     JSC::JSObject* ensureJSFunction(ScriptExecutionContext&) const;
     DOMWrapperWorld* isolatedWorld() const { return m_isolatedWorld.get(); }
@@ -87,8 +98,11 @@ private:
     bool m_wasCreatedFromMarkup : 1;
 
     mutable bool m_isInitialized : 1;
+    bool m_isWeak : 1 { false };
+    bool m_isNodeStyle : 1 { false };
     mutable JSC::Weak<JSC::JSObject> m_jsFunction;
     mutable JSC::Weak<JSC::JSObject> m_wrapper;
+    JSC::Weak<JSC::JSObject> m_weakOwner;
 
     RefPtr<DOMWrapperWorld> m_isolatedWorld;
 };
@@ -131,6 +145,9 @@ inline JSC::JSObject* JSEventListener::ensureJSFunction(ScriptExecutionContext& 
     // is alive since JSEventListener marks m_jsFunction in JSEventListener::visitJSFunction if m_wrapper is alive.
     // If the event-listener is not initialized yet, we should skip invoking this event-listener.
     if (!m_isInitialized)
+        return nullptr;
+
+    if (m_isWeak && !m_jsFunction) [[unlikely]]
         return nullptr;
 
     ASSERT(m_wrapper);

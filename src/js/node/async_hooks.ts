@@ -1,6 +1,5 @@
 // Hardcoded module "node:async_hooks"
-// Bun is only going to implement AsyncLocalStorage and AsyncResource (partial).
-// The other functions are deprecated anyways, and would impact performance too much.
+// createHook() and the async ids are in internal/async_hooks, which is loaded when a program first asks for them.
 // API: https://nodejs.org/api/async_hooks.html
 //
 // JSC has been patched to include a special global variable $asyncContext which is set to
@@ -27,7 +26,9 @@
 // that shares its tail with every other capture.
 //
 const setAsyncHooksEnabled = $newCppFunction("NodeAsyncHooks.cpp", "jsSetAsyncHooksEnabled", 1);
-const { validateFunction, validateString, validateObject } = require("internal/validators");
+const { validateBoolean, validateFunction, validateString, validateObject } = require("internal/validators");
+const { domainHooks, asyncWrap } = require("internal/shared");
+const { newAsyncId } = require("internal/async_hooks_tick");
 // SameValue in pure operators. Node compares stores with the primordial
 // ObjectIs; capturing Object.is here would still inherit a patch applied
 // before this module was lazily loaded.
@@ -106,12 +107,9 @@ function get(): Frame | undefined {
 // A job that began after the first constructor ran puts back what was in place in front of it either way: compiled code says when that was.
 let isTrackingEnabled = false;
 let hasConstructorRun = false;
-// Compiled code: whether the constructor of AsyncResource has more to do than to fill the fields.
-let hasResourceConstructorMoreToDo = true;
 
 function constructorRunsForFirstTime() {
   hasConstructorRun = true;
-  hasResourceConstructorMoreToDo = hasEnabledCreateHook;
   if (!isTrackingEnabled) setAsyncHooksEnabled(false);
 }
 
@@ -277,7 +275,7 @@ class AsyncLocalStorage<T = any> {
     // Replace rather than shadow an existing binding so repeated enterWith() calls
     // keep the chain bounded by the number of storages.
     set(push(without(get(), this), this, store));
-    $assert(sameValue(this.getStore(), store));
+    $assert(sameValue(this.#peek(), store));
   }
 
   exit<R>(cb: (...args: any[]) => R, ...args: unknown[]): R {
@@ -326,10 +324,22 @@ class AsyncLocalStorage<T = any> {
         // copies everything above it), so go by value, not identity: drop the
         // binding of this storage and put the prior one back on top. Enclosing
         // run()s of the same storage restore their own value likewise.
-        set(push(without(head, this), this, beforeValue));
+        // No binding reads as the default value too, and does not keep this storage alive.
+        var rest = without(head, this);
+        set(
+          bound !== undefined && !sameValue(beforeValue, this.#defaultValue)
+            ? push(rest, this, beforeValue)
+            : rest && new Frame(rest.storage, rest.value, rest.prev, unmask(rest.masked, this)),
+        );
       }
-      $assert(sameValue(this.getStore(), beforeValue), "run: previous value was not restored");
+      $assert(sameValue(this.#peek(), beforeValue), "run: previous value was not restored");
     }
+  }
+
+  // getStore() for the asserts: they must not call a `getStore` that a program has replaced.
+  #peek(): T | undefined {
+    var bound = lookup(get(), this);
+    return bound === undefined ? this.#defaultValue : (bound.value as T);
   }
 
   disable() {
@@ -362,14 +372,6 @@ class AsyncLocalStorage<T = any> {
   withScope(store) {
     return new RunScope(this, store);
   }
-
-  // Node.js internal function. In Bun's implementation, calling this is not
-  // observable from outside the AsyncLocalStorage implementation.
-  _enable() {}
-
-  // Node.js internal function. In Bun's implementation, calling this is not
-  // observable from outside the AsyncLocalStorage implementation.
-  _propagate(_resource, _triggerResource, _type) {}
 }
 
 if (IS_BUN_DEVELOPMENT) {
@@ -383,42 +385,57 @@ if (IS_BUN_DEVELOPMENT) {
 }
 
 class AsyncResource {
-  type;
   #snapshot;
+  #asyncId;
   #triggerAsyncId;
+  #destroyed: { destroyed: boolean } | undefined;
 
   constructor(type, opts?) {
     validateString(type, "type");
 
-    // Node defaults to getDefaultTriggerAsyncId() (the current execution async
-    // id); Bun does not track async ids, so its executionAsyncId() is 0.
-    let triggerAsyncId = typeof opts === "number" ? opts : opts?.triggerAsyncId === undefined ? 0 : opts.triggerAsyncId;
+    let triggerAsyncId =
+      typeof opts === "number"
+        ? opts
+        : opts?.triggerAsyncId === undefined
+          ? (asyncWrap.hooks?.getDefaultTriggerAsyncId() ?? asyncWrap.untrackedResource?.asyncId() ?? 0)
+          : opts.triggerAsyncId;
     if (!Number.isSafeInteger(triggerAsyncId) || triggerAsyncId < -1) {
       throw $ERR_INVALID_ASYNC_ID("triggerAsyncId", triggerAsyncId);
     }
-    if (IS_COMPILED_AHEAD_OF_TIME ? hasResourceConstructorMoreToDo : hasEnabledCreateHook) {
-      if (hasEnabledCreateHook && type.length === 0) {
-        throw $ERR_ASYNC_TYPE(type);
+    if (!IS_COMPILED_AHEAD_OF_TIME) setAsyncHooksEnabled(true);
+    else if (!hasConstructorRun) constructorRunsForFirstTime();
+    this.#snapshot = get();
+    const asyncId = (this.#asyncId = newAsyncId());
+    this.#triggerAsyncId = triggerAsyncId;
+
+    const { hooks } = asyncWrap;
+    if (hooks !== undefined) {
+      if (hooks.initHooksExist()) {
+        if (type.length === 0) throw $ERR_ASYNC_TYPE(type);
+        hooks.emitInit(asyncId, type, triggerAsyncId, this);
       }
-      if (IS_COMPILED_AHEAD_OF_TIME && !hasConstructorRun) constructorRunsForFirstTime();
+      if ((typeof opts === "number" || !opts?.requireManualDestroy) && hooks.destroyHooksExist()) {
+        hooks.registerDestroyHook(this, asyncId, (this.#destroyed = { destroyed: false }));
+      }
     }
 
-    if (!IS_COMPILED_AHEAD_OF_TIME) setAsyncHooksEnabled(true);
-    this.type = type;
-    this.#snapshot = get();
-    this.#triggerAsyncId = triggerAsyncId;
-  }
-
-  emitBefore() {
-    return true;
-  }
-
-  emitAfter() {
-    return true;
+    const activeDomain = domainHooks.active;
+    if (activeDomain !== undefined) {
+      const domain = activeDomain();
+      if (domain != null) {
+        Object.defineProperty(this, "domain", {
+          __proto__: null,
+          configurable: true,
+          enumerable: false,
+          value: domain,
+          writable: true,
+        });
+      }
+    }
   }
 
   asyncId() {
-    return 0;
+    return this.#asyncId;
   }
 
   triggerAsyncId() {
@@ -426,16 +443,28 @@ class AsyncResource {
   }
 
   emitDestroy() {
-    //
+    if (this.#destroyed !== undefined) this.#destroyed.destroyed = true;
+    asyncWrap.hooks?.emitDestroy(this.#asyncId);
+    return this;
   }
 
   runInAsyncScope<R>(fn: (...args: any[]) => R, thisArg?: unknown, ...args: unknown[]): R {
+    const isTracked = asyncWrap.hooks !== undefined;
+    const outer = asyncWrap.untrackedResource;
+    if (isTracked) asyncWrap.hooks!.emitBefore(this.#asyncId, this.#triggerAsyncId, this);
+    else asyncWrap.untrackedResource = this;
     var prev = get();
     set(this.#snapshot);
     try {
       return fn.$apply(thisArg, args);
     } finally {
       set(prev);
+      asyncWrap.untrackedResource = outer;
+      const { hooks } = asyncWrap;
+      if (hooks !== undefined && hooks.hasAsyncIdStack()) {
+        hooks.emitAfter(this.#asyncId);
+        if (!isTracked && outer !== undefined) hooks.pushAsyncContext(outer.asyncId(), outer.triggerAsyncId(), outer);
+      }
     }
   }
 
@@ -475,145 +504,108 @@ class AsyncResource {
   }
 }
 
-// The rest of async_hooks is not implemented and is stubbed with no-ops and warnings.
-
-function createWarning(message, isCreateHook?: boolean) {
-  let warned = false;
-  var wrapped = function (arg1?) {
-    if (warned || (!Bun.env.BUN_FEATURE_FLAG_VERBOSE_WARNINGS && (warned = true))) return;
-
-    const known_supported_modules = [
-      // the following do not actually need async_hooks to work properly
-      "zx/build/core.js",
-      "datadog-core/src/storage/async_resource.js",
-    ];
-    const e = new Error().stack!;
-    if (known_supported_modules.some(m => e.includes(m))) return;
-    if (isCreateHook && arg1) {
-      // this block is to specifically filter out react-server, which is often
-      // times bundled into a framework or application. Their use defines three
-      // handlers which are all TODO stubs. for more info see this comment:
-      // https://github.com/oven-sh/bun/issues/13866#issuecomment-2397896065
-      if (typeof arg1 === "object") {
-        const { init, promiseResolve, destroy } = arg1;
-        if (init && promiseResolve && destroy) {
-          if (isEmptyFunction(init) && isEmptyFunction(destroy)) return;
-        }
-      }
-    }
-
-    warned = true;
-    console.warn("[bun] Warning:", message);
-  };
-  return wrapped;
+function trackedHooks() {
+  const hooks = require("internal/async_hooks");
+  hooks.activate();
+  return hooks;
 }
 
-function isEmptyFunction(f: Function) {
-  let str = f.toString();
-  if (!str.startsWith("function()")) return false;
-  str = str.slice("function()".length).trim();
-  return /^{\s*}$/.test(str);
-}
-
-const createHookNotImpl = createWarning(
-  "async_hooks.createHook is not implemented in Bun. Hooks can still be created but will never be called.",
-  true,
-);
-
-let hasEnabledCreateHook = false;
-const kHookEnabled = Symbol("kHookEnabled");
 interface HookCallbacks {
   init?(asyncId: number, type: string, triggerAsyncId: number, resource: object): void;
   before?(asyncId: number): void;
   after?(asyncId: number): void;
   destroy?(asyncId: number): void;
   promiseResolve?(asyncId: number): void;
+  trackPromises?: boolean;
 }
 
-function createHook(hook: HookCallbacks) {
-  validateObject(hook, "hook");
-  const { init, before, after, destroy, promiseResolve } = hook;
-  if (init !== undefined && typeof init !== "function") throw $ERR_ASYNC_CALLBACK("hook.init");
-  if (before !== undefined && typeof before !== "function") throw $ERR_ASYNC_CALLBACK("hook.before");
-  if (after !== undefined && typeof after !== "function") throw $ERR_ASYNC_CALLBACK("hook.after");
-  if (destroy !== undefined && typeof destroy !== "function") throw $ERR_ASYNC_CALLBACK("hook.destroy");
-  if (promiseResolve !== undefined && typeof promiseResolve !== "function")
-    throw $ERR_ASYNC_CALLBACK("hook.promiseResolve");
-
-  let enabledInit: $BunModules["internal/async_hooks_tick"]["tickInitHooks"][number] | undefined;
-  return {
-    enable() {
-      if (init !== undefined && enabledInit === undefined) {
-        // init is delivered for TickObject resources (process.nextTick);
-        // other resource types are still unimplemented.
-        // Per-instance wrapper: two hooks registered with the same init
-        // function must stay independently removable (removal is by
-        // identity, and removing the other instance's entry would reorder
-        // its callback relative to unrelated hooks).
-        enabledInit = (asyncId, type, triggerAsyncId, resource) => init(asyncId, type, triggerAsyncId, resource);
-        require("internal/process/next_tick_queue").ring.pushWithInitHooks =
-          require("internal/process/tick_ring").pushWithInitHooks;
-        if (IS_COMPILED_AHEAD_OF_TIME) {
-          require("internal/process/next_tick_queue").whileHooked.push =
-            require("internal/process/tick_ring").pushInsideNextTick;
-        }
-        require("internal/async_hooks_tick").tickInitHooks.push(enabledInit);
-      }
-      if (before !== undefined || after !== undefined || destroy !== undefined || promiseResolve !== undefined) {
-        createHookNotImpl(hook);
-      }
-      hasEnabledCreateHook = true;
-      hasResourceConstructorMoreToDo = true;
-      if (!this[kHookEnabled]) {
-        this[kHookEnabled] = true;
-        require("internal/async_hooks").markHookEnabled();
-      }
-      return this;
-    },
-    disable() {
-      if (enabledInit !== undefined) {
-        const hooks = require("internal/async_hooks_tick").tickInitHooks;
-        const idx = hooks.indexOf(enabledInit);
-        if (idx !== -1) hooks.splice(idx, 1);
-        enabledInit = undefined;
-      }
-      if (this[kHookEnabled]) {
-        this[kHookEnabled] = false;
-        require("internal/async_hooks").markHookDisabled();
-      }
-      return this;
-    },
-  };
+function countHook(hook: AsyncHook, hook_fields: number[], sign: number) {
+  const { symbols, constants } = asyncWrap.hooks!;
+  const { kInit, kBefore, kAfter, kDestroy, kTotals, kPromiseResolve } = constants;
+  hook_fields[kTotals] = hook_fields[kInit] += sign * +!!hook[symbols.init_symbol];
+  hook_fields[kTotals] += hook_fields[kBefore] += sign * +!!hook[symbols.before_symbol];
+  hook_fields[kTotals] += hook_fields[kAfter] += sign * +!!hook[symbols.after_symbol];
+  hook_fields[kTotals] += hook_fields[kDestroy] += sign * +!!hook[symbols.destroy_symbol];
+  hook_fields[kTotals] += hook_fields[kPromiseResolve] += sign * +!!hook[symbols.promise_resolve_symbol];
 }
 
-const executionAsyncIdNotImpl = createWarning(
-  "async_hooks.executionAsyncId/triggerAsyncId are not implemented in Bun. It will return 0 every time.",
-);
-function executionAsyncId() {
-  executionAsyncIdNotImpl();
-  return 0;
+function indexOfHook(hooks_array: object[], hook: AsyncHook) {
+  for (let i = 0; i < hooks_array.length; i++) {
+    if (hooks_array[i] === hook) return i;
+  }
+  return -1;
 }
 
-function triggerAsyncId() {
-  return 0;
+class AsyncHook {
+  constructor({ init, before, after, destroy, promiseResolve, trackPromises }: HookCallbacks) {
+    if (init !== undefined && typeof init !== "function") throw $ERR_ASYNC_CALLBACK("hook.init");
+    if (before !== undefined && typeof before !== "function") throw $ERR_ASYNC_CALLBACK("hook.before");
+    if (after !== undefined && typeof after !== "function") throw $ERR_ASYNC_CALLBACK("hook.after");
+    if (destroy !== undefined && typeof destroy !== "function") throw $ERR_ASYNC_CALLBACK("hook.destroy");
+    if (promiseResolve !== undefined && typeof promiseResolve !== "function")
+      throw $ERR_ASYNC_CALLBACK("hook.promiseResolve");
+    if (trackPromises !== undefined) validateBoolean(trackPromises, "trackPromises");
+    if (trackPromises === false && promiseResolve) {
+      throw $ERR_INVALID_ARG_VALUE("trackPromises", trackPromises, "must not be false when promiseResolve is enabled");
+    }
+
+    const { symbols, kNoPromiseHook } = trackedHooks();
+    this[symbols.init_symbol] = init;
+    this[symbols.before_symbol] = before;
+    this[symbols.after_symbol] = after;
+    this[symbols.destroy_symbol] = destroy;
+    this[symbols.promise_resolve_symbol] = promiseResolve;
+    this[kNoPromiseHook] = trackPromises === false;
+  }
+
+  enable() {
+    const { 0: hooks_array, 1: hook_fields } = asyncWrap.hooks!.getHookArrays();
+    if (indexOfHook(hooks_array, this) !== -1) return this;
+    countHook(this, hook_fields, 1);
+    $arrayPush(hooks_array, this);
+    if (!this[asyncWrap.hooks!.kNoPromiseHook]) asyncWrap.hooks!.updatePromiseHookMode();
+    return this;
+  }
+
+  disable() {
+    const { 0: hooks_array, 1: hook_fields } = asyncWrap.hooks!.getHookArrays();
+    const index = indexOfHook(hooks_array, this);
+    if (index === -1) return this;
+    const { kTotals } = asyncWrap.hooks!.constants;
+    const prev_kTotals = hook_fields[kTotals];
+    countHook(this, hook_fields, -1);
+    for (let i = index + 1; i < hooks_array.length; i++) hooks_array[i - 1] = hooks_array[i];
+    hooks_array.length--;
+    if (prev_kTotals > 0 && hook_fields[kTotals] === 0) asyncWrap.hooks!.disableHooks();
+    return this;
+  }
 }
 
-const executionAsyncResourceWarning = createWarning(
-  "async_hooks.executionAsyncResource is not implemented in Bun. It returns a reference to process.stdin every time.",
-);
-function executionAsyncResource() {
-  executionAsyncResourceWarning();
-  return process.stdin;
+function createHook(fns: HookCallbacks) {
+  return new AsyncHook(fns);
 }
 
-const asyncWrapProviders = {
+function executionAsyncId(): number {
+  return (asyncWrap.hooks ?? trackedHooks()).executionAsyncId();
+}
+
+function triggerAsyncId(): number {
+  return (asyncWrap.hooks ?? trackedHooks()).triggerAsyncId();
+}
+
+function executionAsyncResource(): object {
+  return (asyncWrap.hooks ?? trackedHooks()).executionAsyncResource() as object;
+}
+
+const asyncWrapProviders = Object.freeze({
+  __proto__: null,
   NONE: 0,
   DIRHANDLE: 1,
   DNSCHANNEL: 2,
   ELDHISTOGRAM: 3,
   FILEHANDLE: 4,
   FILEHANDLECLOSEREQ: 5,
-  FIXEDSIZEBLOBCOPY: 6,
+  BLOBREADER: 6,
   FSEVENTWRAP: 7,
   FSREQCALLBACK: 8,
   FSREQPROMISE: 9,
@@ -626,46 +618,57 @@ const asyncWrapProviders = {
   HTTP2SETTINGS: 16,
   HTTPINCOMINGMESSAGE: 17,
   HTTPCLIENTREQUEST: 18,
-  JSSTREAM: 19,
-  JSUDPWRAP: 20,
-  MESSAGEPORT: 21,
-  PIPECONNECTWRAP: 22,
-  PIPESERVERWRAP: 23,
-  PIPEWRAP: 24,
-  PROCESSWRAP: 25,
-  PROMISE: 26,
-  QUERYWRAP: 27,
-  SHUTDOWNWRAP: 28,
-  SIGNALWRAP: 29,
-  STATWATCHER: 30,
-  STREAMPIPE: 31,
-  TCPCONNECTWRAP: 32,
-  TCPSERVERWRAP: 33,
-  TCPWRAP: 34,
-  TTYWRAP: 35,
-  UDPSENDWRAP: 36,
-  UDPWRAP: 37,
-  SIGINTWATCHDOG: 38,
-  WORKER: 39,
-  WORKERHEAPSNAPSHOT: 40,
-  WRITEWRAP: 41,
-  ZLIB: 42,
-  CHECKPRIMEREQUEST: 43,
-  PBKDF2REQUEST: 44,
-  KEYPAIRGENREQUEST: 45,
-  KEYGENREQUEST: 46,
-  KEYEXPORTREQUEST: 47,
-  CIPHERREQUEST: 48,
-  DERIVEBITSREQUEST: 49,
-  HASHREQUEST: 50,
-  RANDOMBYTESREQUEST: 51,
-  RANDOMPRIMEREQUEST: 52,
-  SCRYPTREQUEST: 53,
-  SIGNREQUEST: 54,
-  TLSWRAP: 55,
-  VERIFYREQUEST: 56,
-  INSPECTORJSBINDING: 57,
-};
+  LOCKS: 19,
+  DTLS_ENDPOINT: 20,
+  DTLS_SESSION: 21,
+  JSSTREAM: 22,
+  MESSAGEPORT: 23,
+  PIPECONNECTWRAP: 24,
+  PIPESERVERWRAP: 25,
+  PIPEWRAP: 26,
+  PROCESSWRAP: 27,
+  PROMISE: 28,
+  QUERYWRAP: 29,
+  QUIC_ENDPOINT: 30,
+  QUIC_LOGSTREAM: 31,
+  QUIC_SESSION: 32,
+  QUIC_STREAM: 33,
+  QUIC_UDP: 34,
+  SHUTDOWNWRAP: 35,
+  SIGNALWRAP: 36,
+  STATWATCHER: 37,
+  STREAMPIPE: 38,
+  TCPCONNECTWRAP: 39,
+  TCPSERVERWRAP: 40,
+  TCPWRAP: 41,
+  TTYWRAP: 42,
+  UDPSENDWRAP: 43,
+  UDPWRAP: 44,
+  SIGINTWATCHDOG: 45,
+  WORKER: 46,
+  WORKERCPUPROFILE: 47,
+  WORKERCPUUSAGE: 48,
+  WORKERHEAPPROFILE: 49,
+  WORKERHEAPSNAPSHOT: 50,
+  WORKERHEAPSTATISTICS: 51,
+  WRITEWRAP: 52,
+  ZLIB: 53,
+  CHECKPRIMEREQUEST: 54,
+  PBKDF2REQUEST: 55,
+  KEYPAIRGENREQUEST: 56,
+  KEYGENREQUEST: 57,
+  KEYEXPORTREQUEST: 58,
+  ARGON2REQUEST: 59,
+  CIPHERREQUEST: 60,
+  DERIVEBITSREQUEST: 61,
+  HASHREQUEST: 62,
+  RANDOMBYTESREQUEST: 63,
+  RANDOMPRIMEREQUEST: 64,
+  SCRYPTREQUEST: 65,
+  SIGNREQUEST: 66,
+  TLSWRAP: 67,
+  VERIFYREQUEST: 68,
+});
 
 export type { Frame };
 

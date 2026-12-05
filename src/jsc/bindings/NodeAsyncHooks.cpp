@@ -4,9 +4,13 @@
 #include "JavaScriptCore/ObjectConstructor.h"
 #include "JavaScriptCore/ArrayConstructor.h"
 #include "JavaScriptCore/EntryFrame.h"
+#include "JavaScriptCore/APICast.h"
+#include "JavaScriptCore/JSFinalizationRegistry.h"
+#include "JavaScriptCore/MicrotaskQueueInlines.h"
 #include "JavaScriptCore/VMEntryRecord.h"
 
 #include "ZigGlobalObject.h"
+#include "NodeAsyncHooks.h"
 
 namespace Bun {
 
@@ -127,6 +131,110 @@ void beginTrackingAsyncContexts(JSC::JSGlobalObject* globalObject)
         entries.shrink(entries.findIf([&](auto& entry) { return entry.frame == sinceFirstConstructor.first().frame; }));
     entriesWithoutTracking->sinceFirstFrame = WTF::move(entries);
     waitForMicrotasksInProgress(vm);
+}
+
+extern "C" bool Bun__VM__startEmittingAsyncHooksEvents(void* bunVM);
+
+// Answers whether the CommonJS entry point is running.
+JSC_DEFINE_HOST_FUNCTION(jsSetAsyncHooksSink, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    globalObject->setDiagnosticsHook(DiagnosticsHook::AsyncHooks, dynamicDowncast<JSFunction>(callFrame->argument(0)));
+    return JSValue::encode(jsBoolean(Bun__VM__startEmittingAsyncHooksEvents(globalObject->bunVM())));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsSetPromiseHooks, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    auto hook = [&](unsigned index) -> JSObject* {
+        JSValue value = callFrame->argument(index);
+        return value.isCallable() ? asObject(value) : nullptr;
+    };
+    globalObject->vm().setPromiseHooks(hook(0), hook(1), hook(2), hook(3));
+    return JSValue::encode(jsUndefined());
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsGetPromiseHooks, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
+{
+    VM& vm = globalObject->vm();
+    MarkedArgumentBuffer hooks;
+    for (auto which : { VM::PromiseHook::Init, VM::PromiseHook::Before, VM::PromiseHook::After, VM::PromiseHook::Settled }) {
+        JSObject* hook = vm.promiseHook(which);
+        hooks.append(hook ? JSValue(hook) : jsUndefined());
+    }
+    return JSValue::encode(constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), hooks));
+}
+
+static JSFinalizationRegistry* collectedResources(Zig::GlobalObject* globalObject)
+{
+    return uncheckedDowncast<JSFinalizationRegistry>(globalObject->diagnosticsHook(DiagnosticsHook::CollectedAsyncResources));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsDestroyCollectedResources, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame*))
+{
+    auto scope = DECLARE_THROW_SCOPE(lexicalGlobalObject->vm());
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    collectedResources(globalObject)->runFinalizationCleanup(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    scope.release();
+    emitAsyncHooksEvent(globalObject, AsyncHooksEvent::ManyResourcesCollected);
+    return JSValue::encode(jsUndefined());
+}
+
+// The registry calls back from the event loop, which a program that only runs microtasks does not get to.
+JSC_DEFINE_HOST_FUNCTION(jsWatchCollectedResources, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+{
+    VM& vm = lexicalGlobalObject->vm();
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    if (vm.hasCompiledCode())
+        return JSValue::encode(jsUndefined());
+    globalObject->setDiagnosticsHook(DiagnosticsHook::CollectedAsyncResources, callFrame->argument(0).getObject());
+    globalObject->setDiagnosticsHook(DiagnosticsHook::DestroyCollectedAsyncResources, JSFunction::create(vm, globalObject, 0, String(), jsDestroyCollectedResources, ImplementationVisibility::Private));
+    vm.heap.addGCCompletionCallback({ [](JSContextGroupRef group, void*) {
+        VM& vm = *toJS(group);
+        if (WebCore::clientData(vm)->isStoppingOrStopped(vm))
+            return;
+        auto* globalObject = defaultGlobalObject(vm);
+        auto* registry = collectedResources(globalObject);
+        if (registry && registry->deadCount(Locker { registry->cellLock() }) >= 16384)
+            vm.queueMicrotask({ nullptr, JSC::InternalMicrotask::BunPerformMicrotaskJob, 0, globalObject, globalObject->diagnosticsHook(DiagnosticsHook::DestroyCollectedAsyncResources), jsUndefined() });
+    } });
+    return JSValue::encode(jsUndefined());
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsEnqueueUntrackedMicrotask, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    JSC::QueuedTask task { nullptr, JSC::InternalMicrotask::BunPerformMicrotaskJob, 0, globalObject, callFrame->argument(0), jsUndefined() };
+    globalObject->vm().queueMicrotask(WTF::move(task));
+    return JSValue::encode(jsUndefined());
+}
+
+JSValue emitAsyncHooksEventSlow(Zig::GlobalObject* globalObject, AsyncHooksEvent event, JSValue value, JSValue second)
+{
+    VM& vm = globalObject->vm();
+    JSObject* sink = globalObject->diagnosticsHook(DiagnosticsHook::AsyncHooks);
+    if (!sink || vm.hasPendingTerminationException() || WebCore::clientData(vm)->isStoppingOrStopped(vm))
+        return {};
+    // Compiled code counts on the native functions that make these resources to run no code.
+    if (vm.hasCompiledCode() && event < AsyncHooksEvent::EntryPointStart)
+        return {};
+
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    MarkedArgumentBuffer args;
+    args.append(jsNumber(static_cast<uint8_t>(event)));
+    args.append(value);
+    args.append(second);
+    JSValue result = JSC::call(globalObject, sink, getCallData(sink), jsUndefined(), args);
+    if (scope.exception()) [[unlikely]] {
+        // What a hook throws ends the process in internal/async_hooks: this is a stack overflow, or the termination.
+        (void)scope.tryClearException();
+        return {};
+    }
+    return result;
+}
+
+extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__emitAsyncHooksEvent(JSC::JSGlobalObject* globalObject, uint8_t event, JSC::EncodedJSValue value, JSC::EncodedJSValue second)
+{
+    return JSValue::encode(emitAsyncHooksEventSlow(defaultGlobalObject(globalObject), static_cast<AsyncHooksEvent>(event), JSValue::decode(value), JSValue::decode(second)));
 }
 
 // True: this is called when AsyncLocalStorage or AsyncResource is constructed; in an executable that was compiled ahead of time, when a frame is put in place for the first time.

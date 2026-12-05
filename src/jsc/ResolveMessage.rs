@@ -1,9 +1,10 @@
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::io::Write as _;
 
 use bun_ast::ImportKind;
 use bun_core::strings;
+use bun_resolver::node_error::NodeError;
 
 use crate::bindgen::{JsLocal, JsScope};
 use crate::build_message::LogKindJsc as _;
@@ -19,6 +20,10 @@ pub struct ResolveMessage {
     // (which is lifetime-parameterised over its backing buffer).
     pub(crate) referrer: Box<[u8]>,
     pub(crate) logged: Cell<bool>,
+    /// The code and the message of the error that Node.js throws, where it tells more than "not found".
+    node_error: OnceCell<(&'static str, Box<[u8]>)>,
+    /// The modules above the referrer.
+    requirers: OnceCell<Vec<Box<[u8]>>>,
 }
 
 /// `ImportKind.label()` — the canonical table lives in
@@ -72,8 +77,31 @@ fn esm_package_name(specifier: &[u8]) -> &[u8] {
     &specifier[..end]
 }
 
+pub(crate) fn put_details_of_node_error(
+    object: JSValue,
+    global: &JSGlobalObject,
+    error: &NodeError,
+    specifier: &bun_core::String,
+) -> JsResult<()> {
+    if let Some(file) = &error.file {
+        let url = bun_url::file_url_from_string(&bun_core::StringView::borrow_utf8(file));
+        object.put(global, b"url", url.into_js(global)?);
+    }
+    if let Some(path) = &error.path {
+        let path = bun_string_jsc::create_utf8_for_js(global, path)?;
+        object.put(global, b"path", path);
+    }
+    if error.has_request_path {
+        object.put(global, b"requestPath", specifier.to_js(global)?);
+    }
+    Ok(())
+}
+
 impl ResolveMessage {
     pub fn get_code(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        if let Some((code, _)) = self.node_error.get() {
+            return bun_core::String::create_atom(code.as_bytes()).into_js(cx.global());
+        }
         match &self.msg.metadata {
             bun_ast::Metadata::Resolve(resolve) => {
                 let code: &'static [u8] = 'brk: {
@@ -218,17 +246,7 @@ impl ResolveMessage {
     }
 
     pub(crate) fn to_string_fn(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
-        // Keep `String(err)` consistent with `err.message`/`err.stack`, which
-        // route through `node_message()` for the reshaped module-not-found
-        // cases.
-        let mut text = Vec::new();
-        write!(
-            &mut text,
-            "ResolveMessage: {}",
-            bstr::BStr::new(&self.get_message())
-        )
-        .expect("infallible: in-memory write");
-        bun_string_jsc::owned_utf8_into_js(global, text)
+        bun_string_jsc::owned_utf8_into_js(global, self.header())
     }
 
     pub fn to_string(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
@@ -281,8 +299,50 @@ impl ResolveMessage {
             msg: msg.clone(),
             referrer: Box::<[u8]>::from(referrer),
             logged: Cell::new(false),
+            node_error: OnceCell::new(),
+            requirers: OnceCell::new(),
         };
-        Ok(resolve_error.to_js(global))
+        let value = resolve_error.to_js(global);
+        if crate::virtual_machine::pretends_to_be_node() {
+            crate::cpp::Bun__captureFramesOfResolveMessage(global, value);
+        }
+        Ok(value)
+    }
+
+    /// Keeps its own message if `error` has none.
+    pub(crate) fn take_over(
+        this_value: JSValue,
+        global: &JSGlobalObject,
+        error: NodeError,
+        specifier: &bun_core::String,
+    ) -> JsResult<()> {
+        put_details_of_node_error(this_value, global, &error, specifier)?;
+        if let Some(this) = this_value.as_class_ref::<ResolveMessage>() {
+            let message = match error.message.is_empty() {
+                true => Box::from(&*this.get_message()),
+                false => error.message.into_bytes().into(),
+            };
+            let _ = this.node_error.set((error.code, message));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn msg_to_print(&self) -> Cow<'_, bun_ast::Msg> {
+        let Some((code, message)) = self.node_error.get() else {
+            return Cow::Borrowed(&self.msg);
+        };
+        // A note already points at what is wrong.
+        if self.msg.notes.iter().any(|note| note.location.is_some()) {
+            return Cow::Borrowed(&self.msg);
+        }
+        let mut msg = self.msg.clone();
+        let mut notes = core::mem::take(&mut msg.notes).into_vec();
+        notes.push(bun_ast::Data {
+            text: Cow::Owned([code.as_bytes(), b": ", message].concat()),
+            location: None,
+        });
+        msg.notes = notes.into_boxed_slice();
+        Cow::Owned(msg)
     }
 
     /// What a failed resolution of `specifier` from `referrer` throws.
@@ -351,17 +411,21 @@ impl ResolveMessage {
     /// original text should be kept.
     fn node_message(&self) -> Option<Vec<u8>> {
         use bstr::BStr;
-        let (kind, specifier, referrer) = self.node_error_shape()?;
+        if let Some((_, message)) = self.node_error.get() {
+            return Some(message.to_vec());
+        }
+        let (kind, specifier, _) = self.node_error_shape()?;
         let mut out = Vec::new();
         match kind {
             ImportKind::Require | ImportKind::RequireResolve => {
                 let _ = write!(&mut out, "Cannot find module '{}'", BStr::new(specifier));
-                if let Some(referrer) = referrer {
-                    let _ = write!(&mut out, "\nRequire stack:\n- {}", BStr::new(referrer));
+                for (i, path) in self.get_require_stack()?.enumerate() {
+                    let heading = if i == 0 { "\nRequire stack:" } else { "" };
+                    let _ = write!(&mut out, "{heading}\n- {}", BStr::new(path));
                 }
             }
             ImportKind::Stmt | ImportKind::Dynamic => {
-                let referrer = referrer?;
+                let referrer = self.node_error_shape()?.2?;
                 if is_bare_esm_specifier(specifier) {
                     let _ = write!(
                         &mut out,
@@ -391,20 +455,46 @@ impl ResolveMessage {
     }
 
     // Node: MODULE_NOT_FOUND errors carry `requireStack` (the chain of
-    // requiring files; Bun tracks only the direct referrer). CJS kinds only.
+    // requiring files). CJS kinds only.
     pub fn get_require_stack(&self) -> Option<impl Iterator<Item = &[u8]>> {
+        if self.node_error.get().is_some() {
+            return None;
+        }
         let (kind, _, referrer) = self.node_error_shape()?;
+        let requirers = self.requirers.get().into_iter().flatten();
         matches!(kind, ImportKind::Require | ImportKind::RequireResolve)
-            .then(|| referrer.into_iter())
+            .then(|| referrer.into_iter().chain(requirers.map(|path| &**path)))
+    }
+
+    /// `name: message`, or what Node's error gives.
+    fn header(&self) -> Vec<u8> {
+        let kind = self.node_error_shape().map(|shape| shape.0);
+        let mut out = match (self.node_error.get().map(|(code, _)| code.as_bytes()), kind) {
+            (Some(b"MODULE_NOT_FOUND"), _)
+            | (None, Some(ImportKind::Require | ImportKind::RequireResolve)) => b"Error".to_vec(),
+            (Some(code), _) => {
+                let name: &[u8] = match code {
+                    b"ERR_INVALID_MODULE_SPECIFIER"
+                    | b"ERR_PACKAGE_IMPORT_NOT_DEFINED"
+                    | b"ERR_INVALID_FILE_URL_HOST" => b"TypeError",
+                    _ => b"Error",
+                };
+                [name, b" [", code, b"]"].concat()
+            }
+            (None, Some(_)) if self.node_message().is_some() => {
+                b"Error [ERR_MODULE_NOT_FOUND]".to_vec()
+            }
+            (None, _) => b"ResolveMessage".to_vec(),
+        };
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(&self.get_message());
+        out
     }
 
     // A synthesized `name: message` header; Bun does not capture JS frames at
     // module-resolution time, so there are no `at ...` lines.
     pub fn get_stack(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(b"ResolveMessage: ");
-        out.extend_from_slice(&self.get_message());
-        out
+        self.header()
     }
 
     pub fn get_level(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
@@ -457,4 +547,18 @@ pub(crate) extern "C" fn ResolveMessage__createModuleNotFound(
         import_kind,
     )
     .unwrap_or_else(|error| global.take_exception(error))
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn ResolveMessage__setRequirers(
+    error: JSValue,
+    paths: *const bun_core::String,
+    len: usize,
+) {
+    if let Some(error) = error.as_class_ref::<ResolveMessage>() {
+        // SAFETY: `paths[..len]` is the caller's live vector.
+        let paths = unsafe { bun_core::ffi::slice(paths, len) };
+        let paths = paths.iter().map(|path| Box::from(path.to_utf8().slice()));
+        let _ = error.requirers.set(paths.collect());
+    }
 }

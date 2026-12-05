@@ -57,6 +57,34 @@ pub fn enable_hot_module_reloading_for_bundler(transpiler: &mut Transpiler<'_>) 
     watcher
 }
 
+fn path_of_module(key: &bun_core::String) -> Vec<u8> {
+    if key.starts_with_ascii(b"file://") {
+        return bun_url::path_from_file_url(key).to_utf8().slice().to_vec();
+    }
+    let key = key.to_utf8();
+    let query = bun_core::strings::index_of_char_usize(&key, b'?');
+    key[..query.unwrap_or(key.len())].to_vec()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__reportDependency(key: &bun_core::String) {
+    bun_watcher::dependencies::report(&path_of_module(key));
+}
+
+#[cold]
+pub(crate) fn report_missing_dependency(specifier: &bun_core::String, referrer: &bun_core::String) {
+    let mut path = path_of_module(specifier);
+    if path.starts_with(b".") {
+        let referrer = path_of_module(referrer);
+        path = Path::resolve(&[bun_paths::dirname_or_root(&referrer), &path]).to_vec();
+    }
+    for extension in [
+        "", ".js", ".json", ".node", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx",
+    ] {
+        bun_watcher::dependencies::report(&[&path, extension.as_bytes()].concat());
+    }
+}
+
 /// `bun test --changed --watch` reruns for these only, not for every change git knows of.
 #[derive(Default)]
 struct ChangedPaths {

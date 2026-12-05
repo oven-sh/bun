@@ -1,0 +1,139 @@
+//! How a program tells the process that restarts it which files it depends on: `<changed>:<size>:<path>\0` on a pipe.
+
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::io::Write as _;
+
+use bun_collections::StringSet;
+use bun_core::strings;
+use bun_sys::{Fd, File};
+use bun_threading::Guarded;
+
+/// Tells one state of a file from another. The default is for a file that is missing.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stamp {
+    changed: u64,
+    size: u64,
+}
+
+impl Stamp {
+    pub fn of(path: &[u8]) -> Stamp {
+        bun_sys::stat(&bun_paths::Path::from(path)).map_or_else(
+            |_| Stamp::default(),
+            |stat| Stamp {
+                changed: bun_sys::stat_ctime(&stat).ns(),
+                size: stat.st_size as u64,
+            },
+        )
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.size == 0
+    }
+}
+
+#[unsafe(export_name = "Bun__reportsDependencies")]
+static IS_REPORTING: AtomicBool = AtomicBool::new(false);
+
+struct Reporter {
+    pipe: File,
+    reported: StringSet,
+}
+
+static REPORTER: Guarded<Option<Reporter>> = Guarded::new(None);
+
+pub fn start_reporting(pipe: Fd) {
+    #[cfg(unix)]
+    if bun_sys::set_close_on_exec(pipe).is_err() {
+        return;
+    }
+    *REPORTER.lock() = Some(Reporter {
+        pipe: File::from_fd(pipe),
+        reported: StringSet::default(),
+    });
+    IS_REPORTING.store(true, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn is_reporting() -> bool {
+    IS_REPORTING.load(Ordering::Relaxed)
+}
+
+/// The file can change before the report arrives. The reader then finds another stamp.
+#[cold]
+pub fn report(path: &[u8]) {
+    if !bun_paths::is_absolute(path)
+        || strings::contains_char(path, 0)
+        || bun_paths::components(path).any(|name| name == b"node_modules")
+    {
+        return;
+    }
+    if let Some(reporter) = &mut *REPORTER.lock()
+        && !reporter.reported.contains(path)
+    {
+        bun_core::handle_oom(reporter.reported.insert(path));
+        let Stamp { changed, size } = Stamp::of(path);
+        let mut record = Vec::with_capacity(path.len() + 48);
+        let _ = write!(record, "{changed}:{size}:");
+        record.extend_from_slice(path);
+        record.push(0);
+        let _ = reporter.pipe.write_all(&record);
+    }
+}
+
+/// A record without a path.
+#[derive(Clone, Copy)]
+pub enum Notice {
+    KeepScreen,
+    /// Of a thread. Understood for the main thread.
+    Starting,
+    Ending,
+    /// Closes one of the two.
+    Settled,
+}
+
+#[inline]
+pub fn notify(notice: Notice) {
+    #[cold]
+    fn write(notice: Notice) {
+        if let Some(reporter) = &*REPORTER.lock() {
+            let record = [b'0' + notice as u8, b':', b'0', b':', 0];
+            let _ = reporter.pipe.write_all(&record);
+        }
+    }
+    if is_reporting() {
+        write(notice);
+    }
+}
+
+pub enum Report<'a> {
+    File(&'a [u8], Stamp),
+    Notice(Notice),
+}
+
+/// Until the last writer has closed the pipe.
+pub fn read_reports(pipe: &File, mut on_report: impl FnMut(Report<'_>)) {
+    let mut pending = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(len @ 1..) = pipe.read(&mut chunk) {
+        pending.extend_from_slice(&chunk[..len]);
+        let Some(end) = strings::last_index_of_char(&pending, 0) else {
+            continue;
+        };
+        for record in strings::split(&pending[..end], b"\0") {
+            if let Some((changed, rest)) = strings::split_once_char(record, b':')
+                && let Some((size, path)) = strings::split_once_char(rest, b':')
+                && let Ok(changed) = bun_core::fmt::parse_int(changed, 10)
+                && let Ok(size) = bun_core::fmt::parse_int(size, 10)
+            {
+                on_report(match (path, changed) {
+                    (b"", 0) => Report::Notice(Notice::KeepScreen),
+                    (b"", 1) => Report::Notice(Notice::Starting),
+                    (b"", 2) => Report::Notice(Notice::Ending),
+                    (b"", _) => Report::Notice(Notice::Settled),
+                    _ => Report::File(path, Stamp { changed, size }),
+                });
+            }
+        }
+        pending.drain(..=end);
+    }
+}

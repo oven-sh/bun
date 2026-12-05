@@ -51,6 +51,8 @@ pub(crate) struct FSWatcher {
     handle: bun_jsc::VmHandle,
     loop_kind: bun_jsc::LoopKind,
     verbose: bool,
+    #[cfg(not(windows))]
+    path: Box<[u8]>,
 
     mutex: Mutex,
     signal: JsCell<Option<AbortSignalRef>>,
@@ -85,6 +87,16 @@ bun_jsc::impl_abort_handle_owner!(FSWatcher, abort_handle, |this, cause| {
 });
 
 impl FSWatcher {
+    #[cfg(not(windows))]
+    pub(crate) fn watched_path(&self) -> Option<&[u8]> {
+        (!self.closed.get()).then_some(&*self.path)
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn keeps_event_loop_alive(&self) -> bool {
+        self.poll_ref.is_active()
+    }
+
     /// `self`'s address as `*mut Self` for path-watcher / abort-signal /
     /// rare-data ctx slots. Callbacks deref it as `&*const` (shared) — all
     /// mutation goes through `Cell`/`JsCell` — so no write provenance is
@@ -745,6 +757,8 @@ impl FSWatcher {
             encoding: args.encoding,
             closed: Cell::new(false),
             verbose: args.verbose,
+            #[cfg(not(windows))]
+            path: file_path.as_bytes().into(),
             poll_ref: KeepAlive::default(),
             ref_count: ThreadSafeRefCount::init(),
             abort_handle: bun_jsc::AbortHandle::for_owner::<FSWatcher>(),

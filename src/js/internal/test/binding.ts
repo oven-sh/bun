@@ -4,6 +4,8 @@
 // (or BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING); debug builds always allow it.
 // See HardcodedModule::InternalTestBinding.
 
+process.emitWarning("These APIs are for internal testing only. Do not use them.", "internal/test/binding");
+
 const agent = require("internal/trace_events");
 
 interface ErrnoError {
@@ -46,6 +48,12 @@ class TestTCPWrap {
   }
 }
 
+// The prototype is that of the `_handle` of a net.Socket, whose methods vendored tests replace.
+function TCP(type: number) {
+  return new TestTCPWrap(type);
+}
+TCP.prototype = Object.getPrototypeOf($bindgen("node_net_binding.bind.ts", "newDetachedSocket")(false));
+
 const { isInsideNodeModules } = require("internal/shared");
 
 function safeGetenv(name: string) {
@@ -71,12 +79,48 @@ function internalBinding(name: string) {
         isTraceCategoryEnabled: agent.isTraceCategoryEnabled,
         getCategoryEnabledBuffer: agent.getCategoryEnabledBuffer,
       };
+    case "inspector":
+      return {
+        isEnabled: () => require("node:inspector").url() !== undefined,
+      };
+    case "timers":
+      return { getLibuvNow: $bindgen("Timer.bind.ts", "timerClockMs") };
+    case "async_wrap":
+      return {
+        Providers: require("node:async_hooks").asyncWrapProviders,
+        async_hook_fields: require("internal/async_hooks").async_hook_fields,
+        constants: require("internal/async_hooks").constants,
+        queueDestroyAsyncId: require("internal/async_hooks").queueDestroyAsyncId,
+        getPromiseHooks: $newCppFunction("NodeAsyncHooks.cpp", "jsGetPromiseHooks", 0),
+      };
+    case "zlib": {
+      const NativeZlib = $bindgen("node_zlib_binding.bind.ts", "NativeZlib") as any;
+      return {
+        Zlib: function Zlib(mode: number) {
+          const handle = new NativeZlib(mode);
+          require("internal/shared").asyncWrap.hooks?.initZlib(handle);
+          return handle;
+        },
+      };
+    }
     case "constants":
       // The real thing: os/fs/crypto/zlib/trace sections, same object node's
       // internalBinding("constants") exposes (ProcessBindingConstants.cpp).
       return $processBindingConstants;
+    case "performance":
+      return {
+        constants: require("node:perf_hooks").constants,
+        observerCounts: require("internal/shared").observerCounts,
+      };
+    case "config":
+      return process.binding("config");
+    case "http_parser":
+      return process.binding("http_parser");
     case "quic":
       return require("internal/quic/binding");
+    // Bun's own binding: its functions take other arguments than node's, and native code does not call them.
+    case "fs":
+      return require("internal/fs/binding");
     case "uv": {
       // Add getErrorMessage (which node's uv binding exposes) derived from the same native uv_e
       // table so messages can never diverge. Cached: node returns a stable object.
@@ -99,10 +143,13 @@ function internalBinding(name: string) {
       return { safeGetenv };
     case "buffer": {
       const { kMaxLength, kStringMaxLength } = require("node:buffer");
-      return { kMaxLength, kStringMaxLength };
+      const arrayBufferAlignedOffset = (buffer, alignment) => -(Bun as any).FFI.ptr(buffer) & (alignment - 1);
+      const fill = (buffer, value, start, end) => Buffer.prototype.fill.$call(buffer, value, start, end);
+      return { kMaxLength, kStringMaxLength, arrayBufferAlignedOffset, fill };
     }
     case "http2":
       return {
+        ...require("node:http2")[Symbol.for("::bunhttp2internals::")].binding,
         Http2Session,
         Http2Stream,
         constants: require("node:http2").constants,
@@ -111,9 +158,37 @@ function internalBinding(name: string) {
     case "udp_wrap":
       return { UDP: require("internal/dgram").UDP };
     case "tcp_wrap":
-      return { TCP: TestTCPWrap, constants: { SOCKET: 0, SERVER: 1 } };
+      return { TCP, constants: { SOCKET: 0, SERVER: 1 } };
+    case "stream_wrap":
+    case "tty_wrap":
+      return process.binding(name);
+    case "contextify":
+      return {
+        startSigintWatchdog: $newCppFunction("vm/SigintWatcher.cpp", "jsFunctionStartSigintWatchdog", 0),
+        stopSigintWatchdog: $newCppFunction("vm/SigintWatcher.cpp", "jsFunctionStopSigintWatchdog", 0),
+        watchdogHasPendingSigint: $newCppFunction("vm/SigintWatcher.cpp", "jsFunctionWatchdogHasPendingSigint", 0),
+      };
     case "util":
-      return { isInsideNodeModules };
+      return {
+        isInsideNodeModules,
+        getProxyDetails: require("internal/util/inspect").getProxyDetails,
+        previewEntries: require("internal/util/inspect").previewEntries,
+      };
+    case "heap_utils":
+      // Bun has no graph of native objects. The tests of the options of heap snapshots do not read it.
+      return { buildEmbedderGraph: () => [] };
+    case "tls_wrap":
+      return { HAVE_SSL_TRACE: true };
+    case "crypto":
+      return {
+        SecureContext: $bindgen("SecureContext.bind.ts", "SecureContext"),
+        addBlockedSPKIForTesting: $newCppFunction("NodeTLS.cpp", "addBlockedSPKIForTesting", 1),
+        clearBlockedSPKIsForTesting: $newCppFunction("NodeTLS.cpp", "clearBlockedSPKIsForTesting", 0),
+      };
+    case "process_methods":
+      return { causeSegfault: $bindgen("crash_handler_jsc.bind.ts", "crashHandler").segfault };
+    case "builtins":
+      return { builtinIds: $bindgen("node_options_binding.bind.ts", "builtinIds")() };
     case "cares_wrap":
       return require("internal/dns").cares;
     // The icu-era binding node exposed until nodejs/node#55156; vendored
@@ -133,7 +208,7 @@ function internalBinding(name: string) {
       return icu;
     }
     default: {
-      const err = new Error(`internalBinding("${name}") is not implemented in Bun`);
+      const err = new Error(`No such binding: ${name}`);
       // node reports unknown/restricted bindings with this code.
       (err as Error & { code: string }).code = "ERR_INVALID_MODULE";
       throw err;

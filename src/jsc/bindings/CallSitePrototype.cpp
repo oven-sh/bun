@@ -105,6 +105,8 @@ JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetThis, (JSGlobalObject * globalObjec
 JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetTypeName, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     ENTER_PROTO_FUNC();
+    if (JSValue typeName = callSite->typeName())
+        return JSC::JSValue::encode(typeName);
     return JSC::JSValue::encode(JSC::jsTypeStringForValue(globalObject, callSite->thisValue()));
 }
 
@@ -117,24 +119,38 @@ JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetFunction, (JSGlobalObject * globalO
 JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetFunctionName, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     ENTER_PROTO_FUNC();
-    return JSC::JSValue::encode(callSite->functionName());
+    JSValue name = callSite->functionName();
+    if (callSite->isNamedLikeV8() && name.isString() && !asString(name)->length()) [[unlikely]]
+        return JSC::JSValue::encode(JSC::jsNull());
+    return JSC::JSValue::encode(name);
 }
 
-// TODO
+static JSValue fileNameOf(CallSite* callSite)
+{
+    if (callSite->isEngineBuiltin()) [[unlikely]]
+        return JSC::jsNull();
+    return callSite->evalOrigin() ? JSC::jsUndefined() : callSite->sourceURL();
+}
+
 JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetMethodName, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-    return callSiteProtoFuncGetFunctionName(globalObject, callFrame);
+    ENTER_PROTO_FUNC();
+    if (JSValue methodName = callSite->methodName())
+        return JSC::JSValue::encode(methodName);
+    return JSC::JSValue::encode(callSite->functionName());
 }
 
 JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetFileName, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     ENTER_PROTO_FUNC();
-    return JSC::JSValue::encode(callSite->sourceURL());
+    return JSC::JSValue::encode(fileNameOf(callSite));
 }
 
 JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetLineNumber, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     ENTER_PROTO_FUNC();
+    if (callSite->isEngineBuiltin()) [[unlikely]]
+        return JSC::JSValue::encode(JSC::jsNull());
     // https://github.com/mozilla/source-map/blob/60adcb064bf033702d954d6d3f9bc3635dcb744b/lib/source-map-consumer.js#L484-L486
     return JSC::JSValue::encode(jsNumber(std::max(callSite->lineNumber().oneBasedInt(), 1)));
 }
@@ -142,6 +158,8 @@ JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetLineNumber, (JSGlobalObject * globa
 JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetColumnNumber, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     ENTER_PROTO_FUNC();
+    if (callSite->isEngineBuiltin()) [[unlikely]]
+        return JSC::JSValue::encode(JSC::jsNull());
     return JSC::JSValue::encode(jsNumber(std::max(callSite->columnNumber().oneBasedInt(), 1)));
 }
 
@@ -154,18 +172,22 @@ JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetScriptId, (JSGlobalObject * globalO
 // TODO:
 JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetEvalOrigin, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-    return JSC::JSValue::encode(JSC::jsUndefined());
+    ENTER_PROTO_FUNC();
+    return JSC::JSValue::encode(callSite->evalOrigin() ? JSC::JSValue(callSite->evalOrigin()) : JSC::jsUndefined());
 }
 
 JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetScriptNameOrSourceURL, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     ENTER_PROTO_FUNC();
-    return JSC::JSValue::encode(callSite->sourceURL());
+    return JSC::JSValue::encode(fileNameOf(callSite));
 }
 
 JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncIsToplevel, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     ENTER_PROTO_FUNC();
+
+    if (JSValue typeName = callSite->typeName())
+        return JSC::JSValue::encode(JSC::jsBoolean(typeName.isNull() && !callSite->isConstructor()));
 
     if (callSite->isSloppyFunctionCall()) {
         return JSC::JSValue::encode(JSC::jsBoolean(false));
@@ -218,19 +240,20 @@ JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncIsAsync, (JSGlobalObject * globalObjec
     return JSC::JSValue::encode(JSC::jsBoolean(isAsync));
 }
 
-// TODO:
 JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncIsPromiseAll, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     ENTER_PROTO_FUNC();
 
-    return JSC::JSValue::encode(JSC::jsBoolean(false));
+    JSValue name = callSite->functionName();
+    return JSC::JSValue::encode(JSC::jsBoolean(callSite->promiseIndex() && WTF::equal(asString(name)->tryGetValueImpl(), "all"_s)));
 }
 
-// TODO:
 JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetPromiseIndex, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     ENTER_PROTO_FUNC();
 
+    if (auto index = callSite->promiseIndex())
+        return JSC::JSValue::encode(JSC::jsNumber(*index));
     return JSC::JSValue::encode(JSC::jsNull());
 }
 
@@ -238,7 +261,7 @@ JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncToString, (JSGlobalObject * globalObje
 {
     ENTER_PROTO_FUNC();
     WTF::StringBuilder sb;
-    callSite->formatAsString(vm, globalObject, sb);
+    callSite->formatAsString(vm, globalObject, sb, false);
     RETURN_IF_EXCEPTION(scope, {});
     return JSC::JSValue::encode(jsString(vm, sb.toString()));
 }

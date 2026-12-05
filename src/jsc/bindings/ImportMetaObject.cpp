@@ -3,6 +3,8 @@
 #include "headers.h"
 
 #include "ImportMetaObject.h"
+#include "NodeCommandLine.h"
+#include "ModuleHooks.h"
 #include "ZigGlobalObject.h"
 #include "ExtendedDOMClientIsoSubspaces.h"
 #include "ExtendedDOMIsoSubspaces.h"
@@ -21,6 +23,7 @@
 #include "JSDOMWrapperCache.h"
 #include "ScriptExecutionContext.h"
 #include "WebCoreJSClientData.h"
+#include <JavaScriptCore/FrameTracers.h>
 #include <JavaScriptCore/FunctionPrototype.h>
 #include <JavaScriptCore/HeapAnalyzer.h>
 #include <JavaScriptCore/CallData.h>
@@ -98,18 +101,33 @@ ImportMetaObject* ImportMetaObject::create(JSC::JSGlobalObject* globalObject, JS
     return ImportMetaObject::createFromSpecifier(globalObject, specifier);
 }
 
+static bool isURLFromModuleHooks(Zig::GlobalObject* globalObject, const String& key)
+{
+    if (!globalObject->hasHadModuleHooks || isAbsolutePath(key) || !URL(key).isValid())
+        return false;
+    auto& plugins = globalObject->onLoadPlugins;
+    return !plugins.group(key.left(key.find(':'))) && !(plugins.hasVirtualModules() && plugins.virtualModules->contains(key));
+}
+
 ImportMetaObject* ImportMetaObject::createFromSpecifier(JSC::JSGlobalObject* globalObject, const String& specifier)
 {
+    if (specifier.startsWith("data:"_s) || isURLFromModuleHooks(defaultGlobalObject(globalObject), specifier)) [[unlikely]]
+        return create(globalObject, specifier);
+
     auto index = specifier.find('?');
     URL url;
     if (index != notFound) {
         StringView view = specifier;
         url = URL::fileURLWithFileSystemPath(view.substring(0, index));
-        url.setQuery(view.substring(index + 1));
+        auto fragment = view.find('#', index);
+        if (fragment != index + 1)
+            url.setQuery(view.left(std::min<size_t>(fragment, view.length())).substring(index + 1));
+        if (fragment != notFound)
+            url.setFragmentIdentifier(view.substring(fragment + 1));
     } else {
         url = URL::fileURLWithFileSystemPath(specifier);
     }
-    return create(globalObject, url.string());
+    return create(globalObject, Bun__pretendsToBeNode ? Bun::urlOfModuleLikeNode(url.string()) : url.string());
 }
 
 extern "C" JSC::EncodedJSValue functionImportMeta__resolveSync(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
@@ -262,11 +280,31 @@ static void throwIfResolvedFileIsRefused(JSC::JSGlobalObject* globalObject, JSC:
         JSC::throwException(globalObject, scope, error);
 }
 
+extern "C" void ResolveMessage__setRequirers(JSC::EncodedJSValue error, const BunString* paths, size_t length);
+
+static void completeRequireStack(JSValue error, JSValue requirer)
+{
+    auto* module = dynamicDowncast<Bun::JSCommonJSModule>(requirer);
+    if (!module)
+        return;
+    JSC::SuspendExceptionScope suspended(module->vm());
+    auto filenames = module->filenamesOfParents();
+    auto paths = filenames.map([](auto& filename) { return Bun::toString(filename); });
+    ResolveMessage__setRequirers(JSValue::encode(error), paths.begin(), paths.size());
+}
+
 extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* globalObject = dynamicDowncast<Zig::GlobalObject>(lexicalGlobalObject);
+
+    if (globalObject->moduleHooks() && !std::exchange(globalObject->nextResolutionSkipsModuleHooks, false)) [[unlikely]] {
+        JSValue resolved = Bun::resolveRequireWithHooks(globalObject, callFrame);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (resolved)
+            return JSValue::encode(resolved);
+    }
 
     JSC::JSValue moduleName = callFrame->argument(0);
     JSValue from = callFrame->argument(1);
@@ -419,7 +457,10 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
     }
 
     auto result = Bun__resolveSync(lexicalGlobalObject, JSC::JSValue::encode(moduleName), JSValue::encode(from), isESM, isRequireDotResolve);
-    RETURN_IF_EXCEPTION(scope, {});
+    if (auto* exception = scope.exception()) [[unlikely]] {
+        completeRequireStack(exception->value(), parentModule);
+        return {};
+    }
 
     if (!JSC::JSValue::decode(result).isString()) {
         JSC::throwException(lexicalGlobalObject, scope, JSC::JSValue::decode(result));
@@ -453,7 +494,7 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
     return result;
 }
 
-extern "C" bool Bun__resolveWithOnResolve(ErrorableString* result, JSC::JSGlobalObject* global, const BunString* specifier, const BunString* from, Bun::OwnedString* query);
+extern "C" bool Bun__resolveWithOnResolve(ErrorableString* result, JSC::JSGlobalObject* global, const BunString* specifier, const BunString* from, Bun::OwnedString* query, bool loads);
 extern "C" void Bun__importMetaResolve(ErrorableString* result, JSC::JSGlobalObject* global, const BunString* specifier, const BunString* from, Bun::OwnedString* query);
 
 JSC_DEFINE_HOST_FUNCTION(functionImportMeta__resolve,
@@ -491,6 +532,8 @@ JSC_DEFINE_HOST_FUNCTION(functionImportMeta__resolve,
 
         if (fromValue.isString()) {
             from = fromValue;
+        } else if (auto* url = WebCoreCast<WebCore::JSDOMURL, WebCore::DOMURL>(JSValue::encode(fromValue))) {
+            from = jsString(vm, url->href().string());
         }
     }
 
@@ -520,6 +563,16 @@ JSC_DEFINE_HOST_FUNCTION(functionImportMeta__resolve,
     auto fromWTFString = from.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
+    if (globalObject->moduleHooks()) [[unlikely]] {
+        auto* importMeta = callFrame->argumentCount() < 2 ? dynamicDowncast<ImportMetaObject>(thisValue) : nullptr;
+        String parentURL = importMeta ? importMeta->url : isAbsolutePath(fromWTFString) ? WTF::URL::fileURLWithFileSystemPath(fromWTFString).string()
+                                                                                        : fromWTFString;
+        JSValue resolved = Bun::resolveImportMetaWithHooks(globalObject, specifier, parentURL);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (resolved)
+            return JSValue::encode(resolved);
+    }
+
     auto a = Bun::toString(specifier);
     auto b = Bun::toString(fromWTFString);
     ErrorableString result;
@@ -533,7 +586,7 @@ JSC_DEFINE_HOST_FUNCTION(functionImportMeta__resolve,
     ) {
         bool isAnswered = false;
         if (!globalObject->onResolvePlugins.fileNamespace.filters.isEmpty()) [[unlikely]] {
-            isAnswered = Bun__resolveWithOnResolve(&result, globalObject, &a, &b, &query);
+            isAnswered = Bun__resolveWithOnResolve(&result, globalObject, &a, &b, &query, false);
             RETURN_IF_EXCEPTION(scope, {});
         }
 
@@ -683,14 +736,21 @@ JSC_DEFINE_CUSTOM_GETTER(jsImportMetaObjectGetter_main, (JSGlobalObject * lexica
         return JSValue::encode(jsBoolean(url.protocolIsFile() && mainKey.data == makeString(url.fileSystemPath(), url.queryWithLeadingQuestionMark())));
     }
 
+    if (Bun__pretendsToBeNode && thisObject->url.endsWith("/[eval1]"_s))
+        return JSValue::encode(jsBoolean(true));
     // In an executable, `require.main === module` in a CommonJS file reads this property, and the file that a Worker starts with is the main module of its thread.
-    if (!globalObject->scriptExecutionContext()->isMainThread() && !(Bun::hasCompiledModules() && JSC::AOT::entryPointIsCommonJS(globalObject)))
+    if (!globalObject->scriptExecutionContext()->isMainThread() && !Bun__pretendsToBeNode && !(Bun::hasCompiledModules() && JSC::AOT::entryPointIsCommonJS(globalObject)))
         return JSValue::encode(jsBoolean(false));
     JSValue bunMain = JSValue::decode(BunObject_getter_main(globalObject));
     RETURN_IF_EXCEPTION(scope, {});
     JSValue path = thisObject->pathProperty.getInitializedOnMainThread(thisObject);
     bool isMain = JSValue::strictEqual(globalObject, path, bunMain);
     RETURN_IF_EXCEPTION(scope, {});
+    if (!isMain && Bun__pretendsToBeNode && bunMain.isString() && thisObject->url.startsWith("data:"_s)) [[unlikely]] {
+        auto name = asString(bunMain)->value(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        isMain = name.data == thisObject->url;
+    }
     // The name of a text that a Worker starts from is no path. createFromSpecifier() makes a path of it for this object.
     if (!isMain && Bun::hasCompiledModules() && bunMain.isString()) [[unlikely]] {
         auto name = asString(bunMain)->value(globalObject);

@@ -40,6 +40,7 @@ BroadcastChannel::BroadcastChannel(ScriptExecutionContext& context, const String
     : ActiveDOMObject(&context)
     , m_name(name.isolatedCopy())
     , m_contextId(context.identifier())
+    , m_inbox(BroadcastChannelInbox::create())
 {
     EventTarget::initializeWeakPtrFactory();
     BunBroadcastChannelRegistry::singleton().subscribe(m_name, context, *this);
@@ -61,7 +62,7 @@ ExceptionOr<void> BroadcastChannel::postMessage(JSC::JSGlobalObject& globalObjec
     if (auto* context = scriptExecutionContext(); context && context->isForModuleGraph() && context->isStopped())
         return {};
     if (isClosed())
-        return Exception { InvalidStateError, "This BroadcastChannel is closed"_s };
+        return Exception { InvalidStateError, "BroadcastChannel is closed."_s };
 
     Vector<RefPtr<MessagePort>> dummyPorts;
     auto serialized = SerializedScriptValue::create(globalObject, messageValue, {}, dummyPorts, SerializationForStorage::No, SerializationContext::WorkerPostMessage);
@@ -94,11 +95,18 @@ void BroadcastChannel::dispatchMessage(Ref<SerializedScriptValue>&& message)
     if (scope.exception()) [[unlikely]] {
         if (vm.hasPendingTerminationException())
             return;
+        JSC::JSValue error = scope.exception()->value();
         scope.clearException();
-        dispatchEvent(MessageEvent::create(eventNames().messageerrorEvent, MessageEvent::Init { {}, jsNull() }, MessageEvent::IsTrusted::Yes));
+        dispatchEvent(MessageEvent::create(eventNames().messageerrorEvent, MessageEvent::Init { {}, error }, MessageEvent::IsTrusted::Yes));
+        ensureStillAliveHere(error);
         return;
     }
     dispatchEvent(event->event);
+}
+
+RefPtr<SerializedScriptValue> BroadcastChannel::takeMessage()
+{
+    return isClosed() ? nullptr : m_inbox->takeFirst();
 }
 
 void BroadcastChannel::close()

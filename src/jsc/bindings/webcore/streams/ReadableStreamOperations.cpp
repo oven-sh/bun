@@ -22,6 +22,8 @@
 #include "JSStreamAlgorithmContexts.h"
 #include "JSStreamPipeToOperation.h"
 #include "JSStreamTeeState.h"
+#include "MessagePort.h"
+#include "SerializedScriptValue.h"
 #include "JSStreamsRuntime.h"
 #include "JSWritableStream.h"
 #include "JSWritableStreamDefaultWriter.h"
@@ -615,8 +617,10 @@ void setUpReadableStreamBYOBReader(JSGlobalObject* globalObject, JSReadableStrea
         throwException(globalObject, scope, Bun::createError(globalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: ReadableStream is locked"_s));
         return;
     }
+    materializeBlobSourceAsByteStream(globalObject, stream);
+    RETURN_IF_EXCEPTION(scope, void());
     if (stream->m_controllerKind != ControllerKind::Byte) {
-        throwTypeError(globalObject, scope, "A BYOB reader requires a ReadableStream with an underlying byte source"_s);
+        Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_VALUE, "A BYOB reader requires a ReadableStream with an underlying byte source"_s);
         return;
     }
     RELEASE_AND_RETURN(scope, readableStreamReaderGenericInitialize(globalObject, reader, stream));
@@ -755,7 +759,7 @@ void setUpReadableByteStreamControllerFromUnderlyingSource(JSGlobalObject* globa
         controller->m_algorithms.method2.set(vm, controller, asObject(dict.cancel));
 
     if (dict.autoAllocateChunkSize && !*dict.autoAllocateChunkSize) {
-        throwTypeError(globalObject, scope, "autoAllocateChunkSize must be greater than 0"_s);
+        Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_VALUE, "autoAllocateChunkSize must be greater than 0"_s);
         return;
     }
     installByteController(vm, globalObject, stream, controller, highWaterMark, dict.autoAllocateChunkSize);
@@ -960,7 +964,7 @@ static EncodedJSValue fromIterablePullFulfilled(JSGlobalObject* globalObject, JS
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (!iterResult.isObject())
-        return throwVMTypeError(globalObject, scope, "The promise returned by the async iterator's next() method must fulfill with an object"_s);
+        return Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "The promise returned by the async iterator's next() method must fulfill with an object"_s);
     auto [doneValue, value] = Bun::getIteratorResult(globalObject, asObject(iterResult), Bun::IteratorDoneValue::Skip);
     RETURN_IF_EXCEPTION(scope, {});
     if (doneValue.toBoolean(globalObject)) {
@@ -979,7 +983,7 @@ static EncodedJSValue fromIterableCancelFulfilled(JSGlobalObject* globalObject, 
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (!iterResult.isObject())
-        return throwVMTypeError(globalObject, scope, "The promise returned by the async iterator's return() method must fulfill with an object"_s);
+        return Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "The promise returned by the async iterator's return() method must fulfill with an object"_s);
     return JSValue::encode(jsUndefined());
 }
 
@@ -1237,6 +1241,20 @@ static JSValue teeBranchChunkToEnqueue(JSGlobalObject* globalObject, JSReadableS
     return copyByteChunk(globalObject, chunk);
 }
 
+static NEVER_INLINE JSValue structuredCloneChunk(JSGlobalObject* globalObject, JSValue chunk)
+{
+    BUN_REMOVABLE_DEFINITION(StructuredClone, structuredCloneChunk);
+    auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
+    Vector<RefPtr<WebCore::MessagePort>> ports;
+    auto serialized = WebCore::SerializedScriptValue::create(*globalObject, chunk, {}, ports);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (serialized.hasException()) {
+        WebCore::propagateException(*globalObject, scope, serialized.releaseException());
+        return {};
+    }
+    RELEASE_AND_RETURN(scope, serialized.releaseReturnValue()->deserialize(*globalObject, globalObject, ports));
+}
+
 // The default-tee read request's chunk steps run as a microtask
 // (onDefaultTeeReadChunkMicrotask). Each canceled flag is re-read live, as the spec does.
 static EncodedJSValue defaultTeeChunkStepsMicrotask(JSGlobalObject* globalObject, JSValue chunk, JSStreamTeeState* teeState)
@@ -1246,13 +1264,16 @@ static EncodedJSValue defaultTeeChunkStepsMicrotask(JSGlobalObject* globalObject
     teeState->m_readAgain1 = false;
     auto* controller1 = teeBranchDefaultController(teeState->branch1());
     auto* controller2 = teeBranchDefaultController(teeState->branch2());
-    if (!teeState->m_canceled1 && controller1) {
+    JSValue chunkOfBranch2 = chunk;
+    if (teeState->m_structuredCloneForBranch2 && !teeState->m_canceled2)
+        chunkOfBranch2 = structuredCloneChunk(globalObject, chunk);
+    if (!scope.exception() && !teeState->m_canceled1 && controller1) {
         JSValue chunk1 = teeBranchChunkToEnqueue(globalObject, controller1, chunk);
         if (!scope.exception())
             readableStreamDefaultControllerEnqueue(globalObject, controller1, chunk1);
     }
     if (!scope.exception() && !teeState->m_canceled2 && controller2) {
-        JSValue chunk2 = teeBranchChunkToEnqueue(globalObject, controller2, chunk);
+        JSValue chunk2 = teeBranchChunkToEnqueue(globalObject, controller2, chunkOfBranch2);
         if (!scope.exception())
             readableStreamDefaultControllerEnqueue(globalObject, controller2, chunk2);
     }

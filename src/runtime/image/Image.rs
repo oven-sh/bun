@@ -348,6 +348,7 @@ fn source_from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Source> {
             return Ok(Source::Owned(out));
         }
         crate::node::types::Valid::path_null_bytes(s, global)?;
+        crate::permission::check(global, crate::permission::Scope::FileSystemRead, s)?;
         return Ok(Source::Path(ZBox::from_bytes(s)));
     }
     if let Some(ab) = value.as_array_buffer(global) {

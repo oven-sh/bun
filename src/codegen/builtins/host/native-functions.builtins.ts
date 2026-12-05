@@ -1,7 +1,18 @@
 // The native functions that Bun's own modules make with $newCppFunction, each from the code of the function.
 import * as b from "bun-builtins-table";
-import { framesOfModuleGraphsCell, linkAboveNativeEmitterCell, moduleGraphsCell } from "./native-cells.ts";
-import { answering, comparedDeeply, comparedDeeplyCalling, deepComparison } from "./native-code.ts";
+import {
+  framesOfModuleGraphsCell,
+  linkAboveNativeEmitterCell,
+  moduleGraphsCell,
+  targetsOfEventsCell,
+} from "./native-cells.ts";
+import {
+  answering,
+  comparedDeeply,
+  comparedDeeplyCalling,
+  deepComparison,
+  retainedByNativeCode,
+} from "./native-code.ts";
 
 const cpp = (file: string, symbol: string): b.BuiltinPath => `native:NewCppFunction:${file}:${symbol}`;
 
@@ -152,6 +163,11 @@ const testOf = (name: string) => {
 // What the code of each answers.
 const answersOfNativeFunctions: readonly (readonly [b.BuiltinPath, b.TableType])[] = [
   [cpp("BunDebugger.cpp", "jsFunction_closeNodeInspector"), b.undefined],
+  [cpp("BunDebugger.cpp", "jsFunction_disconnectInProcessInspector"), b.any],
+  [cpp("BunDebugger.cpp", "jsFunction_dispatchInProcessInspectorMessage"), b.any],
+  [cpp("BunDebugger.cpp", "jsFunction_drainInProcessInspectorMessages"), b.any],
+  [cpp("BunDebugger.cpp", "jsFunction_getNodeInspectorUrl"), b.any],
+  [cpp("BunDebugger.cpp", "jsFunction_inspectorConsoleCall"), b.any],
   // The error is handed back for open() to throw.
   [
     cpp("BunDebugger.cpp", "jsFunction_openNodeInspector"),
@@ -159,12 +175,18 @@ const answersOfNativeFunctions: readonly (readonly [b.BuiltinPath, b.TableType])
   ],
   [cpp("BunDebugger.cpp", "jsFunction_postNodeInspectorControl"), b.bool],
   [cpp("BunDebugger.cpp", "jsFunction_waitForNodeInspectorConnection"), b.undefined],
+  [cpp("BunHeapSampler.cpp", "jsFunctionGetSamplingHeapProfile"), b.union(b.string, b.undefined)],
+  [cpp("BunHeapSampler.cpp", "jsFunctionStartSamplingHeap"), b.bool],
+  [cpp("BunHeapSampler.cpp", "jsFunctionStopSamplingHeap"), b.undefined],
   [cpp("JSInspectorProfiler.cpp", "jsFunction_collectPreciseCoverage"), b.union(b.string, b.null)],
+  [cpp("JSInspectorProfiler.cpp", "jsFunction_startV8Coverage"), b.undefined],
   [cpp("JSInspectorProfiler.cpp", "jsFunction_startCPUProfiler"), b.undefined],
   [cpp("JSInspectorProfiler.cpp", "jsFunction_startPreciseCoverage"), b.undefined],
   [cpp("JSInspectorProfiler.cpp", "jsFunction_stopCPUProfiler"), b.string],
   [cpp("JSInspectorProfiler.cpp", "jsFunction_stopPreciseCoverage"), b.undefined],
+  [cpp("Worker.cpp", "jsFunctionMoveMessagePortToVMContext"), b.undefined],
   [cpp("Worker.cpp", "jsFunctionPostMessage"), b.undefined],
+  [cpp("Worker.cpp", "jsFunctionTransferMessagePort"), b.any],
 ];
 
 export default b.declarations(
@@ -200,15 +222,22 @@ export default b.declarations(
   }),
   // Bun__deepEquals() in bindings.cpp with checkPrototypes: what Bun.deepEquals does, and of each object it reads `constructor` and @@toStringTag and asks what stands above it. Two KeyObjects are compared by their handles.
   b.static(
-    cpp("NodeUtilTypesModule.cpp", "jsFunctionIsDeepStrictEqual"),
+    cpp("NodeUtilTypesModule.cpp", "jsFunction_isDeepStrictEqual"),
     deepComparison(
       { actual: b.any.optional, expected: b.any.optional, skipsPrototypes: b.any.optional },
       { actual: comparedDeeply, expected: comparedDeeply, skipsPrototypes: b.inspected },
     ),
   ),
+  b.static(
+    cpp("NodeUtilTypesModule.cpp", "jsFunctionIsDeepEqual"),
+    deepComparison(
+      { actual: b.any.optional, expected: b.any.optional },
+      { actual: comparedDeeply, expected: comparedDeeply },
+    ),
+  ),
   // compareBranch(): of two KeyObjects, wherever it meets them, it calls `equals` of the one in `actual` with the one in `expected`.
   b.static(
-    cpp("NodeUtilTypesModule.cpp", "jsFunctionPartialDeepStrictEqual"),
+    cpp("NodeUtilTypesModule.cpp", "jsFunction_isPartialDeepStrictEqual"),
     deepComparison(
       { actual: b.any.optional, expected: b.any.optional },
       {
@@ -217,13 +246,103 @@ export default b.declarations(
       },
     ),
   ),
+  b.static(cpp("UtilInspect.cpp", "jsFunctionSourceOfCallTo"), {
+    ...operandCodeOnly,
+    args: { fn: b.any.optional },
+    uses: { fn: b.inspected },
+    returns: b.any,
+    implementation: b.hostCall,
+  }),
   // src/runtime/node/node_assert.rs, emit(): what printMyersDiff of node_assert_binding.bind.ts answers.
   b.layout("PrintedMyersDiff", { message: b.string, skipped: b.bool }),
+  b.static(cpp("JSAbortSignal.cpp", "jsFunctionIsAbortSignal"), testsKindOfCell),
+  // It does nothing once there is compiled code.
+  b.static(cpp("StructuredClone.cpp", "jsFunctionMarkTransferMode"), {
+    args: { object: b.any.optional, mode: b.any.optional },
+    returns: b.undefined,
+    capability: "none",
+    uses: { object: b.inspected, mode: b.inspected },
+    implementation: b.hostCall,
+  }),
+  // What a collection or an iterator of one holds, in a new array, or that array and a boolean in another.
+  b.static(cpp("UtilInspect.cpp", "jsFunctionPreviewEntries"), {
+    args: { value: b.any.optional, isIterator: b.any.optional },
+    returns: b.union(newArrayOf(b.anyMadeOf("Array")), b.undefined),
+    capability: "heap",
+    throws: true,
+    uses: {
+      value: [b.readsContents(), b.retained, b.reachableValuesStoredIn(b.nativeMemory)],
+      isIterator: b.inspected,
+    },
+    reads: externalState,
+    implementation: b.hostCall,
+  }),
+  // internal/locks hands them strings, numbers and booleans.
+  Object.entries({
+    Enqueue: b.f64,
+    Query: b.plainData.fresh,
+    Release: b.bool,
+    TakeDecision: b.f64,
+    ThreadId: b.f64,
+  }).flatMap(([name, returns]) =>
+    b.static(cpp("WebLocks.cpp", `jsFunctionWebLocks${name}`), {
+      ...operandCodeOnly,
+      args: { operands: b.any.rest },
+      returns,
+      uses: { operands: converted },
+      reads: externalState,
+      writes: externalState,
+      implementation: b.hostCall,
+    }),
+  ),
+  // What util.inspect shows of a Headers and of an iterator of URLSearchParams: strings, in an object and in arrays.
+  [
+    cpp("JSFetchHeaders.cpp", "jsFunctionPreviewFetchHeaders"),
+    cpp("JSURLSearchParams.cpp", "jsFunctionPreviewURLSearchParamsIterator"),
+  ].flatMap(path =>
+    b.static(path, {
+      args: { value: b.any.optional },
+      returns: b.union(b.plainData.fresh, b.undefined),
+      capability: "heap",
+      throws: true,
+      reads: externalState,
+      uses: { value: b.inspected },
+      implementation: b.hostCall,
+    }),
+  ),
+  // src/runtime/node/histogram.rs, QrdeJob::to_js().
+  b.layout("QuantileDensityEstimate", {
+    probabilities: b.instance("Float64Array"),
+    quantiles: b.instance("Float64Array"),
+    densities: b.instance("Float64Array"),
+    count: b.bigint,
+    bucketCount: b.f64,
+    corrections: b.f64,
+    dequantize: b.string,
+  }),
+  b.static(cpp("UtilInspect.cpp", "jsFunctionGetSourceConstructorName"), {
+    args: { value: b.any },
+    returns: b.union(b.string, b.undefined),
+    uses: { value: b.inspected },
+    capability: "none",
+    reads: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("UtilInspect.cpp", "jsFunctionGetOwnNonIndexProperties"), {
     ...operandCodeOnly,
     args: { object: b.any.optional, filter: b.any.optional },
     returns: newArrayOf(b.union(b.string, b.symbol)),
     uses: { object: [b.runs("OwnKeys"), b.readsContents()], filter: converted },
+    implementation: b.hostCall,
+  }),
+  // The second of each pair in the view says what to wait for, and then what has happened.
+  b.static(cpp("NodeWASI.cpp", "Bun::jsFunctionWASIPoll"), {
+    args: { fds: b.any.optional, timeoutMs: b.any.optional },
+    returns: b.f64,
+    capability: "none",
+    uses: { fds: [b.readsContents(), b.writesContents()], timeoutMs: b.inspected },
+    reads: ["TypedArrayStorage", "TypedArrayElements", ...externalState],
+    writes: ["TypedArrayElements", ...externalState],
     implementation: b.hostCall,
   }),
   // It lists the own keys of the holder and asks first `except` and then the holder for the property under each: no getter of either runs. Of each function that the holder has for a value it reads `length`, and those without parameters it calls on the receiver. Of an object that such a call answers it asks whether it has @@iterator.
@@ -309,6 +428,13 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
+  b.static(cpp("BunProcess.cpp", "jsFunctionGetEnvUnlessOfProcess"), {
+    args: { name: b.string },
+    returns: b.union(b.string, b.null, b.undefined),
+    capability: "js",
+    throws: true,
+    implementation: b.hostCall,
+  }),
   // It asks what stands above `process`. Unless that is Object.prototype, or has the operand above it already, the operand goes above it: from then on whoever climbs from `process` or
   // from a native emitter comes by the operand. `process` is the object of the realm, whatever the global of that name holds. Code runs only where a program has laid a proxy above `process`.
   b.static(cpp("BunProcess.cpp", "jsFunctionMakeProcessInheritFrom"), {
@@ -331,6 +457,127 @@ export default b.declarations(
     returns: b.union(b.f64, b.undefined),
     uses: { target: b.inspected, type: converted },
     reads: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("JSEventTargetNode.cpp", "jsFunctionEventTargetGetMaxListeners"), {
+    args: { target: b.any.optional },
+    returns: b.union(b.f64, b.undefined),
+    capability: "none",
+    uses: { target: b.inspected },
+    reads: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("JSEventTargetNode.cpp", "jsFunctionEventTargetSetMaxListeners"), {
+    args: { target: b.any.optional, count: b.any.optional },
+    returns: b.undefined,
+    capability: "none",
+    uses: { target: b.inspected, count: b.inspected },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("JSEventTargetNode.cpp", "jsFunctionCallAbortListener"), {
+    ...operandCodeOnly,
+    args: { signal: b.any.optional, listener: b.any.optional },
+    returns: b.undefined,
+    uses: {
+      signal: [...retainedByNativeCode, b.storedIn(b.nativeCell(targetsOfEventsCell))],
+      listener: [
+        b.called({
+          afterwards: "TouchesOnlyWhatRowNames",
+          times: "Once",
+          this: b.undefined,
+          args: [b.instance("Event")],
+          result: "Ignored",
+        }),
+      ],
+    },
+    implementation: b.hostCall,
+  }),
+  // It keeps three functions of node:domain. What reports an uncaught exception asks the second whether a domain takes it, and hands it to the first. The third gets unhandled rejections.
+  b.static(cpp("BunProcess.cpp", "jsFunctionSetDomainErrorHandler"), {
+    args: { handler: b.any.optional, wouldClaim: b.any.optional, rejectionHandler: b.any.optional },
+    returns: b.undefined,
+    capability: "none",
+    uses: {
+      handler: [
+        b.retained,
+        b.called({
+          afterwards: "TouchesOnlyWhatRowNames",
+          times: "PerEvent",
+          this: b.any,
+          args: [b.any, b.bool],
+          result: "Tested",
+        }),
+      ],
+      wouldClaim: [
+        b.retained,
+        b.called({
+          afterwards: "TouchesOnlyWhatRowNames",
+          times: "PerEvent",
+          this: b.any,
+          args: [b.bool],
+          result: "Tested",
+        }),
+      ],
+      rejectionHandler: [
+        b.retained,
+        b.called({
+          afterwards: "TouchesOnlyWhatRowNames",
+          times: "PerEvent",
+          this: b.any,
+          args: [b.any],
+          result: "Tested",
+        }),
+      ],
+    },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("BunProcess.cpp", "jsFunctionAbortsOnUncaughtException"), {
+    args: {},
+    returns: b.bool,
+    capability: "none",
+    reads: externalState,
+    implementation: b.hostCall,
+  }),
+  // It keeps the function. In an executable that was compiled ahead of time, what reports an uncaught exception calls it, and what emits `beforeExit`.
+  b.static(cpp("NodeAsyncHooks.cpp", "jsSetAsyncHooksSink"), {
+    args: { sink: b.any },
+    returns: b.bool,
+    capability: "none",
+    uses: {
+      sink: [
+        b.retained,
+        b.called({
+          afterwards: "TouchesOnlyWhatRowNames",
+          times: "PerEvent",
+          this: b.undefined,
+          args: [b.any, b.any, b.any],
+          result: "Tested",
+        }),
+      ],
+    },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
+  // It holds the function weakly (the module that sets it keeps it alive), or lets go of the realm's one when it gets undefined. On a later tick the function is called once for each collection: with the start, the duration, and whether it was full and forced.
+  b.static(cpp("GCPerformanceEntries.cpp", "jsFunctionSetGCPerformanceEntryListener"), {
+    args: { listener: b.union(b.callable, b.undefined) },
+    returns: b.undefined,
+    capability: "none",
+    uses: {
+      listener: [
+        b.retained,
+        b.called({
+          afterwards: "TouchesOnlyWhatRowNames",
+          times: "PerEvent",
+          this: b.undefined,
+          args: [b.f64, b.f64, b.bool, b.bool],
+          result: "Ignored",
+        }),
+      ],
+    },
+    writes: externalState,
     implementation: b.hostCall,
   }),
   b.static(cpp("NodeAsyncHooks.cpp", "jsSetAsyncHooksEnabled"), {

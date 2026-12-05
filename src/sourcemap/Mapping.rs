@@ -298,7 +298,10 @@ impl Lookup {
 
         let name: &[u8] = &source_map.external_source_names[source_idx];
 
-        if source_map.standalone_module_graph.is_none() && bun_paths::is_absolute(base_filename) {
+        if !source_map.has_resolved_source_names
+            && source_map.standalone_module_graph.is_none()
+            && bun_paths::is_absolute(base_filename)
+        {
             let path = path_of_source(base_filename, name);
             return Some(bun_core::String::clone_utf8(&path));
         }
@@ -321,6 +324,15 @@ impl Lookup {
             debug_assert!(source_map.is_external());
 
             let index = usize::try_from(self.mapping.source_index).ok()?;
+
+            if source_map.has_resolved_source_names {
+                // As in Node.js, only a source that resolved to a file is read. A `webpack://` one is not.
+                let name: &[u8] = source_map.external_source_names.get(index)?;
+                if !bun_paths::is_absolute(name) {
+                    return None;
+                }
+                break 'bytes crate::read_file_that_a_map_names(name)?;
+            }
 
             // Standalone module graph source maps are stored (in memory) compressed.
             // They are decompressed on demand.
@@ -353,10 +365,7 @@ impl Lookup {
             let name: &[u8] = &source_map.external_source_names[index];
 
             let path = path_of_source(base_filename, name);
-            match bun_sys::File::read_from(bun_sys::Fd::cwd(), &path) {
-                Ok(r) => break 'bytes r,
-                Err(_) => return None,
-            }
+            crate::read_file_that_a_map_names(&path)?
         };
 
         Some(Utf8Bytes::Owned(bytes))
@@ -609,6 +618,7 @@ pub fn parse(
         original.columns = Ordinal::from_zero_based(original_column);
         remain = &remain[original_column_delta.start..];
 
+        let mut name_index_of_segment = -1;
         if remain.len() > 0 {
             match remain[0] {
                 b',' => {
@@ -635,6 +645,7 @@ pub fn parse(
 
                     if options.allow_names {
                         name_index = name_index.wrapping_add(name_index_delta.value);
+                        name_index_of_segment = name_index;
                         if !has_names {
                             if mapping.ensure_with_names().is_err() {
                                 return Err(ParseFail {
@@ -669,14 +680,7 @@ pub fn parse(
                 generated,
                 original,
                 source_index,
-                // Rows before any 5-field segment surface as name_index -1.
-                // Without the SIMD pre-pass this happens implicitly: the
-                // list is WithoutNames so append discards this field, and
-                // find()/ensure_with_names() later fill it with -1 via
-                // to_named(). The SIMD pre-pass promotes to WithNames up
-                // front when allow_names is true, so this loop's rows must
-                // carry -1 explicitly until the first 5-field segment.
-                name_index: if has_names { name_index } else { -1 },
+                name_index: name_index_of_segment,
             })
             .expect("OOM");
     }
@@ -734,9 +738,7 @@ fn parse_simd(
     // before reserving so the reserve lands on the right list. This uses
     // 24 bytes/row instead of 20 even when the input turns out to have no
     // 5-field segments; in exchange there is no mid-stream copy-on-
-    // promotion and no name-index scratch buffer. Rows before the first
-    // 5-field segment still get name_index == -1 (the kernel writes -1
-    // until has_names flips), matching scalar's `to_named()` behaviour.
+    // promotion and no name-index scratch buffer.
     if options.allow_names {
         if mapping.ensure_with_names().is_err() {
             return SimdResult::OutOfMemory;

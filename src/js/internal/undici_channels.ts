@@ -116,14 +116,14 @@ function endOfHostname(host: string): number {
   return colon === -1 ? host.length : colon;
 }
 
-function getHostname(host: string): string {
+function hostnameOf(host: string): string {
   const end = endOfHostname(host);
   return host[0] === "[" ? StringPrototypeSlice.$call(host, 1, end - 1) : StringPrototypeSlice.$call(host, 0, end);
 }
 
 function getServerName(host: string | null) {
   if (!host) return null;
-  const hostname = getHostname(host);
+  const hostname = hostnameOf(host);
   return hostname === "" || isIP(hostname) ? null : hostname;
 }
 
@@ -368,7 +368,7 @@ function makeConnectParams(origin: string, servername: string | null, version?: 
   const host: string = StringPrototypeSlice.$call(origin, colon + 3);
   return {
     host,
-    hostname: getHostname(host),
+    hostname: hostnameOf(host),
     protocol: StringPrototypeSlice.$call(origin, 0, colon + 1) as string,
     port: StringPrototypeSlice.$call(host, endOfHostname(host) + 1) as string,
     version,

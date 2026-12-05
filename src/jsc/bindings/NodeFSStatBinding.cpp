@@ -11,6 +11,8 @@
 #include "JavaScriptCore/ObjectInitializationScope.h"
 
 #include "JavaScriptCore/ObjectConstructor.h"
+#include "JavaScriptCore/TemporalInstant.h"
+#include "ErrorCode.h"
 #include <JavaScriptCore/InternalFunction.h>
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/Identifier.h>
@@ -281,6 +283,104 @@ JSC_DEFINE_CUSTOM_GETTER(jsBigIntStatsPrototypeGetter_atime, (JSGlobalObject * g
     return JSValue::encode(getDateField<DateFieldType::atime, true>(globalObject, thisValue, propertyName));
 }
 
+static constexpr WTF::Int128 kNsPerSec = 1'000'000'000;
+static constexpr WTF::Int128 kNsPerMs = 1'000'000;
+
+// Public: the time of a BigIntStats. Private: the part of the time of a Stats below a second, which a double of milliseconds rounds.
+static const Identifier& nanosecondsIdentifier(JSC::VM& vm, DateFieldType dateField, bool isBigInt)
+{
+    const auto& names = WebCore::builtinNames(vm);
+    switch (dateField) {
+    case DateFieldType::atime:
+        return isBigInt ? names.atimeNsPublicName() : names.atimeNsPrivateName();
+    case DateFieldType::mtime:
+        return isBigInt ? names.mtimeNsPublicName() : names.mtimeNsPrivateName();
+    case DateFieldType::ctime:
+        return isBigInt ? names.ctimeNsPublicName() : names.ctimeNsPrivateName();
+    case DateFieldType::birthtime:
+        return isBigInt ? names.birthtimeNsPublicName() : names.birthtimeNsPrivateName();
+    }
+
+    RELEASE_ASSERT_NOT_REACHED();
+}
+
+template<DateFieldType field, bool isBigInt>
+static JSC::JSValue getInstantField(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    JSC::JSObject* thisObject = dynamicDowncast<JSC::JSObject>(JSC::JSValue::decode(thisValue).toThis(globalObject, JSC::ECMAMode::strict()));
+    if (!thisObject)
+        return JSC::jsUndefined();
+
+    if (!JSC::Options::useTemporal()) [[unlikely]] {
+        Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_NO_TEMPORAL, "Temporal is not supported in this environment"_s);
+        return {};
+    }
+
+    JSValue nanoseconds;
+    if constexpr (isBigInt) {
+        nanoseconds = thisObject->get(globalObject, nanosecondsIdentifier(vm, field, true));
+        RETURN_IF_EXCEPTION(scope, {});
+    } else {
+        JSValue value = thisObject->get(globalObject, identifier(vm, field));
+        RETURN_IF_EXCEPTION(scope, {});
+        double milliseconds = value.toNumber(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!(std::abs(milliseconds) <= WTF::maxECMAScriptTime)) {
+            throwRangeError(globalObject, scope, "The time is outside of the range of Temporal.Instant"_s);
+            return {};
+        }
+        double seconds = std::floor(milliseconds / 1000);
+        JSValue partial = thisObject->getDirect(vm, nanosecondsIdentifier(vm, field, false));
+        double belowSecond = partial && partial.isNumber() ? partial.asNumber() : std::round((milliseconds - seconds * 1000) * 1e6);
+        nanoseconds = JSC::JSBigInt::createFrom(globalObject, static_cast<WTF::Int128>(static_cast<int64_t>(seconds)) * kNsPerSec + static_cast<int64_t>(belowSecond));
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+
+    JSValue result = JSC::TemporalInstant::fromEpochNanoseconds(globalObject, nanoseconds);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!thisObject->structure()->mayBePrototype()) {
+        putDirectOrThrow(globalObject, thisObject, propertyName, result, 0);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    return result;
+}
+
+JSC_DEFINE_CUSTOM_GETTER(jsStatsPrototypeGetter_atimeInstant, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName))
+{
+    return JSValue::encode(getInstantField<DateFieldType::atime, false>(globalObject, thisValue, propertyName));
+}
+JSC_DEFINE_CUSTOM_GETTER(jsStatsPrototypeGetter_mtimeInstant, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName))
+{
+    return JSValue::encode(getInstantField<DateFieldType::mtime, false>(globalObject, thisValue, propertyName));
+}
+JSC_DEFINE_CUSTOM_GETTER(jsStatsPrototypeGetter_ctimeInstant, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName))
+{
+    return JSValue::encode(getInstantField<DateFieldType::ctime, false>(globalObject, thisValue, propertyName));
+}
+JSC_DEFINE_CUSTOM_GETTER(jsStatsPrototypeGetter_birthtimeInstant, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName))
+{
+    return JSValue::encode(getInstantField<DateFieldType::birthtime, false>(globalObject, thisValue, propertyName));
+}
+JSC_DEFINE_CUSTOM_GETTER(jsBigIntStatsPrototypeGetter_atimeInstant, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName))
+{
+    return JSValue::encode(getInstantField<DateFieldType::atime, true>(globalObject, thisValue, propertyName));
+}
+JSC_DEFINE_CUSTOM_GETTER(jsBigIntStatsPrototypeGetter_mtimeInstant, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName))
+{
+    return JSValue::encode(getInstantField<DateFieldType::mtime, true>(globalObject, thisValue, propertyName));
+}
+JSC_DEFINE_CUSTOM_GETTER(jsBigIntStatsPrototypeGetter_ctimeInstant, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName))
+{
+    return JSValue::encode(getInstantField<DateFieldType::ctime, true>(globalObject, thisValue, propertyName));
+}
+JSC_DEFINE_CUSTOM_GETTER(jsBigIntStatsPrototypeGetter_birthtimeInstant, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName))
+{
+    return JSValue::encode(getInstantField<DateFieldType::birthtime, true>(globalObject, thisValue, propertyName));
+}
+
 JSC_DEFINE_CUSTOM_SETTER(jsStatsPrototypeFunction_DatePutter, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue encodedValue, JSC::PropertyName propertyName))
 {
     auto& vm = globalObject->vm();
@@ -365,6 +465,10 @@ static const HashTableValue JSStatsPrototypeTableValues[] = {
     { "mtime"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsStatsPrototypeGetter_mtime, jsStatsPrototypeFunction_DatePutter } },
     { "ctime"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsStatsPrototypeGetter_ctime, jsStatsPrototypeFunction_DatePutter } },
     { "birthtime"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsStatsPrototypeGetter_birthtime, jsStatsPrototypeFunction_DatePutter } },
+    { "atimeInstant"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsStatsPrototypeGetter_atimeInstant, jsStatsPrototypeFunction_DatePutter } },
+    { "mtimeInstant"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsStatsPrototypeGetter_mtimeInstant, jsStatsPrototypeFunction_DatePutter } },
+    { "ctimeInstant"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsStatsPrototypeGetter_ctimeInstant, jsStatsPrototypeFunction_DatePutter } },
+    { "birthtimeInstant"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsStatsPrototypeGetter_birthtimeInstant, jsStatsPrototypeFunction_DatePutter } },
 };
 
 static const HashTableValue JSBigIntStatsPrototypeTableValues[] = {
@@ -379,6 +483,10 @@ static const HashTableValue JSBigIntStatsPrototypeTableValues[] = {
     { "mtime"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsBigIntStatsPrototypeGetter_mtime, jsStatsPrototypeFunction_DatePutter } },
     { "ctime"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsBigIntStatsPrototypeGetter_ctime, jsStatsPrototypeFunction_DatePutter } },
     { "birthtime"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsBigIntStatsPrototypeGetter_birthtime, jsStatsPrototypeFunction_DatePutter } },
+    { "atimeInstant"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsBigIntStatsPrototypeGetter_atimeInstant, jsStatsPrototypeFunction_DatePutter } },
+    { "mtimeInstant"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsBigIntStatsPrototypeGetter_mtimeInstant, jsStatsPrototypeFunction_DatePutter } },
+    { "ctimeInstant"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsBigIntStatsPrototypeGetter_ctimeInstant, jsStatsPrototypeFunction_DatePutter } },
+    { "birthtimeInstant"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsBigIntStatsPrototypeGetter_birthtimeInstant, jsStatsPrototypeFunction_DatePutter } },
 };
 
 class JSStatsPrototype final : public JSC::JSNonFinalObject {
@@ -548,7 +656,7 @@ private:
 JSC::Structure* createJSStatsObjectStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSObject* prototype)
 {
     auto structure = Bun::createClassStructure(vm, globalObject, prototype, JSC::TypeInfo(JSC::FinalObjectType, 0), JSFinalObject::info(), NonArray,
-        14);
+        18);
 
     // Add property transitions for all stat fields
     PropertyOffset offset = 0;
@@ -570,6 +678,8 @@ JSC::Structure* createJSStatsObjectStructure(JSC::VM& vm, JSC::JSGlobalObject* g
     structure = structure->addPropertyTransition(vm, structure, JSC::Identifier::fromString(vm, "ctimeMs"_s), 0, offset);
     ASSERT(offset + 1 == static_cast<PropertyOffset>(DateFieldType::birthtime));
     structure = structure->addPropertyTransition(vm, structure, JSC::Identifier::fromString(vm, "birthtimeMs"_s), 0, offset);
+    for (auto field : { DateFieldType::atime, DateFieldType::mtime, DateFieldType::ctime, DateFieldType::birthtime })
+        structure = structure->addPropertyTransition(vm, structure, nanosecondsIdentifier(vm, field, false), PropertyAttribute::DontEnum | 0, offset);
 
     return structure;
 }
@@ -611,7 +721,8 @@ extern "C" JSC::EncodedJSValue Bun__createJSStatsObject(Zig::GlobalObject* globa
     uint64_t ino,
     uint64_t mode,
     uint64_t nlink,
-    uint64_t uid, uint64_t gid, uint64_t rdev, uint64_t size, uint64_t blksize, uint64_t blocks, double atimeMs, double mtimeMs, double ctimeMs, double birthtimeMs)
+    uint64_t uid, uint64_t gid, uint64_t rdev, uint64_t size, uint64_t blksize, uint64_t blocks, double atimeMs, double mtimeMs, double ctimeMs, double birthtimeMs,
+    int32_t atimeNsec, int32_t mtimeNsec, int32_t ctimeNsec, int32_t birthtimeNsec)
 {
     auto& vm = globalObject->vm();
 
@@ -647,12 +758,13 @@ extern "C" JSC::EncodedJSValue Bun__createJSStatsObject(Zig::GlobalObject* globa
     object->putDirectOffset(vm, 11, js_mtimeMs);
     object->putDirectOffset(vm, 12, js_ctimeMs);
     object->putDirectOffset(vm, 13, js_birthtimeMs);
+    object->putDirectOffset(vm, 14, JSC::jsNumber(atimeNsec));
+    object->putDirectOffset(vm, 15, JSC::jsNumber(mtimeNsec));
+    object->putDirectOffset(vm, 16, JSC::jsNumber(ctimeNsec));
+    object->putDirectOffset(vm, 17, JSC::jsNumber(birthtimeNsec));
 
     return JSC::JSValue::encode(object);
 }
-
-static constexpr WTF::Int128 kNsPerSec = 1'000'000'000;
-static constexpr WTF::Int128 kNsPerMs = 1'000'000;
 
 static ALWAYS_INLINE WTF::Int128 timespecToNs(int64_t sec, int64_t nsec)
 {
@@ -757,6 +869,14 @@ const JSC::ClassInfo JSBigIntStatsPrototype::s_info = { "BigIntStats"_s, &Base::
 const JSC::ClassInfo JSStatsConstructor::s_info = { "Stats"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSStatsConstructor) };
 const JSC::ClassInfo JSBigIntStatsConstructor::s_info = { "BigIntStats"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSBigIntStatsConstructor) };
 
+static JSValue nanosecondsToMilliseconds(JSC::JSGlobalObject* globalObject, JSValue nanoseconds)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    int64_t value = nanoseconds.toBigInt64(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    RELEASE_AND_RETURN(scope, JSC::JSBigInt::createFrom(globalObject, value / 1'000'000));
+}
+
 template<bool isBigInt>
 inline JSValue callJSStatsFunction(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame)
 {
@@ -797,14 +917,13 @@ inline JSValue callJSStatsFunction(JSC::JSGlobalObject* globalObject, JSC::CallF
         // this.mtimeMs = mtimeNs / kNsPerMsBigInt;
         // this.ctimeMs = ctimeNs / kNsPerMsBigInt;
         // this.birthtimeMs = birthtimeNs / kNsPerMsBigInt;
-        const double kNsPerMsBigInt = 1000000;
-        atimeMs = jsDoubleNumber(atimeNs.toBigInt64(globalObject) / kNsPerMsBigInt);
+        atimeMs = nanosecondsToMilliseconds(globalObject, atimeNs);
         RETURN_IF_EXCEPTION(scope, {});
-        mtimeMs = jsDoubleNumber(mtimeNs.toBigInt64(globalObject) / kNsPerMsBigInt);
+        mtimeMs = nanosecondsToMilliseconds(globalObject, mtimeNs);
         RETURN_IF_EXCEPTION(scope, {});
-        ctimeMs = jsDoubleNumber(ctimeNs.toBigInt64(globalObject) / kNsPerMsBigInt);
+        ctimeMs = nanosecondsToMilliseconds(globalObject, ctimeNs);
         RETURN_IF_EXCEPTION(scope, {});
-        birthtimeMs = jsDoubleNumber(birthtimeNs.toBigInt64(globalObject) / kNsPerMsBigInt);
+        birthtimeMs = nanosecondsToMilliseconds(globalObject, birthtimeNs);
         RETURN_IF_EXCEPTION(scope, {});
     }
 
@@ -831,6 +950,9 @@ inline JSValue callJSStatsFunction(JSC::JSGlobalObject* globalObject, JSC::CallF
         object->putDirectOffset(vm, 15, mtimeNs);
         object->putDirectOffset(vm, 16, ctimeNs);
         object->putDirectOffset(vm, 17, birthtimeNs);
+    } else {
+        for (unsigned offset = 14; offset < 18; offset++)
+            object->putDirectOffset(vm, offset, jsUndefined());
     }
 
     return object;
@@ -880,14 +1002,13 @@ inline JSValue constructJSStatsObject(JSC::JSGlobalObject* lexicalGlobalObject, 
         // this.mtimeMs = mtimeNs / kNsPerMsBigInt;
         // this.ctimeMs = ctimeNs / kNsPerMsBigInt;
         // this.birthtimeMs = birthtimeNs / kNsPerMsBigInt;
-        const double kNsPerMsBigInt = 1000000;
-        atimeMs = jsDoubleNumber(atimeNs.toBigInt64(globalObject) / kNsPerMsBigInt);
+        atimeMs = nanosecondsToMilliseconds(globalObject, atimeNs);
         RETURN_IF_EXCEPTION(scope, {});
-        mtimeMs = jsDoubleNumber(mtimeNs.toBigInt64(globalObject) / kNsPerMsBigInt);
+        mtimeMs = nanosecondsToMilliseconds(globalObject, mtimeNs);
         RETURN_IF_EXCEPTION(scope, {});
-        ctimeMs = jsDoubleNumber(ctimeNs.toBigInt64(globalObject) / kNsPerMsBigInt);
+        ctimeMs = nanosecondsToMilliseconds(globalObject, ctimeNs);
         RETURN_IF_EXCEPTION(scope, {});
-        birthtimeMs = jsDoubleNumber(birthtimeNs.toBigInt64(globalObject) / kNsPerMsBigInt);
+        birthtimeMs = nanosecondsToMilliseconds(globalObject, birthtimeNs);
         RETURN_IF_EXCEPTION(scope, {});
     }
 
@@ -912,6 +1033,9 @@ inline JSValue constructJSStatsObject(JSC::JSGlobalObject* lexicalGlobalObject, 
         Bun::putDirectNamed(vm, object, "mtimeNs"_s, mtimeNs);
         Bun::putDirectNamed(vm, object, "ctimeNs"_s, ctimeNs);
         Bun::putDirectNamed(vm, object, "birthtimeNs"_s, birthtimeNs);
+    } else {
+        for (auto field : { DateFieldType::atime, DateFieldType::mtime, DateFieldType::ctime, DateFieldType::birthtime })
+            object->putDirect(vm, nanosecondsIdentifier(vm, field, false), jsUndefined(), PropertyAttribute::DontEnum | 0);
     }
 
     return object;

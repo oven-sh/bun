@@ -6544,6 +6544,11 @@ extern "C" [[ZIG_EXPORT(nothrow)]] uint32_t Bun__localTimeZoneID(JSC::JSGlobalOb
     return JSC::getVM(globalObject).dateCache.defaultTimeZone().id();
 }
 
+extern "C" [[ZIG_EXPORT(nothrow)]] uint32_t Bun__processTimeZoneID()
+{
+    return JSC::DateCache().defaultTimeZone().id();
+}
+
 extern "C" [[ZIG_EXPORT(nothrow)]] int64_t Bun__utcOffsetNanosecondsInZone(int64_t ms, uint32_t tzID)
 {
     if (tzID == JSC::utcTimeZoneID())

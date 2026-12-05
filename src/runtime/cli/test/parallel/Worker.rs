@@ -182,9 +182,7 @@ impl Worker {
         let process = this.process.as_ref().expect("set above");
         // SAFETY: `this` is the live `Box<Worker>` slot in
         // `Coordinator.workers`; it outlives `process`.
-        process.set_exit_handler(unsafe {
-            bun_spawn::ProcessExit::new(bun_spawn::ProcessExitKind::TestParallelWorker, worker)
-        });
+        process.set_exit_handler(unsafe { bun_spawn::ProcessExit::of(worker) });
         let mut rusage = bun_core::ffi::zeroed();
         match process.watch_or_reap(&mut rusage) {
             Ok(None) => {}

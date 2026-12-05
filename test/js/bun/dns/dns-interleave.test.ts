@@ -14,6 +14,7 @@ import { dns } from "bun";
 import { dnsIsAllLoopbackOfOneFamily, dnsIsLocalhostName } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isIPv6, isLinux, isMusl } from "harness";
+import { reservedPort } from "../../../_util/reserved-port";
 
 // The DNS cache is process-global and a failed connect evicts its entry, so
 // each scenario runs in its own process. Every test also does a real fetch()
@@ -270,9 +271,7 @@ describe.concurrent.each([
   ])("a closed port of %j is %s", async (addresses, code) => {
     const { out, stderr, exitCode } = await run(
       /* js */ `
-      const free = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-      const port = free.port;
-      free.stop(true);
+      const port = ${await reservedPort()};
       dnsCacheSeed("closed.test", ${JSON.stringify(addresses)});
       const codeOf = promise => promise.then(() => "connected", error => error.code);
       console.log(JSON.stringify([
@@ -292,9 +291,7 @@ describe.concurrent.each([
         ${blackholeHelper}
         const { sweepSocketTimers } = require("bun:internal-for-testing");
 
-        const free = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-        const port = free.port;
-        free.stop(true);
+        const port = ${await reservedPort()};
         blackhole("127.0.0.2", port);
         blackhole("127.0.0.3", port);
         const host = "he-timeout-" + port + ".test";

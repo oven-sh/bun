@@ -15,12 +15,12 @@ use bun_zip::{
     decode_name, method,
 };
 
-use super::destination::{
-    DeferredSymlinks, Destination, Filter, Identity, Verdict, destination_of, identity, path_for,
-    with_path,
-};
 use crate::Failure;
 use crate::crew::{Shift, Work, work_together};
+use crate::extract::{
+    DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, Identity, destination_of, identity,
+    is_excluded, most_contents_of, path_for, selects, with_path,
+};
 use crate::input::{Input, Result, View};
 
 const MIB: u64 = 1024 * 1024;
@@ -75,6 +75,7 @@ struct Target {
     /// In what has the paths of all.
     path: Range<usize>,
     perm: Option<Mode>,
+    modified: Option<i64>,
     /// The same for paths that differ in case at most, and in their order.
     first_alike: usize,
     /// In `Extraction::lanes`, of which a directory has a few.
@@ -88,6 +89,7 @@ impl Target {
             first_alike: path.start,
             path,
             perm,
+            modified: None,
             lane: 0,
             is_left_out: false,
         }
@@ -258,16 +260,6 @@ fn claim(claims: &mut ByHash, destination: &[u8], index: usize, by: Claimant) ->
     )
 }
 
-/// A directory goes by its name with or without the slash.
-#[optimize(size)]
-fn selects(filter: Filter<'_>, destination: &[u8]) -> bool {
-    let Some(name) = destination.strip_suffix(b"/") else {
-        return filter(destination) == Verdict::Selected;
-    };
-    let verdicts = [destination, name].map(filter);
-    verdicts.contains(&Verdict::Selected) && !verdicts.contains(&Verdict::Excluded)
-}
-
 /// Where an entry goes, and whether it is selected. Of those that are not, only the directories are of interest.
 #[inline(never)]
 fn place_of(
@@ -285,6 +277,10 @@ fn place_of(
     }
     // 4.4.17.1: it was read from standard input.
     let is_nameless = name.is_empty() && entry.kind() == EntryKind::File;
+    // unzip keeps to the name in front of it.
+    if raw_name.is_empty() && index != 0 {
+        return Err(entry.error(Problem::AmbiguousName).into());
+    }
     let problem = match turns_back(&name) || turns_back(raw_name) {
         true => Some(Problem::NameTurnsBack),
         false => (entry.has_contents_without_file() && !is_nameless)
@@ -364,8 +360,6 @@ fn choose(
     filter: Option<Filter<'_>>,
     pick: &mut dyn FnMut(&Entry<'_>, Vec<u8>) -> Result<Option<Target>>,
 ) -> Result<(Vec<Chosen>, Vec<Target>)> {
-    /// On disk. In the archive, it takes 2 bytes in each header.
-    const DIRECTORY_LEN: u64 = 4096;
     let (mut picked, mut claims, mut total) = (Vec::new(), ByHash::default(), 0u64);
     let mut passed_over = Vec::new();
     let mut is_picked = DynamicBitSet::init_empty(archive.entry_count())?;
@@ -392,8 +386,7 @@ fn choose(
     claim_for_local_names(archive, &mut claims)?;
     settle_shared_paths(archive, claims, &mut is_picked)?;
 
-    // What DEFLATE can make of the input, 258 bytes of 2 bits, as for a tarball.
-    let limit = input.size().saturating_mul(1032).max(64 * MIB);
+    let limit = most_contents_of(input.size());
     let mut chosen = Vec::new();
     chosen.try_reserve_exact(picked.len())?;
     for (index, with) in picked {
@@ -544,6 +537,7 @@ impl Extraction {
                 Err(err) => break Err(err),
             }
         };
+        self.disk.set_modified(output.fd(), file.with.modified);
         drop(output);
         result.inspect_err(|_| _ = self.disk.remove_file(path))
     }
@@ -607,7 +601,11 @@ fn follow_symlinks(
             with.is_left_out = match &real {
                 Ok(real) => {
                     let name = Path::from(&path[folder.len()..]);
-                    is_excluded(filter, &Path::join(&[real, &name]), *kind)
+                    is_excluded(
+                        filter,
+                        &Path::join(&[real, &name]),
+                        *kind == EntryKind::File,
+                    )
                 }
                 Err(_) if *kind == EntryKind::Symlink => true,
                 Err(err) => return Err(Failure::Write(with_path(err, &path))),
@@ -620,30 +618,6 @@ fn follow_symlinks(
         passed_over.push(directory.with);
     }
     Ok(has_followed)
-}
-
-/// A symlink can stand for a directory.
-#[optimize(size)]
-fn is_excluded(filter: Filter<'_>, path: &[u8], kind: EntryKind) -> bool {
-    let mut as_directory = Path::from(path);
-    as_directory.extend_from_slice(b"/");
-    filter(path) == Verdict::Excluded
-        || (kind != EntryKind::File && filter(&as_directory) == Verdict::Excluded)
-}
-
-/// Whether `filter` selects what the symlink at `path` leads to.
-#[optimize(size)]
-fn selects_target(filter: Filter<'_>, path: &[u8], target: &[u8]) -> bool {
-    let mut target = Path::join(&[bun_paths::dirname_or_root(path), target]);
-    let len = strings::trim_right(&target, b"/").len();
-    target.truncate(len);
-    if target.as_bytes() == b"." {
-        return filter(b"") == Verdict::Selected;
-    }
-    let as_file = filter(&target);
-    target.extend_from_slice(b"/");
-    let verdicts = [as_file, filter(&target)];
-    verdicts.contains(&Verdict::Selected) && !verdicts.contains(&Verdict::Excluded)
 }
 
 /// Sorted. Fails if the file system has made one file of entries with different paths, which it does not leave there.
@@ -712,9 +686,14 @@ fn on_the_way<'a>(
     Ok(directories)
 }
 
-/// Returns how many files, directories and symlinks there are now.
+/// Returns how many files, directories and symlinks there are now. With `to_ms`, they have the times of their entries.
 #[optimize(size)]
-pub fn extract(input: Input, root: &[u8], filter: Option<Filter<'_>>) -> Result<u32> {
+pub fn extract(
+    input: Input,
+    root: &[u8],
+    filter: Option<Filter<'_>>,
+    to_ms: Option<&dyn Fn(Modified) -> i64>,
+) -> Result<u32> {
     let mut archive = Archive::open(&input.view())?;
     let mut paths: Vec<OSPathChar> = Vec::new();
     let mut pick = |entry: &Entry<'_>, destination: Vec<u8>| {
@@ -737,6 +716,11 @@ pub fn extract(input: Input, root: &[u8], filter: Option<Filter<'_>>) -> Result<
         Ok(Some(Target::new(start..paths.len(), perm)))
     };
     let (mut chosen, mut others) = choose(&mut archive, input.view(), filter, &mut pick)?;
+    if let Some(to_ms) = to_ms {
+        for Chosen { index, with, .. } in &mut chosen {
+            with.modified = archive.entry(*index).map(|it| to_ms(it.modified()));
+        }
+    }
 
     let disk = Destination::make(root).map_err(Failure::Write)?;
     let has_links = chosen.iter().any(|it| it.kind == EntryKind::Symlink);
@@ -755,11 +739,6 @@ pub fn extract(input: Input, root: &[u8], filter: Option<Filter<'_>>) -> Result<
     let file_count = chosen.partition_point(|it| it.kind == EntryKind::File);
     let mut path = OSPath::new();
 
-    let may_lead = |path: &[u8], target: &[u8]| {
-        filter.is_none_or(|filter| {
-            !is_excluded(filter, path, EntryKind::Symlink) && selects_target(filter, path, target)
-        })
-    };
     let (mut symlinks, mut reader, mut target) =
         (DeferredSymlinks::default(), Reader::default(), Vec::new());
     for link in (chosen[count..].iter()).filter(|it| it.contents.size < MAX_PATH_BYTES as u64) {
@@ -776,9 +755,7 @@ pub fn extract(input: Input, root: &[u8], filter: Option<Filter<'_>>) -> Result<
         }
         let target = in_header.unwrap_or(&target);
         path.set(link.with.path_in(&paths));
-        if target.len() < MAX_PATH_BYTES {
-            symlinks.add(&path, target, &may_lead)?;
-        }
+        symlinks.add(&path, target, link.with.modified, filter)?;
     }
 
     let taken = chosen[..count].iter().map(|it| it.with.path_in(&paths));
@@ -798,6 +775,7 @@ pub fn extract(input: Input, root: &[u8], filter: Option<Filter<'_>>) -> Result<
     }
     make_up_to(usize::MAX, &mut path);
 
+    let directories = gathered(chosen.drain(file_count..count).map(|it| it.with))?;
     let mut files = chosen;
     files.truncate(file_count);
     let folders = gathered(files.iter().map(|file| {
@@ -807,7 +785,7 @@ pub fn extract(input: Input, root: &[u8], filter: Option<Filter<'_>>) -> Result<
     for (at, first) in first_of_each(&folders)?.into_iter().enumerate() {
         if at == first {
             path.set(files[at].with.path_in(&paths));
-            disk.make_folder_of(&path);
+            disk.make_folder_of(&path, &mut |_| {});
         }
         // With fewer, the directory is idle while a thread wakes up.
         files[at].with.lane = (folders[at] as usize)
@@ -843,8 +821,12 @@ pub fn extract(input: Input, root: &[u8], filter: Option<Filter<'_>>) -> Result<
         true => has_followed,
         false => identity(stat).is_none_or(is_extracted),
     };
-    let created = symlinks.create(&disk, &is_kept, &may_lead);
-    Ok(count as u32 + created.map_err(Failure::Write)?)
+    let created = (symlinks.create(&disk, &is_kept, filter)).map_err(Failure::Write)?;
+    for directory in &directories {
+        path.set(directory.path_in(&paths));
+        disk.set_modified_of_directory(&path, directory.modified);
+    }
+    Ok(count as u32 + created)
 }
 
 pub struct ReadFile {
@@ -877,14 +859,15 @@ pub fn read_files(input: Input, filter: Option<Filter<'_>>) -> Result<Vec<ReadFi
     let mut archive = Archive::open(&input.view())?;
     let mut names = Vec::new();
     let mut pick = |entry: &Entry<'_>, destination: Vec<u8>| {
-        if entry.kind() != EntryKind::File {
+        if entry.kind() != EntryKind::File && !entry.is_file_to_some() {
             return Ok(None);
         }
         names.try_reserve(1)?;
         names.push(destination);
         Ok(Some(Target::new(names.len() - 1..names.len(), None)))
     };
-    let (files, _) = choose(&mut archive, input.view(), filter, &mut pick)?;
+    let (mut files, _) = choose(&mut archive, input.view(), filter, &mut pick)?;
+    files.retain(|it| it.kind == EntryKind::File);
     let data = gathered(files.iter().map(|_| OnceLock::new()))?;
     let queue = Queue::new(input, files)?;
     let helpers = queue.helpers();

@@ -193,11 +193,7 @@ pub(crate) fn bind_and_execute(
     let mut iter = JSArrayIterator::init(values, global).map_err(js_error_to_postgres)?;
     let mut i: usize = 0;
     while let Some(value) = iter.next().map_err(js_error_to_postgres)? {
-        // User code can have read another ParameterDescription since `len`.
-        let tag = match i < len {
-            true => parameter_tag(statement, i),
-            false => types::Tag::text,
-        };
+        let tag = parameter_tag(statement, i);
         let awaits_text = connection.encode_more(|out| {
             if value.is_empty_or_undefined_or_null() {
                 out.extend_from_slice(&(-1i32).to_be_bytes());

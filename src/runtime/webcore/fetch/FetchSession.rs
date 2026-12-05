@@ -143,7 +143,7 @@ pub(crate) fn parse_proxy(global: &JSGlobalObject, proxy_arg: JSValue) -> JsResu
     let mut headers = None;
     if let Some(headers_value) = proxy_arg.get(global, "headers")? {
         if !headers_value.is_undefined_or_null()
-            && let Some(fetch_headers) = HeadersInit::from_js(global, headers_value)?
+            && let Some(fetch_headers) = HeadersInit::from_js(global, &headers_value)?
         {
             headers = Some(from_fetch_headers(global, Some(fetch_headers.get()), None)?);
         }
@@ -179,7 +179,7 @@ pub(crate) struct FetchSession {
     ref_count: Cell<u32>,
     /// Armed in the context whose script made the session: the connections its pool keeps
     /// alive are that context's, and close with it. (The session itself stays usable.)
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
 
 bun_jsc::impl_abort_handle_owner!(FetchSession, abort_handle, |this, _cause| {

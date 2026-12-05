@@ -25,6 +25,7 @@ import {
   waitForFileToExist,
 } from "harness";
 import { join } from "path";
+import { reservedPort } from "../../_util/reserved-port";
 
 const timeout = isDebug ? Infinity : 10_000;
 const longTimeout = isDebug ? Infinity : 30_000;
@@ -1382,17 +1383,10 @@ it.each(isWindows ? ["tcp", "tls"] : ["tcp", "unix", "tls"])(
   "should let Bun.listen() take over the previous run's %s address",
   async transport => {
     const { key, cert } = tls;
+    const listenOn = transport === "unix" ? { unix: "s.sock" } : { hostname: "127.0.0.1", port: await reservedPort() };
     const source = (comment: string) => `
       const generation = (globalThis.generation = (globalThis.generation ?? 0) + 1);
-      if (!globalThis.address) {
-        if (${JSON.stringify(transport)} === "unix") {
-          globalThis.address = { unix: "s.sock" };
-        } else {
-          const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-          globalThis.address = { hostname: "127.0.0.1", port: probe.port };
-          probe.stop(true);
-        }
-      }
+      globalThis.address = ${JSON.stringify(listenOn)};
       Bun.listen({
         ...globalThis.address,
         tls: ${transport === "tls" ? JSON.stringify({ key, cert }) : "undefined"},
@@ -1465,13 +1459,10 @@ it.each(isWindows ? ["tcp", "tls"] : ["tcp", "unix", "tls"])(
 it(
   "should keep the previous run's Bun.listen() serving when the new one has a broken certificate",
   async () => {
+    const reserved = await reservedPort();
     const source = (cert: string) => `
       const generation = (globalThis.generation = (globalThis.generation ?? 0) + 1);
-      if (!globalThis.port) {
-        const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-        globalThis.port = probe.port;
-        probe.stop(true);
-      }
+      globalThis.port = ${reserved};
       let threw = false;
       try {
         Bun.listen({
@@ -1525,16 +1516,13 @@ it.each([
 ])(
   "should leave the previous run's %s its address when a %s asks for it",
   async (first, second) => {
+    const reserved = await reservedPort();
     const source = (api: string) => `
       import { once } from "node:events";
       import net from "node:net";
 
       const generation = (globalThis.generation = (globalThis.generation ?? 0) + 1);
-      if (!globalThis.port) {
-        const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-        globalThis.port = probe.port;
-        probe.stop(true);
-      }
+      globalThis.port = ${reserved};
       const { port } = globalThis;
       let code;
       try {
@@ -1575,11 +1563,7 @@ it(
         import { once } from "node:events";
         import net from "node:net";
 
-        const free = net.createServer().listen(0, "127.0.0.1");
-        await once(free, "listening");
-        const { port } = free.address();
-        free.close();
-        await once(free, "close");
+        const port = ${await reservedPort()};
 
         const app = net.createServer(socket => socket.end("app"));
         await once(app.listen(port, "127.0.0.1"), "listening");

@@ -89,7 +89,7 @@ extern "C" int Yarr__RegularExpression__matches(Bun::RegularExpression* re, cons
     return static_cast<int>(re->exec(input, 0, offsets.mutableSpan().data()));
 }
 
-// The two below are for src/yarr/lib.rs. `characters` is Latin-1 if `is8Bit`, otherwise UTF-16.
+// `characters` is Latin-1 if `is8Bit`, otherwise UTF-16.
 
 // Null if Yarr refuses the pattern: then `refusal` is set, otherwise `offsetsSize`.
 extern "C" Bun::RegularExpression* Yarr__RegularExpression__compile(const void* characters, uint32_t length, bool is8Bit, uint16_t flags, uint32_t* offsetsSize, uint8_t* refusal)

@@ -978,7 +978,7 @@ mod _event_loop_draft {
                 uws_loop.inc();
                 uws_loop.tick();
                 uws_loop.dec();
-                // Run the deferred-free thunk (`Store::process_deferred_frees`)
+                // Run `Store::process_deferred_frees`
                 // like `MiniEventLoop::tick_once` does after its raw tick; the
                 // FilePoll hive slots freed during this tick are reclaimed here.
                 loop_.on_after_event_loop();

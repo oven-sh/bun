@@ -110,7 +110,7 @@ test("a download that fails on every attempt but the last still succeeds", async
   await using server = await fakeServer(Array(downloadRetry.attempts - 1).fill("drop"));
   const dest = join(String(dir), "dep.tar.gz");
 
-  const { lines } = await withLogCaptured(() => downloadWithRetry(server.url, dest, "dep", noBackoff));
+  const { lines } = await withLogCaptured(() => downloadWithRetry(server.url, dest, noBackoff));
 
   expect(readFileSync(dest, "utf8")).toBe(BODY);
   expect(server.requests).toBe(downloadRetry.attempts);
@@ -122,7 +122,7 @@ test("429 is retried, and the retry line says what failed", async () => {
   await using server = await fakeServer(["429 Too Many Requests"]);
   const dest = join(String(dir), "dep.tar.gz");
 
-  const { lines } = await withLogCaptured(() => downloadWithRetry(server.url, dest, "dep", noBackoff));
+  const { lines } = await withLogCaptured(() => downloadWithRetry(server.url, dest, noBackoff));
 
   expect(readFileSync(dest, "utf8")).toBe(BODY);
   expect(server.requests).toBe(2);
@@ -134,9 +134,7 @@ test("404 is not retried and is thrown as-is (prefetch-deps.ts matches on the me
   await using server = await fakeServer(["404 Not Found"]);
   const dest = join(String(dir), "dep.tar.gz");
 
-  const { result: err, lines } = await withLogCaptured(() =>
-    rejection(downloadWithRetry(server.url, dest, "dep", noBackoff)),
-  );
+  const { result: err, lines } = await withLogCaptured(() => rejection(downloadWithRetry(server.url, dest, noBackoff)));
 
   expect(err).toBeInstanceOf(BuildError);
   expect((err as BuildError).message).toBe(`HTTP 404 Not Found for ${server.url}`);
@@ -150,9 +148,7 @@ test("giving up reports the attempt count and the failure that ended it", async 
   await using server = await fakeServer([], { dropForever: true });
   const dest = join(String(dir), "dep.tar.gz");
 
-  const { result, lines } = await withLogCaptured(() =>
-    rejection(downloadWithRetry(server.url, dest, "dep", noBackoff)),
-  );
+  const { result, lines } = await withLogCaptured(() => rejection(downloadWithRetry(server.url, dest, noBackoff)));
   const err = result as BuildError;
 
   expect(err).toBeInstanceOf(BuildError);
@@ -233,13 +229,13 @@ test("a download whose sha256 is not the pinned one is neither kept nor retried"
   const dest = join(String(dir), "dep.tar.gz");
   const other = sha256Of("other bytes");
 
-  const err = await rejection(downloadWithRetry(server.url, dest, "dep", noBackoff, undefined, other));
+  const err = await rejection(downloadWithRetry(server.url, dest, noBackoff, other));
 
   expect((err as BuildError).message).toBe(`${server.url}: sha256 is ${sha256Of(BODY)}, expected ${other}`);
   expect(server.requests).toBe(1);
   expect(readdirSync(String(dir))).toEqual([]);
 
-  await downloadWithRetry(server.url, dest, "dep", noBackoff, undefined, sha256Of(BODY));
+  await downloadWithRetry(server.url, dest, noBackoff, sha256Of(BODY));
   expect(readFileSync(dest, "utf8")).toBe(BODY);
 });
 
@@ -296,7 +292,7 @@ describe("prebuilt tarballs", () => {
         withLogCaptured(() =>
           fetchPrebuilt("WebKit", server.url.href + TARBALL, dest, "tag", pinned && sha256Of(pinned)),
         ),
-      /** The command ninja runs. */
+      /** The command the build runs. */
       async fetch(pinned: Record<string, Uint8Array> | undefined, { generatorsOnly = false } = {}) {
         const sums = join(String(dir), "webkit.sha256");
         const lines = Object.entries(pinned ?? {}).map(([path, bytes]) => `${sha256Of(bytes)}  ${path}\n`);

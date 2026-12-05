@@ -403,12 +403,13 @@ impl Tu {
     pub(crate) fn signature_for_export(&self, ty: Ty) -> Signature {
         let t = self.t(ty);
         // Without a prototype the caller promotes.
-        let promote = |v| {
-            if t.fl & TF_OLD != 0 && v == ValueType::F32 {
-                ValueType::F64
-            } else {
-                v
+        let promote = |v| match v {
+            _ if t.fl & TF_OLD == 0 => v,
+            ValueType::F32 => ValueType::F64,
+            ValueType::Bool | ValueType::I8 | ValueType::U8 | ValueType::I16 | ValueType::U16 => {
+                ValueType::I32
             }
+            _ => v,
         };
         Signature {
             result: self.value_type(t.base),

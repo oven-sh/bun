@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test";
 import { readFileSync } from "fs";
-import { bunEnv, bunExe, isASAN, isLinux, isMacOS, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isArm64, isASAN, isLinux, isMacOS, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { canTrim } from "../bundler/compile-trim-features";
 import { isHardened } from "./hardened";
@@ -61,7 +61,7 @@ const files = {
       parentPort!.postMessage(add(0, 3) + seven());
     }`,
   "values.c": readFileSync(join(import.meta.dir, "../js/bun/c/values.c"), "utf8"),
-  "values.ts": readFileSync(join(import.meta.dir, "../js/bun/c/values.ts"), "utf8"),
+  "values.ts": readFileSync(join(import.meta.dir, "../js/bun/c/values-fixture.ts"), "utf8"),
   "plain.ts": `import { add } from "./lib.c"; console.log(add(1, 1));`,
   "protection.c": readFileSync(join(import.meta.dir, "../js/bun/c/protection.c"), "utf8"),
   "protection.ts": `import { show_all } from "./protection.c"; show_all();`,
@@ -159,6 +159,7 @@ describe.skipIf(!!unsupported || !(isLinux || isMacOS || isWindows)).concurrent(
         50
         "
       `);
+      expect(plain).toMatchObject({ stderr: "", exitCode: 0 });
       expect(compiled).toMatchObject({ stdout: lines(plain!.stdout), stderr: "", exitCode: 0 });
     }));
 
@@ -168,7 +169,11 @@ describe.skipIf(!!unsupported || !(isLinux || isMacOS || isWindows)).concurrent(
       const compiled = await compileAndRun("values.ts", trims, async folder => {
         plain = await spawned([bunExe(), "values.ts", "arg"], folder, bunEnv);
       });
-      expect(compiled.stdout).toEndWith("kept\nfrom the callback\ntrue 1 2 3 2 3 4\n0 NaN 1 3.5 3 4 5\n2475 717\n");
+      const withPlainChar = isLinux && isArm64 ? 9842 : -910;
+      expect(compiled.stdout).toEndWith(
+        `kept\nfrom the callback\ntrue 1 2 3 2 3 4\n0 NaN 1 3.5 3 4 5\n2475 3992 1982 -1080 ${withPlainChar}\n`,
+      );
+      expect(plain).toMatchObject({ stderr: "", exitCode: 0 });
       expect(compiled).toMatchObject({ stdout: lines(plain!.stdout), stderr: "", exitCode: 0 });
     }));
 

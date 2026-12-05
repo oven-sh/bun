@@ -21,7 +21,7 @@ const big = "0 -1 9007199254740990 9007199254740991 9007199254740992 -9007199254
   .split(" ")
   .map(BigInt);
 const others = [true, false, null, undefined, "1", Symbol(), {}, { valueOf: () => 3 }, new Uint8Array(1)];
-for (const name of ["boolean", "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64", "nothing"])
+for (const name of ["boolean", "c8", "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64", "nothing"])
   for (const way of name == "nothing" ? [""] : ["", "_called", "_large"])
     show(name + way, [...numbers, ...big, ...others]);
 show("address", [0, 1, 2 ** 31, 2 ** 47, ...big]);
@@ -73,5 +73,8 @@ console.log(c.truth(bytes.subarray(7)), c.count(1), c.count(1n), c.count(1), c.w
 console.log(c.i32(), c.f64(), c.i32(1, 2), c.old(1.5, 2), c.i32.call(null, 3), [4].map(c.i32)[0], c.i32(...[5]));
 console.log(
   c.many(1, 2.5, 3, 4.5, 5, "6", 7, 8.5, 9, 10, 11, 12, 13),
-  c.many(1, 2, 3, 4, 5n, "é", 7, 8, 9, 10, 11, 12),
+  c.many(1, 2, -3, 4, 5n, "6", 200, 8, 9, 10, 11, 12, -13),
+  c.many(1, 2, 3, 4, 5, "6", 7, 8, 9, 10, 11, 12),
+  c.old_many(1, 2, 3, 4, 5, 6, 7, 8, -9, 200, -300, true),
+  c.many(1, 2, 3, 4, 5, "é", 7, 8, 9, 10, 11, 200, 13),
 );

@@ -6,6 +6,7 @@
     return f; \
   }
 SAME(boolean, _Bool)
+SAME(c8, char)
 SAME(i8, signed char)
 SAME(u8, unsigned char)
 SAME(i16, short)
@@ -25,6 +26,9 @@ int first(const unsigned char *bytes) { return bytes ? *bytes : -1; }
 const char *text(const char *it) { return it; }
 const char *text_behind(int (*f)(int), const char *it) { f(0); return it; }
 double old(a, b) float a; char b; { return a + b; }
+int old_many(a, b, c, d, e, f, g, h, i, j, k, l) int a, b, c, d, e, f, g, h; signed char i; unsigned char j; short k; _Bool l; {
+  return a + b + c + d + e + f + g + h + i * 3 + j * 5 + k * 7 + l * 11;
+}
 double many(int a, double b, short c, float d, long long e, const char *f, unsigned char g, double h, int i, int j, int k, char l, short m) {
   return a + b * 2 + c * 3 + d * 5 + e * 7 + *f * 11 + g * 13 + h * 17 + i * 19 + j * 23 + k * 29 + l * 31 + m * 37;
 }

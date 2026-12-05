@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Build-time CLI, run by ninja as validations of bun's link edge:
+ * Build-time CLI, run as validations of bun's link edge:
  *
  *   verify-binary.ts binary <spec.json>
  *       Static scans of the linked executable against the expectations
@@ -20,7 +20,7 @@
  * Everything is read with the LLVM binutils the build already requires
  * (llvm-nm / llvm-readobj / llvm-objdump), so ELF, Mach-O and PE are all
  * checked from whatever host links them. One line per check on stdout
- * (`stream.ts` prefixes them `[check]`); violations listed under the line
+ * (the build prefixes them `[check]`); violations listed under the line
  * that failed; exit 1 if any did.
  */
 

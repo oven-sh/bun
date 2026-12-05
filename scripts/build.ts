@@ -1,20 +1,20 @@
 /**
- * Build entry point — configure + ninja exec.
+ * Build entry point — configure, then run the graph.
  *
  *   bun scripts/build.ts --profile=debug
  *   bun scripts/build.ts --profile=release
  *   bun scripts/build.ts --asan=off test foo.test.ts    # override + build + run
  *   bun scripts/build.ts --target tinycc                # build one dep
- *   bun scripts/build.ts --configure-only               # emit ninja, don't run
+ *   bun scripts/build.ts --configure-only               # make the graph, don't run it
  *   bun scripts/build.ts -- --target=browser x.ts       # `--` → rest to runtime
  *
  * Arg routing (see parseArgs): build flags first, then the FIRST arg that
- * isn't a recognized build/ninja flag starts exec-args — it and everything
+ * isn't a recognized build flag starts exec-args — it and everything
  * after go to the built binary. `--` forces the cutoff. When exec-args are
  * present, build output is suppressed unless the build fails.
  *
- *   -j/-k/-l/-v/-n, -d <mode>       → ninja
- *   -t <tool> [args…]               → the ninja tool, on the build directory as it is (no configure, no build)
+ *   -j/-k/-v/-n, -d explain         → here: how the graph is run (build/execute.ts)
+ *   -t <tool> [args…]               → here: a question about the graph, instead of a build (build/inspect.ts)
  *   --configure-only, --quiet, --help  → here
  *   --timings                       → here: after the build, where the build directory's time went (build/timings.ts)
  *   --<field>=<v> or --<field> <v>  → here (profile/target/config override)
@@ -23,16 +23,18 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
+import { availableParallelism, constants } from "node:os";
 import { join, relative } from "node:path";
+import { validateBunConfig } from "./build/bun.ts";
 import {
   inheritOrderFile,
   orderFileContext,
   orderFileEligible,
   packageAndUpload,
   publishTimings,
+  reportBuildFailure,
   reportNothingToInherit,
-  spawnWithAnnotations,
   timingsChartName,
 } from "./build/ci.ts";
 import { formatConfig, formatConfigUnchanged, type Config, type PartialConfig } from "./build/config.ts";
@@ -42,15 +44,16 @@ import {
   configure,
   configureCodegen,
   modeOf,
-  reconfigure,
-  reconfigureCodegen,
   type ConfigureInput,
 } from "./build/configure.ts";
 import { BuildError } from "./build/error.ts";
-import { ninjaIfPresent } from "./build/ninja-release.ts";
-import { STREAM_FD } from "./build/stream.ts";
+import { build } from "./build/execute.ts";
+import type { Graph } from "./build/graph.ts";
+import { inspect } from "./build/inspect.ts";
+import { lockBuildDir } from "./build/lock.ts";
+import { Progress } from "./build/progress.ts";
 import { chartHtml, formatReport, loadBuild } from "./build/timings.ts";
-import { bold, dim, interactive, nameColor, status } from "./build/tty.ts";
+import { bold, dim, formatElapsed, nameColor, status, useColor } from "./build/tty.ts";
 import { isBuildkite, isCI, printEnvironment, startGroup } from "./buildkite.ts";
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -59,6 +62,9 @@ import { isBuildkite, isCI, printEnvironment, startGroup } from "./buildkite.ts"
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
+
+  // `build.ts … | head`: the reader leaving is no reason to die with commands running.
+  for (const stream of [process.stdout, process.stderr]) stream.on("error", () => {});
 
   // Windows: re-exec inside the VS dev shell if not already there.
   // The shell provides PATH (mt.exe, rc.exe, cl.exe), INCLUDE, LIB,
@@ -81,65 +87,49 @@ async function main(): Promise<void> {
     process.exit(result.status ?? 1);
   }
 
-  // A ninja tool (`-t query <target>`, `-t deps <object>`, `-t commands`, …) inspects what the last configure and
-  // build left behind, so it runs on the build directory as it is, with the ninja the build runs.
-  if (args.ninjaTool !== undefined) {
-    const toolInput: ConfigureInput = { profile: args.profile, overrides: args.overrides };
-    const cfg = modeOf(toolInput) === "codegen" ? codegenConfigOf(toolInput) : configOf(toolInput).cfg;
-    if (!existsSync(join(cfg.buildDir, "build.ninja"))) {
-      throw new BuildError(`${cfg.buildDir} has not been configured`, {
-        hint: "Build it, or configure it with --configure-only, using the same profile flags.",
-      });
-    }
-    const tool = spawnSync(ninjaIfPresent(cfg), ["-C", cfg.buildDir, "-t", ...args.ninjaTool], { stdio: "inherit" });
-    if (tool.error) throw new BuildError(`Failed to run ninja`, { cause: tool.error });
-    process.exit(tool.status ?? 1);
-  }
-
-  // Skip on --configure-only / --config-file (ninja regen): those paths
-  // return before spawning ninja, so the NO_PROXY mutation can't reach any
-  // child and would be pure wasted wall-clock (up to 2s behind a
-  // silent-drop firewall).
-  if (!args.configureOnly) {
+  const configureOnly = args.configureOnly || args.tool !== undefined;
+  // Only the build's commands use the network, and behind a silent-drop
+  // firewall the probe takes its whole 2s.
+  if (!configureOnly) {
     await maybeBypassProxyForCratesIo();
   }
 
-  // Resolve ConfigureInput: either from --config-file (ninja's generator rule
-  // replaying a previous configure) or from --profile + overrides (normal use).
-  // We pass the *unresolved* {profile, overrides} pair through — configure()
-  // expands the profile itself and persists the unresolved form, so editing
-  // profiles.ts propagates to existing build dirs on the next regen instead
-  // of being frozen at first-configure time.
-  const input: ConfigureInput = args.configFile
-    ? loadConfigFile(args.configFile)
-    : { profile: args.profile, overrides: args.overrides };
+  const input: ConfigureInput = { profile: args.profile, overrides: args.overrides };
+  const lock = (cfg: { buildDir: string }) => lockBuildDir(cfg.buildDir, status);
 
-  const ninjaArgv = (cfg: { buildDir: string }) => ["-C", cfg.buildDir, ...args.ninjaArgs, ...args.ninjaTargets];
-  // GNU-style include-path vars (CPATH, C_INCLUDE_PATH, CPLUS_INCLUDE_PATH,
-  // OBJC_INCLUDE_PATH) apply to every clang invocation regardless of
-  // --target. A build environment may set them for the *host* gcc toolchain
-  // (a machine set up for a gcc toolchain does), which hijacks <vector> & co. away from the MSVC
-  // STL when cross-compiling for Windows ("'bits/c++config.h' file not
-  // found"). Scrub them for Windows cross builds — they are host-targeted by
-  // definition. Native Windows builds (INCLUDE/LIB from the VS dev shell) and
-  // every other target keep the environment as provisioned.
-  const ninjaEnv = (cfg: { windows: boolean; host: { os: string } }, env: Record<string, string>) => {
-    const merged: NodeJS.ProcessEnv = { ...process.env, ...env };
-    if (cfg.windows && cfg.host.os !== "windows") {
-      for (const name of ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH"]) {
-        delete merged[name];
-      }
+  // Quiet mode: suppress build output unless the build fails. Enabled by
+  // --quiet or automatically when positionals are present (you want to see
+  // your test output, not a wall of [N/M] lines above it).
+  // Not with -n, -d explain or -v: what they print is what they were asked for.
+  const quiet = (args.quiet || args.execArgs.length > 0) && !(args.dryRun || args.explain || args.verbose);
+
+  /** Returns the exit code, the graph as it ended up and, off a terminal, what the build printed. */
+  const run = async (first: Graph, again: () => Graph, env: NodeJS.ProcessEnv, quiet: boolean) => {
+    // Buildkite gives a step a terminal, and keeps what is written to it as the log.
+    const terminal = !quiet && !isCI && process.stdout.isTTY && process.env.TERM !== "dumb";
+    let graph = first;
+    let output = "";
+    const progress = new Progress({
+      write: text => {
+        if (!terminal) output += text;
+        // In quiet mode stdout is the built binary's.
+        (quiet ? process.stderr : process.stdout).write(text);
+      },
+      terminal: terminal ? { columns: () => process.stdout.columns || 80 } : undefined,
+      color: useColor && (terminal || quiet),
+      quiet,
+      verbose: args.verbose,
+      failedCommandLines: isCI,
+    });
+    try {
+      const exitCode = await build(first, () => (graph = again()), args.targets, { ...args, env, progress });
+      return { exitCode, output, graph };
+    } catch (error) {
+      if (!(error instanceof BuildError)) throw error;
+      process.stderr.write(error.format());
+      return { exitCode: 1, output: output + error.format(), graph };
     }
-    return merged;
   };
-
-  if (args.configFile !== undefined) {
-    // ninja's generator rule replaying a previous configure (`regen`, configure.ts): just rewrite build.ninja.
-    // ninja's own [N/M] line already says "reconfigure"; the CI prelude and the local summary would be noise
-    // in the middle of a build log.
-    await (modeOf(input) === "codegen" ? reconfigureCodegen(input) : reconfigure(input));
-    return;
-  }
 
   // mode=codegen: the code generators and nothing else. No toolchain was looked for, and none of what the two
   // paths below do around a native build (artifacts, the symbol order file, a binary to run) applies.
@@ -147,39 +137,58 @@ async function main(): Promise<void> {
     if (args.execArgs.length > 0) {
       throw new BuildError("mode=codegen builds no binary to run", { hint: "Drop the positional args." });
     }
-    const result = await configureCodegen(input);
+    const cfg = codegenConfigOf(input);
+    const unlock = await lock(cfg);
+    const graph = configureCodegen(cfg);
+    if (args.tool !== undefined) return void process.stdout.write(inspect(graph, args.tool));
     if (!args.quiet) {
-      process.stderr.write(`codegen only → ${result.cfg.codegenDir} (configured in ${result.elapsed}ms)\n`);
+      process.stderr.write(`codegen only → ${cfg.codegenDir} (configured in ${Math.round(performance.now())}ms)\n`);
     }
-    if (args.configureOnly) return;
-    const ninja = spawnSync(result.ninja, ninjaArgv(result.cfg), { stdio: "inherit" });
-    if (ninja.error) throw new BuildError("Failed to run ninja", { cause: ninja.error });
-    process.exit(ninja.status ?? 1);
+    if (configureOnly) return;
+    const built = await run(graph, () => configureCodegen(cfg), commandEnv({}, false), quiet);
+    return leave(built.exitCode, unlock);
+  }
+
+  const lockAndConfigure = async () => {
+    const { cfg, toolchain } = configOf(input);
+    // First: it refuses a build directory that is another checkout's.
+    validateBunConfig(cfg);
+    const unlock = await lock(cfg);
+    const result = await configure(cfg, toolchain);
+    return { ...result, cfg, unlock, env: commandEnv(result.env, cfg.windows && cfg.host.os !== "windows") };
+  };
+
+  if (args.tool !== undefined) {
+    process.stdout.write(inspect((await lockAndConfigure()).graph, args.tool));
+    return;
   }
 
   if (isCI) {
     // CI: machine/env dump + collapsible groups + annotation-on-failure.
     printEnvironment();
-    const result = await startGroup("Configure", () => configure(input));
-    if (args.configureOnly) return;
+    const result = await startGroup("Configure", lockAndConfigure);
+    if (configureOnly) return;
 
-    // The order file is a link input, so it must land before the linking ninja pass.
+    // The order file is a link input, so it must land before the build.
     const orderCtx = orderFileContext();
     const runInherit = () =>
       inheritOrderFile(result.cfg, orderCtx).catch(e => {
         console.log(`~ symbol order: inherit failed (${(e as Error)?.message ?? e}); linking unordered`);
         return false;
       });
-    const ninja = result.ninja;
-    const runNinja = (targets: string[] = args.ninjaTargets) =>
-      spawnWithAnnotations(ninja, ["-C", result.cfg.buildDir, ...args.ninjaArgs, ...targets], {
-        label: "ninja",
-        env: ninjaEnv(result.cfg, result.env),
-      });
 
     const inherited = (await startGroup("Inherit symbol order file", runInherit)) as boolean;
 
-    await startGroup("Build", () => runNinja());
+    const built = await startGroup("Build", async () => {
+      const start = performance.now();
+      const built = await run(result.graph, result.again, result.env, false);
+      console.log(`build took ${formatElapsed(performance.now() - start)}`);
+      return built;
+    });
+    if (built.exitCode !== 0) {
+      reportBuildFailure(built.output);
+      return leave(built.exitCode, result.unlock);
+    }
 
     // No build traces its own binary: the order file is the one a main build's trace-order step published
     // (see "Symbol ordering file" in ci.ts).
@@ -192,7 +201,7 @@ async function main(): Promise<void> {
     // artifacts still upload.
     startGroup("Build timings", () => {
       try {
-        reportTimings(result.cfg, t => process.stdout.write(t));
+        reportTimings(result.cfg, built.graph, t => process.stdout.write(t));
       } catch (error) {
         console.log(error instanceof BuildError ? error.format() : `build timings: ${(error as Error).stack ?? error}`);
       }
@@ -203,23 +212,12 @@ async function main(): Promise<void> {
       await startGroup("Package and upload", () => packageAndUpload(result.cfg, result.output));
     }
   } else {
-    // Local: configure, then spawn ninja.
-    const result = await configure(input);
+    const result = await lockAndConfigure();
 
-    // Quiet one-liner when configure was a no-op — the full banner only
-    // prints when build.ninja changed. Timing matters: a regression here
-    // would otherwise be invisible. Suppressed for ninja's generator-
-    // rule replay (--config-file) since ninja's [N/M] already says
-    // "reconfigure" and doubling it is noise.
-    // Quiet mode: suppress build output unless the build fails. Enabled by
-    // --quiet or automatically when positionals are present (you want to see
-    // your test output, not a wall of [N/M] lines above it).
-    // Not with -n, -d <mode> or -v: what ninja prints is what those were asked for.
-    const quiet = (args.quiet || args.execArgs.length > 0) && !args.ninjaArgs.some(a => /^-[ndv]/.test(a));
-
-    // Configure summary. Full block only when build.ninja changed (new
+    // Configure summary. Full block only when something changed (new
     // profile/flags/sources) — a no-op reconfigure, which happens every
-    // run, gets a one-liner. CI always full. Suppressed entirely in quiet
+    // run, gets a one-liner with how long it took: a regression there would
+    // otherwise be invisible. CI always full. Suppressed entirely in quiet
     // mode.
     if (!quiet) {
       if (result.changed || result.cfg.ci) {
@@ -233,61 +231,23 @@ async function main(): Promise<void> {
       }
     }
 
-    if (args.configureOnly) {
+    if (configureOnly) {
       // The report describes the build directory, so it needs no build: this is how to ask for it without one.
-      if (args.timings) reportTimings(result.cfg, t => process.stderr.write(t));
+      if (args.timings) reportTimings(result.cfg, result.graph, t => process.stderr.write(t));
       return;
     }
-    // FD 3 sideband — only when interactive. stream.ts (wrapping deps and
-    // the cargo plan) writes live output there, bypassing ninja's per-job buffering.
-    // A human watching a terminal wants to see fetches and cargo's download
-    // progress in real time. A log file (CI) doesn't — that live output is
-    // noise. When FD 3 isn't set up, stream.ts falls back to
-    // stdout which ninja buffers per-job: deps stay quiet until they
-    // finish or fail, failure logs stay compact.
-    //
-    // Ninja's subprocess spawn only touches FDs 0-2; higher fds inherit
-    // through posix_spawn/CreateProcessA. Passing our stderr fd (2) at
-    // index STREAM_FD dups it there for the whole ninja process tree.
-    //
-    // In quiet mode, capture to buffers instead — dumped only on failure.
-    const stdio: (number | "inherit" | "pipe")[] = quiet
-      ? ["inherit", "pipe", "pipe"]
-      : ["inherit", "inherit", "inherit"];
-    if (!quiet && interactive) {
-      stdio[STREAM_FD] = 2;
-    }
-    const ninja = spawnSync(result.ninja, ninjaArgv(result.cfg), {
-      stdio,
-      env: ninjaEnv(result.cfg, result.env),
-      // Captured output (quiet mode) can be tens of MB on a cold build; the default 1 MB maxBuffer ENOBUFSes.
-      maxBuffer: 1024 * 1024 * 1024,
-    });
-    if (ninja.error) {
-      const hint =
-        result.ninja === "ninja"
-          ? "Is ninja in your PATH?"
-          : "That is the ninja release the build pins. If the file is damaged, delete its directory and the next build fetches it again.";
-      process.stderr.write(`Failed to exec ${result.ninja}: ${ninja.error.message}\n${hint}\n`);
-      process.exit(127);
-    }
-    if (ninja.status !== 0) {
-      if (quiet) {
-        if (ninja.stdout) process.stderr.write(ninja.stdout);
-        if (ninja.stderr) process.stderr.write(ninja.stderr);
-      }
-      process.exit(ninja.status ?? 1);
-    }
 
-    if (args.timings) reportTimings(result.cfg, t => process.stderr.write(t));
+    const built = await run(result.graph, result.again, result.env, quiet);
+    if (built.exitCode !== 0) return leave(built.exitCode, result.unlock);
+
+    if (args.timings) reportTimings(result.cfg, built.graph, t => process.stderr.write(t));
+    result.unlock();
 
     if (args.execArgs.length === 0) {
-      // Closing line on success: when restat prunes most of the graph
-      // it's not obvious ninja finished vs. stalled. This disambiguates.
       // Targets named when explicit so it's clear what was actually built.
-      const what = args.ninjaTargets.length > 0 ? ` ${args.ninjaTargets.map(t => nameColor(t)).join(", ")}` : "";
+      const what = args.targets.length > 0 ? ` ${args.targets.map(t => nameColor(t)).join(", ")}` : "";
       status(`[build]${what} done`);
-      process.exit(0);
+      return;
     }
 
     // Exec the built binary. result.output.exe is the linked (unstripped)
@@ -308,12 +268,52 @@ async function main(): Promise<void> {
   }
 }
 
+/** A shell goes on with its loop or script after ^C, unless what it was waiting for died of the signal. */
+function leave(exitCode: number, unlock: () => void): void {
+  process.exitCode = exitCode;
+  if (exitCode !== 128 + constants.signals.SIGINT || process.platform === "win32") return;
+  unlock();
+  process.kill(process.pid, "SIGINT");
+}
+
+/** The environment of the build's commands: this process's, `env`, and two corrections. */
+function commandEnv(env: Record<string, string>, crossCompilingForWindows: boolean): NodeJS.ProcessEnv {
+  const merged: NodeJS.ProcessEnv = { ...process.env, ...env };
+
+  // Bun's bundled BoringSSL doesn't consult the system trust store, so
+  // fetch-cli.ts can't download deps behind a TLS-intercepting proxy whose
+  // root is installed into the OS bundle (curl works; bun's fetch() doesn't).
+  // cargo (libcurl) gets the same roots.
+  const systemCA = [
+    "/etc/ssl/certs/ca-certificates.crt", // Debian/Ubuntu/Alpine
+    "/etc/pki/tls/certs/ca-bundle.crt", // Fedora/RHEL
+    "/etc/ssl/cert.pem", // macOS/BSD
+  ].find(path => existsSync(path));
+  if (systemCA !== undefined) {
+    merged.NODE_EXTRA_CA_CERTS ??= systemCA;
+    merged.CARGO_HTTP_CAINFO ??= systemCA;
+  }
+
+  // GNU-style include-path vars apply to every clang invocation regardless
+  // of --target. A machine set up for a gcc toolchain sets them for the
+  // *host*, which hijacks <vector> & co. away from the MSVC STL
+  // ("'bits/c++config.h' file not found"). Native Windows builds
+  // (INCLUDE/LIB from the VS dev shell) and every other target keep the
+  // environment as provisioned.
+  if (crossCompilingForWindows) {
+    for (const name of ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH"]) {
+      delete merged[name];
+    }
+  }
+  return merged;
+}
+
 /**
  * `--timings`, and every CI build: print where the build directory's time went, and write the same as a chart. Under
  * Buildkite the chart is uploaded and the build page links to it.
  */
-function reportTimings(cfg: Config, write: (text: string) => void): void {
-  const build = loadBuild(cfg);
+function reportTimings(cfg: Config, graph: Graph, write: (text: string) => void): void {
+  const build = loadBuild(graph, cfg.cwd);
   write(formatReport(build, { bold, dim }));
   if (build.runs.length === 0) return;
   const chart = join(cfg.buildDir, timingsChartName());
@@ -329,8 +329,8 @@ function reportTimings(cfg: Config, write: (text: string) => void): void {
  * isn't already exempted, probe direct connectivity once: if it works, add
  * crates.io to NO_PROXY so cargo goes direct. If the probe fails (mandatory-
  * egress-proxy topology, firewall drops direct), leave NO_PROXY untouched so
- * cargo keeps using the proxy. Runs once per build; propagates to all ninja
- * children via process.env.
+ * cargo keeps using the proxy. Runs once per build; propagates to the
+ * build's commands via process.env.
  */
 async function maybeBypassProxyForCratesIo(): Promise<void> {
   const proxySet =
@@ -367,28 +367,6 @@ async function maybeBypassProxyForCratesIo(): Promise<void> {
   process.env.no_proxy = merged;
 }
 
-/**
- * Load a ConfigureInput from JSON (for ninja's generator rule replay).
- *
- * Current format: `{ profile?: string, overrides?: PartialConfig }`.
- * Legacy format (pre profile-name persistence): a flat PartialConfig — if we
- * see neither `profile` nor `overrides` keys, wrap the whole object as
- * overrides so old build dirs still regen.
- */
-function loadConfigFile(path: string): ConfigureInput {
-  let raw: Record<string, unknown>;
-  try {
-    raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-  } catch (cause) {
-    throw new BuildError(`Failed to load config file: ${path}`, { cause });
-  }
-  if ("profile" in raw || "overrides" in raw) {
-    return raw as ConfigureInput;
-  }
-  // Legacy flat PartialConfig.
-  return { overrides: raw as PartialConfig };
-}
-
 // ───────────────────────────────────────────────────────────────────────────
 // CLI arg parsing
 // ───────────────────────────────────────────────────────────────────────────
@@ -397,28 +375,28 @@ interface CliArgs {
   profile: string;
   /** PartialConfig overrides from --<field>=<value> flags. */
   overrides: PartialConfig;
-  /** Explicit ninja targets from --target=X. Empty = use defaults. */
-  ninjaTargets: string[];
-  /** Just configure, don't run ninja. */
+  /** Explicit targets from --target=X. Empty = use defaults. */
+  targets: string[];
+  /** Just configure, don't build. */
   configureOnly: boolean;
   /** Suppress build output unless it fails. Also auto-enabled when execArgs present. */
   quiet: boolean;
   /** After the build (with `configureOnly`: without one), report where the build directory's time went. */
   timings: boolean;
-  /** Extra ninja args (e.g. -j8, -v, -n, -d explain). */
-  ninjaArgs: string[];
-  /** `-t <tool> [args…]`: run this ninja tool instead of configuring and building. */
-  ninjaTool: string[] | undefined;
+  /** -j<N>, -k<N>, -n and -d explain: `BuildOptions`' fields of these names. */
+  jobs: number;
+  failures: number;
+  dryRun: boolean;
+  explain: boolean;
+  /** -v */
+  verbose: boolean;
+  /** `-t <tool> [args…]`: answer this instead of building. */
+  tool: string[] | undefined;
   /**
    * Args to exec the built binary with. First bare positional and everything
    * after. Empty = just build, don't exec.
    */
   execArgs: string[];
-  /**
-   * Load PartialConfig from JSON (ninja's generator rule replay).
-   * Mutually exclusive with --profile/overrides.
-   */
-  configFile: string | undefined;
 }
 
 /** How a `--<field>=<value>` is read, which the field's type decides. */
@@ -438,7 +416,6 @@ const configFlags: { [K in keyof Required<PartialConfig>]: ConfigFlagKind<NonNul
   lto: "boolean",
   trimmable: "boolean",
   jit: "boolean",
-  aot: "boolean",
   relr: "boolean",
   pgoGenerate: "string",
   pgoUse: "string",
@@ -492,18 +469,15 @@ const configFlags: { [K in keyof Required<PartialConfig>]: ConfigFlagKind<NonNul
   webkitVersion: "string",
 };
 
-/** `ninja -d list` */
-const ninjaDebugModes = new Set(["stats", "explain", "keepdepfile", "keeprsp", "nostatcache", "list"]);
-
 /**
  * Parse argv. Format:
  *   --profile=<name>          Profile (required, no default here — caller picks)
  *   --<field>=<value>         Override any PartialConfig field (configFlags)
- *   --target=<name>           Build a specific ninja target (repeatable)
- *   --configure-only          Emit build.ninja, don't run it
+ *   --target=<name>           Build a specific target (repeatable)
+ *   --configure-only          Make the graph, don't run it
  *   --timings                 After the build, report where the build directory's time went
- *   -j<N> / -v / -k<N> / -n / -d <mode>   Passed through to ninja
- *   -t <tool> [args…]         Run a ninja tool on the build directory; everything after -t is the tool's
+ *   -j<N> / -k<N> / -v / -n / -d explain   How the graph is run
+ *   -t <tool> [args…]         Ask about the graph; everything after -t is the tool's
  *   <args...>                 Exec the built binary with these args
  *
  * First bare positional ends flag parsing — everything after goes to the
@@ -515,14 +489,17 @@ const ninjaDebugModes = new Set(["stats", "explain", "keepdepfile", "keeprsp", "
 function parseArgs(argv: string[]): CliArgs {
   let profile = "debug";
   const overrides: PartialConfig = {};
-  const ninjaTargets: string[] = [];
-  const ninjaArgs: string[] = [];
-  let ninjaTool: string[] | undefined;
+  const targets: string[] = [];
+  // Two more than the `compile` pool holds: see compile.ts.
+  const limits = { j: availableParallelism() + 2, k: 1 };
+  let dryRun = false;
+  let explain = false;
+  let verbose = false;
+  let tool: string[] | undefined;
   const execArgs: string[] = [];
   let configureOnly = false;
   let quiet = false;
   let timings = false;
-  let configFile: string | undefined;
   let inExec = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -532,21 +509,28 @@ function parseArgs(argv: string[]): CliArgs {
       continue;
     }
 
-    // A ninja tool: it and everything after it are ninja's (a tool's arguments are positionals).
+    // A tool's arguments are positionals.
     if (arg === "-t") {
-      ninjaTool = argv.slice(i + 1);
+      tool = argv.slice(i + 1);
       break;
     }
 
-    // Ninja passthrough: -j<N>, -v, -k<N>, -l<N>, -n, -d <mode>. Short flags only —
-    // anything starting with `--` is OURS. `-d` is ninja's only with one of ninja's debug modes after it:
-    // bun's own `-d K:V` (--define) keeps reaching the built binary.
-    if (arg === "-d" && ninjaDebugModes.has(argv[i + 1] ?? "")) {
-      ninjaArgs.push(arg, argv[++i]!);
+    // Only `-d explain`: bun's own `-d K:V` (--define) keeps reaching the built binary.
+    if (arg === "-d" && argv[i + 1] === "explain") {
+      explain = true;
+      i++;
       continue;
     }
-    if (/^-[jklvn]/.test(arg)) {
-      ninjaArgs.push(arg);
+    if (arg === "-n") {
+      dryRun = true;
+      continue;
+    }
+    if (arg === "-v") {
+      verbose = true;
+      continue;
+    }
+    if (/^-[jk]/.test(arg)) {
+      limits[arg[1] as keyof typeof limits] = parseInteger(arg.slice(0, 2), arg.slice(2)) || Infinity;
       continue;
     }
 
@@ -592,7 +576,7 @@ function parseArgs(argv: string[]): CliArgs {
     const rawKey = eq[1]!;
     const key = rawKey.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
     const kind = Object.hasOwn(configFlags, key) ? configFlags[key as keyof PartialConfig] : undefined;
-    const isOurs = key === "profile" || key === "target" || key === "configFile" || kind !== undefined;
+    const isOurs = key === "profile" || key === "target" || kind !== undefined;
 
     let value = eq[2];
     if (value === undefined) {
@@ -610,12 +594,7 @@ function parseArgs(argv: string[]): CliArgs {
     }
 
     if (key === "target") {
-      ninjaTargets.push(value);
-      continue;
-    }
-    if (key === "configFile") {
-      configFile = value;
-      configureOnly = true;
+      targets.push(value);
       continue;
     }
     if (key === "profile") {
@@ -627,26 +606,29 @@ function parseArgs(argv: string[]): CliArgs {
     } else {
       // The value's type follows `kind`, which `configFlags` ties to the field's declared type.
       (overrides as Record<string, boolean | number | string>)[key] =
-        kind === "boolean" ? parseBool(value) : kind === "number" ? parseInteger(rawKey, value) : value;
+        kind === "boolean" ? parseBool(value) : kind === "number" ? parseInteger(`--${rawKey}`, value) : value;
     }
   }
 
   return {
     profile,
     overrides,
-    ninjaTargets,
-    ninjaArgs,
-    ninjaTool,
+    targets,
+    jobs: limits.j,
+    failures: limits.k,
+    dryRun,
+    explain,
+    verbose,
+    tool,
     execArgs,
     configureOnly,
     quiet,
     timings,
-    configFile,
   };
 }
 
 function parseInteger(flag: string, v: string): number {
-  if (!/^\d+$/.test(v)) throw new BuildError(`--${flag} takes a non-negative integer, got: ${JSON.stringify(v)}`);
+  if (!/^\d+$/.test(v)) throw new BuildError(`${flag} takes a non-negative integer, got: ${JSON.stringify(v)}`);
   return Number(v);
 }
 
@@ -687,8 +669,8 @@ Options:
                                   for faster compiles and links,
                                   os, arch, abi,
                                   winsysroot (Windows cross-compile SDK root)
-  --target=<name>         Build a specific ninja target (repeatable)
-  --configure-only        Emit build.ninja, don't run it
+  --target=<name>         Build a specific target (repeatable)
+  --configure-only        Make the graph, don't run it
   --timings               After the build (or, with --configure-only, without
                           one), report where the time went: totals per rule,
                           the slowest edges, the critical path, and how
@@ -697,7 +679,14 @@ Options:
                           directory (the last time every edge ran), so it
                           reads the same after a build with nothing to do.
                           With --time-trace=on, the compilers' phases too.
-  -j<N>, -v, -k<N>        Passed through to ninja
+  -j<N>                   Run N commands at a time (default: cores + 2)
+  -k<N>                   Keep going until N commands have failed (default: 1)
+                          (0 lifts either limit)
+  -v                      Print each command line
+  -n                      Print what would run, and run nothing
+  -d explain              Print why each command runs
+  -t <tool> [args...]     Instead of building: targets [all], query <path>,
+                          deps <target>, commands [target]
   --help                  Show this help
 
 Any bare positional and everything after is passed to the built binary:

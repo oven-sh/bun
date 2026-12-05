@@ -70,6 +70,36 @@ devTest("source map emitted for hmr chunk", {
     await c.expectMessage("some text here", "Hello, world!", "magic");
   },
 });
+// The dev server renames identifiers too (`hmr` is a parameter of the
+// function around each module), and its maps have no names table.
+devTest("source map has no name index for a renamed identifier", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      const hmr = "renamed";
+      console.log(hmr);
+    `,
+  },
+  async test(dev) {
+    const html = await dev.fetch("/").text();
+    const scriptUrl = html.match(/src="([^"]+.js)"/)![1];
+    const script = await dev.fetch(scriptUrl).text();
+    expect(script.includes("console.log(hmr2)")).toBe(true);
+
+    const map = await dev.fetch(script.match(/\n\/\/# sourceMappingURL=([^"]+)/)![1]).json();
+    expect(map.names).toEqual([]);
+    // A base64 digit below 32 ends a field of a segment.
+    const fieldCounts = new Set(
+      (map.mappings as string)
+        .split(/[;,]/)
+        .filter(segment => segment.length > 0)
+        .map(segment => [...segment].filter(c => "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef".includes(c)).length),
+    );
+    expect([...fieldCounts]).toEqual([4]);
+  },
+});
 
 type SourceMap = (BasicSourceMapConsumer | IndexedSourceMapConsumer) & {
   /** Original script generated */

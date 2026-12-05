@@ -397,6 +397,8 @@ async function handleReload() {
   }
 }
 
+let styleSheetsLoaded;
+
 // Extract page loading logic to a reusable function
 async function loadPage() {
   let response;
@@ -430,6 +432,15 @@ async function loadPage() {
     process.exit(exitCodeMap.reloadFailed);
   }
   window.document.write(html);
+  // A browser holds the scripts back until these are there. happy-dom does not.
+  styleSheetsLoaded = Promise.all(
+    Array.from(window.document.querySelectorAll("link[rel=stylesheet][href]"), link => {
+      const { promise, resolve } = Promise.withResolvers();
+      link.addEventListener("load", resolve);
+      link.addEventListener("error", resolve);
+      return promise;
+    }),
+  );
 }
 
 // Listen for control messages from the test harness
@@ -501,6 +512,7 @@ process.on("message", async message => {
   }
   if (message.type === "get-style") {
     const [messageId, selector] = message.args;
+    await styleSheetsLoaded;
     try {
       for (const sheet of [...window.document.styleSheets, ...window.document.adoptedStyleSheets]) {
         if (sheet.disabled) continue;

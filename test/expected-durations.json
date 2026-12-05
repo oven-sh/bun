@@ -52618,6 +52618,10 @@
     "windows": 1300,
     "windows-aarch64": 1100
   },
+  "cli/check/computed-members-beside-accessors.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/cycles-through-defaults.test.ts": {
     "default": 230,
     "asan": 1200,

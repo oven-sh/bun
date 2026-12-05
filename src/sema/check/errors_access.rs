@@ -1310,10 +1310,18 @@ impl<'p> Checker<'p, '_> {
     ) -> Flags {
         match (Self::value_declaration(prop), &prop.source) {
             (Some(&PropSource::Symbol(sym)), _) => {
-                let flags = match self.files().value_declaration(sym) {
+                let files = self.files();
+                let (symbol_flags, value_declaration) = if files.symbol(sym).name == known::computed
+                {
+                    let (flags, declaration, _) = self.merged_symbol_of_property(sym);
+                    (flags, declaration)
+                } else {
+                    (files.flags(sym), files.value_declaration(sym))
+                };
+                let flags = match value_declaration {
                     // Only accessors need the declaration list, because the accessor in use determines the flags.
                     Some((f, declaration @ (Decl::Member(_) | Decl::ParameterProperty(_))))
-                        if self.files().flags(sym).intersects(SymFlags::ACCESSOR) =>
+                        if symbol_flags.intersects(SymFlags::ACCESSOR) =>
                     {
                         let declared = self.members_of_symbol(sym);
                         let accessor_of_kind = |kind: MemberKind| {

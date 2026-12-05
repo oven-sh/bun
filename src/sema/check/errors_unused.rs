@@ -2525,10 +2525,9 @@ impl Checker<'_, '_> {
                         continue;
                     }
                     let symbol = self.symbol_of_member(file, m);
-                    // Already reported on the getter.
+                    // Already reported on the getter. `member.Symbol()` is the binder's symbol.
                     if member.kind == MemberKind::Setter
-                        && self
-                            .flags_of_property(symbol)
+                        && (bound.symbol(bound.member_symbol[i]).flags)
                             .contains(SymFlags::GET_ACCESSOR)
                     {
                         continue;

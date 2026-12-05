@@ -1,6 +1,6 @@
 //! Finds words of the static dictionary in the input.
 
-use bun_highway::brotli::differences_in_case;
+use bun_highway::brotli::{differences_in_case, mark_prefixes};
 
 use super::matching::{array_at, bytes_at, load32, load64};
 use super::word_tables::{Alike, Case, has_words};
@@ -17,6 +17,7 @@ pub(super) const OMIT_LAST: [u8; 10] = {
     transforms
 };
 
+/// In the order of [`mark_prefixes`].
 const PREFIXES: [&[u8]; 8] = [b"", b" ", b".", b"e ", b"s ", b", ", b" the ", b".com/"];
 #[rustfmt::skip]
 const SUFFIXES: [&[u8]; 45] = [
@@ -100,26 +101,17 @@ pub(super) fn find_prefixes(bytes: &[u8; 2 * BATCH + 8], mut wanted: u64, words:
     }
     look_at(BATCH);
     look_at(BATCH + 1);
-    let mut starts = [false; 2 * BATCH];
+    let mut starts = [0; 2 * BATCH];
     for &at in &places[..count] {
         let at = usize::from(at) % (2 * BATCH);
         let alike = Alike::to(load64(bytes, at));
-        (words.alike[at], starts[at]) = (alike, !alike.is_empty());
+        (words.alike[at], starts[at]) = (alike, u8::from(alike.is_empty()).wrapping_sub(1));
     }
-    let prefixes = &mut words.prefixes;
-    prefixes.fill(0);
-    macro_rules! look_for {
-        ($($number:literal)+) => {$(
-            for (at, prefixes) in prefixes.iter_mut().enumerate() {
-                let mut is_there = starts[at + PREFIXES[$number].len()];
-                for (i, &byte) in PREFIXES[$number].iter().enumerate() {
-                    is_there &= bytes[at + i] == byte;
-                }
-                *prefixes |= u8::from(is_there) << $number;
-            }
-        )+};
-    }
-    look_for!(0 1 2 3 4 5 6 7);
+    mark_prefixes(
+        array_at(bytes, 0),
+        array_at(&starts, 0),
+        &mut words.prefixes,
+    );
 }
 
 /// What it takes to look at the longest prefix, word and suffix.

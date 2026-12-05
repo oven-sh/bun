@@ -19,7 +19,8 @@ test.skipIf(!isLinux || !isCanary)(
     const { stdout, exitCode } = await run(
       [bunExe(), join(import.meta.dir, "run-parallel.ts"), `--root=${root}`, "--jobs=2", "--seconds=8", ...files],
       root,
-      bunEnv,
+      // The timer of the collector wakes a program once a second, so also when its 8 are over.
+      { ...bunEnv, BUN_GC_TIMER_DISABLE: "1" },
     );
     const failures = stdout
       .split("\n")

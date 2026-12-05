@@ -647,6 +647,19 @@ int us_poll_change(struct us_poll_t *p, struct us_loop_t *loop, int events) {
     return rc;
 }
 
+#ifdef LIBUS_USE_EPOLL
+void us_internal_poll_mute(struct us_poll_t *p, struct us_loop_t *loop) {
+    p->state.poll_type = us_internal_poll_type(p);
+    struct epoll_event event;
+    event.events = EPOLLONESHOT;
+    event.data.ptr = p;
+    int rc;
+    do {
+        rc = epoll_ctl(loop->fd, EPOLL_CTL_MOD, p->state.fd, &event);
+    } while (IS_EINTR(rc));
+}
+#endif
+
 void us_poll_stop(struct us_poll_t *p, struct us_loop_t *loop) {
     int old_events = us_poll_events(p);
     int new_events = 0;
@@ -792,6 +805,8 @@ struct us_internal_async *us_internal_create_async(struct us_loop_t *loop) {
 
     us_free(a->machport_buf);
     us_free(a);
+    /* Mach sets no errno, and the caller of us_create_loop reads one. */
+    errno = ENOMEM;
     return NULL;
 }
 

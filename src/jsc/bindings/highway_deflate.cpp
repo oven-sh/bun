@@ -47,7 +47,7 @@ struct Batch {
     // A ring with the distance to the candidate of each stamped position.
     uint16_t* links;
     uint32_t linkMask, linkedFrom;
-    uint8_t tableCount, finder, endsInput, expectsFewMatches, depth, didLinksPay, wereTokensFew, isHasty, passes;
+    uint8_t tableCount, finder, endsInput, expectsFewMatches, depth, didLinksPay, wereTokensFew, isHasty, isDense, passes;
     uint8_t distanceCosts[16], shortCosts[16], longCosts[16];
 };
 enum Finder : uint8_t { Nothing,
@@ -74,17 +74,21 @@ struct Step {
 
 constexpr size_t cursors = 5;
 constexpr size_t maxSteps = 2048, stepStride = maxSteps + 40;
+constexpr size_t maxFound = maxBatch / 4 + 128;
 constexpr size_t indexBits = 13;
 constexpr size_t maxMatches = (1 << indexBits) - 1;
+
+// By samples, in order.
+struct alignas(64) Found {
+    uint16_t positions[maxFound], earlier[maxFound], starts[maxFound], beforeEnds[32], ends[maxFound];
+    uint16_t beforePlaces[32], places[maxFound], literalEnds[maxFound];
+    uint32_t words[2][2 * maxFound];
+};
 
 struct alignas(64) Scratch {
     union {
         // The last at or in front of each position.
         Candidate candidates[origin + maxBatch + 128];
-        struct {
-            Candidate none[origin];
-            uint8_t ranks[maxBatch + 128];
-        };
         // Of matches that overlap, from the one that starts last.
         struct {
             uint16_t beforeStarts[32], starts[maxBatch + 96], ends[maxBatch + 64];
@@ -93,17 +97,11 @@ struct alignas(64) Scratch {
     union {
         Step steps[cursors * stepStride];
         uint8_t folded[maxBatch + 96];
+        Found found;
     };
+    // Half of the token, without the length.
+    float distances[maxBatch + 64];
     union {
-        // For 32 positions each. If not all are hashed, only those have candidates, from `origin` on.
-        struct {
-            uint32_t areHashed, lastBefore;
-        } groups[(origin + maxBatch) / 32];
-        // Half of the token, without the length.
-        float distances[maxBatch + 64];
-    };
-    union {
-        uint16_t samples[maxBatch + 64];
         uint16_t unfinished[maxBatch + 64];
         uint16_t next[maxBatch + 64];
     };
@@ -150,6 +148,16 @@ constexpr SetBits setBits = [] {
     return table;
 }();
 
+struct Packings {
+    alignas(64) uint16_t indices[256][8];
+};
+constexpr Packings packings = [] {
+    Packings table {};
+    for (size_t i = 0; i < 256 * 8; i++)
+        table.indices[i / 8][i % 8] = setBits.indices[i / 8][i % 8] * 0x202 + 0x100;
+    return table;
+}();
+
 struct Code {
     uint16_t beforeSymbols[16], symbols[304], lens[304], unusedBefore[304];
     // At the top, with the length at the bottom.
@@ -190,7 +198,7 @@ struct BitState {
 // Or clang finds something that takes more instructions, or another order.
 #define BUN_KEEP(vector) __asm__ volatile("" : "+x"((vector).raw))
 #else
-#define BUN_KEEP(vector) (void)0
+#define BUN_KEEP(vector) __asm__ volatile("" : "+w"((vector).raw))
 #endif
 
 HWY_BEFORE_NAMESPACE();
@@ -206,10 +214,20 @@ constexpr hn::ScalableTag<int32_t> d32;
 constexpr hn::ScalableTag<uint32_t> du32;
 constexpr hn::ScalableTag<uint64_t> du64;
 constexpr hn::ScalableTag<float> df;
+using V16 = hn::Vec<decltype(du16)>;
 using V32 = hn::Vec<decltype(du32)>;
 constexpr size_t lanes16 = hn::MaxLanes(d16), lanes32 = hn::MaxLanes(d32);
 
 static HWY_INLINE void Fence(const void* memory) { __asm__ volatile("" : : "r"(memory) : "memory"); }
+
+// On arm64, an address has but two parts, and clang does not always see which.
+static HWY_INLINE auto Opaque(auto part)
+{
+#if HWY_TARGET_IS_NEON
+    __asm__("" : "+r"(part));
+#endif
+    return part;
+}
 
 static HWY_INLINE int32_t Larger(int32_t a, int32_t b) { return __builtin_unpredictable(a > b) ? a : b; }
 
@@ -229,10 +247,16 @@ static HWY_INLINE size_t LeadingZeros(uint32_t bits)
 // A bit for each of 32 bytes.
 static HWY_INLINE uint32_t Differing(const uint8_t* a, const uint8_t* b)
 {
+#if HWY_TARGET_IS_NEON
+    const auto bits = [&](size_t i) BUN_INLINED { return hn::IfThenZeroElse(hn::Eq(hn::LoadU(d8, a + i), hn::LoadU(d8, b + i)), hn::BitCast(d8, hn::Set(du64, 0x8040201008040201))).raw; };
+    const auto pairs = vpaddq_u8(bits(0), bits(16)), fours = vpaddq_u8(pairs, pairs);
+    return vgetq_lane_u32(vreinterpretq_u32_u8(vpaddq_u8(fours, fours)), 0);
+#else
     uint32_t equal = 0;
     for (size_t i = 0; i < 32; i += hn::MaxLanes(d8))
         equal |= hn::BitsFromMask(d8, hn::Eq(hn::LoadU(d8, a + i), hn::LoadU(d8, b + i))) << i;
     return ~equal;
+#endif
 }
 
 // Where what is like the bytes `distance` in front of it ends, or up to 31 behind `end`.
@@ -316,9 +340,82 @@ static HWY_NOINLINE void Hash(const Batch& batch, Table table, const uint8_t* gr
     const uint8_t* bytes = batch.bytes + batch.hashFrom;
     const size_t len = batch.hashTo - batch.hashFrom, history = batch.hashFrom - batch.oldest;
     const uint32_t stamp = batch.stamp + batch.hashFrom, used = (uint64_t { 1 } << 8 * (std::clamp(table.gramLen, 4u, 8u) - 4)) - 1;
+    const auto multiplier = hn::Set(du32, odd);
+    // Slots of the table, then what goes there.
+    alignas(64) uint32_t ring[4 * ahead];
+    auto carried = hn::Set(du32, noCandidate);
+#if HWY_TARGET_IS_NEON
+    constexpr int tagBits = std::popcount(tagMask);
+    // The lanes are 4 positions apart.
+    const auto placeOf = [](size_t at) { return (at & (2 * ahead - group)) + at % 4 * 4 + at / 4 % 4; };
+    const auto apart = [](uint32_t first, uint32_t scale) BUN_INLINED { return hn::Dup128VecFromValues(du32, first * scale, (first + 4) * scale, (first + 8) * scale, (first + 12) * scale); };
+    const auto shift = hn::Set(du32, table.gramLen < 4 ? 8 : 0);
+    auto stamps = shift;
+    const auto hash = [&](size_t first, const uint8_t* from, uint32_t* slots) BUN_INLINED {
+        V32 gram[2];
+        for (size_t i = 0; i < 2; i++) {
+            gram[i] = hn::Shl(hn::BitCast(du32, hn::LoadU(d8, from + first + i)), shift);
+            if (isLong)
+                gram[i] = hn::MulAdd(hn::And(hn::BitCast(du32, hn::LoadU(d8, from + first + i + 4)), hn::Set(du32, used)), multiplier, gram[i]);
+        }
+        for (size_t i = 0; i < 2; i++)
+            hn::Store(hn::And(hn::ReverseLaneBytes(hn::Mul(gram[i], multiplier)), hn::Set(du32, table.mask)), du32, slots + 4 * (first + i));
+        for (size_t i = 0; i < 2; i++)
+            hn::Store(hn::Add(stamps, V32 { vsriq_n_u32(gram[i].raw, apart(first + i, 1 << tagBits).raw, tagBits) }), du32, slots + 2 * ahead + 4 * (first + i));
+        if (first != 0)
+            stamps = hn::Add(stamps, hn::Set(du32, group));
+    };
+    V32 heres[4];
+    const auto startAt = [&](size_t at) BUN_INLINED {
+        stamps = hn::Set(du32, stamp + at);
+        for (size_t i = 0; i < 4; i++)
+            heres[i] = hn::Add(hn::Set(du32, candidate(origin + at, 0)), apart(i, 0x10001));
+        HWY_UNROLL(1)
+        for (size_t i = at; i < at + ahead; i += group) {
+            hash(0, grams + i, ring + i % (2 * ahead));
+            hash(2, grams + i, ring + i % (2 * ahead));
+        }
+    };
+    const auto exchange = [&](uint32_t* slots, const uint32_t* from) BUN_INLINED {
+        uint32_t places[8], entries[8];
+        for (size_t i = 0; i < 8; i++) {
+            if (i < 4) {
+                places[i] = slots[4 * i], places[i + 4] = slots[4 * i + 1];
+                entries[i] = from[4 * i], entries[i + 4] = from[4 * i + 1];
+            }
+            places[i] = std::exchange(table.entries[places[i]], entries[i]);
+            __asm__("" : "+r"(places[i]));
+            if (i >= 4)
+                slots[4 * i - 16] = places[i - 4], slots[4 * i - 15] = places[i];
+        }
+    };
+    const auto keep = [&](const uint32_t* old, V32 farthest, Candidate* to) BUN_INLINED {
+        V32 kept[4], better[4], latest = isLast ? carried : hn::Zero(du32);
+        if (!isFirst)
+            hn::LoadInterleaved4(du32, to, better[0], better[1], better[2], better[3]);
+        for (size_t i = 0; i < 4; i++) {
+            const auto back = hn::Sub(hn::Load(du32, old + 4 * i), hn::Load(du32, old + 2 * ahead + 4 * i));
+            kept[i] = hn::IfThenElse(hn::Ge(back, farthest), hn::Add(heres[i], back), latest);
+            if (!isFirst)
+                kept[i] = hn::IfThenElse(hn::Eq(better[i], hn::Zero(du32)), kept[i], better[i]);
+            heres[i] = hn::Add(heres[i], hn::Set(du32, group * 0x10001));
+            if (isLast)
+                latest = kept[i];
+        }
+        if (isLast) {
+            latest = hn::Max(latest, hn::CombineShiftRightBytes<12>(du32, latest, carried));
+            kept[3] = hn::Max(latest, hn::CombineShiftRightBytes<8>(du32, latest, carried));
+            for (size_t i = 0; i < 3; i++)
+                kept[i] = hn::Max(kept[i], hn::CombineShiftRightBytes<12>(du32, kept[3], carried));
+            carried = hn::Broadcast<3>(kept[3]);
+        }
+        hn::StoreInterleaved2(hn::InterleaveLower(du32, kept[0], kept[2]), hn::InterleaveLower(du32, kept[1], kept[3]), du32, to);
+        hn::StoreInterleaved2(hn::InterleaveUpper(du32, kept[0], kept[2]), hn::InterleaveUpper(du32, kept[1], kept[3]), du32, to + 8);
+    };
+#else
+    const auto placeOf = [](size_t at) { return at % (2 * ahead); };
     const auto steps = hn::Mul(hn::Iota(du32, 0), hn::Set(du32, 0x01010101));
     const auto first = hn::BitCast(d8, hn::Add(steps, hn::Set(du32, table.gramLen < 4 ? 0x02010080 : 0x03020100)));
-    const auto multiplier = hn::Set(du32, odd);
     struct {
         V32 more, mask, tag, stampStep, candidateStep, last, farthest;
     } constants {
@@ -326,12 +423,8 @@ static HWY_NOINLINE void Hash(const Batch& batch, Table table, const uint8_t* gr
         hn::Set(du32, lanes32), hn::Set(du32, lanes32 * 0x10001), hn::Set(du32, lanes32 - 1), steps
     };
     auto* with = &constants;
-#if HWY_ARCH_X86
     // There are no registers for them, and like this they become operands.
     __asm__("" : "+r"(with) : : "memory");
-#endif
-    // Slots of the table, then what goes there.
-    alignas(64) uint32_t ring[4 * ahead];
     auto stamps = steps, gram = steps, rest = steps, hashes = steps;
     // In steps, as the scheduler of the CPU fills up if much waits for the same. It completes the ones in front of `from`.
     const auto hash = [&](size_t step, const uint8_t* from, uint32_t* slots) BUN_INLINED {
@@ -367,7 +460,7 @@ static HWY_NOINLINE void Hash(const Batch& batch, Table table, const uint8_t* gr
                 hash(step, grams + i, ring + (i - lanes32) % (2 * ahead));
         }
     };
-    auto here = Candidates(origin - lanes32, 0), carried = hn::Set(du32, noCandidate), back = hn::Zero(du32), farthest = hn::Not(back);
+    auto here = Candidates(origin - lanes32, 0), back = hn::Zero(du32), farthest = hn::Not(back);
     // For the positions in front of `to`.
     const auto keep = [&](size_t step, Candidate* to) BUN_INLINED {
         if (step == 3) {
@@ -385,6 +478,7 @@ static HWY_NOINLINE void Hash(const Batch& batch, Table table, const uint8_t* gr
         if (step >= 3 && step < 7)
             BUN_KEEP(back);
     };
+#endif
 
     found += origin;
     size_t at = 0;
@@ -392,13 +486,25 @@ static HWY_NOINLINE void Hash(const Batch& batch, Table table, const uint8_t* gr
     while (at + group <= len) {
         const size_t stop = std::min(at + stretch, len & ~(group - 1));
         // A little too far, which `Merge()` sees to.
-        with->farthest = hn::Set(du32, 0 - std::min<size_t>(batch.window, history + stop));
+        const auto limit = hn::Set(du32, 0 - std::min<size_t>(batch.window, history + stop));
+#if !HWY_TARGET_IS_NEON
+        with->farthest = limit;
+#endif
         HWY_UNROLL(1)
         do {
             uint32_t *slots = ring + at % (2 * ahead), *later = ring + (at + ahead) % (2 * ahead);
             Candidate* to = found + at;
             // Stores without an index have a port of their own.
             __asm__("" : "+r"(slots), "+r"(later), "+r"(to));
+#if HWY_TARGET_IS_NEON
+            const uint32_t* entries = Opaque(slots + 2 * ahead);
+            for (size_t i = 0; i < 4; i += 2) {
+                exchange(slots + i, entries + i);
+                hash(i, grams + at + ahead, later);
+            }
+            Fence(slots);
+            keep(slots, limit, to);
+#else
             HWY_UNROLL(4)
             for (size_t i = 0; i < group; i += lanes32) {
                 const uint32_t* entries = slots + 2 * ahead + i;
@@ -409,6 +515,7 @@ static HWY_NOINLINE void Hash(const Batch& batch, Table table, const uint8_t* gr
                 back = hn::Sub(old, hn::Load(du32, entries));
                 farthest = with->farthest;
             }
+#endif
             at += group;
         } while (at < stop);
 
@@ -424,10 +531,15 @@ static HWY_NOINLINE void Hash(const Batch& batch, Table table, const uint8_t* gr
         const size_t kept = 8 + (distance < stretch ? distance : 0);
         if (at + stretch + kept > end)
             continue;
+        const size_t resume = (end - kept) & ~(group - 1);
+#if HWY_TARGET_IS_NEON
+        auto here = Candidates(origin + at, 0), back = hn::Set(du32, 0 - distance);
+        carried = hn::Set(du32, candidate(origin + resume - 1, distance));
+#else
         for (size_t step = 3; step < 8; step++)
             keep(step, found + at);
         back = hn::Set(du32, 0 - distance);
-        const size_t resume = (end - kept) & ~(group - 1);
+#endif
         // What it copies gets out of reach.
         for (size_t i = at; i < resume && distance >= stretch; i += 8) {
             uint32_t halves[2];
@@ -442,11 +554,13 @@ static HWY_NOINLINE void Hash(const Batch& batch, Table table, const uint8_t* gr
         here = hn::Sub(here, hn::Set(du32, lanes32 * 0x10001));
         startAt(at);
     }
+#if !HWY_TARGET_IS_NEON
     for (size_t step = 3; step < 8; step++)
         keep(step, found + at);
+#endif
     for (; at < len; at++) {
-        const uint32_t entry = ring[2 * ahead + at % (2 * ahead)];
-        const uint32_t distance = entry - std::exchange(table.entries[ring[at % (2 * ahead)]], entry);
+        const uint32_t entry = ring[2 * ahead + placeOf(at)];
+        const uint32_t distance = entry - std::exchange(table.entries[ring[placeOf(at)]], entry);
         if (!isFirst && found[at] != 0)
             continue;
         const bool isNear = distance - 1 < std::min<size_t>(batch.window, history + at);
@@ -468,83 +582,172 @@ static HWY_NOINLINE const uint8_t* Fold(const Batch& batch, size_t gramLen, Scra
     return scratch.folded;
 }
 
-// The same for the positions that rank lowest within a radius, which are the same ones in both copies of a string.
-static HWY_NOINLINE void HashSome(const Batch& batch, Table table, Scratch& scratch)
-{
-    constexpr ptrdiff_t radius = 3;
-    const uint8_t* bytes = batch.bytes + batch.hashFrom;
-    const size_t len = batch.hashTo - batch.hashFrom;
-    // In text, words start there.
-    for (size_t at = 0; at < len + 64; at += hn::MaxLanes(d8))
-        hn::Store(hn::SaturatedAdd(hn::LoadU(d8, bytes + at - 32), hn::And(hn::LoadU(d8, bytes + at - 31), hn::Set(d8, 15))), d8, scratch.ranks + at);
-    const hn::Full128<uint16_t> eight;
-    auto first = hn::Zero(eight);
-    size_t count = scratch.samples[0] = 0;
-    scratch.groups[0] = scratch.groups[1] = { 0, origin - 1 };
-    uint64_t lowest = 0, leading = 0;
-    // Long grams are for few different bytes, which tie by chance.
-    const uint64_t ties = table.gramLen < 8 ? UINT64_MAX : 0;
-    for (size_t at = 0; at < len; at += 32) {
-        uint32_t chosen = 0;
-        for (size_t i = 0; i < 32; i += hn::MaxLanes(d8)) {
-            const uint8_t* middle = scratch.ranks + 32 + at + i;
-            auto least = hn::Load(d8, middle);
-            for (ptrdiff_t away = 1; away <= radius; away++)
-                least = hn::Min(least, hn::Min(hn::LoadU(d8, middle - away), hn::LoadU(d8, middle + away)));
-            chosen |= hn::BitsFromMask(d8, hn::Eq(least, hn::Load(d8, middle))) << i;
-        }
-        // Of those that tie, it takes a few to find a short period.
-        lowest = lowest >> 32 | uint64_t { chosen } << 32;
-        leading = leading >> 32 | (lowest & ~(lowest << 1 | lowest << 2 | lowest << 3)) >> 32 << 32;
-        chosen &= (leading | ((leading << 1 | leading << 2 | leading << 3) & ties)) >> 32;
-        chosen = __builtin_unpredictable(chosen == 0) ? 0x10001 : chosen;
-        if (HWY_UNLIKELY(len - at < 32))
-            chosen &= (1u << (len - at)) - 1;
-        scratch.groups[(origin + at) / 32] = { chosen, static_cast<uint32_t>(origin + count - 1) };
-        HWY_UNROLL(4)
-        for (size_t i = 0; i < 32; i += 8) {
-            const uint8_t bits = chosen >> i;
-            hn::StoreU(hn::Add(first, hn::PromoteTo(eight, hn::Load(hn::Full64<uint8_t>(), setBits.indices[bits]))), eight, scratch.samples + count);
-            first = hn::Add(first, hn::Set(eight, 8));
-            count += std::popcount(bits);
-        }
+// Leaves out the other lanes.
+struct Packing {
+    V16 indices;
+    size_t lowerCount, count;
+    HWY_INLINE Packing(hn::Mask<decltype(du16)> kept)
+    {
+#if HWY_TARGET == HWY_AVX2
+        const uint32_t bits = _mm256_movemask_epi8(_mm256_packs_epi16(kept.raw, _mm256_setzero_si256()));
+        const hn::Half<decltype(du16)> half;
+        indices = hn::Combine(du16, hn::Load(half, packings.indices[bits >> 16]), hn::Load(half, packings.indices[bits % 256]));
+        lowerCount = std::popcount(bits % 256);
+        count = std::popcount(bits);
+#elif HWY_TARGET_IS_NEON
+        const uint32_t both = hn::ReduceSum(du16, hn::IfThenElseZero(kept, hn::Dup128VecFromValues(du16, 0x11, 0x21, 0x41, 0x81, 0x101, 0x201, 0x401, 0x801)));
+        indices = hn::Load(du16, packings.indices[both / 16 % 256]);
+        count = both % 16;
+#else
+        const uint32_t bits = hn::BitsFromMask(du16, kept);
+        indices = hn::Load(du16, packings.indices[bits]);
+        count = std::popcount(bits);
+#endif
     }
+    // As much as a whole vector.
+    HWY_INLINE void store(V16 values, uint16_t* to) const
+    {
+        values = hn::TableLookupBytes(values, indices);
+#if HWY_TARGET == HWY_AVX2
+        const hn::Half<decltype(du16)> half;
+        hn::StoreU(hn::LowerHalf(half, values), half, to);
+        hn::StoreU(hn::UpperHalf(half, values), half, to + lowerCount);
+#else
+        hn::StoreU(values, du16, to);
+#endif
+    }
+};
 
-    // The last is repeated, and finds itself.
-    hn::StoreU(hn::Set(eight, scratch.samples[count - (count != 0)]), eight, scratch.samples + count);
-    const hn::Rebind<uint16_t, decltype(du32)> narrow;
-    const auto used = hn::Set(du32, (uint64_t { 1 } << 8 * (std::clamp(table.gramLen, 4u, 8u) - 4)) - 1);
-    const auto multiplier = hn::Set(du32, odd), mask = hn::Set(du32, table.mask), stamp = hn::Set(du32, batch.stamp + batch.hashFrom);
-    const auto history = hn::Set(du32, batch.hashFrom - batch.oldest), window = hn::Set(du32, batch.window);
-    auto carried = hn::Set(du32, noCandidate);
-    constexpr size_t group = 64;
-    struct alignas(64) {
-        uint32_t grams[2 * group], slots[group], entries[group];
-    } staged;
-    for (size_t done = 0; done < count; done += group) {
-        const uint16_t* samples = scratch.samples + done;
-        const size_t some = std::min(group, (count - done + 7) & ~7);
-        HWY_UNROLL(8)
-        for (size_t i = 0; i < some; i++)
-            memcpy(staged.grams + 2 * i, bytes + samples[i], 8);
-        Fence(&staged);
-        HWY_UNROLL(1)
-        for (size_t i = 0; i < some; i += lanes32) {
-            auto gram = used, more = used;
-            hn::LoadInterleaved2(du32, staged.grams + 2 * i, gram, more);
-            gram = hn::MulAdd(hn::And(more, used), multiplier, hn::ShiftLeftSame(gram, table.gramLen < 4 ? 8 : 0));
-            hn::Store(hn::And(hn::ReverseLaneBytes(hn::Mul(gram, multiplier)), mask), du32, staged.slots + i);
-            hn::Store(hn::Add(hn::Add(stamp, hn::PromoteTo(du32, hn::Load(narrow, samples + i))), hn::And(gram, hn::Set(du32, tagMask))), du32, staged.entries + i);
+// The last lane of `before`, then the first of `values`.
+static HWY_INLINE V16 Previous(V16 before, V16 values)
+{
+#if HWY_TARGET == HWY_AVX2
+    before = hn::ConcatLowerUpper(du16, values, before);
+#endif
+    return hn::CombineShiftRightLanes<7>(du16, values, before);
+}
+
+// The same for the lowest of each few bytes, which is often the same one in both copies of a string.
+template<size_t few> static HWY_NOINLINE void HashSome(const Batch& batch, Table table, Scratch& scratch)
+{
+    constexpr size_t group = HWY_TARGET_IS_NEON ? 16 : lanes32, ahead = 32;
+    const uint8_t* bytes = batch.bytes + batch.hashFrom;
+    const auto all = [](uint32_t value) BUN_INLINED { return hn::Set(du32, value); };
+    const auto four = [](uint32_t a, uint32_t b, uint32_t c, uint32_t d) BUN_INLINED { return hn::BitCast(d8, hn::Dup128VecFromValues(du32, a, b, c, d)); };
+    constexpr uint32_t next = few * 0x01010101;
+    const auto steps = four(0, next, 2 * next, 3 * next);
+    const uint32_t first = table.gramLen < 4 ? 0x02010080 : 0x03020100, rest = moreBytes[std::min(table.gramLen, 8u)];
+    const auto multiplier = all(odd), mask = all(table.mask);
+    auto stamps = hn::MulAdd(hn::Iota(du32, 0), all(few), all(batch.stamp + batch.hashFrom)), step = all(few * lanes32);
+    // What was in the table takes the place of the slot.
+    uint32_t *slots = scratch.found.words[0], *entries = scratch.found.words[1], *end = slots + (batch.hashTo - batch.hashFrom) / few;
+    const auto put = [&](size_t at, auto gram, auto more, V32 index) BUN_INLINED {
+        const auto both = hn::MulAdd(hn::BitCast(du32, more), multiplier, hn::BitCast(du32, gram));
+        hn::Store(hn::And(hn::ReverseLaneBytes(hn::Mul(both, multiplier)), mask), du32, slots + at);
+        hn::Store(hn::Add(hn::Add(hn::And(both, all(tagMask)), index), stamps), du32, entries + at);
+        stamps = hn::Add(stamps, step);
+        BUN_KEEP(stamps);
+    };
+    // Zeros, which may be in the same place each time, come last. Of equals, it is the last.
+    const auto order = hn::Xor(hn::And(hn::Iota(d8, 0), hn::Set(d8, few - 1)), hn::Set(d8, 0xff));
+    const auto rank = [&](auto loaded) BUN_INLINED { return hn::Add(hn::And(loaded, hn::Set(d8, 0xfc)), order); };
+    const auto hash = [&](size_t at, auto meanwhile) BUN_INLINED {
+#if HWY_TARGET_IS_NEON
+        const auto ofPairs = [&](size_t at) BUN_INLINED { return vpminq_u8(rank(hn::LoadU(d8, bytes + at)).raw, rank(hn::LoadU(d8, bytes + at + 16)).raw); };
+        const auto indices = hn::AndNot(decltype(steps) { few == 2 ? ofPairs(0) : vpminq_u8(ofPairs(0), ofPairs(32)) }, hn::Set(d8, few - 1));
+        HWY_UNROLL(4)
+        for (size_t i = 0; i < group; i += lanes32) {
+            meanwhile(i);
+            const auto index = hn::TableLookupBytes(indices, hn::Add(hn::ShiftRight<2>(hn::Iota(d8, 0)), hn::Set(d8, i)));
+            const auto both = vld1q_u8_x2(bytes + few * i);
+            const auto pick = [&](uint32_t which) BUN_INLINED {
+                const auto picked = hn::Add(index, hn::Add(steps, hn::BitCast(d8, all(which)))).raw;
+                return decltype(steps) { few == 2 ? vqtbl1q_u8(vld1q_u8(bytes + few * i), picked) : vqtbl2q_u8(both, picked) };
+            };
+            put(at + i, pick(first), pick(rest), hn::ShiftRight<24>(hn::BitCast(du32, index)));
         }
-        HWY_UNROLL(1)
-        for (size_t i = 0; i < some; i += lanes32) {
-            const auto back = hn::Sub(Exchange(table.entries, staged.slots + i, staged.entries + i, carried, [](size_t) {}), hn::Load(du32, staged.entries + i));
-            const auto at = hn::PromoteTo(du32, hn::Load(narrow, samples + i));
-            const auto here = hn::Add(hn::Or(at, hn::ShiftLeft<16>(at)), hn::Set(du32, candidate(origin, 0)));
-            const auto isNear = hn::Lt(hn::Not(back), hn::Min(window, hn::Add(history, at)));
-            hn::Store(LargestSoFar(hn::IfThenElseZero(isNear, hn::Add(here, back)), carried), du32, scratch.candidates + origin + done + i);
+#else
+        meanwhile(0);
+        if (few == 2) {
+            const auto loaded = hn::OddEvenBlocks(hn::LoadU(d8, bytes - 8), hn::LoadU(d8, bytes));
+            const auto ranks = rank(loaded), later = hn::TableLookupBytes(ranks, hn::Add(steps, hn::Set(d8, 1)));
+            const auto isLater = hn::VecFromMask(d8, hn::Le(later, hn::TableLookupBytes(ranks, steps)));
+            const auto pick = [&](uint32_t which) BUN_INLINED { return hn::TableLookupBytesOr0(loaded, hn::Sub(hn::Add(steps, hn::BitCast(d8, all(which))), isLater)); };
+            put(at, pick(first), pick(rest), hn::ShiftRight<31>(hn::BitCast(du32, isLater)));
+        } else {
+            auto least = hn::BitCast(du32, rank(hn::LoadU(d8, bytes)));
+            least = hn::BitCast(du32, hn::Min(hn::BitCast(d8, least), hn::BitCast(d8, hn::ShiftRight<16>(least))));
+            least = hn::BitCast(du32, hn::Min(hn::BitCast(d8, least), hn::BitCast(d8, hn::ShiftRight<8>(least))));
+            const auto index = hn::AndNot(least, all(3));
+            const auto pick = [&](size_t lane) BUN_INLINED {
+                const auto twice = hn::TableLookupBytes(hn::BitCast(d8, index), four(lane * next, lane * next + next, lane * next, lane * next + next));
+                return hn::BitCast(du64, hn::TableLookupBytesOr0(hn::LoadU(d8, bytes + 4 * lane), hn::Add(twice, four(first, first + next, rest, rest + next))));
+            };
+            put(at, hn::InterleaveLower(du64, pick(0), pick(2)), hn::InterleaveUpper(du64, pick(0), pick(2)), index);
         }
+#endif
+        bytes += few * group;
+    };
+    HWY_UNROLL(1)
+    for (size_t at = 0; at < ahead; at += group)
+        hash(at, [](size_t) {});
+    HWY_UNROLL(1)
+    for (; slots + group <= end; slots += group, entries += group) {
+        __asm__ volatile("" : "+r"(slots), "+r"(entries) : : "memory");
+        hash(ahead, [&](size_t i) BUN_INLINED {
+#if HWY_TARGET_IS_NEON
+            for (size_t pair = i; pair < i + lanes32; pair += 2) {
+                const uint32_t a = slots[pair], b = slots[pair + 1], c = entries[pair], d = entries[pair + 1];
+                const uint32_t one = std::exchange(table.entries[a], c), other = std::exchange(table.entries[b], d);
+                slots[pair] = one;
+                slots[pair + 1] = other;
+            }
+#else
+            hn::Store(Exchange(table.entries, slots, entries, mask, [](size_t) {}), du32, slots);
+#endif
+        });
     }
+    for (; slots != end; slots++)
+        *slots = std::exchange(table.entries[*slots], *entries++);
+    memcpy(slots, entries, 128);
+}
+
+// Of two, keeps the one from further back, unless the one before goes on. Returns how many candidates there are.
+static HWY_NOINLINE size_t Thin(const Batch& batch, size_t few, Scratch& scratch)
+{
+    size_t count = 0;
+    auto before = hn::Zero(du16), pairs = hn::MulAdd(hn::Iota(du16, 0), hn::Set(du16, 2 * few), hn::Set(du16, origin));
+    const auto history = hn::Set(du16, std::min(batch.hashFrom - batch.oldest, maxDistance) - origin), window = hn::Set(du16, batch.window);
+    const auto stamp = hn::Set(d8, batch.stamp + batch.hashFrom);
+    const uint32_t* old = scratch.found.words[0];
+    for (const uint32_t* end = old + ((batch.hashTo - batch.hashFrom) >> few / 2); old < end; old += 2 * lanes16) {
+        const auto entries = [&](size_t i) BUN_INLINED { return hn::Load(du32, old + 2 * maxFound + i * lanes32); };
+        const auto back = [&](size_t i) BUN_INLINED { return hn::BitCast(d32, hn::Sub(entries(i), hn::Load(du32, old + i * lanes32))); };
+        const auto low = hn::ReorderDemote2To(du16, back(0), back(1)), high = hn::ReorderDemote2To(du16, back(2), back(3));
+#if HWY_TARGET == HWY_AVX2
+        // After narrowing twice within blocks.
+        const auto ordered = [](auto lanes) BUN_INLINED { return decltype(lanes) { _mm256_permutevar8x32_epi32(lanes.raw, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7)) }; };
+        const auto halves = [&](auto half) BUN_INLINED { return ordered(hn::ReorderDemote2To(du16, hn::BitCast(d32, half(hn::BitCast(du32, low))), hn::BitCast(d32, half(hn::BitCast(du32, high))))); };
+        const auto even = halves([](V32 both) BUN_INLINED { return hn::And(both, hn::Set(du32, 0xffff)); }), odd = halves([](V32 both) BUN_INLINED { return hn::ShiftRight<16>(both); });
+        const auto narrow = [&](size_t i) BUN_INLINED { return hn::ReorderDemote2To(d16, hn::BitCast(d32, hn::And(entries(i), hn::Set(du32, 7))), hn::BitCast(d32, hn::And(entries(i + 1), hn::Set(du32, 7)))); };
+        const auto stamped = ordered(hn::ReorderDemote2To(d8, narrow(0), narrow(2)));
+#else
+        const auto even = hn::ConcatEven(du16, high, low), odd = hn::ConcatOdd(du16, high, low);
+        const auto stamped = hn::OrderedTruncate2To(d8, hn::OrderedTruncate2To(du16, entries(0), entries(1)), hn::OrderedTruncate2To(du16, entries(2), entries(3)));
+#endif
+        const auto limit = hn::Min(window, hn::Add(history, pairs)), zero = hn::Zero(du16);
+        const auto one = hn::IfThenElseZero(hn::Le(even, limit), even), other = hn::IfThenElseZero(hn::Le(odd, limit), odd), distances = hn::Max(one, other);
+        const auto indices = hn::BitCast(du16, hn::Sub(stamped, stamp));
+        const auto positions = hn::OrAnd(pairs, hn::IfThenElse(hn::Eq(distances, one), indices, hn::ShiftRight<8>(indices)), hn::Set(du16, 2 * few - 1));
+        const auto goesOn = hn::IfThenZeroElse(hn::Eq(other, zero), distances);
+        const Packing packing(hn::Ne(distances, hn::IfThenZeroElse(hn::Eq(one, zero), Previous(before, goesOn))));
+        packing.store(positions, scratch.found.positions + count);
+        packing.store(hn::Xor(hn::Sub(positions, distances), hn::Set(du16, maxDistance)), scratch.found.earlier + count);
+        count += packing.count;
+        before = goesOn;
+        pairs = hn::Add(pairs, hn::Set(du16, 2 * few * lanes16));
+    }
+    return count;
 }
 
 static HWY_NOINLINE void FindRuns(const Batch& batch, Candidate* HWY_RESTRICT found)
@@ -588,7 +791,16 @@ struct Comparison {
 #endif
     }
     HWY_INLINE uint32_t differingBack() const { return static_cast<uint32_t>(differing); }
+#if HWY_TARGET_IS_NEON
+    HWY_INLINE uint32_t equalAhead() const
+    {
+        uint64_t reversed = __builtin_bitreverse64(differing);
+        __asm__("" : "+r"(reversed));
+        return std::countl_zero(static_cast<uint32_t>(reversed));
+    }
+#else
     HWY_INLINE uint32_t equalAhead() const { return __builtin_ctzll(differing >> 32 | uint64_t { 1 } << 32); }
+#endif
 #endif
 };
 
@@ -618,7 +830,6 @@ struct Segments {
 };
 
 // From the end, in several parts at once: takes the candidate in front of the match that starts first so far.
-template<bool areAllHashed>
 static HWY_NOINLINE void Walk(const Reach& reach, size_t hashed, bool isShort, Scratch& scratch, Segments& segments)
 {
     constexpr size_t stepsBetweenChecks = 4;
@@ -633,19 +844,26 @@ static HWY_NOINLINE void Walk(const Reach& reach, size_t hashed, bool isShort, S
         segments.left -= std::min(segments.left, len);
         segments.lowest[cursor] = reach.from + segments.left;
     };
+    const uint8_t* far = Opaque(bytes - maxDistance);
+    Step* to[cursors];
+    const auto advance = [&](size_t c) BUN_INLINED {
+        const Candidate found = candidates[at[c]];
+        Comparison comparison;
+        comparison.start(bytes + (found >> 16), far + found % 0x10000);
+        const uint32_t differing = comparison.differingBack();
+        at[c] = HWY_UNLIKELY(differing == 0) ? BeforeLongMatch(reach, found) : (found >> 16) - 1 - LeadingZeros(differing);
+#if HWY_TARGET_IS_NEON
+        const uint32_t halves[2] = { found, static_cast<uint32_t>(at[c]) | comparison.equalAhead() << 16 };
+        __asm__("" : "+r"(to[c]));
+        memcpy(to[c]++, halves, 8);
+#else
+        *to[c]++ = { found, static_cast<uint16_t>(at[c]), static_cast<uint16_t>(comparison.equalAhead()) };
+#endif
+    };
     const size_t len = hashed - reach.from;
-    if (areAllHashed && isShort) {
+    if (isShort) {
         constexpr size_t few = 2;
-        Step* to[few];
         const auto isBusy = [&](size_t c) BUN_INLINED { return (at[c] >= segments.lowest[c]) & (candidates[at[c]] != noCandidate) & (to[c] != step + (2 * c + 2) * stepStride); };
-        const auto advance = [&](size_t c) BUN_INLINED {
-            const Candidate found = candidates[at[c]];
-            Comparison comparison;
-            comparison.start(bytes + (found >> 16), bytes + found % 0x10000 - maxDistance);
-            const uint32_t differing = comparison.differingBack();
-            at[c] = HWY_UNLIKELY(differing == 0) ? BeforeLongMatch(reach, found) : (found >> 16) - 1 - LeadingZeros(differing);
-            *to[c]++ = { found, static_cast<uint16_t>(at[c]), static_cast<uint16_t>(comparison.equalAhead()) };
-        };
         segments.count = 0;
         segments.left = len;
         HWY_UNROLL(8)
@@ -675,15 +893,19 @@ static HWY_NOINLINE void Walk(const Reach& reach, size_t hashed, bool isShort, S
     segments.count = 0;
     segments.left = len;
     HWY_UNROLL(8)
-    for (size_t c = 0; c < cursors; c++)
+    for (size_t c = 0; c < cursors; c++) {
         take(c, len * 3 / (4 * cursors) + 1);
+        to[c] = step + c * stepStride;
+    }
     do {
         HWY_UNROLL(1)
         for (size_t i = 0; i < stepsBetweenChecks; i++, step++) {
-            // Stage by stage, or the scheduler of the CPU fills up with what has to wait.
+#if HWY_TARGET_IS_NEON
             HWY_UNROLL(8)
-            for (size_t c = 0; c < cursors && !areAllHashed; c++)
-                at[c] = scratch.groups[at[c] / 32].lastBefore + std::popcount(scratch.groups[at[c] / 32].areHashed << ~at[c] % 32);
+            for (size_t c = 0; c < cursors; c++)
+                advance(c);
+#else
+            // Stage by stage, or the scheduler of the CPU fills up with what has to wait.
             HWY_UNROLL(8)
             for (size_t c = 0; c < cursors; c++)
                 at[c] = step[c * stepStride].candidate = candidates[at[c]];
@@ -693,7 +915,7 @@ static HWY_NOINLINE void Walk(const Reach& reach, size_t hashed, bool isShort, S
             for (size_t c = 0; c < cursors; c++) {
                 const size_t earlier = at[c] % 0x10000;
                 at[c] >>= 16;
-                comparisons[c].start(bytes + at[c], bytes + earlier - maxDistance);
+                comparisons[c].start(bytes + at[c], far + earlier);
                 __asm__ volatile("");
             }
             HWY_UNROLL(8)
@@ -706,6 +928,7 @@ static HWY_NOINLINE void Walk(const Reach& reach, size_t hashed, bool isShort, S
                     at[c] -= 1 + LeadingZeros(differing);
                 step[c * stepStride].beforeStart = at[c];
             }
+#endif
         }
         const bool isFull = step == scratch.steps + maxSteps;
         HWY_UNROLL(8)
@@ -970,7 +1193,7 @@ static HWY_NOINLINE bool Extend(const Batch& batch, const Reach& reach, size_t m
 }
 
 // Hashes only what is between matches, and takes what it finds. Returns the first.
-template<bool isLong> static HWY_NOINLINE size_t TakeFirst(const Batch& batch, Reach reach, size_t hashed, size_t end, Scratch& scratch)
+template<bool isLong> static HWY_NOINLINE size_t TakeFirst(const Batch& batch, const Reach& __restrict reach, size_t hashed, size_t end, Scratch& scratch)
 {
     const Table table = batch.tables[0];
     const uint32_t used = isLong ? (uint64_t { 1 } << 8 * (std::min(table.gramLen, 8u) - 4)) - 1 : 0, stamp = batch.stamp + batch.hashFrom - origin;
@@ -1006,6 +1229,125 @@ template<bool isLong> static HWY_NOINLINE size_t TakeFirst(const Batch& batch, R
     }
     scratch.next[count] = 0;
     return count != 0;
+}
+
+// Finds out where the matches start and end.
+static HWY_NOINLINE void Measure(const Reach& reach, size_t count, size_t end, Scratch& scratch)
+{
+    auto& found = scratch.found;
+    const uint8_t* bytes = reach.bytes;
+    std::fill_n(found.positions + count, 16, origin);
+    std::fill_n(found.earlier + count, 16, origin + maxDistance);
+#if !HWY_TARGET_IS_NEON
+    std::fill_n(found.words[0] + count, lanes16, 0);
+    std::fill_n(found.words[1] + count, lanes16, 0);
+    HWY_UNROLL(4)
+    for (size_t i = 0; i < count; i++) {
+        const uint8_t *a = bytes + found.positions[i], *b = bytes + found.earlier[i] - maxDistance;
+        found.words[0][i] = ~Differing(a - 32, b - 32);
+        found.words[1][i] = ~Differing(a, b);
+    }
+#endif
+    const auto oldest = hn::Set(du16, origin + maxDistance - std::min<size_t>(reach.history, maxDistance)), from = hn::Set(du16, reach.from), last = hn::Set(du16, end);
+    auto indices = hn::Iota(du16, 0);
+    size_t unfinished = 0;
+    for (size_t i = 0; i < count; i += lanes16) {
+#if HWY_TARGET_IS_NEON
+        const auto up = hn::Iota(d8, 0), down = hn::Reverse(d8, up), more = hn::Set(d8, 16);
+        uint32_t pairs[2][4];
+        memcpy(pairs[0], found.positions + i, 16);
+        memcpy(pairs[1], found.earlier + i, 16);
+        const auto compare = [&](size_t lane) BUN_INLINED {
+            const auto half = [&](uint32_t pair) { return lane % 2 ? pair >> 16 : pair % 0x10000; };
+            const auto a = vld1q_u8_x4(bytes - 32 + half(pairs[0][lane / 2])), b = vld1q_u8_x4(bytes - 32 - maxDistance + half(pairs[1][lane / 2]));
+            const auto firstDiffering = [&](size_t near, size_t far, auto order) BUN_INLINED { return vbslq_u8(vceqq_u8(a.val[near], b.val[near]), vorrq_u8(vceqq_u8(a.val[far], b.val[far]), hn::Add(order, more).raw), order.raw); };
+            auto both = vpminq_u8(firstDiffering(1, 0, down), firstDiffering(2, 3, up));
+            __asm__ volatile("" : "+w"(both) : : "memory");
+            return both;
+        };
+        const auto four = [&](size_t lane) BUN_INLINED { return vpminq_u8(vpminq_u8(compare(lane), compare(lane + 1)), vpminq_u8(compare(lane + 2), compare(lane + 3))); };
+        const auto both = hn::BitCast(du16, hn::Min(decltype(up) { vpminq_u8(four(0), four(4)) }, hn::Set(d8, 32)));
+        const auto back = hn::And(both, hn::Set(du16, 255)), ahead = hn::ShiftRight<8>(both);
+#else
+        const auto narrow = [&](const uint32_t* equal, auto zeros) BUN_INLINED { return hn::OrderedDemote2To(du16, hn::BitCast(d32, zeros(hn::Not(hn::Load(du32, equal + i)))), hn::BitCast(d32, zeros(hn::Not(hn::Load(du32, equal + i + lanes32))))); };
+        const auto back = narrow(found.words[0], [](V32 bits) BUN_INLINED { return hn::LeadingZeroCount(bits); });
+        const auto ahead = narrow(found.words[1], [](V32 bits) BUN_INLINED { return hn::TrailingZeroCount(bits); });
+#endif
+        const auto positions = hn::Load(du16, found.positions + i);
+        hn::Store(hn::Max(hn::Sub(positions, hn::Min(back, hn::Sub(hn::Load(du16, found.earlier + i), oldest))), from), du16, found.starts + i);
+        hn::Store(hn::Min(hn::Add(positions, ahead), last), du16, found.ends + i);
+        const Packing packing(hn::And(hn::Eq(ahead, hn::Set(du16, 32)), hn::RebindMask(du16, hn::Lt(hn::BitCast(d16, indices), hn::Set(d16, count)))));
+        packing.store(indices, scratch.unfinished + unfinished);
+        unfinished += packing.count;
+        indices = hn::Add(indices, hn::Set(du16, lanes16));
+    }
+    // If most go on, they are copies of the same.
+    for (size_t equalSoFar = 32; equalSoFar <= 64 && 2 * unfinished < count; equalSoFar += 32) {
+        size_t kept = 0;
+        for (size_t i = 0; i < unfinished; i++) {
+            const size_t match = scratch.unfinished[i], at = found.positions[match] + equalSoFar;
+            const size_t equal = std::countr_zero(Differing(bytes + at, bytes + found.earlier[match] + equalSoFar - maxDistance));
+            found.ends[match] = std::min(at + equal, end);
+            scratch.unfinished[kept] = match;
+            kept += equal / 32;
+        }
+        unfinished = kept;
+    }
+    for (size_t i = 0, covered = 0; i < unfinished; i++) {
+        const size_t match = scratch.unfinished[i], at = found.ends[match];
+        if (at + maxMatch > covered)
+            covered = std::max<size_t>(covered, found.ends[match] = std::min(end, EndOfMatch(bytes, at, end, found.positions[match] + maxDistance - found.earlier[match])));
+    }
+}
+
+// Leaves the matches for which those around them do not make up, and their distances less one in place of the positions. Returns how many they are.
+static HWY_NOINLINE size_t TakeUseful(size_t count, size_t minLen, Scratch& scratch)
+{
+    constexpr size_t group = 16, lag = 2 * group;
+    auto& found = scratch.found;
+    for (size_t i = count; i < count + 2 * lag + group; i += lanes16) {
+        hn::StoreU(hn::Zero(du16), du16, found.starts + i);
+        hn::StoreU(hn::Zero(du16), du16, found.ends + i);
+    }
+    // It is taken if less than that is covered.
+    uint16_t *latest = found.places, *covered = found.literalEnds;
+    const auto prepare = [&](size_t i) BUN_INLINED {
+        const auto ends = hn::Load(du16, found.ends + i);
+        auto limit = ends;
+        for (size_t later = 1; later <= 2; later++)
+            limit = hn::Min(limit, hn::Or(hn::LoadU(du16, found.starts + i + later), hn::BitCast(du16, hn::VecFromMask(d16, hn::Gt(hn::BitCast(d16, ends), hn::BitCast(d16, hn::LoadU(du16, found.ends + i + later)))))));
+        const auto last = hn::Sub(hn::BitCast(d16, limit), hn::Set(d16, minLen - 1));
+        hn::Store(hn::BitCast(du16, hn::IfThenElseZero(hn::Gt(last, hn::BitCast(d16, hn::Load(du16, found.starts + i))), last)), du16, latest + i);
+    };
+    for (size_t i = 0; i < lag; i += lanes16)
+        prepare(i);
+    size_t taken = 0;
+    uint32_t at = 0;
+    HWY_UNROLL(1)
+    for (size_t first = 0; first < count + lag; first += group) {
+        for (size_t i = 0; i < group; i += lanes16)
+            prepare(first + lag + i);
+        Fence(&found);
+        const uint16_t *ends = Opaque(found.ends + first), *limits = Opaque(latest + first);
+        uint16_t* to = Opaque(covered + first);
+        HWY_UNROLL(16)
+        for (size_t i = 0; i < group; i++) {
+            to[i] = at;
+            uint32_t end = ends[i];
+            __asm__("" : "+r"(end));
+            at = __builtin_unpredictable(at < limits[i]) ? end : at;
+        }
+        if (first < lag)
+            continue;
+        for (size_t i = first - lag; i < first - lag + group; i += lanes16) {
+            const Packing packing(hn::RebindMask(du16, hn::Lt(hn::BitCast(d16, hn::Load(du16, covered + i)), hn::BitCast(d16, hn::Load(du16, latest + i)))));
+            packing.store(hn::Load(du16, found.starts + i), found.starts + taken);
+            packing.store(hn::Load(du16, found.ends + i), found.ends + taken);
+            packing.store(hn::Add(hn::Load(du16, found.positions + i), hn::Xor(hn::Load(du16, found.earlier + i), hn::Set(du16, maxDistance - 1))), found.positions + taken);
+            taken += packing.count;
+        }
+    }
+    return taken;
 }
 
 // Two to a token. Writes up to 8 tokens too many.
@@ -1085,6 +1427,109 @@ static HWY_NOINLINE void PutTokens(const Reach& reach, size_t match, size_t to, 
     parsed.position += std::max(at, to) - reach.from;
 }
 
+// The same for what `TakeUseful()` has left.
+static HWY_NOINLINE void PutTaken(const Reach& reach, size_t count, size_t to, size_t end, bool endsInput, Scratch& scratch, uint32_t* tokens, Parsed& parsed)
+{
+    auto& found = scratch.found;
+    const uint16_t *covered = found.beforeEnds + 31, *literalStarts = found.beforePlaces + 31;
+    found.beforeEnds[31] = reach.from;
+    found.beforePlaces[31] = 0;
+    size_t at = std::max<size_t>(covered[count], reach.from);
+    if (at == end && !endsInput && count != 0) {
+        const size_t len = at - std::max<size_t>({ found.starts[count - 1], covered[count - 1], reach.from });
+        if (len >= maxMatch && len <= at) {
+            parsed.runDistance = found.positions[count - 1] + 1;
+            found.ends[count - 1] = at -= len % maxMatch;
+        }
+    }
+    // In halves of tokens. It takes no more, but this way nothing depends on that.
+    const size_t room = at - reach.from;
+    const auto within = [&](V16 places) BUN_INLINED { return hn::Min(places, hn::Set(du16, room)); };
+    hn::StoreU(hn::Zero(du16), du16, found.positions + count);
+    hn::StoreU(hn::Set(du16, at), du16, found.starts + count);
+    hn::StoreU(hn::Set(du16, at), du16, found.ends + count);
+    auto indices = hn::Iota(du16, 0), carried = hn::Zero(du16);
+    size_t unfinished = 0;
+    for (size_t i = 0; i < count; i += lanes16) {
+        const auto before = hn::LoadU(du16, covered + i), starts = hn::Max(hn::Load(du16, found.starts + i), before);
+        const auto literals = hn::Sub(starts, before), lens = hn::Add(hn::Sub(hn::Load(du16, found.ends + i), starts), hn::Set(du16, 253));
+        const auto lessOne = hn::Load(du16, found.positions + i), twice = hn::Add(lessOne, lessOne);
+        const auto scaled = hn::Or(twice, hn::SaturatedSub(hn::Set(du16, 3), hn::Or(lessOne, twice)));
+        const auto token = [&](auto scaled, V32 lens) BUN_INLINED { return hn::Add(hn::ShiftLeft<1>(hn::BitCast(du32, hn::ConvertTo(df, scaled))), lens); };
+        hn::Store(token(hn::PromoteLowerTo(d32, scaled), hn::PromoteLowerTo(du32, lens)), du32, found.words[0] + i);
+        hn::Store(token(hn::PromoteUpperTo(d32, scaled), hn::PromoteUpperTo(du32, lens)), du32, found.words[0] + i + lanes32);
+        // A division by 258.
+        const auto pieces = hn::BitCast(du16, hn::ShiftRight<7>(hn::MulHigh(hn::BitCast(d16, hn::Add(lens, hn::Set(du16, 4))), hn::Set(d16, 32514))));
+        const auto needed = hn::ShiftLeft<1>(hn::Add(hn::AverageRound(literals, hn::Zero(du16)), pieces));
+        auto sums = hn::Add(needed, hn::ShiftLeftLanes<1>(du16, needed));
+        sums = hn::Add(sums, hn::ShiftLeftLanes<2>(du16, sums));
+        sums = hn::Add(sums, hn::ShiftLeftLanes<4>(du16, sums));
+#if HWY_TARGET == HWY_AVX2
+        sums = hn::Add(sums, hn::ConcatLowerLower(du16, hn::Broadcast<7>(sums), hn::Zero(du16)));
+#endif
+        const auto places = hn::Add(sums, carried);
+        carried = hn::Add(carried, hn::BroadcastLane<lanes16 - 1>(sums));
+        hn::Store(hn::Max(within(places), hn::Set(du16, 2)), du16, found.places + i);
+        hn::Store(within(hn::Add(hn::Sub(places, needed), literals)), du16, found.literalEnds + i);
+        const Packing packing(hn::RebindMask(du16, hn::Or(hn::Gt(hn::BitCast(d16, literals), hn::Set(d16, 16)), hn::Gt(hn::BitCast(d16, pieces), hn::Set(d16, 1)))));
+        packing.store(indices, scratch.unfinished + unfinished);
+        unfinished += packing.count;
+        indices = hn::Add(indices, hn::Set(du16, lanes16));
+    }
+    const uint8_t* bytes = reach.bytes;
+    uint8_t* out = reinterpret_cast<uint8_t*>(tokens);
+#if HWY_TARGET_IS_NEON
+    auto factors = hn::BitCast(d8, hn::Set(du16, 0x8001));
+    BUN_KEEP(factors);
+#endif
+    const auto put = [&](const uint8_t* from, size_t place) BUN_INLINED {
+#if HWY_TARGET_IS_NEON
+        const auto literals = vld1q_u8(from), shifts = factors.raw;
+        hn::StoreU(hn::BitCast(d8, V16 { vmull_u8(vget_low_u8(literals), vget_low_u8(shifts)) }), d8, out + 2 * place);
+        hn::StoreU(hn::BitCast(d8, V16 { vmull_high_u8(literals, shifts) }), d8, out + 2 * place + 16);
+#else
+        for (size_t i = 0; i < 16; i += lanes16) {
+            const auto pairs = hn::PromoteTo(du16, hn::LoadU(hn::Rebind<uint8_t, decltype(du16)>(), from + i));
+            hn::StoreU(hn::BitCast(d8, hn::OddEven(hn::ShiftLeft<7>(pairs), pairs)), d8, out + 2 * (place + i));
+        }
+#endif
+    };
+    constexpr uint16_t none = 511 << 7;
+    for (uint8_t *some = out, *stop = out + 2 * literalStarts[count]; some < stop; some += 64) {
+        memset(some, 0, 64);
+        Fence(some);
+    }
+    size_t place = 0;
+    HWY_UNROLL(2)
+    for (size_t i = 0; i < count; i++) {
+        put(bytes + covered[i], place);
+        memcpy(out + 2 * found.literalEnds[i], &none, 2);
+        place = found.places[i];
+        memcpy(out + 2 * place - 4, found.words[0] + i, 4);
+    }
+    for (size_t i = 0; i < unfinished; i++) {
+        const size_t match = scratch.unfinished[i], from = literalStarts[match];
+        const size_t stop = std::min<size_t>(found.literalEnds[match], from + end - covered[match]);
+        const uint8_t* literals = bytes + covered[match] - from;
+        size_t next = (stop + 1) & ~1;
+        for (size_t more = from + 16; more + 16 < next; more += 16)
+            put(literals + more, more);
+        if (HWY_LIKELY(from + 16 < next))
+            put(literals + next - 16, next - 16);
+        memcpy(out + 2 * stop, &none, 2);
+        size_t len = found.ends[match] - (literals + stop - bytes);
+        const uint32_t distance = found.words[0][match] - len;
+        for (; next < found.places[match]; next += 2) {
+            const size_t piece = len <= maxMatch ? len : len < maxMatch + 3 ? maxMatch - 3
+                                                                            : maxMatch;
+            tokens[next / 2] = distance + piece;
+            len -= piece;
+        }
+    }
+    parsed.tokens = at < to ? PutLiterals(bytes + at, to - at, tokens + place / 2) - tokens : place / 2;
+    parsed.position += std::max(at, to) - reach.from;
+}
+
 size_t EndOfRun(const uint8_t* bytes, size_t at, size_t end, size_t distance) { return std::min(end, EndOfMatch(bytes, at, end, distance)); }
 
 void Count(const uint32_t* tokens, size_t count, uint16_t* HWY_RESTRICT frequencies)
@@ -1154,9 +1599,15 @@ static HWY_NOINLINE void Sift(size_t from, size_t to, const Candidate* found, co
         for (const size_t stop = at + atOnce; at != stop; at += lanes32) {
             const auto here = hn::LoadU(du32, found + at), before = hn::Add(hn::LoadU(du32, found + at - 1), hn::Set(du32, 0x10001));
             const auto areKnown = hn::Or(hn::Or(hn::Eq(here, hn::Zero(du32)), hn::Eq(here, before)), hn::Eq(here, hn::LoadU(du32, longer + at)));
+#if HWY_TARGET_IS_NEON
+            const Packing packing(hn::MaskFromVec(hn::BitCast(du16, hn::VecFromMask(du32, hn::Not(areKnown)))));
+            packing.store(hn::BitCast(du16, here), reinterpret_cast<uint16_t*>(news + count));
+            count += packing.count / 2;
+#else
             const size_t bits = hn::BitsFromMask(du32, areKnown) ^ ((1 << lanes32) - 1);
             hn::StoreU(hn::TableLookupLanes(here, hn::IndicesFromVec(du32, hn::PromoteTo(du32, hn::Load(hn::Rebind<uint8_t, decltype(du32)>(), setBits.indices[bits])))), du32, news + count);
             count += std::popcount(bits);
+#endif
         }
     }
 }
@@ -1183,10 +1634,11 @@ static HWY_NOINLINE void Note(const Reach& reach, size_t from, size_t end, size_
             hn::StoreU(hn::LoadU(du32, ladder.news[table] + i), du32, news.found + count + i - first[0]);
         count += first[1] - first[0];
     }
+    const uint8_t* far = Opaque(reach.bytes - maxDistance);
     HWY_UNROLL(2)
     for (size_t i = 0; i < count; i++) {
         Comparison comparison;
-        comparison.start(reach.bytes + (news.found[i] >> 16), reach.bytes + news.found[i] % 0x10000 - maxDistance);
+        comparison.start(reach.bytes + (news.found[i] >> 16), far + news.found[i] % 0x10000);
         news.starts[i] = LeadingZeros(comparison.differingBack() | 1);
         news.equal[i] = comparison.equalAhead();
     }
@@ -1335,7 +1787,11 @@ static HWY_NOINLINE void FindPath(const uint8_t* bytes, size_t from, size_t to, 
     const auto prepare = [&](size_t at) BUN_INLINED {
         for (size_t i = 0; i < group; i += lanes16 / 8) {
             const auto symbols = hn::LoadU(d8, ladder.symbols[at - group + i]);
-            const auto some = hn::Or(hn::TableLookupBytesOr0(nearDistances, hn::Add(symbols, hn::Set(d8, HWY_ARCH_X86 ? 0x70 : 0))), hn::TableLookupBytesOr0(farDistances, hn::Sub(symbols, hn::Set(d8, 16))));
+#if HWY_TARGET_IS_NEON
+            const auto some = decltype(symbols) { vqtbl2q_u8({ nearDistances.raw, farDistances.raw }, symbols.raw) };
+#else
+            const auto some = hn::Or(hn::TableLookupBytesOr0(nearDistances, hn::Add(symbols, hn::Set(d8, 0x70))), hn::TableLookupBytesOr0(farDistances, hn::Sub(symbols, hn::Set(d8, 16))));
+#endif
             const auto none = hn::VecFromMask(d8, hn::Eq(symbols, hn::Set(d8, noSymbol)));
             hn::Store(hn::Add(lowLengths, hn::ShiftLeft<shift>(hn::BitCast(du16, hn::InterleaveLower(d8, some, none)))), du16, matches[at / group % 2][0][i]);
             hn::Store(hn::Add(highLengths, hn::ShiftLeft<shift>(hn::BitCast(du16, hn::InterleaveUpper(d8, some, none)))), du16, matches[at / group % 2][1][i]);
@@ -1503,12 +1959,10 @@ static HWY_NOINLINE void ParseThoroughly(const Batch& batch, const Reach& reach,
 
 void Parse(const Batch& batch, Scratch& scratch, uint32_t* tokens, Parsed& parsed)
 {
-    if (batch.finder != Gaps)
+    if (batch.finder != Gaps && batch.finder != Samples)
         std::fill_n(scratch.candidates, origin, noCandidate);
     if (batch.finder == Runs) {
         FindRuns(batch, scratch.candidates);
-    } else if (batch.finder == Samples) {
-        HashSome(batch, batch.tables[0], scratch);
     } else if (batch.finder == Tables) {
         for (size_t i = 0, last = batch.tableCount - 1; i <= last; i++) {
             const Table table = batch.tables[i];
@@ -1528,9 +1982,17 @@ void Parse(const Batch& batch, Scratch& scratch, uint32_t* tokens, Parsed& parse
         return ParseThoroughly(batch, reach, scratch, tokens, parsed);
     if (batch.finder == Gaps) {
         first = (batch.tables[0].gramLen > 4 ? TakeFirst<true> : TakeFirst<false>)(batch, reach, batch.hashTo - zero, end, scratch);
+    } else if (batch.finder == Samples) {
+        (batch.isDense ? HashSome<2> : HashSome<4>)(batch, batch.tables[0], scratch);
+        if (batch.from < batch.hashTo) {
+            const size_t count = Thin(batch, batch.isDense ? 2 : 4, scratch);
+            Measure(reach, count, end, scratch);
+            parsed.candidates = count;
+            return PutTaken(reach, TakeUseful(count, batch.distanceCosts[7] / 16 + 1, scratch), batch.to - zero, end, batch.endsInput, scratch, tokens, parsed);
+        }
     } else if (batch.finder != Nothing && batch.finder != Everything && batch.from < batch.hashTo) {
         Segments segments;
-        (batch.finder != Samples ? Walk<true> : Walk<false>)(reach, batch.hashTo - zero, batch.expectsFewMatches || batch.hashTo - batch.from < 1536, scratch, segments);
+        Walk(reach, batch.hashTo - zero, batch.expectsFewMatches || batch.hashTo - batch.from < 1536, scratch, segments);
         if (batch.finder == Tables && batch.links) {
             size_t steps = 0;
             for (size_t i = 0; i < segments.count; i++)
@@ -1863,6 +2325,8 @@ template<size_t lane = 0> static HWY_INLINE void LookUp(const uint32_t* codes, c
 {
     first = WithLane<lane>(first, codes[indices[2 * lane]]);
     second = WithLane<lane>(second, codes[512 + indices[2 * lane + 1]]);
+    BUN_KEEP(first);
+    BUN_KEEP(second);
     if constexpr (lane + 1 < lanes32)
         LookUp<lane + 1>(codes, indices, first, second);
 }
@@ -1870,32 +2334,29 @@ template<size_t lane = 0> static HWY_INLINE void LookUp(const uint32_t* codes, c
 // Returns false, and has not moved on, unless each pair of tokens takes 7 to 57 bits. Stores start no later than at `last`.
 static HWY_INLINE bool WriteGroups(const uint32_t* tokens, size_t groups, const uint32_t* codes, uint8_t* out, size_t last, uint64_t& held, size_t& position)
 {
-    struct alignas(32) {
-        uint16_t indices[16];
-        uint64_t bits[4], at[4];
-    } staged[2 + 8], *group = staged + 2;
+    alignas(32) uint16_t indices[32 + 2][16];
+    // Two groups late.
+    alignas(32) uint64_t words[2 + 32][4], places[2 + 32][4];
     for (size_t i = 0; i < groups; i++) {
         const auto halves = hn::BitCast(du16, hn::LoadU(du32, tokens + 8 * i));
-        hn::Store(hn::OddEven(hn::ShiftRight<7>(halves), hn::And(halves, hn::Set(du16, 511))), du16, group[i].indices);
+        hn::Store(hn::OddEven(hn::ShiftRight<7>(halves), hn::And(halves, hn::Set(du16, 511))), du16, indices[i]);
     }
     const auto zero = hn::Zero(du32), limit = hn::Set(du32, last);
     const auto wide = [](auto vector) BUN_INLINED { return hn::BitCast(du64, vector); };
     for (size_t i = 0; i < 2; i++) {
-        hn::Store(wide(zero), du64, staged[i].bits);
-        hn::Store(hn::Set(du64, std::min(last, position / 8)), du64, staged[i].at);
+        hn::Store(hn::Zero(du16), du16, indices[groups + i]);
+        hn::Store(wide(zero), du64, words[i]);
+        hn::Store(hn::Set(du64, std::min(last, position / 8)), du64, places[i]);
     }
-    Fence(&staged);
-    const auto store = [&](const auto& words) BUN_INLINED {
+    Fence(indices), Fence(words), Fence(places);
+    const auto store = [&](size_t group) BUN_INLINED {
         for (size_t i = 0; i < 4; i++)
-            memcpy(out + words.at[i], words.bits + i, 8);
+            memcpy(out + places[group][i], words[group] + i, 8);
     };
     auto longest = hn::Zero(d8);
-    auto before = hn::Set(du64, held), end = hn::Set(du64, position);
-    HWY_UNROLL(1)
-    for (; groups != 0; groups--, group++, tokens += 8) {
-        auto first = zero, second = zero;
-        LookUp(codes, group->indices, first, second);
-        store(group[-2]);
+    auto before = hn::Set(du64, held), end = hn::Set(du64, position), bits = end, lens = end;
+    auto first = zero, second = zero;
+    const auto join = [&](const uint32_t* tokens) BUN_INLINED {
         auto firstLens = hn::And(first, hn::Set(du32, 31)), secondLens = hn::And(second, hn::Set(du32, 31));
         auto extra = hn::ShiftRight<10>(hn::LoadU(du32, tokens));
         BUN_KEEP(firstLens);
@@ -1906,9 +2367,18 @@ static HWY_INLINE bool WriteGroups(const uint32_t* tokens, size_t groups, const 
         second = hn::Or(hn::Xor(second, secondLens), hn::ShiftLeft<19>(extra));
         const auto odd = hn::Or(wide(hn::OddEven(second, zero)), hn::Shr(wide(hn::OddEven(first, zero)), hn::ShiftRight<32>(wide(secondLens))));
         const auto even = hn::Or(hn::ShiftLeft<32>(wide(second)), hn::Shr(hn::ShiftLeft<32>(wide(first)), wide(hn::OddEven(zero, secondLens))));
-        const auto bits = hn::Or(odd, hn::Shr(even, hn::ShiftRight<32>(wide(both)))), lens = hn::SumsOf8(hn::BitCast(d8, both));
+        bits = hn::Or(odd, hn::Shr(even, hn::ShiftRight<32>(wide(both))));
+        lens = hn::SumsOf8(hn::BitCast(d8, both));
+        BUN_KEEP(bits);
+        BUN_KEEP(lens);
+    };
+    LookUp(codes, indices[0], first, second);
+    join(tokens);
+    LookUp(codes, indices[1], first, second);
+    // A group is at each stage, or the CPU runs out of registers for what waits.
+    HWY_UNROLL(1)
+    for (size_t group = 0; group != groups; group++) {
         longest = hn::Max(longest, hn::Sub(hn::BitCast(d8, lens), hn::BitCast(d8, hn::Set(du64, 7))));
-
         auto sums = hn::Add(lens, hn::ShiftLeftLanes<1>(du64, lens));
         sums = hn::Add(sums, hn::ConcatUpperLower(du64, hn::BroadcastLane<1>(sums), wide(zero)));
         BUN_KEEP(sums);
@@ -1918,18 +2388,57 @@ static HWY_INLINE bool WriteGroups(const uint32_t* tokens, size_t groups, const 
         const auto room = hn::Sub(hn::Set(du64, 64), hn::And(starts, hn::Set(du64, 7)));
         const auto rotated = hn::Per4LaneBlockShuffle<2, 1, 0, 3>(bits);
         const decltype(bits) previous { _mm256_blend_epi32(rotated.raw, before.raw, 3) };
-        hn::Store(hn::Or(hn::Shr(bits, hn::Sub(room, lens)), hn::Shr(previous, room)), du64, group->bits);
-        hn::Store(wide(hn::Min(hn::BitCast(du32, hn::ShiftRight<3>(starts)), limit)), du64, group->at);
+        hn::Store(hn::Or(hn::Shr(bits, hn::Sub(room, lens)), hn::Shr(previous, room)), du64, words[group + 2]);
+        hn::Store(wide(hn::Min(hn::BitCast(du32, hn::ShiftRight<3>(starts)), limit)), du64, places[group + 2]);
         before = rotated;
+        tokens += group + 1 != groups ? 8 : 0;
+        join(tokens);
+        LookUp(codes, indices[group + 2], first, second);
+        store(group);
     }
     if (HWY_UNLIKELY(!hn::AllFalse(d32, hn::Gt(hn::BitCast(d32, longest), hn::Set(d32, 57 - 7)))))
         return false;
-    Fence(&staged);
-    store(group[-2]);
-    store(group[-1]);
+    Fence(words);
+    store(groups);
+    store(groups + 1);
     held = hn::GetLane(before);
     position = hn::GetLane(end);
     return true;
+}
+#elif HWY_TARGET_IS_NEON
+// Stops in front of two tokens that take too many bits. With the length so far below the codeword, nothing has to be masked.
+static HWY_INLINE const uint32_t* WritePairs(const uint32_t* tokens, const uint32_t* end, const uint64_t* codes, uint8_t* out, uint64_t& held, size_t& position)
+{
+    const uint64_t* seconds = Opaque(codes + 512);
+    uint8_t* to = out + position / 8;
+    // Up to 8 bits, negated.
+    uint64_t pending = 0 - position % 8;
+    const auto put = [&](uint64_t both) BUN_INLINED {
+        const uint64_t a = codes[both % 512], b = seconds[Opaque((both >> 23) % 512)], c = codes[(both >> 32) % 512], d = seconds[Opaque(both >> 55)];
+        const uint32_t len = a + b + c + d;
+        if (HWY_UNLIKELY(pending - len < 0 - uint64_t { 58 }))
+            return false;
+        uint64_t extra = both & 0x7ffc00, laterExtra = both & 0x7ffc0000000000;
+        __asm__("" : "+r"(extra), "+r"(laterExtra));
+        uint64_t bits = ((a >> b % 64 | b | extra << 41) >> c % 64 | c) >> d % 64 | d | laterExtra << 9;
+        __asm__("" : "+r"(bits));
+        held = held >> len % 64 | bits;
+        pending -= len;
+        const uint64_t word = held >> pending % 64;
+        memcpy(to--, &word, 8);
+        __asm__("" : "+r"(to));
+        to -= static_cast<int64_t>(pending) >> 3;
+        pending |= ~7;
+        tokens += 2;
+        return true;
+    };
+    for (uint64_t four[2]; tokens != end;) {
+        memcpy(four, tokens, 16);
+        if (!put(four[0]) || !put(four[1]))
+            break;
+    }
+    position = 8 * (to - out) - pending;
+    return tokens;
 }
 #endif
 
@@ -1953,14 +2462,28 @@ size_t Write(const uint32_t* tokens, size_t count, const uint32_t* codes, uint8_
         memcpy(out + std::min(position / 8, last), &word, 8);
         position += len;
     };
+#if HWY_TARGET_IS_NEON
+    alignas(16) uint64_t wide[1024];
+    const bool isWorthIt = count >= 128;
+    for (size_t i = 0; i < 1024 && isWorthIt; i += lanes32) {
+        const auto words = hn::LoadU(du32, codes + i), lens = hn::And(words, hn::Set(du32, 31));
+        hn::Store(hn::ZipLower(du64, lens, hn::Xor(words, lens)), du64, wide + i);
+        hn::Store(hn::ZipUpper(du64, lens, hn::Xor(words, lens)), du64, wide + i + 2);
+    }
+#endif
     for (const uint32_t* end = tokens + count; tokens != end && position / 8 <= last;) {
-        size_t some = std::min<size_t>(64, end - tokens);
+        size_t some = std::min<size_t>(8 * 32, end - tokens);
         __builtin_prefetch(out + position / 8 + 256, 1);
         __builtin_prefetch(out + position / 8 + 320, 1);
 #if HWY_TARGET == HWY_AVX2
         if (some >= 8 && WriteGroups(tokens, some / 8, codes, out, last, held, position)) {
             tokens += some & ~7;
             continue;
+        }
+#elif HWY_TARGET_IS_NEON
+        if (isWorthIt) {
+            tokens = WritePairs(tokens, tokens + (std::min<size_t>(end - tokens, (last - position / 8) / 4) & ~3), wide, out, held, position);
+            some = std::min<size_t>(2, end - tokens);
         }
 #endif
         uint32_t len, nextLen;

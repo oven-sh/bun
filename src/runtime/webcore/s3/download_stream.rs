@@ -39,8 +39,8 @@ pub struct S3HttpDownloadStreamingTask {
 
     pub(crate) concurrent_task: ConcurrentTask,
     pub(crate) proxy_url: Box<[u8]>,
-    pub(crate) async_http_id: u32,
-    pub(crate) abort_handle: bun_jsc::AbortHandle,
+    pub(crate) async_http_id: u64,
+    pub(crate) abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
 
 bun_jsc::impl_abort_handle_owner!(S3HttpDownloadStreamingTask, abort_handle, |this, _cause| {

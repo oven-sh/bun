@@ -1,6 +1,10 @@
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { bunEnv, bunExe } from "harness";
 import path from "path";
+
+// If the timeout does not fire, the fixture never ends.
+const done = new AbortController();
+afterAll(() => done.abort());
 
 test.concurrent.each([true, false])(`processes get killed (sync: %p)`, async sync => {
   const { exited, stdout, stderr } = Bun.spawn({
@@ -13,6 +17,7 @@ test.concurrent.each([true, false])(`processes get killed (sync: %p)`, async syn
     stderr: "pipe",
     stdin: "inherit",
     env: bunEnv,
+    signal: done.signal,
   });
   const [out, err, exitCode] = await Promise.all([stdout.text(), stderr.text(), exited]);
   // merge outputs so that this test still works if we change which things are printed to stdout

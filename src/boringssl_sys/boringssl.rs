@@ -98,6 +98,14 @@ pub struct EVP_MD {
     _p: [usize; 0],
 }
 opaque!(
+    /// `struct evp_cipher_st` (`typedef ... EVP_CIPHER`).
+    EVP_CIPHER
+);
+opaque!(
+    /// `struct evp_cipher_ctx_st` (`typedef ... EVP_CIPHER_CTX`).
+    EVP_CIPHER_CTX
+);
+opaque!(
     /// `struct ssl_st` (`typedef ... SSL`). A `&SSL` can change under its holder, so getters that lend take `&mut SSL`.
     SSL
 );
@@ -215,13 +223,6 @@ pub struct HMAC_CTX {
     pub md_ctx: EVP_MD_CTX,
     pub i_ctx: EVP_MD_CTX,
     pub o_ctx: EVP_MD_CTX,
-}
-
-/// `struct aes_key_st`.
-#[repr(C)]
-pub(crate) struct AES_KEY {
-    rd_key: [u32; 60],
-    rounds: c_uint,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1262,8 +1263,26 @@ unsafe extern "C" {
     ) -> c_int;
 
     // ── AES ──────────────────────────────────────────────────────────────
-    pub(crate) fn AES_set_encrypt_key(key: *const u8, bits: c_uint, out: *mut AES_KEY) -> c_int;
-    pub(crate) safe fn AES_encrypt(input: &[u8; 16], out: &mut [u8; 16], key: &AES_KEY);
+    pub(crate) safe fn EVP_aes_128_ecb() -> *const EVP_CIPHER;
+    pub(crate) safe fn EVP_aes_192_ecb() -> *const EVP_CIPHER;
+    pub(crate) safe fn EVP_aes_256_ecb() -> *const EVP_CIPHER;
+    pub(crate) safe fn EVP_CIPHER_CTX_new() -> *mut EVP_CIPHER_CTX;
+    pub(crate) fn EVP_CIPHER_CTX_free(ctx: *mut EVP_CIPHER_CTX);
+    pub(crate) fn EVP_EncryptInit_ex(
+        ctx: *mut EVP_CIPHER_CTX,
+        cipher: *const EVP_CIPHER,
+        engine: *mut ENGINE,
+        key: *const u8,
+        iv: *const u8,
+    ) -> c_int;
+    pub(crate) fn EVP_EncryptUpdate_ex(
+        ctx: *mut EVP_CIPHER_CTX,
+        out: *mut u8,
+        out_len: &mut usize,
+        max_out_len: usize,
+        input: *const u8,
+        input_len: usize,
+    ) -> c_int;
 
     // ── RSA / PEM ────────────────────────────────────────────────────────
     pub fn RSA_free(rsa: *mut RSA);

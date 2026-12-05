@@ -168,6 +168,7 @@ impl Counter {
         let (salt, verifier) = header.split_at(header.len().saturating_sub(VERIFIER_LEN));
         let mut derived = [0; 2 * MAX_KEY_LEN + VERIFIER_LEN];
         let derived = derived.get_mut(..2 * key_len + VERIFIER_LEN);
+        let derived = derived.filter(|_| matches!(key_len, 16 | 24 | 32));
         let derived = derived.ok_or(Problem::UnknownEncryption)?;
         if !pbkdf2_hmac(password, salt, ITERATIONS, EVP_sha1(), derived) {
             return Err(AllocError.into());
@@ -178,7 +179,7 @@ impl Counter {
             return Err(Problem::WrongPassword);
         }
         Ok(Self {
-            key: Aes::new(key).ok_or(Problem::UnknownEncryption)?,
+            key: Aes::new(key).ok_or(AllocError)?,
             hmac: Hmac::new(hmac_key),
             count: 0,
             last: [0; 16],
@@ -186,24 +187,27 @@ impl Counter {
         })
     }
 
-    fn next(&mut self) -> [u8; 16] {
-        self.count += 1;
-        self.key.encrypt(u128::from(self.count).to_le_bytes())
-    }
-
     fn decrypt(&mut self, bytes: &mut [u8]) {
+        /// On x64, BoringSSL works on 8 side by side.
+        const BLOCKS: usize = 32;
         self.hmac.inner.update(bytes);
         let unused = self.last.split_at(self.used).1;
         let (start, rest) = bytes.split_at_mut(unused.len().min(bytes.len()));
         xor(start, unused);
         self.used += start.len();
-        let (blocks, end) = rest.as_chunks_mut::<16>();
-        for block in blocks {
-            xor(block, &self.next());
-        }
-        if !end.is_empty() {
-            (self.last, self.used) = (self.next(), end.len());
-            xor(end, &self.last);
+        let [mut counts, mut stream] = [[[0; 16]; BLOCKS]; 2];
+        for part in rest.chunks_mut(16 * BLOCKS) {
+            let counts = counts.split_at_mut(part.len().div_ceil(16)).0;
+            let stream = stream.split_at_mut(counts.len()).0;
+            counts.fill_with(|| {
+                self.count += 1;
+                u128::from(self.count).to_le_bytes()
+            });
+            self.key.encrypt(counts, stream);
+            xor(part, stream.as_flattened());
+            if let [whole @ .., last] = stream {
+                (self.last, self.used) = (*last, part.len() - size_of_val(whole));
+            }
         }
     }
 

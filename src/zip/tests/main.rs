@@ -1,4 +1,5 @@
 //! What tests in JavaScript cannot bring about or see: archives of many gigabytes, how often the source is read, memory that is refused.
+#![feature(allocator_ext)]
 
 mod build;
 mod compress;

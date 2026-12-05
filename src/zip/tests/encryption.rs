@@ -2,7 +2,7 @@
 
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
-use bun_zip::{Checksum, Contents, Kind, Limit, Problem, Reader, method};
+use bun_zip::{Checksum, Contents, Encryption, Kind, Limit, Problem, Reader, method};
 
 use crate::build::*;
 use crate::contents::{each_method, in_pieces};
@@ -45,16 +45,49 @@ unsafe extern "C" fn PKCS5_PBKDF2_HMAC(
     1
 }
 
+type CipherContext = Option<Box<u32>>;
+
 #[unsafe(no_mangle)]
-unsafe extern "C" fn AES_set_encrypt_key(key: *const u8, bits: u32, out: &mut u32) -> i32 {
-    // SAFETY: the caller passes a slice.
-    *out = crc32(unsafe { from_raw_parts(key, bits as usize / 8) });
-    0
+extern "C" fn EVP_CIPHER_CTX_new() -> Option<Box<CipherContext>> {
+    Box::try_new(None).ok()
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn AES_encrypt(block: &[u8; 16], out: &mut [u8; 16], key: &u32) {
-    *out = encrypt_block(*key, block);
+extern "C" fn EVP_CIPHER_CTX_free(_: Box<CipherContext>) {}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn EVP_EncryptInit_ex(
+    context: &mut CipherContext,
+    key_len: usize,
+    _: usize,
+    key: *const u8,
+    _: usize,
+) -> i32 {
+    // SAFETY: the caller passes a slice.
+    *context = Box::try_new(crc32(unsafe { from_raw_parts(key, key_len) })).ok();
+    context.is_some().into()
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn EVP_EncryptUpdate_ex(
+    context: &CipherContext,
+    out: *mut [u8; 16],
+    written: &mut usize,
+    room: usize,
+    blocks: *const [u8; 16],
+    len: usize,
+) -> i32 {
+    // SAFETY: the caller passes two slices.
+    let (out, blocks) = unsafe {
+        (
+            from_raw_parts_mut(out, room / 16),
+            from_raw_parts(blocks, len / 16),
+        )
+    };
+    let key = **context.as_ref().unwrap();
+    std::iter::zip(out, blocks).for_each(|(out, block)| *out = encrypt_block(key, block));
+    *written = len;
+    1
 }
 
 #[unsafe(no_mangle)]
@@ -93,11 +126,14 @@ macro_rules! returns {
 }
 
 returns! {
-    0: CRYPTO_library_init ERR_load_BIO_strings OpenSSL_add_all_algorithms SSL_load_error_strings
+    0: CRYPTO_library_init ERR_clear_error ERR_load_BIO_strings OpenSSL_add_all_algorithms SSL_load_error_strings
         mi_free mi_malloc mi_realloc mi_usable_size;
     1: SSL_library_init;
     // An `&EVP_MD` is pointer-aligned.
     8: EVP_sha1;
+    16: EVP_aes_128_ecb;
+    24: EVP_aes_192_ecb;
+    32: EVP_aes_256_ecb;
 }
 
 const PASSWORD: &[u8] = b"password";
@@ -186,7 +222,7 @@ pub(crate) fn no_limit() -> Limit {
 fn in_pieces_of_any_length() {
     let (text, limit) = (Random(1).text(9000), no_limit());
     let mut reader = with_password(&limit);
-    for len in [0, 1, 15, 16, 17, 32, 601, text.len()] {
+    for len in [0, 1, 15, 16, 17, 32, 511, 512, 513, 601, text.len()] {
         for (bytes, contents) in each_encrypted(&text[..len]) {
             let file = Sparse::<601>::of(&bytes);
             for max in [1, 7, 16, 1000, usize::MAX] {
@@ -195,6 +231,21 @@ fn in_pieces_of_any_length() {
             }
         }
     }
+}
+
+#[test]
+fn key_of_another_length() {
+    let (bytes, contents) = opened(aes(Raw::stored("a", "a"), 2, 3));
+    let (key_len, has_crc32) = (20, false);
+    let other = Contents {
+        encryption: Some(Encryption::Aes { key_len, has_crc32 }),
+        ..contents
+    };
+    let checked = with_password(&no_limit()).check_password(&bytes[..], &other);
+    assert_eq!(
+        checked.map_err(|it| it.problem),
+        Err(Problem::UnknownEncryption)
+    );
 }
 
 #[test]

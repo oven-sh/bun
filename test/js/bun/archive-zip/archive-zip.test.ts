@@ -3249,16 +3249,17 @@ describe.concurrent("the password option", () => {
 
   describe.each(kinds)("%s", (kind, encrypt) => {
     test.each([0, 8, 93])("with method %d", async method => {
-      const lengths = [0, 1, 15, 16, 17, 2000];
-      const entries = lengths.map(length => ({ name: `${length}`, data: text.slice(0, length), method }));
+      const lengths = [0, 1, 15, 16, 17, 511, 512, 513, 2000];
+      const digits = noise(1000).toString("hex");
+      const entries = lengths.map(length => ({ name: `${length}`, data: digits.slice(0, length), method }));
       const expected = Object.fromEntries(entries.map(it => [it.name, it.data]));
       const bytes = build([{ name: "plain", data: "plain" }, ...entries.map(it => encrypt(it)), { name: "last" }]);
       using dir = tempDir("zip-password", { "in.zip": bytes });
       for (const data of [bytes, Bun.file(join(String(dir), "in.zip"))]) {
         expect(await texts(new Bun.Archive(data, { password }))).toEqual({ plain: "plain", ...expected, last: "" });
       }
-      expect(await new Bun.Archive(bytes, { password }).extract(join(String(dir), "out"))).toBe(8);
-      expect(readFileSync(join(String(dir), "out/2000"), "utf8")).toBe(text);
+      expect(await new Bun.Archive(bytes, { password }).extract(join(String(dir), "out"))).toBe(11);
+      for (const { name, data } of entries) expect(readFileSync(join(String(dir), "out", name), "utf8")).toBe(data);
     });
 
     test("is found missing or wrong before anything is written", async () => {

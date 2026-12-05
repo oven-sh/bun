@@ -384,6 +384,316 @@ function f() {
       "main.ts(4,3): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
     ],
   ],
+  [
+    "an assigned name in a with beside a function declaration that captures a variable",
+    `declare const o: any;
+function f() {
+  import a = b.c;
+  with (o) {
+    a = 1;
+  }
+  let v = 1;
+  function g() {
+    v;
+  }
+}
+`,
+    [
+      "main.ts(3,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "main.ts(4,3): error TS1101: 'with' statements are not allowed in strict mode.",
+      "main.ts(4,3): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+    ],
+  ],
+  [
+    "an assigned name in a with beside methods of a class declaration that capture a variable",
+    `declare const o: any;
+function f() {
+  import a = b.c;
+  with (o) {
+    a = 1;
+  }
+  let v = 1;
+  class C {
+    constructor() {
+      v;
+    }
+    method() {
+      v;
+    }
+    get accessor() {
+      return v;
+    }
+  }
+}
+`,
+    [
+      "main.ts(3,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "main.ts(4,3): error TS1101: 'with' statements are not allowed in strict mode.",
+      "main.ts(4,3): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+    ],
+  ],
+  [
+    "an assigned name in a with beside a class expression whose constructor captures a variable",
+    `declare const o: any;
+function f() {
+  import a = b.c;
+  with (o) {
+    a = 1;
+  }
+  let v = 1;
+  return class {
+    constructor() {
+      v;
+    }
+  };
+}
+`,
+    [
+      "main.ts(3,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "main.ts(4,3): error TS1101: 'with' statements are not allowed in strict mode.",
+      "main.ts(4,3): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+    ],
+  ],
+  [
+    "an assigned name in a with beside a class expression whose method captures a variable",
+    `declare const o: any;
+function f() {
+  import a = b.c;
+  with (o) {
+    a = 1;
+  }
+  let v = 1;
+  return class {
+    method() {
+      v;
+    }
+  };
+}
+`,
+    [
+      "main.ts(3,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "main.ts(3,14): error TS2503: Cannot find namespace 'b'.",
+      "main.ts(4,3): error TS1101: 'with' statements are not allowed in strict mode.",
+      "main.ts(4,3): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+    ],
+  ],
+  [
+    "an assigned name in a with beside an object whose accessor captures a variable",
+    `declare const o: any;
+function f() {
+  import a = b.c;
+  with (o) {
+    a = 1;
+  }
+  let v = 1;
+  return {
+    get accessor() {
+      return v;
+    },
+  };
+}
+`,
+    [
+      "main.ts(3,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "main.ts(3,14): error TS2503: Cannot find namespace 'b'.",
+      "main.ts(4,3): error TS1101: 'with' statements are not allowed in strict mode.",
+      "main.ts(4,3): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+    ],
+  ],
+  [
+    "an assigned name in a with before a variable that a function invoked at once uses",
+    `declare const o: any;
+function f() {
+  import a = b.c;
+  with (o) {
+    a = 1;
+  }
+  let v = 1;
+  (() => v)();
+}
+`,
+    [
+      "main.ts(3,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "main.ts(4,3): error TS1101: 'with' statements are not allowed in strict mode.",
+      "main.ts(4,3): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+    ],
+  ],
+  [
+    "an assigned name in a with after a parameter is used",
+    `declare const o: any;
+function f(p: number) {
+  (() => p)();
+  import a = b.c;
+  with (o) {
+    a = 1;
+  }
+}
+`,
+    [
+      "main.ts(4,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "main.ts(5,3): error TS1101: 'with' statements are not allowed in strict mode.",
+      "main.ts(5,3): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+    ],
+  ],
+  [
+    "an assigned name in a with before a parameter is used",
+    `declare const o: any;
+function f(p: number) {
+  import a = b.c;
+  with (o) {
+    a = 1;
+  }
+  p;
+}
+`,
+    [
+      "main.ts(3,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "main.ts(3,14): error TS2503: Cannot find namespace 'b'.",
+      "main.ts(4,3): error TS1101: 'with' statements are not allowed in strict mode.",
+      "main.ts(4,3): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+    ],
+  ],
+  [
+    "an assigned name in a with before a static block uses a parameter",
+    `declare const o: any;
+function f(p: number) {
+  import a = b.c;
+  with (o) {
+    a = 1;
+  }
+  class C {
+    static {
+      p;
+    }
+  }
+}
+`,
+    [
+      "main.ts(3,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "main.ts(3,14): error TS2503: Cannot find namespace 'b'.",
+      "main.ts(4,3): error TS1101: 'with' statements are not allowed in strict mode.",
+      "main.ts(4,3): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+    ],
+  ],
+  [
+    "an assigned name in a with before a parameter is assigned and used",
+    `declare const o: any;
+function f(p: number) {
+  import a = b.c;
+  with (o) {
+    a = 1;
+  }
+  p = 1;
+  p;
+}
+`,
+    [
+      "main.ts(3,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "main.ts(4,3): error TS1101: 'with' statements are not allowed in strict mode.",
+      "main.ts(4,3): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+    ],
+  ],
+  [
+    "an assigned name in a with before a function that captures a constant",
+    `declare const o: any;
+function f() {
+  const c: any = 1;
+  import a = b.c;
+  with (o) {
+    a = 1;
+  }
+  return () => c;
+}
+`,
+    [
+      "main.ts(4,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "main.ts(4,14): error TS2503: Cannot find namespace 'b'.",
+      "main.ts(5,3): error TS1101: 'with' statements are not allowed in strict mode.",
+      "main.ts(5,3): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+    ],
+  ],
+  [
+    "an assigned name in a with beside a function declaration with a constant condition",
+    `declare const o: any;
+function f(p: unknown) {
+  import a = b.c;
+  with (o) {
+    a = 1;
+  }
+  function g() {
+    const isString = typeof p === "string";
+    if (isString) p;
+  }
+}
+`,
+    [
+      "main.ts(3,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "main.ts(3,14): error TS2503: Cannot find namespace 'b'.",
+      "main.ts(4,3): error TS1101: 'with' statements are not allowed in strict mode.",
+      "main.ts(4,3): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+    ],
+  ],
+  [
+    "an assigned name in a with before a function that captures a constant array that evolves",
+    `declare const o: any;
+function f() {
+  const list = [];
+  import a = b.c;
+  with (o) {
+    a = 1;
+  }
+  return () => list;
+}
+`,
+    [
+      "main.ts(3,9): error TS7034: Variable 'list' implicitly has type 'any[]' in some locations where its type cannot be determined.",
+      "main.ts(4,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "main.ts(5,3): error TS1101: 'with' statements are not allowed in strict mode.",
+      "main.ts(5,3): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+      "main.ts(8,16): error TS7005: Variable 'list' implicitly has an 'any[]' type.",
+    ],
+  ],
+  [
+    "an assigned name in a with after a condition with a type annotation",
+    `declare const o: any;
+function f(p: number) {
+  const isSet: any = o;
+  if (isSet) p;
+  import a = b.c;
+  with (o) {
+    a = 1;
+  }
+}
+`,
+    [
+      "main.ts(5,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "main.ts(6,3): error TS1101: 'with' statements are not allowed in strict mode.",
+      "main.ts(6,3): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+    ],
+  ],
+  [
+    "an assigned name in a with in a loop, after a function invoked at once uses a variable before its declaration",
+    `declare const o: any;
+function f() {
+  for (;;) {
+    (() => v)();
+    let v: string | number = 1;
+    with (o) {
+      a = 1;
+    }
+    import a = b.c;
+  }
+}
+`,
+    [
+      "main.ts(4,12): error TS2448: Block-scoped variable 'v' used before its declaration.",
+      "main.ts(4,12): error TS2454: Variable 'v' is used before being assigned.",
+      "main.ts(6,5): error TS1101: 'with' statements are not allowed in strict mode.",
+      "main.ts(6,5): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
+      "main.ts(9,5): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "main.ts(9,16): error TS2503: Cannot find namespace 'b'.",
+    ],
+  ],
 ])("%s", async (_, text, errors) => {
   using dir = tempDir("check-misplaced-import-aliases", {
     "main.ts": text,

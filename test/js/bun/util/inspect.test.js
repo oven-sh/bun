@@ -613,7 +613,6 @@ it("native inspect.custom functions return undefined when called without a recei
   const classes = [
     ByteLengthQueuingStrategy,
     CountQueuingStrategy,
-    CryptoKey,
     PerformanceEntry,
     ReadableByteStreamController,
     ReadableStream,
@@ -624,7 +623,6 @@ it("native inspect.custom functions return undefined when called without a recei
     TransformStream,
     TransformStreamDefaultController,
     URL,
-    URLSearchParams,
     WritableStream,
     WritableStreamDefaultController,
     WritableStreamDefaultWriter,
@@ -639,6 +637,9 @@ it("native inspect.custom functions return undefined when called without a recei
     return [klass.name, typeof inspectCustom, bare(), roundTripped];
   });
   expect(results).toEqual(classes.map(klass => [klass.name, "function", undefined, true]));
+
+  const inspectSearchParams = URLSearchParams.prototype[util.inspect.custom];
+  expect(() => inspectSearchParams(-1, {})).toThrow(expect.objectContaining({ code: "ERR_INVALID_THIS" }));
 });
 
 describe("Functions with names", () => {
@@ -890,13 +891,9 @@ it("console.log on a Blob shows name", () => {
   expect(Bun.inspect(file)).toBe(
     `File (3 bytes) {\n  name: "bar.txt",\n  type: "text/plain",\n  lastModified: ${file.lastModified}\n}`,
   );
-  file.name = "foobar";
-  expect(Bun.inspect(file)).toBe(
-    `File (3 bytes) {\n  name: "foobar",\n  type: "text/plain",\n  lastModified: ${file.lastModified}\n}`,
-  );
-  file.name = "";
-  expect(Bun.inspect(file)).toBe(
-    `File (3 bytes) {\n  name: "",\n  type: "text/plain",\n  lastModified: ${file.lastModified}\n}`,
+  expect(() => (file.name = "foobar")).toThrow(TypeError);
+  expect(Bun.inspect(new File(["foo"], "", { type: "text/plain", lastModified: 1 }))).toBe(
+    `File (3 bytes) {\n  name: "",\n  type: "text/plain",\n  lastModified: 1\n}`,
   );
 });
 
@@ -1497,7 +1494,7 @@ describe("own non-enumerable properties are not printed", () => {
       method() {}
     }
     expect(Bun.inspect(new Foo())).toBe("Foo {\n  field: 1,\n  getter: [Getter],\n  method: [Function: method],\n}");
-    expect(Bun.inspect(new TextDecoder())).toContain('encoding: "utf-8"');
+    expect(Bun.inspect(new AbortController())).toContain("signal: ");
   });
 });
 
@@ -1792,4 +1789,17 @@ it.skipIf(!isASAN)("prints a substring-rope jsx type after a prop's inspect.cust
   const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stdout).toEndWith("</div-abcdefghijklmnopqrstuvwxyz>\n");
   expect(exitCode).toBe(0);
+});
+
+it("inspect.custom is not called on the prototype of a class", () => {
+  class Custom {
+    #value = 1;
+    [util.inspect.custom]() {
+      return `value ${this.#value}`;
+    }
+  }
+  expect(Bun.inspect(new Custom())).toBe("value 1");
+  expect(Bun.inspect(Custom.prototype)).not.toContain("value");
+  expect(Bun.inspect(CryptoKey.prototype)).toStartWith("CryptoKey {");
+  expect(Bun.inspect(require("node:crypto").X509Certificate.prototype)).toStartWith("X509Certificate {");
 });

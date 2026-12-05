@@ -93,6 +93,9 @@
   "src/runtime/cli/test/ShardsByReach.rs": {
     "thread spawn": 1
   },
+  "src/runtime/cli/watch_mode.rs": {
+    "thread spawn": 1
+  },
   "src/runtime/dns_jsc/dns.rs": {
     "WorkPool::schedule*": 1,
     "unsafe impl Send": [
@@ -199,6 +202,9 @@
     "unsafe impl Send": [
       "ShellTask"
     ]
+  },
+  "src/runtime/socket/cert_files.rs": {
+    "thread spawn": 1
   },
   "src/runtime/webcore/blob/fd_job.rs": {
     "unsafe impl Waiter": [

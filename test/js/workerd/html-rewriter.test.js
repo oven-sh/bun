@@ -1145,12 +1145,21 @@ describe("HTMLRewriter", () => {
     // A rejection from a Promise a handler creates but neither returns nor
     // awaits is the user's to handle: it reaches the process-global
     // unhandledRejection path.
-    it("a detached rejection inside a handler reaches unhandledRejection", async () => {
+    it.each([
+      // transform() does not capture it: it is reported and takes the process down, at once as in Node.js.
+      ["without a listener", "", { stdout: "", exitCode: 1 }],
+      [
+        "with a listener",
+        `process.on("unhandledRejection", err => console.error(err.message));`,
+        { stdout: "BODY:<p>ok</p>", exitCode: 0 },
+      ],
+    ])("a detached rejection inside a handler reaches unhandledRejection %s", async (_, listen, expected) => {
       await using proc = Bun.spawn({
         cmd: [
           bunExe(),
           "-e",
-          `const r = new HTMLRewriter()
+          `${listen}
+           const r = new HTMLRewriter()
              .on("p", { async element(e) {
                (async () => { throw new Error("detached"); })();
                await Bun.sleep(5);
@@ -1164,12 +1173,9 @@ describe("HTMLRewriter", () => {
         stderr: "pipe",
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      // The rewrite itself succeeds; the detached rejection is reported and
-      // takes the process down, rather than being captured by transform().
       expect({ stdout: stdout.trim(), reported: stderr.includes("detached"), exitCode }).toEqual({
-        stdout: "BODY:<p>ok</p>",
+        ...expected,
         reported: true,
-        exitCode: 1,
       });
     });
 

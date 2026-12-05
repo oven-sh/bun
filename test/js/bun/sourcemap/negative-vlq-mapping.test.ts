@@ -69,14 +69,14 @@ describe.concurrent("sourcemap: negative VLQ delta in mappings is rejected, not 
     });
   }
 
-  test("new module.SourceMap({mappings}) with negative generated column throws", async () => {
+  test("parsing mappings with negative generated column throws", async () => {
     await using proc = Bun.spawn({
       cmd: [
         bunExe(),
         "-e",
-        `const { SourceMap } = require("node:module");
+        `const { internalSourceMap } = require("bun:internal-for-testing");
          try {
-           new SourceMap({ version: 3, sources: ["a"], names: [], mappings: "D" });
+           internalSourceMap.parseMappings("D", 1, []);
            console.log("no-throw");
          } catch (e) {
            console.log("threw:" + String(e.message));
@@ -97,14 +97,14 @@ describe.concurrent("sourcemap: negative VLQ delta in mappings is rejected, not 
   // "+/////D" is VLQ for i32::MAX. With overflow-checks on (dev profile), an
   // unchecked `+=` on the running source/name index would panic before the
   // range check can reject it.
-  test("new module.SourceMap({mappings}) with i32::MAX source-index delta throws", async () => {
+  test("parsing mappings with i32::MAX source-index delta throws", async () => {
     await using proc = Bun.spawn({
       cmd: [
         bunExe(),
         "-e",
-        `const { SourceMap } = require("node:module");
+        `const { internalSourceMap } = require("bun:internal-for-testing");
          try {
-           new SourceMap({ version: 3, sources: ["a","b"], names: [], mappings: "ACAA,A+/////DAA" });
+           internalSourceMap.parseMappings("ACAA,A+/////DAA", 2, []);
            console.log("no-throw");
          } catch (e) {
            console.log("threw:" + String(e.message));
@@ -122,13 +122,13 @@ describe.concurrent("sourcemap: negative VLQ delta in mappings is rejected, not 
     expect(exitCode).toBe(0);
   });
 
-  test("new module.SourceMap({mappings}) with i32::MAX name-index delta is accepted", async () => {
+  test("parsing mappings with i32::MAX name-index delta is accepted", async () => {
     await using proc = Bun.spawn({
       cmd: [
         bunExe(),
         "-e",
-        `const { SourceMap } = require("node:module");
-         new SourceMap({ version: 3, sources: ["a"], names: ["n","m"], mappings: "AAAAC,AAAA+/////D" });
+        `const { internalSourceMap } = require("bun:internal-for-testing");
+         internalSourceMap.parseMappings("AAAAC,AAAA+/////D", 1, []);
          console.log("ok");`,
       ],
       env: bunEnv,

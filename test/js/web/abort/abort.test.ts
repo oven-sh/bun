@@ -113,14 +113,14 @@ describe("AbortSignal", () => {
     const ac = new AbortController();
     ac.abort();
     expect(ac.signal.reason).toBeInstanceOf(DOMException);
-    expect(fmt(ac.signal.reason)).toEqual(fmt(new DOMException("The operation was aborted.", "AbortError")));
+    expect(fmt(ac.signal.reason)).toEqual(fmt(new DOMException("This operation was aborted", "AbortError")));
     expect(ac.signal.reason.code).toBe(20);
   });
   test(".signal.reason should be a DOMException for timeout", async () => {
     const ac = AbortSignal.timeout(0);
     await Bun.sleep(10);
     expect(ac.reason).toBeInstanceOf(DOMException);
-    expect(fmt(ac.reason)).toEqual(fmt(new DOMException("The operation timed out.", "TimeoutError")));
+    expect(fmt(ac.reason)).toEqual(fmt(new DOMException("The operation was aborted due to timeout", "TimeoutError")));
     expect(ac.reason.code).toBe(23);
   });
 

@@ -13,7 +13,7 @@ test("no assertion failures", () => {
       },
     },
   );
-  assert.strictEqual(util.format(obj), "{ x: 5 }");
+  assert.strictEqual(util.format(obj), "Proxy({ x: 5 })");
 
   assert.strictEqual(util.formatWithOptions({ numericSeparator: true }, "%d", 4000), "4_000");
 

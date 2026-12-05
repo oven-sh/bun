@@ -1,5 +1,5 @@
 import { describe, expect, it, setDefaultTimeout, test } from "bun:test";
-import { bunEnv, bunExe, isDebug, tempDir, tls, tmpdirSync } from "harness";
+import { bunEnv, bunExe, isDebug, isWindows, tempDir, tls, tmpdirSync } from "harness";
 import { once } from "node:events";
 import fs from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -85,7 +85,7 @@ test("all worker_threads module properties are present", () => {
   expect(() => {
     const { port1 } = new MessageChannel();
     wt.moveMessagePortToContext(port1, {});
-  }).toThrow("not yet implemented");
+  }).toThrow("Invalid context argument");
 });
 
 // The markers are JSC private names (node uses v8 Privates): invisible to user code,
@@ -328,7 +328,7 @@ test("support require in eval for a file that doesnt exist", async () => {
     worker.on("message", resolve);
     worker.on("error", resolve);
   });
-  expect(result.toString()).toInclude(`error: Cannot find module './fixture-invalid.js' from 'blob:`);
+  expect(result.toString()).toInclude(`Error: Cannot find module './fixture-invalid.js'`);
   await worker.terminate();
 });
 
@@ -370,6 +370,34 @@ describe("execArgv option", async () => {
   it("can specify an array of strings", async () => {
     await run('["--no-warnings"]', '["--no-warnings"]\n');
   });
+
+  // A Worker of this process: its execArgv stands in for the flags of the process.
+  function answerOf(source: string, execArgv: string[]) {
+    const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+    const worker = new Worker(source, { eval: true, execArgv });
+    worker.once("message", resolve);
+    worker.once("error", reject);
+    worker.once("exit", code => reject(new Error(`the worker exited with ${code} before it answered`)));
+    return promise;
+  }
+
+  it.each(["--not-an-option", "-Z"])("refuses %s, which is not an option", word => {
+    expect(() => new Worker("", { eval: true, execArgv: [word, "--enable-source-maps"] })).toThrow(
+      expect.objectContaining({
+        code: "ERR_WORKER_INVALID_EXEC_ARGV",
+        message: `Initiated Worker with invalid execArgv flags: ${word}`,
+      }),
+    );
+  });
+
+  it.each([["--no-env-file"], ["--smol"], ["-da=1"], ["-d=a=1"], ["-d", "a=1"], ["-l.x:text"], ["-cbunfig.toml"]])(
+    "takes %s, which is an option of Bun",
+    async (...words) => {
+      const source = `require("node:worker_threads").parentPort.postMessage(process.sourceMapsEnabled);`;
+      expect(await answerOf(source, [...words, "--enable-source-maps"])).toBe(true);
+    },
+  );
+
   // TODO(@190n) get our handling of non-string array elements in line with Node's
 });
 
@@ -416,6 +444,94 @@ test("node:net autoSelectFamily defaults are per thread", async () => {
     workerAfterMainSet: [true, 500],
   });
   expect(exitCode).toBe(0);
+});
+
+// The script prints the same under node v26.13.0, started with each of the sets of flags.
+describe("--enable-source-maps in a Worker", () => {
+  const on = { enabled: true, nodeModules: true, generatedCode: true };
+  const off = { enabled: false, nodeModules: false, generatedCode: false };
+  const script = `
+    const { Worker } = require("node:worker_threads");
+    const { getSourceMapsSupport } = require("node:module");
+    const { resolve } = require("node:path");
+    const report = 'require("node:worker_threads").parentPort.postMessage(require("node:module").getSourceMapsSupport());';
+    const reportFromNested = \`
+      const { Worker, parentPort } = require("node:worker_threads");
+      new Worker(\${JSON.stringify(report)}, { eval: true }).once("message", support => parentPort.postMessage(support));
+    \`;
+    function ask(source, options) {
+      return new Promise((resolve, reject) => {
+        const worker = new Worker(source, { eval: true, ...options });
+        worker.once("message", resolve);
+        worker.once("error", reject);
+        worker.once("exit", code => reject(new Error("the worker exited with " + code + " before it answered")));
+      });
+    }
+    (async () => {
+      const initial = process.sourceMapsEnabled;
+      const seen = {};
+      seen.withoutExecArgv = await ask(report);
+      seen.flagInExecArgv = await ask(report, { execArgv: ["--enable-source-maps"] });
+      seen.emptyExecArgv = await ask(report, { execArgv: [] });
+      seen.nestedUnderFlagInExecArgv = await ask(reportFromNested, { execArgv: ["--enable-source-maps"] });
+      seen.flagAfterRequire = await ask(report, { execArgv: ["--require", resolve("preload.js"), "--enable-source-maps"] });
+      seen.flagAfterShortRequire = await ask(report, { execArgv: ["-r", resolve("preload.js"), "--enable-source-maps"] });
+      seen.flagAfterImport = await ask(report, { execArgv: ["--import", resolve("import.mjs"), "--enable-source-maps"] });
+      seen.flagAfterConditions = await ask(report, { execArgv: ["--conditions", "development", "--enable-source-maps"] });
+      seen.flagAfterConditionsWithEquals = await ask(report, { execArgv: ["--conditions=development", "--enable-source-maps"] });
+      seen.execArgvOfParent = await ask(report, { execArgv: process.execArgv });
+      seen.requireWithoutFlag = await ask(report, { execArgv: ["--require", resolve("preload.js")] });
+      seen.flagAfterDoubleDash = await ask(report, { execArgv: ["--", "--enable-source-maps"] });
+      seen.flagAfterPositional = await ask(report, { execArgv: ["script.js", "--enable-source-maps"] });
+      seen.setInWorker = await ask("process.setSourceMapsEnabled(" + !initial + ");" + report);
+      seen.parentAfterSetInWorker = getSourceMapsSupport();
+      process.setSourceMapsEnabled(!initial);
+      seen.withoutExecArgvAfterSetInParent = await ask(report);
+      console.log(JSON.stringify(seen));
+    })();
+  `;
+
+  it.concurrent.each([
+    { flags: [], initial: off, other: on },
+    { flags: ["--enable-source-maps"], initial: on, other: off },
+    { flags: ["--require", "./preload.js", "--enable-source-maps"], initial: on, other: off },
+  ])("a parent started with the flags $flags", async ({ flags, initial, other }) => {
+    using dir = tempDir("worker-enable-source-maps", { "preload.js": "", "import.mjs": "" });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...flags, "-e", script],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+      stdout: JSON.stringify({
+        // The command line's flag is inherited, and an execArgv stands in for it.
+        withoutExecArgv: initial,
+        flagInExecArgv: on,
+        emptyExecArgv: off,
+        nestedUnderFlagInExecArgv: on,
+        // An execArgv is read as a command line is: the word after an option that takes a value is that value.
+        flagAfterRequire: on,
+        flagAfterShortRequire: on,
+        flagAfterImport: on,
+        flagAfterConditions: on,
+        flagAfterConditionsWithEquals: on,
+        execArgvOfParent: initial,
+        requireWithoutFlag: off,
+        // What follows "--" or a positional is not an option.
+        flagAfterDoubleDash: off,
+        flagAfterPositional: off,
+        // What a thread sets at run time stays in that thread.
+        setInWorker: other,
+        parentAfterSetInWorker: initial,
+        withoutExecArgvAfterSetInParent: initial,
+      }),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });
 
 test("eval does not leak source code", async () => {
@@ -707,6 +823,32 @@ describe("worker event", () => {
   });
 });
 
+test("process.cwd() of a worker follows process.chdir() of the main thread", async () => {
+  using dir = tempDir("worker-cwd", {
+    "inner/file": "",
+    "main.js": `
+      const { Worker } = require("worker_threads");
+      const { once } = require("events");
+      const worker = new Worker(
+        \`const { parentPort } = require("worker_threads");
+         parentPort.on("message", () => parentPort.postMessage([process.cwd(), require("path").resolve("a")]));\`,
+        { eval: true },
+      );
+      const ask = async () => {
+        worker.postMessage(0);
+        const [[cwd, resolved]] = await once(worker, "message");
+        console.log(cwd === process.cwd(), resolved === require("path").resolve("a"));
+      };
+      ask().then(() => process.chdir("inner")).then(ask).then(() => worker.terminate());
+      console.log(process.chdir.name);
+    `,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "main.js"], env: bunEnv, cwd: String(dir), stderr: "inherit" });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("chdir\ntrue true\ntrue true\n");
+  expect(exitCode).toBe(0);
+});
+
 test("terminate() of a running, idle worker resolves 1 like Node", async () => {
   const worker = new Worker(
     `const { parentPort } = require("worker_threads"); parentPort.on("message", () => {}); parentPort.postMessage("ready");`,
@@ -776,7 +918,7 @@ describe("error event", () => {
     expect(err.message).toBe("oh no");
   });
 
-  test("falls back to string when the error cannot be serialized", async () => {
+  test("falls back to what util.inspect() prints when the error cannot be cloned", async () => {
     const worker = new Worker(
       /* js */ `
       import { MessageChannel } from "node:worker_threads";
@@ -785,8 +927,7 @@ describe("error event", () => {
       { eval: true },
     );
     const [err] = await once(worker, "error");
-    expect(err).toBeInstanceOf(Error);
-    expect(err.message).toMatch(/MessagePort \[EventTarget\] \{.*\}/s);
+    expect(require("node:util").inspect(err)).toBe("MessagePort { active: true, refed: false }");
   });
 });
 
@@ -1033,7 +1174,7 @@ test("worker name survives parent-side GC and terminate cycles", async () => {
   expect(exitCode).toBe(0);
 });
 
-test("partially transferred FileHandles are restored when a later transfer throws", async () => {
+test("a FileHandle that was transferred before a later transfer threw is closed", async () => {
   const dir = tmpdirSync("worker-fh-transfer");
   const file = join(dir, "x.txt");
   fs.writeFileSync(file, "hello");
@@ -1044,9 +1185,7 @@ test("partially transferred FileHandles are restored when a later transfer throw
     new Worker(file, { transferList: [fh1 as any, fh2 as any], workerData: { fh1, fh2 } } as any);
   }).toThrow(expect.objectContaining({ name: "DataCloneError" }));
   await pending;
-  const { bytesRead } = await fh1.read(Buffer.alloc(5), 0, 5, 0);
-  expect(bytesRead).toBe(5);
-  await fh1.close();
+  expect(fh1.fd).toBe(-1);
   await fh2.close();
 });
 
@@ -1765,6 +1904,26 @@ test("ref()/onmessage after the peer closes does not pin the loop", async () => 
     exitCode: 0,
     signalCode: null,
   });
+});
+
+test.concurrent.each([
+  ["before", "port1.ref(); port2.close();"],
+  ["after", "port2.close(); port1.ref();"],
+])("ref() %s the peer closes holds until this side has heard of it", async (_, steps) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { port1, port2 } = new MessageChannel();
+       ${steps}
+       console.log(port1.hasRef());
+       process.on("exit", () => console.log(port1.hasRef()));`,
+    ],
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect({ stdout, exitCode }).toEqual({ stdout: "true\nfalse\n", exitCode: 0 });
 });
 
 // EventTarget removes a {once:true} listener natively, so the JS-side registry
@@ -3402,4 +3561,103 @@ test("a ShadowRealm in a worker can import node:worker_threads", async () => {
 
   expect(stdout).toBe("true\n");
   expect(exitCode).toBe(0);
+});
+
+test("a worker whose CommonJS entry point throws does not run the microtasks it queued", async () => {
+  using dir = tempDir("worker-entry-throws", {
+    "main.cjs": `new (require("node:worker_threads").Worker)(__dirname + "/worker.cjs").on("error", e => console.log(e.message));`,
+    "worker.cjs": `Promise.resolve().then(() => require("node:fs").writeSync(1, "microtask\\n")); throw new Error("thrown");`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "main.cjs"], cwd: String(dir), env: bunEnv, stdout: "pipe" });
+  expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["thrown\n", 0]);
+});
+
+test("an uncaught error arrives with a long chain of causes", async () => {
+  const worker = new Worker(
+    `let error = new Error("0"); for (let i = 1; i <= 3000; i++) error = new Error(String(i), { cause: error }); throw error;`,
+    { eval: true },
+  );
+  let [error] = await once(worker, "error");
+  const messages: number[] = [];
+  for (; error; error = error.cause) messages.push(Number(error.message));
+  expect(messages).toEqual(Array.from({ length: 3001 }, (_, i) => 3000 - i));
+});
+
+// Descriptors get the lowest free number.
+test
+  .skipIf(isWindows)
+  .each([
+    `fs.promises.close(fd)`,
+    `new Promise(done => new net.Socket({ fd, readable: false, writable: true }).on("close", done).destroy())`,
+  ])("trackUnmanagedFds leaves a descriptor alone after %s", async close => {
+  const source = `
+    const { Worker } = require("worker_threads"), fs = require("fs");
+    const worker = new Worker(\`
+      const { parentPort } = require("worker_threads"), fs = require("fs"), net = require("net");
+      const fd = fs.openSync("/dev/null", "w");
+      ${close}.then(() => parentPort.once("message", () => parentPort.close()).postMessage(fd));
+    \`, { eval: true });
+    const opened = [];
+    worker.on("message", fd => {
+      do opened.push(fs.openSync("/dev/null")); while (opened.at(-1) < fd);
+      console.log(opened.at(-1) === fd);
+      worker.postMessage(0);
+    });
+    worker.on("exit", () => console.log(opened.every(fd => fs.fstatSync(fd))));`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], env: bunEnv, stderr: "inherit" });
+  expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["true\ntrue\n", 0]);
+});
+
+test("trackUnmanagedFds sees fs.open() with an argument behind the callback", async () => {
+  const worker = new Worker(
+    `const fs = require("fs");
+    process.on("warning", warning => { throw warning; });
+    fs.open(process.execPath, "r", 0o666, (error, fd) => fs.closeSync(fd), undefined);`,
+    { eval: true },
+  );
+  expect(await once(worker, "exit")).toEqual([0]);
+});
+
+describe.concurrent("the names at the top level of an eval worker are its own", () => {
+  describe.each(["bun", "node"])("as %s", argv0 => {
+    test.each([
+      [`var onmessage = () => {}; console.log(typeof onmessage)`, "function"],
+      [`var onerror = 1; console.log(onerror)`, "1"],
+      [`const Bun = require("os"); console.log(typeof Bun.EOL)`, "string"],
+      [`"use strict"; var Bun = 1; console.log(Bun)`, "1"],
+    ])("%s", async (source, expected) => {
+      const inWorker = `new (require("worker_threads").Worker)(${JSON.stringify(source)}, { eval: true })`;
+      for (const program of argv0 === "node" ? [inWorker, source] : [inWorker]) {
+        await using proc = Bun.spawn({ cmd: [bunExe(), "-e", program], argv0, env: bunEnv, stderr: "inherit" });
+        expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual([expected + "\n", 0]);
+      }
+    });
+  });
+});
+
+test.each([
+  `data:text/javascript,require("worker_threads").parentPort.postMessage(1)`,
+  `data:text/javascript,const one: number = 1; postMessage(one)`,
+  `data:,postMessage(1)`,
+])("the loader takes %s", async url => {
+  expect(await once(new Worker(new URL(url)), "message")).toEqual([1]);
+});
+
+test.concurrent.each([
+  [`var Bun = 1; Bun`, "1"],
+  [`"use strict"; const Bun = 1; (function () { return this; })()`, "undefined"],
+  [`const Bun = 1; var a = 2; function b() {} [globalThis.a, typeof globalThis.b].join()`, "2,function"],
+  [`function Bun() {} typeof Bun`, "function"],
+  [`var Bun = 1; typeof require("fs").readFileSync(process.execPath).length + typeof globalThis.Bun`, "numberobject"],
+])("node -p %s", async (source, expected) => {
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-p", source], argv0: "node", env: bunEnv, stderr: "inherit" });
+  expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual([expected + "\n", 0]);
+});
+
+test("node -e shows the line of a script that declares Bun as it was written", async () => {
+  const source = `const Bun = 1; throw new Error("x")`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], argv0: "node", env: bunEnv, stderr: "pipe" });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr.split(/\r?\n/).slice(0, 2)).toEqual(["[eval]:1", source]);
+  expect(exitCode).toBe(1);
 });

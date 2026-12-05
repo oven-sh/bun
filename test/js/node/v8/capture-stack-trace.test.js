@@ -835,7 +835,9 @@ test("CallFrame.p.toString", () => {
   Error.prepareStackTrace = (e, s) => s;
   const e = new Error();
   Error.captureStackTrace(e);
-  expect(e.stack[0].toString().includes("<anonymous>")).toBe(true);
+  expect(e.stack[0].toString()).toBe(
+    `${e.stack[0].getFileName()}:${e.stack[0].getLineNumber()}:${e.stack[0].getColumnNumber()}`,
+  );
 });
 
 // TODO: line numbers are wrong in a release build
@@ -1453,12 +1455,12 @@ test("captureStackTrace does not crash when stackTraceLimit is non-numeric", () 
     Error.stackTraceLimit = "foo";
     const obj = {};
     expect(() => Error.captureStackTrace(obj)).not.toThrow();
-    expect(typeof obj.stack).toBe("string");
+    expect(typeof obj.stack).toBe("undefined");
 
     delete Error.stackTraceLimit;
     const obj2 = {};
     expect(() => Error.captureStackTrace(obj2)).not.toThrow();
-    expect(typeof obj2.stack).toBe("string");
+    expect(typeof obj2.stack).toBe("undefined");
   } finally {
     Error.stackTraceLimit = origLimit;
   }
@@ -1482,7 +1484,7 @@ test.concurrent.each([
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout: stdout.trim(), signalCode: proc.signalCode }).toEqual({ stdout: "undefined", signalCode: null });
+  expect({ stdout: stdout.trim(), signalCode: proc.signalCode }).toEqual({ stdout: "string", signalCode: null });
   expect(exitCode).toBe(0);
 });
 

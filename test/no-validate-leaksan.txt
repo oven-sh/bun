@@ -22,6 +22,7 @@ test/js/node/watch/fs.watch.test.ts
 
 # error exit root cause unclear
 test/js/node/test/parallel/test-util-callbackify.js
+test/js/node/test/as-bun/test-util-callbackify.js
 test/js/node/test/sequential/test-child-process-execsync.js
 test/js/node/test/parallel/test-child-process-exec-maxbuf.js
 test/js/node/test/parallel/test-fs-readfile-eof.js

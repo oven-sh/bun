@@ -943,7 +943,7 @@ describe("timer controls called from inside a timer callback", () => {
     vi.advanceTimersByTime(10);
     expect({ timers: vi.getTimerCount(), hasRef: interval.hasRef(), destroyed: interval._destroyed }).toEqual({
       timers: 0,
-      hasRef: false,
+      hasRef: true,
       destroyed: true,
     });
   });
@@ -1653,7 +1653,7 @@ describe("the functions useFakeTimers() replaces", () => {
     vi.advanceTimersByTime(1);
     vi.useRealTimers();
     timer.refresh();
-    expect(timer.hasRef()).toBe(false);
+    expect((timer as any)._destroyed).toBe(true);
     vi.useFakeTimers();
     expect(vi.getTimerCount()).toBe(0);
   });

@@ -16,6 +16,26 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/the-heap-limit-does-not-count-long-strings-from-buffers.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/an-executable-has-no-permission-model-and-lists-no-active-resources.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/the-message-of-a-failed-assertion-has-no-source-text-in-an-executable.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/an-executable-has-no-promise-hooks.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/an-import-call-in-a-compiled-test-run-reads-its-store.test.ts": {
+    "default": 5000,
+    "asan": 20000
+  },
   "aot/two-captured-variables-that-hold-one-value-end-the-build-of-their-loop.test.ts": {
     "default": 1200,
     "asan": 4800
@@ -15773,6 +15793,237 @@
     "musl": 100,
     "windows": 100,
     "windows-aarch64": 100
+  },
+  "js/node/test/as-bun/test-assert.js": {
+    "default": 25,
+    "asan": 2,
+    "musl": 73,
+    "windows": 66,
+    "windows-aarch64": 69
+  },
+  "js/node/test/as-bun/test-async-hooks-stack-overflow-try-catch.js": {
+    "default": 51,
+    "asan": 10,
+    "musl": 9,
+    "windows": 13,
+    "windows-aarch64": 39
+  },
+  "js/node/test/as-bun/test-async-hooks-stack-overflow.js": {
+    "default": 17,
+    "asan": 259,
+    "musl": 17,
+    "windows": 50,
+    "windows-aarch64": 36
+  },
+  "js/node/test/as-bun/test-buffer-alloc.js": {
+    "default": 30,
+    "asan": 171,
+    "musl": 24,
+    "windows": 19,
+    "windows-aarch64": 24
+  },
+  "js/node/test/as-bun/test-buffer-constants.js": {
+    "default": 18,
+    "asan": 35,
+    "musl": 5,
+    "windows": 12,
+    "windows-aarch64": 11
+  },
+  "js/node/test/as-bun/test-console-no-swallow-stack-overflow.js": {
+    "default": 13,
+    "asan": 104,
+    "musl": 23,
+    "windows": 55,
+    "windows-aarch64": 61
+  },
+  "js/node/test/as-bun/test-fs-access.js": {
+    "default": 32,
+    "asan": 69,
+    "musl": 37,
+    "windows": 42,
+    "windows-aarch64": 48
+  },
+  "js/node/test/as-bun/test-fs-readdir-stack-overflow.js": {
+    "default": 17,
+    "asan": 44,
+    "musl": 38,
+    "windows": 41,
+    "windows-aarch64": 45
+  },
+  "js/node/test/as-bun/test-fs-rm.js": {
+    "default": 37,
+    "asan": 119,
+    "musl": 25,
+    "windows": 20,
+    "windows-aarch64": 22
+  },
+  "js/node/test/as-bun/test-fs-write-sigxfsz.js": {
+    "default": 29,
+    "asan": 165,
+    "musl": 46,
+    "windows": 40,
+    "windows-aarch64": 30
+  },
+  "js/node/test/as-bun/test-module-circular-dependency-warning.js": {
+    "default": 28,
+    "asan": 196,
+    "musl": 34,
+    "windows": 39,
+    "windows-aarch64": 58
+  },
+  "js/node/test/as-bun/test-module-loading-deprecated.js": {
+    "default": 26,
+    "asan": 55,
+    "musl": 28,
+    "windows": 40,
+    "windows-aarch64": 50
+  },
+  "js/node/test/as-bun/test-module-main-fail.js": {
+    "default": 30,
+    "asan": 500,
+    "musl": 35,
+    "windows": 65,
+    "windows-aarch64": 46
+  },
+  "js/node/test/as-bun/test-module-main-preserve-symlinks-fail.js": {
+    "default": 43,
+    "asan": 135,
+    "musl": 31,
+    "windows": 38,
+    "windows-aarch64": 25
+  },
+  "js/node/test/as-bun/test-os-userinfo-handles-getter-errors.js": {
+    "default": 34,
+    "asan": 74,
+    "musl": 40,
+    "windows": 75,
+    "windows-aarch64": 31
+  },
+  "js/node/test/as-bun/test-process-exit-code-validation.js": {
+    "default": 404,
+    "asan": 75,
+    "musl": 275,
+    "windows": 60,
+    "windows-aarch64": 68
+  },
+  "js/node/test/as-bun/test-process-finalization.mjs": {
+    "default": 11,
+    "asan": 89,
+    "musl": 257,
+    "windows": 27,
+    "windows-aarch64": 34
+  },
+  "js/node/test/as-bun/test-process-uncaught-exception-monitor.js": {
+    "default": 22,
+    "asan": 67,
+    "musl": 44,
+    "windows": 32,
+    "windows-aarch64": 30
+  },
+  "js/node/test/as-bun/test-process-warnings.js": {
+    "default": 52,
+    "asan": 350,
+    "musl": 60,
+    "windows": 91,
+    "windows-aarch64": 112
+  },
+  "js/node/test/as-bun/test-runner-assert.js": {
+    "default": 43,
+    "asan": 84,
+    "musl": 31,
+    "windows": 29,
+    "windows-aarch64": 26
+  },
+  "js/node/test/as-bun/test-runner-mocking.js": {
+    "default": 60,
+    "asan": 78,
+    "musl": 60,
+    "windows": 25,
+    "windows-aarch64": 35
+  },
+  "js/node/test/as-bun/test-sqlite-authz.js": {
+    "default": 30,
+    "asan": 74,
+    "musl": 55,
+    "windows": 26,
+    "windows-aarch64": 43
+  },
+  "js/node/test/as-bun/test-sqlite-config.js": {
+    "default": 49,
+    "asan": 144,
+    "musl": 7,
+    "windows": 44,
+    "windows-aarch64": 20
+  },
+  "js/node/test/as-bun/test-sqlite-serialize.js": {
+    "default": 51,
+    "asan": 72,
+    "musl": 54,
+    "windows": 32,
+    "windows-aarch64": 25
+  },
+  "js/node/test/as-bun/test-sqlite-session.js": {
+    "default": 310,
+    "asan": 94,
+    "musl": 32,
+    "windows": 110,
+    "windows-aarch64": 113
+  },
+  "js/node/test/as-bun/test-sqlite.js": {
+    "default": 95,
+    "asan": 62,
+    "musl": 127,
+    "windows": 114,
+    "windows-aarch64": 128
+  },
+  "js/node/test/as-bun/test-stdin-script-child.js": {
+    "default": 39,
+    "asan": 41,
+    "musl": 48,
+    "windows": 69,
+    "windows-aarch64": 43
+  },
+  "js/node/test/as-bun/test-tls-handshake-exception.js": {
+    "default": 38,
+    "asan": 50,
+    "musl": 78,
+    "windows": 35,
+    "windows-aarch64": 45
+  },
+  "js/node/test/as-bun/test-util-callbackify.js": {
+    "default": 51,
+    "asan": 41,
+    "musl": 50,
+    "windows": 103,
+    "windows-aarch64": 36
+  },
+  "js/node/test/as-bun/test-vm-api-handles-getter-errors.js": {
+    "default": 29,
+    "asan": 47,
+    "musl": 61,
+    "windows": 63,
+    "windows-aarch64": 37
+  },
+  "js/node/test/as-bun/test-vm-measure-memory-multi-context.js": {
+    "default": 36,
+    "asan": 38,
+    "musl": 39,
+    "windows": 34,
+    "windows-aarch64": 33
+  },
+  "js/node/test/as-bun/test-vm-syntax-error-stderr.js": {
+    "default": 39,
+    "asan": 52,
+    "musl": 29,
+    "windows": 38,
+    "windows-aarch64": 40
+  },
+  "js/node/test/as-bun/test-whatwg-url-custom-properties.js": {
+    "default": 11,
+    "asan": 70,
+    "musl": 45,
+    "windows": 42,
+    "windows-aarch64": 44
   },
   "js/node/test/parallel/test-abortsignal-any.mjs": {
     "default": 73,

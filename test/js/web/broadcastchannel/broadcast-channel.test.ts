@@ -60,18 +60,14 @@ test("messages are delivered in port creation order", done => {
       doneCount++;
       if (doneCount == 2) {
         expect(events.length).toBe(6);
-        expect(events[0].target).toBe(c2);
-        expect(events[0].data).toBe("from c1");
-        expect(events[1].target).toBe(c3);
-        expect(events[1].data).toBe("from c1");
-        expect(events[2].target).toBe(c1);
-        expect(events[2].data).toBe("from c3");
-        expect(events[3].target).toBe(c2);
-        expect(events[3].data).toBe("from c3");
-        expect(events[4].target).toBe(c1);
-        expect(events[4].data).toBe("done");
-        expect(events[5].target).toBe(c3);
-        expect(events[5].data).toBe("done");
+        expect(events.map(e => [[c1, c2, c3].indexOf(e.target as BroadcastChannel) + 1, e.data])).toEqual([
+          [1, "from c3"],
+          [1, "done"],
+          [2, "from c1"],
+          [2, "from c3"],
+          [3, "from c1"],
+          [3, "done"],
+        ]);
         c1.close();
         c2.close();
         c3.close();

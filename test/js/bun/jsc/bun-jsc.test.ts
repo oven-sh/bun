@@ -483,7 +483,7 @@ it("deserialize rejects a RegExp record whose pattern does not parse", async () 
     [
       "bun:jsc rejected TypeError",
       "bun:jsc true xyz gi true",
-      "node:v8 rejected TypeError",
+      "node:v8 rejected SyntaxError",
       "node:v8 true xyz gi true",
       "",
     ].join("\n"),
@@ -512,7 +512,7 @@ it("getProtectedObjects returns only objects", async () => {
 });
 
 it("serialize rejects a CryptoKey created with extractable set to false", async () => {
-  // bun:jsc serialize() (and node:v8 serialize(), which wraps it) hands the raw
+  // bun:jsc serialize() hands the raw
   // structured-clone buffer to the caller, so a key imported with
   // extractable: false must not be serializable through it. Keys marked
   // extractable still serialize, and the non-extractable key remains usable.

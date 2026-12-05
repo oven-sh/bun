@@ -1,5 +1,5 @@
 import { dlopen } from "bun:ffi";
-import { beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { beforeAll, describe, expect, it, mock, spyOn } from "bun:test";
 import {
   bunEnv,
   bunExe,
@@ -19,6 +19,7 @@ import {
   tempDirWithFiles,
   tmpdirSync,
 } from "harness";
+import { once } from "node:events";
 import fs, {
   closeSync,
   constants,
@@ -72,6 +73,7 @@ import { spawnSync } from "bun";
 import { mkfifo } from "mkfifo";
 import { ReadStream as ReadStream_, WriteStream as WriteStream_ } from "./export-from.js";
 import { ReadStream as ReadStreamStar_, WriteStream as WriteStreamStar_ } from "./export-star-from.js";
+import { rows as utf8StreamCallOrders } from "./fs-utf8stream-call-orders-fixture.cjs";
 
 const Buffer = globalThis.Buffer || Uint8Array;
 
@@ -300,7 +302,7 @@ it("fs.readv returns object", async done => {
 
 it("fs.writev returns object", async done => {
   await using outpath = tempDir("fswritevtest", { "a.txt": "b" });
-  const fd = await promisify(fs.open)(join(outpath, "b.txt"), "w");
+  const fd = await promisify(fs.open)(join(String(outpath), "b.txt"), "w");
   const buffers = [Buffer.alloc(10), Buffer.alloc(10)];
   fs.writev(fd, buffers, 0, (err, bytesWritten, output) => {
     promisify(fs.close)(fd);
@@ -339,7 +341,7 @@ describe("FileHandle", () => {
       expect(await fd.readv(buffers, 0)).toEqual({ bytesRead: 20, buffers });
     }
     expect(handle.close).toHaveBeenCalled();
-    expect(async () => await handle.read(Buffer.alloc(10))).toThrow("Bad file descriptor");
+    expect(async () => await handle.read(Buffer.alloc(10))).toThrow("file closed");
   });
 
   it("FileHandle#write returns object", async () => {
@@ -1138,7 +1140,7 @@ describe("mkdirSync", () => {
         // @ts-expect-error
         { recursive: "lalala" },
       ),
-    ).toThrow('The "recursive" property must be of type boolean, got string');
+    ).toThrow("The \"options.recursive\" property must be of type boolean. Received type string ('lalala')");
   });
 });
 
@@ -1801,6 +1803,25 @@ it.if(isWindows).each([180, 255])("lists and removes a name of %d three-byte cha
   expect(readdirSync(tree, { encoding: "buffer" })).toEqual([Buffer.from(name)]);
   rmSync(tree, { recursive: true });
   expect(existsSync(tree)).toBe(false);
+});
+
+it.skipIf(isWindows)("readdir sorts by the bytes of the names", async () => {
+  const names = [
+    "10",
+    "9",
+    "Z",
+    "a",
+    "a-long-common-prefix-1",
+    "a-long-common-prefix-10",
+    "a-long-common-prefix-2",
+    "é",
+  ];
+  using dir = tempDir("readdir-sorted", Object.fromEntries(names.toReversed().map(name => [name, ""])));
+  for (const recursive of [false, true]) {
+    expect(readdirSync(String(dir), { recursive })).toEqual(names);
+    expect(await promises.readdir(String(dir), { recursive })).toEqual(names);
+    expect(readdirSync(String(dir), { recursive, withFileTypes: true }).map(entry => entry.name)).toEqual(names);
+  }
 });
 
 it("readdirSync throws when given a file path", () => {
@@ -2901,6 +2922,367 @@ describe("readFile", () => {
   });
 });
 
+// What Node also does is in fs-readfile-buffer-option.test.ts, which runs under Node too.
+it("readFile with a `buffer` function: err.path is the path that was passed", async () => {
+  using dir = tempDir("readfile-buffer-option-path", { "folder/file": "" });
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const text = Buffer.alloc(3000, "./").toString() + "folder";
+       const path = new TextEncoder().encode(text);
+       const others = [];
+       try {
+         require("fs").readFileSync(path, {
+           buffer() {
+             path.buffer.transfer(0);
+             Bun.gc(true);
+             for (let i = 0; i < 200; i++) others.push(new Uint8Array(text.length).fill(1));
+             return new Uint8Array(8);
+           },
+         });
+       } catch (error) {
+         console.log(error.code, error.path === text);
+       }`,
+    ],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("EISDIR true\n");
+  expect(exitCode).toBe(0);
+});
+
+describe("readFile `buffer` option", () => {
+  const content = "hello world";
+  type Read = (path: string | number, options?: object) => Promise<string | Buffer>;
+  const forms: Record<string, Read> = {
+    "readFileSync": async (path, options) => readFileSync(path, options as never),
+    "readFile": (path, options) =>
+      new Promise((resolve, reject) =>
+        readFile(path, options as never, (err, data) => (err ? reject(err) : resolve(data))),
+      ),
+    "promises.readFile": (path, options) => promises.readFile(path, options as never),
+  };
+  const asyncForms = Object.entries(forms).filter(([form]) => form !== "readFileSync");
+  const tooSmall = (reason: string, received: number) => ({
+    name: "TypeError",
+    code: "ERR_INVALID_ARG_VALUE",
+    message: `The property 'options.buffer.byteLength' ${reason}. Received ${received}`,
+  });
+
+  // Node's callback form fails here (nodejs/node#64368), and its promise form takes no descriptor.
+  describe.each(asyncForms)("%s of a file descriptor", (form, read) => {
+    it("reads from its position, and leaves it open", async () => {
+      using dir = tempDir("readfile-buffer", { "f.txt": content });
+      const fd = openSync(join(String(dir), "f.txt"), "r");
+      try {
+        expect(readSync(fd, Buffer.alloc(6), 0, 6, null)).toBe(6);
+        await expect(read(fd, { buffer: Buffer.alloc(5) })).rejects.toMatchObject(
+          tooSmall("is smaller than the file size of 11 bytes", 5),
+        );
+        await expect(read(fd, { buffer: () => 42 })).rejects.toMatchObject({ code: "ERR_INVALID_ARG_TYPE" });
+        const data = (await read(fd, { buffer: Buffer.alloc(11) })) as Buffer;
+        expect(data.toString()).toBe("world");
+        expect(fstatSync(fd).size).toBe(content.length);
+      } finally {
+        closeSync(fd);
+      }
+    });
+  });
+
+  // fd 0 is a pipe here: a file without a size, on every platform.
+  it("reads a descriptor without a size until it ends", async () => {
+    const run = async (length: number) => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `try {
+             const data = require("node:fs").readFileSync(0, { buffer: Buffer.alloc(${length}) });
+             console.log(JSON.stringify([data.length, data.toString()]));
+           } catch (error) {
+             console.log(JSON.stringify([error.code, error.message]));
+           }`,
+        ],
+        env: bunEnv,
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      proc.stdin.write(content);
+      await proc.stdin.end();
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout: JSON.parse(stdout || "null"), stderr, exitCode };
+    };
+    expect(await run(64)).toEqual({ stdout: [content.length, content], stderr: "", exitCode: 0 });
+    expect(await run(content.length)).toEqual({ stdout: [content.length, content], stderr: "", exitCode: 0 });
+    expect(await run(4)).toEqual({
+      stdout: [
+        "ERR_INVALID_ARG_VALUE",
+        "The property 'options.buffer.byteLength' is too small to contain the entire file. Received 4",
+      ],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("closes the file when the function fails or the signal has aborted", async () => {
+    using dir = tempDir("readfile-buffer", {
+      "f.txt": content,
+      "leak.js": `
+        const fs = require("node:fs");
+        const file = require("node:path").join(__dirname, "f.txt");
+        // The lowest descriptor that is free: one more for each file that was left open.
+        const lowest = () => { const fd = fs.openSync(file, "r"); fs.closeSync(fd); return fd; };
+        const aborted = AbortSignal.abort();
+        const options = {
+          throws: () => ({ buffer() { throw new Error("thrown"); } }),
+          "no view": () => ({ buffer: () => 42 }),
+          "too small": () => ({ buffer: () => Buffer.alloc(1) }),
+          aborts: () => { const controller = new AbortController(); queueMicrotask(() => controller.abort()); return { signal: controller.signal, buffer: () => Buffer.alloc(64) }; },
+        };
+        const forms = {
+          readFileSync: async options => fs.readFileSync(file, options),
+          readFile: options => new Promise((resolve, reject) => fs.readFile(file, options, err => (err ? reject(err) : resolve()))),
+          "promises.readFile": options => fs.promises.readFile(file, options),
+        };
+        (async () => {
+          const before = lowest();
+          const results = {};
+          for (const [form, read] of Object.entries(forms)) {
+            for (const [name, option] of Object.entries(options)) {
+              if (form === "readFileSync" && name === "aborts") continue;
+              const failure = await read(option()).then(() => "read", err => err.code ?? err.message);
+              // The pool closes what an async form opened.
+              for (let turn = 0; turn < 10000 && lowest() !== before; turn++) await new Promise(resolve => setImmediate(resolve));
+              results[form + ", " + name] = [failure, lowest() - before];
+            }
+          }
+          console.log(JSON.stringify(results));
+        })();
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "leak.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const failures = { "throws": "thrown", "no view": "ERR_INVALID_ARG_TYPE", "too small": "ERR_INVALID_ARG_VALUE" };
+    const expected: Record<string, [string, number]> = {};
+    for (const form of Object.keys(forms)) {
+      for (const [name, failure] of Object.entries(failures)) expected[`${form}, ${name}`] = [failure, 0];
+      if (form !== "readFileSync") expected[`${form}, aborts`] = ["ABORT_ERR", 0];
+    }
+    expect({ stdout: JSON.parse(stdout || "null"), stderr, exitCode }).toEqual({
+      stdout: expected,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("promises.readFile rejects with an error that has the frames of its caller", async () => {
+    using dir = tempDir("readfile-buffer", { "f.txt": content });
+    const file = join(String(dir), "f.txt");
+    async function callerOfReadFile(options: object) {
+      return await promises.readFile(file, options as never);
+    }
+    for (const options of [{ buffer: Buffer.alloc(3) }, { buffer: () => Buffer.alloc(3) }, { buffer: () => 42 }]) {
+      const error = await callerOfReadFile(options).catch(error => error);
+      expect(error).toBeInstanceOf(TypeError);
+      expect(error.stack).toContain("callerOfReadFile");
+    }
+  });
+
+  it("keeps the options, the function and the view that it returns while the file is read", async () => {
+    using dir = tempDir("readfile-buffer", {
+      "f.txt": content,
+      "gc.js": `
+        const fs = require("node:fs");
+        const { heapStats } = require("bun:jsc");
+        const file = require("node:path").join(__dirname, "f.txt");
+        const forms = {
+          readFileSync: async options => fs.readFileSync(file, options),
+          readFile: options => new Promise((resolve, reject) => fs.readFile(file, options, (err, data) => (err ? reject(err) : resolve(data)))),
+          "promises.readFile": options => fs.promises.readFile(file, options),
+        };
+        (async () => {
+          // The promise of this function is protected from its first await on.
+          await forms.readFile();
+          Bun.gc(true);
+          const before = heapStats().protectedObjectCount;
+          const read = new Set();
+          for (const [form, readFile] of Object.entries(forms)) {
+            for (let i = 0; i < 20; i++) {
+              const pending = readFile({
+                buffer(size) {
+                  Bun.gc(true);
+                  return new Uint8Array(size + i);
+                },
+                encoding: i % 2 ? "utf8" : undefined,
+              });
+              Bun.gc(true);
+              read.add(String(await pending));
+            }
+          }
+          Bun.gc(true);
+          console.log(JSON.stringify({ read: [...read], protected: heapStats().protectedObjectCount - before }));
+        })();
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "gc.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: JSON.parse(stdout || "null"), stderr, exitCode }).toEqual({
+      stdout: { read: [content], protected: 0 },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  describe.each(asyncForms)("%s while the file is read", (form, read) => {
+    // The string is made on the JS thread once the file is read, from the bytes that the view then has.
+    it("a write to the view does not tear the string", async () => {
+      const bytes = Buffer.alloc(4 << 20, "\u4f60");
+      using dir = tempDir("readfile-buffer", { "big.txt": bytes });
+      const view = new Uint8Array(bytes.length);
+      const pending = read(join(String(dir), "big.txt"), { buffer: view, encoding: "utf8" }) as Promise<string>;
+      for (let i = 0; i < 16; i++) view.fill(0x41 + i);
+      const text = await pending;
+      expect(text === Buffer.from(view.buffer).toString("utf8")).toBe(true);
+    });
+
+    // Node's callback form aborts the process here and its promise form rejects. The view has an ArrayBuffer
+    // of its own before the read starts, and the pin on it makes a transfer copy.
+    it("a transfer of the buffer leaves the view attached", async () => {
+      const bytes = Buffer.alloc(256 << 10, 0x41);
+      using dir = tempDir("readfile-buffer", { "big.bin": bytes });
+      const target = Buffer.allocUnsafeSlow(bytes.length).fill(0);
+      const pending = read(join(String(dir), "big.bin"), { buffer: target });
+      const moved = target.buffer.transfer(0);
+      const data = (await pending) as Buffer;
+      expect({ moved: moved.byteLength, detached: target.buffer.detached, length: data.length }).toEqual({
+        moved: 0,
+        detached: false,
+        length: bytes.length,
+      });
+      expect(data.buffer).toBe(target.buffer);
+      expect(target.equals(bytes)).toBe(true);
+    });
+
+    it("fills a view of a WebAssembly.Memory", async () => {
+      using dir = tempDir("readfile-buffer", { "f.txt": content });
+      const file = join(String(dir), "f.txt");
+      for (const shared of [false, true]) {
+        const memory = new WebAssembly.Memory({ initial: 1, maximum: 4, shared });
+        const data = (await read(file, { buffer: new Uint8Array(memory.buffer, 16, 32) })) as Buffer;
+        expect({ over: data.buffer === memory.buffer, byteOffset: data.byteOffset, text: data.toString() }).toEqual({
+          over: true,
+          byteOffset: 16,
+          text: content,
+        });
+        expect(await read(file, { buffer: new Uint8Array(memory.buffer, 64, 32), encoding: "latin1" })).toBe(content);
+      }
+    });
+
+    // Node looks at the view after `grow()` has detached it, and reads nothing.
+    it.each([undefined, "latin1"])(
+      "a WebAssembly.Memory that grows has the bytes, and no Buffer over them (encoding: %p)",
+      async encoding => {
+        using dir = tempDir("readfile-buffer", { "f.txt": content });
+        const memory = new WebAssembly.Memory({ initial: 1, maximum: 4 });
+        const pending = read(join(String(dir), "f.txt"), { buffer: new Uint8Array(memory.buffer, 16, 32), encoding });
+        memory.grow(1);
+        await expect(pending).rejects.toThrow(TypeError);
+        expect(Buffer.from(memory.buffer, 16, content.length).toString()).toBe(content);
+      },
+    );
+
+    it("fills a view of a SharedArrayBuffer that grows", async () => {
+      using dir = tempDir("readfile-buffer", { "f.txt": content });
+      const shared = new SharedArrayBuffer(64, { maxByteLength: 1 << 16 });
+      const pending = read(join(String(dir), "f.txt"), { buffer: new Uint8Array(shared, 8, 32) });
+      shared.grow(1 << 16);
+      const data = (await pending) as Buffer;
+      expect({ over: data.buffer === shared, byteOffset: data.byteOffset, text: data.toString() }).toEqual({
+        over: true,
+        byteOffset: 8,
+        text: content,
+      });
+    });
+
+    it("fills a view of a resizable ArrayBuffer", async () => {
+      const bytes = Buffer.alloc(300000, "a");
+      using dir = tempDir("readfile-buffer", { "f.txt": content, "big.txt": bytes });
+      const backing = new ArrayBuffer(64, { maxByteLength: 1 << 20 });
+      const data = (await read(join(String(dir), "f.txt"), { buffer: new Uint8Array(backing, 8) })) as Buffer;
+      expect({ over: data.buffer === backing, byteOffset: data.byteOffset, text: data.toString() }).toEqual({
+        over: true,
+        byteOffset: 8,
+        text: content,
+      });
+
+      // The buffer grows while the file is read: the bytes are where the view still is.
+      backing.resize(400000);
+      const pending = read(join(String(dir), "big.txt"), { buffer: new Uint8Array(backing, 8), encoding: "latin1" });
+      backing.resize(1 << 20);
+      expect((await pending) === bytes.toString()).toBe(true);
+    });
+
+    // The bytes of such a view are read aside, and as many as the file has: it has no size to say how many.
+    it.skipIf(!isPosix)("fills a view of a resizable ArrayBuffer from a file without a size", async () => {
+      using dir = tempDir("readfile-buffer", {});
+      const fifo = join(String(dir), "fifo");
+      mkfifo(fifo, 0o666);
+      const length = 200 << 10;
+      await using writer = Bun.spawn({
+        cmd: [bunExe(), "-e", `require("fs").writeFileSync(process.argv[1], Buffer.alloc(${length}, "x"))`, fifo],
+        env: bunEnv,
+        stderr: "inherit",
+      });
+      const backing = new ArrayBuffer(1 << 20, { maxByteLength: 1 << 21 });
+      const data = (await read(fifo, { buffer: new Uint8Array(backing, 8) })) as Buffer;
+      expect({ over: data.buffer === backing, byteOffset: data.byteOffset, length: data.length }).toEqual({
+        over: true,
+        byteOffset: 8,
+        length,
+      });
+      expect(data.equals(Buffer.alloc(length, "x"))).toBe(true);
+      expect(await writer.exited).toBe(0);
+    });
+
+    // Node compares the sizes after `resize()`, with the same error, and reads nothing.
+    it.each([undefined, "latin1"])(
+      "a resizable ArrayBuffer that shrinks is too small (encoding: %p)",
+      async encoding => {
+        const bytes = Buffer.alloc(300000, "a");
+        using dir = tempDir("readfile-buffer", { "big.txt": bytes });
+        const file = join(String(dir), "big.txt");
+        for (const [view, received] of [
+          [(backing: ArrayBuffer) => new Uint8Array(backing, 8), 992],
+          [(backing: ArrayBuffer) => new Uint8Array(backing, 8, 300000), 0],
+        ] as const) {
+          const backing = new ArrayBuffer(400000, { maxByteLength: 800000 });
+          const pending = read(file, { buffer: view(backing), encoding });
+          backing.resize(1000);
+          await expect(pending).rejects.toMatchObject(
+            tooSmall("is smaller than the file size of 300000 bytes", received),
+          );
+        }
+      },
+    );
+  });
+});
+
 describe("open with a numeric flag boxed as a double", () => {
   // https://github.com/oven-sh/bun/issues/32505
   // Go's `syscall/js` (GOOS=js GOARCH=wasm) reads every argument out of wasm
@@ -3918,6 +4300,16 @@ describe("fs.exists", () => {
 });
 
 describe("rm", () => {
+  it.skipIf(!isLinux)("waits between retries", async () => {
+    const options = { maxRetries: 2, retryDelay: 20 };
+    let start = performance.now();
+    expect(() => rmSync("/proc/self/status", options)).toThrow(expect.objectContaining({ code: "EPERM" }));
+    expect(performance.now() - start).toBeGreaterThanOrEqual(59);
+    start = performance.now();
+    await expect(promises.rm("/proc/self/status", options)).rejects.toMatchObject({ code: "EPERM" });
+    expect(performance.now() - start).toBeGreaterThanOrEqual(58);
+  });
+
   it.skipIf(!isWindows).each(["", "\\"])("removes a directory that is written as a device path (%j)", end => {
     using dir = tempDir("rm-device-path", { "sub/a.txt": "" });
     rmSync(`\\\\.\\${dir}\\sub${end}`, { recursive: true, force: true });
@@ -4165,23 +4557,18 @@ describe("rmdir", () => {
 
     expect(existsSync(path + "/file.txt")).toBe(true);
 
-    await (promises as any).rmdir(path, { recursive: true });
-    expect(existsSync(path + "/file.txt")).toBe(false);
+    await expect((promises as any).rmdir(path, { recursive: true })).rejects.toMatchObject({
+      code: "ERR_INVALID_ARG_VALUE",
+    });
+    expect(existsSync(path + "/file.txt")).toBe(true);
+    rmSync(path, { recursive: true });
   });
-  // Node 26 removed rmdir's `recursive` option (DEP0147). Bun keeps accepting
-  // it and removes the tree the way `rm` does, because packages still call it.
-  it("removes a non-empty tree with recursive: true", async () => {
-    using dir = tempDir("rmdir-recursive-cb", { "a/b/c.txt": "c", "a/d.txt": "d", "e": {} });
-    const { promise, resolve } = Promise.withResolvers<NodeJS.ErrnoException | null>();
-    (rmdir as any)(join(String(dir), "a"), { recursive: true }, resolve);
-    expect(await promise).toBeNull();
-    expect(readdirSync(String(dir))).toEqual(["e"]);
-  });
-  it("reports ENOENT for a missing path with recursive: true", async () => {
-    using dir = tempDir("rmdir-recursive-cb-missing", {});
-    const { promise, resolve } = Promise.withResolvers<NodeJS.ErrnoException | null>();
-    (rmdir as any)(join(String(dir), "missing"), { recursive: true }, resolve);
-    expect(await promise).toMatchObject({ code: "ENOENT" });
+  it.each(["a", "missing"])("throws for the recursive option before it calls back (%s)", name => {
+    using dir = tempDir("rmdir-recursive-cb", { "a/b/c.txt": "c" });
+    expect(() => (rmdir as any)(join(String(dir), name), { recursive: true }, expect.unreachable)).toThrow(
+      expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" }),
+    );
+    expect(existsSync(join(String(dir), "a/b/c.txt"))).toBe(true);
   });
 });
 
@@ -4204,14 +4591,14 @@ describe("rmdirSync", () => {
     rmdirSync(path);
     expect(existsSync(path)).toBe(false);
   });
-  it("removes a non-empty tree with recursive: true", () => {
-    using dir = tempDir("rmdirsync-recursive", { "a/b/c.txt": "c", "a/d.txt": "d", "e": {} });
-    const a = join(String(dir), "a");
-    expect(() => (rmdirSync as any)(a, { recursive: false })).toThrow(expect.objectContaining({ syscall: "rmdir" }));
-    expect(existsSync(join(a, "b/c.txt"))).toBe(true);
-    (rmdirSync as any)(a, { recursive: true, maxRetries: 1, retryDelay: 0 });
-    expect(readdirSync(String(dir))).toEqual(["e"]);
-    expect(() => (rmdirSync as any)(a, { recursive: true })).toThrow(expect.objectContaining({ code: "ENOENT" }));
+  it("rejects the recursive option", () => {
+    using dir = tempDir("rmdirsync-recursive", { "a/b/c.txt": "c" });
+    for (const recursive of [true, false]) {
+      expect(() => (rmdirSync as any)(join(String(dir), "a"), { recursive })).toThrow(
+        expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" }),
+      );
+    }
+    expect(existsSync(join(String(dir), "a/b/c.txt"))).toBe(true);
   });
 });
 
@@ -4801,6 +5188,87 @@ describe("fs.ReadStream", () => {
     // @ts-ignore-next-line
     expect(ws.fd).toBe(0);
     expect(existsSync(path)).toBe(false);
+  });
+});
+
+describe.concurrent("relative paths start at the cwd of the process", () => {
+  async function run(cwd: string, script: string) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, cwd, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { lines: stdout.trim().split(/\r?\n/), stderr, exitCode };
+  }
+
+  it("when process.cwd is replaced", async () => {
+    using dir = tempDir("fs-replaced-cwd", { "real/in.txt": "real", "other/in.txt": "other" });
+    const script = `
+      import { once } from "node:events";
+      import fs from "node:fs";
+      import path from "node:path";
+      const other = path.resolve("..", "other");
+      process.cwd = () => other;
+      console.log(String(await fs.createReadStream("in.txt").toArray()));
+      await once(fs.createWriteStream("out.txt").end("x"), "close");
+      fs.mkdtempDisposableSync("sync-").remove();
+      await (await fs.promises.mkdtempDisposable("async-")).remove();
+      console.log(fs.readdirSync(".").sort().join(), fs.readdirSync(other).join());
+      console.log(path.basename(fs.realpathSync(".")));`;
+    expect(await run(join(String(dir), "real"), script)).toEqual({
+      lines: ["real", "in.txt,out.txt in.txt", "real"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("when process.cwd is replaced between watchFile() and unwatchFile()", async () => {
+    using dir = tempDir("fs-replaced-cwd-watch", { "file": "" });
+    const script = `
+      import fs from "node:fs";
+      fs.watchFile("file", () => {}).on("stop", () => console.log("stopped"));
+      process.cwd = () => "/other";
+      fs.unwatchFile("file");`;
+    expect(await run(String(dir), script)).toEqual({ lines: ["stopped"], stderr: "", exitCode: 0 });
+  });
+
+  it.skipIf(!isLinux)("when the cwd is removed, mkdtempDisposable() removes what it made elsewhere", async () => {
+    using dir = tempDir("fs-removed-cwd-mkdtemp", { "removed": {} });
+    const script = `
+      import fs from "node:fs";
+      const parent = fs.realpathSync.native("..");
+      fs.rmdirSync("../removed");
+      for (const prefix of ["../made-", parent + "/made-"]) {
+        fs.mkdtempDisposableSync(prefix).remove();
+        await (await fs.promises.mkdtempDisposable(prefix)).remove();
+      }
+      console.log(fs.readdirSync(parent).length);`;
+    expect(await run(join(String(dir), "removed"), script)).toEqual({ lines: ["0"], stderr: "", exitCode: 0 });
+  });
+
+  it.skipIf(isWindows)("when the cwd is removed", async () => {
+    using dir = tempDir("fs-removed-cwd", { "removed": {} });
+    const script = `
+      import { once } from "node:events";
+      import fs from "node:fs";
+      fs.rmdirSync("../removed");
+      for (const [create, name] of [
+        [fs.createReadStream, "file"],
+        [fs.createWriteStream, "file"],
+        [fs.createWriteStream, ""],
+        [fs.createWriteStream, "."],
+        [fs.createWriteStream, "./"],
+      ]) {
+        try {
+          const [error] = await once(create(name), "error");
+          console.log(error.code, error.syscall);
+        } catch (error) {
+          console.log(error.code, error.syscall);
+        }
+      }`;
+    expect(await run(join(String(dir), "removed"), script)).toEqual({
+      lines: ["ENOENT open", "ENOENT open", "ENOENT open", "EISDIR open", "EISDIR open"],
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(readdirSync(String(dir))).toEqual([]);
   });
 });
 
@@ -5443,14 +5911,6 @@ describe("fs/promises", () => {
       await rmdir(path);
       expect(await exists(path)).toBe(false);
     });
-    it("removes a non-empty tree with recursive: true", async () => {
-      using dir = tempDir("rmdir-recursive-promises", { "a/b/c.txt": "c", "a/d.txt": "d", "e": {} });
-      const a = join(String(dir), "a");
-      await expect((rmdir as any)(a, { recursive: false })).rejects.toMatchObject({ syscall: "rmdir" });
-      await (rmdir as any)(a, { recursive: true });
-      expect(readdirSync(String(dir))).toEqual(["e"]);
-      await expect((rmdir as any)(a, { recursive: true })).rejects.toMatchObject({ code: "ENOENT" });
-    });
   });
 
   it("opendir should have a path property, issue#4995", async () => {
@@ -5544,8 +6004,6 @@ it("fs.constants", () => {
       COPYFILE_FICLONE: 2,
       UV_FS_COPYFILE_FICLONE_FORCE: 4,
       COPYFILE_FICLONE_FORCE: 4,
-      EXTENSIONLESS_FORMAT_JAVASCRIPT: 0,
-      EXTENSIONLESS_FORMAT_WASM: 1,
     } as any);
     return;
   }
@@ -8293,7 +8751,6 @@ describe("a process.nextTick queued by an fs callback runs before a microtask it
     using dir = tempDir("fs-callback-order", {
       "file.txt": "hello",
       "rm.txt": "x",
-      "tree/a/b.txt": "x",
       "list/f0": "",
       "list/f1": "",
     });
@@ -8310,7 +8767,6 @@ describe("a process.nextTick queued by an fs callback runs before a microtask it
       process.nextTick = () => {};
       fs.cp(path.join(dir, "file.txt"), path.join(dir, "cp.txt"), () => ran.push("cp"));
       fs.rm(path.join(dir, "rm.txt"), () => ran.push("rm"));
-      fs.rmdir(path.join(dir, "tree"), { recursive: true }, () => ran.push("rmdir"));
       fs.opendir(list, (err, handle) => (handle.closeSync(), ran.push("opendir")));
       const first = fs.opendirSync(list);
       first.read(() => (first.closeSync(), ran.push("Dir.read")));
@@ -8322,7 +8778,7 @@ describe("a process.nextTick queued by an fs callback runs before a microtask it
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
     expect(stderr).toBe("");
-    expect(stdout.trim()).toBe("Dir.close Dir.read Dir.read(buffered) cp glob opendir rm rmdir");
+    expect(stdout.trim()).toBe("Dir.close Dir.read Dir.read(buffered) cp glob opendir rm");
     expect(exitCode).toBe(0);
   });
 });
@@ -8413,6 +8869,262 @@ describe("fs.Utf8Stream", () => {
       });
     });
     await done;
+  });
+
+  const textOf = (data: string | NodeJS.ArrayBufferView) =>
+    typeof data === "string" ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString();
+
+  // node:fs, with each write, fsync and close that the stream makes appended to `calls`.
+  const recordingFs = (calls: string[]) => ({
+    write(fd: number, data: string | NodeJS.ArrayBufferView, ...rest: any[]) {
+      calls.push(`write ${JSON.stringify(textOf(data))}`);
+      return (fs.write as any)(fd, data, ...rest);
+    },
+    fsync(fd: number, callback: (err: Error | null) => void) {
+      calls.push("fsync");
+      return fs.fsync(fd, callback);
+    },
+    close(fd: number, callback: (err: Error | null) => void) {
+      calls.push("close");
+      return fs.close(fd, callback);
+    },
+  });
+
+  // An fs.write that puts the data in the file at once and keeps the stream's
+  // callback, so the stream has a write in flight until finish() is called.
+  function heldWrite() {
+    const held = {
+      writes: [] as string[],
+      finish: () => {},
+      write(fd: number, data: string | NodeJS.ArrayBufferView, ...rest: any[]) {
+        const callback = rest.pop();
+        held.writes.push(textOf(data));
+        const written = writeSync(fd, data as string);
+        held.finish = () => callback(null, written);
+      },
+    };
+    return held;
+  }
+
+  describe.each(["utf8", "buffer"] as const)("contentMode %s", contentMode => {
+    const chunk = (text: string) => (contentMode === "buffer" ? Buffer.from(text) : text);
+
+    it.concurrent.each([0, 10])(
+      "write(), flush(cb), end() before 'ready' with minLength %d: one write, the callback, then the close",
+      async minLength => {
+        using dir = tempDir("utf8stream-flush-end", {});
+        const dest = path.join(String(dir), "out.log");
+        const calls: string[] = [];
+        using stream = new fs.Utf8Stream({ dest, minLength, contentMode, fs: recordingFs(calls) });
+        stream.write(chunk("abc"));
+        stream.flush(err => calls.push(`flush callback ${err ?? "ok"}`));
+        stream.end();
+        await once(stream, "close");
+        expect(calls).toEqual([`write "abc"`, "fsync", "flush callback ok", "fsync", "close"]);
+        expect(readFileSync(dest, "utf8")).toBe("abc");
+      },
+    );
+
+    it.concurrent("write(), flush(cb) before 'ready': the callback comes after the write", async () => {
+      using dir = tempDir("utf8stream-flush-opening", {});
+      const dest = path.join(String(dir), "out.log");
+      using stream = new fs.Utf8Stream({ dest, contentMode });
+      const { promise: flushed, resolve, reject } = Promise.withResolvers<{ err: unknown; file: string | null }>();
+      stream.on("error", reject);
+      stream.write(chunk("abc"));
+      stream.flush(err => resolve({ err: err ?? null, file: existsSync(dest) ? readFileSync(dest, "utf8") : null }));
+      expect(await flushed).toEqual({ err: null, file: "abc" });
+      stream.end();
+      await once(stream, "close");
+    });
+
+    it.concurrent("flush(cb) with a write in flight: the callback comes after that write", async () => {
+      using dir = tempDir("utf8stream-flush-in-flight", {});
+      const dest = path.join(String(dir), "out.log");
+      const held = heldWrite();
+      const calls: string[] = [];
+      using stream = new fs.Utf8Stream({ dest, contentMode, fs: { write: held.write } });
+      await once(stream, "ready");
+      const { promise: flushed, resolve, reject } = Promise.withResolvers<void>();
+      stream.on("error", reject);
+      stream.write(chunk("abc"));
+      stream.flush(err => {
+        calls.push(`flush callback ${err ?? "ok"}`);
+        resolve();
+      });
+      calls.push("flush() returned");
+      held.finish();
+      await flushed;
+      expect(calls).toEqual(["flush() returned", "flush callback ok"]);
+      expect(held.writes).toEqual(["abc"]);
+      stream.end();
+      await once(stream, "close");
+    });
+
+    it.concurrent(
+      "destroy() with a write in flight: when that write completes in full, no other write starts",
+      async () => {
+        using dir = tempDir("utf8stream-destroy-in-flight", {});
+        const dest = path.join(String(dir), "out.log");
+        const held = heldWrite();
+        using stream = new fs.Utf8Stream({ dest, contentMode, fs: { write: held.write } });
+        await once(stream, "ready");
+        stream.write(chunk("a"));
+        stream.write(chunk("b"));
+        stream.destroy();
+        held.finish();
+        await once(stream, "close");
+        expect({ writes: held.writes, writing: stream.writing }).toEqual({ writes: ["a"], writing: false });
+        expect(readFileSync(dest, "utf8")).toBe("a");
+      },
+    );
+  });
+
+  it.concurrent("flush(cb) before 'ready' with nothing written: one empty write, then the callback", async () => {
+    using dir = tempDir("utf8stream-flush-empty", {});
+    const dest = path.join(String(dir), "out.log");
+    const calls: string[] = [];
+    using stream = new fs.Utf8Stream({ dest, fs: recordingFs(calls) });
+    const { promise: flushed, resolve, reject } = Promise.withResolvers<void>();
+    stream.on("error", reject);
+    stream.flush(err => {
+      calls.push(`flush callback ${err ?? "ok"}`);
+      resolve();
+    });
+    await flushed;
+    expect(calls).toEqual([`write ""`, "fsync", "flush callback ok"]);
+    stream.end();
+    await once(stream, "close");
+  });
+
+  it.concurrent("sync: 'drain' comes to a listener added after a write that found no listener", async () => {
+    using dir = tempDir("utf8stream-sync-drain", {});
+    using stream = new fs.Utf8Stream({ dest: path.join(String(dir), "out.log"), sync: true });
+    stream.write("a");
+    // The 'drain' of the first write runs in this turn and finds no listener.
+    await new Promise(resolve => setImmediate(resolve));
+    stream.write("b");
+    const onDrain = mock();
+    stream.once("drain", onDrain);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(onDrain).toHaveBeenCalledTimes(1);
+  });
+
+  // fs.fsync() fails on a pipe and on the null device. flush(cb) reports no error for that.
+  describe.if(isPosix)("flush(cb) on an fd that cannot be synced", () => {
+    it.concurrent.each(["pipe", "ignore"] as const)("stdout: %s", async stdout => {
+      const script = `
+        const fs = require("node:fs");
+        const stream = new fs.Utf8Stream({ fd: 1, minLength: 4096 });
+        stream.write("hello\\n");
+        stream.flush(err => fs.writeSync(2, "flush: " + (err ? err.code : "ok")));
+      `;
+      await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout, stderr: "pipe" });
+      const [out, err, exitCode] = await Promise.all([proc.stdout?.text() ?? "", proc.stderr.text(), proc.exited]);
+      expect({ stdout: out, stderr: err, exitCode }).toEqual({
+        stdout: stdout === "pipe" ? "hello\n" : "",
+        stderr: "flush: ok",
+        exitCode: 0,
+      });
+    });
+  });
+
+  // The rows and their traces are in the fixture. The traces are those of Node.js v26.12.1.
+  it.concurrent.each(Object.entries(utf8StreamCallOrders))("call order: %s", async (_name, row) => {
+    expect(await row.run()).toEqual(row.expected);
+  });
+
+  it.concurrent("periodicFlush writes what is below minLength", async () => {
+    using dir = tempDir("utf8stream-periodic-flush", {
+      "periodic-flush-fixture.mjs": `
+        import { once } from "node:events";
+        import fs from "node:fs";
+        // The stream's interval is unref'd. This handle keeps the process alive until both streams have written.
+        const keepAlive = setInterval(() => {}, 1000);
+        async function written(contentMode) {
+          const dest = contentMode + ".log";
+          const stream = new fs.Utf8Stream({ dest, contentMode, minLength: 100, periodicFlush: 10 });
+          stream.write(contentMode === "buffer" ? Buffer.from("abc") : "abc");
+          await once(stream, "write");
+          const text = fs.readFileSync(dest, "utf8");
+          stream.destroy();
+          return text;
+        }
+        Promise.all([written("utf8"), written("buffer")]).then(([utf8, buffer]) => {
+          clearInterval(keepAlive);
+          console.log(JSON.stringify({ utf8, buffer }));
+        });
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "periodic-flush-fixture.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), exitCode }).toEqual({ stdout: `{"utf8":"abc","buffer":"abc"}`, exitCode: 0 });
+  });
+
+  it.concurrent("a chunk queued behind a non-ASCII chunk is written before 'drain'", async () => {
+    using dir = tempDir("utf8stream-non-ascii", {});
+    const dest = path.join(String(dir), "out.log");
+    using stream = new fs.Utf8Stream({ dest });
+    await once(stream, "ready");
+    stream.write("éééé");
+    stream.write("èèèè");
+    await once(stream, "drain");
+    expect(readFileSync(dest, "utf8")).toBe("ééééèèèè");
+    stream.end();
+    await once(stream, "close");
+    expect(readFileSync(dest, "utf8")).toBe("ééééèèèè");
+  });
+
+  // https://github.com/oven-sh/bun/issues/45719
+  it.concurrent("end() writes every queued non-ASCII chunk", async () => {
+    using dir = tempDir("utf8stream-non-ascii-end", {});
+    const dest = path.join(String(dir), "out.log");
+    using stream = new fs.Utf8Stream({ dest, sync: false, minLength: 0 });
+    // 1000 times "€😀": 3000 UTF-16 code units in 7000 bytes.
+    const text = Buffer.alloc(7000, "€😀").toString();
+    for (let i = 0; i < 50; i++) stream.write(text);
+    stream.end();
+    await once(stream, "close");
+    const written = readFileSync(dest, "utf8");
+    expect(written.length).toBe(150_000);
+    expect(written === Buffer.alloc(350_000, "€😀").toString()).toBe(true);
+  });
+
+  it.concurrent("sync: end() writes every queued non-ASCII chunk", async () => {
+    using dir = tempDir("utf8stream-non-ascii-sync", {});
+    const dest = path.join(String(dir), "out.log");
+    // minLength holds the first chunk back. maxWrite gives each chunk its own queue entry.
+    using stream = new fs.Utf8Stream({ dest, sync: true, minLength: 4, maxWrite: 5 });
+    stream.write("€€€");
+    stream.write("€€€");
+    stream.write("€€€");
+    stream.end();
+    await once(stream, "close");
+    expect(readFileSync(dest, "utf8")).toBe("€€€€€€€€€");
+  });
+
+  it.concurrent("contentMode buffer writes every chunk, and the bytes of a view that is not a Buffer", async () => {
+    using dir = tempDir("utf8stream-buffer-views", {});
+    const dest = path.join(String(dir), "out.log");
+    using stream = new fs.Utf8Stream({ dest, contentMode: "buffer" });
+    stream.write(Buffer.from("ab"));
+    stream.write(new Uint8Array([0x63]));
+    stream.write(new DataView(new Uint8Array([0x64]).buffer));
+    stream.write(new Uint16Array(new Uint8Array([0x65, 0x66]).buffer));
+    expect(() => stream.write("gh" as any)).toThrow(
+      expect.objectContaining({
+        code: "ERR_INVALID_ARG_TYPE",
+        message: `The "data" argument must be an instance of Buffer, TypedArray, or DataView. Received type string ('gh')`,
+      }),
+    );
+    stream.end();
+    await once(stream, "close");
+    expect(readFileSync(dest, "utf8")).toBe("abcdef");
   });
 });
 
@@ -9763,5 +10475,32 @@ describe.skipIf(!isWindows)("Node.js compatibility on Windows", () => {
       ],
       it.todo,
     );
+  });
+});
+
+describe("flush: true", () => {
+  class Options {
+    #encoding = "hex";
+    flush = true;
+    get encoding() {
+      return this.#encoding;
+    }
+  }
+  describe.each([
+    ["an inherited encoding", "6869", Object.create({ encoding: "hex", flush: true })],
+    ["an encoding from a getter", "6869", new Options()],
+    ["an ArrayBuffer", new Uint8Array([104, 105]).buffer, { flush: true }],
+  ])("%s", (_, data: any, options: any) => {
+    it.each([
+      ["writeFileSync", fs.writeFileSync],
+      ["appendFileSync", fs.appendFileSync],
+      ["writeFile", promisify(fs.writeFile)],
+      ["appendFile", promisify(fs.appendFile)],
+      ["promises.appendFile", (file: string) => _promises.appendFile(file, [data] as any, options)],
+    ])("%s", async (_, write: Function) => {
+      using dir = tempDir("fs-flush", {});
+      await write(join(String(dir), "a"), data, options);
+      expect(fs.readFileSync(join(String(dir), "a"), "utf8")).toBe("hi");
+    });
   });
 });

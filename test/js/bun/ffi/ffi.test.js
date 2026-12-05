@@ -502,7 +502,7 @@ function ffiRunner(fast) {
         // No finalizer: both views borrow `cptr` (static storage in the fixture),
         // so the GC below must not free it. See oven-sh/bun#35405.
         const buffer = toBuffer(cptr, 0, 4);
-        expect(buffer.readInt32(0)).toBe(42);
+        expect(buffer.readInt32LE(0)).toBe(42);
         expect(new DataView(toArrayBuffer(cptr, 0, 4), 0, 4).getInt32(0, true)).toBe(42);
         expect(ptr(buffer)).toBe(cptr);
       }

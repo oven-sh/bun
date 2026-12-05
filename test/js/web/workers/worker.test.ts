@@ -833,3 +833,47 @@ describe("worker_threads", () => {
     expect(message).toEqual("hello");
   });
 });
+
+test("parentPort of a web worker keeps track of its listeners", async () => {
+  using dir = tempDir("worker-parent-port-listeners", {
+    "worker.js": `
+      "use strict";
+      const { parentPort } = require("worker_threads");
+      parentPort.emit = parentPort.emit;
+      const seen = [], a = value => seen.push(value), state = () => [parentPort.eventNames(), parentPort.listenerCount("message")];
+      self.addEventListener("other", () => seen.push("other"));
+      parentPort.on("message", a).once("message", () => {}).on("custom", a);
+      const added = state();
+      self.dispatchEvent(new MessageEvent("message", { data: 1 }));
+      self.dispatchEvent(new CustomEvent("custom", { detail: 2 }));
+      parentPort.emit("message", 3);
+      const fired = state();
+      parentPort.removeAllListeners("custom");
+      const removedOne = state();
+      parentPort.removeAllListeners();
+      self.dispatchEvent(new Event("other"));
+      parentPort.setMaxListeners(20);
+      postMessage({ added, fired, removedOne, removedAll: state(), seen, max: parentPort.getMaxListeners() });
+    `,
+  });
+  const worker = new Worker(path.join(String(dir), "worker.js"));
+  const [[message]] = await Promise.all([once(worker, "message"), once(worker, "close")]);
+  expect(message.data).toEqual({
+    added: [["message", "custom"], 2],
+    fired: [["message", "custom"], 1],
+    removedOne: [["message"], 1],
+    removedAll: [[], 0],
+    seen: [1, 2, 3, "other"],
+    max: 20,
+  });
+});
+
+test("a web worker starts with null as a third argument", async () => {
+  // @ts-expect-error
+  const worker = new Worker("data:text/javascript,postMessage(require('worker_threads').isInternalThread)", {}, null);
+  const { promise, resolve, reject } = Promise.withResolvers<MessageEvent>();
+  worker.onmessage = resolve;
+  worker.onerror = reject;
+  expect((await promise).data).toBe(false);
+  worker.terminate();
+});

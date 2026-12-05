@@ -72,41 +72,57 @@ node:events.prototype listenerCount("a", 1)
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:events.prototype eventNames()
-  object Array <- every object, a number, a string
+  throws TypeError: Reflect.ownKeys requires the first argument be an object <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  object Array <- an heir of the prototype object, a proxy of such an heir, the prototype object
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:events.prototype eventNames("a", 1)
-  object Array <- every object, a number, a string
+  throws TypeError: Reflect.ownKeys requires the first argument be an object <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  object Array <- an heir of the prototype object, a proxy of such an heir, the prototype object
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:events.EventEmitterAsyncResource.prototype asyncId, read
-  throws TypeError: Cannot access invalid private field <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
+  throws TypeError: Cannot read private member #asyncResource from an object whose class did not declare it <- every object
+  throws TypeError: 7 is not an Object. <- a number
+  throws TypeError: "text" is not an Object. <- a string
+  throws TypeError: undefined is not an Object. <- undefined
+  throws TypeError: null is not an Object. <- null
 node:events.EventEmitterAsyncResource.prototype triggerAsyncId, read
-  throws TypeError: Cannot access invalid private field <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
+  throws TypeError: Cannot read private member #asyncResource from an object whose class did not declare it <- every object
+  throws TypeError: 7 is not an Object. <- a number
+  throws TypeError: "text" is not an Object. <- a string
+  throws TypeError: undefined is not an Object. <- undefined
+  throws TypeError: null is not an Object. <- null
 node:events.EventEmitterAsyncResource.prototype asyncResource, read
-  throws TypeError: Cannot access invalid private field <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
+  throws TypeError: Cannot read private member #asyncResource from an object whose class did not declare it <- every object
+  throws TypeError: 7 is not an Object. <- a number
+  throws TypeError: "text" is not an Object. <- a string
+  throws TypeError: undefined is not an Object. <- undefined
+  throws TypeError: null is not an Object. <- null
 node:events.EventEmitterAsyncResource.prototype emit()
-  throws TypeError: Cannot access invalid private field <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
+  throws TypeError: Cannot read private member #asyncResource from an object whose class did not declare it <- every object
+  throws TypeError: 7 is not an Object. <- a number
+  throws TypeError: "text" is not an Object. <- a string
+  throws TypeError: undefined is not an Object. <- undefined
+  throws TypeError: null is not an Object. <- null
 node:events.EventEmitterAsyncResource.prototype emit("a", 1)
-  throws TypeError: Cannot access invalid private field <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
+  throws TypeError: Cannot read private member #asyncResource from an object whose class did not declare it <- every object
+  throws TypeError: 7 is not an Object. <- a number
+  throws TypeError: "text" is not an Object. <- a string
+  throws TypeError: undefined is not an Object. <- undefined
+  throws TypeError: null is not an Object. <- null
 node:events.EventEmitterAsyncResource.prototype emitDestroy()
-  throws TypeError: Cannot access invalid private field <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
+  throws TypeError: Cannot read private member #asyncResource from an object whose class did not declare it <- every object
+  throws TypeError: 7 is not an Object. <- a number
+  throws TypeError: "text" is not an Object. <- a string
+  throws TypeError: undefined is not an Object. <- undefined
+  throws TypeError: null is not an Object. <- null
 node:events.EventEmitterAsyncResource.prototype emitDestroy("a", 1)
-  throws TypeError: Cannot access invalid private field <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
+  throws TypeError: Cannot read private member #asyncResource from an object whose class did not declare it <- every object
+  throws TypeError: 7 is not an Object. <- a number
+  throws TypeError: "text" is not an Object. <- a string
+  throws TypeError: undefined is not an Object. <- undefined
+  throws TypeError: null is not an Object. <- null
 "
 `;
 
@@ -1160,17 +1176,17 @@ node:string_decoder.StringDecoder.prototype lastTotal, read
 node:string_decoder.StringDecoder.prototype encoding, read
   throws TypeError: The StringDecoder.encoding getter can only be used on instances of StringDecoder <- every receiver
 node:string_decoder.StringDecoder.prototype write()
-  throws TypeError ERR_INVALID_THIS: Can only call StringDecoder.write on instances of StringDecoder <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type StringDecoder <- every receiver
 node:string_decoder.StringDecoder.prototype write("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call StringDecoder.write on instances of StringDecoder <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type StringDecoder <- every receiver
 node:string_decoder.StringDecoder.prototype end()
-  throws TypeError ERR_INVALID_THIS: Can only call StringDecoder.end on instances of StringDecoder <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type StringDecoder <- every receiver
 node:string_decoder.StringDecoder.prototype end("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call StringDecoder.end on instances of StringDecoder <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type StringDecoder <- every receiver
 node:string_decoder.StringDecoder.prototype text()
-  throws TypeError ERR_INVALID_THIS: Can only call StringDecoder.text on instances of StringDecoder <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type StringDecoder <- every receiver
 node:string_decoder.StringDecoder.prototype text("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call StringDecoder.text on instances of StringDecoder <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type StringDecoder <- every receiver
 "
 `;
 
@@ -1200,14 +1216,22 @@ node:net.Server.prototype unref("a", 1)
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:net.Server.prototype close()
-  throws TypeError: what is called is not a function, stores [kClusterListeningId] <- {}, an object without a prototype, an instance of another class, a proxy of {}
-  the receiver, stores [kClusterListeningId] <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object, stores [kClusterListeningId] <- every object
   throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:net.Server.prototype close("a", 1)
-  throws TypeError: what is called is not a function, stores [kClusterListeningId] <- {}, an object without a prototype, an instance of another class, a proxy of {}
-  the receiver, stores [kClusterListeningId] <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object, stores [kClusterListeningId] <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.Server.prototype _setupWorker()
+  throws TypeError: undefined is not an object, stores _usingWorkers <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.Server.prototype _setupWorker("a", 1)
+  throws TypeError: undefined is not an object, stores _usingWorkers <- every object
   throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
@@ -1228,13 +1252,11 @@ node:net.Server.prototype address("a", 1)
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:net.Server.prototype getConnections()
-  the receiver <- every object, a number, a string
-  undefined <- undefined
-  null <- null
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:net.Server.prototype getConnections("a", 1)
-  the receiver <- every object, a number, a string
-  undefined <- undefined
-  null <- null
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:net.Server.prototype listen()
   the receiver <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
@@ -1293,6 +1315,32 @@ node:net.Server.prototype [kArmHandshakeTimeout]()
   throws TypeError: undefined is not an object <- every receiver
 node:net.Server.prototype [kArmHandshakeTimeout]("a", 1)
   throws TypeError: Attempted to assign to readonly property. <- every receiver
+node:net.Server.prototype [messaging_transfer_list_symbol]()
+  throws Error ERR_WORKER_HANDLE_NOT_TRANSFERABLE: net.Server cannot be transferred in its current state; it must be a freshly created or accepted handle that has not started reading and has no pending writes <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.Server.prototype [messaging_transfer_list_symbol]("a", 1)
+  throws Error ERR_WORKER_HANDLE_NOT_TRANSFERABLE: net.Server cannot be transferred in its current state; it must be a freshly created or accepted handle that has not started reading and has no pending writes <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.Server.prototype [messaging_transfer_symbol]()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws Error ERR_WORKER_HANDLE_NOT_TRANSFERABLE: net.Server cannot be transferred in its current state; it must be a freshly created or accepted handle that has not started reading and has no pending writes <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.Server.prototype [messaging_transfer_symbol]("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws Error ERR_WORKER_HANDLE_NOT_TRANSFERABLE: net.Server cannot be transferred in its current state; it must be a freshly created or accepted handle that has not started reading and has no pending writes <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.Server.prototype [messaging_deserialize_symbol]()
+  throws TypeError: Cannot destructure property 'fd' from null or undefined value <- every receiver
+node:net.Server.prototype [messaging_deserialize_symbol]("a", 1)
+  throws TypeError: what is called is not a function, stores 0 <- {}, an object without a prototype, an instance of another class, a proxy of {}
+  throws TypeError ERR_INVALID_ARG_VALUE: The argument 'options' must have the property "port" or "path". Received { fd: undefined, exclusive: true }, stores 0 <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: what is called is not a function <- a number
+  throws TypeError: Attempted to assign to readonly property. <- a string
+  throws TypeError: Object.assign requires that input parameter not be null or undefined <- undefined, null
 node:net.Socket.prototype address()
   object Object <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
@@ -1523,11 +1571,9 @@ node:net.Socket.prototype setTimeout("a", 1)
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:net.Socket.prototype _unrefTimer()
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
-  undefined <- null
+  undefined <- every receiver
 node:net.Socket.prototype _unrefTimer("a", 1)
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
-  undefined <- null
+  undefined <- every receiver
 node:net.Socket.prototype unref()
   throws TypeError: what is called is not a function, stores [kUserUnrefed] <- {}, an object without a prototype, an instance of another class, a proxy of {}
   the receiver, stores _events _eventsCount [kUserUnrefed] <- an heir of the prototype object, a proxy of such an heir, the prototype object
@@ -1575,7 +1621,8 @@ node:net.Socket.prototype [kCloseRawConnection]("a", 1)
   throws TypeError: undefined is not an object <- every object, a number, a string, undefined
   throws TypeError: null is not an object <- null
 node:net.Socket.prototype [kReinitializeHandle]()
-  throws TypeError: undefined is not an object, stores _handle <- every object
+  throws TypeError: what is called is not a function, stores _handle <- {}, an object without a prototype, an instance of another class, a proxy of {}
+  undefined, stores _handle _sockname [closed] [ended] [kHungUp] [kLastBytesSent] <- an heir of the prototype object, a proxy of such an heir, the prototype object
   throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
@@ -1610,6 +1657,104 @@ node:net.Socket.prototype [kUpgradeClientTLS]()
 node:net.Socket.prototype [kUpgradeClientTLS]("a", 1)
   throws TypeError ERR_MISSING_ARGS: The "options" or "port" or "path" argument must be specified, stores connecting <- every object
   throws TypeError: Attempted to assign to readonly property. <- a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.Socket.prototype [messaging_transfer_list_symbol]()
+  throws Error ERR_WORKER_HANDLE_NOT_TRANSFERABLE: net.Socket cannot be transferred in its current state; it must be a freshly created or accepted handle that has not started reading and has no pending writes <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.Socket.prototype [messaging_transfer_list_symbol]("a", 1)
+  throws Error ERR_WORKER_HANDLE_NOT_TRANSFERABLE: net.Socket cannot be transferred in its current state; it must be a freshly created or accepted handle that has not started reading and has no pending writes <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.Socket.prototype [messaging_transfer_symbol]()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws Error ERR_WORKER_HANDLE_NOT_TRANSFERABLE: net.Socket cannot be transferred in its current state; it must be a freshly created or accepted handle that has not started reading and has no pending writes <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.Socket.prototype [messaging_transfer_symbol]("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws Error ERR_WORKER_HANDLE_NOT_TRANSFERABLE: net.Socket cannot be transferred in its current state; it must be a freshly created or accepted handle that has not started reading and has no pending writes <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.Socket.prototype [messaging_deserialize_symbol]()
+  throws TypeError: Cannot destructure property 'fd' from null or undefined value <- every receiver
+node:net.Socket.prototype [messaging_deserialize_symbol]("a", 1)
+  throws TypeError: what is called is not a function, stores allowHalfOpen <- {}, an object without a prototype, an instance of another class, a proxy of {}
+  throws TypeError ERR_MISSING_ARGS: The "options" or "port" or "path" argument must be specified, stores allowHalfOpen <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.BoundSocket.prototype address()
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.BoundSocket.prototype address("a", 1)
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.BoundSocket.prototype fd()
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.BoundSocket.prototype fd("a", 1)
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.BoundSocket.prototype close()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: Cannot access private method or acessor <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.BoundSocket.prototype close("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: Cannot access private method or acessor <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.BoundSocket.prototype isPipe, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.BoundSocket.prototype [Symbol.dispose]()
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.BoundSocket.prototype [Symbol.dispose]("a", 1)
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.BoundSocket.prototype [kBoundSocketConsume]()
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.BoundSocket.prototype [kBoundSocketConsume]("a", 1)
+  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.BoundSocket.prototype [messaging_transfer_list_symbol]()
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.BoundSocket.prototype [messaging_transfer_list_symbol]("a", 1)
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.BoundSocket.prototype [messaging_transfer_symbol]()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: Cannot access invalid private field <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.BoundSocket.prototype [messaging_transfer_symbol]("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: Cannot access invalid private field <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.BoundSocket.prototype [messaging_deserialize_symbol]()
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.BoundSocket.prototype [messaging_deserialize_symbol]("a", 1)
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:net.BlockList.prototype addAddress()
@@ -1666,6 +1811,188 @@ node:net.BlockList.prototype addSubnet("a", 1)
   throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
   throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
   throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype removeAddress()
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype removeAddress("a", 1)
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype removeRange()
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype removeRange("a", 1)
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype removeSubnet()
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype removeSubnet("a", 1)
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype clear()
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype clear("a", 1)
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype size, read
+  throws TypeError: The BlockList.size getter can only be used on instances of BlockList <- every receiver
+node:net.BlockList.prototype addAddresses()
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype addAddresses("a", 1)
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype addCIDR()
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype addCIDR("a", 1)
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype addCIDRs()
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype addCIDRs("a", 1)
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype removeCIDR()
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype removeCIDR("a", 1)
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype toJSON()
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype toJSON("a", 1)
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype fromJSON()
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
+node:net.BlockList.prototype fromJSON("a", 1)
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of BlockList <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type number (7) <- a number
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received type string ('text') <- a string
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList <- undefined
+  throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
 node:net.BlockList.prototype check()
   throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received an instance of Object <- {}, a proxy of {}
   throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received [Object: null prototype] {} <- an object without a prototype
@@ -1686,6 +2013,14 @@ node:net.BlockList.prototype check("a", 1)
   throws TypeError ERR_INVALID_THIS: Expected this to be instanceof BlockList, but received null <- null
 node:net.BlockList.prototype rules, read
   throws TypeError: The BlockList.rules getter can only be used on instances of BlockList <- every receiver
+node:net.BlockList.prototype [nodejs.util.inspect.custom]()
+  the receiver <- every object, a number, a string
+  undefined <- undefined
+  null <- null
+node:net.BlockList.prototype [nodejs.util.inspect.custom]("a", 1)
+  the receiver <- every object, a number, a string
+  undefined <- undefined
+  null <- null
 node:net.SocketAddress.prototype address, read
   throws TypeError: The SocketAddress.address getter can only be used on instances of SocketAddress <- every receiver
 node:net.SocketAddress.prototype addrfamily, read
@@ -1830,11 +2165,11 @@ node:tls.TLSSocket.prototype _final("a", 1)
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:tls.TLSSocket.prototype getSession()
-  undefined <- every object, a number, a string
+  null <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:tls.TLSSocket.prototype getSession("a", 1)
-  undefined <- every object, a number, a string
+  null <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:tls.TLSSocket.prototype getEphemeralKeyInfo()
@@ -1932,9 +2267,15 @@ node:tls.TLSSocket.prototype setMaxSendFragment()
 node:tls.TLSSocket.prototype setMaxSendFragment("a", 1)
   throws TypeError ERR_INVALID_ARG_TYPE: The "size" argument must be of type number. Received type string ('a') <- every receiver
 node:tls.TLSSocket.prototype enableTrace()
-  undefined <- every receiver
+  undefined, stores [kEnableTrace] <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
 node:tls.TLSSocket.prototype enableTrace("a", 1)
-  undefined <- every receiver
+  undefined, stores [kEnableTrace] <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
 node:tls.TLSSocket.prototype setServername()
   throws TypeError ERR_INVALID_ARG_TYPE: The "name" argument must be of type string. Received undefined <- every receiver
 node:tls.TLSSocket.prototype setServername("a", 1)
@@ -2082,6 +2423,16 @@ node:http.Server.prototype _handshakeTimeout, stored to
   throws TypeError: Properties can only be defined on Objects. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
+node:http.Server.prototype _sharedCreds, read
+  undefined <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:http.Server.prototype _sharedCreds, stored to
+  undefined, stores _sharedCreds <- {}, an object without a prototype, an instance of another class, a proxy of {}, an heir of the prototype object, a proxy of such an heir
+  undefined <- the prototype object
+  throws TypeError: Properties can only be defined on Objects. <- a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
 node:http.Server.prototype _ALPNCallback, read
   undefined <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
@@ -2098,16 +2449,6 @@ node:http.Server.prototype _SNICallback, read
   throws TypeError: null is not an object <- null
 node:http.Server.prototype _SNICallback, stored to
   undefined, stores _SNICallback <- {}, an object without a prototype, an instance of another class, a proxy of {}, an heir of the prototype object, a proxy of such an heir
-  undefined <- the prototype object
-  throws TypeError: Properties can only be defined on Objects. <- a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:http.Server.prototype _sharedCreds, read
-  undefined <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:http.Server.prototype _sharedCreds, stored to
-  undefined, stores _sharedCreds <- {}, an object without a prototype, an instance of another class, a proxy of {}, an heir of the prototype object, a proxy of such an heir
   undefined <- the prototype object
   throws TypeError: Properties can only be defined on Objects. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
@@ -2153,11 +2494,11 @@ node:http.Server.prototype _emitCloseIfDrained("a", 1)
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:http.Server.prototype getConnections()
-  the receiver <- every object, a number, a string
+  throws TypeError ERR_INVALID_ARG_TYPE: The "callback" argument must be of type function. Received undefined <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:http.Server.prototype getConnections("a", 1)
-  the receiver <- every object, a number, a string
+  throws TypeError ERR_INVALID_ARG_TYPE: The "callback" argument must be of type function. Received type string ('a') <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:http.Server.prototype closeIdleConnections()
@@ -2198,8 +2539,17 @@ node:http.Server.prototype setTimeout()
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:http.Server.prototype setTimeout("a", 1)
-  the receiver, stores timeout <- every object
+  throws TypeError: what is called is not a function, stores timeout <- {}, an object without a prototype, an instance of another class, a proxy of {}
+  throws TypeError ERR_INVALID_ARG_TYPE: The "listener" argument must be of type function. Received type number (1), stores timeout <- an heir of the prototype object, a proxy of such an heir, the prototype object
   throws TypeError: Attempted to assign to readonly property. <- a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:http.Server.prototype [kTLSServer]()
+  undefined <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:http.Server.prototype [kTLSServer]("a", 1)
+  undefined <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:http.Server.prototype [nodejs.rejection]()
@@ -2372,10 +2722,6 @@ node:http.ServerResponse.prototype _implicitHeader("a", 1)
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:http.ServerResponse.prototype writableNeedDrain, read
-  undefined <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:http.ServerResponse.prototype writableFinished, read
   undefined <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
@@ -2821,13 +3167,13 @@ node:http.IncomingMessage.prototype _read("a", 1)
   throws TypeError: null is not an object <- null
 node:http.IncomingMessage.prototype _destroy()
   throws TypeError: what is called is not a function, stores [aborted] <- {}, an object without a prototype, an instance of another class, a proxy of {}
-  undefined, stores [aborted] <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  undefined, stores [aborted] [kAbortSignalState] <- an heir of the prototype object, a proxy of such an heir, the prototype object
   throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:http.IncomingMessage.prototype _destroy("a", 1)
   throws TypeError: what is called is not a function, stores [aborted] <- {}, an object without a prototype, an instance of another class, a proxy of {}
-  undefined, stores [aborted] <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  undefined, stores [aborted] [kAbortSignalState] <- an heir of the prototype object, a proxy of such an heir, the prototype object
   throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
@@ -3228,6 +3574,16 @@ node:https.Server.prototype _handshakeTimeout, stored to
   throws TypeError: Properties can only be defined on Objects. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
+node:https.Server.prototype _sharedCreds, read
+  undefined <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:https.Server.prototype _sharedCreds, stored to
+  undefined, stores _sharedCreds <- {}, an object without a prototype, an instance of another class, a proxy of {}, an heir of the prototype object, a proxy of such an heir
+  undefined <- the prototype object
+  throws TypeError: Properties can only be defined on Objects. <- a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
 node:https.Server.prototype _ALPNCallback, read
   undefined <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
@@ -3244,16 +3600,6 @@ node:https.Server.prototype _SNICallback, read
   throws TypeError: null is not an object <- null
 node:https.Server.prototype _SNICallback, stored to
   undefined, stores _SNICallback <- {}, an object without a prototype, an instance of another class, a proxy of {}, an heir of the prototype object, a proxy of such an heir
-  undefined <- the prototype object
-  throws TypeError: Properties can only be defined on Objects. <- a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:https.Server.prototype _sharedCreds, read
-  undefined <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:https.Server.prototype _sharedCreds, stored to
-  undefined, stores _sharedCreds <- {}, an object without a prototype, an instance of another class, a proxy of {}, an heir of the prototype object, a proxy of such an heir
   undefined <- the prototype object
   throws TypeError: Properties can only be defined on Objects. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
@@ -3299,11 +3645,11 @@ node:https.Server.prototype _emitCloseIfDrained("a", 1)
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:https.Server.prototype getConnections()
-  the receiver <- every object, a number, a string
+  throws TypeError ERR_INVALID_ARG_TYPE: The "callback" argument must be of type function. Received undefined <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:https.Server.prototype getConnections("a", 1)
-  the receiver <- every object, a number, a string
+  throws TypeError ERR_INVALID_ARG_TYPE: The "callback" argument must be of type function. Received type string ('a') <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:https.Server.prototype closeIdleConnections()
@@ -3344,7 +3690,8 @@ node:https.Server.prototype setTimeout()
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:https.Server.prototype setTimeout("a", 1)
-  the receiver, stores timeout <- every object
+  throws TypeError: what is called is not a function, stores timeout <- {}, an object without a prototype, an instance of another class, a proxy of {}
+  throws TypeError ERR_INVALID_ARG_TYPE: The "listener" argument must be of type function. Received type number (1), stores timeout <- an heir of the prototype object, a proxy of such an heir, the prototype object
   throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
@@ -3369,6 +3716,14 @@ node:https.Server.prototype setTicketKeys()
   throws TypeError: null is not an object <- null
 node:https.Server.prototype setTicketKeys("a", 1)
   throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:https.Server.prototype [kTLSServer]()
+  undefined <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:https.Server.prototype [kTLSServer]("a", 1)
+  undefined <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:https.Server.prototype [nodejs.rejection]()
   throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
@@ -3867,10 +4222,22 @@ exports[`members of the prototype objects of node:dgram 1`] = `
 node:dgram.Socket.prototype bind("a", 1)
   throws TypeError: undefined is not an object <- every object, a number, a string, undefined
   throws TypeError: null is not an object <- null
+node:dgram.Socket.prototype bindSync()
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:dgram.Socket.prototype bindSync("a", 1)
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype connect()
-  throws RangeError ERR_SOCKET_BAD_PORT: Port should be > 0 and < 65536. Received undefined <- every receiver
+  throws RangeError ERR_SOCKET_BAD_PORT: Port should be > 0 and < 65536. Received undefined. <- every receiver
 node:dgram.Socket.prototype connect("a", 1)
-  throws RangeError ERR_SOCKET_BAD_PORT: Port should be > 0 and < 65536. Received a <- every receiver
+  throws RangeError ERR_SOCKET_BAD_PORT: Port should be > 0 and < 65536. Received type string ('a'). <- every receiver
+node:dgram.Socket.prototype connectSync()
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:dgram.Socket.prototype connectSync("a", 1)
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype disconnect()
   throws TypeError: undefined is not an object <- every object, a number, a string, undefined
   throws TypeError: null is not an object <- null
@@ -3926,26 +4293,35 @@ node:dgram.Socket.prototype setMulticastLoopback("a", 1)
   throws TypeError: undefined is not an object <- every object, a number, a string, undefined
   throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype setMulticastInterface()
-  throws TypeError ERR_INVALID_ARG_TYPE: The "interfaceAddress" argument must be of type string. Received undefined <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype setMulticastInterface("a", 1)
   throws TypeError: undefined is not an object <- every object, a number, a string, undefined
   throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype addMembership()
-  throws TypeError ERR_MISSING_ARGS: The "multicastAddress" argument must be specified <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype addMembership("a", 1)
-  throws TypeError ERR_INVALID_ARG_TYPE: The "interfaceAddress" argument must be of type string. Received type number (1) <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype dropMembership()
-  throws TypeError ERR_MISSING_ARGS: The "multicastAddress" argument must be specified <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype dropMembership("a", 1)
-  throws TypeError ERR_INVALID_ARG_TYPE: The "interfaceAddress" argument must be of type string. Received type number (1) <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype addSourceSpecificMembership()
-  throws TypeError ERR_INVALID_ARG_TYPE: The "sourceAddress" argument must be of type string. Received undefined <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype addSourceSpecificMembership("a", 1)
-  throws TypeError ERR_INVALID_ARG_TYPE: The "groupAddress" argument must be of type string. Received type number (1) <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype dropSourceSpecificMembership()
-  throws TypeError ERR_INVALID_ARG_TYPE: The "sourceAddress" argument must be of type string. Received undefined <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype dropSourceSpecificMembership("a", 1)
-  throws TypeError ERR_INVALID_ARG_TYPE: The "groupAddress" argument must be of type string. Received type number (1) <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:dgram.Socket.prototype ref()
   throws TypeError: undefined is not an object <- every object, a number, a string, undefined
   throws TypeError: null is not an object <- null
@@ -4332,11 +4708,37 @@ node:fs.Stats.prototype birthtime, read
 node:fs.Stats.prototype birthtime, stored to
   undefined, stores birthtime <- {}, an object without a prototype, an instance of another class, a proxy of {}, an heir of the prototype object, a proxy of such an heir
   undefined <- the prototype object, a number, a string, undefined, null
+node:fs.Stats.prototype atimeInstant, read
+  throws RangeError: The time is outside of the range of Temporal.Instant <- every object
+  undefined <- a number, a string, undefined, null
+node:fs.Stats.prototype atimeInstant, stored to
+  undefined, stores atimeInstant <- {}, an object without a prototype, an instance of another class, a proxy of {}, an heir of the prototype object, a proxy of such an heir
+  undefined <- the prototype object, a number, a string, undefined, null
+node:fs.Stats.prototype mtimeInstant, read
+  throws RangeError: The time is outside of the range of Temporal.Instant <- every object
+  undefined <- a number, a string, undefined, null
+node:fs.Stats.prototype mtimeInstant, stored to
+  undefined, stores mtimeInstant <- {}, an object without a prototype, an instance of another class, a proxy of {}, an heir of the prototype object, a proxy of such an heir
+  undefined <- the prototype object, a number, a string, undefined, null
+node:fs.Stats.prototype ctimeInstant, read
+  throws RangeError: The time is outside of the range of Temporal.Instant <- every object
+  undefined <- a number, a string, undefined, null
+node:fs.Stats.prototype ctimeInstant, stored to
+  undefined, stores ctimeInstant <- {}, an object without a prototype, an instance of another class, a proxy of {}, an heir of the prototype object, a proxy of such an heir
+  undefined <- the prototype object, a number, a string, undefined, null
+node:fs.Stats.prototype birthtimeInstant, read
+  throws RangeError: The time is outside of the range of Temporal.Instant <- every object
+  undefined <- a number, a string, undefined, null
+node:fs.Stats.prototype birthtimeInstant, stored to
+  undefined, stores birthtimeInstant <- {}, an object without a prototype, an instance of another class, a proxy of {}, an heir of the prototype object, a proxy of such an heir
+  undefined <- the prototype object, a number, a string, undefined, null
 node:fs.ReadStream.prototype autoClose, read
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ReadStream <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:fs.ReadStream.prototype autoClose, stored to
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ReadStream <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:fs.ReadStream.prototype open()
   undefined <- every receiver
@@ -4418,7 +4820,8 @@ node:fs.WriteStream.prototype _destroy("a", 1)
   throws TypeError: null is not an object <- null
 node:fs.WriteStream.prototype close()
   throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type WriteStream <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:fs.WriteStream.prototype close("a", 1)
   throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
@@ -4432,10 +4835,12 @@ node:fs.WriteStream.prototype destroySoon("a", 1)
   throws TypeError: undefined is not an object <- every object, a number, a string, undefined
   throws TypeError: null is not an object <- null
 node:fs.WriteStream.prototype autoClose, read
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type WriteStream <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:fs.WriteStream.prototype autoClose, stored to
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type WriteStream <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:fs.WriteStream.prototype pending, read
   false <- every object, a number, a string
@@ -4571,6 +4976,10 @@ node:child_process.ChildProcess.prototype connected, read
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
+node:child_process.ChildProcess.prototype _handle, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
 node:child_process.ChildProcess.prototype spawn()
   throws TypeError ERR_INVALID_ARG_TYPE: The "options" argument must be of type object. Received undefined <- every receiver
 node:child_process.ChildProcess.prototype spawn("a", 1)
@@ -4648,25 +5057,25 @@ node:cluster.Worker.prototype destroy("a", 1)
 
 exports[`members of the prototype objects of node:crypto 1`] = `
 "node:crypto.KeyObject.prototype equals()
-  throws TypeError ERR_INVALID_THIS: Can only call KeyObject.equals on instances of KeyObject <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type KeyObject <- every receiver
 node:crypto.KeyObject.prototype equals("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call KeyObject.equals on instances of KeyObject <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type KeyObject <- every receiver
 node:crypto.KeyObject.prototype type, read
   throws TypeError ERR_INVALID_THIS: Value of "this" must be of type KeyObject <- every receiver
 node:crypto.X509Certificate.prototype ca, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.ca on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype checkEmail()
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.checkEmail on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype checkEmail("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.checkEmail on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype checkHost()
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.checkHost on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype checkHost("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.checkHost on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype checkIP()
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.checkIP on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype checkIP("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.checkIP on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype checkIssued()
   throws TypeError ERR_INVALID_THIS: checkIssued called on incompatible receiver <- every receiver
 node:crypto.X509Certificate.prototype checkIssued("a", 1)
@@ -4676,57 +5085,61 @@ node:crypto.X509Certificate.prototype checkPrivateKey()
 node:crypto.X509Certificate.prototype checkPrivateKey("a", 1)
   throws TypeError ERR_INVALID_THIS: checkPrivateKey called on incompatible receiver <- every receiver
 node:crypto.X509Certificate.prototype fingerprint, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.fingerprint on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype fingerprint256, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.fingerprint256 on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype fingerprint512, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.fingerprint512 on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype infoAccess, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.infoAccess on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype issuer, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.issuer on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype issuerCertificate, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.issuerCertificate on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype keyUsage, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.keyUsage on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype publicKey, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.publicKey on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype raw, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.raw on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype serialNumber, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.serialNumber on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype signatureAlgorithm, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.signatureAlgorithm on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype signatureAlgorithmOid, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.signatureAlgorithmOid on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype subject, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.subject on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype subjectAltName, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.subjectAltName on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype toJSON()
   throws TypeError ERR_INVALID_THIS: toJSON called on incompatible receiver <- every receiver
 node:crypto.X509Certificate.prototype toJSON("a", 1)
   throws TypeError ERR_INVALID_THIS: toJSON called on incompatible receiver <- every receiver
 node:crypto.X509Certificate.prototype toLegacyObject()
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.toLegacyObject on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype toLegacyObject("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.toLegacyObject on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype toString()
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.toString on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype toString("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.toString on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype validFrom, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.validFrom on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype validFromDate, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.validFromDate on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype validTo, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.validTo on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype validToDate, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.validToDate on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype verify()
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.verify on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype verify("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.verify on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
+node:crypto.X509Certificate.prototype [nodejs.util.inspect.custom]()
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
+node:crypto.X509Certificate.prototype [nodejs.util.inspect.custom]("a", 1)
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.Sign.prototype _write()
   throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
   throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
@@ -4842,85 +5255,85 @@ node:crypto.Hmac.prototype _flush("a", 1)
   throws TypeError: undefined is not an object <- every object, a number, a string, undefined
   throws TypeError: null is not an object <- null
 node:crypto.DiffieHellmanGroup.prototype generateKeys()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.generateKeys on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype generateKeys("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.generateKeys on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype computeSecret()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.computeSecret on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype computeSecret("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.computeSecret on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype getPrime()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.getPrime on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype getPrime("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.getPrime on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype getGenerator()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.getGenerator on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype getGenerator("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.getGenerator on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype getPublicKey()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.getPublicKey on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype getPublicKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.getPublicKey on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype getPrivateKey()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.getPrivateKey on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype getPrivateKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.getPrivateKey on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellman.prototype generateKeys()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.generateKeys on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype generateKeys("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.generateKeys on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype computeSecret()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.computeSecret on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype computeSecret("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.computeSecret on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype getPrime()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.getPrime on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype getPrime("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.getPrime on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype getGenerator()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.getGenerator on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype getGenerator("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.getGenerator on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype getPublicKey()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.getPublicKey on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype getPublicKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.getPublicKey on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype getPrivateKey()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.getPrivateKey on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype getPrivateKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.getPrivateKey on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype setPublicKey()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.setPublicKey on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype setPublicKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.setPublicKey on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype setPrivateKey()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.setPrivateKey on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype setPrivateKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.setPrivateKey on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.ECDH.prototype getPublicKey()
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.getPublicKey on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype getPublicKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.getPublicKey on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype getPrivateKey()
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.getPrivateKey on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype getPrivateKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.getPrivateKey on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype setPublicKey()
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.setPublicKey on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype setPublicKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.setPublicKey on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype setPrivateKey()
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.setPrivateKey on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype setPrivateKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.setPrivateKey on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype generateKeys()
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.generateKeys on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype generateKeys("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.generateKeys on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype computeSecret()
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.computeSecret on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype computeSecret("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.computeSecret on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.Cipheriv.prototype setAutoPadding()
   throws TypeError: undefined is not an object <- every object, a number, a string, undefined
   throws TypeError: null is not an object <- null
@@ -6211,21 +6624,21 @@ node:readline.Interface.prototype, 1 above [_ttyWrite]("a", 1)
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:readline.Interface.prototype, 1 above [Symbol.asyncIterator]()
-  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be of type EventEmitter. Received an instance of Object <- {}, a proxy of {}
-  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be of type EventEmitter. Received [Object: null prototype] {} <- an object without a prototype
-  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be of type EventEmitter. Received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be an instance of EventEmitter. Received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be an instance of EventEmitter. Received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be an instance of EventEmitter. Received an instance of Other <- an instance of another class
   object Object, stores _events _eventsCount [line object stream] <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be of type EventEmitter. Received type number (7) <- a number
-  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be of type EventEmitter. Received type string ('text') <- a string
+  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be an instance of EventEmitter. Received type number (7) <- a number
+  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be an instance of EventEmitter. Received type string ('text') <- a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:readline.Interface.prototype, 1 above [Symbol.asyncIterator]("a", 1)
-  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be of type EventEmitter. Received an instance of Object <- {}, a proxy of {}
-  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be of type EventEmitter. Received [Object: null prototype] {} <- an object without a prototype
-  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be of type EventEmitter. Received an instance of Other <- an instance of another class
+  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be an instance of EventEmitter. Received an instance of Object <- {}, a proxy of {}
+  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be an instance of EventEmitter. Received [Object: null prototype] {} <- an object without a prototype
+  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be an instance of EventEmitter. Received an instance of Other <- an instance of another class
   object Object, stores _events _eventsCount [line object stream] <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be of type EventEmitter. Received type number (7) <- a number
-  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be of type EventEmitter. Received type string ('text') <- a string
+  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be an instance of EventEmitter. Received type number (7) <- a number
+  throws TypeError ERR_INVALID_ARG_TYPE: The "emitter" argument must be an instance of EventEmitter. Received type string ('text') <- a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:readline.Interface.prototype, 1 above [Symbol.dispose]()
@@ -6290,13 +6703,13 @@ exports[`members of the prototype objects of node:repl 1`] = `
 "node:repl.REPLServer.prototype setupHistory()
   throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
   undefined, stores historyManager history historyIndex historySize isFlushing <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
+  throws TypeError: undefined is not an object (near '...ory(historyConfig = { __proto__: null },...') <- undefined
+  throws TypeError: null is not an object (near '...ory(historyConfig = { __proto__: null },...') <- null
 node:repl.REPLServer.prototype setupHistory("a", 1)
   throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
   undefined, stores historyManager history historyIndex historySize isFlushing <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
+  throws TypeError: undefined is not an object (near '...ory(historyConfig = { __proto__: null },...') <- undefined
+  throws TypeError: null is not an object (near '...ory(historyConfig = { __proto__: null },...') <- null
 node:repl.REPLServer.prototype clearBufferedCommand()
   undefined, stores [bufferedCommand] <- every object
   throws TypeError: Attempted to assign to readonly property. <- a number, a string
@@ -6326,21 +6739,23 @@ node:repl.REPLServer.prototype close("a", 1)
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:repl.REPLServer.prototype createContext()
-  throws TypeError ERR_CONSOLE_WRITABLE_STREAM: stdout is not a writable stream <- every object, a number, a string
+  throws TypeError ERR_CONSOLE_WRITABLE_STREAM: stdout is not a writable stream, stores [contextId] <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:repl.REPLServer.prototype createContext("a", 1)
-  throws TypeError ERR_CONSOLE_WRITABLE_STREAM: stdout is not a writable stream <- every object, a number, a string
+  throws TypeError ERR_CONSOLE_WRITABLE_STREAM: stdout is not a writable stream, stores [contextId] <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:repl.REPLServer.prototype resetContext()
   throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError ERR_CONSOLE_WRITABLE_STREAM: stdout is not a writable stream <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_CONSOLE_WRITABLE_STREAM: stdout is not a writable stream, stores [contextId] <- an heir of the prototype object, a proxy of such an heir, the prototype object
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:repl.REPLServer.prototype resetContext("a", 1)
   throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError ERR_CONSOLE_WRITABLE_STREAM: stdout is not a writable stream <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_CONSOLE_WRITABLE_STREAM: stdout is not a writable stream, stores [contextId] <- an heir of the prototype object, a proxy of such an heir, the prototype object
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:repl.REPLServer.prototype displayPrompt()
@@ -6418,9 +6833,7 @@ node:tty.ReadStream.prototype setRawMode()
   throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: Cannot access property of undefined or null <- undefined, null
 node:tty.ReadStream.prototype setRawMode("a", 1)
-  throws TypeError: fd must be a number, stores [rawModeState] <- every object
-  throws TypeError: Attempted to assign to readonly property. <- a number, a string
-  throws TypeError: Cannot access property of undefined or null <- undefined, null
+  throws TypeError ERR_INVALID_ARG_VALUE: The argument 'mode' must be true, false, 'raw', or 'io'. Received 'a' <- every receiver
 node:tty.ReadStream.prototype _destroy()
   throws TypeError: what is called is not a function <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
@@ -6466,106 +6879,6 @@ node:tty.WriteStream.prototype getColorDepth()
   number <- every receiver
 node:tty.WriteStream.prototype getColorDepth("a", 1)
   throws TypeError: "a" is not an Object. <- every receiver
-node:tty.WriteStream.prototype getWindowSize()
-  object Array <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:tty.WriteStream.prototype getWindowSize("a", 1)
-  object Array <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:tty.WriteStream.prototype hasColors()
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  false <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:tty.WriteStream.prototype hasColors("a", 1)
-  throws TypeError ERR_INVALID_ARG_TYPE: The "count" argument must be of type number. Received type string ('a') <- every receiver
-node:tty.WriteStream.prototype moveCursor()
-  true <- every receiver
-node:tty.WriteStream.prototype moveCursor("a", 1)
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  true <- undefined, null
-node:tty.WriteStream.prototype [Symbol.asyncIterator]()
-  object  <- every receiver
-node:tty.WriteStream.prototype [Symbol.asyncIterator]("a", 1)
-  object  <- every receiver
-"
-`;
-
-exports[`members of the prototype objects of node:tty: on Windows 1`] = `
-"node:tty.ReadStream.prototype ref()
-  the receiver <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:tty.ReadStream.prototype ref("a", 1)
-  the receiver <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:tty.ReadStream.prototype unref()
-  the receiver <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:tty.ReadStream.prototype unref("a", 1)
-  the receiver <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:tty.ReadStream.prototype setRawMode()
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws Error: setRawMode failed because it was called on something that is not a TTY <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:tty.ReadStream.prototype setRawMode("a", 1)
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws Error: setRawMode failed because it was called on something that is not a TTY <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:tty.ReadStream.prototype _destroy()
-  throws TypeError: what is called is not a function <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:tty.ReadStream.prototype _destroy("a", 1)
-  throws TypeError: what is called is not a function <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:tty.WriteStream.prototype _destroy()
-  throws TypeError: what is called is not a function <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:tty.WriteStream.prototype _destroy("a", 1)
-  throws TypeError: what is called is not a function <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:tty.WriteStream.prototype _refreshSize()
-  undefined <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:tty.WriteStream.prototype _refreshSize("a", 1)
-  undefined <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:tty.WriteStream.prototype clearLine()
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  true <- undefined, null
-node:tty.WriteStream.prototype clearLine("a", 1)
-  throws TypeError ERR_INVALID_ARG_TYPE: The "callback" argument must be of type function. Received type number (1) <- every receiver
-node:tty.WriteStream.prototype clearScreenDown()
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  true <- undefined, null
-node:tty.WriteStream.prototype clearScreenDown("a", 1)
-  throws TypeError ERR_INVALID_ARG_TYPE: The "callback" argument must be of type function. Received type string ('a') <- every receiver
-node:tty.WriteStream.prototype cursorTo()
-  true <- every receiver
-node:tty.WriteStream.prototype cursorTo("a", 1)
-  throws TypeError ERR_INVALID_CURSOR_POS: Cannot set cursor row without setting its column <- every object, a number, a string
-  true <- undefined, null
-node:tty.WriteStream.prototype getColorDepth()
-  number <- every receiver
-node:tty.WriteStream.prototype getColorDepth("a", 1)
-  number <- every receiver
 node:tty.WriteStream.prototype getWindowSize()
   object Array <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
@@ -6933,50 +7246,10 @@ node:assert.AssertionError.prototype [nodejs.util.inspect.custom]("a", 1)
   throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
-node:assert.CallTracker.prototype reset()
-  throws TypeError: Cannot access invalid private field <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:assert.CallTracker.prototype reset("a", 1)
-  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:assert.CallTracker.prototype getCalls()
-  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:assert.CallTracker.prototype getCalls("a", 1)
-  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:assert.CallTracker.prototype calls()
-  throws TypeError: Cannot access invalid private field <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:assert.CallTracker.prototype calls("a", 1)
-  throws TypeError: A Proxy's 'target' should be an Object <- every receiver
-node:assert.CallTracker.prototype report()
-  throws TypeError: Cannot access invalid private field <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:assert.CallTracker.prototype report("a", 1)
-  throws TypeError: Cannot access invalid private field <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:assert.CallTracker.prototype verify()
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: Cannot access invalid private field <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:assert.CallTracker.prototype verify("a", 1)
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: Cannot access invalid private field <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
 node:assert.strict.Assert.prototype fail()
   throws AssertionError ERR_ASSERTION: Failed <- every receiver
 node:assert.strict.Assert.prototype fail("a", 1)
-  throws AssertionError ERR_ASSERTION: 'a' != 1 <- every receiver
+  throws AssertionError ERR_ASSERTION: a <- every receiver
 node:assert.strict.Assert.prototype ok()
   throws AssertionError ERR_ASSERTION: No value argument passed to \`assert.ok()\` <- every receiver
 node:assert.strict.Assert.prototype ok("a", 1)
@@ -7085,26 +7358,14 @@ node:async_hooks.AsyncLocalStorage.prototype withScope("a", 1)
   throws TypeError: Cannot access invalid private field <- an heir of the prototype object, a proxy of such an heir, the prototype object
   throws TypeError: undefined is not an object (near '...constructor(storage, store) {...') <- undefined
   throws TypeError: null is not an object (near '...constructor(storage, store) {...') <- null
-node:async_hooks.AsyncLocalStorage.prototype _enable()
-  undefined <- every receiver
-node:async_hooks.AsyncLocalStorage.prototype _enable("a", 1)
-  undefined <- every receiver
-node:async_hooks.AsyncLocalStorage.prototype _propagate()
-  undefined <- every receiver
-node:async_hooks.AsyncLocalStorage.prototype _propagate("a", 1)
-  undefined <- every receiver
-node:async_hooks.AsyncResource.prototype emitBefore()
-  true <- every receiver
-node:async_hooks.AsyncResource.prototype emitBefore("a", 1)
-  true <- every receiver
-node:async_hooks.AsyncResource.prototype emitAfter()
-  true <- every receiver
-node:async_hooks.AsyncResource.prototype emitAfter("a", 1)
-  true <- every receiver
 node:async_hooks.AsyncResource.prototype asyncId()
-  number <- every receiver
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
 node:async_hooks.AsyncResource.prototype asyncId("a", 1)
-  number <- every receiver
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
 node:async_hooks.AsyncResource.prototype triggerAsyncId()
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
@@ -7114,9 +7375,13 @@ node:async_hooks.AsyncResource.prototype triggerAsyncId("a", 1)
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:async_hooks.AsyncResource.prototype emitDestroy()
-  undefined <- every receiver
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
 node:async_hooks.AsyncResource.prototype emitDestroy("a", 1)
-  undefined <- every receiver
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
 node:async_hooks.AsyncResource.prototype runInAsyncScope()
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
@@ -7129,6 +7394,22 @@ node:async_hooks.AsyncResource.prototype bind()
   throws TypeError ERR_INVALID_ARG_TYPE: The "fn" argument must be of type function. Received undefined <- every receiver
 node:async_hooks.AsyncResource.prototype bind("a", 1)
   throws TypeError ERR_INVALID_ARG_TYPE: The "fn" argument must be of type function. Received type string ('a') <- every receiver
+what is above object 2 enable()
+  the receiver <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+what is above object 2 enable("a", 1)
+  the receiver <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+what is above object 2 disable()
+  the receiver <- every object, a number, a string
+  undefined <- undefined
+  null <- null
+what is above object 2 disable("a", 1)
+  the receiver <- every object, a number, a string
+  undefined <- undefined
+  null <- null
 "
 `;
 
@@ -7267,6 +7548,10 @@ node:worker_threads.Worker.prototype threadName, read
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
+node:worker_threads.Worker.prototype resourceLimits, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
 node:worker_threads.Worker.prototype ref()
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
@@ -7342,7 +7627,7 @@ node:worker_threads.Worker.prototype cpuUsage()
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:worker_threads.Worker.prototype cpuUsage("a", 1)
-  throws TypeError ERR_INVALID_ARG_TYPE: The "prevValue" argument must be of type object. Received type string ('a') <- every receiver
+  throws TypeError ERR_INVALID_ARG_TYPE: The "prev" argument must be of type object. Received type string ('a') <- every receiver
 node:worker_threads.Worker.prototype startHeapProfile()
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
@@ -7353,197 +7638,19 @@ node:worker_threads.Worker.prototype [Symbol.asyncDispose]()
   object Promise <- every receiver
 node:worker_threads.Worker.prototype [Symbol.asyncDispose]("a", 1)
   object Promise <- every receiver
+what is above node:worker_threads.locks request()
+  object Promise <- every receiver
+what is above node:worker_threads.locks request("a", 1)
+  object Promise <- every receiver
+what is above node:worker_threads.locks query()
+  object Promise <- every receiver
+what is above node:worker_threads.locks query("a", 1)
+  object Promise <- every receiver
 "
 `;
 
 exports[`members of the prototype objects of node:inspector 1`] = `
-"node:inspector.console.Console.prototype log()
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype log("a", 1)
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype info()
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype info("a", 1)
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype debug()
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype debug("a", 1)
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype warn()
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype warn("a", 1)
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype error()
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype error("a", 1)
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype dir()
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype dir("a", 1)
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype time()
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype time("a", 1)
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype timeEnd()
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype timeEnd("a", 1)
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype timeLog()
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype timeLog("a", 1)
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype trace()
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype trace("a", 1)
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype assert()
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype assert("a", 1)
-  undefined <- every receiver
-node:inspector.console.Console.prototype clear()
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype clear("a", 1)
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype count()
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype count("a", 1)
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype countReset()
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype countReset("a", 1)
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype group()
-  undefined, stores [kGroupIndent] <- every object
-  throws TypeError: Attempted to assign to readonly property. <- a number, a string
-  throws TypeError: Cannot access property of undefined or null <- undefined, null
-node:inspector.console.Console.prototype group("a", 1)
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype groupEnd()
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype groupEnd("a", 1)
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype table()
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype table("a", 1)
-  throws TypeError ERR_INVALID_ARG_TYPE: The "properties" argument must be an instance of Array. Received type number (1) <- every receiver
-node:inspector.console.Console.prototype dirxml()
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype dirxml("a", 1)
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype groupCollapsed()
-  undefined, stores [kGroupIndent] <- every object
-  throws TypeError: Attempted to assign to readonly property. <- a number, a string
-  throws TypeError: Cannot access property of undefined or null <- undefined, null
-node:inspector.console.Console.prototype groupCollapsed("a", 1)
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype [kBindStreamsEager]()
-  undefined, stores _stdout _stderr <- every object
-  throws TypeError: Properties can only be defined on Objects. <- a number, a string, undefined, null
-node:inspector.console.Console.prototype [kBindStreamsEager]("a", 1)
-  undefined, stores _stdout _stderr <- every object
-  throws TypeError: Properties can only be defined on Objects. <- a number, a string, undefined, null
-node:inspector.console.Console.prototype [kBindStreamsLazy]()
-  undefined, stores _stdout _stderr <- every object
-  throws TypeError: Properties can only be defined on Objects. <- a number, a string, undefined, null
-node:inspector.console.Console.prototype [kBindStreamsLazy]("a", 1)
-  undefined, stores _stdout _stderr <- every object
-  throws TypeError: Properties can only be defined on Objects. <- a number, a string, undefined, null
-node:inspector.console.Console.prototype [kBindProperties]()
-  undefined, stores _stdoutErrorHandler _stderrErrorHandler _ignoreErrors _times [counts] [kColorMode] [kIsConsole] [kGroupIndent] [kGroupIndentWidth] [Symbol.toStringTag] <- every object
-  throws TypeError: Properties can only be defined on Objects. <- a number, a string, undefined, null
-node:inspector.console.Console.prototype [kBindProperties]("a", 1)
-  undefined, stores _stdoutErrorHandler _stderrErrorHandler _ignoreErrors _times [counts] [kColorMode] [kIsConsole] [kGroupIndent] [kGroupIndentWidth] [Symbol.toStringTag] <- every object
-  throws TypeError: Properties can only be defined on Objects. <- a number, a string, undefined, null
-node:inspector.console.Console.prototype [kWriteToConsole]()
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype [kWriteToConsole]("a", 1)
-  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype [kGetInspectOptions]()
-  object Object <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype [kGetInspectOptions]("a", 1)
-  object Object <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype [kFormatForStdout]()
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: Spread syntax requires ...iterable not be null or undefined <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype [kFormatForStdout]("a", 1)
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  string <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype [kFormatForStderr]()
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: Spread syntax requires ...iterable not be null or undefined <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:inspector.console.Console.prototype [kFormatForStderr]("a", 1)
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  string <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:inspector.Session.prototype connect()
+"node:inspector.Session.prototype connect()
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
@@ -7566,64 +7673,239 @@ node:inspector.Session.prototype disconnect("a", 1)
 node:inspector.Session.prototype post()
   throws TypeError ERR_INVALID_ARG_TYPE: The "method" argument must be of type string. Received undefined <- every receiver
 node:inspector.Session.prototype post("a", 1)
-  throws TypeError ERR_INVALID_ARG_TYPE: The "params" argument must be of type Object. Received type number (1) <- every receiver
+  throws TypeError ERR_INVALID_ARG_TYPE: The "params" argument must be of type object. Received type number (1) <- every receiver
 "
 `;
 
 exports[`members of the prototype objects of node:console 1`] = `
-"
+"node:console.Console.prototype log()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype log("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype info()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype info("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype debug()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype debug("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype warn()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype warn("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype error()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype error("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype dir()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype dir("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype time()
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype time("a", 1)
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype timeEnd()
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype timeEnd("a", 1)
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype timeLog()
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype timeLog("a", 1)
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype trace()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype trace("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype assert()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype assert("a", 1)
+  undefined <- every receiver
+node:console.Console.prototype clear()
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype clear("a", 1)
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype count()
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype count("a", 1)
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype countReset()
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype countReset("a", 1)
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype group()
+  undefined, stores [kGroupIndent] <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
+  throws TypeError: Cannot access property of undefined or null <- undefined, null
+node:console.Console.prototype group("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype groupEnd()
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype groupEnd("a", 1)
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype table()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype table("a", 1)
+  throws TypeError ERR_INVALID_ARG_TYPE: The "properties" argument must be an instance of Array. Received type number (1) <- every receiver
+node:console.Console.prototype dirxml()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype dirxml("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype groupCollapsed()
+  undefined, stores [kGroupIndent] <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
+  throws TypeError: Cannot access property of undefined or null <- undefined, null
+node:console.Console.prototype groupCollapsed("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype [kBindStreamsEager]()
+  undefined, stores _stdout _stderr <- every object
+  throws TypeError: Properties can only be defined on Objects. <- a number, a string, undefined, null
+node:console.Console.prototype [kBindStreamsEager]("a", 1)
+  undefined, stores _stdout _stderr <- every object
+  throws TypeError: Properties can only be defined on Objects. <- a number, a string, undefined, null
+node:console.Console.prototype [kBindStreamsLazy]()
+  undefined, stores _stdout _stderr <- every object
+  throws TypeError: Properties can only be defined on Objects. <- a number, a string, undefined, null
+node:console.Console.prototype [kBindStreamsLazy]("a", 1)
+  undefined, stores _stdout _stderr <- every object
+  throws TypeError: Properties can only be defined on Objects. <- a number, a string, undefined, null
+node:console.Console.prototype [kBindProperties]()
+  undefined, stores _stdoutErrorHandler _stderrErrorHandler _ignoreErrors _times [counts] [kColorMode] [kIsConsole] [kGroupIndent] [kGroupIndentWidth] [Symbol.toStringTag] <- every object
+  throws TypeError: Properties can only be defined on Objects. <- a number, a string, undefined, null
+node:console.Console.prototype [kBindProperties]("a", 1)
+  undefined, stores _stdoutErrorHandler _stderrErrorHandler _ignoreErrors _times [counts] [kColorMode] [kIsConsole] [kGroupIndent] [kGroupIndentWidth] [Symbol.toStringTag] <- every object
+  throws TypeError: Properties can only be defined on Objects. <- a number, a string, undefined, null
+node:console.Console.prototype [kWriteToConsole]()
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype [kWriteToConsole]("a", 1)
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype [kGetInspectOptions]()
+  object Object <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype [kGetInspectOptions]("a", 1)
+  object Object <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype [kFormatForStdout]()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: Spread syntax requires ...iterable not be null or undefined <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype [kFormatForStdout]("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  string <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype [kFormatForStderr]()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: Spread syntax requires ...iterable not be null or undefined <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:console.Console.prototype [kFormatForStderr]("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  string <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
 "
 `;
 
 exports[`members of the prototype objects of node:test 1`] = `
-"what is above node:test.mock fn()
+"what is above node:test.mock timers, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+what is above node:test.mock fn()
   throws TypeError: Cannot access private method or acessor <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 what is above node:test.mock fn("a", 1)
-  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
+  throws TypeError ERR_INVALID_ARG_TYPE: The "original" argument must be of type function. Received type string ('a') <- every receiver
 what is above node:test.mock method()
-  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
+  throws TypeError ERR_INVALID_ARG_TYPE: The "methodName" argument must be one of type string or symbol. Received undefined <- every receiver
 what is above node:test.mock method("a", 1)
-  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
+  throws TypeError ERR_INVALID_ARG_TYPE: The "methodName" argument must be one of type string or symbol. Received type number (1) <- every receiver
 what is above node:test.mock getter()
   throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: Cannot access private method or acessor <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_ARG_TYPE: The "methodName" argument must be one of type string or symbol. Received undefined <- an heir of the prototype object, a proxy of such an heir, the prototype object
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 what is above node:test.mock getter("a", 1)
   throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: Cannot access private method or acessor <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_ARG_TYPE: The "methodName" argument must be one of type string or symbol. Received type number (1) <- an heir of the prototype object, a proxy of such an heir, the prototype object
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 what is above node:test.mock setter()
   throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: Cannot access private method or acessor <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_ARG_TYPE: The "methodName" argument must be one of type string or symbol. Received undefined <- an heir of the prototype object, a proxy of such an heir, the prototype object
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 what is above node:test.mock setter("a", 1)
   throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: Cannot access private method or acessor <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError ERR_INVALID_ARG_TYPE: The "methodName" argument must be one of type string or symbol. Received type number (1) <- an heir of the prototype object, a proxy of such an heir, the prototype object
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 what is above node:test.mock property()
-  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
+  throws TypeError ERR_INVALID_ARG_TYPE: The "object" argument must be of type object. Received undefined <- every receiver
 what is above node:test.mock property("a", 1)
-  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-what is above node:test.mock timers, read
-  throws TypeError: Cannot access private method or acessor <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
+  throws TypeError ERR_INVALID_ARG_TYPE: The "object" argument must be of type object. Received type string ('a') <- every receiver
 what is above node:test.mock reset()
   throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
   throws TypeError: Cannot access invalid private field <- an heir of the prototype object, a proxy of such an heir, the prototype object
@@ -7642,10 +7924,6 @@ what is above node:test.mock restoreAll("a", 1)
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
-what is above node:test.mock module()
-  throws NotImplementedError ERR_NOT_IMPLEMENTED: mock.module() is not yet implemented in Bun. Track the status & thumbs up the issue: https://github.com/oven-sh/bun/issues/5090. Use \`bun:test\` in the interim. <- every receiver
-what is above node:test.mock module("a", 1)
-  throws NotImplementedError ERR_NOT_IMPLEMENTED: mock.module() is not yet implemented in Bun. Track the status & thumbs up the issue: https://github.com/oven-sh/bun/issues/5090. Use \`bun:test\` in the interim. <- every receiver
 what is above object 1 tick()
   throws TypeError: Cannot access private method or acessor <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
@@ -7726,6 +8004,90 @@ node:v8.GCProfiler.prototype [Symbol.dispose]("a", 1)
   throws TypeError: undefined is not an object, stores [kGCProfilerSession] <- an heir of the prototype object, a proxy of such an heir, the prototype object
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
+node:v8.Deserializer.prototype readHeader()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Deserializer.prototype readHeader("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Deserializer.prototype readValue()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Deserializer.prototype readValue("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Deserializer.prototype getWireFormatVersion()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Deserializer.prototype getWireFormatVersion("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Deserializer.prototype transferArrayBuffer()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Deserializer.prototype transferArrayBuffer("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Deserializer.prototype readUint32()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Deserializer.prototype readUint32("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Deserializer.prototype readUint64()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Deserializer.prototype readUint64("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Deserializer.prototype readDouble()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Deserializer.prototype readDouble("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Deserializer.prototype _readRawBytes()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Deserializer.prototype _readRawBytes("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Deserializer.prototype readRawBytes()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Deserializer.prototype readRawBytes("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Serializer.prototype writeHeader()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Serializer.prototype writeHeader("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Serializer.prototype writeValue()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Serializer.prototype writeValue("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Serializer.prototype releaseBuffer()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Serializer.prototype releaseBuffer("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Serializer.prototype transferArrayBuffer()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Serializer.prototype transferArrayBuffer("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Serializer.prototype writeUint32()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Serializer.prototype writeUint32("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Serializer.prototype writeUint64()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Serializer.prototype writeUint64("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Serializer.prototype writeDouble()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Serializer.prototype writeDouble("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Serializer.prototype writeRawBytes()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Serializer.prototype writeRawBytes("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Serializer.prototype _setTreatArrayBufferViewsAsHostObjects()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Serializer.prototype _setTreatArrayBufferViewsAsHostObjects("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.Serializer.prototype _getDataCloneError()
+  object Error <- every receiver
+node:v8.Serializer.prototype _getDataCloneError("a", 1)
+  object Error <- every receiver
+node:v8.DefaultDeserializer.prototype _readHostObject()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.DefaultDeserializer.prototype _readHostObject("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.DefaultSerializer.prototype _writeHostObject()
+  throws TypeError: Illegal invocation <- every receiver
+node:v8.DefaultSerializer.prototype _writeHostObject("a", 1)
+  throws TypeError: Illegal invocation <- every receiver
 "
 `;
 
@@ -7764,10 +8126,42 @@ node:wasi.WASI.prototype setMemory("a", 1)
   throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
+node:wasi.WASI.prototype finalizeBindings()
+  throws TypeError ERR_INVALID_ARG_TYPE: The "instance" argument must be of type object. Received undefined <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:wasi.WASI.prototype finalizeBindings("a", 1)
+  throws TypeError ERR_INVALID_ARG_TYPE: The "instance" argument must be of type object. Received type string ('a') <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
 node:wasi.WASI.prototype start()
-  throws TypeError: undefined is not an object <- every receiver
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError ERR_INVALID_ARG_TYPE: The "instance" argument must be of type object. Received undefined <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
 node:wasi.WASI.prototype start("a", 1)
-  throws Error: instance.exports must be an Object. Received undefined. <- every receiver
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError ERR_INVALID_ARG_TYPE: The "instance" argument must be of type object. Received type string ('a') <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:wasi.WASI.prototype initialize()
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError ERR_INVALID_ARG_TYPE: The "instance" argument must be of type object. Received undefined <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:wasi.WASI.prototype initialize("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError ERR_INVALID_ARG_TYPE: The "instance" argument must be of type object. Received type string ('a') <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:wasi.WASI.prototype getImportObject()
+  object Object <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:wasi.WASI.prototype getImportObject("a", 1)
+  object Object <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
 node:wasi.WASI.prototype getImports()
   throws TypeError: WebAssembly.Module.imports called with non WebAssembly.Module argument <- every receiver
 node:wasi.WASI.prototype getImports("a", 1)

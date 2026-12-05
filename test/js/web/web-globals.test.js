@@ -315,14 +315,17 @@ test("MessageEvent", () => {
   expect(called).toBe(true);
 });
 
-test.each([Event, CustomEvent, ErrorEvent, CloseEvent, MessageEvent].map(C => [C.name, C]))(
-  "new %s() without a type throws ERR_MISSING_ARGS",
-  (_, C) => {
-    expect(() => new C()).toThrow(
-      expect.objectContaining({ name: "TypeError", code: "ERR_MISSING_ARGS", message: "Not enough arguments" }),
-    );
-  },
-);
+test.each([
+  ["Event", 'The "type" argument must be specified'],
+  ["CustomEvent", 'The "type" argument must be specified'],
+  ["ErrorEvent", "Not enough arguments"],
+  ["CloseEvent", "Not enough arguments"],
+  ["MessageEvent", "Not enough arguments"],
+])("new %s() without a type throws ERR_MISSING_ARGS", (name, message) => {
+  expect(() => new globalThis[name]()).toThrow(
+    expect.objectContaining({ name: "TypeError", code: "ERR_MISSING_ARGS", message }),
+  );
+});
 
 it("crypto.getRandomValues", () => {
   var foo = new Uint8Array(32);
@@ -441,6 +444,10 @@ it("URL.prototype.origin", () => {
   expect(hostname).toBe("html.spec.whatwg.org");
   expect(host).toBe("html.spec.whatwg.org");
   expect(origin).toBe("https://html.spec.whatwg.org");
+});
+
+test("navigator has neither language nor languages", () => {
+  expect([navigator.language, navigator.languages]).toEqual([undefined, undefined]);
 });
 
 test("navigator", () => {

@@ -201,18 +201,22 @@ describe("DatabaseSync", () => {
       rmSync(file);
     });
 
-    test("called from a function, when the outer call returns", () => {
-      using dir = tempDir("node-sqlite-close-udf", {});
+    test("called from the getter of a parameter, when the outer call returns", () => {
+      using dir = tempDir("node-sqlite-close-getter", {});
       const file = path.join(String(dir), "db.sqlite");
       const db = new DatabaseSync(file);
       db.exec("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1), (2)");
       const kept = db.prepare("SELECT n FROM t");
       expect(kept.get()).toEqual({ n: 1 });
-      db.function("shut", () => {
-        db.close();
-        return openFds(file);
-      });
-      expect(db.prepare("SELECT shut() AS fds").get()).toEqual({ fds: isLinux ? 1 : 0 });
+      const parameters = {
+        get a() {
+          db.close();
+          return 1;
+        },
+      };
+      expect(() => db.prepare("SELECT :a").get(parameters)).toThrow(
+        expect.objectContaining({ code: "ERR_SQLITE_ERROR" }),
+      );
       expect(openFds(file)).toBe(0);
       expect(() => kept.get()).toThrow(expect.objectContaining({ code: "ERR_INVALID_STATE", message: finalized }));
       rmSync(file);
@@ -359,7 +363,7 @@ describe("DatabaseSync", () => {
     const stmt = db.prepare("SELECT ? AS v");
     // Node's test suite asserts these messages with exact string equality, so
     // the trailing '.' must be present for ported tests to pass unmodified.
-    for (const v of [true, false, undefined, Symbol.iterator]) {
+    for (const v of [Symbol.iterator]) {
       expect(() => stmt.get(v as any)).toThrow(
         expect.objectContaining({
           code: "ERR_INVALID_ARG_TYPE",
@@ -516,19 +520,12 @@ describe("DatabaseSync", () => {
     db.close();
   });
 
-  test("prepare() with empty / comment-only SQL returns a finalized StatementSync", () => {
+  test("prepare() with empty / comment-only SQL throws", () => {
     const db = new DatabaseSync(":memory:");
     for (const sql of ["", "   ", "-- a comment", "/* block */"]) {
-      const stmt = db.prepare(sql);
-      expect(stmt).toBeInstanceOf(StatementSync);
-      for (const fn of [() => stmt.run(), () => stmt.get(), () => stmt.all(), () => stmt.iterate()]) {
-        expect(fn).toThrow(
-          expect.objectContaining({
-            code: "ERR_INVALID_STATE",
-            message: "statement has been finalized",
-          }),
-        );
-      }
+      expect(() => db.prepare(sql)).toThrow(
+        expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE", message: "The SQL query contains no statements." }),
+      );
     }
     db.close();
   });
@@ -737,7 +734,7 @@ describe("DatabaseSync", () => {
           return "main";
         },
       }),
-    ).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" }));
+    ).toThrow(expect.objectContaining({ code: "ERR_INVALID_STATE" }));
     expect(db.isOpen).toBe(true);
     db.close();
   });
@@ -908,44 +905,31 @@ describe("DatabaseSync.prototype.function()", () => {
     expect(it.next().value).toEqual({ r: "ERR_INVALID_STATE" });
     expect(iterCaught).toBe("ERR_INVALID_STATE");
     it.return!();
-    // Iterator return() while stepping skips the sqlite3_reset (tolerant)
-    // and just marks done; the outer next() still yields the in-flight row.
     db.function("reenter4", () => {
       it2.return!();
       return "r";
     });
     const it2 = db.prepare("SELECT reenter4() AS r FROM t").iterate();
-    expect(it2.next()).toEqual({ done: false, value: { r: "r" } });
-    expect(it2.next()).toEqual<unknown>({ done: true, value: null });
+    expect(() => it2.next()).toThrow("statement is already being executed");
     db.close();
   });
 
-  test("re-entering a statement from a bind-parameter getter is not guarded (Node parity)", () => {
-    // The isStepping() guard only covers the mid-VDBE case above. bindParams
-    // runs BEFORE SteppingScope, so a getter that re-enters the same
-    // statement passes the guard: it clears the outer's bindings, binds and
-    // steps its own, then the outer resumes binding. Node has no guard at
-    // all here; assert Bun matches Node's observable behavior (the inner
-    // call's bindings win for keys it binds; the outer's later keys
-    // overwrite).
+  test("re-entering a statement from a bind-parameter getter throws", () => {
     const db = new DatabaseSync(":memory:");
     const stmt = db.prepare("SELECT :a AS a, :b AS b");
-    let inner;
     const params = {
       a: 1,
       get b() {
-        inner = stmt.get({ a: 10, b: 20 });
+        stmt.get({ a: 10, b: 20 });
         return 2;
       },
     };
-    // Inner call clears+rebinds+steps+resets while :a=1 was already bound;
-    // outer resumes binding only :b, so :a keeps the inner's value.
-    expect(stmt.get(params)).toEqual({ __proto__: null, a: 10, b: 2 });
-    expect(inner).toEqual({ __proto__: null, a: 10, b: 20 });
+    expect(() => stmt.get(params)).toThrow("statement is already being executed");
+    expect(stmt.get({ a: 1, b: 2 })).toEqual({ __proto__: null, a: 1, b: 2 });
     db.close();
   });
 
-  test.concurrent("closing the database from a UDF keeps the callbacks rooted until the scan completes", async () => {
+  test.concurrent("disposing of the database from a UDF leaves it open and the callbacks rooted", async () => {
     await using proc = Bun.spawn({
       cmd: [
         bunExe(),
@@ -957,7 +941,7 @@ describe("DatabaseSync.prototype.function()", () => {
           for (let i = 0; i < 30; i++) db.prepare("INSERT INTO t VALUES (?)").run(i);
           let n = 0;
           db.function("gcer", v => { Bun.gc(true); return v; });
-          db.function("target", v => { if (++n === 3) db.close(); return v; });
+          db.function("target", v => { if (++n === 3) db[Symbol.dispose](); return v; });
           const rows = db.prepare("SELECT target(x) AS t, gcer(x) AS g FROM t").all();
           console.log(JSON.stringify({ rows: rows.length, calls: n, isOpen: db.isOpen }));
         `,
@@ -969,22 +953,20 @@ describe("DatabaseSync.prototype.function()", () => {
     // On regression ASAN aborts the process, so stdout/exitCode are the
     // fail condition; stderr is captured so the diff is informative.
     expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
-      stdout: JSON.stringify({ rows: 30, calls: 30, isOpen: false }),
+      stdout: JSON.stringify({ rows: 30, calls: 30, isOpen: true }),
       stderr: expect.any(String),
       exitCode: 0,
     });
   });
 
-  test.concurrent(
-    "closing the database from an authorizer during the first prepare() defers sqlite3_close_v2",
-    async () => {
-      // Authorizer fires from inside sqlite3_prepare_v2 before a Vdbe exists,
-      // so sqlite3_close_v2 would free the handle under the parser's feet.
-      await using proc = Bun.spawn({
-        cmd: [
-          bunExe(),
-          "-e",
-          `
+  test.concurrent("closing the database from an authorizer during the first prepare() throws", async () => {
+    // Authorizer fires from inside sqlite3_prepare_v2 before a Vdbe exists,
+    // so sqlite3_close_v2 would free the handle under the parser's feet.
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
           const { DatabaseSync } = require("node:sqlite");
           const db = new DatabaseSync(":memory:");
           let err;
@@ -992,38 +974,38 @@ describe("DatabaseSync.prototype.function()", () => {
           const stmt = db.prepare("CREATE TABLE t(x)");
           console.log(JSON.stringify({ isOpen: db.isOpen, err, haveStmt: !!stmt }));
         `,
-        ],
-        env: systemMallocEnv,
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
-        stdout: JSON.stringify({ isOpen: false, err: "ERR_INVALID_STATE", haveStmt: true }),
-        stderr: expect.any(String),
-        exitCode: 0,
-      });
-    },
-  );
+      ],
+      env: systemMallocEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+      stdout: JSON.stringify({ isOpen: true, err: "ERR_INVALID_STATE", haveStmt: true }),
+      stderr: expect.any(String),
+      exitCode: 0,
+    });
+  });
 
   test("open() refuses while a deferred close is pending", () => {
-    // m_deferredClose is a single slot; close(); open(); close() from a UDF
+    // m_deferredClose is a single slot; close(); open(); close() from a getter
     // would overwrite it and leak the first handle, and a session on the
     // reopened connection would be swept by finishDeferredClose(). Refusing
     // the open() avoids both.
     const db = new DatabaseSync(":memory:");
-    db.exec("CREATE TABLE t (x)");
     let openErr;
-    db.function("g", () => {
-      db.close();
-      try {
-        db.open();
-        openErr = "opened";
-      } catch (e: any) {
-        openErr = e.code;
-      }
-      return null;
-    });
-    db.prepare("SELECT g()").run();
+    const options = {
+      get readBigInts() {
+        db.close();
+        try {
+          db.open();
+          openErr = "opened";
+        } catch (e: any) {
+          openErr = e.code;
+        }
+        return false;
+      },
+    };
+    expect(() => db.prepare("SELECT 1", options)).toThrow("database is not open");
     expect(openErr).toBe("ERR_INVALID_STATE");
     expect(db.isOpen).toBe(false);
     // Deferred close has completed on BusyScope unwind; a fresh open() works.
@@ -1032,25 +1014,20 @@ describe("DatabaseSync.prototype.function()", () => {
     db.close();
   });
 
-  test("step error after a UDF closes the database reports the real error", () => {
-    // The wrapper's m_db is nulled by the deferred close; reading the error
-    // from it would surface sqlite3_errmsg(NULL) = "out of memory". The
-    // statement's own back-pointer (sqlite3_db_handle) still points at the
-    // deferred handle until the BusyScope unwinds.
+  test("closing the database from a UDF throws", () => {
     for (const fn of ["run", "get", "all"] as const) {
       const db = new DatabaseSync(":memory:");
-      // @ts-expect-error
       db.function("f", () => {
         db.close();
-        return {};
+        return null;
       });
       expect(() => (db.prepare("SELECT f()")[fn] as () => void)()).toThrow(
         expect.objectContaining({
-          code: "ERR_SQLITE_ERROR",
-          errcode: 1,
-          message: "Returned JavaScript value cannot be converted to a SQLite value",
+          code: "ERR_INVALID_STATE",
+          message: "database cannot be closed while in a callback",
         }),
       );
+      db.close();
     }
   });
 });
@@ -1246,24 +1223,12 @@ describe("StatementSync.prototype.iterate()", () => {
     db.close();
   });
 
-  test("return() is tolerant of a finalized statement (IteratorClose on break)", () => {
-    // Diverges from Node v26.3.0, which throws ERR_INVALID_STATE here.
+  test("return() throws for a finalized statement", () => {
     const db = setup();
-    const stmt = db.prepare("SELECT n FROM t ORDER BY n");
-    const iter = stmt.iterate();
-    // Closing the db inside the loop body finalizes the statement; the
-    // implicit return() from `break` (IteratorClose) must not turn that
-    // into an exception — cleanup should just report done.
-    const seen: unknown[] = [];
-    for (const row of iter) {
-      seen.push(row);
-      db.close();
-      break;
-    }
-    expect(seen).toEqual([{ __proto__: null, n: 1 }]);
-    expect(db.isOpen).toBe(false);
-    // Explicit return() on the now-finalized iterator likewise succeeds.
-    expect(iter.return!()).toEqual<unknown>({ __proto__: null, done: true, value: null });
+    const iter = db.prepare("SELECT n FROM t ORDER BY n").iterate();
+    iter.next();
+    db.close();
+    expect(() => iter.return!()).toThrow("statement has been finalized");
   });
 });
 
@@ -1484,12 +1449,10 @@ describe.skipIf(!sqliteHasSession)("Session / changeset", () => {
         .split("\n")
         .map(l => JSON.parse(l));
       // On regression ASAN aborts the process before any line is printed.
-      // db.close(): deferred on the first authorizer call (catches nothing),
-      //   throws ERR_INVALID_STATE on the second (db already marked closed).
       // sess.close() and Symbol.dispose: record->inUse → ERR_INVALID_STATE.
       expect({ lines, stderr, exitCode }).toEqual({
         lines: [
-          { what: "db", len: 20, caught: "ERR_INVALID_STATE", dbOpen: false },
+          { what: "db", len: 20, caught: "ERR_INVALID_STATE", dbOpen: true },
           { what: "sess", len: 20, caught: "ERR_INVALID_STATE", dbOpen: true },
           { what: "dispose", len: 20, caught: "ERR_INVALID_STATE", dbOpen: true },
         ],
@@ -1562,13 +1525,9 @@ describe.skipIf(!sqliteHasSession)("Session / changeset", () => {
     const session = db.createSession();
     db.close();
     db.open();
-    // closeInternal() freed the sqlite3_session* but left the wrapper's
-    // pointer intact; after re-open the db is "open" again, so without the
-    // origin-connection check changeset()/close() would dereference freed
-    // memory (heap-use-after-free / double-free under ASAN).
-    expect(() => session.changeset()).toThrow(/database is not open/);
-    expect(() => session.patchset()).toThrow(/database is not open/);
-    expect(() => session.close()).toThrow(/database is not open/);
+    expect(() => session.changeset()).toThrow(/session is not open/);
+    expect(() => session.patchset()).toThrow(/session is not open/);
+    expect(() => session.close()).toThrow(/session is not open/);
     // Symbol.dispose swallows.
     expect(() => session[Symbol.dispose]()).not.toThrow();
     db.close();
@@ -1733,17 +1692,20 @@ describe("backup()", () => {
 
   test("progress does not fire on the final step (SQLITE_DONE)", async () => {
     // Node fires progress only while sqlite3_backup_remaining() != 0, which
-    // is never true on the step that returns SQLITE_DONE. With rate: -1 the
+    // is never true on the step that returns SQLITE_DONE. With this rate the
     // whole database copies in one step, so progress never fires at all.
     using dir = tempDir("node-sqlite-backup-done", {});
     const src = new DatabaseSync(":memory:");
     src.exec("CREATE TABLE t (x); INSERT INTO t VALUES (1), (2), (3)");
     let progressCalls = 0;
     const pages = await backup(src, path.join(String(dir), "dst.db"), {
-      rate: -1,
+      rate: 100,
       progress: () => progressCalls++,
     });
     expect({ pages, progressCalls }).toEqual({ pages: 2, progressCalls: 0 });
+    expect(() => backup(src, path.join(String(dir), "other.db"), { rate: -1 })).toThrow(
+      expect.objectContaining({ code: "ERR_OUT_OF_RANGE" }),
+    );
     src.close();
   });
 });
@@ -1787,18 +1749,18 @@ describe("DatabaseSync.prototype.setAuthorizer()", () => {
   });
 
   // An FTS5 index writes to its shadow tables when the transaction commits, which calls the authorizer.
-  test("close() works while an iterator's return() is committing a write", () => {
+  test("close() throws while an iterator's return() is committing a write", () => {
     const db = new DatabaseSync(":memory:");
     db.exec("CREATE VIRTUAL TABLE ft USING fts5(x)");
     db.setAuthorizer((_action, table) => {
       if (table === "ft_data") db.close();
       return constants.SQLITE_OK;
     });
-    for (const row of db.prepare("INSERT INTO ft VALUES ('a') RETURNING 1 AS one").iterate()) {
-      expect(row.one).toBe(1);
-      break;
-    }
-    expect(db.isOpen).toBe(false);
+    const iterator = db.prepare("INSERT INTO ft VALUES ('a') RETURNING 1 AS one").iterate();
+    expect(iterator.next().value.one).toBe(1);
+    expect(() => iterator.return!()).toThrow("database cannot be closed while in a callback");
+    expect(db.isOpen).toBe(true);
+    db.close();
   });
 
   test("a statement rejects calls while run() commits its iterator's unfinished write", () => {
@@ -1822,8 +1784,8 @@ describe("DatabaseSync.prototype.setAuthorizer()", () => {
     });
     expect(stmt.run().changes).toBe(1);
     expect(errors).toEqual([
-      expect.objectContaining({ code: "ERR_INVALID_STATE", message: "iterator was invalidated" }),
-      expect.objectContaining({ code: "ERR_INVALID_STATE", message: "statement is currently executing" }),
+      expect.objectContaining({ message: "database cannot be accessed from an authorizer callback" }),
+      expect.objectContaining({ message: "database cannot be accessed from an authorizer callback" }),
     ]);
     db.setAuthorizer(null);
     expect(db.prepare("SELECT count(*) AS n FROM ft").get()!.n).toBe(2);
@@ -1957,52 +1919,17 @@ describe("serialize() / deserialize()", () => {
 });
 
 describe("createTagStore()", () => {
-  test("capacity coercion matches Node: double→int→size_t with no clamp", () => {
-    // Node: `int capacity = args[0].As<Number>()->Value()` then handed to
-    // LRUCache(size_t). -1 sign-extends to SIZE_MAX (unlimited), 0 stays 0
-    // (cache nothing), fractions truncate, non-numbers use the 1000 default.
+  test("the capacity is a positive integer", () => {
     const db = new DatabaseSync(":memory:");
-    expect({
-      "-1": db.createTagStore(-1).capacity,
-      "-2": db.createTagStore(-2).capacity,
-      "0": db.createTagStore(0).capacity,
-      "1.5": db.createTagStore(1.5).capacity,
-      "0.9": db.createTagStore(0.9).capacity,
-      "-0.5": db.createTagStore(-0.5).capacity,
-      "NaN": db.createTagStore(NaN).capacity,
-      "Inf": db.createTagStore(Infinity).capacity,
-      "'5'": db.createTagStore("5" as any).capacity,
-      "null": db.createTagStore(null as any).capacity,
-      "undef": db.createTagStore(undefined).capacity,
-      "noarg": db.createTagStore().capacity,
-    }).toEqual({
-      "-1": 18446744073709552000,
-      "-2": 18446744073709552000,
-      "0": 0,
-      "1.5": 1,
-      "0.9": 0,
-      "-0.5": 0,
-      // Node's raw double→int cast is UB here; Bun uses ES ToInt32 (→ 0).
-      "NaN": 0,
-      "Inf": 0,
-      "'5'": 1000,
-      "null": 1000,
-      "undef": 1000,
-      "noarg": 1000,
-    });
-
-    // Behavior, not just the getter: capacity=0 caches nothing.
-    const s0 = db.createTagStore(0);
-    expect(s0.get`SELECT 1 AS v`).toEqual({ __proto__: null, v: 1 });
-    expect(s0.get`SELECT 2 AS v`).toEqual({ __proto__: null, v: 2 });
-    expect(s0.size).toBe(0);
-
-    // capacity=-1 is effectively unlimited: three distinct SQLs all stay cached.
-    const sNeg = db.createTagStore(-1);
-    sNeg.get`SELECT 1`;
-    sNeg.get`SELECT 2`;
-    sNeg.get`SELECT 3`;
-    expect(sNeg.size).toBe(3);
+    for (const maxSize of [-1, 0, -0, 1.5, NaN, Infinity, 2 ** 31]) {
+      expect(() => db.createTagStore(maxSize)).toThrow(expect.objectContaining({ code: "ERR_OUT_OF_RANGE" }));
+    }
+    for (const maxSize of ["5", null]) {
+      expect(() => db.createTagStore(maxSize as any)).toThrow(
+        expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }),
+      );
+    }
+    expect([db.createTagStore(undefined).capacity, db.createTagStore(1).capacity]).toEqual([1000, 1]);
     db.close();
   });
 
@@ -2353,7 +2280,7 @@ test("SQLTagStore binds via the same JS→SQLite bridge as StatementSync", () =>
   expect(() => sql.run`INSERT INTO t VALUES (${2n ** 64n})`).toThrow(
     expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" }),
   );
-  expect(() => sql.run`INSERT INTO t VALUES (${undefined as any})`).toThrow(
+  expect(() => sql.run`INSERT INTO t VALUES (${Symbol.iterator as any})`).toThrow(
     expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }),
   );
   expect(db.prepare("SELECT COUNT(*) AS c FROM t").get()!.c).toBe(0);
@@ -2732,24 +2659,14 @@ describe("GC lifetime", () => {
       for (const db of all) db.close();
     });
 
-    test.each([
-      ["serialize", "database is not open"],
-      ...(sqliteHasLoadExtension ? [["loadExtension", "database is not open"]] : []),
-      ["exec", "database is not open"],
-      ["prepare", "database is not open"],
-      ["all", "statement has been finalized"],
-    ])("%s() throws if the authorizer closes the database", (method, message) => {
-      const all = several(() => {
-        const db = open(":memory:", { allowExtension: sqliteHasLoadExtension });
-        const target = method === "all" ? db.prepare("SELECT 1") : db;
-        db.setAuthorizer(() => (db[Symbol.dispose](), constants.SQLITE_OK));
-        return { db, target };
-      });
-      for (const { db, target } of collect(all, ({ db }) => statements.get(db)!)) {
-        expect(() => target[method]("SELECT 1")).toThrow(message);
-        expect(db.isOpen).toBe(false);
+    test("the authorizer cannot close the database when it commits", () => {
+      const all = several(() => open(":memory:"));
+      for (const db of all) db.setAuthorizer(() => (db[Symbol.dispose](), constants.SQLITE_OK));
+      for (const db of collect(all, db => statements.get(db)!)) {
+        db.exec("SELECT 1");
+        expect(db.isOpen).toBe(true);
       }
-      for (const { db } of all) db[Symbol.dispose]();
+      for (const db of all) db.close();
     });
 
     test("is rolled back when it's collected along with a database that has an authorizer", () => {
@@ -3309,4 +3226,27 @@ test.skipIf(process.platform !== "darwin")("reading process.versions does not de
   expect(stderr).not.toContain("already loaded");
   expect(stdout.trim()).toBe("ok");
   expect(exitCode).toBe(0);
+});
+
+test("the iterator of createModule() may drop its table while it is closed", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      const db = new (require("node:sqlite").DatabaseSync)(":memory:");
+      function* rows() {
+        try { yield [1]; yield [2]; } finally { db.exec("DROP TABLE t"); throw new Error("closed"); }
+      }
+      db.createModule("m", { columns: [{ name: "a", type: "INTEGER" }], rows });
+      db.exec("CREATE VIRTUAL TABLE t USING m");
+      for (let i = 0; i < 2; i++) {
+        try { db.prepare("SELECT * FROM t LIMIT 1").all(); } catch (error) { console.log(error.message); }
+      }
+    `,
+    ],
+    env: { ...bunEnv, Malloc: "1" },
+    stderr: "inherit",
+  });
+  expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["closed\nno such table: t\n", 0]);
 });

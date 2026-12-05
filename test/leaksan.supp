@@ -121,6 +121,8 @@ leak:WTF::RunLoop::scheduleTimer
 # LSAN's conservative stack scan no longer finds the pointers.
 leak:bun_runtime::cli::filter_run::run_scripts_with_filter
 leak:bun_runtime::cli::multi_run::run
+# `node --run`: the environment of the script lives as long as the process.
+leak:run_task_of_node
 # test/regression/issue/30205.test.ts — global_exit's final GC sweep fires
 # NAPI weak finalizers which enqueue Box<NapiFinalizerTask> into the event
 # loop; the loop is already exiting so they never drain.

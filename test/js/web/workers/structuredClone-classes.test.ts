@@ -117,7 +117,7 @@ for (const testType of testTypes) {
             if (!testType.isTransferable) {
               expect(() =>
                 structuredCloneAdvanced(original, transferList, !!isForTransfer, isForStorage, context),
-              ).toThrowError("The object can not be cloned.");
+              ).toThrowError("Found invalid value in transferList.");
             } else {
               const cloned = structuredCloneAdvanced(original, transferList, !!isForTransfer, isForStorage, context);
               testType.expectedAfterClone(original, cloned, isForTransfer, isForStorage);

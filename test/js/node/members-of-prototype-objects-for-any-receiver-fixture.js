@@ -7,7 +7,6 @@ const lines = [];
 
 // Objects that no export is the class of.
 const makers = {
-  "node:assert": () => [new (require("node:assert").CallTracker)()],
   "node:async_hooks": () => [
     new (require("node:async_hooks").AsyncLocalStorage)(),
     new (require("node:async_hooks").AsyncResource)("resource"),
@@ -177,7 +176,11 @@ function visit(value, path, depth) {
   }
 }
 
-process.on("uncaughtException", error => lines.push(`later: ${textOfError(error)}`));
+let quietTurns = 0;
+process.on("uncaughtException", error => {
+  quietTurns = 0;
+  lines.push(`later: ${textOfError(error)}`);
+});
 process.on("unhandledRejection", error => lines.push(`later, a rejection: ${textOfError(error)}`));
 
 function visitModule(id) {
@@ -203,8 +206,7 @@ for (const [level, path] of levels) {
   }
 }
 
-let turns = 0;
 (function turn() {
-  if (++turns < 4) return setImmediate(turn);
+  if (++quietTurns < 4) return setImmediate(turn);
   process.stdout.write(lines.join("\n") + "\n", () => process.exit(0));
 })();

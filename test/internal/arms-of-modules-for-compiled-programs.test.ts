@@ -22,14 +22,21 @@ const namesConstant = new RegExp("\\b(?:" + constants.join("|") + ")\\b");
 const arm = (program: string) => "parallel/arms-of-the-library/" + program;
 const callsOfLibrary = "the-library-calls-the-same-built-ins-compiled-as-plain.test.ts";
 const unpublishedChannels = "the-console-and-the-loader-of-an-executable-publish-to-no-diagnostics-channel.test.ts";
+const permitsNetwork = arm("what-the-permission-model-guards-on-the-network-is-allowed-without-it.cjs");
+const permitsProcess = arm("what-the-permission-model-guards-in-the-process-is-allowed-without-it.cjs");
+const permitsInspector = arm("the-inspector-and-the-tracing-are-allowed-without-the-permission-model.cjs");
+const answersPosts = "parallel/library-modules/a-session-of-the-inspector-answers-every-post.cjs";
+const listsNoResources = "an-executable-has-no-permission-model-and-lists-no-active-resources.test.ts";
+const hasNoPromiseHooks = "an-executable-has-no-promise-hooks.test.ts";
+const activeResources: [string, string] = [
+  'const activeResources = IS_COMPILED_AHEAD_OF_TIME ? undefined : require("internal/process/active_resources");',
+  listsNoResources,
+];
 
 // The line of the arm as it is written, without the blanks around it, and what reaches it. A line that stands twice in a file is listed twice.
 const witnessed: Record<string, [line: string, witness: string][]> = {
   "ahead-of-time/builtins/ProcessObjectInternals.ts": [
-    [
-      'if (typeof argv0 !== "string" && CAN_LOAD_NODE_PATH) {',
-      "parallel/what-a-warning-brings/the-program-replaces-basename.js",
-    ],
+    ["} else if (CAN_LOAD_NODE_PATH) {", "parallel/what-a-warning-brings/the-program-replaces-basename.js"],
   ],
   "ahead-of-time/internal/process/next_tick_queue.ts": [
     [
@@ -259,8 +266,25 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
       arm("what-stands-below-the-prototype-of-functions-is-printed.cjs"),
     ],
     ["? IS_COMPILED_AHEAD_OF_TIME", arm("what-stands-below-the-prototype-of-functions-is-printed.cjs")],
+    [
+      "if (!IS_COMPILED_AHEAD_OF_TIME && startedAsNode && ctx.customInspect && kShownLikeNode.has(tag)) {",
+      arm("what-util-inspect-shows-of-the-classes-of-fetch.cjs"),
+    ],
   ],
   "ahead-of-time/node/fs.ts": [
+    ['if (!IS_COMPILED_AHEAD_OF_TIME && error?.code === "ERR_ACCESS_DENIED") throw error;', permitsProcess],
+    [
+      "IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME",
+      arm("the-functions-of-node-fs-that-node-net-calls.mjs"),
+    ],
+    [
+      "IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME",
+      arm("the-functions-of-node-fs-that-node-net-calls.mjs"),
+    ],
+    [
+      "IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME",
+      arm("the-functions-of-node-fs-that-node-net-calls.mjs"),
+    ],
     [
       "IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME",
       arm("the-functions-of-node-fs-that-node-net-calls.mjs"),
@@ -293,17 +317,28 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
   ],
   "ahead-of-time/node/path.ts": [
     [
+      "CAN_REPLACE_BUILT_INS &&",
+      "parallel-test-runs/arms-of-the-library/format-while-a-name-lies-on-object-prototype/a_test.js",
+    ],
+    [
       "IS_COMPILED_AHEAD_OF_TIME && !CAN_REPLACE_BUILT_INS",
       "parallel-test-runs/arms-of-the-library/the-first-matches-glob-loads-the-validators/a_test.js",
     ],
   ],
-  "ahead-of-time/internal/fs/streams.ts": [
-    [
-      'if (CAN_REPLACE_BUILT_IN_FUNCTIONS) require("node:fs/promises");',
-      "a-test-that-replaced-built-in-functions-sees-the-same-calls-while-a-module-loads.test.ts",
-    ],
-  ],
   "ahead-of-time/node/net.ts": [
+    [
+      'IS_COMPILED_AHEAD_OF_TIME || !hasPermissionModel || require("internal/process/permission").has("net");',
+      permitsNetwork,
+    ],
+    [
+      'const hasPermissionModel: boolean = !IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")();',
+      permitsNetwork,
+    ],
+    ["if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && opts.fd === undefined) {", permitsNetwork],
+    [
+      'if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && (err as any)?.code === "ERR_ACCESS_DENIED") throw err;',
+      permitsNetwork,
+    ],
     [
       "if (IS_COMPILED_AHEAD_OF_TIME) netSymbols.resumeOfSocket = resumeOfSocket;",
       arm("a-getter-under-resume-above-the-prototype-of-sockets.cjs"),
@@ -336,6 +371,140 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
     ["if (!IS_COMPILED_AHEAD_OF_TIME) linkModuleRequire();", unpublishedChannels],
     ["if (!IS_COMPILED_AHEAD_OF_TIME) linkModuleImport();", unpublishedChannels],
   ],
+  "bun/ffi.ts": [
+    [
+      'if (!IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")())',
+      "parallel/what-bun-ffi-hands-out/a-text-at-an-address.js",
+    ],
+  ],
+  "internal/abort_listener.ts": [
+    ["const callAbortListener = IS_COMPILED_AHEAD_OF_TIME", arm("a-listener-for-a-signal-that-has-aborted.cjs")],
+  ],
+  "internal/async_hooks.ts": [
+    ["if (IS_COMPILED_AHEAD_OF_TIME) return;", hasNoPromiseHooks],
+    ["if (IS_COMPILED_AHEAD_OF_TIME) return;", hasNoPromiseHooks],
+    [
+      "if (IS_COMPILED_AHEAD_OF_TIME) queue.whileHooked.push = tickRing.pushInsideNextTick;",
+      arm("a-hook-hears-of-the-ticks.cjs"),
+    ],
+  ],
+  "internal/promise_hooks.ts": [
+    [
+      'if (IS_COMPILED_AHEAD_OF_TIME) throwNotImplemented("node:v8 promiseHooks in a compiled executable");',
+      hasNoPromiseHooks,
+    ],
+  ],
+  "internal/dns.ts": [
+    [
+      'const hasPermissionModel: boolean = !IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")();',
+      permitsNetwork,
+    ],
+    [
+      "if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && failsForLackOfPermission(req, hostname)) return req;",
+      permitsNetwork,
+    ],
+    [
+      "if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && failsForLackOfPermission(req, address)) return req;",
+      permitsNetwork,
+    ],
+    [
+      "if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && failsForLackOfPermission(req, hostname)) return req;",
+      permitsNetwork,
+    ],
+  ],
+  "internal/errors/error_source.ts": [
+    [
+      "if (IS_COMPILED_AHEAD_OF_TIME) return;",
+      "the-message-of-a-failed-assertion-has-no-source-text-in-an-executable.test.ts",
+    ],
+  ],
+  "internal/shared.ts": [
+    ['if (!IS_COMPILED_AHEAD_OF_TIME && (err as any)?.code === "ERR_ACCESS_DENIED") {', permitsNetwork],
+  ],
+  "node/_http_server.ts": [
+    activeResources,
+    ['if (!IS_COMPILED_AHEAD_OF_TIME && (err as any)?.code === "ERR_ACCESS_DENIED") throw err;', permitsNetwork],
+  ],
+  "node/child_process.ts": [
+    activeResources,
+    [
+      'const hasPermissionModel: boolean = !IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")();',
+      permitsProcess,
+    ],
+    ["if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel) {", permitsProcess],
+  ],
+  "node/fs.ts": [
+    ['if (!IS_COMPILED_AHEAD_OF_TIME && error?.code === "ERR_ACCESS_DENIED") throw error;', permitsProcess],
+    ['if (!IS_COMPILED_AHEAD_OF_TIME && require("internal/process/permission").isEnabled()) {', permitsProcess],
+  ],
+  "node/inspector.ts": [
+    [
+      'if (!IS_COMPILED_AHEAD_OF_TIME) require("internal/process/permission").check("inspector", "StartIoThread");',
+      permitsInspector,
+    ],
+    [
+      'if (!IS_COMPILED_AHEAD_OF_TIME) require("internal/process/permission").check("inspector", "Connect");',
+      permitsInspector,
+    ],
+    [
+      'if (!IS_COMPILED_AHEAD_OF_TIME) require("internal/process/permission").check("inspector", "ConnectToMainThread");',
+      permitsInspector,
+    ],
+    ["if (IS_COMPILED_AHEAD_OF_TIME) return;", permitsInspector],
+    ["if (!IS_COMPILED_AHEAD_OF_TIME) this.#inProcessAdapter().setContextsEnabled(true);", answersPosts],
+    ["if (!IS_COMPILED_AHEAD_OF_TIME) return kInProcess;", answersPosts],
+    [
+      "return IS_COMPILED_AHEAD_OF_TIME ? $ERR_INSPECTOR_COMMAND(`-32601: '${method}' wasn't found`) : kInProcess;",
+      answersPosts,
+    ],
+  ],
+  "internal/util/debuglog.ts": [
+    [
+      'if (IS_COMPILED_AHEAD_OF_TIME) return console.error("%s %d: %s", set, pid, format(...args));',
+      arm("debuglog-logs-a-section-that-is-enabled.mjs"),
+    ],
+  ],
+  "node/net.ts": [
+    [
+      'IS_COMPILED_AHEAD_OF_TIME || !hasPermissionModel || require("internal/process/permission").has("net");',
+      permitsNetwork,
+    ],
+    activeResources,
+    [
+      'const hasPermissionModel: boolean = !IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")();',
+      permitsNetwork,
+    ],
+    ["if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && opts.fd === undefined) {", permitsNetwork],
+    [
+      'if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && (err as any)?.code === "ERR_ACCESS_DENIED") throw err;',
+      permitsNetwork,
+    ],
+  ],
+  "node/trace_events.ts": [
+    [
+      'if (!IS_COMPILED_AHEAD_OF_TIME) require("internal/process/permission").check("fs.write", agent.getFilePath());',
+      permitsInspector,
+    ],
+  ],
+  "node/v8.ts": [
+    [
+      'else if (!IS_COMPILED_AHEAD_OF_TIME) require("internal/process/permission").check("fs.write", process.cwd());',
+      permitsProcess,
+    ],
+    ["if (IS_COMPILED_AHEAD_OF_TIME) return;", permitsProcess],
+  ],
+  "node/wasi.ts": [
+    ['if (!IS_COMPILED_AHEAD_OF_TIME) require("internal/process/permission").check("wasi");', permitsProcess],
+  ],
+  "thirdparty/undici.ts": [
+    [
+      'const routesFetch = !IS_COMPILED_AHEAD_OF_TIME && require("internal/options").startedAsNode();',
+      arm("fetch-follows-no-dispatcher-of-undici.mjs"),
+    ],
+  ],
+  "internal/fs/watch.ts": [activeResources],
+  "internal/fs/watchfile.ts": [activeResources],
+  "node/dgram.ts": [activeResources],
 };
 
 // How many arms of a file name no program yet. A number here only goes down: whoever writes an arm brings its program.
@@ -352,7 +521,7 @@ const owed: Record<string, number> = {
   "ahead-of-time/internal/streams/state.ts": 3,
   "ahead-of-time/internal/streams/transform.ts": 1,
   "ahead-of-time/internal/streams/utils.ts": 1,
-  "node/async_hooks.ts": 6,
+  "node/async_hooks.ts": 3,
   "ahead-of-time/node/events.ts": 9,
 };
 

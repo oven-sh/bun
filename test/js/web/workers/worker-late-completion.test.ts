@@ -208,7 +208,7 @@ const ROWS: Row[] = [
   // ── weak posters (no ticket): delivered while draining, or refused ───────
   {
     name: "child exit reported by the waiter thread",
-    worker: `require("node:child_process").execFile(process.execPath, ["-e", "0"], () => {});`,
+    worker: `require("node:child_process").execFile("true", () => {});`,
     weak: "ProcessWaiterThreadTask",
     // The waiter thread is a POSIX fallback path, opted into here the way the runtime's own tests do.
     env: { BUN_GARBAGE_COLLECTOR_LEVEL: "0", BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1" },
@@ -450,7 +450,8 @@ describe.skipIf(isWindows)("terminate() waits for work that cannot be cancelled"
         const { Worker } = require("node:worker_threads");
         const w = new Worker(
           'require("node:fs").readFile(require("node:worker_threads").workerData, () => {});',
-          { eval: true, workerData: ${JSON.stringify(fifo)} },
+          // Piping them posts to the worker, which the gate holds until a teardown that only this thread starts.
+          { eval: true, stdout: true, stderr: true, workerData: ${JSON.stringify(fifo)} },
         );
         w.on("error", e => { console.error("worker error:", e); process.exitCode = 1; });
         Bun.stdin.text().then(() => {

@@ -414,7 +414,7 @@ describe("undici", () => {
         await req.body.json();
         throw new Error("Should have errored");
       } catch (e) {
-        expect((e as Error).message).toBe("The operation was aborted.");
+        expect((e as Error).message).toBe("This operation was aborted");
       }
     });
 
@@ -754,3 +754,50 @@ describe.concurrent("WebSocket ping", () => {
     }
   });
 });
+
+it("EventSource dispatches events and reconnects with the last id", async () => {
+  const lastIds: (string | null)[] = [];
+  using server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      lastIds.push(req.headers.get("last-event-id"));
+      const body = lastIds.length === 1 ? "retry: 1\r\n: x\r\nid: 7\rdata: a\ndata:b\n\n" : "event: done\ndata: c\n\n";
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  const source = new (require("undici").EventSource)(server.url);
+  const messages: string[][] = [];
+  const { promise, resolve } = Promise.withResolvers<MessageEvent>();
+  source.onmessage = (event: MessageEvent) => messages.push([event.data, event.lastEventId]);
+  source.addEventListener("done", resolve);
+  const done = await promise;
+  source.close();
+  expect({ messages, done: done.data, lastIds, readyState: source.readyState }).toEqual({
+    messages: [["a\nb", "7"]],
+    done: "c",
+    lastIds: [null, "7"],
+    readyState: 2,
+  });
+});
+
+it.each([String(2 ** 31), Buffer.alloc(400, "9").toString()])(
+  "EventSource waits when the reconnection time is longer than a timer can be",
+  async retry => {
+    let connections = 0;
+    using server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        if (req.method === "HEAD") return new Response();
+        connections++;
+        return new Response(`retry: ${retry}\n\n`, { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    const source = new (require("undici").EventSource)(server.url);
+    await new Promise(resolve => source.addEventListener("error", resolve, { once: true }));
+    // Behind a timer that is due at once, and behind the request it would make.
+    await new Promise(resolve => setTimeout(resolve, 2));
+    await fetch(server.url, { method: "HEAD" });
+    source.close();
+    expect(connections).toBe(1);
+  },
+);

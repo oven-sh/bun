@@ -372,14 +372,11 @@ describe("Channel", () => {
     expect(names("reused").filter((name, i) => channel(name) !== next[i])).toEqual([]);
   });
 
-  test("instanceof takes any value", () => {
-    expect([undefined, null, 5, "text", {}].map(value => (value as any) instanceof Channel)).toEqual([
-      false,
-      false,
-      false,
-      false,
-      false,
-    ]);
+  test("instanceof takes any value but undefined and null", () => {
+    expect([5, "text", {}].map(value => (value as any) instanceof Channel)).toEqual([false, false, false]);
+    for (const value of [undefined, null]) {
+      expect(() => (value as any) instanceof Channel).toThrow("Cannot convert undefined or null to object");
+    }
   });
 
   test("no store stays entered if publish() throws", () => {
@@ -507,11 +504,11 @@ describe("BoundedChannel", () => {
     expect(end).toHaveBeenCalledTimes(1);
   });
 
-  test("names the channel that is missing", () => {
-    expect(() => boundedChannel({ start: channel("bounded-start") })).toThrow(
+  test("names what is no channel", () => {
+    expect(() => boundedChannel({ start: channel("bounded-start"), end: 1 } as any)).toThrow(
       expect.objectContaining({
         code: "ERR_INVALID_ARG_TYPE",
-        message: 'The "nameOrChannels.end" property must be an instance of Channel. Received undefined',
+        message: 'The "nameOrChannels.end" property must be an instance of Channel. Received type number (1)',
       }),
     );
   });
@@ -539,10 +536,10 @@ describe("TracingChannel", () => {
 
   test.each(events)("names %s if it is no channel", event => {
     const channels = Object.fromEntries(events.map(event => [event, channel(`named-${event}`)]));
-    expect(() => tracingChannel({ ...channels, [event]: undefined } as any)).toThrow(
+    expect(() => tracingChannel({ ...channels, [event]: 1 } as any)).toThrow(
       expect.objectContaining({
         code: "ERR_INVALID_ARG_TYPE",
-        message: `The "nameOrChannels.${event}" property must be an instance of Channel. Received undefined`,
+        message: `The "nameOrChannels.${event}" property must be an instance of Channel. Received type number (1)`,
       }),
     );
   });

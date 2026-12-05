@@ -390,7 +390,8 @@ test.skipIf(isASAN /* malloc is not mimalloc */)(
       console.log(released >= 500, strings.length);
       `,
       ],
-      env: bunEnv,
+      // The size of the system page: under gVisor the default is 2 MiB, and the free blocks would stay.
+      env: { ...bunEnv, MIMALLOC_ARENA_PURGE_MIN_SIZE: "0" },
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);

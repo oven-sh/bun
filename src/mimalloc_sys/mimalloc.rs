@@ -157,6 +157,8 @@ pub enum Option {
     page_commit_on_demand = 40,
     page_max_reclaim = 41,
     page_cross_thread_max_reclaim = 42,
+    /// In KiB. No discard is smaller, and each starts at a multiple of it.
+    arena_purge_min_size = 44,
     purge_holes = 56,
 }
 
@@ -164,6 +166,8 @@ unsafe extern "C" {
     // `mi_option_*` take only by-value `#[repr(C)]` enum + scalar args and
     // mutate mimalloc-internal global state; no pointer invariants → `safe fn`.
     pub safe fn mi_option_set(option: Option, value: c_long);
+    /// In bytes, for an option in KiB.
+    pub safe fn mi_option_get_size(option: Option) -> usize;
     pub fn mi_malloc_usable_size(p: *const c_void) -> usize;
     pub fn mi_free_size(p: *mut c_void, size: usize);
     pub fn mi_free_size_aligned(p: *mut c_void, size: usize, alignment: usize);

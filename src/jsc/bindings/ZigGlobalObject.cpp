@@ -309,6 +309,8 @@ void discardBackEndOptionsOfEnvironment();
 
 extern "C" [[noreturn]] void Bun__outOfMemory();
 #if OS(LINUX)
+#include <mimalloc.h>
+#include <wtf/AvailableMemory.h>
 // Declared in mimalloc's internal headers, and compiled as C++ here. mimalloc reads vm.overcommit_memory when it starts.
 bool _mi_os_has_overcommit(void);
 #endif
@@ -356,6 +358,72 @@ extern "C" bool Bun__isOptionThatCompiledCodeDoesNotTake(const char* entry)
     return !strncmp(entry, "BUN_JSC_", 8) && !isOptionThatCompiledCodeTakesFromEnvironment(entry + 8);
 }
 #endif
+
+#if OS(LINUX)
+// 2 MiB: the unit that gVisor's kernel backs memory in.
+static constexpr long wholeDiscardSizeInKB = 2048;
+static Lock s_discardSizeLock;
+static bool s_discardsAreWhole WTF_GUARDED_BY_LOCK(s_discardSizeLock) { false };
+#endif
+
+namespace Bun {
+
+std::atomic<bool> discardSizeFollowsMemory { false };
+
+void followMemoryWithDiscardSize(JSC::VM& vm)
+{
+#if OS(LINUX)
+    // As Heap::overCriticalMemoryThreshold, which is private.
+    const bool isShort = WTF::percentAvailableMemoryInUse() > JSC::Options::criticalGCMemoryThreshold();
+    {
+        Locker locker { s_discardSizeLock };
+        if (s_discardsAreWhole == !isShort)
+            return;
+        s_discardsAreWhole = !isShort;
+        mi_option_set(mi_option_arena_purge_min_size, isShort ? 0 : wholeDiscardSizeInKB);
+    }
+    // The free blocks inside this thread's pages go back when the thread is idle, and a thread that fills memory
+    // without a pause is not. So they go now. Only the thread itself can do that: when the collector's thread ends
+    // the collection, this one is idle or about to be.
+    if (isShort && vm.currentThreadIsHoldingAPILock())
+        mi_on_thread_idle();
+#else
+    UNUSED_PARAM(vm);
+#endif
+}
+
+} // namespace Bun
+
+// For gVisor (bun_core::is_gvisor), before the first thread. mimalloc discards nothing below 2 MiB, and neither does what
+// reads the size from mimalloc: JSCInitialize for the pages of a MarkedBlock, bun_alloc::MimallocArena. Not held to it:
+// JIT code and WebAssembly memory, which JSC frees by the page.
+//
+// The cost is memory: what is free inside such a unit stays resident. So the size is taken away while memory is short,
+// which is where JSC's collector calls it critical (80% of the limit), looked at when a collection ends
+// (HeapSizeAfterLastCollection). While it is short mimalloc gives memory back by the page, as on Linux, and each such
+// discard is one more mapping of the host, of which it allows 65530.
+//
+// That is not all of what stays. A process without a VM (bun install, the bundler) has no collection, and keeps the
+// size whatever memory does. A thread other than the one whose collection saw memory get short hands back the free
+// blocks of its pages when it is next idle, and a thread that sleeps from before that point does not. The pages of a
+// MarkedBlock stay either way: JSC's options cannot change once a VM exists.
+//
+// MIMALLOC_ARENA_PURGE_MIN_SIZE in the environment sets another size, which stays whatever memory does ("4KiB": the
+// system page; "2MiB": this one).
+extern "C" void Bun__keepDiscardsWhole()
+{
+#if OS(LINUX)
+    const size_t fromEnvironment = mi_option_get_size(mi_option_arena_purge_min_size);
+    mi_option_set_default(mi_option_arena_purge_min_size, wholeDiscardSizeInKB);
+    if (fromEnvironment || mi_option_get_size(mi_option_arena_purge_min_size) != wholeDiscardSizeInKB * KB)
+        return;
+    {
+        Locker locker { s_discardSizeLock };
+        s_discardsAreWhole = true;
+    }
+    Bun::discardSizeFollowsMemory.store(true);
+#endif
+}
 
 extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(const char* ptr, size_t length), bool evalMode, bool oneShotStartup, bool shortLivedGlobals, bool runsCompiledCode, bool locksBuiltins, bool isCompiler)
 {
@@ -461,6 +529,13 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
             if (shortLivedGlobals) {
                 JSC::Options::thresholdForFTLOptimizeAfterWarmUp() = 1000000;
             }
+
+#if OS(LINUX)
+            // mimalloc is told to discard nothing below a size: 2 MiB under gVisor (bun_core::is_gvisor), or what
+            // MIMALLOC_ARENA_PURGE_MIN_SIZE says. The pages of a MarkedBlock that hold no cell are less than the block.
+            if (mi_option_get_size(mi_option_arena_purge_min_size) >= JSC::MarkedBlock::blockSize)
+                JSC::Options::decommitUnusedMarkedBlockPages() = false;
+#endif
 
             // The front end and the engine are Bun's own, so a build does not verify the program between them. Bun's tests do.
             JSC::Options::verifyAOTProgram() = false;

@@ -13,7 +13,7 @@
 import type { Config } from "../config.ts";
 import type { Dependency, DirectBuild } from "../source.ts";
 
-const MIMALLOC_COMMIT = "5945551d9ea1e3c83dbf5b198b00a3ec51aee395";
+const MIMALLOC_COMMIT = "e3e96d189816acfcb668557a1fee6a2e81fcbe08";
 
 /**
  * macOS: src/jsc/bindings/MimallocOverrideDarwin.cpp defines the C allocation
@@ -69,6 +69,7 @@ export const replacedOperatorNewSymbols: readonly string[] = ["w", "a"].flatMap(
 const namesReadFromLockedEnvironment = [
   "mimalloc_allow_thp",
   "mimalloc_arena_eager_commit",
+  "mimalloc_arena_purge_min_size",
   "mimalloc_arena_purge_mult",
   "mimalloc_arena_reserve",
   "mimalloc_generic_collect",

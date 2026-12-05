@@ -213,6 +213,10 @@ mod fake_mimalloc {
     #[unsafe(no_mangle)]
     extern "C" fn mi_option_set(_option: u32, _value: core::ffi::c_long) {}
     #[unsafe(no_mangle)]
+    extern "C" fn mi_option_get_size(_option: u32) -> usize {
+        0
+    }
+    #[unsafe(no_mangle)]
     unsafe extern "C" fn mi_heap_malloc(heap: *mut c_void, size: usize) -> *mut c_void {
         // SAFETY: `heap` comes from `mi_heap_new` or `mi_heap_main`, as mimalloc requires.
         unsafe { heap_alloc(heap.cast(), size, 16, false) }

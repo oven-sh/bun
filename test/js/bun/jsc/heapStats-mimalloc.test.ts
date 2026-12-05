@@ -1,6 +1,9 @@
 import { heapStats } from "bun:jsc";
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, tempDir } from "harness";
+import { join } from "node:path";
+
+const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
 
 describe("heapStats() mimalloc integration", () => {
   test("mimalloc aggregate stats are present", () => {
@@ -356,4 +359,222 @@ describe("heapStats() mimalloc integration", () => {
       expect(exitCode).toBe(0);
     },
   );
+
+  // The allocator has a least size for a discard (`MIMALLOC_ARENA_PURGE_MIN_SIZE`, 0 for the system page). The pages
+  // of a MarkedBlock that hold no cell are less than the 16 KiB of the block, so with a size of a block or more JSC
+  // does not discard them unless the environment says so. Linux only: the size is read there.
+  test.concurrent.skipIf(!isLinux)(
+    "a minimal purge size of a MarkedBlock or more turns off the discard of pages inside one",
+    async () => {
+      const decommits = async (env: Record<string, string>) => {
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "-e", "0"],
+          env: { ...bunEnv, BUN_JSC_dumpOptions: "2", ...env },
+          stdout: "ignore",
+          stderr: "pipe",
+        });
+        const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+        return { decommits: /^\s*decommitUnusedMarkedBlockPages=(\w+)/m.exec(stderr)?.[1], exitCode };
+      };
+      expect(
+        await Promise.all([
+          decommits({ MIMALLOC_ARENA_PURGE_MIN_SIZE: "0" }),
+          decommits({ MIMALLOC_ARENA_PURGE_MIN_SIZE: "8KiB" }),
+          decommits({ MIMALLOC_ARENA_PURGE_MIN_SIZE: "2MiB" }),
+          decommits({ MIMALLOC_ARENA_PURGE_MIN_SIZE: "2MiB", BUN_JSC_decommitUnusedMarkedBlockPages: "1" }),
+        ]),
+      ).toEqual([
+        { decommits: "true", exitCode: 0 },
+        { decommits: "true", exitCode: 0 },
+        { decommits: "false", exitCode: 0 },
+        { decommits: "true", exitCode: 0 },
+      ]);
+    },
+  );
+
+  // gVisor backs memory in units of 2 MiB, and a discard of part of a unit splits the mapping of the unit in the host
+  // process that runs the sandbox. The host's limit on mappings then ends the sandbox (#46576). So under gVisor that
+  // size is 2 MiB unless the environment gives one, while memory is not short. gVisor is known by the `version` that
+  // its uname reports, which the shim reports here. The shim also counts the discards of less than 2 MiB that the
+  // process makes (the free blocks inside a page of the allocator, freed slices of its arenas, the pages of a
+  // MarkedBlock) and prints the count when the script sends itself signal 0. Without the JIT: its code is freed by
+  // the page, which no size holds back.
+  describe.skipIf(!isLinux || !cc)("under a kernel that says it is gVisor", () => {
+    const shim = /* c */ `
+      #define _GNU_SOURCE
+      #include <signal.h>
+      #include <stdio.h>
+      #include <stdlib.h>
+      #include <string.h>
+      #include <sys/mman.h>
+      #include <sys/syscall.h>
+      #include <sys/sysinfo.h>
+      #include <sys/utsname.h>
+      #include <unistd.h>
+
+      int uname(struct utsname *name) {
+        int result = (int)syscall(SYS_uname, name);
+        if (result == 0 && getenv("SHIM_GVISOR")) strcpy(name->version, "#1 SMP Sun Jan 10 15:06:54 PST 2016");
+        return result;
+      }
+
+      // How much memory there is, for JSC.
+      int sysinfo(struct sysinfo *info) {
+        int result = (int)syscall(SYS_sysinfo, info);
+        const char *megabytes = getenv("SHIM_RAM_MB");
+        if (result == 0 && megabytes) {
+          info->totalram = strtoul(megabytes, NULL, 10) << 20;
+          info->mem_unit = 1;
+        }
+        return result;
+      }
+
+      static int short_discards;
+
+      int madvise(void *address, size_t length, int advice) {
+        if ((advice == MADV_DONTNEED || advice == MADV_FREE) && (length < (2u << 20) || length % (2u << 20) != 0))
+          __atomic_fetch_add(&short_discards, 1, __ATOMIC_RELAXED);
+        return (int)syscall(SYS_madvise, address, length, advice);
+      }
+
+      int kill(pid_t pid, int signal) {
+        if (!signal && pid == getpid()) {
+          char line[64];
+          int count = snprintf(line, sizeof(line), "short discards: %d\\n", __atomic_load_n(&short_discards, __ATOMIC_RELAXED));
+          (void)!write(2, line, (size_t)count);
+        }
+        return (int)syscall(SYS_kill, pid, signal);
+      }
+    `;
+    // Strings, arrays and typed arrays of a few KiB, of which every 16th stays, then collections with the thread idle
+    // in between: what is free is handed back then. The pauses are the input here, not a wait for something.
+    const fragment = /* js */ `
+      let live = [];
+      for (let i = 0; i < 40000; i++)
+        live.push(i % 3 === 0 ? Buffer.alloc(2048 + (i % 7) * 512, 97).latin1Slice() : i % 3 === 1 ? new Array(512).fill(i) : new Uint8Array(3000));
+      for (let i = 0; i < live.length; i++) if (i % 16 !== 0) live[i] = undefined;
+      globalThis.live = live;
+      for (let i = 0; i < 6; i++) {
+        Bun.gc(true);
+        await Bun.sleep(150);
+      }
+      process.kill(process.pid, 0);
+    `;
+    // The same kind of heap up to 55% of memory. Then 60% of memory more, with no pause: that does not fit beside
+    // what is free in the heap. Then memory is not short any more, and more of the heap is freed.
+    const fill = /* js */ `
+      const memory = Number(process.env.SHIM_RAM_MB) * 2 ** 20;
+      const resident = () => process.memoryUsage.rss() / memory;
+      const collectAndIdle = async () => {
+        for (let i = 0; i < 6; i++) {
+          Bun.gc(true);
+          await Bun.sleep(100);
+        }
+        process.kill(process.pid, 0);
+      };
+      let live = [];
+      for (let i = 0; i % 256 !== 0 || resident() < 0.55; i++) live.push(Buffer.alloc(2048 + (i % 7) * 512, 97).latin1Slice());
+      for (let i = 0; i < live.length; i++) if (i % 16 !== 0) live[i] = undefined;
+      globalThis.live = live;
+      await collectAndIdle();
+      const kept = resident();
+
+      let buffers = [];
+      let peak = 0;
+      for (let i = 0; i < (0.6 * memory) / 2 ** 20; i++) {
+        buffers.push(new Uint8Array(2 ** 20).fill(1));
+        peak = Math.max(peak, resident());
+      }
+      process.kill(process.pid, 0);
+
+      buffers = null;
+      await collectAndIdle();
+      for (let i = 0; i < live.length; i += 32) live[i] = undefined;
+      await collectAndIdle();
+      console.log(JSON.stringify({ kept, peak }));
+    `;
+    let dir: ReturnType<typeof tempDir>;
+    let preload: string;
+    beforeAll(async () => {
+      dir = tempDir("gvisor-uname", { "shim.c": shim, "fragment.js": fragment, "fill.js": fill });
+      const library = join(String(dir), "shim.so");
+      await using compiler = Bun.spawn({
+        cmd: [cc!, "-shared", "-fPIC", "-o", library, join(String(dir), "shim.c")],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        compiler.stdout.text(),
+        compiler.stderr.text(),
+        compiler.exited,
+      ]);
+      if (exitCode !== 0) throw new Error("the shim does not compile: " + stderr + stdout);
+      preload = bunEnv.LD_PRELOAD ? library + ":" + bunEnv.LD_PRELOAD : library;
+    });
+    afterAll(() => dir?.[Symbol.dispose]());
+
+    const run = async (args: string[], env: Record<string, string>) => {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...args],
+        env: { ...bunEnv, LD_PRELOAD: preload, BUN_JSC_useJIT: "0", ...env },
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const shortDiscards = Array.from(stderr.matchAll(/^short discards: (\d+)$/gm), match => Number(match[1]));
+      return { stdout, stderr, shortDiscards, exitCode };
+    };
+
+    // Not ASAN: there JSC does not allocate through mimalloc, and hands its own blocks of 16 KiB back to the system.
+    test.concurrent.skipIf(isASAN)("no discard is shorter than 2 MiB", async () => {
+      const [gvisor, linux] = await Promise.all([
+        run(["fragment.js"], { SHIM_GVISOR: "1" }),
+        run(["fragment.js"], { MIMALLOC_ARENA_PURGE_MIN_SIZE: "0" }),
+      ]);
+      expect({ shortDiscards: gvisor.shortDiscards, exitCode: gvisor.exitCode }).toEqual({
+        shortDiscards: [0],
+        exitCode: 0,
+      });
+      // ..and the same script makes them where the kernel is Linux: the shim sees what there is to see.
+      expect(linux.shortDiscards[0]).toBeGreaterThan(100);
+      expect(linux.exitCode).toBe(0);
+    });
+
+    // What stays resident that way can be most of the memory there is, and the system ends a process that is over its
+    // limit. So the size is in place only while the footprint is below where JSC's collector calls memory critical,
+    // 80% of memory, looked at when a collection ends. A thread that fills memory with no pause is never idle, so its
+    // free blocks go back at that point too.
+    test.concurrent.skipIf(isASAN)(
+      "while memory is short it goes back by the page, then in whole ranges again",
+      async () => {
+        const { stdout, shortDiscards, exitCode } = await run(["fill.js"], { SHIM_GVISOR: "1", SHIM_RAM_MB: "512" });
+        expect(stdout).toMatch(/^\{.*\}\n$/);
+        const { kept, peak } = JSON.parse(stdout);
+        const [whileWhole, whileShort, afterShort, later] = shortDiscards;
+        // Below 80%, what is free in the heap stays: 55% of memory is resident.
+        expect({ whileWhole, kept: kept > 0.45 }).toEqual({ whileWhole: 0, kept: true });
+        // 55% and 60% are more than there is. The free part of the 55% went back before that.
+        expect(whileShort).toBeGreaterThan(100);
+        expect(peak).toBeLessThan(1);
+        // Not short any more: what is freed now stays again.
+        expect(later).toBe(afterShort);
+        expect(exitCode).toBe(0);
+      },
+    );
+
+    test.concurrent("the environment still sets another size", async () => {
+      const decommits = async (env: Record<string, string>) =>
+        /^\s*decommitUnusedMarkedBlockPages=(\w+)/m.exec(
+          (await run(["-e", "0"], { BUN_JSC_dumpOptions: "2", ...env })).stderr,
+        )?.[1];
+      expect(
+        await Promise.all([
+          decommits({ SHIM_GVISOR: "1" }),
+          decommits({ SHIM_GVISOR: "1", MIMALLOC_ARENA_PURGE_MIN_SIZE: "4KiB" }),
+        ]),
+      ).toEqual(["false", "true"]);
+    });
+  });
 });

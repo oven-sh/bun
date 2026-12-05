@@ -52763,6 +52763,10 @@
     "windows": 1200,
     "windows-aarch64": 980
   },
+  "cli/check/parentheses-in-a-file-that-runs-out-of-stack.test.ts": {
+    "default": 600,
+    "asan": 3000
+  },
   "cli/check/patterns-in-loops.test.ts": {
     "default": 40,
     "asan": 410,

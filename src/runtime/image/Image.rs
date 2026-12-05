@@ -590,7 +590,7 @@ impl Image {
         };
         let Some(max_bytes) = max_bytes.filter(|v| v.is_number() && v.as_number() >= 0.0) else {
             return Err(global.throw_invalid_arguments(format_args!(
-                "jpegWithin() expects a number from 0 up as maxBytes"
+                "jpegWithin(): options.maxBytes must be a number >= 0"
             )));
         };
         let within = codecs::jpeg::Within {

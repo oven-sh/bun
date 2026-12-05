@@ -34,6 +34,7 @@ impl Checker<'_, '_> {
                 || bound.type_param_scope[p].is_none()
                 || bound.type_param_symbol[p].is_none()
                 || unchecked.contain(hir[constraint].pos)
+                || self.is_never_checked(hir[constraint].pos)
             {
                 continue;
             }
@@ -189,7 +190,9 @@ impl Checker<'_, '_> {
             }
             _ => true,
         };
-        is_requested_at_declaration || !info.returns.is_empty()
+        // `checkWithStatement` doesn't check the body.
+        is_requested_at_declaration
+            || (self.bound(file).ids(info.returns)).any(|s| !hir.is_in_with(hir[s].start))
     }
 
     /// The end of `getTypeOfAccessors`, where `popTypeResolution` finds the cycle. `members` are the declarations of

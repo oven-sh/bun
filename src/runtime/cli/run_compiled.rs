@@ -1600,7 +1600,7 @@ fn add_to_environment(map: &bun_dotenv::Map) {
     block.push(core::ptr::null());
     environ.store(
         Box::leak(block.into_boxed_slice()).as_mut_ptr(),
-        Ordering::Relaxed,
+        Ordering::Release,
     );
 }
 

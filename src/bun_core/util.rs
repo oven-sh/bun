@@ -3774,6 +3774,15 @@ pub fn replace_restart_arguments(replace: impl Fn(&[u8]) -> Option<&'static [u8]
     });
 }
 
+#[cfg(unix)]
+static RESTART_VARIABLE: Once<ZBox> = Once::new();
+
+/// `reload_process` adds the first one to the environment. `setenv` can free the block that another thread is reading.
+#[cfg(unix)]
+pub fn set_restart_variable(name: &[u8], value: &[u8]) {
+    RESTART_VARIABLE.get_or_init(|| ZBox::from_vec([name, b"=", value].concat()));
+}
+
 /// Port of `bun.reloadProcess`. `may_return == true` → returns on failure; `false` → exits with 1.
 /// `on_before_reload_process_posix` clears CLOEXEC on stdio/IPC and resets caught signal
 /// dispositions on all POSIX; the close_range sweep is Linux/BSD only.
@@ -3854,6 +3863,7 @@ pub fn reload_process(clear_terminal: bool, may_return: bool) {
             p = p.add(1);
         }
         let mut envp: Vec<*const core::ffi::c_char> = dupe_env.iter().map(|z| z.as_ptr()).collect();
+        envp.extend(RESTART_VARIABLE.get().map(ZBox::as_ptr));
         envp.push(core::ptr::null());
 
         // we must clone selfExePath in case argv[0] was not an absolute path

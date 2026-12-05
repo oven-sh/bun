@@ -28,7 +28,7 @@ use crate::generated_bindgen::html_rewriter_internals::{
     Bun__HTMLRewriter__onRejectInputStream, Bun__HTMLRewriter__onResolveInputStream,
 };
 use crate::generated_bindgen::response::js_Response;
-use crate::webcore::blob::SizeType as BlobSizeType;
+use crate::webcore::blob::{BodyFacts, SizeType as BlobSizeType};
 use crate::webcore::sink::{AnyControlledSink, ReadableSinkController};
 use crate::webcore::streams::{
     self, SourceHandle, Start, StreamError, StreamResult, Writable, WritablePending,
@@ -579,6 +579,12 @@ impl RewriterPipe {
                 pv.on_start_streaming = Some(RewriterPipe::on_start_streaming);
                 pv.on_readable_stream_available = Some(RewriterPipe::on_readable_stream_available);
                 pv.producer = SourceHandle::HTMLRewriter(this);
+                // The output is as decoded as the input. It isn't the string the input may have been.
+                pv.facts = original.get_body_value().facts() & BodyFacts::DECODED;
+                // An input without a header list still has its type with its body.
+                if original.get_init_headers().is_none() {
+                    pv.set_content_type(original.get_body_value().content_type().clone());
+                }
                 webcore::body::Value::Locked(pv)
             }),
             BunString::EMPTY,
@@ -875,6 +881,10 @@ impl RewriterPipe {
         }
     }
 
+    pub(crate) fn has_all_input(&self) -> bool {
+        self.input_end.get() == InputEnd::Ended
+    }
+
     pub fn cancel_from_output(&self, _err: Option<SysError>) {
         let _pin = self.pin();
         self.stop();
@@ -1155,24 +1165,11 @@ impl RewriterPipe {
         let Some(response) = self.response_to_settle() else {
             return;
         };
-        // For a waiting `.blob()`'s content type.
-        let headers = response.get_fetch_headers().map(NonNull::from);
-        let body_value = response.get_body_value();
         let bytes = self.output_buffer.bytes.replace(Vec::new());
-        let mut prev_value = core::mem::replace(
-            body_value,
-            webcore::body::Value::InternalBlob(webcore::InternalBlob {
-                bytes,
-                was_string: false,
-            }),
-        );
         let context = self.global.bun_vm().context_of(self.script_context);
-        let _ = webcore::body::Value::resolve(
-            &mut prev_value,
-            body_value,
-            &self.global.js_thread(context),
-            headers,
-        );
+        let _ = response
+            .get_body_value()
+            .fulfill(bytes, &self.global.js_thread(context));
     }
 
     /// `false`: the reader's drain signal or the background pull takes over.
@@ -1484,7 +1481,9 @@ impl DocumentHandler {
         this_object: JSValue,
     ) -> JsResult<DocumentHandler> {
         if !this_object.is_object() {
-            return Err(global.throw_invalid_arguments(format_args!("Expected object")));
+            return Err(global.throw_invalid_arguments(format_args!(
+                "HTMLRewriter.onDocument() expects an object of handlers"
+            )));
         }
 
         let doctype = callback_property(global, this_object, "doctype")?;
@@ -1536,7 +1535,9 @@ impl ElementHandler {
         this_object: JSValue,
     ) -> JsResult<ElementHandler> {
         if !this_object.is_object() {
-            return Err(global.throw_invalid_arguments(format_args!("Expected object")));
+            return Err(global.throw_invalid_arguments(format_args!(
+                "HTMLRewriter.on() expects an object of handlers as its second argument"
+            )));
         }
 
         let element = callback_property(global, this_object, "element")?;
@@ -2078,7 +2079,7 @@ impl Element {
         };
         if function.is_undefined_or_null() || !function.is_callable() {
             return Err(global_object
-                .throw_type_error(format_args!("Expected a function"))
+                .throw_type_error(format_args!("element.onEndTag() expects a function"))
                 .into());
         }
 

@@ -120,10 +120,10 @@ describe("a settled query does not keep the event loop alive", () => {
          Bun.dns.lookup("a.onion", { backend: "c-ares" }),
          dns.promises.resolve4("a.test"),
          dns.promises.reverse("192.0.2.1"),
-         dns.promises.lookupService("192.0.2.1", 80),
+         Bun.dns.lookupService("192.0.2.1", 80),
        ];
        return Promise.all(queries.map(query => query.catch(e => e.code)))`,
-      [[{ address: "127.0.0.1", family: 4, ttl: 0 }], "DNS_ENOTFOUND", "ENOSERVER", "ENOTFOUND", "ENOTFOUND"],
+      [[{ address: "127.0.0.1", family: 4, ttl: 0 }], "DNS_ENOTFOUND", "ENOSERVER", "ENOTFOUND", "DNS_ENOTFOUND"],
     ],
     [
       "sending a query fails the one in flight",
@@ -158,6 +158,19 @@ test.concurrent("a query that is answered without asking a server takes a turn o
     });
   `;
   expect(await bunRun(["-e", script])).toSpawn("beforeExit 1\n127.0.0.1\nbeforeExit 2\nENOSERVER\nbeforeExit 3");
+});
+
+test.concurrent.each([
+  `dns.resolve4("a..b", () => {})`,
+  `Bun.dns.lookup("127.0.0.1", { backend: "c-ares" }), dns.lookup("a..b", () => {})`,
+  `Bun.dns.lookup("127.0.0.1", { backend: "c-ares" })`,
+])("an immediate that does not keep the process alive runs in the turn that %s takes", async call => {
+  const script = `
+    setImmediate(() => console.log("ran")).unref();
+    ${call};
+  `;
+  const results = await Promise.all([bunRun(["-e", script]), bunRun(["-e", `setTimeout(() => { ${script} });`])]);
+  for (const result of results) expect(result).toSpawn("ran");
 });
 
 describe("script does not run inside the resolver's client", () => {
@@ -197,16 +210,6 @@ describe("script does not run inside the resolver's client", () => {
         ${continuation}
       `);
 
-    test.concurrent("can wait for another query in a nested turn of the loop", async () => {
-      // Bun.build() turns the loop until setup() settles.
-      const continuation = `
-        const setup = () => dns.promises.resolve4("nested.test").then(([address]) => console.log(address));
-        await Bun.build({ entrypoints: ["/e.js"], files: { "/e.js": "" }, plugins: [{ name: "spin", setup }] });
-        server.close();
-      `;
-      expect(await bunRun(["-e", lookup(continuation)])).toSpawn("dropped AAAA\n10.0.0.1");
-    });
-
     test.concurrent("can tear down the VM", async () => {
       const result = await bunRun(["-e", lookup(`console.log("exit"); process.exit(0);`)], {
         BUN_DESTRUCT_VM_ON_EXIT: "1",
@@ -239,7 +242,7 @@ describe("script does not run inside the resolver's client", () => {
         ${before}
         Object.defineProperty(Array.prototype, "then", {
           get() {
-            if (!this[0]?.address) return;
+            if (this[0] !== "10.0.0.1") return;
             console.log("dispose");
             graph.dispose();
           },

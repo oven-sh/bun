@@ -1,4 +1,4 @@
-// A store to undefined or null converts its key before it throws, as in plain Bun.
+// A store to undefined or null throws before it converts its key, as every other access does, and as in plain Bun.
 // target[key] on undefined or null: whether the key is converted before the TypeError, in every form of access, by each way that the receiver and the key can be known.
 let order = [];
 const convertible = {

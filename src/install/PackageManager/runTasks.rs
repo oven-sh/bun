@@ -917,10 +917,7 @@ pub(crate) fn run_tasks(
 
                 name_progress(manager, alias, EXTRACT);
             }
-            &mut Task::Job::GitClone {
-                request: ref clone,
-                repo: repo_fd,
-            } => {
+            Task::Job::GitClone { request: clone } => {
                 let name = clone.name.slice();
                 let url = clone.url.slice();
 
@@ -977,7 +974,7 @@ pub(crate) fn run_tasks(
                     continue;
                 }
 
-                manager.git_repositories.insert(task.id, repo_fd);
+                manager.git_repositories.insert(task.id, ());
 
                 // `bun pm fetch` has no installer, but like an installer, it queues its checkouts
                 // on the clone task.
@@ -1023,7 +1020,6 @@ pub(crate) fn run_tasks(
                         let queued = enqueue::enqueue_git_checkout(
                             manager,
                             checkout_id,
-                            repo_fd,
                             Task::Subject::Package {
                                 id: package_id,
                                 reached_by: dep_id,
@@ -1186,14 +1182,8 @@ pub(crate) fn download_outcome(
                 | http::Error::TooManyRedirects
         )
     );
-    // `connect_errno` is a Winsock code on Windows: WSAETIMEDOUT.
-    const CONNECT_TIMED_OUT: i32 = if cfg!(windows) {
-        10060
-    } else {
-        bun_errno::SystemErrno::ETIMEDOUT as i32
-    };
     let silence = matches!(response.fail, Some(http::Error::Timeout))
-        || response.connect_errno == CONNECT_TIMED_OUT;
+        || response.connect_errno == Some(bun_errno::SystemErrno::ETIMEDOUT);
     let retry = !is_final
         && !(blocking && (silence || status == Some(501)))
         && (failed || status.is_some_and(|status| status > 499 || status == 429 || status == 408));

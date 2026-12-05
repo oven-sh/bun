@@ -1362,7 +1362,7 @@ impl BunxCommand {
         }) {
             Err(err) => {
                 bun_core::pretty_errorln!(
-                    "<r><red>error<r>: bunx failed to install <b>{}<r> due to error <b>{}<r>",
+                    "<r><red>error<r>: bunx failed to install <b>{}<r>: <b>{}<r>",
                     bun_core::fmt::for_terminal(BStr::new(&install_param)),
                     err.name(),
                 );
@@ -1424,7 +1424,7 @@ impl BunxCommand {
             SpawnStatus::Signaled(sig) => raise(*sig),
             SpawnStatus::Err(err) => {
                 bun_core::pretty_errorln!(
-                    "<r><red>error<r>: bunx failed to install <b>{}<r> due to error:\n{}",
+                    "<r><red>error<r>: bunx failed to install <b>{}<r>:\n{}",
                     bun_core::fmt::for_terminal(BStr::new(&install_param)),
                     err,
                 );

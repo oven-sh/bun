@@ -42,7 +42,7 @@ async function instructionsOfWalk(size: number) {
 
 // A debug or ASAN build works every shared answer out again at every site. Only on Linux does a build count the instructions of a stage.
 describe.skipIf(isDebug || isASAN || !isLinux)("compile/aot/sites and callees", () => {
-  test.skipIf(!!without("a counter of instructions"))(
+  test.skipIf(!!without("instruction counter"))(
     "n sites with n callees cost n + n",
     async () => {
       const [empty, ...costs] = await Promise.all(sizes.map(instructionsOfWalk));

@@ -52,13 +52,13 @@ const MAX_OCTAL_DIGITS: usize = (i64::BITS / 3) as usize;
 const CHECKSUM_DIGITS: Range<usize> = CHECKSUM.start..CHECKSUM.start + 6;
 static ZEROS: [u8; 1024] = [0; 1024];
 
-pub struct Writer<O: Output> {
-    out: O,
+pub struct Writer<O: Output + ?Sized> {
     names: Names,
     written: u64,
     /// Of the current entry: the data still owed, and the zeros behind it.
     remaining: u64,
     padding: u64,
+    out: O,
 }
 
 impl<O: Output> Writer<O> {
@@ -72,6 +72,34 @@ impl<O: Output> Writer<O> {
         }
     }
 
+    fn any(&mut self) -> &mut Writer<dyn Output + '_> {
+        self
+    }
+
+    /// Starts an entry, after finishing the one before it.
+    pub fn header(&mut self, file: &File<'_>) -> Result<()> {
+        self.any().put_header(file)
+    }
+
+    /// How much has gone to the output.
+    pub fn written(&self) -> u64 {
+        self.written
+    }
+
+    /// Returns how much was taken. What goes past the size in the header is dropped.
+    pub fn data(&mut self, bytes: &[u8]) -> Result<usize> {
+        self.any().put_data(bytes)
+    }
+
+    /// `pad_to_record` fills the last 10 KiB record up, the way tar writes to a tape.
+    pub fn finish(mut self, pad_to_record: bool) -> Result<O> {
+        self.any().put_end(pad_to_record)?;
+        Ok(self.out)
+    }
+}
+
+/// Compiled once for all outputs.
+impl Writer<dyn Output + '_> {
     fn put(&mut self, bytes: &[u8]) -> Result<()> {
         self.written = self.written.saturating_add(bytes.len() as u64);
         self.out.write(bytes)
@@ -99,8 +127,7 @@ impl<O: Output> Writer<O> {
         self.put_zeros(padding_for(pax.len() as u64))
     }
 
-    /// Starts an entry, after finishing the one before it.
-    pub fn header(&mut self, file: &File<'_>) -> Result<()> {
+    fn put_header(&mut self, file: &File<'_>) -> Result<()> {
         self.finish_entry()?;
 
         let given = slice_to_nul(file.path);
@@ -212,8 +239,7 @@ impl<O: Output> Writer<O> {
         Ok(())
     }
 
-    /// Returns how much was taken. What goes past the size in the header is dropped.
-    pub fn data(&mut self, bytes: &[u8]) -> Result<usize> {
+    fn put_data(&mut self, bytes: &[u8]) -> Result<usize> {
         let take = usize::try_from(self.remaining)
             .unwrap_or(usize::MAX)
             .min(bytes.len());
@@ -232,8 +258,7 @@ impl<O: Output> Writer<O> {
         self.put_zeros(zeros)
     }
 
-    /// `pad_to_record` fills the last 10 KiB record up, the way tar writes to a tape.
-    pub fn finish(mut self, pad_to_record: bool) -> Result<O> {
+    fn put_end(&mut self, pad_to_record: bool) -> Result<()> {
         self.finish_entry()?;
         self.put_zeros(2 * BLOCK_SIZE as u64)?;
         if pad_to_record {
@@ -242,7 +267,7 @@ impl<O: Output> Writer<O> {
                 self.put_zeros(RECORD_SIZE.saturating_sub(over))?;
             }
         }
-        Ok(self.out)
+        Ok(())
     }
 }
 

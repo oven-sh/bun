@@ -421,13 +421,27 @@ pub(super) fn find_origin_and_package(
     file: ProgramFile,
 ) -> (ModuleOrigin, Option<Box<[u8]>>) {
     let origin = find_module_origin(view, file);
-    if origin != ModuleOrigin::Dependency {
+    if origin == ModuleOrigin::Runtime {
         return (origin, None);
     }
-    let path = view.files().module(file.file).file_name();
-    match packages.name_of_package_with(path) {
-        None if !is_loose_in_node_modules(path) => (ModuleOrigin::Program, None),
-        name => (origin, name),
+    let path_of = |file| view.files().module(file).file_name();
+    let path = path_of(file.file);
+    let name = packages.name_of_package_with(path);
+    let is_in_package = match origin {
+        ModuleOrigin::Dependency => name.is_some() || is_loose_in_node_modules(path),
+        // A relative path can lead into `node_modules` too.
+        _ => {
+            let (all, found) = (
+                view.files().entry_points(),
+                view.sources.found_entry_point_count(),
+            );
+            let written = all[..all.len().saturating_sub(found)].iter();
+            name.is_some() && packages.is_installed_apart_from(path, written.map(|&it| path_of(it)))
+        }
+    };
+    match is_in_package {
+        true => (ModuleOrigin::Dependency, name),
+        false => (ModuleOrigin::Program, None),
     }
 }
 

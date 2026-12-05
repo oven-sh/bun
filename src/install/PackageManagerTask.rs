@@ -146,7 +146,7 @@ impl Task {
 
     pub(crate) fn request_git_clone(&self) -> &GitCloneRequest {
         match &self.job {
-            Job::GitClone { request, .. } => request,
+            Job::GitClone { request } => request,
             _ => unreachable!("not a clone task"),
         }
     }
@@ -389,7 +389,6 @@ pub(crate) enum Job {
     },
     GitClone {
         request: GitCloneRequest,
-        repo: Fd,
     },
     /// `git log`: resolve a committish of a cloned repository to a commit SHA.
     GitCommit {
@@ -457,7 +456,6 @@ impl Subject {
 }
 
 pub(crate) struct GitCheckoutRequest {
-    pub(crate) repo_dir: Fd,
     pub(crate) subject: Subject,
     pub(crate) name: StringOrTinyString,
     pub(crate) url: StringOrTinyString,

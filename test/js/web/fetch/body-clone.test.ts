@@ -523,9 +523,7 @@ test("ReadableStream with mixed content (starting with ArrayBuffer) can be conve
   expect(text).toContain("Здравствуй, мир!");
 });
 
-// The tee behind Request/Response.clone() enqueues the same chunk object into both
-// branches (cloneForBranch2 = false, matching Node and browsers). The cloned branch
-// must not hold a copy of the chunk at all.
+// On purpose, and unlike the spec: a copy of each chunk costs the size of the body for each clone.
 test.each(["Request", "Response"])(
   "%s.clone(): the cloned branch receives the same chunk object, not a copy",
   async kind => {
@@ -552,6 +550,65 @@ test.each(["Request", "Response"])(
   },
 );
 
+describe("the bodies of a clone chain share each chunk", () => {
+  const chunk = new Uint8Array([1, 2, 3]);
+  const makeStream = () =>
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+  const readers: [string, (stream: ReadableStream) => Promise<Uint8Array>][] = [
+    ["reader.read()", async stream => (await stream.getReader().read()).value],
+    [
+      "for await",
+      async stream => {
+        for await (const chunk of stream) return chunk;
+        throw new Error("The stream had no chunk.");
+      },
+    ],
+    [
+      "pipeTo()",
+      async stream => {
+        const chunks: Uint8Array[] = [];
+        await stream.pipeTo(new WritableStream({ write: chunk => void chunks.push(chunk) }));
+        return chunks[0];
+      },
+    ],
+    ["reader.readMany()", async stream => (await (stream.getReader() as any).readMany()).value[0]],
+    ["Bun.readableStreamToArray()", async stream => (await Bun.readableStreamToArray(stream))[0]],
+    ["tee()", async stream => (await stream.tee()[1].getReader().read()).value],
+  ];
+  test.each(readers)("%s", async (_, readFirstChunk) => {
+    const original = new Request("https://example.com", { method: "POST", body: makeStream() });
+    const clone = original.clone();
+    const bodies = [original, clone, clone.clone(), new Request("https://example.com/other", original)];
+    const chunks = await Promise.all(bodies.map(({ body }) => readFirstChunk(body!)));
+    expect(chunks.map(it => it === chunk)).toEqual([true, true, true, true]);
+  });
+
+  test("a chunk that isn't bytes is passed through", async () => {
+    const chunks = ["text", { a: 1 }, () => {}];
+    const clone = new Response(
+      new ReadableStream({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(chunk);
+          controller.close();
+        },
+      }),
+    ).clone();
+    const values = await Bun.readableStreamToArray(clone.body!);
+    expect(values.length).toBe(3);
+    for (let i = 0; i < chunks.length; i++) expect(values[i]).toBe(chunks[i]);
+  });
+
+  test("like the branches of ReadableStream.prototype.tee()", async () => {
+    const [a, b] = makeStream().tee();
+    expect((await b.getReader().read()).value).toBe((await a.getReader().read()).value);
+  });
+});
+
 test("fetch().clone(): chunks buffered for the unread clone share the original branch's buffers", async () => {
   const total = 8 * 1024 * 1024;
   const chunk = new Uint8Array(64 * 1024).fill(42);
@@ -574,8 +631,6 @@ test("fetch().clone(): chunks buffered for the unread clone share the original b
   const response = await fetch(server.url);
   const clone = response.clone();
 
-  // Drain both branches in lockstep: the clone must receive the exact same chunk
-  // object the original branch does (no per-chunk copy).
   const r0 = response.body!.getReader();
   const r1 = clone.body!.getReader();
   let bytes = 0;
@@ -668,6 +723,14 @@ test("new Request(request) with a locked stream body throws a catchable TypeErro
     stderr: "",
     exitCode: 0,
   });
+});
+
+test("new Request(request) has a used body while a reader holds the body of a request made from a string", async () => {
+  const source = new Request("http://example.com/", { method: "POST", body: "body" });
+  source.body!.getReader();
+  const copy = new Request(source);
+  expect(copy.bodyUsed).toBe(true);
+  expect(await copy.text().catch(error => error)).toBeInstanceOf(TypeError);
 });
 
 // https://fetch.spec.whatwg.org/#dom-request-clone (step 1)
@@ -864,6 +927,35 @@ describe("clone() throws when the body is disturbed or locked", () => {
     const cloned = response.clone();
     expect(await Promise.all([response.text(), cloned.text()])).toEqual(["hello world", "hello world"]);
   });
+});
+
+// hono's app.mount() copies the request with `new Request(url, request)`, also after a middleware has read the body.
+test("a copy of a used Request has its method and headers and an empty body", async () => {
+  const used = new Request("http://example.com/sub/x", { method: "POST", body: "once", headers: { "x-a": "1" } });
+  await used.text();
+  for (const copy of [new Request("http://example.com/x", used), new Request(used)]) {
+    expect([copy.method, copy.headers.get("x-a"), copy.bodyUsed, await copy.text()]).toEqual(["POST", "1", false, ""]);
+  }
+  expect(new Request("http://example.com/x", used).url).toBe("http://example.com/x");
+
+  await using server = Bun.serve({
+    port: 0,
+    fetch: async req => new Response(`${req.method} ${JSON.stringify(await req.text())}`),
+  });
+  const sent = new Request(server.url as any, { method: "POST", body: "once" });
+  await sent.text();
+  expect(await (await server.fetch(sent)).text()).toBe('POST ""');
+});
+
+test("new Request(request, init) copies an empty body instead of sharing the stream", async () => {
+  const source = new Request("http://example.com/", { method: "POST", body: "" });
+  const copy = new Request(source, {});
+  expect(copy.body).not.toBe(source.body);
+  expect(await Promise.all([source.text(), copy.text()])).toEqual(["", ""]);
+
+  const response = new Response("");
+  const fromResponse = new Request("http://example.com/", response);
+  expect(await Promise.all([response.text(), fromResponse.text()])).toEqual(["", ""]);
 });
 
 // https://fetch.spec.whatwg.org/#concept-body-clone: clone() tees the body
@@ -1404,9 +1496,7 @@ test("Blob type from a consumed Response keeps the original content-type after c
 });
 
 describe("Response.clone() of a stream body shares chunk references between tee branches", () => {
-  // Node, Chrome, and Firefox enqueue the same chunk object into both tee branches when cloning
-  // a body (cloneForBranch2 = false). Deep-copying every chunk per branch turns an N-deep clone
-  // chain into O(N * body bytes) of retained memory.
+  // Deep-copying every chunk per branch turns an N-deep clone chain into O(N * body bytes) of retained memory.
   test("deep clone chain does not retain O(depth * bytes)", async () => {
     // A 4 MB streaming body cloned 50 deep previously retained ~50 separate copies of every
     // 64 KB chunk (~200 MB). With shared chunk references only one copy of the body bytes is

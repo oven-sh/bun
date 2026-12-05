@@ -39,25 +39,24 @@ test("a Latin-1 text leaves as UTF-8, whatever its length and wherever its chara
 test.skipIf(!isLinux || process.arch !== "x64" || isDebug || isASAN)(
   "a text with accents leaves about as fast as one without",
   async () => {
+    // Short samples: on a busy machine, one that is longer than a time slice is interrupted every time.
     const program = `
-      const fastestOf = (send, text) => {
-        let fastest = Infinity;
-        for (let run = 0; run < 15; run++) {
-          // Frees the pages of the run before.
-          require("bun:jsc").edenGC();
-          const began = performance.now();
-          send(text);
-          fastest = Math.min(fastest, performance.now() - began);
+      const plain = "voila un cafe tres serre, ".repeat(10000);
+      const accented = "voil@ un caf@ tr@s serr@, ".replaceAll("@", String.fromCharCode(0xe9)).repeat(10000);
+      const encoder = new TextEncoder();
+      const times = [text => Response.json(text), text => encoder.encode(text)].map(send => {
+        const fastest = { accented: Infinity, plain: Infinity };
+        for (let run = 0; run < 200; run++) {
+          // Frees pages for the next runs.
+          if (run % 50 === 0) Bun.gc(true);
+          for (const [name, text] of Object.entries({ accented, plain })) {
+            const began = performance.now();
+            send(text);
+            fastest[name] = Math.min(fastest[name], performance.now() - began);
+          }
         }
         return fastest;
-      };
-      const plain = "voila un cafe tres serre, ".repeat(300000);
-      const accented = "voil@ un caf@ tr@s serr@, ".replaceAll("@", String.fromCharCode(0xe9)).repeat(300000);
-      const encoder = new TextEncoder();
-      const times = [text => Response.json(text), text => encoder.encode(text)].map(send => ({
-        accented: fastestOf(send, accented),
-        plain: fastestOf(send, plain),
-      }));
+      });
       console.log(JSON.stringify(times));
     `;
     // Pages that are given back to the system between two runs take several times as long as the encoding.

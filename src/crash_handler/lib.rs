@@ -112,7 +112,9 @@ pub mod debug {
     #[cfg(not(windows))]
     use bun_collections::HashMap;
     #[cfg(not(windows))]
-    use core::ffi::c_void;
+    use bun_core::CStrRef;
+    #[cfg(not(windows))]
+    use core::ffi::{c_int, c_void};
 
     pub use bun_core::debug::{SourceLocation, SymbolInfo};
 
@@ -129,6 +131,24 @@ pub mod debug {
     pub struct Module {
         base_address: usize,
         name: Box<[u8]>,
+    }
+
+    #[cfg(not(windows))]
+    #[repr(C)]
+    #[derive(Default)]
+    struct DlInfo<'a> {
+        dli_fname: Option<CStrRef<'a>>,
+        dli_fbase: *mut c_void,
+        dli_sname: Option<CStrRef<'a>>,
+        dli_saddr: *mut c_void,
+    }
+    #[cfg(not(windows))]
+    bun_core::assert_ffi_layout!(DlInfo<'static> = libc::Dl_info; dli_fname, dli_fbase, dli_sname, dli_saddr);
+
+    #[cfg(not(windows))]
+    unsafe extern "C" {
+        /// SAFETY: the object that holds `address` stays loaded for `'a`.
+        fn dladdr<'a>(address: *const c_void, info: &mut DlInfo<'a>) -> c_int;
     }
 
     impl SelfInfo {
@@ -224,22 +244,17 @@ pub mod debug {
         #[cfg(target_vendor = "apple")]
         fn lookup_module_dyld(&mut self, address: usize) -> Result<&mut Module, Error> {
             // `dladdr` gives the `{base_address, fname}` pair on Darwin without a MachO walk.
-            let mut info: libc::Dl_info = bun_core::ffi::zeroed();
-            // SAFETY: dladdr only reads; out-param is a valid Dl_info.
-            let rc = unsafe { libc::dladdr(address as *const c_void, &raw mut info) };
+            let mut info = DlInfo::default();
+            // SAFETY: the names are copied before this returns. Nothing stops another thread's dlclose meanwhile.
+            let rc = unsafe { dladdr(address as *const c_void, &mut info) };
             if rc == 0 {
                 return Err(crate::Error::MissingDebugInfo);
             }
             let base_address = info.dli_fbase as usize;
             if !self.address_map.contains_key(&base_address) {
-                let name = if info.dli_fname.is_null() {
-                    Box::default()
-                } else {
-                    // SAFETY: dli_fname is a valid NUL-terminated C string when non-null.
-                    unsafe { bun_core::ffi::cstr(info.dli_fname) }
-                        .to_bytes()
-                        .to_vec()
-                        .into_boxed_slice()
+                let name = match info.dli_fname {
+                    None => Box::default(),
+                    Some(name) => name.to_cstr().to_bytes().to_vec().into_boxed_slice(),
                 };
                 self.address_map
                     .insert(base_address, Box::new(Module { base_address, name }));
@@ -270,10 +285,10 @@ pub mod debug {
         #[cfg(not(windows))]
         pub fn get_symbol_at_address(&mut self, address: usize) -> Result<SymbolInfo, Error> {
             let _ = self.base_address;
-            let mut info: libc::Dl_info = bun_core::ffi::zeroed();
-            // SAFETY: dladdr only reads; out-param is a valid Dl_info.
-            let rc = unsafe { libc::dladdr(address as *const c_void, &raw mut info) };
-            if rc == 0 || info.dli_sname.is_null() {
+            let mut info = DlInfo::default();
+            // SAFETY: the names are copied before this returns. Nothing stops another thread's dlclose meanwhile.
+            let rc = unsafe { dladdr(address as *const c_void, &mut info) };
+            let Some(name) = info.dli_sname.filter(|_| rc != 0) else {
                 // Return a default-initialized `Symbol` (name "???") here
                 // rather than erroring, so the caller still prints the address line.
                 return Ok(SymbolInfo {
@@ -281,20 +296,12 @@ pub mod debug {
                     compile_unit_name: bun_paths::basename(&self.name).to_vec().into_boxed_slice(),
                     source_location: None,
                 });
-            }
-            // SAFETY: dli_sname is a valid NUL-terminated C string when non-null.
-            let name = unsafe { bun_core::ffi::cstr(info.dli_sname) }
-                .to_bytes()
-                .to_vec()
-                .into_boxed_slice();
-            let compile_unit_name = if info.dli_fname.is_null() {
-                bun_paths::basename(&self.name).to_vec().into_boxed_slice()
-            } else {
-                // SAFETY: dli_fname is a valid NUL-terminated C string when non-null.
-                bun_paths::basename(unsafe { bun_core::ffi::cstr(info.dli_fname) }.to_bytes())
-                    .to_vec()
-                    .into_boxed_slice()
             };
+            let name = name.to_cstr().to_bytes().to_vec().into_boxed_slice();
+            let file = info
+                .dli_fname
+                .map_or(&*self.name, |file| file.to_cstr().to_bytes());
+            let compile_unit_name = bun_paths::basename(file).to_vec().into_boxed_slice();
             Ok(SymbolInfo {
                 name,
                 compile_unit_name,
@@ -313,14 +320,10 @@ pub mod debug {
 
     #[cfg(target_vendor = "apple")]
     fn lookup_module_name_dyld(address: usize) -> Option<Box<[u8]>> {
-        let mut info: libc::Dl_info = bun_core::ffi::zeroed();
-        // SAFETY: dladdr only reads; out-param is a valid Dl_info.
-        let rc = unsafe { libc::dladdr(address as *const c_void, &raw mut info) };
-        if rc == 0 || info.dli_fname.is_null() {
-            return None;
-        }
-        // SAFETY: dli_fname is a valid NUL-terminated C string when non-null.
-        let name = unsafe { bun_core::ffi::cstr(info.dli_fname) }.to_bytes();
+        let mut info = DlInfo::default();
+        // SAFETY: the names are copied before this returns. Nothing stops another thread's dlclose meanwhile.
+        let rc = unsafe { dladdr(address as *const c_void, &mut info) };
+        let name = info.dli_fname.filter(|_| rc != 0)?.to_cstr().to_bytes();
         Some(bun_paths::basename(name).to_vec().into_boxed_slice())
     }
 
@@ -403,7 +406,7 @@ impl Write for StderrWriter {
             // Not the C runtime, whose lock of the descriptor this thread may hold.
             let handle = kernel32::GetStdHandle(STD_ERROR_HANDLE);
             if handle != INVALID_HANDLE_VALUE && !bytes.is_empty() {
-                let _ = bun_sys::write(bun_sys::Fd::from_system(handle), bytes);
+                bun_sys::windows::write_after_crash(bun_sys::Fd::from_system(handle), bytes);
             }
         }
         #[cfg(not(windows))]
@@ -433,6 +436,8 @@ mod draft {
 
     use bun_base64::VLQ;
     use bun_collections::BoundedArray;
+    #[cfg(unix)]
+    use bun_core::signal::{DefaultAction, sigaction, sigemptyset};
     use bun_core::strings;
     use bun_core::{Environment, Global, Output, env_var, fmt as bun_fmt};
 
@@ -463,18 +468,9 @@ mod draft {
             bun_sys::windows::kernel32::ExitProcess(3)
         }
         #[cfg(not(windows))]
-        // SAFETY: libc::abort has no preconditions; never returns.
-        unsafe {
-            libc::abort()
-        }
+        std::process::abort()
     }
 
-    #[cfg(not(windows))]
-    unsafe extern "C" {
-        // safe: by-value `c_int` only; no memory-safety preconditions.
-        safe fn _exit(code: c_int) -> !;
-        safe fn raise(sig: c_int) -> c_int;
-    }
     use super::cpu_features::CPUFeatures;
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     use super::debug::{Color, SelfInfo, SourceLocation, TtyConfig};
@@ -786,7 +782,7 @@ mod draft {
         #[cfg(windows)]
         bun_sys::windows::kernel32::ExitProcess(1);
         #[cfg(not(windows))]
-        _exit(1)
+        Global::_exit(1)
     }
 
     /// This function is invoked when a crash happens. A crash is classified in `CrashReason`.
@@ -893,7 +889,7 @@ mod draft {
                                 .unwrap_or(b"<unknown>");
                             if write!(
                                 writer,
-                                bun_core::pretty_fmt!("Bun encountered a crash when running a NAPI module that tried to call\nthe <red>{s}<r> libuv function.\n\nBun is actively working on supporting all libuv functions for POSIX\nsystems, please see this issue to track our progress:\n\n<cyan>https://github.com/oven-sh/bun/issues/18546<r>\n\n", true),
+                                bun_core::pretty_fmt!("Bun encountered a crash when running a NAPI module that tried to call\nthe <red>{s}<r> libuv function.\n\nBun is actively working on supporting all libuv functions, please see\nthis issue to track our progress:\n\n<cyan>https://github.com/oven-sh/bun/issues/18546<r>\n\n", true),
                                 bstr::BStr::new(name)
                             )
                             .is_err()
@@ -1107,7 +1103,7 @@ mod draft {
                                     .unwrap_or(b"<unknown>");
                                 if write!(
                                     writer,
-                                    bun_core::pretty_fmt!("Bun encountered a crash when running a NAPI module that tried to call\nthe <red>{s}<r> libuv function.\n\nBun is actively working on supporting all libuv functions for POSIX\nsystems, please see this issue to track our progress:\n\n<cyan>https://github.com/oven-sh/bun/issues/18546<r>\n\n", true),
+                                    bun_core::pretty_fmt!("Bun encountered a crash when running a NAPI module that tried to call\nthe <red>{s}<r> libuv function.\n\nBun is actively working on supporting all libuv functions, please see\nthis issue to track our progress:\n\n<cyan>https://github.com/oven-sh/bun/issues/18546<r>\n\n", true),
                                     bstr::BStr::new(name)
                                 )
                                 .is_err()
@@ -1270,18 +1266,9 @@ mod draft {
     pub fn handle_root_error(err: impl bun_core::output::ErrName) -> ! {
         use bun_core::{err_generic, pretty_error};
 
-        /// bun_sys::posix has no rlimit yet —
-        /// thin libc wrapper (POD out-param, never fails on supported targets).
         #[cfg(unix)]
-        fn getrlimit_nofile() -> Option<libc::rlimit> {
-            // SAFETY: zeroed rlimit is valid POD; getrlimit only writes to it.
-            let mut lim: libc::rlimit = bun_core::ffi::zeroed();
-            // SAFETY: &mut lim is a valid out-pointer.
-            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut lim) } == 0 {
-                Some(lim)
-            } else {
-                None
-            }
+        fn getrlimit_nofile() -> Option<bun_sys::posix::Rlimit> {
+            bun_sys::posix::getrlimit(bun_sys::posix::RlimitResource::NOFILE).ok()
         }
 
         let name: &[u8] = err.name();
@@ -1296,13 +1283,12 @@ mod draft {
         } else if name == b"SyntaxError" {
             Output::err("SyntaxError", "An error occurred while parsing code", ());
         } else if name == b"CurrentWorkingDirectoryUnlinked" {
-            err_generic!(
-                "The current working directory was deleted, so that command didn't work. Please cd into a different directory and try again.",
-            );
+            err_generic!("The current working directory was deleted, so that command didn't work");
+            bun_core::note!("cd into another directory and try again");
         } else if name == b"SystemFdQuotaExceeded" {
             #[cfg(unix)]
             {
-                let limit = getrlimit_nofile().map(|l| l.rlim_cur);
+                let limit = getrlimit_nofile().map(|l| l.cur);
                 #[cfg(target_os = "macos")]
                 {
                     pretty_error!(
@@ -1345,7 +1331,7 @@ mod draft {
         } else if name == b"ProcessFdQuotaExceeded" {
             #[cfg(unix)]
             {
-                let limit = getrlimit_nofile().map(|l| l.rlim_cur);
+                let limit = getrlimit_nofile().map(|l| l.cur);
                 #[cfg(target_os = "macos")]
                 {
                     pretty_error!(
@@ -1389,13 +1375,12 @@ mod draft {
             // The file descriptor problem may show up as other errors
             #[cfg(unix)]
             {
-                // SAFETY: zeroed rlimit is valid POD (integers).
                 let limit = getrlimit_nofile().unwrap_or(bun_core::ffi::zeroed());
 
-                if limit.rlim_cur > 0 && limit.rlim_cur < (8192 * 2) {
+                if limit.cur > 0 && limit.cur < (8192 * 2) {
                     pretty_error!(
                         "\n<r><red>error<r>: An unknown error occurred, possibly due to low max file descriptors <d>(<red>Unexpected<r><d>)<r>\n\n<d>Current limit: {}<r>\n\nTo fix this, try running:\n\n  <cyan>ulimit -n 2147483646<r>\n",
-                        limit.rlim_cur,
+                        limit.cur,
                     );
 
                     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1434,9 +1419,10 @@ mod draft {
         } else if matches!(name, b"ENOENT" | b"FileNotFound") {
             Output::err(
                 "ENOENT",
-                "Bun could not find a file, and the code that produces this error is missing a better error.",
+                "a file or folder that Bun needed does not exist, and this part of Bun does not say which one",
                 (),
             );
+            bun_core::note!("Report this at https://github.com/oven-sh/bun/issues");
         } else if name == b"MissingPackageJSON" {
             err_generic!("Bun could not find a package.json file to install from");
             bun_core::note!("Run \"bun init\" to initialize a project");
@@ -1744,14 +1730,10 @@ mod draft {
         if Environment::ENABLE_ASAN {
             return;
         }
-        // SAFETY: zeroed sigaction is valid POD; we overwrite the fields we need.
         let mut act: libc::sigaction = bun_core::ffi::zeroed();
         act.sa_sigaction = handle_segfault_posix as *const () as usize;
         act.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART | libc::SA_RESETHAND;
-        // SAFETY: sa_mask is a valid out-pointer.
-        unsafe {
-            libc::sigemptyset(&raw mut act.sa_mask);
-        }
+        sigemptyset(&mut act.sa_mask);
         let _ = update_posix_segfault_handler(Some(&mut act));
     }
 
@@ -1768,17 +1750,13 @@ mod draft {
 
     #[cfg(unix)]
     fn repeated_crash_action() -> libc::sigaction {
-        // SAFETY: zeroed sigaction is valid POD; we overwrite the fields we need.
         let mut act: libc::sigaction = bun_core::ffi::zeroed();
         act.sa_sigaction = handle_segfault_posix as *const () as usize;
         act.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
         if DID_REGISTER_SIGALTSTACK.load(Ordering::Relaxed) {
             act.sa_flags |= libc::SA_ONSTACK;
         }
-        // SAFETY: sa_mask is a valid out-pointer.
-        unsafe {
-            libc::sigemptyset(&raw mut act.sa_mask);
-        }
+        sigemptyset(&mut act.sa_mask);
         act
     }
 
@@ -1836,17 +1814,11 @@ mod draft {
             WINDOWS_EXE_IMAGE_BASE.store(range.start, Ordering::Relaxed);
             WINDOWS_EXE_IMAGE_END.store(range.end, Ordering::Relaxed);
 
-            // SAFETY: AddVectoredExceptionHandler is a valid Win32 call
+            // SAFETY: the handlers resume only the exception that names a thread.
             unsafe {
-                // SAFETY: ABI-identical `extern "system" fn(*mut _) -> i32` —
-                // `&EXCEPTION_POINTERS` vs the type-erased `*mut c_void` in
-                // the kernel32 binding, `c_long` == `i32` on Win64.
                 let handle = bun_sys::windows::kernel32::AddVectoredExceptionHandler(
                     0,
-                    bun_ptr::cast_fn_ptr::<
-                        extern "system" fn(&bun_sys::windows::EXCEPTION_POINTERS<'_>) -> c_long,
-                        unsafe extern "system" fn(*mut core::ffi::c_void) -> i32,
-                    >(handle_segfault_windows),
+                    handle_segfault_windows,
                 );
                 // Publish to T0 storage (single source of truth — see note above
                 // `reset_on_posix`). `HANDLE` is `*mut c_void`; cast is identity.
@@ -1860,10 +1832,7 @@ mod draft {
                 // (ZigGlobalObject.cpp -> setJITExceptionHandlerWin) catches
                 // the under-JIT case before this.
                 bun_sys::windows::kernel32::SetUnhandledExceptionFilter(Some(
-                    bun_ptr::cast_fn_ptr::<
-                        extern "system" fn(&bun_sys::windows::EXCEPTION_POINTERS<'_>) -> c_long,
-                        unsafe extern "system" fn(*mut core::ffi::c_void) -> i32,
-                    >(handle_unhandled_exception_windows),
+                    handle_unhandled_exception_windows,
                 ));
             }
         }
@@ -1893,8 +1862,7 @@ mod draft {
             }
             REPORTS_ABORTS.store(true, Ordering::Relaxed);
             bun_sys::windows::set_abort_handler(Some(handle_abort_windows));
-            // SAFETY: the reporter has the signature that the engine calls and is never unloaded.
-            unsafe { WTFSetAbortReporter(Some(report_abort_windows)) };
+            WTFSetAbortReporter(Some(report_abort_windows));
         }
     }
 
@@ -2124,25 +2092,19 @@ mod draft {
             }
             // SAFETY: no memory-safety preconditions; clears the top-level
             // filter back to the OS default.
-            unsafe {
-                bun_sys::windows::kernel32::SetUnhandledExceptionFilter(None);
-                if REPORTS_ABORTS.swap(false, Ordering::Relaxed) {
-                    bun_sys::windows::set_abort_handler(None);
-                    WTFSetAbortReporter(None);
-                }
+            unsafe { bun_sys::windows::kernel32::SetUnhandledExceptionFilter(None) };
+            if REPORTS_ABORTS.swap(false, Ordering::Relaxed) {
+                bun_sys::windows::set_abort_handler(None);
+                WTFSetAbortReporter(None);
             }
             return;
         }
 
         #[cfg(unix)]
         {
-            // SAFETY: zeroed sigaction is valid POD; handler = SIG_DFL (= 0), flags = 0.
             let mut act: libc::sigaction = bun_core::ffi::zeroed();
             act.sa_sigaction = libc::SIG_DFL;
-            // SAFETY: sa_mask is a valid out-pointer.
-            unsafe {
-                libc::sigemptyset(&raw mut act.sa_mask);
-            }
+            sigemptyset(&mut act.sa_mask);
             // To avoid a double-panic, do nothing if an error happens here.
             let _ = update_posix_segfault_handler(Some(&mut act));
         }
@@ -2292,7 +2254,7 @@ mod draft {
 
     #[cfg(windows)]
     unsafe extern "C" {
-        fn WTFSetAbortReporter(reporter: Option<extern "C" fn()>);
+        safe fn WTFSetAbortReporter(reporter: Option<extern "C" fn()>);
     }
 
     /// An assertion of the engine that fails calls this in front of `abort()`: between the C runtime's reset and the
@@ -2543,9 +2505,7 @@ mod draft {
         #[cfg(target_arch = "x86_64")]
         {
             if is_ancient_cpu {
-                writer.write_all(
-                    b"CPU lacks AVX support. Please consider upgrading to a newer CPU.\n",
-                )?;
+                writer.write_all(b"CPU lacks AVX support. Consider upgrading to a newer CPU.\n")?;
             }
         }
         Ok(())
@@ -3060,7 +3020,7 @@ mod draft {
                     unsafe {
                         libc::execve(argv[0], argv.as_ptr(), bun_core::c_environ());
                     }
-                    _exit(0);
+                    Global::_exit(0);
                 }
                 // success and failure cases: ignore the result
                 _ => {}
@@ -3078,14 +3038,7 @@ mod draft {
             let sig = reason.terminal_signal();
 
             // Install default handler so that the raise below will terminate.
-            // bun_sys::posix has no Sigaction yet — use libc directly (async-signal-safe).
-            // SAFETY: all-zero is a valid sigaction (handler = SIG_DFL = 0, flags = 0).
-            let mut sigact: libc::sigaction = bun_core::ffi::zeroed();
-            sigact.sa_sigaction = libc::SIG_DFL;
-            // SAFETY: sa_mask is a valid out-pointer into a zeroed struct.
-            unsafe {
-                libc::sigemptyset(&raw mut sigact.sa_mask);
-            }
+            let sigact = DefaultAction::default();
             for s in [
                 libc::SIGSEGV,
                 libc::SIGILL,
@@ -3100,26 +3053,17 @@ mod draft {
                 // `signal-exit` package does).
                 libc::SIGTRAP,
             ] {
-                // SAFETY: &sigact is a valid sigaction; null oldact is permitted.
-                unsafe {
-                    libc::sigaction(s, &raw const sigact, core::ptr::null_mut());
-                }
+                sigaction(s, Some(&sigact), None);
             }
 
             // We may be running inside the signal handler for `sig`, in which
             // case the kernel added it to this thread's mask and a re-raise
             // would sit pending forever. Unblock it so the raise below is
-            // delivered. pthread_sigmask is async-signal-safe.
-            // SAFETY: zeroed sigset is valid; sigemptyset/sigaddset initialize it.
-            unsafe {
-                let mut set: libc::sigset_t = bun_core::ffi::zeroed();
-                libc::sigemptyset(&raw mut set);
-                libc::sigaddset(&raw mut set, sig);
-                libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, core::ptr::null_mut());
-            }
+            // delivered.
+            bun_core::signal::unblock(sig);
 
             // With SIG_DFL installed and the signal unblocked this terminates the process.
-            raise(sig);
+            bun_core::signal::raise(sig);
             // If we somehow get here, fall through to a guaranteed-fatal trap.
             core::intrinsics::abort_immediate();
         }
@@ -3324,20 +3268,9 @@ mod draft {
     pub fn suppress_core_dumps_if_necessary() {
         #[cfg(unix)]
         {
-            // bun_sys::posix has no rlimit
-            // surface yet — go straight to libc (already a dep, async-signal-safe).
-            // SAFETY: all-zero rlimit is valid POD; getrlimit/setrlimit only read/write the struct.
-            let mut existing_limit: libc::rlimit = bun_core::ffi::zeroed();
-            // SAFETY: &mut existing_limit is a valid out-pointer.
-            if unsafe { libc::getrlimit(libc::RLIMIT_CORE, &raw mut existing_limit) } != 0 {
-                return;
-            }
-            if existing_limit.rlim_cur > 0 || existing_limit.rlim_cur == libc::RLIM_INFINITY {
-                existing_limit.rlim_cur = 0;
-                // SAFETY: &existing_limit is a valid in-pointer.
-                unsafe {
-                    libc::setrlimit(libc::RLIMIT_CORE, &raw const existing_limit);
-                }
+            use bun_sys::posix::{Rlimit, RlimitResource::CORE, getrlimit, setrlimit};
+            if let Ok(limit @ Rlimit { cur: 1.., .. }) = getrlimit(CORE) {
+                let _ = setrlimit(CORE, Rlimit { cur: 0, ..limit });
             }
         }
     }
@@ -3728,15 +3661,6 @@ mod draft {
         INSIDE_NATIVE_PLUGIN.with(|c| c.set(if name.is_null() { None } else { Some(name) }));
     }
 
-    /// # Safety
-    /// `name` must be a valid NUL-terminated C string.
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn CrashHandler__unsupportedUVFunction(name: *const c_char) -> ! {
-        // SAFETY: per the caller contract above, `name` is a valid NUL-terminated C string (non-null).
-        // This function never returns, so the string outlives every read on this thread.
-        unsupported_uv_function(unsafe { bun_core::ffi::cstr(name) }.to_bytes())
-    }
-
     pub fn unsupported_uv_function(name_bytes: &'static [u8]) -> ! {
         bun_analytics::features::unsupported_uv_function.fetch_add(1, Ordering::Relaxed);
         UNSUPPORTED_UV_FUNCTION.with(|c| c.set(Some(name_bytes)));
@@ -3780,9 +3704,4 @@ mod draft {
     /// On the thread that called `CrashHandler__beginDlOpenAction`.
     #[unsafe(no_mangle)]
     extern "C" fn CrashHandler__endDlOpenAction(_: Box<ActionGuard<'static>>) {}
-
-    pub fn fix_dead_code_elimination() {
-        bun_core::keep_symbols!(CrashHandler__unsupportedUVFunction);
-    }
-    // Rust links #[no_mangle] symbols unconditionally.
 } // end mod draft

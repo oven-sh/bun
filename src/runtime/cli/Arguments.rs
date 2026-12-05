@@ -380,6 +380,9 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
     parse_param!("--trace-exit"),
     parse_param!("--expose-internals"),
     parse_param!("--stack-trace-limit <STR>"),
+    // node:net reads these two from `process.execArgv`.
+    parse_param!("--network-family-autoselection-attempt-timeout <STR>"),
+    parse_param!("--tls-keylog <STR>"),
     // For bun's own use and tests: no help text.
     parse_param!("--debug-aot"),
     parse_param!("--aot-huge-heap"),
@@ -557,6 +560,11 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
         (Long(b"tls-min-v1.3"), Nothing),
         (Long(b"tls-max-v1.2"), Nothing),
         (Long(b"tls-max-v1.3"), Nothing),
+        (
+            Long(b"network-family-autoselection-attempt-timeout"),
+            Nothing,
+        ),
+        (Long(b"tls-keylog"), Nothing),
         (
             Long(b"redis-preconnect"),
             RuntimeRequirement::Feature(Feature::Valkey),
@@ -845,6 +853,9 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--dts                            Write declaration files (.d.ts), and each output file with its types kept (.aot.ts), to --outdir. Implies --check"
         ),
         parse_param!(
+            "--library                        Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: \"dist\")"
+        ),
+        parse_param!(
             "--emit-dce-annotations           Re-emit DCE annotations in bundles. Enabled by default unless --minify-whitespace is passed."
         ),
         parse_param!(
@@ -895,9 +906,6 @@ const BUILD_PARAMS: &[ParamType] =
     concat_params!(BUILD_ONLY_PARAMS, TRANSPILER_PARAMS_, BASE_PARAMS_);
 
 pub(crate) const COMPILE_ONLY_PARAMS: &[ParamType] = &[
-    parse_param!(
-        "--library                        Build a package to publish instead of an executable: JavaScript, .d.ts files and a package.json, in --outdir (default: \"dist\")"
-    ),
     parse_param!(
         "--no-aot                         Bundle the JavaScript into the executable instead of compiling it to machine code, like bun build --compile"
     ),
@@ -1120,16 +1128,6 @@ fn replace_pid_placeholder(name: &'static [u8]) -> &'static [u8] {
     out.leak()
 }
 
-use crate::generated_bindgen::node_tls_binding::CAStore;
-
-pub(crate) fn get_ca_store() -> CAStore {
-    match Global::ca_store() {
-        Global::CAStore::Bundled => CAStore::Bundled,
-        Global::CAStore::System => CAStore::System,
-        Global::CAStore::OpenSSL => CAStore::Openssl,
-    }
-}
-
 // ─── bunfig loading ──────────────────────────────────────────────────────────
 // their private helpers moved to `bun_bunfig::arguments` so `bun_install` can
 // call them without a tier-6 dependency. Re-export here so existing
@@ -1314,7 +1312,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                     Ok(v) => Some(v),
                     Err(_) => {
                         bun_core::pretty_errorln!(
-                            "<r><red>error<r>: Invalid elide-lines: \"{}\"",
+                            "<r><red>error<r>: Invalid --elide-lines: \"{}\". Must be a non-negative integer",
                             BStr::new(elide_lines)
                         );
                         Global::exit(1);
@@ -1341,7 +1339,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             && let Some(filter) = typed.iter().skip(1).find(|it| !reads_as_path_of_tests(it))
         {
             bun_core::pretty_errorln!(
-                "<r><red>error<r>: <b>{}<r> is a filter, and --files-from takes none beside it. For the file or folder of that name write <b>./{}<r>",
+                "<r><red>error<r>: <b>{}<r> is a filter, and --files-from can't be combined with filters. To pass the file or folder of that name, write <b>./{}<r>",
                 BStr::new(filter),
                 BStr::new(filter)
             );
@@ -1685,6 +1683,10 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
 
         if let Some(order) = args.option(b"--dns-result-order") {
             ctx.runtime_options.dns_result_order = order.into();
+            // `run_command` rejects an invalid value.
+            if let Some(order) = bun_dns::Order::from_string(order) {
+                bun_dns::Order::set_for_connect(order);
+            }
         }
 
         let has_cron_title = args.option(b"--cron-title");
@@ -1924,7 +1926,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     ctx.bundler_options.ignore_dce_annotations = args.flag(b"--ignore-dce-annotations");
 
     if is_build {
-        parse_build_command_options(cmd, &args, &mut opts, ctx, &mut diag);
+        parse_build_command_options(cmd, &args, &unknown_long_flags, &mut opts, ctx, &mut diag);
     }
 
     if opts.entry_points.is_empty() {
@@ -1979,7 +1981,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                     Ok(v) => Some(v),
                     Err(_) => {
                         bun_core::pretty_errorln!(
-                            "<r><red>error<r>: Invalid elide-lines: \"{}\"",
+                            "<r><red>error<r>: Invalid --elide-lines: \"{}\". Must be a non-negative integer",
                             BStr::new(elide_lines)
                         );
                         Global::exit(1);
@@ -2043,6 +2045,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         if cmd == CommandTag::BuildCommand
             && opts.entry_points.is_empty()
             && !ctx.bundler_options.bake
+            && !ctx.bundler_options.library
         {
             bun_core::prettyln!(
                 "<r><b>bun build <r><d>v{}<r>",
@@ -2138,7 +2141,7 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
                 Ok(v) => v,
                 Err(_) => {
                     bun_core::pretty_errorln!(
-                        "<r><red>error<r>: Invalid timeout: \"{}\"",
+                        "<r><red>error<r>: Invalid --timeout: \"{}\". Must be a non-negative integer (milliseconds)",
                         BStr::new(timeout_ms)
                     );
                     Output::flush();
@@ -2155,7 +2158,7 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
                 Ok(v) => v,
                 Err(_) => {
                     bun_core::pretty_errorln!(
-                        "<r><red>error<r>: Invalid max-concurrency: \"{}\"",
+                        "<r><red>error<r>: Invalid --max-concurrency: \"{}\". Must be a non-negative integer",
                         BStr::new(max_concurrency)
                     );
                     Global::exit(1);
@@ -2476,7 +2479,7 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
             Ok(v) => Some(v),
             Err(_) => {
                 bun_core::pretty_errorln!(
-                    "<red>error<r>: Invalid seed value: {}",
+                    "<red>error<r>: Invalid --seed: {}. Must be a non-negative integer",
                     BStr::new(seed_str)
                 );
                 Global::exit(1);
@@ -2494,23 +2497,47 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
 fn parse_build_command_options(
     cmd: CommandTag,
     args: &clap::Args<clap::Help>,
+    unknown_long_flags: &[clap::UnknownLongFlag<'_>],
     opts: &mut api::TransformOptions,
     ctx: Context<'_>,
     diag: &mut clap::Diagnostic,
 ) {
     bun_removable_features::removable_definition!(BuildCommand, parse_build_command_options);
-    let library = cmd == CommandTag::CompileCommand && args.flag(b"--library");
-    let compiles = args.flag(b"--compile") || (cmd == CommandTag::CompileCommand && !library);
+    let library = args.flag(b"--library");
+    let compiles = args.flag(b"--compile") || cmd == CommandTag::CompileCommand;
+    if library || cmd == CommandTag::CompileCommand {
+        let before = cli::script_or_command::count_before_command(args.positionals());
+        ctx.positionals.drain(..before);
+    }
     ctx.bundler_options.transform_only = args.flag(b"--no-bundle");
     ctx.bundler_options.check = args.flag(b"--check");
     if library {
+        if cmd == CommandTag::CompileCommand {
+            Output::err_generic(
+                "bun compile builds an executable. To build a package, run bun build --library",
+                (),
+            );
+            Global::exit(1);
+        }
         let unsupported = [
             ("--compile", args.flag(b"--compile")),
             ("--aot", args.flag(b"--aot")),
             ("--trim", args.flag(b"--trim")),
+            ("--bytecode", args.flag(b"--bytecode")),
+            ("--app", args.flag(b"--app")),
         ];
         if let Some((flag, _)) = unsupported.iter().find(|(_, is_set)| *is_set) {
             Output::err_generic("--library cannot be used with {}", format_args!("{}", flag));
+            Global::exit(1);
+        }
+        if let Some(flag) = unknown_long_flags.iter().find(|flag| {
+            !flag.is_from_bun_options
+                && cli::script_or_command::is_long_flag_about_scripts(flag.name)
+        }) {
+            Output::err_generic(
+                "--library builds one package, so it cannot be used with --{}. To run \"build\" scripts, use bun run",
+                (BStr::new(flag.name),),
+            );
             Global::exit(1);
         }
         if args.option(b"--outfile").is_some() {
@@ -2639,7 +2666,7 @@ fn parse_build_command_options(
             opts.packages = Some(api::PackagesMode::External);
         } else {
             bun_core::pretty_errorln!(
-                "<r><red>error<r>: Invalid packages setting: \"{}\"",
+                "<r><red>error<r>: Invalid --packages: \"{}\". Must be \"bundle\" or \"external\"",
                 BStr::new(packages)
             );
             Global::crash();
@@ -3174,7 +3201,7 @@ fn parse_build_command_options(
             opts.source_map = Some(api::SourceMapMode::Linked);
         } else {
             bun_core::pretty_errorln!(
-                "<r><red>error<r>: Invalid sourcemap setting: \"{}\"",
+                "<r><red>error<r>: Invalid --sourcemap: \"{}\". Must be \"none\", \"inline\", \"external\" or \"linked\"",
                 BStr::new(setting)
             );
             Global::crash();

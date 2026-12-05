@@ -8,6 +8,7 @@ import { createHash, createHmac, pbkdf2Sync, randomBytes, X509Certificate } from
 import { once } from "node:events";
 import net from "node:net";
 import tls from "node:tls";
+import { untilRefused } from "../../_util/until-refused";
 
 // ---------------------------------------------------------------------------
 // Server helpers shared by every fault-injection test.
@@ -38,19 +39,22 @@ export async function loopbackFence(): Promise<void> {
   server.close();
 }
 
-/** Bun.build() runs the event loop until an async setup() settles. Without a timer, that loop sleeps up to 1 s per fence. */
-export function runEventLoopUntil(settled: () => Promise<void>) {
-  const setup = () => {
-    const wake = setInterval(() => {}, 1);
-    return settled().finally(() => clearInterval(wake));
-  };
-  return Bun.build({ entrypoints: ["/a.js"], files: { "/a.js": "" }, plugins: [{ name: "wait", setup }] });
-}
+const heldPorts: net.Socket[] = [];
 
-/** Reserve and immediately release a port so connecting to it is refused. */
+/**
+ * A port with nothing listening on it. The accepted end of a connection that stays open has it, so no other server is
+ * given it. It is not the port of the connecting end: the system may give that one to the client that dials it, which
+ * is then connected to itself.
+ */
 export async function closedPort(): Promise<number> {
-  const { port, server } = await listeningServer(() => {});
-  await new Promise<void>(resolve => server.close(() => resolve()));
+  const accepted = Promise.withResolvers<net.Socket>();
+  const { port, server } = await listeningServer(accepted.resolve);
+  const holder = net.connect(port, "127.0.0.1");
+  const [peer] = await Promise.all([accepted.promise, once(holder, "connect")]);
+  server.unref();
+  server.close();
+  for (const socket of [holder, peer]) heldPorts.push(socket.on("error", () => {}).unref());
+  await untilRefused(port);
   return port;
 }
 
@@ -496,14 +500,14 @@ export async function pgMockServer(
         }
       });
       if (out.length) socket.write(Buffer.concat(out));
-      if (held && out.length) loopbackFence().then(holding.resolve);
+      if (held && out.length) holding.resolve();
     });
     socket.on("error", () => {});
   });
   return {
     port,
     server,
-    held: () => holding.promise,
+    held: () => holding.promise.then(loopbackFence),
     release() {
       holding = Promise.withResolvers();
       releases.forEach(release => release());
@@ -700,7 +704,7 @@ export async function pgHoldingProxy(
       }
       buffered = buffered.subarray(end);
       if (out.length) client.write(Buffer.concat(out));
-      if (held && out.length) loopbackFence().then(holding.resolve);
+      if (held && out.length) holding.resolve();
     });
     client.on("close", () => {
       releases.delete(release);
@@ -717,7 +721,7 @@ export async function pgHoldingProxy(
       armed = true;
       holding = Promise.withResolvers();
     },
-    held: () => holding.promise,
+    held: () => holding.promise.then(loopbackFence),
     release: () => releases.forEach(release => release()),
   };
 }

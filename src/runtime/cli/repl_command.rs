@@ -64,12 +64,15 @@ impl ReplCommand {
         // post-init below, like run_command.rs.
         let dns_order = DnsOrder::from_string(&ctx.runtime_options.dns_result_order)
             .unwrap_or_else(|| {
-                bun_core::pretty_errorln!("<r><red>error<r><d>:<r> Invalid DNS result order.");
+                bun_core::pretty_errorln!(
+                    "<r><red>error<r><d>:<r> Invalid --dns-result-order: \"{}\". Must be \"verbatim\", \"ipv4first\" or \"ipv6first\"",
+                    bstr::BStr::new(&ctx.runtime_options.dns_result_order)
+                );
                 Global::exit(1);
             });
 
         let options = jsc::VirtualMachineInitOptions {
-            transform_options: core::mem::take(&mut ctx.args),
+            transform_options: ctx.args.clone(),
             argv: core::mem::take(&mut ctx.passthrough).leak(),
             debugger: core::mem::take(&mut ctx.runtime_options.debugger),
             global_cache: ctx.debug.global_cache,

@@ -19,23 +19,22 @@
 #define UWS_LOOPDATA_H
 
 #include <cstdint>
+#include <cstdio>
 #include <ctime>
-#include <functional>
 #include <map>
 #include <memory>
-#include <mutex>
-#include <thread>
-#include <vector>
+#include <utility>
 
 #include <wtf/Assertions.h>
 
-#include "MoveOnlyFunction.h"
 // clang-format off
 
 /* src/uws_sys/WebSocket.rs */
 struct SharedDeflate;
 extern "C" SharedDeflate *Bun__SharedDeflate__create();
 extern "C" void Bun__SharedDeflate__destroy(SharedDeflate *);
+
+struct us_socket_t;
 
 namespace uWS {
 
@@ -44,10 +43,6 @@ struct Loop;
 struct alignas(16) LoopData {
     friend struct Loop;
 private:
-    std::mutex deferMutex;
-    int currentDeferQueue = 0;
-    std::vector<MoveOnlyFunction<void()>> deferQueues[2];
-
     /* Called with their key, before and after an iteration */
     std::map<const void *, void (*)(const void *)> tickHandlers;
 
@@ -154,6 +149,10 @@ public:
 
     void updateDate() {
         time_t now = time(0);
+        /* Every connection that finds the server idle gets here. */
+        if (std::exchange(dateSecond, now) == now) {
+            return;
+        }
         struct tm tstruct = {};
 #ifdef _WIN32
         gmtime_s(&tstruct, &now);
@@ -178,6 +177,7 @@ public:
     }
 
     char date[32];
+    time_t dateSecond = -1;
 
     /* Good 16k for SSL perf. */
     static constexpr unsigned int CORK_BUFFER_SIZE = 128 * 1024;

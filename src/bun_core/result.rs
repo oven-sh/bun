@@ -48,6 +48,20 @@ pub mod coreutils_error_map {
         BASE.get(name.as_bytes()).copied()
     }
 
+    /// Prints an error name after its text where it has one: `No such file or directory (ENOENT)`.
+    pub struct Described<T>(pub T);
+
+    impl<T: AsRef<[u8]>> core::fmt::Display for Described<T> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            let name = self.0.as_ref();
+            let shown = bstr::BStr::new(name);
+            match core::str::from_utf8(name).ok().and_then(get_by_name) {
+                Some(text) => write!(f, "{text} ({shown})"),
+                None => write!(f, "{shown}"),
+            }
+        }
+    }
+
     // The glibc/coreutils strerror() texts. Linux/Android/Windows/wasm use this
     // table verbatim; macOS/FreeBSD consult DELTA first then fall back here.
     crate::comptime_string_map! {

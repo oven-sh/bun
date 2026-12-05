@@ -813,7 +813,7 @@ it("throws a clean error for invalid route filenames (no use-after-free)", async
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stderr).toBe("");
-  expect(stdout.trim()).toBe("caught:Route is missing a closing bracket]");
+  expect(stdout.trim()).toBe('caught:Route is missing a closing bracket "]"');
   expect(exitCode).toBe(0);
 });
 

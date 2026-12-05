@@ -572,7 +572,7 @@ Checked 63 installs across 64 packages (no changes) [5.00ms]
 
 CLI tools built on top of Bun can use this to install packages, bundle dependencies, or run other files without downloading a separate binary or installing Bun.
 
-An executable built with [`--trim`](#smaller-executables) doesn't include the `bun` CLI, so `BUN_BE_BUN=1` doesn't work there.
+Executables built with `--trim` or `bun compile` [leave out the `bun` CLI](/compiler/size), so `BUN_BE_BUN=1` doesn't work there.
 
 ---
 
@@ -710,9 +710,9 @@ new Worker(new URL("./my-worker.ts", import.meta.url).href);
 
 When you add multiple entrypoints to a standalone executable, Bun bundles each one separately into the executable.
 
-We may eventually detect statically-known paths in `new Worker(path)` and bundle them automatically. For now, you need to list the worker file as an entrypoint, as in the earlier example.
+`bun build --compile` needs the worker file listed as an entrypoint. [`bun compile`](/compiler/compatibility#dynamic-imports) finds constant paths in `new Worker(path)` by itself.
 
-If you use a relative path to a file not included in the standalone executable, Bun loads that path from disk relative to the process's current working directory, and errors if it doesn't exist. An executable built with `--aot` does that only with [`--aot-allow-code-from-disk`](/compiler/compatibility). With [`--disallow-code-generation-from-strings=strict`](/runtime/code-generation-from-strings#files-on-disk-are-not-part-of-the-program), Bun doesn't load it.
+If a relative path points to a file that isn't in the executable, Bun loads it from disk, relative to the current working directory. With `--aot`, this needs [`--aot-allow-code-from-disk`](/compiler/compatibility#a-file-that-isnt-in-the-executable). [`--disallow-code-generation-from-strings=strict`](/runtime/code-generation-from-strings#files-on-disk-are-not-part-of-the-program) turns it off.
 
 ---
 
@@ -834,12 +834,10 @@ import styles from "./styles.css" with { type: "file" };
 import { file, serve } from "bun";
 
 serve({
-  // Inside the compiled executable, file() on an embedded path returns an
-  // in-memory Blob, which routes only accepts wrapped in a Response.
   routes: {
-    "/favicon.ico": new Response(file(favicon)),
-    "/logo.png": new Response(file(logo)),
-    "/styles.css": new Response(file(styles)),
+    "/favicon.ico": file(favicon),
+    "/logo.png": file(logo),
+    "/styles.css": file(styles),
   },
   fetch(req) {
     return new Response("Not found", { status: 404 });
@@ -889,7 +887,9 @@ import readme from "./README.md" with { type: "text" };
 console.log(notes); // the contents of notes.txt
 ```
 
-In a compiled executable the text is stored once, in the form the JavaScript engine uses for strings (one byte per character for ASCII text, UTF-16 otherwise). The runtime hands the string back without a copy, so a large text import costs its size in the binary and no extra copy on the heap. A text import is a module, not a file: `Bun.embeddedFiles` does not list it. Use `with { type: "file" }` when you need a file path instead.
+The executable stores the text once, in the format that the JavaScript engine uses for strings. Reading it doesn't make a copy, so a large text import adds its size to the binary but not to the heap.
+
+A text import is a module, not a file, so `Bun.embeddedFiles` doesn't list it. Use `with { type: "file" }` when you need a file path.
 
 ### Embed SQLite databases
 
@@ -947,7 +947,7 @@ The directory is created in the temp directory (`BUN_TMPDIR` or `TMPDIR`). A tem
 
 ### Embed directories
 
-Use `--asset` (or `compile.assets` in the JavaScript API) to embed a file or directory tree into the executable under its original relative path. The embedded files live under `import.meta.dir` at runtime and are reachable via `node:fs` (`existsSync`, `statSync`, `readdirSync`, `readFileSync`) and `Bun.file()`.
+Use `--asset` (or `compile.assets` in the JavaScript API) to embed a file or directory tree into the executable. The embedded files live under `import.meta.dir` at runtime and are reachable via `node:fs` (`existsSync`, `statSync`, `readdirSync`, `readFileSync`) and `Bun.file()`.
 
 <Tabs>
   <Tab title="CLI">
@@ -983,15 +983,22 @@ const html = await Bun.file(path.join(publicDir, "index.html")).text();
 
 Pass `--asset` multiple times to embed several directories (for example `--asset ./client --asset ./prerendered` for a SvelteKit build). Bun embeds only regular files; it skips symlinks and empty subdirectories inside the tree.
 
-With `--aot`, your modules and the files you embed keep their places relative to one another, the same as under `bun run`. Next to `./dist/server/entry.mjs`, `--asset dist/client` is at `path.join(import.meta.dir, "../client")`. That holds outside the directory you build in too: next to `../lib/load.mjs`, `--asset ../lib/data.txt` is at `path.join(import.meta.dir, "data.txt")`, and `Bun.embeddedFiles` lists it as `data.txt`.
-
-A single file keeps its folder too. `--asset ./a/config.json` is at `/$bunfs/root/a/config.json` with `--aot` and at `/$bunfs/root/config.json` without it. The shorter path also works with `--aot`, unless two embedded files would share it. An asset from outside the directory you build in is listed under its shorter path: `fs.readdirSync(import.meta.dir)` shows `data.txt`.
-
-`__dirname` and `__filename` give the path your source file had on the machine that ran the build, so an executable that uses one of them contains that path. With `--aot`, Bun looks in the executable for a path under that directory that isn't on disk, so `path.join(__dirname, "public")` finds the files of `--asset ./public`.
-
 Embedded files are read-only. Writing to one fails with `EROFS`.
 
-You can also embed individual files via the `with { type: "file" }` import attribute or, for files that use the `file` loader (images, fonts, and so on) as well as `.wasm` and `.node` files, by adding them as extra entry points. With `--aot` an extra entry point is always compiled as code, so use `--asset` for these. Bun renames imported assets according to `--asset-naming` (default `[name]-[hash].[ext]`):
+Bun puts each asset at the root of the executable, which is `import.meta.dir` in your main entry point. With `--aot`, modules and assets keep the layout they have on disk instead:
+
+| Entry point and asset                         | Without `--aot`                             | With `--aot`                                  |
+| --------------------------------------------- | ------------------------------------------- | --------------------------------------------- |
+| `./dist/server/entry.mjs --asset dist/client` | `path.join(import.meta.dir, "client")`      | `path.join(import.meta.dir, "../client")`     |
+| `./index.ts --asset ./a/config.json`          | `path.join(import.meta.dir, "config.json")` | `path.join(import.meta.dir, "a/config.json")` |
+
+With `--aot`, an asset from outside the working directory is also at the root under its own name: `--asset ../../shared/data.txt` is at `/$bunfs/root/data.txt`. See [Files above the root](/compiler/compatibility#files-above-the-root) for the limits on `..` paths.
+
+`__dirname` and `__filename` are the paths your source file had on the build machine, so using them puts those paths in the executable. With `--aot`, Bun falls back to embedded files when such a path isn't on disk, so `path.join(__dirname, "public")` finds the files from `--asset ./public`.
+
+You can also embed individual files with the `with { type: "file" }` import attribute, or by adding them as extra entry points. Entry points work for files that use the `file` loader (images, fonts and so on), and for `.wasm` and `.node` files. With `--aot`, Bun parses text files with an unknown extension, like `.svg` or `.csv`, as code, so use `--asset` for those.
+
+Bun renames imported assets according to `--asset-naming` (default `[name]-[hash].[ext]`):
 
 ```ts
 import icon from "./public/assets/icon.png" with { type: "file" };
@@ -1046,12 +1053,11 @@ import "./public/styles.css" with { type: "file" };
 import { embeddedFiles, serve } from "bun";
 
 // Build static routes from all embedded files
-const staticRoutes: Record<string, Response> = {};
+const staticRoutes: Record<string, Blob> = {};
 for (const blob of embeddedFiles) {
   // Remove hash from filename: "icon-a1b2c3d4.png" -> "icon.png"
   const name = blob.name.replace(/-[a-z0-9]+\./, ".");
-  // embeddedFiles are plain Blobs, which routes does not accept directly
-  staticRoutes[`/${name}`] = new Response(blob);
+  staticRoutes[`/${name}`] = blob;
 }
 
 serve({

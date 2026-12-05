@@ -2,7 +2,7 @@
 
 use bun_jsc::bindgen::{self, JsHeap, JsScope};
 use bun_jsc::{JsResult, SysErrorJsc};
-use bun_patch::{ApplyError, ParseErr, ParseErrAt, PatchFile, git_diff_internal, parse_patch_file};
+use bun_patch::{ApplyError, ParseErrAt, PatchFile, git_diff_internal, parse_patch_file};
 use bun_sys::{Fd, File};
 
 pub(crate) fn make_diff(
@@ -11,17 +11,13 @@ pub(crate) fn make_diff(
     new_folder: &[u8],
 ) -> JsResult<Vec<u8>> {
     let global = cx.global();
-    // `git_diff_internal` routes through `bun_spawn::sync`, which on
-    // Windows derefs `WindowsOptions.loop_` — supply the JS event loop.
-    // `global.bun_vm().event_loop()` is the live per-thread `jsc::EventLoop`.
-    let loop_ = global.bun_vm().event_loop().as_handle();
-    let diff = match git_diff_internal(old_folder, new_folder, loop_) {
+    let diff = match git_diff_internal(old_folder, new_folder) {
         Ok(d) => d,
-        Err(e) => return Err(global.throw_error(e, "failed to make diff")),
+        Err(e) => return Err(global.throw_error(e, "failed to create the diff")),
     };
     diff.map_err(|e| {
         global.throw(format_args!(
-            "failed to make diff: {}",
+            "failed to create the diff: {}",
             bstr::BStr::new(e.as_slice())
         ))
     })
@@ -71,12 +67,7 @@ pub(crate) fn apply(cx: &mut JsScope<'_>, patchfile: &[u8], dir: Option<&[u8]>) 
 /// Used in JS tests, see `internal-for-testing.ts` and patch tests.
 pub(crate) fn parse<'a>(heap: &JsHeap<'a>, patchfile_src: &[u8]) -> bindgen::Result<'a, Vec<u8>> {
     let patchfile = parse_patch_file(patchfile_src).map_err(|ParseErrAt { err: e, .. }| {
-        let message = if e == ParseErr::hunk_header_integrity_check_failed {
-            "this indicates either that the supplied patch file was incorrect, or there is a bug in Bun. Please check your .patch file, or open a GitHub issue :)"
-        } else {
-            "failed to parse patch file"
-        };
-        heap.error(format_args!("{e} {message}"))
+        heap.error(format_args!("failed to parse patch file: {e}"))
     })?;
 
     let mut str: Vec<u8> = Vec::new();

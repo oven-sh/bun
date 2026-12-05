@@ -481,9 +481,7 @@ test("WebSocket client accepts RSV1 on the first frame of a fragmented compresse
 test.each([false, true])(
   "WebSocket client resets inflater after BFINAL (server_no_context_takeover=%p)",
   async serverNoContextTakeover => {
-    // Deterministic incompressible bytes so msg1 bypasses the libdeflate fast
-    // path (200KiB decompressed exceeds the 128KiB output buffer) and reaches
-    // the persistent zlib stream.
+    // Deterministic incompressible bytes, more than the 128KiB that are reserved for a message.
     const msg1 = Buffer.alloc(200 * 1024);
     let x = 12345;
     for (let i = 0; i < msg1.length; i++) {
@@ -648,8 +646,8 @@ test("WebSocket client honors client_max_window_bits=8", async () => {
   }
 });
 
-// Without context takeover the client inflates with libdeflate if the output fits in 128 KiB, and with zlib otherwise.
-// With context takeover a repeated message is encoded as references to the previous one, which only zlib can resolve.
+// The client reserves 128 KiB for a message.
+// With context takeover a repeated message is encoded as references to the previous one.
 test.each([true, false])(
   "WebSocket client inflates messages of every size (server_no_context_takeover=%p)",
   async noContextTakeover => {

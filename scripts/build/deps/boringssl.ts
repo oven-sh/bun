@@ -36,6 +36,8 @@ export const boringssl: Dependency = {
     commit: BORINGSSL_COMMIT,
   }),
 
+  patches: ["patches/boringssl/ip-name-constraints.patch", "patches/boringssl/credentials-inherit-sigalgs.patch"],
+
   build: cfg => {
     // win-x64 uses NASM-syntax .asm; everything else (including win-aarch64)
     // uses gas .S that clang assembles.
@@ -91,7 +93,7 @@ export const boringssl: Dependency = {
       // With the hooks on, nothing in BoringSSL may allocate from libc any
       // more (mem.cc's fallback is dead code the compiler drops); under ASAN
       // the fallbacks are live and libc is the point.
-      ...(!cfg.asan && { forbidUndefined: { symbols: LIBC_ALLOCATION_SYMBOLS } }),
+      ...(!cfg.asan && { forbidUndefined: LIBC_ALLOCATION_SYMBOLS }),
     };
     return spec;
   },

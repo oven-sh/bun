@@ -16,6 +16,7 @@ members = [
   "src/install/windows-shim",
   "src/parsers",
   "src/io",
+  "src/iocp",
   "src/archive",
   "src/md",
   "src/paths",
@@ -54,6 +55,7 @@ members = [
   "src/threading",
   "src/valkey",
   "src/watcher",
+  "src/zip",
   "src/clap",
   "src/clap_macros",
   "src/crash_handler",
@@ -85,7 +87,6 @@ members = [
   "src/js_parser_jsc",
   "src/js_printer",
   "src/deflate",
-  "src/libuv_sys",
   "src/ast",
   "src/ast_jsc",
   "src/png",
@@ -401,6 +402,7 @@ bun_http = { path = "src/http" }
 bun_install = { path = "src/install" }
 bun_parsers = { path = "src/parsers" }
 bun_io = { path = "src/io" }
+bun_iocp = { path = "src/iocp" }
 bun_archive = { path = "src/archive" }
 bun_md = { path = "src/md" }
 bun_paths = { path = "src/paths" }
@@ -439,6 +441,7 @@ bun_tar = { path = "src/tar" }
 bun_threading = { path = "src/threading" }
 bun_valkey = { path = "src/valkey" }
 bun_watcher = { path = "src/watcher" }
+bun_zip = { path = "src/zip" }
 bun_clap = { path = "src/clap" }
 bun_clap_macros = { path = "src/clap_macros" }
 bun_crash_handler = { path = "src/crash_handler" }
@@ -466,7 +469,6 @@ bun_js_parser = { path = "src/js_parser" }
 bun_js_parser_jsc = { path = "src/js_parser_jsc" }
 bun_js_printer = { path = "src/js_printer" }
 bun_deflate = { path = "src/deflate" }
-bun_libuv_sys = { path = "src/libuv_sys" }
 bun_ast = { path = "src/ast" }
 bun_ast_jsc = { path = "src/ast_jsc" }
 bun_png = { path = "src/png" }
@@ -564,6 +566,8 @@ opt-level = 3
 
 # Runs for every byte that is compressed or decompressed.
 [profile.dev.package.bun_zlib]
+opt-level = 3
+[profile.dev.package.bun_zip]
 opt-level = 3
 
 # Runs under all of `Intl`, `Date` and `Temporal`, and for every character that is normalized, compared or changes case.

@@ -241,35 +241,6 @@ impl Debugger {
             bun_core::Timespec { sec: 0, nsec: 0 }
         };
 
-        #[cfg(windows)]
-        {
-            // Arm a one-shot libuv timer that unrefs `poll_ref` after the
-            // delay (Windows lacks a working `tickWithTimeout`). TODO: remove
-            // this when tickWithTimeout actually works properly on Windows.
-            use bun_sys::windows::libuv as uv;
-            if wait == Wait::Shortly {
-                let uv_loop = this.uv_loop();
-                // SAFETY: `uv_loop` is a live initialized `uv_loop_t`.
-                unsafe { uv::uv_update_time(uv_loop) };
-                let mut timer = uv::Owned::<uv::Timer>::zeroed();
-                timer.init(uv_loop);
-
-                extern "C" fn on_debugger_timer(handle: *mut uv::Timer) {
-                    if let Some(d) = VirtualMachine::get().debugger.get() {
-                        d.poll_ref.unref(js_vm_ctx());
-                    }
-                    // SAFETY: the timer given up below, which fires once.
-                    drop(unsafe { uv::Owned::from_raw(handle) });
-                }
-                timer.start(
-                    WAIT_FOR_CONNECTION_DELAY_MS as u64,
-                    0,
-                    Some(on_debugger_timer),
-                );
-                let _ = timer.into_raw();
-            }
-        }
-
         while dbg.wait_for_connection.get() != Wait::Off {
             this.event_loop().tick();
             // Re-read after `tick()` — `Debugger__didConnect` may have flipped it.
@@ -287,16 +258,14 @@ impl Debugger {
                 }
                 Wait::Shortly => {
                     // Handle .incrementRefConcurrently
-                    #[cfg(unix)]
-                    {
-                        let pending_unref = this.take_pending_unref();
-                        if pending_unref > 0 {
-                            this.uws_loop().unref_count(pending_unref);
-                        }
+                    let pending_unref = this.take_pending_unref();
+                    if pending_unref > 0 {
+                        this.uws_loop().unref_count(pending_unref);
                     }
 
-                    this.uws_loop()
-                        .tick_with_timeout(Some(&deadline), bun_uws::NOW_NS_UNKNOWN);
+                    let now = bun_core::Timespec::now(bun_core::TimespecMockMode::ForceRealTime);
+                    let timeout = deadline.duration(&now.min_ignore_epoch(deadline));
+                    this.uws_loop().tick_with_timeout(Some(&timeout), now.ns());
 
                     if bun_core::Environment::ENABLE_LOGS {
                         bun_core::scoped_log!(
@@ -458,9 +427,6 @@ impl Debugger {
         bun_threading::Futex::wake(&FUTEX_ATOMIC, 1);
 
         debuggee.wake();
-        // `vm.event_loop` may have flipped between `regular_event_loop` and
-        // `macro_event_loop` inside the re-entrant JS above;
-        // `event_loop()` re-reads the slot.
         this.event_loop().tick();
         debuggee.wake();
 
@@ -480,7 +446,7 @@ impl Debugger {
 /// `BUN_INSPECT`, or a previous `inspector.open()`), when called off the main
 /// thread, or when the debugger thread could not be started.
 // HOST_EXPORT(Debugger__startNodeInspectorServer, c)
-pub fn start_node_inspector_server(url: &mut BunString, wait_for_connection: bool) -> bool {
+pub fn start_node_inspector_server(url: &mut BunString) -> bool {
     let this: &VirtualMachine = VirtualMachine::get();
     if !this.is_main_thread.get() {
         return false;
@@ -494,11 +460,6 @@ pub fn start_node_inspector_server(url: &mut BunString, wait_for_connection: boo
     let url_bytes: &'static [u8] = Box::leak(url.to_owned_slice().into_boxed_slice());
     let dbg: &'static Debugger = Box::leak(Box::new(Debugger {
         path_or_port: Some(url_bytes),
-        wait_for_connection: Cell::new(if wait_for_connection {
-            Wait::Forever
-        } else {
-            Wait::Off
-        }),
         protocol: Protocol::NodeInspector,
         ..Default::default()
     }));
@@ -524,49 +485,11 @@ pub fn start_node_inspector_server(url: &mut BunString, wait_for_connection: boo
     }
 
     // Install Bun's controller before any yield can let a client
-    // connectFrontend() to JSC's default one; the waiting path's later call
-    // from wait_for_debugger_if_necessary is then a bunControllerInstalled
-    // no-op that only handles the block.
+    // connectFrontend() to JSC's default one.
     Bun__ensureDebugger(dbg.script_execution_context_id.get(), false);
+    bun_analytics::features::debugger.fetch_add(1, Ordering::Relaxed);
 
     true
-}
-
-/// `inspector.open(port, host, true)` / `inspector.waitForDebugger()` — block,
-/// ticking the event loop, until a frontend connects to the inspector.
-// HOST_EXPORT(Debugger__waitForNodeInspectorConnection, c)
-pub fn wait_for_node_inspector_connection() {
-    // Node blocks on every waitForDebugger() call for a fresh
-    // Runtime.runIfWaitingForDebugger, even if a frontend already resolved a
-    // previous wait — see test-inspector-wait-for-connection.js.
-    let this = VirtualMachine::get();
-    {
-        let Some(dbg) = this.debugger.get() else {
-            return;
-        };
-        if dbg.wait_for_connection.get() == Wait::Off {
-            // Mirror `create()`: the ref pairs with the unref in `did_connect`.
-            dbg.wait_for_connection.set(Wait::Forever);
-            dbg.poll_ref.ref_(js_vm_ctx());
-        }
-        dbg.must_block_until_connected.set(true);
-    }
-    Debugger::wait_for_debugger_if_necessary(this);
-}
-
-/// The debugger thread reported that `Bun.serve` failed (e.g. EADDRINUSE) —
-/// undo `create()`'s `poll_ref.ref_()` so the process can exit. Without this
-/// the ref leaks and the event loop never drains.
-// HOST_EXPORT(Debugger__abandonNodeInspectorWait, c)
-pub fn abandon_node_inspector_wait() {
-    let Some(dbg) = VirtualMachine::get().debugger.get() else {
-        return;
-    };
-    if dbg.wait_for_connection.get() != Wait::Off {
-        dbg.wait_for_connection.set(Wait::Off);
-        dbg.must_block_until_connected.set(false);
-        dbg.poll_ref.unref(js_vm_ctx());
-    }
 }
 
 // HOST_EXPORT(Debugger__didConnect, c)

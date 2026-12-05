@@ -1254,6 +1254,7 @@ impl<'s> Program<'s> {
             call_resolution_errors: None,
             is_call_re_resolved: false,
             untyped_call_resolved_again: None,
+            syntax_errors: None,
             assigned_parameters: Vec::new(),
             assigned_unknown: Vec::new(),
             context_checking: ContextChecks::default(),
@@ -2943,6 +2944,8 @@ pub struct Checker<'p, 's> {
     /// resolved and its callee is `any`. See
     /// `contextually_check_function_expression_or_object_literal_method`.
     untyped_call_resolved_again: Option<(FileId, ExprId)>,
+    /// Where the syntax errors of a file start, sorted.
+    syntax_errors: Option<(FileId, Vec<u32>)>,
     /// `checkMode` of the non-memoized check. See `check_mode`.
     mode_of_recheck: CheckMode,
     /// The flags that the comparisons in progress have set about the reliability of the variance being computed.

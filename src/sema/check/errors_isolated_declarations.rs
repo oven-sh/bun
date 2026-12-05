@@ -983,14 +983,122 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// Where the first syntax error that starts between `from` and `to` starts.
+    fn iso_first_syntax_error(&mut self, file: FileId, from: u32, to: u32) -> Option<u32> {
+        if self.syntax_errors.as_ref().is_none_or(|it| it.0 != file) {
+            let mut starts: Vec<u32> = (self.hir(file).diagnostics.iter())
+                .filter(|it| it.kind == hir::DiagnosticKind::Parse)
+                .map(|it| it.start)
+                .collect();
+            starts.shared_sort_unstable();
+            self.syntax_errors = Some((file, starts));
+        }
+        let (_, starts) = self.syntax_errors.as_ref()?;
+        let first = starts.get(starts.partition_point(|&start| start < from));
+        first.copied().filter(|&start| start <= to)
+    }
+
+    /// `prop.Flags&NodeFlagsThisNodeHasError != 0`: an accessor or a method that ends in its parameter list.
+    #[cold]
+    fn iso_has_error_at_end(&mut self, file: FileId, p: PropId) -> bool {
+        let hir = self.hir(file);
+        let end = hir[p].end;
+        if !matches!(
+            hir[p].kind,
+            PropKind::Getter | PropKind::Setter | PropKind::Method
+        ) {
+            return false;
+        }
+        let Some(func) = hir.function_of(hir.node(p)).some() else {
+            return false;
+        };
+        if !matches!(hir[func].body, FnBody::None)
+            || hir[func].ret.is_some()
+            || hir.text[..end as usize].ends_with(b")")
+        {
+            return false;
+        }
+        // `canParseSemicolon`. At another token there is a missing body, which is the node that is marked.
+        let next = self.skip_trivia_from(file, end);
+        let can_parse_semicolon = matches!(hir.text.get(next as usize), None | Some(b';' | b'}'))
+            || hir.text[end as usize..next as usize].contains(&b'\n');
+        can_parse_semicolon && self.iso_first_syntax_error(file, next, next).is_some()
+    }
+
+    /// `prop.Name().Flags&NodeFlagsThisNodeHasError != 0`. The parser marks the node that it finishes next after a syntax
+    /// error. `previous` is the property in front of `p` in `literal`.
+    #[cold]
+    fn iso_has_error_in_name(
+        &mut self,
+        file: FileId,
+        literal: ExprId,
+        previous: Option<PropId>,
+        p: PropId,
+    ) -> bool {
+        let hir = self.hir(file);
+        let (text, prop) = (&hir.text[..], &hir[p]);
+        let name = self.skip_trivia_from(file, prop.pos);
+        // The expression in a computed name is a node. The name is marked if the `]` is missing.
+        if text.get(name as usize) == Some(&b'[') {
+            let value = hir
+                .exprs
+                .get(prop.value.idx())
+                .map_or(prop.end, |it| it.pos);
+            return self
+                .iso_first_syntax_error(file, name + 1, value)
+                .is_some_and(|at| {
+                    let before = self.end_of_token_before(file, at) as usize;
+                    let last = text[..before].last();
+                    last.is_some_and(|it| {
+                        it.is_ascii_alphanumeric() || matches!(it, b'\'' | b'"' | b'`' | b'.')
+                    })
+                });
+        }
+        // A modifier and a `*` are nodes.
+        let is_accessor = matches!(prop.kind, PropKind::Getter | PropKind::Setter);
+        if !is_accessor && prop.start < prop.pos {
+            return false;
+        }
+        let from = match previous {
+            Some(previous) => {
+                let delimiter = self.skip_trivia_from(file, hir[previous].end);
+                delimiter + u32::from(text.get(delimiter as usize) == Some(&b','))
+            }
+            None => {
+                let mut from = hir[literal].pos;
+                loop {
+                    let before = self.end_of_token_before(file, from) as usize;
+                    match before.checked_sub(1).map(|it| (it, text[it])) {
+                        Some((open, b'(' | b'[' | b'{')) => from = open as u32,
+                        _ => break from,
+                    }
+                }
+            }
+        };
+        self.iso_first_syntax_error(file, from, name).is_some()
+    }
+
     /// `typeFromObjectLiteral`, `canGetTypeFromObjectLiteral`
     fn iso_pseudo_of_object(&mut self, file: FileId, e: ExprId, props: Span<PropId>) -> Pseudo {
         let hir = self.hir(file);
         let mut errors = Vec::new();
+        let mut previous = None;
         for p in props.iter() {
             let prop = &hir[p];
+            let before = previous.replace(p);
             match (prop.kind, prop.key) {
-                (PropKind::Shorthand | PropKind::Spread, _) | (_, PropKey::Private(_)) => {
+                (PropKind::Shorthand | PropKind::Spread, _) => errors.push(hir.node(p)),
+                _ if hir.has_parse_diagnostics && self.iso_has_error_at_end(file, p) => {
+                    errors.push(hir.node(p))
+                }
+                _ if hir.has_parse_diagnostics
+                    && self.iso_has_error_in_name(file, e, before, p) =>
+                {
+                    errors.push(hir.node(p).with(Part::Name))
+                }
+                (_, PropKey::Private(_)) => errors.push(hir.node(p)),
+                // A private name outside a class doesn't declare anything.
+                (_, PropKey::None) if hir.text.get(prop.pos as usize) == Some(&b'#') => {
                     errors.push(hir.node(p))
                 }
                 (_, PropKey::Computed(name))

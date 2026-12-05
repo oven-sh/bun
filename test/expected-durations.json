@@ -52412,6 +52412,10 @@
     "windows": 6600,
     "windows-aarch64": 7100
   },
+  "cli/check/a-pattern-whose-default-reads-a-later-name.test.ts": {
+    "default": 900,
+    "asan": 4500
+  },
   "cli/check/a-ring-through-the-type-of-an-assertion.test.ts": {
     "default": 180,
     "asan": 617,

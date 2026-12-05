@@ -24,7 +24,7 @@ pub(crate) struct FdPipe {
     /// `None` once it is in the queue, as the task that closes and frees `self`.
     owner: Cell<Option<AliasableBox<Self>>>,
     /// In no uSockets group, so the context that opened it closes it through this when it stops.
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// Forced: the kernel keeps a fired poll for as long as the file is open, and `close` leaves stdout open.
     #[cfg(not(windows))]
     poll: JsCell<Option<bun_io::OwnedFilePoll<true>>>,

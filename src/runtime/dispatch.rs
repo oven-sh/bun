@@ -32,7 +32,7 @@ use bun_io::{IoEvent, Owner, PollTag};
 use bun_core::Timespec;
 use bun_event_loop::EventLoopTimer::{EventLoopTimer, Tag as EventLoopTimerTag};
 
-use bun_jsc::event_loop::{EventLoop, Stopped};
+use bun_jsc::event_loop::{EventLoop, QueuedImmediate, Stopped};
 use bun_jsc::task::report_error_or_terminate;
 use bun_jsc::virtual_machine::{
     DeadContextStopAgain, GraphContextStopAgain, GraphContextStopAndFree, VirtualMachine,
@@ -168,7 +168,7 @@ use bun_sql_jsc::postgres::PostgresSQLConnection;
 use bun_sql_jsc::shared::connection_timers::TimedConnection as _;
 
 use crate::test_runner::bun_test::{BunTest, clone_active_strong};
-use crate::timer::{DateHeaderTimer, EventLoopDelayMonitor};
+use crate::timer::{DateHeaderTimer, EventLoopDelayMonitor, ImmediateObject};
 use bun_jsc::abort_signal::Timeout as AbortSignalTimeout;
 use bun_jsc::garbage_collection_controller::GarbageCollectionController;
 use bun_jsc::web_worker::WebWorker;
@@ -991,35 +991,14 @@ unsafe fn clone_rc<T>(ptr: *mut T) -> Rc<T> {
 // `bun_jsc::event_loop` extern impls (link-time)
 // ════════════════════════════════════════════════════════════════════════════
 
-/// `__bun_run_immediate_task` body — cast the low-tier erased `*mut ()` to the
-/// real `crate::timer::ImmediateObject` and run the task (low tier stores
-/// `*mut ()`, high tier owns the cast).
-///
-/// # Safety
-/// `task` was produced by `enqueue_immediate_task` from a live
-/// `timer::ImmediateObject`, and the queue's ref comes with it.
 #[unsafe(no_mangle)]
-unsafe fn __bun_run_immediate_task(task: *mut (), vm: &VirtualMachine) -> bool {
-    // SAFETY: per fn contract — the only producer (`ImmediateObject::init`)
-    // stores a `*mut crate::timer::ImmediateObject`, so the cast is the identity.
-    let queued = unsafe { bun_ptr::RefPtr::from_raw(task.cast::<crate::timer::ImmediateObject>()) };
-    crate::timer::ImmediateObject::run(queued, vm)
+fn __bun_run_immediate_task(task: QueuedImmediate, vm: &VirtualMachine) -> bool {
+    ImmediateObject::run(ImmediateObject::from_queue(task), vm)
 }
 
-/// `__bun_cancel_pending_immediate` body — VM-teardown release of the event
-/// loop's `+1` ref on a still-queued `ImmediateObject` (low tier stores
-/// `*mut ()`, high tier owns the cast). Does not run the callback.
-///
-/// # Safety
-/// `task` was produced by `enqueue_immediate_task` from a live
-/// `timer::ImmediateObject` whose event-loop ref has not yet been released;
-/// `RuntimeState` is still installed.
 #[unsafe(no_mangle)]
-unsafe fn __bun_cancel_pending_immediate(task: *mut ()) {
-    // SAFETY: per fn contract — the only producer (`ImmediateObject::init`)
-    // stores a `*mut crate::timer::ImmediateObject`, so the cast is the identity.
-    let queued = unsafe { bun_ptr::RefPtr::from_raw(task.cast::<crate::timer::ImmediateObject>()) };
-    queued.release_unrun();
+fn __bun_cancel_pending_immediate(task: QueuedImmediate) {
+    ImmediateObject::from_queue(task).release_unrun();
 }
 
 /// `__bun_run_wtf_timer` body — cast the low-tier erased `*mut ()` to the real
@@ -1060,7 +1039,7 @@ pub(crate) unsafe fn fire_timer(
     now: &Timespec,
     vm: &VirtualMachine,
 ) -> bun_event_loop::JsResult<()> {
-    use crate::timer::{ImmediateObject, TimeoutObject, WTFTimer};
+    use crate::timer::{TimeoutObject, WTFTimer};
 
     /// Recover the embedding container from `t` (the popped timer slot).
     macro_rules! owner {
@@ -1163,8 +1142,7 @@ pub(crate) unsafe fn fire_timer(
         EventLoopTimerTag::DnsSdConnection => {
             #[cfg(target_os = "macos")]
             {
-                // SAFETY: per fn contract, and the thread has one timer with this tag.
-                unsafe { crate::dns_jsc::dns_sd::SharedConnection::on_early_out() };
+                crate::dns_jsc::dns_sd::SharedConnection::on_early_out();
                 Ok(())
             }
             #[cfg(not(target_os = "macos"))]

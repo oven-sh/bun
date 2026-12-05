@@ -298,9 +298,7 @@ pub struct VirtualMachine {
     pub transpiler_store: crate::runtime_transpiler_store::RuntimeTranspilerStore,
 
     #[cfg(not(windows))]
-    pub(crate) after_event_loop_callback_ctx: Cell<Option<*mut c_void>>,
-    #[cfg(not(windows))]
-    pub(crate) after_event_loop_callback: Cell<Option<bun_io::OpaqueCallback>>,
+    has_file_polls_to_free: Cell<bool>,
 
     pub(crate) remap_stack_frames_mutex: bun_threading::Mutex,
 
@@ -1520,10 +1518,12 @@ impl VirtualMachine {
 
     pub fn on_after_event_loop(&self) {
         #[cfg(not(windows))]
-        if let Some(cb) = self.after_event_loop_callback.take() {
-            let ctx = self.after_event_loop_callback_ctx.take();
-            // SAFETY: `cb` was registered with the matching `ctx`.
-            unsafe { cb(ctx.unwrap_or(core::ptr::null_mut())) };
+        if self.has_file_polls_to_free.get()
+            && let Some(polls) = self.rare_data.get().and_then(|rare| rare.file_polls.get())
+        {
+            self.has_file_polls_to_free.set(false);
+            // SAFETY: called after the tick has dispatched its events.
+            unsafe { polls.process_deferred_frees() };
         }
     }
 
@@ -2225,8 +2225,7 @@ impl VirtualMachine {
             // reconnect/lifetime timers, schedulers): their owners stay valid
             // and find them CANCELLED, but nothing fires again even where the
             // loop still turns (JSC's timers).
-            // SAFETY: fn contract.
-            unsafe { (hooks.disarm_all_timers_for_vm_teardown)() };
+            (hooks.disarm_all_timers_for_vm_teardown)();
         }
         self.gc_controller.disabled.set(true);
         crate::web_worker::join_child_workers(self.child_workers.take());
@@ -2675,7 +2674,7 @@ pub struct RuntimeHooks {
     /// The JSC heap is alive.
     pub stop_active_handles_for_vm_teardown: unsafe fn(vm: &VirtualMachine) -> SweepResult,
     /// Teardown only (never on a live VM): unlink every remaining EventLoopTimer.
-    pub disarm_all_timers_for_vm_teardown: unsafe fn(),
+    pub disarm_all_timers_for_vm_teardown: fn(),
 }
 
 bun_io::link_impl_EventLoopCtx! {
@@ -2688,12 +2687,7 @@ bun_io::link_impl_EventLoopCtx! {
                 .pending_unref_counter
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         },
-        after_event_loop_callback() => (*this).after_event_loop_callback.get(),
-        set_after_event_loop_callback(cb, ctx) => {
-            let vm = &*this;
-            vm.after_event_loop_callback.set(cb);
-            vm.after_event_loop_callback_ctx.set(ctx.map(|p| p.as_ptr()));
-        },
+        free_file_polls_after_tick() => (*this).has_file_polls_to_free.set(true),
         pipe_read_scratch() => &raw const *(*this).rare_data().pipe_read_scratch,
     }
 }
@@ -2913,9 +2907,7 @@ impl VirtualMachine {
             has_patched_run_main: Cell::new(false),
             transpiler_store: crate::runtime_transpiler_store::RuntimeTranspilerStore::init(),
             #[cfg(not(windows))]
-            after_event_loop_callback_ctx: Cell::new(None),
-            #[cfg(not(windows))]
-            after_event_loop_callback: Cell::new(None),
+            has_file_polls_to_free: Cell::new(false),
             remap_stack_frames_mutex: bun_threading::Mutex::new(),
             argv: opts.argv,
             origin_timer,
@@ -4277,11 +4269,8 @@ impl VirtualMachine {
         debugger.next_debugger_id.get()
     }
 
-    /// Note (§Dispatch): `task` is an erased
-    /// `*mut bun_runtime::timer::ImmediateObject` — see
-    /// [`crate::event_loop::RunImmediateFn`].
     #[inline]
-    pub fn enqueue_immediate_task(&self, task: *mut ()) {
+    pub fn enqueue_immediate_task(&self, task: crate::event_loop::QueuedImmediate) {
         self.event_loop().enqueue_immediate_task(task);
     }
 

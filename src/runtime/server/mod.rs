@@ -263,7 +263,7 @@ pub(crate) struct NewServer<const SSL: bool, const DEBUG: bool> {
     /// Set while a frame applies a phase or closes sockets. Reports that arrive meanwhile wait for that frame, and `schedule_deinit` doesn't free the server under it.
     phase_held: core::cell::Cell<bool>,
     /// Armed while listening: the server stops with the context that started it.
-    pub(crate) abort_handle: jsc::AbortHandle,
+    pub(crate) abort_handle: jsc::AbortHandleOf<Self>,
     /// The context of the script that started the server: what a request makes before its
     /// handler runs (its `AbortSignal`) belongs to it.
     pub(crate) context: core::cell::Cell<jsc::ContextId>,

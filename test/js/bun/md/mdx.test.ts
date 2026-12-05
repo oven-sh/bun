@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import fs from "node:fs";
 import path from "node:path";
-import { tryRenderStaticMdx } from "../../../../bench/mdx/static-html.mjs";
 
 const fixtureDir = path.join(import.meta.dir, "fixtures", "mdx");
 const repoRoot = path.resolve(import.meta.dir, "../../../..");
@@ -47,6 +46,28 @@ const LAST_ROUTE_ENTRY = "\u2514\u2500\u2500";
 const ROUTE_ENTRY_REGEX = /[├└]──\s+(\/\S*)\s+→\s+(\S+)/g;
 
 const Mdx = Bun.mdx;
+
+// Renders MDX that needs no module evaluation or components with Bun.markdown.html, and returns null for the rest.
+function tryRenderStaticMdx(source: string): string | null {
+  if (
+    /[{}]/.test(source) ||
+    /^[ \t]*(?:import|export)(?=[\s*"'])/m.test(source) ||
+    /!\[|javascript|&#|&(?:Tab|NewLine|colon);/i.test(source)
+  )
+    return null;
+  const text = source.replace(/^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g, "");
+  if (/^---\r?\n/.test(text)) return null;
+  let start = text.indexOf("<");
+  while (start !== -1) {
+    if (!text.startsWith("<br", start)) return null;
+    let end = start + 3;
+    while (text[end] === " " || text[end] === "\t") end++;
+    if (text[end] !== "/" || text[end + 1] !== ">") return null;
+    start = text.indexOf("<", end + 2);
+  }
+  const options = { tables: true, strikethrough: true, tasklists: true, noIndentedCodeBlocks: true, autolinks: true };
+  return Bun.markdown.html(text, options).replace(/<p>((?:[\t\n\v\f\r ]|<br[ \t]*\/>)+)<\/p>/g, "$1");
+}
 
 describe("MDX static HTML pipeline", () => {
   test.each([

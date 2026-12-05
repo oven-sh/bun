@@ -55,22 +55,8 @@ pub(crate) struct FrameworkRouter {
     // TODO: no code to sort this data structure
     pub(crate) dynamic_routes: DynamicRouteMap,
 
-    /// Arena allocator for pattern strings.
-    ///
-    /// This should be passed into `EncodedPattern::init_from_parts` or should be the
-    /// allocator used to allocate `StaticRoute.route_path`.
-    ///
-    /// Q: Why use this and not just free the strings for `EncodedPattern` and
-    ///    `StaticRoute` manually?
-    ///
-    /// A: Inside `fr.insert(...)` we iterate over `EncodedPattern/StaticRoute`,
-    ///    turning them into a bunch of `Route.Part`s, and we discard the original
-    ///    `EncodePattern/StaticRoute` structure.
-    ///
-    ///    In this process it's too easy to lose the original base pointer and
-    ///    length of the entire allocation. So we'll just allocate everything in
-    ///    this arena to ensure that everything gets freed.
-    pub(crate) pattern_string_arena: Arena,
+    /// Backing storage for `Route::part`.
+    pub(crate) part_payloads: Vec<u8>,
 }
 
 pub(crate) type StaticRouteMap = StringArrayHashMap<RouteIndex>;
@@ -78,11 +64,7 @@ pub(crate) type DynamicRouteMap = ArrayHashMap<EncodedPattern, RouteIndex, Effec
 
 /// A logical route, for which layouts are looked up on after resolving a route.
 pub(crate) struct Route {
-    // Payload bytes borrow from the sibling `pattern_string_arena` field — a
-    // self-referential borrow Rust lifetimes cannot express, so it is detached
-    // to `'static` via `to_owned_part()` at insertion. See `to_owned_part` for
-    // the safety invariant (arena outlives every `Route`).
-    pub(crate) part: Part<'static>,
+    part: StoredPart,
     pub r#type: TypeIndex,
 
     pub(crate) parent: Option<RouteIndex>,
@@ -194,7 +176,7 @@ impl FrameworkRouter {
             debug_assert!(paths::is_absolute(&ty.abs_root));
 
             routes.push(Route {
-                part: Part::Text(b""),
+                part: StoredPart::ROOT,
                 r#type: TypeIndex::init(u8::try_from(type_index).expect("int cast")),
                 parent: None,
                 next_sibling: None,
@@ -211,7 +193,7 @@ impl FrameworkRouter {
             routes,
             dynamic_routes: DynamicRouteMap::default(),
             static_routes: StaticRouteMap::default(),
-            pattern_string_arena: Arena::new(),
+            part_payloads: Vec::new(),
         })
     }
 }
@@ -250,15 +232,8 @@ pub enum InsertError {
 }
 bun_core::oom_from_alloc!(InsertError);
 
-// Runtime enum carrying both pattern shapes; profile if hot.
-pub(crate) enum InsertPattern {
-    Static(StaticPattern),
-    Dynamic(EncodedPattern),
-}
-
 impl FrameworkRouter {
     /// Insert a new file, potentially creating a Route for that file.
-    /// Moves ownership of EncodedPattern into the FrameworkRouter.
     ///
     /// This function is designed so that any insertion order will create an
     /// equivalent routing tree, but it does not guarantee that route indices
@@ -266,7 +241,9 @@ impl FrameworkRouter {
     pub(crate) fn insert(
         &mut self,
         ty: TypeIndex,
-        pattern: InsertPattern,
+        parts: &[Part],
+        // The URL length if the pattern has no parameters.
+        static_len: Option<usize>,
         file_kind: FileKind,
         file_path: &[u8],
         ctx: &mut dyn InsertionHandler,
@@ -276,26 +253,14 @@ impl FrameworkRouter {
         // The root route is the index of the type
         let root_route = Type::root_route_index(ty);
 
-        // Set up iterators (one will be None depending on pattern variant)
-        let (mut static_it, mut dynamic_it) = match &pattern {
-            InsertPattern::Static(p) => (Some(p.iterate()), None),
-            InsertPattern::Dynamic(p) => (None, Some(p.iterate())),
-        };
-        // Note: a closure can't express that the returned `Part<'a>` borrows from the
-        // iterator's `'a` (Rust infers fresh anon lifetimes per `'_`). Use a local fn item.
-        fn next_part<'a>(
-            s: &mut Option<StaticPatternIterator<'a>>,
-            d: &mut Option<EncodedPatternIterator<'a>>,
-        ) -> Option<Part<'a>> {
-            if let Some(it) = s {
-                it.next()
-            } else {
-                d.as_mut().unwrap().next()
-            }
-        }
+        // Group parts get route nodes only in dynamic patterns.
+        let mut it = parts
+            .iter()
+            .copied()
+            .filter(|part| static_len.is_none() || !matches!(part, Part::Group(_)));
 
         let new_route_index: RouteIndex = 'brk: {
-            let Some(mut current_part) = next_part(&mut static_it, &mut dynamic_it) else {
+            let Some(mut current_part) = it.next() else {
                 break 'brk root_route;
             };
 
@@ -303,8 +268,8 @@ impl FrameworkRouter {
             'outer: loop {
                 let mut next = self.route_ptr(route_index).first_child;
                 while let Some(current) = next {
-                    if current_part.eql(&self.route_ptr(current).part) {
-                        match next_part(&mut static_it, &mut dynamic_it) {
+                    if current_part.eql(&self.part_of(self.route_ptr(current))) {
+                        match it.next() {
                             None => break 'brk current, // found it!
                             Some(p) => current_part = p,
                         }
@@ -318,11 +283,9 @@ impl FrameworkRouter {
                 }
 
                 // Must add to this child
+                let part = StoredPart::append(current_part, &mut self.part_payloads);
                 let mut new_route_index = self.new_route(Route {
-                    // SAFETY: `current_part` borrows from `pattern_string_arena`
-                    // (owned by `self`), which outlives every `Route` stored in
-                    // `self.routes`.
-                    part: unsafe { current_part.to_owned_part() },
+                    part,
                     r#type: ty,
                     parent: Some(route_index),
                     first_child: None,
@@ -340,12 +303,10 @@ impl FrameworkRouter {
 
                 // Build each part out as another node in the routing graph. This makes
                 // inserting routes simpler to implement, but could technically be avoided.
-                while let Some(next_part_val) = next_part(&mut static_it, &mut dynamic_it) {
+                for next_part in it {
+                    let part = StoredPart::append(next_part, &mut self.part_payloads);
                     let newer_route_index = self.new_route(Route {
-                        // SAFETY: `next_part_val` borrows from
-                        // `pattern_string_arena` (owned by `self`), which
-                        // outlives every `Route` stored in `self.routes`.
-                        part: unsafe { next_part_val.to_owned_part() },
+                        part,
                         r#type: ty,
                         parent: Some(new_route_index),
                         first_child: None,
@@ -377,14 +338,10 @@ impl FrameworkRouter {
         if file_kind == FileKind::Page {
             // Another page with a different file path but the same URL pattern: `(a)/about.tsx`
             // and `(b)/about.tsx`, or `[a].tsx` and `[b].tsx`.
-            let aliased = match pattern {
-                InsertPattern::Static(p) => {
-                    let key: &[u8] = if p.route_path().is_empty() {
-                        b"/"
-                    } else {
-                        p.route_path()
-                    };
-                    let gop = self.static_routes.get_or_put(key)?;
+            let aliased = match static_len {
+                Some(len) => {
+                    // The inner map takes ownership of the key instead of copying it.
+                    let gop = (*self.static_routes).get_or_put(static_route_path(parts, len))?;
                     if gop.found_existing {
                         Some(*gop.value_ptr)
                     } else {
@@ -392,8 +349,9 @@ impl FrameworkRouter {
                         None
                     }
                 }
-                InsertPattern::Dynamic(p) => {
-                    let gop = self.dynamic_routes.get_or_put(p)?;
+                None => {
+                    let pattern = EncodedPattern::init_from_parts(parts);
+                    let gop = self.dynamic_routes.get_or_put(pattern)?;
                     if gop.found_existing {
                         Some(*gop.value_ptr)
                     } else {
@@ -416,19 +374,17 @@ impl FrameworkRouter {
 
 /// An enforced upper bound of 64 unique patterns allows routing to use no heap allocation
 #[derive(Default)]
-pub(crate) struct MatchedParams {
-    pub(crate) params: BoundedArray<MatchedParamEntry, { MatchedParams::MAX_COUNT }>,
+pub(crate) struct MatchedParams<'a> {
+    pub(crate) params: BoundedArray<MatchedParamEntry<'a>, { MatchedParams::MAX_COUNT }>,
 }
 
 #[derive(Copy, Clone)]
-pub(crate) struct MatchedParamEntry {
-    // Borrow from the input `path`/`pattern` buffers; both outlive the
-    // `MatchedParams` stack frame. See `RawSlice` invariant.
-    pub key: bun_ptr::RawSlice<u8>,
-    pub value: bun_ptr::RawSlice<u8>,
+pub(crate) struct MatchedParamEntry<'a> {
+    pub key: &'a [u8],
+    pub value: &'a [u8],
 }
 
-impl MatchedParams {
+impl MatchedParams<'_> {
     pub(crate) const MAX_COUNT: usize = 64;
 
     /// Convert the matched params to a JavaScript object
@@ -443,8 +399,8 @@ impl MatchedParams {
         // Create a JavaScript object with params
         let obj = JSValue::create_empty_object(global, params_array.len());
         for param in params_array {
-            let key_str = bun_core::String::clone_utf8(param.key.slice());
-            let value_str = bun_core::String::clone_utf8(param.value.slice());
+            let key_str = bun_core::String::clone_utf8(param.key);
+            let value_str = bun_core::String::clone_utf8(param.value);
 
             obj.put_bun_string_one_or_array(global, &key_str, value_str.into_js(global)?)?;
         }
@@ -456,7 +412,11 @@ impl FrameworkRouter {
     /// Fast enough for development to be seamless, but avoids building a
     /// complicated data structure that production uses to efficiently map
     /// urls to routes instead of this tree-traversal algorithm.
-    pub(crate) fn match_slow(&self, path: &[u8], params: &mut MatchedParams) -> Option<RouteIndex> {
+    pub(crate) fn match_slow<'a>(
+        &'a self,
+        path: &'a [u8],
+        params: &mut MatchedParams<'a>,
+    ) -> Option<RouteIndex> {
         params.params = BoundedArray::default();
 
         // Every route pattern starts with '/', but a request target or a path from JS might not.
@@ -478,6 +438,10 @@ impl FrameworkRouter {
 
     pub(crate) fn route_ptr(&self, i: RouteIndex) -> &Route {
         &self.routes[i.get() as usize]
+    }
+
+    pub(crate) fn part_of(&self, route: &Route) -> Part<'_> {
+        route.part.get(&self.part_payloads)
     }
 
     pub(crate) fn route_ptr_mut(&mut self, i: RouteIndex) -> &mut Route {
@@ -727,51 +691,15 @@ impl FrameworkRouter {
                             }
                         };
 
-                        let result = if param_count > 0 {
-                            let pattern = EncodedPattern::init_from_parts(
-                                parsed.parts,
-                                &self.pattern_string_arena,
-                            )?;
-                            self.insert(
-                                t_index,
-                                InsertPattern::Dynamic(pattern),
-                                file_kind,
-                                abs_path,
-                                ctx,
-                                &mut out_colliding_file_id,
-                            )
-                        } else {
-                            let allocation = self
-                                .pattern_string_arena
-                                .alloc_slice_fill_default::<u8>(static_total_len);
-                            let mut pos = 0usize;
-                            for part in parsed.parts {
-                                match part {
-                                    Part::Text(data) => {
-                                        allocation[pos] = b'/';
-                                        pos += 1;
-                                        allocation[pos..pos + data.len()].copy_from_slice(data);
-                                        pos += data.len();
-                                    }
-                                    Part::Group(_) => {}
-                                    Part::Param(_)
-                                    | Part::CatchAll(_)
-                                    | Part::CatchAllOptional(_) => unreachable!(),
-                                }
-                            }
-                            debug_assert!(pos == allocation.len());
-                            let pattern = StaticPattern {
-                                route_path: bun_ptr::RawSlice::new(allocation),
-                            };
-                            self.insert(
-                                t_index,
-                                InsertPattern::Static(pattern),
-                                file_kind,
-                                abs_path,
-                                ctx,
-                                &mut out_colliding_file_id,
-                            )
-                        };
+                        let result = self.insert(
+                            t_index,
+                            parsed.parts,
+                            (param_count == 0).then_some(static_total_len),
+                            file_kind,
+                            abs_path,
+                            ctx,
+                            &mut out_colliding_file_id,
+                        );
 
                         match result {
                             Ok(()) => {}

@@ -518,7 +518,6 @@ pub mod build_options {
 pub use bun_alloc::oom_from_alloc;
 pub use bun_alloc::{
     AllocError, is_slice_in_buffer, is_slice_in_buffer_t, out_of_memory, page_size,
-    range_of_slice_in_buffer,
 };
 // FFI ABI-safety primitives — `bun_opaque` is the zero-dep `#![no_std]` crate
 // that hosts both the opaque-handle macro and the layout-assert macro, so all

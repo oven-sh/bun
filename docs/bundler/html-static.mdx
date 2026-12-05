@@ -211,6 +211,8 @@ import "./more-styles.css";
 
 This generates `./app.css` and `./app.js` in the output directory. Bun bundles all CSS files imported from JavaScript into a single CSS file per entry point. If you import the same CSS file from multiple JavaScript files, Bun includes it only once in the output CSS file.
 
+When you build with `splitting`, the CSS that a module behind `import()` imports is not in the entry point's CSS file. The `import()` adds a `<link rel="stylesheet">` for it when it runs, and loads the module when the stylesheet has loaded. See [`modulePreload`](/bundler#modulepreload).
+
 ## Plugins
 
 The dev server supports plugins.

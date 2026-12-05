@@ -704,6 +704,13 @@ fn entries_loaded_mid_evaluation(
     Ok(loads)
 }
 
+/// `merge_small_chunks` calls it with the importers of each entry point and `load_class`, and folds nothing. A style sheet stays once its chunk is requested, so there an importer at a top-level await counts as loaded too.
+pub(crate) type WithLoadClasses<'u, 'a> = &'u mut dyn FnMut(
+    &LinkerContext<'_, 'a>,
+    &[AutoBitSet],
+    &mut dyn FnMut(&AutoBitSet) -> crate::Result<AutoBitSet>,
+) -> crate::Result<()>;
+
 /// Folds code-splitting chunks into other chunks where that is unobservable,
 /// so fewer modules are loaded at runtime.
 ///
@@ -744,10 +751,11 @@ fn entries_loaded_mid_evaluation(
 /// Runs before `compute_chunks` groups files by `entry_bits`; it rewrites
 /// `File.entry_bits` in place so everything downstream (chunk membership,
 /// cross-chunk imports) sees the merged layout.
-pub(crate) fn merge_small_chunks(
-    this: &mut LinkerContext,
+pub(crate) fn merge_small_chunks<'a>(
+    this: &mut LinkerContext<'_, 'a>,
     temp: &Arena,
     min_chunk_size: u64,
+    lazy_css: Option<WithLoadClasses<'_, 'a>>,
 ) -> crate::Result<()> {
     let _trace = bun_core::perf::trace("Bundler.mergeSmallChunks");
     debug_assert!(this.graph.code_splitting);
@@ -757,7 +765,8 @@ pub(crate) fn merge_small_chunks(
     let entry_source_indices = this.graph.entry_points.items_source_index();
     let kinds = this.graph.files.items_entry_point_kind();
     let fold_pure = min_chunk_size > 0;
-    if !fold_pure
+    if lazy_css.is_none()
+        && !fold_pure
         && !entry_source_indices
             .iter()
             .any(|&source_index| kinds[source_index as usize] == EntryPoint::Kind::DynamicImport)
@@ -868,7 +877,7 @@ pub(crate) fn merge_small_chunks(
         if is_dynamic_entry(entry_id)
             && !required_sync.is_set(entry_id)
             && importer_bits[entry_id].find_first_set().is_some()
-            && !importer_bits[entry_id].has_intersection(&awaits)
+            && (lazy_css.is_some() || !importer_bits[entry_id].has_intersection(&awaits))
         {
             guaranteed.set(entry_id);
         }
@@ -983,6 +992,9 @@ pub(crate) fn merge_small_chunks(
         }
         Ok(class)
     };
+    if let Some(lazy_css) = lazy_css {
+        return lazy_css(this, &importer_bits, &mut load_class);
+    }
 
     // Group the live JS files by their chunk key, and the groups by their
     // load-condition class (the key with redundant dynamic entries removed).

@@ -29,6 +29,7 @@ pub(crate) fn find_imported_css_files_in_js_order(
     this: &LinkerContext,
     _temp: &Arena,
     entry_point: Index,
+    stop_at_split: bool,
 ) -> Vec<Index> {
     if !(this.parse_graph().input_files.items_loader().iter()).any(|loader| loader.is_css()) {
         return Vec::new();
@@ -80,6 +81,9 @@ pub(crate) fn find_imported_css_files_in_js_order(
                 let record = &records[import_record_index as usize];
                 if record.source_index.is_valid()
                     && !visited.is_set(record.source_index.get() as usize)
+                    // `__preloadCss` links the sheets behind a split `import()` when it runs.
+                    && !(stop_at_split
+                        && this.is_external_dynamic_import(record, source_index.get()))
                 {
                     stack.push(Frame::Enter(record.source_index));
                 }

@@ -664,6 +664,7 @@ pub(crate) fn scan_imports_and_exports(
         let mut runtime_export_cjs_symbol_ref: Ref = Ref::NONE;
         let mut ident_scratch: Vec<u8> = Vec::new();
         let module_preload = this.module_preload();
+        let preload_runtime_name = this.preload_runtime_name;
         let export_runtime_function = this.export_runtime_function();
         let (arena, code_splitting) = (this.graph.arena(), this.graph.code_splitting);
         this.entry_point_part_indices = vec![u32::MAX; this.graph.ast.len()];
@@ -1345,7 +1346,7 @@ pub(crate) fn scan_imports_and_exports(
                     uses.generate_runtime_symbol_import_and_use(
                         source_index,
                         Index::part(part_index as u32),
-                        b"__preload",
+                        preload_runtime_name,
                         preload_uses,
                     )?;
                 }

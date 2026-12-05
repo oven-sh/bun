@@ -141,6 +141,16 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                         import_record
                             .flags
                             .insert(bun_ast::ImportRecordFlags::IMPORTS_CHUNK);
+                        if import_record.kind == bun_ast::ImportKind::Dynamic
+                            && matches!(
+                                &chunks[other_chunk_index as usize].content,
+                                chunk::Content::Javascript(js) if !js.lazy_css_chunks.is_empty()
+                            )
+                        {
+                            import_record
+                                .flags
+                                .insert(bun_ast::ImportRecordFlags::WAITS_FOR_STYLE_SHEETS);
+                        }
 
                         // Track this cross-chunk dynamic import so we make sure to
                         // include its hash when we're calculating the hashes of all

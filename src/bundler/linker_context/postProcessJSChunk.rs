@@ -44,6 +44,7 @@ fn module_preload_registration(
     chunk_index: usize,
     chunks: &[Chunk],
 ) -> Result<Vec<u8>, crate::Error> {
+    use crate::chunk::Content;
     use std::io::Write as _;
     let mut code = Vec::new();
     if !c.module_preload()
@@ -57,14 +58,38 @@ fn module_preload_registration(
     let chunks_ref = c.graph.symbols.follow(c.chunks_runtime_ref);
 
     // `reached[i]` gets local index `i`; sites and `seen` use the stable `id()`.
-    let reached = Chunk::reachable_chunks(
+    let mut reached = Chunk::reachable_chunks(
         chunks,
         chunk_index as u32,
         &[bun_ast::ImportKind::Stmt, bun_ast::ImportKind::Dynamic],
     )?;
+    let imported_chunks = reached.len();
     let mut local = vec![u32::MAX; chunks.len()];
     for (i, &chunk_index) in reached.iter().enumerate() {
         local[chunk_index as usize] = i as u32;
+    }
+    // A chunk that an `import()` loads brings its style sheets; what imports a chunk statically already has them.
+    let mut imported = bun_collections::AutoBitSet::init_empty(chunks.len())?;
+    for &chunk_index in &reached[..imported_chunks] {
+        for import in chunks[chunk_index as usize].cross_chunk_imports.iter() {
+            if import.import_kind == bun_ast::ImportKind::Dynamic {
+                imported.set(import.chunk_index as usize);
+            }
+        }
+    }
+    for i in 0..imported_chunks {
+        let Content::Javascript(js) = &chunks[reached[i] as usize].content else {
+            continue;
+        };
+        if !imported.is_set(reached[i] as usize) {
+            continue;
+        }
+        for &css_chunk in js.lazy_css_chunks.iter() {
+            if local[css_chunk as usize] == u32::MAX {
+                local[css_chunk as usize] = reached.len() as u32;
+                reached.push(css_chunk);
+            }
+        }
     }
 
     write!(
@@ -86,10 +111,31 @@ fn module_preload_registration(
     for (i, &chunk_index) in reached.iter().enumerate() {
         let other = &chunks[chunk_index as usize];
         let sep = if i == 0 { "" } else { "," };
+        if matches!(other.content, Content::Css(_)) {
+            // A style sheet is a bare path.
+            write!(&mut code, "{sep}\"{}\"", bstr::BStr::new(other.unique_key)).unwrap();
+            continue;
+        }
         write!(&mut code, "{sep}[\"{}\"", bstr::BStr::new(other.unique_key)).unwrap();
         for import in other.cross_chunk_imports.iter() {
             if import.import_kind == bun_ast::ImportKind::Stmt {
                 write!(&mut code, ",{}", local[import.chunk_index as usize]).unwrap();
+            }
+        }
+        if let Content::Javascript(js) = &other.content {
+            // `__preload` pops the last index first.
+            if imported.is_set(chunk_index as usize) {
+                for &css_chunk in js.lazy_css_chunks.iter().rev() {
+                    write!(&mut code, ",{}", local[css_chunk as usize]).unwrap();
+                }
+            }
+            // `~index`: marked as linked, and not linked. Only the sheet of the entry point that registers the graph is known to be on the page.
+            if i == 0 {
+                for &css_chunk in js.css_chunks.iter().chain(js.covered_css_chunks.iter()) {
+                    if local[css_chunk as usize] != u32::MAX {
+                        write!(&mut code, ",{}", !i64::from(local[css_chunk as usize])).unwrap();
+                    }
+                }
             }
         }
         code.push(b']');

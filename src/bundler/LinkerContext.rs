@@ -89,6 +89,8 @@ pub(crate) struct LinkerContext<'l, 'a> {
     /// `__preload` / `__chunks`: modulepreload for split browser `import()`s.
     pub(crate) preload_runtime_ref: Ref,
     pub(crate) chunks_runtime_ref: Ref,
+    /// `__preload`, or `__preloadCss` in a bundle that has style sheets.
+    pub(crate) preload_runtime_name: &'static [u8],
 
     pub(crate) options: LinkerOptions<'l>,
 
@@ -321,6 +323,13 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         let runtime_named_exports = &graph.ast.items_named_exports()[Index::RUNTIME.get() as usize];
         let runtime_export =
             |name: &[u8]| runtime_named_exports.get(name).map(|export| export.ref_);
+        // A bundle without style sheets does not pay for the code that links them.
+        let (preload_runtime_name, chunks_runtime_name): (&[u8], &[u8]) =
+            if (parse_graph.input_files.items_loader().iter()).any(|loader| loader.is_css()) {
+                (b"__preloadCss", b"__chunksCss")
+            } else {
+                (b"__preload", b"__chunks")
+            };
 
         let mut this = Self {
             bundle,
@@ -331,8 +340,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             promise_all_runtime_ref: runtime_export(b"__promiseAll")
                 .expect("infallible: runtime export"),
             // Browser runtime only (`RUNTIME_PRELOAD_BROWSER`).
-            preload_runtime_ref: runtime_export(b"__preload").unwrap_or(Ref::NONE),
-            chunks_runtime_ref: runtime_export(b"__chunks").unwrap_or(Ref::NONE),
+            preload_runtime_ref: runtime_export(preload_runtime_name).unwrap_or(Ref::NONE),
+            chunks_runtime_ref: runtime_export(chunks_runtime_name).unwrap_or(Ref::NONE),
+            preload_runtime_name,
             graph,
             options: LinkerOptions::new(&bundle.transpiler.options),
             unique_key_prefix: b"",

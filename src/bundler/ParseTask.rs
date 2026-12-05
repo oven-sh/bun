@@ -415,6 +415,7 @@ export var __require = /* @__PURE__ */ (x =>
 // imports — and each split `import()` of chunk `id` first `__preload`s it:
 // a `<link rel=modulepreload>` for every chunk it statically imports, so the
 // whole graph downloads in parallel instead of one module depth per round trip.
+// `__preloadCss` / `__chunksCss` are the two for a bundle with style sheets: a bare-path node is a sheet to link, `~i` in the entry's node says the page's own sheet holds sheet `i`, and an `import()` that waits for its sheets to load or fail passes itself as `load`.
 // Globals go through `globalThis` so bundling does not reserve their names.
 const RUNTIME_PRELOAD_BROWSER: &str = "
 var __chunkGraphs, __chunkSeen, __chunkNonce;
@@ -441,6 +442,53 @@ export var __chunks = (base, ids, nodes, entry) => {
   (__chunkGraphs ||= []).push([base, graph, ids]);
   __chunkSeen ||= {};
   __preload(ids[entry], 1);
+};
+var __chunkLater;
+var __chunkLoaded = (g, link, id) =>
+  new g.Promise(resolve => {
+    link.onload = resolve;
+    link.onerror = () => {
+      delete __chunkSeen[id];
+      resolve();
+    };
+  });
+export var __preloadCss = (id, seenOnly, load) => {
+  var g = globalThis, d = g.document, wait = [], known, stack, head, j, node, k, link, css;
+  for (var [base, graph, ids] of __chunkGraphs || [])
+    for (stack = [id], known ||= graph[id]; (j = stack.pop()); )
+      if ((node = graph[j])) {
+        css = typeof node == 'string';
+        if ((link = __chunkSeen[j])) {
+          if (css) load && link.then && wait.push(link);
+          if (css || !load || j !== id) continue;
+        }
+        __chunkSeen[j] ||= 1;
+        if (!css)
+          for (k = 1; k < node.length; k++)
+            if ((head = node[k]) >= 0) stack.push(ids[head]);
+            else if (seenOnly) __chunkSeen[ids[~head]] = 1;
+        if (!link && !seenOnly && (css || load || j !== id) && (head = d && d.head)) {
+          if (__chunkNonce === void 0)
+            __chunkNonce = ((k = d.querySelector('meta[property=csp-nonce]') || d.querySelector('script[nonce],link[nonce],style[nonce]')) && (k.nonce || k.getAttribute('nonce'))) || '';
+          link = d.createElement('link');
+          link.rel = css ? 'stylesheet' : 'modulepreload';
+          link.crossOrigin = '';
+          if (__chunkNonce) link.nonce = __chunkNonce;
+          link.href = new g.URL(css ? node : node[0], base);
+          if (css && load) wait.push((__chunkSeen[j] = __chunkLoaded(g, link, j)));
+          head.appendChild(link);
+        }
+      }
+  known || (__chunkLater ||= new g.Set()).add(id);
+  return load && (wait.length ? g.Promise.all(wait).then(load) : load());
+};
+export var __chunksCss = (base, ids, nodes, entry) => {
+  for (var graph = {}, i = 0; i < ids.length; i++) graph[ids[i]] = nodes[i];
+  (__chunkGraphs ||= []).push([base, graph, ids]);
+  __chunkSeen ||= {};
+  if (__chunkLater && __chunkLater.has(ids[entry])) delete graph[ids[entry]];
+  else __preloadCss(ids[entry], 1);
+  for (i of [...(__chunkLater || [])]) __chunkLater.delete(i), __preloadCss(i);
 };
 ";
 

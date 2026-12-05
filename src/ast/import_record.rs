@@ -112,6 +112,9 @@ bitflags::bitflags! {
 
         /// The resolver made the import external. A module of the bundle can have the same path: it is not that module.
         const IS_EXTERNAL = 1 << 21;
+
+        /// With `IMPORTS_CHUNK`: `__preloadCss` starts the `import()` once the chunk's style sheets have loaded.
+        const WAITS_FOR_STYLE_SHEETS = 1 << 22;
     }
 }
 

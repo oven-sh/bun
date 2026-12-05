@@ -4,7 +4,7 @@ use core::num::NonZeroU32;
 
 use bun_alloc::Arena;
 use bun_ast::{ImportKind, ImportRecord, ImportRecordFlags, Range};
-use bun_collections::{ArrayHashMap, StringArrayHashMap, VecExt};
+use bun_collections::{ArrayHashMap, DynamicBitSet, StringArrayHashMap, VecExt};
 use bun_core::{StackCheck, handle_oom};
 
 use crate::Graph::Graph;
@@ -45,11 +45,14 @@ use bun_ast::Index as AstIndex;
 pub(crate) fn find_imported_files_in_css_order<'a>(
     this: &LinkerContext<'_, 'a>,
     entry_points: &[Index],
+    composed_elsewhere: Option<&DynamicBitSet>,
 ) -> Result<Vec<CssImportOrder<'a>>, CssImportChainTooDeep> {
     struct Visitor<'v, 'a> {
         arena: &'a Arena,
         all_import_records: &'v [bun_ast::import_record::List<'a>],
         parse_graph: &'v Graph<'a>,
+        /// Files not visited for a `composes` that names them: another chunk that the page links has them.
+        composed_elsewhere: Option<&'v DynamicBitSet>,
 
         has_external_import: bool,
         visited: Vec<Index>,
@@ -237,6 +240,9 @@ pub(crate) fn find_imported_files_in_css_order<'a>(
             for record in self.all_import_records[source_index.get() as usize].as_slice() {
                 if record.kind == ImportKind::Composes
                     && record.source_index.is_valid()
+                    && !self.composed_elsewhere.is_some_and(|elsewhere| {
+                        elsewhere.is_set(record.source_index.get() as usize)
+                    })
                     && !self.visit_import(source_index, record, wrapping_conditions)
                 {
                     return;
@@ -271,6 +277,7 @@ pub(crate) fn find_imported_files_in_css_order<'a>(
     let mut visitor = Visitor {
         arena,
         parse_graph: this.parse_graph(),
+        composed_elsewhere,
         visited: Vec::<Index>::init_capacity(16),
         all_import_records: all_import_records_slice,
         has_external_import: false,

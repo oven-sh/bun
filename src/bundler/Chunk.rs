@@ -1153,6 +1153,10 @@ pub struct JavaScriptChunk {
     ///
     /// Mutated while sorting chunks in `computeChunks`
     pub(crate) css_chunks: Box<[u32]>,
+    /// The CSS chunks `__preloadCss` links, in this order, when an `import()` loads this chunk (`compute_lazy_css_chunks`).
+    pub(crate) lazy_css_chunks: Box<[u32]>,
+    /// Other CSS chunks whose sheets `css_chunks` already holds: the page must not link them again.
+    pub(crate) covered_css_chunks: Box<[u32]>,
 
     /// Serialized ModuleInfo for ESM bytecode (--compile --bytecode --format=esm)
     pub(crate) module_info_bytes: Option<Box<[u8]>>,
@@ -1162,6 +1166,8 @@ pub struct JavaScriptChunk {
 
 pub struct CssChunk<'a> {
     pub(crate) imports_in_chunk_in_order: Vec<CssImportOrder<'a>>,
+    /// The sheet that gives the chunk its `[name]` when its entry point does not: one `import()` target can have several CSS chunks.
+    pub(crate) name_from_sheet: Option<Index>,
 }
 
 /// Borrows from `Graph::css_asts`.

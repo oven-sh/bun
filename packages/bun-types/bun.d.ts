@@ -3440,6 +3440,15 @@ declare module "bun" {
      * statically imports, so a chunk's dependencies download in parallel
      * instead of one import depth per round trip. CLI: `--no-module-preload`.
      *
+     * Each `import()` also adds a `<link rel="stylesheet">` for the CSS that
+     * its target imports, the first time it runs. It loads the module when
+     * the stylesheet has loaded or failed to load. That CSS is not in the
+     * entrypoint's CSS file, unless the entrypoint imports it too. The links
+     * have the `crossorigin` attribute, and the nonce of the page's
+     * `<meta property="csp-nonce">` tag or of its first script, link or style
+     * element with a nonce. With `false`, the entrypoint's CSS file holds the CSS
+     * behind every `import()` and nothing loads CSS at runtime.
+     *
      * @default true
      */
     modulePreload?: boolean;
@@ -4932,7 +4941,11 @@ declare module "bun" {
         inlinedStrings?: string[];
         /** Entrypoint path, if this output is an entrypoint */
         entryPoint?: string;
-        /** Path to the associated CSS bundle (for JS entrypoints with CSS) */
+        /**
+         * Path to the associated CSS bundle (for JS entrypoints with CSS). For a chunk that an `import()`
+         * loads, this is the CSS file that only this chunk needs. CSS that the chunk shares with other
+         * lazily loaded chunks is in other CSS outputs, which `cssBundle` does not name.
+         */
         cssBundle?: string;
       };
     };

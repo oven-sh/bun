@@ -2301,7 +2301,6 @@ describe.concurrent("bundler", () => {
     },
   });
   itBundled("default/ImportWithQueryParameter", {
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         // Each of these should have a separate identity (i.e. end up in the output file twice)
@@ -2310,6 +2309,9 @@ describe.concurrent("bundler", () => {
         console.log(foo, bar)
       `,
       "/file.txt": `This is some text`,
+    },
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").split("This is some text").length - 1).toBe(2);
     },
     run: {
       stdout: "This is some text This is some text",

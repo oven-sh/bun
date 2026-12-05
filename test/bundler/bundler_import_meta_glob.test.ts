@@ -1,15 +1,16 @@
 import { describe, expect } from "bun:test";
+import { isWindows } from "harness";
 import { readdirSync } from "node:fs";
 import { cases, tree, type Entry } from "../js/bun/resolve/import-meta-glob-cases";
 import { itBundled } from "./expectBundled";
 
-// Nothing exists above the bundle's root, and the bundler can't resolve a path with a query, so skip those cases.
+// Nothing exists above the bundle's root, so skip those cases.
 const files = Object.fromEntries(
   Object.entries(tree)
     .filter(([path]) => path.startsWith("proj/"))
     .map(([path, contents]) => [path.slice("proj".length), contents]),
 );
-const bundled = cases.filter(([code]) => !code.includes("outside.ts") && !/query: ("[^"]|\{ )/.test(code));
+const bundled = cases.filter(([code]) => !code.includes("outside.ts"));
 
 const allCases = {
   files: {
@@ -169,6 +170,36 @@ describe("bundler", () => {
       file: "/out/entry.js",
       stdout: `./query.sql\n{"./assets/icon.svg":"./icon.svg","./assets/query.sql":"./query.sql"}`,
     },
+  });
+
+  // A suffix that has no module in a bundle is the error that an import of the path gives.
+  itBundled("import-meta-glob/QueryWorker", {
+    entryPoints: ["/entry.ts"],
+    files: {
+      "/workers/job.ts": `postMessage(1);`,
+      "/entry.ts": `console.log(import.meta.glob("./workers/*.ts", { query: "?worker" }));`,
+    },
+    bundleErrors: {
+      "/entry.ts": [
+        `The bundler does not support the "?worker" suffix of "./workers/job.ts?worker". Worker bundling is tracked in https://github.com/oven-sh/bun/issues/18601`,
+      ],
+    },
+  });
+
+  // With a query after it, a path is cut at its first "?": a name that has one would give another file.
+  (isWindows ? itBundled.skip : itBundled)("import-meta-glob/QueryOnANameWithAQuestionMark", {
+    entryPoints: ["/entry.ts"],
+    files: {
+      "/dir/a.ts": `export default "a";`,
+      "/dir/a?b.ts": `export default "a?b";`,
+      "/entry.ts": `
+        console.log(JSON.stringify(import.meta.glob("./dir/*.ts", { query: "?x=1", import: "default", eager: true })));
+        console.log(JSON.stringify(import.meta.glob("./dir/*.ts", { import: "default", eager: true })));`,
+    },
+    bundleWarnings: {
+      "/entry.ts": [`"import.meta.glob" skipped "./dir/a?b.ts" because its name can't be used in an import`],
+    },
+    run: { stdout: `{"./dir/a.ts":"a"}\n{"./dir/a.ts":"a","./dir/a?b.ts":"a?b"}` },
   });
 
   itBundled("import-meta-glob/TsconfigPathsAndPackageImports", {

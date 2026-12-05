@@ -958,6 +958,26 @@ console.log(typeof url, url.endsWith(".html"));
     }
   });
 
+  // A server-side HTML import is one page for each file. A query on the specifier does not make a second one.
+  itBundled("html-import/with-query", {
+    outdir: "out/",
+    files: {
+      "/server.js": `
+import versioned from "./client.html?v=1";
+import plain from "./client.html";
+console.log(JSON.stringify([versioned.index, versioned === plain]));
+`,
+      "/client.html": `<!DOCTYPE html><html><head><script src="./client.js"></script></head><body></body></html>`,
+      "/client.js": `console.log("client");`,
+    },
+    entryPoints: ["/server.js"],
+    target: "bun",
+    run: { stdout: '["./client.html",true]' },
+    onAfterBundle(api) {
+      expect(readManifests(api, "out/server.js")).toHaveLength(1);
+    },
+  });
+
   // Of a page that nothing else imports.
   for (const splitting of [false, true]) {
     for (const plugin of [false, true]) {

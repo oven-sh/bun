@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test";
 import { isWindows } from "harness";
+import { readdirSync } from "node:fs";
 import path from "node:path";
 import { type BundlerTestBundleAPI, itBundled } from "./expectBundled";
 
@@ -225,6 +226,39 @@ export const padZero = (num) => String(num).padStart(2, '0');`,
       expect(jsBundle).toContain("Hello");
       expect(jsBundle).toContain("padZero");
       expect(jsBundle).toContain("formatDate");
+    },
+  });
+
+  // As in a browser, a script URL with a query is a module of its own, and the page runs it as a script whatever the query is:
+  // "?raw" and "?url" pick a loader only on an import in a script.
+  itBundled("html/script-src-with-query", {
+    outdir: "out/",
+    files: {
+      "/in/index.html": `
+<!DOCTYPE html>
+<html>
+  <head>
+    <script type="module" src="./main.js?v=2"></script>
+    <script type="module" src="./main.js"></script>
+    <script type="module" src="./main.js?raw"></script>
+    <script type="module" src="./main.js?url"></script>
+  </head>
+  <body></body>
+</html>`,
+      "/in/main.js": `
+import text from "./note.txt?raw";
+console.log("main runs", text);`,
+      "/in/note.txt": `note`,
+    },
+    entryPoints: ["/in/index.html"],
+    onAfterBundle(api) {
+      const htmlContent = api.readFile("out/index.html");
+      expect(htmlContent).not.toContain("main.js");
+      expect(readdirSync(api.outdir).filter(name => name.endsWith(".js"))).toHaveLength(1);
+      const jsMatch = htmlContent.match(/src="(.*\.js)"/);
+      const jsBundle = api.readFile("out/" + jsMatch![1]);
+      expect(jsBundle.split(`console.log("main runs"`).length - 1).toBe(4);
+      expect(jsBundle.split(`"note"`).length + jsBundle.split("`note`").length - 2).toBe(1);
     },
   });
 

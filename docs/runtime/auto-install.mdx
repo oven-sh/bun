@@ -15,7 +15,7 @@ foo();
 
 The first time you run this script, Bun auto-installs `"foo"` and caches it. Later runs use the cached version.
 
-Auto-install is off when a [security scanner](/runtime/bunfig#install-security-scanner) is configured in the global `.bunfig.toml`, or in a `bunfig.toml` from the working directory or the importing file up to the [project root](#project-root). It is also off when one of those files can't be parsed, or when a `package.json` that Bun reads to find the project root can't be read or parsed. `-i` and `--install` do not turn it back on. The import fails and tells you to run `bun install`.
+Auto-install is off when a [security scanner](/runtime/bunfig#install-security-scanner) is configured, in the global `.bunfig.toml` or in a `bunfig.toml` of the [project](#project-root). It's also off when Bun can't parse one of those files, or can't read or parse a `package.json` it reads to find the project. `-i` and `--install` don't turn it back on: the import fails and tells you to run `bun install`.
 
 ---
 
@@ -58,15 +58,12 @@ Once Bun determines a version or version range, it:
 2. When resolving `latest`, checks if `package@latest` was downloaded and cached in the last _24 hours_. If so, uses it.
 3. Otherwise, downloads and installs the appropriate version from the registry.
 
-With `bun --prefer-offline` (or [`install.prefer = "offline"`](/runtime/bunfig#install-prefer)), Bun resolves versions and tags from the cached registry metadata, however old it is, and only asks the registry for a package that is not in the cache.
+With `bun --prefer-offline` (or [`install.prefer = "offline"`](/runtime/bunfig#install-prefer)), Bun resolves versions and tags from the cached registry metadata, however old it is, and only asks the registry for a package that isn't in the cache.
 
-The first import of a package that is not in the cache blocks the thread until the download finishes. Timers and other requests' handlers do not run inside `require()`, `import()`, or `Bun.resolveSync()`.
-
-The import fails if the registry sends nothing for about 30 seconds (`BUN_CONFIG_HTTP_IDLE_TIMEOUT` changes that).
-
-When the registry responds that a package doesn't exist (404), Bun doesn't request it again for 5 minutes, or less if the response's `Cache-Control` says so. After any other failure of a lookup or a download, such as a 5xx or a dropped connection, Bun retries the request a few times. If the import still fails, an import in a later turn of the event loop (after a timer or I/O) sends the request again.
-
-When Bun cannot write to the cache, on a read-only file system for example, packages that are already in the cache still load. An import that needs a download throws the same error as an import of a missing package, with the reason as a note.
+- The first import of a package that isn't cached blocks the thread until the download finishes. Timers and other handlers don't run inside that `require()`, `import()` or `Bun.resolveSync()`.
+- The import fails if the registry sends nothing for about 30 seconds. `BUN_CONFIG_HTTP_IDLE_TIMEOUT` changes the limit.
+- A package that the registry says doesn't exist (404) isn't requested again for 5 minutes, or less if the response's `Cache-Control` says so. Other failures, such as a 500 or a dropped connection, are retried a few times (a 501 is not), and an import in a later turn of the event loop tries again.
+- When Bun can't write to the cache, as on a read-only file system, cached packages still load. An import that needs a download fails with the reason in a note.
 
 ---
 
@@ -79,9 +76,11 @@ Bun downloads packages from the npm registry (`https://registry.npmjs.org/`) unl
 //npm.myorg.com/:_authToken=${NPM_TOKEN}
 ```
 
-Bun reads the user's `.npmrc`, then the `.npmrc` in the directory where you started `bun`, then each `.npmrc` from the [project root](#project-root) down to the importing file. Then it reads the `[install]` section of each `bunfig.toml` in those same directories, in the same order. Later files override earlier ones, so the file closest to the importing file wins. If you started `bun` from a directory inside the project, that directory's files are read in their normal position instead of first. Other `.npmrc` options, such as `cache`, apply to `bun install` and the other package manager commands only. `install.auto` and `install.prefer` count only in the directory where you started `bun`.
+Bun reads your user `.npmrc`, then the `.npmrc` in the folder where you started `bun`, then each `.npmrc` from the [project root](#project-root) down to the importing file. If you started `bun` in one of those folders, its `.npmrc` keeps its place in that list instead of coming second.
 
-Auto-install replaces `${NAME}` with a variable from the environment of the script, which includes its `.env` files. `bun install` reads `.env.production` where a script reads `.env.development` by default.
+Then Bun reads the `[install]` section of each `bunfig.toml` in the same folders, in the same order. The file closest to the importing file wins. `install.auto` and `install.prefer` only count in the folder where you started `bun`.
+
+In these files, `${NAME}` comes from the script's environment, including its `.env` files. That can differ from `bun install`, which reads `.env.production` where a script reads `.env.development`.
 
 ---
 

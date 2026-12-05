@@ -96,8 +96,7 @@ mod tests {
     use crate::File;
 
     fn file_of(bytes: &[u8]) -> File {
-        // SAFETY: the name ends in a NUL.
-        let fd = unsafe { libc::memfd_create(c"mmap".as_ptr(), libc::MFD_ALLOW_SEALING) };
+        let fd = crate::safe_libc::memfd_create(c"mmap".into(), libc::MFD_ALLOW_SEALING);
         let file = File::from_fd(Fd::from_native(fd));
         file.write_all(bytes).unwrap();
         file

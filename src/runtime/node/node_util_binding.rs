@@ -41,8 +41,7 @@ pub(crate) fn uv_translate_sys_error(errno: f64) -> i32 {
     }
     #[cfg(windows)]
     {
-        let uv_err = bun_libuv_sys::uv_translate_sys_error(n);
-        if uv_err != 0 { uv_err } else { -UV_E::INVAL }
+        bun_errno::uv_translate_sys_error(n)
     }
     #[cfg(not(windows))]
     {
@@ -138,16 +137,12 @@ impl<'a, T: Copy + PartialEq + From<u8>> SplitNewlineIterator<'a, T> {
 }
 
 pub(crate) fn normalize_encoding<'a>(heap: &JsHeap<'a>, encoding: &BunString) -> JsLocal<'a> {
-    // SAFETY: the name of an encoding is a string the VM already has.
-    let global = unsafe { heap.global() };
     let found = if encoding.length() == 0 {
         Some(Encoding::Utf8)
     } else {
         Encoding::from_bun_string(encoding)
     };
-    found.map_or(JsLocal::UNDEFINED, |found| {
-        JsLocal::new(heap, found.to_js(global))
-    })
+    found.map_or(JsLocal::UNDEFINED, |found| found.to_js(heap))
 }
 
 pub(crate) fn parse_env<'a>(heap: &JsHeap<'a>, content: &[u8]) -> bindgen::Result<'a, JsLocal<'a>> {

@@ -538,7 +538,7 @@ impl InternalSourceMap<'_> {
 
 impl InternalSourceMap<'_> {
     /// Every mapping, in generated order.
-    pub(crate) fn for_each(self, mut each: impl FnMut(Mapping)) {
+    pub fn for_each(self, mut each: impl FnMut(Mapping)) {
         self.for_each_state(|state| each(state.to_mapping()));
     }
 

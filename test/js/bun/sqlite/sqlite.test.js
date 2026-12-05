@@ -5704,11 +5704,11 @@ describe("db.function()", () => {
     [["f", { safeIntegers: 0 }, () => {}], 'Expected the "safeIntegers" option to be a boolean'],
     [
       ["f", Object.defineProperty(() => {}, "length", { value: 1.5 })],
-      "Expected function.length to be a positive integer",
+      "Expected function.length to be a non-negative integer",
     ],
     [
       ["f", Object.defineProperty(() => {}, "length", { value: -1 })],
-      "Expected function.length to be a positive integer",
+      "Expected function.length to be a non-negative integer",
     ],
   ])("function(...%j) is a TypeError", (args, message) => {
     using db = new Database(":memory:");
@@ -5985,7 +5985,7 @@ describe("db.aggregate()", () => {
     [["g", { step: () => {}, safeIntegers: 1 }], 'Expected the "safeIntegers" option to be a boolean'],
     [
       ["g", { step: Object.defineProperty(() => {}, "length", { value: "1" }) }],
-      "Expected function.length to be a positive integer",
+      "Expected function.length to be a non-negative integer",
     ],
   ])("aggregate(...%j) is a TypeError", (args, message) => {
     using db = new Database(":memory:");
@@ -6756,37 +6756,45 @@ describe("an exception that is raised behind a step ends a statement that writes
       ["run()", load => load.run()],
       ["iterate()", load => load.iterate().next()],
     ])("by %s: all of it is in the file, and nothing is locked", (_, read) => {
-      using dir = tempDir("sqlite-timeout-in-a-load", {});
-      const file = path.join(String(dir), "db.sqlite");
-      using db = new Database(file);
-      db.run(schema);
-      using other = new Database(file);
-      const load = db.prepare(insert(table, 5000));
-      const context = vm.createContext({ read: () => void read(load) });
+      // The thread that watches the deadline can be too late for the whole step.
+      for (let attempt = 1; ; attempt++) {
+        using dir = tempDir("sqlite-timeout-in-a-load", {});
+        const file = path.join(String(dir), "db.sqlite");
+        using db = new Database(file);
+        db.run(schema);
+        using other = new Database(file);
+        const load = db.prepare(insert(table, 5000));
+        const context = vm.createContext({ read: () => void read(load) });
 
-      // A timeout that comes before the step ends a call that has done nothing. The step takes longer than all that comes
-      // before it, so one of these falls into it.
-      let code;
-      for (let timeout = 1; !count(db, table); timeout *= 2) {
-        code = "did not throw";
-        try {
-          vm.runInContext("read()", context, { timeout });
-        } catch (error) {
-          code = error.code;
+        // A timeout that comes before the step ends a call that has done nothing. The step takes longer than all that comes
+        // before it, so one of these falls into it.
+        let code;
+        for (let timeout = 1; !count(db, table); timeout *= 2) {
+          code = "did not throw";
+          try {
+            vm.runInContext("read()", context, { timeout });
+          } catch (error) {
+            code = error.code;
+          }
         }
+        if (code === "did not throw" && attempt < 10) {
+          load.finalize();
+          continue;
+        }
+        let write = "did not throw";
+        try {
+          other.run("CREATE TABLE later (x)");
+        } catch (error) {
+          write = error.message;
+        }
+        expect({ code, write, stored: count(other, table), found: count(other, "ft WHERE ft MATCH 'hello'") }).toEqual({
+          code: "ERR_SCRIPT_EXECUTION_TIMEOUT",
+          write: "did not throw",
+          stored: 5000,
+          found: 5000,
+        });
+        return;
       }
-      let write = "did not throw";
-      try {
-        other.run("CREATE TABLE later (x)");
-      } catch (error) {
-        write = error.message;
-      }
-      expect({ code, write, stored: count(other, table), found: count(other, "ft WHERE ft MATCH 'hello'") }).toEqual({
-        code: "ERR_SCRIPT_EXECUTION_TIMEOUT",
-        write: "did not throw",
-        stored: 5000,
-        found: 5000,
-      });
     });
   });
 

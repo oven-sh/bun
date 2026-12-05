@@ -3,6 +3,7 @@
 use core::ffi::c_int;
 use core::net::{IpAddr, SocketAddr};
 use core::time::Duration;
+use std::time::SystemTime;
 
 use bun_core::{Fd, Timespec, TimespecMockMode, ZStr, env_var};
 use bun_dns_client::{
@@ -130,7 +131,9 @@ impl<P: Poll> System for Os<P> {
     }
 
     fn wall_clock(&self) -> i64 {
-        bun_core::time::timestamp()
+        // `bun_core::time::timestamp()` divides an `i128`, and each cache hit gets here.
+        let since_epoch = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        since_epoch.map_or(0, |it| it.as_secs() as i64)
     }
 
     fn random(&mut self) -> Option<u16> {
@@ -314,7 +317,7 @@ impl<P: Poll> System for Os<P> {
 
     fn service_name(&self, port: u16) -> Option<Box<[u8]>> {
         #[cfg(windows)]
-        bun_sys::windows::libuv::uv__winsock_ensure();
+        bun_windows_sys::ws2_32::ensure_started();
         let address = Address::from_ip(IpAddr::from([0; 4]), port);
         let (address, mut name) = (address.as_bytes(), [0u8; 64]);
         // SAFETY: each buffer is passed with its length. The name of the host is not asked for.

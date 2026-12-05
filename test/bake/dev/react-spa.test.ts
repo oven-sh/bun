@@ -2,7 +2,7 @@
 // react is big and we do lots of stuff like fast refresh.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
-import { closeSync, ftruncateSync, openSync, symlinkSync, writeSync } from "node:fs";
+import { closeSync, ftruncateSync, openSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { Client, devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
 
@@ -981,7 +981,8 @@ test("bun bake hydrates a page with server props, and loads it again when only i
 
   // Only the server imports app/data.ts, so the browser loads the page again for the new props.
   await client.expectReload(async () => {
-    await Bun.write(join(String(dir), "app/data.ts"), `export const start = 10;`);
+    // One write: the server must not find the file empty.
+    writeFileSync(join(String(dir), "app/data.ts"), `export const start = 10;`, { flag: "r+" });
   });
   await client.expectElemText("button", "count 10");
 });

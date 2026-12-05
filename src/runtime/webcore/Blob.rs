@@ -38,6 +38,7 @@ use crate::node::types::{PathLikeExt as _, PathOrFdExt as _};
 pub(crate) use store::Store;
 use store::{FileExt as _, S3Ext as _, StoreExt as _};
 
+#[cfg(not(windows))]
 #[path = "blob/copy_file.rs"]
 pub(crate) mod copy_file;
 #[cfg(not(windows))]
@@ -48,6 +49,13 @@ mod fd_job;
 mod memfd;
 #[path = "blob/read_file.rs"]
 pub(crate) mod read_file;
+#[cfg(windows)]
+#[path = "blob/windows/mod.rs"]
+mod windows;
+#[cfg(not(windows))]
+use copy_file::CopyFile;
+#[cfg(windows)]
+use windows::CopyFile;
 #[path = "blob/write_file.rs"]
 pub(crate) mod write_file;
 
@@ -107,7 +115,7 @@ impl<H: ReadBytesHandler> read_file::ReadFileCompletion for H {
 // This crate layers behaviour via the `BlobExt` extension trait below.
 // ──────────────────────────────────────────────────────────────────────────
 
-pub(crate) use bun_jsc::webcore_types::{Blob, BlobContentType, MAX_SIZE, SizeType};
+pub(crate) use bun_jsc::webcore_types::{Blob, BlobContentType, BodyFacts, MAX_SIZE, SizeType};
 
 /// 1: Initial
 /// 2: Added byte for whether it's a dom file, length and bytes for `stored_name`,
@@ -135,7 +143,7 @@ use crate::generated_bindgen::blob::{
 // ──────────────────────────────────────────────────────────────────────────
 
 pub(crate) trait BlobExt {
-    fn get_form_data_encoding(&self) -> Option<Box<bun_core::form_data::AsyncFormData>>;
+    fn get_form_data_encoding(&self) -> Option<bun_core::form_data::Encoding>;
     // `has_content_type_from_user`/`content_type_or_mime_type`/`is_s3`/
     // `needs_to_read_file`/`get_file_name`: data-only predicates, hoisted to
     // inherent `impl Blob` in `bun_jsc::webcore_types` (LAYERING).
@@ -171,7 +179,11 @@ pub(crate) trait BlobExt {
     ) -> Blob
     where
         Self: Sized;
-    fn from_dom_form_data(global_this: &JSGlobalObject, form_data: &jsc::DOMFormData) -> Blob
+    /// Returns the error instead of throwing it if a file-backed entry can't be read.
+    fn from_dom_form_data(
+        global_this: &JSGlobalObject,
+        form_data: &jsc::DOMFormData,
+    ) -> bun_sys::Result<Blob>
     where
         Self: Sized;
     fn content_type(&self) -> &[u8];
@@ -285,25 +297,14 @@ pub(crate) trait BlobExt {
     /// The Blob's bytes, or `None` for a file- or S3-backed Blob, which has to be read first.
     fn in_memory_view(&self) -> Option<&[u8]>;
     fn set_is_ascii_flag(&self, is_all_ascii: bool);
-    /// SAFETY: `raw_bytes` is a view of the store backing this blob.
-    unsafe fn to_string_with_bytes<const LIFETIME: Lifetime>(
-        &self,
-        global: &JSGlobalObject,
-        raw_bytes: *mut [u8],
-    ) -> JsResult<JSValue>;
-    fn to_string_transfer(&self, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue>;
     fn to_string(&self, cx: &bun_jsc::JsThread<'_>, lifetime: Lifetime) -> JsResult<JSValue>;
     fn to_json(&self, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue>;
     fn to_json_with_bytes(&self, global: &JSGlobalObject, raw_bytes: &[u8]) -> JsResult<JSValue>;
     fn to_form_data_with_bytes(&self, global: &JSGlobalObject, buf: &[u8]) -> JSValue;
-    /// SAFETY: `buf` is a view of the store backing this blob.
-    unsafe fn to_array_buffer_view_with_bytes<
-        const LIFETIME: Lifetime,
-        const TYPED_ARRAY_VIEW: jsc::JSType,
-    >(
+    fn to_array_buffer_view_with_bytes<const TYPED_ARRAY_VIEW: jsc::JSType>(
         &self,
         global: &JSGlobalObject,
-        buf: *mut [u8],
+        buf: &[u8],
     ) -> JsResult<JSValue>;
     fn to_array_buffer(&self, cx: &bun_jsc::JsThread<'_>, lifetime: Lifetime) -> JsResult<JSValue>;
     fn to_uint8_array(&self, cx: &bun_jsc::JsThread<'_>, lifetime: Lifetime) -> JsResult<JSValue>;
@@ -349,11 +350,8 @@ pub(crate) trait BlobExt {
 }
 
 impl BlobExt for Blob {
-    fn get_form_data_encoding(&self) -> Option<Box<bun_core::form_data::AsyncFormData>> {
-        let content_type_slice = self.get_content_type()?;
-        let encoding = bun_core::form_data::Encoding::get(content_type_slice.slice())?;
-        // drop content_type_slice via Drop
-        Some(bun_core::form_data::AsyncFormData::init(encoding))
+    fn get_form_data_encoding(&self) -> Option<bun_core::form_data::Encoding> {
+        bun_core::form_data::Encoding::get(self.get_content_type()?.slice())
     }
 
     /// `Function` is the `*WithBytes` callback.
@@ -364,15 +362,12 @@ impl BlobExt for Blob {
         cx: &bun_jsc::JsThread<'_>,
     ) -> JsResult<JSValue> {
         debug!("doReadFromS3");
-        /// SAFETY: see [`S3ReadHandler`].
-        unsafe fn wrapped<F: read_file::ReadFileToJs>(
+        fn wrapped<F: read_file::ReadFileToJs>(
             b: &Blob,
-            g: bun_ptr::BackRef<JSGlobalObject>,
-            by: *mut [u8],
+            g: &JSGlobalObject,
+            store: &RefPtr<Store>,
         ) -> JSValue {
-            let g = g.get();
-            // SAFETY: fn contract. `to_js_host_call` asserts the exception scope.
-            jsc::host_fn::to_js_host_call(g, || unsafe { F::from_store(b, g, by) })
+            jsc::host_fn::to_js_host_call(g, || F::from_store(b, g, store))
         }
         S3BlobDownloadTask::init(cx, self, wrapped::<F>)
     }
@@ -390,29 +385,16 @@ impl BlobExt for Blob {
         // an owning dupe so the handler outliving the source can't dangle.
         let mut handler = Box::new(Handler::<F>::new(self.dupe(), cx.global()));
 
-        #[cfg(windows)]
-        {
-            handler.promise = jsc::JSPromiseStrong::init(cx.global());
-            let promise_value = handler.promise.value();
-            promise_value.ensure_still_alive();
+        handler.promise = jsc::JSPromiseStrong::init(cx.global());
+        let promise_value = handler.promise.value();
+        promise_value.ensure_still_alive();
 
-            read_file::ReadFileUV::start(self, handler, cx);
-            return promise_value;
-        }
+        read_file::ReadFile::start(self, handler, cx);
 
-        #[cfg(not(windows))]
-        {
-            handler.promise = jsc::JSPromiseStrong::init(cx.global());
-            let promise_value = handler.promise.value();
-            promise_value.ensure_still_alive();
-
-            read_file::ReadFile::start(self, handler, cx);
-
-            debug!("doReadFile: read_file_task scheduled");
-            promise_value
-        }
+        debug!("doReadFile: read_file_task scheduled");
+        promise_value
     }
-    /// Read this Blob's bytes — file (`ReadFile`/`ReadFileUV`), S3 (`S3.download`),
+    /// Read this Blob's bytes — file (`ReadFile`), S3 (`S3.download`),
     /// or in-memory — and deliver them to `Handler::on_read_bytes(ctx, result)` on the
     /// JS thread without ever materialising a JSValue. `.ok` bytes are
     /// global-allocator-OWNED by the callback. The point is to give callers
@@ -512,14 +494,7 @@ impl BlobExt for Blob {
         ctx: Box<dyn read_file::ReadFileCompletion>,
         cx: &bun_jsc::JsThread<'_>,
     ) {
-        #[cfg(windows)]
-        {
-            read_file::ReadFileUV::start(self, ctx, cx);
-        }
-        #[cfg(not(windows))]
-        {
-            read_file::ReadFile::start(self, ctx, cx);
-        }
+        read_file::ReadFile::start(self, ctx, cx);
     }
     fn get_content_type(&self) -> Option<Utf8Bytes<'_>> {
         let ct = self.content_type_slice();
@@ -619,7 +594,10 @@ impl BlobExt for Blob {
         blob
     }
 
-    fn from_dom_form_data(global_this: &JSGlobalObject, form_data: &jsc::DOMFormData) -> Blob {
+    fn from_dom_form_data(
+        global_this: &JSGlobalObject,
+        form_data: &jsc::DOMFormData,
+    ) -> bun_sys::Result<Blob> {
         // "----WebKitFormBoundary" (22 bytes) + 32 lowercase-hex chars of a fresh UUID.
         const BOUNDARY_PREFIX: &[u8; 22] = b"----WebKitFormBoundary";
         let mut boundary_buf = [0u8; BOUNDARY_PREFIX.len() + 32];
@@ -633,8 +611,7 @@ impl BlobExt for Blob {
         let mut context = FormDataContext {
             joiner: bun_core::string_joiner::StringJoiner::default(),
             boundary,
-            failed: false,
-            global_this,
+            read_error: None,
         };
         // Size the node list up front: a file entry pushes at most 13 slices, a
         // string entry 8, plus 3 for the closing boundary.
@@ -699,12 +676,12 @@ impl BlobExt for Blob {
             (&raw mut context).cast::<c_void>(),
             for_each_thunk,
         );
-        if context.failed {
+        if let Some(err) = context.read_error {
             // Drop the joiner (Drop runs StringJoiner::deinit) so every
             // heap-owned slice already pushed — escaped names, non-ASCII
             // conversions, NodeFS read_file result buffers — is freed.
             drop(context.joiner);
-            return Blob::init_empty(global_this);
+            return Err(err);
         }
 
         context.joiner.push_static(b"--");
@@ -727,7 +704,7 @@ impl BlobExt for Blob {
             .set(BlobContentType::Owned(std::sync::Arc::from(ct)));
         blob.content_type_was_set.set(true);
 
-        blob
+        Ok(blob)
     }
 
     fn content_type(&self) -> &[u8] {
@@ -797,12 +774,12 @@ impl BlobExt for Blob {
                         PathOrFileDescriptor::Fd(fd) => {
                             #[cfg(windows)]
                             match fd.decode_windows() {
-                                bun_sys::fd::DecodeWindows::Uv(uv_file) => {
+                                bun_sys::fd::DecodeWindows::Crt(crt_fd) => {
                                     bun_core::write_pretty!(
                                         writer,
                                         ENABLE_ANSI_COLORS,
                                         " (<r>fd<d>:<r> <yellow>{d}<r>)<r>",
-                                        uv_file,
+                                        crt_fd,
                                     )?;
                                 }
                                 bun_sys::fd::DecodeWindows::Windows(handle) => {
@@ -1044,7 +1021,7 @@ impl BlobExt for Blob {
 
         if data.is_undefined_or_null() {
             return Err(global_this.throw_invalid_arguments(format_args!(
-                "blob.write(pathOrFdOrBlob, blob) expects a Blob-y thing to write"
+                "blob.write(pathOrFdOrBlob, data) expects data to write: a string, ArrayBuffer, TypedArray, Blob, Response or Request"
             )));
         }
         let mut mkdirp_if_not_exists: Option<bool> = None;
@@ -1073,7 +1050,7 @@ impl BlobExt for Blob {
         }
         // A borrowed view with NO ref bumps; `write_file_internal` then `dupe()`s
         // its own owned `destination_blob` from it.
-        let mut blob_internal = PathOrBlob::Blob(Box::new(self.borrowed_view()));
+        let mut blob_internal = PathOrBlob::Blob(Box::new(self.dupe()));
         write_file_internal(
             &cx,
             &mut blob_internal,
@@ -1176,104 +1153,19 @@ impl BlobExt for Blob {
             .to_js());
         }
 
-        let file_sink: RefPtr<webcore::FileSink> = 'brk_sink: {
-            #[cfg(windows)]
-            {
-                let pathlike = &store.data.as_file().pathlike;
-                let file = if let PathOrFileDescriptor::Fd(fd) = pathlike {
-                    bun_sys::MaybeOwnedFile::Borrowed(*fd)
-                } else {
-                    let mut file_path = bun_paths::Path::new();
-                    let path = pathlike.path().slice_z(&mut file_path);
-                    let flags = bun_sys::O::WRONLY
-                        | bun_sys::O::CREAT
-                        | bun_sys::O::TRUNC
-                        | bun_sys::O::NONBLOCK;
-                    let mode = options.mode.unwrap_or(WRITE_PERMISSIONS);
-                    let mut result = bun_sys::open(path, flags, mode);
-                    if let bun_sys::Result::Err(err) = &result {
-                        if err.get_errno() == bun_sys::E::ENOENT
-                            && options.mkdirp_if_not_exists.unwrap_or(true)
-                        {
-                            result = match mkdirp_parent(path.as_bytes()) {
-                                Ok(()) => bun_sys::open(path, flags, mode),
-                                Err(err) => Err(err),
-                            };
-                        }
-                    }
-                    match result {
-                        bun_sys::Result::Ok(result) => {
-                            node::fs::note_opened_for_write(path.as_bytes(), true);
-                            bun_sys::File::from_fd(result).into()
-                        }
-                        bun_sys::Result::Err(err) => {
-                            return Ok(JSPromise::rejected_promise(
-                                cx.global(),
-                                err.with_path(path).to_js(cx.global()),
-                            )
-                            .to_js());
-                        }
-                    }
-                };
-
-                let is_stdout_or_stderr = matches!(pathlike, PathOrFileDescriptor::Fd(_))
-                    && matches!(
-                        file.fd().stdio_tag(),
-                        Some(bun_sys::Stdio::StdOut | bun_sys::Stdio::StdErr)
-                    );
-                let sink = webcore::FileSink::init(
-                    file.fd(),
-                    jsc::EventLoopHandle::init(
-                        self.global_this()
-                            .expect("Blob.global_this set at construction")
-                            .bun_vm()
-                            .event_loop_ptr(),
-                    ),
+        let file = &store.data.as_file().pathlike;
+        let options = streams::FileSinkOptions {
+            truncate: matches!(file, PathOrFileDescriptor::Path(_)),
+            mkdirp: options.mkdirp_if_not_exists.unwrap_or(true),
+            mode: options.mode.unwrap_or(WRITE_PERMISSIONS),
+            ..Default::default()
+        };
+        let file_sink = match start_file_sink(cx, file, options) {
+            Ok(sink) => sink,
+            Err(err) => {
+                return Ok(
+                    JSPromise::rejected_promise(cx.global(), err.to_js(cx.global())).to_js(),
                 );
-                let started = sink.start_writer(file, is_stdout_or_stderr);
-                if let bun_sys::Result::Err(err) = started {
-                    return Ok(
-                        JSPromise::rejected_promise(cx.global(), err.to_js(cx.global())).to_js(),
-                    );
-                }
-
-                break 'brk_sink sink;
-            }
-
-            #[cfg(not(windows))]
-            {
-                let sink = webcore::FileSink::init(
-                    Fd::INVALID,
-                    jsc::EventLoopHandle::init(
-                        self.global_this()
-                            .expect("Blob.global_this set at construction")
-                            .bun_vm()
-                            .event_loop_ptr(),
-                    ),
-                );
-
-                let input_path: webcore::PathOrFileDescriptor = match &store.data.as_file().pathlike
-                {
-                    PathOrFileDescriptor::Fd(fd) => webcore::PathOrFileDescriptor::Fd(*fd),
-                    PathOrFileDescriptor::Path(p) => webcore::PathOrFileDescriptor::Path(
-                        bun_core::Utf8Bytes::Owned(p.slice().to_vec()),
-                    ),
-                };
-
-                let stream_start = streams::Start::FileSink(streams::FileSinkOptions {
-                    truncate: matches!(input_path, webcore::PathOrFileDescriptor::Path(_)),
-                    mkdirp: options.mkdirp_if_not_exists.unwrap_or(true),
-                    mode: options.mode.unwrap_or(WRITE_PERMISSIONS),
-                    input_path,
-                    ..Default::default()
-                });
-
-                if let bun_sys::Result::Err(err) = sink.start(&stream_start, cx.context()) {
-                    return Ok(
-                        JSPromise::rejected_promise(cx.global(), err.to_js(cx.global())).to_js(),
-                    );
-                }
-                break 'brk_sink sink;
             }
         };
 
@@ -1289,7 +1181,7 @@ impl BlobExt for Blob {
 
     fn writer(&self, cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
         let cx = cx.js_thread();
-        let (global_this, context) = (cx.global(), cx.context());
+        let global_this = cx.global();
         let options = options.to_js();
 
         if !options.is_undefined_or_null() && !options.is_object() {
@@ -1367,99 +1259,19 @@ impl BlobExt for Blob {
             );
         }
 
-        #[cfg(windows)]
-        {
-            let pathlike = &store.data.as_file().pathlike;
-            let file = match pathlike {
-                PathOrFileDescriptor::Fd(fd) => bun_sys::MaybeOwnedFile::Borrowed(*fd),
-                PathOrFileDescriptor::Path(p) => {
-                    let mut file_path = bun_paths::Path::new();
-                    let flags = bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::NONBLOCK;
-                    if let Some(err) = node::fs::refuse_open_for_write(p.slice(), flags) {
-                        return Err(global_this.throw_value(err.to_js(global_this)));
-                    }
-                    match bun_sys::open(p.slice_z(&mut file_path), flags, WRITE_PERMISSIONS) {
-                        bun_sys::Result::Ok(result) => {
-                            node::fs::note_opened_for_write(p.slice(), false);
-                            bun_sys::File::from_fd(result).into()
-                        }
-                        bun_sys::Result::Err(err) => {
-                            return Err(global_this
-                                .throw_value(err.with_path(p.slice()).to_js(global_this)));
-                        }
-                    }
-                }
-            };
-
-            let is_stdout_or_stderr = matches!(pathlike, PathOrFileDescriptor::Fd(_))
-                && matches!(
-                    file.fd().stdio_tag(),
-                    Some(bun_sys::Stdio::StdOut | bun_sys::Stdio::StdErr)
-                );
-
-            let sink = webcore::FileSink::init(
-                file.fd(),
-                jsc::EventLoopHandle::init(
-                    self.global_this()
-                        .expect("Blob.global_this set at construction")
-                        .bun_vm()
-                        .event_loop_ptr(),
-                ),
-            );
-            // `to_js` gives init's ref to the wrapper; an early return drops it.
-            let start_result = sink.start_writer(file, is_stdout_or_stderr);
-            if let bun_sys::Result::Err(err) = start_result {
-                return Err(global_this.throw_value(err.to_js(global_this)));
-            }
-            if matches!(pathlike, PathOrFileDescriptor::Path(_)) {
-                sink.close_with_graph(context);
-            }
-
-            return Ok(sink.to_js(global_this));
-        }
-
-        #[cfg(not(windows))]
-        {
-            let sink = webcore::FileSink::init(
-                bun_sys::Fd::INVALID,
-                jsc::EventLoopHandle::init(
-                    self.global_this()
-                        .expect("Blob.global_this set at construction")
-                        .bun_vm()
-                        .event_loop_ptr(),
-                ),
-            );
-            // `to_js` gives init's ref to the wrapper; an early return drops it.
-            let input_path: webcore::PathOrFileDescriptor = match &store.data.as_file().pathlike {
-                PathOrFileDescriptor::Fd(fd) => webcore::PathOrFileDescriptor::Fd(*fd),
-                PathOrFileDescriptor::Path(p) => webcore::PathOrFileDescriptor::Path(
-                    bun_core::Utf8Bytes::Owned(p.slice().to_vec()),
-                ),
-            };
-
-            // `webcore::PathOrFileDescriptor` is not `Clone`; build user
-            // options first, then move `input_path` in once.
-            let mut stream_start = if options.is_object() {
+        if options.is_object()
+            && let streams::Start::Err(err) =
                 crate::generated_bindgen::sink::FileSinkStartOptions::from_js(
                     global_this,
                     options,
                     |options| Ok(streams::Start::file_sink(&options.path, options.fd)),
                 )?
-            } else {
-                streams::Start::FileSink(streams::FileSinkOptions {
-                    input_path: webcore::PathOrFileDescriptor::Fd(Fd::INVALID),
-                    ..Default::default()
-                })
-            };
-            if let streams::Start::FileSink(ref mut opts) = stream_start {
-                opts.input_path = input_path;
-            }
-
-            if let bun_sys::Result::Err(err) = sink.start(&stream_start, context) {
-                return Err(global_this.throw_value(err.to_js(global_this)));
-            }
-
-            Ok(sink.to_js(global_this))
+        {
+            return Err(global_this.throw_value(err.to_js(global_this)));
+        }
+        match start_file_sink(&cx, &store.data.as_file().pathlike, Default::default()) {
+            Ok(sink) => Ok(sink.to_js(global_this)),
+            Err(err) => Err(global_this.throw_value(err.to_js(global_this))),
         }
     }
     fn get_slice_from(
@@ -1987,15 +1799,13 @@ impl BlobExt for Blob {
         bun_core::handle_oom(Self::try_create(bytes_, global_this, was_string))
     }
 
-    // dupe / dupe_with_content_type / into_js: defined once below (top-level impl); duplicates removed (E0592).
-
     /// Raw-pointer counterpart of [`shared_view`]: returns a `*mut [u8]` into
     /// the Store's byte buffer with **mutable provenance** (derived through
     /// `RefPtr<Store>::as_ptr()` → the original `heap::alloc` tag), suitable for
-    /// the `*_with_bytes` paths that hand the buffer to JSC as a writable
+    /// the `Transfer` path that hands the buffer to JSC as a writable
     /// ArrayBuffer backing, without
     /// laundering a `&[u8]` through `as *const _ as *mut _` (which would carry
-    /// read-only provenance and make the downstream `&mut *buf` retag UB).
+    /// read-only provenance and make the downstream `&mut *view_ptr` retag UB).
     ///
     /// Returns a dangling-empty slice when there is no byte store.
     /// An embedded file's bytes are read-only: `template_blob` keeps a ref, so `has_one_ref` is false.
@@ -2058,42 +1868,6 @@ impl BlobExt for Blob {
             }
         }
     }
-    /// `raw_bytes` is not a `&[u8]`: `Transfer` can free the store before this returns.
-    unsafe fn to_string_with_bytes<const LIFETIME: Lifetime>(
-        &self,
-        global: &JSGlobalObject,
-        raw_bytes: *mut [u8],
-    ) -> JsResult<JSValue> {
-        // SAFETY: fn contract.
-        match decode_text::<true>(self, global, unsafe { &*raw_bytes })? {
-            Text::Decoded(value) => Ok(value),
-            Text::Latin1(external) => {
-                if LIFETIME == Lifetime::Transfer {
-                    self.detach();
-                }
-                bun_string_jsc::owned_latin1_into_js(global, external)
-            }
-            Text::Utf16(external) => {
-                if LIFETIME == Lifetime::Transfer {
-                    self.detach();
-                }
-                bun_string_jsc::owned_utf16_into_js(global, external)
-            }
-            Text::Ascii(buf) => {
-                let store = match LIFETIME {
-                    Lifetime::Clone => self.store().cloned(),
-                    Lifetime::Transfer => self.take_store(),
-                };
-                let store = store.expect("infallible: store present");
-                // SAFETY: `buf` is a part of `raw_bytes`, which are the bytes of `store` (fn contract).
-                unsafe { EncodedSlice::latin1(buf).external(global, store) }
-            }
-        }
-    }
-
-    fn to_string_transfer(&self, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {
-        self.to_string(cx, Lifetime::Transfer)
-    }
 
     fn to_string(&self, cx: &bun_jsc::JsThread<'_>, lifetime: Lifetime) -> JsResult<JSValue> {
         if self.needs_to_read_file() {
@@ -2107,16 +1881,33 @@ impl BlobExt for Blob {
         if view_ptr.len() == 0 {
             return Ok(JSValue::js_empty_string(cx.global()));
         }
-        match lifetime {
-            // SAFETY: `view_ptr` is the store-backed view from `shared_view_raw`;
-            // valid for reads while the store ref is held.
-            Lifetime::Clone => unsafe {
-                self.to_string_with_bytes::<{ Lifetime::Clone }>(cx.global(), view_ptr)
-            },
-            // SAFETY: same as `Clone` above.
-            Lifetime::Transfer => unsafe {
-                self.to_string_with_bytes::<{ Lifetime::Transfer }>(cx.global(), view_ptr)
-            },
+        let global = cx.global();
+        // SAFETY: `self` owns a ref on the store during `decode_text`. The `Ascii` arm, which still uses the bytes
+        // afterwards, first clones or moves that ref.
+        match decode_text::<true>(self, global, unsafe { &*view_ptr })? {
+            Text::Decoded(value) => Ok(value),
+            Text::Latin1(external) => {
+                if lifetime == Lifetime::Transfer {
+                    self.detach();
+                }
+                bun_string_jsc::owned_latin1_into_js(global, external)
+            }
+            Text::Utf16(external) => {
+                if lifetime == Lifetime::Transfer {
+                    self.detach();
+                }
+                bun_string_jsc::owned_utf16_into_js(global, external)
+            }
+            Text::Ascii(buf) => {
+                let store = match lifetime {
+                    Lifetime::Clone => self.store().cloned(),
+                    Lifetime::Transfer => self.take_store(),
+                };
+                let store = store.expect("infallible: store present");
+                // SAFETY: `buf` is a subslice of `view_ptr`, which points into the bytes that `store` owns.
+                // They are moved or written only at refcount one.
+                unsafe { EncodedSlice::latin1(buf).external(global, store) }
+            }
         }
     }
 
@@ -2148,115 +1939,54 @@ impl BlobExt for Blob {
     }
 
     fn to_form_data_with_bytes(&self, global: &JSGlobalObject, buf: &[u8]) -> JSValue {
-        let Some(encoder) = self.get_form_data_encoding() else {
+        let Some(encoding) = self.get_form_data_encoding() else {
             return global.create_error_instance(format_args!("Invalid encoding"));
         };
 
         // `crate::webcore::form_data::Encoding` re-exports
         // `bun_core::form_data::Encoding` — same type, no re-tagging needed.
-        match crate::webcore::form_data::FormData::to_js(global, buf, &encoder.encoding) {
-            Ok(v) => v,
-            Err(crate::Error::JSError) => global.take_error(jsc::JsError::Thrown),
-            Err(err) => {
-                global.create_error_instance(format_args!("FormData encoding failed: {err}"))
-            }
-        }
+        crate::webcore::form_data::FormData::to_js(global, buf, &encoding)
+            .unwrap_or_else(|err| global.take_error(err))
     }
 
-    /// See [`to_string_with_bytes`] for why `buf` is `*mut [u8]`.
-    unsafe fn to_array_buffer_view_with_bytes<
-        const LIFETIME: Lifetime,
-        const TYPED_ARRAY_VIEW: jsc::JSType,
-    >(
+    fn to_array_buffer_view_with_bytes<const TYPED_ARRAY_VIEW: jsc::JSType>(
         &self,
         global: &JSGlobalObject,
-        buf: *mut [u8],
+        buf: &[u8],
     ) -> JsResult<JSValue> {
-        let buf_len = buf.len();
-        match LIFETIME {
-            Lifetime::Clone => {
-                if TYPED_ARRAY_VIEW != jsc::JSType::ArrayBuffer {
-                    // ArrayBuffer doesn't have this limit.
-                    if buf_len > jsc::virtual_machine::synthetic_allocation_limit() {
-                        self.detach();
-                        return Err(global.throw_out_of_memory());
-                    }
-                }
-
-                // SAFETY: `Clone` copies into a new JSC allocation; `buf` is only read.
-                let buf = unsafe { &*buf };
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                {
-                    // If we can use a copy-on-write clone of the buffer, do so.
-                    if let Some(store) = self.store.get() {
-                        if let store::Data::Bytes(bytes) = &store.data {
-                            let store_bytes = bytes.slice();
-                            if bun::is_slice_in_buffer(buf, store_bytes) {
-                                if let Some(memfd) = bytes.memfd() {
-                                    let byte_offset =
-                                        buf.as_ptr().addr() - store_bytes.as_ptr().addr();
-                                    let result =
-                                        jsc::ArrayBuffer::to_array_buffer_from_shared_memfd(
-                                            memfd.native() as i64,
-                                            global,
-                                            byte_offset,
-                                            buf_len,
-                                            store_bytes.len(),
-                                            TYPED_ARRAY_VIEW,
-                                        );
-                                    let result = result?;
-                                    debug!(
-                                        "toArrayBuffer COW clone({}, {}) = {}",
-                                        byte_offset,
-                                        buf_len,
-                                        (result != JSValue::ZERO) as u8
-                                    );
-                                    if result != JSValue::ZERO {
-                                        return Ok(result);
-                                    }
-                                }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // If we can use a copy-on-write clone of the buffer, do so.
+            if let Some(store) = self.store.get() {
+                if let store::Data::Bytes(bytes) = &store.data {
+                    let store_bytes = bytes.slice();
+                    if bun::is_slice_in_buffer(buf, store_bytes) {
+                        if let Some(memfd) = bytes.memfd() {
+                            let byte_offset = buf.as_ptr().addr() - store_bytes.as_ptr().addr();
+                            let result = jsc::ArrayBuffer::to_array_buffer_from_shared_memfd(
+                                memfd.native() as i64,
+                                global,
+                                byte_offset,
+                                buf.len(),
+                                store_bytes.len(),
+                                TYPED_ARRAY_VIEW,
+                            );
+                            let result = result?;
+                            debug!(
+                                "toArrayBuffer COW clone({}, {}) = {}",
+                                byte_offset,
+                                buf.len(),
+                                (result != JSValue::ZERO) as u8
+                            );
+                            if result != JSValue::ZERO {
+                                return Ok(result);
                             }
                         }
                     }
                 }
-                jsc::ArrayBuffer::create::<TYPED_ARRAY_VIEW>(global, buf)
-            }
-            Lifetime::Transfer => {
-                if self.store().is_some_and(|s| !s.has_one_ref()) {
-                    // SAFETY: same `buf` contract as the caller; the `Clone` arm only reads it.
-                    let copied = unsafe {
-                        self.to_array_buffer_view_with_bytes::<{ Lifetime::Clone }, TYPED_ARRAY_VIEW>(
-                            global, buf,
-                        )
-                    };
-                    self.detach();
-                    return copied;
-                }
-                if buf_len > jsc::virtual_machine::synthetic_allocation_limit()
-                    && TYPED_ARRAY_VIEW != jsc::JSType::ArrayBuffer
-                {
-                    self.detach();
-                    return Err(global.throw_out_of_memory());
-                }
-                // Move the existing +1 out. Cloning then `transfer()` would leak a ref.
-                let store = self.take_store().expect("transfer with null store");
-                // SAFETY: nothing borrows the bytes. After `take()` the store ref is moved
-                // out of `self`, so JSC becomes the sole owner via the deallocator.
-                // A `RefPtr` is a thin pointer.
-                unsafe {
-                    jsc::ArrayBuffer::from_bytes(&mut *buf, TYPED_ARRAY_VIEW).to_js_with_context(
-                        global,
-                        store.into_raw().cast::<c_void>(),
-                        Some(bun_ptr::cast_fn_ptr::<
-                            extern "C" fn(*mut c_void, RefPtr<Store>),
-                            unsafe extern "C" fn(*mut c_void, *mut c_void),
-                        >(
-                            blob_store_array_buffer_deallocator
-                        )),
-                    )
-                }
             }
         }
+        jsc::ArrayBuffer::create::<TYPED_ARRAY_VIEW>(global, buf)
     }
 
     fn to_array_buffer(&self, cx: &bun_jsc::JsThread<'_>, lifetime: Lifetime) -> JsResult<JSValue> {
@@ -2282,28 +2012,48 @@ impl BlobExt for Blob {
         }
 
         // `shared_view_raw` yields a `*mut [u8]` with mutable provenance (via
-        // `RefPtr<Store>::as_ptr`). The `Clone` arm only reads (`&*buf`);
+        // `RefPtr<Store>::as_ptr`). The `Clone` arm only reads (`buf`);
         // `Transfer` hands the ptr to JSC as an ArrayBuffer's writable backing.
         let view_ptr = self.shared_view_raw();
         if view_ptr.len() == 0 {
             return jsc::ArrayBuffer::create::<TYPED_ARRAY_VIEW>(cx.global(), b"");
         }
+        let global = cx.global();
+        if is_over_allocation_limit::<TYPED_ARRAY_VIEW>(view_ptr.len()) {
+            self.detach();
+            return Err(global.throw_out_of_memory());
+        }
+        // SAFETY: `view_ptr` points into the store, and `self` owns a ref on it for as long as an arm reads `buf`.
+        let buf = unsafe { &*view_ptr };
         match lifetime {
-            // SAFETY: `view_ptr` is the store-backed view from `shared_view_raw`;
-            // valid for the store's lifetime.
-            Lifetime::Clone => unsafe {
-                self.to_array_buffer_view_with_bytes::<{ Lifetime::Clone }, TYPED_ARRAY_VIEW>(
-                    cx.global(),
-                    view_ptr,
-                )
-            },
-            // SAFETY: same as `Clone` above.
-            Lifetime::Transfer => unsafe {
-                self.to_array_buffer_view_with_bytes::<{ Lifetime::Transfer }, TYPED_ARRAY_VIEW>(
-                    cx.global(),
-                    view_ptr,
-                )
-            },
+            Lifetime::Clone => {
+                self.to_array_buffer_view_with_bytes::<TYPED_ARRAY_VIEW>(global, buf)
+            }
+            Lifetime::Transfer if self.store().is_some_and(|s| !s.has_one_ref()) => {
+                let copied = self.to_array_buffer_view_with_bytes::<TYPED_ARRAY_VIEW>(global, buf);
+                self.detach();
+                copied
+            }
+            Lifetime::Transfer => {
+                // Move the existing +1 out. Cloning then `transfer()` would leak a ref.
+                let store = self.take_store().expect("transfer with null store");
+                // SAFETY: `buf` is not used again and nothing else borrows the bytes. After `take()` the
+                // store ref is moved out of `self`, so JSC becomes the sole owner via the deallocator.
+                // A `RefPtr` is a thin pointer.
+                unsafe {
+                    jsc::ArrayBuffer::from_bytes(&mut *view_ptr, TYPED_ARRAY_VIEW)
+                        .to_js_with_context(
+                            global,
+                            store.into_raw().cast::<c_void>(),
+                            Some(bun_ptr::cast_fn_ptr::<
+                                extern "C" fn(*mut c_void, RefPtr<Store>),
+                                unsafe extern "C" fn(*mut c_void, *mut c_void),
+                            >(
+                                blob_store_array_buffer_deallocator
+                            )),
+                        )
+                }
+            }
         }
     }
 
@@ -2430,6 +2180,7 @@ impl BlobExt for Blob {
                                     ),
                                     charset: Cell::new(blob.charset.get()),
                                     is_jsdom_file: Cell::new(blob.is_jsdom_file.get()),
+                                    body_facts: Cell::new(blob.body_facts.get()),
                                     ref_count: bun_ptr::RawRefCount::init(0), // setNotHeapAllocated
                                     global_this: Cell::new(blob.global_this.get()),
                                     last_modified: Cell::new(blob.last_modified.get()),
@@ -2824,15 +2575,12 @@ pub(crate) enum FormDataEntry<'a> {
 // FormDataContext
 // ──────────────────────────────────────────────────────────────────────────
 
-/// Stack-local helper for `Blob::from_dom_form_data`. `boundary` borrows the
-/// caller's `boundary_buf` and `global_this` borrows the incoming `&JSGlobalObject`;
-/// both strictly outlive this struct, so they are stored as plain references
-/// rather than raw pointers.
+/// Stack-local helper for `Blob::from_dom_form_data`.
 struct FormDataContext<'a> {
     joiner: StringJoiner<'a>,
     boundary: &'a [u8], // borrowed; outlives the joiner
-    failed: bool,
-    global_this: &'a JSGlobalObject,
+    /// Set by the first file-backed entry that can't be read. Later entries are skipped.
+    read_error: Option<bun_sys::Error>,
 }
 
 /// Which piece of a `multipart/form-data` entry a string is, selecting the
@@ -2920,12 +2668,11 @@ impl<'a> FormDataContext<'a> {
     }
 
     fn on_entry(&mut self, name: EncodedSlice<'a>, entry: FormDataEntry<'a>) {
-        if self.failed {
+        if self.read_error.is_some() {
             return;
         }
         // Copy the borrowed refs out first (disjoint-field reads) so the
         // long-lived `&mut self.joiner` below doesn't conflict.
-        let global_this = self.global_this;
         let boundary = self.boundary;
         let joiner = &mut self.joiner;
 
@@ -2960,7 +2707,8 @@ impl<'a> FormDataContext<'a> {
                 joiner.push_static(b"\r\n\r\n");
 
                 if blob.store.get().is_some() {
-                    if blob.size.get() == MAX_SIZE {
+                    // `read_file` reads a file of unknown size to EOF. macOS reports only the buffered bytes as a pipe's `st_size`.
+                    if blob.size.get() == MAX_SIZE && !blob.needs_to_read_file() {
                         blob.resolve_size();
                     }
                     let store = blob
@@ -2988,11 +2736,7 @@ impl<'a> FormDataContext<'a> {
                             };
                             let res = node_fs.read_file(&rf_args, crate::node::fs::Flavor::Sync);
                             match res {
-                                Err(err) => {
-                                    self.failed = true;
-                                    let js_err = err.to_js(global_this);
-                                    let _ = global_this.throw_value(js_err);
-                                }
+                                Err(err) => self.read_error = Some(err),
                                 Ok(result) => joiner.push_cloned(result.slice()),
                             }
                         }
@@ -3145,7 +2889,11 @@ fn on_structured_clone_deserialize<B: AsRef<[u8]>>(
                     if fd.0 < 0 {
                         return Err(crate::Error::InvalidValue);
                     }
-                    let mut path_or_fd = PathOrFileDescriptor::Fd(fd);
+                    #[cfg(windows)]
+                    if !matches!(fd.decode_windows(), bun_core::DecodeWindows::Crt(0..)) {
+                        return Err(crate::Error::InvalidValue);
+                    }
+                    let mut path_or_fd = PathOrFileDescriptor::Fd(Fd::from_crt(fd.crt()));
                     break 'file Blob::find_or_create_file_from_path(
                         &mut path_or_fd,
                         global_this,
@@ -3257,7 +3005,7 @@ pub(crate) extern "C" fn Blob__setAsFile(this: &Blob, path_str: &BunString) {
 
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Blob__dupe(this: &Blob) -> RefPtr<Blob> {
-    Blob::new(this.dupe_with_content_type(true))
+    Blob::new(this.dupe())
 }
 
 #[unsafe(no_mangle)]
@@ -3297,9 +3045,77 @@ pub(crate) fn mkdirp_parent(path: &[u8]) -> bun_sys::Result<()> {
             bun_sys::Tag::mkdir,
         ));
     };
+    mkdirp(dirname)
+}
+
+/// `file` overrides `options.input_path`.
+#[cfg(not(windows))]
+fn start_file_sink(
+    cx: &bun_jsc::JsThread<'_>,
+    file: &PathOrFileDescriptor,
+    mut options: streams::FileSinkOptions,
+) -> bun_sys::Result<RefPtr<webcore::FileSink>> {
+    options.input_path = match file {
+        PathOrFileDescriptor::Fd(fd) => webcore::PathOrFileDescriptor::Fd(*fd),
+        PathOrFileDescriptor::Path(path) => {
+            webcore::PathOrFileDescriptor::Path(Utf8Bytes::Owned(path.slice().to_vec()))
+        }
+    };
+    let event_loop = jsc::EventLoopHandle::init(cx.global().bun_vm().event_loop_ptr());
+    let sink = webcore::FileSink::init(Fd::INVALID, event_loop);
+    sink.start(&streams::Start::FileSink(options), cx.context())?;
+    Ok(sink)
+}
+
+/// Resolves a path like `node:fs`, and borrows a descriptor instead of duplicating it.
+#[cfg(windows)]
+fn start_file_sink(
+    cx: &bun_jsc::JsThread<'_>,
+    file: &PathOrFileDescriptor,
+    options: streams::FileSinkOptions,
+) -> bun_sys::Result<RefPtr<webcore::FileSink>> {
+    let event_loop = jsc::EventLoopHandle::init(cx.global().bun_vm().event_loop_ptr());
+    let path = match file {
+        PathOrFileDescriptor::Path(path) => path,
+        PathOrFileDescriptor::Fd(fd) => {
+            let sink = webcore::FileSink::init(*fd, event_loop);
+            sink.start_writer(bun_sys::MaybeOwnedFile::Borrowed(*fd))?;
+            return Ok(sink);
+        }
+    };
+    let flags = options.flags();
+    let streams::FileSinkOptions {
+        mode,
+        truncate,
+        mkdirp,
+        ..
+    } = options;
+    if let Some(err) = node::fs::refuse_open_for_write(path.slice(), flags) {
+        return Err(err);
+    }
+    let mut buf = bun_paths::Path::new();
+    let path_z = path.slice_z(&mut buf);
+    let open =
+        || bun_sys::File::open(path_z, flags, mode).map_err(|err| err.with_path(path.slice()));
+    let file = match open() {
+        Err(err) if err.get_errno() == bun_sys::E::ENOENT && mkdirp => {
+            let parent = bun_paths::dirname(path.slice()).unwrap_or_else(|| path.slice());
+            mkdirp_parent(path.slice()).map_err(|err| err.with_path(parent))?;
+            open()?
+        }
+        file => file?,
+    };
+    node::fs::note_opened_for_write(path.slice(), truncate);
+    let sink = webcore::FileSink::init(file.fd(), event_loop);
+    sink.start_writer(file.into())?;
+    sink.close_with_graph(cx.context());
+    Ok(sink)
+}
+
+fn mkdirp(directory: &[u8]) -> bun_sys::Result<()> {
     node::fs::NodeFS::default()
         .mkdir_recursive(&node::fs::args::Mkdir {
-            path: PathLike::borrowed(dirname),
+            path: PathLike::borrowed(directory),
             recursive: true,
             always_return_none: true,
             ..Default::default()
@@ -3308,7 +3124,6 @@ pub(crate) fn mkdirp_parent(path: &[u8]) -> bun_sys::Result<()> {
 }
 
 /// Runs `create` again if the parents of `path` were missing and could be made, which clears `mkdirp`.
-#[cfg(not(windows))]
 pub(crate) fn creating_parents<T>(
     mkdirp: &mut bool,
     path: &[u8],
@@ -3544,61 +3359,26 @@ pub(crate) fn write_file_with_source_destination(
     let source_type = source_store.data.tag();
 
     if destination_type == store::DataTag::File && source_type == store::DataTag::Bytes {
-        #[cfg(windows)]
-        {
-            let promise_value = JSPromise::create(cx.global()).to_js();
-            promise_value.ensure_still_alive();
-            let mut promise = jsc::JSPromiseStrong::default();
-            promise.set(cx.global(), promise_value);
-            write_file::WriteFileWindows::start(
-                cx.global().bun_vm().event_loop(),
-                cx.context(),
-                destination_blob.borrowed_view(),
-                source_blob.borrowed_view(),
-                promise,
-                cx.global(),
-                options.mkdirp_if_not_exists.unwrap_or(true),
-            )?;
-            return Ok(promise_value);
-        }
-
-        #[cfg(not(windows))]
-        {
-            return Ok(write_file::WriteFile::start(
-                destination_store,
-                source_store,
-                source_blob,
-                options.mkdirp_if_not_exists.unwrap_or(true),
-                cx,
-            ));
-        }
+        return Ok(write_file::WriteFile::start(
+            destination_store,
+            source_store,
+            source_blob,
+            options.mkdirp_if_not_exists.unwrap_or(true),
+            cx,
+        ));
     }
     // If this is file <> file, we can just copy the file
     else if destination_type == store::DataTag::File && source_type == store::DataTag::File {
-        #[cfg(windows)]
-        {
-            return Ok(copy_file::CopyFileWindows::init(
-                destination_store,
-                source_store,
-                cx.global().bun_vm().event_loop(),
-                cx.context(),
-                options.mkdirp_if_not_exists.unwrap_or(true),
-                destination_blob.size.get(),
-                options.mode,
-            ));
-        }
-        #[cfg(not(windows))]
-        {
-            return Ok(copy_file::CopyFile::create(
-                destination_store,
-                source_store,
-                destination_blob.offset.get(),
-                destination_blob.size.get(),
-                cx,
-                options.mkdirp_if_not_exists.unwrap_or(true),
-                options.mode,
-            ));
-        }
+        return Ok(CopyFile::create(
+            destination_store,
+            source_store,
+            #[cfg(not(windows))]
+            destination_blob.offset.get(),
+            destination_blob.size.get(),
+            cx,
+            options.mkdirp_if_not_exists.unwrap_or(true),
+            options.mode,
+        ));
     } else if destination_type == store::DataTag::File && source_type == store::DataTag::S3 {
         let s3 = source_store.data.as_s3();
         if let Some(stream) = ReadableStream::from_js(
@@ -3779,7 +3559,7 @@ pub(crate) fn write_file_internal(
 ) -> JsResult<JSValue> {
     if data.is_empty_or_undefined_or_null() {
         return Err(cx.global().throw_invalid_arguments(format_args!(
-            "Bun.write(pathOrFdOrBlob, blob) expects a Blob-y thing to write"
+            "Bun.write(pathOrFdOrBlob, data) expects data to write: a string, ArrayBuffer, TypedArray, Blob, Response or Request"
         )));
     }
     // Blob is non-Clone, so reborrow.
@@ -3826,12 +3606,9 @@ pub(crate) fn write_file_internal(
 
     // If you're doing Bun.write(), try to go fast by writing short input on the main thread.
     // This is a heuristic, but it's a good one.
-    //
-    // except if you're on Windows. Windows I/O is slower. Let's not even try.
-    #[cfg(not(windows))]
     {
         let mut needs_async = false;
-        let fast_path_ok = matches!(*path_or_blob, PathOrBlob::Path(_))
+        let fast_path_ok = matches!(*path_or_blob, PathOrBlob::Path(ref p) if !is_s3_path(p))
             || (matches!(*path_or_blob, PathOrBlob::Blob(ref b)
                 if b.offset.get() == 0 && !b.is_s3()
                     && !(b.store.get().is_some()
@@ -4143,7 +3920,12 @@ pub(crate) fn write_file_internal(
 
         // Check for Archive - allows Bun.write() and S3 writes to accept Archive instances
         if let Some(archive) = data.as_class_ref::<Archive>() {
-            break 'brk archive.data().dupe();
+            if options.mode.is_none()
+                && let Some(ready) = archive.as_ready_blob()
+            {
+                break 'brk ready.dupe();
+            }
+            return archive.write_to_blob(cx, destination_blob, &options);
         }
 
         if let Some(readable) = ReadableStream::from_js_direct(data) {
@@ -4268,6 +4050,31 @@ pub(crate) fn write(
 
 const WRITE_PERMISSIONS: bun_sys::Mode = 0o664;
 
+#[cfg(windows)]
+fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
+    global_this: &JSGlobalObject,
+    pathlike: &PathOrFileDescriptor,
+    str: &BunString,
+    needs_async: &mut bool,
+) -> JSValue {
+    write_bytes_to_file_fast::<NEEDS_OPEN>(global_this, pathlike, &str.to_utf8(), needs_async)
+}
+
+#[cfg(windows)]
+fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
+    global_this: &JSGlobalObject,
+    pathlike: &PathOrFileDescriptor,
+    bytes: &[u8],
+    needs_async: &mut bool,
+) -> JSValue {
+    // `write_file_with_empty_source_to_destination` is synchronous too.
+    let promise = (!bytes.is_empty())
+        .then(|| write_file::WriteFile::start_small(pathlike, bytes, global_this))
+        .flatten();
+    *needs_async = promise.is_none();
+    promise.unwrap_or_default()
+}
+
 #[cfg(not(windows))]
 fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
     global_this: &JSGlobalObject,
@@ -4366,14 +4173,9 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
         bun_sys::File::borrow(&lent)
     } else {
         let mut file_path = bun_paths::Path::new();
-        let flags = if cfg!(not(windows)) {
-            bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::NONBLOCK
-        } else {
-            bun_sys::O::WRONLY | bun_sys::O::CREAT
-        };
         match bun_sys::open(
             pathlike.path().slice_z(&mut file_path),
-            flags,
+            bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::NONBLOCK,
             WRITE_PERMISSIONS,
         ) {
             bun_sys::Result::Ok(result) => {
@@ -4394,8 +4196,6 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
             }
         }
     };
-
-    // TODO: on windows this is always synchronous
 
     let truncate = NEEDS_OPEN || bytes.is_empty();
     let mut written: usize = 0;
@@ -4635,17 +4435,17 @@ fn is_held_at_source_path(path: &PathOrFileDescriptor<'static>) -> bool {
             .is_some_and(|graph| graph.find_data(path.slice()).is_some())
 }
 
+fn is_s3_path(path: &PathOrFileDescriptor<'_>) -> bool {
+    matches!(path, PathOrFileDescriptor::Path(path) if path.slice().starts_with(b"s3://"))
+}
+
 /// `find_or_create_file_from_path` with `check_s3`.
 #[inline(always)]
 fn try_find_or_create_file_from_path(
     path_or_fd: &mut PathOrFileDescriptor<'static>,
     global_this: &JSGlobalObject,
 ) -> JsResult<Blob> {
-    let is_s3_path = matches!(
-        &*path_or_fd,
-        PathOrFileDescriptor::Path(path) if path.slice().starts_with(b"s3://")
-    );
-    if !is_s3_path {
+    if !is_s3_path(path_or_fd) {
         return Ok(Blob::find_or_create_file_from_path(
             path_or_fd,
             global_this,
@@ -4682,29 +4482,16 @@ struct S3BlobDownloadTask {
     pub(crate) handler: S3ReadHandler,
 }
 
-/// SAFETY: as [`read_file::ReadFileToJs::from_store`].
-type S3ReadHandler = unsafe fn(&Blob, bun_ptr::BackRef<JSGlobalObject>, *mut [u8]) -> JSValue;
+type S3ReadHandler = fn(&Blob, &JSGlobalObject, &RefPtr<Store>) -> JSValue;
 
 impl S3BlobDownloadTask {
     fn on_s3_download_resolved(&mut self, result: S3DownloadResult) -> JsResult<()> {
         let global = self.global_this.get();
         match result {
             S3DownloadResult::Success(response) => {
-                // Move the downloaded body into a Blob store so its lifetime is
-                // tied to the Blob/JS view and freed via the store's finalizer.
                 let store = Store::init(response.body.list);
-                let bytes: *mut [u8] = match Store::data_mut(&store) {
-                    store::Data::Bytes(b) => b.slice_raw(),
-                    _ => unreachable!(),
-                };
-                self.blob.store.set(Some(store));
-                if self.blob.size.get() == MAX_SIZE {
-                    self.blob.size.set(bytes.len() as SizeType);
-                }
-                let value = JSPromise::wrap(global, |_g| {
-                    // SAFETY: `bytes` is the store set above.
-                    Ok(unsafe { (self.handler)(&self.blob, self.global_this, bytes) })
-                })?;
+                self.blob.detach();
+                let value = JSPromise::wrap(global, |g| Ok((self.handler)(&self.blob, g, &store)))?;
                 self.promise.resolve(global, value)?;
             }
             S3DownloadResult::NotFound(err) | S3DownloadResult::Failure(err) => {
@@ -4905,19 +4692,10 @@ pub(crate) unsafe extern "C" fn Blob__fromMmapWithType(
     }
 }
 
-/// `stat.{st_mtime, st_mtime_nsec}` → JS epoch ms. `bun_sys::Stat` is
-/// `libc::stat` on POSIX (fields) and `uv_stat_t` on Windows (`mtim` timespec);
-/// cfg-split here so the call sites stay shared.
 #[inline]
 fn stat_to_js_mtime(stat: &bun_sys::Stat) -> jsc::JSTimeType {
-    #[cfg(not(windows))]
-    {
-        jsc::to_js_time(stat.st_mtime as isize, stat.st_mtime_nsec as isize)
-    }
-    #[cfg(windows)]
-    {
-        jsc::to_js_time(stat.mtim.sec as isize, stat.mtim.nsec as isize)
-    }
+    let mtime = bun_sys::stat_mtime(stat);
+    jsc::to_js_time(mtime.sec as isize, mtime.nsec as isize)
 }
 
 /// Window clamp shared by the `resolve_size`/`resolved_size` arms: only an
@@ -5020,13 +4798,19 @@ pub(crate) fn store_yields_bytes_once(store: &RefPtr<Store>) -> bool {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// toStringWithBytes / toString / toJSON / toFormData / toArrayBuffer{View}
+// toString / toJSON / toFormData / toArrayBuffer{View}
 // ──────────────────────────────────────────────────────────────────────────
 
 /// `None`: unknown.
 fn could_be_all_ascii(blob: &Blob) -> Option<bool> {
     blob.is_all_ascii()
         .or_else(|| blob.store().and_then(|s| s.is_all_ascii.get()))
+}
+
+/// The synthetic allocation limit does not apply to `ArrayBuffer`.
+fn is_over_allocation_limit<const TYPED_ARRAY_VIEW: jsc::JSType>(len: usize) -> bool {
+    TYPED_ARRAY_VIEW != jsc::JSType::ArrayBuffer
+        && len > jsc::virtual_machine::synthetic_allocation_limit()
 }
 
 enum Text<'a> {
@@ -5090,43 +4874,47 @@ impl read_file::ReadFileToJs for ToStringWithBytesFn {
             Text::Ascii(_) => bun_string_jsc::owned_latin1_into_js(g, by.into_vec()),
         }
     }
-    unsafe fn from_store(b: &Blob, g: &JSGlobalObject, by: *mut [u8]) -> JsResult<JSValue> {
-        // SAFETY: fn contract.
-        unsafe { b.to_string_with_bytes::<{ Lifetime::Clone }>(g, by) }
+    fn from_store(b: &Blob, g: &JSGlobalObject, store: &RefPtr<Store>) -> JsResult<JSValue> {
+        match decode_text::<true>(b, g, store.shared_view())? {
+            Text::Decoded(value) => Ok(value),
+            Text::Latin1(external) => bun_string_jsc::owned_latin1_into_js(g, external),
+            Text::Utf16(external) => bun_string_jsc::owned_utf16_into_js(g, external),
+            // SAFETY: `buf` is a subslice of the bytes that `store` owns, which are moved or written only at refcount one.
+            Text::Ascii(buf) => unsafe { EncodedSlice::latin1(buf).external(g, store.clone()) },
+        }
     }
 }
 impl read_file::ReadFileToJs for ToJsonWithBytesFn {
     fn from_owned(b: &Blob, g: &JSGlobalObject, by: Box<[u8]>) -> JsResult<JSValue> {
         b.to_json_with_bytes(g, &by)
     }
-    unsafe fn from_store(b: &Blob, g: &JSGlobalObject, by: *mut [u8]) -> JsResult<JSValue> {
-        // SAFETY: fn contract.
-        b.to_json_with_bytes(g, unsafe { &*by })
+    fn from_store(b: &Blob, g: &JSGlobalObject, store: &RefPtr<Store>) -> JsResult<JSValue> {
+        b.to_json_with_bytes(g, store.shared_view())
     }
 }
 impl<const TYPED_ARRAY_VIEW: jsc::JSType> read_file::ReadFileToJs
     for ToArrayBufferViewWithBytesFn<TYPED_ARRAY_VIEW>
 {
     fn from_owned(_: &Blob, g: &JSGlobalObject, by: Box<[u8]>) -> JsResult<JSValue> {
-        if by.len() > jsc::virtual_machine::synthetic_allocation_limit()
-            && TYPED_ARRAY_VIEW != jsc::JSType::ArrayBuffer
-        {
+        if is_over_allocation_limit::<TYPED_ARRAY_VIEW>(by.len()) {
             return Err(g.throw_out_of_memory());
         }
         jsc::ArrayBuffer::from_default_allocator(g, TYPED_ARRAY_VIEW, by.into_vec())
     }
-    unsafe fn from_store(b: &Blob, g: &JSGlobalObject, by: *mut [u8]) -> JsResult<JSValue> {
-        // SAFETY: fn contract.
-        unsafe { b.to_array_buffer_view_with_bytes::<{ Lifetime::Clone }, TYPED_ARRAY_VIEW>(g, by) }
+    fn from_store(_: &Blob, g: &JSGlobalObject, store: &RefPtr<Store>) -> JsResult<JSValue> {
+        let by = store.shared_view();
+        if is_over_allocation_limit::<TYPED_ARRAY_VIEW>(by.len()) {
+            return Err(g.throw_out_of_memory());
+        }
+        jsc::ArrayBuffer::create::<TYPED_ARRAY_VIEW>(g, by)
     }
 }
 impl read_file::ReadFileToJs for ToFormDataWithBytesFn {
     fn from_owned(b: &Blob, g: &JSGlobalObject, by: Box<[u8]>) -> JsResult<JSValue> {
         Ok(b.to_form_data_with_bytes(g, &by))
     }
-    unsafe fn from_store(b: &Blob, g: &JSGlobalObject, by: *mut [u8]) -> JsResult<JSValue> {
-        // SAFETY: fn contract.
-        Ok(b.to_form_data_with_bytes(g, unsafe { &*by }))
+    fn from_store(b: &Blob, g: &JSGlobalObject, store: &RefPtr<Store>) -> JsResult<JSValue> {
+        Ok(b.to_form_data_with_bytes(g, store.shared_view()))
     }
 }
 
@@ -5167,17 +4955,7 @@ impl Any {
     }
 
     pub(crate) fn from_owned_slice(bytes: Vec<u8>) -> Any {
-        Any::InternalBlob(Internal {
-            bytes,
-            was_string: false,
-        })
-    }
-
-    pub(crate) fn from_array_list(list: Vec<u8>) -> Any {
-        Any::InternalBlob(Internal {
-            bytes: list,
-            was_string: false,
-        })
+        Any::InternalBlob(bytes.into())
     }
 
     /// Assumed that AnyBlob itself is covered by the caller.
@@ -5239,6 +5017,20 @@ impl Any {
         }
     }
 
+    /// Returns the code units after a leading U+FEFF. `text()` and `json()` drop one, like a UTF-8 decode does.
+    fn units_after_bom(&self) -> Option<&[u16]> {
+        let Any::WTFStringImpl(string) = self else {
+            return None;
+        };
+        if string.is_8bit() {
+            return None;
+        }
+        match string.utf16_slice() {
+            [0xFEFF, rest @ ..] => Some(rest),
+            _ => None,
+        }
+    }
+
     fn to_internal_blob_if_possible(&mut self) {
         let Any::Blob(blob) = self else {
             return;
@@ -5271,14 +5063,14 @@ impl Any {
                 if matches!(self, Any::Blob(_)) {
                     return self.to_string(cx, Lifetime::Clone);
                 }
-                self.to_string_transfer(cx)
+                self.to_string(cx, Lifetime::Transfer)
             }
             streams::BufferActionTag::Bytes => {
                 if matches!(self, Any::Blob(_)) {
                     return self
                         .to_array_buffer_view::<{ jsc::JSType::Uint8Array }>(cx, Lifetime::Clone);
                 }
-                self.to_uint8_array_transfer(cx)
+                self.to_uint8_array(cx, Lifetime::Transfer)
             }
             streams::BufferActionTag::Blob => {
                 let result = self.to_blob(cx.global());
@@ -5290,7 +5082,7 @@ impl Any {
                     return self
                         .to_array_buffer_view::<{ jsc::JSType::ArrayBuffer }>(cx, Lifetime::Clone);
                 }
-                self.to_array_buffer_transfer(cx)
+                self.to_array_buffer(cx, Lifetime::Transfer)
             }
             streams::BufferActionTag::Json => self.to_json(cx),
         }
@@ -5347,26 +5139,15 @@ impl Any {
                 *self = Any::Blob(Blob::default());
                 str
             }
-            Any::WTFStringImpl(_) => self.take_string().to_js_by_parse_json(cx.global()),
+            Any::WTFStringImpl(_) => {
+                if let Some(units) = self.units_after_bom() {
+                    let json = EncodedSlice::utf16(units).to_json_object(cx.global());
+                    *self = Any::Blob(Blob::default());
+                    return json;
+                }
+                self.take_string().to_js_by_parse_json(cx.global())
+            }
         }
-    }
-
-    pub(crate) fn to_string_transfer(&mut self, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {
-        self.to_string(cx, Lifetime::Transfer)
-    }
-
-    pub(crate) fn to_uint8_array_transfer(
-        &mut self,
-        cx: &bun_jsc::JsThread<'_>,
-    ) -> JsResult<JSValue> {
-        self.to_uint8_array(cx, Lifetime::Transfer)
-    }
-
-    pub(crate) fn to_array_buffer_transfer(
-        &mut self,
-        cx: &bun_jsc::JsThread<'_>,
-    ) -> JsResult<JSValue> {
-        self.to_array_buffer(cx, Lifetime::Transfer)
     }
 
     pub(crate) fn to_blob(&mut self, global: &JSGlobalObject) -> Blob {
@@ -5388,7 +5169,7 @@ impl Any {
         let Any::InternalBlob(ib) = self else {
             unreachable!()
         };
-        let blob = Blob::init(core::mem::take(&mut ib.bytes), global);
+        let blob = ib.to_blob(global);
         *self = Any::Blob(Blob::default());
         blob
     }
@@ -5408,7 +5189,18 @@ impl Any {
                 *self = Any::Blob(Blob::default());
                 Ok(owned)
             }
-            Any::WTFStringImpl(_) => self.take_string().into_js(cx.global()),
+            Any::WTFStringImpl(_) => {
+                if let Some(units) = self.units_after_bom() {
+                    let mut text = Vec::new();
+                    if text.try_reserve_exact(units.len()).is_err() {
+                        return Err(cx.global().throw_memory_allocation_failed());
+                    }
+                    text.extend_from_slice(units);
+                    *self = Any::Blob(Blob::default());
+                    return bun_string_jsc::owned_utf16_into_js(cx.global(), text);
+                }
+                self.take_string().into_js(cx.global())
+            }
         }
     }
 
@@ -5487,9 +5279,20 @@ impl Any {
 
     pub(crate) fn was_string(&self) -> bool {
         match self {
-            Any::Blob(b) => b.charset.get() == strings::AsciiStatus::AllAscii,
+            Any::Blob(b) => {
+                b.body_facts.get().contains(BodyFacts::STRING)
+                    || b.charset.get() == strings::AsciiStatus::AllAscii
+            }
             Any::WTFStringImpl(_) => true,
-            Any::InternalBlob(ib) => ib.was_string,
+            Any::InternalBlob(ib) => ib.facts.contains(BodyFacts::STRING),
+        }
+    }
+
+    pub(crate) fn set_facts(&mut self, facts: BodyFacts) {
+        match self {
+            Any::Blob(blob) => blob.body_facts.set(facts),
+            Any::InternalBlob(internal) => internal.facts = facts,
+            Any::WTFStringImpl(_) => {}
         }
     }
 
@@ -5529,10 +5332,34 @@ impl Any {
 #[derive(Default)]
 pub struct Internal {
     pub(crate) bytes: Vec<u8>,
-    pub(crate) was_string: bool,
+    pub(crate) facts: BodyFacts,
+}
+
+impl From<Vec<u8>> for Internal {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            facts: BodyFacts::empty(),
+        }
+    }
 }
 
 impl Internal {
+    /// The UTF-8 bytes of a JS string.
+    pub(crate) fn from_string_bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            facts: BodyFacts::STRING,
+        }
+    }
+
+    /// Moves the bytes into a `Blob`, which can be shared.
+    pub(crate) fn to_blob(&mut self, global_this: &JSGlobalObject) -> Blob {
+        let blob = Blob::init(self.to_owned_slice(), global_this);
+        blob.body_facts.set(self.facts);
+        blob
+    }
+
     pub(crate) fn memory_cost(&self) -> usize {
         self.bytes.capacity()
     }
@@ -5585,7 +5412,7 @@ impl Internal {
         // MimeType::{TEXT,OTHER} are `const` (not `static`), so
         // borrowing `.value` would borrow a temporary. Inline the literals
         // (matches `MimeType::init_comptime` values).
-        if self.was_string {
+        if self.facts.contains(BodyFacts::STRING) {
             return b"text/plain;charset=utf-8"; // MimeType::TEXT
         }
         b"application/octet-stream" // MimeType::OTHER

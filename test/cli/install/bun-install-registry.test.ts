@@ -464,7 +464,7 @@ describe.concurrent("certificate authority", () => {
     const out = await stdout.text();
     expect(out).not.toContain("no-deps");
     const err = await stderr.text();
-    expect(err).toContain(`HTTPThread: could not find CA file: '${join(packageDir, "does-not-exist")}'`);
+    expect(err).toContain(`error: could not find the CA file '${join(packageDir, "does-not-exist")}'`);
     expect(await exited).toBe(1);
   });
 
@@ -481,7 +481,7 @@ describe.concurrent("certificate authority", () => {
     const out = await stdout.text();
     expect(out).not.toContain("no-deps");
     const err = await stderr.text();
-    expect(err).toContain(`HTTPThread: could not find CA file: '/does/not/exist'`);
+    expect(err).toContain(`error: could not find the CA file '/does/not/exist'`);
     expect(await exited).toBe(1);
   });
 
@@ -520,7 +520,7 @@ describe.concurrent("certificate authority", () => {
 
     test("non-existent --cafile that fits the buffer exactly", async () => {
       const { err, exitCode, joined } = await install(0, "--cafile");
-      expect(err).toContain(`HTTPThread: could not find CA file: '${joined}'`);
+      expect(err).toContain(`error: could not find the CA file '${joined}'`);
       expect(exitCode).toBe(1);
     });
 
@@ -530,7 +530,7 @@ describe.concurrent("certificate authority", () => {
       ["cafile from bunfig that is one byte past the buffer", 1, "bunfig"],
     ] as const)("non-existent %s", async (_, delta, from) => {
       const { err, exitCode, cafile } = await install(delta, from);
-      expect(err).toContain(`HTTPThread: could not find CA file: '${cafile}'`);
+      expect(err).toContain(`error: could not find the CA file '${cafile}'`);
       expect(exitCode).toBe(1);
     });
   });
@@ -568,7 +568,7 @@ describe.concurrent("certificate authority", () => {
     const out = await stdout.text();
     expect(out).not.toContain("no-deps");
     const err = await stderr.text();
-    expect(err).toContain(`HTTPThread: could not find CA file: '/does/not/exist'`);
+    expect(err).toContain(`error: could not find the CA file '/does/not/exist'`);
     expect(await exited).toBe(1);
   });
 
@@ -608,7 +608,7 @@ describe.concurrent("certificate authority", () => {
     const out = await stdout.text();
     expect(out).not.toContain("no-deps");
     const err = await stderr.text();
-    expect(err).toContain(`HTTPThread: could not find CA file: '${join(packageDir, "does-not-exist")}'`);
+    expect(err).toContain(`error: could not find the CA file '${join(packageDir, "does-not-exist")}'`);
     expect(await exited).toBe(1);
   });
   test("invalid cafile", async () => {
@@ -646,7 +646,9 @@ ljelkjwelkgjw;lekj;lkejflkj
     const out = await stdout.text();
     expect(out).not.toContain("no-deps");
     const err = await stderr.text();
-    expect(err).toContain(`HTTPThread: invalid CA file: '${join(packageDir, "invalid-cafile")}'`);
+    expect(err).toContain(
+      `error: could not load the CA file '${join(packageDir, "invalid-cafile")}': it can't be read, or it holds no valid PEM certificate`,
+    );
     expect(await exited).toBe(1);
   });
   test("invalid --ca", async () => {
@@ -672,7 +674,7 @@ ljelkjwelkgjw;lekj;lkejflkj
     const out = await stdout.text();
     expect(out).not.toContain("no-deps");
     const err = await stderr.text();
-    expect(err).toContain("HTTPThread: the CA is invalid");
+    expect(err).toContain('error: the "ca" setting holds no valid certificate');
     expect(await exited).toBe(1);
   });
 });
@@ -5203,7 +5205,7 @@ describe.concurrent("binaries", () => {
       });
       const shortened = await shorten();
 
-      expect(err).toContain("error: failed to link bin due to error ENAMETOOLONG");
+      expect(err).toContain("error: failed to link the package's bin: ENAMETOOLONG");
       expect(out).not.toContain("Success!");
       // The package itself was registered. Only its bin is missing.
       expect(await exists(join(shortened, "node_modules", "has-bin", "package.json"))).toBeTrue();
@@ -5541,7 +5543,7 @@ describe.concurrent("binaries", () => {
           "bin",
         );
         ({ err, exitCode } = await link(farBinDir));
-        expect(err).toContain("error: failed to link bin due to error ENAMETOOLONG");
+        expect(err).toContain("error: failed to link the package's bin: ENAMETOOLONG");
         expect(exitCode).toBe(1);
         expect(await readdirSorted(farBinDir)).toEqual([]);
       } finally {
@@ -5624,7 +5626,7 @@ describe.concurrent("binaries", () => {
       // The package is registered before its bins are linked, so the failed link
       // still leaves something for `bun unlink` to remove.
       ({ err, exitCode } = await run(["link"], { cwd: join(packageDir, "long-dir-bin"), env: globalEnv }));
-      expect(err).toContain("error: failed to link bin due to error ENAMETOOLONG");
+      expect(err).toContain("error: failed to link the package's bin: ENAMETOOLONG");
       expect(exitCode).toBe(1);
 
       ({ out, exitCode } = await run(["unlink"], { cwd: join(packageDir, "long-dir-bin"), env: globalEnv }));
@@ -7341,7 +7343,8 @@ describe.concurrent("hoisting", async () => {
     async function peerWarningLines(dir: string, ...args: string[]) {
       const tmp = join(dir, ".bun-tmp");
       await using proc = spawn({
-        cmd: [bunExe(), "install", "--linker", linker, ...args],
+        // With --verbose the other backends print from other threads, on Windows into the middle of a warning.
+        cmd: [bunExe(), "install", "--linker", linker, "--backend", "copyfile", ...args],
         cwd: dir,
         stdout: "ignore",
         stderr: "pipe",

@@ -22,7 +22,10 @@ pub mod comptime_string_map;
 pub mod error;
 pub mod hint;
 pub mod result;
+pub mod round_trip;
 pub mod scoped;
+#[cfg(unix)]
+pub mod signal;
 pub mod thread_id;
 pub mod tty;
 pub mod util;
@@ -342,10 +345,10 @@ pub mod vec {
         unsafe { core::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), spare.len()) }
     }
 
-    /// `reserve(n)` then [`spare_bytes_mut`] — the libuv `uv_alloc_cb` shape
-    /// (and the dominant call pattern at every C-ABI fill site that wants "at
-    /// least `n` bytes of headroom"). Prefer this over `fill_spare` when the
-    /// commit must happen on a separate control-flow arm from the obtain
+    /// `reserve(n)` then [`spare_bytes_mut`] — the dominant call pattern at
+    /// every C-ABI fill site that wants "at least `n` bytes of headroom".
+    /// Prefer this over `fill_spare` when the commit must happen on a separate
+    /// control-flow arm from the obtain
     /// (e.g. across an `await`, or after an error-early-return).
     ///
     /// # Safety
@@ -488,10 +491,6 @@ impl OutputSink {
 bun_dispatch::link_interface! {
     pub ErrnoNames[Sys] {
         fn name(errno: i32) -> Option<&'static str>;
-        fn max_dense() -> u32;
-        // Raw Win32 `GetLastError()` code → `SystemErrno` tag name.
-        // Always `None` on non-Windows.
-        fn win32_name(code: u32) -> Option<&'static str>;
     }
 }
 
@@ -576,7 +575,7 @@ pub const unsafe fn container_of<P, F>(field: *const F, offset: usize) -> *mut P
 /// Recover a typed `&mut T` from a C-callback's opaque user-data pointer.
 ///
 /// This is the canonical spelling for the ubiquitous trampoline pattern where
-/// a C library (uWS, libuv, lol-html, BoringSSL, …) round-
+/// a C library (uWS, lol-html, BoringSSL, …) round-
 /// trips a Rust object through a `void *user_data` slot and hands it back to
 /// an `extern "C" fn` thunk. Earlier ports open-coded this as
 /// `unsafe { &mut *ctx.cast::<T>() }` at every site; centralising it here
@@ -2261,6 +2260,17 @@ pub mod ffi {
     // unchanged.
     pub use bun_opaque::ffi::{slice, slice_mut, wcslen, wstr_units};
 
+    unsafe extern "C" {
+        #[cfg(unix)]
+        pub safe fn access(path: crate::CStrRef<'_>, mode: core::ffi::c_int) -> core::ffi::c_int;
+        pub safe fn getpid() -> core::ffi::c_int;
+        #[cfg(unix)]
+        pub safe fn clock_gettime(
+            clk_id: libc::clockid_t,
+            tp: &mut libc::timespec,
+        ) -> core::ffi::c_int;
+    }
+
     /// Borrow a NUL-terminated C string from an FFI pointer.
     ///
     /// Single audited wrapper over `CStr::from_ptr` so the ~180 raw call
@@ -2337,14 +2347,6 @@ pub mod ffi {
         unsafe { Box::<T>::new_zeroed().assume_init() }
     }
 
-    /// [`boxed_zeroed`] for memory that may be refused.
-    #[inline]
-    pub fn try_boxed_zeroed<T: Zeroable>() -> Result<Box<T>, bun_alloc::AllocError> {
-        let zeroed = Box::<T>::try_new_zeroed().map_err(|_| bun_alloc::AllocError)?;
-        // SAFETY: `T: Zeroable` asserts the all-zero bit pattern is a valid `T`.
-        Ok(unsafe { zeroed.assume_init() })
-    }
-
     /// Safe `uname(2)` wrapper: zero-init a `utsname`, call `libc::uname`, return
     /// it by value. On the (theoretical) error path the struct stays all-zero,
     /// so every `c_char[]` field reads as an empty NUL-terminated string.
@@ -2372,7 +2374,7 @@ pub mod ffi {
     pub use bun_pod::{Zeroable, zeroed};
 
     /// Unchecked all-bits-zero — escape hatch for types not yet proven
-    /// [`Zeroable`] (libuv handles, bindgen structs in `_sys` crates that
+    /// [`Zeroable`] (bindgen structs in `_sys` crates that
     /// don't depend on `bun_core`, generic `T` where the bound can't be
     /// threaded). Prefer [`zeroed`] + `impl_zeroable!` whenever the
     /// type is reachable.

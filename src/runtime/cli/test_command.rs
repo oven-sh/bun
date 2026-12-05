@@ -2774,6 +2774,7 @@ impl TestCommand {
             .set(Some(&reporter.jest));
         // Clone (not take): build_worker_argv reads ctx.preloads to forward --preload.
         vm.preload.set(ctx.preloads.clone());
+        vm.dns_result_order.set(bun_dns::Order::for_connect() as u8);
         if reporter.jest.reports_to_junit {
             vm.on_print_error_zig_exception
                 .set(Some(bun_test::BunTest::record_printed_error));
@@ -2951,13 +2952,13 @@ impl TestCommand {
                 Err(scanner::ScanError::DoesNotExist) => {
                     if Output::is_ai_agent() {
                         pretty_errorln!(
-                            "<red>Failed to scan non-existent root directory for tests:<r> {} in --cwd={}",
+                            "<red>error<r><d>:<r> the test root directory {} does not exist in --cwd={}",
                             bun_fmt::quote(dir_to_scan),
                             bun_fmt::quote(FileSystem::get().top_level_dir())
                         );
                     } else {
                         pretty_errorln!(
-                            "<red>Failed to scan non-existent root directory for tests:<r> {}",
+                            "<red>error<r><d>:<r> the test root directory {} does not exist",
                             bun_fmt::quote(dir_to_scan)
                         );
                     }
@@ -3473,7 +3474,7 @@ impl TestCommand {
                 .partition(|refusal| refusal.starts_with(run_compiled::REFUSED_LOAD));
         if !refused_loads.is_empty() {
             pretty_error!(
-                "<yellow>{} load{} of code that wasn't compiled<r> failed during this run, caught or not. An executable refuses them too, unless the file is built into it. Import the file by a constant path, or add --aot-allow-code-from-disk:\n",
+                "<yellow>{} load{} of code that wasn't compiled<r> failed during this run, even where the error was caught. An executable refuses them too, unless the file is built into it. Import the file by a constant path, or add --aot-allow-code-from-disk:\n",
                 refused_loads.len(),
                 if refused_loads.len() == 1 { "" } else { "s" }
             );
@@ -3482,7 +3483,7 @@ impl TestCommand {
             }
             for (asker, importer) in run_compiled::find_why_askers_are_of_product(&refused_loads) {
                 pretty_error!(
-                    "  <d>{} is part of your program: {} imports it, and that's no file of your tests.<r>\n",
+                    "  <d>{} is part of your program, not your tests: {} imports it.<r>\n",
                     bstr::BStr::new(&asker),
                     bstr::BStr::new(&importer)
                 );
@@ -3492,7 +3493,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::UNREACHED_FILE));
         if !unreached.is_empty() {
             pretty_error!(
-                "<yellow>{} load{} of a compiled file by a computed path<r> failed during this run, caught or not. The build saw no import() or require() of a computed path that can reach the file, and it can't see code from a string, as in eval() or new Function(). An executable refuses them too, unless you build it with the file as another entry point. Import the file by a constant path, or add --aot-allow-code-from-disk:\n",
+                "<yellow>{} load{} of a compiled file by a computed path<r> failed during this run, even where the error was caught. The build found no import() or require() of a computed path that can reach the file, and it can't see code in a string, as in eval() or new Function(). An executable refuses them too, unless you build it with the file as another entry point. Import the file by a constant path, or add --aot-allow-code-from-disk:\n",
                 unreached.len(),
                 if unreached.len() == 1 { "" } else { "s" }
             );
@@ -3504,7 +3505,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::RAN_FROM_SOURCE));
         if !from_source.is_empty() {
             pretty_error!(
-                "<yellow>{} compiled file{} ran from source<r> in the interpreter during this run. Tests that used them didn't test the code your executable runs:\n",
+                "<yellow>{} compiled file{} ran from source<r> in the interpreter during this run, so the tests that used them didn't test the code your executable runs:\n",
                 from_source.len(),
                 if from_source.len() == 1 { "" } else { "s" }
             );
@@ -3519,7 +3520,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::KEPT_RUN));
         if !kept_runs.is_empty() {
             pretty_error!(
-                "<yellow>{} compiled file{} didn't run again<r> during this run where `bun test` runs a file again: a module mock below it was laid or has ended. What its top-level code computed stays as it was:\n",
+                "<yellow>{} compiled file{} didn't run again<r> during this run where `bun test` would run it again, because a module mock that it imports started or ended. The values its top-level code computed were kept:\n",
                 kept_runs.len(),
                 if kept_runs.len() == 1 { "" } else { "s" }
             );
@@ -3534,7 +3535,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::RAN_MORE_OFTEN));
         if !more_often.is_empty() {
             pretty_error!(
-                "<yellow>{} mocked file{} may have run more often, or shown other values,<r> during this run than under `bun test`:\n",
+                "<yellow>{} mocked file{} may have run more often, or had other values,<r> during this run than without --aot:\n",
                 more_often.len(),
                 if more_often.len() == 1 { "" } else { "s" }
             );
@@ -3549,7 +3550,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::LOADED_ADDON));
         if !addons.is_empty() {
             pretty_error!(
-                "<yellow>{} native addon{} that the build didn't find<r> loaded from disk during this run. An executable holds one only if it's given the file as an entry point:\n",
+                "<yellow>{} native addon{} that the build didn't find<r> loaded from disk during this run. An executable includes an addon only if the file is passed to the build as an entry point:\n",
                 addons.len(),
                 if addons.len() == 1 { "" } else { "s" }
             );
@@ -3561,7 +3562,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::MISSING_EXPORT));
         if !missing_exports.is_empty() {
             pretty_error!(
-                "<yellow>{} import{} of a name that the build left out<r> failed during this run, caught or not. Code that was loaded from disk asked a compiled module for it. Unless the name is misspelled, this is a bug in Bun:\n",
+                "<yellow>{} import{} of a name that the build left out<r> failed during this run, even where the error was caught. Code loaded from disk asked a compiled module for the name. Unless the name is misspelled, this is a bug in Bun:\n",
                 missing_exports.len(),
                 if missing_exports.len() == 1 { "" } else { "s" }
             );
@@ -3574,7 +3575,7 @@ impl TestCommand {
         }
         if !refused.is_empty() {
             pretty_error!(
-                "<yellow>{} write{} to read-only built-ins<r> failed during this run, caught or not. Code that continued after one may have left its work half done:\n",
+                "<yellow>{} write{} to read-only built-ins<r> failed during this run, even where the error was caught. Code that continued after one may have left its work half done:\n",
                 refused.len(),
                 if refused.len() == 1 { "" } else { "s" }
             );
@@ -3582,7 +3583,7 @@ impl TestCommand {
                 pretty_error!("  {}\n", bstr::BStr::new(refusal));
             }
             pretty_error!(
-                "<d>Only the files of your tests can replace a built-in: test files, preloads, and what nothing else imports. To make a helper that your program imports too one of them, import from \"bun:test\" in it or name it as a preload.<r>\n",
+                "<d>Only test code can replace a built-in: test files, preloads, and files that nothing else imports. To let a helper that your program also imports replace one, import from \"bun:test\" in it or load it as a preload.<r>\n",
             );
         }
         Output::flush();
@@ -3684,6 +3685,7 @@ impl TestCommand {
                                 .bun_test_root
                                 .reset_preload_for_test_isolation();
                             crate::test_runner::Expect::reset_for_test_isolation(vm.global());
+                            crate::dns_jsc::Resolver::reset_for_test_isolation(vm);
                         }
                     }
                 }
@@ -3944,7 +3946,7 @@ impl TestCommand {
 
                 let mut prev_unhandled_count = vm.unhandled_error_counter.get();
                 while buntest.phase.get() != bun_test::Phase::Done {
-                    // `RunTestsTask` leaves results queued when it fires in an event loop nested under JS.
+                    // A step that throws ends `BunTest::run` with the other results still queued.
                     if buntest.has_queued_results() {
                         bun_test::BunTest::run_next_tick(
                             &std::rc::Rc::downgrade(&buntest),

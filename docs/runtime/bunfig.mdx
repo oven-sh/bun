@@ -924,6 +924,8 @@ Whether to install peer dependencies. Default `true`.
 peer = true
 ```
 
+`peer = false` is the same as `--omit peer`, as `dev = false` is `--omit dev` and `optional = false` is `--omit optional`. With the hoisted linker, these decide which packages are installed, not where. See [Omitting dependencies](/pm/cli/install#omitting-dependencies).
+
 ### `install.production`
 
 Whether `bun install` runs in "production mode". Default `false`.

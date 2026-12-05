@@ -7343,7 +7343,8 @@ describe.concurrent("hoisting", async () => {
     async function peerWarningLines(dir: string, ...args: string[]) {
       const tmp = join(dir, ".bun-tmp");
       await using proc = spawn({
-        cmd: [bunExe(), "install", "--linker", linker, ...args],
+        // With --verbose the other backends print from other threads, on Windows into the middle of a warning.
+        cmd: [bunExe(), "install", "--linker", linker, "--backend", "copyfile", ...args],
         cwd: dir,
         stdout: "ignore",
         stderr: "pipe",
@@ -7352,10 +7353,10 @@ describe.concurrent("hoisting", async () => {
       const [err, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
       expect(err).not.toContain("error:");
       expect(exitCode).toBe(0);
-      // With --verbose, other threads can write between the label, the text and the end of the line.
-      const texts = err.match(/incorrect peer dependency .*? requires "[^"]*"/g) ?? [];
-      expect(err.match(/^warn/gm)?.length ?? 0).toBeGreaterThanOrEqual(texts.length);
-      return texts.map(text => "warn: " + text).sort();
+      return err
+        .split(/\r?\n/)
+        .filter(line => line.includes("incorrect peer dependency"))
+        .sort();
     }
 
     /** The version of `name` that is loaded from the real directory of `from`, each resolved from the one before. */

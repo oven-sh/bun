@@ -4451,8 +4451,23 @@ impl Checker<'_, '_> {
             }
             return true;
         }
-        // "references through namespace import should be readonly"
-        expression_symbol.is_some_and(|it| {
+        // "references through namespace import should be readonly". `resolvedSymbol` is the local symbol, which a
+        // namespace import shares with an exported declaration of the same name.
+        let local = match hir[obj].kind {
+            ExprKind::Ident(name)
+                if !hir.imports.is_empty()
+                    && expression_symbol.is_some_and(|it| files.parent_of_symbol(it).is_some()) =>
+            {
+                files.resolve_name(
+                    file,
+                    self.enclosing_scope_of_expr(file, obj),
+                    name,
+                    SymFlags::VALUE | SymFlags::EXPORT_VALUE,
+                )
+            }
+            _ => None,
+        };
+        local.or(expression_symbol).is_some_and(|it| {
             files.flags(it).contains(SymFlags::ALIAS)
                 && matches!(
                     files.declaration_of_alias_symbol(it),

@@ -2769,7 +2769,7 @@ const queuedHandleSides = [
       first.process.disconnect();
       setImmediate(unblock);
     `,
-    worker: `process.send("blocked", block);`,
+    worker: `process.send("blocked", () => block());`,
   },
   {
     side: "worker",
@@ -2777,14 +2777,17 @@ const queuedHandleSides = [
       first.send("start");
       block();
       const reply = request();
+      await accepted;
+      unblock("handed over");
     `,
     worker: `
       const other = net.createServer().listen({ port: 0, host: "127.0.0.1", exclusive: true }, async () => {
         await fill(process);
         process.send("handle", other);
         process.disconnect();
-        process.on("exit", unblock);
-        setImmediate(unblock);
+        process.on("exit", () => unblock());
+        // Until then the primary of node cannot read the handle, whose answer ends the wait of the close.
+        setImmediate(() => (unblock(), block("handed over")));
       });
     `,
   },
@@ -2804,10 +2807,10 @@ test.concurrent.skipIf(isWindows).each(
       import { once } from "node:events";
       import fs from "node:fs";
       import net from "node:net";
-      const unblock = () => fs.writeFileSync("go", "");
-      const block = () => {
+      const unblock = (file = "go") => fs.writeFileSync(file, "");
+      const block = (file = "go") => {
         const deadline = Date.now() + 120_000;
-        while (!fs.existsSync("go") && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+        while (!fs.existsSync(file) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
       };
       // For a peer that is blocked.
       const fill = async channel => {

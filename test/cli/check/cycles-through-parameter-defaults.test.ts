@@ -133,3 +133,54 @@ export {};
     ...own.map(([column, name]) => `a.ts(5,${column}): error ${variable(name)}`),
   ]);
 });
+
+const recursive = (name: string, callee: string) =>
+  `export function ${name}(a: number, { own = ${callee}(1), other = own } = {}) { return a ? own : other; }`;
+
+// While `own` is being resolved, the return type of `last` is asked for again. TypeScript checks the body of `last` again for it and
+// finds that `other` is in the cycle as well.
+test.concurrent("a default calls a function whose own default calls that function", async () => {
+  const errors = await check(`${recursive("first", "last")}
+${recursive("last", "last")}
+`);
+  expect(errors).toEqual([
+    `a.ts(1,36): error ${variable("own")}`,
+    `a.ts(2,17): error ${returned("last")}`,
+    `a.ts(2,35): error ${variable("own")}`,
+    `a.ts(2,50): error ${variable("other")}`,
+  ]);
+});
+
+// With one thread, the check of `a.ts` comes first and asks for `last`. With more, `last` may be checked on its own first.
+test.concurrent.each([1, 2, 4, 8])("a ring of defaults over three files with --threads=%d", async threads => {
+  using dir = tempDir("check-cycles-through-parameter-defaults", {
+    "a.ts": `import { second } from "./b";
+import { fourth } from "./c";
+${recursive("first", "second")}
+${recursive("third", "fourth")}
+`,
+    "b.ts": `import { third } from "./a";
+${recursive("second", "third")}
+`,
+    "c.ts": `${recursive("last", "last")}
+${recursive("fourth", "last")}
+`,
+    "tsconfig.json": JSON.stringify({ compilerOptions }),
+  });
+  const { stdout, stderr, exitCode } = await run(
+    [bunExe(), "check", "--no-pretty", "--all", `--threads=${threads}`],
+    String(dir),
+    { ...bunEnv, NO_COLOR: "1" },
+  );
+  const told = [...(stdout + stderr).matchAll(/^[abc]\.ts\(\d+,\d+\): error .*$/gm)].map(([line]) => line);
+  expect(told.sort()).toEqual([
+    `a.ts(3,36): error ${variable("own")}`,
+    `a.ts(4,36): error ${variable("own")}`,
+    `b.ts(2,37): error ${variable("own")}`,
+    `c.ts(1,17): error ${returned("last")}`,
+    `c.ts(1,35): error ${variable("own")}`,
+    `c.ts(1,50): error ${variable("other")}`,
+    `c.ts(2,37): error ${variable("own")}`,
+  ]);
+  expect(exitCode).toBe(1);
+});

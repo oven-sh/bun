@@ -287,6 +287,25 @@ struct TempLookup {
     seen: bool,
 }
 
+/// The import list of a file under rebuild. `trace_imports` walks it, so its order is the order
+/// of a route's stylesheets and client modules.
+#[derive(Default)]
+struct NewImports {
+    head: Option<EdgeIndex>,
+    tail: Option<EdgeIndex>,
+}
+
+impl NewImports {
+    fn append<const SIDE: Side>(&mut self, edges: &mut [Edge<SIDE>], edge_index: EdgeIndex) {
+        edges[edge_index.get() as usize].next_import = None;
+        match self.tail {
+            Some(tail) => edges[tail.get() as usize].next_import = Some(edge_index),
+            None => self.head = Some(edge_index),
+        }
+        self.tail = Some(edge_index);
+    }
+}
+
 /// Parameterized via `adt_const_params` on `bake::Side`; `File` itself is
 /// still the folded union (see TODO above) until a trait dispatch picks the
 /// per-side layout.
@@ -807,11 +826,11 @@ impl Graphs {
         let quick_lookup_values_to_care_len = quick_lookup.count();
 
         // A new import linked list is constructed from scratch.
-        let mut new_imports: Option<EdgeIndex> = None;
+        let mut new_imports = NewImports::default();
 
         if mode == ProcessMode::Normal && matches!(SIDE, Side::Server) {
             if ctx.server_seen_bit_set.is_set(file_index.get() as usize) {
-                graph.edge_lists[file_index.get() as usize].first_import = new_imports;
+                graph.edge_lists[file_index.get() as usize].first_import = None;
                 return Ok(());
             }
             // RSC+SSR dual-index dispatch (`ctx.scbs.getSSRIndex`) is
@@ -849,7 +868,7 @@ impl Graphs {
             }
         }
 
-        self.as_mut().edge_lists[file_index.get() as usize].first_import = new_imports;
+        self.as_mut().edge_lists[file_index.get() as usize].first_import = new_imports.head;
 
         // Follow this file to the route / HMR root to mark it stale.
         self.trace_dependencies(
@@ -864,7 +883,7 @@ impl Graphs {
         &mut self,
         ctx: &mut HotUpdateContext<'_>,
         quick_lookup: &mut ArrayHashMap<FileIndex<SIDE>, TempLookup>,
-        new_imports: &mut Option<EdgeIndex>,
+        new_imports: &mut NewImports,
         file_index: FileIndex<SIDE>,
         index: bun_ast::Index,
     ) -> Result<(), crate::Error>
@@ -907,7 +926,7 @@ impl Graphs {
         &mut self,
         ctx: &mut HotUpdateContext<'_>,
         quick_lookup: &mut ArrayHashMap<FileIndex<SIDE>, TempLookup>,
-        new_imports: &mut Option<EdgeIndex>,
+        new_imports: &mut NewImports,
         file_index: FileIndex<SIDE>,
         bundler_index: bun_ast::Index,
     ) -> Result<(), crate::Error>
@@ -956,7 +975,7 @@ impl Graphs {
         &mut self,
         ctx: &mut HotUpdateContext<'_>,
         quick_lookup: &mut ArrayHashMap<FileIndex<SIDE>, TempLookup>,
-        new_imports: &mut Option<EdgeIndex>,
+        new_imports: &mut NewImports,
         file_index: FileIndex<SIDE>,
         ir_flags: bun_ast::ImportRecordFlags,
         ir_source_index: bun_ast::Index,
@@ -1012,21 +1031,19 @@ impl Graphs {
         debug_assert!((imported_file_index.get() as usize) < graph.bundled_files.count());
 
         let gop = quick_lookup.get_or_put(imported_file_index)?;
-        if gop.found_existing {
+        let edge = if gop.found_existing {
             // Ends the walk of circular `@import`s. Each css root walks on its own, because two roots
             // of one bundle can import the same file and both need the edge.
             if gop.value_ptr.seen {
                 return Ok(EdgeAttachmentResult::Stop);
             }
             gop.value_ptr.seen = true;
-            let ei = gop.value_ptr.edge_index;
-            graph.edges[ei.get() as usize].next_import = *new_imports;
-            *new_imports = Some(ei);
+            gop.value_ptr.edge_index
         } else {
             // A new edge is needed to represent the dependency and import.
             let first_dep = graph.edge_lists[imported_file_index.get() as usize].first_dep;
             let edge = graph.new_edge(Edge {
-                next_import: *new_imports,
+                next_import: None,
                 next_dependency: first_dep,
                 prev_dependency: None,
                 imported: imported_file_index,
@@ -1035,7 +1052,6 @@ impl Graphs {
             if let Some(dep) = first_dep {
                 graph.edges[dep.get() as usize].prev_dependency = Some(edge);
             }
-            *new_imports = Some(edge);
             graph.edge_lists[imported_file_index.get() as usize].first_dep = Some(edge);
 
             self.incremental_result.had_adjusted_edges = true;
@@ -1044,7 +1060,9 @@ impl Graphs {
                 edge_index: edge,
                 seen: true,
             };
-        }
+            edge
+        };
+        new_imports.append(&mut self.as_mut().edges, edge);
         Ok(EdgeAttachmentResult::Continue)
     }
 

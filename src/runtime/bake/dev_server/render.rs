@@ -128,8 +128,8 @@ impl DevServer {
             },
             // styles
             styles: match framework_bundle.cached_css_file_array.get() {
-                Some(a) => a,
-                None => 'arr: {
+                Some(a) if framework_bundle.cached_css_generation == self.generation => a,
+                _ => 'arr: {
                     let js = self.generate_css_js_array(route_index)?;
                     let route_bundle::Data::Framework(framework_bundle) =
                         &mut self.route_bundles[route_bundle_index.get() as usize].data
@@ -138,6 +138,7 @@ impl DevServer {
                     };
                     framework_bundle.cached_css_file_array =
                         jsc::StrongOptional::create(js, global);
+                    framework_bundle.cached_css_generation = self.generation;
                     break 'arr js;
                 }
             },

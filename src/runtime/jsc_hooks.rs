@@ -830,6 +830,7 @@ fn auto_tick(vm: &VirtualMachine) {
             // Before `get_timeout`: the first call arms the idle GC timer, and a
             // timer armed after the poll deadline is computed is not in that deadline.
             el.process_gc_timer();
+            trim_pipe_read_scratch(vm, loop_);
             // `get_timeout` reads CLOCK_MONOTONIC to compare against the timer heap; hand that
             // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
             // and so is the hook: NOW_NS_UNKNOWN means it took none.
@@ -850,6 +851,15 @@ fn auto_tick(vm: &VirtualMachine) {
     vm.on_after_event_loop();
     // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
     let _ = unsafe { (*vm.global.get()).handle_rejected_promises() };
+}
+
+#[inline]
+fn trim_pipe_read_scratch(vm: &VirtualMachine, loop_: &bun_uws::Loop) {
+    if let Some(rare) = vm.rare_data.get()
+        && let Some(due) = rare.pipe_read_scratch.trim_if_due()
+    {
+        loop_.internal_loop_data.wake_to_trim_scratch(due);
+    }
 }
 
 fn run_pending_test_step(global: &JSGlobalObject) {
@@ -897,6 +907,7 @@ fn auto_tick_active(vm: &VirtualMachine) {
         if loop_.is_active() {
             // Before `get_timeout` — see the matching call in `auto_tick`.
             el.process_gc_timer();
+            trim_pipe_read_scratch(vm, loop_);
             // `get_timeout` reads CLOCK_MONOTONIC to compare against the timer heap; hand that
             // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
             // and so is the hook: NOW_NS_UNKNOWN means it took none.

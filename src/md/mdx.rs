@@ -98,9 +98,14 @@ pub struct TopLevelStatement {
 // Frontmatter
 // ========================================
 
+/// `text` up to its first newline.
+fn first_line(text: &[u8]) -> &[u8] {
+    &text[..strings::index_of_char_usize(text, b'\n').unwrap_or(text.len())]
+}
+
 /// Splits a leading `---` fenced YAML block off the front of `source`.
 pub fn extract_frontmatter(source: &[u8]) -> Option<FrontmatterResult<'_>> {
-    let first_nl = source.iter().position(|&c| c == b'\n')?;
+    let first_nl = strings::index_of_char_usize(source, b'\n')?;
     if source[..first_nl].trim_ascii_end() != b"---" {
         return None;
     }
@@ -291,7 +296,7 @@ fn parse_module(
 }
 
 fn is_table_start(previous_line: &[u8], line: &[u8]) -> bool {
-    if !previous_line.contains(&b'|') || !line.contains(&b'-') {
+    if !strings::contains_char(previous_line, b'|') || !strings::contains_char(line, b'-') {
         return false;
     }
     let underline = crate::line_analysis::parse_table_underline(line, &mut []);
@@ -318,9 +323,7 @@ fn extract_top_level_statements<'a>(
     let mut previous_line: &[u8] = b"";
     let mut fence: Option<(u8, usize)> = None;
     while cursor < source.len() {
-        let line_end = source[cursor..]
-            .iter()
-            .position(|&b| b == b'\n')
+        let line_end = strings::index_of_char_usize(&source[cursor..], b'\n')
             .map_or(source.len(), |n| cursor + n + 1);
         let line = &source[cursor..line_end];
         let trimmed = line.trim_ascii();
@@ -351,9 +354,7 @@ fn extract_top_level_statements<'a>(
             let mut end = line_end;
             loop {
                 while end < source.len() {
-                    let next = source[end..]
-                        .iter()
-                        .position(|&b| b == b'\n')
+                    let next = strings::index_of_char_usize(&source[end..], b'\n')
                         .map_or(source.len(), |n| end + n + 1);
                     if source[end..next].trim_ascii().is_empty() {
                         break;
@@ -395,13 +396,12 @@ fn extract_top_level_statements<'a>(
         in_table = tables
             && !was_fenced
             && fence.is_none()
-            && trimmed.contains(&b'|')
+            && strings::contains_char(trimmed, b'|')
             && (in_table || is_table_start(previous_line, trimmed));
         previous_line = trimmed;
         let is_empty_list = !in_paragraph
             && !trimmed.is_empty()
-            && trimmed
-                .split(|&c| c == b' ' || c == b'\t')
+            && strings::split_any(trimmed, b" \t")
                 .filter(|part| !part.is_empty())
                 .all(|part| matches!(part, b"-" | b"*" | b"+"));
         let is_jsx = trimmed.starts_with(b"<") && trimmed.ends_with(b">");
@@ -439,7 +439,7 @@ fn replace_expressions<'a>(
     names: &mut std::collections::HashSet<Vec<u8>>,
     tables: bool,
 ) -> Result<(Cow<'a, [u8]>, Vec<ExpressionSlot>), MdxError> {
-    if !source.contains(&b'{') {
+    if !strings::contains_char(source, b'{') {
         return Ok((Cow::Borrowed(source), Vec::new()));
     }
     let marker = b"\x01MDXE";
@@ -504,8 +504,10 @@ fn replace_expressions<'a>(
                         in_table = false;
                     } else if tables && fence.is_none() {
                         if in_table {
-                            in_table = line.contains(&b'|');
-                        } else if previous_line.contains(&b'|') && line.contains(&b'-') {
+                            in_table = strings::contains_char(line, b'|');
+                        } else if strings::contains_char(previous_line, b'|')
+                            && strings::contains_char(line, b'-')
+                        {
                             in_table = is_table_start(previous_line, line);
                         }
                     }
@@ -521,12 +523,7 @@ fn replace_expressions<'a>(
                         if let Some((delimiter, length)) = fence {
                             if c == delimiter
                                 && run >= length
-                                && source[i + run..]
-                                    .split(|&b| b == b'\n')
-                                    .next()
-                                    .unwrap()
-                                    .trim_ascii()
-                                    .is_empty()
+                                && first_line(&source[i + run..]).trim_ascii().is_empty()
                             {
                                 fence = None;
                             }
@@ -547,12 +544,7 @@ fn replace_expressions<'a>(
                                 continue;
                             }
                             if source[end] == b'\n'
-                                && source[end + 1..]
-                                    .split(|&c| c == b'\n')
-                                    .next()
-                                    .unwrap()
-                                    .trim_ascii()
-                                    .is_empty()
+                                && first_line(&source[end + 1..]).trim_ascii().is_empty()
                             {
                                 break;
                             }
@@ -562,7 +554,7 @@ fn replace_expressions<'a>(
                                 if closing == run {
                                     end += closing;
                                     if let Some(nl) =
-                                        source[i..end].iter().rposition(|&b| b == b'\n')
+                                        strings::last_index_of_char(&source[i..end], b'\n')
                                     {
                                         line_start = i + nl + 1;
                                     }
@@ -601,7 +593,8 @@ fn replace_expressions<'a>(
                             if !image && let Some(parent) = brackets.last_mut() {
                                 parent.1 = true;
                             }
-                            if let Some(nl) = source[i..link.end].iter().rposition(|&b| b == b'\n')
+                            if let Some(nl) =
+                                strings::last_index_of_char(&source[i..link.end], b'\n')
                             {
                                 line_start = i + nl + 1;
                             }
@@ -629,7 +622,7 @@ fn replace_expressions<'a>(
                             original: original.into_boxed_slice(),
                             placeholder: placeholder.into_boxed_slice(),
                         });
-                        if let Some(nl) = source[i..end].iter().rposition(|&b| b == b'\n') {
+                        if let Some(nl) = strings::last_index_of_char(&source[i..end], b'\n') {
                             line_start = i + nl + 1;
                         }
                         i = end;

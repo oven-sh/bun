@@ -11,7 +11,7 @@
 //   MS=<count>       milliseconds to measure, after half as many to warm up. One more process finds out how many calls
 //                    the first build makes, and the others make as many unless that takes under half or over twice as long
 //   FIRST=<counts>   instead: the time of the first so many calls of the process, such as 1,10,100, in the time zone of
-//                    the machine
+//                    the machine. Each column gets RUNS processes for each of 16 or more states of Bun's heap
 import { execFile } from "node:child_process";
 import { once as nextEvent } from "node:events";
 import { mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
@@ -19,7 +19,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { domainToASCII, domainToUnicode, fileURLToPath } from "node:url";
 import { inspect, promisify } from "node:util";
-import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
+import { isMainThread, parentPort, threadId, Worker, workerData } from "node:worker_threads";
+
+const randomFrom = state => limit => ((state = (Math.imul(state, 1103515245) + 12345) >>> 0) >>> 8) % limit;
+
+// mimalloc takes 8 KB from the system when a size runs out. The call that this falls on is 10 µs slower.
+if (process.env.HEAP && process.versions.bun) {
+  const [random, kept] = [randomFrom(Number(process.env.HEAP) + threadId), (globalThis.kept = [])];
+  for (let size = 8; size <= 4096; size += Math.max(8, size >> 3)) {
+    for (let left = random(16384); (left -= size) > 0;) kept.push(new ArrayBuffer(size));
+  }
+}
 
 const sentences = {
   en: "All human beings are born free and equal in dignity and rights. They are endowed with reason and conscience. ",
@@ -46,8 +56,7 @@ const hosts = ["bücher", "例え", "пример", "مثال", "παράδει�
 
 /** All executables get the same, whatever their version of ICU, and do not have to call ICU to make them. */
 function makeInputs() {
-  let state = 1;
-  const random = limit => ((state = (Math.imul(state, 1103515245) + 12345) >>> 0) >>> 8) % limit;
+  const random = randomFrom(1);
   const some = (count, make) => Array.from({ length: count }, make);
   const letters = some(26, (_, i) => String.fromCharCode(65 + i));
   const names = type => new Intl.DisplayNames("en", { type, fallback: "none" });
@@ -625,11 +634,13 @@ const mean = values => values.reduce((a, b) => a + b) / values.length;
 async function compare() {
   const columns = process.argv.slice(2).map(argument => argument.split("="));
   if (columns.length === 0) columns.push([process.execPath]);
-  const builds = columns.map(column => column.at(-1).split(","));
-  const runs = Number(process.env.RUNS ?? 9);
+  let builds = columns.map(column => column.at(-1).split(","));
+  const runs = Number(process.env.RUNS ?? (firstCalls ? 3 : 9));
   const directory = mkdtempSync(join(tmpdir(), "intl-hot-paths-"));
   const env = { ...process.env, INPUTS: join(directory, "inputs.json"), TZ: "Europe/London", LC_ALL: "en_US.UTF-8" };
   if (firstCalls) {
+    const length = Math.max(16, ...builds.map(column => column.length));
+    builds = builds.map(column => Array.from({ length }, (_, y) => at(column, y)));
     // Bun looks it up when it starts, which is before the clock.
     delete env.TZ;
     // This throws if it is no link. ICU4C would search all zones then.
@@ -644,17 +655,19 @@ async function compare() {
     const times = builds.map(column => column.map(() => []));
     const turns = builds.flatMap((column, x) => column.map((executable, y) => [executable, x, y]));
     const failed = new Set();
-    const start = async (executable, pace) => {
-      const options = { env: { ...env, CASE: name, PACE: String(pace) } };
+    const heaps = firstCalls ? builds[0].map(() => String(Math.floor(Math.random() * 2 ** 31))) : [];
+    const start = async (executable, pace, heap = "") => {
+      const options = { env: { ...env, CASE: name, PACE: String(pace), HEAP: heap } };
       return JSON.parse((await promisify(execFile)(executable, [fileURLToPath(import.meta.url)], options)).stdout);
     };
     for (let run = 0; run < runs; run++) {
       let pace = 0;
       for (const [executable] of firstCalls ? [] : builds) pace ||= (await start(executable, 0).catch(() => [0]))[0];
-      for (const [executable, x, y] of turns.sort(() => Math.random() - 0.5)) {
+      const shuffled = turns.map(turn => [Math.random(), ...turn]).sort(([a], [b]) => a - b);
+      for (const [, executable, x, y] of shuffled) {
         if (failed.has(x)) continue;
         try {
-          times[x][y].push(await start(executable, pace));
+          times[x][y].push(await start(executable, pace, heaps[y]));
         } catch (error) {
           failed.add(x);
           console.error(

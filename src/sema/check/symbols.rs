@@ -5182,8 +5182,12 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return awaited;
         }
+        let is_union = self.is_union(ty);
+        let error = error.filter(|_| !is_union || !self.was_union_awaited(ty));
         let (scope, reported) = (self.begin_scope(), self.reported.len());
+        let lost_before = self.unions_with_lost_members;
         let awaited = self.awaited_no_alias_uncached(ty, error);
+        let has_lost_members = self.unions_with_lost_members != lost_before;
         if let Ok(stored) = self.end_scope_by_counters(scope)
             && cached.is_none()
             // A missing result can be caused by `awaitedTypeStack`. If that's empty it's cached,
@@ -5199,9 +5203,40 @@ impl<'p, 's> Checker<'p, 's> {
             && !(self.reported.len() > reported
                 && (self.frames.last()).is_some_and(|frame| frame.marks.drops_reported()))
         {
-            self.p.awaited_types.insert(&self.task, ty, awaited, stored);
+            if !has_lost_members || ty.is_bound(&self.task.own) {
+                self.p.awaited_types.insert(&self.task, ty, awaited, stored);
+            } else if is_union && let Some(file) = self.task.file {
+                let rank = self.p.files.rank_of_file(file);
+                self.unions_awaited.entry(ty).or_insert(rank);
+            }
         }
         awaited
+    }
+
+    /// True if the file being checked, or an earlier one, has awaited the union `ty`, and a member of it has no result.
+    /// The first caller reported that, or was one that doesn't report, and the others report nothing.
+    fn was_union_awaited(&self, ty: TypeId) -> bool {
+        self.unions_awaited.contains_key(&ty)
+            || self.task.file.is_some_and(|file| {
+                let first = self.p.unions_awaited.lock().get(&ty).copied();
+                first.is_some_and(|first| first <= self.p.files.rank_of_file(file))
+            })
+    }
+
+    /// For a union that has a member with no result. The check of an earlier file may await it first, unless only files
+    /// that import this one can get to it. A caller that reports nothing only has to know that nothing of its own import
+    /// cycle awaits it first.
+    fn note_union_with_lost_members(&mut self, ty: TypeId, reports: bool) {
+        self.unions_with_lost_members += 1;
+        if ty.is_bound(&self.task.own) {
+            return;
+        }
+        let visited = self.task.file;
+        self.task.discard_unless_first(|| {
+            visited.is_some_and(|file| self.files().module(file).is_closed)
+                && (!reports && self.stack.iter().all(|q| q.syntax() == visited)
+                    || self.are_reachable_only_by_importers(&[Query::Shape(ty)]))
+        });
     }
 
     /// A resolution in progress for a type is silently skipped by any caller that re-enters it.
@@ -5250,6 +5285,9 @@ impl<'p, 's> Checker<'p, 's> {
                 mapped.extend(self.awaited_no_alias_ex(part, error));
             }
             self.awaiting.pop();
+            if !mapped.is_empty() && mapped.len() < parts.len() {
+                self.note_union_with_lost_members(ty, error.is_some());
+            }
             // `mapType`: a member with no result is omitted, and if none is left there is no
             // result.
             if mapped[..] == parts[..] {

@@ -58,6 +58,7 @@ impl<'s> Checker<'_, 's> {
         self.task.own.set_sharing(Sharing::Publishes);
 
         self.order_dependent.clear();
+        self.unions_awaited.clear();
         self.has_uncommitted_measurement_cycle = false;
         self.variances_awaiting_commit.get_mut().clear();
         self.fixed_length_asked_last = None;

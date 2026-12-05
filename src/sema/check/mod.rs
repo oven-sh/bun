@@ -288,6 +288,9 @@ pub struct Program<'s> {
     /// The unresolved identifiers, and the errors in JSDoc types that `checkSourceFile` doesn't reach, that the check of an
     /// earlier file than theirs got to first, by file and position: that file's rank, and true if the error was discarded.
     errors_met_by_earlier_files: Guarded<FxHashMap<(FileId, u32), (u32, bool)>>,
+    /// The unions that the check of a file has awaited and that have a member which can't be awaited: the rank of the first
+    /// such file. See `Checker::was_union_awaited`.
+    unions_awaited: Guarded<FxHashMap<TypeId, u32>>,
     /// The imports that the check of an earlier file than theirs marked as referenced when it printed a type
     /// (`Checker::imports_referenced_in_later_files`). `finish_file` retracts what the check of their file reported.
     imports_referenced_before: Guarded<crate::util::FxHashSet<Sym>>,
@@ -706,6 +709,7 @@ impl<'s> Program<'s> {
             properties_referenced_before: Default::default(),
             imports_referenced_before: Default::default(),
             errors_met_by_earlier_files: Default::default(),
+            unions_awaited: Default::default(),
             auto_array_type,
             package_names_of_linked_files: Default::default(),
             exporting_modules: Default::default(),
@@ -818,6 +822,7 @@ impl<'s> Program<'s> {
         *self.properties_referenced_before.get_mut() = Default::default();
         *self.imports_referenced_before.get_mut() = Default::default();
         *self.errors_met_by_earlier_files.get_mut() = FxHashMap::default();
+        *self.unions_awaited.get_mut() = FxHashMap::default();
         *self.global_errors.get_mut() = Default::default();
         self.exporting_modules = Default::default();
         self.call_diagnostics = ByNodeIndirect::new_in(&no_nodes, session);
@@ -1229,6 +1234,8 @@ impl<'s> Program<'s> {
             withheld_until_the_file_ends: Vec::new(),
             files_with_errors: Default::default(),
             errors_met_in_later_files: Default::default(),
+            unions_awaited: Default::default(),
+            unions_with_lost_members: 0,
             work_at_last_error: 0,
             alias_targets_reported: Default::default(),
             alias_targets_in_progress: Vec::new(),
@@ -2239,6 +2246,10 @@ pub struct Checker<'p, 's> {
     files_with_errors: crate::util::FxHashSet<FileId>,
     /// What the task adds to `Program::errors_met_by_earlier_files` when it commits.
     errors_met_in_later_files: FxHashMap<(FileId, u32), (u32, bool)>,
+    /// What the task adds to `Program::unions_awaited` when it commits.
+    unions_awaited: FxHashMap<TypeId, u32>,
+    /// The number of unions with a member that can't be awaited that were awaited.
+    unions_with_lost_members: u32,
     /// `work` at the last error since the last commit. `files_with_errors` has the files of the frames in progress then.
     work_at_last_error: u64,
     /// The aliases that `check_target_of_alias_symbol` has reported on since `check_file` began:
@@ -3996,6 +4007,10 @@ impl<'p, 's> Checker<'p, 's> {
     /// The target of an alias is an exception. A file that prints the name of a type it doesn't import resolves the
     /// exports of every module in the program (`exporting_modules`), whether it imports them or not.
     pub(super) fn is_reachable_only_by_importers(&self, positions: std::ops::Range<usize>) -> bool {
+        self.are_reachable_only_by_importers(&self.stack[positions])
+    }
+
+    fn are_reachable_only_by_importers(&self, queries: &[Query]) -> bool {
         let (files, Some(visited)) = (self.files(), self.task.file) else {
             return false;
         };
@@ -4009,7 +4024,7 @@ impl<'p, 's> Checker<'p, 's> {
             seen: Default::default(),
             to_visit: Vec::new(),
         };
-        self.stack[positions].iter().all(|&q| {
+        queries.iter().all(|&q| {
             mentioned.is_found = q.syntax().is_some_and(is_near);
             match q {
                 Query::Shape(ty)

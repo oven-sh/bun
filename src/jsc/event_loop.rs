@@ -66,13 +66,8 @@ pub struct EventLoop {
     ///   - immediate_tasks: tasks that will run on the current tick
     ///
     /// Having two queues avoids infinite loops creating by calling `setImmediate` in a `setImmediate` callback.
-    ///
-    /// Note (§Dispatch): payload is `*mut ()` — the real
-    /// `bun_runtime::timer::ImmediateObject` lives in the higher-tier crate
-    /// (cycle). Low tier stores the erased pointer; the high-tier hook
-    /// (link-time `__bun_run_immediate_task`) casts it back.
-    immediate_tasks: Cell<Vec<*mut ()>>,
-    next_immediate_tasks: Cell<Vec<*mut ()>>,
+    immediate_tasks: Cell<Vec<QueuedImmediate>>,
+    next_immediate_tasks: Cell<Vec<QueuedImmediate>>,
     /// Tasks that asked to run on the *next* loop iteration — after I/O and
     /// timers have had a turn — rather than in the current drain, which runs
     /// until the queue is empty (a task that re-posts itself there never lets
@@ -90,7 +85,7 @@ pub struct EventLoop {
     /// How many more times this `tick()` takes what other threads posted to `concurrent_plugin_requests`.
     plugin_request_refills_left: Cell<u32>,
     /// Set only on Bun.spawnSync's isolated loop: how other threads reach *this*
-    /// loop's queue (the VM's handle names only the VM's own two loops).
+    /// loop's queue (the VM's handle names only the VM's own loop).
     pub(crate) isolated_poster: OnceCell<std::sync::Arc<crate::vm_handle::IsolatedPoster>>,
     // BACKREF — see `global_ref`.
     global: Cell<Option<NonNull<JSGlobalObject>>>,
@@ -100,7 +95,7 @@ pub struct EventLoop {
     holds_forever_poll: Cell<bool>,
     pub deferred_tasks: DeferredTaskQueue::DeferredTaskQueue,
     /// The uws loop this `EventLoop` runs on: the process loop for the VM's
-    /// embedded loops, a private one for a spawnSync loop. Set by
+    /// embedded loop, a private one for a spawnSync loop. Set by
     /// `ensure_waker` / `with_uws_loop`.
     uws_loop: Cell<Option<&'static uws::Loop>>,
 
@@ -261,13 +256,10 @@ unsafe extern "Rust" {
         vm: &VirtualMachine,
         counter: &mut u32,
     ) -> Result<(), Stopped>;
-    /// `ImmediateObject::run` — `task` is an erased
-    /// `*mut bun_runtime::timer::ImmediateObject`; returns whether the microtask
-    /// checkpoint is still owed. Defined in `bun_runtime::dispatch`. Link-time resolved.
-    fn __bun_run_immediate_task(task: *mut (), vm: &VirtualMachine) -> bool;
-    /// Release the event loop's `+1` ref on a still-queued `ImmediateObject`
-    /// without running it. Defined in `bun_runtime::dispatch`.
-    fn __bun_cancel_pending_immediate(task: *mut ());
+    /// `ImmediateObject::run`: returns whether the caller still has to run the microtask checkpoint.
+    safe fn __bun_run_immediate_task(task: QueuedImmediate, vm: &VirtualMachine) -> bool;
+    /// `ImmediateObject::release_unrun`, while `RuntimeState` is still installed.
+    safe fn __bun_cancel_pending_immediate(task: QueuedImmediate);
     /// `WTFTimer::run` — `timer` is an erased `*mut bun_runtime::timer::WTFTimer`.
     /// Defined in `bun_runtime::dispatch`. Link-time resolved.
     fn __bun_run_wtf_timer(timer: *mut (), vm: &VirtualMachine);
@@ -275,6 +267,20 @@ unsafe extern "Rust" {
     /// `release_unrun` (one arm per tag in `bun_runtime::dispatch`).
     /// JS thread, JSC heap alive. Link-time resolved.
     fn __bun_release_task_unrun(task: bun_event_loop::Task);
+}
+
+/// An owned ref on a type-erased `bun_runtime::timer::ImmediateObject`. Like `Task`, it has no `Drop`.
+pub struct QueuedImmediate(*mut ());
+
+impl QueuedImmediate {
+    /// SAFETY: `task` comes from `RefPtr::<ImmediateObject>::into_raw`, and the caller transfers that ref.
+    pub unsafe fn from_raw(task: *mut ()) -> Self {
+        Self(task)
+    }
+
+    pub fn into_raw(self) -> *mut () {
+        self.0
+    }
 }
 
 /// RAII pairing for [`EventLoop::enter`] / [`EventLoop::exit`].
@@ -629,18 +635,11 @@ impl EventLoop {
     /// `VmHandle`) has been queued but not yet applied to the loop's `active` count.
     pub fn has_pending_refs(&self) -> bool {
         self.concurrent_ref.load(Ordering::SeqCst) > 0
-            || self
-                .macro_loop_if_not_running()
-                .is_some_and(|m| m.concurrent_ref.load(Ordering::SeqCst) > 0)
     }
 
     /// Other threads have posted work that this loop's next drain will pick up.
     pub(crate) fn has_concurrent_tasks(&self) -> bool {
-        !self.concurrent_tasks.is_empty()
-            || !self.concurrent_plugin_requests.is_empty()
-            || self
-                .macro_loop_if_not_running()
-                .is_some_and(|m| !m.concurrent_tasks.is_empty())
+        !self.concurrent_tasks.is_empty() || !self.concurrent_plugin_requests.is_empty()
     }
 
     pub fn run_imminent_gc_timer(&self) {
@@ -665,38 +664,18 @@ impl EventLoop {
 
         self.run_imminent_gc_timer();
 
-        // SAFETY: from here on tasks are only moved between queues.
-        let tasks = unsafe { &mut *self.tasks.get() };
-        let start_count = tasks.readable_length();
-        if let Some(macro_loop) = self.macro_loop_if_not_running() {
-            macro_loop.apply_concurrent_ref_delta();
-            let batch = macro_loop.concurrent_tasks.pop_batch();
-            Self::take_concurrent_tasks(tasks, batch);
-        }
-
         let concurrent = self.concurrent_tasks.pop_batch();
         let count = concurrent.len();
         if count == 0 {
-            return tasks.readable_length() - start_count;
+            return 0;
         }
 
+        // SAFETY: from here on tasks are only moved between queues.
+        let tasks = unsafe { &mut *self.tasks.get() };
+        let start_count = tasks.readable_length();
         let _ = tasks.ensure_unused_capacity(count);
         Self::take_concurrent_tasks(tasks, concurrent);
         tasks.readable_length() - start_count
-    }
-
-    /// The macro loop, when this is the regular loop and no macro is running.
-    /// Work a macro started (a ticket or weak post of `LoopKind::Macro`) posts
-    /// its completion and keep-alive release there, but that loop only ticks
-    /// while a macro is being waited on; whatever finishes after the macro
-    /// returned is this loop's to run, and the platform loop both share stays
-    /// alive for it until then.
-    fn macro_loop_if_not_running(&self) -> Option<&EventLoop> {
-        let vm = self.vm_ref();
-        (vm.has_enabled_macro_mode.get()
-            && !vm.macro_mode.get()
-            && core::ptr::eq(self, &raw const vm.regular_event_loop))
-        .then_some(&vm.macro_event_loop)
     }
 
     /// Fold refs/unrefs queued through `ref_keep_alive`/`unref_keep_alive`
@@ -961,8 +940,7 @@ impl EventLoop {
     fn release_pending_immediates(&self) {
         drop(self.next_immediate_tasks.take());
         for task in self.immediate_tasks.take() {
-            // SAFETY: `task` came from `enqueue_immediate_task`.
-            unsafe { __bun_cancel_pending_immediate(task) };
+            __bun_cancel_pending_immediate(task);
         }
     }
 
@@ -970,9 +948,7 @@ impl EventLoop {
         !self.has_pending_tasks() && self.immediate_task_count() == 0
     }
 
-    /// Note (§Dispatch): `task` is an erased
-    /// `*mut bun_runtime::timer::ImmediateObject` — see [`RunImmediateFn`].
-    pub fn enqueue_immediate_task(&self, task: *mut ()) {
+    pub fn enqueue_immediate_task(&self, task: QueuedImmediate) {
         // SAFETY: `push` only allocates.
         unsafe { &mut *self.immediate_tasks.as_ptr() }.push(task);
     }
@@ -1036,9 +1012,8 @@ impl EventLoop {
             .replace(self.next_immediate_tasks.take());
 
         let mut exception_thrown = false;
-        for task in to_run_now.iter() {
-            // SAFETY: the queue holds a ref on each, which `__bun_run_immediate_task` consumes.
-            exception_thrown = unsafe { __bun_run_immediate_task(*task, virtual_machine) };
+        for task in to_run_now.drain(..) {
+            exception_thrown = __bun_run_immediate_task(task, virtual_machine);
         }
 
         // make sure microtasks are drained if the last task had an exception
@@ -1049,8 +1024,6 @@ impl EventLoop {
         if to_run_now.capacity() > 1024 * 128 {
             // once in a while, deinit the array to free up memory
             to_run_now = Vec::new();
-        } else {
-            to_run_now.clear();
         }
 
         // Frees the buffer that a nested call left here.
@@ -1060,7 +1033,7 @@ impl EventLoop {
     pub fn ensure_waker(&self) {
         jsc::mark_binding();
         if self.uws_loop.get().is_none() {
-            // The VM's embedded loops run on the thread's loop, the one
+            // The VM's embedded loop runs on the thread's loop, the one
             // `vm.event_loop_handle` names below.
             self.uws_loop.set(Some(uws::Loop::get()));
         }
@@ -1098,11 +1071,7 @@ impl EventLoop {
     /// Ticks until `promise` settles. `Err` when it returns with the promise
     /// still pending because the VM can no longer run the script that would
     /// settle it (execution forbidden, or a stop was requested: a worker being
-    /// terminated mid-wait), or because a termination is pending beneath this wait
-    /// (a nested wait under a `node:vm` run whose deadline fired: it must unwind to
-    /// that run, not tick on over it). Nothing is thrown for it; a caller inside a
-    /// `JsResult` function crosses explicitly with [`jsc::Stopped::throw`] (which, with
-    /// the termination already pending, is just `Thrown`).
+    /// terminated mid-wait). Nothing is thrown for it.
     pub fn wait_for_promise(&self, promise: jsc::AnyPromise) -> Result<(), jsc::Stopped> {
         let jsc_vm = self.vm_ref().jsc_vm();
         if promise.status() != PromiseStatus::Pending {
@@ -1180,7 +1149,7 @@ impl EventLoop {
     }
 
     /// JS thread: the weak poster other threads use to reach the loop this
-    /// `EventLoop` is — the VM's handle for its embedded loops, or the isolated
+    /// `EventLoop` is — the VM's handle for its embedded loop, or the isolated
     /// loop's own poster for a spawnSync loop.
     pub fn js_poster(&self) -> bun_event_loop::JsPoster {
         match self.isolated_poster.get() {
@@ -1215,7 +1184,7 @@ impl EventLoop {
     pub fn global_ref(&self) -> &'static JSGlobalObject {
         // A copy of `vm.global`, which saves the vm→global dependent-load chain.
         // SAFETY: set before the loop is handed out or given a task (`VirtualMachine::init`,
-        // `enable_macro_mode`, `EventLoop::with_uws_loop`); live until teardown or an isolation swap.
+        // `EventLoop::with_uws_loop`); live until teardown or an isolation swap.
         unsafe { self.global.get().unwrap_unchecked().as_ref() }
     }
 }
@@ -1332,7 +1301,7 @@ impl EventLoop {
     }
 }
 
-/// Testing API: the nested turns that a macro or a debugger pause takes under script.
+/// Testing API: runs the event loop under script.
 pub(crate) fn run_until_settled(
     cx: &mut crate::bindgen::JsScope<'_>,
     promise: crate::bindgen::JsLocal<'_>,
@@ -1453,10 +1422,7 @@ bun_io::link_impl_EventLoopCtx! {
         file_polls_ptr() => (*this).vm_ref().loop_ctx().file_polls_ptr(),
         // The VM takes what it counts off its own loop, and nothing a spawnSync call makes asks for this.
         increment_pending_unref_counter() => unreachable!(),
-        after_event_loop_callback() =>
-            (*this).vm_ref().loop_ctx().after_event_loop_callback(),
-        set_after_event_loop_callback(cb, ctx) =>
-            (*this).vm_ref().loop_ctx().set_after_event_loop_callback(cb, ctx),
+        free_file_polls_after_tick() => (*this).vm_ref().loop_ctx().free_file_polls_after_tick(),
         pipe_read_scratch() => (*this).vm_ref().loop_ctx().pipe_read_scratch(),
     }
 }

@@ -1026,7 +1026,7 @@ fn name_text_of_blob_url(blob_id: &[u8], vm: &VirtualMachine) -> Option<Vec<u8>>
 /// `value` to a `Response`/`Request` (whose data shapes + `BodyMixin` impl live
 /// in this crate, above `bun_jsc` / `bun_js_parser_jsc`) and returns its body
 /// Blob wrapped in a resolved Promise; `Ok(None)` to fall through to the
-/// `Blob`/`BuildMessage`/`ResolveMessage` arms in `Macro::Run::coerce`.
+/// `Blob`/`BuildMessage`/`ResolveMessage` arms in `Macro::Conversion::visit`.
 fn body_mixin_get_blob(
     value: JSValue,
     global: &JSGlobalObject,
@@ -1317,10 +1317,9 @@ fn end_hot_run_timers(vm: &VirtualMachine, cancel: CancelHotRunTimers) {
 }
 
 /// `RuntimeHooks::disarm_all_timers_for_vm_teardown`.
-unsafe fn disarm_all_timers_for_vm_teardown() {
+fn disarm_all_timers_for_vm_teardown() {
     if let Some(all) = try_timer_all() {
-        // SAFETY: JS thread; teardown has forbidden script.
-        unsafe { all.disarm_all_for_vm_teardown() };
+        all.disarm_all_for_vm_teardown();
     }
 }
 
@@ -1905,9 +1904,8 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
 
             let is_node_override = !DATA_ONLY && specifier.starts_with(node_fallbacks::IMPORT_PATH);
 
-            let macro_mode = jsc_vm.macro_mode.get();
             let has_any_macro_remappings = !DATA_ONLY && jsc_vm.has_any_macro_remappings.get();
-            let macro_remappings = if macro_mode || !has_any_macro_remappings || is_node_override {
+            let macro_remappings = if !has_any_macro_remappings || is_node_override {
                 bun_resolver::package_json::MacroMap::default()
             } else {
                 // Note: `MacroMap`'s value type
@@ -2010,8 +2008,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     // entry point.
                     remove_cjs_module_wrapper: is_main
                         && jsc_vm.module_loader.eval_source.get().is_some(),
-                    macro_js_ctx: bun_bundler::transpiler::default_macro_js_value(),
-                    macro_load_states: &jsc_vm.module_loader.macro_load_states,
+                    macro_last_argument: None,
                     replace_exports: Default::default(),
                 };
                 let own = (jsc_vm.transpiler)
@@ -2038,8 +2035,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         (*transpiler).parse_maybe_return_file_only::<true>(parse_options, None)
                     }
                 } else {
-                    // SAFETY: JS thread. Does not hold for a macro: loading it comes back here
-                    // while this parse still borrows the transpiler.
+                    // SAFETY: JS thread, and a parse runs no script on it.
                     unsafe {
                         (*transpiler).parse_maybe_return_file_only::<false>(parse_options, None)
                     }
@@ -3731,7 +3727,7 @@ fn transpile_file<const DATA_ONLY: bool>(
         && !lr.is_main
         && lr.path.is_file()
         && !lr.specifier.starts_with(node_fallbacks::IMPORT_PATH)
-        && !jsc_vm.macro_mode.get()
+        && !jsc_vm.runs_macros()
         && !jsc_vm.has_any_macro_remappings.get()
         && !bun_jsc::node_compile_cache::is_enabled()
         && (jsc_vm.transpiler)
@@ -4190,8 +4186,7 @@ pub(crate) fn resolve_embedded_file(input_path: &[u8], extname: &[u8]) -> Option
 /// `getuid()` check would never match in a setuid binary.
 #[cfg(unix)]
 fn extract_owner_uid() -> u32 {
-    // SAFETY: `geteuid` takes no arguments and cannot fail.
-    unsafe { libc::geteuid() as u32 }
+    bun_sys::c::geteuid()
 }
 
 #[cfg(windows)]

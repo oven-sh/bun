@@ -181,9 +181,6 @@ pub use posix_event_loop::{FilePoll, OwnedFilePoll};
 
 pub use owner::{IoEvent, Owner, PollTag};
 
-#[cfg(not(windows))]
-pub type OpaqueCallback = unsafe extern "C" fn(*mut core::ffi::c_void);
-
 // At crate root so the per-method `$crate::__EventLoopCtx__*` type aliases the
 // macro emits (and the impl-macro reads back) actually resolve from impl
 // crates.
@@ -194,12 +191,7 @@ bun_dispatch::link_interface! {
         fn file_polls_ptr() -> *const Store;
         fn increment_pending_unref_counter();
         #[cfg(not(windows))]
-        fn after_event_loop_callback() -> Option<OpaqueCallback>;
-        #[cfg(not(windows))]
-        fn set_after_event_loop_callback(
-            cb: Option<OpaqueCallback>,
-            ctx: Option<core::ptr::NonNull<core::ffi::c_void>>,
-        );
+        fn free_file_polls_after_tick();
         #[cfg(not(windows))]
         fn pipe_read_scratch() -> *const PipeReadScratch;
     }

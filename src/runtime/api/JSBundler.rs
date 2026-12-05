@@ -1862,7 +1862,7 @@ pub(crate) mod js_bundler {
         }
 
         // The build that runs the macro keeps its turn (`bundle_thread`) until the macro returns.
-        if global_this.bun_vm().macro_mode.get() {
+        if global_this.bun_vm().runs_macros() {
             return Err(global_this.throw(format_args!("Bun.build cannot be called from within a macro during bundling.\n\n\
                  This would cause a deadlock because the bundler is waiting for the macro to complete,\n\
                  but the macro's Bun.build call is waiting for the bundler.\n\n\
@@ -1887,7 +1887,7 @@ pub(crate) mod js_bundler {
     pub(crate) struct ParkedBuild {
         ref_count: core::cell::Cell<u32>,
         call: u64,
-        abort_handle: jsc::AbortHandle,
+        abort_handle: jsc::AbortHandleOf<Self>,
     }
 
     jsc::impl_abort_handle_owner!(ParkedBuild, abort_handle, |this, _cause| {

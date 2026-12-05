@@ -81,6 +81,7 @@ pub mod task_tag {
         JSBundleCompletionTask,
         StuckBuildsProbe,
         JSCDeferredWorkTask,
+        MacroInvocation,
         NapiAsyncWork,            // FinishedAsyncWork
         NapiFinalizerTask,
         NativePromiseContextDeferredDerefTask,

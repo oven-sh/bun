@@ -8205,6 +8205,10 @@
     "default": 500,
     "asan": 500
   },
+  "cli/check/merged-default-functions.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/misplaced-export-equals.test.ts": {
     "default": 400,
     "asan": 2000

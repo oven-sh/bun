@@ -47,4 +47,7 @@ Bun.Archive.write("out.zip", files, { format: "zip", compress: "gzip" });
 Bun.Archive.write("out.zip", files, { format: "tar", compress: "store" });
 // @ts-expect-error
 Bun.Archive.write("out.zip", files, { compress: "lzma" });
+expectType(new Bun.Archive(files).extract("out", { glob: "**", mtime: false })).is<Promise<number>>();
+// @ts-expect-error
+new Bun.Archive(files).extract("out", { mtime: 0 });
 expectType(Bun.write("out.zip", new Bun.Archive(files, { format: "zip" }))).is<Promise<number>>();

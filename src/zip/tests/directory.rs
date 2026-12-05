@@ -255,8 +255,21 @@ fn zip64_field_that_can_be_read_in_two_ways() {
     let empty = Raw::stored("b", "").with(|it| {
         (it.offset, it.central.extra) = (Some(WIDE), zip64(&[0, 0, 31]));
     });
-    let bytes = archive(&[Raw::stored("a", ""), empty]);
+    let bytes = archive(&[Raw::stored("a", ""), empty.clone()]);
     assert_eq!(names(&bytes), Ok("a b".into()));
+    let [first, second] = [Raw::stored("a", ""), empty];
+    let listing = |front: &[u8], listed: &[&Raw]| {
+        let directory = Vec::from_iter(listed.iter().flat_map(|it| it.central_header(0)));
+        let last = end(listed.len() as u16, directory.len(), 62, b"");
+        names(&bytes![front, second.local_header(), directory, last])
+    };
+    let front = first.local_header();
+    assert_eq!(listing(&front, &[&second, &first]), Ok("b a".into()));
+    assert_eq!(
+        listing(&front, &[&second]),
+        Err(Problem::AmbiguousZip64Extra)
+    );
+    assert_eq!(listing(&[0; 31], &[&second]), Ok("b".into()));
     let empty = Raw::stored("c", "").with(|it| {
         (it.offset, it.central.extra) = (Some(WIDE), zip64(&[31, 0, 62]));
     });
@@ -353,6 +366,12 @@ fn signature_at_the_end_of_the_directory() {
         assert_eq!(signed(&two(), &record(len, &body)), Ok("a b".into()));
         assert!(signed(&two(), &record(len ^ 1, &body)).is_err());
     }
+    let alone = record(40, &[1; 40]);
+    let records = bytes![end64(0, 46, 0, b""), locator(46), end_for_zip64()];
+    assert_eq!(
+        names(&bytes![alone, records]),
+        Err(Problem::CentralSignature)
+    );
     assert!(signed(&two(), &record(0, b"")[..5]).is_err());
     assert!(signed(&two(), &record(0, b"").repeat(2)).is_err());
 

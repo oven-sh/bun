@@ -1411,10 +1411,7 @@ pub mod fs {
     /// the canonical read-file helpers, so `cache::Fs` (here and in
     /// `bun_bundler::cache`) routes through ONE body instead of inlining a
     /// subset of `readFileWithHandleAndAllocator`.
-    pub use super::fs_full::{
-        BOM, ByteOrderMark, PathContentsPair, read_file_contents, read_file_contents_in_arena,
-        read_file_with_handle_impl,
-    };
+    pub use super::fs_full::{BOM, ByteOrderMark, read_file_contents, read_file_contents_in_arena};
 
     /// Re-export `StatHash` from the full `fs.rs` port so `bun_runtime::server::FileRoute`
     /// can hash mtimes/sizes without inlining the formatter.
@@ -1604,7 +1601,6 @@ pub use dir_entry_accessor::DirEntryAccessor;
 pub mod cache {
     use core::ffi::c_void;
 
-    use bun_core::MutableString;
     use bun_core::{Output, feature_flags};
     use bun_sys::{self, Fd};
 
@@ -1615,30 +1611,18 @@ pub mod cache {
 
     bun_core::declare_scope!(CacheFs, visible);
 
-    /// Bundle of the per-transpiler caches: file cache and JSON cache.
+    /// Bundle of the per-transpiler caches.
     pub struct Set {
-        pub fs: Fs,
         pub json: Json,
     }
 
     impl Set {
         pub(crate) fn init() -> Set {
-            Set {
-                fs: Fs {
-                    shared_buffer: MutableString::init(0).expect("unreachable"),
-                    stream: false,
-                },
-                json: Json::init(),
-            }
+            Set { json: Json::init() }
         }
     }
 
-    /// File-read cache: shared read buffers plus flags controlling buffer
-    /// reuse and streaming reads.
-    pub struct Fs {
-        pub(crate) shared_buffer: MutableString,
-        pub(crate) stream: bool,
-    }
+    pub struct Fs;
 
     /// Runs the external destructor (`function(ctx)`) on drop, for foreign-owned
     /// source bytes; `NONE` when there is nothing external to free.
@@ -1669,129 +1653,16 @@ pub mod cache {
         }
     }
 
-    /// Provenance-tagged backing for [`Entry`] source bytes.
-    #[derive(Default)]
-    pub enum Contents {
-        /// Empty / static literal.
-        #[default]
-        Empty,
-        /// Heap-owned buffer (default-allocator path). Freed when this variant
-        /// drops. Stored as `Vec<u8>` (not `Box<[u8]>`) so a sentinel NUL can
-        /// sit in spare capacity past `len`.
-        Owned(Vec<u8>),
-        /// Points into `Fs::shared_buffer` or the caller's arena; neither is reset before the last read.
-        Borrowed { ptr: *const u8, len: usize },
-    }
-
-    impl Contents {
-        #[inline]
-        pub fn as_slice(&self) -> &[u8] {
-            match self {
-                Contents::Empty => b"",
-                Contents::Owned(v) => v.as_slice(),
-                // SAFETY: the per-thread `MutableString` is reset, and the arena dropped, only
-                // after the last read through this value.
-                Contents::Borrowed { ptr, len } => unsafe {
-                    core::slice::from_raw_parts(*ptr, *len)
-                },
-            }
-        }
-    }
-
-    impl From<Vec<u8>> for Contents {
-        fn from(v: Vec<u8>) -> Self {
-            if v.is_empty() {
-                Contents::Empty
-            } else {
-                Contents::Owned(v)
-            }
-        }
-    }
-
-    impl From<Box<[u8]>> for Contents {
-        fn from(b: Box<[u8]>) -> Self {
-            if b.is_empty() {
-                Contents::Empty
-            } else {
-                Contents::Owned(b.into_vec())
-            }
-        }
-    }
-
-    /// Adapter for the canonical `fs::read_file_contents` (returns
-    /// `Cow<'buf,[u8]>` per the spec `PathContentsPair` shape).
-    impl<'buf> From<std::borrow::Cow<'buf, [u8]>> for Contents {
-        fn from(c: std::borrow::Cow<'buf, [u8]>) -> Self {
-            match c {
-                std::borrow::Cow::Borrowed([]) => Contents::Empty,
-                std::borrow::Cow::Borrowed(s) => Contents::Borrowed {
-                    ptr: s.as_ptr(),
-                    len: s.len(),
-                },
-                std::borrow::Cow::Owned(v) => Contents::from(v),
-            }
-        }
-    }
-
-    pub struct Entry<C = Contents> {
+    pub struct Entry<C> {
         pub contents: C,
         /// `None`: no file was read, or it is already closed.
         pub file: Option<bun_sys::MaybeOwnedFile>,
     }
 
-    impl Entry {
-        #[inline]
-        pub fn contents(&self) -> &[u8] {
-            self.contents.as_slice()
-        }
-    }
-
     impl Fs {
-        /// `arena`: when
-        /// `!use_shared_buffer && arena.is_some()` the file body is read
-        /// directly into `arena`, so the bytes are
-        /// bulk-freed by `mi_heap_destroy` when the per-call `MimallocArena`
-        /// drops instead of landing in the worker thread's default mimalloc
-        /// heap (which is never destroyed). `None` keeps the global-heap
-        /// `Contents::Owned(Vec<u8>)` path.
-        pub fn read_file_with_allocator(
-            &mut self,
-            path: &[u8],
-            dirname_fd: Fd,
-            use_shared_buffer: bool,
-            file_handle: Option<Fd>,
-            arena: Option<&bun_alloc::Arena>,
-        ) -> crate::CrateResult<Entry> {
-            Self::read_file(path, dirname_fd, file_handle, |file| {
-                let contents = match (use_shared_buffer, arena) {
-                    (false, Some(arena)) => std::borrow::Cow::Borrowed(
-                        read_file_contents_in_arena(file, arena, ByteOrderMark::Converted)?,
-                    ),
-                    _ => {
-                        let stream = self.stream;
-                        read_file_contents(
-                            file,
-                            use_shared_buffer,
-                            &mut self.shared_buffer,
-                            stream,
-                        )?
-                    }
-                };
-                Ok(Contents::from(contents))
-            })
-        }
-
         /// For a caller with no use for the descriptor.
-        pub(crate) fn read_file_and_close(
-            &mut self,
-            path: &[u8],
-            dirname_fd: Fd,
-        ) -> crate::CrateResult<Vec<u8>> {
-            let entry = self.read_file_with_allocator(path, dirname_fd, false, None, None)?;
-            Ok(match entry.contents {
-                Contents::Owned(contents) => contents,
-                other => other.as_slice().to_vec(),
-            })
+        pub fn read_file_and_close(path: &[u8], dirname_fd: Fd) -> crate::CrateResult<Vec<u8>> {
+            Ok(Self::read_file(path, dirname_fd, None, read_file_contents)?.contents)
         }
 
         pub fn read_file_into_arena<'a>(
@@ -1864,7 +1735,7 @@ pub mod cache {
             })?;
 
             if will_close {
-                bun_core::scoped_log!(CacheFs, "readFileWithAllocator close({})", file.fd());
+                bun_core::scoped_log!(CacheFs, "read_file close({})", file.fd());
             }
             Ok(Entry {
                 contents,

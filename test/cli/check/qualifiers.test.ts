@@ -2126,6 +2126,22 @@ export function half(n: Nat): Nat { return Math.floor(n / 2); }
     });
   });
 
+  test("an array that doubles, a deep condition, zeros and half of a surrogate pair", async () => {
+    await expectMarkedLines(`${types}
+export function grow(n: number): number[] & { r | r.length >= 2 } { // error
+  let a = [1];
+  while (a.length < n) a = a.concat(a);
+  return a;
+}
+export function deep(x: number): number & { r | ${Buffer.alloc(20000, "(")}r > 0${Buffer.alloc(20000, ")")} } { return x; } // error
+export function zero(x: number): boolean & { r | r } { return 1 / Math.max(-0, 0) > 0 && 1 / Math.min(0, -0) < 0; } // error
+export function half(k: "\\uD800" | "a"): boolean & { r | r } { return k === "a" || k.charCodeAt(0) === 0xD800; } // error
+declare function count(): number by repo;
+declare const list: (string by user)[];
+list.fill("x", 0, count());
+`);
+  });
+
   test("a program with conditions compiles and runs", async () => {
     using dir = project({
       "a.ts": `

@@ -157,6 +157,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         (start_of(hir, e), end_of_expr(hir, e))
     }
 
+    #[optimize(size)]
     fn value_of(&self, e: ExprId) -> Value {
         self.values.get(&e).cloned().unwrap_or_default()
     }
@@ -165,6 +166,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         self.c.declared_value(self.analysis.vocabulary, place)
     }
 
+    #[optimize(size)]
     fn report(&mut self, at: (u32, u32), code: u32, args: &[Arg<'_>]) {
         if self.reports && !self.state.is_dead && self.analysis.reported.insert((at.0, code)) {
             self.c.error_at((self.file, at.0, at.1), code, args);
@@ -176,6 +178,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         self.top_statements(self.hir().body);
     }
 
+    #[optimize(size)]
     pub(super) fn function(&mut self, function: FnId) -> Summary {
         let hir = self.hir();
         for (index, param) in hir[function].params.iter().enumerate() {
@@ -218,6 +221,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// `expected`: the annotation that the parameter has in the function type it's for.
+    #[optimize(size)]
     fn param(&mut self, param: ParamId, mut passed: Value, expected: Option<Place>) {
         let hir = self.hir();
         let Param {
@@ -244,6 +248,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         self.bind(pat, value);
     }
 
+    #[optimize(size)]
     fn function_body(&mut self, function: FnId) {
         let hir = self.hir();
         let func = hir[function];
@@ -288,6 +293,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// Starts code that runs at some other time: what it needs isn't needed here, and what it does isn't done yet.
+    #[optimize(size)]
     fn enter(&mut self, is_called: bool) -> Outer {
         let inside = self.state.inside(!is_called);
         Outer {
@@ -301,6 +307,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// Returns where that code ends up, and what it needs if it's called at once and nothing calls the code around it.
+    #[optimize(size)]
     fn exit(&mut self, outer: Outer, sees_this: bool) -> (Frame, Vec<Need>) {
         let mut ends = std::mem::replace(&mut self.state, outer.state);
         for exit in std::mem::take(&mut self.frame.exits) {
@@ -342,6 +349,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// A function in the code being walked. It sees the variables around it.
+    #[optimize(size)]
     fn closure(&mut self, function: FnId, how: &Use) -> Outcome {
         let hir = self.hir();
         let start = (hir[function].start, hir[function].start + 1);
@@ -400,6 +408,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// Gives each name that `pat` binds the value of what it's taken from.
+    #[optimize(size)]
     fn bind(&mut self, pat: PatId, value: Value) {
         if pat.is_none() {
             return;
@@ -488,6 +497,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         }
     }
 
+    #[optimize(size)]
     fn stmt(&mut self, s: StmtId) {
         if s.is_none() || self.c.is_stack_low() {
             return;
@@ -541,13 +551,13 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                     self.join_branches(&outer, ways_out, after_yes);
                 }
             }
-            StmtKind::While { test, body } => self.loops(|w| {
+            StmtKind::While { test, body } => self.loops(&mut |w| {
                 let (inside, outside) = w.branch(test);
                 w.state = inside;
                 w.stmt(body);
                 outside
             }),
-            StmtKind::DoWhile { body, test } => self.loops(|w| {
+            StmtKind::DoWhile { body, test } => self.loops(&mut |w| {
                 w.stmt(body);
                 w.continue_here();
                 let (again, outside) = w.branch(test);
@@ -561,7 +571,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 body,
             } => {
                 self.stmt(init);
-                self.loops(|w| {
+                self.loops(&mut |w| {
                     let outside = match test.some() {
                         Some(test) => {
                             let (inside, outside) = w.branch(test);
@@ -594,7 +604,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                     }
                     element = element.awaited();
                 }
-                self.loops(|w| {
+                self.loops(&mut |w| {
                     let outside = w.state.clone();
                     w.loop_variable(left, &element);
                     w.stmt(body);
@@ -687,6 +697,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
 
     /// `self.state` is that after the other branch. A condition only matters for what follows if one branch doesn't
     /// get there.
+    #[optimize(size)]
     fn join_branches(&mut self, outer: &Value, ways_out: u32, mut after_yes: State) {
         after_yes.merge(std::mem::take(&mut self.state));
         self.state = after_yes;
@@ -695,6 +706,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         }
     }
 
+    #[optimize(size)]
     fn try_statement(
         &mut self,
         block: StmtId,
@@ -795,7 +807,8 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// `once` runs the loop once and returns the state where its test fails.
-    fn loops(&mut self, mut once: impl FnMut(&mut Self) -> State) {
+    #[optimize(size)]
+    fn loops(&mut self, once: &mut dyn FnMut(&mut Self) -> State) {
         let outer = self.state.condition.clone();
         let ways_out = self.frame.ways_out;
         let mut entry = self.state.clone();
@@ -839,6 +852,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         left
     }
 
+    #[optimize(size)]
     fn continue_here(&mut self) {
         let Some(innermost) = self.frame.jumps.last_mut() else {
             return;
@@ -900,6 +914,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         }
     }
 
+    #[optimize(size)]
     fn var_decl(&mut self, decl: VarDeclId) {
         let hir = self.hir();
         let VarDecl { pat, ty, init, .. } = hir[decl];
@@ -918,6 +933,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         self.bind(pat, value);
     }
 
+    #[optimize(size)]
     fn returned(&mut self, value: &Value, e: ExprId) {
         if self.state.is_dead {
             return;
@@ -971,6 +987,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// Notes that an exception can leave the block around here.
+    #[optimize(size)]
     fn note_exception(&mut self) {
         let state = &self.state;
         if let Some(around) = self.frame.tries.last_mut() {
@@ -999,6 +1016,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         place.get_or_insert_default().join(value);
     }
 
+    #[optimize(size)]
     fn class(&mut self, class: ClassId) {
         let hir = self.hir();
         self.optional_expr(hir[class].extends);
@@ -1071,6 +1089,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     // ───────────────────────────── conditions ─────────────────────────────
 
     /// The state if `test` is true, and if it's false.
+    #[optimize(size)]
     fn branch(&mut self, test: ExprId) -> (State, State) {
         let hir = self.hir();
         // A chain of operators can be too long to recurse into.
@@ -1139,6 +1158,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// Adds to `state` what follows from `test` being true, or false.
+    #[optimize(size)]
     fn learn(&mut self, state: &mut State, test: ExprId, is_true: bool) {
         let hir = self.hir();
         match hir[test].kind {
@@ -1177,6 +1197,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// `subject === "a"` says that `when a` holds if `"a"` is one of the values that `subject` can have.
+    #[optimize(size)]
     fn learn_equal(&mut self, state: &mut State, subject: ExprId, value: ExprId) {
         if let ExprKind::String(value) = self.hir()[value].kind {
             let ty = self.c.type_of_expr(self.file, subject);
@@ -1187,6 +1208,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// `isTrusted(x)`, where `isTrusted` returns `x is T by P`.
+    #[optimize(size)]
     fn learn_endorsed(
         &mut self,
         state: &mut State,

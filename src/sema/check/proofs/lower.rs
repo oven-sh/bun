@@ -96,18 +96,21 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         }
     }
 
+    #[optimize(size)]
     fn text(&self, atom: Atom) -> Rc<str> {
         let bytes = self.c.files().atoms.bytes(atom);
         std::str::from_utf8(bytes).unwrap_or("?").into()
     }
 
     /// `None`: it has half of a surrogate pair.
+    #[optimize(size)]
     fn string(&self, atom: Atom) -> Option<Rc<str>> {
         let bytes = self.c.files().atoms.bytes(atom);
         std::str::from_utf8(bytes).ok().map(Rc::from)
     }
 
     /// The index of a function, which [`Lowering::finish`] then translates.
+    #[optimize(size)]
     pub(super) fn function(&mut self, file: FileId, function: FnId) -> usize {
         if let Some(&known) = self.ids.get(&(file, function)) {
             return known;
@@ -128,12 +131,14 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
 
     // ───────────────────────────── types ─────────────────────────────
 
+    #[optimize(size)]
     fn kind(&mut self, ty: TypeId, depth: u32) -> Kind {
         let flags = self.c.flags(ty);
         match self.c.data(ty) {
             TypeData::NumberLit { bits, .. } => return Kind::Literal(Literal::Number(*bits)),
             TypeData::StringLit { value, .. } => {
-                return Kind::Literal(Literal::String(self.text(*value)));
+                let text = self.string(*value);
+                return text.map_or(Kind::String, |it| Kind::Literal(Literal::String(it)));
             }
             TypeData::BoolLit { value, .. } => return Kind::Literal(Literal::Boolean(*value)),
             _ => {}
@@ -187,7 +192,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         }
         // A getter can give something else each time.
         let names: Vec<(Atom, bool)> = (members.shape().props.iter())
-            .filter(|it| !it.flags.contains(PropFlags::ACCESSOR))
+            .filter(|it| !it.flags.contains(PropFlags::ACCESSOR) && self.string(it.name).is_some())
             .map(|it| (it.name, it.flags.contains(PropFlags::OPTIONAL)))
             .collect();
         if names.len() > 12 {
@@ -208,6 +213,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// The conditions written in a type.
+    #[optimize(size)]
     pub(super) fn conditions(
         &mut self,
         file: FileId,
@@ -273,6 +279,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         !found.is_empty()
     }
 
+    #[optimize(size)]
     fn takes_conditions(&mut self, file: FileId, function: FnId) -> bool {
         if let Some(&known) = self.takes_conditions.get(&(file, function)) {
             return known;
@@ -285,6 +292,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// The annotation of a variable or a parameter.
+    #[optimize(size)]
     fn type_of_variable(&self, symbol: Sym) -> Option<(FileId, TypeNodeId)> {
         let files = self.c.files();
         let symbol = files.resolve_symbol(symbol).unwrap_or(symbol);
@@ -317,6 +325,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         }
     }
 
+    #[optimize(size)]
     fn predicates(&mut self, scope: &mut Scope, file: FileId, ty: TypeNodeId) -> Vec<Predicate> {
         let mut found = Vec::new();
         self.conditions(file, ty, &mut Vec::new(), &mut found);
@@ -343,6 +352,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         text.unwrap_or_default()
     }
 
+    #[optimize(size)]
     fn predicate(
         &mut self,
         scope: &mut Scope,
@@ -423,7 +433,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             self.refined.insert((scope.file, it.pos));
             // `f on grant`
             let text = text.trim_end();
-            let is_part = |c: &char| c.is_alphanumeric() || *c == '_';
+            let is_part = |c: &char| c.is_ascii_alphanumeric() || !c.is_ascii() || *c == '_';
             let way = text.chars().rev().take_while(is_part);
             let way = way.map(char::len_utf8).sum::<usize>();
             let (other, way) = text.split_at(text.len() - way);
@@ -432,7 +442,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             let is_name = other
                 .trim()
                 .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+                .all(|c| c.is_ascii_alphanumeric() || !c.is_ascii() || c == '_' || c == '$');
             let other = match is_name {
                 true => format!("{}({})", other.trim(), params.join(", ")),
                 false => format!("({other})"),
@@ -476,6 +486,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
 
     // ───────────────────────────── functions ─────────────────────────────
 
+    #[optimize(size)]
     fn translated(&mut self, file: FileId, function: FnId, is_wanted: bool) -> Function {
         let hir = self.c.hir(file);
         let Func {
@@ -651,6 +662,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// Whether the function can only be used by its name. `const f = (x) => ..` has one too.
+    #[optimize(size)]
     fn has_name_of_its_own(&self, file: FileId, function: FnId) -> bool {
         let hir = self.c.hir(file);
         match hir[function].kind {
@@ -677,6 +689,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         self.function_of_symbol(symbol)
     }
 
+    #[optimize(size)]
     fn function_of_symbol(&self, symbol: Sym) -> Option<(FileId, FnId)> {
         let symbol = self.c.files().resolve_symbol(symbol).unwrap_or(symbol);
         let declarations = self.c.files().decls_of(symbol);
@@ -741,6 +754,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         function
     }
 
+    #[optimize(size)]
     fn captured(&mut self, file: FileId) -> Rc<FxHashSet<Sym>> {
         if let Some(known) = self.captured.get(&file) {
             return Rc::clone(known);
@@ -816,6 +830,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// The same for where a variable is declared.
+    #[optimize(size)]
     fn home(&self, symbol: Sym) -> Option<(Option<FnId>, Container)> {
         let bound = self.c.bound(symbol.file);
         let declarations = self.c.files().decls_of(symbol);
@@ -833,6 +848,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// Whether code in another function assigns to it.
+    #[optimize(size)]
     fn is_changed_elsewhere(&self, symbol: Sym) -> bool {
         let bound = self.c.bound(symbol.file);
         let home = self.home(symbol);
@@ -841,6 +857,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             .any(|&(_, target)| home != Some(self.here(symbol.file, bound.parent_of_expr(target))))
     }
 
+    #[optimize(size)]
     fn is_const(&self, symbol: Sym) -> bool {
         let files = self.c.files();
         let symbol = files.resolve_symbol(symbol).unwrap_or(symbol);
@@ -854,6 +871,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// A number for a `const` of a file.
+    #[optimize(size)]
     fn constant(&mut self, symbol: Sym) -> Option<u32> {
         let files = self.c.files();
         let symbol = files.resolve_symbol(symbol).unwrap_or(symbol);
@@ -865,6 +883,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// Notes what the prover looks at.
+    #[optimize(size)]
     fn note_seen(&mut self, file: FileId, function: &Function) {
         let found = std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new()));
         let mut see = |e: &ir::Expr| match e {
@@ -960,8 +979,6 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         }
         values.retain(|it| !self.seen_values.contains(it));
         all.extend(values);
-        all.sort_unstable();
-        all.dedup();
         all
     }
 
@@ -974,6 +991,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// Whether a value is a function with conditions, or a module that has one.
+    #[optimize(size)]
     fn gives_conditions(&mut self, ty: TypeId, is_module: bool) -> bool {
         let Some(members) = self.c.structured_members(ty) else {
             return false;
@@ -1047,6 +1065,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// The variables that the code in a range of the text assigns to.
+    #[optimize(size)]
     fn assigned_in(&self, scope: &Scope, (start, end): (u32, u32)) -> Vec<usize> {
         let hir = self.c.hir(scope.file);
         let bound = self.c.bound(scope.file);
@@ -1078,6 +1097,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         }
     }
 
+    #[optimize(size)]
     fn block(&mut self, scope: &mut Scope, s: StmtId) -> Vec<ir::Stmt> {
         let mut list = Vec::new();
         if s.is_some() {
@@ -1086,6 +1106,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         list
     }
 
+    #[optimize(size)]
     fn stmt(&mut self, scope: &mut Scope, s: StmtId, list: &mut Vec<ir::Stmt>) {
         if scope.depth > MAX_DEPTH {
             scope.is_understood = false;
@@ -1096,6 +1117,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         scope.depth -= 1;
     }
 
+    #[optimize(size)]
     fn translate_stmt(&mut self, scope: &mut Scope, s: StmtId, list: &mut Vec<ir::Stmt>) {
         let hir = self.c.hir(scope.file);
         match hir[s].kind {
@@ -1307,6 +1329,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// The defaults and the computed names in a pattern.
+    #[optimize(size)]
     fn defaults(&mut self, scope: &mut Scope, pat: PatId, list: &mut Vec<ir::Stmt>) {
         let hir = self.c.hir(scope.file);
         if pat.is_none() {
@@ -1337,6 +1360,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         }
     }
 
+    #[optimize(size)]
     fn names(&self, file: FileId, pat: PatId, all: &mut Vec<PatId>) {
         let hir = self.c.hir(file);
         if pat.is_none() {
@@ -1358,6 +1382,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         }
     }
 
+    #[optimize(size)]
     fn declare(&mut self, scope: &mut Scope, pat: PatId) -> usize {
         let hir = self.c.hir(scope.file);
         let name = match hir[pat].kind {
@@ -1381,6 +1406,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// A loop over something that isn't known.
+    #[optimize(size)]
     fn for_any(&mut self, scope: &mut Scope, left: StmtId, body: StmtId, list: &mut Vec<ir::Stmt>) {
         let hir = self.c.hir(scope.file);
         let mut inner = Vec::new();
@@ -1415,6 +1441,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// `for (const x of list)` as a loop over the indexes. Returns false if it isn't over an array.
+    #[optimize(size)]
     fn for_of(
         &mut self,
         scope: &mut Scope,
@@ -1552,6 +1579,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     // ───────────────────────────── expressions ─────────────────────────────
 
     /// An expression that isn't translated. What is in it is.
+    #[optimize(size)]
     fn unknown(&mut self, scope: &mut Scope, e: ExprId) -> ir::Expr {
         let hir = self.c.hir(scope.file);
         let mut parts = Vec::new();
@@ -1653,6 +1681,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// A variable that isn't one of the function's.
+    #[optimize(size)]
     fn other_variable(&mut self, scope: &Scope, e: ExprId, kind: Kind) -> ir::Expr {
         let ExprKind::Ident(name) = self.c.hir(scope.file)[e].kind else {
             return ir::Expr::Opaque(kind);
@@ -1675,6 +1704,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         }
     }
 
+    #[optimize(size)]
     fn place(&mut self, scope: &mut Scope, e: ExprId) -> Option<Place> {
         let ExprKind::Ident(name) = self.c.hir(scope.file)[e].kind else {
             return None;
@@ -1713,6 +1743,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         hir.ids(list).map(|it| self.expr(scope, it)).collect()
     }
 
+    #[optimize(size)]
     fn expr(&mut self, scope: &mut Scope, e: ExprId) -> ir::Expr {
         if scope.depth > MAX_DEPTH {
             scope.is_understood = false;
@@ -1761,6 +1792,9 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             }
             ExprKind::Template { exprs } => {
                 let texts: Vec<Atom> = hir.ids(hir.template_texts(exprs)).collect();
+                if texts.iter().any(|it| self.string(*it).is_none()) {
+                    scope.is_understood = false;
+                }
                 let parts = self.exprs(scope, exprs);
                 let text = |this: &Self, at: usize| literal(Literal::String(this.text(texts[at])));
                 let mut all = text(self, 0);
@@ -1796,7 +1830,10 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
                 let mut all = Vec::new();
                 let is_plain = |it: PropId| {
                     matches!(hir[it].kind, PropKind::Init | PropKind::Shorthand)
-                        && hir[it].key.name().is_some()
+                        && hir[it]
+                            .key
+                            .name()
+                            .is_some_and(|it| self.string(it).is_some())
                 };
                 if !props.iter().all(is_plain) {
                     return self.unknown(scope, e);
@@ -1929,6 +1966,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         }))
     }
 
+    #[optimize(size)]
     fn is_global(&mut self, scope: &Scope, e: ExprId, names: &[&str]) -> Option<Rc<str>> {
         let hir = self.c.hir(scope.file);
         let ExprKind::Ident(name) = hir[e].kind else {
@@ -1943,6 +1981,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         is_library.then_some(text)
     }
 
+    #[optimize(size)]
     fn property(&mut self, scope: &mut Scope, e: ExprId, obj: ExprId, name: Atom) -> ir::Expr {
         let name = self.text(name);
         if let Some(object) = self.is_global(scope, obj, &["Math", "Number"]) {
@@ -1965,6 +2004,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         }
     }
 
+    #[optimize(size)]
     fn call(&mut self, scope: &mut Scope, e: ExprId, call: CallId) -> ir::Expr {
         let hir = self.c.hir(scope.file);
         let Call {
@@ -2049,6 +2089,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         ir::Expr::Narrow(kind, boxed(call))
     }
 
+    #[optimize(size)]
     fn unary(&mut self, scope: &mut Scope, e: ExprId, op: UnOp, operand: ExprId) -> ir::Expr {
         let kind = self.kind_of_expr(scope.file, operand).base();
         match op {
@@ -2093,6 +2134,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         }
     }
 
+    #[optimize(size)]
     fn binary(
         &mut self,
         scope: &mut Scope,
@@ -2224,10 +2266,12 @@ fn hir_body(c: &Checker<'_, '_>, (file, function): (FileId, FnId)) -> FnBody {
     c.hir(file)[function].body
 }
 
+#[optimize(size)]
 fn same(a: ir::Expr, b: ir::Expr) -> ir::Expr {
     ir::Expr::Binary(Binary::Eq, boxed(a), boxed(b))
 }
 
+#[optimize(size)]
 fn step(target: usize, value: ir::Expr, by: f64, gives_old: bool, at: (u32, u32)) -> ir::Expr {
     let by = boxed(literal(Literal::number(by)));
     ir::Expr::Assign {

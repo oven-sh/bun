@@ -21,6 +21,18 @@ pub(super) enum Value {
     Opaque,
 }
 
+impl Value {
+    fn of(literal: &Literal) -> Value {
+        match literal {
+            Literal::Number(it) => Value::Number(f64::from_bits(*it)),
+            Literal::String(it) => text(it),
+            Literal::Boolean(it) => Value::Boolean(*it),
+            Literal::Undefined => Value::Undefined,
+            Literal::Null => Value::Null,
+        }
+    }
+}
+
 /// Why a run ends early.
 pub(super) enum Stop {
     /// It throws, so there is no result.
@@ -59,6 +71,7 @@ pub(super) struct Runner<'a> {
 
 type Frame = Vec<Value>;
 
+#[optimize(size)]
 pub(super) fn text(value: &str) -> Value {
     Value::String(value.encode_utf16().collect())
 }
@@ -82,6 +95,7 @@ fn strictly_equal(a: &Value, b: &Value) -> bool {
     }
 }
 
+#[optimize(size)]
 pub(super) fn is_truthy(value: &Value) -> bool {
     match value {
         Value::Number(it) => !it.is_nan() && *it != 0.0,
@@ -131,19 +145,25 @@ fn relative(value: Option<&Value>, length: usize, default: usize) -> Run<usize> 
 }
 
 impl Runner<'_> {
+    #[optimize(size)]
     fn step(&mut self) -> Run<()> {
         self.fuel = self.fuel.checked_sub(1).ok_or(Stop::Unknown)?;
         Ok(())
     }
 
     /// Calls `function`, and returns the variables as it leaves them. Its parameters are those that it was given.
+    #[optimize(size)]
     pub(super) fn call(&mut self, function: &Function, args: &[Value]) -> Run<(Value, Frame)> {
         let mut frame = vec![Value::Undefined; function.variables.len()];
         for (index, &param) in function.params.iter().enumerate() {
             frame[param] = args.get(index).cloned().unwrap_or(Value::Undefined);
         }
         let given = frame.clone();
-        let body = function.body.as_ref().filter(|_| function.is_plain);
+        // The code of an async function runs the same up to what it awaits. The result isn't the same.
+        let body = function
+            .body
+            .as_ref()
+            .filter(|_| function.is_plain || self.calls == 0);
         let body = body.ok_or(Stop::Unknown)?;
         self.depth += 1;
         if self.depth > MAX_DEPTH {
@@ -163,6 +183,7 @@ impl Runner<'_> {
     }
 
     /// Whether `predicate` holds for `value`.
+    #[optimize(size)]
     pub(super) fn holds(
         &mut self,
         function: &Function,
@@ -179,6 +200,7 @@ impl Runner<'_> {
     }
 
     /// The first predicate on a parameter that isn't true.
+    #[optimize(size)]
     pub(super) fn refused(&mut self, function: &Function, args: &[Value]) -> Run<Option<Rc<str>>> {
         let has_predicates = |it: &&usize| !function.variables[**it].predicates.is_empty();
         if function.params.iter().find(has_predicates).is_none() {
@@ -213,6 +235,7 @@ impl Runner<'_> {
         Ok(Flow::Next)
     }
 
+    #[optimize(size)]
     fn stmt(&mut self, of: &Function, frame: &mut Frame, stmt: &Stmt) -> Run<Flow> {
         self.step()?;
         Ok(match stmt {
@@ -294,16 +317,11 @@ impl Runner<'_> {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn expr(&mut self, of: &Function, frame: &mut Frame, e: &Expr) -> Run<Value> {
         self.step()?;
         Ok(match e {
-            Expr::Literal(it) => match it {
-                Literal::Number(it) => Value::Number(f64::from_bits(*it)),
-                Literal::String(it) => text(it),
-                Literal::Boolean(it) => Value::Boolean(*it),
-                Literal::Undefined => Value::Undefined,
-                Literal::Null => Value::Null,
-            },
+            Expr::Literal(it) => Value::of(it),
             Expr::Variable(it) => match &frame[*it] {
                 Value::Opaque => return Err(Stop::Unknown),
                 value => value.clone(),
@@ -355,6 +373,9 @@ impl Runner<'_> {
                         (value, false) => all.push(value),
                         (Value::Array(more), true) => all.extend(more.borrow().iter().cloned()),
                         _ => return Err(Stop::Unknown),
+                    }
+                    if all.len() > MAX_LENGTH {
+                        return Err(Stop::Unknown);
                     }
                 }
                 array(all)
@@ -461,6 +482,7 @@ impl Runner<'_> {
         self.expr(of, frame, &lambda.body)
     }
 
+    #[optimize(size)]
     fn library(
         &mut self,
         of: &Function,
@@ -529,7 +551,9 @@ impl Runner<'_> {
                 } else {
                     f64::NEG_INFINITY
                 };
-                let pick = |a: f64, b: f64| if (b < a) == is_min && a != b { b } else { a };
+                // `-0` is below 0.
+                let is_less = |a: f64, b: f64| a < b || a == b && a.is_sign_negative();
+                let pick = |a: f64, b: f64| if is_less(b, a) == is_min { b } else { a };
                 Value::Number(all.into_iter().fold(start, pick))
             }
             Library::IsNaN => Value::Boolean(matches!(first, Value::Number(it) if it.is_nan())),
@@ -618,6 +642,9 @@ impl Runner<'_> {
                         Value::Array(more) => all.extend(more.borrow().iter().cloned()),
                         more => all.push(more.clone()),
                     }
+                    if all.len() > MAX_LENGTH {
+                        return Err(Stop::Unknown);
+                    }
                 }
                 array(all)
             }
@@ -670,6 +697,7 @@ pub(super) fn array(all: Vec<Value>) -> Value {
     Value::Array(Rc::new(RefCell::new(all)))
 }
 
+#[optimize(size)]
 fn element(list: &Value, index: &Value) -> Run<Value> {
     let Value::Number(at) = index else {
         return Err(Stop::Unknown);
@@ -689,6 +717,7 @@ fn element(list: &Value, index: &Value) -> Run<Value> {
     })
 }
 
+#[optimize(size)]
 fn binary(op: Binary, a: &Value, b: &Value) -> Run<Value> {
     match op {
         Binary::Eq => return Ok(Value::Boolean(strictly_equal(a, b))),
@@ -737,6 +766,7 @@ fn binary(op: Binary, a: &Value, b: &Value) -> Run<Value> {
 // ───────────────────────────── inputs ─────────────────────────────
 
 /// Values of `kind`, the simplest first. `seen`: the literals in the function.
+#[optimize(size)]
 fn inputs(kind: &Kind, seen: &[Literal], depth: u32) -> Option<Vec<Value>> {
     let mut all = Vec::new();
     match kind {
@@ -775,13 +805,7 @@ fn inputs(kind: &Kind, seen: &[Literal], depth: u32) -> Option<Vec<Value>> {
             all.extend(["b", "-", "--", " ", "é", "\u{212a}", "😀"].map(text));
         }
         Kind::Boolean => all.extend([true, false].map(Value::Boolean)),
-        Kind::Literal(it) => all.push(match it {
-            Literal::Number(it) => Value::Number(f64::from_bits(*it)),
-            Literal::String(it) => text(it),
-            Literal::Boolean(it) => Value::Boolean(*it),
-            Literal::Undefined => Value::Undefined,
-            Literal::Null => Value::Null,
-        }),
+        Kind::Literal(it) => all.push(Value::of(it)),
         Kind::Union(kinds) => {
             for it in kinds.iter() {
                 all.extend(inputs(it, seen, depth)?);
@@ -838,6 +862,7 @@ fn inputs(kind: &Kind, seen: &[Literal], depth: u32) -> Option<Vec<Value>> {
 }
 
 /// A copy that shares nothing with `value`.
+#[optimize(size)]
 fn fresh(value: &Value) -> Value {
     match value {
         Value::Array(all) => array(all.borrow().iter().map(fresh).collect()),
@@ -921,6 +946,7 @@ pub(super) fn find_counterexample(
 }
 
 /// Calls `run` with each combination whose indexes add up to `sum`. Returns false once it does.
+#[optimize(size)]
 fn combinations(
     of: &[Vec<Value>],
     sum: usize,
@@ -959,10 +985,6 @@ fn attempt(
     let shown: Vec<Value> = args.iter().map(fresh).collect();
     let passed: Vec<Value> = args.iter().map(fresh).collect();
     if let Ok(None) = runner.refused(function, &passed) {
-        let function = &Function {
-            is_plain: true,
-            ..function.clone()
-        };
         match runner.call(function, &passed) {
             Ok((result, mut frame)) => {
                 for predicate in &function.ensures {
@@ -1002,6 +1024,7 @@ pub(super) fn print(value: &Value) -> String {
 }
 
 /// An array can hold itself.
+#[optimize(size)]
 fn print_to(value: &Value, depth: u32) -> String {
     let print = |it: &Value| match depth {
         0 => "..".to_string(),

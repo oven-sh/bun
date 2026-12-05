@@ -6,6 +6,7 @@ pub(super) const MAX_DEPTH: u32 = 8;
 impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     // ───────────────────────────── names ─────────────────────────────
 
+    #[optimize(size)]
     pub(super) fn name(&mut self, e: ExprId, name: Atom) -> Value {
         let Some(found) = self.c.symbol_of_identifier(self.file, e, name) else {
             return Value::default();
@@ -29,6 +30,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         value
     }
 
+    #[optimize(size)]
     fn unchanged_value(&mut self, variable: Sym, resolved: Sym) -> Value {
         if resolved.id.is_none() {
             return Value::default();
@@ -48,6 +50,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// `a.b.c` or `this.b.c`
+    #[optimize(size)]
     pub(super) fn reference_of(&mut self, e: ExprId) -> Option<Reference> {
         let mut path = Vec::new();
         let mut at = e;
@@ -77,6 +80,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// `a["name"]` and `a[0]`
+    #[optimize(size)]
     pub(super) fn name_of_index(&self, index: ExprId) -> Option<Atom> {
         let hir = self.hir();
         match hir[index].kind {
@@ -162,6 +166,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// What is assigned to `symbol`, in the file being walked.
+    #[optimize(size)]
     pub(super) fn assigned(&mut self, symbol: Sym, only_elsewhere: bool) -> Value {
         let (hir, bound) = (self.hir(), self.c.bound(self.file));
         let mut all = Value::default();
@@ -193,6 +198,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// The property `name` of `obj`, whose value is `value`.
+    #[optimize(size)]
     pub(super) fn property_of(&mut self, obj: ExprId, value: &Value, name: Atom) -> Value {
         if value.knows_property(name) {
             return value.property(Some(name));
@@ -208,6 +214,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// Whether a spread of `obj` always sets the property.
+    #[optimize(size)]
     pub(super) fn always_spreads(&mut self, obj: ExprId, name: Atom) -> bool {
         let ty = self.c.type_of_expr(self.file, obj);
         let ty = self.c.apparent_type(ty);
@@ -248,6 +255,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         self.place_of_property_of_type(ty, name)
     }
 
+    #[optimize(size)]
     pub(super) fn place_of_property_of_type(&mut self, ty: TypeId, name: Atom) -> Option<Place> {
         let (property, _) = self.c.get_property_of_type(ty, name)?;
         let PropSource::Symbol(symbol) = property.source else {
@@ -269,6 +277,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         })
     }
 
+    #[optimize(size)]
     pub(super) fn place_of_target(&mut self, target: ExprId) -> Option<Place> {
         match self.hir()[target].kind {
             ExprKind::Dot { obj, name, .. } => self.place_of_part(obj, Some(name)),
@@ -309,6 +318,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         self.assign(target, value);
     }
 
+    #[optimize(size)]
     pub(super) fn assign(&mut self, target: ExprId, value: &Value) {
         if let ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } = self.hir()[target].kind {
             let object = self.expr(obj);
@@ -322,6 +332,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// The same for a target that has been evaluated.
+    #[optimize(size)]
     pub(super) fn assign_known(&mut self, target: ExprId, value: &Value) {
         match self.hir()[target].kind {
             ExprKind::Ident(_) | ExprKind::Dot { .. } => {
@@ -384,6 +395,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn assign_in(&mut self, state: &mut State, (symbol, path): Reference, value: Value) {
         let can_change = symbol.id.is_some()
             && !(self.c.files().bound(symbol.file))
@@ -421,6 +433,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// The same for an expression. A primitive value has no code to run.
+    #[optimize(size)]
     pub(super) fn touch_expr(&mut self, value: &Value, e: ExprId, what: &str) {
         if value.origins == 0 && value.sources.is_empty() {
             return;
@@ -437,6 +450,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// Reports the parts of `e` that come from an origin that `place` doesn't take.
+    #[optimize(size)]
     pub(super) fn check_against(&mut self, e: ExprId, place: Place) {
         if e.is_none() || place.1.is_none() {
             return;
@@ -495,6 +509,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// `ty`: the type of the value, which can declare origins that the value says nothing about.
+    #[optimize(size)]
     pub(super) fn check_value(
         &mut self,
         value: &Value,
@@ -530,6 +545,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn require(&mut self, value: &Value, at: (u32, u32), least: u64, name: &[u8]) {
         for &source in &value.sources {
             let sink = Sink {

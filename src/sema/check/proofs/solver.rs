@@ -5,7 +5,6 @@ use super::ir::*;
 use super::linear::*;
 use super::term::*;
 use crate::util::{FxHashMap as HashMap, FxHashSet as HashSet};
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
 /// A condition, or that it doesn't hold if negative.
@@ -41,6 +40,7 @@ const MAX_PAIRS: usize = 80;
 const MAX_CONFLICTS: u32 = 1500;
 
 /// Whether `goal` follows from `facts`. False also if that takes too long to find out.
+#[optimize(size)]
 pub(super) fn follows(terms: &mut Terms, facts: &[Term], goal: Term, fuel: &mut u32) -> bool {
     match terms.as_boolean(goal) {
         Some(true) => return true,
@@ -74,6 +74,7 @@ pub(super) fn follows(terms: &mut Terms, facts: &[Term], goal: Term, fuel: &mut 
     solver.is_contradiction || solver.search(fuel)
 }
 
+#[optimize(size)]
 fn relevant_laws(terms: &mut Terms, of: &[Term]) -> Vec<Term> {
     let mut laws = Vec::new();
     let mut seen: HashSet<Term> = HashSet::default();
@@ -153,21 +154,23 @@ fn congruences(
     paired: &mut HashSet<(Term, Term)>,
     laws: &mut Vec<Term>,
 ) {
-    let mut by_function: BTreeMap<String, Vec<Term>> = BTreeMap::new();
+    let mut by_function: Vec<(Op, Vec<Term>)> = Vec::new();
     for &it in order {
         let node = terms.node(it);
-        let name = match &node.op {
-            Op::Length => "length".to_string(),
-            Op::At => "at".to_string(),
-            Op::Property(name) => format!(".{name}"),
-            Op::Function(name) => name.to_string(),
-            Op::As(kind) => format!("{kind:?}"),
-            _ => continue,
-        };
-        by_function.entry(name).or_default().push(it);
+        let is_function = matches!(
+            node.op,
+            Op::Length | Op::At | Op::Property(_) | Op::Function(_) | Op::As(_)
+        );
+        if !is_function {
+            continue;
+        }
+        match by_function.iter_mut().find(|known| known.0 == node.op) {
+            Some(known) => known.1.push(it),
+            None => by_function.push((node.op.clone(), vec![it])),
+        }
     }
     let mut count = 0;
-    for all in by_function.values() {
+    for (_, all) in &by_function {
         for (index, &a) in all.iter().enumerate() {
             for &b in &all[index + 1..] {
                 let (args_a, args_b) = (
@@ -209,6 +212,7 @@ impl Solver<'_> {
     }
 
     /// `term` holds, or doesn't if `is_true` is false.
+    #[optimize(size)]
     fn assert(&mut self, term: Term, is_true: bool) {
         let node = self.terms.node(term).clone();
         match node.op {
@@ -227,6 +231,7 @@ impl Solver<'_> {
         }
     }
 
+    #[optimize(size)]
     fn clause(&mut self, mut clause: Vec<Fact>) {
         clause.sort_unstable();
         clause.dedup();
@@ -236,6 +241,7 @@ impl Solver<'_> {
     }
 
     /// A fact from which follows that `term` is `is_true`.
+    #[optimize(size)]
     fn fact(&mut self, term: Term, is_true: bool) -> Fact {
         if let Some(&known) = self.facts.get(&(term, is_true)) {
             return known;
@@ -280,9 +286,10 @@ impl Solver<'_> {
         fact
     }
 
+    #[optimize(size)]
     fn add_to(
         &mut self,
-        sum: &mut BTreeMap<Term, Fraction>,
+        sum: &mut Vec<(Term, Fraction)>,
         constant: &mut Fraction,
         term: Term,
         by: Fraction,
@@ -314,22 +321,26 @@ impl Solver<'_> {
         Some(())
     }
 
-    fn add_part(sum: &mut BTreeMap<Term, Fraction>, term: Term, by: Fraction) -> Option<()> {
-        let part = sum.entry(term).or_insert(Fraction::ZERO);
-        *part = part.add(by)?;
+    /// Sorted by term.
+    #[optimize(size)]
+    fn add_part(sum: &mut Vec<(Term, Fraction)>, term: Term, by: Fraction) -> Option<()> {
+        match sum.binary_search_by_key(&term.0, |it| it.0.0) {
+            Ok(at) => sum[at].1 = sum[at].1.add(by)?,
+            Err(at) => sum.insert(at, (term, by)),
+        }
         Some(())
     }
 
     /// The fact that `a <= b`.
     fn order(&mut self, a: Term, b: Term) -> Option<Fact> {
-        let mut sum = BTreeMap::new();
+        let mut sum = Vec::new();
         let mut constant = Fraction::ZERO;
         self.add_to(&mut sum, &mut constant, a, Fraction::ONE)?;
         self.add_to(&mut sum, &mut constant, b, Fraction::ONE.negate())?;
-        sum.retain(|_, factor| !factor.is_zero());
+        sum.retain(|it| !it.1.is_zero());
         // sum <= amount
         let mut amount = constant.negate();
-        let Some((_, &first)) = sum.iter().next() else {
+        let Some(&(_, first)) = sum.first() else {
             let fact = self.new_fact();
             self.clause(vec![if amount.is_negative() { -fact } else { fact }]);
             return Some(fact);
@@ -340,7 +351,7 @@ impl Solver<'_> {
         let mut integers = Vec::new();
         let mut are_integers = true;
         let (mut bottom, mut top) = (1i128, 0i128);
-        for (&term, factor) in &sum {
+        for &(term, factor) in &sum {
             let factor = factor.times(scale)?;
             let column = match self.columns.get(&term) {
                 Some(&known) => known,
@@ -350,7 +361,8 @@ impl Solver<'_> {
                     new
                 }
             };
-            parts.push((column, factor));
+            let place = parts.partition_point(|it: &(usize, Fraction)| it.0 < column);
+            parts.insert(place, (column, factor));
             let is_integer = self.terms.is_integer(term);
             match self.terms.as_boolean(is_integer) {
                 Some(it) => are_integers &= it,
@@ -359,7 +371,6 @@ impl Solver<'_> {
             bottom = least_multiple(bottom, factor.bottom())?;
             top = greatest_factor(top, factor.top());
         }
-        parts.sort_by_key(|it| it.0);
         let expression = match self.expressions.get(&parts) {
             Some(&known) => known,
             None => {
@@ -418,6 +429,7 @@ impl Trail {
         if fact < 0 { -value } else { value }
     }
 
+    #[optimize(size)]
     fn add(&mut self, fact: Fact, reason: Option<usize>) {
         let index = fact.unsigned_abs() as usize;
         self.known[index] = if fact < 0 { -1 } else { 1 };

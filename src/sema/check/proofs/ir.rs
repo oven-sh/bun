@@ -18,6 +18,7 @@ pub(super) enum Kind {
 
 impl Kind {
     /// What every member is.
+    #[optimize(size)]
     pub(super) fn base(&self) -> Kind {
         match self {
             Kind::Literal(Literal::Number(_)) => Kind::Number,
@@ -243,6 +244,7 @@ impl Expr {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn children(&self) -> Vec<&Expr> {
         match self {
             Expr::Literal(_)
@@ -269,6 +271,7 @@ impl Expr {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn visit(&self, see: &mut dyn FnMut(&Expr)) {
         see(self);
         self.children().into_iter().for_each(|it| it.visit(see));
@@ -276,6 +279,7 @@ impl Expr {
 }
 
 impl Stmt {
+    #[optimize(size)]
     pub(super) fn visit(&self, see: &mut dyn FnMut(&Expr), stmt: &mut dyn FnMut(&Stmt)) {
         stmt(self);
         let mut all = |list: &[Stmt]| list.iter().for_each(|it| it.visit(see, stmt));
@@ -306,6 +310,7 @@ impl Stmt {
 }
 
 /// The variables that `list` can assign to.
+#[optimize(size)]
 pub(super) fn assigned_in(list: &[Stmt], more: &[&Expr]) -> Vec<usize> {
     let all = std::cell::RefCell::new(Vec::new());
     let mut see = |e: &Expr| match e {
@@ -334,6 +339,7 @@ pub(super) fn assigned_in(list: &[Stmt], more: &[&Expr]) -> Vec<usize> {
 }
 
 /// Marks the variables that hold an array that nothing else can refer to.
+#[optimize(size)]
 pub(super) fn find_owned(function: &mut Function) {
     let Some(body) = &function.body else {
         return;

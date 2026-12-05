@@ -87,6 +87,7 @@ enum Part {
 }
 
 /// `a && b` as `a` and `b`.
+#[optimize(size)]
 pub(super) fn split(predicate: &Predicate) -> Vec<Predicate> {
     match &predicate.body {
         Expr::And(a, b) => [a, b]
@@ -189,6 +190,7 @@ pub(super) fn prove(program: &Program, index: usize) -> Option<Vec<Unproved>> {
 }
 
 impl Prover<'_> {
+    #[optimize(size)]
     fn follows(&mut self, state: &State, goal: Term) -> bool {
         let mut fuel = self.fuel.min(FUEL_OF_QUESTION);
         let before = fuel;
@@ -207,6 +209,7 @@ impl Prover<'_> {
     }
 
     /// What the array `value` holds now.
+    #[optimize(size)]
     fn contents(&mut self, value: Term, state: &State) -> Term {
         match self.terms.node(value).op {
             Op::Contents
@@ -261,6 +264,7 @@ impl Prover<'_> {
     }
 
     /// `predicate` for `value`, with the variables of `state`.
+    #[optimize(size)]
     fn holds(
         &mut self,
         of: &Function,
@@ -279,6 +283,7 @@ impl Prover<'_> {
     }
 
     /// `predicate`, which is one of those of `variable`, for `value`.
+    #[optimize(size)]
     fn meets(
         &mut self,
         of: &Function,
@@ -308,6 +313,7 @@ impl Prover<'_> {
         }
     }
 
+    #[optimize(size)]
     fn returned(&mut self, of: &Function, state: &mut State, value: Term) {
         if self.quiet > 0 {
             return;
@@ -328,6 +334,7 @@ impl Prover<'_> {
     // ───────────────────────────── statements ─────────────────────────────
 
     /// How the code can end other than by returning.
+    #[optimize(size)]
     fn block(&mut self, of: &Function, list: &[Stmt], state: State) -> Vec<(Exit, State)> {
         let mut live = vec![state];
         let mut ends = Vec::new();
@@ -359,6 +366,7 @@ impl Prover<'_> {
     }
 
     /// What holds in all of `states`.
+    #[optimize(size)]
     fn merged(&mut self, of: &Function, states: &[State]) -> State {
         let mut all = states[0].clone();
         let others = &states[1..];
@@ -390,6 +398,7 @@ impl Prover<'_> {
     }
 
     /// A value that isn't what the variable is declared to be.
+    #[optimize(size)]
     fn odd_value(&mut self, of: &Function, variable: usize, state: &State) -> Term {
         match of.variables[variable].is_owned {
             true => {
@@ -401,6 +410,7 @@ impl Prover<'_> {
     }
 
     /// What `variable` holds if other code can have changed it.
+    #[optimize(size)]
     fn given(&mut self, of: &Function, state: &mut State, variable: usize) -> Term {
         let value = self.unknown_of(of, variable, state);
         // What an object or an array holds can have changed since the conditions were checked.
@@ -417,6 +427,7 @@ impl Prover<'_> {
         value
     }
 
+    #[optimize(size)]
     fn stmt(&mut self, of: &Function, stmt: &Stmt, mut state: State) -> Vec<(Exit, State)> {
         if self.steps >= MAX_STEPS {
             return Vec::new();
@@ -562,6 +573,7 @@ impl Prover<'_> {
         self.is_incomplete |= returns.get() && changes && !are_plain;
     }
 
+    #[optimize(size)]
     fn assign(
         &mut self,
         of: &Function,
@@ -598,6 +610,7 @@ impl Prover<'_> {
         state.variables[variable] = Some(value);
     }
 
+    #[optimize(size)]
     fn forget(
         &mut self,
         of: &Function,
@@ -617,6 +630,7 @@ impl Prover<'_> {
     // ───────────────────────────── loops ─────────────────────────────
 
     /// One turn after the test. Returns the states in which the next one starts, and adds those that leave the loop.
+    #[optimize(size)]
     fn turn(
         &mut self,
         of: &Function,
@@ -639,6 +653,7 @@ impl Prover<'_> {
         next
     }
 
+    #[optimize(size)]
     fn repeat(
         &mut self,
         of: &Function,
@@ -722,6 +737,7 @@ impl Prover<'_> {
         }
     }
 
+    #[optimize(size)]
     fn find_odd(&self, of: &Function, state: &State, assigned: &[usize], odd: &mut Vec<usize>) {
         for &it in assigned {
             let variable = &of.variables[it];
@@ -865,6 +881,7 @@ impl Prover<'_> {
         })
     }
 
+    #[optimize(size)]
     fn guessed(&mut self, of: &Function, state: &mut State, guess: &Guess) -> Option<Term> {
         Some(match guess {
             Guess::IsInteger(part) | Guess::IsExact(part) | Guess::IsNumber(part) => {
@@ -965,6 +982,7 @@ impl Prover<'_> {
     // ───────────────────────────── expressions ─────────────────────────────
 
     /// Evaluates code that only runs if `test` holds. What it finds out holds only then.
+    #[optimize(size)]
     fn under(&mut self, of: &Function, state: &mut State, test: Term, e: &Expr) -> Term {
         let mut inside = state.clone();
         inside.facts.push(test);
@@ -994,6 +1012,7 @@ impl Prover<'_> {
         value
     }
 
+    #[optimize(size)]
     fn expr(&mut self, of: &Function, state: &mut State, e: &Expr) -> Term {
         match e {
             Expr::Literal(it) => self.terms.literal(it),
@@ -1226,6 +1245,7 @@ impl Prover<'_> {
     }
 
     /// The number or the text that an object stands for can change.
+    #[optimize(size)]
     fn compared(&mut self, state: &State, a: Term, b: Term, or_equal: bool) -> Term {
         if self.is_primitive(a) && self.is_primitive(b) {
             return self.terms.compared(a, b, or_equal);
@@ -1236,6 +1256,7 @@ impl Prover<'_> {
             .add(Op::Function(name.into()), &args, Kind::Boolean)
     }
 
+    #[optimize(size)]
     fn binary(&mut self, state: &mut State, op: Binary, a: Term, b: Term) -> Term {
         match op {
             Binary::Lt => return self.compared(state, a, b, false),
@@ -1295,6 +1316,7 @@ impl Prover<'_> {
         self.terms.add(Op::Rounded(op), &[a, b], Kind::Number)
     }
 
+    #[optimize(size)]
     fn element(&mut self, state: &mut State, list: Term, index: Term) -> Term {
         let kind = self.terms.kind(list);
         if matches!(kind, Kind::Array(_) | Kind::String) && self.terms.is_number(index) {
@@ -1329,6 +1351,7 @@ impl Prover<'_> {
     }
 
     /// Checks the calls in a function that gets an element of `list`. Without one it can be called at any time.
+    #[optimize(size)]
     fn calls_in(&mut self, of: &Function, state: &State, lambda: &Lambda, list: Option<Term>) {
         let has_call = std::cell::Cell::new(false);
         lambda.body.visit(&mut |it| {
@@ -1398,6 +1421,7 @@ impl Prover<'_> {
         (is_plain && !self.is_contents(result, state)).then_some((result, level))
     }
 
+    #[optimize(size)]
     fn library(
         &mut self,
         of: &Function,
@@ -1585,6 +1609,7 @@ impl Prover<'_> {
     }
 
     /// What code returns that changes nothing. `state` has the variables of `of`.
+    #[optimize(size)]
     fn unfold(&mut self, of: &Function, state: &mut State, body: &[Stmt]) -> Option<Term> {
         self.quiet += 1;
         self.returns.push(Vec::new());
@@ -1630,6 +1655,7 @@ impl Prover<'_> {
         result
     }
 
+    #[optimize(size)]
     fn call(
         &mut self,
         of: &Function,

@@ -5,6 +5,7 @@ pub(super) const MAX_PLACES: usize = 8;
 
 impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     /// Evaluates `e` and returns where its value can come from.
+    #[optimize(size)]
     pub(super) fn expr(&mut self, e: ExprId) -> Value {
         if e.is_none() || self.c.is_stack_low() {
             return Value::default();
@@ -19,6 +20,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// The type of the props of a component.
+    #[optimize(size)]
     fn place_of_props(&mut self, tag: ExprId) -> Option<Place> {
         let ty = self.c.type_of_expr(self.file, tag.some()?);
         let signature = self.c.only_call_signature(ty)?;

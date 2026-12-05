@@ -151,6 +151,7 @@ impl Vocabulary<'_> {
     }
 
     /// The least trusted ones, as in `repo | model`.
+    #[optimize(size)]
     pub(super) fn print(&self, origins: Origins) -> Vec<u8> {
         let of_set = || (self.origins.iter().enumerate()).filter(|it| origins >> it.0 & 1 != 0);
         let last = of_set().map(|it| it.1.level).max();
@@ -182,6 +183,7 @@ pub(super) fn qualifier_of(
 }
 
 /// `text` without white space, and with one kind of quotes.
+#[optimize(size)]
 pub(super) fn compact(text: &[u8]) -> Box<[u8]> {
     let text = text.iter().filter(|b| !b.is_ascii_whitespace());
     text.map(|&b| if b == b'\'' { b'"' } else { b }).collect()

@@ -14,6 +14,7 @@ impl Terms {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn laws_of(&mut self, term: Term, laws: &mut Vec<Term>) {
         let Node { op, args, kind } = self.node(term).clone();
         if kind == Kind::Number
@@ -166,6 +167,7 @@ impl Terms {
     }
 
     /// `every` holds, so it holds for `element`, if `is_there`.
+    #[optimize(size)]
     pub(super) fn law_of_element(
         &mut self,
         every: Term,

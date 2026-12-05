@@ -59,6 +59,7 @@ impl State {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn get(&self, symbol: Sym) -> Option<Variable> {
         match self.variables.get(&symbol) {
             Some(variable) => Some(variable.clone()),
@@ -66,6 +67,7 @@ impl State {
         }
     }
 
+    #[optimize(size)]
     fn get_around(&self, symbol: Sym) -> Option<Variable> {
         let mut next = self.around.as_deref();
         let mut is_later = false;
@@ -81,6 +83,7 @@ impl State {
         None
     }
 
+    #[optimize(size)]
     pub(super) fn set(&mut self, symbol: Sym, variable: Variable) {
         Rc::make_mut(&mut self.variables).insert(symbol, variable);
     }
@@ -91,6 +94,7 @@ impl State {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn add_fact(&mut self, fact: &[u8]) {
         if let Err(at) = self.facts.binary_search_by(|it| (**it).cmp(fact)) {
             self.facts.insert(at, fact.into());
@@ -102,6 +106,7 @@ impl State {
     }
 
     /// True if code that starts from either does the same.
+    #[optimize(size)]
     pub(super) fn is_same(&self, other: &State) -> bool {
         self.is_dead == other.is_dead
             && self.facts == other.facts
@@ -110,6 +115,7 @@ impl State {
     }
 
     /// The state where two paths meet.
+    #[optimize(size)]
     pub(super) fn merge(&mut self, other: State) {
         if other.is_dead {
             return;
@@ -149,6 +155,7 @@ impl State {
     }
 
     /// `other`: the value on another path. `None`: the one before the function.
+    #[optimize(size)]
     fn join(&mut self, symbol: Sym, other: Option<&Variable>) {
         if let Some(variable) = Rc::make_mut(&mut self.variables).get_mut(&symbol) {
             match other {

@@ -2,6 +2,7 @@
 
 use super::vocabulary::Origins;
 use crate::atom::Atom;
+use crate::util::SharedSort;
 use smallvec::SmallVec;
 use std::rc::Rc;
 
@@ -44,6 +45,7 @@ impl Source {
     }
 
     /// The part of the argument that it stands for.
+    #[optimize(size)]
     pub(super) fn part_of(self, argument: &Value) -> Value {
         self.path()
             .fold(argument.clone(), |value, step| value.after(step))
@@ -51,6 +53,7 @@ impl Source {
 
     /// Returns false if the path is too long. The source is then dropped: a shorter path would stand for other
     /// properties too, and report those.
+    #[optimize(size)]
     fn enter(&mut self, name: Atom) -> bool {
         if matches!(name, AWAITED | NAMES) && self.path().last() == Some(name) {
             return true;
@@ -63,6 +66,7 @@ impl Source {
 /// Sorted.
 pub(super) type Sources = SmallVec<[Source; 1]>;
 
+#[optimize(size)]
 pub(super) fn join_sources(all: &mut Sources, more: &[Source]) {
     for &source in more {
         if let Err(at) = all.binary_search(&source) {
@@ -135,6 +139,7 @@ impl Value {
     }
 
     /// An object or an array of the program's own.
+    #[optimize(size)]
     pub(super) fn of_parts(named: Vec<(Atom, Value)>, rest: Value) -> Value {
         let mut all = Parts {
             depth: rest.depth() + 1,
@@ -167,6 +172,7 @@ impl Value {
         *self == Value::default()
     }
 
+    #[optimize(size)]
     pub(super) fn join(&mut self, other: &Value) {
         if other.is_unknown() || std::ptr::eq(self, other) {
             return;
@@ -230,6 +236,7 @@ impl Value {
     }
 
     /// The value and everything in it as one.
+    #[optimize(size)]
     pub(super) fn whole(&self) -> Value {
         let mut all = self.without_parts();
         if let Some(parts) = &self.parts {
@@ -248,6 +255,7 @@ impl Value {
     }
 
     /// An object that holds `value` somewhere.
+    #[optimize(size)]
     fn of_folded(value: &Value) -> Value {
         let parts = Parts {
             folded: value.whole(),
@@ -266,6 +274,7 @@ impl Value {
     }
 
     /// The parts below `depth` aren't told apart.
+    #[optimize(size)]
     fn limited(&self, depth: u8) -> Value {
         if self.depth() <= depth {
             return self.clone();
@@ -287,9 +296,10 @@ impl Value {
         }
     }
 
+    #[optimize(size)]
     fn enter(&mut self, step: Atom) {
         self.sources.retain(|source| source.enter(step));
-        self.sources.sort_unstable();
+        self.sources.shared_sort_unstable();
         self.sources.dedup();
     }
 
@@ -304,6 +314,7 @@ impl Value {
     }
 
     /// `None`: an element, or a property whose name isn't known.
+    #[optimize(size)]
     pub(super) fn property(&self, name: Option<Atom>) -> Value {
         let mut own = self.without_parts();
         own.enter(name.unwrap_or(ELEMENT));
@@ -331,6 +342,7 @@ impl Value {
     }
 
     /// The elements can have changed places.
+    #[optimize(size)]
     pub(super) fn mix_elements(&mut self) {
         let Some(parts) = self.parts.take() else {
             return;
@@ -353,6 +365,7 @@ impl Value {
     }
 
     /// What an annotation says, and for the properties that it says nothing about what `self` has.
+    #[optimize(size)]
     pub(super) fn declared_as(mut self, declared: Value) -> Value {
         if declared.is_unknown() {
             return self;
@@ -381,12 +394,14 @@ impl Value {
         self
     }
 
+    #[optimize(size)]
     pub(super) fn known_properties(&self) -> Vec<(Atom, Value)> {
         let named = self.parts.iter().flat_map(|it| &it.named);
         named.map(|it| (Atom(it.0), it.1.clone())).collect()
     }
 
     /// Adds a fact that holds once the promise is fulfilled.
+    #[optimize(size)]
     pub(super) fn give_later(&mut self, fact: &[u8]) {
         let promise = Rc::make_mut(self.promise.get_or_insert_default());
         if let Err(at) = promise.gives.binary_search_by(|it| (**it).cmp(fact)) {
@@ -395,6 +410,7 @@ impl Value {
     }
 
     /// Replaces the property at the end of `path`.
+    #[optimize(size)]
     pub(super) fn set_property(&mut self, path: &[Atom], value: Value) {
         let Some((&name, rest)) = path.split_first() else {
             *self = value;
@@ -415,6 +431,7 @@ impl Value {
     }
 
     /// Joins an element, or a property whose name isn't known.
+    #[optimize(size)]
     pub(super) fn add_element(&mut self, value: &Value) {
         let mut parts = self
             .parts
@@ -444,6 +461,7 @@ impl Value {
     }
 
     /// With each parameter replaced by what is passed.
+    #[optimize(size)]
     pub(super) fn with_passed(&self, passed: &dyn Fn(Source) -> Value) -> Value {
         let mut all = Value {
             origins: self.origins,
@@ -472,6 +490,7 @@ impl Value {
 }
 
 impl Parts {
+    #[optimize(size)]
     fn into_value(self, own: Value) -> Value {
         let mut parts = self;
         parts.measure();
@@ -496,12 +515,14 @@ impl Parts {
         }
     }
 
+    #[optimize(size)]
     fn measure(&mut self) {
         let named = self.named.iter().map(|it| it.1.size());
         let folded = u32::from(!self.folded.is_unknown());
         self.size = named.sum::<u32>() + self.rest.size() + folded;
     }
 
+    #[optimize(size)]
     fn whole(&self) -> Value {
         let mut all = self.folded.clone();
         all.join(&self.rest.whole());
@@ -509,6 +530,7 @@ impl Parts {
         all
     }
 
+    #[optimize(size)]
     fn limited(&self, depth: u8) -> Parts {
         let mut parts = match depth {
             0 => Parts {
@@ -534,6 +556,7 @@ impl Parts {
     }
 
     /// `own`: the value that has these parts, without them.
+    #[optimize(size)]
     fn joined_with(&self, own: &Value, other: &Value) -> Parts {
         let mut both = self.clone();
         for (name, value) in &mut both.named {

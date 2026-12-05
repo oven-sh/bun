@@ -99,12 +99,11 @@ impl<'p, 's> Checker<'p, 's> {
             QualifierKind::Refines => !refined.contains(&(file, it.pos)),
             _ => false,
         });
-        let mut misplaced: Vec<TypeNodeId> = (misplaced.iter())
+        let misplaced: Vec<TypeNodeId> = (misplaced.iter())
             .filter(|it| it.0 == file)
             .map(|it| it.1)
             .chain(unchecked.map(|it| it.ty))
             .collect();
-        misplaced.sort_unstable();
         for ty in misplaced {
             self.error_at((file, hir[ty].pos, hir[ty].end), 100817, &[]);
         }

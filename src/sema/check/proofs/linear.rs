@@ -73,6 +73,7 @@ impl Fraction {
         self.top
     }
 
+    #[optimize(size)]
     pub(super) fn add(self, other: Fraction) -> Option<Fraction> {
         if self.bottom == 1 && other.bottom == 1 {
             return Some(Fraction::whole(self.top.checked_add(other.top)?));
@@ -92,6 +93,7 @@ impl Fraction {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn times(self, other: Fraction) -> Option<Fraction> {
         let (top, bottom) = (
             self.top.checked_mul(other.top)?,
@@ -104,7 +106,13 @@ impl Fraction {
     }
 
     pub(super) fn inverse(self) -> Option<Fraction> {
-        Fraction::new(self.bottom, self.top)
+        if self.is_zero() {
+            return None;
+        }
+        Some(Fraction {
+            top: self.bottom * self.top.signum(),
+            bottom: self.top.checked_abs()?,
+        })
     }
 
     fn compare(self, other: Fraction) -> Option<Ordering> {
@@ -126,6 +134,7 @@ impl Amount {
         tiny: Fraction::ZERO,
     };
 
+    #[optimize(size)]
     fn add(self, other: Amount) -> Option<Amount> {
         Some(Amount {
             value: self.value.add(other.value)?,
@@ -133,6 +142,7 @@ impl Amount {
         })
     }
 
+    #[optimize(size)]
     fn times(self, by: Fraction) -> Option<Amount> {
         Some(Amount {
             value: self.value.times(by)?,
@@ -160,13 +170,17 @@ pub(super) struct Bound {
     pub(super) reason: u32,
 }
 
+struct Variable {
+    /// The row that it is, if it's one.
+    row: Option<usize>,
+    value: Amount,
+}
+
 #[derive(Default)]
 pub(super) struct Simplex {
-    /// For each variable, whether it's a row.
-    row_of: Vec<Option<usize>>,
+    variables: Vec<Variable>,
     /// A row is the variable and what it's equal to: a sum of variables that aren't rows. Sorted by variable.
     rows: Vec<(usize, Vec<(usize, Fraction)>)>,
-    values: Vec<Amount>,
     /// How much has been computed.
     pub(super) work: u32,
 }
@@ -180,6 +194,7 @@ pub(super) enum Answer {
 
 const MAX_PIVOTS: u32 = 400;
 
+#[optimize(size)]
 fn joined(
     a: &[(usize, Fraction)],
     b: &[(usize, Fraction)],
@@ -209,32 +224,35 @@ fn joined(
 
 impl Simplex {
     pub(super) fn variable(&mut self) -> usize {
-        self.row_of.push(None);
-        self.values.push(Amount::ZERO);
-        self.row_of.len() - 1
+        self.variables.push(Variable {
+            row: None,
+            value: Amount::ZERO,
+        });
+        self.variables.len() - 1
     }
 
     /// A variable that is equal to `sum`. `None`: the numbers are too large.
+    #[optimize(size)]
     pub(super) fn expression(&mut self, sum: &[(usize, Fraction)]) -> Option<usize> {
         if let &[(only, Fraction::ONE)] = sum {
             return Some(only);
         }
         let mut row = Vec::new();
         for &(variable, factor) in sum {
-            row = match self.row_of[variable] {
+            row = match self.variables[variable].row {
                 Some(at) => joined(&row, &self.rows[at].1, factor)?,
                 None => joined(&row, &[(variable, factor)], Fraction::ONE)?,
             };
         }
         let new = self.variable();
-        self.row_of[new] = Some(self.rows.len());
+        self.variables[new].row = Some(self.rows.len());
         self.rows.push((new, row));
         Some(new)
     }
 
     /// `None`: the numbers get too large, or it takes too long.
     pub(super) fn check(&mut self, bounds: &[Bound]) -> Option<Answer> {
-        let count = self.row_of.len();
+        let count = self.variables.len();
         let mut least: Vec<Option<(Amount, u32)>> = vec![None; count];
         let mut most: Vec<Option<(Amount, u32)>> = vec![None; count];
         for it in bounds {
@@ -266,10 +284,10 @@ impl Simplex {
             }
         }
         for variable in 0..count {
-            if self.row_of[variable].is_some() {
+            if self.variables[variable].row.is_some() {
                 continue;
             }
-            let value = &mut self.values[variable];
+            let value = &mut self.variables[variable].value;
             if let Some(least) = least[variable]
                 && value.compare(least.0)? == Ordering::Less
             {
@@ -286,9 +304,9 @@ impl Simplex {
                 let mut sum = Amount::ZERO;
                 self.work = self.work.saturating_add(1 + row.len() as u32);
                 for &(part, factor) in row {
-                    sum = sum.add(self.values[part].times(factor)?)?;
+                    sum = sum.add(self.variables[part].value.times(factor)?)?;
                 }
-                self.values[*variable] = sum;
+                self.variables[*variable].value = sum;
             }
             // The row with the smallest variable that is out of its bounds, which makes this end.
             let mut worst: Option<(usize, usize, Amount, u32, bool)> = None;
@@ -296,7 +314,7 @@ impl Simplex {
                 if worst.is_some_and(|it| it.0 < variable) {
                     continue;
                 }
-                let value = self.values[variable];
+                let value = self.variables[variable].value;
                 if let Some((least, reason)) = least[variable]
                     && value.compare(least)? == Ordering::Less
                 {
@@ -320,7 +338,7 @@ impl Simplex {
                     None => true,
                     Some((limit, reason)) => {
                         conflict.push(reason);
-                        self.values[part].compare(limit)? != Ordering::Equal
+                        self.variables[part].value.compare(limit)? != Ordering::Equal
                     }
                 };
                 if is_free {
@@ -332,7 +350,7 @@ impl Simplex {
                 return Some(Answer::Conflict(conflict));
             };
             self.pivot(at, variable, part, factor)?;
-            self.values[variable] = target;
+            self.variables[variable].value = target;
         }
         None
     }
@@ -366,15 +384,15 @@ impl Simplex {
                 None => {
                     // Nothing is concluded from here on.
                     self.rows.clear();
-                    self.row_of.iter_mut().for_each(|it| *it = None);
+                    self.variables.iter_mut().for_each(|it| it.row = None);
                     return None;
                 }
             }
         }
         rows[at] = (part, solved);
         self.rows = rows;
-        self.row_of[variable] = None;
-        self.row_of[part] = Some(at);
+        self.variables[variable].row = None;
+        self.variables[part].row = Some(at);
         Some(())
     }
 }

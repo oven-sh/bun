@@ -12,6 +12,7 @@ fn print_path(path: &[Box<[u8]>]) -> Vec<u8> {
 }
 
 /// What a value that may be a promise leads to.
+#[optimize(size)]
 fn promise_of(value: &Value) -> Promise {
     match &value.promise {
         Some(promise) => (**promise).clone(),
@@ -30,6 +31,7 @@ fn either(one: Option<u64>, two: Option<u64>) -> Option<u64> {
 }
 
 /// The promise that a callback's outcome makes.
+#[optimize(size)]
 fn settled(outcome: Outcome) -> Promise {
     let mut promise = promise_of(&outcome.result);
     let thrown = outcome.thrown.map(|it| it.whole().origins);
@@ -94,6 +96,7 @@ struct Passed {
 
 impl Passed {
     /// What `source` stands for in it. `None`: another argument of a rest parameter.
+    #[optimize(size)]
     fn part(&self, source: Source, atoms: &Interner<'_>) -> Option<Value> {
         let Some(from) = self.rest_from else {
             return Some(source.part_of(&self.value));
@@ -111,6 +114,7 @@ impl Passed {
 }
 
 impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
+    #[optimize(size)]
     pub(super) fn call(&mut self, e: ExprId, call: CallId) -> Value {
         let hir = self.hir();
         let Call {
@@ -315,6 +319,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// Compares what a function gets with what its parameters take.
+    #[optimize(size)]
     fn check_received(&mut self, function: ExprId, received: &[Value], is_called: bool) {
         if !is_called && received.iter().all(Value::is_unknown) {
             return;
@@ -366,7 +371,8 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     /// `list.push(value)` and the like.
     fn add_to_receiver(&mut self, method: &[u8], callee: ExprId, passed: &[Passed]) {
         let added = match method {
-            b"push" | b"unshift" | b"add" | b"fill" => passed,
+            b"push" | b"unshift" | b"add" => passed,
+            b"fill" => passed.get(..1).unwrap_or_default(),
             b"set" if passed.len() == 2 => &passed[1..],
             b"splice" => passed.get(2..).unwrap_or_default(),
             b"reverse" | b"sort" | b"shift" | b"copyWithin" => &[],
@@ -559,6 +565,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// `Promise.all(list)` and the others.
+    #[optimize(size)]
     fn combined(&self, method: &[u8], list: &Passed) -> Option<Value> {
         let hir = self.hir();
         let written: Option<Vec<Value>> = match hir[list.argument].kind {
@@ -603,6 +610,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// What a function that is passed returns and throws. `received`: its first argument.
+    #[optimize(size)]
     fn outcome(&mut self, function: &Passed, received: &Value) -> Outcome {
         if let Some(known) = &function.outcome {
             return known.clone();
@@ -810,6 +818,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// A call of `called` that `condition` decides about.
+    #[optimize(size)]
     fn decide(&mut self, at: (u32, u32), called: &[u8], decision: &Decision, condition: &Value) {
         let Decision {
             function, least, ..
@@ -837,6 +846,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         }
     }
 
+    #[optimize(size)]
     fn need(&mut self, at: (u32, u32), fact: &[u8], path: Vec<Box<[u8]>>) {
         if self.state.has_fact(fact) {
             return;
@@ -852,6 +862,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn report_need(&mut self, at: (u32, u32), fact: &[u8], path: &[Box<[u8]>]) {
         let name = path.first().map_or(&b""[..], |it| it);
         let through = print_path(path);
@@ -862,6 +873,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         );
     }
 
+    #[optimize(size)]
     fn name_of_function(&self, (file, function): (FileId, FnId), callee: ExprId) -> Box<[u8]> {
         let name = self.c.hir(file)[function].name;
         let atoms = self.c.files().atoms;
@@ -873,6 +885,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// What its annotations say, and for the rest what its body does.
+    #[optimize(size)]
     pub(super) fn summary_of(&mut self, key: Subject) -> Rc<Summary> {
         if let Some(known) = self.analysis.known.summaries.get(&key) {
             return Rc::clone(known);

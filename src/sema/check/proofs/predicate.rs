@@ -40,15 +40,18 @@ pub(super) struct Reader<'a, 's> {
     text: &'a str,
     at: usize,
     token: Token<'a>,
+    count: u32,
     scope: &'s mut dyn Scope,
 }
 
 /// `None`: it isn't an expression that the prover understands. The string says where.
+#[optimize(size)]
 pub(super) fn read(text: &str, scope: &mut dyn Scope) -> Result<Expr, String> {
     let mut reader = Reader {
         text,
         at: 0,
         token: Token::End,
+        count: 0,
         scope,
     };
     reader.next()?;
@@ -61,11 +64,14 @@ pub(super) fn read(text: &str, scope: &mut dyn Scope) -> Result<Expr, String> {
 
 type Read = Result<Expr, String>;
 
+const MAX_TOKENS: u32 = 500;
+
 fn boxed(e: Expr) -> Box<Expr> {
     Box::new(e)
 }
 
 impl<'a> Reader<'a, '_> {
+    #[optimize(size)]
     fn unexpected(&self) -> String {
         match &self.token {
             Token::Name(it) => (*it).to_string(),
@@ -76,7 +82,13 @@ impl<'a> Reader<'a, '_> {
         }
     }
 
+    #[optimize(size)]
     fn next(&mut self) -> Result<(), String> {
+        // Each can be inside of the one before it.
+        self.count += 1;
+        if self.count > MAX_TOKENS {
+            return Err("more than 500 words and signs".to_string());
+        }
         let rest = &self.text[self.at..];
         let rest = rest.trim_start();
         self.at = self.text.len() - rest.len();
@@ -85,8 +97,9 @@ impl<'a> Reader<'a, '_> {
             return Ok(());
         };
         let length;
-        if first.is_alphabetic() || first == '_' || first == '$' {
-            let is_part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+        if first.is_ascii_alphabetic() || !first.is_ascii() || first == '_' || first == '$' {
+            let is_part =
+                |c: char| c.is_ascii_alphanumeric() || !c.is_ascii() || c == '_' || c == '$';
             length = rest
                 .chars()
                 .take_while(|c| is_part(*c))
@@ -146,6 +159,7 @@ impl<'a> Reader<'a, '_> {
         }
     }
 
+    #[optimize(size)]
     fn conditional(&mut self) -> Read {
         let test = self.binary(0)?;
         if !self.eat("?")? {
@@ -157,6 +171,7 @@ impl<'a> Reader<'a, '_> {
         Ok(Expr::Conditional(Box::new((test, yes, no))))
     }
 
+    #[optimize(size)]
     fn binary(&mut self, least: u32) -> Read {
         let mut left = self.unary()?;
         loop {
@@ -192,6 +207,7 @@ impl<'a> Reader<'a, '_> {
         }
     }
 
+    #[optimize(size)]
     fn unary(&mut self) -> Read {
         if self.eat("!")? {
             return Ok(Expr::Not(boxed(self.unary()?)));
@@ -231,6 +247,7 @@ impl<'a> Reader<'a, '_> {
         }
     }
 
+    #[optimize(size)]
     fn arguments(&mut self) -> Result<Vec<Expr>, String> {
         let mut all = Vec::new();
         while !self.eat(")")? {
@@ -322,6 +339,7 @@ impl<'a> Reader<'a, '_> {
     }
 }
 
+#[optimize(size)]
 pub(super) fn constant(object: &str, name: &str) -> Option<f64> {
     Some(match (object, name) {
         ("Number", "MAX_SAFE_INTEGER") => 9007199254740991.0,
@@ -334,6 +352,7 @@ pub(super) fn constant(object: &str, name: &str) -> Option<f64> {
     })
 }
 
+#[optimize(size)]
 pub(super) fn function(object: &str, name: &str) -> Option<Library> {
     Some(match (object, name) {
         ("Math", "floor") => Library::Floor,
@@ -352,6 +371,7 @@ pub(super) fn function(object: &str, name: &str) -> Option<Library> {
     })
 }
 
+#[optimize(size)]
 pub(super) fn method(name: &str) -> Option<Library> {
     Some(match name {
         "includes" => Library::Includes,

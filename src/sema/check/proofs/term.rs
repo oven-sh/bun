@@ -100,6 +100,7 @@ impl Terms {
         &self.nodes[term.0 as usize]
     }
 
+    #[optimize(size)]
     pub(super) fn kind(&self, term: Term) -> Kind {
         self.node(term).kind.clone()
     }
@@ -108,6 +109,7 @@ impl Terms {
         self.node(term).kind == Kind::Number
     }
 
+    #[optimize(size)]
     pub(super) fn add(&mut self, op: Op, args: &[Term], kind: Kind) -> Term {
         let node = Node {
             op,
@@ -148,6 +150,7 @@ impl Terms {
         self.nodes.len() > 100_000
     }
 
+    #[optimize(size)]
     pub(super) fn unknown(&mut self, kind: &Kind) -> Term {
         self.unknowns += 1;
         self.add(Op::Unknown(self.unknowns), &[], kind.base())
@@ -204,6 +207,7 @@ impl Terms {
     }
 
     /// `decides`: the part that decides about the whole.
+    #[optimize(size)]
     fn joined(&mut self, op: Op, parts: &[Term], decides: bool) -> Term {
         let mut all: Vec<Term> = Vec::new();
         for &part in parts {
@@ -267,6 +271,7 @@ impl Terms {
         self.all(&[there, back])
     }
 
+    #[optimize(size)]
     pub(super) fn is_nan(&mut self, term: Term) -> Term {
         if let Some(&known) = self.tests.get(&(term, false)) {
             return known;
@@ -299,6 +304,7 @@ impl Terms {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn is_integer(&mut self, term: Term) -> Term {
         if let Some(&known) = self.tests.get(&(term, true)) {
             return known;
@@ -342,6 +348,7 @@ impl Terms {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn is_finite(&mut self, term: Term) -> Term {
         let node = self.node(term);
         match &node.op {
@@ -373,6 +380,7 @@ impl Terms {
         self.all(&[is_integer, is_above, is_below])
     }
 
+    #[optimize(size)]
     pub(super) fn sum(&mut self, a: Term, b: Term) -> Term {
         match (self.as_number(a), self.as_number(b)) {
             (Some(0.0), _) => return b,
@@ -420,6 +428,7 @@ impl Terms {
         self.add(Op::Scaled, &[by, term], Kind::Number)
     }
 
+    #[optimize(size)]
     pub(super) fn choose(&mut self, test: Term, yes: Term, no: Term) -> Term {
         match self.as_boolean(test) {
             Some(true) => return yes,
@@ -457,6 +466,7 @@ impl Terms {
     // ───────────────────────────── operators ─────────────────────────────
 
     /// `a < b`, and `a <= b` if `or_equal`.
+    #[optimize(size)]
     pub(super) fn compared(&mut self, a: Term, b: Term, or_equal: bool) -> Term {
         if !self.is_number(a) || !self.is_number(b) {
             let name = if or_equal { "<=" } else { "<" };
@@ -472,6 +482,7 @@ impl Terms {
     }
 
     /// `a === b`
+    #[optimize(size)]
     pub(super) fn same(&mut self, a: Term, b: Term) -> Term {
         let (kind_a, kind_b) = (self.kind(a), self.kind(b));
         match (&kind_a, &kind_b) {
@@ -512,6 +523,7 @@ impl Terms {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn is_truthy(&mut self, term: Term) -> Term {
         match self.kind(term) {
             Kind::Boolean => term,
@@ -537,6 +549,7 @@ impl Terms {
 
     // ───────────────────────────── arrays and strings ─────────────────────────────
 
+    #[optimize(size)]
     pub(super) fn length(&mut self, of: Term) -> Term {
         let args = Rc::clone(&self.node(of).args);
         match &self.node(of).op {
@@ -564,6 +577,7 @@ impl Terms {
     }
 
     /// `condition`, which is about `Element(level)`, holds for each element of `of`.
+    #[optimize(size)]
     pub(super) fn every(&mut self, of: Term, condition: Term, level: u32) -> Term {
         if self.as_boolean(condition) == Some(true) {
             return condition;
@@ -625,6 +639,7 @@ impl Terms {
     }
 
     /// The element at an index that is inside of the array.
+    #[optimize(size)]
     pub(super) fn at(&mut self, list: Term, index: Term) -> Term {
         let args = Rc::clone(&self.node(list).args);
         match &self.node(list).op {
@@ -662,6 +677,7 @@ impl Terms {
     }
 
     /// The same value, also if it's `NaN`.
+    #[optimize(size)]
     pub(super) fn identical(&mut self, a: Term, b: Term) -> Term {
         match (self.kind(a), self.kind(b)) {
             (Kind::Number, Kind::Number) => {
@@ -680,6 +696,7 @@ impl Terms {
 
     /// The level of the element that `Filtered` and `Mapped` are about.
     /// Whether `term` depends on the element of a condition around it.
+    #[optimize(size)]
     fn has_element(&self, term: Term, level: u32) -> bool {
         let (mut open, mut seen) = (vec![term], HashMap::default());
         while let Some(next) = open.pop() {
@@ -715,6 +732,7 @@ impl Terms {
         self.replaced_in(term, level, by, &mut HashMap::default())
     }
 
+    #[optimize(size)]
     fn replaced_in(
         &mut self,
         term: Term,

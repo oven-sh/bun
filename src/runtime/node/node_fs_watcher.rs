@@ -70,7 +70,7 @@ pub(crate) struct FSWatcher {
     pending_events: JsCell<Events>,
 
     /// Armed until `detach()`: the watcher closes with the context that started it.
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
 
 bun_jsc::impl_abort_handle_owner!(FSWatcher, abort_handle, |this, cause| {

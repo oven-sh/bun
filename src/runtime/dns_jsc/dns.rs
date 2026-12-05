@@ -1872,7 +1872,7 @@ pub(crate) struct Resolver {
     pending: enum_map::EnumMap<QueryKind, PendingCache>,
 
     /// Armed while the client is open: its queries need the context that opened it, which closes it if nobody did before.
-    pub(crate) abort_handle: bun_jsc::AbortHandle,
+    pub(crate) abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
 
 bun_event_loop::impl_timer_owner!(Resolver; from_timer_ptr => event_loop_timer);
@@ -2024,11 +2024,6 @@ impl Resolver {
         }
     }
 
-    #[inline]
-    pub(crate) fn as_ctx_ptr(&self) -> *mut Self {
-        std::ptr::from_ref::<Self>(self).cast_mut()
-    }
-
     // ───────────── timer / pending bookkeeping ─────────────
 
     pub(crate) fn check_timeouts(self: RefPtr<Self>, vm: &VirtualMachine) {
@@ -2126,20 +2121,20 @@ impl Resolver {
     }
 
     /// Opens it if it is closed.
-    fn with_client<T>(&self, call: impl FnOnce(&mut Client) -> T) -> T {
+    fn with_client<T>(self: &RefPtr<Self>, call: impl FnOnce(&mut Client) -> T) -> T {
         self.client
             .with_mut(|client| call(client.get_or_insert_with(|| self.open_client())))
     }
 
     #[cold]
-    fn open_client(&self) -> Client {
+    fn open_client(self: &RefPtr<Self>) -> Client {
         let context = match self.made_in {
             Some(made_in) => self.vm.context_of(made_in),
             None => self.vm.root_context(),
         };
         // SAFETY: it stays in its box, and the handle is disarmed when it drops.
-        unsafe { bun_jsc::AbortHandle::arm_owner(self.as_ctx_ptr(), context) };
-        Client::new(Os::new(PollOwner(self.as_ctx_ptr())), self.options)
+        unsafe { bun_jsc::AbortHandle::arm_owner(self.as_ptr(), context) };
+        Client::new(Os::new(PollOwner(self.as_ptr())), self.options)
     }
 
     // ───────────── poll callbacks ─────────────
@@ -2466,7 +2461,7 @@ impl Resolver {
         global_resolver(cx.global()).get_servers(cx)
     }
 
-    pub(crate) fn get_servers(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+    pub(crate) fn get_servers(self: &RefPtr<Self>, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global_this = cx.global();
         let servers: Vec<SocketAddr> = self.with_client(|client| client.servers().collect());
         let values = JSValue::create_empty_array(global_this, 0)?;
@@ -2489,7 +2484,7 @@ impl Resolver {
 
     /// https://github.com/nodejs/node/blob/v26.12.1/src/cares_wrap.cc#L2207-L2270
     pub(crate) fn set_local_address(
-        &self,
+        self: &RefPtr<Self>,
         cx: &mut JsScope<'_>,
         first: &bun_core::String,
         second: Option<bun_core::String>,

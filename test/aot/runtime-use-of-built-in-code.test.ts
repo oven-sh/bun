@@ -123,6 +123,8 @@ describe.concurrent("the built-in code that is part of every program", () => {
     "child_process",
     "cluster",
     "crypto",
+    // It defines process.domain.
+    "domain",
     "http",
     "https",
     "inspector",
@@ -135,6 +137,7 @@ describe.concurrent("the built-in code that is part of every program", () => {
   const calledElsewhere = ["sys", "util"];
   const openTheReport = [
     ["bun:ffi", "what the module exports as a whole counts as called: CFunction, cc, dlopen and linkSymbols"],
+    ["node:test", "run() loads test files and reporters by name, and mock.module() goes to the loader"],
     ["repl", "Function counts as called"],
     ["vm", "a load under a name that nobody knows counts as made"],
   ];

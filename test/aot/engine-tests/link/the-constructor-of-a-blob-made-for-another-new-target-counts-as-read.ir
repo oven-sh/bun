@@ -1,0 +1,23 @@
+# const made = Reflect.construct(Blob, [], given); const kept = made.constructor; new kept();
+# A control of the-constructor-of-a-blob-is-blob-or-file.ir.
+# RUN: link lookups variables mechanisms=all
+# CHECK: lookup name-read "constructor"
+# CHECK-NOT: variable g0 proven=
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+variable g0 name="kept" module=m0 declared={type=anything|absent} flags=[IsImmutable]
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="Blob" [isFreeName]
+    v2 = Convert v1 declared={type=builtin(Blob) flags=[IsExpected]}
+    v3 = String string="m"
+    v4 = PropGet v0 key="given" [isFreeName]
+    v5 = Construct v2, v4
+    v6 = PropGet v5 key="constructor"
+    v7 = Construct v6
+    PutModuleVariable v6 variable=g0
+    v9 = Undefined
+    Return v9
+}

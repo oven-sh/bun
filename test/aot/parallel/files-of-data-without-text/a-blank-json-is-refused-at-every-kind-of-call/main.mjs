@@ -4,7 +4,7 @@ const ask = (how, load) => {
     const got = load();
     console.log("SAID", how, typeof got, JSON.stringify(got));
   } catch (error) {
-    console.log("SAID", how, "threw", error.name + ":", error.message);
+    console.log("SAID", how, "threw", error.name + ":", error.message.replace(/^.*[\\/]/, ""));
   }
 };
 ask("made", () => createRequire(import.meta.url)("./nothing.json"));

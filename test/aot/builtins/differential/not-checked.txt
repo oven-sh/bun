@@ -182,6 +182,11 @@ NativeFunctionsBake_pluginsBindTsRestartProcess/0: it is not called: it ends the
 NativeFunctionsBake_pluginsBindTsSetConfigPlugins/0: it is not called: it changes how modules are loaded
 NativeFunctionsBake_pluginsBindTsSetPages/0: it is not called: it changes how modules are loaded
 NativeFunctionsBunDebuggerCppJsFunction_closeNodeInspector/0: it is not called: it opens the inspector, waits for it or profiles the process
+NativeFunctionsBunDebuggerCppJsFunction_disconnectInProcessInspector/0: it is not called: it opens the inspector, waits for it or profiles the process
+NativeFunctionsBunDebuggerCppJsFunction_dispatchInProcessInspectorMessage/0: it is not called: it opens the inspector, waits for it or profiles the process
+NativeFunctionsBunDebuggerCppJsFunction_drainInProcessInspectorMessages/0: it is not called: it opens the inspector, waits for it or profiles the process
+NativeFunctionsBunDebuggerCppJsFunction_getNodeInspectorUrl/0: it is not called: it opens the inspector, waits for it or profiles the process
+NativeFunctionsBunDebuggerCppJsFunction_inspectorConsoleCall/0: it is not called: it opens the inspector, waits for it or profiles the process
 NativeFunctionsBunDebuggerCppJsFunction_openNodeInspector/0: it is not called: it opens the inspector, waits for it or profiles the process
 NativeFunctionsBunDebuggerCppJsFunction_postNodeInspectorControl/0: it is not called: it opens the inspector, waits for it or profiles the process
 NativeFunctionsBunDebuggerCppJsFunction_waitForNodeInspectorConnection/0: it is not called: it opens the inspector, waits for it or profiles the process
@@ -219,6 +224,7 @@ NativeFunctionsJSEventListenerCppJsFunctionEmitUncaughtException/0: it is not ca
 NativeFunctionsJSInspectorProfilerCppJsFunction_collectPreciseCoverage/0: it is not called: it opens the inspector, waits for it or profiles the process
 NativeFunctionsJSInspectorProfilerCppJsFunction_startCPUProfiler/0: it is not called: it opens the inspector, waits for it or profiles the process
 NativeFunctionsJSInspectorProfilerCppJsFunction_startPreciseCoverage/0: it is not called: it opens the inspector, waits for it or profiles the process
+NativeFunctionsJSInspectorProfilerCppJsFunction_startV8Coverage/0: it is not called: it opens the inspector, waits for it or profiles the process
 NativeFunctionsJSInspectorProfilerCppJsFunction_stopCPUProfiler/0: it is not called: it opens the inspector, waits for it or profiles the process
 NativeFunctionsJSInspectorProfilerCppJsFunction_stopPreciseCoverage/0: it is not called: it opens the inspector, waits for it or profiles the process
 NativeFunctionsLinear_fifo_testingBindTsOrderedRemoveProbe/0: it is not called: a helper of Bun's own tests that takes the kinds of its operands on trust or reads freed memory on purpose
@@ -227,6 +233,7 @@ NativeFunctionsMemory_pressureBindTsPsiTrigger/0: it is not called: it changes h
 NativeFunctionsNapi_bodyBindTsThreadsafeFunctionLiveCount/0: it is not called: it compiles or loads machine code
 NativeFunctionsNodeAsyncHooksCppJsSetAsyncHooksEnabled/0: it is not called: it changes how the rest of the process behaves
 NativeFunctionsNodeModuleModuleCppJsFunctionSetCJSWrapperItem/0: it is not called: this realm does not have its holder
+NativeFunctionsNodeNodeTimersCppFunctionSetTimeout/1: no set of operands selects it
 NativeFunctionsNode_assert_bindingBindTsPrintMyersDiff/0: no set of operands selects it
 NativeFunctionsNode_assert_bindingBindTsPrintSimpleMyersDiff/0: no set of operands selects it
 NativeFunctionsNode_cluster_bindingBindTsClusterCloseHandle/0: it is not called: it closes, cuts or takes over whichever descriptor its operand numbers, those of the test too
@@ -305,6 +312,10 @@ NodeJSFSPrototypeCloseSync/0: it is not called: it closes, cuts or takes over wh
 NodeJSFSPrototypeFtruncate/0: it is not called: it closes, cuts or takes over whichever descriptor its operand numbers, those of the test too
 NodeJSFSPrototypeFtruncateCb/0: it is not called: it closes, cuts or takes over whichever descriptor its operand numbers, those of the test too
 NodeJSFSPrototypeFtruncateSync/0: it is not called: it closes, cuts or takes over whichever descriptor its operand numbers, those of the test too
+NodeModuleFindPackageJSON/0: it is not called: the row says what it does in compiled code, where no module is loaded at run time, and this process has none
+NodeModuleFindSourceMap/0: it is not called: the row says what it does in compiled code, where no module is loaded at run time, and this process has none
+NodeModuleRegister/0: it is not called: the row says what it does in compiled code, where no module is loaded at run time, and this process has none
+NodeModuleStripTypeScriptTypes/0: it is not called: the row says what it does in compiled code, where no module is loaded at run time, and this process has none
 PostgresBindingCreateConnection/0: it differs in parameters
 PrivateGlobalsInherits/0: it is not called: a call spells out a number, and by it native code takes the other operands on trust: the table does not say which
 PrivateGlobalsMakeErrorWithCode/0: it is not called: a call spells out a number, and by it native code takes the other operands on trust: the table does not say which
@@ -346,11 +357,13 @@ QuicEndpointPrototypeMarkBusy/1: it differs in receiver.uses, writes
 QuicEndpointPrototypeReleaseSocket/0: it differs in receiver.uses
 QuicSessionPrototypeApplicationOptions/0: no set of operands selects it
 QuicSessionPrototypeDestroy/0: no set of operands selects it
+QuicSessionPrototypeGetAlpnProtocol/0: no set of operands selects it
 QuicSessionPrototypeGetCertificate/0: no set of operands selects it
 QuicSessionPrototypeGetEphemeralKey/0: no set of operands selects it
 QuicSessionPrototypeGetLocalAddress/0: no set of operands selects it
 QuicSessionPrototypeGetPeerCertificate/0: no set of operands selects it
 QuicSessionPrototypeGetRemoteAddress/0: no set of operands selects it
+QuicSessionPrototypeGetServername/0: no set of operands selects it
 QuicSessionPrototypeGracefulClose/0: no set of operands selects it
 QuicSessionPrototypeLocalTransportParams/0: no set of operands selects it
 QuicSessionPrototypeOpenStream/0: no set of operands selects it

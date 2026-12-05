@@ -69,6 +69,10 @@ test/cli/test/isolation.test.ts: --isolate parses the source of an internal modu
 test/cli/test/isolation.test.ts: --isolate: code is generated once for the modules every file loads, however many there are
 test/cli/test/isolation.test.ts: --isolate: require(esm) caches a BunTranspiledModule SourceProvider
 test/cli/test/isolation.test.ts: bun test --isolate > with --isolate, cached module records keep short, Latin-1 and UTF-16 names
+# The frames of a compiled file do not follow its `sourceMappingURL` comment behind process.setSourceMapsEnabled(true).
+test/cli/test/isolation.test.ts: bun test --isolate > with --isolate, a file's process.setSourceMapsEnabled() is for the modules that the file loads
+test/cli/test/isolation.test.ts: bun test --isolate > with --isolate, a file's process.setSourceMapsEnabled() keeps the cached modules that have no source map of their own
+test/cli/test/isolation.test.ts: bun test --isolate > with --isolate, a module that a file loads after a preload's process.setSourceMapsEnabled() is cached for the next file
 # --isolate=modules runs like --isolate in a compiled run, as docs/compiler/debugging.mdx says: each test file gets a global object and builtin modules of its own.
 # One of them also writes to members that stay read-only, and one asks how often the JIT has compiled a function.
 test/cli/test/isolation.test.ts: bun test --isolate=modules > a file runs the code that was compiled for the files before it

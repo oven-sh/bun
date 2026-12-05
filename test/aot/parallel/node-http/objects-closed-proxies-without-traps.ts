@@ -585,43 +585,43 @@ traps while closing: 0 of them for a key that is not listed: 0
 itself closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 as that closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in error | the socket's close did not come
+-- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in onHandleClose | the socket's close did not come
 == a server's socket, after the answer: freeze a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
 itself closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 as that closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in error | the socket's close did not come
+-- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in onHandleClose | the socket's close did not come
 == a server's socket, after the answer: freeze a Proxy, then used as that
 traps while closing: 0 of them for a key that is not listed: 0
 itself closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 as that closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in error | the socket's close did not come
+-- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in onHandleClose | the socket's close did not come
 == a server's socket, after the answer: freeze a Proxy of a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
 itself closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 as that closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in error | the socket's close did not come
+-- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in onHandleClose | the socket's close did not come
 == a server's socket, after the answer: freeze a Proxy with every trap, then used itself
 traps while closing: 130 of them for a key that is not listed: 0
 itself closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 as that closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in error | the socket's close did not come
+-- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in onHandleClose | the socket's close did not come
 == a server's socket, after the answer: freeze a Proxy with every trap, then used as that
 traps while closing: 130 of them for a key that is not listed: 0
 itself closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 as that closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in error | the socket's close did not come
+-- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in onHandleClose | the socket's close did not come
 == a server's socket, after the answer: freeze a Proxy with every trap of a Proxy with every trap, then used itself
 traps while closing: 583 of them for a key that is not listed: 0
 itself closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 as that closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in error | the socket's close did not come
+-- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in onHandleClose | the socket's close did not come
 == a server's socket, after the answer: freeze a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
@@ -641,61 +641,61 @@ traps while closing: 64 of them for a key that is not listed: 0
 itself closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 as that closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in error | the socket's close did not come
+-- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in onHandleClose | the socket's close did not come
 == a server's socket, after the answer: freeze a Proxy that traps deleteProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
 itself closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 as that closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in error | the socket's close did not come
+-- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in onHandleClose | the socket's close did not come
 == a server's socket, after the answer: freeze a Proxy that traps get, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
 itself closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 as that closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in error | the socket's close did not come
+-- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in onHandleClose | the socket's close did not come
 == a server's socket, after the answer: freeze a Proxy that traps getOwnPropertyDescriptor, then used itself
 traps while closing: 64 of them for a key that is not listed: 0
 itself closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 as that closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in error | the socket's close did not come
+-- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in onHandleClose | the socket's close did not come
 == a server's socket, after the answer: freeze a Proxy that traps getPrototypeOf, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
 itself closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 as that closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in error | the socket's close did not come
+-- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in onHandleClose | the socket's close did not come
 == a server's socket, after the answer: freeze a Proxy that traps has, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
 itself closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 as that closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in error | the socket's close did not come
+-- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in onHandleClose | the socket's close did not come
 == a server's socket, after the answer: freeze a Proxy that traps isExtensible, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
 itself closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 as that closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in error | the socket's close did not come
+-- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in onHandleClose | the socket's close did not come
 == a server's socket, after the answer: freeze a Proxy that traps ownKeys, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
 itself closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 as that closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in error | the socket's close did not come
+-- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in onHandleClose | the socket's close did not come
 == a server's socket, after the answer: freeze a Proxy that traps preventExtensions, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
 itself closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 as that closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in error | the socket's close did not come
+-- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in onHandleClose | the socket's close did not come
 == a server's socket, after the answer: freeze a Proxy that traps set, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
 itself closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 as that closed sealed frozen 64 keys, 64 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in error | the socket's close did not come
+-- nobody caught TypeError in <anonymous> | nobody caught TypeError in onResponseFinishHandleSocket | response close  | request end  | request close  | answered 200 1 answer | socket error TypeError in _destroy | nobody caught TypeError in onConnectionClosed | nobody caught TypeError in onHandleClose | the socket's close did not come
 == a server's socket, after the answer: seal itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
 itself closed sealed 64 keys, 64 found, 61 writable, 0 configurable
@@ -930,1894 +930,1894 @@ defined anew true added false removed true absent removed true absent found fals
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: nothing itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 28 keys, 28 found, 28 writable, 28 configurable
-as that open 28 keys, 28 found, 28 writable, 28 configurable
+itself open 29 keys, 29 found, 29 writable, 29 configurable
+as that open 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added true removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: freeze itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, before the answer: freeze a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, before the answer: freeze a Proxy, then used as that
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, before the answer: freeze a Proxy of a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, before the answer: freeze a Proxy with every trap, then used itself
-traps while closing: 58 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+traps while closing: 60 of them for a key that is not listed: 0
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, before the answer: freeze a Proxy with every trap, then used as that
-traps while closing: 58 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+traps while closing: 60 of them for a key that is not listed: 0
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, before the answer: freeze a Proxy with every trap of a Proxy with every trap, then used itself
-traps while closing: 259 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+traps while closing: 268 of them for a key that is not listed: 0
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, before the answer: freeze a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 28 keys, 28 found, 28 writable, 28 configurable
+itself open 29 keys, 29 found, 29 writable, 29 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: freeze a Proxy of a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 28 keys, 28 found, 28 writable, 28 configurable
+itself open 29 keys, 29 found, 29 writable, 29 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: freeze a Proxy that traps defineProperty, then used itself
-traps while closing: 28 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+traps while closing: 29 of them for a key that is not listed: 0
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, before the answer: freeze a Proxy that traps deleteProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, before the answer: freeze a Proxy that traps get, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, before the answer: freeze a Proxy that traps getOwnPropertyDescriptor, then used itself
-traps while closing: 28 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+traps while closing: 29 of them for a key that is not listed: 0
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, before the answer: freeze a Proxy that traps getPrototypeOf, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, before the answer: freeze a Proxy that traps has, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, before the answer: freeze a Proxy that traps isExtensible, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, before the answer: freeze a Proxy that traps ownKeys, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, before the answer: freeze a Proxy that traps preventExtensions, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, before the answer: freeze a Proxy that traps set, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, before the answer: seal itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: seal a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: seal a Proxy, then used as that
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: seal a Proxy of a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: seal a Proxy with every trap, then used itself
-traps while closing: 30 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+traps while closing: 31 of them for a key that is not listed: 0
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: seal a Proxy with every trap, then used as that
-traps while closing: 30 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+traps while closing: 31 of them for a key that is not listed: 0
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: seal a Proxy with every trap of a Proxy with every trap, then used itself
-traps while closing: 147 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+traps while closing: 152 of them for a key that is not listed: 0
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: seal a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 28 keys, 28 found, 28 writable, 28 configurable
+itself open 29 keys, 29 found, 29 writable, 29 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: seal a Proxy of a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 28 keys, 28 found, 28 writable, 28 configurable
+itself open 29 keys, 29 found, 29 writable, 29 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: seal a Proxy that traps defineProperty, then used itself
-traps while closing: 28 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+traps while closing: 29 of them for a key that is not listed: 0
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: seal a Proxy that traps deleteProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: seal a Proxy that traps get, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: seal a Proxy that traps getOwnPropertyDescriptor, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: seal a Proxy that traps getPrototypeOf, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: seal a Proxy that traps has, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: seal a Proxy that traps isExtensible, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: seal a Proxy that traps ownKeys, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: seal a Proxy that traps preventExtensions, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: seal a Proxy that traps set, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: preventExtensions itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: preventExtensions a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: preventExtensions a Proxy, then used as that
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: preventExtensions a Proxy of a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: preventExtensions a Proxy with every trap, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: preventExtensions a Proxy with every trap, then used as that
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: preventExtensions a Proxy with every trap of a Proxy with every trap, then used itself
 traps while closing: 3 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: preventExtensions a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 28 keys, 28 found, 28 writable, 28 configurable
+itself open 29 keys, 29 found, 29 writable, 29 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: preventExtensions a Proxy of a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 28 keys, 28 found, 28 writable, 28 configurable
+itself open 29 keys, 29 found, 29 writable, 29 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: preventExtensions a Proxy that traps defineProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: preventExtensions a Proxy that traps deleteProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: preventExtensions a Proxy that traps get, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: preventExtensions a Proxy that traps getOwnPropertyDescriptor, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: preventExtensions a Proxy that traps getPrototypeOf, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: preventExtensions a Proxy that traps has, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: preventExtensions a Proxy that traps isExtensible, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: preventExtensions a Proxy that traps ownKeys, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: preventExtensions a Proxy that traps preventExtensions, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, before the answer: preventExtensions a Proxy that traps set, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: nothing itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 28 keys, 28 found, 28 writable, 28 configurable
-as that open 28 keys, 28 found, 28 writable, 28 configurable
+itself open 29 keys, 29 found, 29 writable, 29 configurable
+as that open 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added true removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: freeze itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, after the answer: freeze a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, after the answer: freeze a Proxy, then used as that
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, after the answer: freeze a Proxy of a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, after the answer: freeze a Proxy with every trap, then used itself
-traps while closing: 58 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+traps while closing: 60 of them for a key that is not listed: 0
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, after the answer: freeze a Proxy with every trap, then used as that
-traps while closing: 58 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+traps while closing: 60 of them for a key that is not listed: 0
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, after the answer: freeze a Proxy with every trap of a Proxy with every trap, then used itself
-traps while closing: 259 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+traps while closing: 268 of them for a key that is not listed: 0
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, after the answer: freeze a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 28 keys, 28 found, 28 writable, 28 configurable
+itself open 29 keys, 29 found, 29 writable, 29 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: freeze a Proxy of a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 28 keys, 28 found, 28 writable, 28 configurable
+itself open 29 keys, 29 found, 29 writable, 29 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: freeze a Proxy that traps defineProperty, then used itself
-traps while closing: 28 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+traps while closing: 29 of them for a key that is not listed: 0
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, after the answer: freeze a Proxy that traps deleteProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, after the answer: freeze a Proxy that traps get, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, after the answer: freeze a Proxy that traps getOwnPropertyDescriptor, then used itself
-traps while closing: 28 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+traps while closing: 29 of them for a key that is not listed: 0
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, after the answer: freeze a Proxy that traps getPrototypeOf, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, after the answer: freeze a Proxy that traps has, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, after the answer: freeze a Proxy that traps isExtensible, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, after the answer: freeze a Proxy that traps ownKeys, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, after the answer: freeze a Proxy that traps preventExtensions, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, after the answer: freeze a Proxy that traps set, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
-as that closed sealed frozen 28 keys, 28 found, 0 writable, 0 configurable
+itself closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
+as that closed sealed frozen 29 keys, 29 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
--- nobody caught TypeError in _dump | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
+-- nobody caught TypeError in detachAbortSignal | request error TypeError in _destroy | request close  | response close  | nobody caught TypeError in emitEOFIncomingMessage | answered 200 1 answer | socket close
 == a server's request, after the answer: seal itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: seal a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: seal a Proxy, then used as that
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: seal a Proxy of a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: seal a Proxy with every trap, then used itself
-traps while closing: 30 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+traps while closing: 31 of them for a key that is not listed: 0
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: seal a Proxy with every trap, then used as that
-traps while closing: 30 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+traps while closing: 31 of them for a key that is not listed: 0
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: seal a Proxy with every trap of a Proxy with every trap, then used itself
-traps while closing: 147 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+traps while closing: 152 of them for a key that is not listed: 0
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: seal a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 28 keys, 28 found, 28 writable, 28 configurable
+itself open 29 keys, 29 found, 29 writable, 29 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: seal a Proxy of a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 28 keys, 28 found, 28 writable, 28 configurable
+itself open 29 keys, 29 found, 29 writable, 29 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: seal a Proxy that traps defineProperty, then used itself
-traps while closing: 28 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+traps while closing: 29 of them for a key that is not listed: 0
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: seal a Proxy that traps deleteProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: seal a Proxy that traps get, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: seal a Proxy that traps getOwnPropertyDescriptor, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: seal a Proxy that traps getPrototypeOf, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: seal a Proxy that traps has, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: seal a Proxy that traps isExtensible, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: seal a Proxy that traps ownKeys, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: seal a Proxy that traps preventExtensions, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: seal a Proxy that traps set, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 28 keys, 28 found, 28 writable, 0 configurable
-as that closed sealed 28 keys, 28 found, 28 writable, 0 configurable
+itself closed sealed 29 keys, 29 found, 29 writable, 0 configurable
+as that closed sealed 29 keys, 29 found, 29 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: preventExtensions itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: preventExtensions a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: preventExtensions a Proxy, then used as that
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: preventExtensions a Proxy of a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: preventExtensions a Proxy with every trap, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: preventExtensions a Proxy with every trap, then used as that
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: preventExtensions a Proxy with every trap of a Proxy with every trap, then used itself
 traps while closing: 3 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: preventExtensions a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 28 keys, 28 found, 28 writable, 28 configurable
+itself open 29 keys, 29 found, 29 writable, 29 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: preventExtensions a Proxy of a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 28 keys, 28 found, 28 writable, 28 configurable
+itself open 29 keys, 29 found, 29 writable, 29 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: preventExtensions a Proxy that traps defineProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: preventExtensions a Proxy that traps deleteProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: preventExtensions a Proxy that traps get, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: preventExtensions a Proxy that traps getOwnPropertyDescriptor, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: preventExtensions a Proxy that traps getPrototypeOf, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: preventExtensions a Proxy that traps has, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: preventExtensions a Proxy that traps isExtensible, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: preventExtensions a Proxy that traps ownKeys, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: preventExtensions a Proxy that traps preventExtensions, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's request, after the answer: preventExtensions a Proxy that traps set, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 28 keys, 28 found, 28 writable, 28 configurable
-as that closed 28 keys, 28 found, 28 writable, 28 configurable
+itself closed 29 keys, 29 found, 29 writable, 29 configurable
+as that closed 29 keys, 29 found, 29 writable, 29 configurable
 defined anew true added false removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: nothing itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 49 keys, 49 found, 49 writable, 49 configurable
-as that open 49 keys, 49 found, 49 writable, 49 configurable
+itself open 52 keys, 52 found, 52 writable, 52 configurable
+as that open 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added true removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: seal itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: seal a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: seal a Proxy, then used as that
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: seal a Proxy of a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: seal a Proxy with every trap, then used itself
-traps while closing: 51 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+traps while closing: 54 of them for a key that is not listed: 0
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: seal a Proxy with every trap, then used as that
-traps while closing: 51 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+traps while closing: 54 of them for a key that is not listed: 0
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: seal a Proxy with every trap of a Proxy with every trap, then used itself
-traps while closing: 252 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+traps while closing: 267 of them for a key that is not listed: 0
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: seal a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 49 keys, 49 found, 49 writable, 49 configurable
+itself open 52 keys, 52 found, 52 writable, 52 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: seal a Proxy of a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 49 keys, 49 found, 49 writable, 49 configurable
+itself open 52 keys, 52 found, 52 writable, 52 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: seal a Proxy that traps defineProperty, then used itself
-traps while closing: 49 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+traps while closing: 52 of them for a key that is not listed: 0
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: seal a Proxy that traps deleteProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: seal a Proxy that traps get, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: seal a Proxy that traps getOwnPropertyDescriptor, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: seal a Proxy that traps getPrototypeOf, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: seal a Proxy that traps has, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: seal a Proxy that traps isExtensible, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: seal a Proxy that traps ownKeys, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: seal a Proxy that traps preventExtensions, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: seal a Proxy that traps set, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: preventExtensions itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: preventExtensions a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: preventExtensions a Proxy, then used as that
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: preventExtensions a Proxy of a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: preventExtensions a Proxy with every trap, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: preventExtensions a Proxy with every trap, then used as that
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: preventExtensions a Proxy with every trap of a Proxy with every trap, then used itself
 traps while closing: 3 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: preventExtensions a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 49 keys, 49 found, 49 writable, 49 configurable
+itself open 52 keys, 52 found, 52 writable, 52 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: preventExtensions a Proxy of a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 49 keys, 49 found, 49 writable, 49 configurable
+itself open 52 keys, 52 found, 52 writable, 52 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: preventExtensions a Proxy that traps defineProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: preventExtensions a Proxy that traps deleteProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: preventExtensions a Proxy that traps get, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: preventExtensions a Proxy that traps getOwnPropertyDescriptor, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: preventExtensions a Proxy that traps getPrototypeOf, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: preventExtensions a Proxy that traps has, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: preventExtensions a Proxy that traps isExtensible, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: preventExtensions a Proxy that traps ownKeys, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: preventExtensions a Proxy that traps preventExtensions, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, before the answer: preventExtensions a Proxy that traps set, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: nothing itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 49 keys, 49 found, 49 writable, 49 configurable
-as that open 49 keys, 49 found, 49 writable, 49 configurable
+itself open 52 keys, 52 found, 52 writable, 52 configurable
+as that open 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added true removed true absent removed true absent found false
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: freeze itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
-as that closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
+itself closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
+as that closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | nobody caught TypeError in set | nobody caught TypeError in emitCloseNT | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: freeze a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
-as that closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
+itself closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
+as that closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | nobody caught TypeError in set | nobody caught TypeError in emitCloseNT | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: freeze a Proxy, then used as that
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
-as that closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
+itself closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
+as that closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | nobody caught TypeError in set | nobody caught TypeError in emitCloseNT | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: freeze a Proxy of a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
-as that closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
+itself closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
+as that closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | nobody caught TypeError in set | nobody caught TypeError in emitCloseNT | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: freeze a Proxy with every trap, then used itself
-traps while closing: 100 of them for a key that is not listed: 0
-itself closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
-as that closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
+traps while closing: 106 of them for a key that is not listed: 0
+itself closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
+as that closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | nobody caught TypeError in set | nobody caught TypeError in emitCloseNT | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: freeze a Proxy with every trap, then used as that
-traps while closing: 100 of them for a key that is not listed: 0
-itself closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
-as that closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
+traps while closing: 106 of them for a key that is not listed: 0
+itself closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
+as that closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | nobody caught TypeError in set | nobody caught TypeError in emitCloseNT | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: freeze a Proxy with every trap of a Proxy with every trap, then used itself
-traps while closing: 448 of them for a key that is not listed: 0
-itself closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
-as that closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
+traps while closing: 475 of them for a key that is not listed: 0
+itself closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
+as that closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | nobody caught TypeError in set | nobody caught TypeError in emitCloseNT | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: freeze a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 49 keys, 49 found, 49 writable, 49 configurable
+itself open 52 keys, 52 found, 52 writable, 52 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: freeze a Proxy of a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 49 keys, 49 found, 49 writable, 49 configurable
+itself open 52 keys, 52 found, 52 writable, 52 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: freeze a Proxy that traps defineProperty, then used itself
-traps while closing: 49 of them for a key that is not listed: 0
-itself closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
-as that closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
+traps while closing: 52 of them for a key that is not listed: 0
+itself closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
+as that closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | nobody caught TypeError in set | nobody caught TypeError in emitCloseNT | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: freeze a Proxy that traps deleteProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
-as that closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
+itself closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
+as that closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | nobody caught TypeError in set | nobody caught TypeError in emitCloseNT | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: freeze a Proxy that traps get, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
-as that closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
+itself closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
+as that closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | nobody caught TypeError in set | nobody caught TypeError in emitCloseNT | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: freeze a Proxy that traps getOwnPropertyDescriptor, then used itself
-traps while closing: 49 of them for a key that is not listed: 0
-itself closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
-as that closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
+traps while closing: 52 of them for a key that is not listed: 0
+itself closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
+as that closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | nobody caught TypeError in set | nobody caught TypeError in emitCloseNT | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: freeze a Proxy that traps getPrototypeOf, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
-as that closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
+itself closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
+as that closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | nobody caught TypeError in set | nobody caught TypeError in emitCloseNT | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: freeze a Proxy that traps has, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
-as that closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
+itself closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
+as that closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | nobody caught TypeError in set | nobody caught TypeError in emitCloseNT | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: freeze a Proxy that traps isExtensible, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
-as that closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
+itself closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
+as that closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | nobody caught TypeError in set | nobody caught TypeError in emitCloseNT | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: freeze a Proxy that traps ownKeys, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
-as that closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
+itself closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
+as that closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | nobody caught TypeError in set | nobody caught TypeError in emitCloseNT | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: freeze a Proxy that traps preventExtensions, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
-as that closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
+itself closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
+as that closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | nobody caught TypeError in set | nobody caught TypeError in emitCloseNT | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: freeze a Proxy that traps set, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
-as that closed sealed frozen 49 keys, 49 found, 0 writable, 0 configurable
+itself closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
+as that closed sealed frozen 52 keys, 52 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | nobody caught TypeError in set | nobody caught TypeError in emitCloseNT | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: seal itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: seal a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: seal a Proxy, then used as that
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: seal a Proxy of a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: seal a Proxy with every trap, then used itself
-traps while closing: 51 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+traps while closing: 54 of them for a key that is not listed: 0
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: seal a Proxy with every trap, then used as that
-traps while closing: 51 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+traps while closing: 54 of them for a key that is not listed: 0
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: seal a Proxy with every trap of a Proxy with every trap, then used itself
-traps while closing: 252 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+traps while closing: 267 of them for a key that is not listed: 0
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: seal a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 49 keys, 49 found, 49 writable, 49 configurable
+itself open 52 keys, 52 found, 52 writable, 52 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: seal a Proxy of a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 49 keys, 49 found, 49 writable, 49 configurable
+itself open 52 keys, 52 found, 52 writable, 52 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: seal a Proxy that traps defineProperty, then used itself
-traps while closing: 49 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+traps while closing: 52 of them for a key that is not listed: 0
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: seal a Proxy that traps deleteProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: seal a Proxy that traps get, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: seal a Proxy that traps getOwnPropertyDescriptor, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: seal a Proxy that traps getPrototypeOf, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: seal a Proxy that traps has, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: seal a Proxy that traps isExtensible, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: seal a Proxy that traps ownKeys, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: seal a Proxy that traps preventExtensions, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: seal a Proxy that traps set, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 49 keys, 49 found, 49 writable, 0 configurable
-as that closed sealed 49 keys, 49 found, 49 writable, 0 configurable
+itself closed sealed 52 keys, 52 found, 52 writable, 0 configurable
+as that closed sealed 52 keys, 52 found, 52 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: preventExtensions itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: preventExtensions a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: preventExtensions a Proxy, then used as that
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: preventExtensions a Proxy of a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: preventExtensions a Proxy with every trap, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: preventExtensions a Proxy with every trap, then used as that
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: preventExtensions a Proxy with every trap of a Proxy with every trap, then used itself
 traps while closing: 3 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: preventExtensions a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 49 keys, 49 found, 49 writable, 49 configurable
+itself open 52 keys, 52 found, 52 writable, 52 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: preventExtensions a Proxy of a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 49 keys, 49 found, 49 writable, 49 configurable
+itself open 52 keys, 52 found, 52 writable, 52 configurable
 asking threw TypeError
 changing threw TypeError
 -- response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: preventExtensions a Proxy that traps defineProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: preventExtensions a Proxy that traps deleteProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: preventExtensions a Proxy that traps get, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: preventExtensions a Proxy that traps getOwnPropertyDescriptor, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: preventExtensions a Proxy that traps getPrototypeOf, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: preventExtensions a Proxy that traps has, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: preventExtensions a Proxy that traps isExtensible, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: preventExtensions a Proxy that traps ownKeys, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: preventExtensions a Proxy that traps preventExtensions, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a server's response, after the answer: preventExtensions a Proxy that traps set, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 49 keys, 49 found, 49 writable, 49 configurable
-as that closed 49 keys, 49 found, 49 writable, 49 configurable
+itself closed 52 keys, 52 found, 52 writable, 52 configurable
+as that closed 52 keys, 52 found, 52 writable, 52 configurable
 defined anew true added false removed true absent removed true absent found false
 -- nobody caught TypeError in onNodeHTTPRequest | nobody caught TypeError in markResponseEndedNT | response finish  | response close  | request end  | request close  | answered 200 1 answer | socket close
 == a client's request: nothing itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 60 keys, 60 found, 60 writable, 60 configurable
-as that open 60 keys, 60 found, 60 writable, 60 configurable
+itself open 65 keys, 65 found, 65 writable, 65 configurable
+as that open 65 keys, 65 found, 65 writable, 65 configurable
 defined anew true added true removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: seal itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 60 keys, 60 found, 60 writable, 0 configurable
-as that closed sealed 60 keys, 60 found, 60 writable, 0 configurable
+itself closed sealed 65 keys, 65 found, 65 writable, 0 configurable
+as that closed sealed 65 keys, 65 found, 65 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: seal a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 60 keys, 60 found, 60 writable, 0 configurable
-as that closed sealed 60 keys, 60 found, 60 writable, 0 configurable
+itself closed sealed 65 keys, 65 found, 65 writable, 0 configurable
+as that closed sealed 65 keys, 65 found, 65 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: seal a Proxy, then used as that
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 60 keys, 60 found, 60 writable, 0 configurable
-as that closed sealed 60 keys, 60 found, 60 writable, 0 configurable
+itself closed sealed 65 keys, 65 found, 65 writable, 0 configurable
+as that closed sealed 65 keys, 65 found, 65 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: seal a Proxy of a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 60 keys, 60 found, 60 writable, 0 configurable
-as that closed sealed 60 keys, 60 found, 60 writable, 0 configurable
+itself closed sealed 65 keys, 65 found, 65 writable, 0 configurable
+as that closed sealed 65 keys, 65 found, 65 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: seal a Proxy with every trap, then used itself
-traps while closing: 62 of them for a key that is not listed: 0
-itself closed sealed 60 keys, 60 found, 60 writable, 0 configurable
-as that closed sealed 60 keys, 60 found, 60 writable, 0 configurable
+traps while closing: 67 of them for a key that is not listed: 0
+itself closed sealed 65 keys, 65 found, 65 writable, 0 configurable
+as that closed sealed 65 keys, 65 found, 65 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: seal a Proxy with every trap, then used as that
-traps while closing: 62 of them for a key that is not listed: 0
-itself closed sealed 60 keys, 60 found, 60 writable, 0 configurable
-as that closed sealed 60 keys, 60 found, 60 writable, 0 configurable
+traps while closing: 67 of them for a key that is not listed: 0
+itself closed sealed 65 keys, 65 found, 65 writable, 0 configurable
+as that closed sealed 65 keys, 65 found, 65 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: seal a Proxy with every trap of a Proxy with every trap, then used itself
-traps while closing: 307 of them for a key that is not listed: 0
-itself closed sealed 60 keys, 60 found, 60 writable, 0 configurable
-as that closed sealed 60 keys, 60 found, 60 writable, 0 configurable
+traps while closing: 332 of them for a key that is not listed: 0
+itself closed sealed 65 keys, 65 found, 65 writable, 0 configurable
+as that closed sealed 65 keys, 65 found, 65 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: seal a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 60 keys, 60 found, 60 writable, 60 configurable
+itself open 65 keys, 65 found, 65 writable, 65 configurable
 asking threw TypeError
 changing threw TypeError
 -- request finish  | response end  | response close | request close 
 == a client's request: seal a Proxy of a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 60 keys, 60 found, 60 writable, 60 configurable
+itself open 65 keys, 65 found, 65 writable, 65 configurable
 asking threw TypeError
 changing threw TypeError
 -- request finish  | response end  | response close | request close 
 == a client's request: seal a Proxy that traps defineProperty, then used itself
-traps while closing: 60 of them for a key that is not listed: 0
-itself closed sealed 60 keys, 60 found, 60 writable, 0 configurable
-as that closed sealed 60 keys, 60 found, 60 writable, 0 configurable
+traps while closing: 65 of them for a key that is not listed: 0
+itself closed sealed 65 keys, 65 found, 65 writable, 0 configurable
+as that closed sealed 65 keys, 65 found, 65 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: seal a Proxy that traps deleteProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 60 keys, 60 found, 60 writable, 0 configurable
-as that closed sealed 60 keys, 60 found, 60 writable, 0 configurable
+itself closed sealed 65 keys, 65 found, 65 writable, 0 configurable
+as that closed sealed 65 keys, 65 found, 65 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: seal a Proxy that traps get, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 60 keys, 60 found, 60 writable, 0 configurable
-as that closed sealed 60 keys, 60 found, 60 writable, 0 configurable
+itself closed sealed 65 keys, 65 found, 65 writable, 0 configurable
+as that closed sealed 65 keys, 65 found, 65 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: seal a Proxy that traps getOwnPropertyDescriptor, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 60 keys, 60 found, 60 writable, 0 configurable
-as that closed sealed 60 keys, 60 found, 60 writable, 0 configurable
+itself closed sealed 65 keys, 65 found, 65 writable, 0 configurable
+as that closed sealed 65 keys, 65 found, 65 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: seal a Proxy that traps getPrototypeOf, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 60 keys, 60 found, 60 writable, 0 configurable
-as that closed sealed 60 keys, 60 found, 60 writable, 0 configurable
+itself closed sealed 65 keys, 65 found, 65 writable, 0 configurable
+as that closed sealed 65 keys, 65 found, 65 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: seal a Proxy that traps has, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 60 keys, 60 found, 60 writable, 0 configurable
-as that closed sealed 60 keys, 60 found, 60 writable, 0 configurable
+itself closed sealed 65 keys, 65 found, 65 writable, 0 configurable
+as that closed sealed 65 keys, 65 found, 65 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: seal a Proxy that traps isExtensible, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 60 keys, 60 found, 60 writable, 0 configurable
-as that closed sealed 60 keys, 60 found, 60 writable, 0 configurable
+itself closed sealed 65 keys, 65 found, 65 writable, 0 configurable
+as that closed sealed 65 keys, 65 found, 65 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: seal a Proxy that traps ownKeys, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed 60 keys, 60 found, 60 writable, 0 configurable
-as that closed sealed 60 keys, 60 found, 60 writable, 0 configurable
+itself closed sealed 65 keys, 65 found, 65 writable, 0 configurable
+as that closed sealed 65 keys, 65 found, 65 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: seal a Proxy that traps preventExtensions, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed 60 keys, 60 found, 60 writable, 0 configurable
-as that closed sealed 60 keys, 60 found, 60 writable, 0 configurable
+itself closed sealed 65 keys, 65 found, 65 writable, 0 configurable
+as that closed sealed 65 keys, 65 found, 65 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: seal a Proxy that traps set, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 60 keys, 60 found, 60 writable, 0 configurable
-as that closed sealed 60 keys, 60 found, 60 writable, 0 configurable
+itself closed sealed 65 keys, 65 found, 65 writable, 0 configurable
+as that closed sealed 65 keys, 65 found, 65 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: preventExtensions itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 60 keys, 60 found, 60 writable, 60 configurable
-as that closed 60 keys, 60 found, 60 writable, 60 configurable
+itself closed 65 keys, 65 found, 65 writable, 65 configurable
+as that closed 65 keys, 65 found, 65 writable, 65 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: preventExtensions a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 60 keys, 60 found, 60 writable, 60 configurable
-as that closed 60 keys, 60 found, 60 writable, 60 configurable
+itself closed 65 keys, 65 found, 65 writable, 65 configurable
+as that closed 65 keys, 65 found, 65 writable, 65 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: preventExtensions a Proxy, then used as that
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 60 keys, 60 found, 60 writable, 60 configurable
-as that closed 60 keys, 60 found, 60 writable, 60 configurable
+itself closed 65 keys, 65 found, 65 writable, 65 configurable
+as that closed 65 keys, 65 found, 65 writable, 65 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: preventExtensions a Proxy of a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 60 keys, 60 found, 60 writable, 60 configurable
-as that closed 60 keys, 60 found, 60 writable, 60 configurable
+itself closed 65 keys, 65 found, 65 writable, 65 configurable
+as that closed 65 keys, 65 found, 65 writable, 65 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: preventExtensions a Proxy with every trap, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed 60 keys, 60 found, 60 writable, 60 configurable
-as that closed 60 keys, 60 found, 60 writable, 60 configurable
+itself closed 65 keys, 65 found, 65 writable, 65 configurable
+as that closed 65 keys, 65 found, 65 writable, 65 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: preventExtensions a Proxy with every trap, then used as that
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed 60 keys, 60 found, 60 writable, 60 configurable
-as that closed 60 keys, 60 found, 60 writable, 60 configurable
+itself closed 65 keys, 65 found, 65 writable, 65 configurable
+as that closed 65 keys, 65 found, 65 writable, 65 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: preventExtensions a Proxy with every trap of a Proxy with every trap, then used itself
 traps while closing: 3 of them for a key that is not listed: 0
-itself closed 60 keys, 60 found, 60 writable, 60 configurable
-as that closed 60 keys, 60 found, 60 writable, 60 configurable
+itself closed 65 keys, 65 found, 65 writable, 65 configurable
+as that closed 65 keys, 65 found, 65 writable, 65 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: preventExtensions a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 60 keys, 60 found, 60 writable, 60 configurable
+itself open 65 keys, 65 found, 65 writable, 65 configurable
 asking threw TypeError
 changing threw TypeError
 -- request finish  | response end  | response close | request close 
 == a client's request: preventExtensions a Proxy of a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 60 keys, 60 found, 60 writable, 60 configurable
+itself open 65 keys, 65 found, 65 writable, 65 configurable
 asking threw TypeError
 changing threw TypeError
 -- request finish  | response end  | response close | request close 
 == a client's request: preventExtensions a Proxy that traps defineProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 60 keys, 60 found, 60 writable, 60 configurable
-as that closed 60 keys, 60 found, 60 writable, 60 configurable
+itself closed 65 keys, 65 found, 65 writable, 65 configurable
+as that closed 65 keys, 65 found, 65 writable, 65 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: preventExtensions a Proxy that traps deleteProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 60 keys, 60 found, 60 writable, 60 configurable
-as that closed 60 keys, 60 found, 60 writable, 60 configurable
+itself closed 65 keys, 65 found, 65 writable, 65 configurable
+as that closed 65 keys, 65 found, 65 writable, 65 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: preventExtensions a Proxy that traps get, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 60 keys, 60 found, 60 writable, 60 configurable
-as that closed 60 keys, 60 found, 60 writable, 60 configurable
+itself closed 65 keys, 65 found, 65 writable, 65 configurable
+as that closed 65 keys, 65 found, 65 writable, 65 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: preventExtensions a Proxy that traps getOwnPropertyDescriptor, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 60 keys, 60 found, 60 writable, 60 configurable
-as that closed 60 keys, 60 found, 60 writable, 60 configurable
+itself closed 65 keys, 65 found, 65 writable, 65 configurable
+as that closed 65 keys, 65 found, 65 writable, 65 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: preventExtensions a Proxy that traps getPrototypeOf, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 60 keys, 60 found, 60 writable, 60 configurable
-as that closed 60 keys, 60 found, 60 writable, 60 configurable
+itself closed 65 keys, 65 found, 65 writable, 65 configurable
+as that closed 65 keys, 65 found, 65 writable, 65 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: preventExtensions a Proxy that traps has, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 60 keys, 60 found, 60 writable, 60 configurable
-as that closed 60 keys, 60 found, 60 writable, 60 configurable
+itself closed 65 keys, 65 found, 65 writable, 65 configurable
+as that closed 65 keys, 65 found, 65 writable, 65 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: preventExtensions a Proxy that traps isExtensible, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 60 keys, 60 found, 60 writable, 60 configurable
-as that closed 60 keys, 60 found, 60 writable, 60 configurable
+itself closed 65 keys, 65 found, 65 writable, 65 configurable
+as that closed 65 keys, 65 found, 65 writable, 65 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: preventExtensions a Proxy that traps ownKeys, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 60 keys, 60 found, 60 writable, 60 configurable
-as that closed 60 keys, 60 found, 60 writable, 60 configurable
+itself closed 65 keys, 65 found, 65 writable, 65 configurable
+as that closed 65 keys, 65 found, 65 writable, 65 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: preventExtensions a Proxy that traps preventExtensions, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed 60 keys, 60 found, 60 writable, 60 configurable
-as that closed 60 keys, 60 found, 60 writable, 60 configurable
+itself closed 65 keys, 65 found, 65 writable, 65 configurable
+as that closed 65 keys, 65 found, 65 writable, 65 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's request: preventExtensions a Proxy that traps set, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 60 keys, 60 found, 60 writable, 60 configurable
-as that closed 60 keys, 60 found, 60 writable, 60 configurable
+itself closed 65 keys, 65 found, 65 writable, 65 configurable
+as that closed 65 keys, 65 found, 65 writable, 65 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: nothing itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 34 keys, 34 found, 34 writable, 34 configurable
-as that open 34 keys, 34 found, 34 writable, 34 configurable
+itself open 35 keys, 35 found, 35 writable, 35 configurable
+as that open 35 keys, 35 found, 35 writable, 35 configurable
 defined anew true added true removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: freeze itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
-as that closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
+itself closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
+as that closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | nobody caught TypeError in parserOnMessageComplete | response error TypeError in _destroy | response close | request close 
 == a client's response: freeze a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
-as that closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
+itself closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
+as that closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | nobody caught TypeError in parserOnMessageComplete | response error TypeError in _destroy | response close | request close 
 == a client's response: freeze a Proxy, then used as that
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
-as that closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
+itself closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
+as that closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | nobody caught TypeError in parserOnMessageComplete | response error TypeError in _destroy | response close | request close 
 == a client's response: freeze a Proxy of a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
-as that closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
+itself closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
+as that closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | nobody caught TypeError in parserOnMessageComplete | response error TypeError in _destroy | response close | request close 
 == a client's response: freeze a Proxy with every trap, then used itself
-traps while closing: 70 of them for a key that is not listed: 0
-itself closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
-as that closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
+traps while closing: 72 of them for a key that is not listed: 0
+itself closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
+as that closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | nobody caught TypeError in parserOnMessageComplete | response error TypeError in _destroy | response close | request close 
 == a client's response: freeze a Proxy with every trap, then used as that
-traps while closing: 70 of them for a key that is not listed: 0
-itself closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
-as that closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
+traps while closing: 72 of them for a key that is not listed: 0
+itself closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
+as that closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | nobody caught TypeError in parserOnMessageComplete | response error TypeError in _destroy | response close | request close 
 == a client's response: freeze a Proxy with every trap of a Proxy with every trap, then used itself
-traps while closing: 313 of them for a key that is not listed: 0
-itself closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
-as that closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
+traps while closing: 322 of them for a key that is not listed: 0
+itself closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
+as that closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | nobody caught TypeError in parserOnMessageComplete | response error TypeError in _destroy | response close | request close 
 == a client's response: freeze a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 34 keys, 34 found, 34 writable, 34 configurable
+itself open 35 keys, 35 found, 35 writable, 35 configurable
 asking threw TypeError
 changing threw TypeError
 -- request finish  | response end  | response close | request close 
 == a client's response: freeze a Proxy of a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 34 keys, 34 found, 34 writable, 34 configurable
+itself open 35 keys, 35 found, 35 writable, 35 configurable
 asking threw TypeError
 changing threw TypeError
 -- request finish  | response end  | response close | request close 
 == a client's response: freeze a Proxy that traps defineProperty, then used itself
-traps while closing: 34 of them for a key that is not listed: 0
-itself closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
-as that closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
+traps while closing: 35 of them for a key that is not listed: 0
+itself closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
+as that closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | nobody caught TypeError in parserOnMessageComplete | response error TypeError in _destroy | response close | request close 
 == a client's response: freeze a Proxy that traps deleteProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
-as that closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
+itself closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
+as that closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | nobody caught TypeError in parserOnMessageComplete | response error TypeError in _destroy | response close | request close 
 == a client's response: freeze a Proxy that traps get, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
-as that closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
+itself closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
+as that closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | nobody caught TypeError in parserOnMessageComplete | response error TypeError in _destroy | response close | request close 
 == a client's response: freeze a Proxy that traps getOwnPropertyDescriptor, then used itself
-traps while closing: 34 of them for a key that is not listed: 0
-itself closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
-as that closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
+traps while closing: 35 of them for a key that is not listed: 0
+itself closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
+as that closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | nobody caught TypeError in parserOnMessageComplete | response error TypeError in _destroy | response close | request close 
 == a client's response: freeze a Proxy that traps getPrototypeOf, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
-as that closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
+itself closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
+as that closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | nobody caught TypeError in parserOnMessageComplete | response error TypeError in _destroy | response close | request close 
 == a client's response: freeze a Proxy that traps has, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
-as that closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
+itself closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
+as that closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | nobody caught TypeError in parserOnMessageComplete | response error TypeError in _destroy | response close | request close 
 == a client's response: freeze a Proxy that traps isExtensible, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
-as that closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
+itself closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
+as that closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | nobody caught TypeError in parserOnMessageComplete | response error TypeError in _destroy | response close | request close 
 == a client's response: freeze a Proxy that traps ownKeys, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
-as that closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
+itself closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
+as that closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | nobody caught TypeError in parserOnMessageComplete | response error TypeError in _destroy | response close | request close 
 == a client's response: freeze a Proxy that traps preventExtensions, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
-as that closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
+itself closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
+as that closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | nobody caught TypeError in parserOnMessageComplete | response error TypeError in _destroy | response close | request close 
 == a client's response: freeze a Proxy that traps set, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
-as that closed sealed frozen 34 keys, 34 found, 0 writable, 0 configurable
+itself closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
+as that closed sealed frozen 35 keys, 35 found, 0 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | nobody caught TypeError in parserOnMessageComplete | response error TypeError in _destroy | response close | request close 
 == a client's response: seal itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 34 keys, 34 found, 34 writable, 0 configurable
-as that closed sealed 34 keys, 34 found, 34 writable, 0 configurable
+itself closed sealed 35 keys, 35 found, 35 writable, 0 configurable
+as that closed sealed 35 keys, 35 found, 35 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: seal a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 34 keys, 34 found, 34 writable, 0 configurable
-as that closed sealed 34 keys, 34 found, 34 writable, 0 configurable
+itself closed sealed 35 keys, 35 found, 35 writable, 0 configurable
+as that closed sealed 35 keys, 35 found, 35 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: seal a Proxy, then used as that
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 34 keys, 34 found, 34 writable, 0 configurable
-as that closed sealed 34 keys, 34 found, 34 writable, 0 configurable
+itself closed sealed 35 keys, 35 found, 35 writable, 0 configurable
+as that closed sealed 35 keys, 35 found, 35 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: seal a Proxy of a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 34 keys, 34 found, 34 writable, 0 configurable
-as that closed sealed 34 keys, 34 found, 34 writable, 0 configurable
+itself closed sealed 35 keys, 35 found, 35 writable, 0 configurable
+as that closed sealed 35 keys, 35 found, 35 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: seal a Proxy with every trap, then used itself
-traps while closing: 36 of them for a key that is not listed: 0
-itself closed sealed 34 keys, 34 found, 34 writable, 0 configurable
-as that closed sealed 34 keys, 34 found, 34 writable, 0 configurable
+traps while closing: 37 of them for a key that is not listed: 0
+itself closed sealed 35 keys, 35 found, 35 writable, 0 configurable
+as that closed sealed 35 keys, 35 found, 35 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: seal a Proxy with every trap, then used as that
-traps while closing: 36 of them for a key that is not listed: 0
-itself closed sealed 34 keys, 34 found, 34 writable, 0 configurable
-as that closed sealed 34 keys, 34 found, 34 writable, 0 configurable
+traps while closing: 37 of them for a key that is not listed: 0
+itself closed sealed 35 keys, 35 found, 35 writable, 0 configurable
+as that closed sealed 35 keys, 35 found, 35 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: seal a Proxy with every trap of a Proxy with every trap, then used itself
-traps while closing: 177 of them for a key that is not listed: 0
-itself closed sealed 34 keys, 34 found, 34 writable, 0 configurable
-as that closed sealed 34 keys, 34 found, 34 writable, 0 configurable
+traps while closing: 182 of them for a key that is not listed: 0
+itself closed sealed 35 keys, 35 found, 35 writable, 0 configurable
+as that closed sealed 35 keys, 35 found, 35 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: seal a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 34 keys, 34 found, 34 writable, 34 configurable
+itself open 35 keys, 35 found, 35 writable, 35 configurable
 asking threw TypeError
 changing threw TypeError
 -- request finish  | response end  | response close | request close 
 == a client's response: seal a Proxy of a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 34 keys, 34 found, 34 writable, 34 configurable
+itself open 35 keys, 35 found, 35 writable, 35 configurable
 asking threw TypeError
 changing threw TypeError
 -- request finish  | response end  | response close | request close 
 == a client's response: seal a Proxy that traps defineProperty, then used itself
-traps while closing: 34 of them for a key that is not listed: 0
-itself closed sealed 34 keys, 34 found, 34 writable, 0 configurable
-as that closed sealed 34 keys, 34 found, 34 writable, 0 configurable
+traps while closing: 35 of them for a key that is not listed: 0
+itself closed sealed 35 keys, 35 found, 35 writable, 0 configurable
+as that closed sealed 35 keys, 35 found, 35 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: seal a Proxy that traps deleteProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 34 keys, 34 found, 34 writable, 0 configurable
-as that closed sealed 34 keys, 34 found, 34 writable, 0 configurable
+itself closed sealed 35 keys, 35 found, 35 writable, 0 configurable
+as that closed sealed 35 keys, 35 found, 35 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: seal a Proxy that traps get, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 34 keys, 34 found, 34 writable, 0 configurable
-as that closed sealed 34 keys, 34 found, 34 writable, 0 configurable
+itself closed sealed 35 keys, 35 found, 35 writable, 0 configurable
+as that closed sealed 35 keys, 35 found, 35 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: seal a Proxy that traps getOwnPropertyDescriptor, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 34 keys, 34 found, 34 writable, 0 configurable
-as that closed sealed 34 keys, 34 found, 34 writable, 0 configurable
+itself closed sealed 35 keys, 35 found, 35 writable, 0 configurable
+as that closed sealed 35 keys, 35 found, 35 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: seal a Proxy that traps getPrototypeOf, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 34 keys, 34 found, 34 writable, 0 configurable
-as that closed sealed 34 keys, 34 found, 34 writable, 0 configurable
+itself closed sealed 35 keys, 35 found, 35 writable, 0 configurable
+as that closed sealed 35 keys, 35 found, 35 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: seal a Proxy that traps has, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 34 keys, 34 found, 34 writable, 0 configurable
-as that closed sealed 34 keys, 34 found, 34 writable, 0 configurable
+itself closed sealed 35 keys, 35 found, 35 writable, 0 configurable
+as that closed sealed 35 keys, 35 found, 35 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: seal a Proxy that traps isExtensible, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 34 keys, 34 found, 34 writable, 0 configurable
-as that closed sealed 34 keys, 34 found, 34 writable, 0 configurable
+itself closed sealed 35 keys, 35 found, 35 writable, 0 configurable
+as that closed sealed 35 keys, 35 found, 35 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: seal a Proxy that traps ownKeys, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed 34 keys, 34 found, 34 writable, 0 configurable
-as that closed sealed 34 keys, 34 found, 34 writable, 0 configurable
+itself closed sealed 35 keys, 35 found, 35 writable, 0 configurable
+as that closed sealed 35 keys, 35 found, 35 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: seal a Proxy that traps preventExtensions, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed sealed 34 keys, 34 found, 34 writable, 0 configurable
-as that closed sealed 34 keys, 34 found, 34 writable, 0 configurable
+itself closed sealed 35 keys, 35 found, 35 writable, 0 configurable
+as that closed sealed 35 keys, 35 found, 35 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: seal a Proxy that traps set, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed sealed 34 keys, 34 found, 34 writable, 0 configurable
-as that closed sealed 34 keys, 34 found, 34 writable, 0 configurable
+itself closed sealed 35 keys, 35 found, 35 writable, 0 configurable
+as that closed sealed 35 keys, 35 found, 35 writable, 0 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: preventExtensions itself, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 34 keys, 34 found, 34 writable, 34 configurable
-as that closed 34 keys, 34 found, 34 writable, 34 configurable
+itself closed 35 keys, 35 found, 35 writable, 35 configurable
+as that closed 35 keys, 35 found, 35 writable, 35 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: preventExtensions a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 34 keys, 34 found, 34 writable, 34 configurable
-as that closed 34 keys, 34 found, 34 writable, 34 configurable
+itself closed 35 keys, 35 found, 35 writable, 35 configurable
+as that closed 35 keys, 35 found, 35 writable, 35 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: preventExtensions a Proxy, then used as that
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 34 keys, 34 found, 34 writable, 34 configurable
-as that closed 34 keys, 34 found, 34 writable, 34 configurable
+itself closed 35 keys, 35 found, 35 writable, 35 configurable
+as that closed 35 keys, 35 found, 35 writable, 35 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: preventExtensions a Proxy of a Proxy, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 34 keys, 34 found, 34 writable, 34 configurable
-as that closed 34 keys, 34 found, 34 writable, 34 configurable
+itself closed 35 keys, 35 found, 35 writable, 35 configurable
+as that closed 35 keys, 35 found, 35 writable, 35 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: preventExtensions a Proxy with every trap, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed 34 keys, 34 found, 34 writable, 34 configurable
-as that closed 34 keys, 34 found, 34 writable, 34 configurable
+itself closed 35 keys, 35 found, 35 writable, 35 configurable
+as that closed 35 keys, 35 found, 35 writable, 35 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: preventExtensions a Proxy with every trap, then used as that
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed 34 keys, 34 found, 34 writable, 34 configurable
-as that closed 34 keys, 34 found, 34 writable, 34 configurable
+itself closed 35 keys, 35 found, 35 writable, 35 configurable
+as that closed 35 keys, 35 found, 35 writable, 35 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: preventExtensions a Proxy with every trap of a Proxy with every trap, then used itself
 traps while closing: 3 of them for a key that is not listed: 0
-itself closed 34 keys, 34 found, 34 writable, 34 configurable
-as that closed 34 keys, 34 found, 34 writable, 34 configurable
+itself closed 35 keys, 35 found, 35 writable, 35 configurable
+as that closed 35 keys, 35 found, 35 writable, 35 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: preventExtensions a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 34 keys, 34 found, 34 writable, 34 configurable
+itself open 35 keys, 35 found, 35 writable, 35 configurable
 asking threw TypeError
 changing threw TypeError
 -- request finish  | response end  | response close | request close 
 == a client's response: preventExtensions a Proxy of a revoked Proxy, then used itself
 closing threw TypeError
 traps while closing: 0 of them for a key that is not listed: 0
-itself open 34 keys, 34 found, 34 writable, 34 configurable
+itself open 35 keys, 35 found, 35 writable, 35 configurable
 asking threw TypeError
 changing threw TypeError
 -- request finish  | response end  | response close | request close 
 == a client's response: preventExtensions a Proxy that traps defineProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 34 keys, 34 found, 34 writable, 34 configurable
-as that closed 34 keys, 34 found, 34 writable, 34 configurable
+itself closed 35 keys, 35 found, 35 writable, 35 configurable
+as that closed 35 keys, 35 found, 35 writable, 35 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: preventExtensions a Proxy that traps deleteProperty, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 34 keys, 34 found, 34 writable, 34 configurable
-as that closed 34 keys, 34 found, 34 writable, 34 configurable
+itself closed 35 keys, 35 found, 35 writable, 35 configurable
+as that closed 35 keys, 35 found, 35 writable, 35 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: preventExtensions a Proxy that traps get, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 34 keys, 34 found, 34 writable, 34 configurable
-as that closed 34 keys, 34 found, 34 writable, 34 configurable
+itself closed 35 keys, 35 found, 35 writable, 35 configurable
+as that closed 35 keys, 35 found, 35 writable, 35 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: preventExtensions a Proxy that traps getOwnPropertyDescriptor, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 34 keys, 34 found, 34 writable, 34 configurable
-as that closed 34 keys, 34 found, 34 writable, 34 configurable
+itself closed 35 keys, 35 found, 35 writable, 35 configurable
+as that closed 35 keys, 35 found, 35 writable, 35 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: preventExtensions a Proxy that traps getPrototypeOf, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 34 keys, 34 found, 34 writable, 34 configurable
-as that closed 34 keys, 34 found, 34 writable, 34 configurable
+itself closed 35 keys, 35 found, 35 writable, 35 configurable
+as that closed 35 keys, 35 found, 35 writable, 35 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: preventExtensions a Proxy that traps has, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 34 keys, 34 found, 34 writable, 34 configurable
-as that closed 34 keys, 34 found, 34 writable, 34 configurable
+itself closed 35 keys, 35 found, 35 writable, 35 configurable
+as that closed 35 keys, 35 found, 35 writable, 35 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: preventExtensions a Proxy that traps isExtensible, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 34 keys, 34 found, 34 writable, 34 configurable
-as that closed 34 keys, 34 found, 34 writable, 34 configurable
+itself closed 35 keys, 35 found, 35 writable, 35 configurable
+as that closed 35 keys, 35 found, 35 writable, 35 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: preventExtensions a Proxy that traps ownKeys, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 34 keys, 34 found, 34 writable, 34 configurable
-as that closed 34 keys, 34 found, 34 writable, 34 configurable
+itself closed 35 keys, 35 found, 35 writable, 35 configurable
+as that closed 35 keys, 35 found, 35 writable, 35 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: preventExtensions a Proxy that traps preventExtensions, then used itself
 traps while closing: 1 of them for a key that is not listed: 0
-itself closed 34 keys, 34 found, 34 writable, 34 configurable
-as that closed 34 keys, 34 found, 34 writable, 34 configurable
+itself closed 35 keys, 35 found, 35 writable, 35 configurable
+as that closed 35 keys, 35 found, 35 writable, 35 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's response: preventExtensions a Proxy that traps set, then used itself
 traps while closing: 0 of them for a key that is not listed: 0
-itself closed 34 keys, 34 found, 34 writable, 34 configurable
-as that closed 34 keys, 34 found, 34 writable, 34 configurable
+itself closed 35 keys, 35 found, 35 writable, 35 configurable
+as that closed 35 keys, 35 found, 35 writable, 35 configurable
 defined anew true added false removed true absent removed true absent found false
 -- request finish  | response end  | response close | request close 
 == a client's socket: nothing itself, then used itself

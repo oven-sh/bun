@@ -6,7 +6,8 @@ function ask(test) {
 }
 for (const name of names) {
   const f = fs[name], prototype = { a: 1 }, below = Object.create(prototype);
-  console.log(name, f.name, f.length, Reflect.ownKeys(f).join(), "prototype" in f, f.toString());
+  // appendFileSync is written in JavaScript, for `flush`. An executable holds no source text.
+  console.log(name, f.name, f.length, Reflect.ownKeys(f).join(), "prototype" in f, name === "appendFileSync" || f.toString());
   console.log(ask(() => below instanceof f), ask(() => 1 instanceof f));
   f.prototype = prototype;
   console.log(JSON.stringify(Object.getOwnPropertyDescriptor(f, "prototype")), f.prototype === prototype);

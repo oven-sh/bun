@@ -605,20 +605,22 @@ const paths: [string, string, string[]][] = [
 function pathPrograms(): Program[] {
   const programs: Program[] = [];
   for (const [name, passed, uses] of paths) {
+    const isNative = name !== "format" && name !== "toNamespacedPath";
+    const binding = { join: "tryJoin", relative: "tryRelative", resolve: "tryResolve" }[name] ?? name;
     for (const [flavor, suffix] of [
       ["posix", "Posix"],
       ["win32", "Win32"],
     ]) {
       programs.push({
         name: `path-${flavor}-${kebab(name)}-and-what-it-answers`,
-        rows: [`native:Bindgen:node_path.bind.ts:${name}${suffix}`],
+        rows: isNative ? [`native:Bindgen:node_path.bind.ts:${binding}${suffix}`] : [],
         text: lines('import path from "node:path";', `const result = path.${flavor}.${name}(${passed});`, uses),
       });
     }
-    if (name !== "format" && name !== "toNamespacedPath") {
+    if (isNative) {
       programs.push({
         name: `path-${kebab(name)}-of-a-number-throws`,
-        rows: [`native:Bindgen:node_path.bind.ts:${name}Posix`],
+        rows: [`native:Bindgen:node_path.bind.ts:${binding}Posix`],
         text: lines(
           'import path from "node:path";',
           "try {",
@@ -632,7 +634,7 @@ function pathPrograms(): Program[] {
   }
   programs.push({
     name: "path-format-reads-the-members-of-its-argument-through-getters",
-    rows: ["native:Bindgen:node_path.bind.ts:formatPosix"],
+    rows: [],
     text: lines(
       'import path from "node:path";',
       "const probe = {",
@@ -951,7 +953,7 @@ const modules: [string, string[], string[]][] = [
   ],
   [
     "util-is-deep-strict-equal-compares-contents",
-    ["native:NewCppFunction:NodeUtilTypesModule.cpp:jsFunctionIsDeepStrictEqual"],
+    ["native:NewCppFunction:NodeUtilTypesModule.cpp:jsFunction_isDeepStrictEqual"],
     [
       'import { isDeepStrictEqual } from "node:util";',
       'console.log(isDeepStrictEqual({ a: [1.5] }, { a: [1.5] }), isDeepStrictEqual({ a: 1 }, { a: "1" }), isDeepStrictEqual(new Map([[1, 2]]), new Map([[1, 2]])));',

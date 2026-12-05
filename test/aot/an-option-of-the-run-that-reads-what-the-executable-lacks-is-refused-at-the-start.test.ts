@@ -110,7 +110,7 @@ test("--unhandled-rejections as an option of the run", async () => {
   });
 }, 240_000);
 
-// Without the option a rejection that gets its handler late makes native code call nothing of Bun's own JavaScript. The error is printed and the exit code set at the first report; immediates keep the loop alive behind it.
+// Without the option a rejection that gets its handler late makes native code call nothing of Bun's own JavaScript. The process ends at the first report.
 test("a handler that is laid late, without the option", async () => {
   using dir = tempDir("aot-option-of-the-run", {
     "tsconfig.json": "{}",
@@ -123,7 +123,7 @@ console.log("ran");`,
   });
   const late = await build(String(dir), "late.ts");
   expect(await run(late, undefined)).toMatchObject({
-    stdout: "ran\ncaught made up\nstill here\n",
+    stdout: "ran\n",
     exitCode: 1,
     warnings: [],
   });

@@ -2,7 +2,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { SourceMap } from "node:module";
 import { join } from "node:path";
-import { createHistogram, monitorEventLoopDelay } from "node:perf_hooks";
+import { createHistogram, createSlidingWindowHistogram, monitorEventLoopDelay } from "node:perf_hooks";
 import { everyCandidate, openedCandidate, Unavailable, type Candidate, type Opened } from "../differential/instances";
 import type { Realm } from "../differential/members";
 import { isObject, type DumpedEntry } from "../differential/table-description";
@@ -232,6 +232,23 @@ const openResolver: Open = realm => {
   return { value: resolver, close: () => resolver.cancel() };
 };
 
+function openDTLS(select: (endpoint: object, session: object) => object): Open {
+  return realm => {
+    const dtls = (name: string) => bindingOf(realm, `native:Bindgen:dtls.bind.ts:${name}`);
+    const endpoint = new (dtls("DTLSEndpointHandle"))({}, {}, noop);
+    endpoint.bind("127.0.0.1", 0);
+    const session = endpoint.connect(new (dtls("DTLSContext"))(false), "127.0.0.1", 9, undefined, "127.0.0.1", undefined);
+    session.owner = {};
+    return {
+      value: select(endpoint, session),
+      close() {
+        session.destroy();
+        endpoint.close();
+      },
+    };
+  };
+}
+
 function constructBinding(path: string, ...args: unknown[]): Open {
   return realm => ({ value: new (bindingOf(realm, path))(...args), close: noop });
 }
@@ -329,6 +346,10 @@ const openers: (Open & { className?: string })[] = [
   openZip(zip => zip("readIndex")(zip("createWriter")().finish(0, Buffer.alloc(0)))),
   openFrameParser,
   openResolver,
+  constructBinding("native:Bindgen:dtls.bind.ts:DTLSContext", false),
+  constructBinding("native:Bindgen:dtls.bind.ts:DTLSContext", true),
+  openDTLS(endpoint => endpoint),
+  openDTLS((_, session) => session),
   constructBinding("native:Bindgen:SocketAddress.bind.ts:SocketAddress", { address: "127.0.0.1", port: 1, family: "ipv4" }),
   constructBinding("native:Bindgen:BlockList.bind.ts:BlockList"),
   realm => ({ value: new (bindingOf(realm, "native:Bindgen:SecureContext.bind.ts:SecureContext"))({}), close: noop }),
@@ -361,6 +382,7 @@ const openers: (Open & { className?: string })[] = [
   openCronJob,
   () => ({ value: createHistogram(), close: noop }),
   openIntervalHistogram,
+  () => ({ value: createSlidingWindowHistogram({ chunks: 2, recordsPerChunk: 1 }), close: noop }),
   () => ({ value: new SourceMap({ version: 3, sources: ["a.js"], names: [], mappings: "AAAA", file: "b.js", sourceRoot: "" }), close: noop }),
   openMatcherContext(context => context),
   openMatcherContext(context => context.utils),

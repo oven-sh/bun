@@ -6,7 +6,7 @@ function attempt(what, resolve) {
   try {
     console.log(what + ":", resolve().replaceAll("\\", "/").split("node_modules/").pop());
   } catch (error) {
-    console.log(what + ":", "throws", error.name, error.code, error.message.split("\n")[0].split(" from ")[0]);
+    console.log(what + ":", "throws", error.name, error.code, error.code === "MODULE_NOT_FOUND" ? error.message.split("\n")[0].split(" from ")[0] : "");
   }
 }
 

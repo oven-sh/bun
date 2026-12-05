@@ -79,9 +79,9 @@ const fixtures: ConditionsFixture[] = [
     ["never.js", "fallback.js"],
     "fallback.js",
   ],
-  // Node tries the next entry after an invalid or null one. Bun stops there.
-  ["array-invalid-first", { exports: ["not-relative", "./fallback.js"] }, ["fallback.js"], null],
-  ["array-null-first", { exports: [null, "./fallback.js"] }, ["fallback.js"], null],
+  // The next entry is tried after an invalid or null one.
+  ["array-invalid-first", { exports: ["not-relative", "./fallback.js"] }, ["fallback.js"], "fallback.js"],
+  ["array-null-first", { exports: [null, "./fallback.js"] }, ["fallback.js"], "fallback.js"],
   ["array-empty", { exports: [], main: "./main.js" }, ["main.js"], null],
   ["mixed-keys", { exports: { ".": "./a.js", import: "./b.js" } }, ["a.js", "b.js"], null],
   ["string", { exports: "./main.js", main: "./other.js" }, ["main.js", "other.js"], "main.js"],

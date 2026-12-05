@@ -91,6 +91,7 @@ impl Checker<'_, '_> {
             return;
         }
         self.check_flow_too_deep(file);
+        self.look_up_marked_exports(file);
         let module = self.files().module(file);
         let sorted;
         let has_calls = hir.specifier_uses.iter().any(|u| u.kind.is_call());
@@ -834,6 +835,38 @@ impl Checker<'_, '_> {
                 ..top
             };
             self.modules_statement(cx, s, container);
+        }
+    }
+
+    /// `markNodeAssignmentsWorker`: `resolveEntityName` for the names of each `export { x }` in a function that declares
+    /// a variable whose assignments `checkIdentifier` asks for. `checkExportDeclaration` doesn't check a misplaced one.
+    fn look_up_marked_exports(&mut self, file: FileId) {
+        let (files, hir, bound) = (self.files(), self.hir(file), self.bound(file));
+        let mut names = Vec::new();
+        for (x, export) in hir.exports.iter().enumerate() {
+            let scope = bound.export_scope[x];
+            if export.has_module_specifier
+                || export.type_only
+                || scope.is_none()
+                || is_in_appropriate_context(bound, export.stmt)
+            {
+                continue;
+            }
+            for item in export.items.iter().filter(|&item| !hir[item].type_only) {
+                let all = SymFlags::VALUE | SymFlags::TYPE | SymFlags::NAMESPACE;
+                let found = files.resolve_name(file, scope, hir[item].local, all);
+                names.extend(found.map(|alias| (export.stmt, alias)));
+            }
+        }
+        names.retain(|&(_, alias)| files.flags(alias).contains(SymFlags::ALIAS));
+        if names.is_empty() {
+            return;
+        }
+        let (marked, _) = self.functions_with_marked_assignments(file, false);
+        for (stmt, alias) in names {
+            if super::flow::is_marked(hir, &marked, hir.node(stmt)) {
+                self.note_alias_looked_up(alias);
+            }
         }
     }
 

@@ -2375,6 +2375,31 @@ impl Checker<'_, '_> {
         if names.is_empty() && aliases.is_empty() {
             return;
         }
+        let (marked, may_be_marked) =
+            self.functions_with_marked_assignments(file, !aliases.is_empty());
+        for (e, name) in names {
+            if super::flow::is_marked(hir, &marked, hir.node(e)) {
+                self.report_unresolved_identifier_if(file, e, name, !bound.is_unchecked(e.idx()));
+            }
+        }
+        for (e, alias) in aliases {
+            if super::flow::is_marked(hir, &may_be_marked, hir.node(e)) {
+                self.check_target_of_alias_symbol(alias);
+            }
+        }
+    }
+
+    /// The functions, and the file, that `markNodeAssignments` is called for because they declare a variable whose
+    /// assignments `checkIdentifier` asks for, and those that it may be called for. `includes_captured`: the second set
+    /// includes the functions that declare any captured variable.
+    pub(super) fn functions_with_marked_assignments(
+        &self,
+        file: FileId,
+        includes_captured: bool,
+    ) -> (crate::util::FxHashSet<Node>, crate::util::FxHashSet<Node>) {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let is_never_checked =
+            |c: &Self, e: ExprId| bound.is_unchecked(e.idx()) || c.is_never_checked(hir[e].pos);
         let mut captured_in = crate::util::FxHashSet::default();
         let mut markers = Vec::new();
         for e in (0..hir.exprs.len()).map(|i| ExprId(i as u32)) {
@@ -2387,7 +2412,7 @@ impl Checker<'_, '_> {
                 continue;
             }
             // An immediately invoked function may ask too.
-            if !aliases.is_empty()
+            if includes_captured
                 && self.is_parameter_or_mutable_local_variable(file, symbol)
                 && let Some(function) = self.function_that_declares(file, symbol)
                 && hir.find_ancestor(hir.parent(hir.node(e)), |n| {
@@ -2436,17 +2461,8 @@ impl Checker<'_, '_> {
             }
             may_be_marked.insert(function);
         }
-        for (e, name) in names {
-            if super::flow::is_marked(hir, &marked, hir.node(e)) {
-                self.report_unresolved_identifier_if(file, e, name, !bound.is_unchecked(e.idx()));
-            }
-        }
         may_be_marked.extend(captured_in);
-        for (e, alias) in aliases {
-            if super::flow::is_marked(hir, &may_be_marked, hir.node(e)) {
-                self.check_target_of_alias_symbol(alias);
-            }
-        }
+        (marked, may_be_marked)
     }
 
     /// `isPastLastAssignment` for `symbol` while a type is printed. The first time, `markNodeAssignments` looks up all names that are

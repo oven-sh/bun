@@ -48,6 +48,7 @@ import { inspect } from "node:util";
 import { runInNewContext } from "node:vm";
 import tunnel from "tunnel";
 import { run as runHTTPProxyTest } from "./node-http-proxy.js";
+import { reservedPort } from "../../../_util/reserved-port";
 const { describe, expect, it, beforeAll, afterAll, createDoneDotAll, mock, test } = createTest(import.meta.path);
 
 describe.each([
@@ -473,10 +474,10 @@ describe("node:http", () => {
       const server = createServer();
       try {
         const controller = new AbortController();
+        const port = await reservedPort();
         await new Promise<void>(resolve =>
-          server.listen({ port: 0, host: "127.0.0.1", signal: controller.signal }, resolve),
+          server.listen({ port, host: "127.0.0.1", signal: controller.signal }, resolve),
         );
-        const { port } = server.address() as AddressInfo;
         const closed = once(server, "close");
 
         controller.abort();

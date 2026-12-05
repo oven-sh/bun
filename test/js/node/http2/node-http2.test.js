@@ -4977,23 +4977,24 @@ describe.concurrent(
       const session = http2.connect("http://127.0.0.1:" + server.address().port);
       session.on("error", die("session error"));
       const [peer] = await accepted;
-      peer.write(Buffer.concat([windowSize(1 << 30), windowUpdate(0, 1 << 30)]));
+      peer.write(Buffer.concat([windowSize(100), windowUpdate(0, 1 << 30)]));
       await once(session, "remoteSettings");
       await new Promise(r => setImmediate(r));
       const filler = session.request({ ":method": "POST", ":path": "/filler" });
-      while (session.state.outboundQueueSize === 0) filler._write(Buffer.alloc(1 << 20), "buffer", () => {});
-      peer.write(windowSize(100));
+      const req = session.request({ ":method": "POST", ":path": "/" });
+      peer.write(Buffer.concat([windowUpdate(filler.id, 1 << 30), windowSize(100)]));
       await once(session, "remoteSettings");
 
-      const req = session.request({ ":method": "POST", ":path": "/" });
       const holder = { src: payload(8000, false) };
       const snap = Buffer.from(holder.src);
       let fired = false;
+      // In the turn of the writes: macOS has room again a moment later.
+      while (session.state.outboundQueueSize === 0) filler._write(Buffer.alloc(1 << 20), "buffer", () => {});
       req._write(Buffer.from("aaa"), "buffer", () => { fired = true; yank(holder, "transfer"); });
       req._write(holder.src, "buffer", () => {});
       const firedDuringWrite = fired;
 
-      peer.write(windowSize(1 << 30));
+      peer.write(windowUpdate(req.id, 1 << 20));
       let pending = Buffer.alloc(0), skip = 24, got = Buffer.alloc(0);
       for await (const chunk of peer) {
         pending = Buffer.concat([pending, chunk]);

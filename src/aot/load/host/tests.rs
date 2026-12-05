@@ -323,7 +323,7 @@ fn with_host_under<R>(
     let options = Options {
         aot: &aot,
         executable_identity: ExecutableIdentity([0; 16]),
-        image_form: None,
+        target_runtime: Default::default(),
         entry_points: entry_points.to_vec(),
         code: CodeOptions::bun_run(&from_native(root)),
         typescript_libs: Libs::Bundled(bun_sema_standalone::TYPESCRIPT_LIBS),

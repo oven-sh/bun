@@ -300,6 +300,9 @@ const checkout = {
   "Source/JavaScriptCore/aot/AOT.cmake": `
     set(JavaScriptCore_AOT_GENERATED_DIR "\${JavaScriptCore_DERIVED_SOURCES_DIR}/aot")
     set(JavaScriptCore_AOT_RUNTIME_FACTS_GENERATED_HEADERS "\${JavaScriptCore_AOT_GENERATED_DIR}/AOTRuntimeFactsOfLayouts.def")
+    set(JavaScriptCore_AOT_RUNTIME_FACTS_SHARED_SOURCES jit/Alone.cpp)
+    set(JavaScriptCore_OTHER_CPU_SOURCES othercpu/OtherCPUAssembler.cpp)
+    set(JavaScriptCore_OTHER_CPU_AOT_SOURCES othercpu/OtherCPUAOTEncoder.cpp)
     set(JavaScriptCore_AOT_SCHEMA_INPUTS aot/ir/AOTSchema.def)
     set(JavaScriptCore_AOT_SCHEMA_GENERATED_HEADERS "\${JavaScriptCore_AOT_GENERATED_DIR}/AOTWire.h")
     set(JavaScriptCore_AOT_SCHEMA_GENERATED_SOURCES "\${JavaScriptCore_AOT_GENERATED_DIR}/AOTSchemaEnumNames.cpp")
@@ -342,6 +345,8 @@ const checkout = {
   "Source/JavaScriptCore/aot/tests/AOTShell.cpp": "",
   "Source/JavaScriptCore/aot/tests/host/AOTNativeTestsOfStandInHost.cpp": "",
   "Source/JavaScriptCore/aot/tests/testaot.cpp": "",
+  "Source/JavaScriptCore/othercpu/OtherCPUAOTEncoder.cpp": "",
+  "Source/JavaScriptCore/othercpu/OtherCPUAssembler.cpp": "",
   "Source/JavaScriptCore/b3/testb3_1.cpp": "",
   "Source/JavaScriptCore/b3/testb3_bun_loops.cpp": "",
   "Source/JavaScriptCore/b3/testb3_bun_values.h": "",
@@ -446,6 +451,8 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
       // What the generators of aot/ write.
       "B/JavaScriptCore/DerivedSources/aot/AOTSchemaEnumNames.cpp",
       "B/JavaScriptCore/DerivedSources/aot/AOTBuiltinTableEngineBindings.cpp",
+      "JSC/othercpu/OtherCPUAssembler.cpp",
+      "JSC/othercpu/OtherCPUAOTEncoder.cpp",
       "JSC/llint/LowLevelInterpreter.cpp",
     ]);
     expect(group("JavaScriptCore").includes).toEqual([
@@ -457,6 +464,23 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
       "WTF/",
       "B/bmalloc/Headers",
       "B/bmalloc/Headers/bmalloc",
+    ]);
+  });
+
+  test("the sources for the other processor take no precompiled header", () => {
+    const { spec, short } = describeBuild({ asan: false, buildType: "Release" });
+    const sources = spec.groups!.find(g => g.name === "JavaScriptCore")!.sources;
+    expect(
+      sources.flatMap(s =>
+        typeof s !== "string" && short(s.path).startsWith("JSC/othercpu/") ? [{ ...s, path: short(s.path) }] : [],
+      ),
+    ).toEqual([
+      { path: "JSC/othercpu/OtherCPUAssembler.cpp", noPch: true },
+      {
+        path: "JSC/othercpu/OtherCPUAOTEncoder.cpp",
+        noPch: true,
+        cflags: ["-mllvm=-unroll-runtime=false", "-Werror=switch", "-Werror=dangling"],
+      },
     ]);
   });
 
@@ -513,6 +537,7 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     expect(sourcesWithFlagIn("Release")).toEqual([
       "B/JavaScriptCore/DerivedSources/unified-sources/UnifiedSource-of-8-1.cpp",
       "B/JavaScriptCore/DerivedSources/aot/AOTBuiltinTableEngineBindings.cpp",
+      "JSC/othercpu/OtherCPUAOTEncoder.cpp",
     ]);
     expect(sourcesWithFlagIn("Debug")).toEqual([]);
   });
@@ -568,8 +593,14 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     const facts = spec.steps!.find((s): s is GenStep => s.kind !== "exe" && s.desc === "AOTRuntimeFactsOfLayouts.def")!;
     expect(facts.outputs.map(short)).toEqual(["B/JavaScriptCore/DerivedSources/aot/AOTRuntimeFactsOfLayouts.def"]);
     expect(facts.inputs.map(short)).toEqual(
-      expect.arrayContaining(["JSC/aot/image/generator/runtime-facts.ts", "JSC/aot/ir/AOTValue.cpp"]),
+      expect.arrayContaining([
+        "JSC/aot/image/generator/runtime-facts.ts",
+        "JSC/aot/ir/AOTValue.cpp",
+        "JSC/jit/Alone.cpp",
+        "JSC/jit/RuntimeLayout.h",
+      ]),
     );
+    expect(short(facts.cmd.at(-1)!)).toBe("JSC/jit/Alone.cpp");
     // bun's own compiles wait for the generated headers, not for the LLInt chain or any object.
     expect(spec.consumerOutputs!.map(short)).toContain("B/JavaScriptCore/DerivedSources/Bytecodes.h");
     expect(spec.consumerOutputs!.map(short)).not.toContain("B/JavaScriptCore/DerivedSources/LLIntAssembly.h");

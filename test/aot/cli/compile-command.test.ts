@@ -85,10 +85,12 @@ const entryPatterns: [patterns: string[], matches: string[], files: Record<strin
 ];
 const entryPatternsRow = (pattern: string) => entryPatterns.find(([patterns]) => patterns.join() === pattern)!;
 
-const other = process.platform === "linux" ? "bun-darwin-x64" : "bun-linux-x64";
+const otherVersion = (process.platform === "linux" ? "bun-darwin-x64" : "bun-linux-x64") + "-v1.0.0";
+const otherPaths = isWindows ? "bun-linux-x64" : "bun-windows-x64";
 const invalidExplain = (value: string) =>
   `Invalid value for --explain: "${value}". Must be one of text, json, guards, guards-json, trim, allocations, forms, statistics`;
-const aotCrossCompile = "--aot can't cross-compile. It only builds for the platform it runs on";
+const forOtherVersion =
+  "can't build for another version of Bun. Remove the version from the target, or build with that version";
 
 const rejected: [string[], string][] = [
   [["build", "--aot"], "--aot requires --compile"],
@@ -98,10 +100,14 @@ const rejected: [string[], string][] = [
   [["build", "--compile", "--compile-in-place"], "--compile-in-place requires --aot"],
   [["compile", "--no-aot", "--explain=guards"], "--explain requires --aot"],
   [["compile", "--aot", "--no-aot"], "Cannot use both --aot and --no-aot"],
-  [["build", "--compile", "--aot", `--target=${other}`], aotCrossCompile],
+  [["build", "--compile", "--aot", `--target=${otherVersion}`], `--aot ${forOtherVersion}`],
   [
-    ["compile", `--target=${other}`],
-    "bun compile can't cross-compile. It only builds for the platform it runs on\nnote: run this on the target platform, or pass --no-aot to bundle your code with the Bun runtime instead, like bun build --compile",
+    ["compile", `--target=${otherVersion}`],
+    `bun compile ${forOtherVersion}\nnote: pass --no-aot to bundle your code with the Bun runtime instead, like bun build --compile`,
+  ],
+  [
+    ["compile", "--compile-in-place", `--target=${otherPaths}`],
+    "--compile-in-place keeps the paths of this machine, so it can't build for Windows on another operating system, or the other way around",
   ],
   [
     ["compile", "--aot-type-errors=warn"],
@@ -110,7 +116,7 @@ const rejected: [string[], string][] = [
   [["compile", "--explain=nonsense"], invalidExplain("nonsense")],
   [["compile", "--explain=json", "--explain=allocation"], invalidExplain("allocation")],
   [["build", "--aot", "--explain=nonsense"], "--aot requires --compile"],
-  [["build", "--compile", "--aot", `--target=${other}`, "--format=cjs"], aotCrossCompile],
+  [["build", "--compile", "--aot", `--target=${otherVersion}`, "--format=cjs"], `--aot ${forOtherVersion}`],
 ];
 
 const publicFlags: Record<string, string[]> = {
@@ -400,7 +406,7 @@ describe.concurrent("bun compile", () => {
       ...unbuildable,
       "reject.ts": `const requests = [
   { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aotExplain: "guards" } },
-  { entrypoints: ["./wrong.ts"], compile: { aot: true, target: ${JSON.stringify(other)}, outfile: "./out" } },
+  { entrypoints: ["./wrong.ts"], compile: { aot: true, target: ${JSON.stringify(otherVersion)}, outfile: "./out" } },
 ];
 for (const request of requests) {
   try {
@@ -415,9 +421,7 @@ for (const request of requests) {
     const folder = String(dir);
     const ran = await bun(folder, "reject.ts");
     expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({
-      stdout:
-        "compile.aotExplain requires compile.aot: true\n" +
-        "compile.aot can't cross-compile. It only builds for the platform it runs on\n",
+      stdout: "compile.aotExplain requires compile.aot: true\n" + `compile.aot ${forOtherVersion}\n`,
       exitCode: 0,
     });
     expect(existsSync(executable(folder, "out"))).toBe(false);

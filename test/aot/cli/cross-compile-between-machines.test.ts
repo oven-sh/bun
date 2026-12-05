@@ -1,0 +1,166 @@
+// Two groups of steps of .buildkite/ci.ts run this file (getCrossCompileSteps). In the first, a few platforms build for all that we release.
+// In the second, each platform that runs tests holds what the others have built for it against what it builds itself, and runs it.
+//
+// By hand: put the bun-<platform>.zip of one build into a folder, name it in BUN_TEST_CROSS_COMPILE_FOLDER, and set what those steps set.
+import { expect } from "bun:test";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { bunEnv, tempDir, tempDirWithBunTypes } from "harness";
+import { dirname, join, resolve } from "path";
+import { canTrim } from "../../bundler/compile-trim-features";
+import { built, slot, spawned } from "../harness/commands";
+import { afterAll } from "../harness/default-timeout";
+import "../harness/real-executables";
+import { describe, test } from "../supported";
+import { findImage, imageHeader } from "./compiled-image";
+import { entryPoints, outputOn, project } from "./cross-compile-project";
+
+const listIn = (name: string) => process.env[`BUN_TEST_CROSS_COMPILE_${name}`]?.split(",").filter(Boolean) ?? [];
+const [phase] = listIn("PHASE");
+const [self = ""] = listIn("SELF");
+const sharedFolder = resolve(import.meta.dir, "..", "..", "..", ...listIn("FOLDER"));
+const hosts = listIn("HOSTS");
+const targets = listIn("TARGETS");
+
+// Below test/aot/parallel. None holds a path of the machine that builds it, or the time of a file.
+const programs = [
+  "gc/old-owners-take-new-cells.mjs",
+  "gc/arrays-change-their-storage-in-every-way.cjs",
+  "gc/a-timeout-stops-loops-and-recursions-of-setters.mjs",
+  "regexp/wide-subjects-of-patterns.cjs",
+  "regexp/patterns-of-many-groups.cjs",
+  "remainders-of-numbers/numbers-of-every-kind.ts",
+  "webassembly/branch-tables/main.ts",
+  "webassembly/exceptions/main.ts",
+  "webassembly/gc-objects/main.ts",
+  "webassembly/javascript-imports/main.ts",
+  "webassembly/shared-memory-atomics/main.ts",
+  "webassembly/six-arguments-through-a-table/main.ts",
+  "webassembly/tail-calls-between-instances/main.ts",
+  "webassembly/vectors/main.ts",
+  "what-bun-ffi-hands-out/functions-of-the-c-library-are-asked.js",
+  "workers/file-two-folders-above-entry/app/src/main.js",
+];
+
+const suite = join(import.meta.dir, "cross-compile-suite.mjs");
+
+const env = { ...bunEnv, NO_COLOR: "1" };
+const trim = canTrim ? ["--trim"] : [];
+const isWindows = (target: string) => target.includes("windows");
+const exe = (name: string, target: string) => name + (isWindows(target) ? ".exe" : "");
+// C++ for Windows evaluates the arguments of a call from the right, so the compiler emits some instructions in another order there.
+const hostsThatBuildLikeThisOne = hosts.filter(host => isWindows(host) === isWindows(self));
+const nameOf = (what: string, host: string, target: string) => `cross-compiled-${what}-by-${host}-for-${target}.gz`;
+
+describe(`on ${self}`, () => {
+  if (!phase) return void test.skip("the steps cross-compile-build and cross-compile-check run this file", () => {});
+
+  const directory = tempDir("cross-compile-between-machines", {});
+  const folder = String(directory);
+  afterAll(() => directory[Symbol.dispose]());
+
+  const send = (what: string, target: string, bytes: Uint8Array) =>
+    writeFileSync(join(sharedFolder, nameOf(what, self, target)), bytes);
+  const receive = (what: string, host: string, target: string) =>
+    readFileSync(join(sharedFolder, nameOf(what, host, target)));
+
+  const buns = new Map<string, Promise<string>>();
+  const bunOf = (target: string) =>
+    buns.getOrInsertComputed(target, async () => {
+      await new Bun.Archive(readFileSync(join(sharedFolder, `${target}.zip`))).extract(folder);
+      const path = join(folder, target, exe("bun", target));
+      chmodSync(path, 0o755);
+      return path;
+    });
+
+  async function compile(target: string, cwd: string, name: string, ...args: string[]) {
+    const outfile = join(folder, "built", name, exe("program", target));
+    mkdirSync(dirname(outfile), { recursive: true });
+    const flags = [`--target=${target}`, `--compile-executable-path=${await bunOf(target)}`, `--outfile=${outfile}`];
+    built(await spawned([await bunOf(self), "compile", ...args, ...flags], cwd, env));
+    const file = readFileSync(outfile);
+    rmSync(outfile);
+    return file;
+  }
+
+  /** The hash of each executable, and its image, which tells what differs. */
+  async function compilePrograms(target: string) {
+    const files: Record<string, Uint8Array | string> = {};
+    const compileOne = async (program: string, index: number) => {
+      const path = join(import.meta.dir, "..", "parallel", program);
+      const file = await compile(target, dirname(path), String(index), path, ...(index % 2 ? trim : []));
+      const at = findImage(file);
+      const size = Number(file.readBigUInt64LE(at + imageHeader.size));
+      files[`${program}.sha256`] = Bun.SHA256.hash(file, "hex");
+      files[`${program}.image`] = Uint8Array.from(file.subarray(at, at + size));
+    };
+    await Promise.all(programs.map((program, index) => slot(() => compileOne(program, index))));
+    return files;
+  }
+  const sendPrograms = async (target: string, files: Awaited<ReturnType<typeof compilePrograms>>) =>
+    send("programs", target, await new Bun.Archive(files, { compress: "gzip" }).bytes());
+
+  test.skipIf(phase !== "build").each(targets.filter(target => target !== self))(
+    "build for %s",
+    async target => {
+      await sendPrograms(target, await compilePrograms(target));
+      using dir = tempDirWithBunTypes("cross-compile-project", project);
+      const sendExecutable = async (what: string, cwd: string, ...args: string[]) =>
+        send(what, target, Bun.gzipSync(await compile(target, cwd, what, ...args, ...trim), { level: 1 }));
+      await sendExecutable("project", join(String(dir), "app"), ...entryPoints);
+      await sendExecutable("suite", dirname(suite), suite);
+      rmSync(join(folder, target), { recursive: true });
+    },
+    600_000,
+  );
+
+  test.skipIf(phase !== "check" || !hostsThatBuildLikeThisOne.length).each(targets)(
+    "the others build the same bytes for %s",
+    async target => {
+      const here = await compilePrograms(target);
+      const differences: string[] = [];
+      for (const host of hostsThatBuildLikeThisOne) {
+        const there = await new Bun.Archive(receive("programs", host, target)).files();
+        for (const program of programs) {
+          if ((await there.get(`${program}.sha256`)!.text()) === here[`${program}.sha256`]) continue;
+          const ours = here[`${program}.image`] as Uint8Array;
+          const theirs = await there.get(`${program}.image`)!.bytes();
+          const offsets = ours.keys().filter(at => ours[at] !== theirs[at]);
+          differences.push(
+            `${host}: ${program}: images of ${theirs.length} and ${ours.length} bytes differ at [${offsets.take(8).toArray()}]`,
+          );
+        }
+      }
+      if (differences.length) await sendPrograms(target, here);
+      expect(differences).toEqual([]);
+    },
+    600_000,
+  );
+
+  async function runBuiltBy(host: string, what: string) {
+    const path = join(folder, exe(`${what}-by-${host}`, self));
+    writeFileSync(path, Bun.gunzipSync(receive(what, host, self)), { mode: 0o755 });
+    const { stdout, stderr, exitCode } = await spawned([path], folder, {
+      ...env,
+      BUN_JSC_crashIfInterpreterIsUsed: "1",
+    });
+    return { stdout, stderr, exitCode };
+  }
+
+  test.skipIf(phase !== "check").each(hosts)(
+    "the project that %s builds runs",
+    async host => {
+      const stdout = outputOn(process.platform, process.arch);
+      expect(await runBuiltBy(host, "project")).toEqual({ stdout, stderr: "", exitCode: 0 });
+    },
+    600_000,
+  );
+
+  test.skipIf(phase !== "check").each(hosts)(
+    "the suite that %s builds prints what plain Bun prints",
+    async host => {
+      const { stdout } = await spawned([await bunOf(self), suite], folder, env);
+      expect(await runBuiltBy(host, "suite")).toEqual({ stdout, stderr: "", exitCode: 0 });
+    },
+    600_000,
+  );
+});

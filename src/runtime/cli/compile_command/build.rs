@@ -1,6 +1,6 @@
 use bun_aot::engine::{
-    EngineModuleId, ExecutableIdentity, TargetImageForm, describe_difference_of_runtime,
-    has_compiler, image_alignment, used_features,
+    EngineModuleId, ExecutableIdentity, TargetRuntime, describe_difference_of_runtime,
+    has_compiler, used_features,
 };
 use bun_aot::statistics::{log_part_outside_stages, log_time_outside_stages};
 use bun_ast::Loader;
@@ -9,21 +9,26 @@ use bun_bundler::aot::{
     read_database_with_log,
 };
 use bun_bundler::options::{self, OutputFile};
+use bun_core::env::OperatingSystem;
 use bun_core::{CodeGenerationFromStrings, ZBox};
+use bun_exe_format::builtins::OFFSET_OF_PORTABLE_SOURCE_STAMP;
 use bun_exe_format::identity::{
     HostDescription, LeftOutOfBuild, RuntimeDescription, find_file_identity, find_process_identity,
     read_stamp_of_builtin_modules,
 };
 use bun_options_types::Format;
-use bun_options_types::aot_options::AotOptions;
+use bun_options_types::aot_options::{
+    AotOptions, TargetArchitecture, TargetPlatform, spell_for_target,
+};
+use bun_options_types::compile_target::CompileTarget;
 use bun_paths::{Path, to_portable};
 use bun_resolver::compiled_program::{
     PathForFileSystemAlone, encode_files_for_file_system_alone, folders_up_to,
 };
 use bun_sema::util::FxHashSet;
 use bun_standalone_graph::StandaloneModuleGraph::{
-    CompileResult, ExecutableRequest, Flags, GraphRequest, target_base_public_path, to_graph_bytes,
-    write_executable,
+    CompileResult, ExecutableRequest, Flags, GraphRequest, target_base_public_path,
+    target_executable, to_graph_bytes, write_executable,
 };
 use bun_standalone_graph::executable_request::ExecutableDetails;
 use bun_standalone_graph::{
@@ -46,6 +51,7 @@ unsafe extern "C" {
 
 struct ProductInputs<'p> {
     module_prefix: &'p [u8],
+    image_alignment: usize,
     outfile: Option<&'p [u8]>,
     plan: Option<&'p TrimPlan>,
     /// `BUN_DEBUG_TEST_UNTRIMMED_OUTFILE`, and what that executable leaves out.
@@ -84,7 +90,7 @@ pub(crate) fn compile_to_executable(
         target_base_public_path(request.executable.target.os, b"root/")
     };
     let compiler_called_at = bun_core::time::nano_timestamp();
-    let mut build = match build_program(request, bundler, target, module_prefix) {
+    let mut build = match build_program(request, bundler, &target, module_prefix) {
         Ok(build) => build,
         Err(failure) => {
             return Err(CompileFailure::Build {
@@ -132,6 +138,7 @@ pub(crate) fn compile_to_executable(
         }
         let product = ProductInputs {
             module_prefix,
+            image_alignment: target.runtime().image_alignment(),
             outfile,
             plan: trimming.plan(),
             untrimmed: (untrimmed.as_ref()).map(|(outfile, plan)| (*outfile, plan.as_ref())),
@@ -266,12 +273,23 @@ fn write_product(
         true => find_root_below_working_directory(&build.root_directory),
         false => None,
     };
+    let root_below_working_directory = (root_below_working_directory.as_deref())
+        .map(|root| spell_for_target(options.platform, root));
     let root_from_executable = match &request.product {
         CompileProduct::Executable { outfile } if knows_places => {
             find_root_from_executable(&build.root_directory, outfile)
         }
         _ => None,
     };
+    let root_from_executable =
+        (root_from_executable.as_deref()).map(|root| spell_for_target(options.platform, root));
+    // The program holds `__dirname` or the like, so it tells the folder itself, and asks for its own modules by paths below it.
+    let root_on_build_machine = (build.holds_source_paths && !options.runs_in_place).then(|| {
+        spell_for_target(
+            options.platform,
+            bun_paths::without_trailing_sep(&build.root_directory),
+        )
+    });
     #[cfg(unix)]
     let writes_unnamed_file = matches!(request.product, CompileProduct::UnnamedFile);
     let settings = &mut request.executable;
@@ -286,15 +304,13 @@ fn write_product(
         runtime_options: settings.runtime_options,
         compiled_program: Some(CompiledProgramInput {
             image: image.ok_or_else(corrupted_program)?,
-            image_alignment: image_alignment(),
+            image_alignment: product.image_alignment,
             entry_points: &entry_points,
             package_names: &package_names,
             path_aliases: &path_aliases,
             root_below_working_directory: root_below_working_directory.as_deref(),
             root_from_executable: root_from_executable.as_deref(),
-            // The program holds `__dirname` or the like, so it tells the folder itself, and asks for its own modules by paths below it.
-            root_on_build_machine: (build.holds_source_paths && !options.runs_in_place)
-                .then(|| bun_paths::without_trailing_sep(&build.root_directory)),
+            root_on_build_machine: root_on_build_machine.as_deref(),
             assets_named_at_root: &assets_named_at_root,
             refused_data: &build.refused_data,
             files_for_file_system_alone: &files_for_file_system_alone,
@@ -429,29 +445,39 @@ pub(super) fn corrupted_program() -> CompileFailure {
     CompileFailure::Graph(bun_standalone_graph::Error::CorruptedCompiledProgram)
 }
 
-#[derive(Copy, Clone)]
 struct Target {
     identity: ExecutableIdentity,
-    image_form: Option<TargetImageForm>,
+    description_of_engine: Vec<u8>,
     left_out: LeftOutOfBuild,
+}
+
+impl Target {
+    fn runtime(&self) -> TargetRuntime<'_> {
+        TargetRuntime(&self.description_of_engine)
+    }
 }
 
 fn check_request(request: &CompileRequest<'_, '_>) -> Result<Target, CompileFailure> {
     if !has_compiler() {
         return Err(CompileFailure::NoCompiler);
     }
-    if !request.executable.target.is_default() {
-        return Err(CompileFailure::CrossCompilation);
+    let settings = &request.executable;
+    if !settings.target.is_default() {
+        // SAFETY: the loader outlives the request, and the build, which reads it, has not begun.
+        let env = unsafe { &mut *settings.env };
+        let path = target_executable(settings.target, env, settings.executable_path)
+            .map_err(CompileFailure::Executable)?;
+        return check_template(path.as_bytes(), settings.target);
     }
     if let CompileProduct::Executable { .. } = request.product {
-        if let Some(path) = request.executable.executable_path {
-            return check_template(path);
+        if let Some(path) = settings.executable_path {
+            return check_template(path, settings.target);
         }
     }
     find_process_identity()
         .map(|identity| Target {
             identity: ExecutableIdentity(identity),
-            image_form: None,
+            description_of_engine: Vec::new(),
             left_out: LeftOutOfBuild(Bun__AOT__whatThisBuildLeavesOut()),
         })
         .map_err(CompileFailure::NoIdentity)
@@ -465,9 +491,8 @@ struct Template {
 
 #[repr(C)]
 struct BuiltinModulesHeader {
-    magic: [u8; 8],
-    version: u32,
-    source_stamp: u32,
+    in_front: [u8; OFFSET_OF_PORTABLE_SOURCE_STAMP],
+    portable_source_stamp: u32,
 }
 
 unsafe extern "C" {
@@ -476,23 +501,12 @@ unsafe extern "C" {
     safe fn Bun__AOT__whatThisBuildLeavesOut() -> u32;
 }
 
-const OFFSET_OF_IMAGE_FORM_IN_DESCRIPTION: usize = 26;
-
-fn image_form_of(template: &Template) -> Option<TargetImageForm> {
-    let engine = template.description.record(RuntimeDescription::ENGINE)?;
-    match engine.get(OFFSET_OF_IMAGE_FORM_IN_DESCRIPTION)? {
-        0 => Some(TargetImageForm::Absolute),
-        1 => Some(TargetImageForm::PositionIndependent),
-        _ => None,
-    }
-}
-
 fn left_out_of(template: &Template) -> LeftOutOfBuild {
     let record = template.description.record(RuntimeDescription::LEFT_OUT);
     record.and_then(LeftOutOfBuild::read).unwrap_or_default()
 }
 
-fn check_template(path: &[u8]) -> Result<Target, CompileFailure> {
+fn check_template(path: &[u8], compile_target: &CompileTarget) -> Result<Target, CompileFailure> {
     let read = with_executable_image(&ZBox::from_bytes(path), |file| {
         Some(Template {
             identity: find_file_identity(file).ok()?,
@@ -509,17 +523,31 @@ fn check_template(path: &[u8]) -> Result<Target, CompileFailure> {
         }
         Ok(Some(template)) => template,
     };
-    match find_difference(&template) {
-        Some(difference) => Err(CompileFailure::TemplateDiffers {
+    if let Some(difference) = find_difference(&template) {
+        return Err(CompileFailure::TemplateDiffers {
             path: path.to_vec(),
             difference,
-        }),
-        None => Ok(Target {
-            identity: ExecutableIdentity(template.identity),
-            image_form: image_form_of(&template),
-            left_out: left_out_of(&template),
-        }),
+        });
     }
+    let engine = template.description.record(RuntimeDescription::ENGINE);
+    let target = Target {
+        identity: ExecutableIdentity(template.identity),
+        description_of_engine: engine.unwrap_or_default().to_vec(),
+        left_out: left_out_of(&template),
+    };
+    let [platform, architecture] = target.runtime().platform_and_architecture();
+    let asked_platform = compile_target.aot_platform().map(TargetPlatform::name);
+    let asked_architecture = (compile_target.aot_architecture()).map(TargetArchitecture::name);
+    if asked_platform.map(str::as_bytes) != Some(platform)
+        || asked_architecture.map(str::as_bytes) != Some(architecture)
+    {
+        return Err(CompileFailure::TemplateIsForOtherPlatform {
+            path: path.to_vec(),
+            platform,
+            architecture,
+        });
+    }
+    Ok(target)
 }
 
 fn find_difference(template: &Template) -> Option<Vec<u8>> {
@@ -539,7 +567,7 @@ fn find_difference(template: &Template) -> Option<Vec<u8>> {
         sentence.extend_from_slice(own_revision);
         return Some(sentence);
     }
-    let own_stamp = bun_internal_modules_header.source_stamp;
+    let own_stamp = bun_internal_modules_header.portable_source_stamp;
     if template.stamp_of_builtin_modules != own_stamp {
         return Some(b"its built-in modules have another text".to_vec());
     }
@@ -558,7 +586,7 @@ fn find_difference(template: &Template) -> Option<Vec<u8>> {
 fn build_program(
     request: &mut CompileRequest<'_, '_>,
     bundler: BundlerInputs<'_>,
-    target: Target,
+    target: &Target,
     module_prefix: &[u8],
 ) -> Result<AotBuild, Box<AotBuildFailure>> {
     let working_directory = bun_sys::getcwd_alloc().ok();
@@ -600,7 +628,7 @@ fn build_program(
         assets: request.executable.assets,
         options: &options,
         executable_identity: target.identity,
-        image_form: target.image_form,
+        target_runtime: target.runtime(),
         module_prefix,
         outfile: outfile.as_deref(),
         replaced_file: replaced_file.as_deref(),
@@ -661,6 +689,7 @@ fn add_assets(
     let mut fs_only_paths = add_data_files_under_root(
         files_for_file_system,
         entry_name,
+        request.executable.target.os == OperatingSystem::Windows,
         root_directory,
         output_files,
     );
@@ -840,6 +869,7 @@ fn modified_at(path: &[u8]) -> Option<i64> {
 fn add_data_files_under_root(
     files_for_file_system: &FilesForFileSystem,
     entry_name: &[u8],
+    is_for_windows: bool,
     root_directory: &[u8],
     output_files: &mut Vec<OutputFile>,
 ) -> Vec<PathForFileSystemAlone> {
@@ -873,7 +903,7 @@ fn add_data_files_under_root(
     });
     let is_outfile = |path: &[u8]| {
         outfile.as_deref().is_some_and(|outfile| {
-            path == outfile || (cfg!(windows) && path.strip_suffix(b".exe") == Some(outfile))
+            path == outfile || (is_for_windows && path.strip_suffix(b".exe") == Some(outfile))
         })
     };
     // `bun run` refuses a `.json` file without a byte in it, and the build reads it as an empty object.

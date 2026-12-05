@@ -1,0 +1,258 @@
+// Builds for another platform, without the Bun of that platform: a stand-in says of itself what that Bun would.
+// cross-compile-between-machines.test.ts takes the real ones.
+import { expect } from "bun:test";
+import { chmodSync, existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from "fs";
+import { bunEnv, bunExe, isArm64, isLinux, isWindows, tempDirWithBunTypes as tempDir } from "harness";
+import { join } from "path";
+import { skipOrFail, testaot, toolEnv, whyNoTestaot } from "../engine/testaot";
+import { isHardened } from "../hardened";
+import { built, spawned } from "../harness/commands";
+import "../harness/real-executables";
+import { describe, test, unsupported } from "../supported";
+import { findImage, imageHeader } from "./compiled-image";
+import { entryPoints, outputOn, project } from "./cross-compile-project";
+
+const env = { ...bunEnv, NO_COLOR: "1" };
+const interpreterForbidden = { ...env, BUN_JSC_crashIfInterpreterIsUsed: "1" };
+const otherArch = isArm64 ? "x64" : "arm64";
+const thisBun = unsupported ? Buffer.alloc(0) : readFileSync(bunExe());
+
+/** JSC::AOT::RuntimeDescription::platform, and BuiltinPlatform. */
+const offsetOfPlatform = 25;
+const platforms = { windows: 4, freebsd: 8, android: 16 };
+
+/** Bun's own code holds the same eight bytes as an immediate. */
+function find(magic: string, isIt: (at: number) => boolean) {
+  for (let at = thisBun.indexOf(magic, 0, "latin1"); at >= 0; at = thisBun.indexOf(magic, at + 1, "latin1")) {
+    if (isIt(at)) return at;
+  }
+  throw new Error(`${bunExe()} has no ${magic}`);
+}
+const findEngine = () =>
+  find("BUNAOTRT", at => thisBun.readUInt32LE(at + 8) === 32 + 4 * thisBun.readUInt32LE(at + 12));
+const recordAt = (at: number) => thisBun.subarray(at, at + thisBun.readUInt32LE(at + 8));
+const recordOfSize = (magic: string, size: number) =>
+  recordAt(find(magic, at => thisBun.readUInt32LE(at + 8) === size));
+
+/** This Bun, which says that it is for another system. The code that is made for it runs here. */
+function writeCopyFor(platform: number, path: string) {
+  const copy = Buffer.from(thisBun);
+  copy[findEngine() + offsetOfPlatform] = platform;
+  writeFileSync(path, copy);
+  chmodSync(path, 0o755);
+}
+
+/** An executable of Windows without code: an identity, the descriptions, and the head of the built-in modules. */
+function writeExecutableOfWindows(engine: Buffer, path: string) {
+  const description = Buffer.from(engine);
+  description[offsetOfPlatform] = platforms.windows;
+  const padded = (bytes: Buffer, multiple: number) =>
+    Buffer.concat([bytes], Math.ceil(bytes.length / multiple) * multiple);
+  const debugDirectory = Buffer.alloc(28 + 24);
+  const modules = find("BUNBLTNS", at => thisBun.readUInt32LE(at + 8) < 256 && thisBun.readUInt32LE(at + 44) !== 0);
+  const sections: [string, Buffer][] = [
+    [".rdata", debugDirectory],
+    [
+      ".bunaot",
+      Buffer.concat(
+        [description, recordOfSize("BUNAOTHO", 56), recordOfSize("BUNAOTTB", 24)].map(record => padded(record, 8)),
+      ),
+    ],
+    [".bunblt", thisBun.subarray(modules, modules + 48)],
+  ];
+  const [pe, optional, table, sizeOfHeaders] = [0x40, 0x58, 0x148, 0x400];
+  debugDirectory.writeUInt32LE(2, 12);
+  debugDirectory.writeUInt32LE(24, 16);
+  debugDirectory.writeUInt32LE(sizeOfHeaders + 28, 24);
+  debugDirectory.write("RSDSthe identity ...", 28, "latin1");
+
+  const headers = Buffer.alloc(sizeOfHeaders);
+  headers.write("MZ", 0, "latin1");
+  headers.writeUInt32LE(pe, 0x3c);
+  headers.write("PE", pe, "latin1");
+  headers.writeUInt16LE(sections.length, pe + 6);
+  headers.writeUInt16LE(table - optional, pe + 20);
+  headers.writeUInt16LE(0x20b, optional);
+  headers.writeUInt32LE(0x1000, optional + 32);
+  headers.writeUInt32LE(0x200, optional + 36);
+  headers.writeUInt32LE(sizeOfHeaders, optional + 60);
+  headers.writeUInt32LE(16, optional + 108);
+  headers.writeUInt32LE(0x1000, optional + 112 + 6 * 8);
+  headers.writeUInt32LE(28, optional + 112 + 6 * 8 + 4);
+  let [address, offset] = [0x1000, sizeOfHeaders];
+  for (const [index, [name, bytes]] of sections.entries()) {
+    const at = table + index * 40;
+    headers.write(name, at, "latin1");
+    headers.writeUInt32LE(bytes.length, at + 8);
+    headers.writeUInt32LE(address, at + 12);
+    headers.writeUInt32LE(padded(bytes, 0x200).length, at + 16);
+    headers.writeUInt32LE(offset, at + 20);
+    address += padded(bytes, 0x1000).length;
+    offset += padded(bytes, 0x200).length;
+  }
+  writeFileSync(path, Buffer.concat([headers, ...sections.map(([, bytes]) => padded(bytes, 0x200))]));
+}
+
+const compile = (cwd: string, ...args: string[]) => spawned([bunExe(), "compile", ...args], cwd, env);
+
+function readImage(path: string) {
+  const file = readFileSync(path);
+  const at = findImage(file);
+  const word = (offset: number) => Number(file.readBigUInt64LE(at + offset));
+  const code = at + word(imageHeader.codeOffset);
+  return {
+    file,
+    image: file.subarray(at, at + word(imageHeader.size)),
+    code: file.subarray(code, code + word(imageHeader.executableSize)),
+    behind: file.subarray(
+      at + word(imageHeader.size),
+      file.lastIndexOf("\n---- Bun! ----\n", undefined as any, "latin1"),
+    ),
+  };
+}
+
+/** The paths of the entry points, in the order in which the executable searches them (append_record() in src/standalone_graph/compiled_program.rs). */
+function readEntryPointsInOrder(path: string) {
+  const { file, image, behind } = readImage(path);
+  const length = Buffer.alloc(4);
+  length.writeUInt32LE(image.length);
+  const record = behind.subarray(behind.indexOf(length) - 4);
+  const payload = file.subarray(image.byteOffset - file.byteOffset - record.readUInt32LE(0));
+  const count = record.readUInt32LE(8);
+  return Array.from({ length: count }, (_, place) => {
+    const entry = 16 + 16 * record.readUInt32LE(16 + 16 * count + 4 * place);
+    const start = record.readUInt32LE(entry + 8);
+    return payload.latin1Slice(start, start + record.readUInt32LE(entry + 12));
+  });
+}
+
+describe.skipIf(isHardened).concurrent("--target", () => {
+  test.skipIf(!isLinux).each([
+    ["android", `bun-linux-${process.arch}-android`],
+    ["freebsd", `bun-freebsd-${process.arch}`],
+  ] as const)("an executable for %s is made for it, and runs", async (platform, target) => {
+    using dir = tempDir("cross-compile-system", project);
+    const [folder, app] = [String(dir), join(String(dir), "app")];
+    writeCopyFor(platforms[platform], join(folder, "template"));
+    const flags = [`--target=${target}`, "--compile-executable-path=../template", "--outfile=../out"];
+    built(await compile(app, ...entryPoints, ...flags));
+    for (const name of ["app", "shared"]) renameSync(join(folder, name), join(folder, `${name}, moved away`));
+    const { stdout, stderr, exitCode } = await spawned([join(folder, "out")], folder, interpreterForbidden);
+    expect({ stdout, stderr }).toEqual({ stdout: outputOn(platform, process.arch), stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    `bun-freebsd-${process.arch}`,
+    `bun-${{ darwin: "darwin", win32: "windows" }[process.platform as string] ?? "linux"}-${otherArch}`,
+  ])("%s does not take the Bun of this platform", async target => {
+    using dir = tempDir("cross-compile-mismatch", { "main.ts": "console.log(1);\n" });
+    const flags = [`--target=${target}`, `--compile-executable-path=${bunExe()}`, "--outfile=out.exe"];
+    const { stderr, exitCode } = await compile(String(dir), "main.ts", ...flags);
+    expect(stderr).toContain(
+      `error: ${bunExe()} is built for ${process.platform} ${process.arch}, and the target is '${target.replace("arm64", "aarch64")}-v`,
+    );
+    expect(exitCode).toBe(1);
+    expect(existsSync(join(String(dir), "out.exe"))).toBe(false);
+  });
+
+  test("a description with a size of pages that no system has is refused", async () => {
+    using dir = tempDir("cross-compile-damaged", { "main.ts": "console.log(1);\n" });
+    const engine = Buffer.from(recordAt(findEngine()));
+    // The last facts are FOR_EACH_AOT_FACT_OF_TARGET_RUNTIME.
+    const imagePageSize = engine.length - 7 * 4;
+    const here = engine.readUInt32LE(imagePageSize);
+    engine.writeUInt32LE(3, imagePageSize);
+    writeExecutableOfWindows(engine, join(String(dir), "template.exe"));
+    const flags = [`--target=bun-windows-${process.arch}`, "--compile-executable-path=./template.exe"];
+    const { stderr, exitCode } = await compile(String(dir), "main.ts", ...flags, "--outfile=out.exe");
+    expect(stderr).toContain(
+      `error: ./template.exe can't run code compiled by this Bun: imagePageSize is 3 there and ${here} here`,
+    );
+    expect(exitCode).toBe(1);
+  });
+
+  test.skipIf(isWindows)("an executable for Windows spells its paths as Windows does", async () => {
+    using dir = tempDir("cross-compile-paths", project);
+    const [folder, app] = [String(dir), join(String(dir), "app")];
+    writeExecutableOfWindows(recordAt(findEngine()), join(folder, "template.exe"));
+    const flags = [`--target=bun-windows-${process.arch}`, "--compile-executable-path=../template.exe"];
+    const builds = await Promise.all([
+      compile(app, ...entryPoints, "--outfile=../here/out.exe"),
+      compile(app, ...entryPoints, ...flags, "--outfile=../there/out.exe"),
+    ]);
+    builds.forEach(built);
+
+    expect(readEntryPointsInOrder(join(folder, "there", "out.exe"))).toEqual([
+      String.raw`B:\~BUN\_.._\_.._\shared\job.ts`,
+      String.raw`B:\~BUN\root\node_modules\tool\lib\plugin.cjs`,
+      String.raw`B:\~BUN\root\src\a\worker.ts`,
+      String.raw`B:\~BUN\root\src\aB.ts`,
+      String.raw`B:\~BUN\root\src\lib\answer.ts`,
+      String.raw`B:\~BUN\root\src\main.ts`,
+      String.raw`B:\~BUN\root\src\spins.ts`,
+      expect.stringMatching(/^blob:/),
+    ]);
+
+    const namesBehindImage = (name: string, mount: RegExp) =>
+      readImage(join(folder, name, "out.exe"))
+        .behind.latin1Slice()
+        .split(mount)
+        .slice(1)
+        .map(rest => /^[\w./\\-]*/.exec(rest)![0].replaceAll("\\", "/"))
+        .sort();
+    const names = namesBehindImage("there", /B:[\\/]~BUN[\\/]/);
+    expect(names).toEqual(namesBehindImage("here", /\/\$bunfs\//));
+    expect(names).toContain("_.._/_.._/shared/job.ts");
+
+    const { image, behind } = readImage(join(folder, "there", "out.exe"));
+    const root = "C:" + realpathSync(app).replaceAll("/", "\\");
+    expect({
+      root: behind.includes(root),
+      dirname: image.includes(String.raw`${root}\node_modules\tool\lib`),
+      codeOfWorker: image.includes(String.raw`${root}\node_modules\tool\lib\index.cjs` + "`));"),
+      pathOfThisMachine: image.includes(realpathSync(app)) || behind.includes(realpathSync(app)),
+    }).toEqual({ root: true, dirname: true, codeOfWorker: true, pathOfThisMachine: false });
+  });
+
+  if (whyNoTestaot) return void skipOrFail(whyNoTestaot);
+
+  test("one process builds for both processors at once, as a process for each does", async () => {
+    using dir = tempDir("cross-compile-processor", {
+      "main.ts": `import path from "./module.wasm";
+const { exports } = new WebAssembly.Instance(new WebAssembly.Module(await Bun.file(path).arrayBuffer()));
+console.log(process.arch, Object.keys(exports), /a(b+)c/.exec(process.argv[2])?.[1]);
+`,
+      "wasm.d.ts": `declare module "*.wasm" {\n  const path: string;\n  export default path;\n}\n`,
+      "module.wasm": readFileSync(join(import.meta.dir, "../parallel/webassembly/branch-tables/module.wasm")),
+      "build.ts": `const [name, ...archs] = process.argv.slice(2);
+await Promise.all(archs.map((arch, index) => Bun.build({
+  entrypoints: ["./main.ts"],
+  compile: { aot: true, target: \`bun-windows-\${arch}\` as any, executablePath: \`./\${arch}.exe\`, outfile: \`./\${name}-\${index}/out.exe\` },
+})));
+`,
+    });
+    const folder = String(dir);
+    const described = Bun.spawnSync({
+      cmd: [testaot!, "list", "runtime-description", "--target-runtime=other-cpu"],
+      env: toolEnv,
+    });
+    expect(described.stderr.toString()).toBe("");
+    writeExecutableOfWindows(recordAt(findEngine()), join(folder, `${process.arch}.exe`));
+    writeExecutableOfWindows(described.stdout, join(folder, `${otherArch}.exe`));
+
+    const atOnce = ["x64", "arm64", "x64", "arm64"];
+    const build = (name: string, ...archs: string[]) => spawned([bunExe(), "build.ts", name, ...archs], folder, env);
+    (await Promise.all([build("x64", "x64"), build("arm64", "arm64"), build("at-once", ...atOnce)])).forEach(built);
+
+    const isCodeOfARM64 = (arch: string) => {
+      const { code } = readImage(join(folder, `${arch}-0`, "out.exe"));
+      let returns = 0;
+      for (let at = 0; at + 4 <= code.length; at += 4) if (code.readUInt32LE(at) === 0xd65f03c0) returns++;
+      return returns > 100;
+    };
+    expect({ x64: isCodeOfARM64("x64"), arm64: isCodeOfARM64("arm64") }).toEqual({ x64: false, arm64: true });
+    const hashOf = (name: string) => Bun.hash(readFileSync(join(folder, name, "out.exe")));
+    expect(atOnce.map((_, index) => hashOf(`at-once-${index}`))).toEqual(atOnce.map(arch => hashOf(`${arch}-0`)));
+  });
+});

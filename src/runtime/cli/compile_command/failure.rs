@@ -1,5 +1,6 @@
 use std::io::Write as _;
 
+use bstr::BStr;
 use bun_core::fmt as bun_fmt;
 use bun_exe_format::identity::IdentityError;
 use bun_options_types::compile_target::CompileTarget;
@@ -26,21 +27,24 @@ impl CompileFailure {
                 };
                 out.extend_from_slice(reason);
             }
-            CompileFailure::CrossCompilation => {
-                out.extend_from_slice(request_origin.subject().as_bytes());
-                out.extend_from_slice(
-                    b" can't cross-compile. It only builds for the platform it runs on",
-                );
-                if request_origin == RequestOrigin::CompileCommand {
-                    out.extend_from_slice(b"\nnote: run this on the target platform, or pass --no-aot to bundle your code with the Bun runtime instead, like bun build --compile");
-                }
-            }
             CompileFailure::TemplateUnreadable { error } => {
                 let _ = write!(out, "failed to read executable for '{target}': {error}");
             }
             CompileFailure::TemplateIsNotBun { path } => {
                 out.extend_from_slice(path);
-                out.extend_from_slice(b" can't run code compiled by this Bun. It isn't a Bun executable, or it's a different version. Use the same version of Bun, built for this platform");
+                out.extend_from_slice(b" can't run code compiled by this Bun. It isn't a Bun executable, or it's a different version. Use the same version of Bun");
+            }
+            CompileFailure::TemplateIsForOtherPlatform {
+                path,
+                platform,
+                architecture,
+            } => {
+                out.extend_from_slice(path);
+                let (platform, architecture) = (BStr::new(platform), BStr::new(architecture));
+                let _ = write!(
+                    out,
+                    " is built for {platform} {architecture}, and the target is '{target}'"
+                );
             }
             CompileFailure::TemplateDiffers { path, difference } => {
                 out.extend_from_slice(path);

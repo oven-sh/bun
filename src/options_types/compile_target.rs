@@ -14,6 +14,8 @@ use bun_paths::{self as path, NameTooLong, Path};
 use bun_semver::{SlicedString, Version};
 use bun_sys::Fd;
 
+use crate::aot_options::{TargetArchitecture, TargetPlatform};
+
 /// Used for `bun build --compile`
 #[derive(Clone, Copy)]
 pub struct CompileTarget {
@@ -119,7 +121,30 @@ impl CompileTarget {
 
     /// This bun itself: the host platform at this version. x64 ships as one build, which `-baseline` names too.
     pub fn is_this_bun(&self) -> bool {
-        self.is_host_platform() && self.version.eql(CompileTarget::default().version)
+        self.is_host_platform() && self.is_this_version()
+    }
+
+    pub fn is_this_version(&self) -> bool {
+        self.version.eql(CompileTarget::default().version)
+    }
+
+    pub fn aot_platform(&self) -> Option<TargetPlatform> {
+        match (self.libc, self.os) {
+            (Libc::Android, _) => Some(TargetPlatform::Android),
+            (_, OperatingSystem::Mac) => Some(TargetPlatform::Darwin),
+            (_, OperatingSystem::Linux) => Some(TargetPlatform::Linux),
+            (_, OperatingSystem::Windows) => Some(TargetPlatform::Windows),
+            (_, OperatingSystem::Freebsd) => Some(TargetPlatform::FreeBsd),
+            (_, OperatingSystem::Wasm) => None,
+        }
+    }
+
+    pub fn aot_architecture(&self) -> Option<TargetArchitecture> {
+        match self.arch {
+            Architecture::X64 => Some(TargetArchitecture::X64),
+            Architecture::Arm64 => Some(TargetArchitecture::Arm64),
+            Architecture::Wasm => None,
+        }
     }
 
     pub fn to_npm_registry_url<'a>(&self, buf: &'a mut [u8]) -> crate::Result<&'a [u8]> {

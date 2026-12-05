@@ -5,6 +5,7 @@
 #include "AOTSchemaHash.h"
 #include "BunCompiledModules.h"
 #include "JSBufferEncodingType.h"
+#include <JavaScriptCore/AOTBuiltinTable.h>
 #include <JavaScriptCore/AOTBuiltinTableBindings.h>
 #include <JavaScriptCore/AOTCompileOptionWords.h>
 #include <JavaScriptCore/AOTCurrentWork.h>
@@ -69,11 +70,16 @@ static String stringFromUTF8(BunAOTBytes bytes)
     return String::fromUTF8ReplacingInvalidSequences(std::span { bytes.ptr, bytes.len });
 }
 
-extern "C" void Bun__AOT__initializeOptions(Wire::CompileOptions* options)
+static JSC::AOT::TargetRuntime targetRuntimeOf(std::span<const uint8_t> description)
+{
+    return description.empty() ? JSC::AOT::thisRuntimeAsTarget : JSC::AOT::targetRuntimeDescribedBy(description);
+}
+
+extern "C" void Bun__AOT__initializeOptions(Wire::CompileOptions* options, BunAOTBytes targetRuntime)
 {
     WTF::initialize();
 
-    *options = JSC::AOT::makeDefaultCompileOptions();
+    *options = JSC::AOT::makeDefaultCompileOptions(targetRuntimeOf({ targetRuntime.ptr, targetRuntime.len }));
 }
 
 extern "C" size_t Bun__AOT__applyOptionWord(Wire::CompileOptions* options, BunAOTBytes word, uint8_t* message, size_t capacity)
@@ -129,7 +135,7 @@ static void ensureHostBindings()
     });
 }
 
-extern "C" BunAOTResult* Bun__AOT__compile(BunAOTBytes program, const JSC::AOT::ExternalFunctionBodies* externalBodies, void (*releaseProgram)(void* owner), void (*releaseBytesOfProgram)(void* owner), void* programOwner, const Wire::CompileOptions* options, const JSC::AOT::HostThreadPool* threadPool, size_t (*functionSourceSize)(void* owner, uint32_t module), void (*copyFunctionSource)(void* owner, uint32_t module, uint8_t* destination), const uint8_t* (*viewFunctionSource)(void* owner, uint32_t module), void (*releaseFunctionSources)(void* owner), BunAOTBytes orderFile)
+extern "C" BunAOTResult* Bun__AOT__compile(BunAOTBytes program, const JSC::AOT::ExternalFunctionBodies* externalBodies, void (*releaseProgram)(void* owner), void (*releaseBytesOfProgram)(void* owner), void* programOwner, const Wire::CompileOptions* options, const JSC::AOT::HostThreadPool* threadPool, size_t (*functionSourceSize)(void* owner, uint32_t module), void (*copyFunctionSource)(void* owner, uint32_t module, uint8_t* destination), const uint8_t* (*viewFunctionSource)(void* owner, uint32_t module), void (*releaseFunctionSources)(void* owner), BunAOTBytes orderFile, BunAOTBytes targetRuntime)
 {
     ensureHostBindings();
 
@@ -139,7 +145,7 @@ extern "C" BunAOTResult* Bun__AOT__compile(BunAOTBytes program, const JSC::AOT::
 #endif
 
     auto* result = new BunAOTResult;
-    result->output = JSC::callRemovable<JSC::RemovableFeature::ImageCompiler, JSC::RemovedFeatureStub::Abort, JSC::AOT::compileProgram>(std::span { program.ptr, program.len }, *options, threadPool, JSC::AOT::ProgramOwner { releaseProgram, programOwner, externalBodies, { programOwner, functionSourceSize, copyFunctionSource, viewFunctionSource, releaseFunctionSources }, releaseBytesOfProgram, { encodeForBuffer }, { orderFile.ptr, orderFile.len } });
+    result->output = JSC::callRemovable<JSC::RemovableFeature::ImageCompiler, JSC::RemovedFeatureStub::Abort, JSC::AOT::compileProgram>(std::span { program.ptr, program.len }, *options, threadPool, JSC::AOT::ProgramOwner { releaseProgram, programOwner, externalBodies, { programOwner, functionSourceSize, copyFunctionSource, viewFunctionSource, releaseFunctionSources }, releaseBytesOfProgram, { encodeForBuffer }, { orderFile.ptr, orderFile.len }, { targetRuntime.ptr, targetRuntime.len } });
     return result;
 }
 
@@ -159,9 +165,27 @@ extern "C" size_t Bun__AOT__describeDifferenceOfRuntime(const uint8_t* descripti
     return utf8.length();
 }
 
-extern "C" size_t Bun__AOT__imageAlignment()
+static const char* nameOfPlatform(JSC::AOT::BuiltinPlatform platform)
 {
-    return JSC::AOT::imageAlignment();
+    switch (platform) {
+    case JSC::AOT::BuiltinPlatform::Darwin:
+        return "darwin";
+    case JSC::AOT::BuiltinPlatform::Linux:
+        return "linux";
+    case JSC::AOT::BuiltinPlatform::Windows:
+        return "win32";
+    case JSC::AOT::BuiltinPlatform::FreeBSD:
+        return "freebsd";
+    case JSC::AOT::BuiltinPlatform::Android:
+        return "android";
+    }
+    RELEASE_ASSERT_NOT_REACHED();
+}
+
+extern "C" BunAOTTarget Bun__AOT__readTarget(const uint8_t* description, size_t size)
+{
+    JSC::AOT::TargetRuntime target = targetRuntimeOf({ description, size });
+    return { target.imagePageSize, nameOfPlatform(target.platform), target.architecture == Wire::Architecture::ARM64 ? "arm64" : "x64" };
 }
 
 extern "C" void Bun__AOT__relocateImage(uint8_t* image, size_t size, uint64_t address)

@@ -12,9 +12,7 @@ use bun_options_types::schema::api;
 use bun_options_types::trim::{Feature, TrimFeature, TrimRequest};
 use bun_trim::{TrimError, TrimRequestError};
 
-use super::compile_command::{
-    CompileFailure, RequestOrigin, print_error_and_notes, print_stored_strings_and_exit,
-};
+use super::compile_command::{RequestOrigin, print_error_and_notes, print_stored_strings_and_exit};
 use super::run_compiled;
 use super::startup_options::read_exec_argv;
 use crate::cli::arguments::{AUTO_PARAMS, BUILD_ONLY_PARAMS, ParamType};
@@ -184,7 +182,7 @@ pub(crate) struct CompileFlags<'a> {
     pub checks_types: bool,
     pub trim: TrimFlags<'a>,
     pub developer_words: Vec<(&'static str, Option<&'a [u8]>)>,
-    pub is_cross_compile: bool,
+    pub target: CompileTarget,
     pub exec_argv: &'a [u8],
 }
 
@@ -208,6 +206,8 @@ pub(crate) enum OptionError<'a> {
     App,
     Bytecode,
     CrossCompile,
+    OtherVersion,
+    InPlaceWithOtherPaths,
     HardenedBunRunsOnlyCompiledCode,
     InvalidValue {
         option: OptionName,
@@ -354,11 +354,27 @@ impl OptionError<'_> {
                 };
                 out.extend_from_slice(message);
             }
-            OptionError::CrossCompile => CompileFailure::CrossCompilation.write_message(
-                origin,
-                &CompileTarget::default(),
-                out,
-            ),
+            OptionError::CrossCompile => {
+                out.extend_from_slice(origin.subject().as_bytes());
+                out.extend_from_slice(
+                    b" can't cross-compile in this build of Bun. It only builds for the platform it runs on",
+                );
+            }
+            OptionError::OtherVersion => {
+                out.extend_from_slice(origin.subject().as_bytes());
+                out.extend_from_slice(
+                    b" can't build for another version of Bun. Remove the version from the target, or build with that version",
+                );
+                if origin == RequestOrigin::CompileCommand {
+                    out.extend_from_slice(b"\nnote: pass --no-aot to bundle your code with the Bun runtime instead, like bun build --compile");
+                }
+            }
+            OptionError::InPlaceWithOtherPaths => {
+                write_spelling(OptionName::InPlace, origin, out);
+                out.extend_from_slice(
+                    b" keeps the paths of this machine, so it can't build for Windows on another operating system, or the other way around",
+                );
+            }
             OptionError::HardenedBunRunsOnlyCompiledCode => {
                 write_spelling(OptionName::CodeFromDisk, origin, out);
                 out.extend_from_slice(
@@ -464,6 +480,10 @@ pub(crate) fn resolve<'a>(flags: &CompileFlags<'a>) -> Result<CompileSettings, O
         looks_for_type_errors: flags.checks_types,
         ..Default::default()
     };
+    if !flags.target.is_host_platform() {
+        options.platform = flags.target.aot_platform();
+        options.architecture = flags.target.aot_architecture();
+    }
     for &(key, value) in &flags.developer_words {
         apply_developer_word(key, value, &mut options)?;
     }
@@ -531,8 +551,15 @@ fn check_requires_aot<'a>(flags: &CompileFlags<'a>) -> Result<(), OptionError<'a
 }
 
 fn check_aot_combination<'a>(flags: &CompileFlags<'a>) -> Result<(), OptionError<'a>> {
-    if flags.is_cross_compile {
+    if !flags.target.is_this_version() {
+        return Err(OptionError::OtherVersion);
+    }
+    if !flags.target.is_host_platform() && cfg!(bun_hardened) {
         return Err(OptionError::CrossCompile);
+    }
+    let platform = flags.target.aot_platform();
+    if flags.is_in_place && platform.is_some_and(|it| !it.spells_paths_like_build_machine()) {
+        return Err(OptionError::InPlaceWithOtherPaths);
     }
     if flags.allows_code_from_disk && cfg!(bun_hardened) {
         return Err(OptionError::HardenedBunRunsOnlyCompiledCode);
@@ -766,7 +793,7 @@ fn add_engine_word<'a>(
 ) -> Result<(), OptionError<'a>> {
     // The table of these words is part of the compiler. Without the compiler the build fails whatever the word is.
     let rejected = bun_removable_features::removable_body!(AotCompiler, ReturnDefault, {
-        engine::check_option_word(&options.option_words, &word).err()
+        engine::check_option_word(&options.option_words, &word, options.architecture).err()
     });
     if let Some(RejectedOptionWord { word, sentence }) = rejected {
         return Err(OptionError::DeveloperWord {
@@ -971,7 +998,7 @@ fn read_build_flags<'c>(
             ..Default::default()
         },
         developer_words: read_developer_words(args),
-        is_cross_compile: !options.compile_target.is_this_bun(),
+        target: options.compile_target,
         exec_argv: options.compile_exec_argv.as_deref().unwrap_or_default(),
     }
 }

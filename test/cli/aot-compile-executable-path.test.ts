@@ -195,7 +195,7 @@ describe.concurrent("--compile-executable-path", () => {
     using dir = tempDir("aot-executable-path-other", { ...files, "no-bun": "#!/bin/sh\nexit 0\n" });
     const { stderr, exitCode } = await build(String(dir), "./no-bun");
     expect(stderr).toContain(
-      "error: ./no-bun can't run code compiled by this Bun. It isn't a Bun executable, or it's a different version. Use the same version of Bun, built for this platform",
+      "error: ./no-bun can't run code compiled by this Bun. It isn't a Bun executable, or it's a different version. Use the same version of Bun",
     );
     expect(exitCode).toBe(1);
     expect(existsSync(join(String(dir), "out"))).toBe(false);

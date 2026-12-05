@@ -141,10 +141,10 @@ test.concurrent("compile.aot: concurrent builds from several threads", async () 
   expect(outputs).toEqual(["1 89", "2 144", "1 89", "2 144"].map(stdout => ({ stdout, usesImage: true })));
 });
 
-const otherTarget = process.platform === "linux" ? "bun-darwin-x64" : "bun-linux-x64";
-const whyNot = "can't cross-compile. It only builds for the platform it runs on";
+const otherTarget = process.platform === "linux" ? "bun-darwin-x64-v1.0.0" : "bun-linux-x64-v1.0.0";
+const whyNot = "can't build for another version of Bun. Remove the version from the target, or build with that version";
 
-test.concurrent("--aot rejects cross-compilation and unsupported targets", async () => {
+test.concurrent("--aot rejects another version of Bun as the target", async () => {
   using dir = tempDir("compile-aot-cross", { "entry.ts": `console.log(1);` });
   const { stderr, exitCode } = await runCommand(
     [bunExe(), "build", "--compile", "--aot", `--target=${otherTarget}`, "entry.ts", "--outfile", "out"],
@@ -154,7 +154,7 @@ test.concurrent("--aot rejects cross-compilation and unsupported targets", async
   expect(exitCode).not.toBe(0);
 });
 
-test.concurrent("compile.aot rejects cross-compilation and unsupported targets", async () => {
+test.concurrent("compile.aot rejects another version of Bun as the target", async () => {
   using dir = tempDir("compile-aot-cross-api", { "entry.ts": `console.log(1);` });
   expect(() =>
     Bun.build({

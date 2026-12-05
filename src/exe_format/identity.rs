@@ -187,7 +187,10 @@ pub fn read_stamp_of_builtin_modules(file: &mut builtins::Image<'_>) -> Result<u
     let location = find_known_section(file, KnownSection::BuiltinModules)?;
     let offset = usize::try_from(location.file_offset).map_err(|_| SectionError::Invalid)?;
     let header = file.bytes(offset, builtins::HEADER_SIZE)?;
-    Ok(builtins::u32_at(&header, 12))
+    Ok(builtins::u32_at(
+        &header,
+        builtins::OFFSET_OF_PORTABLE_SOURCE_STAMP,
+    ))
 }
 
 pub fn find_process_identity() -> Result<[u8; 16], IdentityError> {

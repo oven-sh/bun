@@ -1,6 +1,7 @@
 use std::cell::OnceCell;
 use std::ops::Range;
 
+use bun_options_types::aot_options::TargetPlatform;
 use bun_sema::atom::Atom;
 use bun_sema::bind::SymbolId;
 use bun_sema::fold::{Constant, Decision, FoldedValue};
@@ -25,6 +26,7 @@ pub(crate) struct ScanInput<'a> {
     pub is_data: &'a dyn Fn(&[u8]) -> bool,
     pub find_path_at_run_time: &'a dyn Fn(Option<usize>) -> Result<Vec<u8>, Range<usize>>,
     pub sees_backslashes: Option<bool>,
+    pub platform: Option<TargetPlatform>,
     pub write_url: &'a dyn Fn(&[u8], Option<&[u8]>) -> Option<Vec<u8>>,
 }
 

@@ -20,7 +20,7 @@ pub use bun_options_types::standalone_path::is_bun_standalone_file_path;
 use bun_paths::{self as path, fs as bun_fs};
 use bun_resolver::LINKED_BYTECODE_REGION_COUNT;
 use bun_resolver::compiled_program::{
-    CompiledEntryPoint, CompiledProgram, ImageFile, compare_source_paths, join_public_path,
+    CompiledEntryPoint, CompiledProgram, ImageFile, compare_source_paths, public_path_from_root,
 };
 use bun_sourcemap as SourceMap;
 use bun_sourcemap::SerializedSourceMap::SerializedSourceMap;
@@ -1712,12 +1712,11 @@ fn key_above_root(
 ) -> Option<Vec<u8>> {
     let dest_path = module_dest_path(output_file);
     let program = program.filter(|_| dest_path.starts_with(b"../"))?;
-    join_public_path(
+    Some(public_path_from_root(
         prefix,
         program.levels_above_root as usize,
-        prefix,
         dest_path,
-    )
+    ))
 }
 
 /// Every region of the serialized graph is addressed by a `StringPointer`, a `u32` offset and
@@ -2210,6 +2209,7 @@ pub(crate) fn to_bytes(
             image_ptr,
             entry_point_path_ptrs,
             &module_files,
+            target.os == CompileTargetOs::Windows,
         )?;
         flags |= Flags::HAS_COMPILED_PROGRAM;
     }

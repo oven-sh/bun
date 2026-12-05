@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use bun_ast::{Loader, Location};
 use bun_builtin_sources::{Manifest, VIRTUAL_ROOT};
+use bun_options_types::aot_options::{TargetPlatform, spell_for_target};
 use bun_paths::is_absolute;
 use bun_sema::atom::{Atom, known};
 use bun_sema::hir::{CallId, ExprId, ExprKind, File, PropKey, UnOp};
@@ -277,6 +278,7 @@ pub struct Sources {
     found_entry_point_count: usize,
     manifest: &'static Manifest,
     holds_source_paths: Arc<AtomicBool>,
+    platform: Option<TargetPlatform>,
 }
 
 impl Sources {
@@ -370,7 +372,7 @@ impl Sources {
     pub fn source_path(&self, file: FileId) -> Option<Vec<u8>> {
         let path = self.find_source_path(file)?;
         self.holds_source_paths.store(true, Ordering::Relaxed);
-        Some(path)
+        Some(spell_for_target(self.platform, &path).into_owned())
     }
 
     pub fn note_source_paths_at_run_time(&self) {

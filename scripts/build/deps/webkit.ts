@@ -6,7 +6,7 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "2a55c6971f2840c02bf3b2f1e113869832cae705";
+export const WEBKIT_VERSION = "autobuild-preview-pr-1130-71636749";
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.
@@ -1474,10 +1474,17 @@ function aotGeneratedFiles(lists: LibraryLists, generator: "SCHEMA" | "BUILTIN_T
 function aotRuntimeFactsStep(wk: WebKitBuild, lists: LibraryLists): string[] {
   const script = join(wk.JSC, "aot", "image", "generator", "runtime-facts.ts");
   const outputs = lists.paths("JavaScriptCore_AOT_RUNTIME_FACTS_GENERATED_HEADERS");
+  const shared = lists.paths("JavaScriptCore_AOT_RUNTIME_FACTS_SHARED_SOURCES");
   gen(wk, {
     outputs,
-    cmd: [wk.cfg.bun, script, "--javascriptcore", wk.JSC, "--out", aotGeneratedDirectory(wk)],
-    inputs: [script, join(wk.JSC, "aot", "image", "AOTRuntimeFactsLeftOut.txt"), ...handwrittenAotFiles(wk.JSC)],
+    cmd: [wk.cfg.bun, script, "--javascriptcore", wk.JSC, "--out", aotGeneratedDirectory(wk), ...shared],
+    inputs: [
+      script,
+      join(wk.JSC, "aot", "image", "AOTRuntimeFactsLeftOut.txt"),
+      join(wk.JSC, "jit", "RuntimeLayout.h"),
+      ...handwrittenAotFiles(wk.JSC),
+      ...shared,
+    ],
     desc: "AOTRuntimeFactsOfLayouts.def",
   });
   return outputs;
@@ -1796,6 +1803,10 @@ interface JSCSources {
   compiledForSize: Map<string, string>;
   /** A bundle of aot/ and the sources that it includes. */
   bundledAotSources: Map<string, string[]>;
+  /** othercpu/: the generators of machine code once more, for the CPU that the compiler does not run on. */
+  otherCpu: string[];
+  /** The same for sources of aot/. */
+  otherCpuAot: string[];
 }
 
 /**
@@ -1828,6 +1839,8 @@ function jscSourceList(wk: WebKitBuild, lists: LibraryLists): JSCSources {
       ...lists.paths("JavaScriptCore_SOURCES"),
     ],
     compiledForSize,
+    otherCpu: lists.paths("JavaScriptCore_OTHER_CPU_SOURCES"),
+    otherCpuAot: lists.paths("JavaScriptCore_OTHER_CPU_AOT_SOURCES"),
     bundledAotSources: new Map(
       [...aot, ...aotCompiledForSize]
         .filter(path => path.startsWith(bundles))
@@ -1869,7 +1882,7 @@ const aotPrefixes: AotPrefix[] = [
 function jscGroup(
   wk: WebKitBuild,
   jsc: JSCCompileFlags,
-  { sources, compiledForSize, bundledAotSources }: JSCSources,
+  { sources, compiledForSize, bundledAotSources, otherCpu, otherCpuAot }: JSCSources,
   codegenReady: string[],
   llintAssembly: string,
 ): SourceGroup {
@@ -1929,6 +1942,13 @@ function jscGroup(
         }
         return extra.length > 0 ? { path, cflags: extra } : path;
       }),
+      // Each defines what it is compiled for in front of its first header.
+      ...otherCpu.map(path => ({ path, noPch: true })),
+      ...otherCpuAot.map(path => ({
+        path,
+        cflags: [...(cfg.release ? ["-mllvm=-unroll-runtime=false"] : []), "-Werror=switch", "-Werror=dangling"],
+        noPch: true,
+      })),
       // LowLevelInterpreter.cpp: the inline-asm interpreter (includes
       // LLIntAssembly.h). Its own settings, like cmake's LowLevelInterpreterLib:
       // no PCH, and an implicit dep on the generated assembly. Debug: -O1

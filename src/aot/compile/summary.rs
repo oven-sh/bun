@@ -53,8 +53,9 @@ pub(super) fn collect_entry_point_paths(
         .collect()
 }
 
-fn folder_of(path: &[u8]) -> &[u8] {
-    let end = path.iter().rposition(|&byte| bun_paths::is_sep(byte));
+fn folder_of(path: &[u8], is_for_windows: bool) -> &[u8] {
+    let is_sep = |&byte: &u8| bun_paths::is_sep(byte) || (is_for_windows && byte == b'\\');
+    let end = path.iter().rposition(is_sep);
     &path[..end.unwrap_or(0)]
 }
 
@@ -257,13 +258,14 @@ pub(super) fn collect_folder_paths(
     left_out: &[FileId],
 ) -> Vec<FolderPaths> {
     let (files, sources) = (project.loaded.files(), &project.sources);
+    let is_for_windows = (sources.root_of_executable()).is_some_and(|it| it.starts_with(b"B:/"));
     let compiled = files.compiled_files().iter();
     let mut folders: Vec<(&[u8], &[u8])> = compiled
         .filter(|file| left_out.binary_search(file).is_err())
         .map(|&file| {
             (
-                folder_of(sources.public_path(file)),
-                folder_of(to_native(files.module(file).file_name())),
+                folder_of(sources.public_path(file), is_for_windows),
+                folder_of(to_native(files.module(file).file_name()), false),
             )
         })
         .collect();

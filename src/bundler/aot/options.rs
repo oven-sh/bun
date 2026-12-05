@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use bun_aot::diagnostic_codes::Code;
 use bun_aot::diagnostics::log_diagnostic;
-use bun_aot::engine::{ExecutableIdentity, TargetImageForm};
+use bun_aot::engine::{ExecutableIdentity, TargetRuntime};
 use bun_aot::options::{
     Externals, LoadOptions, Options, PathFilter, PathOptions, RemovableOptions,
 };
@@ -31,7 +31,7 @@ pub(crate) struct OptionsInput<'r, 'i, 'a> {
     pub assets: &'i [Box<[u8]>],
     pub aot: &'r AotOptions,
     pub executable_identity: ExecutableIdentity,
-    pub image_form: Option<TargetImageForm>,
+    pub target_runtime: TargetRuntime<'r>,
     pub module_prefix: &'i [u8],
     pub typescript_libs: Libs<'r>,
     pub file_map: Option<&'i FileMap>,
@@ -61,7 +61,7 @@ pub(crate) fn options_from_bundler<'r>(
     Some(Options {
         aot: input.aot,
         executable_identity: input.executable_identity,
-        image_form: input.image_form,
+        target_runtime: input.target_runtime,
         entry_points,
         code: code_options(input),
         typescript_libs: input.typescript_libs,

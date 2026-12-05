@@ -142,6 +142,7 @@ pub(crate) fn freeze_sources(
         found_entry_point_count: input.found_entry_points.len(),
         manifest: input.manifest,
         holds_source_paths: Default::default(),
+        platform: input.options.aot.platform,
     };
     let linkable_files = || file_ids(file_count).filter(|&file| is_linkable(files, file));
     if !are_all_different(linkable_files().map(|file| sources.public_path(file))) {

@@ -155,13 +155,17 @@ pub(crate) enum AssetError {
 
 pub(crate) enum CompileFailure {
     NoCompiler,
-    CrossCompilation,
     NoIdentity(IdentityError),
     TemplateUnreadable {
         error: bun_sys::Error,
     },
     TemplateIsNotBun {
         path: Vec<u8>,
+    },
+    TemplateIsForOtherPlatform {
+        path: Vec<u8>,
+        platform: &'static [u8],
+        architecture: &'static [u8],
     },
     TemplateDiffers {
         path: Vec<u8>,

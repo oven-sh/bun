@@ -20,6 +20,8 @@ const TSCONFIG = JSON.stringify({
 });
 const BANNER_WITH_CODE = "--banner=globalThis.fromBanner = 1;";
 const BANNER_MESSAGE = "--aot does not support --banner with code";
+const VERSION_MESSAGE =
+  "--aot can't build for another version of Bun. Remove the version from the target, or build with that version";
 const otherTarget = process.platform === "linux" ? "bun-darwin-x64" : "bun-linux-x64";
 const hostSystem = { linux: "linux", darwin: "darwin", win32: "windows" }[process.platform as string];
 const hostTarget = hostSystem && `bun-${hostSystem}-${process.arch}${isMusl ? "-musl" : ""}`;
@@ -49,13 +51,8 @@ async function expectRejected(files: Record<string, string>, flag: string, messa
 const rejected: [flag: string, message: string][] = [
   [BANNER_WITH_CODE, BANNER_MESSAGE],
   ["--footer=globalThis.fromFooter = 1;", "--aot does not support --footer with code"],
-  [`--target=${otherTarget}`, "--aot can't cross-compile. It only builds for the platform it runs on"],
-  ...(hostTarget
-    ? ([[`--target=${hostTarget}-v1.0.0`, "--aot can't cross-compile. It only builds for the platform it runs on"]] as [
-        string,
-        string,
-      ][])
-    : []),
+  [`--target=${otherTarget}-v1.0.0`, VERSION_MESSAGE],
+  ...(hostTarget ? ([[`--target=${hostTarget}-v1.0.0`, VERSION_MESSAGE]] as [string, string][]) : []),
 ];
 
 // Flags that do not meet are given to one build.

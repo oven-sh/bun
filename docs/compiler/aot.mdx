@@ -42,7 +42,6 @@ What it costs:
 ## When to stay with the JIT
 
 - Your hot code is untyped JavaScript from npm.
-- You build on one platform and deploy to another. `bun compile` only builds for the platform it runs on, so run it in CI or in a container.
 - A library generates its hot code with `new Function`, as some validators and serializers do. [That code is interpreted](/compiler/compatibility#code-from-strings).
 - A dependency replaces methods of [built-in objects](/compiler/compatibility#built-in-objects-are-read-only). Assigning to `Array.prototype.push` throws a `TypeError`.
 - Your program spends its time in [WebAssembly](/compiler/compatibility#webassembly) that it downloads or generates at runtime.
@@ -74,6 +73,19 @@ bun compile ./server.ts --outfile server-aot
 </Tabs>
 
 `bun compile` is short for `bun build --compile --aot` and takes the same flags. Without an entry point, it uses the first of `"bin"`, `"module"` and `"main"` that `package.json` sets, or `index.ts` if there are none.
+
+### Cross-compile
+
+Pass `--target` to build for another operating system or processor. Every [supported target](/compiler/executables#supported-targets) can be built on every platform.
+
+```bash terminal icon="terminal"
+bun compile ./server.ts --target=bun-linux-arm64 --outfile server
+```
+
+- **The version of Bun is the one that compiles.** Machine code is made for one build of the runtime, so a version in the target, like `bun-linux-arm64-v1.2.0`, is an error. An executable that you pass to `--compile-executable-path` has to be the same build, for the platform of the target.
+- **Install the dependencies of the target.** Packages with native addons install a different binary on each platform: `bun install --os=linux --cpu=arm64`.
+- **`__dirname` and `__filename` are spelled for the target.** In an executable for Windows that you build on Linux, `/app/src` is `C:\app\src`. The other way around, `C:\app\src` is `/C/app/src`.
+- **The code is optimized as it is on the target, but for `Intl` and macOS.** macOS has its own locale data. An executable that you build on macOS for another system, or on another system for macOS, looks up date and number formats when it runs.
 
 ### Compile a CLI from npm
 

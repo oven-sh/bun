@@ -19,15 +19,15 @@ use core::ptr::NonNull;
 use bun_aot_interface::engine::shared;
 use bun_core::CodeGenerationFromStrings;
 use bun_core::ffi::zeroed;
-use bun_options_types::aot_options::{AotOptions, HeapSize};
+use bun_options_types::aot_options::{AotOptions, HeapSize, TargetArchitecture};
 use bun_removable_features::{Feature, FeatureSet};
 
 pub use self::records::{Position, builtin_of, feature_of, position_of};
 pub use self::shared::{
     EngineModuleId, ExecutableIdentity, RegExpLiteralCreation, RejectedOptionWord, StoredStrings,
-    StoredStringsForm, TargetImageForm, classify_regexp_literal, describe_difference_of_runtime,
+    StoredStringsForm, TargetRuntime, classify_regexp_literal, describe_difference_of_runtime,
     describe_regexp_construction_error, describe_regexp_syntax_error, has_compiler,
-    image_alignment, read_stored_strings, relocate_image,
+    read_stored_strings, relocate_image,
 };
 #[cfg(test)]
 use self::tests::{
@@ -45,7 +45,7 @@ pub use crate::ir::generated::{
     WorkerStartRecord, WorkerURLStartRecord,
 };
 use crate::ir::generated::{
-    AdmittedCode, CompileAction, CompileOptions, ExcludedCode, ImageForm, OutputOptions,
+    AdmittedCode, Architecture, CompileAction, CompileOptions, ExcludedCode, OutputOptions,
     ReferenceWidth, ReportSet, ResultSection,
 };
 use crate::ir::ids::{Id, ModuleId};
@@ -56,7 +56,7 @@ use crate::statistics::LimitValues;
 pub struct EngineRequest<'a> {
     pub options: &'a AotOptions,
     pub identity: ExecutableIdentity,
-    pub image_form: Option<TargetImageForm>,
+    pub target_runtime: TargetRuntime<'a>,
     pub thread_count: NonZeroUsize,
     pub lists_inlined_strings: bool,
 }
@@ -70,9 +70,12 @@ pub struct EngineOptions {
 bun_core::impl_no_uninit!(EngineOptions);
 bun_core::impl_zeroable!(CompileOptions);
 
-fn default_record() -> CompileOptions {
+fn default_record(target_runtime: TargetRuntime<'_>) -> CompileOptions {
     let mut record: CompileOptions = zeroed();
-    Bun__AOT__initializeOptions(&mut record);
+    // SAFETY: the engine reads the description and writes `record` before it returns.
+    unsafe {
+        Bun__AOT__initializeOptions(&raw mut record, BunAOTBytes::from_slice(target_runtime.0));
+    }
     record
 }
 
@@ -111,13 +114,6 @@ fn reports_of(options: &AotOptions) -> ReportSet {
 fn fill_record(record: &mut CompileOptions, request: &EngineRequest<'_>) {
     let options = request.options;
     record.executable_identity = request.identity.0;
-    match request.image_form {
-        Some(TargetImageForm::Absolute) => record.target.image_form = ImageForm::Absolute,
-        Some(TargetImageForm::PositionIndependent) => {
-            record.target.image_form = ImageForm::PositionIndependent;
-        }
-        None => {}
-    }
     record.target.reference_width = match options.heap {
         HeapSize::Standard => ReferenceWidth::Narrow,
         HeapSize::Huge => ReferenceWidth::Wide,
@@ -199,7 +195,7 @@ fn fill_feature_bits(bits: &mut [u64; 8], features: &FeatureSet) {
 
 impl EngineOptions {
     pub fn new(request: &EngineRequest<'_>) -> Result<EngineOptions, RejectedOptionWord> {
-        let mut record = default_record();
+        let mut record = default_record(request.target_runtime);
         fill_record(&mut record, request);
         for word in &request.options.option_words {
             apply_option_word(&mut record, word)?;
@@ -241,8 +237,14 @@ impl EngineOptions {
 pub fn check_option_word(
     earlier_words: &[Box<[u8]>],
     word: &[u8],
+    architecture: Option<TargetArchitecture>,
 ) -> Result<(), RejectedOptionWord> {
-    let mut record = default_record();
+    let mut record = default_record(TargetRuntime::default());
+    match architecture {
+        Some(TargetArchitecture::X64) => record.target.architecture = Architecture::X86_64,
+        Some(TargetArchitecture::Arm64) => record.target.architecture = Architecture::ARM64,
+        None => {}
+    }
     for earlier in earlier_words {
         apply_option_word(&mut record, earlier)?;
     }
@@ -254,6 +256,7 @@ pub fn compile(
     options: &EngineOptions,
     texts: &mut SourceTexts,
     order_file: &[u8],
+    target_runtime: TargetRuntime<'_>,
 ) -> EngineResult {
     let record = options.record;
     let bytes = BunAOTBytes::from_slice(program.as_slice());
@@ -269,7 +272,7 @@ pub fn compile(
         texts,
     };
     // SAFETY: the engine reads the bytes until it calls `release_bytes_of_program`, the program and its bodies until it calls `release_program` or returns, calls each at most once, reads
-    // the list of bodies, which may be null, the owner and the record only until it returns, and its result has no other owner.
+    // the list of bodies, which may be null, the owner, the record and the description only until it returns, and its result has no other owner.
     // It still calls `schedule` of the pool after it has returned, and what it schedules runs then: `REGION_THREADS` and its pool live
     // as long as the process.
     // The engine calls `release_function_sources` after the other three function source callbacks have returned.
@@ -287,6 +290,7 @@ pub fn compile(
             view_function_source,
             release_function_sources,
             BunAOTBytes::from_slice(order_file),
+            BunAOTBytes::from_slice(target_runtime.0),
         );
         EngineResult::new(NonNull::new(result).expect("Bun__AOT__compile returned null"))
     }
@@ -475,7 +479,7 @@ static REGION_THREADS: HostThreadPool = HostThreadPool {
 
 unsafe extern "C" {
     #[cfg(not(test))]
-    safe fn Bun__AOT__initializeOptions(options: &mut CompileOptions);
+    fn Bun__AOT__initializeOptions(options: *mut CompileOptions, target_runtime: BunAOTBytes);
     #[cfg(not(test))]
     fn Bun__AOT__applyOptionWord(
         options: *mut CompileOptions,
@@ -496,6 +500,7 @@ unsafe extern "C" {
         view_function_source: unsafe extern "C" fn(*mut c_void, u32) -> *const u8,
         release_function_sources: unsafe extern "C" fn(*mut c_void),
         order_file: BunAOTBytes,
+        target_runtime: BunAOTBytes,
     ) -> *mut BunAOTResult;
     fn Bun__AOT__resultSection(result: *const BunAOTResult, section: u32) -> BunAOTBytes;
     fn Bun__AOT__freeResult(result: *mut BunAOTResult);

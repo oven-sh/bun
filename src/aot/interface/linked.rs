@@ -1,5 +1,5 @@
 use bun_ast::Log;
-use bun_options_types::aot_options::{AotOptions, ExplainSet};
+use bun_options_types::aot_options::{AotOptions, ExplainSet, TargetArchitecture};
 use bun_sema::atom::Interner;
 use bun_sema::check::aot::NamedValues;
 use bun_sema::hir_from_data::DataValue;
@@ -29,7 +29,7 @@ bun_core::declare_linked! {
     pub fn bun_aot_compile(options: &Options<'_>, provider: &dyn SourceProvider, log: &mut Log) -> Result<Compilation, BuildFailed>;
     pub fn bun_aot_log_diagnostic(log: &mut Log, code: Code, arguments: &[&[u8]]);
     pub(crate) fn bun_aot_parse_json<'s>(text: &[u8], arena: &'s Arena, atoms: &Interner<'s>) -> Option<&'s DataValue<'s>>;
-    pub fn bun_aot_check_option_word(earlier_words: &[Box<[u8]>], word: &[u8]) -> Result<(), RejectedOptionWord>;
+    pub fn bun_aot_check_option_word(earlier_words: &[Box<[u8]>], word: &[u8], architecture: Option<TargetArchitecture>) -> Result<(), RejectedOptionWord>;
     pub fn bun_aot_used_features(result: &EngineResult) -> UsedFeatures;
     pub(crate) fn bun_aot_image(result: &EngineResult) -> Option<&[u8]>;
     pub(crate) fn bun_aot_image_mut_and_symbols(result: &mut EngineResult) -> (Option<&mut [u8]>, &[u8]);

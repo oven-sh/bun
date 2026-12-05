@@ -79,7 +79,7 @@ pub fn with_front_end_inputs<R>(
         assets: &[],
         aot: inputs.options,
         executable_identity: ExecutableIdentity([0; 16]),
-        image_form: None,
+        target_runtime: Default::default(),
         module_prefix: MODULE_PREFIX,
         typescript_libs: inputs.typescript_libs,
         file_map: None,

@@ -2136,6 +2136,7 @@ impl CodeHost for LoadHost<'_> {
             is_data: &is_data,
             find_path_at_run_time: &find_path_at_run_time,
             sees_backslashes: (!is_host_path(request.path)).then_some(sees_backslashes),
+            platform: options.aot.platform,
             write_url: &write_url,
         };
         source.contents = scan_file(request, &source.builtins, &scan);

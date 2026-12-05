@@ -216,17 +216,18 @@ impl FileLowering<'_, '_, '_, '_> {
                 }
             };
             add(&|path| Some(path.to_vec()));
-            add(&|path| Some(without_extension(path).to_vec()));
-            add(&|path| Some(directory_of_source(path).to_vec()));
+            add(&|path| Some(without_extension(path, is_windows).to_vec()));
+            add(&|path| Some(directory_of_source(path, is_windows).to_vec()));
             add(&|path| write_url_of_path(path));
-            add(&|path| write_url_of_path(without_extension(path)));
+            add(&|path| write_url_of_path(without_extension(path, is_windows)));
         }
         spellings
     }
 }
 
-fn without_extension(path: &[u8]) -> &[u8] {
-    let name = path.len() - bun_paths::basename(path).len();
+fn without_extension(path: &[u8], is_windows: bool) -> &[u8] {
+    let is_separator = |&byte: &u8| byte == b'/' || (is_windows && byte == b'\\');
+    let name = path.iter().rposition(is_separator).map_or(0, |at| at + 1);
     match strings::last_index_of_char(&path[name..], b'.') {
         Some(dot) if dot > 0 => &path[..name + dot],
         _ => path,

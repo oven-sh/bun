@@ -1290,13 +1290,14 @@ describe.concurrent("the send queue", () => {
       const result = await runPair(
         `
         child = spawnChild({
-          cmd: ["sh", "-c", "sleep 60 & echo $! > holder"],
+          cmd: ["sh", "-c", "sleep 60 & echo $! > holder; until [ -e sent ]; do sleep 0.01; done"],
           stdio: ["ignore", "ignore", "ignore"],
           onExit: () => void (exited = true),
           onDisconnect: () => console.log("disconnect"),
         });
         const big = Buffer.alloc(1 << 20, "a").toString();
         for (let i = 0; i < 6; i++) child.send(big, () => {});
+        fs.writeFileSync("sent", "");
         process.on("exit", () => process.kill(Number(fs.readFileSync("holder", "utf8"))));
       `,
         "",

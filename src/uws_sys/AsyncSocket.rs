@@ -22,9 +22,11 @@ struct CorkSlot {
 
 impl CorkSlot {
     fn new() -> Self {
+        let mut bytes = Vec::new();
+        bun_core::handle_oom(bytes.try_reserve_exact(CORK_CAPACITY));
         Self {
             owner: Cell::new(ptr::null()),
-            bytes: RefCell::new(Vec::with_capacity(CORK_CAPACITY)),
+            bytes: RefCell::new(bytes),
         }
     }
 

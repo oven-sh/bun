@@ -422,7 +422,7 @@ impl LoopData {
     }
 }
 
-/// Null if there is no loop. `uws_get_loop` then reads the `errno` that `us_create_loop` left.
+/// Null if there is no loop. The callers then read the `errno` that `us_create_loop` left.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__ThreadLoop__create() -> *mut Loop {
     unsafe extern "C" fn pre(loop_: *mut Loop) {

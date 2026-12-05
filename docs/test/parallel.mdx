@@ -67,6 +67,8 @@ The coordinator merges coverage, JUnit XML and snapshot writes, so `--parallel -
 
 If a worker crashes, for example because a test calls `process.exit`, the coordinator reports that worker's file as failed, and a new worker takes the remaining files. A crash from a fatal signal stops the whole run, so later passing files can't hide it. With one worker (`--parallel=1`, or a suite of one file), `bun test` runs the files in the main process, so `process.exit` ends the run with that exit code.
 
+If the coordinator or a worker cannot write to the channel between them (some sandboxes deny the system call), the run fails with an error that names the cause. Run the tests without `--parallel` in that environment.
+
 ### When `--parallel` helps, and when it doesn't
 
 `--parallel` pays off when running the tests takes most of the time: I/O waits, real computation, subprocesses, many files. It has costs too: each file evaluates its imports again in a fresh global (see [`--isolate`](#--isolate)), and each worker is a separate process with its own JIT warm-up.

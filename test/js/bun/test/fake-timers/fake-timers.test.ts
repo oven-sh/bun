@@ -306,8 +306,15 @@ describe("clearAllTimers", () => {
     vi.advanceTimersByTime(100);
     expect(order.takeOrderMessages()).toEqual([]);
   });
-  test("throws error if fake timers not active", () => {
-    expect(() => vi.clearAllTimers()).toThrow("Fake timers are not active");
+  test.each([
+    ["vi", vi],
+    ['vi of "bun:test"', bunVi],
+    ["jest", jest],
+  ])("%s: does nothing with real timers, as in Vitest and Jest", async (_, api) => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setTimeout(resolve, 1);
+    expect(api.clearAllTimers()).toBe(api);
+    await promise;
   });
 });
 describe("AbortSignal.timeout", () => {
@@ -848,21 +855,17 @@ describe("Date.now() mocking", () => {
   });
 
   test("Date.now() returns to real time when fake timers are disabled", () => {
+    const realBefore = Date.now();
     vi.useFakeTimers();
     const initialFakeTime = Date.now();
-    vi.advanceTimersByTime(1000);
-    const advancedFakeTime = Date.now();
-    expect(advancedFakeTime).toBe(initialFakeTime + 1000);
+    vi.advanceTimersByTime(3_600_000);
+    expect(Date.now()).toBe(initialFakeTime + 3_600_000);
 
     vi.useRealTimers();
 
-    // After disabling fake timers, Date.now() should return real time
-    // The real time should be close to when we started (within a few ms)
-    // It should NOT be the advanced fake time
     const realNow = Date.now();
-    // Allow 1ms tolerance for rounding
-    expect(Math.abs(realNow - initialFakeTime)).toBeLessThan(10);
-    expect(realNow).toBeLessThan(advancedFakeTime); // Real time hasn't advanced as much as fake time
+    expect(realNow).toBeGreaterThanOrEqual(realBefore);
+    expect(realNow).toBeLessThan(realBefore + 60_000);
   });
 
   test("Date.now() advances with advanceTimersToNextTimer", () => {
@@ -1071,15 +1074,14 @@ describe("performance.now() mocking", () => {
     vi.useFakeTimers();
     const initialFakeTime = performance.now();
     expect(initialFakeTime).toBe(0);
-    vi.advanceTimersByTime(1000);
-    const advancedFakeTime = performance.now();
-    expect(advancedFakeTime).toBe(1000);
+    vi.advanceTimersByTime(3_600_000);
+    expect(performance.now()).toBe(3_600_000);
 
     vi.useRealTimers();
 
-    // After disabling fake timers, performance.now() should return real time
     const realNow = performance.now();
-    expect(realNow - initialRealTime).toBeLessThan(100);
+    expect(realNow).toBeGreaterThanOrEqual(initialRealTime);
+    expect(realNow).toBeLessThan(initialRealTime + 60_000);
   });
 
   test("performance.now() advances with advanceTimersToNextTimer", () => {

@@ -1,25 +1,19 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use crate::JSGlobalObject;
-#[cfg(unix)]
 use crate::VirtualMachineRef as VirtualMachine;
-#[cfg(unix)]
 use crate::{Task, event_loop::EventLoop};
 use bun_event_loop::{Taskable, task_tag};
-#[cfg(unix)]
 use bun_threading::SignalRing;
 
-#[cfg(unix)]
 const BUFFER_SIZE: usize = 8192;
 
-/// Signal numbers queued by signal handlers on any thread for the main loop.
-#[cfg(unix)]
+/// Signal numbers queued for the main loop by signal handlers and Windows console events, on any thread.
 #[derive(Default)]
 pub struct PosixSignalHandle {
     ring: SignalRing<BUFFER_SIZE>,
 }
 
-#[cfg(unix)]
 impl PosixSignalHandle {
     // `pub const new = bun.TrivialNew(@This());`
     pub(crate) fn new(init: Self) -> Box<Self> {
@@ -34,7 +28,17 @@ impl PosixSignalHandle {
     /// Drain as many signals as possible and enqueue them as tasks in the event loop.
     /// Called by the main thread, the ring's single consumer.
     pub(crate) fn drain(&self, event_loop: &EventLoop) {
+        #[cfg(windows)]
+        let mut seen_mask = 0u32;
         while let Some(signal) = self.ring.dequeue() {
+            // Repeated console events coalesce into one signal, as in Node.js.
+            #[cfg(windows)]
+            {
+                if seen_mask & (1 << signal) != 0 {
+                    continue;
+                }
+                seen_mask |= 1 << signal;
+            }
             event_loop.enqueue_task(Task::new::<PosixSignalTask>(signal));
         }
     }
@@ -53,8 +57,7 @@ extern "C" fn Bun__onPosixSignal(number: i32) {
             && WATCH_MODE_KILL_SIGNAL.load(Ordering::Relaxed) != 0
             && WATCH_SIGINT_LISTENERS.load(Ordering::Acquire) == 0
         {
-            // SAFETY: `_exit(2)` is async-signal-safe and takes no pointers.
-            unsafe { libc::_exit(0) };
+            bun_core::Global::_exit(0);
         }
         if END_SIGNALS.contains(&number) {
             UNSEEN_SIGNALS.fetch_or(1 << number, Ordering::SeqCst);
@@ -63,29 +66,23 @@ extern "C" fn Bun__onPosixSignal(number: i32) {
                 return;
             }
         }
-        let Some(vm) = VirtualMachine::get_main_thread_vm() else {
+    }
+    let Some(vm) = VirtualMachine::get_main_thread_vm() else {
+        return;
+    };
+    // SAFETY: `vm` and its event loop are process-lifetime. This is any thread: it reads only
+    // `signal_handler` and `uws_loop`, which are written once.
+    let event_loop = unsafe { &(*vm).event_loop };
+    if let Some(handler) = event_loop.signal_handler.get() {
+        // No panic path in a signal handler: drop a number outside 1..=255.
+        let Some(signal) = u8::try_from(number).ok().filter(|&s| s != 0) else {
             return;
         };
-        // SAFETY: `vm` and its event loop are process-lifetime. This is any thread: it reads only
-        // the `signal_handler` slot, which is written once.
-        let handler = unsafe { (*vm).event_loop().signal_handler.get() };
-        if let Some(handler) = handler {
-            // `BackRef::deref` is the centralised set-once-NonNull proof; the
-            // pointee is all-atomic (`Sync`), so a `&PosixSignalHandle` from
-            // async-signal context is sound.
-            // No panic path in a signal handler: drop a number outside 1..=255.
-            let Some(signal) = u8::try_from(number).ok().filter(|&s| s != 0) else {
-                return;
-            };
-            if handler.enqueue(signal) {
-                // SAFETY: same process-lifetime event loop as above; `wakeup`
-                // is one async-signal-safe write to the loop's wakeup fd.
-                unsafe { (*vm).event_loop().wakeup() };
-            }
+        if handler.enqueue(signal) {
+            // One async-signal-safe write to the loop's wakeup fd.
+            event_loop.wakeup();
         }
     }
-    #[cfg(not(unix))]
-    let _ = number;
 }
 
 pub struct PosixSignalTask;
@@ -147,8 +144,8 @@ fn send_unseen_signals_again() {
         UNSEEN_SIGNALS.load(Ordering::SeqCst) & !SIGNALS_SENT_BY_SCRIPT.load(Ordering::SeqCst);
     for number in END_SIGNALS {
         if unseen & (1 << number) != 0 {
-            // SAFETY: both are async-signal-safe and take no pointers.
-            unsafe { libc::kill(libc::getpid(), number) };
+            // Both are async-signal-safe.
+            bun_spawn::ffi::kill(bun_core::ffi::getpid(), number);
         }
     }
 }
@@ -271,18 +268,15 @@ impl PosixSignalTask {
 
 #[unsafe(no_mangle)]
 extern "C" fn Bun__ensureSignalHandler() {
-    #[cfg(unix)]
-    {
-        if let Some(vm) = VirtualMachine::get_main_thread_vm() {
-            // SAFETY: `vm` and its event loop are process-lifetime. A Worker can be the caller:
-            // only this slot is reached.
-            let handler = &unsafe { &*vm }.event_loop().signal_handler;
-            if handler.get().is_none() {
-                let boxed = PosixSignalHandle::new(PosixSignalHandle::default());
-                handler.set(Some(bun_ptr::BackRef::from(bun_core::heap::into_raw_nn(
-                    boxed,
-                ))));
-            }
+    if let Some(vm) = VirtualMachine::get_main_thread_vm() {
+        // SAFETY: `vm` and its event loop are process-lifetime. A Worker can be the caller:
+        // only this slot is reached.
+        let handler = unsafe { &(*vm).event_loop.signal_handler };
+        if handler.get().is_none() {
+            let boxed = PosixSignalHandle::new(PosixSignalHandle::default());
+            handler.set(Some(bun_ptr::BackRef::from(bun_core::heap::into_raw_nn(
+                boxed,
+            ))));
         }
     }
 }

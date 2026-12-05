@@ -1,5 +1,6 @@
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub enum Encoding {
+    #[default]
     Identity,
     Gzip,
     Deflate,
@@ -27,10 +28,6 @@ impl Encoding {
         } else {
             None
         }
-    }
-
-    pub fn can_use_lib_deflate(self) -> bool {
-        matches!(self, Encoding::Gzip | Encoding::Deflate)
     }
 
     pub fn is_compressed(self) -> bool {

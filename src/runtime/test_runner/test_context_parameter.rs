@@ -21,7 +21,7 @@ pub(crate) enum ContextParameter {
     TextLeftOut,
 }
 
-pub(crate) const TEXT_LEFT_OUT: &str = "fixtures are chosen by the properties that a callback destructures, and this build holds no function source to read them from (--no-compile-function-source)";
+pub(crate) const TEXT_LEFT_OUT: &str = "fixtures are chosen by the properties that a callback destructures, and this build has no function source to read them from (--no-compile-function-source)";
 
 unsafe extern "C" {
     safe fn Bun__JSFunction__sourceFromParameters(

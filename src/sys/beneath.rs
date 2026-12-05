@@ -56,7 +56,7 @@ pub fn openat(dir: Fd, path: &ZStr, flags: i32, mode: Mode, symlinks: Symlinks) 
                 && matches!(err.get_errno(), E::ELOOP | E::ENOTDIR | E::EMLINK) => {}
         result => return result,
     }
-    let resolved = resolve_symlinks(dir, path, flags, symlinks)?;
+    let resolved = resolve_symlinks(dir, path, flags, symlinks, Missing::Last)?;
     open_without_symlinks(dir, ZStr::from_slice_with_nul(&resolved), flags, mode)
         .map_err(|e| e.with_path(path.as_bytes()))
 }
@@ -109,6 +109,11 @@ fn openat_by_kernel(
     }
 }
 
+/// To look names up in.
+pub fn open_dir(dir: Fd, path: &ZStr, symlinks: Symlinks) -> Maybe<Dir> {
+    openat(dir, path, SEARCH, 0, symlinks).map(Dir::from_fd)
+}
+
 pub fn mkdirat(dir: Fd, path: &[u8], mode: Mode, symlinks: Symlinks) -> Maybe<()> {
     in_parent(dir, path, symlinks, Tag::mkdir, |parent, name| {
         crate::mkdirat(parent, name, mode)
@@ -130,7 +135,7 @@ pub fn symlinkat_where_safe(
     target: &ZStr,
     dir: Fd,
     path: &[u8],
-    is_safe: impl FnOnce(&[u8]) -> bool,
+    is_safe: &dyn Fn(&[u8]) -> bool,
 ) -> Maybe<()> {
     let result = symlinkat(target, dir, path, Symlinks::Refuse);
     let (Err(err), Some(slash)) = (&result, strings::last_index_of_char(path, b'/')) else {
@@ -140,7 +145,7 @@ pub fn symlinkat_where_safe(
         return result;
     }
     let parent = z(&path[..slash], Tag::symlinkat)?;
-    let mut resolved = resolve_symlinks(dir, &parent, 0, Symlinks::FollowInside)?;
+    let mut resolved = resolve_symlinks(dir, &parent, 0, Symlinks::FollowInside, Missing::Last)?;
     resolved.pop();
     resolved.extend_from_slice(&path[slash..]);
     if !is_safe(&resolved) {
@@ -174,7 +179,7 @@ fn in_parent<T>(
     let Some(slash) = strings::last_index_of_char(path, b'/') else {
         return f(dir, &z(path, tag)?);
     };
-    let parent = Dir::from_fd(openat(dir, &z(&path[..slash], tag)?, SEARCH, 0, symlinks)?);
+    let parent = open_dir(dir, &z(&path[..slash], tag)?, symlinks)?;
     f(parent.fd(), &z(&path[slash + 1..], tag)?).map_err(|e| e.with_path(path))
 }
 
@@ -205,8 +210,29 @@ fn open_component_by_component(dir: Fd, path: &ZStr, flags: i32, mode: Mode) -> 
     Err(with_path(Error::from_code(E::ENOENT, Tag::open)))
 }
 
+/// Where [`make_path`] would make `path`, as long as the disk does not change. `.` for `dir` itself.
+pub fn real_path(dir: Fd, path: &[u8]) -> Maybe<Vec<u8>> {
+    let path = z(path, Tag::open)?;
+    let mut resolved = resolve_symlinks(dir, &path, 0, Symlinks::FollowInside, Missing::Any)?;
+    resolved.pop();
+    Ok(resolved)
+}
+
+/// Which names need not exist.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    Last,
+    Any,
+}
+
 /// `path` without its symlinks and with a NUL. Only what refuses symlinks may use it: the disk can change after this has read it.
-fn resolve_symlinks(dir: Fd, path: &ZStr, flags: i32, symlinks: Symlinks) -> Maybe<Vec<u8>> {
+fn resolve_symlinks(
+    dir: Fd,
+    path: &ZStr,
+    flags: i32,
+    symlinks: Symlinks,
+    missing: Missing,
+) -> Maybe<Vec<u8>> {
     fn read_link(dir: Fd, path: &mut Vec<u8>, target: &mut [u8]) -> Maybe<usize> {
         let len = path.len();
         path.push(0);
@@ -258,10 +284,14 @@ fn resolve_symlinks(dir: Fd, path: &ZStr, flags: i32, symlinks: Symlinks) -> May
         }
         resolved.extend_from_slice(name);
         let last = strings::trim_left(after, b"/").is_empty();
+        let may_be_missing = last || missing == Missing::Any;
         let len = match read_link(dir, &mut resolved, &mut target_buf.0) {
             // `O_EXCL` is about the symlink itself.
             Ok(len) if !(last && exclusive) => len,
-            Err(err) if err.get_errno() != E::EINVAL && !(last && err.get_errno() == E::ENOENT) => {
+            Err(err)
+                if err.get_errno() != E::EINVAL
+                    && !(may_be_missing && err.get_errno() == E::ENOENT) =>
+            {
                 return Err(with_path(err));
             }
             _ => {

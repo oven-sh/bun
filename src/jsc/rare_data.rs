@@ -1,4 +1,4 @@
-use core::cell::OnceCell;
+use core::cell::{Cell, OnceCell};
 use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::sync::atomic::Ordering;
@@ -201,15 +201,20 @@ pub struct RareData {
     /// `bun test --parallel` IPC channel (worker ↔ coordinator). Survives the
     /// per-file isolation swap so the worker keeps its link to the coordinator.
     pub(crate) test_parallel_ipc_group: SocketGroup,
+    #[cfg(windows)]
+    pub has_test_coordinator_pipe: core::cell::Cell<bool>,
     /// The client sockets of the VM's own contexts.
     pub(crate) socket_groups: SocketGroups,
 
     /// `ssl_ctx_cache.getOrCreate(&.{})` — i.e. the default-trust-store client
     /// CTX. Cached separately so the hot `tls:true` / `wss://` path skips even the
     /// SHA-256 + map lookup. Ref owned here. Lazy-init body lives in
-    /// `bun_runtime` (it calls `SSLContextCache::get_or_create_opts`).
+    /// `bun_runtime` (it calls `SSLContextCache::get_or_create_digest`).
     /// Held until `tls.DEFAULT_CIPHERS` is assigned so the weak-cache entry never tombstones.
     pub default_client_ssl_ctx: JsCell<Option<boring::OwnedSslCtx>>,
+    /// The config of a `fetch` without TLS options, kept so each request doesn't copy and hash the default CA list.
+    pub http_client_tls_defaults: JsCell<Option<bun_http::ssl_config::SharedPtr>>,
+    pub(crate) tls_defaults_version: Cell<u64>,
 
     /// Watch-mode restart needs to RST every listen socket so the new process
     /// can rebind without `EADDRINUSE`. Written on the JS thread; drained on
@@ -219,8 +224,8 @@ pub struct RareData {
 
     pub pipe_read_scratch: Box<bun_event_loop::PipeReadScratch>,
 
-    /// `node:http2` PADDED DATA scratch; see [`Self::take_h2_padded_frame_buffer`].
-    h2_padded_frame_buffer: JsCell<Option<Box<H2PaddedFrameBuffer>>>,
+    /// `node:http2` outbound header block scratch; see [`Self::take_h2_header_scratch`].
+    h2_header_scratch: JsCell<Option<H2HeaderScratch>>,
     /// Output scratch for one JS-thread `CompressionStream` step; see [`Self::take_compression_scratch`].
     compression_scratch: JsCell<Option<Vec<u8>>>,
     /// Inflated payload of one `new WebSocket()` client message; see [`Self::take_websocket_inflate_scratch`].
@@ -236,15 +241,18 @@ pub struct RareData {
     pub node_quic_callbacks: JsCell<Strong>,
     default_csrf_secret: OnceCell<[u8; 16]>,
 
-    /// Owned NUL-terminated buffer. `len()` includes the trailing 0;
-    /// [`Self::tls_default_ciphers`] strips it.
-    tls_default_ciphers: JsCell<Option<Box<[u8]>>>,
+    /// The TLS 1.2 list assigned to `tls.DEFAULT_CIPHERS`.
+    pub(crate) tls_default_ciphers: JsCell<Option<Box<[u8]>>>,
+
+    /// PEM blocks given to `tls.setDefaultCACertificates`, for clients built natively.
+    pub(crate) tls_default_ca: JsCell<Option<Box<[Box<[u8]>]>>>,
 
     // proxy_env_storage moved to VirtualMachine — see comment there on why
     // lazy RareData creation raced with worker spawn.
     spawn_sync_event_loop_: OnceCell<Box<SpawnSyncEventLoop>>,
 
     pub path_buf: JsCell<PathBuf>,
+    pub(crate) last_ropes: LastRopes,
 }
 
 #[cfg(not(windows))]
@@ -262,20 +270,44 @@ impl RareData {
             file_polls: OnceCell::new(),
             spawn_ipc_group: SocketGroup::default(),
             test_parallel_ipc_group: SocketGroup::default(),
+            #[cfg(windows)]
+            has_test_coordinator_pipe: Default::default(),
             socket_groups: SocketGroups::new(),
             default_client_ssl_ctx: JsCell::new(None),
+            http_client_tls_defaults: JsCell::new(None),
+            tls_defaults_version: Cell::new(0),
             listening_sockets_for_watch_mode: Mutex::new(Vec::new()),
             pipe_read_scratch: Box::new(bun_event_loop::PipeReadScratch::new()),
-            h2_padded_frame_buffer: JsCell::new(None),
+            h2_header_scratch: JsCell::new(None),
             compression_scratch: JsCell::new(None),
             websocket_inflate_scratch: JsCell::new(None),
             s3_default_client: JsCell::new(Strong::empty()),
             node_quic_callbacks: JsCell::new(Strong::empty()),
             default_csrf_secret: OnceCell::new(),
             tls_default_ciphers: JsCell::new(None),
+            tls_default_ca: JsCell::new(None),
             spawn_sync_event_loop_: OnceCell::new(),
             path_buf: JsCell::default(),
+            last_ropes: LastRopes::default(),
         }
+    }
+}
+
+/// Some of the strings that [`Self::remember`] was called for. Keeps none of them alive.
+pub(crate) struct LastRopes([Cell<(usize, u32)>; 64]);
+
+impl Default for LastRopes {
+    fn default() -> Self {
+        Self([const { Cell::new((0, 0)) }; 64])
+    }
+}
+
+impl LastRopes {
+    /// Whether `string` was remembered. False if a string with the same place took over, or after a collection.
+    pub(crate) fn remember(&self, string: &crate::JSString) -> bool {
+        let key = string.address_and_version();
+        // A rope takes 32 bytes.
+        self.0[key.0 / 32 % self.0.len()].replace(key) == key
     }
 }
 
@@ -284,19 +316,19 @@ impl RareData {
 // ──────────────────────────────────────────────────────────────────────────
 
 /// Reusable heap buffer for path.resolve, path.relative, and path.toNamespacedPath.
-/// Three fixed-size tiers, lazily allocated on first use. Safe because JS is single-threaded.
+/// Three tiers, lazily allocated on first use. Safe because JS is single-threaded.
 #[derive(Default)]
 pub struct PathBuf {
     pub(crate) small: Option<Box<[u8; 2 * MAX_PATH_BYTES]>>,
     pub(crate) medium: Option<Box<[u8; 8 * MAX_PATH_BYTES]>>,
-    pub(crate) large: Option<Box<[u8; 32 * MAX_PATH_BYTES]>>,
+    /// As long as the longest use so far: what is behind that is neither zeroed nor resident.
+    pub(crate) large: Vec<u8>,
 }
 
 impl PathBuf {
     const S: usize = MAX_PATH_BYTES;
 
-    /// Returns the smallest lazily-allocated tier buffer that fits `min_len`.
-    // Revisit caller semantics for inputs exceeding the large tier.
+    /// Returns the smallest lazily-allocated tier buffer that fits `min_len`, which may be no longer than that.
     pub fn get(&mut self, min_len: usize) -> &mut [u8] {
         if min_len <= 2 * Self::S {
             &mut **self
@@ -307,17 +339,22 @@ impl PathBuf {
                 .medium
                 .get_or_insert_with(bun_core::boxed_zeroed::<[u8; 8 * MAX_PATH_BYTES]>)
         } else {
-            &mut **self
-                .large
-                .get_or_insert_with(bun_core::boxed_zeroed::<[u8; 32 * MAX_PATH_BYTES]>)
+            if self.large.len() < min_len {
+                let spare = (32 * Self::S).saturating_sub(self.large.len());
+                self.large.reserve_exact(spare);
+                self.large.resize(min_len, 0);
+            }
+            &mut self.large
         }
     }
 }
 
-// Drop is automatic for Option<Box<...>> fields — no explicit deinit needed.
-
-/// One max-size HTTP/2 PADDED DATA frame payload (pad-length byte + data + padding).
-pub type H2PaddedFrameBuffer = [u8; 16384];
+/// One outbound `node:http2` header block: the staged fields and their HPACK encoding.
+#[derive(Default)]
+pub struct H2HeaderScratch {
+    pub block: bun_http_types::h2::header_block::HeaderFields,
+    pub encoded: Vec<u8>,
+}
 
 // ──────────────────────────────────────────────────────────────────────────
 // ProxyEnvStorage
@@ -615,9 +652,12 @@ impl SocketGroups {
 
     /// Close every socket in these groups (JS thread), for a context that has stopped: nothing
     /// connects for it any more, so one pass leaves them empty.
-    pub(crate) fn close_all(&self) {
+    pub(crate) fn close_all(&self, reason: crate::StopReason) {
         for group in self.each() {
-            group.close_all();
+            match reason {
+                crate::StopReason::VmTeardown => group.close_all_as_thread_ends(),
+                crate::StopReason::Disposed => group.close_all(),
+            }
         }
     }
 }
@@ -667,20 +707,22 @@ impl RareData {
 
     // ── lazy-init: misc heap slots ────────────────────────────────────────
 
-    /// Take the padded-frame scratch out of its slot (lazily allocated). By value rather
-    /// than borrowed: the socket write it feeds can re-enter JS and reach this path
-    /// again, and that nested caller then finds the slot empty and allocates its own.
-    pub fn take_h2_padded_frame_buffer(&self) -> Box<H2PaddedFrameBuffer> {
-        self.h2_padded_frame_buffer
-            .take()
-            .unwrap_or_else(bun_core::boxed_zeroed::<H2PaddedFrameBuffer>)
+    /// Taken by value: a header value's `toString` can re-enter, and the nested caller then finds the slot empty and makes its own.
+    pub fn take_h2_header_scratch(&self) -> H2HeaderScratch {
+        self.h2_header_scratch.take().unwrap_or_default()
     }
 
-    /// Hand a taken buffer back; the slot keeps the first one returned.
-    pub fn put_back_h2_padded_frame_buffer(&self, buffer: Box<H2PaddedFrameBuffer>) {
-        self.h2_padded_frame_buffer.with_mut(|slot| {
-            slot.get_or_insert(buffer);
-        });
+    /// Returns a taken scratch. Keeps the first one returned and drops oversized ones.
+    pub fn put_back_h2_header_scratch(&self, mut scratch: H2HeaderScratch) {
+        const KEEP: usize = 64 * 1024;
+        if self.h2_header_scratch.get().is_none()
+            && scratch.block.capacity() <= KEEP
+            && scratch.encoded.capacity() <= KEEP
+        {
+            scratch.block.clear();
+            scratch.encoded.clear();
+            self.h2_header_scratch.set(Some(scratch));
+        }
     }
 
     /// Empty `Vec` with whatever capacity the last step left behind.
@@ -698,7 +740,7 @@ impl RareData {
     }
 
     /// Empty `Vec` with whatever capacity the last WebSocket client inflate left behind. By value,
-    /// like [`Self::take_h2_padded_frame_buffer`]: delivering the payload runs JS, which can reach
+    /// like [`Self::take_h2_header_scratch`]: delivering the payload runs JS, which can reach
     /// this path again before the buffer comes back.
     pub fn take_websocket_inflate_scratch(&self) -> Vec<u8> {
         self.websocket_inflate_scratch.take().unwrap_or_default()
@@ -722,24 +764,29 @@ impl RareData {
     }
 
     pub(crate) fn tls_default_ciphers(&self) -> Option<&[u8]> {
-        // The stored buffer is NUL-terminated (set_tls_default_ciphers
-        // appends 0); the trailing NUL is stripped from the returned slice's
-        // length. Callers needing a C string can still take `.as_ptr()` — the
-        // NUL byte remains in storage one-past-the-end.
-        self.tls_default_ciphers
-            .get()
-            .as_deref()
-            .map(|s| &s[..s.len() - 1])
+        self.tls_default_ciphers.get().as_deref()
     }
 
     pub(crate) fn set_tls_default_ciphers(&self, ciphers: &[u8]) {
-        // Old value (if any) drops here via Box<[u8]> Drop.
-        let mut owned = Vec::with_capacity(ciphers.len() + 1);
-        owned.extend_from_slice(ciphers);
-        owned.push(0);
-        self.tls_default_ciphers.set(Some(owned.into_boxed_slice()));
-        // Built from the previous list. Open connections hold their own reference.
+        self.tls_default_ciphers.set(Some(ciphers.into()));
+        self.drop_client_tls_defaults();
+    }
+
+    pub(crate) fn tls_default_ca(&self) -> Option<&[Box<[u8]>]> {
+        self.tls_default_ca.get().as_deref()
+    }
+
+    /// An empty list trusts nothing, as in Node.
+    pub(crate) fn set_tls_default_ca(&self, certs: Box<[Box<[u8]>]>) {
+        self.tls_default_ca.set(Some(certs));
+        self.drop_client_tls_defaults();
+    }
+
+    /// Both were built from the previous defaults. Open connections hold their own reference.
+    pub(crate) fn drop_client_tls_defaults(&self) {
         self.default_client_ssl_ctx.set(None);
+        self.http_client_tls_defaults.set(None);
+        self.tls_defaults_version.update(|version| version + 1);
     }
 
     /// # Safety
@@ -862,7 +909,7 @@ impl RareData {
         };
         feature.fetch_add(1, Ordering::Relaxed);
         self.stdio[stdio as usize].get_or_init(|| {
-            let fd = Fd::from_uv(stdio as i32);
+            let fd = Fd::from_crt(stdio as i32);
             let mode: Mode = match syscall::fstat(fd) {
                 Ok(stat) => stat.st_mode as Mode,
                 Err(_) => 0,
@@ -918,7 +965,7 @@ extern "C" fn Bun__Process__getStdinFdType(vm: &VirtualMachine, fd: i32) -> Stdi
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// TLS default ciphers JS bindings
+// `rare_data.bind.ts` and `node_tls_binding.bind.ts`
 // ──────────────────────────────────────────────────────────────────────────
 
 pub(crate) fn set_tls_default_ciphers(heap: &JsHeap<'_>, ciphers: &[u8]) {
@@ -938,6 +985,19 @@ pub(crate) fn get_tls_default_ciphers<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
         Some(c) => c,
         None => uws::get_default_ciphers().as_bytes(),
     }
+}
+
+pub fn get_default_ca() -> Option<&'static [Box<[u8]>]> {
+    VirtualMachine::get().tls_default_ca()
+}
+
+pub fn set_default_ca(certs: Vec<bun_core::Utf8Bytes<'static>>) {
+    VirtualMachine::get().rare_data().set_tls_default_ca(
+        certs
+            .into_iter()
+            .map(|cert| cert.into_vec().into())
+            .collect(),
+    );
 }
 
 // ──────────────────────────────────────────────────────────────────────────

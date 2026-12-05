@@ -15,7 +15,7 @@ type WrappedIterator = dir_iterator::WrappedIterator;
 
 pub struct Walker {
     stack: Vec<StackItem>,
-    root: Root,
+    _root: Root,
     name_buffer: OSPath,
     // `skip_filenames`/`skip_dirnames` are index ranges into `skip_all` rather
     // than sub-slices: self-referential slices are not expressible without raw
@@ -69,11 +69,6 @@ impl Drop for StackItem {
 }
 
 impl Walker {
-    /// The directory the walk started from; open for as long as the walker is.
-    pub fn root(&self) -> Fd {
-        self.root.fd()
-    }
-
     /// After each call to this function, and on drop, the memory returned
     /// from this function becomes invalid. A copy must be made in order to keep
     /// a reference to the path.
@@ -233,7 +228,7 @@ fn walk_root(
     });
 
     Ok(Walker {
-        root,
+        _root: root,
         stack,
         name_buffer,
         skip_all: skip_names,

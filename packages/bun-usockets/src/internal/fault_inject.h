@@ -43,8 +43,8 @@ enum us_fault_syscall {
      * us_internal_init_loop_ssl_data. Only US_FAULT_ERRNO applies — there is
      * no byte count to clamp and no zero return to fake. */
     US_FAULT_SSL_LOOP_BUFFER,
-    /* Not a syscall: poll registration in us_poll_start_rc (uv_poll_init_socket
-     * on Windows/libuv, EPOLL_CTL_ADD / kevent on epoll/kqueue). The fd is
+    /* Not a syscall: poll registration in us_poll_start_rc (SocketRegistration::new
+     * on Windows, EPOLL_CTL_ADD / kevent on epoll/kqueue). The fd is
      * always fresh from the kernel here, so the failure path is unreachable
      * without fault injection. Only US_FAULT_ERRNO applies. */
     US_FAULT_POLL_START,
@@ -97,7 +97,6 @@ extern "C" {
 extern int us_fault_armed;
 
 void us_fault_set(int syscall, const struct us_fault_rule *rule);
-void us_fault_clear(int syscall);
 void us_fault_clear_all(void);
 int us_fault_hit(int syscall, int fd, ssize_t *out, int *clamp);
 

@@ -1358,22 +1358,11 @@ impl BunxCommand {
             stderr: proc_sync::SyncStdio::Inherit,
             stdout: proc_sync::SyncStdio::Inherit,
             stdin: proc_sync::SyncStdio::Inherit,
-
-            #[cfg(windows)]
-            windows: proc_sync::WindowsOptions {
-                loop_: bun_jsc::EventLoopHandle::init_mini(
-                    bun_event_loop::MiniEventLoop::init_global(
-                        // SAFETY: a reborrow through the live `env_loader`, not a second `env_mut()` aliasing it.
-                        Some(unsafe { &mut *(env_loader as *mut _) }),
-                    ),
-                ),
-                ..Default::default()
-            },
             ..Default::default()
         }) {
             Err(err) => {
                 bun_core::pretty_errorln!(
-                    "<r><red>error<r>: bunx failed to install <b>{}<r> due to error <b>{}<r>",
+                    "<r><red>error<r>: bunx failed to install <b>{}<r>: <b>{}<r>",
                     bun_core::fmt::for_terminal(BStr::new(&install_param)),
                     err.name(),
                 );
@@ -1435,7 +1424,7 @@ impl BunxCommand {
             SpawnStatus::Signaled(sig) => raise(*sig),
             SpawnStatus::Err(err) => {
                 bun_core::pretty_errorln!(
-                    "<r><red>error<r>: bunx failed to install <b>{}<r> due to error:\n{}",
+                    "<r><red>error<r>: bunx failed to install <b>{}<r>:\n{}",
                     bun_core::fmt::for_terminal(BStr::new(&install_param)),
                     err,
                 );

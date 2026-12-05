@@ -175,6 +175,7 @@ pub(crate) mod pm_diff_normalize;
 pub(crate) mod pm_diff_profile;
 pub(crate) mod pm_diff_relayout;
 pub(crate) mod pm_diff_semantic;
+pub(crate) mod pm_diff_unseen;
 pub(crate) mod pm_fetch_command;
 #[path = "pm_licenses_command.rs"]
 pub(crate) mod pm_licenses_command;
@@ -760,7 +761,10 @@ pub(crate) mod command {
             return Tag::InitCommand;
         }
         if x == RootCommandMatcher::case(b"build") || x == RootCommandMatcher::case(b"bun") {
-            return Tag::BuildCommand;
+            return match starts_with_flag {
+                true => super::script_or_command::command_that_reads_like_build(),
+                false => Tag::BuildCommand,
+            };
         }
         if x == RootCommandMatcher::case(b"discord") {
             return Tag::DiscordCommand;
@@ -1451,6 +1455,8 @@ pub(crate) mod command {
             Some((name, _)) => matches!(name, b"--config" | b"-c" | b"--cwd"),
             None => matches!(arg, b"--config" | b"--cwd" | b"--help" | b"--silent"),
         };
+        // `command` says what is wrong with the value.
+        let knows = |arg: &[u8]| arg.starts_with(b"--no-script=") || knows(arg);
         let at = super::script_or_command::place_of_command(command).unwrap_or(argv.len());
         let mut args: Vec<_> = (argv.iter().take(at).skip(1))
             .filter(|arg| arg.as_bytes().starts_with(b"-"))
@@ -2005,6 +2011,9 @@ Examples<d>:<r>
   <d>Creating a standalone executable (see https://bun.com/docs/compiler/executables)<r>
   <b><green>bun build<r> <cyan>--compile --outfile=my-app<r> <blue>./cli.ts<r>
 
+  <d>Build a package to publish: JavaScript, .d.ts files and a package.json in ./dist<r>
+  <b><green>bun build<r> <cyan>--library<r> <blue>./src/index.ts<r>
+
 A full list of flags is available at <magenta>https://bun.com/docs/bundler<r>
 "
                 );
@@ -2023,7 +2032,10 @@ A full list of flags is available at <magenta>https://bun.com/docs/bundler<r>
 <b>Flags:<r>"
                 );
                 Output::flush();
-                bun_clap::simple_help(arguments::COMPILE_HELP_PARAMS);
+                let params: Vec<_> = (arguments::COMPILE_HELP_PARAMS.iter().copied())
+                    .filter(|param| !param.names.matches_long(b"library"))
+                    .collect();
+                bun_clap::simple_help(&params);
                 pretty!(
                     "\n\n\
 <b>Examples:<r>
@@ -2041,9 +2053,6 @@ A full list of flags is available at <magenta>https://bun.com/docs/bundler<r>
 
   <d>Remove the Bun and Node.js APIs your code never calls<r>
   <b><green>bun compile<r> <cyan>--trim<r> <blue>./server.ts<r>
-
-  <d>Build a package to publish: JavaScript, .d.ts files and a package.json in ./dist<r>
-  <b><green>bun compile<r> <cyan>--library<r> <blue>./src/index.ts<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/compiler/aot<r>
 "

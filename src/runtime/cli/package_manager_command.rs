@@ -175,7 +175,10 @@ impl PackageManagerCommand {
     }
 
     fn crash_getting_cache_directory(err: bun_sys::Error) -> ! {
-        bun_core::pretty_errorln!("{} getting cache directory", crate::Error::from(err).name(),);
+        bun_core::pretty_errorln!(
+            "<r><red>error<r><d>:<r> could not get the cache directory: {}",
+            crate::Error::from(err).name(),
+        );
         Global::crash();
     }
 
@@ -353,7 +356,9 @@ impl PackageManagerCommand {
                         }
                     });
                 if !in_path {
-                    bun_core::pretty_errorln!("\n<r><yellow>warn<r>: not in $PATH\n");
+                    bun_core::pretty_errorln!(
+                        "\n<r><yellow>warn<r>: this folder is not in $PATH\n"
+                    );
                 }
             }
 
@@ -802,6 +807,7 @@ impl PackageManagerCommand {
                 migration::detect_and_load_other_lockfile(
                     &mut *lockfile,
                     Fd::cwd(),
+                    bun_core::top_level_dir(),
                     &mut *pm_raw,
                     &mut *log,
                 )
@@ -850,7 +856,7 @@ impl PackageManagerCommand {
 
         if !subcommand.is_empty() {
             bun_core::pretty_errorln!(
-                "\n<red>error<r>: \"{}\" unknown command\n",
+                "\n<red>error<r>: unknown command \"{}\"\n",
                 bstr::BStr::new(subcommand),
             );
             Output::flush();

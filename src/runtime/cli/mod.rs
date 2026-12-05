@@ -734,6 +734,7 @@ pub(crate) mod command {
                 // Node-mode must not warn on flags Bun doesn't know.
                 bun_clap::streaming::WARN_ON_UNRECOGNIZED_FLAG
                     .store(false, core::sync::atomic::Ordering::Relaxed);
+                #[cfg(not(windows))]
                 bun_removable_features::call_removable!(
                     NodeOptions,
                     Abort,

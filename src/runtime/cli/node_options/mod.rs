@@ -835,11 +835,9 @@ static LINK_NAMED_NODE: OnceLock<Box<[u8]>> = OnceLock::new();
 
 /// Looks for the symbolic link that the process was started through. On Windows the link is a hard
 /// one, which the path of the executable names already.
+#[cfg(not(windows))]
 #[inline(never)]
 pub(crate) fn find_link_named_node() {
-    if cfg!(windows) {
-        return;
-    }
     let (Some(argv0), Ok(executable)) = (bun_core::argv().get(0), bun_core::self_exe_path()) else {
         return;
     };

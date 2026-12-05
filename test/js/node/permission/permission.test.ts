@@ -500,7 +500,8 @@ describe.concurrent("grants", () => {
   test.each([
     [`new (require("bun:sqlite").Database)("rw/a.db")`, "SQLITE_AUTH"],
     [
-      `require("bun:sqlite").Database.deserialize(new (require("bun:sqlite").Database)("rw/a.db").serialize())`,
+      // The SQLite of macOS 14 serializes a database without a table to no bytes at all.
+      `(db => (db.run("CREATE TABLE b (c)"), db.constructor.deserialize(db.serialize())))(new (require("bun:sqlite").Database)("rw/a.db"))`,
       "SQLITE_AUTH",
     ],
     [`new DatabaseSync("rw/a.db")`, "ERR_SQLITE_ERROR"],
@@ -521,7 +522,7 @@ describe.concurrent("grants", () => {
     ],
   ])("SQL names no files: %s", async (open, code) => {
     using dir = tempDir("permission", { "rw/other": "" });
-    const { stdout, exitCode } = await run(String(dir), [
+    const { stdout, stderr, exitCode } = await run(String(dir), [
       "--permission",
       "--allow-fs-read=./rw",
       "--allow-fs-write=./rw",
@@ -547,7 +548,7 @@ describe.concurrent("grants", () => {
        ]) ${attempt("!!db.prepare(sql).run(...parameters)")}
        ${attempt(`db.exec("VACUUM; ATTACH '' AS a")`)}`,
     ]);
-    expect(stdout.split("\n")).toEqual([...Array(3).fill("allowed true"), ...Array(13).fill(code)]);
+    expect(stdout.split("\n"), stderr).toEqual([...Array(3).fill("allowed true"), ...Array(13).fill(code)]);
     expect(readdirSync(String(dir))).toEqual(["rw"]);
     expect(exitCode).toBe(0);
   });

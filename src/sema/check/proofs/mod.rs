@@ -18,6 +18,7 @@ use super::sink::Arg;
 use super::*;
 use crate::bind::PatParent;
 use crate::hir::{ExprKind, FnBody, FnId, PatId, PatKind, QualifierKind};
+use crate::util::{FxHashSet, SharedSort};
 use ir::{Expr, Function, Program};
 use lower::Lowering;
 use run::Counterexample;
@@ -50,6 +51,27 @@ fn says_something(program: &Program, function: &Function) -> bool {
     found.get()
 }
 
+fn types_of(
+    file: FileId,
+    all: &FxHashSet<(FileId, TypeNodeId)>,
+) -> impl Iterator<Item = TypeNodeId> {
+    (all.iter()).filter(move |it| it.0 == file).map(|it| it.1)
+}
+
+/// Those that have none of the others in them.
+fn innermost(hir: &hir::File, mut types: Vec<TypeNodeId>) -> Vec<TypeNodeId> {
+    types.shared_sort_by_key(|it| (hir[*it].pos, std::cmp::Reverse(hir[*it].end), it.0));
+    types.dedup();
+    let is_around = |index: usize| {
+        let (ty, next) = (types[index], types.get(index + 1));
+        next.is_some_and(|it| hir[*it].end <= hir[ty].end)
+    };
+    (0..types.len())
+        .filter(|it| !is_around(*it))
+        .map(|it| types[it])
+        .collect()
+}
+
 impl<'p, 's> Checker<'p, 's> {
     #[optimize(size)]
     pub(super) fn check_conditions(&mut self, file: FileId) {
@@ -62,12 +84,17 @@ impl<'p, 's> Checker<'p, 's> {
         if !is_strict {
             // `null` can be anywhere, whatever the types say.
             let mut all = lowering.unseen();
+            all.extend(lowering.odd_uses());
+            lowering.look_at_other_types(file);
+            let misplaced = std::mem::take(&mut lowering.misplaced);
             let hir = self.hir(file);
             let written = hir
                 .qualifiers
                 .iter()
                 .filter(|it| matches!(it.kind, QualifierKind::That | QualifierKind::Refines));
-            all.extend(written.map(|it| (file, hir[it.ty].pos, hir[it.ty].end)));
+            let types = written.map(|it| it.ty).chain(types_of(file, &misplaced));
+            let types = innermost(hir, types.collect());
+            all.extend(types.into_iter().map(|it| (file, hir[it].pos, hir[it].end)));
             for at in all {
                 self.error_at(at, 100819, &[]);
             }
@@ -123,15 +150,9 @@ impl<'p, 's> Checker<'p, 's> {
             QualifierKind::Refines => !refined.contains(&(file, it.pos)),
             _ => false,
         });
-        let mut all_misplaced: Vec<TypeNodeId> = unchecked.map(|it| it.ty).collect();
-        for &(of, ty) in &misplaced {
-            let is_around =
-                |it: &TypeNodeId| hir[ty].pos <= hir[*it].pos && hir[*it].end <= hir[ty].end;
-            if of == file && !all_misplaced.iter().any(is_around) {
-                all_misplaced.push(ty);
-            }
-        }
-        for ty in all_misplaced {
+        let unchecked = unchecked.map(|it| it.ty);
+        let misplaced = unchecked.chain(types_of(file, &misplaced)).collect();
+        for ty in innermost(hir, misplaced) {
             self.error_at((file, hir[ty].pos, hir[ty].end), 100817, &[]);
         }
         for (at, what) in unreadable {

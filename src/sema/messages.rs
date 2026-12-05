@@ -75,7 +75,7 @@ const OWN_MESSAGES: &[(u32, &str)] = &[
     ),
     (
         100817,
-        "A condition can only be on a variable, or on a parameter or the result of a function with a name.",
+        "A condition can only be on a variable, on a parameter of a function with a name, or on the result of one without overloads.",
     ),
     (100818, "Can't check the conditions that apply here."),
     (

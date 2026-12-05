@@ -1928,10 +1928,10 @@ export function odd(x: number): number & { r | r ** } { return x; }
     ).toMatchInlineSnapshot(`
       [
         "a.ts(6,12): error TS100816: 'half' has conditions on its parameters, so it can only be called.",
-        "a.ts(7,27): error TS100817: A condition can only be on a variable, or on a parameter or the result of a function with a name.",
-        "a.ts(8,41): error TS100817: A condition can only be on a variable, or on a parameter or the result of a function with a name.",
+        "a.ts(7,27): error TS100817: A condition can only be on a variable, on a parameter of a function with a name, or on the result of one without overloads.",
+        "a.ts(8,41): error TS100817: A condition can only be on a variable, on a parameter of a function with a name, or on the result of one without overloads.",
         "a.ts(9,50): error TS100818: Can't check the conditions that apply here.",
-        "a.ts(10,23): error TS100817: A condition can only be on a variable, or on a parameter or the result of a function with a name.",
+        "a.ts(10,23): error TS100817: A condition can only be on a variable, on a parameter of a function with a name, or on the result of one without overloads.",
         "a.ts(10,50): error TS100818: Can't check the conditions that apply here.",
         "a.ts(11,42): error TS100814: The checker can't read this condition: '*'.",
       ]
@@ -2218,10 +2218,72 @@ declare namespace N { function i(n: Nat): Nat; let z: Nat; }
     expect(errors).toMatchInlineSnapshot(`
       [
         "a.ts(4,1): error TS100812: Can't prove 'n >= 0'.",
-        "t.d.ts(2,27): error TS100817: A condition can only be on a variable, or on a parameter or the result of a function with a name.",
-        "t.d.ts(3,31): error TS100817: A condition can only be on a variable, or on a parameter or the result of a function with a name.",
+        "t.d.ts(2,27): error TS100817: A condition can only be on a variable, on a parameter of a function with a name, or on the result of one without overloads.",
+        "t.d.ts(3,31): error TS100817: A condition can only be on a variable, on a parameter of a function with a name, or on the result of one without overloads.",
       ]
     `);
+  });
+
+  test("a function with the number that an arrow function has in another file", async () => {
+    const bad = (name: string) => `export function ${name}(n: number): number & { r | r >= 0 } { return n - 1; }\n`;
+    const { errors } = await check({
+      "a.ts": `${bad("a")}${bad("b")}import { g } from "./b";\ng(1);\n`,
+      "b.ts": `export function g(x: number) { return [x].map(y => y + 1); }\n`,
+    });
+    expect(errors).toMatchInlineSnapshot(`
+      [
+        "a.ts(1,31): error TS100811: 'r >= 0' is false for a(0), which returns -1.",
+        "a.ts(2,31): error TS100811: 'r >= 0' is false for b(0), which returns -1.",
+      ]
+    `);
+  });
+
+  test("overloads", async () => {
+    expect(
+      await errorsOf(`
+export function abs(x: number): Nat;
+export function abs(x: string): number;
+export function abs(x: number | string): number { return Math.abs(Number(x)); }
+`),
+    ).toMatchInlineSnapshot(`
+      [
+        "a.ts(5,33): error TS100817: A condition can only be on a variable, on a parameter of a function with a name, or on the result of one without overloads.",
+      ]
+    `);
+  });
+
+  test("getters, iterators, loops that assign, and parameters declared again", async () => {
+    const alternatives = Array.from({ length: 200 }, (_, i) => `s === "k${i}"`).join(" || ");
+    await expectMarkedLines(`
+type Nat = number & { n | n >= 0 };
+class Box { w = 1; get next(): number { return this.w = -1; } }
+type Pos = Box & { b | b.w > 0 };
+type Size = { w: number } & { s | s.w > 0 };
+export function getter({ next, w }: Pos): number & { r | r > 0 } { return w; } // error
+export function iter(o: Size, [a]: Iterable<number>): number & { r | r > 0 } { return o.w; } // error
+function first([a]: Iterable<number>) { return 1; }
+export function caller(o: { w: number }, it: Iterable<number>): number & { r | r > 0 } { if (o.w > 0) { first(it); return o.w; } return 1; } // error
+export function local(p: Pos): number & { r | r > 0 } { const { next } = p; return p.w; } // error
+export function local2(p: Size, it: Iterable<number>): number & { r | r > 0 } { const [a] = it; return p.w; } // error
+export function local3(p: Size, it: number[]): number & { r | r > 0 } { const [a] = it; return p.w; }
+export function ga(lists: number[][], first: number[]): number & { r | r === 0 } { let a: number[] = []; for (a of [first]) {} if (a.length !== 0) return 0; first.push(1); return a.length; } // error
+export function gb(first: number[]): number & { r | r === 0 } { let a: number[] = []; [a] = [first]; if (a.length !== 0) return 0; first.push(1); return a.length; } // error
+export function varp(n: Nat): void { var n: number; } varp(-1); // error
+export function loopvar(): boolean & { r | r } { let ok = true; for (let i = 0; i < 2; i++) { var x: number | undefined; if (i === 1) ok = x === 1; x = 1; } return ok; } // error
+export function nb(x: number & { x | x > 0 }): number & { r | r > 0 } { return x; }
+type Even = number & { e | e % 2 === 0 };
+export interface P { m(n: Nat & Even): void } // error
+export interface P2 { x: 1; m(n: Nat & Even): void } // error
+export function one(a: boolean) { return a; }
+export function oneToo(a: boolean, ...b: boolean[]): boolean refines one on grant { return a; } // error
+export function f(x: Nat): void; export function f(x: string): void; export function f(x: number | string): void {}
+f(-1); // error
+export function owned(): number & { r | r === 3 } { let a: number[] = []; a = [1]; a.push(2); a.push(3); return a.length; }
+export function pair([a, b]: [number, number], { x: { y } }: { x: { y: number } }, o: Size): number & { r | r > 0 } { return o.w; }
+export function k(s: string & { s | ${alternatives} }) { return s; }
+export function nbsp(x: number & { x | x\u00a0> 0 }): number & { r | r > 0 } { return x; }
+export function flat(x: boolean): boolean & { r | ${Buffer.alloc(1992, "r ||")} true } { return x; }
+`);
   });
 
   test("a condition that calls a function with conditions", async () => {
@@ -2267,10 +2329,14 @@ b;
     const { errors } = await check(
       {
         "a.ts": `export function n(a: number[]): number & { r | r >= 0 } { return a ? a.length : -1; }
-import { take } from "./b";
+import { take, type Nat } from "./b";
 take(1);
+[-1].forEach(take);
+export function f(): Nat { return -1; }
+export function plain(n: number) { return n; }
 `,
         "b.d.ts": `export declare function take(n: number & { n | n >= 0 }): void;
+export type Nat = number & { n | n >= 0 };
 `,
       },
       { strictNullChecks: false },
@@ -2279,6 +2345,8 @@ take(1);
       [
         "a.ts(1,42): error TS100819: Conditions can only be checked with 'strictNullChecks'.",
         "a.ts(3,1): error TS100819: Conditions can only be checked with 'strictNullChecks'.",
+        "a.ts(4,14): error TS100819: Conditions can only be checked with 'strictNullChecks'.",
+        "a.ts(5,22): error TS100819: Conditions can only be checked with 'strictNullChecks'.",
       ]
     `);
   });

@@ -244,6 +244,7 @@ impl Runner<'_> {
                 self.expr(of, frame, e)?;
                 Flow::Next
             }
+            Stmt::Declare(variable, None, _) if of.variables[*variable].is_var => Flow::Next,
             Stmt::Declare(variable, value, _) => {
                 frame[*variable] = match value {
                     Some(value) => self.expr(of, frame, value)?,

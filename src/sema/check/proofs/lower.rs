@@ -71,6 +71,15 @@ fn boxed(e: ir::Expr) -> Box<ir::Expr> {
     Box::new(e)
 }
 
+/// Code that can do anything to what others can get at.
+fn anything() -> ir::Expr {
+    ir::Expr::Unknown {
+        kind: Kind::Other,
+        parts: Vec::new(),
+        assigned: Vec::new(),
+    }
+}
+
 fn literal(value: Literal) -> ir::Expr {
     ir::Expr::Literal(value)
 }
@@ -139,7 +148,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             TypeData::NumberLit { bits, .. } => return Kind::Literal(Literal::Number(*bits)),
             TypeData::StringLit { value, .. } => {
                 let text = self.string(*value);
-                return text.map_or(Kind::String, |it| Kind::Literal(Literal::String(it)));
+                return text.map_or(Kind::Other, |it| Kind::Literal(Literal::String(it)));
             }
             TypeData::BoolLit { value, .. } => return Kind::Literal(Literal::Boolean(*value)),
             _ => {}
@@ -445,16 +454,18 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             self.refined.insert((scope.file, it.pos));
             // `f on grant`
             let text = text.trim_end();
-            let is_part = |c: &char| c.is_ascii_alphanumeric() || !c.is_ascii() || *c == '_';
+            let is_part = |c: &char| predicate::is_in_name(*c);
             let way = text.chars().rev().take_while(is_part);
             let way = way.map(char::len_utf8).sum::<usize>();
             let (other, way) = text.split_at(text.len() - way);
             let other = other.trim_end();
             let other = other.strip_suffix("on").unwrap_or_default();
-            let is_name = other
-                .trim()
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || !c.is_ascii() || c == '_' || c == '$');
+            let is_name = other.trim().chars().all(predicate::is_in_name);
+            if is_name && params.iter().any(|it| it == "...") {
+                let at = (scope.file, it.pos, it.operand.1);
+                self.unreadable.push((at, "a rest parameter".to_string()));
+                continue;
+            }
             let other = match is_name {
                 true => format!("{}({})", other.trim(), params.join(", ")),
                 false => format!("({other})"),
@@ -625,6 +636,10 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             if is_pattern || hir[param].flags.contains(Flags::REST) {
                 self.defaults(&mut scope, pat, &mut list);
                 let from = is_pattern.then_some(index);
+                let ty = self.c.type_of_param(file, param);
+                if is_pattern && self.runs_code(file, pat, ty) {
+                    list.push(ir::Stmt::Expr(anything()));
+                }
                 self.declare_all(&mut scope, pat, from, &mut list);
             }
         }
@@ -658,7 +673,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             function.variables[index].is_owned = false;
             function.variables[index].is_shared = true;
         }
-        self.note_seen(file, &function);
+        self.note_seen(file, &scope.by_symbol, &mut function);
         function
     }
 
@@ -779,7 +794,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             .variables
             .iter_mut()
             .for_each(|it| it.is_owned = false);
-        self.note_seen(file, &function);
+        self.note_seen(file, &scope.by_symbol, &mut function);
         function
     }
 
@@ -913,7 +928,12 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
 
     /// Notes what the prover looks at.
     #[optimize(size)]
-    fn note_seen(&mut self, file: FileId, function: &Function) {
+    fn note_seen(
+        &mut self,
+        file: FileId,
+        by_symbol: &FxHashMap<Sym, usize>,
+        function: &mut Function,
+    ) {
         let found = std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new()));
         let mut see = |e: &ir::Expr| match e {
             ir::Expr::Call { at, .. } => found.borrow_mut().0.push((file, at.0, at.1)),
@@ -930,8 +950,17 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         body.for_each(|it| it.visit(&mut see, &mut stmt));
         let (seen, lambdas, values) = found.into_inner();
         self.seen_values.extend(values);
+        // `[a] = [other]` isn't translated as an assignment.
+        let (hir, bound) = (self.c.hir(file), self.c.bound(file));
+        for (symbol, &index) in by_symbol {
+            let mut targets = bound.assignments_to(symbol.id).iter();
+            function.variables[index].is_owned &= targets
+                .all(|it| (self.seen_values).contains(&(file, hir[it.1].pos, hir[it.1].end)));
+        }
         self.seen.extend(seen);
-        self.lambdas.extend(lambdas);
+        if file == self.main {
+            self.lambdas.extend(lambdas);
+        }
     }
 
     /// The calls, assignments and declarations with conditions that the prover doesn't look at.
@@ -1329,6 +1358,12 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         let PatKind::Ident(_) = hir[pat].kind else {
             let value = init.some().map(|it| self.expr(scope, it));
             list.extend(value.map(ir::Stmt::Expr));
+            if let Some(init) = init.some() {
+                let ty = self.c.type_of_expr(scope.file, init);
+                if self.runs_code(scope.file, pat, ty) {
+                    list.push(ir::Stmt::Expr(anything()));
+                }
+            }
             self.defaults(scope, pat, list);
             self.declare_all(scope, pat, None, list);
             return;
@@ -1336,7 +1371,11 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         let value = init.some().map(|it| self.expr(scope, it));
         let index = self.declare(scope, pat);
         scope.variables[index].is_var = kind == VarKind::Var;
-        scope.variables[index].predicates = self.predicates(scope, scope.file, ty);
+        let predicates = self.predicates(scope, scope.file, ty);
+        // `var` can declare a parameter again.
+        if scope.variables[index].predicates.is_empty() {
+            scope.variables[index].predicates = predicates;
+        }
         let value = match value {
             None if hir[declaration].flags.contains(Flags::AMBIENT) => Some(ir::Expr::Given(index)),
             value => value,
@@ -1346,6 +1385,55 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             None => (loc.pos, loc.end),
         };
         list.push(ir::Stmt::Declare(index, value, at));
+    }
+
+    /// Whether taking a value of type `ty` apart can call a getter or an iterator.
+    #[optimize(size)]
+    fn runs_code(&mut self, file: FileId, pat: PatId, ty: TypeId) -> bool {
+        let hir = self.c.hir(file);
+        if pat.is_none() {
+            return false;
+        }
+        match hir[pat].kind {
+            PatKind::Missing | PatKind::Ident(_) => false,
+            PatKind::Array(elems) => {
+                let is_tuple = self.c.is_tuple(ty);
+                let element = self.c.array_element(ty);
+                if !is_tuple && element.is_none() {
+                    return true;
+                }
+                elems.iter().any(|it| match element.filter(|_| !is_tuple) {
+                    Some(element) if !hir[it].is_rest => self.runs_code(file, hir[it].pat, element),
+                    _ => matches!(
+                        hir[hir[it].pat].kind,
+                        PatKind::Array(_) | PatKind::Object(_)
+                    ),
+                })
+            }
+            PatKind::Object(props) => {
+                let Some(members) = self.c.structured_members(ty) else {
+                    return true;
+                };
+                let is_getter = |it: PropFlags| it.contains(PropFlags::ACCESSOR);
+                props.iter().any(|it| {
+                    if hir[it].is_rest {
+                        return members.shape().props.iter().any(|it| is_getter(it.flags));
+                    }
+                    let PropKey::Name(name) = hir[it].key else {
+                        return true;
+                    };
+                    let found = members.shape().props.iter().find(|it| it.name == name);
+                    if found.is_none_or(|it| is_getter(it.flags)) {
+                        return true;
+                    }
+                    if matches!(hir[hir[it].value].kind, PatKind::Ident(_)) {
+                        return false;
+                    }
+                    let inner = self.c.type_of_property_of_type(ty, name);
+                    inner.is_none_or(|inner| self.runs_code(file, hir[it].value, inner))
+                })
+            }
+        }
     }
 
     /// Declares the variables of a pattern. Only what `{ a }` takes from the variable `from` is known.

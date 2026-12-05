@@ -41,6 +41,7 @@ pub(super) struct Reader<'a, 's> {
     at: usize,
     token: Token<'a>,
     count: u32,
+    depth: u32,
     scope: &'s mut dyn Scope,
 }
 
@@ -52,6 +53,7 @@ pub(super) fn read(text: &str, scope: &mut dyn Scope) -> Result<Expr, String> {
         at: 0,
         token: Token::End,
         count: 0,
+        depth: 0,
         scope,
     };
     reader.next()?;
@@ -64,7 +66,16 @@ pub(super) fn read(text: &str, scope: &mut dyn Scope) -> Result<Expr, String> {
 
 type Read = Result<Expr, String>;
 
-const MAX_TOKENS: u32 = 500;
+/// `a || b || ..` is as deep as it's long.
+const MAX_TOKENS: u32 = 1000;
+const MAX_DEPTH: u32 = 100;
+
+pub(super) fn is_in_name(c: char) -> bool {
+    match c.is_ascii() {
+        true => c.is_ascii_alphanumeric() || c == '_' || c == '$',
+        false => !c.is_whitespace(),
+    }
+}
 
 fn boxed(e: Expr) -> Box<Expr> {
     Box::new(e)
@@ -84,10 +95,9 @@ impl<'a> Reader<'a, '_> {
 
     #[optimize(size)]
     fn next(&mut self) -> Result<(), String> {
-        // Each can be inside of the one before it.
         self.count += 1;
         if self.count > MAX_TOKENS {
-            return Err("more than 500 words and signs".to_string());
+            return Err("more than 1000 words and signs".to_string());
         }
         let rest = &self.text[self.at..];
         let rest = rest.trim_start();
@@ -97,12 +107,10 @@ impl<'a> Reader<'a, '_> {
             return Ok(());
         };
         let length;
-        if first.is_ascii_alphabetic() || !first.is_ascii() || first == '_' || first == '$' {
-            let is_part =
-                |c: char| c.is_ascii_alphanumeric() || !c.is_ascii() || c == '_' || c == '$';
+        if is_in_name(first) && !first.is_ascii_digit() {
             length = rest
                 .chars()
-                .take_while(|c| is_part(*c))
+                .take_while(|c| is_in_name(*c))
                 .map(char::len_utf8)
                 .sum();
             self.token = Token::Name(&rest[..length]);
@@ -161,6 +169,22 @@ impl<'a> Reader<'a, '_> {
 
     #[optimize(size)]
     fn conditional(&mut self) -> Read {
+        self.deeper()?;
+        let result = self.conditional_inside();
+        self.depth -= 1;
+        result
+    }
+
+    fn deeper(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        match self.depth > MAX_DEPTH {
+            true => Err("more than 100 levels".to_string()),
+            false => Ok(()),
+        }
+    }
+
+    #[optimize(size)]
+    fn conditional_inside(&mut self) -> Read {
         let test = self.binary(0)?;
         if !self.eat("?")? {
             return Ok(test);
@@ -209,6 +233,14 @@ impl<'a> Reader<'a, '_> {
 
     #[optimize(size)]
     fn unary(&mut self) -> Read {
+        self.deeper()?;
+        let result = self.unary_inside();
+        self.depth -= 1;
+        result
+    }
+
+    #[optimize(size)]
+    fn unary_inside(&mut self) -> Read {
         if self.eat("!")? {
             return Ok(Expr::Not(boxed(self.unary()?)));
         }
@@ -262,7 +294,7 @@ impl<'a> Reader<'a, '_> {
 
     /// An expression, or `x => ..`
     fn argument(&mut self) -> Read {
-        let (at, token) = (self.at, self.token.clone());
+        let (at, token, count) = (self.at, self.token.clone(), self.count);
         if let Token::Name(name) = token {
             self.next()?;
             if self.eat("=>")? {
@@ -276,7 +308,7 @@ impl<'a> Reader<'a, '_> {
                     body: body?,
                 })));
             }
-            (self.at, self.token) = (at, token);
+            (self.at, self.token, self.count) = (at, token, count);
         }
         self.conditional()
     }

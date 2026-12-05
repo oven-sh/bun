@@ -263,7 +263,7 @@ fn with_trees_of_first_gone(test: impl FnOnce(&Program<'_, '_>)) {
 }
 
 #[test]
-#[should_panic(expected = "the trees of /first.ts are read after they were freed")]
+#[should_panic(expected = "the trees of a file are read after they were freed: /first.ts")]
 fn a_task_that_reads_trees_that_are_gone_panics() {
     with_trees_of_first_gone(|program| {
         let _task = ReadingTask::begin();
@@ -272,7 +272,7 @@ fn a_task_that_reads_trees_that_are_gone_panics() {
 }
 
 #[test]
-#[should_panic(expected = "the trees of /first.ts are read after they were freed")]
+#[should_panic(expected = "the trees of a file are read after they were freed: /first.ts")]
 fn trees_that_are_gone_do_not_come_back_when_the_watch_ends() {
     with_trees_of_first_gone(|program| {
         program.files.watch_no_more();
@@ -282,7 +282,7 @@ fn trees_that_are_gone_do_not_come_back_when_the_watch_ends() {
 }
 
 #[test]
-#[should_panic(expected = "the trees of /first.ts are read after they were freed")]
+#[should_panic(expected = "the trees of a file are read after they were freed: /first.ts")]
 fn keeping_trees_that_are_gone_panics() {
     with_trees_of_first_gone(|program| program.files.keep_tree(program.file("/first.ts")));
 }

@@ -10,11 +10,13 @@ import {
   isLinux,
   isPosix,
   isWindows,
+  libcPathForDlopen,
   mergeWindowEnvs,
   tempDir,
 } from "harness";
 import { readFileSync, rmSync } from "node:fs";
 import { constants as osConstants } from "node:os";
+import { inflateSync } from "node:zlib";
 import path from "path";
 import { without } from "../../aot/harness/capabilities";
 import { withoutCoreDump } from "../../aot/harness/commands";
@@ -290,6 +292,75 @@ test("the trace string ends with the panic message as a zlib stream", async () =
   // "invoked crashByPanic() handler"
   expect(stderr).toMatch(/A0eNrLzCvLz05NUUguSizOcKoMSMzLTNbQVMhIzEvJSS0CAK\/LCxc(\/view)?\s/);
   expect(exitCode).not.toBe(0);
+});
+
+// `napi_fatal_error` panics with any text that it is given.
+describe("the trace string leaves file paths out of the panic message", () => {
+  const findFatalError = isWindows
+    ? `const { GetModuleHandleW, GetProcAddress } = dlopen("kernel32.dll", {
+         GetModuleHandleW: { args: ["ptr"], returns: "ptr" },
+         GetProcAddress: { args: ["ptr", "ptr"], returns: "ptr" },
+       }).symbols;
+       const fatalError = GetProcAddress(GetModuleHandleW(null), name);`
+    : `const { dlsym } = dlopen(${JSON.stringify(libcPathForDlopen())}, {
+         dlsym: { args: ["isize", "ptr"], returns: "ptr" },
+       }).symbols;
+       const RTLD_DEFAULT = process.platform === "linux" || process.platform === "android" ? 0 : -2;
+       const fatalError = dlsym(RTLD_DEFAULT, name);`;
+
+  const program = `
+    const { dlopen, CFunction } = require("bun:ffi");
+    const name = Buffer.from("napi_fatal_error\\0");
+    ${findFatalError}
+    const location = Buffer.from("Init"), message = Buffer.from(process.env.FATAL_MESSAGE);
+    CFunction({ ptr: fatalError, args: ["ptr", "usize", "ptr", "usize"], returns: "void" })(
+      location, location.length, message, message.length,
+    );`;
+
+  function messageIn(stderr: string) {
+    // The frames in front of the message are base64 too, so they can look like its start.
+    for (const match of stderr.matchAll(/(?=A0(eN[A-Za-z0-9+/]+))/g)) {
+      try {
+        return inflateSync(Buffer.from(match[1], "base64")).toString();
+      } catch {}
+    }
+  }
+
+  test.concurrent.each([
+    ["cannot open /home/alice/secret.db", "cannot open [redacted]"],
+    ["/home/alice/addon.cc:12 assertion failed", "[redacted]"],
+    ["cannot open /Users/Alice Smith/my secret.db: EACCES", "cannot open [redacted]"],
+    ["cannot open '/home/alice/secret.db'", "cannot open [redacted]"],
+    ["path=/home/alice", "[redacted]"],
+    ["cannot open C:\\Users\\Alice Smith\\secret.db", "cannot open [redacted]"],
+    ["cannot open C:/Users/alice/secret.db", "cannot open [redacted]"],
+    ["cannot open \\\\?\\C:\\Users\\alice", "cannot open [redacted]"],
+    ["cannot open \\\\server\\alice", "cannot open [redacted]"],
+    ["cannot open alice/secret.db", "cannot open [redacted]"],
+    ["cannot open ../alice", "cannot open [redacted]"],
+    ["cannot open file:///home/alice/secret.db", "cannot open [redacted]"],
+    ["cannot open /home/álîçé/秘密.db", "cannot open [redacted]"],
+    ["cannot open\n/home/alice\nor secret.db", "cannot open\n[redacted]"],
+    ["cannot open\t/home/alice", "cannot open\t[redacted]"],
+    // What `{:?}` prints for bytes, as in a failed `unwrap()` of a `bun_sys::Error`.
+    ["Error { errno: 2, path: [97, 108, 105, 99, 101], syscall: open }", "Error { errno: 2, path: [redacted]"],
+    ["left: [97, 108]\n right: /home/alice", "left: [redacted]"],
+    ["args[0] is /home/alice, [97, 108]", "args[0] is [redacted]"],
+    ["args[0] is [97, 108]", "args[0] is [redacted]"],
+    ["napi_create_error", "napi_create_error"],
+    ["args[0] == [] && [a, 1] && [12", "args[0] == [] && [a, 1] && [12"],
+  ])("%j", async (message, reported) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", program, "--debug-crash-handler-use-trace-string"],
+      env: { ...noReportEnv, BUN_INTERNAL_SUPPRESS_CRASH_ON_NAPI_ABORT: "1", FATAL_MESSAGE: message },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect(stderr).toContain(`NAPI FATAL ERROR: Init ${message}\n`);
+    expect(messageIn(stderr)).toBe(`NAPI FATAL ERROR: Init ${reported}`);
+    expect(exitCode).not.toBe(0);
+  });
 });
 
 // POSIX-only: Windows refuses to remove a directory that is any process's cwd.

@@ -1296,6 +1296,7 @@ pub fn get_module_handle_from_address(addr: usize) -> Option<HMODULE> {
     if rc != 0 { Some(module) } else { None }
 }
 
+/// `None` too for a path that does not fit.
 pub fn get_module_name_w(module: HMODULE, buf: &mut [u16]) -> Option<&[u16]> {
     // SAFETY: buf valid for buf.len()
     let rc = unsafe {
@@ -1305,7 +1306,7 @@ pub fn get_module_name_w(module: HMODULE, buf: &mut [u16]) -> Option<&[u16]> {
             u32::try_from(buf.len()).expect("int cast"),
         )
     };
-    if rc == 0 {
+    if rc == 0 || rc as usize >= buf.len() {
         return None;
     }
     Some(&buf[0..(rc as usize)])

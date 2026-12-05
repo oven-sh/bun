@@ -2143,6 +2143,11 @@ fn is_before_namespace_export(hir: &hir::File, start: u32) -> bool {
     })
 }
 
+/// True if `getSuggestedLibForNonExistentName(name)` names a library.
+pub(crate) fn has_suggested_lib(name: &[u8]) -> bool {
+    SUGGESTED_LIBS.get(name).is_some()
+}
+
 bun_core::comptime_string_map! {
     /// `getFeatureMap`: the names that each standard library version introduced, mapped to the library of the name's
     /// first entry.

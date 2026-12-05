@@ -208,6 +208,20 @@ impl Decl {
             _ => None,
         }
     }
+
+    /// True if the check of this declaration runs `checkExportsOnMergedDeclarations`: not a function, not an import.
+    #[inline]
+    pub fn runs_check_of_merged_declarations(self) -> bool {
+        matches!(
+            self,
+            Decl::Class(_)
+                | Decl::Interface(_)
+                | Decl::Enum(_)
+                | Decl::Module(_)
+                | Decl::Var(_)
+                | Decl::Alias(_)
+        )
+    }
 }
 
 /// `JSDeclarationKind`, without `JSDeclarationKindProperty`: what an assignment or a call declares in a JavaScript file.
@@ -626,6 +640,11 @@ impl<'s> Symbols<'s> {
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Symbol<'_>> {
         (0..self.list.len()).map(|at| self.at(at))
+    }
+
+    /// The declarations of each symbol that has two or more. Most symbols have one, so this list is short.
+    pub fn lists_of_several_declarations(&self) -> impl Iterator<Item = &[Decl]> {
+        self.many.iter().copied()
     }
 
     /// Returns the symbols that have all of `flags`. It tests the stored flags before decoding, so skipping a symbol

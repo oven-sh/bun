@@ -102,3 +102,10 @@ describe("path.relative", () => {
     assert.ok(result.includes("b"));
   });
 });
+
+test("path.win32.relative() between a device and its root directory", () => {
+  for (const device of ["\\\\?\\C:", "\\\\.\\C:"]) {
+    assert.strictEqual(path.win32.relative(device, device + "\\"), "");
+    assert.strictEqual(path.win32.relative(device + "\\", device.toLowerCase()), "");
+  }
+});

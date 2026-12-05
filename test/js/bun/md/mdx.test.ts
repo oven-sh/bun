@@ -898,6 +898,7 @@ export const _\u0063omponents1 = "escaped";
 
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
     expect(stderr).toMatch(/Failed to compile MDX:\s*[A-Za-z_]\w*/);
+    expect(stderr).toContain("bad.mdx");
     expect(exitCode).not.toBe(0);
   });
 });

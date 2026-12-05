@@ -51,8 +51,15 @@ pub(crate) fn compile<'a>(
     compiled.map_err(|err| match err {
         mdx::MdxError::OutOfMemory => global.throw_out_of_memory(),
         mdx::MdxError::Parser(err) => parser_err_to_js(global, err, input_len),
-        other => global.throw_value(
-            global.create_syntax_error_instance(format_args!("MDX compile error: {other}")),
+        mdx::MdxError::UnresolvedPlaceholder => global.throw(format_args!(
+            "MDX compile error: {}",
+            mdx::MdxError::UnresolvedPlaceholder
+        )),
+        err @ (mdx::MdxError::YamlParse
+        | mdx::MdxError::JavaScript(_)
+        | mdx::MdxError::IncompleteJavaScript
+        | mdx::MdxError::DuplicateLayout) => global.throw_value(
+            global.create_syntax_error_instance(format_args!("MDX compile error: {err}")),
         ),
     })
 }

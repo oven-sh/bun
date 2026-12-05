@@ -1385,8 +1385,6 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     #[inline(always)]
     pub(crate) fn statements_until_close_brace(&mut self, prologue: Prologue) -> IdList<StmtId> {
         let base = self.s.ids.len();
-        // Only a top-level statement makes the file a module.
-        let was_module = self.f.has_module_syntax;
         let lists = self.enter_list(ListKind::BlockStatements);
         let reparsed = self.jsdoc.reparsed.len();
         let strays = self.s.stray_decorators.len();
@@ -1410,7 +1408,6 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             self.push_statement(statement);
         }
         self.leave_list(lists);
-        self.f.has_module_syntax = was_module;
         self.take_ids(base)
     }
 

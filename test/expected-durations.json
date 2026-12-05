@@ -8174,6 +8174,10 @@
     "windows": 100,
     "windows-aarch64": 200
   },
+  "cli/check/aliases-that-lookups-resolve.test.ts": {
+    "default": 700,
+    "asan": 3000
+  },
   "cli/check/check.test.ts": {
     "default": 31400,
     "asan": 29600,

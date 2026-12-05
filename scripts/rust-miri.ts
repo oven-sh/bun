@@ -94,7 +94,7 @@ if (!existsSync(buildOptionsRs) || !existsSync(lolhtmlCargo) || !existsSync(argo
     process.exit(1);
   }
   // Re-check: configure can succeed without producing these (e.g. partial
-  // checkout, ninja target rename) — fail fast instead of letting cargo
+  // checkout, target rename) — fail fast instead of letting cargo
   // produce a confusing workspace-resolution error.
   for (const [path, hint] of [
     [buildOptionsRs, "bun run build --configure-only"],

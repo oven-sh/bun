@@ -11,12 +11,13 @@ import { isatty } from "node:tty";
 
 /**
  * True when stderr is a terminal a human is watching — enables ANSI
- * colors, cursor control, and live FD3 streaming. False for pipes,
+ * colors and cursor control. False for pipes,
  * files, and CI log capture.
  */
-export const interactive: boolean = isatty(2);
+const interactive: boolean = isatty(2);
 
-const useColor = interactive && (globalThis.Bun?.enableANSIColors ?? true);
+export const useColor: boolean =
+  interactive && (globalThis.Bun?.enableANSIColors ?? (!process.env.NO_COLOR && process.env.TERM !== "dumb"));
 
 export const bold = (s: string): string => (useColor ? `\x1b[1m${s}\x1b[22m` : s);
 export const dim = (s: string): string => (useColor ? `\x1b[2m${s}\x1b[22m` : s);
@@ -39,29 +40,22 @@ export function formatElapsed(ms: number): string {
 /**
  * Hash a name to a stable 256-color. Same name → same color across runs,
  * so `[lsquic]` in stream output and `lsquic` in the done line match.
- * zig overridden to brand orange.
- *
- * `color` defaults to this module's stderr-TTY check. stream.ts passes
- * its own — it writes to FD 3 (a terminal when set up by build.ts) while
- * its FD 2 is a ninja pipe, so the default check would wrongly disable.
  */
-export function nameColor(name: string, text: string = name, color: boolean = useColor): string {
-  if (!color) return text;
-  const overrides: Record<string, number> = { zig: 214 };
+export function nameColor(name: string, text: string = name): string {
+  if (!useColor) return text;
   const palette = [220, 184, 154, 120, 114, 86, 87, 81, 111, 147, 141, 183];
   let h = 2166136261;
   for (let i = 0; i < name.length; i++) {
     h ^= name.charCodeAt(i);
     h = Math.imul(h, 16777619);
   }
-  const c = overrides[name] ?? palette[(h >>> 0) % palette.length];
+  const c = palette[(h >>> 0) % palette.length];
   return `\x1b[38;5;${c}m${text}\x1b[39m`;
 }
 
 /**
  * Write a status line to stderr. In a terminal, clears the current line
- * first (erases ninja's [N/M] progress or stream.ts prefixes that may be
- * sitting there). In a pipe, just writes.
+ * first. In a pipe, just writes.
  */
 export function status(line: string): void {
   process.stderr.write(interactive ? `\r\x1b[K${line}\n` : `${line}\n`);

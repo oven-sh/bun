@@ -240,9 +240,8 @@ test("a hardened build fails by a sentence where the prebuilt WebKit was compile
   const asked = (partial: PartialConfig) =>
     webkit.provides(linuxConfig({ webkit: "prebuilt", ...partial }, String(dir))).requireDefined;
   const symbols = ["JSC__AOT__mapsGuardedPages", "JSC__AOT__startsOnlyWhereItsFileCanBeRead"];
-  expect(asked({ hardened: true, aot: true })).toEqual({ lib: "lib/libJavaScriptCore.a", symbols });
-  expect(asked({ hardened: true, aot: false, lto: true })).toBeUndefined();
-  expect(asked({ aot: true })).toBeUndefined();
+  expect(asked({ hardened: true })).toEqual({ lib: "lib/libJavaScriptCore.a", symbols });
+  expect(asked({})).toBeUndefined();
 
   async function check(lib: string) {
     const stamp = join(String(dir), lib + ".stamp");

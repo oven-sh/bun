@@ -10,8 +10,6 @@ Library/Caches
 .gdb_history
 .idea
 .next
-.ninja_deps
-.ninja_log
 .npm
 .npmrc
 .npm.gz
@@ -67,7 +65,6 @@ Library/Caches
 /testdir
 /build/
 cmake/sources
-build.ninja
 bun-binary
 bun-mimalloc
 bun-nomimalloc

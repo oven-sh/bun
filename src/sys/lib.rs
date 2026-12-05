@@ -2837,10 +2837,13 @@ mod posix_impl {
         Ok(())
     }
     pub fn lutimens(path: &ZStr, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
+        lutimensat(Fd::cwd(), path, atime, mtime)
+    }
+    pub(crate) fn lutimensat(dir: Fd, path: &ZStr, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
         let ts = [atime.to_timespec(), mtime.to_timespec()];
         check_p!(
             safe_libc::utimensat(
-                libc::AT_FDCWD,
+                dir.native(),
                 path.into(),
                 Some(&ts),
                 libc::AT_SYMLINK_NOFOLLOW,

@@ -11117,6 +11117,14 @@ declare module "bun" {
      * ```
      */
     glob?: string | readonly string[];
+
+    /**
+     * Whether files, directories and symlinks get the modification times in the archive.
+     * With `false`, they get the current time. A time that cannot be set is not an error.
+     *
+     * @default true
+     */
+    mtime?: boolean;
   }
 
   /**
@@ -11281,20 +11289,22 @@ declare module "bun" {
      * Extract the archive contents to a directory on disk.
      *
      * Creates the target directory and any necessary parent directories if they don't exist.
-     * Existing files are overwritten.
+     * Existing files are replaced. Permissions and modification times are those in the archive.
+     *
+     * The promise rejects when a file or directory cannot be created or written. The error has the `code` of the
+     * system call, and its `path` is the path of the entry relative to the target directory.
      *
      * On Linux and macOS, nothing is written through a symlink in the target directory that is absolute or leads out of it.
-     * The promise rejects when a file entry needs such a symlink, unless `options.glob` is set, which skips the entry.
-     * The `code` of the error is `"EXDEV"`, and its `path` is the path of the entry relative to the target directory.
+     * The `code` of the error is `"EXDEV"`.
      *
      * The files of a zip archive are extracted on several threads, and each is checked against its CRC-32.
-     * With or without `options.glob`, the promise rejects when one of its files or directories cannot be created.
      * The `code` of an error about the zip archive itself is `"ERR_ZIP_INVALID_ARCHIVE"`, `"ERR_ZIP_UNSUPPORTED_FEATURE"`,
      * `"ERR_ZIP_ENTRY_CORRUPT"` or `"ERR_ZIP_ARCHIVE_TOO_LARGE"`.
      *
      * @param path - The directory path to extract to
      * @param options - Optional extraction options
      * @param options.glob - Glob pattern(s) to filter entries (positive patterns include, negative patterns starting with `!` exclude)
+     * @param options.mtime - Whether to restore modification times (default `true`)
      * @returns A promise that resolves with the number of entries extracted (files, directories, and symlinks)
      *
      * @example

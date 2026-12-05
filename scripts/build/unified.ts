@@ -319,7 +319,7 @@ export function generateUnifiedSources(cfg: Config, cxxSources: readonly string[
   }
 
   // Prune stale bundles from previous configures (e.g. a directory shrank
-  // from 3 bundles to 1). They're not in the ninja graph so they wouldn't be
+  // from 3 bundles to 1). They're not in the graph so they wouldn't be
   // built, but leaving them confuses grep/clangd indexing.
   const live = new Set(unified.map(p => basename(p)));
   for (const f of readdirSync(outDir)) {

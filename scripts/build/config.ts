@@ -134,11 +134,6 @@ export interface Config {
    */
   trimmable: boolean;
   /**
-   * The ahead-of-time compiler and what its programs need at run time. Off: JavaScriptCore and Bun's bindings are compiled
-   * with ENABLE_AOT=0, the crate `bun_aot` stays out of the link, and `--aot` answers that this build has no compiler.
-   */
-  aot: boolean;
-  /**
    * Default true. Off compiles JavaScriptCore without its JIT tiers (Baseline, DFG, FTL, WebAssembly's BBQ and OMG plans,
    * RegExp code made at run time): JavaScript, RegExps and WebAssembly that arrive at run time are interpreted. Programs
    * compiled with `--aot` run as before, and one compiled by a Bun with the tiers runs on a Bun without them. B3, Air and
@@ -229,7 +224,7 @@ export interface Config {
    * module stops working, and so do the modules that `bun build --compile --aot` compiles ahead of
    * time: it warns at each one that a program imports, and the executable throws a ReferenceError.
    * Takes a WebKit built from source (`webkit: "local"`) or the one prebuilt without WebAssembly,
-   * which `hardened`, `lto` and `aot` together select.
+   * which `hardened` and `lto` together select.
    */
   webAssembly: boolean;
   /**
@@ -352,8 +347,8 @@ export interface Config {
   /** npm, set only when `packageManager` is "npm". */
   npm: string | undefined;
   /**
-   * Shell-ready command prefix for running .ts subprocesses (stream.ts,
-   * fetch-cli.ts, regen). Either the bun path or `node --experimental-strip-types`
+   * Shell-ready command prefix for running .ts subprocesses
+   * (fetch-cli.ts, codegen). Either the bun path or `node --experimental-strip-types`
    * depending on what's running configure. Already quoted — splice directly
    * into rule commands.
    */
@@ -361,8 +356,8 @@ export interface Config {
   esbuild: string;
   /** Optional — compiler launcher prefix. */
   ccache: string | undefined;
-  /** cmake executable: CI packages the zips with `cmake -E tar` (ci.ts). */
-  cmake: string;
+  /** Optional — only CI runs it, to package the zips with `cmake -E tar` (ci.ts). */
+  cmake: string | undefined;
   /** cargo executable. undefined when no rust toolchain is available. */
   cargo: string | undefined;
   /** CARGO_HOME — passed to cargo invocations for reproducibility. */
@@ -451,7 +446,6 @@ export interface PartialConfig {
   lto?: boolean;
   trimmable?: boolean;
   jit?: boolean;
-  aot?: boolean;
   relr?: boolean;
   pgoGenerate?: string;
   pgoUse?: string;
@@ -586,7 +580,7 @@ export interface Toolchain extends JsToolchain {
   cxxfilt: string | undefined;
   dsymutil: string | undefined;
   ccache: string | undefined;
-  cmake: string;
+  cmake: string | undefined;
   /** Cargo executable. Required only if a rust dep (lolhtml) is being built. */
   cargo: string | undefined;
   /** CARGO_HOME. Set alongside cargo; undefined when cargo is unavailable. */
@@ -845,8 +839,7 @@ function linkNdkRuntimesIntoClang(cc: string, ndk: string, host: Host, triple: s
 /**
  * The machine-shared build cache: `$BUN_BUILD_CACHE_DIR`, else
  * `$BUN_INSTALL/build-cache` (`~/.bun/build-cache`). A relative value is
- * anchored to the repo root (not process.cwd()) so the ninja regen rule —
- * which runs from buildDir — resolves the same path. Like $BUN_INSTALL, the
+ * anchored to the repo root (not process.cwd()). Like $BUN_INSTALL, the
  * variable is read on every configure: set it in the environment of every
  * build of a build directory, not for one invocation.
  */
@@ -1225,7 +1218,6 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     jit || webkit === "local",
     "jit=false requires webkit=local: there is no prebuilt WebKit without the JIT tiers",
   );
-  assert(jit || (partial.aot ?? true), "jit=false requires aot=true");
   assert(jit || (linux && x64), "jit=false requires os=linux and arch=x64");
   assert(jit || !(partial.trimmable ?? false), "jit=false can't be combined with trimmable=true");
   assert(
@@ -1234,8 +1226,8 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     { hint: "Those are the -hardened WebKit prebuilts there are (oven-sh/WebKit's .github/scripts/lanes.mjs)" },
   );
   assert(
-    (partial.webAssembly ?? true) || webkit === "local" || (hardened && lto && (partial.aot ?? true)),
-    "webAssembly=false requires hardened=true, lto=true and aot=true, or webkit=local",
+    (partial.webAssembly ?? true) || webkit === "local" || (hardened && lto),
+    "webAssembly=false requires hardened=true and lto=true, or webkit=local",
     { hint: "That is the one WebKit prebuilt without WebAssembly (oven-sh/WebKit's .github/scripts/lanes.mjs)" },
   );
   assert(
@@ -1487,7 +1479,6 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
       !valgrind &&
       linksWithLld({ darwin, crossTarget }) &&
       host.os !== "windows",
-    aot: partial.aot ?? true,
     relr: partial.relr ?? false,
     pgoGenerate,
     pgoUse,
@@ -1628,7 +1619,7 @@ function detectMacosSdk(ci: boolean): { osxDeploymentTarget: string; osxSysroot:
   //   CLT:   <dev>/SDKs/MacOSX.sdk
   //
   // Return the SYMLINK path as sysroot (matches what xcrun returns, and
-  // what ends up in build.ninja — so swapping SDKs doesn't cause a
+  // what ends up in the commands — so swapping SDKs doesn't cause a
   // spurious full rebuild). But follow the link to PARSE the version
   // from the real basename (e.g. MacOSX14.2.sdk → "14").
   const candidates = [`${devDir}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk`, `${devDir}/SDKs/MacOSX.sdk`];
@@ -1705,8 +1696,7 @@ function compareVersionStrings(a: string, b: string): number {
 
 /**
  * Find the repository root by walking up from cwd looking for package.json
- * with name "bun". Exported so `resolveToolchain()` in configure.ts can
- * resolve paths correctly when invoked from ninja (where cwd = build dir).
+ * with name "bun".
  */
 export function findRepoRoot(): string {
   let dir = process.cwd();
@@ -1754,8 +1744,7 @@ function parseLocalDeps(spec: string | undefined, cwd: string): Record<string, s
 
 /**
  * Shells don't expand `~` inside quotes or after `=`. Relative paths are
- * anchored to the repo root so ninja's regen rule (which runs from buildDir)
- * resolves the same path as the initial configure.
+ * anchored to the repo root.
  */
 function expandLocalPath(path: string, cwd: string): string {
   if (path === "~" || path.startsWith("~/") || path.startsWith("~\\")) return join(homedir(), path.slice(1));
@@ -1895,7 +1884,6 @@ export function formatConfig(cfg: Config, exe: string): string {
   if (cfg.lto) features.push("lto");
   if (cfg.trimmable) features.push("trimmable");
   if (!cfg.jit) features.push("no-jit");
-  if (!cfg.aot) features.push("no-aot");
   if (cfg.relr) features.push("relr");
   if (cfg.pgoGenerate) features.push("pgo-gen");
   if (cfg.pgoUse) features.push("pgo-use");

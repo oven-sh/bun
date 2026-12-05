@@ -73,6 +73,7 @@ export const locations = {
   rust: { linux: "/opt/rust", darwin: "/opt/rust", windows: "C:\\Program Files\\Rust" },
   /** Debian and Ubuntu. Everywhere else a package manager places LLVM. */
   llvm: "/opt/llvm",
+  bunNinja: { linux: "/opt/bun-ninja", darwin: "/opt/bun-ninja", windows: "C:\\Program Files\\bun-ninja" },
   /** Dependency sources for scripts/build/download.ts, fetched while the image is baked. */
   prefetch: { linux: "/opt/bun-prefetch", windows: "C:\\bun-prefetch" },
   /** Linux: the emulator of the machine's own architecture. .buildkite/ci.ts names it in the verify-baseline steps. */
@@ -329,6 +330,18 @@ export const pins = {
   },
   // PyPI's.
   pythonFuse: { version: "1.0.9", sha256: "9ed59577c36ab218d700aa2839f021f12c252b357186057572b98e19bc2a8589" },
+  // https://github.com/oven-sh/ninja/releases; the sums are the release's bun-ninja.json.
+  bunNinja: {
+    tag: "bun-ninja-5ecd8831",
+    sha256: {
+      "linux-x64": "1521dc92e7ebcdccbc259ff41e4c27a5a7982bcf183e37b1fc6ea5a603379f0c",
+      "linux-aarch64": "a2f69edc6caacec7869c5d1e99b2380ebc93c5cc722c8f9946fb79b16e090579",
+      "windows-x64": "ec046195268fd82abb314fa26cfe646ca42437d3da93a40cb4359b053f515d64",
+      "windows-aarch64": "56a632d5da98cb801ef2311db8e5856b4d080de0fa71d7d0d4b2ed8ed4d13339",
+      "darwin-x64": "228e16557a9eb088d4667836f2b2d2702c0eebe43fa0d8dc9956a50ef0610fc1",
+      "darwin-aarch64": "1126c3e84b2914285bc73b132b1d53f1c3118ceffdf328fc40fa2f4eb9d8b8d8",
+    },
+  },
   age: {
     version: "1.2.1",
     sha256: {
@@ -518,7 +531,19 @@ const aptPackages = [
   // libatomic1: nodejs.org's binary links it. libc6-dbg: symbols for core dumps.
   ...["lsb-release", "libatomic1", "libc6-dbg"],
   // Building Bun and its dependencies.
-  ...["build-essential", "ccache", "golang", "libtool", "make", "nasm", "perl", "pkg-config", "python3", "ruby"],
+  ...[
+    "build-essential",
+    "ccache",
+    "golang",
+    "libtool",
+    "make",
+    "nasm",
+    "ninja-build",
+    "perl",
+    "pkg-config",
+    "python3",
+    "ruby",
+  ],
   // Tests: `ab`, and FUSE mounts from Python.
   ...["apache2-utils", "python3-fuse"],
   // What a headless Chrome links against.
@@ -533,7 +558,7 @@ const apkPackages = [
   ...["bash", "ca-certificates", "curl", "git", "gnupg", "htop", "tar", "unzip", "wget", "xz"],
   // Bun's own binary links these.
   ...["libgcc", "libstdc++"],
-  ...["build-base", "ccache", "go", "libtool", "linux-headers", "make", "nasm", "perl", "python3", "ruby"],
+  ...["build-base", "ccache", "go", "libtool", "linux-headers", "make", "nasm", "ninja", "perl", "python3", "ruby"],
   ...["apache2-utils"],
   // The browser tests use the distro's Chromium.
   ...["chromium", "freetype", "harfbuzz", "nss", "ttf-freefont"],
@@ -554,14 +579,14 @@ export const macosMachines: readonly MacosImage[] = [
   { os: "darwin", arch: "x64" },
 ];
 
-const brewPackages = ["cmake", "nasm", "pkg-config", "golang", "ccache"];
+const brewPackages = ["cmake", "ninja", "nasm", "pkg-config", "golang", "ccache"];
 
 const scoopPackages = {
   // 7zip comes first: Scoop unpacks Git's self-extracting archive with it.
   // No perl: `perl` on these machines is the one inside Git (git\usr\bin is on
   // PATH). Strawberry Perl would come first and, being a native Windows perl,
   // writes text files with CRLF.
-  all: ["7zip", "git", "cmake", "python", "make", "cygwin"],
+  all: ["7zip", "git", "cmake", "ninja", "python", "make", "cygwin"],
   // Neither has an arm64 build.
   x64: ["nasm", "mingw"],
 } as const;
@@ -874,6 +899,28 @@ function bun(image: Image): Tool {
       }),
       ...(image.os === "windows" ? [] : [symlink("bun", bin(image, "bunx"))]),
     ],
+  };
+}
+
+/**
+ * Bun's build of ninja (oven-sh/ninja), in a directory of its own that is not
+ * on PATH: the build driver runs it from here (ninja-release.ts), and `ninja`
+ * on PATH is still the machine's own. The release publishes each zip's sha256
+ * in its bun-ninja.json, and the Linux binary is static, so every distro gets
+ * the same one.
+ */
+function bunNinja(image: Image): Tool {
+  const build = `${image.os}-${image.arch}` as const;
+  return {
+    name: "bun-ninja",
+    identity: pinned(pins.bunNinja.tag),
+    steps: unpackedArchive({
+      url: `https://github.com/oven-sh/ninja/releases/download/${pins.bunNinja.tag}/bun-ninja-${build}.zip`,
+      sha256: pins.bunNinja.sha256[build],
+      file: "ninja.zip",
+      into: locations.bunNinja[image.os],
+      ...(image.os === "windows" ? {} : { only: ["ninja"] }),
+    }),
   };
 }
 
@@ -2035,7 +2082,7 @@ function brew(image: MacosImage): Tool {
 
 export function tools(image: Image): readonly Tool[] {
   if (image.os === "darwin") {
-    return [brew(image), nodejs(image), bun(image), curlH3(image), llvm(image), rust(image)];
+    return [brew(image), nodejs(image), bun(image), bunNinja(image), curlH3(image), llvm(image), rust(image)];
   }
   if (image.os === "windows") {
     return [
@@ -2048,6 +2095,7 @@ export function tools(image: Image): readonly Tool[] {
       pwsh(image),
       openssh(image),
       bun(image),
+      bunNinja(image),
       curlH3(image),
       ccache(image),
       rust(image),
@@ -2070,6 +2118,7 @@ export function tools(image: Image): readonly Tool[] {
     agentAccount(),
     nodejs(image),
     bun(image),
+    bunNinja(image),
     curlH3(image),
     tailscale(image),
     buildkiteAgent(image),

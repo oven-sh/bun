@@ -182,12 +182,33 @@ impl HandledRequest {
         self.0.describe(facts(|f| f.is_aborted = true));
     }
 
+    /// The 'connect' or 'upgrade' listener that got `socket` has returned.
+    #[inline(always)]
+    pub fn end_after_hand_off(&self, socket: *const ()) {
+        if self.0.is_some()
+            && VmState::current().is_some_and(|s| s.local().switched_socket == socket.addr())
+        {
+            self.set_status(101);
+        }
+        self.0.end();
+    }
+
     #[inline(always)]
     pub fn end(&self, is_aborted: bool) {
         if is_aborted {
             self.set_incomplete();
         }
         self.0.end();
+    }
+}
+
+/// `ws` has taken a socket that is out of reach of its request. See [`HandledRequest::end_after_hand_off`].
+#[inline(always)]
+pub fn set_switched_socket(socket: *const ()) {
+    if bun_telemetry::enabled(Instrument::HttpServer)
+        && let Some(state) = VmState::current()
+    {
+        state.local().switched_socket = socket.addr();
     }
 }
 

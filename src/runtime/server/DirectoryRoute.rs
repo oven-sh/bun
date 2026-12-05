@@ -13,10 +13,11 @@ use bun_telemetry_jsc::http_server::AnsweredRequest;
 use bun_uws::{AnyRequest, AnyResponse};
 
 use crate::server::file_response_stream::{StartOptions as FileResponseStreamOptions, StreamOwner};
-use crate::server::file_route::{status_for_preconditions, write_any_status, write_content_range};
+use crate::server::file_route::{status_for_preconditions, write_alt_svc, write_content_range};
 use crate::server::jsc::{JSGlobalObject, JsResult};
 use crate::server::{
     AnyServer, FileResponseStream, HTTPStatusText, PendingRequest, RangeRequest, Served,
+    write_status,
 };
 
 bun_output::declare_scope!(DirectoryRoute, hidden);
@@ -110,12 +111,12 @@ impl DirectoryRoute {
     fn on(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse, method: Method) {
         debug_assert!(self.server.get().is_some());
         let route = PendingRequest::new(self);
-        let mut span = AnsweredRequest::default();
-        if let Some(server) = route.server.get() {
-            resp.timeout(server.config().idle_timeout);
-            span = server.begin_span(&req, resp, route.as_ptr().cast_const().cast());
-        }
-
+        let mut span = route
+            .server
+            .get()
+            .map_or_else(AnsweredRequest::default, |server| {
+                server.begin_span(&req, resp, route.as_ptr().cast_const().cast())
+            });
         span.set_status(404);
 
         let mut path_buf = bun_paths::path_buffer_pool::get();
@@ -139,8 +140,7 @@ impl DirectoryRoute {
                 }
                 req.set_yield(false);
                 span.set_status(301);
-                write_any_status(resp, 301);
-                resp.write_mark();
+                write_status(resp, 301);
                 resp.write_header(b"location", &loc.0[..n]);
                 resp.end(b"", resp.should_close_connection());
                 return;
@@ -168,12 +168,11 @@ impl DirectoryRoute {
         };
 
         let status_code =
-            status_for_preconditions(&req, method, 200, Some(etag), last_modified_ms, range);
+            status_for_preconditions(&req, method, 200, Some(etag), || last_modified_ms, range);
 
         req.set_yield(false);
         span.set_status(status_code);
-        write_any_status(resp, status_code);
-        resp.write_mark();
+        write_status(resp, status_code);
 
         let ext: &[u8] = if is_index {
             b"html"
@@ -188,13 +187,7 @@ impl DirectoryRoute {
             resp.write_header(b"last-modified", lm);
         }
         resp.write_header(b"etag", etag);
-        if !matches!(resp, AnyResponse::H3(_)) {
-            if let Some(srv) = route.server.get() {
-                if let Some(alt) = srv.h3_alt_svc() {
-                    resp.write_header(b"alt-svc", alt);
-                }
-            }
-        }
+        write_alt_svc(route.server.get(), resp);
 
         if HTTPStatusText::is_null_body(status_code) {
             resp.end_without_body(resp.should_close_connection());
@@ -220,10 +213,7 @@ impl DirectoryRoute {
             }
         };
 
-        if !resp.state().has_written_content_length_header() {
-            resp.write_header_int(b"content-length", body_len);
-            resp.mark_wrote_content_length_header();
-        }
+        resp.write_header_int(b"content-length", body_len);
 
         if method == Method::HEAD {
             resp.end_without_body(resp.should_close_connection());
@@ -246,7 +236,6 @@ impl DirectoryRoute {
             pollable: false,
             offset: body_offset,
             length: Some(body_len),
-            idle_timeout: server.config().idle_timeout,
             owner: StreamOwner::DirectoryRoute(route, span),
         });
     }
@@ -348,8 +337,7 @@ enum Subpath {
 
 fn write_miss(req: &mut AnyRequest, resp: AnyResponse) {
     req.set_yield(false);
-    write_any_status(resp, 404);
-    resp.write_mark();
+    write_status(resp, 404);
     resp.end(b"", resp.should_close_connection());
 }
 

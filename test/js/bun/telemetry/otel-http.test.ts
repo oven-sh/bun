@@ -12,7 +12,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import http2 from "node:http2";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import path from "node:path";
 
 const spans: any[] = [];
@@ -49,7 +49,79 @@ function asExternalClient() {
   });
 }
 
+async function connect(port: number) {
+  const socket = net.connect(port, "127.0.0.1").on("error", () => {});
+  await once(socket, "connect");
+  return socket;
+}
+const get = (path: string, headers = "") => `GET ${path} HTTP/1.1\r\nHost: a\r\n${headers}\r\n`;
+const outcomes = (list: any[]) =>
+  Object.fromEntries(
+    byName(list, "bun.http.server").map(s => [
+      s.attributes["url.path"],
+      [s.attributes["http.response.status_code"], s.status.code, s.attributes["error.type"]],
+    ]),
+  );
+
 describe("Bun.serve", () => {
+  test("pipelined requests have a span each", async () => {
+    using server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        await new Promise(setImmediate);
+        Bun.otel.span("in " + new URL(req.url).pathname, () => {});
+        return new Response();
+      },
+    });
+    const socket = await connect(server.port);
+    socket.resume().write(get("/a") + get("/b", "Connection: close\r\n"));
+    await once(socket, "close");
+    const got = await collect(4);
+    expect(
+      byName(got, "bun.http.server").map(s => [
+        s.attributes["url.path"],
+        s.parentSpanId,
+        got.filter(child => child.parentSpanId === s.spanId).map(child => child.name),
+      ]),
+    ).toEqual([
+      ["/a", undefined, ["in /a"]],
+      ["/b", undefined, ["in /b"]],
+    ]);
+  });
+
+  test("a body that outgrows maxRequestBodySize is a 413, or cuts short the response that has begun", async () => {
+    let called = Promise.withResolvers<void>();
+    using server = Bun.serve({
+      port: 0,
+      maxRequestBodySize: 4,
+      routes: {
+        "/waits": async req => (called.resolve(), new Response(await req.text())),
+        "/began": req => (called.resolve(), new Response(req.body)),
+      },
+    });
+    for (const path of ["/waits", "/began"]) {
+      called = Promise.withResolvers();
+      const socket = await connect(server.port);
+      socket.resume().write(`POST ${path} HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n`);
+      await called.promise;
+      socket.write("a\r\n0123456789\r\n");
+      await new Promise(resolve => socket.on("close", resolve));
+    }
+    expect(outcomes(await collect(2))).toEqual({ "/waits": [413, 0, undefined], "/began": [200, 2, "aborted"] });
+  });
+
+  test("the 404 of a Bun.file() that is missing is no error", async () => {
+    asExternalClient();
+    using dir = tempDir("otel-missing-file", {});
+    using server = Bun.serve({
+      port: 0,
+      development: false,
+      fetch: () => new Response(Bun.file(path.join(String(dir), "missing"))),
+    });
+    expect((await fetch(server.url)).status).toBe(404);
+    expect(outcomes(await collect(1))).toEqual({ "/": [404, 0, undefined] });
+  });
+
   test("a batch of varied requests exports each span with its own identity, timing, path, status and parent", async () => {
     asExternalClient();
     using server = Bun.serve({
@@ -941,6 +1013,94 @@ describe("node:http", () => {
       wss.close();
       httpServer.close();
     }
+  });
+
+  test("node:http server: only the request that ws upgrades has 101", async () => {
+    const { WebSocketServer } = require("ws");
+    const wss = new WebSocketServer({ noServer: true, verifyClient: ({ req }) => req.url !== "/refused" });
+    const upgrade = (req, socket, head) => wss.handleUpgrade(req, socket, head, ws => ws.terminate());
+    await using server = http.createServer(req => setImmediate(upgrade, req, req.socket, Buffer.alloc(0)));
+    server.shouldUpgradeCallback = req => req.url !== "/from-request";
+    server.on("upgrade", (req, socket, head) => {
+      if (req.url === "/later") setImmediate(upgrade, req, socket, head);
+      else Bun.otel.span("child", () => upgrade(req, socket, head));
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    // A connection can get the memory of the one before it.
+    for (const path of ["/in-child", "/from-request", "/later", "/refused"]) {
+      const socket = await connect((server.address() as AddressInfo).port);
+      socket
+        .resume()
+        .write(
+          get(
+            path,
+            "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n",
+          ),
+        );
+      await new Promise(resolve => socket.on("close", resolve));
+    }
+    expect(outcomes(await collect(6))).toEqual({
+      "/in-child": [101, 0, undefined],
+      "/from-request": [101, 0, undefined],
+      "/later": [undefined, 0, undefined],
+      "/refused": [undefined, 0, undefined],
+    });
+  });
+
+  test("node:http server: a pipelined response that never gets its turn is aborted, and has no status", async () => {
+    const ended = Promise.withResolvers<void>();
+    await using server = http.createServer((req, res) => {
+      if (req.url === "/queued") (res.end("x"), ended.resolve());
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const socket = await connect((server.address() as AddressInfo).port);
+    socket.write(get("/never") + get("/queued"));
+    await ended.promise;
+    socket.destroy();
+    expect(outcomes(await collect(2))).toEqual({
+      "/never": [undefined, 2, "aborted"],
+      "/queued": [undefined, 2, "aborted"],
+    });
+  });
+
+  test("node:http server: a pipelined upgrade is no aborted request", async () => {
+    const upgraded = Promise.withResolvers<void>();
+    await using server = http.createServer(async (req, res) => (await upgraded.promise, res.end()));
+    server.on("upgrade", (req, socket) => {
+      socket.on("error", () => {}).end("HTTP/1.1 101 Switching Protocols\r\n\r\n");
+      upgraded.resolve();
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const socket = await connect((server.address() as AddressInfo).port);
+    socket.resume().write(get("/first") + get("/upgrade", "Connection: Upgrade\r\nUpgrade: raw\r\n"));
+    await once(socket, "close");
+    expect(outcomes(await collect(2))).toEqual({
+      "/first": [200, 0, undefined],
+      "/upgrade": [undefined, 0, undefined],
+    });
+  });
+
+  test("fetch with a method of its own sends it next to the trace context, and records it", async () => {
+    const heads: string[] = [];
+    await using server = net.createServer(socket =>
+      socket.once("data", head => {
+        heads.push(String(head));
+        socket.end("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+      }),
+    );
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`, {
+      method: "BREW",
+      headers: { traceparent: `00-${"1".repeat(32)}-${"2".repeat(16)}-01` },
+    });
+    const [client] = byName(await collect(1), "bun.http.client");
+    expect([
+      client.name,
+      client.attributes["http.request.method"],
+      client.attributes["http.request.method_original"],
+    ]).toEqual(["HTTP", "_OTHER", "BREW"]);
+    expect(heads[0]).toStartWith("BREW / HTTP/1.1\r\n");
+    expect(heads[0]).toContain(`traceparent: 00-${"1".repeat(32)}-${client.spanId}-01\r\n`);
   });
 
   test("node:http: an Upgrade / CONNECT response ends the CLIENT span with its status", async () => {

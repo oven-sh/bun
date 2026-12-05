@@ -119,6 +119,8 @@ pub struct Local {
     pub records: record::RecordPool,
     pub rng: span::IdRng,
     pub peers: http_record::PeerCache,
+    /// The address of the socket that `ws` took last, since a request left HTTP.
+    pub switched_socket: usize,
 }
 
 impl Local {
@@ -127,6 +129,7 @@ impl Local {
             records: record::RecordPool::new(),
             rng: span::IdRng::new(seed),
             peers: http_record::PeerCache::new(),
+            switched_socket: 0,
         }
     }
 

@@ -1287,9 +1287,19 @@ fn spawn_maybe_sync(
     });
 
     #[cfg(unix)]
+    let mut posix_ipc_err: Option<sys::Error> = None;
+    #[cfg(unix)]
     if !is_sync && let Some(mode) = maybe_ipc_mode {
         let owner = subprocess_ipc_owner(subprocess_ptr);
-        (subprocess.ipc_data).set(IPC::SendQueue::open(mode, owner, jsc_vm, posix_ipc_fd));
+        match IPC::SendQueue::open(mode, owner, jsc_vm, posix_ipc_fd) {
+            Ok(queue) => subprocess.ipc_data.set(Some(queue)),
+            Err(err) => {
+                posix_ipc_err = Some(err);
+                subprocess.stdio_pipes.with_mut(|v| {
+                    v[usize::try_from(ipc_channel).expect("int cast")] = ExtraPipe::Unavailable;
+                });
+            }
+        }
     }
 
     let (sync_wrapper, wrapper);
@@ -1417,9 +1427,14 @@ fn spawn_maybe_sync(
         }
         _ => None,
     };
-    if let Some(err) = &setup_err {
+    #[cfg(unix)] // Windows adopts the pipe at create and start() cannot fail there.
+    if setup_err.is_some() {
         // A Buffer left here pins the wrapper.
         subprocess.close_stdin_buffer();
+    } else {
+        setup_err = posix_ipc_err;
+    }
+    if let Some(err) = &setup_err {
         // Only this call can reap a sync child: it is killed once watched, and the error thrown after the wait.
         if !is_sync {
             // Not `kill_signal`, which the child may ignore: nobody is handed it to end it another way.

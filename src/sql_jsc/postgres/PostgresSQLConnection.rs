@@ -558,12 +558,13 @@ impl PostgresSQLConnection {
         }
 
         let socket = self.socket.get();
-        let tls = socket.as_tls();
         // SAFETY: the close event detaches the socket, and both checks last use `ssl` before user code runs.
-        let ssl = tls.and_then(|tls| unsafe { tls.ssl_mut() });
+        let ssl = socket.as_tls().and_then(|tls| unsafe { tls.ssl_mut() });
         if let Some(callback) = self.check_server_identity_callback() {
             let hostname = self.tls_config.server_name_bytes();
-            if let Err(reason) = server_identity::check(self.global(), callback, ssl, hostname) {
+            if let Err(reason) =
+                server_identity::check(self.global(), callback, socket, ssl, hostname)
+            {
                 self.fail_with_js_value(reason);
                 return;
             }
@@ -923,7 +924,6 @@ unsafe impl<const SSL: bool> uws::SocketOwner<SSL> for PostgresSQLConnection {
         uws::SocketKind::Postgres
     };
     const HAS_ON_TIMEOUT: bool = false;
-    const HAS_ON_LONG_TIMEOUT: bool = false;
 
     type Handle = Socket<'static>;
     fn socket(&self) -> &uws::AnySocketCell {

@@ -120,7 +120,6 @@ pub enum Tag {
     TimeoutObject,
     ImmediateObject,
     StatWatcherScheduler,
-    UpgradedDuplex,
     DNSResolver,
     DnsSdConnection,
     WindowsNamedPipe,
@@ -141,7 +140,6 @@ pub enum Tag {
     CronJob,
     GcRepeating,
     TelemetryFlush,
-    QuicEndpoint,
     FakeTimersTick,
     ViWait,
     /// An N-API addon's `uv_timer_t`.
@@ -173,7 +171,6 @@ impl Tag {
             Tag::TimeoutObject
             | Tag::ImmediateObject
             | Tag::StatWatcherScheduler
-            | Tag::UpgradedDuplex
             | Tag::DNSResolver
             | Tag::DnsSdConnection
             | Tag::WindowsNamedPipe
@@ -186,7 +183,6 @@ impl Tag {
             | Tag::SubprocessTimeout
             | Tag::AbortSignalTimeout
             | Tag::CronJob
-            | Tag::QuicEndpoint
             | Tag::FakeTimersTick
             | Tag::ViWait
             | Tag::UvTimer

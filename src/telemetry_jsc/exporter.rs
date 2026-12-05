@@ -53,7 +53,7 @@ unsafe impl Send for OtlpHttpExporter {}
 unsafe impl Sync for OtlpHttpExporter {}
 
 struct Deadline {
-    async_http_id: u32,
+    async_http_id: u64,
     aborted: Arc<AtomicBool>,
     at: MonoInstant,
 }
@@ -289,9 +289,9 @@ impl OtlpHttpExporter {
             },
         );
         http.client.flags.ignores_request_limit = true;
-        borrowed.async_http_id = http.async_http_id;
+        borrowed.async_http_id = http.client.async_http_id;
         exporter.in_flight.lock().push(Deadline {
-            async_http_id: http.async_http_id,
+            async_http_id: http.client.async_http_id,
             aborted,
             at: MonoInstant::now() + exporter.timeout,
         });
@@ -391,7 +391,7 @@ struct Request {
     exporter: Arc<OtlpHttpExporter>,
     attempt: ExportAttempt,
     aborted: Arc<AtomicBool>,
-    async_http_id: u32,
+    async_http_id: u64,
     began_at_exit: bool,
 }
 

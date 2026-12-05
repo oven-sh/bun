@@ -212,11 +212,17 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
+    fn lower_constant_key(&mut self, key: ExprId) -> Option<PropertyKeyId> {
+        let found = self.file.find_constant_key(key)?;
+        self.count_links_in(key);
+        Some(found)
+    }
+
     pub(crate) fn lower_computed_property_name(
         &mut self,
         computed: ExprId,
     ) -> (PropertyName, Option<ValueId>) {
-        if let Some(found) = self.file.find_constant_key(computed) {
+        if let Some(found) = self.lower_constant_key(computed) {
             return (PropertyName::Constant(found), None);
         }
         let position = self.position();
@@ -239,7 +245,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     pub(crate) fn lower_computed_name_read_by_pattern(&mut self, computed: ExprId) -> PropertyName {
-        if let Some(found) = self.file.find_constant_key(computed) {
+        if let Some(found) = self.lower_constant_key(computed) {
             return PropertyName::Constant(found);
         }
         let position = self.position();
@@ -291,7 +297,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     pub(in crate::lower) fn lower_computed_key(&mut self, key: ExprId) -> PropertyName {
-        if let Some(found) = self.file.find_constant_key(key) {
+        if let Some(found) = self.lower_constant_key(key) {
             return self.normalize_access_key(found);
         }
         let position = self.position();

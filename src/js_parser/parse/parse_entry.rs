@@ -240,6 +240,7 @@ impl<'a> Options<'a> {
                 replace_exports: Default::default(),
                 dont_bundle_twice: f.dont_bundle_twice,
                 code_coverage: f.code_coverage,
+                would_minify_syntax: f.would_minify_syntax,
                 lists_loads: f.lists_loads,
                 defers_requires: f.defers_requires,
                 unwrap_commonjs_packages: f.unwrap_commonjs_packages,

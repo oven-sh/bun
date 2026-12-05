@@ -25,6 +25,7 @@ pub(crate) struct DataState {
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(crate) fn lower_decided_data(&mut self, expression: ExprId) -> ValueId {
+        self.count_links_in(expression);
         if let Some(&data) = self.file.modules.data.records.get(&expression) {
             return self.builder.data(data);
         }

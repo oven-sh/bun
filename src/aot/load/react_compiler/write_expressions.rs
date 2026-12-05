@@ -576,8 +576,11 @@ impl TreeWriter<'_, '_> {
         let (obj, chain) = self.write_chain_base(&dot.target, dot.optional_chain)?;
         let (pos, end) = self.range_of_shape(loc, NodeShape::Member);
         let name = self.atoms.intern(dot.name.slice());
-        let name_start = end.saturating_sub(dot.name.slice().len() as u32).max(pos);
-        let name_range = (name_start, end);
+        let name_start = match u32::try_from(dot.name_loc.start) {
+            Ok(start) if chain == Chain::Start => start,
+            _ => end.saturating_sub(dot.name.slice().len() as u32).max(pos),
+        };
+        let name_range = (name_start, end.max(name_start));
         if !is_identifier(dot.name.slice()) {
             let index = self.add_expression_at(ExprKind::String(name), name_range);
             return Ok(self

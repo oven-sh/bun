@@ -2563,6 +2563,7 @@ pub mod b;
 pub mod base;
 pub mod binding;
 pub mod char_freq;
+pub mod coverage;
 pub mod e;
 pub mod error;
 pub use error::{Error, Result};

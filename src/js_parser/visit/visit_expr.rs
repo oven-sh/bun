@@ -915,8 +915,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let expr = *e;
         let mut e_ = expr.data.e_index().expect("infallible: variant checked");
 
-        // "a['b']" => "a.b"
-        if p.options.features.minify_syntax && !p.options.features.is_library {
+        let features = &p.options.features;
+        let prefers_dot =
+            (features.minify_syntax || features.would_minify_syntax) && !features.is_library;
+
+        // "a['b']" => "a.b", which can be a define
+        if prefers_dot {
             if let Some(mut s) = e_.index.data.e_string() {
                 if !s.is_utf16 && s.is_identifier(p.arena) {
                     let dot = p.new_expr(
@@ -1035,10 +1039,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
                         // "a['b' + '']" => "a.b"
                         // "enum A { B = 'b' }; a[A.B]" => "a.b"
-                        if p.options.features.minify_syntax
-                            && !p.options.features.is_library
-                            && s.is_identifier(p.arena)
-                        {
+                        if prefers_dot && s.is_identifier(p.arena) {
                             let dot = p.new_expr(
                                 E::Dot {
                                     name: s.data,
@@ -1490,7 +1491,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             .was_originally_macro
                     {
                         if let Some(obj) = e_.target.get(&e_.name) {
-                            *e = obj;
+                            *e = p.in_place_of(e.loc, obj);
                             return;
                         }
                     }
@@ -2185,7 +2186,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         // require(FOO  ? '123' : '456') => FOO ? require('123') : require('456')
                         // This makes static analysis later easier
                         if let Some(transposed) = p.maybe_transpose_if_require(first, &state) {
-                            *e = transposed;
+                            *e = p.in_place_of(e.loc, transposed);
                         }
                         return;
                     }
@@ -2247,7 +2248,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         if let Some(transposed) =
                             p.maybe_transpose_if_require_resolve(first, e_.target)
                         {
-                            *e = transposed;
+                            *e = p.in_place_of(e.loc, transposed);
                         }
                         return;
                     }
@@ -2343,6 +2344,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 if !matches!(macro_result.data, Data::ECall(..)) {
                     *e = macro_result;
                     p.visit_expr(e);
+                    if p.options.features.code_coverage {
+                        forget_locs_inside(*e);
+                    }
                     return;
                 }
             }
@@ -2812,6 +2816,26 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 == 0
         {
             e_.class_name = None;
+        }
+    }
+}
+
+/// For data that is not written in this file, which coverage would take for what is.
+#[cold]
+fn forget_locs_inside(data: Expr) {
+    let mut parts = vec![data];
+    while let Some(part) = parts.pop() {
+        let forget = |it: &mut Expr| {
+            if !core::mem::replace(&mut it.loc, js_ast::Loc::EMPTY).is_empty() {
+                parts.push(*it);
+            }
+        };
+        match part.data {
+            Data::EArray(mut it) => it.items.iter_mut().for_each(forget),
+            Data::EObject(mut it) => (it.properties.iter_mut())
+                .flat_map(|it| it.key.iter_mut().chain(&mut it.value))
+                .for_each(forget),
+            _ => {}
         }
     }
 }

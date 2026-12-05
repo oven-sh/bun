@@ -3267,9 +3267,37 @@
     "default": 29000,
     "asan": 131800
   },
-  "aot/runner-suites/coverage.test.ts": {
-    "default": 13800,
-    "asan": 75100
+  "aot/runner-suites/coverage-1.test.ts": {
+    "default": 23400,
+    "asan": 47800
+  },
+  "aot/runner-suites/coverage-2.test.ts": {
+    "default": 18100,
+    "asan": 72600
+  },
+  "aot/runner-suites/coverage-3.test.ts": {
+    "default": 31100,
+    "asan": 107900
+  },
+  "aot/runner-suites/coverage-4.test.ts": {
+    "default": 20800,
+    "asan": 45400
+  },
+  "aot/runner-suites/coverage-5.test.ts": {
+    "default": 29300,
+    "asan": 67500
+  },
+  "aot/runner-suites/coverage-6.test.ts": {
+    "default": 16100,
+    "asan": 28400
+  },
+  "aot/runner-suites/coverage-7.test.ts": {
+    "default": 30300,
+    "asan": 68300
+  },
+  "aot/runner-suites/coverage-8.test.ts": {
+    "default": 23000,
+    "asan": 42600
   },
   "aot/runner-suites/expect.test.ts": {
     "default": 19400,
@@ -9310,11 +9338,11 @@
     "windows-aarch64": 600
   },
   "cli/test/coverage.test.ts": {
-    "default": 300,
-    "asan": 3000,
-    "musl": 300,
-    "windows": 900,
-    "windows-aarch64": 1100
+    "default": 1600,
+    "asan": 10300,
+    "musl": 3400,
+    "windows": 4100,
+    "windows-aarch64": 9100
   },
   "cli/test/expectations.test.ts": {
     "default": 100,
@@ -9394,11 +9422,11 @@
     "windows-aarch64": 4400
   },
   "cli/test/test-changed.test.ts": {
-    "default": 500,
-    "asan": 1300,
-    "musl": 400,
-    "windows": 4500,
-    "windows-aarch64": 10800
+    "default": 1000,
+    "asan": 1800,
+    "musl": 1000,
+    "windows": 7100,
+    "windows-aarch64": 23900
   },
   "cli/test/test-filter-lifecycle-snapshot.test.ts": {
     "default": 100,

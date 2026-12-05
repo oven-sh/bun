@@ -1210,10 +1210,13 @@ impl<'p, 's> Checker<'p, 's> {
         unmatched: &[&Prop],
     ) {
         let first = unmatched[0];
-        // Two `#x` with the same spelling are distinct members.
+        // Two `#x` with the same spelling are distinct members. `getSymbolNameForPrivateIdentifier` has the id of the
+        // class's symbol, which isn't the binder's if a declaration in another file merges with it.
         if self.atoms().is_private_name(first.name)
             && let TypeData::Ref { target: class, .. } = *self.data(source)
-            && self.files().flags(class).contains(SymFlags::CLASS)
+            && let class_flags = self.files().flags(class)
+            && class_flags.contains(SymFlags::CLASS)
+            && !class_flags.contains(SymFlags::TRANSIENT)
         {
             let private_text = self.written_name(first.name);
             let declares_same_private_name = sm.shape().props.iter().any(|p| {

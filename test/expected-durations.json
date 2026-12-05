@@ -52882,6 +52882,10 @@
     "windows": 90,
     "windows-aarch64": 110
   },
+  "cli/check/private-names-of-a-class-that-another-file-adds-to.test.ts": {
+    "default": 1300,
+    "asan": 5500
+  },
   "cli/check/properties-declared-by-static-constructors.test.ts": {
     "default": 50,
     "asan": 410,

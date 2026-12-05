@@ -262,6 +262,7 @@ unsafe extern "C" {
     );
     safe fn WebWorker__postOutOfMemoryError(proxy: *mut c_void);
     safe fn WebWorker__postFailedToStartError(proxy: *mut c_void);
+    safe fn WebWorker__postInitFailedError(proxy: *mut c_void, reason: BunString);
     /// The address space a compiled program's thread needs for its tables, taken
     /// by the thread that starts it. False: there is none. `*pages` may be null.
     safe fn Bun__AOT__tryReservePagesForNewThread(
@@ -935,6 +936,15 @@ impl WebWorker {
         let dot_slash = OnceCell::new();
 
         if !self.has_requested_terminate() {
+            if let Err(err) = bun_uws::Loop::try_get() {
+                WebWorker__postInitFailedError(
+                    self.messaging_proxy,
+                    BunString::clone_utf8(<&str>::from(err).as_bytes()),
+                );
+                self.shutdown();
+                // Node reports 0 for a worker that never had an environment.
+                return i32::from(!self.is_node_worker);
+            }
             let options = virtual_machine::Options {
                 args: transform_options,
                 env_loader: Some(NonNull::from(&mut env_loader)),

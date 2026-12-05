@@ -47,6 +47,8 @@ export interface Raw extends Partial<Fields> {
   disk?: number;
   time?: number;
   date?: number;
+  /** In seconds since 1970. */
+  modified?: number;
   comment?: string | Buffer;
   /** What the local header says otherwise. */
   local?: Partial<Fields>;
@@ -70,7 +72,7 @@ export function build(entries: Raw[], comment: string | Buffer = "") {
       crc32: crc32(data),
       size: data.length,
       compressedSize: compressed.length,
-      extra: Buffer.alloc(0),
+      extra: entry.modified === undefined ? Buffer.alloc(0) : field(0x5455, Buffer.of(1), u32(entry.modified)),
       ...entry,
     };
     const header = (signature: number, length: number, shared: number, it: Fields) => {
@@ -105,6 +107,39 @@ export function build(entries: Raw[], comment: string | Buffer = "") {
     u16(Buffer.byteLength(comment)),
     Buffer.from(comment),
   ]);
+}
+
+/** The names, modes, times and data of `entries` in a tarball. */
+export function buildTar(entries: Raw[]) {
+  const member = (type: string, mode: number, modified: number, data: Buffer) => {
+    const header = Buffer.alloc(512);
+    header.write("in the pax header");
+    header.write(mode.toString(8).padStart(7, "0"), 100);
+    header.write(data.length.toString(8).padStart(11, "0"), 124);
+    // Base 256, which has a sign.
+    header.writeInt32BE(modified < 0 ? -1 : -(2 ** 31), 136);
+    header.writeBigInt64BE(BigInt(modified), 140);
+    header.write(type, 156);
+    header.write("ustar\x0000", 257);
+    header.fill(" ", 148, 156);
+    const sum = header.reduce((sum, byte) => sum + byte, 0);
+    header.write(sum.toString(8).padStart(6, "0") + "\0", 148);
+    return [header, data, Buffer.alloc(-data.length & 511)];
+  };
+  const record = (key: string, value: string | Buffer) => {
+    const rest = Buffer.concat([Buffer.from(` ${key}=`), Buffer.from(value), Buffer.from("\n")]);
+    const digits = String(rest.length + String(rest.length).length).length;
+    return Buffer.concat([Buffer.from(String(rest.length + digits)), rest]);
+  };
+  const members = entries.flatMap(({ name, data = "", mode = 0o100644, modified = 0 }) => {
+    const type = { [0o120000]: "2", [0o040000]: "5" }[mode & 0o170000] ?? (String(name).endsWith("/") ? "5" : "0");
+    const records = [record("path", name), ...(type === "2" ? [record("linkpath", data)] : [])];
+    return [
+      ...member("x", 0o644, 0, Buffer.concat(records)),
+      ...member(type, mode & 0o7777, modified, Buffer.from(type === "0" ? data : "")),
+    ];
+  });
+  return Buffer.concat([...members, Buffer.alloc(1024)]);
 }
 
 /** An archive that counts the `start` bytes in front of it. */

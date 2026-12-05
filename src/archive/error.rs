@@ -6,9 +6,6 @@ pub enum Error {
     Sys(#[from] bun_errno::SystemErrno),
     #[error(transparent)]
     Alloc(#[from] bun_alloc::AllocError),
-    /// `EXDEV`, which only `bun_sys::beneath` answers to this crate: a symlink is absolute or leads out of the destination.
-    #[error("{0}")]
-    LeavesDestination(bun_sys::Error),
 }
 
 /// Why the contents of an entry did not reach the file.
@@ -26,7 +23,7 @@ impl From<bun_sys::Error> for ReadDataError {
     }
 }
 
-/// What [`input`](crate::input), [`pack`](crate::pack) and [`zip`](crate::zip) have to tell.
+/// What [`extract`](crate::extract), [`input`](crate::input), [`pack`](crate::pack) and [`zip`](crate::zip) have to tell.
 #[derive(Debug, thiserror::Error)]
 pub enum Failure {
     #[error(transparent)]
@@ -36,7 +33,7 @@ pub enum Failure {
     /// Of the archive, or of what goes into it.
     #[error("{0}")]
     Read(bun_sys::Error),
-    /// Of the archive, or of what comes out of it. For `EXDEV`, see [`Error::LeavesDestination`].
+    /// Of the archive, or of what comes out of it. Only `bun_sys::beneath` answers `EXDEV`: a symlink is absolute or leads out of the destination.
     #[error("{0}")]
     Write(bun_sys::Error),
     /// With the name of the entry.
@@ -48,6 +45,8 @@ pub enum Failure {
     TarOrZip,
     #[error("The archive has too many symlinks")]
     TooManySymlinks,
+    #[error("The archive has too many directories")]
+    TooManyDirectories,
     #[error(transparent)]
     Alloc(#[from] bun_alloc::AllocError),
 }
@@ -90,7 +89,6 @@ impl Error {
             Self::Fail => "Fail",
             Self::Sys(e) => <&'static str>::from(e),
             Self::Alloc(_) => "OutOfMemory",
-            Self::LeavesDestination(_) => "EXDEV",
         }
     }
 }
@@ -112,11 +110,7 @@ impl From<bun_tar::Error> for Error {
 
 impl From<bun_sys::Error> for Error {
     fn from(e: bun_sys::Error) -> Self {
-        match e.get_errno() {
-            #[cfg(not(windows))]
-            bun_sys::E::EXDEV => Self::LeavesDestination(e),
-            _ => Self::Sys(e.into()),
-        }
+        Self::Sys(e.into())
     }
 }
 

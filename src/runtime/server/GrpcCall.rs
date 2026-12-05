@@ -12,8 +12,7 @@ use bun_http_jsc::headers_jsc::try_from_fetch_headers;
 use bun_http_types::ETag::Header;
 use bun_jsc::bindgen::{JsHeap, JsScope};
 use bun_jsc::{
-    ArrayBuffer, ContextId, FetchHeaders, GlobalRef, JSUint8Array, JSValue, JsCell, JsRef,
-    JsResult, VM,
+    ArrayBuffer, ContextId, FetchHeaders, GlobalRef, JSUint8Array, JSValue, JsCell, JsRef, JsResult,
 };
 use bun_ptr::RefPtr;
 use bun_removable_features::removable_definition;
@@ -484,7 +483,7 @@ impl GrpcCall {
         };
         write_status(response, write, code, message);
         let trailers = this.and_then(js::response_trailers_get_cached);
-        write_metadata(self.global.vm(), trailers, response, write);
+        write_metadata(trailers, response, write);
         response.end_without_body(false);
         let response = AnyResponse::H2(response);
         if response.get_buffered_amount() > 0 {
@@ -500,12 +499,7 @@ impl GrpcCall {
         }
         write_protocol_headers(response);
         let headers = this.and_then(js::response_headers_get_cached);
-        write_metadata(
-            self.global.vm(),
-            headers,
-            response,
-            h2::Response::write_header,
-        )
+        write_metadata(headers, response, h2::Response::write_header)
     }
 
     fn fields(&self) -> impl Iterator<Item = &[u8]> + Clone {
@@ -754,16 +748,14 @@ fn write_status(response: &mut h2::Response, write: WriteField, code: u8, messag
 
 /// False if there was nothing to write.
 fn write_metadata(
-    vm: &VM,
     metadata: Option<JSValue>,
     response: &mut h2::Response,
     write: WriteField,
 ) -> bool {
-    let Some(metadata) = metadata.and_then(|it| FetchHeaders::cast_(it, vm)) else {
+    let Some(metadata) = metadata.as_ref().and_then(FetchHeaders::cast) else {
         return false;
     };
-    let metadata = bun_opaque::opaque_deref(metadata.as_ptr());
-    let Some(fields) = try_from_fetch_headers(Some(metadata), None) else {
+    let Some(fields) = try_from_fetch_headers(Some(&metadata), None) else {
         AnyResponse::H2(response).force_close();
         return false;
     };

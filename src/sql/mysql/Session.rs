@@ -56,7 +56,6 @@ pub enum State {
     Greeting,
     /// The SSLRequest is written, or being written.
     TlsHandshake(Auth),
-    IdentityCheck(Auth),
     Verdict(Auth),
     PublicKey(Auth),
     SessionSetup,
@@ -235,21 +234,15 @@ impl Session {
         }
     }
 
-    pub fn on_tls_handshake(&mut self) {
-        if let State::TlsHandshake(auth) = self.state {
-            // The SSLRequest took one.
-            self.sequence_id = self.sequence_id.wrapping_add(1);
-            self.transport = Transport::Tls;
-            self.state = State::IdentityCheck(auth);
-        }
-    }
-
     pub fn on_identity_accepted(&mut self, out: &mut Vec<u8>) -> Result<(), Error> {
-        match self.state {
-            State::IdentityCheck(auth) => self.send_handshake_response(auth, out),
+        let State::TlsHandshake(auth) = self.state else {
             // The check closed the connection.
-            _ => Ok(()),
-        }
+            return Ok(());
+        };
+        // The SSLRequest took one.
+        self.sequence_id = self.sequence_id.wrapping_add(1);
+        self.transport = Transport::Tls;
+        self.send_handshake_response(auth, out)
     }
 
     pub fn fail(&mut self) {
@@ -347,9 +340,7 @@ impl Session {
             (State::Dial | State::TlsHandshake(_) | State::Failed, _) => {
                 Err(Error::UnexpectedPacket.into())
             }
-            (State::IdentityCheck(_) | State::Ready(_), _) | (_, Some(PacketType::ERROR)) => {
-                Err(packet.unasked())
-            }
+            (State::Ready(_), _) | (_, Some(PacketType::ERROR)) => Err(packet.unasked()),
             (_, None) => Err(Error::MalformedPacket.into()),
             (State::Greeting, _) => self.on_greeting(reader, out),
             (State::Verdict(_) | State::PublicKey(_), Some(PacketType::OK)) => {

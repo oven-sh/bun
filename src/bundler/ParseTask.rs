@@ -36,7 +36,7 @@ use crate::bundle_v2::{self as bundler, BundleV2};
 use crate::cache::{Entry as CacheEntry, ExternalFreeFunction};
 use crate::html_scanner::scan_import_records;
 use crate::options::{self, Loader};
-use crate::transpiler::{MacroJSCtx, Transpiler};
+use crate::transpiler::Transpiler;
 use crate::{ContentHasher, UseDirective, perf, target_from_hashbang};
 use bun_resolver::fs::{ByteOrderMark, PathResolverExt as _};
 use bun_resolver::{self as _resolver, Resolver};
@@ -2240,14 +2240,8 @@ pub mod parse_worker {
         // a worker-owned `Transpiler` that outlives the parse.
         // SAFETY: ARENA — `topts` outlives `opts` (worker-owned for the bundle pass).
         opts.allow_unresolved = unsafe { bun_collections::detach_ref(&topts.allow_unresolved) };
-        // SAFETY: the worker owns `transpiler` and the table and outlives the parse; a macro cannot reach the worker.
-        opts.macro_context = Some(unsafe {
-            Transpiler::macro_context(
-                transpiler,
-                &(*worker_raw).macro_load_states,
-                MacroJSCtx::ZERO,
-            )
-        });
+        // SAFETY: the worker owns `transpiler` and outlives the parse.
+        opts.macro_context = Some(unsafe { Transpiler::macro_context(transpiler, None) });
         opts.package_version = task.package_version.slice();
         // SAFETY: the resolver outlives the parse, which only calls it from this thread.
         opts.import_meta_glob = Some(unsafe { Resolver::import_meta_glob_host(resolver) });

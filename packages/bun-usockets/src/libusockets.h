@@ -201,7 +201,14 @@ int us_udp_socket_bound_port(struct us_udp_socket_t *s);
 /* Peeks peer addr (sockaddr) of received packet */
 char *us_udp_packet_buffer_peer(struct us_udp_packet_buffer_t *buf, int index);
 
-int us_udp_socket_send(struct us_udp_socket_t *s, void** payloads, size_t* lengths, void** addresses, int num);
+/* address is a sockaddr, or NULL for the peer of a connected socket */
+struct us_udp_datagram_t {
+    void *payload;
+    size_t length;
+    void *address;
+};
+
+int us_udp_socket_send(struct us_udp_socket_t *s, const struct us_udp_datagram_t *datagrams, int num);
 
 /* Creates a (heavy-weight) UDP socket with a user space ring buffer. Again, this one is heavy weight and
  * shoud be reused. One entire QUIC server can be implemented using only one single UDP socket so weight
@@ -743,9 +750,6 @@ int us_socket_set_tos(us_socket_r s, int tos);
 int us_socket_get_tos(us_socket_r s);
 void us_socket_resume(us_socket_r s);
 void us_socket_pause(us_socket_r s);
-/* Pause and resume without the writable event that those ask for. */
-void us_socket_hold_reads(us_socket_r s);
-void us_socket_release_reads(us_socket_r s);
 #ifndef WIN32
 void us_socket_read_now(us_socket_r s);
 #endif

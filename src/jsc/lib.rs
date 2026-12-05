@@ -33,6 +33,8 @@ extern crate self as bun_jsc;
 
 use core::ffi::c_char;
 
+pub enum LinkedSignatures {}
+
 // ──────────────────────────────────────────────────────────────────────────
 // Proc-macro re-exports. `#[bun_jsc::host_call]` is implemented in the `bun_jsc_macros` crate
 // (Rust forbids `proc-macro = true` crates from exporting non-macro items).
@@ -71,8 +73,7 @@ pub mod js_runtime_type;
 pub mod js_uint8_array;
 #[path = "MarkedArgumentBuffer.rs"]
 pub mod marked_argument_buffer;
-#[path = "RegularExpression.rs"]
-pub mod regular_expression;
+pub use bun_yarr as regular_expression;
 #[path = "ScriptExecutionStatus.rs"]
 pub mod script_execution_status;
 #[path = "sizes.rs"]
@@ -516,6 +517,12 @@ pub fn initialize(options: InitializeOptions) {
     };
 }
 
+#[bun_core::define_linked(bun_yarr)]
+fn __bun_yarr_initialize() {
+    // Idempotent. The callers that can run first (`bun install`, `bun lint`, `bun fmt`) use the default options.
+    initialize(InitializeOptions::default());
+}
+
 /// The process evaluates a configuration for `bun lint` or `bun fmt`. After [`initialize`], and before the first VM.
 pub fn expect_configuration() {
     // SAFETY: nothing changes the environment during the call, which is made before the first VM.
@@ -683,8 +690,8 @@ pub use self::zig_stack_frame::ZigStackFrame;
 pub use self::zig_stack_trace::ZigStackTrace;
 pub use abort_signal::{AbortSignal, AbortSignalRef, PendingAbortSignal};
 pub use script_execution_context::{
-    AbortCause, AbortHandle, AbortHandleOwner, ContextId, ScriptExecutionContext, ScriptTimer,
-    StopReason,
+    AbortCause, AbortHandle, AbortHandleOf, AbortHandleOwner, ContextId, ScriptExecutionContext,
+    ScriptTimer, StopReason,
 };
 
 // `VM` / `JSGlobalObject` — opaque FFI handles to C++-owned objects. Defined
@@ -999,7 +1006,7 @@ pub use self::any_promise::AnyPromise;
 pub use self::js_promise::UnwrapMode as PromiseUnwrapMode;
 
 /// `JSPromise.Unwrapped` — surfaced at the crate root as
-/// `PromiseResult` for downstream callers (Macro.rs / JSBundler.rs reference it
+/// `PromiseResult` for downstream callers (JSBundler.rs references it
 /// via `jsc::PromiseResult::{Pending,Fulfilled,Rejected}`).
 pub use self::js_promise::Unwrapped as PromiseResult;
 
@@ -1177,7 +1184,7 @@ pub mod virtual_machine;
 pub mod vm_handle;
 pub use self::virtual_machine as VirtualMachine;
 pub use self::virtual_machine::InitOptions as VirtualMachineInitOptions;
-pub use self::vm_handle::{ConcurrentPoster, LoopKind, Posted, Ticket, VmBound, VmHandle};
+pub use self::vm_handle::{ConcurrentPoster, Posted, Ticket, VmBound, VmHandle};
 
 #[path = "ModuleLoader.rs"]
 pub mod module_loader;

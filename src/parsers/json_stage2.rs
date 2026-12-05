@@ -18,7 +18,7 @@ type PResult<T = ()> = crate::Result<T>;
 
 type DupMap = bun_collections::HashMap<u64, (), bun_collections::IdentityContext<u64>>;
 
-pub(crate) struct Parser<'a, 's, 'i> {
+pub(crate) struct Parser<'a, 's, 'i, 't> {
     contents: &'s [u8],
     source: &'s Source<'s>,
     log: &'a mut Log,
@@ -33,13 +33,13 @@ pub(crate) struct Parser<'a, 's, 'i> {
     scratch_prop_value_locs: Vec<Loc>,
     scratch_item_locs: Vec<Loc>,
     scratch_str: Vec<u8>,
-    tape: Tape,
+    tape: Tape<'t>,
     dup_hashes: Vec<u64>,
     dup_maps: Vec<DupMap>,
     spill_depth: usize,
 }
 
-impl<'s> LexerLog<'s> for Parser<'_, 's, '_> {
+impl<'s> LexerLog<'s> for Parser<'_, 's, '_, '_> {
     type Err = crate::Error;
     #[inline]
     fn log_mut(&mut self) -> &mut Log {
@@ -66,9 +66,9 @@ impl<'s> LexerLog<'s> for Parser<'_, 's, '_> {
     }
 }
 
-enum Tape {
-    Owned(AliasableBox<E::JsonTape>),
-    InArena(NonNull<E::JsonTape>),
+enum Tape<'t> {
+    Owned(AliasableBox<E::JsonTape<'t>>),
+    InArena(NonNull<E::JsonTape<'t>>),
 }
 
 #[inline]
@@ -86,19 +86,17 @@ pub(crate) fn is_exotic_whitespace(cp: CodePoint) -> bool {
         || strings::is_unicode_space_separator(cp as u32)
 }
 
-impl<'a, 's, 'i> Parser<'a, 's, 'i> {
+impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
     pub(crate) fn new(
         source: &'s Source<'s>,
         log: &'a mut Log,
         idx: &'i mut StructuralIndex<'s>,
         opts: JSONOptions,
-        tape_alloc: E::TapeAlloc,
+        tape_alloc: E::TapeAlloc<'t>,
     ) -> Self {
         let tape = match tape_alloc {
             E::TapeAlloc::Global => Tape::Owned(AliasableBox::new(E::JsonTape::empty())),
             E::TapeAlloc::Arena(arena) => {
-                // SAFETY: the caller's arena (lifetime-erased) outlives the parse and the AST.
-                let arena: &Bump = unsafe { arena.as_ref() };
                 Tape::InArena(arena.alloc(E::JsonTape::empty_in(tape_alloc)).root_ptr())
             }
         };
@@ -124,7 +122,7 @@ impl<'a, 's, 'i> Parser<'a, 's, 'i> {
         }
     }
 
-    pub(crate) fn into_tape(self) -> Option<Box<E::JsonTape>> {
+    pub(crate) fn into_tape(self) -> Option<Box<E::JsonTape<'t>>> {
         match self.tape {
             Tape::Owned(tape) => Some(tape.into_box()),
             Tape::InArena(_) => None,
@@ -381,7 +379,7 @@ impl<'a, 's, 'i> Parser<'a, 's, 'i> {
     /// built, and every such write invalidates a pointer derived from a shared
     /// reborrow (see [`E::ObjectJSON::new`]).
     #[inline]
-    fn tape_ptr(&self) -> NonNull<E::JsonTape> {
+    fn tape_ptr(&self) -> NonNull<E::JsonTape<'t>> {
         match &self.tape {
             Tape::Owned(tape) => tape.as_non_null(),
             Tape::InArena(tape) => *tape,
@@ -389,7 +387,7 @@ impl<'a, 's, 'i> Parser<'a, 's, 'i> {
     }
 
     #[inline]
-    fn tape_mut(&mut self) -> &mut E::JsonTape {
+    fn tape_mut(&mut self) -> &mut E::JsonTape<'t> {
         // SAFETY: allocated in `Parser::new` and exclusively owned until
         // `into_tape`; a fresh reborrow of the root pointer per call.
         unsafe { self.tape_ptr().as_mut() }

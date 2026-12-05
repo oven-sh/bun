@@ -25,7 +25,7 @@ pub(crate) use bun_jsc::HeadersRef;
 
 /// Errors the owning fetch `Response`'s body on abort (Fetch spec "abort a fetch" step 4).
 pub(crate) struct BodyAbortListener {
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// `Response` owns `Self`, so a ref-counted pointer here would cycle.
     response: bun_ptr::ParentRef<Response, bun_ptr::Mut>,
     global: GlobalRef,
@@ -33,20 +33,14 @@ pub(crate) struct BodyAbortListener {
     context: bun_jsc::ContextId,
 }
 
-bun_jsc::impl_abort_handle_owner!(
-    BodyAbortListener,
-    abort_handle,
-    keep_alive = |this| -> RefPtr<Response> {
-        // SAFETY: the `Response` drops this box, and with it the handle, before it goes.
-        unsafe { RefPtr::init_ref((*this).response.as_mut_ptr()) }
-    },
-    |this, cause| {
-        if let bun_jsc::AbortCause::Signal(reason) = cause {
-            // SAFETY: the `Response` that owns the box is kept alive.
-            unsafe { (*this).on_abort(reason) }
-        }
+bun_jsc::impl_abort_handle_owner!(BodyAbortListener, abort_handle, |this, cause| {
+    // SAFETY: the `Response` owns this box, so it is live while the handle is armed.
+    let _response = unsafe { RefPtr::init_ref((*this).response.as_mut_ptr()) };
+    if let bun_jsc::AbortCause::Signal(reason) = cause {
+        // SAFETY: `_response` keeps the owner of the box alive.
+        unsafe { (*this).on_abort(reason) }
     }
-);
+});
 
 impl BodyAbortListener {
     fn on_abort(&self, reason: JSValue) {
@@ -243,14 +237,12 @@ impl Response {
     }
 
     /// R-2 `JsCell` escape hatch — single-JS-thread invariant. Centralises the
-    /// `unsafe { self.init.get_mut() }` deref so the four call sites
-    /// ([`get_init_headers_mut`], [`header`], [`get_or_create_headers`],
-    /// [`get_content_type`]) read it as a plain `&mut Init`.
+    /// `unsafe { self.init.get_mut() }` deref so the call sites read it as a plain `&mut Init`.
     ///
     /// # Safety (encapsulated)
     /// `Response` is JS-thread-affine (`!Sync`) and `init` is never reborrowed
     /// across re-entrant JS; the returned `&mut Init` is held only for FFI
-    /// out-param writes (`FetchHeaders::fast_get`/`put`) that do not call back
+    /// calls on its headers that do not call back
     /// into Response host-fns, so no overlapping `&mut Init` is live.
     #[inline]
     #[allow(clippy::mut_from_ref)]
@@ -259,18 +251,13 @@ impl Response {
         unsafe { self.init.get_mut() }
     }
 
-    #[inline]
-    pub(crate) fn get_init_headers_mut(&self) -> Option<&mut FetchHeaders> {
-        self.init_mut().headers.as_deref_mut()
-    }
-
     /// Deep-copy this response's init headers (if any) into a fresh `HeadersRef`.
     #[inline]
     pub(crate) fn clone_init_headers(
         &self,
         global: &JSGlobalObject,
     ) -> JsResult<Option<HeadersRef>> {
-        match self.init_mut().headers.as_ref() {
+        match self.get_init_headers() {
             Some(headers) => headers.clone_this(global),
             None => Ok(None),
         }
@@ -505,9 +492,7 @@ impl Response {
     }
 
     pub(crate) fn get_content_type(&self) -> Option<Utf8Bytes<'_>> {
-        // R-2 escape hatch via `init_mut()` — `fast_get` (FFI out-param write)
-        // does not re-enter JS.
-        if let Some(headers) = self.init_mut().headers.as_mut() {
+        if let Some(headers) = self.get_init_headers() {
             if let Some(value) = headers.fast_get(HTTPHeaderName::ContentType) {
                 return Some(value.to_utf8());
             }

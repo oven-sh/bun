@@ -149,11 +149,10 @@ export const lsquic: Dependency = {
     // and failed for a larger one. Such a block gets a heap buffer, sized from
     // the header list.
     "patches/lsquic/large-header-block.patch",
-    // lsquic_engine_packet_in() queues a connection even while the current pass
-    // is ticking it, or already has. The pass then ticked it again and linked
+    // With tickable-per-connection, a connection that the current pass promoted
+    // can also be on the Tickable Queue. The pass then ticked it twice and linked
     // it on its ticked list twice: an endless loop, or a failed assert in debug
-    // builds. It takes a handler that runs the event loop mid-pass (Bun.build()
-    // with an async plugin setup). The connection now waits for the next pass.
+    // builds.
     "patches/lsquic/tick-once-per-pass.patch",
     // lsquic dropped every request to make a connection tickable while the
     // engine was processing (ENPUB_PROC), no matter which connection it was

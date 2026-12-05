@@ -83,6 +83,13 @@ enum class UWSResponseKind : int32_t {
     H2 = 2,
     H3 = 3,
 };
+
+// `bun_core::ffi::FfiSlice`
+template<typename T>
+struct FfiSlice {
+    const T* ptr;
+    size_t len;
+};
 #endif
 
 typedef struct BunString {

@@ -137,8 +137,7 @@ pub(crate) fn generate_code_for_lazy_export(
                     )
                 };
 
-                // `Symbol.original_name: StoreStr` — arena-owned for the link pass.
-                let key: &[u8] = symbols[ref_.inner_index() as usize].original_name.slice();
+                let key = symbols[ref_.inner_index() as usize].original_name;
                 exports.put(arena, key, value)?;
             }
 

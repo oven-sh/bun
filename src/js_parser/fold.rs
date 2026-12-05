@@ -56,23 +56,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     ) -> RelocateVars {
         let p = self;
         // Only do this when the scope is not already top-level and when we're not inside a function.
-        if p.current_scope == p.module_scope {
+        if p.is_in_module_scope() {
             return RelocateVars {
                 ok: false,
                 ..Default::default()
             };
         }
 
-        // `StoreRef<Scope>` (Copy + safe `Deref`) lets the parent-chain walk
-        // run without raw-pointer `unsafe` and without borrowing `p`.
-        let mut scope = p.current_scope_ref();
-        while !scope.kind_stops_hoisting() {
-            let parent = scope.parent;
-            debug_assert!(parent.is_some());
-            scope = parent.unwrap();
-        }
+        let scope = p.open_scopes().find(|s| s.kind_stops_hoisting()).unwrap();
 
-        if scope != p.module_scope {
+        if scope.loc != js_parser::LOC_MODULE_SCOPE {
             return RelocateVars {
                 ok: false,
                 ..Default::default()
@@ -219,7 +212,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                         loc: name_loc,
                                         ref_: new_ref,
                                     };
-                                    // SAFETY: module_scope is arena-owned and valid for the parser lifetime.
                                     VecExt::append(&mut p.module_scope_mut().generated, new_ref);
 
                                     p.import_items_for_namespace
@@ -327,7 +319,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                     .expect("infallible: variant checked");
                                 let deopt =
                                     // if it's not top-level, don't do this
-                                    p.module_scope != p.current_scope
+                                    !p.is_in_module_scope()
                                     // if you do
                                     //
                                     // exports.foo = 123;
@@ -463,7 +455,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                     );
                                     let new_ref =
                                         p.new_symbol(js_ast::symbol::Kind::Other, sym_name);
-                                    // SAFETY: module_scope is arena-owned and valid for 'a.
                                     VecExt::append(&mut p.module_scope_mut().generated, new_ref);
                                     p.commonjs_named_exports
                                         .put(
@@ -670,7 +661,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                         );
                                         let new_ref =
                                             p.new_symbol(js_ast::symbol::Kind::Other, sym_name);
-                                        // SAFETY: module_scope is arena-owned and valid for 'a.
                                         VecExt::append(
                                             &mut p.module_scope_mut().generated,
                                             new_ref,

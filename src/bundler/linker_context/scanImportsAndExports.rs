@@ -740,21 +740,7 @@ pub(crate) fn scan_imports_and_exports(
                 break 'brk count;
             };
 
-            // Allocate the identifier-name buffer from the linker arena so it is
-            // reclaimed when the link pass ends.
-            // The slices handed out below are stored in `Symbol.original_name: *const [u8]`,
-            // which is arena-lifetime by construction.
-            let string_buffer: &mut [u8] = arena.alloc_slice_fill_default::<u8>(string_buffer_len);
-            // `StringBuilder::drop` reconstructs a `Box<[u8]>` from
-            // `ptr`/`cap` and frees it via the global arena. Here the
-            // backing buffer is arena-owned (bumpalo), so dropping would hand
-            // mimalloc a pointer it never allocated. Wrap in `ManuallyDrop` —
-            // the arena reclaims the storage on reset.
-            let mut builder = core::mem::ManuallyDrop::new(bun_core::StringBuilder {
-                len: 0,
-                cap: string_buffer.len(),
-                ptr: core::ptr::NonNull::new(string_buffer.as_mut_ptr()),
-            });
+            let mut remaining: &mut [u8] = arena.alloc_slice_fill_default(string_buffer_len);
 
             // Pre-generate symbols for re-exports CommonJS symbols in case they
             // are necessary later. This is done now because the symbols map cannot be
@@ -766,10 +752,13 @@ pub(crate) fn scan_imports_and_exports(
 
                 debug_assert_eq!(aliases.len(), copies.len());
                 for (alias, copy) in aliases.iter().zip(copies.iter_mut()) {
-                    let original_name = builder.fmt(format_args!(
-                        "export_{}",
-                        bun_core::fmt::fmt_identifier(alias)
-                    ));
+                    let len = bun_core::fmt::buf_print_len(
+                        remaining,
+                        format_args!("export_{}", bun_core::fmt::fmt_identifier(alias)),
+                    );
+                    let original_name = remaining
+                        .split_off_mut(..len.expect("unreachable"))
+                        .unwrap();
                     *copy = crate::linker_graph::generate_new_symbol(
                         &mut this.graph.symbols,
                         ast.module_scope,
@@ -781,17 +770,19 @@ pub(crate) fn scan_imports_and_exports(
                 meta.cjs_export_copies[id] = copies;
             }
 
+            let mut prefixed_ident = |prefix: &[u8]| {
+                let name = remaining
+                    .split_off_mut(..prefix.len() + ident.len())
+                    .unwrap();
+                &*bun_core::concat_into(name, &[prefix, ident])
+            };
+
             // Use "init_*" for ESM wrappers instead of "require_*"
             if wrap == WrapKind::Esm {
                 let r#ref = ast.wrapper_ref[id];
                 if r#ref.is_valid() {
-                    let start = builder.len;
-                    builder.append(b"init_");
-                    builder.append(ident);
-                    let end = builder.len;
-                    let original_name = &builder.allocated_slice()[start..end];
                     this.graph.symbols.get_mut(r#ref).unwrap().original_name =
-                        bun_ast::StoreStr::new(original_name);
+                        prefixed_ident(b"init_");
                 }
             }
 
@@ -804,16 +795,8 @@ pub(crate) fn scan_imports_and_exports(
                 && export_kind != ExportsKind::Cjs
                 && output_format != Format::InternalBakeDev
             {
-                let start = builder.len;
-                builder.append(b"exports_");
-                builder.append(ident);
-                let end = builder.len;
-                let exports_name = bun_ast::StoreStr::new(&builder.allocated_slice()[start..end]);
-                let start = builder.len;
-                builder.append(b"module_");
-                builder.append(ident);
-                let end = builder.len;
-                let module_name = bun_ast::StoreStr::new(&builder.allocated_slice()[start..end]);
+                let exports_name = prefixed_ident(b"exports_");
+                let module_name = prefixed_ident(b"module_");
 
                 if exports_ref.is_valid() {
                     if let Some(s) = this.graph.symbols.get_mut(exports_ref) {
@@ -829,7 +812,7 @@ pub(crate) fn scan_imports_and_exports(
 
             // End-of-scope assert; relies on there being no
             // early returns inside this block.
-            debug_assert!(builder.len == builder.cap);
+            debug_assert!(remaining.is_empty());
 
             // Include the "__export" symbol from the runtime if it was used in the
             // previous step. The previous step can't do this because it's running in
@@ -1772,7 +1755,7 @@ mod __css_validation {
             stack: Vec<Frame>,
             all_import_records: &'a [ImportRecordList<'bump>],
             all_css_asts: &'a CssAsts<'bump>,
-            all_symbols: &'a symbol::Map,
+            all_symbols: &'a symbol::Map<'a>,
             all_sources: &'a [Source<'a>],
             log: &'a mut Log,
         }
@@ -1801,12 +1784,7 @@ mod __css_validation {
                     return;
                 }
 
-                let local_original_name: &[u8] = self
-                    .all_symbols
-                    .get_const(local)
-                    .unwrap()
-                    .original_name
-                    .slice();
+                let local_original_name = self.all_symbols.get_const(local).unwrap().original_name;
 
                 let _ = self.log.add_msg(bun_ast::Msg {
                     kind: bun_ast::Kind::Err,

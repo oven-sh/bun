@@ -3231,14 +3231,6 @@ pub mod bv2_impl {
             linker_graph.ast = self.graph.ast.clone()?;
 
             for module_scope in linker_graph.ast.items_module_scope_mut() {
-                // `children` are arena-allocated `StoreRef<Scope>`s; we re-point
-                // their `parent` BACKREF at the cloned module scope. `StoreRef`'s
-                // safe `DerefMut` replaces the open-coded `unsafe { child.as_mut() }`.
-                let parent_ptr = bun_ast::StoreRef::from(NonNull::from(&mut *module_scope));
-                for child in module_scope.children.slice_mut() {
-                    child.parent = Some(parent_ptr);
-                }
-
                 if FeatureFlags::HELP_CATCH_MEMORY_ISSUES {
                     /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
                 }

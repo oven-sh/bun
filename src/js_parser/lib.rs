@@ -635,8 +635,7 @@ pub mod renamer {
             symbols[ref_.inner_index() as usize].nested_scope_slot = VALID_SLOT;
         }
 
-        for child in module_scope.children.slice() {
-            // `StoreRef<Scope>: Deref<Target = Scope>` — safe arena-backed deref.
+        for child in module_scope.children() {
             slot_counts.union_max(assign_nested_scope_slots_helper(
                 &mut sorted_members,
                 child,
@@ -707,8 +706,7 @@ pub mod renamer {
 
         // Assign slots for the symbols of child scopes
         let mut slot_counts = slot;
-        for child in scope.children.slice() {
-            // `StoreRef<Scope>: Deref<Target = Scope>` — safe arena-backed deref.
+        for child in scope.children() {
             slot_counts.union_max(assign_nested_scope_slots_helper(
                 sorted_members,
                 child,

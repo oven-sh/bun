@@ -523,8 +523,7 @@ pub(crate) fn compute_chunks<'a>(
     };
     let chunks: &mut [Chunk] = sorted_chunks.slice_mut();
 
-    let entry_point_chunk_indices: &mut [u32] =
-        this.graph.files.items_entry_point_chunk_index_mut();
+    let entry_point_chunk_indices = this.graph.files.items_entry_point_chunk_index_mut();
     // Map from the entry point file to this chunk. We will need this later if
     // a file contains a dynamic import to this entry point, since we'll need
     // to look up the path for this chunk to use with the import.
@@ -538,7 +537,7 @@ pub(crate) fn compute_chunks<'a>(
             {
                 continue;
             }
-            entry_point_chunk_indices[chunk.entry_point.source_index() as usize] =
+            *entry_point_chunk_indices[chunk.entry_point.source_index() as usize].get_mut() =
                 u32::try_from(chunk_id).expect("int cast");
         }
     }

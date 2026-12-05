@@ -1126,37 +1126,21 @@ impl<'a> Parser<'a> {
             // The TypeScript compiler itself contains code with this pattern, so
             // it's important to implement this optimization.
 
-            // `Loc` lacks `Hash` (logger crate), so the
-            // `scopes_in_order_for_enum` lookups linear-scan `keys()` —
-            // fine at small N (one
-            // entry per top-level `enum`). `scope_order_to_visit` is
-            // `&'a [_]` (a `Copy` cursor) so save/restore is a plain value
-            // copy.
             let arena = p.arena;
             let mut preprocessed_enums: BumpVec<BumpVec<'a, js_ast::Part>> = BumpVec::new_in(arena);
             let mut preprocessed_enum_i: usize = 0;
-            if p.scopes_in_order_for_enum.count() > 0 {
+            if p.has_enum_stmts {
                 for stmt in stmts.iter_mut() {
                     if matches!(stmt.data, js_ast::StmtData::SEnum(_)) {
-                        let old_scopes_in_order = p.scope_order_to_visit;
-                        let idx = p
-                            .scopes_in_order_for_enum
-                            .keys()
-                            .iter()
-                            .position(|k| *k == stmt.loc)
-                            .expect("enum scope-order entry recorded during parse");
-                        // Map stores `&'a [ScopeOrder]`; shared borrow may freely alias the inner
-                        // re-lookup performed by `append_part → visit_stmts`.
-                        p.scope_order_to_visit = p.scopes_in_order_for_enum.values()[idx];
+                        p.current_scope.next_child = p.index_of_enum_scope_at(stmt.loc);
 
                         let mut enum_parts = BumpVec::<js_ast::Part>::new_in(arena);
                         let sliced = arena.alloc_slice_copy(&[*stmt]);
                         p.append_part(&mut enum_parts, sliced)?;
                         preprocessed_enums.push(enum_parts);
-
-                        p.scope_order_to_visit = old_scopes_in_order;
                     }
                 }
+                p.current_scope.next_child = 0;
             }
 
             // When tree shaking is enabled, each top-level statement is potentially a separate part.
@@ -1254,15 +1238,7 @@ impl<'a> Parser<'a> {
                         }
                         preprocessed_enum_i += 1;
 
-                        let idx = p
-                            .scopes_in_order_for_enum
-                            .keys()
-                            .iter()
-                            .position(|k| *k == stmt.loc)
-                            .expect("enum scope-order entry");
-                        let enum_scope_count = p.scopes_in_order_for_enum.values()[idx].len();
-                        // Advance the shared-slice cursor past this enum's scopes.
-                        p.scope_order_to_visit = &p.scope_order_to_visit[enum_scope_count..];
+                        p.current_scope.next_child = p.index_of_enum_scope_at(stmt.loc) + 1;
                     }
                     _ => {
                         let sliced = arena.alloc_slice_copy(&[*stmt]);
@@ -1272,6 +1248,7 @@ impl<'a> Parser<'a> {
             }
         }
 
+        debug_assert!(p.has_visited_child_scopes());
         visit_tracer.end();
 
         // If there were errors while visiting, also halt here
@@ -1423,7 +1400,9 @@ impl<'a> Parser<'a> {
                         tracked == 0
                     }) || symbol.must_not_be_renamed()
                         || symbol.has_link()
-                        || scope.is_some_and(|s| s.contains_direct_eval)
+                        || scope.is_some_and(|s| {
+                            p.scope_contains_direct_eval.get(s as usize) == Some(&true)
+                        })
                         || p.dynamic_import_escaped_records
                             .contains_key(&import_record_id)
                 };
@@ -1990,7 +1969,6 @@ impl<'a> Parser<'a> {
                         || uses_dirname
                         || uses_filename
                         || (!p.options.bundle
-                            // SAFETY: `module_scope` is non-null after `prepare_for_visit_pass`.
                             && p.module_scope().strict_mode
                                 == bun_ast::StrictModeKind::ExplicitStrictMode)
                     {

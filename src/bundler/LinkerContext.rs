@@ -1859,9 +1859,7 @@ impl<'a> LinkerContext<'_, 'a> {
 
                         let source = &all_sources[r#ref.source_index() as usize];
 
-                        // SAFETY: `Symbol.original_name` is a `*const [u8]` arena
-                        // pointer; valid for the link step.
-                        let original_name: &[u8] = symbol.original_name.slice();
+                        let original_name = symbol.original_name;
                         // The hash itself is short-lived; use a scratch bump.
                         let scratch = ::bun_alloc::Arena::new();
                         let final_generated_name = crate::bun_css::css_modules::scoped_name(
@@ -1932,7 +1930,8 @@ impl<'a> LinkerContext<'_, 'a> {
                         crate::chunk::QueryKind::Scb => {
                             out.push(
                                 self.graph.files.items_entry_point_chunk_index()
-                                    [piece.query.index() as usize],
+                                    [piece.query.index() as usize]
+                                    .load(Ordering::Relaxed),
                             );
                         }
                         crate::chunk::QueryKind::None | crate::chunk::QueryKind::HtmlImport => {}
@@ -2050,7 +2049,7 @@ impl<'a> LinkerContext<'_, 'a> {
                 let sym = self.graph.symbol(export_ref);
                 debug_tree_shake!(
                     "Export name: {} (in {})",
-                    bstr::BStr::new(sym.original_name.slice()),
+                    bstr::BStr::new(sym.original_name),
                     bstr::BStr::new(
                         &self.parse_graph().input_files.items_source()
                             [export_ref.source_index() as usize]
@@ -2913,7 +2912,7 @@ struct ImportMatcher<'m, 'a> {
     entry_point_kinds: &'m [EntryPoint::Kind],
     code_splitting: bool,
     output_format: Format,
-    symbols: &'m mut bun_ast::symbol::Map,
+    symbols: &'m mut bun_ast::symbol::Map<'a>,
     cycle_detector: &'m mut Vec<ImportTracker>,
     log: &'m mut Log,
 }
@@ -2923,7 +2922,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         &self.bundle.graph.input_files.items_source()[index as usize]
     }
 
-    fn symbol_mut(&mut self, ref_: Ref) -> &mut bun_ast::Symbol {
+    fn symbol_mut(&mut self, ref_: Ref) -> &mut bun_ast::Symbol<'a> {
         let symbol = self.symbols.get_mut(ref_);
         symbol.expect("infallible: ref in symbol table")
     }
@@ -4270,7 +4269,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         &mut self,
         source_index: crate::IndexInt,
         module_ref: Ref,
-        name: &[u8],
+        name: &'a [u8],
         alias: &[u8],
     ) -> Result<(Ref, u32), AllocError> {
         let r#ref =

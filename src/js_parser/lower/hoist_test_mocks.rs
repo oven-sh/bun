@@ -300,16 +300,14 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
         if import.star_name_loc.is_empty() && bindings().next().is_some() {
             self.temp_ref_count += 1;
             let namespace = &mut self.symbols[import.namespace_ref.inner_index() as usize];
-            namespace.original_name = js_ast::StoreStr::new(
-                bun_alloc::arena_format!(
-                    in self.arena,
-                    "{}${}",
-                    bstr::BStr::new(namespace.original_name.slice()),
-                    self.temp_ref_count
-                )
-                .into_bump_str()
-                .as_bytes(),
-            );
+            namespace.original_name = bun_alloc::arena_format!(
+                in self.arena,
+                "{}${}",
+                bstr::BStr::new(namespace.original_name),
+                self.temp_ref_count
+            )
+            .into_bump_str()
+            .as_bytes();
         }
         for (ref_, alias) in bindings() {
             self.symbols[ref_.inner_index() as usize].namespace_alias =

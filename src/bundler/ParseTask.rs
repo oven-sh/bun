@@ -734,10 +734,10 @@ pub mod parse_worker {
     // populated symbol table.
     // ───────────────────────────────────────────────────────────────────────────
 
-    fn css_symbols_to_parser_symbols(
-        src: &[bun_ast::Symbol],
-        bump: &'static Bump,
-    ) -> bun_ast::symbol::List<'static> {
+    fn css_symbols_to_parser_symbols<'a>(
+        src: &[bun_ast::Symbol<'a>],
+        bump: &'a Bump,
+    ) -> bun_ast::symbol::List<'a> {
         use bun_ast::symbol::{Kind as PKind, Symbol as PSym};
         let mut out = bun_ast::symbol::List::with_capacity_in(src.len(), bump);
         for s in src {
@@ -750,7 +750,7 @@ pub mod parse_worker {
             // — same nominal type, no bridge needed.
             let link: bun_ast::Ref = s.link.get();
             out.push(PSym {
-                original_name: bun_ast::StoreStr::new(s.original_name.slice()),
+                original_name: s.original_name,
                 // CSS-module locals are never ES6 namespace-aliased (the CSS parser
                 // never assigns `namespace_alias`); drop rather than bridge the
                 // distinct `NamespaceAlias` mirrors.

@@ -77,8 +77,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                             if symbol.use_count_estimate == 0 && value.can_be_moved() {
                                 self.export_props.push(G::Property {
                                     key: Some(Expr::init(
-                                        // SAFETY: arena-owned name slice valid for the parse.
-                                        E::EString::init(symbol.original_name.slice()),
+                                        E::EString::init(symbol.original_name),
                                         binding.loc,
                                     )),
                                     value: Some(value),
@@ -128,7 +127,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                             break 'fast_refresh_edge_case;
                         };
                         let name = p.symbols[symbol.ref_.inner_index() as usize].original_name;
-                        if ReactRefresh::is_componentish_name(name.slice()) {
+                        if ReactRefresh::is_componentish_name(name) {
                             // Lower to a function statement, and reference the function in the export list.
                             self.export_props.push(G::Property {
                                 key: Some(Expr::init(E::EString::init(b"default"), stmt.loc)),
@@ -191,8 +190,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                         self.last_part
                             .symbol_uses
                             .put_no_clobber(temp_id, js_ast::symbol::Use::unscoped(1))?;
-                        // SAFETY: `current_scope` is a live arena ptr for the parser lifetime.
-                        VecExt::append(&mut p.current_scope_mut().generated, temp_id);
+                        VecExt::append(&mut p.current_scope.generated, temp_id);
 
                         self.export_props.push(G::Property {
                             key: Some(Expr::init(E::EString::init(b"default"), stmt.loc)),
@@ -253,11 +251,8 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 // Export as CommonJS
                 self.export_props.push(G::Property {
                     key: Some(Expr::init(
-                        // SAFETY: arena-owned name slice valid for the parse.
                         E::EString::init(
-                            p.symbols[class_name_ref.inner_index() as usize]
-                                .original_name
-                                .slice(),
+                            p.symbols[class_name_ref.inner_index() as usize].original_name,
                         ),
                         stmt.loc,
                     )),
@@ -561,14 +556,14 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             // mutate the field in the exports object. Re-exports can just be
             // encoded into the module format, propagated in `replaceModules`
             let key = Expr::init(
-                E::EString::init(export_symbol_name.unwrap_or(original_name).slice()),
+                E::EString::init(export_symbol_name.as_deref().unwrap_or(original_name)),
                 loc,
             );
 
             // This is technically incorrect in that we've marked this as a
             // top level symbol. but all we care about is preventing name
             // collisions, not necessarily the best minificaiton (dev only)
-            let arg1 = p.generate_temp_ref(Some(original_name.slice()));
+            let arg1 = p.generate_temp_ref(Some(original_name));
             self.last_part
                 .declared_symbols
                 .append(js_ast::DeclaredSymbol {
@@ -578,8 +573,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             self.last_part
                 .symbol_uses
                 .put_no_clobber(arg1, js_ast::symbol::Use::unscoped(1))?;
-            // SAFETY: `current_scope` is a live arena ptr for the parser lifetime.
-            VecExt::append(&mut p.current_scope_mut().generated, arg1);
+            VecExt::append(&mut p.current_scope.generated, arg1);
 
             // 'get abc() { return abc }'
             let body_stmts = p
@@ -607,7 +601,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             // 'abc,'
             self.export_props.push(G::Property {
                 key: Some(Expr::init(
-                    E::EString::init(export_symbol_name.unwrap_or(original_name).slice()),
+                    E::EString::init(export_symbol_name.as_deref().unwrap_or(original_name)),
                     loc,
                 )),
                 value: Some(id),

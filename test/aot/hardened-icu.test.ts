@@ -8,11 +8,11 @@ import { without } from "./harness/capabilities";
 const cases = await loadCases();
 const withFiles = Object.entries(cases.environments).filter(([it]) => it.startsWith("FILES=") && canObserveIn(it));
 
-test.skipIf(!!without("a hardened build")).each(inParts(cases, "", 1000))("%s", (_, some) => {
+test.skipIf(!!without("hardened build")).each(inParts(cases, "", 1000))("%s", (_, some) => {
   expect(differencesFrom(some)).toBe("");
 });
 
-test.skipIf(!!without("a hardened build")).concurrent.each(withFiles)("%s", async (environment, some) => {
+test.skipIf(!!without("hardened build")).concurrent.each(withFiles)("%s", async (environment, some) => {
   const sources = some.map(([source]) => source);
   expect(differencesFrom(some, await observeIn(environment, sources))).toBe("");
 });

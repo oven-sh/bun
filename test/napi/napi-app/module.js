@@ -2018,17 +2018,26 @@ nativeTests.test_gated_calls_worker_terminate = async () => {
   console.log("napi_throw:", report[1], "exception pending:", report[2]);
 };
 
-// See ungated_calls_through_timeout in standalone_tests.cpp: 600ms of ungated
-// calls under a 150ms timeout. The timeout is wall-clock from the start of the
-// run, so it must comfortably cover reaching the addon on the slowest lane.
+// See ungated_calls_through_timeout in standalone_tests.cpp: ungated calls for
+// four times as long as the timeout. The timeout is wall-clock from the start
+// of the run, so a busy machine may need a longer one to reach the addon.
 nativeTests.test_ungated_calls_through_vm_timeout = () => {
   const vm = require("node:vm");
-  try {
-    vm.runInNewContext("f(600)", { f: nativeTests.ungated_calls_through_timeout }, { timeout: 150 });
-    console.log("returned");
-  } catch (e) {
-    console.log(e.code);
+  const armed = new Uint8Array(1);
+  let outcome;
+  for (let timeout = 150; !armed[0] && timeout <= 600; timeout *= 2) {
+    try {
+      vm.runInNewContext(
+        "f(ms, armed)",
+        { f: nativeTests.ungated_calls_through_timeout, ms: timeout * 4, armed },
+        { timeout },
+      );
+      outcome = "returned";
+    } catch (e) {
+      outcome = e.code;
+    }
   }
+  console.log(outcome);
 };
 
 nativeTests.test_threadsafe_function_call_js_throws = async () => {

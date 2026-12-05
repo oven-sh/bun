@@ -71,7 +71,7 @@ pub(crate) mod testing_apis {
         #[cfg(unix)]
         {
             use crate::generated_bindgen::error_jsc::SigactionHandlerAndFlags;
-            use bun_core::signal::Action;
+            use bun_core::signal::{Action, CurrentAction, sigaction};
             extern "C" fn sentry(_: core::ffi::c_int) {}
             // From <signal.h>: SIGUSR2 is 12 on Linux/Android, 31 on macOS/FreeBSD.
             // SA_RESTART is 0x10000000 on Linux/Android, 0x0002 on macOS/FreeBSD.
@@ -84,21 +84,23 @@ pub(crate) mod testing_apis {
             #[cfg(any(target_os = "macos", target_os = "freebsd"))]
             const SA_RESTART: core::ffi::c_int = 0x0002;
             let installed = Action::call(sentry, SA_RESTART).blocking(SIGUSR2);
+            let mut readback = CurrentAction::default();
             // SAFETY: the handler does nothing, and the signal had `previous` until now.
-            let readback = unsafe {
+            unsafe {
                 let previous = installed.replace(SIGUSR2)?;
-                let readback = Action::of(SIGUSR2);
+                sigaction(SIGUSR2, None, Some(&mut readback));
                 previous.install(SIGUSR2);
-                readback?
-            };
-            let handler_and_flags = |action: Action| SigactionHandlerAndFlags {
-                handler: action.handler(),
-                flags: action.flags() & SA_RESTART,
-            };
+            }
 
             Some(SigactionLayout {
-                installed: handler_and_flags(installed),
-                readback: handler_and_flags(readback),
+                installed: SigactionHandlerAndFlags {
+                    handler: sentry as *const () as usize,
+                    flags: SA_RESTART,
+                },
+                readback: SigactionHandlerAndFlags {
+                    handler: readback.handler(),
+                    flags: readback.flags() & SA_RESTART,
+                },
                 size: core::mem::size_of::<Action>(),
             })
         }

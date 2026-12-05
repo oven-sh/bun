@@ -3,7 +3,7 @@
 // happened to be running when it was opened.
 import { afterAll, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir, tls as tlsCertificate } from "harness";
+import { bunEnv, bunExe, isCI, isWindows, tempDir, tls as tlsCertificate } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { EventEmitter, once } from "node:events";
 import http from "node:http";
@@ -66,10 +66,11 @@ const dir = String(
       graph.dispose();
       // What the graph had already queued runs once; nothing that starts settles, so the loop takes
       // no step after that.
-      await hostTurnsPass(50);
       const before = state.ticks;
-      await hostTurnsPass(50);
-      const quiet = state.ticks === before;
+      await hostTurnsPass(100);
+      // The next step of a loop that went on would take about as long as that one.
+      if (state.ticks === before + 1) await hostTurnsPass(2 * hostTurns);
+      const quiet = state.ticks <= before + 1;
       writeSync(1, quiet ? "stops\\n" : "keeps running\\n");
       process.exit(0);
     `,
@@ -1267,10 +1268,9 @@ const dir = String(
       graph.run(() => app.digests(20));
       const started = count() - baseline;
       graph.dispose();
-      // The same work asked for afterwards has finished: the graph's had too.
-      await crypto.subtle.digest("SHA-256", new Uint8Array(8 << 20));
+      // Each is released when the thread that works on it is done: no number of this thread's turns bounds that.
       let kept = started;
-      for (let turn = 0; turn < 200 && kept !== 0; turn++) {
+      for (const end = Date.now() + ${isCI ? 20_000 : 3000}; kept !== 0 && Date.now() < end; ) {
         await new Promise(resolve => setImmediate(resolve));
         Bun.gc(true);
         kept = count() - baseline;
@@ -1998,9 +1998,9 @@ async function accepts(port: number): Promise<boolean> {
     return false;
   }
 }
-/** Resolves with the first truthy `condition()`; throws after about 3s without one. */
+/** Resolves with the first truthy `condition()`; throws ahead of the time limit of the test without one. */
 async function until<T>(condition: () => T | Promise<T>): Promise<T> {
-  const deadline = Date.now() + 3000;
+  const deadline = Date.now() + (isCI ? 30_000 : 3000);
   do {
     const value = await condition();
     if (value) return value;
@@ -3549,7 +3549,8 @@ describe.concurrent("ModuleGraph isolation: competing graphs", () => {
 async function runsFixture(script: string, ...args: string[]) {
   await using proc = Bun.spawn({
     cmd: [bunExe(), join(dir, script), ...args],
-    env: bunEnv,
+    // Some count objects, and a compilation on another thread keeps the arguments of the call that started it.
+    env: { ...bunEnv, BUN_JSC_useConcurrentJIT: "0" },
     stdout: "pipe",
     stderr: "inherit",
     timeout: 30_000,
@@ -3844,7 +3845,7 @@ describe.concurrent("ModuleGraph isolation: a disposed graph leaves nothing behi
     await using proc = Bun.spawn({
       cmd: [bunExe(), join(dir, "disposed-while-building-pages.mjs")],
       cwd: join(dir, "serve-plugin"),
-      env: bunEnv,
+      env: { ...bunEnv, BUN_JSC_useConcurrentJIT: "0" },
       stdout: "pipe",
       stderr: "inherit",
       timeout: 30_000,

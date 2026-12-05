@@ -8,7 +8,6 @@
 //! `pretty_fmt!` itself (the `<red>…<r>` → ANSI substitution) is necessarily a proc-macro.
 
 use core::cell::Cell;
-use core::ffi::c_int;
 use core::fmt;
 // `#[macro_export]` macros land at crate root; re-import so order-of-definition
 // inside this module doesn't matter for the early call sites.
@@ -121,19 +120,6 @@ pub fn warn(payload: impl PrettyFmtInput) {
     let buf = payload.into_pretty_buf(enable_ansi_colors_stderr());
     pretty_errorln!("<r><yellow>warn<r><d>:<r> {}", buf);
     flush();
-}
-
-/// `Output.prettyErrorln` — function form. Performs `<tag>` → ANSI rewrite on
-/// the rendered payload (using stderr's colour state), writes to stderr, and
-/// appends `\n` if the rendered output does not already end in one. Macro
-/// form: `crate::pretty_errorln!`.
-#[inline]
-pub fn pretty_errorln(payload: impl PrettyFmtInput) {
-    let buf = payload.into_pretty_buf(enable_ansi_colors_stderr());
-    write_bytes(Destination::Stderr, &buf);
-    if buf.0.last() != Some(&b'\n') {
-        write_bytes(Destination::Stderr, b"\n");
-    }
 }
 
 /// `bun.Output.Source.Stdio.restore` — restore terminal to cooked mode on exit.
@@ -356,18 +342,7 @@ pub mod windows_stdio {
     // MOVE_DOWN: bun_sys::windows → crate::windows_sys (T0 leaf shim).
     use crate::windows_sys as w;
     use crate::windows_sys::kernel32 as c;
-
-    // `HANDLE` is an opaque kernel handle (kernel32 validates and returns 0 on
-    // a non-console handle); `&mut DWORD` is ABI-identical to `LPDWORD` (thin
-    // non-null pointer). The reference type encodes the only pointer-validity
-    // precondition, so `safe fn` discharges the link-time proof. (`c::Get/Set
-    // ConsoleMode` from `bun_windows_sys` still take `*mut DWORD`; redeclared
-    // locally so the startup/restore paths below are plain calls.)
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        safe fn GetConsoleMode(hConsoleHandle: w::HANDLE, lpMode: &mut w::DWORD) -> w::BOOL;
-        safe fn SetConsoleMode(hConsoleHandle: w::HANDLE, dwMode: w::DWORD) -> w::BOOL;
-    }
+    use c::{GetConsoleMode, SetConsoleMode};
 
     /// At program start, we snapshot the console modes of standard in, out, and err
     /// so that we can restore them at program exit if they change. Restoration is
@@ -393,16 +368,8 @@ pub mod windows_stdio {
     }
 
     pub(crate) fn restore() {
-        // SAFETY: PEB access is sound on Windows; handles are valid for process
-        // lifetime. `peb()` returns a raw pointer because the OS/CRT mutate the
-        // PEB out-of-band (`SetStdHandle`, …), so we must not materialize a
-        // long-lived `&` — read the handle fields through raw-pointer deref.
-        let (stdin, stdout, stderr) = unsafe {
-            let pp = (*w::peb()).ProcessParameters;
-            ((*pp).hStdInput, (*pp).hStdOutput, (*pp).hStdError)
-        };
-
-        let handles = [stdin, stdout, stderr];
+        let pp = crate::fd::windows_process_parameters();
+        let handles = [pp.hStdInput, pp.hStdOutput, pp.hStdError];
         let modes = CONSOLE_MODE.get().copied().unwrap_or([None; 3]);
         for (mode, handle) in modes.iter().zip(handles.iter()) {
             if let Some(m) = *mode {
@@ -2340,11 +2307,6 @@ pub fn disable_scoped_debug_writer() {
     scoped_debug_writer::DISABLE_INSIDE_LOG.set(scoped_debug_writer::DISABLE_INSIDE_LOG.get() + 1);
 }
 
-unsafe extern "C" {
-    /// No preconditions; returns the calling process's PID.
-    pub(crate) safe fn getpid() -> c_int;
-}
-
 fn init_scoped_debug_writer_at_startup() {
     debug_assert!(SOURCE_SET.get());
 
@@ -2352,7 +2314,7 @@ fn init_scoped_debug_writer_at_startup() {
         if !path.is_empty() && path != b"0" && path != b"false" {
             use std::io::Write as _;
             let mut pid = Vec::new();
-            write!(&mut pid, "{}", getpid()).expect("failed to allocate path");
+            write!(&mut pid, "{}", crate::ffi::getpid()).expect("failed to allocate path");
 
             let path_fmt = strings::replace_owned(path, b"{pid}", &pid);
 

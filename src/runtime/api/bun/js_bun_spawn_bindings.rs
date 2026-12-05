@@ -1,5 +1,4 @@
 use core::cell::Cell;
-use core::ffi::c_char;
 use core::ptr::NonNull;
 
 use crate::ipc as IPC;
@@ -59,13 +58,6 @@ fn subprocess_ipc_owner(ptr: *mut SubprocessT<'_>) -> Option<IPC::SendQueueOwner
 
 bun_output::declare_scope!(Subprocess, hidden);
 
-// Reading the symbol address has no precondition (the value itself is a
-// rodata `const char*`); kept `safe` to match the identical declaration in
-// `runtime/shell/subproc.rs` so the two extern blocks don't diverge.
-unsafe extern "C" {
-    safe static BUN_DEFAULT_PATH_FOR_SPAWN: *const c_char;
-}
-
 struct Argv0Result {
     argv0: ZBox,
     arg0: ZBox,
@@ -116,8 +108,9 @@ fn get_argv0(
         path
     } else if cfg!(unix) {
         // If the user explicitly passed an empty $PATH, we fallback to the OS-specific default (which libuv also does)
-        // SAFETY: BUN_DEFAULT_PATH_FOR_SPAWN is a NUL-terminated static C string.
-        unsafe { bun_core::ffi::cstr(BUN_DEFAULT_PATH_FOR_SPAWN) }.to_bytes()
+        bun_spawn::ffi::BUN_DEFAULT_PATH_FOR_SPAWN
+            .to_cstr()
+            .to_bytes()
     } else {
         b""
     };
@@ -1056,7 +1049,7 @@ fn spawn_maybe_sync(
         Err(err) => {
             return Err(cx
                 .global()
-                .throw_error(crate::Error::from(err), ": failed to spawn process"));
+                .throw_error(crate::Error::from(err), "failed to spawn process"));
         }
         Ok(maybe) => match maybe {
             sys::Result::Err(err) => {
@@ -1224,7 +1217,6 @@ fn spawn_maybe_sync(
         subprocess_nn,
         spawned_stdout,
         subprocess.stdout_maxbuf.get().as_ref(),
-        is_sync,
     ));
     subprocess.stderr.set(Readable::init(
         &stderr,
@@ -1232,7 +1224,6 @@ fn spawn_maybe_sync(
         subprocess_nn,
         spawned_stderr,
         subprocess.stderr_maxbuf.get().as_ref(),
-        is_sync,
     ));
 
     // Inline terminals keep slave_fd until on_process_exit (BSD kernels flush
@@ -1267,9 +1258,19 @@ fn spawn_maybe_sync(
     });
 
     #[cfg(unix)]
+    let mut posix_ipc_err: Option<sys::Error> = None;
+    #[cfg(unix)]
     if !is_sync && let Some(mode) = maybe_ipc_mode {
         let owner = subprocess_ipc_owner(subprocess_ptr);
-        (subprocess.ipc_data).set(IPC::SendQueue::open(mode, owner, jsc_vm, posix_ipc_fd));
+        match IPC::SendQueue::open(mode, owner, jsc_vm, posix_ipc_fd) {
+            Ok(queue) => subprocess.ipc_data.set(Some(queue)),
+            Err(err) => {
+                posix_ipc_err = Some(err);
+                subprocess.stdio_pipes.with_mut(|v| {
+                    v[usize::try_from(ipc_channel).expect("int cast")] = ExtraPipe::Unavailable;
+                });
+            }
+        }
     }
 
     let (sync_wrapper, wrapper);
@@ -1384,7 +1385,7 @@ fn spawn_maybe_sync(
     let pipes = [&subprocess.stdout, &subprocess.stderr].map(|out| out.get().pipe());
     for pipe in pipes.iter().flatten() {
         pipe.start(!is_sync && lazy);
-        if is_sync || !lazy {
+        if !is_sync && !lazy {
             pipe.read_all();
         }
     }
@@ -1397,9 +1398,14 @@ fn spawn_maybe_sync(
         }
         _ => None,
     };
-    if let Some(err) = &setup_err {
+    #[cfg(unix)] // Windows adopts the pipe at create and start() cannot fail there.
+    if setup_err.is_some() {
         // A Buffer left here pins the wrapper.
         subprocess.close_stdin_buffer();
+    } else {
+        setup_err = posix_ipc_err;
+    }
+    if let Some(err) = &setup_err {
         // Only this call can reap a sync child: it is killed once watched, and the error thrown after the wait.
         if !is_sync {
             // Not `kill_signal`, which the child may ignore: nobody is handed it to end it another way.
@@ -1483,6 +1489,18 @@ fn spawn_maybe_sync(
 
     if !subprocess.has_exited() {
         jsc_vm.on_subprocess_spawn(&subprocess.process);
+
+        // Both behind the watch: `Process::kill` leaves alone what is not watched.
+        #[cfg(unix)]
+        if subprocess
+            .flags
+            .get()
+            .contains(Subprocess::Flags::ABORT_SIGNAL_KILLED)
+        {
+            let _ = subprocess.try_kill(subprocess.kill_signal);
+        }
+        // A read that passes `maxBuffer` kills the child.
+        pipes.iter().flatten().for_each(PipeReader::read_all);
     }
 
     let mut did_timeout = false;
@@ -1672,20 +1690,28 @@ fn spawn_maybe_sync(
 }
 
 fn throw_spawn_sync_loop_init_failed(global_this: &JSGlobalObject) -> JsError {
-    // us_create_loop returns NULL without the errno; EMFILE is the common cause.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (code, errno, syscall) = {
+        let errno = sys::Errno::from_raw(sys::last_errno() as u16);
+        let syscall = match errno {
+            sys::Errno::ENOSPC => "epoll_ctl",
+            _ => "epoll_create1",
+        };
+        (<&'static str>::from(errno), errno as i32, syscall)
+    };
+    // A failure of mach or Win32 sets no errno; EMFILE is the common cause.
+    #[cfg(windows)]
+    let (code, errno, syscall) = ("EMFILE", UV_E::MFILE, "CreateIoCompletionPort");
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    let (code, errno, syscall) = ("EMFILE", UV_E::MFILE, "kqueue");
     let err = SystemError {
         message: BunString::static_(
             b"spawnSync failed to initialize its event loop (system resource exhaustion)",
         ),
-        code: BunString::static_("EMFILE"),
-        errno: -UV_E::MFILE,
+        code: BunString::static_(code),
+        errno: -errno,
         path: BunString::EMPTY,
-        #[cfg(windows)]
-        syscall: BunString::static_("CreateIoCompletionPort"),
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        syscall: BunString::static_("epoll_create1"),
-        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-        syscall: BunString::static_("kqueue"),
+        syscall: BunString::static_(syscall),
         hostname: BunString::EMPTY,
         fd: -1,
         dest: BunString::EMPTY,

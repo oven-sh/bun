@@ -49,14 +49,13 @@ const PATTERNS: [name: string, re: RegExp][] = [
   ["owned_task!", /\b(?:bun_threading::)?owned_task!\s*\(\s*(?:\[[^\]]*\]\s*)?([A-Za-z_]\w*)/g],
   ["intrusive_work_task!", /\b(?:bun_threading::)?intrusive_work_task!\s*\(\s*(?:\[[^\]]*\]\s*)?([A-Za-z_]\w*)/g],
   ["VmBound<", /\bVmBound<\s*(\w+)/g],
-  ["WorkPool::schedule*", /\bWorkPool::(?:schedule|schedule_new|schedule_owned|go)\b/g],
+  ["WorkPool::schedule*", /\bWorkPool::(?:schedule|schedule_new|schedule_owned|go|go_in)\b/g],
   [
     "worker_pool.schedule(Batch)",
     /\)\s*\.schedule\(\s*(?:unsafe\s*\{\s*)?(?:bun_threading::thread_pool::)?Batch::from/g,
   ],
   ["HTTPThread::schedule", /\bHTTPThread::schedule\s*\(/g],
   ["thread spawn", /\bthread::(?:Builder::new\s*\(|spawn\s*\()/g],
-  ["AddrInfoList::lookup_async", /\bAddrInfoList::lookup_async\b/g],
   ["blocking::spawn", /\bblocking::(?:\{[^}]*\b)?(?:spawn|try_spawn_dedicated)\b/g],
 ];
 

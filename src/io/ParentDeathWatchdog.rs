@@ -39,6 +39,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use bun_core::ZStr;
 use bun_core::env_var;
+use bun_core::ffi::{getpid, getppid};
 use bun_spawn_sys::ffi::kill;
 #[cfg(target_os = "macos")]
 use bun_sys::Fd;
@@ -146,18 +147,6 @@ unsafe extern "C" {
     safe fn Bun__noOrphans_killTracked();
 }
 
-unsafe extern "C" {
-    // safe: no args; read process IDs — no preconditions, never fail.
-    safe fn getpid() -> libc::pid_t;
-    #[cfg(target_os = "macos")]
-    safe fn getppid() -> libc::pid_t;
-    // safe: out-param is `&mut c_int` (non-null, valid for write); kernel only
-    // writes the slot and reports failure via the return value — bad pid →
-    // `ECHILD`, never UB. Async-signal-safe.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    safe fn waitpid(pid: libc::pid_t, status: &mut c_int, options: c_int) -> libc::pid_t;
-}
-
 // `should_default_spawn_pdeathsig` moved down to `bun_spawn_sys::pdeathsig::
 // should_default()` (lowest tier that reads it). The thread-scoping rationale
 // — `PR_SET_PDEATHSIG` fires on the *thread*'s exit, so defaulting it from a
@@ -217,7 +206,7 @@ pub fn enable() {
         // up watching a parent (Bun may have been spawned directly by launchd/init).
         bun_core::add_exit_callback(on_process_exit);
 
-        let ppid = libc::getppid();
+        let ppid = getppid();
         ORIGINAL_PPID.store(ppid, Ordering::Relaxed);
         // Already orphaned (parent died before we got here, or launchd/init
         // spawned us directly) — nothing to watch.
@@ -240,7 +229,7 @@ pub fn enable() {
             // Race: parent may have died between getppid() above and prctl()
             // taking effect. If so we've already been reparented and the kernel
             // will never deliver the signal — exit now.
-            if libc::getppid() != ppid {
+            if getppid() != ppid {
                 kill_descendants();
                 libc::_exit(EXIT_CODE as c_int);
             }
@@ -439,8 +428,7 @@ pub fn kill_subreaper_adoptees(siblings: &[libc::pid_t]) {
         }
         // Reap what we just killed so their children (if any raced) reparent.
         loop {
-            let mut st: c_int = 0;
-            if waitpid(-1, &mut st, libc::WNOHANG) <= 0 {
+            if bun_spawn_sys::ffi::waitpid(-1, None, libc::WNOHANG) <= 0 {
                 break;
             }
         }

@@ -388,6 +388,29 @@ impl AsRef<[u16]> for WStr {
     }
 }
 
+/// A `&'a WStr` that is one pointer wide.
+#[cfg(windows)]
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct WStrRef<'a>(core::ptr::NonNull<u16>, core::marker::PhantomData<&'a WStr>);
+#[cfg(windows)]
+impl WStrRef<'_> {
+    #[inline]
+    pub fn as_ptr(self) -> *const u16 {
+        self.0.as_ptr()
+    }
+}
+#[cfg(windows)]
+impl<'a> From<&'a WStr> for WStrRef<'a> {
+    #[inline]
+    fn from(string: &'a WStr) -> Self {
+        Self(
+            core::ptr::NonNull::from(string).cast(),
+            core::marker::PhantomData,
+        )
+    }
+}
+
 /// `wstr!("lit")` → `&'static WStr`. Compile-time
 /// ASCII→UTF-16LE widening for Windows path / API literals.
 ///
@@ -830,13 +853,6 @@ impl Fd {
     #[inline]
     pub fn unwrap_valid(self) -> Option<Fd> {
         if self.is_valid() { Some(self) } else { None }
-    }
-
-    /// Deprecated: renamed to `native` because it is unclear what `cast` would cast to.
-    #[deprecated = "use native()"]
-    #[inline]
-    pub fn cast(self) -> FdNative {
-        self.native()
     }
 
     pub fn stdio_tag(self) -> Option<Stdio> {
@@ -1757,13 +1773,6 @@ unsafe extern "C" {
     safe fn Bun__StackCheck__initialize();
     /// No preconditions; returns the cached stack-bound pointer for this thread.
     safe fn Bun__StackCheck__getMaxStack() -> *mut core::ffi::c_void;
-    /// `&mut libc::timespec` is ABI-identical to libc's `struct timespec *`
-    /// (thin non-null pointer to a `#[repr(C)]` struct); the type encodes the
-    /// only pointer-validity precondition, so `safe fn` discharges the
-    /// link-time proof and `nano_timestamp`/`Timespec::now_real` call it
-    /// directly.
-    #[cfg(unix)]
-    safe fn clock_gettime(clk_id: libc::clockid_t, tp: &mut libc::timespec) -> core::ffi::c_int;
     /// Bun C++ shim over `QueryPerformanceCounter` (c-bindings.cpp). Infallible
     /// on Windows XP+; out-params are `&mut i64` so pointer validity is typed.
     #[cfg(windows)]
@@ -2472,7 +2481,7 @@ pub mod time {
                 tv_sec: 0,
                 tv_nsec: 0,
             };
-            super::clock_gettime(libc::CLOCK_REALTIME, &mut ts);
+            crate::ffi::clock_gettime(libc::CLOCK_REALTIME, &mut ts);
             (ts.tv_sec as i128) * NS_PER_S as i128 + (ts.tv_nsec as i128)
         }
         #[cfg(not(unix))]
@@ -3016,8 +3025,10 @@ pub fn fast_random() -> u64 {
             .take()
             .or_else(|| random_seed().map(rand::DefaultPrng::init));
         let Some(mut prng) = prng else {
-            let now = crate::time::nano_timestamp() as u64;
-            return rand::DefaultPrng::init(now ^ (u64::from(std::process::id()) << 32)).next_u64();
+            static CALLS: AtomicU64 = AtomicU64::new(0);
+            let now = crate::time::nano_timestamp() as u64 ^ (u64::from(std::process::id()) << 32);
+            let first = rand::DefaultPrng::init(now).next_u64();
+            return first.wrapping_add(CALLS.fetch_add(1, O::Relaxed));
         };
         let v = prng.next_u64();
         p.set(Some(prng));
@@ -3228,7 +3239,7 @@ static ARGV: core::sync::atomic::AtomicPtr<&'static [&'static ZStr]> =
 /// the kernel-provided block ourselves from a clang-linked
 /// `extern "C" fn main`.
 static OS_ARGC: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static OS_ARGV: core::sync::atomic::AtomicPtr<*const core::ffi::c_char> =
+static OS_ARGV: core::sync::atomic::AtomicPtr<crate::CStrRef<'static>> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
 /// Capture the raw `argc`/`argv` passed to `main` by the C runtime. Must be
@@ -3240,7 +3251,7 @@ static OS_ARGV: core::sync::atomic::AtomicPtr<*const core::ffi::c_char> =
 /// the entire process (the kernel/crt argv block does). Calling this after
 /// [`argv()`] has been observed is a logic error — the `Once` slot will
 /// already have been populated from the fallback path.
-pub unsafe fn init_argv(argc: core::ffi::c_int, argv: *const *const core::ffi::c_char) {
+pub unsafe fn init_argv(argc: core::ffi::c_int, argv: *const crate::CStrRef<'static>) {
     OS_ARGC.store(argc.max(0) as usize, core::sync::atomic::Ordering::Relaxed);
     OS_ARGV.store(argv.cast_mut(), core::sync::atomic::Ordering::Relaxed);
 }
@@ -3248,7 +3259,7 @@ pub unsafe fn init_argv(argc: core::ffi::c_int, argv: *const *const core::ffi::c
 /// Kernel-provided argv slice if [`init_argv`] was called, else `None`.
 #[inline]
 #[cfg(not(windows))]
-fn raw_os_argv() -> Option<&'static [*const core::ffi::c_char]> {
+fn raw_os_argv() -> Option<&'static [crate::CStrRef<'static>]> {
     let p = OS_ARGV.load(core::sync::atomic::Ordering::Relaxed);
     if p.is_null() {
         return None;
@@ -3284,12 +3295,7 @@ fn argv_storage() -> &'static [ZBox] {
         let args = match raw_os_argv() {
             Some(raw) => raw
                 .iter()
-                .map(|&p| {
-                    // SAFETY: kernel argv entries are NUL-terminated and live
-                    // for the process; `init_argv` guarantees `p` is valid.
-                    let s = unsafe { core::ffi::CStr::from_ptr(p) };
-                    ZBox::from_bytes(s.to_bytes())
-                })
+                .map(|arg| ZBox::from_bytes(arg.to_cstr().to_bytes()))
                 .collect(),
             // Entry points that don't go through `extern "C" fn main` (the
             // `cargo test` harness, Rust `fn main()` via `lang_start`). On
@@ -3601,9 +3607,7 @@ pub fn getcwd(buf: &mut PathBuffer) -> crate::CrateResult<&ZStr> {
     {
         // Windows: wrap
         // `kernel32.GetCurrentDirectoryW` and transcode WTF-16 → WTF-8.
-        unsafe extern "system" {
-            fn GetCurrentDirectoryW(nBufferLength: u32, lpBuffer: *mut u16) -> u32;
-        }
+        use bun_windows_sys::GetCurrentDirectoryW;
         let mut wbuf = WPathBuffer::ZEROED;
         // SAFETY: `wbuf` has `PATH_MAX_WIDE` writable u16 units.
         let n = unsafe { GetCurrentDirectoryW(wbuf.0.len() as u32, wbuf.0.as_mut_ptr()) } as usize;
@@ -3683,8 +3687,7 @@ pub(crate) fn which<'a>(
         buf.0[n..n + bin.len()].copy_from_slice(bin);
         n += bin.len();
         let path = ZStr::nul_terminate(buf, n);
-        // SAFETY: `path` is NUL-terminated (`ZStr`).
-        (unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0).then_some(path)
+        (crate::ffi::access(path.into(), libc::X_OK) == 0).then_some(path)
     }
     // Absolute `bin` → probe it directly without joining `cwd`.
     if bin.starts_with(b"/") {
@@ -4485,7 +4488,7 @@ impl Timespec {
                 tv_sec: 0,
                 tv_nsec: 0,
             };
-            clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+            crate::ffi::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
             Timespec {
                 sec: ts.tv_sec,
                 nsec: ts.tv_nsec,
@@ -4499,6 +4502,24 @@ impl Timespec {
             clock_gettime_monotonic(&mut sec, &mut nsec);
             Timespec { sec, nsec }
         }
+    }
+
+    /// The monotonic clock as of the kernel's last timer tick on Linux, so 1 to 10 ms behind [`Timespec::now`] at a fifth of the cost.
+    pub fn now_coarse() -> Timespec {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            if crate::ffi::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut ts) == 0 {
+                return Timespec {
+                    sec: ts.tv_sec,
+                    nsec: ts.tv_nsec,
+                };
+            }
+        }
+        Self::now_real()
     }
 
     #[inline]
@@ -4515,14 +4536,6 @@ impl Timespec {
 pub enum TimespecMockMode {
     AllowMockedTime,
     ForceRealTime,
-}
-
-/// `bun_core::timespec_mode::Mode` namespace shim —
-/// Rust can't do inherent associated types stably, so expose a module
-/// instead. Callers write `bun_core::timespec_mode::AllowMockedTime` or use
-/// the `Timespec::now_allow_mocked_time()` helper.
-pub mod timespec_mode {
-    pub use super::TimespecMockMode::*;
 }
 
 /// Mocked-time storage. The data lives at T0 so `Timespec::now` reads it
@@ -4795,7 +4808,7 @@ pub mod perf {
 }
 
 // ── form_data ─────────────────────────────────────────────────────────────
-// `bun.FormData.{Encoding, AsyncFormData, getBoundary}`.
+// `bun.FormData.{Encoding, getBoundary}`.
 // The JSC-touching parts (`toJS`, the field map,
 // multipart parser) stay in `bun_runtime::webcore::form_data`; T0 owns only
 // the encoding-detection types so `Request`/`Response`/`Body` can name them
@@ -4887,22 +4900,6 @@ pub mod form_data {
             i += 1;
         }
         None
-    }
-
-    /// `FormData.AsyncFormData` — heap-allocated, owns its `Encoding`.
-    /// Cleanup is `Drop` on the
-    /// `Box`/`Box<[u8]>` fields — no explicit impl needed.
-    #[derive(Debug)]
-    pub struct AsyncFormData {
-        pub encoding: Encoding,
-    }
-
-    impl AsyncFormData {
-        #[inline]
-        pub fn init(encoding: Encoding) -> Box<AsyncFormData> {
-            // With `Box<[u8]>`, boundary ownership has already transferred.
-            Box::new(AsyncFormData { encoding })
-        }
     }
 }
 /// `bun.FormData` — capitalized namespace alias.

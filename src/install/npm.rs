@@ -107,7 +107,11 @@ pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
             return Err(WhoamiError::OutOfMemory);
         }
         Err(e) => {
-            Output::err(e, "whoami request failed to send", format_args!(""));
+            Output::err(
+                e,
+                "could not send the whoami request to the registry",
+                format_args!(""),
+            );
             Global::crash();
         }
     };

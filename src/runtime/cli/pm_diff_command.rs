@@ -364,7 +364,7 @@ fn package_name_in(tree: &Tree) -> Vec<u8> {
 fn package_json_name(bytes: &[u8]) -> Option<Vec<u8>> {
     let bump = Bump::new();
     let src: &[u8] = bump.alloc_slice_copy(bytes);
-    let json = bun_parsers::json::parse_utf8(
+    let json = bun_parsers::json::parse_package_json_utf8(
         &bun_ast::Source::init_path_string(b"package.json", src),
         &mut bun_ast::Log::init(),
         &bump,
@@ -646,7 +646,7 @@ fn read_dir_tree(
             let manifests = as_published_by.and_then(|pm| manifests_for(pm, root, &pkg));
             let bump = Bump::new();
             let src: &[u8] = bump.alloc_slice_copy(&pkg);
-            if let Ok(json) = bun_parsers::json::parse_utf8(
+            if let Ok(json) = bun_parsers::json::parse_package_json_utf8(
                 &bun_ast::Source::init_path_string(b"package.json", src),
                 &mut bun_ast::Log::init(),
                 &bump,
@@ -1233,6 +1233,33 @@ fn is_js_like(path: &[u8]) -> bool {
     ) || path.ends_with(b".jsonc")
 }
 
+fn is_only_read(path: &[u8], text: &[u8]) -> bool {
+    #[rustfmt::skip]
+    const ENDINGS: [&[u8]; 7] =
+        [b".d.ts", b".d.mts", b".d.cts", b".md", b".markdown", b".rst", b".txt"];
+    #[rustfmt::skip]
+    const NAMES: [&[u8]; 7] =
+        [b"authors", b"changelog", b"copying", b"licence", b"license", b"notice", b"readme"];
+    let name = bun_paths::basename(path).to_ascii_lowercase();
+    (ENDINGS.iter().any(|it| name.ends_with(it)) || NAMES.contains(&&*name))
+        && name != b"cmakelists.txt"
+        && !text.starts_with(b"#!")
+}
+
+/// To a shell, make or Perl, the `\r` is part of the last word of the line.
+fn reads_crlf_as_lf(path: &[u8], text: &[u8]) -> bool {
+    #[rustfmt::skip]
+    const ALSO: &[&[u8]] = &[
+        b".bat", b".c", b".cc", b".cmd", b".cpp", b".cs", b".csv", b".flow", b".gyp", b".gypi", b".h",
+        b".hpp", b".htm", b".html", b".jsonc", b".less", b".mdx", b".ps1", b".py", b".scss", b".svelte",
+        b".svg", b".toml", b".vue", b".xml", b".yaml", b".yml",
+    ];
+    normalize::kind_for(path).is_some()
+        || is_only_read(path, text)
+        || ALSO.contains(&&*bun_paths::extension(path).to_ascii_lowercase())
+            && !text.starts_with(b"#!")
+}
+
 fn has_terminal_escapes(bytes: &[u8]) -> bool {
     strings::contains_char(bytes, 0x1b) || strings::contains(bytes, b"\xc2\x9b")
 }
@@ -1561,10 +1588,16 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
     if change.binary || change.sourcemap {
         return;
     }
+    let style = Style {
+        shows_cr: !(old.iter().chain(&new)).all(|side| reads_crlf_as_lf(path, side)),
+        ..style
+    };
     if style.pretty {
         if let (Some(o), Some(n)) = (old, new) {
-            if (strings::contains_char(o, b'\r') || strings::contains_char(n, b'\r'))
-                && strip_cr(o) == strip_cr(n)
+            if (o.len().abs_diff(n.len()) == 1
+                || strings::contains_char(o, b'\r')
+                || strings::contains_char(n, b'\r'))
+                && view_bytes(o, style) == view_bytes(n, style)
             {
                 change.semantic = Semantic::LineEndingsOnly;
                 return;
@@ -1572,13 +1605,13 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         }
     }
     // Like `formatting only`, a terminal-view summary; piped output stays a complete patch.
-    if flags.ignore_space && style.pretty {
-        if let (Some(o), Some(n)) = (old, new) {
-            if collapse_whitespace(o) == collapse_whitespace(n) {
-                change.semantic = Semantic::WhitespaceOnly;
-                return;
-            }
-        }
+    let only_spacing = flags.ignore_space
+        && style.pretty
+        && (old.zip(new)).is_some_and(|(o, n)| collapse_whitespace(o) == collapse_whitespace(n));
+    // To Python, YAML, make, a shell's here-document or a string, spacing is not layout.
+    if only_spacing && (flags.raw || new.is_some_and(|n| is_only_read(path, n))) {
+        change.semantic = Semantic::WhitespaceOnly;
+        return;
     }
     // Readable JS is compared on the aggressive key and shown as written; minified JS is shown re-printed,
     // so it gets the gentler display print.
@@ -1592,7 +1625,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         minify_syntax: flags.minify,
         dce: false,
         relayout: true,
-        source_map: style.pretty,
+        source_map: style.pretty && (style.hunks || (old.is_some() && new.is_some())),
     };
     let popts = if readable_js {
         normalize::Options {
@@ -1615,17 +1648,18 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         }
         (true, false, Some(o), Some(n)) if js_family && style.pretty => {
             match normalize::normalize_minified_pair(path, o, n, nopts, threads) {
-                Pair::Renamed { old, new, .. } => {
+                Pair::Renamed {
+                    old, new, apart, ..
+                } => {
                     renamed = Some((old, new));
-                    let not_shown = nopts.without_source_map();
-                    threads.join(
-                        o.len().min(n.len()),
-                        || normalize::normalize(path, o, not_shown),
-                        || normalize::normalize(path, n, not_shown),
-                    )
+                    *apart
                 }
                 Pair::Apart { old, new } => (old, new),
             }
+        }
+        // The print of a removed file is only ever shown in place of minified code.
+        (true, _, Some(o), None) if !normalize::looks_minified(o) => {
+            (normalize::parse_only(path, o, popts), None)
         }
         _ => (
             old.and_then(|b| normalize::normalize(path, b, popts)),
@@ -1662,6 +1696,10 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
     // Equal re-prints prove the code is the same; comments and TypeScript types are not in the re-print, so
     // those are checked separately before anything is called "formatting only".
     let reprint_equal = matches!((&norm_old, &norm_new), (Some(a), Some(b)) if a.text == b.text);
+    if only_spacing && reprint_equal {
+        change.semantic = Semantic::WhitespaceOnly;
+        return;
+    }
     change.formatting_only = reprint_equal && !js_family;
     match (old, new, &norm_old, &norm_new) {
         // Patch output must apply to the real files, so only the terminal view uses the re-print.
@@ -1750,7 +1788,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
             // Readable code: decide on the aggressive canonical form, show the author's lines.
             match (ko, kn) {
                 (ko, kn) if !ko.map.is_empty() && !kn.map.is_empty() => {
-                    let (old_v, new_v) = (view_bytes(o), view_bytes(n));
+                    let (old_v, new_v) = (view_bytes(o, style), view_bytes(n, style));
                     let (projection, unfolded) = semantic::project(&old_v, &new_v, ko, kn, threads);
                     let shown = projection
                         .ops
@@ -2687,20 +2725,36 @@ fn install_view(json: &bun_ast::Expr, field: &[u8], bump: &Bump) -> Vec<(Vec<u8>
 }
 
 fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors: bool) {
+    const NAME: &[u8] = b"package.json";
+    if !left.files.contains_key(NAME) && !right.files.contains_key(NAME) {
+        return;
+    }
     bun_ast::initialize_store();
     let bump = Bump::new();
     let parse = |bytes: &[u8]| {
         let src: &[u8] = bump.alloc_slice_copy(bytes);
-        bun_parsers::json::parse_utf8(
+        bun_parsers::json::parse_package_json_utf8(
             &bun_ast::Source::init_path_string(b"package.json", src),
             &mut bun_ast::Log::init(),
             &bump,
         )
-        .ok()
     };
     let mut side = |tree: &Tree| -> Option<Manifest> {
-        let file = parse(tree.files.get(b"package.json".as_slice())?)?;
-        let entry = tree.registry_entry.as_deref().and_then(parse);
+        let file = tree.files.get(NAME).map(|file| parse(file));
+        let Some(Ok(file)) = file else {
+            let why = match file {
+                None => "is missing",
+                Some(Err(bun_parsers::Error::StackOverflow)) => "nests too deep to be read",
+                Some(_) => "could not be parsed",
+            };
+            notes.push(note!(
+                colors,
+                "<b>package.json<r> of {} {}, so scripts, dependencies and its other fields are not compared",
+                &[BStr::new(&tree.label).to_string(), why.to_string()],
+            ));
+            return None;
+        };
+        let entry = (tree.registry_entry.as_deref()).and_then(|entry| parse(entry).ok());
         let mut overridden = Vec::new();
         for field in INSTALL_FIELDS {
             let Some(entry) = &entry else { break };
@@ -2875,19 +2929,31 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
         b"bundledDependencies",
     ] {
         // Compare the full values. Only the text shown in a note is truncated.
+        let mut is_complete = true;
+        let mut text = |e: bun_ast::Expr| {
+            let (text, printed_all) = print_json_text(&e, true);
+            is_complete &= printed_all;
+            text
+        };
         let differ = |(o, n): &(Option<bun_ast::Expr>, Option<bun_ast::Expr>)| {
-            o.map(|e| json_text(&e, true)) != n.map(|e| json_text(&e, true))
+            o.map(&mut text) != n.map(&mut text)
         };
         // Compare the values `bun install` uses first, then the package.json files, which other
         // tools read.
-        let Some((o, n)) = [
+        let change = [
             (old.get(field), new.get(field)),
             (old.file.get(field), new.file.get(field)),
         ]
         .into_iter()
-        .find(differ) else {
-            continue;
-        };
+        .find(differ);
+        if !is_complete {
+            notes.push(note!(
+                colors,
+                "<b>{}<r> nests too deep to be compared in full",
+                &[BStr::new(field).to_string()],
+            ));
+        }
+        let Some((o, n)) = change else { continue };
         match (o, n) {
             (Some(o), Some(n)) => {
                 let (o, n) = (expr_text(&o, &bump), expr_text(&n, &bump));
@@ -2923,9 +2989,14 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
 /// Prints `e` as JSON. With `minify_whitespace`, the text does not depend on how the file that `e`
 /// was read from is formatted.
 fn json_text(e: &bun_ast::Expr, minify_whitespace: bool) -> Vec<u8> {
+    print_json_text(e, minify_whitespace).0
+}
+
+/// Also returns whether the text is complete. The printer leaves out what it has no stack for.
+fn print_json_text(e: &bun_ast::Expr, minify_whitespace: bool) -> (Vec<u8>, bool) {
     let mut printer = bun_js_printer::BufferPrinter::init(bun_js_printer::BufferWriter::init());
     let source = bun_ast::Source::init_path_string(b"package.json", b"".as_slice());
-    let _ = bun_js_printer::print_json(
+    let result = bun_js_printer::print_json(
         &mut printer,
         *e,
         &source,
@@ -2939,7 +3010,7 @@ fn json_text(e: &bun_ast::Expr, minify_whitespace: bool) -> Vec<u8> {
             minify_whitespace,
         },
     );
-    printer.ctx.get_written().to_vec()
+    (printer.ctx.get_written().to_vec(), result.is_ok())
 }
 
 /// Prints `e` on a single line, for use in a note.
@@ -3068,6 +3139,8 @@ struct Style {
     escape: bool,
     /// False with `--name-only` and `--stat`, which only count the changed lines.
     hunks: bool,
+    /// The `\r` of a `\r\n` is compared and drawn.
+    shows_cr: bool,
     width: usize,
     palette: &'static Palette,
 }
@@ -3102,6 +3175,7 @@ impl Style {
             pretty,
             escape: pretty || (!flags.json && Output::is_stdout_tty()),
             hunks: !flags.name_only && !flags.stat,
+            shows_cr: false,
             width,
             palette,
         }
@@ -3154,7 +3228,7 @@ impl Style {
             return;
         }
         // Nothing from the package may drive the terminal: CR, ESC and friends become visible marks.
-        let text = text.strip_suffix(b"\r").unwrap_or(text);
+        let text = (text.strip_suffix(b"\r").filter(|_| !self.shows_cr)).unwrap_or(text);
         // Each part on its own, so that a joiner or a selector is drawn if it is all that differs.
         let (lo, hi) = emph.map_or((0, 0), |(lo, hi)| (lo.min(text.len()), hi.min(text.len())));
         let parts = [&text[..lo], &text[lo..hi], &text[hi..]].map(defang);
@@ -3409,15 +3483,26 @@ struct Tinted<'a> {
 
 impl core::fmt::Write for Tinted<'_> {
     fn write_str(&mut self, text: &str) -> core::fmt::Result {
-        const RESET: &[u8] = b"\x1b[0m";
+        const RESET: &[u8; 4] = b"\x1b[0m";
+        // `defang` leaves no ESC in code, and the highlighter's resets start or end what it writes.
         let mut rest = text.as_bytes();
-        while let Some(at) = strings::index_of(rest, RESET) {
-            let part;
-            (part, rest) = rest.split_at(at + RESET.len());
-            self.out.extend_from_slice(part);
+        if rest.first_chunk() == Some(RESET) {
+            self.out.extend_from_slice(RESET);
             self.out.extend_from_slice(self.bg.as_bytes());
+            rest = &rest[RESET.len()..];
         }
         self.out.extend_from_slice(rest);
+        if rest.last_chunk() == Some(RESET) {
+            self.out.extend_from_slice(self.bg.as_bytes());
+        }
+        Ok(())
+    }
+
+    fn write_char(&mut self, c: char) -> core::fmt::Result {
+        match u8::try_from(c) {
+            Ok(byte) if byte.is_ascii() => self.out.push(byte),
+            _ => (self.out).extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
         Ok(())
     }
 }
@@ -3490,7 +3575,7 @@ fn unified_hunks(
     // The terminal view compares CRLF files as if they were LF, so a line-ending flip is not a wall of -/+.
     let (old_v, new_v);
     let (old, new) = if style.pretty {
-        (old_v, new_v) = (view_bytes(old), view_bytes(new));
+        (old_v, new_v) = (view_bytes(old, style), view_bytes(new, style));
         (&*old_v, &*new_v)
     } else {
         (old, new)
@@ -3621,11 +3706,16 @@ fn origin_of(norm: &normalize::Normalized) -> Vec<(u32, u32)> {
 }
 
 /// What the terminal view compares and shows for a text file: line-ending CRs dropped.
-fn view_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+fn view_bytes(bytes: &[u8], style: Style) -> std::borrow::Cow<'_, [u8]> {
     // A missing newline at EOF is the patch's business (`\ No newline…`), not a visible -/+ pair of equal lines.
     let terminated = bytes.is_empty() || bytes.ends_with(b"\n");
-    if strings::contains_char(bytes, b'\r') || !terminated {
-        let mut v = strip_cr(bytes);
+    let drops_cr = !style.shows_cr && strings::contains_char(bytes, b'\r');
+    if drops_cr || !terminated {
+        let mut v = if drops_cr {
+            strip_cr(bytes)
+        } else {
+            bytes.to_vec()
+        };
         if !v.is_empty() && !v.ends_with(b"\n") {
             v.push(b'\n');
         }

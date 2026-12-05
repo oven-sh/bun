@@ -46,7 +46,7 @@ pub mod spawn_sys {
     #[cfg(unix)]
     pub use bun_sys::set_close_on_exec;
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub use bun_sys::{MemfdFlags, MemfdFlags as MemfdFlag, can_use_memfd, memfd_create};
+    pub use bun_sys::{MemfdFlags as MemfdFlag, can_use_memfd, memfd_create};
 }
 
 bun_core::declare_scope!(PROCESS, visible);
@@ -68,19 +68,7 @@ pub use bun_spawn_sys::{
 /// tracked process exits and stays readable until the fd is closed, so a
 /// plain level-triggered watch is sufficient: when the event fires we
 /// `wait4(WNOHANG)`, and on success we close the pidfd (which removes it
-/// from epoll).
-///
-/// `EPOLLONESHOT` is actively harmful here: the kernel disarms the fd the
-/// instant `epoll_wait` returns it — before user-space has dispatched it.
-/// If a poll callback then re-enters `us_loop_run_bun_tick` (e.g.
-/// `expect(p).resolves` → `waitForPromise` → `autoTick`, or any other
-/// `waitForPromise` path), the inner tick overwrites the shared
-/// `loop->ready_polls`/`num_ready_polls`/`current_ready_poll` and the outer
-/// dispatch silently skips its remaining events. A dropped one-shot pidfd
-/// event is unrecoverable: the fd is disarmed with no re-arm path, so the
-/// process's `'exit'` arrives only when the next unrelated timer wakes the
-/// loop. Level-triggered makes a dropped slot harmless — the next
-/// `epoll_wait` just returns it again. `rewatch_posix` still re-registers
+/// from epoll). `rewatch_posix` still re-registers
 /// defensively if `wait4` returns 0, which is a harmless `CTL_MOD`.
 ///
 /// macOS/FreeBSD watch the pid via `EVFILT_PROC` + `NOTE_EXIT`, which is
@@ -89,7 +77,7 @@ pub use bun_spawn_sys::{
 #[cfg(unix)]
 const PROCESS_POLL_ONE_SHOT: bool = !cfg!(any(target_os = "linux", target_os = "android"));
 
-pub use crate::{ProcessExit, ProcessExitHandler, ProcessExitKind};
+pub use crate::{ProcessExit, ProcessExitHandler};
 
 /// An exit that is left to report. It does not borrow the process, which the handler may free.
 #[must_use]
@@ -501,14 +489,7 @@ impl Process {
     pub fn kill(&self, signal: u8) -> Maybe<()> {
         #[cfg(unix)]
         {
-            // Detached is a deliberate no-op: spawnSync's `read_all()` runs
-            // before `watch_or_reap()` installs the poller; the first
-            // `recv_non_block_buf` returns EAGAIN (yes hasn't written yet) so the
-            // maxBuffer overflow fires from the event-loop poll
-            // tick *after* the Fd poller is armed. Do not widen this match to
-            // mask spawn-maxbuf.test.ts — the async-path hang there has a
-            // different root cause (poller is already Fd when `on_max_buffer`
-            // fires, so this arm is unreachable on that path).
+            // The pid of a child that is not watched may be another process's by now.
             if !matches!(self.poller.get(), Poller::Detached) {
                 return self.send_signal(signal);
             }
@@ -1119,8 +1100,7 @@ pub mod waiter_thread_posix {
         WaiterThreadPosix::reload_handlers();
         let mut active = Vec::new();
 
-        #[allow(unused_labels)]
-        'outer: loop {
+        loop {
             INSTANCE.js_process.loop_(&mut active);
 
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1137,15 +1117,17 @@ pub mod waiter_thread_posix {
                 // Consume the pending eventfd
                 let mut buf = [0u8; 8];
                 if bun_sys::read(efd, &mut buf).unwrap_or(0) > 0 {
-                    continue 'outer;
+                    continue;
                 }
 
                 let _ = bun_core::poll_once(&mut polls, i32::MAX);
             }
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             {
+                use bun_core::signal::{empty_set, sigwait};
                 let mut signal = libc::SIGCHLD;
-                let _rc = bun_core::signal::sigwait(&bun_core::signal::empty_set(), &mut signal);
+                // SAFETY: the set is empty.
+                let _rc = unsafe { sigwait(&empty_set(), &mut signal) };
             }
         }
     }
@@ -1196,7 +1178,7 @@ mod spawn_process_body {
     use bun_sys::File;
 
     #[cfg(unix)]
-    pub use bun_spawn_sys::spawn_process_posix;
+    use bun_spawn_sys::spawn_process_posix;
 
     /// Without `envp`, the child inherits ours. Panics if neither `argv0` nor `argv[0]` is there.
     pub fn spawn_process(
@@ -1554,6 +1536,8 @@ mod spawn_process_body {
             spawn_posix(options, argv, options.envp)
         }
 
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        use bun_core::ffi::getppid;
         // Forward signals from parent to the child process.
         // FFI decls live in `bun_spawn_sys::ffi` (leaf -sys crate).
         #[cfg(unix)]
@@ -1608,11 +1592,6 @@ mod spawn_process_body {
             script_pgid: libc::pid_t,
         }
 
-        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-        fn getppid() -> libc::pid_t {
-            std::os::unix::process::parent_id().cast_signed()
-        }
-
         #[cfg(unix)]
         impl JobControl {
             #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
@@ -1625,7 +1604,9 @@ mod spawn_process_body {
                 if !bun_sys::isatty(Fd::stdin()) {
                     return;
                 }
-                let fg = tcgetpgrp(Fd::stdin());
+                let Ok(fg) = tcgetpgrp(Fd::stdin()) else {
+                    return;
+                };
                 // Only take the terminal if we *are* the foreground pgroup.
                 // `bun run --no-orphans dev &` from an interactive shell leaves
                 // stdin as the TTY (shells rely on SIGTTIN, not redirection), so
@@ -1661,9 +1642,9 @@ mod spawn_process_body {
                 Self::ttou_blocked(self.prev);
                 // SIGTSTP is not in `Bun__registerSignalsForForwarding`'s set, so
                 // default disposition (stop) applies and we suspend right here.
-                let _ = bun_core::signal::raise(libc::SIGTSTP);
+                bun_core::signal::raise(libc::SIGTSTP);
                 // — resumed by the shell's SIGCONT —
-                if tcgetpgrp(Fd::stdin()) == getpgrp() {
+                if tcgetpgrp(Fd::stdin()).ok() == Some(getpgrp()) {
                     Self::ttou_blocked(self.script_pgid);
                 }
                 let _ = kill(-self.script_pgid, libc::SIGCONT);
@@ -1672,7 +1653,8 @@ mod spawn_process_body {
             /// `tcsetpgrp` from a background pgroup raises SIGTTOU (default: stop);
             /// block it for the call per the standard job-control idiom.
             fn ttou_blocked(pgid: libc::pid_t) {
-                let _blocked = bun_core::signal::block(libc::SIGTTOU);
+                // SAFETY: the terminal sends it, no handler gets here, and the guard is a local.
+                let _blocked = unsafe { bun_core::signal::block(libc::SIGTTOU) };
                 let _ = tcsetpgrp(Fd::stdin(), pgid);
             }
         }
@@ -2259,7 +2241,8 @@ mod spawn_process_body {
             // (gVisor, ancient kernels). Subreaper means orphaned grandchildren
             // also reparent to us and fire SIGCHLD here — drain them with
             // waitpid(-1, WNOHANG) and only stop when *our* child is reaped.
-            let _blocked = bun_core::signal::block(libc::SIGCHLD);
+            // SAFETY: it tells of a child, no handler gets here, and the guard is a local.
+            let _blocked = unsafe { bun_core::signal::block(libc::SIGCHLD) };
             let chld_fd = bun_sys::linux::signalfd(libc::SIGCHLD)
                 .map(File::from_fd)
                 .ok();
@@ -2483,8 +2466,6 @@ mod spawn_process_body {
 } // mod spawn_process_body
 
 pub use spawn_process_body::spawn_process;
-#[cfg(unix)]
-pub use spawn_process_body::spawn_process_posix;
 pub use spawn_process_body::spawn_process_z;
 
 pub use spawn_process_body::sync;

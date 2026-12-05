@@ -113,7 +113,7 @@ impl Lazy {
                         break 'brk sys::File::from_fd(*pl_fd);
                     }
                 } else {
-                    let duped = sys::dup_with_flags(*pl_fd, 0);
+                    let duped = sys::dup(*pl_fd);
 
                     let fd: Fd = match duped {
                         Ok(fd) => fd,
@@ -749,7 +749,8 @@ impl FileReader {
             self.flowing.get()
         );
 
-        if self.flowing.get() == flag {
+        // Before `on_start` the reader has no parent to hand a read to, and nothing to pause.
+        if !self.started.get() || self.flowing.get() == flag {
             return;
         }
 
@@ -768,6 +769,12 @@ impl FileReader {
 }
 
 pub(crate) type Source = readable_stream::NewSource<FileReader>;
+
+/// A reader was attached to the stream: undo the pause that the last consumer left behind.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__FileReader__resume(source: &Source) {
+    source.context.set_flowing(true);
+}
 
 // SAFETY: `FileReader` is always the `context` field of a heap-allocated
 // `Source`. `parent` is the `raw` arm for releasing a ref, which can free it.

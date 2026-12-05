@@ -251,13 +251,9 @@ pub fn keep_own_segments() {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn find_own_segments() -> Box<[core::ops::Range<usize>]> {
-    let Some(own) = bun_sys::elf::find_loaded_module(find_own_segments as *const () as usize)
-    else {
+    let Some((own, headers)) = bun_sys::elf::find_own_module() else {
         return Box::default();
     };
-    // SAFETY: the headers of this executable are mapped as long as it runs.
-    let headers =
-        unsafe { core::slice::from_raw_parts(own.program_headers, own.program_header_count) };
     let segments = headers
         .iter()
         .filter(|it| it.p_type == bun_sys::elf::PT_LOAD);
@@ -283,18 +279,12 @@ fn is_in_own_segment(address: usize) -> bool {
 #[cfg(target_os = "macos")]
 fn is_in_own_segment(address: usize) -> bool {
     use bun_sys::macho::{
-        LC_SEGMENT_64, LoadCommandIterator, mach_header_64, offset_in_code, segment_command_64,
+        LC_SEGMENT_64, LoadCommandIterator, MAIN_EXECUTABLE_HEADER as HEADER,
+        main_executable_load_commands, offset_in_code, segment_command_64,
     };
 
-    unsafe extern "C" {
-        #[link_name = "_mh_execute_header"]
-        safe static HEADER: mach_header_64;
-    }
     let header = &raw const HEADER;
-    // SAFETY: the load commands follow the header in the same mapped segment.
-    let commands = unsafe {
-        core::slice::from_raw_parts(header.add(1).cast::<u8>(), HEADER.sizeofcmds as usize)
-    };
+    let commands = main_executable_load_commands();
     let Some(first) = LoadCommandIterator::new(HEADER.ncmds, commands)
         .filter(|command| command.cmd() == LC_SEGMENT_64)
         .filter_map(|command| command.cast::<segment_command_64>())

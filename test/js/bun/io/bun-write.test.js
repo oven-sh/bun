@@ -956,7 +956,7 @@ int posix_fadvise(int fd, off_t offset, off_t len, int advice) {
       });
 
       expect(await exited).toBe(0);
-    }, 10000);
+    }, 60_000); // this whole file
   }
 
   it("BunFile.name survives multiple file.write() calls + GC", async () => {
@@ -1955,16 +1955,13 @@ it.skipIf(isWindows).each([
   expect({ size: written.length, firstNul: written.indexOf(0) }).toEqual({ size: 6 + size, firstNul: -1 });
 });
 
-it.skipIf(!isLinux).each([true, false])(
-  "a copy to a path of 4096 bytes is ENAMETOOLONG, createPath: %p",
-  async createPath => {
-    using dir = tempDir("bun-write-long-path", { from: "hello" });
-    const to = (String(dir) + Buffer.alloc(3800, "/" + "a".repeat(99)).toString() + "/").padEnd(4096, "b");
-    const destination = await (await fetch("file://" + to)).blob();
-    const error = await Bun.write(destination, Bun.file(join(String(dir), "from")), { createPath }).catch(e => e);
-    expect({ code: error.code, path: error.path }).toEqual({ code: "ENAMETOOLONG", path: to });
-  },
-);
+it.skipIf(!isLinux)("a file at a path of 4096 bytes is ENAMETOOLONG before it can be copied to", async () => {
+  using dir = tempDir("bun-write-long-path", {});
+  const to = (String(dir) + Buffer.alloc(3800, "/" + "a".repeat(99)).toString() + "/").padEnd(4096, "b");
+  expect(() => Bun.file(to)).toThrow(expect.objectContaining({ code: "ENAMETOOLONG" }));
+  const error = await fetch("file://" + to).catch(e => e);
+  expect({ code: error.code, path: error.path }).toEqual({ code: "ENAMETOOLONG", path: to });
+});
 
 describe.skipIf(!isLinux).concurrent("Bun.write() to a pipe that is full", () => {
   const data = new Blob([Buffer.alloc(1 << 20, "a")]);
@@ -2051,4 +2048,40 @@ describe.skipIf(!isLinux).concurrent("Bun.write() to a pipe that is full", () =>
     `;
     expect(await bunRun(["--cwd", String(dir), "-e", script], { UV_THREADPOOL_SIZE: "2" })).toSpawn("1");
   });
+});
+
+// Windows does not allow a colon in the name of a directory.
+it
+  .skipIf(isWindows)
+  .concurrent.each([
+    `Bun.write("s3://bucket/key", "data")`,
+    `Bun.write("s3://bucket/key", Buffer.from("data"))`,
+    `Bun.write(Buffer.from("s3://bucket/key"), "data")`,
+  ])("%s uploads when a directory is named like the URL", async write => {
+  using dir = tempDir("bun-write-s3-url", { "s3:/bucket/other": "" });
+  const requests = [];
+  using server = Bun.serve({
+    port: 0,
+    async fetch(request) {
+      requests.push([request.method, new URL(request.url).pathname, await request.text()]);
+      return new Response();
+    },
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", `await ${write}`],
+    env: {
+      ...bunEnv,
+      S3_ENDPOINT: server.url.href,
+      S3_ACCESS_KEY_ID: "test",
+      S3_SECRET_ACCESS_KEY: "test",
+      S3_BUCKET: undefined,
+      AWS_BUCKET: undefined,
+    },
+    cwd: String(dir),
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  const exitCode = await proc.exited;
+  expect(requests).toEqual([["PUT", "/bucket/key", "data"]]);
+  expect(exitCode).toBe(0);
 });

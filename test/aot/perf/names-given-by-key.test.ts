@@ -68,7 +68,7 @@ const programs = [...new Set(rows.map(([program]) => program))];
 // A debug or ASAN build counts other instructions.
 const isSlowBuild = isDebug || isASAN;
 
-describe.skipIf(isSlowBuild || !!without("a counter of instructions"))("compile/aot/perf/names-given-by-key", () => {
+describe.skipIf(isSlowBuild || !!without("instruction counter"))("compile/aot/perf/names-given-by-key", () => {
   const folder = String(tempDir("aot-names-given-by-key", {}));
   const executableOf = (program: string) => join(folder, program.replace(/\.[a-z]+$/, ""));
   const env = { ...bunEnv, ...withSteadyCollections };

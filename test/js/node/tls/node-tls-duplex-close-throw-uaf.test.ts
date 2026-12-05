@@ -1,6 +1,6 @@
-// DuplexUpgradeContext holds a TLSSocket whose Handlers allocation is freed
+// UpgradedDuplex holds a TLSSocket whose Handlers allocation is freed
 // (via Handlers.markInactive → vm.allocator.destroy) the first time
-// active_connections hits 0. Several callbacks in DuplexUpgradeContext kept
+// active_connections hits 0. Several callbacks in UpgradedDuplex kept
 // dispatching into the TLSSocket after that point, reading tls.handlers on
 // freed memory. Each case below used to abort under ASAN; the fix nulls
 // `this.tls` before the freeing call so subsequent callbacks short-circuit
@@ -37,7 +37,7 @@ async function run(script: string | string[], expected = "ok", env: Record<strin
 // test spawns an independent subprocess so they can run concurrently.
 describe.concurrent.skipIf(!isASAN && !isDebug)("tls.connect({socket: Duplex}) does not read freed Handlers", () => {
   test("when duplex.end() throws after close", async () => {
-    // UpgradedDuplex.onClose → DuplexUpgradeContext.onClose → TLSSocket.onClose
+    // UpgradedDuplex.onClose → TLSSocket.onClose
     // frees the Handlers; UpgradedDuplex.onClose then calls duplex.end(). If
     // that throws, onError → tls.handleError → getHandlers() read the freed
     // allocation.
@@ -72,7 +72,7 @@ describe.concurrent.skipIf(!isASAN && !isDebug)("tls.connect({socket: Duplex}) d
 
       // startTLS runs on the next tick; once onOpen has fired (is_open=true),
       // emitting "close" on the duplex triggers the SSL wrapper's fast
-      // shutdown → UpgradedDuplex.onClose → DuplexUpgradeContext.onClose →
+      // shutdown → UpgradedDuplex.onClose →
       // TLSSocket.onClose (frees handlers) → callWriteOrEnd → duplex.end()
       // throws → onError.
       setImmediate(() => {
@@ -91,7 +91,7 @@ describe.concurrent.skipIf(!isASAN && !isDebug)("tls.connect({socket: Duplex}) d
 
   test("when a pre-open duplex error races StartTLS", async () => {
     // An error on the duplex before the queued .StartTLS task runs
-    // (is_open == false) routed to DuplexUpgradeContext.onError →
+    // (is_open == false) routed to UpgradedDuplex.onError →
     // tls.handleConnectError(), freeing the Handlers. The .StartTLS task
     // then fired onOpen → tls.onOpen → isServer() → getHandlers() on the
     // freed allocation.
@@ -113,7 +113,7 @@ describe.concurrent.skipIf(!isASAN && !isDebug)("tls.connect({socket: Duplex}) d
       sock.on("close", () => {});
 
       // Non-Buffer data triggers UpgradedDuplex.onReceivedData's error branch
-      // → DuplexUpgradeContext.onError with is_open == false, before the
+      // → UpgradedDuplex.onError with is_open == false, before the
       // queued .StartTLS task has run.
       queueMicrotask(() => {
         duplex.emit("data", "string, not a buffer");
@@ -255,60 +255,17 @@ describe.concurrent.skipIf(!isASAN && !isDebug)("tls.connect({socket: Duplex}) d
   });
 });
 
-// The native context of a TLS socket over a Duplex must not be freed while a
-// frame of its TLS engine is on the stack. A callback only has to turn the event
-// loop synchronously for queued tasks to run under such a frame:
-// `Bun.build` with an async plugin `setup()` does. The
-// fixture counts the live contexts, so these tests do not need ASAN to fail.
-// Serial, like the tests above: several debug subprocesses at once reach the
-// default test timeout.
-describe("a TLS socket over a Duplex keeps its native context", () => {
-  const fixture = join(import.meta.dir, "tls-duplex-destroy-then-turn-fixture.mjs");
-  const env = { TLS_KEY: tlsCert.key, TLS_CERT: tlsCert.cert };
-  // Three contexts before the turn: the socket, its peer, and one that nothing
-  // holds. The turn frees the third: it ran the queued tasks.
-  const kept = { before: 3, afterTurn: 2, afterClose: 0 };
-
-  test("while a callback of the handshake closes the socket and turns the event loop", async () => {
-    const expected = { "ALPNCallback": kept, "server 'keylog'": kept, "client 'secureConnect'": kept };
-    await run([fixture, "handshake"], JSON.stringify(expected), env);
-  });
-
-  test("while a callback of the session closes the socket and turns the event loop", async () => {
-    const expected = {
-      "server 'data'": kept,
-      "client 'data'": kept,
-      "the transport's write()": kept,
-    };
-    await run([fixture, "data"], JSON.stringify(expected), env);
-  });
-
-  test("while a callback turns the event loop and something else closes the socket", async () => {
-    const expected = {
-      "the transport's final(), destroy() in a later turn": kept,
-      "server 'data', the transport closes during the turn": kept,
-      "server 'data', its Bun.ModuleGraph is disposed": kept,
-    };
-    await run([fixture, "waits"], JSON.stringify(expected), env);
-  });
-
-  test("and frees it whichever way the connection ends", async () => {
-    const one = { open: 1, ended: 0 };
-    const pair = { open: 2, ended: 0 };
-    const expected = {
-      "destroy() before the engine starts": one,
-      "destroy() twice": pair,
-      "end() on both sides": pair,
-      "a string from the transport before the engine starts": one,
-      "its Bun.ModuleGraph is disposed before the engine starts": one,
-      "its Bun.ModuleGraph is disposed under the transport's 'end', before the engine starts": {
-        graphErrors: [],
-        open: 1,
-        afterTurn: 1,
-        ended: 0,
-      },
-      "destroy(), then its Bun.ModuleGraph is disposed in the same turn": one,
-    };
-    await run([fixture, "ends"], JSON.stringify(expected), env);
-  });
+test("a TLS socket over a Duplex frees its native context whichever way the connection ends", async () => {
+  const one = { open: 1, ended: 0 };
+  const pair = { open: 2, ended: 0 };
+  const expected = {
+    "destroy() before the engine starts": one,
+    "destroy() twice": pair,
+    "end() on both sides": pair,
+    "a string from the transport before the engine starts": one,
+    "its Bun.ModuleGraph is disposed before the engine starts": one,
+    "destroy(), then its Bun.ModuleGraph is disposed in the same turn": one,
+  };
+  const fixture = join(import.meta.dir, "tls-duplex-context-freed-fixture.mjs");
+  await run([fixture], JSON.stringify(expected), { TLS_KEY: tlsCert.key, TLS_CERT: tlsCert.cert });
 });

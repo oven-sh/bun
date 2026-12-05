@@ -54,9 +54,9 @@ pub fn read(path_text: &[u8], log: &mut Log) -> Option<Vec<u8>> {
                 None,
                 Loc::EMPTY,
                 format_args!(
-                    "{} reading \"{}\"",
-                    BStr::new(err.name()),
+                    "Could not read \"{}\": {}",
                     BStr::new(path_text),
+                    bun_core::coreutils_error_map::Described(err.name()),
                 ),
             );
             None

@@ -166,11 +166,6 @@ pub(crate) use super::node_fs_constant as constants;
 pub(crate) use super::node_fs_stat_watcher as StatWatcher;
 pub(crate) use super::node_fs_watcher as Watcher;
 
-/// `Binding` is the JSC-class instance that owns the per-thread `NodeFS`
-/// (`super::node_fs_binding::Binding`). Re-exported so the async `create()`
-/// entry points keep their `&mut Binding` signature.
-pub(crate) use super::node_fs_binding::Binding;
-
 /// `jsc.JSPromise.Strong` — re-exported under its Rust crate name:
 /// `bun_jsc::js_promise::Strong` / the `JSPromiseStrong` alias.
 use bun_jsc::JSPromiseStrong;
@@ -1844,7 +1839,6 @@ mod _async_tasks {
         /// tracker, and a ticket for this VM's loop.
         pub(crate) fn create(
             cx: &bun_jsc::JsThread<'_>,
-            _binding: &Binding,
             cp_args: ThreadIsolated<args::Cp<'static>>,
             vm: &VirtualMachine,
         ) -> JSValue {
@@ -6566,7 +6560,11 @@ impl NodeFS {
         // For certain files, the size might be 0 but the file might still have contents.
         // https://github.com/oven-sh/bun/issues/1220
         let max_size: u64 = args.max_size.map(|v| v as u64).unwrap_or(BLOB_SIZE_MAX);
-        let has_max_size = args.max_size.is_some();
+        // `st_size` says nothing about a pipe, a device or a procfs file. Read those to EOF or to the end of the caller's slice.
+        let size_unknown = !sys::S::ISREG(stat_.st_mode as u32) || stat_.st_size == 0;
+        let has_max_size = max_size != BLOB_SIZE_MAX && !size_unknown;
+        let limit_size_for_javascript =
+            args.limit_size_for_javascript || (args.max_size.is_some() && size_unknown);
 
         let size: u64 = (stat_.st_size as i64)
             .min(max_size as i64) // Only used in DOMFormData
@@ -6623,7 +6621,7 @@ impl NodeFS {
             let amt = append_with(&mut buf, max, |spare| read_descriptor(file.fd(), spare))?;
             let total = buf.len();
 
-            if args.limit_size_for_javascript {
+            if limit_size_for_javascript {
                 if let Some(err) = Self::should_throw_out_of_memory_early_for_javascript(
                     args.encoding,
                     total,

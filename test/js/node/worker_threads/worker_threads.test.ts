@@ -373,6 +373,51 @@ describe("execArgv option", async () => {
   // TODO(@190n) get our handling of non-string array elements in line with Node's
 });
 
+test("node:net autoSelectFamily defaults are per thread", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      const net = require("node:net");
+      const { once } = require("node:events");
+      const { Worker } = require("node:worker_threads");
+      const read = "[net.getDefaultAutoSelectFamily(), net.getDefaultAutoSelectFamilyAttemptTimeout()]";
+      const set = "net.setDefaultAutoSelectFamily(false); net.setDefaultAutoSelectFamilyAttemptTimeout(1234);";
+      async function inWorker(code, options) {
+        const worker = new Worker(
+          'const net = require("node:net");' + code + 'require("node:worker_threads").parentPort.postMessage(' + read + ")",
+          { eval: true, ...options },
+        );
+        return (await once(worker, "message"))[0];
+      }
+      (async () => {
+        const workerThatSets = await inWorker(set);
+        const mainAfterWorkerSet = eval(read);
+        const workerWithFlag = await inWorker("", { execArgv: ["--no-network-family-autoselection"] });
+        const mainAfterWorkerFlag = eval(read);
+        eval(set);
+        const workerAfterMainSet = await inWorker("");
+        console.log(JSON.stringify({ workerThatSets, mainAfterWorkerSet, workerWithFlag, mainAfterWorkerFlag, workerAfterMainSet }));
+      })();
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toEqual({
+    workerThatSets: [false, 1234],
+    mainAfterWorkerSet: [true, 500],
+    workerWithFlag: [false, 500],
+    mainAfterWorkerFlag: [true, 500],
+    workerAfterMainSet: [true, 500],
+  });
+  expect(exitCode).toBe(0);
+});
+
 test("eval does not leak source code", async () => {
   const proc = Bun.spawn({
     cmd: [bunExe(), "eval-source-leak-fixture.js"],
@@ -2566,13 +2611,14 @@ describe("'online' precedes the worker's first message", () => {
 // Each of these terminates a worker (or exits the process) while some off-thread
 // or cross-thread work of that worker is still pending. They exercise the
 // refusal / wait paths of VM teardown; a broken build crashes or trips ASAN
-// rather than failing an assertion.
+// rather than failing an assertion. A listener on `parentPort` keeps a worker
+// that is done early from ending by itself.
 describe("terminate with work in flight", () => {
   test("a transpile queued on the thread pool that starts after terminate()", async () => {
     using dir = tempDir("worker-terminate-transpile", {
       // large enough that the pool job is still queued/running at terminate
       "big.ts": Array.from({ length: 4000 }, (_, i) => `export const v${i}: number = ${i};`).join("\n"),
-      "w.js": `require("worker_threads").parentPort.postMessage("go"); import("./big.ts").then(() => {});`,
+      "w.js": `require("worker_threads").parentPort.on("message", () => {}).postMessage("go"); import("./big.ts").then(() => {});`,
     });
     for (let i = 0; i < 8; i++) {
       const w = new Worker(join(String(dir), "w.js"));
@@ -2586,7 +2632,7 @@ describe("terminate with work in flight", () => {
       const w = new Worker(
         `const { parentPort } = require("worker_threads");
          crypto.subtle.digest("SHA-256", new Uint8Array(64 << 20)).then(() => {});
-         parentPort.postMessage("go");`,
+         parentPort.on("message", () => {}).postMessage("go");`,
         { eval: true },
       );
       await new Promise(r => w.once("message", r));
@@ -2602,7 +2648,7 @@ describe("terminate with work in flight", () => {
          const buf = Buffer.alloc(32 << 20, "a");
          zlib.deflate(buf, () => {});
          zlib.brotliCompress(buf.subarray(0, 4 << 20), () => {});
-         parentPort.postMessage("go");`,
+         parentPort.on("message", () => {}).postMessage("go");`,
         { eval: true },
       );
       await new Promise(r => w.once("message", r));

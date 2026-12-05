@@ -350,20 +350,16 @@ pub(crate) fn log_account_of_process(who: core::fmt::Arguments<'_>) {
     #[cfg(unix)]
     if env_var::BUN_JSC_logAOTPhaseTimes.get() == Some(true) {
         let usage_of = |who: libc::c_int| {
-            let mut usage = core::mem::MaybeUninit::<libc::rusage>::zeroed();
-            // SAFETY: all zeroes is a valid `rusage`, and the kernel writes one.
-            unsafe {
-                libc::getrusage(who, usage.as_mut_ptr());
-                usage.assume_init()
-            }
+            let mut usage: libc::rusage = bun_core::ffi::zeroed();
+            bun_sys::c::getrusage(who, &mut usage);
+            usage
         };
         let (own, children) = (usage_of(libc::RUSAGE_SELF), usage_of(libc::RUSAGE_CHILDREN));
         let mut main_thread = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        // SAFETY: the kernel writes the time into it.
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut main_thread) };
+        bun_core::ffi::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut main_thread);
         let ms = |time: libc::timeval| time.tv_sec as i64 * 1000 + time.tv_usec as i64 / 1000;
         bun_core::print_errorln!(
             "AOT account | {} | wall {} ms | user {} ms | system {} ms | main thread {} ms | waited for: user {} ms | system {} ms | minor faults {} | major faults {} | switches of its own will {} | against it {} | peak {} MB",
@@ -435,10 +431,7 @@ impl WatcherContext for RestartOnChange {
     }
 
     fn on_error(&mut self, error: bun_sys::Error) {
-        Output::err_generic(
-            "--watch could not watch the files of the program: {}",
-            (&error,),
-        );
+        Output::err_generic("--watch could not watch the program's files: {}", (&error,));
         Global::exit(1)
     }
 }
@@ -1616,7 +1609,7 @@ fn add_to_environment(map: &bun_dotenv::Map) {
 pub(crate) fn print_build_id_and_exit() -> ! {
     let Some(id) = bun_crash_handler::build_id::build_id() else {
         Output::err_generic(
-            "--aot-build-id: this executable holds no compiled program",
+            "--aot-build-id: this executable contains no compiled program",
             (),
         );
         Global::exit(1)
@@ -1648,21 +1641,21 @@ fn exit_with_decoded_report(report: &[u8]) -> ! {
             Global::exit(0)
         }
         DecodedReport::NoCompiledFrames => Output::err_generic(
-            "--aot-decode-crash-report: that report has no frames from this executable's compiled code",
+            "--aot-decode-crash-report: the report has no stack frames from this executable's compiled code",
             (),
         ),
         DecodedReport::OtherBuild {
             of_report: Some(of_report),
             of_executable,
         } => Output::err_generic(
-            "--aot-decode-crash-report: that report is from the build whose ID starts with {}. The ID of this executable starts with {}. Only the build that crashed can read its report",
+            "--aot-decode-crash-report: the report is from the build whose ID starts with {}, but this executable's build ID starts with {}. Only the build that crashed can decode its report",
             (BStr::new(&of_report), BStr::new(&of_executable)),
         ),
         DecodedReport::OtherBuild {
             of_report: None,
             of_executable,
         } => Output::err_generic(
-            "--aot-decode-crash-report: that report names no build, so it is not from this executable, whose build ID starts with {}",
+            "--aot-decode-crash-report: the report has no build ID, so it isn't from this executable, whose build ID starts with {}",
             (BStr::new(&of_executable),),
         ),
     }

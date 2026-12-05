@@ -103,7 +103,7 @@ pub struct Subprocess<'a> {
     /// Follows the `signal` option until `clear_abort_signal`; armed only in a
     /// `Bun.ModuleGraph` context, which kills it when disposed (children
     /// of the realm's own script are the process auto-killer's).
-    pub(crate) abort_handle: bun_jsc::AbortHandle,
+    pub(crate) abort_handle: bun_jsc::AbortHandleOf<Subprocess<'static>>,
     /// The context of the script that spawned the child: its exit is reported there.
     pub(crate) context: bun_jsc::ContextId,
 
@@ -388,9 +388,8 @@ impl Subprocess<'_> {
         }
         self.observable_getters
             .set(self.observable_getters.get() | ObservableGetter::Stderr);
-        let exited = self.has_exited();
         // The stream is the script's that reads the property.
-        self.stderr.with_mut(|s| s.to_js(&cx.js_thread(), exited))
+        self.stderr.with_mut(|s| s.to_js(&cx.js_thread()))
     }
 
     pub(crate) fn get_stdin(self: &RefPtr<Self>, cx: &mut JsScope<'_>) -> JSValue {
@@ -415,9 +414,8 @@ impl Subprocess<'_> {
         // NOTE: ownership of internal buffers is transferred to the JSValue, which
         // gets cached on JSSubprocess (created via bindgen). This makes it
         // re-accessable to JS code but not via `self.stdout`, which is now `.closed`.
-        let exited = self.has_exited();
         // The stream is the script's that reads the property.
-        self.stdout.with_mut(|s| s.to_js(&cx.js_thread(), exited))
+        self.stdout.with_mut(|s| s.to_js(&cx.js_thread()))
     }
 
     pub(crate) fn async_dispose(
@@ -735,6 +733,11 @@ impl Subprocess<'_> {
         let mut did_update_has_pending_activity = false;
 
         let event_loop = jsc_vm.event_loop();
+
+        // A channel that ended before this exit was seen reports its end first, in no context, as its task does.
+        if !is_sync && let Some(ipc_data) = self.ipc() {
+            ipc_data.run_pending();
+        }
 
         // The exit is reported to the script that spawned the child.
         let _context = jsc_vm.enter_context(self.context);

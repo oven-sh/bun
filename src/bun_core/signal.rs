@@ -1,28 +1,53 @@
-//! POSIX signals.
-
 use core::ffi::{c_int, c_uint, c_void};
 use core::marker::PhantomData;
 use core::ptr;
 
+use libc::{sighandler_t, sigset_t};
+
+/// `SIG_DFL`.
+#[repr(transparent)]
+pub struct DefaultAction(libc::sigaction);
+
+impl Default for DefaultAction {
+    fn default() -> Self {
+        const { assert!(libc::SIG_DFL == 0) };
+        Self(crate::ffi::zeroed())
+    }
+}
+
+/// What `sigaction` reads. It hides `sa_restorer`, a function pointer that safe code could call.
+#[repr(transparent)]
+pub struct CurrentAction(libc::sigaction);
+
+impl Default for CurrentAction {
+    fn default() -> Self {
+        Self(crate::ffi::zeroed())
+    }
+}
+
+impl CurrentAction {
+    pub fn handler(&self) -> sighandler_t {
+        self.0.sa_sigaction
+    }
+
+    pub fn flags(&self) -> c_int {
+        self.0.sa_flags
+    }
+}
+
 unsafe extern "C" {
-    /// Sends `signal` to this thread.
-    pub safe fn raise(signal: c_int) -> c_int;
+    safe fn sigemptyset(set: &mut sigset_t) -> c_int;
+    safe fn sigaddset(set: &mut sigset_t, sig: c_int) -> c_int;
+    pub safe fn sigaction(
+        sig: c_int,
+        new: Option<&DefaultAction>,
+        old: Option<&mut CurrentAction>,
+    ) -> c_int;
     /// `SIGALRM` arrives in that many seconds. 0 cancels it.
     pub safe fn alarm(seconds: c_uint) -> c_uint;
+    /// SAFETY: every signal of `set` is blocked.
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    pub safe fn sigwait(set: &libc::sigset_t, signal: &mut c_int) -> c_int;
-    safe fn sigemptyset(set: &mut libc::sigset_t) -> c_int;
-    safe fn sigaddset(set: &mut libc::sigset_t, signal: c_int) -> c_int;
-    safe fn sigprocmask(
-        how: c_int,
-        set: &libc::sigset_t,
-        previous: Option<&mut libc::sigset_t>,
-    ) -> c_int;
-    safe fn pthread_sigmask(
-        how: c_int,
-        set: &libc::sigset_t,
-        previous: Option<&mut libc::sigset_t>,
-    ) -> c_int;
+    pub fn sigwait(set: &sigset_t, sig: &mut c_int) -> c_int;
 }
 
 /// BunSignalActions.cpp tells Bun from a library by the return address, which a tail call from a handler would lose.
@@ -30,37 +55,55 @@ fn rule_out_tail_call<T>(result: T) {
     core::hint::black_box(result);
 }
 
-pub fn empty_set() -> libc::sigset_t {
+pub fn empty_set() -> sigset_t {
     let mut set = crate::ffi::zeroed();
     sigemptyset(&mut set);
     set
 }
 
-pub fn set_of(signal: c_int) -> libc::sigset_t {
+pub fn set_of(sig: c_int) -> sigset_t {
     let mut set = empty_set();
-    sigaddset(&mut set, signal);
+    sigaddset(&mut set, sig);
     set
 }
 
-/// For this thread.
-pub fn unblock(signal: c_int) {
-    pthread_sigmask(libc::SIG_UNBLOCK, &set_of(signal), None);
+/// Skips the signals that libc keeps for itself, as glibc does since 2.34. Async-signal-safe.
+pub fn raise(sig: c_int) {
+    #[cfg(any(target_env = "gnu", target_os = "android"))]
+    if (32..libc::SIGRTMIN()).contains(&sig) {
+        return;
+    }
+    // SAFETY: any process can send the others, so whoever installed a handler expects them at any time.
+    unsafe { libc::raise(sig) };
 }
 
-/// Until the result is dropped.
-pub fn block(signal: c_int) -> Blocked {
-    let mut previous = empty_set();
-    sigprocmask(libc::SIG_BLOCK, &set_of(signal), Some(&mut previous));
+/// For the calling thread. Async-signal-safe.
+pub fn unblock(sig: c_int) {
+    let set = set_of(sig);
+    // SAFETY: it reads `set`, and takes null for the old mask.
+    unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, core::ptr::null_mut()) };
+}
+
+/// `sigprocmask`, until the result is dropped. POSIX leaves open what it does to other threads.
+///
+/// SAFETY: no instruction raises `sig`. The caller is no signal handler and drops the result before it returns.
+pub unsafe fn block(sig: c_int) -> Blocked {
+    let (set, mut previous) = (set_of(sig), empty_set());
+    // SAFETY: it reads `set` and writes `previous`. The caller answers for `sig`.
+    unsafe { libc::sigprocmask(libc::SIG_BLOCK, &raw const set, &raw mut previous) };
     Blocked(previous, PhantomData)
 }
 
 /// The mask that this thread had, so it is not `Send`.
 #[must_use]
-pub struct Blocked(libc::sigset_t, PhantomData<*const ()>);
+pub struct Blocked(sigset_t, PhantomData<*const ()>);
 
 impl Drop for Blocked {
     fn drop(&mut self) {
-        rule_out_tail_call(sigprocmask(libc::SIG_SETMASK, &self.0, None));
+        // SAFETY: it reads one `sigset_t`, the mask that the caller of `block` ran with and still may.
+        rule_out_tail_call(unsafe {
+            libc::sigprocmask(libc::SIG_SETMASK, &raw const self.0, ptr::null_mut())
+        });
     }
 }
 
@@ -69,12 +112,11 @@ pub type Handler = extern "C" fn(c_int);
 pub type HandlerWithInfo = unsafe extern "C" fn(c_int, &libc::siginfo_t, *mut c_void);
 
 /// A `struct sigaction` whose handler has the signature that its flags say.
-#[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Action(libc::sigaction);
 
 impl Action {
-    fn new(handler: libc::sighandler_t, flags: c_int) -> Action {
+    fn new(handler: sighandler_t, flags: c_int) -> Action {
         let mut action: libc::sigaction = crate::ffi::zeroed();
         action.sa_sigaction = handler;
         action.sa_flags = flags;
@@ -83,76 +125,47 @@ impl Action {
     }
 
     pub fn call(handler: Handler, flags: c_int) -> Action {
-        Action::new(handler as libc::sighandler_t, flags & !libc::SA_SIGINFO)
+        Action::new(handler as sighandler_t, flags & !libc::SA_SIGINFO)
     }
 
     pub fn call_with_info(handler: HandlerWithInfo, flags: c_int) -> Action {
-        Action::new(handler as libc::sighandler_t, flags | libc::SA_SIGINFO)
+        Action::new(handler as sighandler_t, flags | libc::SA_SIGINFO)
     }
 
-    /// `signal` waits while the handler runs.
-    pub fn blocking(mut self, signal: c_int) -> Action {
-        sigaddset(&mut self.0.sa_mask, signal);
+    /// `sig` waits while the handler runs.
+    pub fn blocking(mut self, sig: c_int) -> Action {
+        sigaddset(&mut self.0.sa_mask, sig);
         self
     }
 
-    /// The action that `signal` has. `None` if libc refuses the number.
-    pub fn of(signal: c_int) -> Option<Action> {
-        // SAFETY: it installs nothing.
-        unsafe { exchange(signal, None) }
+    /// SAFETY: what this action does when `sig` arrives is sound at any point of any thread.
+    pub unsafe fn install(&self, sig: c_int) {
+        // SAFETY: it reads one `sigaction`. The caller answers for what it says.
+        rule_out_tail_call(unsafe { libc::sigaction(sig, &raw const self.0, ptr::null_mut()) });
     }
 
-    /// An address, `SIG_DFL` or `SIG_IGN`.
-    pub fn handler(&self) -> libc::sighandler_t {
-        self.0.sa_sigaction
-    }
-
-    pub fn flags(&self) -> c_int {
-        self.0.sa_flags
-    }
-
-    /// SAFETY: it is sound for the handler to interrupt any code on any thread when `signal` arrives.
-    pub unsafe fn install(&self, signal: c_int) {
-        // SAFETY: it reads one `sigaction`. The caller answers for the handler.
-        rule_out_tail_call(unsafe { libc::sigaction(signal, &raw const self.0, ptr::null_mut()) });
-    }
-
-    /// Returns the action that `signal` had.
+    /// Returns the action that `sig` had. `None` if libc refuses the number.
     ///
     /// SAFETY: as [`Self::install`].
-    pub unsafe fn replace(&self, signal: c_int) -> Option<Action> {
-        // SAFETY: the caller's contract.
-        unsafe { exchange(signal, Some(self)) }
+    pub unsafe fn replace(&self, sig: c_int) -> Option<Action> {
+        let mut previous: libc::sigaction = crate::ffi::zeroed();
+        // SAFETY: it reads one `sigaction` and writes `previous`. The caller answers for what it says.
+        let rc = unsafe { libc::sigaction(sig, &raw const self.0, &raw mut previous) };
+        (rc == 0).then_some(Action(previous))
     }
-}
-
-/// SAFETY: as [`Action::install`].
-unsafe fn exchange(signal: c_int, action: Option<&Action>) -> Option<Action> {
-    let mut previous: libc::sigaction = crate::ffi::zeroed();
-    let action = action.map_or(ptr::null(), |action| &raw const action.0);
-    // SAFETY: each pointer is null or valid for the call. The caller answers for the handler.
-    let rc = unsafe { libc::sigaction(signal, action, &raw mut previous) };
-    (rc == 0).then_some(Action(previous))
-}
-
-/// `sigaction` with `SIG_DFL`.
-pub fn reset(signal: c_int, flags: c_int) {
-    // SAFETY: it has no handler.
-    unsafe { Action::new(libc::SIG_DFL, flags).install(signal) };
 }
 
 /// `signal` with `SIG_DFL`.
-pub fn signal_default(signal: c_int) {
+pub fn signal_default(sig: c_int) {
     // SAFETY: it has no handler.
-    rule_out_tail_call(unsafe { libc::signal(signal, libc::SIG_DFL) });
+    rule_out_tail_call(unsafe { libc::signal(sig, libc::SIG_DFL) });
 }
 
 /// From then on a write to a closed pipe or past the limit of the file size returns `EPIPE` or `EFBIG`.
 pub fn ignore_for_failed_writes() {
-    for signal in [libc::SIGPIPE, libc::SIGXFSZ] {
-        // BunSignalActions.cpp looks `signal` up at its first call, which must not be that of a handler.
-        // SAFETY: no handler, and not the signal of an instruction that must not be stepped over.
-        unsafe { libc::signal(signal, libc::SIG_IGN) };
+    for sig in [libc::SIGPIPE, libc::SIGXFSZ] {
+        // SAFETY: no handler, and no instruction raises either.
+        unsafe { libc::signal(sig, libc::SIG_IGN) };
     }
 }
 

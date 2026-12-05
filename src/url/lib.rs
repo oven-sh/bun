@@ -22,20 +22,18 @@ use bun_core::io::Write as _;
 
 // ── route_param (moved from bun_router) ───────────────────────────────────
 pub mod route_param {
-    // name/value borrow from the route template + the live request
-    // path; lifetime-generic so `bun_router` (the only producer) can fill them
-    // from non-'static buffers. Downstream that only stores literals can use
-    // `Param<'static>`.
+    use super::api::StringPointer;
+
+    /// Ranges into the route name after its `/` and the pathname after its leading slashes.
     #[derive(Clone, Copy)]
-    pub struct Param<'a> {
-        pub name: &'a [u8],
-        pub value: &'a [u8],
+    pub struct Param {
+        pub name: StringPointer,
+        pub value: StringPointer,
     }
     // SoA (`MultiArrayList`) layout would be a perf optimization only; a plain
     // Vec is semantically identical.
-    pub type List<'a> = Vec<Param<'a>>;
+    pub type List = Vec<Param>;
 }
-use route_param::List as ParamsList;
 
 // ── whatwg (WTF::URL FFI shim, MOVE_DOWN from bun_jsc) ────────────────────
 // The JS-value entry points (`hrefFromJS`, `fromJS`)
@@ -1518,7 +1516,7 @@ impl<'a> CombinedScanner<'a> {
         query_string: &'a [u8],
         pathname: &'a [u8],
         routename: &'a [u8],
-        url_params: &'a ParamsList<'a>,
+        url_params: &'a [route_param::Param],
     ) -> CombinedScanner<'a> {
         CombinedScanner {
             query: Scanner::init(query_string),
@@ -1532,29 +1530,8 @@ impl<'a> CombinedScanner<'a> {
     }
 }
 
-fn string_pointer_from_strings(parent: &[u8], in_: &[u8]) -> api::StringPointer {
-    if in_.is_empty() || parent.is_empty() {
-        return api::StringPointer::default();
-    }
-
-    if let Some([offset, length]) = bun_core::range_of_slice_in_buffer(in_, parent) {
-        return api::StringPointer { offset, length };
-    } else {
-        if let Some(i) = strings::index_of(parent, in_) {
-            debug_assert!(strings::eql_long(&parent[i..][..in_.len()], in_));
-
-            return api::StringPointer {
-                offset: u32::try_from(i).unwrap(),
-                length: u32::try_from(in_.len()).unwrap(),
-            };
-        }
-    }
-
-    api::StringPointer::default()
-}
-
 pub struct PathnameScanner<'a> {
-    pub(crate) params: &'a ParamsList<'a>,
+    pub(crate) params: &'a [route_param::Param],
     pub(crate) pathname: &'a [u8],
     pub(crate) routename: &'a [u8],
     pub(crate) i: usize,
@@ -1573,7 +1550,7 @@ impl<'a> PathnameScanner<'a> {
     pub(crate) fn init(
         pathname: &'a [u8],
         routename: &'a [u8],
-        params: &'a ParamsList<'a>,
+        params: &'a [route_param::Param],
     ) -> PathnameScanner<'a> {
         PathnameScanner {
             pathname,
@@ -1588,15 +1565,13 @@ impl<'a> PathnameScanner<'a> {
             return None;
         }
 
-        let param = self.params[self.i];
+        let route_param::Param { name, value } = self.params[self.i];
         self.i += 1;
 
         Some(ScannerResult {
-            // TODO: fix this technical debt
-            name: string_pointer_from_strings(self.routename, param.name),
+            name,
             name_needs_decoding: false,
-            // TODO: fix this technical debt
-            value: string_pointer_from_strings(self.pathname, param.value),
+            value,
             value_needs_decoding: false,
         })
     }

@@ -9,8 +9,8 @@ use bun_sql::mysql::session::{
 };
 use bun_sql::shared::SSLMode;
 
-#[unsafe(no_mangle)]
-extern "Rust" fn __bun_crash_handler_out_of_memory() -> ! {
+#[bun_core::define_linked(bun_alloc)]
+fn __bun_crash_handler_out_of_memory() -> ! {
     panic!("out of memory");
 }
 

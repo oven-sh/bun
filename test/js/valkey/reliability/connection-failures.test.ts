@@ -2358,13 +2358,14 @@ describe("Valkey: Recovering After fail()", () => {
         socket.on("data", chunk => {
           const text = chunk.toString("latin1");
           if (text.includes("HELLO")) {
+            // pause() reads on until its buffer is full, which makes room for a client that was stuck already.
+            if (connection === 1) socket._handle.readStop();
             socket.write("+OK\\r\\n");
             if (connection === 1) {
-              socket.pause();
               const poll = setInterval(() => {
                 if (!existsSync(resumeFile)) return;
                 clearInterval(poll);
-                socket.resume();
+                socket._handle.readStart();
                 const [handed, peerClosed] = readFileSync(resumeFile, "utf8").split(" ").map(Number);
                 const expected = handed - ${STUCK_VALUE_BYTES};
                 let last = -1;

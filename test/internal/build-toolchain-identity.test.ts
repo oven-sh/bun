@@ -1,3 +1,4 @@
+// Runs alone: macOS checks new executables one at a time, and these scripts waited over 30 seconds behind those of other files.
 /**
  * The build directory's tool identity files (scripts/build/tools.ts).
  *

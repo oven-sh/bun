@@ -2461,7 +2461,7 @@ it.each([
     while (sweeps < 8 && !heard.length) {
       const before = read;
       peer.write("still here");
-      for (let turn = 0; turn < 1000 && read === before; turn++) await new Promise(resolve => setImmediate(resolve));
+      while (read === before && !heard.length) await new Promise(resolve => setImmediate(resolve));
       sweeps++;
       sweepSocketTimers(1);
     }

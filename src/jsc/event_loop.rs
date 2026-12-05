@@ -4,7 +4,7 @@
 //! plumbing are real. The two hot dispatch loops (`tickQueueWithCount`'s
 //! per-`Task` switch and `ImmediateObject::run`) name
 //! `bun_runtime` types and are hoisted to that tier via link-time
-//! `extern "Rust"` (`__bun_tick_queue_with_count` / `__bun_run_immediate_task`);
+//! `declare_linked!` (`__bun_tick_queue_with_count` / `__bun_run_immediate_task`);
 //! `auto_tick`/`auto_tick_active` likewise
 //! dispatch through `virtual_machine::RuntimeHooks` (need `Timer::All` for the
 //! poll deadline). See PORTING.md §Dispatch.
@@ -244,25 +244,25 @@ pub enum TopLevelWaitError {
 // ──────────────────────────────────────────────────────────────────────────
 // The hook receives the specific `EventLoop` to drain (which may be the
 // isolated `SpawnSyncEventLoop`, not `vm.event_loop()`) plus the VM.
-unsafe extern "Rust" {
+bun_core::declare_linked! {
     /// `bun_runtime::dispatch::tick_queue_with_count` — the real per-task
     /// match loop. Link-time resolved.
-    safe fn __bun_tick_queue_with_count(
+    fn __bun_tick_queue_with_count(
         el: &EventLoop,
         vm: &VirtualMachine,
         counter: &mut u32,
     ) -> Result<(), Stopped>;
     /// `ImmediateObject::run`: returns whether the caller still has to run the microtask checkpoint.
-    safe fn __bun_run_immediate_task(task: QueuedImmediate, vm: &VirtualMachine) -> bool;
+    fn __bun_run_immediate_task(task: QueuedImmediate, vm: &VirtualMachine) -> bool;
     /// `ImmediateObject::release_unrun`, while `RuntimeState` is still installed.
-    safe fn __bun_cancel_pending_immediate(task: QueuedImmediate);
+    fn __bun_cancel_pending_immediate(task: QueuedImmediate);
     /// `WTFTimer::run` — `timer` is an erased `*mut bun_runtime::timer::WTFTimer`.
     /// Defined in `bun_runtime::dispatch`. Link-time resolved.
-    fn __bun_run_wtf_timer(timer: *mut (), vm: &VirtualMachine);
+    unsafe fn __bun_run_wtf_timer(timer: *mut (), vm: &VirtualMachine);
     /// Free a queued task that will never run, through its type's
     /// `release_unrun` (one arm per tag in `bun_runtime::dispatch`).
     /// JS thread, JSC heap alive. Link-time resolved.
-    fn __bun_release_task_unrun(task: bun_event_loop::Task);
+    unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task);
 }
 
 /// An owned ref on a type-erased `bun_runtime::timer::ImmediateObject`. Like `Task`, it has no `Drop`.
@@ -1126,12 +1126,7 @@ impl EventLoop {
     pub fn event_loop_ctx(&self) -> Async::EventLoopCtx {
         if self.isolated_poster.get().is_some() {
             // SAFETY: the VM owns the spawnSync loop, which outlives what the call makes on it.
-            return unsafe {
-                Async::EventLoopCtx::new(
-                    Async::EventLoopCtxKind::SpawnSync,
-                    core::ptr::from_ref(self).cast_mut(),
-                )
-            };
+            return unsafe { Async::EventLoopCtx::of(core::ptr::from_ref(self).cast_mut()) };
         }
         self.vm_ref().loop_ctx()
     }
@@ -1355,44 +1350,41 @@ pub fn event_loop_exit(global: &JSGlobalObject) {
 // Rather than a runtime-registered vtable, the low tier declares
 // these as `extern "Rust"` and the bodies live here, resolved at link time —
 // hardcoded, single consumer. Each slot casts the erased `*mut ()` owner back
-// to `*mut EventLoop` and forwards to the real method.
+// to `&EventLoop` and forwards to the real method.
 // ──────────────────────────────────────────────────────────────────────────
 
-// `this: *mut EventLoop` — owner was erased from a live `*mut EventLoop` in
-// `__bun_js_event_loop_current` / `EventLoopHandle::js`. All calls run on the
-// JS thread.
 bun_event_loop::link_impl_JsEventLoop! {
     Jsc for EventLoop => |this| {
-        iteration_number() => (*this).usockets_loop().iteration_number()
-            + (*this).task_drains.load(Ordering::Relaxed),
-        uws_loop() => (*this).usockets_loop(),
-        event_loop_ctx() => (*this).event_loop_ctx(),
-        tick() => (*this).tick(),
-        auto_tick() => (*this).auto_tick(),
-        global_object() => (*this).global.get().map_or(core::ptr::null_mut(), |p| p.as_ptr().cast()),
-        bun_vm() => (*this).virtual_machine.as_ptr().cast(),
-        enter() => (*this).enter(),
-        exit() => (*this).exit(),
-        enqueue_task(task) => (*this).enqueue_task(task),
-        enqueue_task_after_yield(task) => (*this).enqueue_task_after_yield(task),
-        js_poster() => (*this).js_poster(),
-        env() => (*this).vm_ref().transpiler.get().env,
+        iteration_number() => this.usockets_loop().iteration_number()
+            + this.task_drains.load(Ordering::Relaxed),
+        uws_loop() => this.usockets_loop(),
+        event_loop_ctx() => this.event_loop_ctx(),
+        tick() => this.tick(),
+        auto_tick() => this.auto_tick(),
+        global_object() => this.global.get().map_or(core::ptr::null_mut(), |p| p.as_ptr().cast()),
+        bun_vm() => this.virtual_machine.as_ptr().cast(),
+        enter() => this.enter(),
+        exit() => this.exit(),
+        enqueue_task(task) => this.enqueue_task(task),
+        enqueue_task_after_yield(task) => this.enqueue_task_after_yield(task),
+        js_poster() => this.js_poster(),
+        env() => this.vm_ref().transpiler.get().env,
     }
 }
 
 // A spawnSync loop differs from its VM's in the loop alone.
 bun_io::link_impl_EventLoopCtx! {
     SpawnSync for EventLoop => |this| {
-        loop_() => (*this).usockets_loop(),
-        file_polls_ptr() => (*this).vm_ref().loop_ctx().file_polls_ptr(),
+        loop_() => this.usockets_loop(),
+        file_polls() => this.vm_ref().rare_data().file_polls(),
         // The VM takes what it counts off its own loop, and nothing a spawnSync call makes asks for this.
         increment_pending_unref_counter() => unreachable!(),
-        free_file_polls_after_tick() => (*this).vm_ref().loop_ctx().free_file_polls_after_tick(),
-        pipe_read_scratch() => (*this).vm_ref().loop_ctx().pipe_read_scratch(),
+        free_file_polls_after_tick() => this.vm_ref().loop_ctx().free_file_polls_after_tick(),
+        pipe_read_scratch() => &this.vm_ref().rare_data().pipe_read_scratch,
     }
 }
 
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_event_loop)]
 pub(crate) fn __bun_js_event_loop_current() -> *mut () {
     VirtualMachine::get().event_loop_ptr()
 }

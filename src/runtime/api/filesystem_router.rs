@@ -266,9 +266,9 @@ impl FileSystemRouter {
             return Ok(None);
         }
 
-        // `url_path`, `route` and `params_list` borrow `path`, or the decoded buffer that takes its place below.
-        let mut url_path = match URLPath::parse(path.slice()) {
-            Ok(v) => v,
+        match URLPath::decode(path.slice()) {
+            Ok(Some(decoded)) => path = Utf8Bytes::Owned(decoded),
+            Ok(None) => {}
             Err(err) => {
                 return Err(heap.error(format_args!(
                     "{} parsing path: {}",
@@ -277,6 +277,7 @@ impl FileSystemRouter {
                 )));
             }
         };
+        let url_path = URLPath::parse(path.slice());
         let mut params_list = route_param::List::default();
         let Some(route) = self
             .router
@@ -286,17 +287,6 @@ impl FileSystemRouter {
         else {
             return Ok(None);
         };
-
-        // If `URLPath::parse` had to percent-decode, `route.pathname`/`query_string` and
-        // the param values borrow the decode buffer — not `path` — and that buffer would
-        // be freed when `url_path` drops at the end of this call. Take ownership of it and
-        // make it the backing allocation instead. (`Box<[u8]>` -> `Vec<u8>` ->
-        // `Utf8Bytes::Owned` reuses the same heap allocation, so the borrowed slices
-        // stay valid; nothing in `route` points into the original encoded `path` once a
-        // decode happened.)
-        if let Some(decoded) = url_path.take_decoded_storage() {
-            path = Utf8Bytes::Owned(decoded.into_vec());
-        }
 
         debug_assert!(core::ptr::eq(route.pathname, path.slice()));
         let matched = MatchedRoute {
@@ -354,8 +344,8 @@ pub(crate) struct MatchedRoute {
     pathname: Utf8Bytes<'static>,
     /// Where the query string starts in `pathname`.
     query_start: usize,
-    /// Its values borrow `pathname`.
-    params_list: route_param::List<'static>,
+    /// Ranges into `name[1..]` and `pathname` after its leading slashes.
+    params_list: route_param::List,
     /// Made by the first of `params` and `query` to need it.
     param_map: JsCell<Option<QueryStringMap<'static>>>,
     origin: Option<WTFString>,
@@ -364,8 +354,9 @@ pub(crate) struct MatchedRoute {
 }
 
 impl MatchedRoute {
-    fn pathname_without_leading_slash(&self) -> &[u8] {
-        strings::trim_left(self.pathname.slice(), b"/")
+    fn scanner<'a>(&'a self, query_string: &'a [u8]) -> CombinedScanner<'a> {
+        let pathname = strings::trim_left(self.pathname.slice(), b"/");
+        CombinedScanner::init(query_string, pathname, &self.name[1..], &self.params_list)
     }
 
     /// A name that comes once has a string, and one that comes again has an array of them.
@@ -420,14 +411,8 @@ impl MatchedRoute {
         }
 
         if self.param_map.get().is_none() {
-            let scanner = CombinedScanner::init(
-                b"",
-                self.pathname_without_leading_slash(),
-                self.name,
-                &self.params_list,
-            );
             self.param_map
-                .set(QueryStringMap::init_with_scanner(scanner)?);
+                .set(QueryStringMap::init_with_scanner(self.scanner(b""))?);
         }
 
         Self::create_query_object(heap, self.param_map.get().as_ref())
@@ -446,12 +431,7 @@ impl MatchedRoute {
         let map = if self.params_list.is_empty() {
             QueryStringMap::init(query_string)?
         } else {
-            QueryStringMap::init_with_scanner(CombinedScanner::init(
-                query_string,
-                self.pathname_without_leading_slash(),
-                self.name,
-                &self.params_list,
-            ))?
+            QueryStringMap::init_with_scanner(self.scanner(query_string))?
         };
         Self::create_query_object(heap, map.as_ref())
     }

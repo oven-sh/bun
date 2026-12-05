@@ -955,7 +955,8 @@ process.on('message', (m, sock) => {
     });
     await using proc = Bun.spawn({
       cmd: [bunExe(), "parent.js"],
-      env: bunEnv,
+      // glibc opens a file on one of the marking threads as it starts, and that would be fd 0.
+      env: { ...bunEnv, BUN_JSC_numberOfGCMarkers: "1" },
       cwd: String(dir),
       stdout: "pipe",
       stderr: "pipe",

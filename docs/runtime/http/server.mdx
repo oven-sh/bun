@@ -382,6 +382,8 @@ By default, `stop()` allows in-flight requests and WebSocket connections to comp
 
 The last HTTP/1.1 response on a connection carries `Connection: close`. An HTTP/2 connection gets a `GOAWAY` frame, and once its streams are done the server ends its side of the connection. The connection closes when the client ends its side too, or after 10 seconds.
 
+With `http3: true`, the UDP socket stays open until the last HTTP/3 connection has closed. Until then the server answers a new QUIC connection with `CONNECTION_REFUSED`.
+
 ### `server.closeIdleConnections()`
 
 To close keep-alive connections that are not currently serving a request, without stopping the server:

@@ -22,6 +22,7 @@ import net from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import tls from "node:tls";
 import { getSystemErrorName, promisify } from "node:util";
+import { reservedPort } from "../../../_util/reserved-port";
 import {
   createConnectProxy,
   ignoreAmbientNoProxy,
@@ -29,7 +30,6 @@ import {
   startRenegotiatingWssServer,
   TLS_RECORD,
 } from "../../web/websocket/proxy-test-utils";
-import { reservedPort } from "../../../_util/reserved-port";
 import { closedPort, closePayload, createPeer, encodeFrame, OP } from "../../web/websocket/raw-peer";
 
 describe("Channel", () => {

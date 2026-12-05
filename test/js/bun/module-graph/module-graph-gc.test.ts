@@ -6,8 +6,8 @@ import { rmSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, tempDir, tls } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "path";
-import { collect, heapFromTimer, Lifetimes } from "./module-graph-lifetimes";
 import { reservedPort } from "../../../_util/reserved-port";
+import { collect, heapFromTimer, Lifetimes } from "./module-graph-lifetimes";
 
 const ModuleGraph = Bun.ModuleGraph;
 type Graph = InstanceType<typeof ModuleGraph>;

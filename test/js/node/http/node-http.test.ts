@@ -47,8 +47,8 @@ import { connect as tlsConnect } from "node:tls";
 import { inspect } from "node:util";
 import { runInNewContext } from "node:vm";
 import tunnel from "tunnel";
-import { run as runHTTPProxyTest } from "./node-http-proxy.js";
 import { reservedPort } from "../../../_util/reserved-port";
+import { run as runHTTPProxyTest } from "./node-http-proxy.js";
 const { describe, expect, it, beforeAll, afterAll, createDoneDotAll, mock, test } = createTest(import.meta.path);
 
 describe.each([

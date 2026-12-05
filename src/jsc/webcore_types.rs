@@ -247,10 +247,8 @@ const _: () = {
     // `JSValue::as(Blob)` special-case: a `BuildArtifact`
     // wraps a `Blob`, so downcasting to `Blob` must also match it. The struct
     // lives in `bun_runtime`, so resolve the fallback at link time.
-    //
-    // safe: the Rust-ABI body in `bun_runtime` is a safe function.
-    unsafe extern "Rust" {
-        safe fn __bun_blob_from_build_artifact(value: JSValue) -> *mut Blob;
+    bun_core::declare_linked! {
+        fn __bun_blob_from_build_artifact(value: JSValue) -> *mut Blob;
     }
 
     impl JsClass for Blob {

@@ -12,7 +12,7 @@ use crate::load::{
 };
 use crate::module_keys::path_without_form;
 use crate::modules::{ModuleGraph, ModuleRef, SiteAnswer};
-use crate::report::{FunctionSources, ModuleOrigin, ModuleSource, SourceTexts};
+use crate::report::{ModuleOrigin, ModuleSource, SourceTexts};
 use crate::statistics::{Stage, StepClock};
 use bun_sema::check::aot::FileOrigin;
 use bun_sema::erasure::PackedTypeRanges;
@@ -23,7 +23,6 @@ use bun_sema::util::SharedSort;
 use bun_sema_driver::host::to_native;
 use rustc_hash::FxHashMap;
 use std::ops::Range;
-use std::sync::Arc;
 
 pub(super) fn collect_entry_point_paths(
     project: &LoadedProject<'_, '_>,
@@ -343,7 +342,7 @@ fn hold_function_sources(
     projects: &PerProject<ProgramView<'_, '_>>,
     slots: &mut [Slot],
     in_parallel: InParallel<'_>,
-) -> Arc<FunctionSources> {
+) -> Box<[u8]> {
     let mut parts: Vec<Range<usize>> = Vec::with_capacity(slots.len());
     let mut end = 0;
     for slot in &*slots {
@@ -367,14 +366,13 @@ fn hold_function_sources(
             source.remove_types_from(text_of(projects, file), place);
         }
     });
-    let sources = Arc::new(FunctionSources::new(bytes.into_boxed_slice()));
     for (slot, part) in slots.iter_mut().zip(parts) {
         if slot.holds_function_source {
             let source = slot.source.take();
-            slot.source = source.map(|source| source.with_function_source_in(&sources, part));
+            slot.source = source.map(|source| source.with_function_source_at(part));
         }
     }
-    sources
+    bytes.into_boxed_slice()
 }
 
 fn create_module_source(

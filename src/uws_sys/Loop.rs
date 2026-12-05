@@ -134,8 +134,8 @@ impl Loop {
     /// `(*loop_).ready_polls[(*loop_).current_ready_poll]` raw-deref pattern
     /// into one short-lived `&self` borrow. `EventType` is POD (`epoll_event`
     /// / `kevent64_s` / `kevent` — all `Copy` in `libc`), so the by-value
-    /// return is a stack copy the caller may borrow across re-entrant handler
-    /// dispatch without aliasing the loop.
+    /// return is a stack copy the caller may borrow across the handler
+    /// without aliasing the loop.
     #[cfg(not(windows))]
     #[inline]
     pub fn current_ready_event(&self) -> EventType {
@@ -260,13 +260,13 @@ impl Loop {
         Ok(Self::get())
     }
 
-    /// Packetize HTTP/3 stream writes that happened since the last
-    /// process_conns. Early-returns when nothing wrote, so safe to call
-    /// from drainMicrotasks without per-iteration cost.
+    #[inline]
+    pub fn has_quic(&self) -> bool {
+        self.internal_loop_data.has_quic()
+    }
+
+    /// Packetize HTTP/3 stream writes that happened since the last process_conns.
     pub fn drain_quic_if_necessary(&self) {
-        if !self.internal_loop_data.has_quic() {
-            return;
-        }
         // SAFETY: `self` is this thread's live loop. `processing` keeps this out of every lsquic
         // callback but the `on_stream_open` that `us_quic_socket_make_stream` makes, and that one
         // does not flush.

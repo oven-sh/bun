@@ -1,7 +1,7 @@
 //! node-semver's `Range` and `subset`, which eslint-plugin-n uses, built on `bun install`'s semver implementation.
 
 use bun_core::{handle_oom, strings};
-use bun_semver::query::{self, Group};
+use bun_semver::query::{self, Group, List, Query};
 use bun_semver::range::{Comparator, Op};
 use bun_semver::{SlicedString, Version};
 
@@ -34,10 +34,13 @@ fn gte(version: Version) -> bun_semver::Range {
 }
 
 /// `a || b || ..`
-fn any_of(ranges: impl Iterator<Item = bun_semver::Range>) -> Group {
+fn any_of(mut ranges: impl Iterator<Item = bun_semver::Range>) -> Group {
     let mut group = Group::default();
+    group.head.head.range = ranges.next().unwrap_or_default();
+    let mut tail = &mut group.head;
     for range in ranges {
-        handle_oom(group.or_range(&range));
+        let head = Query { range, next: None };
+        tail = tail.next.insert(Box::new(List { head, next: None }));
     }
     group
 }

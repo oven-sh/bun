@@ -2306,23 +2306,17 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     }
     if let Some(name_pattern) = args.option(b"--test-name-pattern") {
         ctx.test_options.test_filter_pattern = Some(name_pattern.into());
-        let regex = match RegularExpression::init(
+        let Some(regex) = RegularExpression::init(
             &bun_core::StringView::from_bytes(name_pattern),
             RegexFlags::None,
-        ) {
-            Ok(r) => r,
-            Err(_) => {
-                bun_core::pretty_errorln!(
-                    "<r><red>error<r>: --test-name-pattern expects a valid regular expression but received {}",
-                    bun_core::fmt::QuotedFormatter { text: name_pattern },
-                );
-                Global::exit(1);
-            }
+        ) else {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: --test-name-pattern expects a valid regular expression but received {}",
+                bun_core::fmt::QuotedFormatter { text: name_pattern },
+            );
+            Global::exit(1);
         };
-        // The compiled regex lives in `bun_jsc::RegularExpression` (T6); the
-        // T3 `TestOptions` field is type-erased to `NonNull<()>` to break the
-        // back-edge. High tier owns construction/destruction.
-        ctx.test_options.test_filter_regex = Some(regex.cast::<()>());
+        ctx.test_options.test_filter_regex = Some(regex.leak());
     }
     if let Some(since) = args.option(b"--changed") {
         ctx.test_options.changed = Some(since.into());

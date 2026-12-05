@@ -86,7 +86,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
                 routes: Vec::new(),
                 static_routes: Default::default(),
                 dynamic_routes: Default::default(),
-                pattern_string_arena: Arena::new(),
+                part_payloads: Vec::new(),
             },
             route_bundles: Vec::new(),
             graph_safety_lock: ThreadLock::init_unlocked(),

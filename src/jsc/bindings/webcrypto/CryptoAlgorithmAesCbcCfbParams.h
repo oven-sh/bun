@@ -38,6 +38,7 @@ public:
     BufferSource iv;
 
     Class parametersClass() const final { return Class::AesCbcCfbParams; }
+    bool tryCopyBuffers() final { return tryCopy(iv, m_ivVector); }
 
     const Vector<uint8_t>& ivVector() const
     {

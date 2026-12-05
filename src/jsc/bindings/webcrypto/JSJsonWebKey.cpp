@@ -34,6 +34,7 @@
 #include <JavaScriptCore/JSArray.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/ObjectConstructor.h>
+#include <wtf/text/StringBuilder.h>
 
 namespace WebCore {
 using namespace JSC;
@@ -394,6 +395,56 @@ JSC::JSObject* convertDictionaryToJS(JSC::JSGlobalObject& lexicalGlobalObject, J
         Bun::putDirectNamed(vm, result, "y"_s, yValue);
     }
     return result;
+}
+
+String convertDictionaryToJSON(const JsonWebKey& dictionary)
+{
+    StringBuilder json(OverflowPolicy::RecordOverflow);
+    auto name = [&](ASCIILiteral name) {
+        json.append(json.isEmpty() ? '{' : ',', '"', name, "\":"_s);
+    };
+    auto string = [&](ASCIILiteral member, const String& value) {
+        if (value.isNull())
+            return;
+        name(member);
+        json.append('"', value, '"');
+    };
+    auto sequence = [&](ASCIILiteral member, const auto& items, const auto& appendItem) {
+        if (!items)
+            return;
+        name(member);
+        json.append('[', interleave(*items, appendItem, ','), ']');
+    };
+
+    string("alg"_s, dictionary.alg);
+    string("crv"_s, dictionary.crv);
+    string("d"_s, dictionary.d);
+    string("dp"_s, dictionary.dp);
+    string("dq"_s, dictionary.dq);
+    string("e"_s, dictionary.e);
+    if (dictionary.ext) {
+        name("ext"_s);
+        json.append(*dictionary.ext ? "true"_s : "false"_s);
+    }
+    string("k"_s, dictionary.k);
+    sequence("key_ops"_s, dictionary.key_ops, [](auto& json, CryptoKeyUsage usage) {
+        json.append('"', convertEnumerationToString(usage), '"');
+    });
+    string("kty"_s, dictionary.kty);
+    string("n"_s, dictionary.n);
+    sequence("oth"_s, dictionary.oth, [](auto& json, const RsaOtherPrimesInfo& prime) {
+        json.append("{\"d\":\""_s, prime.d, "\",\"r\":\""_s, prime.r, "\",\"t\":\""_s, prime.t, "\"}"_s);
+    });
+    string("p"_s, dictionary.p);
+    string("priv"_s, dictionary.priv);
+    string("pub"_s, dictionary.pub);
+    string("q"_s, dictionary.q);
+    string("qi"_s, dictionary.qi);
+    string("use"_s, dictionary.use);
+    string("x"_s, dictionary.x);
+    string("y"_s, dictionary.y);
+    json.append('}');
+    return json.hasOverflowed() ? String() : json.toStringPreserveCapacity();
 }
 
 #endif

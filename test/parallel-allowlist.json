@@ -283,6 +283,7 @@
     "aot/mock-commonjs-sites.test.ts",
     "aot/plain-bun.test.ts",
     "bundler/bundler_compile_aot.test.ts",
+    "bundler/compile-aot-decimal.test.ts",
     "bundler/compile-aot-heap-snapshot.test.ts",
     "cli/aot-builtin-modules-and-computed-paths.test.ts",
     "cli/aot-builtin-modules-and-names-handed-to-a-parameter.test.ts",

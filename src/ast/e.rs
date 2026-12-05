@@ -171,6 +171,9 @@ bitflags::bitflags! {
         ///   "var a = Object.freeze({b: 1}); delete (true ? a['b'] : a['b'])"
         /// ```
         const WAS_ORIGINALLY_DELETE_OF_IDENTIFIER_OR_PROPERTY_ACCESS = 1 << 1;
+
+        /// "-1m" is a literal. "-(0, 1m)" converts an object, and must not become "-1m".
+        const IS_SIGN_OF_DECIMAL_LITERAL = 1 << 2;
     }
 }
 
@@ -859,6 +862,17 @@ impl BigInt {
             return Some(false);
         }
         None
+    }
+}
+
+/// `1.5m`. Like a `RegExp` literal, it is a new object each time.
+pub struct Decimal {
+    /// The source text without separators and without the `m`.
+    pub value: Str,
+}
+impl Decimal {
+    pub fn is_enabled() -> bool {
+        bun_core::decimal_options::DecimalOptions::of_process().has_literals()
     }
 }
 

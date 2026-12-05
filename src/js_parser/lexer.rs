@@ -3327,10 +3327,29 @@ impl<'a> Lexer<'a> {
         }
 
         // Identifiers can't occur immediately after numbers;
-        if is_identifier_start(self.code_point) {
+        if is_identifier_start(self.code_point) && !self.parse_decimal_suffix(contents) {
             self.syntax_error()?;
         }
         Ok(())
+    }
+
+    /// `1.5m`. After `false` the number is an error, which can lie behind the `m`.
+    #[cold]
+    fn parse_decimal_suffix(&mut self, contents: &[u8]) -> bool {
+        let text = self.raw();
+        let has_prefix = matches!(text, [b'0', next, ..] if !matches!(next, b'.' | b'e' | b'E'));
+        if self.code_point != 0x6D
+            || self.token != T::TNumericLiteral
+            || has_prefix
+            || !bun_ast::E::Decimal::is_enabled()
+        {
+            return false;
+        }
+        self.step_with(contents);
+        let number: Vec<u8> = text.iter().copied().filter(|&c| c != b'_').collect();
+        self.identifier = self.arena.alloc_slice_copy(&number);
+        self.token = T::TDecimalLiteral;
+        !is_identifier_start(self.code_point)
     }
 }
 

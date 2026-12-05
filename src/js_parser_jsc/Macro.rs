@@ -584,6 +584,12 @@ impl Conversion {
                 self.open.push(Container::Array { node, items });
                 return Ok(None);
             }
+            Tag::Object if value.is_decimal() => {
+                return Err(String::from(
+                    "A macro cannot return a Decimal: return its toString() instead",
+                )
+                .into());
+            }
             Tag::Object => {
                 let object = value.get_object().expect("unreachable");
                 // SAFETY: `roots` keeps it for as long as `self`, which owns the iterator.

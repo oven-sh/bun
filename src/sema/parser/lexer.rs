@@ -2023,9 +2023,25 @@ impl<'a> Lexer<'a> {
         };
         self.buffer = text;
         if self.is_at_start_of_name(end) {
-            return None;
+            return match (token, radix) {
+                (T::Number, 10) => self.decimal_suffix(end),
+                _ => None,
+            };
         }
         Some((token, end))
+    }
+
+    /// `1.5m`, whose number is in the buffer and ends at `end`.
+    #[cold]
+    fn decimal_suffix(&mut self, end: usize) -> Option<(T, usize)> {
+        if self.src[end] != b'm'
+            || self.is_at_start_of_name(end + 1)
+            || !bun_ast::E::Decimal::is_enabled()
+        {
+            return None;
+        }
+        self.atom = (self.names).atom(Text::not_in_source(self.src, &self.buffer), self.atoms);
+        Some((T::Decimal, end + 1))
     }
 
     /// `scanNumberFragment`, `scanHexDigits`, `scanBinaryOrOctalDigits`. Returns the end.

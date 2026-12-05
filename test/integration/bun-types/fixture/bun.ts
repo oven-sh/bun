@@ -33,6 +33,9 @@ import * as tsd from "./utilities";
   const f = Bun.file("asdf");
   tsd.expectType<BunFile>(f);
   tsd.expectType<FileBlob>(f);
+  // `highWaterMark` is deprecated and has no effect. A call that passes it still compiles.
+  tsd.expectType(f.writer({ highWaterMark: 1024 })).is<Bun.FileSink>();
+  f.writer().start({ highWaterMark: 1024 });
 }
 {
   Bun.spawn(["anything"], {

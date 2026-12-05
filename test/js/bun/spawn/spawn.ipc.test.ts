@@ -120,8 +120,8 @@ describe.each(["advanced", "json"])("ipc mode %s", mode => {
       stdio: ["inherit", "inherit", "inherit", "ignore"],
       serialization: mode,
       ipc: message => resolve(message),
+      onDisconnect: () => reject(new Error("disconnected before message")),
     });
-    child.exited.then(code => reject(new Error(`exited ${code} before message`)));
     expect(await promise).toBe("hello");
   });
 

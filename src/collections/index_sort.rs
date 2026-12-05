@@ -1,6 +1,7 @@
 //! Non-generic sorts over index arrays. Every distinct `slice::sort_by` element/comparator pair
 //! instantiates several KB of driftsort; sorting `u32` indices through a `dyn` comparator shares one.
 
+use bun_alloc::AllocError;
 use core::cmp::Ordering;
 
 /// What the sorts of slices and `Vec`s below compare with. A `dyn FnMut` would do, but its vtable also has `call_once`, so each
@@ -211,6 +212,16 @@ fn sorted_unstable(len: usize, cmp: &mut dyn Compare) -> Vec<u32> {
     order
 }
 
+#[inline(never)]
+fn try_sorted_unstable(len: usize, cmp: &mut dyn Compare) -> Result<Vec<u32>, AllocError> {
+    let indices = 0..u32::try_from(len).map_err(|_| AllocError)?;
+    let mut order = Vec::new();
+    order.try_reserve_exact(len).map_err(|_| AllocError)?;
+    order.extend(indices);
+    sort_unstable(&mut order, By::Comparison(cmp));
+    Ok(order)
+}
+
 /// `0..len` as a `Vec<u32>`, the usual starting point for the sorts above. Out of line: its vectorized loop is bigger than most
 /// of what calls it.
 #[inline(never)]
@@ -340,6 +351,18 @@ pub fn sort_slice_unstable_by<T>(items: &mut [T], mut cmp: impl FnMut(&T, &T) ->
     apply_permutation_in_place(items, &mut order);
 }
 
+/// [`sort_slice_unstable_by`] where untrusted input decides how many items there are.
+pub fn try_sort_slice_unstable_by<T>(
+    items: &mut [T],
+    mut cmp: impl FnMut(&T, &T) -> Ordering,
+) -> Result<(), AllocError> {
+    let mut order = try_sorted_unstable(items.len(), &mut |a: u32, b: u32| {
+        cmp(&items[a as usize], &items[b as usize])
+    })?;
+    apply_permutation_in_place(items, &mut order);
+    Ok(())
+}
+
 /// `items.sort()` through [`sort_slice_by`].
 pub fn sort_slice<T: Ord>(items: &mut [T]) {
     sort_slice_by(items, T::cmp);
@@ -397,6 +420,9 @@ mod tests {
         assert_eq!(a, b);
         sort_slice_unstable_by(&mut a, |x, y| y.cmp(x));
         b.sort_by(|x, y| y.cmp(x));
+        assert_eq!(a, b);
+        try_sort_slice_unstable_by(&mut a, |x, y| (x % 7, x).cmp(&(y % 7, y))).unwrap();
+        b.sort_by_key(|x| (x % 7, *x));
         assert_eq!(a, b);
     }
 

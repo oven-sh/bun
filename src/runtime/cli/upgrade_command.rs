@@ -1,7 +1,9 @@
 use bun_collections::VecExt;
 use std::io::Write as _;
+use std::sync::Arc;
 
 use bun_alloc::Arena as Bump;
+use bun_archive::input::Input;
 use bun_core::MutableString;
 use bun_core::{self, Environment, Global, Output, Progress, fmt as bun_fmt};
 use bun_core::{ZStr, strings};
@@ -13,7 +15,6 @@ use bun_paths::{self, SEP_STR};
 use bun_resolver::fs;
 use bun_sys as sys;
 use bun_url::URL;
-use bun_which::which;
 use bun_wyhash::hash;
 
 use crate::api::bun::process::Status;
@@ -504,9 +505,9 @@ impl UpgradeCommand {
         }
 
         let exit_code = Self::_exec(ctx).unwrap_or_else(|err| {
-            bun_core::pretty_errorln!(
-                "<r>Bun upgrade failed with error: <red><b>{}<r>\n\n<cyan>Please upgrade manually<r>:\n  <b>{}<r>\n\n",
-                err.name(),
+            bun_core::pretty_errorln!("<r><red>error<r><d>:<r> bun upgrade failed: {}", err.name());
+            bun_core::note!(
+                "Upgrade manually with: <b>{}<r>",
                 Self::MANUAL_UPGRADE_COMMAND
             );
             1
@@ -723,176 +724,24 @@ impl UpgradeCommand {
             let tmpdir_z: &ZStr = &tmpdir_path;
             let _ = sys::chdir(tmpdir_z);
 
-            let tmpname: &ZStr = bun_core::zstr!("bun.zip");
             let exe: &[u8] = if use_profile {
                 Self::PROFILE_EXE_SUBPATH.as_bytes()
             } else {
                 Self::EXE_SUBPATH.as_bytes()
             };
 
-            let zip_file = match sys::Tmpfile::open(
-                &save_dir,
-                tmpname,
-                sys::O::WRONLY | sys::O::CREAT | sys::O::TRUNC,
-                0o644,
-            ) {
-                Ok(f) => f,
-                Err(err) => {
-                    bun_core::pretty_errorln!(
-                        "<r><red>error:<r> Failed to open temp file {}",
-                        bstr::BStr::new(err.name())
-                    );
-                    Global::exit(1);
-                }
-            };
-
-            if let Err(err) = zip_file.file.write_all(bytes) {
+            let zip = Input::Memory(Arc::new(core::mem::take(&mut zip_file_buffer.list)));
+            // The executable has to run for all who share the installation.
+            let umask = sys::umask(0o022);
+            let unzipped = bun_archive::zip::extract(zip, tmpdir_z.as_bytes(), None);
+            sys::umask(umask);
+            if let Err(err) = unzipped {
+                let _ = save_dir.delete_children();
                 bun_core::pretty_errorln!(
-                    "<r><red>error:<r> Failed to write to temp file {}",
-                    bstr::BStr::new(err.name())
+                    "<r><red>error:<r> Failed to unzip the download: {}",
+                    bun_fmt::EscapeControlChars(err)
                 );
                 return Ok(1);
-            }
-
-            {
-                let tmpname = zip_file.close();
-
-                #[cfg(unix)]
-                {
-                    let Some(unzip_exe) = which(
-                        env_loader.map.get(b"PATH").unwrap_or(b""),
-                        filesystem.top_level_dir(),
-                        b"unzip",
-                    ) else {
-                        bun_core::pretty_errorln!(
-                            "<r><red>error:<r> Failed to locate \"unzip\" in PATH. bun upgrade needs \"unzip\" to work."
-                        );
-                        return Ok(1);
-                    };
-
-                    // We could just embed libz2
-                    // however, we want to be sure that xattrs are preserved
-                    // xattrs are used for codesigning
-                    // it'd be easy to mess that up
-                    let unzip_argv: [&[u8]; 4] =
-                        [unzip_exe.as_bytes(), b"-q", b"-o", tmpname.as_bytes()];
-
-                    let unzip_result = match spawn_sync::spawn(&spawn_sync::Options {
-                        argv: build_argv(&unzip_argv),
-                        envp: None,
-                        cwd: Box::<[u8]>::from(tmpdir_z.as_bytes()),
-                        stdin: spawn_sync::SyncStdio::Inherit,
-                        stdout: spawn_sync::SyncStdio::Inherit,
-                        stderr: spawn_sync::SyncStdio::Inherit,
-                        ..Default::default()
-                    }) {
-                        Ok(Ok(r)) => r,
-                        Ok(Err(err)) => {
-                            bun_core::pretty_errorln!(
-                                "<r><red>error:<r> Failed to spawn unzip: {}",
-                                bstr::BStr::new(err.name())
-                            );
-                            return Ok(1);
-                        }
-                        Err(err) => {
-                            bun_core::pretty_errorln!(
-                                "<r><red>error:<r> Failed to spawn unzip: {}",
-                                err.name()
-                            );
-                            return Ok(1);
-                        }
-                    };
-
-                    match unzip_result.status {
-                        Status::Exited(e) if e.code == 0 => {}
-                        Status::Exited(e) => {
-                            bun_core::pretty_errorln!(
-                                "<r><red>error:<r> unzip failed with exit code {}",
-                                e.code
-                            );
-                            return Ok(1);
-                        }
-                        other => {
-                            bun_core::pretty_errorln!("<r><red>error:<r> unzip failed: {}", other);
-                            return Ok(1);
-                        }
-                    }
-                }
-                #[cfg(windows)]
-                {
-                    // Run a powershell script to unzip the file
-                    let mut unzip_script = Vec::new();
-                    write!(
-                        &mut unzip_script,
-                        "$global:ProgressPreference='SilentlyContinue';Expand-Archive -Path \"{}\" \"{}\" -Force",
-                        bun_fmt::escape_powershell(bstr::BStr::new(tmpname.as_bytes())),
-                        bun_fmt::escape_powershell(bstr::BStr::new(tmpdir_z.as_bytes())),
-                    )
-                    .expect("oom");
-
-                    let powershell_path = match which(
-                        bun_core::env_var::PATH.get().unwrap_or(b""),
-                        b"",
-                        b"powershell",
-                    ) {
-                        Some(p) => p,
-                        None => {
-                            let system_root = bun_core::env_var::SYSTEMROOT
-                                .get()
-                                .unwrap_or(b"C:\\Windows");
-                            let hardcoded_system_powershell = bun_paths::Path::resolve(&[
-                                system_root,
-                                b"System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-                            ]);
-                            if !sys::exists(hardcoded_system_powershell.as_bytes()) {
-                                bun_core::pretty_errorln!(
-                                    "<r><red>error:<r> Failed to unzip {}: PowerShell is not installed.",
-                                    bstr::BStr::new(tmpname.as_bytes())
-                                );
-                                return Ok(1);
-                            }
-                            hardcoded_system_powershell
-                        }
-                    };
-
-                    let unzip_argv: [&[u8]; 6] = [
-                        powershell_path.as_bytes(),
-                        b"-NoProfile",
-                        b"-ExecutionPolicy",
-                        b"Bypass",
-                        b"-Command",
-                        &unzip_script,
-                    ];
-
-                    let spawn_res = spawn_sync::spawn(&spawn_sync::Options {
-                        argv: build_argv(&unzip_argv),
-                        envp: None,
-                        cwd: Box::<[u8]>::from(tmpdir_z.as_bytes()),
-                        stderr: spawn_sync::SyncStdio::Inherit,
-                        stdout: spawn_sync::SyncStdio::Inherit,
-                        stdin: spawn_sync::SyncStdio::Inherit,
-                        ..Default::default()
-                    });
-                    let spawn_res = match spawn_res {
-                        Ok(r) => r,
-                        Err(err) => {
-                            bun_core::pretty_errorln!(
-                                "<r><red>error:<r> Failed to spawn Expand-Archive on {}: {}",
-                                bstr::BStr::new(tmpname.as_bytes()),
-                                err.name()
-                            );
-                            return Ok(1);
-                        }
-                    };
-                    if let Err(err) = spawn_res {
-                        bun_core::pretty_errorln!(
-                            "<r><red>error:<r> Failed to run Expand-Archive on {}: {}",
-                            bstr::BStr::new(tmpname.as_bytes()),
-                            bstr::BStr::new(err.name())
-                        );
-                        return Ok(1);
-                    }
-                }
             }
             let unpacked = sys::DeleteTreeOnDrop::new(&save_dir_, version_name_z);
             {
@@ -939,8 +788,9 @@ impl UpgradeCommand {
                             // extra patching, so we will print a message deferring them to their system
                             // package manager.
                             bun_core::pretty_errorln!(
-                                "<r><red>error<r><d>:<r> 'bun upgrade' is unsupported on systems without ld\n\nYou are likely on an immutable system such as NixOS, where dynamic\nlibraries are stored in a global cache.\n\nPlease use your system's package manager to properly upgrade bun.\n"
+                                "<r><red>error<r><d>:<r> 'bun upgrade' is unsupported on systems without ld\n\nYou are likely on an immutable system such as NixOS, where dynamic\nlibraries are stored in a global cache.\n"
                             );
+                            bun_core::note!("Upgrade Bun with your system's package manager");
                             return Ok(1);
                         }
                     }
@@ -1146,20 +996,27 @@ impl UpgradeCommand {
                                 ),
                             );
                             Output::err_generic(
-                                "Failed to restore the working copy of Bun. The installation is now corrupt.\n\nPlease reinstall Bun manually with the following command:\n   {}\n",
-                                (Self::MANUAL_UPGRADE_COMMAND,),
+                                "Failed to restore the working copy of Bun. The installation is now corrupt",
+                                (),
+                            );
+                            bun_core::note!(
+                                "Reinstall Bun manually with: <b>{}<r>",
+                                Self::MANUAL_UPGRADE_COMMAND
                             );
                             return Ok(1);
                         }
                     }
 
                     Output::err_generic(
-                        "Failed to move the new version of Bun to {}: {}\n\nPlease reinstall Bun manually with the following command:\n   {}\n",
+                        "Failed to move the new version of Bun to {}: {}",
                         (
                             bstr::BStr::new(destination_executable),
                             bstr::BStr::new(err.name()),
-                            Self::MANUAL_UPGRADE_COMMAND,
                         ),
+                    );
+                    bun_core::note!(
+                        "Reinstall Bun manually with: <b>{}<r>",
+                        Self::MANUAL_UPGRADE_COMMAND
                     );
                     return Ok(1);
                 }

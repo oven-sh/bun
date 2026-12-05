@@ -34,7 +34,7 @@ use bun_event_loop::{ContextId, TaskTag, Taskable, task_tag};
 use bun_jsc::event_loop::ConcurrentTaskItem as ConcurrentTask;
 use bun_jsc::job::{OwnedJob, Running};
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSGlobalObject, Job, JsError, JsResult, JsThread, LoopKind, Posted, VmHandle};
+use bun_jsc::{JSGlobalObject, Job, JsError, JsResult, JsThread, Posted, VmHandle};
 use bun_ptr::{AliasableBox, CellExt};
 use bun_sys::UV_E;
 use bun_threading::Guarded;
@@ -229,7 +229,7 @@ impl UvLoopShared {
         if !try_runtime_state()
             .is_some_and(|state| core::ptr::eq(&raw const state.uv_loop.shared, self))
         {
-            self.handle.add_keep_alive(LoopKind::Regular, delta);
+            self.handle.add_keep_alive(delta);
         } else if delta > 0 {
             VirtualMachine::get().event_loop().ref_keep_alive();
         } else {
@@ -239,7 +239,7 @@ impl UvLoopShared {
 
     /// Posts the dispatch task. The state is `Pending`, so no other thread posts one.
     fn post_dispatch(&self) {
-        if let Posted::Refused(()) = self.handle.post::<UvLoop>(LoopKind::Regular, ()) {
+        if let Posted::Refused(()) = self.handle.post::<UvLoop>(()) {
             // The VM is gone, so drop the callback like a closed libuv loop does.
             self.dispatch_state
                 .store(DispatchState::Idle as u8, Ordering::SeqCst);
@@ -1269,7 +1269,7 @@ pub(crate) unsafe extern "C" fn uv_close(handle: HandleRef<'_>, close_cb: Option
     closing.extend(close_cb.map(|close_cb| (AtomicPtr::new(handle.ptr.as_ptr()), close_cb)));
     // The queued task keeps the loop alive until `close_cb` has run, like libuv's
     // closing list. If the VM is gone, the task is refused and `close_cb` never runs.
-    let _ = (shared.handle).post_without_waking::<UvHandle>(LoopKind::Regular, ());
+    let _ = (shared.handle).post_without_waking::<UvHandle>(());
     match any {
         AnyHandle::Async(async_) => {
             async_.body.stop_sends();
@@ -1442,10 +1442,10 @@ impl WorkRef {
 
     /// For a thread without a VM, which cannot make a [`Job`].
     fn schedule_for(self, vm: &VmHandle) -> c_int {
-        let Some(ticket) = vm.try_ticket(LoopKind::Regular) else {
+        let Some(ticket) = vm.try_ticket() else {
             return UV_ECANCELED;
         };
-        vm.add_keep_alive(LoopKind::Regular, 1);
+        vm.add_keep_alive(1);
         let _ = WorkPool::go((self, ticket), |(req, ticket)| {
             req.run();
             ticket.post(ConcurrentTask::create::<WorkRef>(req));

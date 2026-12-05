@@ -418,16 +418,25 @@ describe("Decimal", () => {
     },
   );
 
-  test.concurrent("a macro cannot return one", async () => {
+  test.concurrent.each([
+    ["run", `{ a: new Decimal("1.5") }`],
+    ["build", `{ a: new Decimal("1.5") }`],
+    ["run", `[Bun.sleep(1).then(() => new Decimal("1.5"))]`],
+  ])("a macro cannot return one: bun %s, %s", async (command, value) => {
     using dir = tempDir("decimal-macro", {
-      "macro.ts": `export function price() { return { a: new Decimal("1.5") }; }`,
+      "macro.ts": `export const price = () => (${value});`,
       "main.ts": `import { price } from "./macro.ts" with { type: "macro" }; console.log(price());`,
     });
-    await using proc = Bun.spawn({ cmd: [bunExe(), "main.ts"], env, cwd: String(dir), stdout: "pipe", stderr: "pipe" });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const { stdout, stderr, exitCode } = await spawn([bunExe(), command, "main.ts"], String(dir));
     expect(stderr).toContain("A macro cannot return a Decimal");
     expect(stdout).not.toContain("{");
-    expect(exitCode).not.toBe(0);
+    expect(exitCode).toBe(1);
+  });
+
+  test.concurrent("the context of a macro, which is a clone, cannot hold one", async () => {
+    expect(await evaluate("", [`new Bun.Transpiler().transformSync("f()", { a: d("1.5") })`])).toEqual([
+      "throws DataCloneError",
+    ]);
   });
 
   describe.concurrent("printing", () => {
@@ -694,6 +703,20 @@ describe.concurrent("BUN_JSC_useDecimalStructuredClone", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toBe("");
     expect(stdout).toBe("0.3");
+    expect(exitCode).toBe(0);
+  });
+
+  test("the context of a macro", async () => {
+    using dir = tempDir("decimal-macro", {
+      "macro.ts": `export const sum = ({ a, b }) => a.add(b).toString();`,
+      "main.ts": `
+        const code = 'import { sum } from "./macro.ts" with { type: "macro" }; f(sum());';
+        console.log(new Bun.Transpiler().transformSync(code, { a: new Decimal("0.1"), b: new Decimal("0.2") }));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await spawn([bunExe(), "main.ts"], String(dir), { ...env, ...option });
+    expect(stderr).toBe("");
+    expect(stdout).toContain(`f("0.3");`);
     expect(exitCode).toBe(0);
   });
 
@@ -980,6 +1003,17 @@ describe.concurrent("literals", () => {
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  test.each(["run", "build"])("in a macro, under bun %s", async command => {
+    using dir = tempDir("decimal-literal", {
+      "macro.ts": `export const sum = () => 0.1m.add(0.2m).toString();`,
+      "main.ts": `import { sum } from "./macro.ts" with { type: "macro" }; console.log([sum()]);`,
+    });
+    const { stdout, stderr, exitCode } = await spawn([bunExe(), command, "main.ts"], String(dir), literals);
+    expect(stderr).toBe("");
+    expect(stdout).toContain(`"0.3"`);
+    expect(exitCode).toBe(0);
   });
 
   test("the transpiler cache does not hand them to a process without the option", async () => {

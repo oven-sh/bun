@@ -21,7 +21,6 @@ not_called_by_tests! {
     __bun_resolver_parse_dependency
     __bun_resolver_init_package_manager
     __bun_macro_context_call
-    __bun_macro_collect_vm_garbage
     __bun_jsc_wtf_string_hash
     __bun_jsc_host_builtins
     __bun_jsc_generate_internal_module_bytecode_from_source
@@ -82,7 +81,7 @@ extern "C" fn Bun__JSC__operationMathPow(base: f64, exponent: f64) -> f64 {
 // No text is a URL here: whoever asks goes on as behind a text that does not parse.
 #[unsafe(no_mangle)]
 #[linkage = "weak"]
-extern "C" fn URL__getHref(_text: &bun_core::String) -> bun_core::String {
+extern "C" fn URL__getHref(_text: &bun_core::String, _exclude_fragment: bool) -> bun_core::String {
     bun_core::String::DEAD
 }
 
@@ -91,6 +90,7 @@ extern "C" fn URL__getHref(_text: &bun_core::String) -> bun_core::String {
 extern "C" fn URL__getHrefJoin(
     _base: &bun_core::String,
     _relative: &bun_core::String,
+    _exclude_fragment: bool,
 ) -> bun_core::String {
     bun_core::String::DEAD
 }

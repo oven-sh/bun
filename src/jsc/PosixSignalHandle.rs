@@ -73,7 +73,7 @@ extern "C" fn Bun__onPosixSignal(number: i32) {
     };
     // SAFETY: `vm` and its event loop are process-lifetime. This is any thread: it reads only
     // `signal_handler` and `uws_loop`, which are written once.
-    let event_loop = unsafe { &(*vm).regular_event_loop };
+    let event_loop = unsafe { &(*vm).event_loop };
     if let Some(handler) = event_loop.signal_handler.get() {
         // No panic path in a signal handler: drop a number outside 1..=255.
         let Some(signal) = u8::try_from(number).ok().filter(|&s| s != 0) else {
@@ -272,19 +272,12 @@ extern "C" fn Bun__ensureSignalHandler() {
     if let Some(vm) = VirtualMachine::get_main_thread_vm() {
         // SAFETY: `vm` and its event loop are process-lifetime. A Worker can be the caller:
         // only this slot is reached.
-        let handler = unsafe { &(*vm).regular_event_loop.signal_handler };
+        let handler = unsafe { &(*vm).event_loop.signal_handler };
         if handler.get().is_none() {
             let boxed = PosixSignalHandle::new(PosixSignalHandle::default());
             handler.set(Some(bun_ptr::BackRef::from(bun_core::heap::into_raw_nn(
                 boxed,
             ))));
-        }
-        // A macro can wait for a signal that it listens for.
-        #[cfg(unix)]
-        if let Some(caller) = VirtualMachine::get_or_null()
-            && core::ptr::eq(caller, vm)
-        {
-            caller.event_loop().signal_handler.set(handler.get());
         }
     }
 }

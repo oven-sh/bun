@@ -1,5 +1,5 @@
 // An import or an export list in a function isn't checked, so its circular definition is only reported where something else
-// resolves the alias.
+// resolves the alias. A namespace's `export =` isn't checked either, so a cycle of aliases isn't entered there.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -279,6 +279,75 @@ function f(x: 1) {
     errors: [
       "a.ts(3,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
       "a.ts(5,3): error TS2345: Argument of type 'typeof (Anonymous class)' is not assignable to parameter of type '1'.",
+    ],
+  },
+  {
+    name: "a missing name after `export =` in a namespace in a function",
+    a: `export {};
+function g() {
+  namespace N {
+    export = missing;
+  }
+  import a = N.b;
+}
+`,
+    errors: [
+      "a.ts(3,3): error TS1235: A namespace declaration is only allowed at the top level of a namespace or module.",
+      "a.ts(4,5): error TS1063: An export assignment cannot be used in a namespace.",
+      "a.ts(6,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+    ],
+  },
+  {
+    name: "a missing namespace after `export =` in a namespace in a method",
+    a: `export {};
+class C {
+  m() {
+    namespace N {
+      export = missing.x;
+    }
+    import a = N.b;
+  }
+}
+`,
+    errors: [
+      "a.ts(4,5): error TS1235: A namespace declaration is only allowed at the top level of a namespace or module.",
+      "a.ts(5,7): error TS1063: An export assignment cannot be used in a namespace.",
+      "a.ts(7,5): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+    ],
+  },
+  {
+    name: "a missing name after `export =` in a merged namespace in a function",
+    a: `export {};
+function g() {
+  namespace N {
+    export = missing;
+  }
+  namespace N {
+    let y = 1;
+  }
+  import a = N.b;
+}
+`,
+    errors: [
+      "a.ts(3,3): error TS1235: A namespace declaration is only allowed at the top level of a namespace or module.",
+      "a.ts(4,5): error TS1063: An export assignment cannot be used in a namespace.",
+      "a.ts(6,3): error TS1235: A namespace declaration is only allowed at the top level of a namespace or module.",
+      "a.ts(9,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+    ],
+  },
+  {
+    name: "an alias of a member after `export =` in the namespace",
+    a: `export {};
+namespace N {
+  export = a;
+}
+import a = N.b;
+`,
+    errors: [
+      "a.ts(3,3): error TS1063: An export assignment cannot be used in a namespace.",
+      "a.ts(3,3): error TS2303: Circular definition of import alias 'a'.",
+      "a.ts(5,1): error TS2303: Circular definition of import alias 'a'.",
+      "a.ts(5,14): error TS2694: Namespace 'N' has no exported member 'b'.",
     ],
   },
 ];

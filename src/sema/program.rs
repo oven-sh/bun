@@ -3382,17 +3382,22 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
     }
 
     /// `checkExportAssignment` of the statement `stmt`, limited to its side effects on aliases.
-    fn check_export_assignment(&self, file: FileId, stmt: StmtId) {
+    /// True if the statement is in a namespace, where `checkExportAssignment` doesn't resolve what's exported.
+    fn check_export_assignment(&self, file: FileId, stmt: StmtId) -> bool {
         // `checkGrammarModuleElementContext`, and 1063 or 1319 in a namespace.
-        let is_checked = match self.bound(file).parent_of_stmt(stmt) {
-            bind::Parent::File => true,
-            bind::Parent::Module(m) => !matches!(self.hir(file)[m].name, ModuleName::Ident(_)),
-            _ => false,
+        let (is_checked, is_in_namespace) = match self.bound(file).parent_of_stmt(stmt) {
+            bind::Parent::File => (true, false),
+            bind::Parent::Module(m) => {
+                let is_namespace = matches!(self.hir(file)[m].name, ModuleName::Ident(_));
+                (!is_namespace, is_namespace)
+            }
+            _ => (false, false),
         };
         // `resolveEntityName`, then `checkExpressionCached` of what isn't found. No alias is in progress for it here.
         if is_checked {
             self.target_of_alias_like_expression(file, Decl::ExportExpr(stmt));
         }
+        is_in_namespace
     }
 }
 
@@ -11209,6 +11214,8 @@ impl<'s> Files<'s> {
         };
         // Most symbols don't need linking. These are the ones that do.
         let mut linked: Vec<Sym> = Vec::new();
+        // Nothing is checked at these, so a cycle isn't entered there.
+        let mut unchecked: Vec<Sym> = Vec::new();
         for (sym, symbol) in files.iter().flat_map(symbols) {
             let kinds = SymFlags::ALIAS | SymFlags::MODULE | SymFlags::MERGED;
             if symbol.flags.intersects(kinds) || symbol.decls.len() > 1 {
@@ -11219,12 +11226,21 @@ impl<'s> Files<'s> {
             }
             // This is where the walk reaches an `ExportAssignment`, which declares one of these names.
             if symbol.name == known::default || symbol.name == known::export_equals {
+                let mut is_checked = symbol.name == known::default;
                 for &decl in symbol.decls {
-                    if let Decl::ExportExpr(stmt) = decl {
-                        resolver.check_export_assignment(sym.file, stmt);
-                    }
+                    is_checked |= match decl {
+                        Decl::ExportExpr(stmt) => !resolver.check_export_assignment(sym.file, stmt),
+                        _ => true,
+                    };
+                }
+                if !is_checked {
+                    unchecked.push(sym);
+                    continue;
                 }
             }
+            resolver.alias_links(sym);
+        }
+        for sym in unchecked {
             resolver.alias_links(sym);
         }
         let mut decls = Vec::new();

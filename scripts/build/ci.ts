@@ -26,7 +26,7 @@ import { formatAnnotationToHtml, parseAnnotations } from "./annotations.ts";
 import { bunExeName, shouldStrip, type BunOutput } from "./bun.ts";
 import type { Config } from "./config.ts";
 import { webkitAotFile, webkitJSCPath, webkitTestAotPath, webkitTestFFIPath } from "./deps/webkit.ts";
-import { BuildError } from "./error.ts";
+import { assert, BuildError } from "./error.ts";
 import { crossFeaturesJson } from "./features-json.ts";
 import { linkerMapOutputs, orderFilePath, usesOrderFile } from "./flags.ts";
 
@@ -322,6 +322,7 @@ export function packageAndUpload(cfg: Config, output: BunOutput): void {
  * Returns the zip path relative to buildDir (for the upload call).
  */
 function makeZip(cfg: Config, name: string, files: string[], zip = `${name}.zip`): string {
+  assert(cfg.cmake !== undefined, "cmake, which writes the zips, is not in PATH");
   const buildDir = cfg.buildDir;
   const stageDir = resolve(buildDir, name);
 

@@ -159,7 +159,7 @@ export interface Edge {
 /**
  * A compile_commands.json entry.
  */
-export interface CompileCommand {
+interface CompileCommand {
   directory: string;
   file: string;
   /** Optional per the JSON Compilation Database spec; omitted for entries that exist only for clangd (unified-source originals). */

@@ -100,15 +100,11 @@ export function resolveJsToolchain(packageManager: PackageManager = "bun"): JsTo
  * lld-link, llvm-rc) even from a linux/macOS host.
  *
  * Throws BuildError with a hint if a required tool is missing. Optional
- * tools (ccache, cargo if no rust deps needed) become `undefined`.
+ * tools (ccache, cmake, cargo if no rust deps needed) become `undefined`.
  */
 export function resolveToolchain(targetOs?: OS, packageManager: PackageManager = "bun"): Toolchain {
   const host = detectHost();
   const llvm = resolveLlvmToolchain(host.os, host.arch, targetOs ?? host.os);
-
-  // cmake — CI packages the zips with `cmake -E tar`.
-  const cmake = findSystemTool("cmake", { required: true, hint: "Install cmake (>= 3.24)" });
-  if (cmake === undefined) throw new BuildError("unreachable: findSystemTool required=true returned undefined");
 
   // cargo — required for lolhtml. Not found → build will fail at that dep
   // with a clear "install rust" hint. We don't hard-fail here because
@@ -122,7 +118,7 @@ export function resolveToolchain(targetOs?: OS, packageManager: PackageManager =
   return {
     ...llvm,
     ...resolveJsToolchain(packageManager),
-    cmake,
+    cmake: findSystemTool("cmake"),
     cargo: rust?.cargo,
     cargoHome: rust?.cargoHome,
     rustupHome: rust?.rustupHome,

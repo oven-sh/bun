@@ -143,7 +143,11 @@ export function findBun(os: OS): string {
  * machine is not the image the spec describes. Elsewhere clang only has to be
  * of the pin's release series (findLlvmTool).
  */
-export function checkImageTools(toolchain: { bun: string; cmake: string; clangVersion: string | undefined }): void {
+export function checkImageTools(toolchain: {
+  bun: string;
+  cmake: string | undefined;
+  clangVersion: string | undefined;
+}): void {
   const tools: [name: string, expected: string, actual: { version: string } | { reason: string }][] = [
     ["bun", pins.bun.version, getToolVersion(toolchain.bun, "--version")],
     // CI runs the build with the image's node.
@@ -151,7 +155,12 @@ export function checkImageTools(toolchain: { bun: string; cmake: string; clangVe
   ];
   // The Windows images have the cmake of Scoop's bucket.
   if (process.platform !== "win32") {
-    tools.push(["cmake", pins.cmake.version, getToolVersion(toolchain.cmake, "--version")]);
+    const { cmake } = toolchain;
+    tools.push([
+      "cmake",
+      pins.cmake.version,
+      cmake === undefined ? { reason: "missing" } : getToolVersion(cmake, "--version"),
+    ]);
   }
   // An explicit LLVM directory is its own pin (see toolchainOverride).
   if (toolchainOverride.llvm === undefined) {
@@ -504,9 +513,6 @@ function findLlvmTool(
  * (clang-cl, llvm-lib, lld-link, llvm-rc) even when the host is linux/macOS,
  * since those all ship in every LLVM distribution and are inherently
  * cross-capable. Defaults to the host (native build).
- *
- * zig/bun/esbuild are resolved separately (they come from cache/, not PATH)
- * so pass them in as placeholders for now; they'll be filled by downloaders.
  */
 export function resolveLlvmToolchain(
   os: OS,
@@ -712,13 +718,8 @@ export function resolveLlvmToolchain(
  * Find an arbitrary system tool (not LLVM-specific).
  * Thin wrapper for convenience.
  */
-export function findSystemTool(name: string, opts?: { required?: boolean; hint?: string }): string | undefined {
-  const spec: ToolSpec = {
-    names: [name],
-    required: opts?.required ?? false,
-  };
-  if (opts?.hint !== undefined) spec.hint = opts.hint;
-  return findTool(spec)?.path;
+export function findSystemTool(name: string): string | undefined {
+  return findTool({ names: [name], required: false })?.path;
 }
 
 // ───────────────────────────────────────────────────────────────────────────

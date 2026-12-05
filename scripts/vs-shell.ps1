@@ -1,5 +1,5 @@
 # Ensures that commands run in a Visual Studio environment.
-# This is required to run commands like cmake and msbuild on Windows.
+# This is required to run commands like msbuild on Windows.
 
 $ErrorActionPreference = "Stop"
 

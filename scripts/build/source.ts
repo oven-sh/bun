@@ -1163,11 +1163,6 @@ function emitDirect(
   // (useful for bisecting duplicate-symbol issues, since a .a only
   // contributes members the linker actually pulls).
   if (cfg.archiveDeps) {
-    // ar's output dir + the per-source obj dirs both need pre-creating —
-    // configure.ts:mkdirAll only sees `output.objects`, which is empty
-    // in this branch.
-    mkdirSync(buildDir, { recursive: true });
-    for (const o of objects) mkdirSync(resolve(o, ".."), { recursive: true });
     const lib = ar(n, cfg, join("deps", name, `${cfg.libPrefix}${name}${cfg.libSuffix}`), objects, checks);
     n.phony(name, [lib]);
     return { libs: [lib, ...(spec.libs ?? [])], objects: [], headerOutputs: [lib], checks };

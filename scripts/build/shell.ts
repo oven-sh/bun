@@ -78,10 +78,6 @@ export function quoteArgs(args: string[], windows: boolean): string {
  * Use when a path will be embedded in a sink that interprets `\` as an
  * escape character:
  *
- * - **CMake -D values**: cmake may write the value verbatim into a generated
- *   .cmake file, then re-parse it — `\U` in `C:\Users\...` becomes an
- *   invalid escape. Forward slashes are cmake's native format.
- *
  * - **C/C++ string literal defines**: `-DFOO=\"C:\Users\..\"` puts the path
  *   in a `#define` that becomes a string literal at use site. `\U` →
  *   unicode escape error, `\b`/`\n` → wrong bytes.

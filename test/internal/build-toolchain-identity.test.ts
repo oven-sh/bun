@@ -132,13 +132,20 @@ test.skipIf(isWindows).concurrent.each([
   },
   // An explicit LLVM directory is its own pin.
   { clang: "23.1.2", env: { BUN_TOOLCHAIN_LLVM: "/somewhere" }, says: "accepted" },
-])("a CI machine's clang is compared with the pin: $clang $env", async ({ clang, env, says }) => {
+  {
+    clang: pins.llvm.version,
+    env: {},
+    noCmake: true,
+    says: `cmake is missing, and scripts/build/ci-images/spec.ts pins ${pins.cmake.version}`,
+  },
+])("a CI machine's tools are compared with the pins: $says $env", async ({ clang, env, noCmake, says }) => {
   using dir = tempDir("image-tools", {
     "bun": tool(pins.bun.version),
     "cmake": tool(`cmake version ${pins.cmake.version}`),
   });
   for (const name of ["bun", "cmake"]) chmodSync(join(String(dir), name), 0o755);
-  const toolchain = { bun: join(String(dir), "bun"), cmake: join(String(dir), "cmake"), clangVersion: clang };
+  const cmake = noCmake ? undefined : join(String(dir), "cmake");
+  const toolchain = { bun: join(String(dir), "bun"), cmake, clangVersion: clang };
   await using proc = Bun.spawn({
     cmd: [
       bunExe(),

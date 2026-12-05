@@ -368,8 +368,8 @@ export interface Config {
   esbuild: string;
   /** Optional — compiler launcher prefix. */
   ccache: string | undefined;
-  /** cmake executable: CI packages the zips with `cmake -E tar` (ci.ts). */
-  cmake: string;
+  /** Optional — only CI runs it, to package the zips with `cmake -E tar` (ci.ts). */
+  cmake: string | undefined;
   /** cargo executable. undefined when no rust toolchain is available. */
   cargo: string | undefined;
   /** CARGO_HOME — passed to cargo invocations for reproducibility. */
@@ -596,7 +596,7 @@ export interface Toolchain extends JsToolchain {
   cxxfilt: string | undefined;
   dsymutil: string | undefined;
   ccache: string | undefined;
-  cmake: string;
+  cmake: string | undefined;
   /** Cargo executable. Required only if a rust dep (lolhtml) is being built. */
   cargo: string | undefined;
   /** CARGO_HOME. Set alongside cargo; undefined when cargo is unavailable. */

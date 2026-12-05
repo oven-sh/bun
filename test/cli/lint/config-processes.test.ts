@@ -17,32 +17,82 @@ const env = {
   NO_COLOR: "1",
 };
 
-describe.concurrent("eslint.config.mjs files in sibling directories", () => {
-  const slow = isDebug || isASAN;
-  const timeout = slow ? 240_000 : 60_000;
-  // More directories than the walk visits before it starts threads.
-  const names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
-  const sources = Object.fromEntries(names.map(name => [`packages/${name}/index.js`, "var x;\ndebugger;\n"]));
+const slow = isDebug || isASAN;
+const timeout = slow ? 240_000 : 60_000;
+// More directories than the walk visits before it starts threads.
+const names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
 
+/** Polls until `condition` holds. False if it doesn't in time. */
+async function until(condition: () => boolean) {
+  const deadline = Date.now() + (slow ? 60_000 : 15_000);
+  while (!condition() && Date.now() < deadline) await new Promise(resolve => setImmediate(resolve));
+  return condition();
+}
+
+/** Field `index` of /proc/pid/stat, counted like proc(5) does, or undefined if the process is gone. */
+function stat(pid: number, index: number) {
+  try {
+    // The second field is the name in parentheses, and the name can have spaces.
+    return readFileSync(`/proc/${pid}/stat`, "utf8")
+      .replace(/^.*\) /s, "")
+      .split(" ")[index - 3];
+  } catch {}
+}
+
+function isRunning(pid: number) {
+  // An exited process keeps its pid until it's reaped: state Z (zombie), then briefly X (dead).
+  if (isLinux) return !["Z", "X", undefined].includes(stat(pid, 3));
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The pid that each of `files` holds. 0 for a file that isn't written yet. */
+function pidsIn(files: string[]) {
+  return files.map(file => {
+    try {
+      return Number(readFileSync(file, "utf8"));
+    } catch {
+      return 0;
+    }
+  });
+}
+
+function end(pids: number[]) {
+  for (const pid of pids) {
+    // It may exit at any moment, so don't check first. ESRCH means it's already gone.
+    try {
+      if (pid !== 0) process.kill(pid, "SIGKILL");
+    } catch {}
+  }
+}
+
+/** A config file's text. The one that starts first sees the one in `other` only if both run at once. */
+const seesOther = (other: string, config: string) => `import { existsSync, writeFileSync } from "node:fs";
+  writeFileSync(new URL("./started", import.meta.url), "");
+  const other = new URL("../${other}/started", import.meta.url);
+  const deadline = Date.now() + ${slow ? 60_000 : 20_000};
+  while (!existsSync(other) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+  const seen = existsSync(other);
+  export default ${config};`;
+
+describe.concurrent("config files in sibling directories", () => {
   test.each([
     ["", {}],
     // In this mode bun supervises a child that it waits for in the foreground.
     [" with --no-orphans", { BUN_FEATURE_FLAG_NO_ORPHANS: "1" }],
   ])(
-    "are loaded at the same time%s",
+    "bun lint loads them at the same time%s",
     async (_, more) => {
-      // The one that starts first sees the other only if both run at once.
-      const config = (other: string) => `import { existsSync, writeFileSync } from "node:fs";
-        writeFileSync(new URL("./started", import.meta.url), "");
-        const other = new URL("../${other}/started", import.meta.url);
-        const deadline = Date.now() + ${slow ? 60_000 : 20_000};
-        while (!existsSync(other) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
-        export default [{ rules: { [existsSync(other) ? "no-var" : "no-debugger"]: "error" } }];`;
+      const config = `[{ rules: { [seen ? "no-var" : "no-debugger"]: "error" } }]`;
       using dir = tempDir("bun-lint-config-processes", {
         "eslint.config.mjs": "export default [{}];",
-        ...sources,
-        "packages/a/eslint.config.mjs": config("b"),
-        "packages/b/eslint.config.mjs": config("a"),
+        ...Object.fromEntries(names.map(name => [`packages/${name}/index.js`, "var x;\ndebugger;\n"])),
+        "packages/a/eslint.config.mjs": seesOther("b", config),
+        "packages/b/eslint.config.mjs": seesOther("a", config),
       });
       await using proc = spawn({
         cmd: [bunExe(), "lint", "--threads", "2", "-f", "json-with-metadata"],
@@ -65,43 +115,50 @@ describe.concurrent("eslint.config.mjs files in sibling directories", () => {
     timeout,
   );
 
-  // No signal handler forwards it to one of several children.
-  test.skipIf(isWindows)(
-    "a signal that ends bun lint ends every process that loads one",
+  test(
+    "bun fmt loads them at the same time",
     async () => {
+      using dir = tempDir("bun-fmt-config-processes", {
+        ".prettierignore": "prettier.config.mjs\n",
+        // Right only with semicolons.
+        ...Object.fromEntries(names.map(name => [`packages/${name}/index.js`, "x;\n"])),
+        "packages/a/prettier.config.mjs": seesOther("b", "{ semi: seen }"),
+        "packages/b/prettier.config.mjs": seesOther("a", "{ semi: seen }"),
+      });
+      await using proc = spawn({
+        cmd: [bunExe(), "fmt", "--check", "--threads", "2"],
+        env,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      // The files that need formatting are listed on stdout.
+      expect({ stdout, stderr }).toEqual({ stdout: "", stderr: expect.stringContaining("All 9 files are formatted.") });
+      expect(exitCode).toBe(0);
+    },
+    timeout,
+  );
+
+  // No signal handler forwards it to one of several children.
+  test.skipIf(isWindows).each([
+    ["waits", "await new Promise(() => setInterval(() => {}, 1000));"],
+    // On other platforms the parent's exit arrives as an event, and an event loop that never turns doesn't get it.
+    ...(isLinux ? [["spins", "for (;;);"]] : []),
+  ])(
+    "a signal that ends bun lint ends every process that loads one and %s forever",
+    async (_, forever) => {
       const config = `import { writeFileSync } from "node:fs";
         writeFileSync(new URL("./pid.txt", import.meta.url), String(process.pid));
-        await new Promise(() => setInterval(() => {}, 1000));
+        ${forever}
         export default [];`;
       using dir = tempDir("bun-lint-config-processes", {
         "eslint.config.mjs": "export default [{}];",
-        ...sources,
+        ...Object.fromEntries(names.map(name => [`packages/${name}/index.js`, "var x;\n"])),
         "packages/a/eslint.config.mjs": config,
         "packages/b/eslint.config.mjs": config,
       });
-      const deadline = Date.now() + (slow ? 60_000 : 15_000);
-      const until = async (condition: () => boolean) => {
-        while (!condition() && Date.now() < deadline) await new Promise(resolve => setImmediate(resolve));
-        return condition();
-      };
-      const isRunning = (pid: number) => {
-        try {
-          // An exited process keeps its pid until it's reaped: state Z (zombie), then briefly X (dead).
-          if (isLinux) return !/^\d+ \(.*\) [ZX] /s.test(readFileSync(`/proc/${pid}/stat`, "utf8"));
-          process.kill(pid, 0);
-          return true;
-        } catch {
-          return false;
-        }
-      };
-      const pids = () =>
-        ["a", "b"].map(name => {
-          try {
-            return Number(readFileSync(join(String(dir), "packages", name, "pid.txt"), "utf8"));
-          } catch {
-            return 0;
-          }
-        });
+      const pids = () => pidsIn(["a", "b"].map(name => join(String(dir), "packages", name, "pid.txt")));
       await using proc = spawn({
         cmd: [bunExe(), "lint", "--threads", "2"],
         env,
@@ -117,12 +174,41 @@ describe.concurrent("eslint.config.mjs files in sibling directories", () => {
         expect(proc.signalCode).toBe("SIGTERM");
         expect(await until(() => !pids().some(isRunning))).toBe(true);
       } finally {
-        for (const pid of pids()) {
-          // It may exit at any moment, so don't check first. ESRCH means it's already gone.
-          try {
-            if (pid !== 0) process.kill(pid, "SIGKILL");
-          } catch {}
-        }
+        end(pids());
+      }
+    },
+    timeout,
+  );
+
+  // Only a child that bun supervises in the foreground gets a process group of its own, and there can be only one.
+  test.skipIf(!isLinux)(
+    "with --no-orphans, a process that loads one stays in bun lint's process group",
+    async () => {
+      using dir = tempDir("bun-lint-config-processes", {
+        "eslint.config.mjs": `import { writeFileSync } from "node:fs";
+          writeFileSync(new URL("./pid.txt", import.meta.url), String(process.pid));
+          await new Promise(() => setInterval(() => {}, 1000));
+          export default [];`,
+        "a.js": "a;\n",
+      });
+      const pids = () => pidsIn([join(String(dir), "pid.txt")]);
+      await using proc = spawn({
+        cmd: [bunExe(), "lint"],
+        env: { ...env, BUN_FEATURE_FLAG_NO_ORPHANS: "1" },
+        cwd: String(dir),
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      try {
+        expect(await until(() => pids()[0] !== 0)).toBe(true);
+        const group = (pid: number) => stat(pid, 5);
+        expect(group(pids()[0])).toBe(group(proc.pid));
+        proc.kill("SIGTERM");
+        await proc.exited;
+        expect(proc.signalCode).toBe("SIGTERM");
+        expect(await until(() => !pids().some(isRunning))).toBe(true);
+      } finally {
+        end(pids());
       }
     },
     timeout,

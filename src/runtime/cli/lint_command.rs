@@ -164,7 +164,7 @@ fn run_script(script: &Script) -> Result<Vec<u8>, Vec<u8>> {
             !loads_all
                 || (variables.put(b"BUN_FEATURE_FLAG_DISABLE_DEFERRED_REQUIRE", b"1")).is_ok()
         };
-        run_to_end(argv.clone(), script.cwd, &adapt, &input)
+        run_to_end(argv.clone(), script.cwd, &adapt, &input, false)
     };
     let mut result = run(script.loads_all)?;
     // It may have failed for want of what loading a module does.
@@ -197,7 +197,7 @@ fn run_git(command: &git::Command) -> Result<git::Finished, git::NotRun> {
             .iter()
             .all(|(name, value)| variables.put(name, value).is_ok())
     };
-    match run_to_end(argv, command.cwd, &adapt, &[command.input]) {
+    match run_to_end(argv, command.cwd, &adapt, &[command.input], true) {
         Ok(result) => Ok(git::Finished {
             is_ok: result.is_ok(),
             stdout: result.stdout,
@@ -209,13 +209,22 @@ fn run_git(command: &git::Command) -> Result<git::Finished, git::NotRun> {
 
 /// Runs `argv` in `cwd` with `input` on its stdin, and waits for it to exit. The child gets this process's environment
 /// after `adapt` has changed it. `adapt` returns false if it couldn't. `Err` holds the reason the command didn't run.
+///
+/// A signal that would end this process goes to a `foreground` child instead, and no other child may run meanwhile.
+/// Without `foreground`, the signal ends this process, and threads can each run a child at the same time.
 fn run_to_end(
     argv: Vec<Box<[u8]>>,
     cwd: &[u8],
     adapt: &dyn Fn(&mut bun_dotenv::Map) -> bool,
     input: &[&[u8]],
+    foreground: bool,
 ) -> Result<crate::api::bun::process::sync::Result, Vec<u8>> {
     use crate::api::bun::process::sync::{Options as SpawnOptions, SyncStdio, spawn};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static BACKGROUND_CHILDREN: AtomicUsize = AtomicUsize::new(0);
+    debug_assert!(!foreground || BACKGROUND_CHILDREN.load(Ordering::Relaxed) == 0);
+    BACKGROUND_CHILDREN.fetch_add(usize::from(!foreground), Ordering::Relaxed);
+    scopeguard::defer! { BACKGROUND_CHILDREN.fetch_sub(usize::from(!foreground), Ordering::Relaxed); }
     let mut variables = bun_dotenv::Loader::init();
     let is_ready = variables.load_process().is_ok() && adapt(&mut variables.map);
     if !is_ready {
@@ -238,8 +247,9 @@ fn run_to_end(
         stdin: SyncStdio::Pipe(read_end.handle()),
         cwd: Box::<[u8]>::from(cwd),
         envp: Some(envp.as_list()),
-        // Threads run these at the same time.
-        foreground: false,
+        foreground,
+        // Until a script has started, and `--no-orphans` makes it watch this process itself.
+        linux_pdeathsig: (!foreground).then_some(bun_sys::SignalCode::SIGKILL.0),
         ..Default::default()
     };
     // Write the input while reading the program's output, so that neither side blocks the other.

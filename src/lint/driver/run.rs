@@ -99,7 +99,8 @@ pub struct Environment<'e> {
     pub libs: bun_sema_driver::Libs<'e>,
     /// Runs a script to completion. `Ok` is what it printed to standard output. `Err` is why it failed.
     pub run_script: &'e (dyn Fn(&Script) -> Result<Vec<u8>, Vec<u8>> + Sync),
-    /// Runs git and waits for it to exit.
+    /// Runs git and waits for it to exit. Git gets the signals that are sent to this process, so this isn't called
+    /// while `run_script` runs on another thread.
     pub run_git: &'e (dyn Fn(&git::Command) -> Result<git::Finished, git::NotRun> + Sync),
     /// The command line of this process, without the executable.
     pub command_line: &'e [&'e [u8]],

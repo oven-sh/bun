@@ -1427,9 +1427,13 @@ mod spawn_process_body {
             pub argv0: Option<CStrRef<'a>>,
 
             /// Whether the signals that this process receives are forwarded to the child, and `--no-orphans` supervises
-            /// it. Both use state of the whole process, so there can be only one such child at a time. Without it,
-            /// each thread can wait for a child of its own, and on Linux the child is killed when its thread ends.
+            /// it. The whole process has one slot for each: of two such children at the same time, only the one that
+            /// started last gets the signals, and the thread that supervises reaps the other's exit status. Without it,
+            /// a signal ends this process, and each thread can wait for a child of its own.
             pub foreground: bool,
+            /// Linux only. The signal that the child gets when the thread that started it ends. `None` is `SIGKILL`
+            /// with `--no-orphans` and nothing without.
+            pub linux_pdeathsig: Option<u8>,
 
             /// Whether the child gets this process's descriptor `3 + index`, under the same number.
             #[cfg(windows)]
@@ -1473,6 +1477,7 @@ mod spawn_process_body {
                     use_execve_on_macos: false,
                     argv0: None,
                     foreground: true,
+                    linux_pdeathsig: None,
                     #[cfg(windows)]
                     inherited_extra_fds: Box::default(),
                     #[cfg(windows)]
@@ -1494,7 +1499,7 @@ mod spawn_process_body {
                     stream: false,
                     argv0: self.argv0,
                     new_process_group,
-                    linux_pdeathsig: (!self.foreground).then_some(bun_sys::SignalCode::SIGKILL.0),
+                    linux_pdeathsig: self.linux_pdeathsig,
                     #[cfg(windows)]
                     extra_fds: self
                         .inherited_extra_fds
@@ -1931,7 +1936,6 @@ mod spawn_process_body {
                     let r: Option<Maybe<Status>> = wait_linux_signalfd(
                         process.pid,
                         ppid,
-                        no_orphans,
                         &*_jc,
                         &mut out,
                         &mut out_fds_to_wait_for,
@@ -2281,7 +2285,6 @@ mod spawn_process_body {
         fn wait_linux_signalfd(
             child: libc::pid_t,
             ppid: libc::pid_t,
-            drain_orphans: bool,
             jc: &JobControl,
             out: &mut [Vec<u8>; 2],
             out_fds_to_wait_for: &mut [Fd; 2],
@@ -2383,23 +2386,18 @@ mod spawn_process_body {
                 // (b) the no-signalfd fallback; (c) subreaper-adopted orphans that
                 // would otherwise re-fire SIGCHLD forever.
                 //
-                // The `wait4(-1)` orphan drain is only valid when `drain_orphans`
-                // (i.e. on the watchdog-arming thread, where subreaper is armed
-                // and there is exactly one wait loop in the process). Off-thread
-                // callers — the threads of `bun lint` and `bun fmt` that load
-                // configurations — run several wait loops concurrently with no
-                // subreaper; a `wait4(-1)` there would reap a sibling thread's
-                // child, discard its status as an "orphan", and leave that sibling
-                // busy-polling a permanently-readable pidfd. Target `child`
-                // directly in that case.
+                // The `wait4(-1)` orphan drain is only valid on the watchdog-arming
+                // thread, where subreaper is armed, and for a foreground child: it
+                // reaps any child of the process, so a thread that waits for a child
+                // of its own meanwhile would lose the exit status. `spawn_posix`
+                // calls this under those conditions only.
                 //
                 // WUNTRACED only on a TTY: bridges Ctrl-Z via `JobControl`.
                 // Non-TTY callers never see stops, matching plain `bun run`.
                 let wopts: u32 =
                     (libc::WNOHANG | if jc.is_active() { libc::WUNTRACED } else { 0 }) as u32;
-                let wait_target: libc::pid_t = if drain_orphans { -1 } else { child };
                 loop {
-                    let r = posix_spawn::wait4(wait_target, wopts, None);
+                    let r = posix_spawn::wait4(-1, wopts, None);
                     let w = match &r {
                         Err(_) => break,
                         Ok(w) => *w,

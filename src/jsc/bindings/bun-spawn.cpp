@@ -285,6 +285,14 @@ extern "C" ssize_t posix_spawn_bun(
     int saved_dumpable = (request->set_uid || request->set_gid) ? prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) : -1;
     volatile bool cgroup_failed = false;
     bool join_cgroup_in_child = false;
+    const pid_t parent = request->linux_pdeathsig != 0 ? getpid() : 0;
+    // A signal that ends this process also ends the thread that waits in vfork. A child that asks for
+    // PR_SET_PDEATHSIG after that never gets the signal. In another PID namespace, the parent is 0.
+    const auto exitIfParentIsGone = [&]() {
+        pid_t now = (pid_t)syscall(SYS_getppid);
+        if (now != parent && now != 0)
+            rawExit(127);
+    };
 #endif
     pid_t child = -1;
 
@@ -366,10 +374,9 @@ extern "C" ssize_t posix_spawn_bun(
 
 #if OS(LINUX)
         // PR_SET_PDEATHSIG persists across exec, so any executable inherits it.
-        // Under vfork the parent is suspended, so there is no race between
-        // vfork returning and this prctl taking effect.
         if (request->linux_pdeathsig != 0) {
             prctl(PR_SET_PDEATHSIG, request->linux_pdeathsig, 0, 0, 0);
+            exitIfParentIsGone();
         }
 #endif
 
@@ -479,6 +486,7 @@ extern "C" ssize_t posix_spawn_bun(
         // (prctl(2)), so re-arm it after dropping credentials.
         if (request->linux_pdeathsig != 0 && (request->set_uid || request->set_gid)) {
             prctl(PR_SET_PDEATHSIG, request->linux_pdeathsig, 0, 0, 0);
+            exitIfParentIsGone();
         }
 #else
         if (request->set_gid && setgid((gid_t)request->gid) != 0) {

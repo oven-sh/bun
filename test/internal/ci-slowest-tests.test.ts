@@ -214,10 +214,12 @@ describe("scripts/update-test-durations.mjs parseLog", () => {
 
   test("does not charge the programs compiled ahead of time to the preceding test, and times them by what they say", () => {
     // A program's line says what it took: its own build or its share of one, and its run.
+    // One that is judged of how it grows has a line below it that says what was read, and that line is no header.
     const log = [
       bk(0, `--- ${gray("[1/5]")} test/last-serial.test.ts`),
       bk(700, `--- Running 3 programs compiled ahead of time (4-wide)`),
       bk(90000, `${gray("[2/5]")} test/aot/parallel/a.ts ${gray("(compile 1400 ms, run 14 ms)")}`),
+      bk(90000, gray("    98 | 112 | 172 MB at the sizes 25 | 100 | 400, 4 copies, and at most 193 MB at the last")),
       bk(90001, `${gray("[3/5]")} test/aot/parallel/b/main.ts ${gray("(compile 2990 ms, run 9 ms)")}`),
       bk(90002, `${gray("[4/5]")} test/aot/parallel/workers/c.mjs ${gray("(compile 9400 ms, run 310 ms)")}`),
       bk(90100, `--- ${gray("[5/5]")} vendor/x/package.json`),

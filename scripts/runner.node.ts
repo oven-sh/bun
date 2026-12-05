@@ -984,7 +984,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
   };
   type AotDriverLine =
     | { file: string; state: "compiling" }
-    | { file: string; state: "pass"; compileMs: number; runMs: number; plainMs: number }
+    | { file: string; state: "pass"; compileMs: number; runMs: number; plainMs: number; measured?: string }
     | {
         file: string;
         state: "fail";
@@ -1738,6 +1738,9 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         console.log(
           `${getAnsi("gray")}[${++i}/${total}]${getAnsi("reset")} ${title} ${getAnsi("gray")}${timing}${getAnsi("reset")}`,
         );
+        // Of a program that is judged of how it grows: what was read, so that the log shows how far it is from its bound.
+        // On a line of its own: scripts/update-test-durations.mjs reads the line above to its closing parenthesis.
+        if (verdict.measured) console.log(`${getAnsi("gray")}    ${verdict.measured}${getAnsi("reset")}`);
         okResults.push({ ...result, duration: verdict.compileMs + verdict.runMs + verdict.plainMs });
         return;
       }

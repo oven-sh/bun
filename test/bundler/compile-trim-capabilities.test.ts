@@ -240,6 +240,15 @@ test.each([
 test.each([
   // mov ecx, [rip + 0x37e8ea8c]; add [rax], al; add al, al; call stub
   ["a call is a place, and an `e8` in the operand of a `mov` is none", "8b0d8ceae837000000c0e831000000", "8006", 11],
+  // cmp dword [rbp - 1], 5; cmp [rax], al; add [rax], al; lea rax, [rip + stub]
+  ["an operand is a place, and an `ff 05` at the end of a `cmp` is none", "837dff0538000000488d0531000000", "8006", 11],
+  // mov al, 15; test [rcx], bh; add [rax], al; add al, al; je stub
+  [
+    "a conditional jump is a place, and an `0f 84` across two instructions is none",
+    "b00f8439000000c00f8432000000",
+    "8006",
+    10,
+  ],
   // ret; one zero; jmp stub
   ["a jump that begins the second function is a place", "c300e939000000", "800602", 3],
   // the last byte of an instruction; call stub

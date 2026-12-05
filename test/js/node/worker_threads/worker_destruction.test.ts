@@ -297,9 +297,9 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
             await round();
             const before = countHandles();
             for (let i = 0; i < 6; i++) await round();
-            // Each of the two pool threads keeps a Thread and an Event from its first call to Winsock, and an Event
-            // from its first read. The collector of this thread starts when it is needed.
-            const allowed = { Thread: 3, Event: 4 };
+            // Each of the two threads for files keeps a Thread to be watched with, a Thread and an Event from its first
+            // call to Winsock, and an Event from its first read. The collector of this thread starts when it is needed.
+            const allowed = { Thread: 5, Event: 4 };
             const leaks = () =>
               Object.entries(countHandles())
                 .map(([name, count]) => [name, count - (before[name] ?? 0)])

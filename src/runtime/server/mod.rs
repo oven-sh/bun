@@ -1250,6 +1250,17 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         let _ = throw_listen_error(self.global_this(), ListenApi::BunServe, &target, failure);
     }
 
+    /// Whether the UDP bind failed because of its port: the port is taken, or the process may not bind it.
+    /// No other failure, such as a denied socket() or the descriptor limit, is different for another port.
+    fn is_h3_port_refused(failure: uws_sys::app::ListenError) -> bool {
+        use bun_sys::SystemErrno;
+        failure.dns_error == 0
+            && matches!(
+                uws_sys::SocketGroup::errno(failure.error),
+                Some(SystemErrno::EADDRINUSE | SystemErrno::EACCES)
+            )
+    }
+
     /// The UDP socket of the HTTP/3 listener did not bind to `port`.
     #[cold]
     fn on_h3_listen_failed(&self, port: u16, failure: uws_sys::app::ListenError) {
@@ -2096,10 +2107,11 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                             match listened {
                                 Ok(socket) => this_ref.on_h3_listen(socket.as_ptr()),
                                 Err(failure) => {
-                                    // Only retry if TCP actually succeeded.
+                                    // Only retry if TCP actually succeeded, and if another port can bind.
                                     if tcp
                                         && port == 0
                                         && refused_ports.len() < MAX_REFUSED_PORTS
+                                        && Self::is_h3_port_refused(failure)
                                         && let Some(ls) = this_ref.listener.take()
                                     {
                                         refused_ports.push(ls);

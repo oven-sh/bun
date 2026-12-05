@@ -27,11 +27,13 @@ const EAI_CASES = {
 // FAIL_EPOLL_ADD=listener: listening TCP sockets (SO_ACCEPTCONN).
 // FAIL_EPOLL_ADD=accepted: connected SOCK_STREAM. FAIL_EPOLL_ADD=udp: SOCK_DGRAM.
 // Non-socket fds (timerfd, eventfd) always pass through.
+// LOG_LISTENER_ADD: writes a line to stderr for each listening TCP socket.
 const SHIM_C = /* c */ `
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <netdb.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
@@ -61,6 +63,7 @@ int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
             len = sizeof(int);
             getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &acceptconn, &len);
             int is_stream = (type == SOCK_STREAM);
+            if (is_stream && acceptconn && getenv("LOG_LISTENER_ADD")) dprintf(2, "listener\\n");
             if ((mode == 0 && is_stream && acceptconn) ||
                 (mode == 1 && is_stream && !acceptconn) ||
                 (mode == 2 && type == SOCK_DGRAM)) {
@@ -209,6 +212,17 @@ try {
 }
 `;
 
+// With port 0, Bun.serve binds TCP again for another port when the UDP port is taken. The UDP socket's ADD
+// fails here, which no other port changes.
+const H3_FIXTURE = /* js */ `
+try {
+  Bun.serve({ port: 0, hostname: "127.0.0.1", tls: ${JSON.stringify(tls)}, http3: true, fetch: () => new Response("ok") }).stop(true);
+  console.log("listening");
+} catch ({ code, syscall }) {
+  console.log(JSON.stringify({ code, syscall }));
+}
+`;
+
 let shimPath: string;
 let dir: ReturnType<typeof tempDir> | undefined;
 
@@ -223,6 +237,7 @@ beforeAll(async () => {
     "connect.js": CONNECT_FIXTURE,
     "udp.js": UDP_FIXTURE,
     "dns.js": DNS_FIXTURE,
+    "h3.js": H3_FIXTURE,
   });
   shimPath = join(String(dir), "shim.so");
   await using ccProc = Bun.spawn({
@@ -246,11 +261,15 @@ function shimEnv(mode: "listener" | "accepted" | "udp") {
   return { ...bunEnv, LD_PRELOAD: existing ? `${shimPath}:${existing}` : shimPath, FAIL_EPOLL_ADD: mode };
 }
 
-async function runWithShim(script: string, mode: "listener" | "accepted" | "udp" = "listener") {
+async function runWithShim(
+  script: string,
+  mode: "listener" | "accepted" | "udp" = "listener",
+  env: Record<string, string> = {},
+) {
   await using proc = Bun.spawn({
     cmd: [bunExe(), script],
     cwd: String(dir),
-    env: shimEnv(mode),
+    env: { ...shimEnv(mode), ...env },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -404,6 +423,18 @@ test.concurrent.skipIf(!isLinux || !cc)(
       code: "ENOSPC",
       errno: 28,
       message: expect.stringContaining("ENOSPC"),
+    });
+    expect(exitCode).toBe(0);
+  },
+);
+
+test.concurrent.skipIf(!isLinux || !cc)(
+  "Bun.serve with port 0 binds TCP once when the HTTP/3 UDP socket fails for a reason other than its port",
+  async () => {
+    const { stdout, stderr, exitCode } = await runWithShim("h3.js", "udp", { LOG_LISTENER_ADD: "1" });
+    expect({ stdout: stdout && JSON.parse(stdout), stderr }).toEqual({
+      stdout: { code: "ENOSPC", syscall: "bind" },
+      stderr: "listener\n",
     });
     expect(exitCode).toBe(0);
   },

@@ -9,7 +9,7 @@ use bun_sema::hir::{
 use bun_sema::import_sites::{
     ImportSite, ImportSiteKind, ImportSpecifier, JsxImport, OwnRequire, RequireCallForm,
     ResolvedForm, ResolvedFrom, does_import_meta_resolve_ask_resolver,
-    find_base_that_a_call_made_of_own_file, find_holder_of_require_made_for_choice,
+    find_base_that_a_call_made_of_own_file, find_chosen_require_base,
     find_module_printed_as_require, find_names_folded_by_transpiler,
     find_other_values_of_own_require, find_own_require, find_require_call,
     holds_import_meta_require, is_call_of_create_require,
@@ -317,13 +317,30 @@ pub(crate) fn lower_import_call(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     call: ExprId,
 ) -> ValueId {
+    let replaced = lowering.file.hir.replaced_evaluation(call);
+    match replaced.filter(|_| lowering.file.inputs.may_replace_evaluators) {
+        Some(replaced) => lowering.lower_in_place_of_evaluation(replaced, &mut |lowering| {
+            lower_written_import(lowering, call)
+        }),
+        None => lower_written_import(lowering, call),
+    }
+}
+
+fn lower_written_import(
+    lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
+    call: ExprId,
+) -> ValueId {
     let hir = lowering.file.hir;
     let ExprKind::ImportCall { args } = hir[call].kind else {
         unreachable!("lower_import_call takes an ImportCall");
     };
     let position = hir[call].pos;
     if hir.replaces_evaluation(position) {
-        lowering.set_position(hir.replaced_callee_position(position));
+        let callee = hir.replaced_callee_position(position);
+        lowering.set_position(callee);
+        if hir.text[callee as usize..].starts_with(b"eval") {
+            lowering.emit_test_of_replaced_callee(known::eval, BuiltinId::Eval);
+        }
         lowering.builder.check_evaluation(false);
     }
     let modules = lowering.file.inputs.modules;
@@ -468,7 +485,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         module: ModuleRef,
         options: Option<ValueId>,
     ) -> ValueId {
-        let module = self.file.inputs.modules.facade(module).unwrap_or(module);
+        let modules = self.file.inputs.modules;
+        // Nothing is known of the namespace that a call with options gives.
+        let options = match options {
+            None if modules.may_typed_form_answer_import(module) => Some(self.builder.undefined()),
+            _ => options,
+        };
+        let module = modules.facade(module).unwrap_or(module);
         let module = self.file.fragment.declare_module(module);
         let referrer = self.file.module_id();
         self.builder.import_module(module, options, referrer)
@@ -573,7 +596,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             && matches!(site.kind, ImportSiteKind::Require(_))
             && matches!(
                 own_require,
-                Some(OwnRequire::Made | OwnRequire::MadeForPath(_) | OwnRequire::MadeForChoice(_))
+                Some(OwnRequire::Made | OwnRequire::MadeForPath(_) | OwnRequire::MadeForChoice)
             )
             && require_call.is_none_or(|found| matches!(found.form, RequireCallForm::Direct));
         if is_maker_replaced
@@ -581,7 +604,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             && matches!(site.kind, ImportSiteKind::Require(_))
             && matches!(
                 own_require,
-                Some(OwnRequire::Made | OwnRequire::MadeForPath(_) | OwnRequire::MadeForChoice(_))
+                Some(OwnRequire::Made | OwnRequire::MadeForPath(_) | OwnRequire::MadeForChoice)
             )
         {
             return None;
@@ -611,7 +634,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 CalleeTest::IsRequireOf(exporter)
             }
             (OtherValues::Any, Some(exporter), Some(OwnRequire::MadeInOtherFile(_))) => {
-                if !modules.is_code_of_program(ModuleRef::File(exporter)) {
+                if !modules.is_code_of_program(ModuleRef::File(exporter))
+                    || (modules.runs_tests()
+                        && !modules.requests_transitively(self.file.file, exporter))
+                {
                     return None;
                 }
                 CalleeTest::IsMadeIn(exporter)
@@ -654,7 +680,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             Some(
                 OwnRequire::Made
                     | OwnRequire::MadeForPath(_)
-                    | OwnRequire::MadeForChoice(_)
+                    | OwnRequire::MadeForChoice
                     | OwnRequire::MadeInOtherFile(_)
             )
         );
@@ -780,7 +806,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                         | OwnRequire::MadeInOtherFile(_)
                         | OwnRequire::Made
                         | OwnRequire::MadeForPath(_) => test_of_value,
-                        OwnRequire::MadeForChoice(_) => CalleeTest::IsMadeIn(self.file.file),
+                        OwnRequire::MadeForChoice => CalleeTest::IsMadeIn(self.file.file),
                     }
                 }
                 CalleeKnowledge::Bound => {
@@ -821,7 +847,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
             _ => None,
         };
-        let choice = find_holder_of_require_made_for_choice(hir, bound, call);
+        let choice = find_chosen_require_base(hir, bound, call);
         let question = self.find_question_on_base(call, arguments, own_require);
         if !is_behind_test && kept.is_none() && choice.is_none() && question.is_none() {
             return None;
@@ -848,7 +874,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if let Some(kept) = kept {
             self.keep_require_of_real_maker(maker, made, kept);
         }
-        if let Some((_, place)) = choice {
+        if let Some(place) = choice {
             self.keep_require_if_base_is_own_file(maker, values[place], made);
         }
         match question {
@@ -1065,11 +1091,32 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let has_no_host = call::emit_call(self, starts_with, Some(letters), &[without_host]);
         let has_no_host = self.builder.to_boolean(has_no_host);
         let mut is_converted = self.create_block();
+        let may_lack_slashes = self.create_block();
         self.builder.branch(
             has_no_host,
             Edge::to(is_converted),
+            Edge::to(may_lack_slashes),
+        );
+
+        // `file:/folder/a.js` is `file:///folder/a.js`.
+        self.continue_in(may_lack_slashes);
+        let of_path = self.emit_text(b"file:/");
+        let is_of_path = call::emit_call(self, starts_with, Some(letters), &[of_path]);
+        let is_of_path = self.builder.to_boolean(is_of_path);
+        let may_have_host = self.create_block();
+        self.builder.branch(
+            is_of_path,
+            Edge::to(may_have_host),
             Edge::to(in_other_folder),
         );
+
+        self.continue_in(may_have_host);
+        let before_host = self.emit_text(b"file://");
+        let has_host = call::emit_call(self, starts_with, Some(letters), &[before_host]);
+        let has_host = self.builder.to_boolean(has_host);
+        self.builder
+            .branch(has_host, Edge::to(in_other_folder), Edge::to(is_converted));
+
         for encoded_separator in [&b"%2f"[..], b"%5c"] {
             self.continue_in(is_converted);
             let includes = self.emit_builtin_itself(BuiltinId::StringPrototypeIncludes);
@@ -1141,7 +1188,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.continue_in(done);
     }
 
-    fn add_to_set_of_requires(&mut self, set: VariableKey, made: ValueId) {
+    pub(in crate::lower) fn add_to_set_of_requires(&mut self, set: VariableKey, made: ValueId) {
         let variable = self.file.ensure_variable(set);
         let held = self.builder.get_module_variable(variable);
         let requires = self.builder.create_variable(None);
@@ -1379,6 +1426,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     fn emit_expected_callee(&mut self, expected: BuiltinId) -> ValueId {
+        if expected == BuiltinId::ModuleRequire
+            && let Some(require) = self.find_require_of_run()
+        {
+            return require;
+        }
         match table::entry(expected).scope {
             Scope::Module => {
                 let module = self.file.module_id();
@@ -1386,6 +1438,34 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
             Scope::Realm => self.builder.builtin(expected, true),
         }
+    }
+
+    fn emit_test_of_own_require(&mut self, callee: ValueId) -> ValueId {
+        let expected = self.emit_expected_callee(BuiltinId::ModuleRequire);
+        let is_expected = self.builder.strict_eq(callee, expected);
+        if !self.file.keeps_requires_of_runs() {
+            return is_expected;
+        }
+        let is_own = self.builder.create_variable(None);
+        let of_this_run = self.create_block();
+        let of_other_run = self.create_block();
+        let decided = self.create_block();
+        self.builder
+            .branch(is_expected, Edge::to(of_this_run), Edge::to(of_other_run));
+
+        self.continue_in(of_this_run);
+        let yes = self.builder.boolean(true);
+        self.builder.write_variable(is_own, yes);
+        self.jump(decided);
+
+        self.continue_in(of_other_run);
+        let kept = VariableKey::RequiresMadeForOwnFile(self.file.file);
+        let is_kept = self.emit_test_of_set_of_requires(kept, callee);
+        self.builder.write_variable(is_own, is_kept);
+        self.jump(decided);
+
+        self.continue_in(decided);
+        self.builder.read_variable(is_own)
     }
 
     fn emit_test_of_method(
@@ -1410,10 +1490,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
         self.continue_in(method_is_expected);
         let is_require = match require {
-            OwnRequire::OfFile => {
-                let expected_receiver = self.emit_expected_callee(BuiltinId::ModuleRequire);
-                self.builder.strict_eq(receiver, expected_receiver)
-            }
+            OwnRequire::OfFile => self.emit_test_of_own_require(receiver),
             OwnRequire::Made
             | OwnRequire::MadeForPath(_)
             | OwnRequire::OfOtherFile(_)
@@ -1423,7 +1500,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     None => self.builder.boolean(true),
                 }
             }
-            OwnRequire::MadeForChoice(_) => {
+            OwnRequire::MadeForChoice => {
                 let kept = VariableKey::RequiresMadeForOwnFile(self.file.file);
                 self.emit_test_of_set_of_requires(kept, receiver)
             }
@@ -1482,10 +1559,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let referrer = self.referrer_of(site);
         let spelled_modules = candidates.spelled_modules();
         let is_answered_by_program = |spelled: &&SpelledModule| {
-            !matches!(spelled.module, ModuleRef::External { .. })
-                && does_import_meta_resolve_ask_resolver(
-                    self.file.queries.atom_bytes(spelled.spelling),
-                )
+            // A name among others brings no built-in module into the program, so the resolver answers for one.
+            !matches!(
+                spelled.module,
+                ModuleRef::External { .. } | ModuleRef::Runtime(_)
+            ) && does_import_meta_resolve_ask_resolver(
+                self.file.queries.atom_bytes(spelled.spelling),
+            )
         };
         let answered: Vec<&SpelledModule> = spelled_modules
             .iter()
@@ -1573,10 +1653,17 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             false => None,
         };
         let from_created_require = plan.is_from_created_require;
+        let requirer = match plan.records {
+            true => {
+                let file = ModuleRef::File(self.file.file);
+                self.file.fragment.declare_module(file)
+            }
+            false => referrer,
+        };
         if plan.records {
             self.builder.record_require(
                 module,
-                referrer,
+                requirer,
                 requirer_object,
                 from_created_require,
                 false,
@@ -1590,7 +1677,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let names_run = requirer_object.is_some();
             self.builder.record_require(
                 module,
-                referrer,
+                requirer,
                 requirer_object,
                 from_created_require,
                 names_run,
@@ -1680,12 +1767,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let done = self.create_block();
         for (_, form) in forms {
             let form = (self.file.fragment).declare_module(ModuleRef::File(form));
-            let namespace = (self.builder).require_module(form, referrer, specifier, None, true);
-            let is_held = self.builder.type_test(namespace, TypeTable::OBJECT);
-            self.builder.write_variable(answer, namespace);
+            let held = (self.builder).require_module(form, referrer, specifier, None, true);
+            let is_not_held = self.builder.type_test(held, TypeTable::UNDEFINED);
+            self.builder.write_variable(answer, held);
             let not_held = self.create_block();
             self.builder
-                .branch(is_held, Edge::to(done), Edge::to(not_held));
+                .branch(is_not_held, Edge::to(not_held), Edge::to(done));
 
             self.continue_in(not_held);
         }
@@ -2502,13 +2589,21 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         candidates: AnswersOfResolver<'_>,
     ) -> ValueId {
         let is_url = candidates.form != ResolvedForm::Path;
-        let text = match candidates.form {
-            ResolvedForm::UrlObject if !candidates.spelled_modules.is_empty() => {
+        let result = self.builder.create_variable(None);
+        let done = self.create_block();
+        let is_object =
+            candidates.form == ResolvedForm::UrlObject && !candidates.spelled_modules.is_empty();
+        let (text, specifier) = match load {
+            ComputedLoad::Import if is_object => {
+                let text = self.emit_text_of_imported_object(answer, result, done);
+                (text, text)
+            }
+            _ if is_object => {
                 let name = self.file.intern_bytes(b"href");
                 let name = PropertyName::Constant(self.file.text_key(name));
-                self.emit_get(answer, name)
+                (self.emit_get(answer, name), answer)
             }
-            _ => answer,
+            _ => (answer, answer),
         };
         let mut stands_for: FxHashMap<Vec<u8>, Option<ModuleRef>> = FxHashMap::default();
         for spelled in candidates.spelled_modules {
@@ -2520,11 +2615,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 }
             }
         }
-        let result = self.builder.create_variable(None);
-        let done = self.create_block();
         for spelled in candidates.spelled_modules {
             let answer_for_candidate =
-                self.emit_resolve_of_name(spelled.spelling, None, spelled.module, is_url);
+                self.emit_path_found_at_build(spelled.spelling, None, spelled.module, is_url);
             let is_candidate = self.builder.strict_eq(text, answer_for_candidate);
             let candidate = self.create_block();
             let mut other = self.create_block();
@@ -2567,12 +2660,34 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
             self.continue_in(other);
         }
-        let loaded = self.emit_load_by_name(load, referrer, answer, candidates.known_of_name);
+        let loaded = self.emit_load_by_name(load, referrer, specifier, candidates.known_of_name);
         self.builder.write_variable(result, loaded);
         self.jump(done);
 
         self.continue_in(done);
         self.builder.read_variable(result)
+    }
+
+    fn emit_text_of_imported_object(
+        &mut self,
+        object: ValueId,
+        result: LocalVariable,
+        done: BlockId,
+    ) -> ValueId {
+        let converted = self.create_block();
+        let handler = self.begin_handler(BlockRole::CatchHandler, None);
+        let text = self.builder.to_string(object);
+        self.end_handler(handler);
+        self.jump(converted);
+
+        self.continue_in(handler.block());
+        let error = self.builder.catch_value();
+        let rejected = self.emit_settled_promise(BuiltinId::PromiseReject, error);
+        self.builder.write_variable(result, rejected);
+        self.jump(done);
+
+        self.continue_in(converted);
+        text
     }
 
     fn emit_load_by_name(
@@ -2628,7 +2743,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return None;
         };
         match self.file.inputs.sources.source_path(file) {
-            Some(path) if !bun_paths::is_absolute_loose(self.file.queries.atom_bytes(name)) => {
+            Some(path) if !bun_paths::portable::is_absolute(self.file.queries.atom_bytes(name)) => {
                 Some(self.emit_text(&path))
             }
             _ => Some(self.emit_name_as_given(name, given)),
@@ -2719,6 +2834,24 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         module: ModuleRef,
         is_url: bool,
     ) -> ValueId {
+        let is_path = bun_paths::portable::is_absolute(self.file.queries.atom_bytes(name));
+        if is_path && !is_url && self.file.has_source_path_of(module) {
+            let specifier = self.emit_name_as_given(name, given);
+            let referrer = self.file.module_id();
+            return self
+                .builder
+                .resolve_dynamic(specifier, referrer, false, false);
+        }
+        self.emit_path_found_at_build(name, given, module, is_url)
+    }
+
+    fn emit_path_found_at_build(
+        &mut self,
+        name: Atom,
+        given: Option<ValueId>,
+        module: ModuleRef,
+        is_url: bool,
+    ) -> ValueId {
         if !is_url && let Some(asked) = self.file.builtin_name_as_asked(name, module) {
             let asked = asked.to_vec();
             let asked = self.file.intern_bytes(&asked);
@@ -2726,7 +2859,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
         if !is_url
             && let ModuleRef::File(file) = module
-            && !bun_paths::is_absolute_loose(self.file.queries.atom_bytes(name))
             && let Some(path) = self.file.inputs.sources.source_path(file)
         {
             return self.emit_text(&path);
@@ -2741,7 +2873,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         module: ModuleRef,
         is_url: bool,
     ) -> ValueId {
-        let is_path = bun_paths::is_absolute_loose(self.file.queries.atom_bytes(name));
+        let is_path = bun_paths::portable::is_absolute(self.file.queries.atom_bytes(name));
         let name = self.file.intern_atom(name);
         let referrer = self.file.module_id();
         let is_host_value =
@@ -3028,6 +3160,9 @@ fn lower_tested_call(
     lowering.did_lower_callee_of_site(callee.function);
     let mut other_callee = callee;
     let condition = match test {
+        CalleeTest::Expected(BuiltinId::ModuleRequire) => {
+            lowering.emit_test_of_own_require(callee.function)
+        }
         CalleeTest::Expected(expected) => {
             let expected = lowering.emit_expected_callee(expected);
             lowering.builder.strict_eq(callee.function, expected)
@@ -3068,6 +3203,11 @@ fn lower_tested_call(
     let other = lowering.create_block();
     let done = lowering.create_block();
     let (if_true, if_false) = match test {
+        CalleeTest::Expected(BuiltinId::ModuleRequire)
+            if lowering.file.keeps_requires_of_runs() =>
+        {
+            (Edge::to(matched), Edge::to(other))
+        }
         CalleeTest::Expected(_) => {
             other_callee.function = lowering.builder.add_edge_result(other);
             other_callee.key = None;

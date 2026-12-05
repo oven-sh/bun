@@ -1,5 +1,6 @@
 // when we don't want to use @cInclude, we can just stick wrapper functions here
 #include "root.h"
+#include "OwnedFd.h"
 #include <cstdio>
 #include <cstdlib>
 
@@ -20,7 +21,6 @@
 #include <pthread.h>
 #include <termios.h>
 #include <sys/ioctl.h>
-#include <sys/socket.h>
 #if OS(DARWIN)
 #include <mach-o/loader.h>
 #endif
@@ -34,14 +34,13 @@
 #endif
 #endif
 #else
-#include <uv.h>
+#include <fcntl.h>
 #include <windows.h>
 #include <corecrt_io.h>
 #include <atomic>
 #include <new>
 #include <wtf/Threading.h>
 #endif // !OS(WINDOWS)
-#include <lshpack.h>
 
 // Runs before Output and the Windows env block are initialized, so it uses the CRT.
 extern "C" [[noreturn]] void bun_abort_missing_simd()
@@ -60,43 +59,28 @@ extern "C" [[noreturn]] void bun_abort_missing_simd()
     exit(134);
 }
 
+#if !OS(WINDOWS)
 // Error condition is encoded as max int32_t.
 // The only error in this function is ESRCH (no process found)
 extern "C" int32_t get_process_priority(int32_t pid)
 {
-#if OS(WINDOWS)
-    int priority = 0;
-    if (uv_os_getpriority(pid, &priority))
-        return std::numeric_limits<int32_t>::max();
-    return priority;
-#else
     errno = 0;
     int priority = getpriority(PRIO_PROCESS, pid);
     if (priority == -1 && errno != 0)
         return std::numeric_limits<int32_t>::max();
     return priority;
-#endif // OS(WINDOWS)
 }
 
 extern "C" int32_t set_process_priority(int32_t pid, int32_t priority)
 {
-#if OS(WINDOWS)
-    return uv_os_setpriority(pid, priority);
-#else
     return setpriority(PRIO_PROCESS, pid, priority);
-#endif // OS(WINDOWS)
 }
 
-#if !OS(WINDOWS)
 extern "C" bool is_executable_file(const char* path)
 {
 #if defined(O_EXEC) && !OS(LINUX)
     // musl defines O_EXEC as O_PATH, which opens any file.
-    int fd = open(path, O_EXEC | O_CLOEXEC | O_NONBLOCK | O_NOCTTY, 0);
-    if (fd < 0)
-        return false;
-    close(fd);
-    return true;
+    return !!Bun::OwnedFd { open(path, O_EXEC | O_CLOEXEC | O_NONBLOCK | O_NOCTTY, 0) };
 #endif // defined(O_EXEC) && !OS(LINUX)
 
     struct stat st;
@@ -108,13 +92,6 @@ extern "C" bool is_executable_file(const char* path)
 }
 #endif
 
-extern "C" void bun_ignore_sigpipe()
-{
-#if !OS(WINDOWS)
-    // ignore SIGPIPE
-    signal(SIGPIPE, SIG_IGN);
-#endif
-}
 extern "C" ssize_t bun_sysconf__SC_CLK_TCK()
 {
 #ifdef __APPLE__
@@ -124,18 +101,14 @@ extern "C" ssize_t bun_sysconf__SC_CLK_TCK()
 #endif
 }
 
+#if !OS(WINDOWS)
 // Host CPU count, ignoring sched_getaffinity and cgroup cpu.max (unlike WTF::numberOfProcessorCores).
 // Used to size os.cpus() so it matches the native cpus() result count.
 extern "C" int32_t bun_sysconf__SC_NPROCESSORS_ONLN()
 {
-#if OS(WINDOWS)
-    SYSTEM_INFO sysinfo;
-    GetSystemInfo(&sysinfo);
-    return sysinfo.dwNumberOfProcessors;
-#else
     return sysconf(_SC_NPROCESSORS_ONLN);
-#endif
 }
+#endif
 
 #if OS(DARWIN) && BUN_DEBUG
 #include <malloc/malloc.h>
@@ -194,18 +167,18 @@ extern "C" size_t Bun__memoryFootprint()
 extern "C" size_t Bun__memoryFootprint()
 {
     // smaps_rollup (Linux ≥4.14) is one read instead of walking every VMA.
-    int fd;
+    int opened;
     do {
-        fd = open("/proc/self/smaps_rollup", O_RDONLY | O_CLOEXEC);
-    } while (fd == -1 && errno == EINTR);
-    if (fd == -1) return 0;
+        opened = open("/proc/self/smaps_rollup", O_RDONLY | O_CLOEXEC);
+    } while (opened == -1 && errno == EINTR);
+    Bun::OwnedFd fd { opened };
+    if (!fd) return 0;
 
     char buf[2048];
     ssize_t n;
     do {
-        n = read(fd, buf, sizeof(buf) - 1);
+        n = read(fd.get(), buf, sizeof(buf) - 1);
     } while (n == -1 && errno == EINTR);
-    close(fd);
     if (n <= 0) return 0;
     buf[n] = '\0';
 
@@ -405,18 +378,19 @@ static WTF::Vector<int>& inheritedFileDescriptors()
 
 extern "C" void bun_remember_inherited_file_descriptors()
 {
-    DIR* directory = opendir("/proc/self/fd");
+    std::unique_ptr<DIR, decltype([](DIR* directory) { closedir(directory); })> directory { opendir("/proc/self/fd") };
     if (!directory)
         return;
-    while (struct dirent* entry = readdir(directory)) {
+    while (struct dirent* entry = readdir(directory.get())) {
         char* end = nullptr;
         long fd = strtol(entry->d_name, &end, 10);
-        if (end != entry->d_name && *end == '\0' && fd >= 3 && fd <= INT_MAX && fd != dirfd(directory))
+        if (end != entry->d_name && *end == '\0' && fd >= 3 && fd <= INT_MAX && fd != dirfd(directory.get()))
             inheritedFileDescriptors().append(static_cast<int>(fd));
     }
-    closedir(directory);
 }
 #endif
+
+extern "C" void Bun__willRestartProcess();
 
 extern "C" void on_before_reload_process_posix([[maybe_unused]] bool closeInheritedFileDescriptors)
 {
@@ -476,6 +450,8 @@ extern "C" void on_before_reload_process_posix([[maybe_unused]] bool closeInheri
     sigset_t signal_set;
     sigemptyset(&signal_set);
     sigprocmask(SIG_SETMASK, &signal_set, nullptr);
+
+    Bun__willRestartProcess();
 }
 
 #if OS(LINUX)
@@ -724,134 +700,6 @@ extern "C" int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* at
 
 #endif // !OS(WINDOWS)
 
-#define LSHPACK_MAX_HEADER_SIZE 65536
-// ls-hpack is built with the same width, see lsxpackDefines in scripts/build/deps/lshpack.ts.
-static_assert(sizeof(lsxpack_strlen_t) == 4 && offsetof(lsxpack_header_t, chain_next_idx) == sizeof(char*) + 24,
-    "LSXPACK_MAX_STRLEN must be UINT32_MAX");
-
-// Lazily heap-allocated so it doesn't land in the .tls section on Windows
-// (PE has no TLS BSS; a static thread_local char[65536] ships as 64 KB of
-// zeros in bun.exe and is copied into every thread's TLS block at creation).
-static std::unique_ptr<char[]>& shared_header_buffer_slot()
-{
-    static thread_local std::unique_ptr<char[]> buffer;
-    return buffer;
-}
-
-static char* shared_header_buffer_get()
-{
-    auto& buffer = shared_header_buffer_slot();
-    if (!buffer) [[unlikely]] {
-        buffer.reset(new char[LSHPACK_MAX_HEADER_SIZE]);
-    }
-    return buffer.get();
-}
-
-// A Worker returns out of shutdown() instead of calling pthread_exit, and the process can exit
-// before its TLS destructors run, so the worker releases this explicitly at teardown. The getter
-// re-allocates on demand.
-extern "C" void Bun__freeSharedHeaderBufferForThreadExit()
-{
-    shared_header_buffer_slot().reset();
-}
-
-extern "C" {
-typedef void* (*lshpack_wrapper_alloc)(size_t size);
-typedef void (*lshpack_wrapper_free)(void*);
-typedef struct {
-    struct lshpack_enc enc;
-    struct lshpack_dec dec;
-    lshpack_wrapper_free free;
-} lshpack_wrapper;
-
-typedef struct {
-    const char* name;
-    size_t name_len;
-    const char* value;
-    size_t value_len;
-    bool never_index;
-    uint16_t hpack_index;
-} lshpack_header;
-
-lshpack_wrapper* lshpack_wrapper_init(lshpack_wrapper_alloc alloc, lshpack_wrapper_free free, unsigned max_capacity)
-{
-    lshpack_wrapper* coders = (lshpack_wrapper*)alloc(sizeof(lshpack_wrapper));
-    if (!coders)
-        return nullptr;
-    coders->free = free;
-    if (lshpack_enc_init(&coders->enc) != 0)
-        return nullptr;
-    lshpack_dec_init(&coders->dec);
-    lshpack_enc_set_max_capacity(&coders->enc, max_capacity);
-    lshpack_dec_set_max_capacity(&coders->dec, max_capacity);
-    return coders;
-}
-
-size_t lshpack_wrapper_encode(lshpack_wrapper* self,
-    const unsigned char* name, size_t name_len,
-    const unsigned char* val, size_t val_len,
-    int never_index,
-    unsigned char* buffer, size_t buffer_len, size_t buffer_offset)
-{
-    if (name_len + val_len > LSHPACK_MAX_HEADER_SIZE)
-        return 0;
-
-    char* shared_header_buffer = shared_header_buffer_get();
-    lsxpack_header_t hdr;
-    memset(&hdr, 0, sizeof(lsxpack_header_t));
-    memcpy(&shared_header_buffer[0], name, name_len);
-    memcpy(&shared_header_buffer[name_len], val, val_len);
-    lsxpack_header_set_offset2(&hdr, &shared_header_buffer[0], 0, name_len, name_len, val_len);
-    if (never_index) {
-        hdr.indexed_type = 2;
-    }
-    auto* start = buffer + buffer_offset;
-    auto* ptr = lshpack_enc_encode(&self->enc, start, buffer + buffer_len, &hdr);
-    if (!ptr)
-        return 0;
-    return ptr - start;
-}
-
-size_t lshpack_wrapper_decode(lshpack_wrapper* self,
-    const unsigned char* src, size_t src_len,
-    lshpack_header* output)
-{
-    lsxpack_header_t hdr;
-    memset(&hdr, 0, sizeof(lsxpack_header_t));
-    lsxpack_header_prepare_decode(&hdr, shared_header_buffer_get(), 0, LSHPACK_MAX_HEADER_SIZE);
-
-    const unsigned char* s = src;
-
-    auto rc = lshpack_dec_decode(&self->dec, &s, s + src_len, &hdr);
-    if (rc != 0)
-        return 0;
-
-    output->name = lsxpack_header_get_name(&hdr);
-    output->name_len = hdr.name_len;
-    output->value = lsxpack_header_get_value(&hdr);
-    output->value_len = hdr.val_len;
-    output->never_index = (hdr.flags & LSXPACK_NEVER_INDEX) != 0;
-    if (hdr.hpack_index != LSHPACK_HDR_UNKNOWN && hdr.hpack_index <= LSHPACK_HDR_WWW_AUTHENTICATE) {
-        output->hpack_index = hdr.hpack_index - 1;
-    } else {
-        output->hpack_index = 255;
-    }
-    return s - src;
-}
-
-void lshpack_wrapper_enc_set_max_capacity(lshpack_wrapper* self, unsigned max_capacity)
-{
-    lshpack_enc_set_max_capacity(&self->enc, max_capacity);
-}
-
-void lshpack_wrapper_deinit(lshpack_wrapper* self)
-{
-    lshpack_dec_cleanup(&self->dec);
-    lshpack_enc_cleanup(&self->enc);
-    self->free(self);
-}
-}
-
 #if OS(LINUX)
 
 #include <linux/fs.h>
@@ -912,13 +760,9 @@ static termios termios_to_restore_later[3];
 // from normal execution; sig_atomic_t is the only integral type POSIX
 // guarantees can be accessed atomically across that boundary.
 extern "C" volatile sig_atomic_t bun_stdio_modified[3] = { 0, 0, 0 };
-#endif
 
 extern "C" void bun_restore_stdio()
 {
-
-#if !OS(WINDOWS)
-
     // Only suppress the restore when Bun is a pipeline producer (stdout is a
     // pipe, not a TTY) and it didn't touch termios itself. That's the #29592
     // case — a downstream consumer on the same /dev/pts/* device has already
@@ -954,10 +798,8 @@ extern "C" void bun_restore_stdio()
         while (err == -1 && errno == EINTR);
         pthread_sigmask(SIG_UNBLOCK, &sa, nullptr);
     }
-#endif
 }
 
-#if !OS(WINDOWS)
 // Implemented by bun_core::Global::raise_default_action.
 extern "C" [[noreturn]] void Bun__raiseDefaultAction(int sig);
 
@@ -969,22 +811,7 @@ extern "C" void onExitSignal(int sig)
 #endif
 
 #if OS(WINDOWS)
-extern "C" void Bun__restoreWindowsStdio();
-BOOL WINAPI Ctrlhandler(DWORD signal)
-{
-
-    if (signal == CTRL_C_EVENT) {
-        Bun__restoreWindowsStdio();
-        SetConsoleCtrlHandler(Ctrlhandler, FALSE);
-    }
-
-    return FALSE;
-}
-
-extern "C" void Bun__setCTRLHandler(BOOL add)
-{
-    SetConsoleCtrlHandler(Ctrlhandler, add);
-}
+extern "C" void Bun__installConsoleControlHandler();
 
 // Held, never released, across ExitProcess: a WTF suspender it kills between
 // SuspendThread and ResumeThread of this thread would leave it suspended forever.
@@ -1100,41 +927,20 @@ extern "C" void bun_initialize_process()
     }
 #elif OS(WINDOWS)
     for (int fd = 0; fd <= 2; ++fd) {
-        auto handle = reinterpret_cast<HANDLE>(uv_get_osfhandle(fd));
+        auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
         if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) == FILE_TYPE_UNKNOWN) {
             // Ignore _close result. If it fails or not depends on used Windows
             // version. We will just check _open result.
             _close(fd);
             bun_is_stdio_null[fd] = 1;
-            if (fd != _open("nul", O_RDWR)) {
-                RELEASE_ASSERT_NOT_REACHED();
-            } else {
-                switch (fd) {
-                case 0: {
-                    SetStdHandle(STD_INPUT_HANDLE, uv_get_osfhandle(fd));
-                    ASSERT(GetStdHandle(STD_INPUT_HANDLE) == uv_get_osfhandle(fd));
-                    break;
-                }
-                case 1: {
-                    SetStdHandle(STD_OUTPUT_HANDLE, uv_get_osfhandle(fd));
-                    ASSERT(GetStdHandle(STD_OUTPUT_HANDLE) == uv_get_osfhandle(fd));
-                    break;
-                }
-                case 2: {
-                    SetStdHandle(STD_ERROR_HANDLE, uv_get_osfhandle(fd));
-                    ASSERT(GetStdHandle(STD_ERROR_HANDLE) == uv_get_osfhandle(fd));
-                    break;
-                }
-                default: {
-                    ASSERT_NOT_REACHED();
-                }
-                }
-            }
+            int nullFd = _open("nul", O_RDWR);
+            RELEASE_ASSERT(nullFd == fd);
+            constexpr DWORD standardHandles[] = { STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE };
+            SetStdHandle(standardHandles[fd], reinterpret_cast<HANDLE>(_get_osfhandle(fd)));
         }
     }
 
-    // add ctrl+c handler on windows
-    Bun__setCTRLHandler(1);
+    Bun__installConsoleControlHandler();
 #endif
 
 #if OS(DARWIN)
@@ -1149,13 +955,7 @@ extern "C" void bun_initialize_process()
 #endif
 }
 
-#if OS(WINDOWS)
-extern "C" int32_t open_as_nonblocking_tty(int32_t fd, int32_t mode)
-{
-    RELEASE_ASSERT_NOT_REACHED();
-}
-
-#else
+#if !OS(WINDOWS)
 
 static bool can_open_as_nonblocking_tty(int32_t fd)
 {
@@ -1200,26 +1000,6 @@ extern "C" [[ZIG_EXPORT(nothrow)]] size_t Bun__ramSize()
     // This value is cached internally.
     return WTF::ramSize();
 }
-
-#if !OS(WINDOWS)
-
-extern "C" void Bun__disableSOLinger(int fd)
-{
-    struct linger l = { 1, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_LINGER, &l, sizeof(l));
-}
-
-#else
-
-#include <winsock2.h>
-
-extern "C" void Bun__disableSOLinger(SOCKET fd)
-{
-    struct linger l = { 1, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_LINGER, (char*)&l, sizeof(l));
-}
-
-#endif
 
 extern "C" int ffi_vprintf(const char* fmt, va_list ap)
 {

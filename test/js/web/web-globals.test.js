@@ -1,7 +1,11 @@
 import { spawn } from "bun";
 import { describe, expect, it, test } from "bun:test";
 import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir, withoutAggressiveGC } from "harness";
+import { spawn as nodeSpawn } from "node:child_process";
+import { once } from "node:events";
+import { connect } from "node:net";
 import { join } from "node:path";
+import { text } from "node:stream/consumers";
 import storesThatEndInADefinition from "../bun/jsc/stores-that-end-in-a-definition-fixture.js";
 
 test("exists", () => {
@@ -311,6 +315,15 @@ test("MessageEvent", () => {
   expect(called).toBe(true);
 });
 
+test.each([Event, CustomEvent, ErrorEvent, CloseEvent, MessageEvent].map(C => [C.name, C]))(
+  "new %s() without a type throws ERR_MISSING_ARGS",
+  (_, C) => {
+    expect(() => new C()).toThrow(
+      expect.objectContaining({ name: "TypeError", code: "ERR_MISSING_ARGS", message: "Not enough arguments" }),
+    );
+  },
+);
+
 it("crypto.getRandomValues", () => {
   var foo = new Uint8Array(32);
 
@@ -553,6 +566,33 @@ test("confirm (no) windows newline", async () => {
   expect(await proc.stderr.text()).toBe("No\n");
 });
 
+test.skipIf(!isWindows)("prompt retries the read when it is cancelled", async () => {
+  using dir = tempDir("prompt-cancelled", {
+    "forward-fd.js": `process.exitCode = await Bun.spawn([process.execPath, "main.js"], { stdio: [3, "inherit", "inherit"] }).exited;`,
+    "main.js": `
+      new Worker("./cancel.js");
+      console.log(JSON.stringify(prompt("Q?")));
+      process.exit();`,
+    "cancel.js": `
+      const { GetStdHandle, CancelIoEx } = require("bun:ffi").dlopen("kernel32.dll", {
+        GetStdHandle: { args: ["i32"], returns: "ptr" },
+        CancelIoEx: { args: ["ptr", "ptr"], returns: "i32" },
+      }).symbols;
+      while (!CancelIoEx(GetStdHandle(-10), null)) Bun.sleepSync(1);
+      require("fs").writeSync(2, "cancelled");`,
+  });
+  // fd 3 is overlapped. On a synchronous handle CancelIoEx() would block on the retried read.
+  const child = nodeSpawn(bunExe(), ["forward-fd.js"], {
+    cwd: String(dir),
+    stdio: ["ignore", "pipe", "pipe", "pipe"],
+    env: bunEnv,
+  });
+  child.stdio[3].on("error", () => {});
+  child.stderr.once("data", () => child.stdio[3].write("yes\n"));
+  const [stdout, [exitCode]] = await Promise.all([text(child.stdout), once(child, "close")]);
+  expect({ stdout, exitCode }).toEqual({ stdout: 'Q? "yes"\n', exitCode: 0 });
+});
+
 // Only the CRLF terminator's `\r` is stripped. An earlier `\r` is part of the answer.
 test.concurrent.each([
   ["hello\r\n", "hello"],
@@ -576,6 +616,37 @@ test.concurrent.each([
     stderr: JSON.stringify(expected) + "\n",
     exitCode: 0,
   });
+});
+
+// The child's end of an extra pipe is overlapped. `ReadFile` waits for the signal of such a handle, which the end of any request on it sets.
+test.skipIf(!isWindows)("prompt waits on an overlapped stdin that another process writes to", async () => {
+  const sharesItsPipe = `
+    const asks = Bun.spawn({
+      cmd: [process.execPath, "-e", 'console.error(JSON.stringify(prompt("Q?")))'],
+      stdio: [3, "inherit", "inherit"],
+    });
+    setInterval(() => require("fs").writeSync(3, "x"), 1);
+    process.exit(await asks.exited);
+  `;
+  await using proc = spawn({
+    cmd: [bunExe(), "-e", sharesItsPipe],
+    stdio: ["ignore", "pipe", "pipe", "pipe"],
+    env: bunEnv,
+  });
+
+  let stdout = "";
+  let writesSinceTheQuestion = 0;
+  const pipe = connect({ fd: proc.stdio[3] });
+  pipe.on("data", () => {
+    if (stdout && ++writesSinceTheQuestion === 20) pipe.write("answer\n");
+  });
+  const readStdout = async () => {
+    for await (const chunk of proc.stdout) stdout += Buffer.from(chunk);
+  };
+
+  const [, stderr, exitCode] = await Promise.all([readStdout(), proc.stderr.text(), proc.exited, once(pipe, "close")]);
+
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "Q? ", stderr: '"answer"\n', exitCode: 0 });
 });
 
 test("globalThis.self = 123 works", () => {

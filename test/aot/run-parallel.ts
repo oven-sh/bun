@@ -808,6 +808,7 @@ function fail(
   actual?: Output,
   expected?: Output,
   alikeBut?: AlikeBut,
+  again?: { buildAgain: Output } | { expectedAgain: Output; actualAgain: Output },
 ) {
   settle(program, {
     state: "fail",
@@ -817,6 +818,7 @@ function fail(
     alikeBut,
     expected: expected && shown(actual ? leavingOutTheSame(expected, actual) : expected),
     actual: actual && shown(expected ? leavingOutTheSame(actual, expected) : actual),
+    ...again,
   });
 }
 
@@ -1010,6 +1012,8 @@ const withoutCollections = {
   BUN_JSC_percentCPUPerMBForFullTimer: "0",
   BUN_JSC_smallHeapSize: "2000000000",
   BUN_JSC_largeHeapSize: "2000000000",
+  // One that the program asks for does not mark beside it: stubs leave their work to the run time meanwhile.
+  BUN_JSC_useConcurrentGC: "0",
 };
 
 function unmetBounds(file: string, counted: Map<string, number>, bounds: Bound[], who: "build" | "executable") {
@@ -1135,7 +1139,8 @@ async function measureGrowthOfBuild(
         start(
           countsInstructions ? ["perf", "stat", "-x,", "-e", "instructions:u", "-o", counted, "--", ...cmd] : cmd,
           folder,
-          environmentOfBuilds,
+          // What is freed goes back to the system on a timer: when that comes moves the peak by 30 MB.
+          { ...environmentOfBuilds, MIMALLOC_PURGE_DELAY: "0" },
           timeLimit(cmd, 8),
         ),
       );
@@ -1194,12 +1199,13 @@ async function measureGrowthOfBuild(
  * A run below a process that holds little and prints how the run ended and what it held at most. Linux counts for a child what the process that
  * starts it holds, until the child runs its program: a driver that held 334 MB was told so of /bin/true.
  */
-const startBelowSmallProcess: typeof start = (cmd, cwd, env) => {
-  const script = `const child = Bun.spawn({ cmd: ${JSON.stringify(cmd)}, stdio: ["ignore", "ignore", "ignore"] });
+function startBelowSmallProcess(cmd: string[], cwd: string, env: Parameters<typeof start>[2], envOfRunAlone = {}) {
+  const script = `const env = { ...process.env, ...${JSON.stringify(envOfRunAlone)} };
+    const child = Bun.spawn({ cmd: ${JSON.stringify(cmd)}, env, stdio: ["ignore", "ignore", "ignore"] });
     await child.exited;
     console.log(child.exitCode + " " + child.resourceUsage().maxRSS);`;
   return start([process.execPath, "-e", script], cwd, env);
-};
+}
 
 /** What the small process told, where it ended by itself and its run ended as `run` did. */
 function mostResidentTold(told: Output, run: Output) {
@@ -1383,9 +1389,9 @@ async function run(program: Program): Promise<void> {
       (isTooMuch(compiled.mostResidentMB, plain.mostResidentMB) || isTooMuch(compiled.peakMB, plain.peakMB))
     ) {
       const again = await withSlotOfRun(() =>
-        startBelowSmallProcess([executable], cwd, { ...envOfRuns, ...program.envOfExecutable }),
+        startBelowSmallProcess([executable], cwd, envOfRuns, program.envOfExecutable),
       );
-      const plainAgain = await runReference(program.path, startBelowSmallProcess);
+      const plainAgain = await runReference(program.path, (cmd, cwd, env) => startBelowSmallProcess(cmd, cwd, env));
       const most = mostResidentTold(again.output, compiled.output);
       const mostOfPlain = mostResidentTold(plainAgain.output, plain.output);
       if (most === undefined || mostOfPlain === undefined || isTooMuch(most, mostOfPlain))
@@ -1447,7 +1453,7 @@ async function run(program: Program): Promise<void> {
     if (Bun.deepEquals(comparedWithPlain(compiled.output), comparedWithPlain(plain!.output)))
       return settle(program, { ...passes, plainMs: plain!.ms });
     if (agreeButForFrames(comparedWithPlain(compiled.output), comparedWithPlain(plain!.output))) return passesButForFrames();
-    const differs = () =>
+    const differs = (again?: Parameters<typeof fail>[6]) =>
       fail(
         program,
         "compare",
@@ -1461,6 +1467,7 @@ async function run(program: Program): Promise<void> {
             { ...its, stdout: its.stdout.replaceAll(one, other) },
           );
         },
+        again,
       );
     if (program.asksForEntryPoint) return differs();
     const entry = `${executable}-behind-the-same-frames.mjs`;
@@ -1473,20 +1480,25 @@ async function run(program: Program): Promise<void> {
         return start(cmd, cwd, { ...environmentOfBuilds, ...program.envOfBuild }, timeLimit(cmd, program.weight));
       });
       removeOther = noteExecutable(other);
-      if (rebuilt.output.overLimit || rebuilt.output.exitCode !== 0) return differs();
+      if (rebuilt.output.overLimit || rebuilt.output.exitCode !== 0) return differs({ buildAgain: shown(rebuilt.output) });
       const compiledAgain = await withSlotOfRun(() => start([other], cwd, { ...envOfRuns, ...program.envOfExecutable }));
       const plainAgain = await runReference(entry);
       compiledAgain.output.stderr = withoutLinesOfImage(compiledAgain.output.stderr);
-      if (compiledAgain.output.overLimit || compiledAgain.output.signal || plainAgain.output.overLimit) return differs();
+      const isTheSameAgain = Bun.deepEquals(plainAgain.output, compiledAgain.output);
+      const again = {
+        expectedAgain: shown(isTheSameAgain ? plainAgain.output : leavingOutTheSame(plainAgain.output, compiledAgain.output)),
+        actualAgain: shown(leavingOutTheSame(compiledAgain.output, plainAgain.output)),
+      };
+      if (compiledAgain.output.overLimit || compiledAgain.output.signal || plainAgain.output.overLimit) return differs(again);
       const [first, reference, second, referenceAgain] = [compiled, plain!, compiledAgain, plainAgain].map(run => comparedWithPlain(run.output));
-      if ([first, second, referenceAgain].some(({ exitCode }) => exitCode !== reference.exitCode)) return differs();
+      if ([first, second, referenceAgain].some(({ exitCode }) => exitCode !== reference.exitCode)) return differs(again);
       if (
         agreeButForFrames(second, referenceAgain) &&
         differOnlyInLinesWithFrames(first.stdout, reference.stdout, second.stdout, referenceAgain.stdout) &&
         differOnlyInLinesWithFrames(first.stderr, reference.stderr, second.stderr, referenceAgain.stderr)
       )
         return passesButForFrames();
-      differs();
+      differs(again);
     } finally {
       removeOther();
       rmSync(entry, { force: true });

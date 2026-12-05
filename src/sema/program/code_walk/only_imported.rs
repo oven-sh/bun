@@ -1,9 +1,12 @@
+use super::super::code_imports::{LoaderAttributes, may_require_files_noted};
 use super::*;
 use crate::bind::{Bound, FnOwner, MemberOwner, Parent};
 use crate::hir::{ExprId, ExprKind, FnId};
 use crate::import_sites::ImportSite;
 use crate::module_format::ModuleFormat;
-use crate::resolve::{CodeImportKind, ComputedResolution, SiteResolution, is_typescript_file_name};
+use crate::resolve::{
+    CodeFile, CodeImportKind, ComputedResolution, SiteResolution, is_typescript_file_name,
+};
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) enum LoadedBy {
@@ -558,19 +561,69 @@ fn names_unknown_file_at(
     file: &WalkedFile<'_, '_>,
     is_asked: &dyn Fn(&ImportSite) -> bool,
 ) -> bool {
-    let Some(parsed) = &file.parsed else {
-        return false;
-    };
-    let sites = parsed.code.analyzed.analysis.import_sites;
-    sites
-        .iter()
-        .zip(&parsed.code.resolutions)
-        .any(|(site, resolution)| {
-            matches!(
-                resolution,
-                SiteResolution::Computed(ComputedResolution::All { .. })
-            ) && is_asked(site)
-        })
+    file.parsed
+        .as_ref()
+        .is_some_and(|parsed| list_sites_of_unknown_names(parsed).any(is_asked))
+}
+
+fn list_sites_of_unknown_names<'p>(
+    parsed: &'p ParsedCodeFile<'_, '_>,
+) -> impl Iterator<Item = &'p ImportSite> {
+    let sites = parsed.code.analyzed.analysis.import_sites.iter();
+    let sites = sites.zip(&parsed.code.resolutions);
+    sites.filter_map(|(site, resolution)| {
+        let is_unknown = matches!(
+            resolution,
+            SiteResolution::Computed(ComputedResolution::All { .. })
+        );
+        is_unknown.then_some(site)
+    })
+}
+
+struct RequiresOfUnknownNames<'f> {
+    attributes: LoaderAttributes,
+    behind: Behind,
+    /// Of the files that hold one, the first by path: the order of the files follows the threads that find them.
+    requirer: Option<(&'f [u8], HostLoader, u32)>,
+}
+
+fn find_requires_of_unknown_names<'f>(
+    files: &'f [WalkedFile<'_, '_>],
+    is_of_program: &[bool],
+    order: &LoadOrder,
+) -> Vec<RequiresOfUnknownNames<'f>> {
+    let mut found: Vec<RequiresOfUnknownNames<'f>> = Vec::new();
+    for (index, file) in (0..).zip(files) {
+        let Some(parsed) = &file.parsed else {
+            continue;
+        };
+        if !is_of_program[index as usize] {
+            continue;
+        }
+        let LoadKey { path, loader } = file.target.key;
+        let requirer = (path, loader, index);
+        let sites = list_sites_of_unknown_names(parsed);
+        for site in sites.filter(|it| loading_kind(it.kind) == Some(CodeImportKind::Require)) {
+            let attributes = LoaderAttributes::of_site(&parsed.parse.hir, site);
+            let place = found.iter().position(|it| it.attributes == attributes);
+            let place = place.unwrap_or_else(|| {
+                found.push(RequiresOfUnknownNames {
+                    attributes,
+                    behind: BEHIND_NO_LOAD,
+                    requirer: None,
+                });
+                found.len() - 1
+            });
+            let requires = &mut found[place];
+            order.note(&order.load_in(index), &mut requires.behind);
+            if may_require_files_noted(site.kind) {
+                let first = requires.requirer.unwrap_or(requirer);
+                requires.requirer = Some(first.min(requirer));
+            }
+        }
+    }
+    found.shared_sort_by_key(|it| (!it.attributes.is_empty(), it.requirer));
+    found
 }
 
 fn loads_under_unknown_name(file: &WalkedFile<'_, '_>) -> bool {
@@ -594,6 +647,8 @@ struct LoadsOfFile {
     runs_inside_require: bool,
     /// An import may run it, and a `require()` may run it in front of the import.
     first_load_decides: bool,
+    /// The file that may require it, if none does by a name that is followed.
+    requirer_by_unknown_name: Option<u32>,
 }
 
 fn find_files_that_require_may_load(
@@ -611,18 +666,26 @@ fn find_files_that_require_may_load(
     let mut imported_behind = vec![BEHIND_NO_LOAD; files.len()];
     let mut to_visit: Vec<u32> = Vec::new();
     let imported = std::cell::OnceCell::new();
-    let is_imported = |index: u32| {
-        let imported: &Vec<bool> = imported.get_or_init(|| {
-            let mut imported = vec![false; files.len()];
-            for (file, _) in (0..).zip(&is_of_program).filter(|it| *it.1) {
-                for &(target, site) in named.of(file) {
-                    imported[target as usize] |=
-                        site.map(loading_kind) == Some(Some(CodeImportKind::Import));
-                }
+    let find_named = |is_asked: &dyn Fn(Option<ImportSiteKind>) -> bool| {
+        let mut found = vec![false; files.len()];
+        for (file, _) in (0..).zip(&is_of_program).filter(|it| *it.1) {
+            for &(target, site) in named.of(file) {
+                found[target as usize] |= is_asked(site);
             }
-            imported
-        });
-        imported[index as usize]
+        }
+        found
+    };
+    let is_imported = |index: u32| {
+        let is_import = |site: Option<ImportSiteKind>| {
+            site.map(loading_kind) == Some(Some(CodeImportKind::Import))
+        };
+        imported.get_or_init(|| find_named(&is_import))[index as usize]
+    };
+    // What `require.resolve()` names and no import does is loaded by a `require()` or by its path, if at all.
+    let resolved = std::cell::OnceCell::new();
+    let is_only_resolved = |index: u32| {
+        let is_resolve = |site| matches!(site, Some(ImportSiteKind::RequireResolve(_)));
+        resolved.get_or_init(|| find_named(&is_resolve))[index as usize] && !is_imported(index)
     };
     for entry_point in &context.entry_points() {
         let index = state.index_of[&context.canonical_key(entry_point.key)];
@@ -680,6 +743,24 @@ fn find_files_that_require_may_load(
             }
         }
     }
+    // A `require()` of a name that is not followed may load any file that an import names.
+    let requires_of_unknown_names = find_requires_of_unknown_names(files, &is_of_program, &order);
+    let mut requirers_by_unknown_names: FxHashMap<u32, u32> = FxHashMap::default();
+    for &(file, ()) in asked {
+        let path = files[file as usize].target.key.path;
+        let behind = &mut required_behind[file as usize];
+        let is_named_by_unknown_names_alone = behind.lowest == NOT_LOADED;
+        let mut requirer = None;
+        for requires in &requires_of_unknown_names {
+            if requires.attributes.require_code(context, path) {
+                order.note(&requires.behind, behind);
+                requirer = requirer.or(requires.requirer);
+            }
+        }
+        if let Some((_, _, requirer)) = requirer.filter(|_| is_named_by_unknown_names_alone) {
+            requirers_by_unknown_names.insert(file, requirer);
+        }
+    }
     while let Some(file) = to_visit.pop() {
         let behind = imported_behind[file as usize].clone();
         for (target, kind) in named.loaded_by(file) {
@@ -705,9 +786,10 @@ fn find_files_that_require_may_load(
                 && is_imported(file)
                 && !order.may_be_mocked[file as usize];
             LoadsOfFile {
-                may_be_required: is_named_first || runs_inside_require,
+                may_be_required: is_named_first || runs_inside_require || is_only_resolved(file),
                 runs_inside_require,
                 first_load_decides,
+                requirer_by_unknown_name: requirers_by_unknown_names.get(&file).copied(),
             }
         })
         .collect()
@@ -882,11 +964,12 @@ pub(super) fn find_file_of_kind_that_loader_decides(
         &mut is_reached_by_guess,
     );
     let files = state.files.iter().zip(&is_of_program);
-    let mut files = files.zip(&is_reached_by_guess);
-    let found = files.find(|&((file, &is_of_program), &is_reached_by_guess)| {
+    let files = files.zip(&is_reached_by_guess);
+    let found = files.filter(|&((file, &is_of_program), &is_reached_by_guess)| {
         is_of_program && is_reached_by_guess && is_of_kind_that_loader_decides(context, file)
     });
-    found.map(|((file, _), _)| file.target.key.path.to_vec())
+    let paths = found.map(|((file, _), _)| file.target.key.path);
+    paths.min().map(<[u8]>::to_vec)
 }
 
 pub(super) fn leave_out_guesses_that_decide_formats(
@@ -959,9 +1042,9 @@ pub(super) fn forget_files_that_another_loader_reads(
 }
 
 /// Compiles the files that an import may run as ES modules, and a `require()` as CommonJS files, as both.
-pub(super) fn add_both_module_forms(
-    context: &CodeLoadContext<'_, '_, '_>,
-    state: &mut WalkState<'_, '_>,
+pub(super) fn add_both_module_forms<'r>(
+    context: &CodeLoadContext<'_, '_, 'r>,
+    state: &mut WalkState<'_, 'r>,
 ) -> bool {
     if context.host.may_load_files_again() {
         return false;
@@ -973,10 +1056,21 @@ pub(super) fn add_both_module_forms(
     }
     let answers = find_files_that_require_may_load(context, state, &candidates);
     let mut given: Vec<u32> = Vec::new();
+    let mut asked_again: Vec<u32> = Vec::new();
     for ((index, ()), loads) in candidates.into_iter().zip(answers) {
         let path = state.files[index as usize].target.key.path;
         if loads.first_load_decides && context.add_module_form(path) {
             given.push(index);
+            if let Some(requirer) = loads.requirer_by_unknown_name {
+                let file = CodeFile {
+                    path,
+                    host_module: None,
+                    required: None,
+                };
+                let requirer_path = state.files[requirer as usize].target.key.path;
+                context.note_file_required_by_unknown_name(requirer_path, file);
+                asked_again.push(requirer);
+            }
         }
     }
     for &index in &given {
@@ -986,7 +1080,13 @@ pub(super) fn add_both_module_forms(
             forget_parsed_file(state, index);
         }
     }
-    forget_importers(state, &given) || !given.is_empty()
+    let has_forgotten = forget_importers(state, &given);
+    for requirer in asked_again {
+        if state.files[requirer as usize].parsed.is_some() {
+            forget_parsed_file(state, requirer);
+        }
+    }
+    has_forgotten || !given.is_empty()
 }
 
 fn forget_importers(state: &mut WalkState<'_, '_>, imported: &[u32]) -> bool {

@@ -40,9 +40,6 @@ test/cli/test/isolation-one-module-fetched-twice.test.ts: --isolate: two import(
 # isolation.test.ts, by what stands behind its lines.
 # These import a macro. A macro stops the build of a compiled run with TS100053, as docs/compiler/compatibility.mdx says.
 test/cli/test/isolation.test.ts: --isolate: a macro runs in every file when a plugin is registered
-test/cli/test/isolation.test.ts: --isolate: collects globals pinned by leaked handles > a macro left loaded
-test/cli/test/isolation.test.ts: bun test --isolate > a test file's macros are loaded again for each file (--isolate)
-test/cli/test/isolation.test.ts: bun test --isolate > a test file's macros are loaded again for each file (--parallel worker)
 test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use import.meta.glob() or macros > --isolate, large files, BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
 test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use import.meta.glob() or macros > --isolate, large files, BUN_RUNTIME_TRANSPILER_CACHE_PATH=undefined
 test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use import.meta.glob() or macros > --isolate, small files, BUN_RUNTIME_TRANSPILER_CACHE_PATH=undefined
@@ -72,6 +69,7 @@ test/cli/test/isolation.test.ts: bun test --isolate > with --isolate, cached mod
 # --isolate=modules runs like --isolate in a compiled run, as docs/compiler/debugging.mdx says: each test file gets a global object and builtin modules of its own.
 # One of them also writes to members that stay read-only, and one asks how often the JIT has compiled a function.
 test/cli/test/isolation.test.ts: bun test --isolate=modules > a file runs the code that was compiled for the files before it
+test/cli/test/isolation.test.ts: bun test --isolate=modules > a zlib stream that a file left in the middle of a write becomes idle
 test/cli/test/isolation.test.ts: bun test --isolate=modules > every file finds the builtins as the first one did, whatever the files before it did to them
 test/cli/test/isolation.test.ts: bun test --isolate=modules > no other builtin module patches a global class when it loads
 test/cli/test/isolation.test.ts: bun test --isolate=modules > the global object and the builtin modules are the same for every file
@@ -120,12 +118,9 @@ test/js/bun/test/expect-deferred.test.ts: matchers that have to wait for a promi
 # From here on, by what stands behind them:
 #   30887.test.ts, missing-module.test.js: a compiled run writes and reads no entry of the run-time transpiler's cache: these ask for one.
 #   junit.test.js: the words of a syntax error are the checker's.
-#   plugins.test.ts: plugins of the run time: a plugin isn't asked about a test file, a name that only a plugin resolves stops the build, macros through plugins; patched Promise methods see the loading.
+#   plugins.test.ts: plugins of the run time: a plugin isn't asked about a test file, a name that only a plugin resolves stops the build; patched Promise methods see the loading.
 #   snapshot.test.ts "error snapshots" fails as it is under NO_COLOR=1, which the harness sets: nothing of --aot.
 test/cli/test/parallel.test.ts: --parallel: a worker that dies mid-file takes the processes its test spawned with it
-test/js/bun/plugin/plugins.test.ts: a macro called in a file that is not the entry point > in bun test ["--isolate"]
-test/js/bun/plugin/plugins.test.ts: a macro called in a file that is not the entry point > in bun test ["--parallel=2"]
-test/js/bun/plugin/plugins.test.ts: a macro called in a file that is not the entry point > in bun test []
 test/js/bun/plugin/plugins.test.ts: onLoad that declines > lets a builtin load under bun test, where onLoad runs for builtins
 test/js/bun/plugin/plugins.test.ts: onResolve > is asked once about a test file
 test/js/bun/plugin/plugins.test.ts: onResolve > that answers what is not there about a test file fails that file, and the next one runs
@@ -139,20 +134,6 @@ test/js/junit-reporter/junit.test.js: junit reporter > reports a failed test cas
 test/js/node/missing-module.test.js: a literal bun: specifier that is not a builtin > is cached as written: bun test, then bun run
 test/regression/issue/30887.test.ts: stale transpiler cache entries are rejected (version bump)
 test/js/bun/test/snapshot-tests/snapshots/snapshot.test.ts: error snapshots
-# These ask whether the registry is asked. The temporary folders of the tests under test/aot lie below an empty node_modules, so that nothing is installed (harness/without-installing-packages.ts): nothing of --aot.
-test/js/bun/plugin/plugins.test.ts: the registry is not asked for a bare name that onResolve answers about as well > and is for one it does not, though the filter of an onLoad or of an onResolve that declines matches
-test/js/bun/plugin/plugins.test.ts: the registry is not asked for a bare name that onResolve answers about as well > and onResolve is not asked again about an answer in a namespace
-test/js/bun/plugin/plugins.test.ts: the registry is not asked for a bare name that onResolve answers about as well > and what onResolve says about the bare name is an error if it is not valid
-test/js/bun/plugin/plugins.test.ts: the registry is not asked for a bare name that onResolve answers about as well > by Bun.resolve()
-test/js/bun/plugin/plugins.test.ts: the registry is not asked for a bare name that onResolve answers about as well > by Bun.resolveSync()
-test/js/bun/plugin/plugins.test.ts: the registry is not asked for a bare name that onResolve answers about as well > by an import statement
-test/js/bun/plugin/plugins.test.ts: the registry is not asked for a bare name that onResolve answers about as well > by import()
-test/js/bun/plugin/plugins.test.ts: the registry is not asked for a bare name that onResolve answers about as well > by import.meta.require()
-test/js/bun/plugin/plugins.test.ts: the registry is not asked for a bare name that onResolve answers about as well > by import.meta.resolve()
-test/js/bun/plugin/plugins.test.ts: the registry is not asked for a bare name that onResolve answers about as well > by require()
-test/js/bun/plugin/plugins.test.ts: the registry is not asked for a bare name that onResolve answers about as well > by require.resolve()
-test/js/bun/plugin/plugins.test.ts: the registry is not asked for a bare name that onResolve answers about as well > whether or not an onLoad serves it
-test/js/bun/resolve/resolve.test.ts: auto-install init failure from an unreadable cwd is a catchable error
 # snapshot.test.ts gives each of these 5 seconds for three child runs: compiled ones keep that on a machine of their own, and not on a busy one or with a sanitizer.
 ~ test/js/bun/test/snapshot-tests/snapshots/snapshot.test.ts: inline snapshots > #16403
 ~ test/js/bun/test/snapshot-tests/snapshots/snapshot.test.ts: inline snapshots > backslash
@@ -210,3 +191,8 @@ test/js/bun/resolve/resolve.test.ts: auto-install init failure from an unreadabl
 ~ test/js/bun/test/snapshot-tests/snapshots/snapshot.test.ts: snapshots > stuff
 ~ test/js/bun/test/snapshot-tests/snapshots/snapshot.test.ts: snapshots > stuff 2
 ~ test/js/bun/test/snapshot-tests/snapshots/snapshot.test.ts: snapshots > unicode surrogate halves
+# --aot refuses an entry point below a directory with a backslash in its name: the type checker cannot read that path.
+test/cli/test/bun-test.test.ts: test file discovery (scanner) > scans a\b and a/b
+test/js/bun/resolve/resolve.test.ts: in a directory named a\ > bun test
+test/js/bun/resolve/resolve.test.ts: in a directory named a\b > bun test
+test/js/bun/test/snapshot-tests/snapshots/snapshot.test.ts: toMatchFileSnapshot() > finds a file beside the test's directory below a name with a backslash

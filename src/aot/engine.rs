@@ -61,10 +61,13 @@ pub struct EngineRequest<'a> {
     pub lists_inlined_strings: bool,
 }
 
+#[repr(transparent)]
+#[derive(Copy, Clone)]
 pub struct EngineOptions {
     record: CompileOptions,
 }
 
+bun_core::impl_no_uninit!(EngineOptions);
 bun_core::impl_zeroable!(CompileOptions);
 
 fn default_record() -> CompileOptions {
@@ -156,6 +159,9 @@ fn fill_record(record: &mut CompileOptions, request: &EngineRequest<'_>) {
     if options.keeps_names {
         record.output |= OutputOptions::KEEPS_FUNCTION_NAMES;
     }
+    if options.records_order {
+        record.output |= OutputOptions::RECORDS_ORDER;
+    }
     if options.runs_in_several_realms {
         record.output |= OutputOptions::RUNS_IN_SEVERAL_REALMS;
     }
@@ -218,11 +224,9 @@ impl EngineOptions {
     /// program, and whoever compiles the file again is to compile what this build compiled. The number of threads is left out: it
     /// changes nothing in what is compiled, and builds that differ in it alone write the same file.
     pub fn record_bytes(&self) -> Vec<u8> {
-        let mut record = self.record;
-        record.thread_count = 0;
-        let start = (&raw const record).cast::<u8>();
-        // SAFETY: the record is `repr(C)`, holds no reference, and was zeroed before it was filled.
-        unsafe { core::slice::from_raw_parts(start, size_of::<CompileOptions>()) }.to_vec()
+        let mut options = *self;
+        options.record.thread_count = 0;
+        bun_core::bytes_of(&options).to_vec()
     }
 
     pub fn makes_image(&self) -> bool {
@@ -248,7 +252,8 @@ pub fn check_option_word(
 pub fn compile(
     program: ProgramBytes,
     options: &EngineOptions,
-    texts: &SourceTexts,
+    texts: &mut SourceTexts,
+    order_file: &[u8],
 ) -> EngineResult {
     let record = options.record;
     let bytes = BunAOTBytes::from_slice(program.as_slice());
@@ -267,6 +272,7 @@ pub fn compile(
     // the list of bodies, which may be null, the owner and the record only until it returns, and its result has no other owner.
     // It still calls `schedule` of the pool after it has returned, and what it schedules runs then: `REGION_THREADS` and its pool live
     // as long as the process.
+    // The engine calls `release_function_sources` after the other three function source callbacks have returned.
     unsafe {
         let result = Bun__AOT__compile(
             bytes,
@@ -280,6 +286,7 @@ pub fn compile(
             copy_function_source,
             view_function_source,
             release_function_sources,
+            BunAOTBytes::from_slice(order_file),
         );
         EngineResult::new(NonNull::new(result).expect("Bun__AOT__compile returned null"))
     }
@@ -288,13 +295,13 @@ pub fn compile(
 struct ProgramOwner<'a> {
     program: Option<ProgramBytes>,
     frees_on_pool_thread: bool,
-    texts: &'a SourceTexts,
+    texts: &'a mut SourceTexts,
 }
 
-/// SAFETY: `owner` is the `ProgramOwner` of a running `compile`, whose `texts` nothing changes.
+/// SAFETY: `owner` is the `ProgramOwner` of a running `compile`, and `release_function_sources` is not running.
 unsafe extern "C" fn function_source_size(owner: *mut c_void, module: u32) -> usize {
     // SAFETY: the caller's promise.
-    let texts = unsafe { (*owner.cast::<ProgramOwner<'_>>()).texts };
+    let texts = unsafe { &*(*owner.cast::<ProgramOwner<'_>>()).texts };
     texts
         .get(ModuleId::new(module as usize))
         .map_or(0, ModuleSource::function_source_len)
@@ -303,31 +310,31 @@ unsafe extern "C" fn function_source_size(owner: *mut c_void, module: u32) -> us
 /// SAFETY: as `function_source_size`, and `destination` has room for the size that it returned.
 unsafe extern "C" fn copy_function_source(owner: *mut c_void, module: u32, destination: *mut u8) {
     // SAFETY: the caller's promise.
-    let texts = unsafe { (*owner.cast::<ProgramOwner<'_>>()).texts };
+    let texts = unsafe { &*(*owner.cast::<ProgramOwner<'_>>()).texts };
     let Some(source) = texts.get(ModuleId::new(module as usize)) else {
         return;
     };
     // SAFETY: the caller's promise.
     let destination =
         unsafe { core::slice::from_raw_parts_mut(destination, source.function_source_len()) };
-    source.copy_function_source_to(destination);
+    texts.copy_function_source_to(source, destination);
 }
 
 /// SAFETY: as `function_source_size`, and the engine reads the result before it calls `release_function_sources`.
 unsafe extern "C" fn view_function_source(owner: *mut c_void, module: u32) -> *const u8 {
     // SAFETY: the caller's promise.
-    let texts = unsafe { (*owner.cast::<ProgramOwner<'_>>()).texts };
+    let texts = unsafe { &*(*owner.cast::<ProgramOwner<'_>>()).texts };
     let source = texts.get(ModuleId::new(module as usize));
-    let held = source.and_then(ModuleSource::held_function_source);
+    let held = source.and_then(|source| texts.held_function_source(source));
     held.map_or(core::ptr::null(), <[u8]>::as_ptr)
 }
 
-/// SAFETY: as `function_source_size`, and the engine reads no function source any more.
+/// SAFETY: `owner` is the `ProgramOwner` of a running `compile`. No other function source callback runs
+/// concurrently, and no pointer from `view_function_source` is used afterwards.
 unsafe extern "C" fn release_function_sources(owner: *mut c_void) {
     // SAFETY: the caller's promise.
-    let texts = unsafe { (*owner.cast::<ProgramOwner<'_>>()).texts };
-    // SAFETY: the caller's promise, and nothing else reads one while the engine runs.
-    unsafe { texts.release_function_sources() };
+    let texts = unsafe { &mut *(*owner.cast::<ProgramOwner<'_>>()).texts };
+    texts.release_function_sources();
 }
 
 /// SAFETY: `owner` is the `ProgramOwner` of a running `compile`, which nothing else touches until this returns.
@@ -488,6 +495,7 @@ unsafe extern "C" {
         copy_function_source: unsafe extern "C" fn(*mut c_void, u32, *mut u8),
         view_function_source: unsafe extern "C" fn(*mut c_void, u32) -> *const u8,
         release_function_sources: unsafe extern "C" fn(*mut c_void),
+        order_file: BunAOTBytes,
     ) -> *mut BunAOTResult;
     fn Bun__AOT__resultSection(result: *const BunAOTResult, section: u32) -> BunAOTBytes;
     fn Bun__AOT__freeResult(result: *mut BunAOTResult);

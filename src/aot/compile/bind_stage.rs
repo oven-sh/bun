@@ -21,7 +21,9 @@ use crate::load::loaders::{gives_data, loader_by_path};
 use crate::load::module_paths::compute_display_path;
 use crate::load::plugin_modules::{first_error_of, warn_instead_of_errors};
 use crate::load::source_provider::{RefusedText, SourceProvider};
-use crate::load::sources::{JSON_PARSE_ERROR_FOR_BLANK_TEXT, Sources, parsed_source};
+use crate::load::sources::{
+    JSON_PARSE_ERROR_FOR_BLANK_TEXT, Sources, may_replace_evaluators, parsed_source,
+};
 use crate::load::{PerProject, ProjectId};
 use crate::module_keys::type_attribute_of;
 use crate::modules::{
@@ -32,8 +34,6 @@ use crate::statistics::{Stage, StepClock};
 use bun_ast::{Loader, Log};
 use bun_options_types::aot_options::ExplainSet;
 use bun_paths::is_absolute;
-use bun_paths::platform::Posix;
-use bun_paths::resolve_path::dirname;
 use bun_sema::atom::Atom;
 use bun_sema::bind::{
     Binding, BindingInitializer, CommonJsVariable, Decl, FnOwner, FunctionFlags, Parent,
@@ -45,7 +45,7 @@ use bun_sema::fold::{Constant, FoldedValue};
 use bun_sema::hir::{ExprId, ExprKind, Flags, MemberKey, NodeData, PatKind, StmtId, StmtKind};
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::program::{CodeAnswer, CodeView, ComputedTargets, FileId, Files, Sym};
-use bun_sema::resolve::CodeImportKind;
+use bun_sema::resolve::{CodeImportKind, parent_directory};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sema_driver::host::{from_argument, from_native, to_native};
 
@@ -451,6 +451,43 @@ fn list_file_names<'f>(
     names.filter(|it| bun_core::strings::contains_char(it, b'.'))
 }
 
+#[derive(Default)]
+struct NamedFiles {
+    found: Vec<(FileId, ExprId, Vec<u8>)>,
+}
+
+impl NamedFiles {
+    fn add(&mut self, file: FileId, operand: ExprId, path: Vec<u8>) {
+        self.found.push((file, operand, path));
+    }
+
+    fn describe(
+        mut self,
+        diagnostics: &mut Diagnostics,
+        view: ProgramView<'_, '_>,
+        project_root: &[u8],
+        provider: &dyn SourceProvider,
+        mut noted: FxHashSet<Vec<u8>>,
+    ) {
+        self.found.sort_unstable();
+        for of_operand in self.found.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            let (file, operand, _) = of_operand[0];
+            let embedded = of_operand.iter().map(|it| &it.2);
+            let names: Vec<Box<[u8]>> = embedded
+                .filter(|&it| provider.is_embedded_implicitly(it, true) && noted.insert(it.clone()))
+                .map(|it| compute_display_path(project_root, it))
+                .collect();
+            if names.is_empty() {
+                continue;
+            }
+            let span = Span::of_node(view.files().hir(file), file, NodeData::Expr(operand));
+            let code = Code::NamedFilesEmbedded;
+            let note = Diagnostic::new(code, Some(span), &[&names.join(&b", "[..])]);
+            diagnostics.add(Some(view), note);
+        }
+    }
+}
+
 /// A package hands its own folder to code that reads there at paths that aren't known, as in `find(__dirname)` with `for (const name of ["package.json5", "package.json"])`. The files of the folder that this code names come along.
 fn embed_files_asked_by_name(
     view: ProgramView<'_, '_>,
@@ -459,6 +496,7 @@ fn embed_files_asked_by_name(
     provider: &dyn SourceProvider,
     entry: Option<&[u8]>,
     files_that_name_paths: &[FileId],
+    named: &mut NamedFiles,
 ) {
     let (files, sources) = (view.files(), view.sources);
     let Some(entry) = entry else {
@@ -514,15 +552,17 @@ fn embed_files_asked_by_name(
         let named_beside: FxHashSet<&[u8]> = list_file_names(files, file, is_beside).collect();
         asked.push(&named_beside);
         let module = to_native(files.module(file).file_name());
-        let mut folder = dirname::<Posix>(files.module(file).file_name());
+        let mut folder = parent_directory(files.module(file).file_name());
         while folder.len() >= package.len() && asked.iter().any(|it| !it.is_empty()) {
             for listed in provider.list_files_to_embed(to_native(folder), false) {
                 let name = bun_paths::basename(&listed);
-                if asked.iter().any(|it| it.contains(name)) {
-                    embed_unless_code(files, sources, provider, (entry, module), &listed, false);
+                if asked.iter().any(|it| it.contains(name))
+                    && embed_unless_code(files, sources, provider, (entry, module), &listed, false)
+                {
+                    named.add(file, argument, listed);
                 }
             }
-            folder = dirname::<Posix>(folder);
+            folder = parent_directory(folder);
         }
     }
 }
@@ -546,7 +586,7 @@ fn find_folders_entered(
     let enters_folder = |file: FileId| !files.analysis(file).folders_entered.is_empty();
     let mut entered = Vec::new();
     for file in filter_each(files.compiled_files(), in_parallel, &enters_folder) {
-        let folder = dirname::<Posix>(files.module(file).file_name());
+        let folder = parent_directory(files.module(file).file_name());
         for &(operand, path) in files.analysis(file).folders_entered {
             if !is_in_left_out_code(files, left_out, file, operand) {
                 entered.push(from_argument(folder, files.atoms.bytes(path)));
@@ -558,6 +598,30 @@ fn find_folders_entered(
     entered
 }
 
+/// Whether the function of the program that `callee` names may read a path that it is given.
+fn may_read_where_called(
+    files: &Files<'_>,
+    graph: &ModuleGraph,
+    file: FileId,
+    callee: ExprId,
+) -> bool {
+    let function = match files.bound(file).binding(callee) {
+        Binding::Symbol(id) => match graph.import_binding(file, id) {
+            ImportBinding::Variable(function) => function,
+            _ => Sym { file, id },
+        },
+        _ => match graph.member_binding(file, callee) {
+            Some(ImportBinding::Variable(function)) => function,
+            _ => return false,
+        },
+    };
+    files.compiled(function.file).is_some_and(|it| {
+        (it.analysis.reading_functions)
+            .binary_search(&function.id)
+            .is_ok()
+    })
+}
+
 fn list_file_reads(
     files: &Files<'_>,
     graph: &ModuleGraph,
@@ -565,7 +629,7 @@ fn list_file_reads(
     file: FileId,
 ) -> Vec<FileRead> {
     let analysis = files.analysis(file);
-    let folder = dirname::<Posix>(files.module(file).file_name());
+    let folder = parent_directory(files.module(file).file_name());
     let is_listing = |operand: ExprId| analysis.path_listings.binary_search(&operand).is_ok();
     let is_query = |operand: ExprId| analysis.path_queries.binary_search(&operand).is_ok();
     let read_by_functions_called = analysis.own_url_arguments.iter().flat_map(move |handed| {
@@ -585,24 +649,8 @@ fn list_file_reads(
     });
     let read = analysis.module_relative_reads.iter();
     let read = read.map(move |&(operand, path)| (operand, path, is_query(operand)));
-    let is_read_by_function_called = move |callee: ExprId| {
-        let function = match files.bound(file).binding(callee) {
-            Binding::Symbol(id) => match graph.import_binding(file, id) {
-                ImportBinding::Variable(function) => function,
-                _ => Sym { file, id },
-            },
-            _ => match graph.member_binding(file, callee) {
-                Some(ImportBinding::Variable(function)) => function,
-                _ => return false,
-            },
-        };
-        let called = files.compiled(function.file);
-        called.is_some_and(|it| {
-            (it.analysis.reading_functions)
-                .binary_search(&function.id)
-                .is_ok()
-        })
-    };
+    let is_read_by_function_called =
+        move |callee| may_read_where_called(files, graph, file, callee);
     let given = analysis.named_paths.iter();
     let given = given.filter(move |it| it.callee.is_some_and(is_read_by_function_called));
     let given = given.map(|it| (it.operand, it.path, false));
@@ -630,15 +678,13 @@ fn list_file_reads(
 fn is_within_other_read(
     files: &Files<'_>,
     file: FileId,
-    reads: &[FileRead],
+    read_by: &FxHashSet<(ExprId, &[u8])>,
     read: &FileRead,
 ) -> bool {
     let bound = files.bound(file);
     let mut inner = read.operand;
     while let Parent::Expr(outer) = bound.parent_of_expr(inner) {
-        let is_around =
-            |it: &FileRead| it.operand == outer && it.path == read.path && !it.is_ruled_out;
-        if reads.iter().any(is_around) {
+        if read_by.contains(&(outer, &read.path)) {
             return true;
         }
         inner = outer;
@@ -709,7 +755,7 @@ impl<'a> PathPattern<'a> {
 }
 
 fn lists_own_folder(files: &Files<'_>, file: FileId, reads: &[FileRead]) -> bool {
-    let folder = dirname::<Posix>(files.module(file).file_name());
+    let folder = parent_directory(files.module(file).file_name());
     let entered = files.analysis(file).folders_entered;
     let is_entered = |operand: ExprId| entered.iter().any(|it| it.0 == operand);
     (reads.iter()).any(|it| it.is_listing && it.path == folder && !is_entered(it.operand))
@@ -750,7 +796,7 @@ fn find_adjacent_web_assembly(
     let mut found = Vec::new();
     for &file in files.compiled_files().iter().filter(|&&file| is_kept(file)) {
         let analysis = files.analysis(file);
-        let folder = dirname::<Posix>(files.module(file).file_name());
+        let folder = parent_directory(files.module(file).file_name());
         let read = analysis.module_relative_reads.iter();
         let read = read.chain(analysis.reads_ruled_out);
         let handed_on = analysis.named_paths.iter().map(|it| (it.operand, it.path));
@@ -813,6 +859,7 @@ fn warn_about_unembedded_reads(
             searched.extend(added.into_iter().map(|path| (file, operand, path)));
         }
     }
+    let mut named_files = NamedFiles::default();
     embed_files_asked_by_name(
         view,
         graph,
@@ -820,6 +867,7 @@ fn warn_about_unembedded_reads(
         provider,
         entry,
         &files_that_name_paths,
+        &mut named_files,
     );
     let folders_entered = find_folders_entered(files, left_out, in_parallel);
     let list_reads = |file: FileId| list_file_reads(files, graph, &folders_entered, file);
@@ -829,11 +877,13 @@ fn warn_about_unembedded_reads(
         FxHashSet::default();
     // A file that is only asked about is embedded without its bytes. One that another call reads has them, wherever that call stands.
     for &file in &files_that_name_paths {
-        let folder = dirname::<Posix>(files.module(file).file_name());
+        let folder = parent_directory(files.module(file).file_name());
         for read in list_reads(file) {
             let path = read.path;
             let is_query = read.is_query && !provider.is_searched_for(to_native(&path));
-            let is_code = (files.by_path.get(&path)).is_some_and(|found| !sources.is_data(found));
+            // `node:fs` says of compiled code that it is there, and doesn't have its text.
+            let is_code = (is_query || read.is_listing)
+                && (files.by_path.get(&path)).is_some_and(|found| !sources.is_data(found));
             if let (false, Some(entry)) = (is_code, entry)
                 && !is_in_left_out_code(files, left_out, file, read.operand)
             {
@@ -841,14 +891,10 @@ fn warn_about_unembedded_reads(
                 provider.embed_file_implicitly(entry, module, to_native(&path), is_query);
                 if read.is_listing && folders_embedded.insert((folder.to_vec(), path.clone())) {
                     for listed in provider.list_files_to_embed(to_native(&path), true) {
-                        embed_unless_code(
-                            files,
-                            sources,
-                            provider,
-                            (entry, module),
-                            &listed,
-                            false,
-                        );
+                        let from = (entry, module);
+                        if embed_unless_code(files, sources, provider, from, &listed, false) {
+                            named_files.add(file, read.operand, listed);
+                        }
                     }
                 }
             }
@@ -858,8 +904,9 @@ fn warn_about_unembedded_reads(
             let path = from_argument(folder, files.atoms.bytes(named.path));
             if files.by_path.get(&path).is_none()
                 && !is_in_left_out_code(files, left_out, file, named.operand)
+                && provider.embed_named_file(path_of(file), to_native(&path))
             {
-                provider.embed_named_file(path_of(file), to_native(&path));
+                named_files.add(file, named.operand, to_native(&path).to_vec());
             }
         }
         let patterns = analysis.module_relative_patterns.iter();
@@ -880,8 +927,10 @@ fn warn_about_unembedded_reads(
             let from = (entry, path_of(file));
             let below = pattern.names_folder;
             for found in provider.list_files_to_embed(to_native(&pattern.folder), below) {
-                if pattern.matches(&found) {
-                    embed_unless_code(files, sources, provider, from, &found, is_query);
+                if pattern.matches(&found)
+                    && embed_unless_code(files, sources, provider, from, &found, is_query)
+                {
+                    named_files.add(file, operand, found);
                 }
             }
         }
@@ -903,23 +952,41 @@ fn warn_about_unembedded_reads(
         let code = Code::NearerPackageJsonEmbedded;
         diagnostics.add(Some(view), Diagnostic::new(code, None, &[&name, &found]));
     }
+    let manifests = searched.into_iter().map(|it| it.2);
+    let manifests = manifests.chain(nearer.into_iter().map(|it| it.0));
+    let mut noted: FxHashSet<Vec<u8>> = manifests.collect();
     let (mut created, mut listers) = (None, None);
     for &file in &files_that_name_paths {
-        let folder = dirname::<Posix>(files.module(file).file_name());
+        let folder = parent_directory(files.module(file).file_name());
         let mut names_build_paths = None;
         let reads = list_reads(file);
+        let mut read_by = None;
         for read in &reads {
             let (operand, path) = (read.operand, &read.path);
             let is_query = read.is_query && !provider.is_searched_for(to_native(path));
-            let is_code = (files.by_path.get(path)).is_some_and(|found| !sources.is_data(found));
-            if !is_code && provider.is_embedded_implicitly(to_native(path), is_query) {
-                if lists_files && !is_query && !is_in_left_out_code(files, left_out, file, operand)
-                {
-                    let span = Span::of_node(files.hir(file), file, NodeData::Expr(operand));
-                    let name = compute_display_path(project_root, to_native(path));
-                    let code = Code::FileEmbeddedImplicitly;
-                    diagnostics.add(Some(view), Diagnostic::new(code, Some(span), &[&name]));
+            let code = files.by_path.get(path).filter(|it| !sources.is_data(*it));
+            let is_code = code.is_some();
+            let is_text = !(is_code && (is_query || read.is_listing));
+            if is_text && provider.is_embedded_implicitly(to_native(path), is_query) {
+                if !lists_files || is_in_left_out_code(files, left_out, file, operand) {
+                    continue;
                 }
+                if is_query {
+                    named_files.add(file, operand, to_native(path).to_vec());
+                    continue;
+                }
+                let span = Span::of_node(files.hir(file), file, NodeData::Expr(operand));
+                let name = compute_display_path(project_root, to_native(path));
+                let size = code.map(|it| sources.byte_count(it).to_string());
+                let note = match &size {
+                    Some(size) => {
+                        let code = Code::TextOfCodeEmbedded;
+                        Diagnostic::new(code, Some(span), &[&name, size.as_bytes()])
+                    }
+                    None => Diagnostic::new(Code::FileEmbeddedImplicitly, Some(span), &[&name]),
+                };
+                diagnostics.add(Some(view), note);
+                noted.insert(to_native(path).to_vec());
                 continue;
             }
             if read.is_ruled_out {
@@ -951,7 +1018,11 @@ fn warn_about_unembedded_reads(
             if is_in_left_out_code(files, left_out, file, operand) {
                 continue;
             }
-            if is_within_other_read(files, file, &reads, read) {
+            let read_by = read_by.get_or_insert_with(|| {
+                let run = reads.iter().filter(|it| !it.is_ruled_out);
+                run.map(|it| (it.operand, &it.path[..])).collect()
+            });
+            if is_within_other_read(files, file, read_by, read) {
                 continue;
             }
             let span = Span::of_node(files.hir(file), file, NodeData::Expr(operand));
@@ -974,7 +1045,7 @@ fn warn_about_unembedded_reads(
             }
         }
         let analysis = files.analysis(file);
-        let mut named = find_excluded_named_paths(view, left_out, file, &reads, provider);
+        let mut named = find_excluded_named_paths(view, graph, left_out, file, &reads, provider);
         named.extend(find_searches_missing_manifests(
             files, graph, left_out, file, provider,
         ));
@@ -1025,12 +1096,15 @@ fn warn_about_unembedded_reads(
             }
         }
     }
+    if lists_files {
+        named_files.describe(diagnostics, view, project_root, provider, noted);
+    }
 }
 
 fn collect_paths_created(files: &Files<'_>) -> Vec<Vec<u8>> {
     let mut created = Vec::new();
     for &file in files.compiled_files() {
-        let folder = dirname::<Posix>(files.module(file).file_name());
+        let folder = parent_directory(files.module(file).file_name());
         let paths = files.analysis(file).paths_created.iter();
         created.extend(paths.map(|&it| from_argument(folder, files.atoms.bytes(it))));
     }
@@ -1084,7 +1158,7 @@ fn find_folders_listed_in_part(
     if !hands_on || package_of(file).is_none() || !(lists(file) || loads_lister()) {
         return Vec::new();
     }
-    let folder = dirname::<Posix>(files.module(file).file_name());
+    let folder = parent_directory(files.module(file).file_name());
     // `path.join(__dirname, "lib")` hands on the folder that it names.
     let is_named = |operand: ExprId| analysis.named_paths.iter().any(|it| it.operand == operand);
     let own = (analysis.own_folder_arguments.iter()).filter(|it| !is_named(it.0));
@@ -1142,7 +1216,7 @@ fn find_searches_missing_manifests(
     provider: &dyn SourceProvider,
 ) -> Vec<(ExprId, Vec<u8>, Code)> {
     let module = files.module(file).file_name();
-    let folder = dirname::<Posix>(module);
+    let folder = parent_directory(module);
     let mut seen: FxHashSet<Atom> = FxHashSet::default();
     let mut found = Vec::new();
     for named in files.analysis(file).named_paths {
@@ -1171,6 +1245,7 @@ fn find_searches_missing_manifests(
 /// Paths that a file of the project passes to code which may read them: `express.static(path.join(import.meta.dirname, "public"))`.
 fn find_excluded_named_paths(
     view: ProgramView<'_, '_>,
+    graph: &ModuleGraph,
     left_out: &LeftOutCode,
     file: FileId,
     reads: &[FileRead],
@@ -1179,36 +1254,97 @@ fn find_excluded_named_paths(
     let (files, sources) = (view.files(), view.sources);
     let module = files.module(file).file_name();
     let is_of_project = provider.is_own_module_of_project(to_native(module));
-    let folder = dirname::<Posix>(module);
+    let folder = parent_directory(module);
     let mut found = Vec::new();
-    let mut seen: FxHashSet<Vec<u8>> = FxHashSet::default();
-    for named in files.analysis(file).named_paths {
+    let mut seen: FxHashSet<&[u8]> = FxHashSet::default();
+    let all_named = files.analysis(file).named_paths;
+    let mut paths: FxHashMap<Atom, Vec<u8>> = FxHashMap::default();
+    for named in all_named {
+        (paths.entry(named.path))
+            .or_insert_with(|| from_argument(folder, files.atoms.bytes(named.path)));
+    }
+    let mut paths_of_calls: FxHashMap<ExprId, Vec<&[u8]>> = FxHashMap::default();
+    for named in all_named {
+        if let Some(callee) = named.callee {
+            let of_call = paths_of_calls.entry(callee).or_default();
+            of_call.push(&paths[&named.path]);
+        }
+    }
+    for of_call in paths_of_calls.values_mut() {
+        of_call.sort_unstable();
+    }
+    let read_paths = |is_asked: fn(&FileRead) -> bool| -> FxHashSet<&[u8]> {
+        let asked = reads.iter().filter(|it| is_asked(it));
+        asked.map(|it| &it.path[..]).collect()
+    };
+    let (mut listed_paths, mut run_paths) = (None, None);
+    for named in all_named {
+        let path = &paths[&named.path][..];
+        if seen.contains(path) {
+            continue;
+        }
+        // Where the call says which file of the folder it is, that file is a read.
+        let names_folder_alone = || {
+            let of_call = named.callee.and_then(|it| paths_of_calls.get(&it));
+            let mut first_below = path.to_vec();
+            if !path.ends_with(b"/") {
+                first_below.push(b'/');
+            }
+            !of_call.is_some_and(|of_call| {
+                let at = of_call.partition_point(|it| *it < &first_below[..]);
+                let mut from = of_call[at..].iter().skip_while(|it| **it == path);
+                from.next().is_some_and(|it| it.starts_with(&first_below))
+            })
+        };
+        let is_read_below = !named.is_needed_on_disk
+            && !named.is_passed_to_package
+            && is_of_project
+            && named
+                .callee
+                .is_some_and(|it| may_read_where_called(files, graph, file, it))
+            && names_folder_alone();
         let code = match (named.is_needed_on_disk, named.is_passed_to_package) {
             (true, _) => Code::PathNeededOnDisk,
             (false, true) if is_of_project => Code::NamedPathNotEmbedded,
+            _ if is_read_below => Code::NamedPathNotEmbedded,
             _ => continue,
         };
-        let path = from_argument(folder, files.atoms.bytes(named.path));
-        let is_code = (files.by_path.get(&path)).is_some_and(|found| !sources.is_data(found));
-        let is_around_module = is_at_or_below(module, &path) && !named.becomes_working_folder;
-        if is_around_module || is_code || !seen.insert(path.clone()) {
+        let is_code = (files.by_path.get(path)).is_some_and(|found| !sources.is_data(found));
+        let is_around_module = is_at_or_below(module, path) && !named.becomes_working_folder;
+        if is_around_module || is_code || !seen.insert(path) {
             continue;
         }
         let is_left_out = match code {
-            Code::PathNeededOnDisk => provider.is_on_disk(to_native(module), to_native(&path)),
+            Code::PathNeededOnDisk => provider.is_on_disk(to_native(module), to_native(path)),
             _ => {
                 let holds_files = || {
-                    let listed = provider.list_excluded_folder(to_native(&path));
+                    let listed = provider.list_excluded_folder(to_native(path));
                     listed.is_some_and(|it| !it.is_empty())
-                        && is_excluded_folder(files, sources, provider, &path, None)
+                        && is_excluded_folder(files, sources, provider, path, None)
                 };
-                !reads.iter().any(|it| it.path == path && !it.is_ruled_out)
-                    && (provider.is_embeddable_only_by_asset(to_native(module), to_native(&path))
-                        || holds_files())
+                match is_read_below {
+                    true => {
+                        let is_asset = |it: &Vec<u8>| provider.is_in_asset(it);
+                        let listed = provider.list_excluded_folder(to_native(path));
+                        let listed_paths =
+                            listed_paths.get_or_insert_with(|| read_paths(|it| it.is_listing));
+                        !listed_paths.contains(path)
+                            && !listed.unwrap_or_default().iter().any(is_asset)
+                            && holds_files()
+                    }
+                    false => {
+                        let run_paths =
+                            run_paths.get_or_insert_with(|| read_paths(|it| !it.is_ruled_out));
+                        !run_paths.contains(path)
+                            && (provider
+                                .is_embeddable_only_by_asset(to_native(module), to_native(path))
+                                || holds_files())
+                    }
+                }
             }
         };
         if is_left_out && !is_in_left_out_code(files, left_out, file, named.operand) {
-            found.push((named.operand, path, code));
+            found.push((named.operand, path.to_vec(), code));
         }
     }
     found
@@ -1222,11 +1358,10 @@ fn embed_unless_code(
     from: (&[u8], &[u8]),
     path: &[u8],
     is_query: bool,
-) {
+) -> bool {
     let found = files.by_path.get(&from_native(path));
-    if found.is_none_or(|found| sources.is_data(found)) {
-        provider.embed_file_implicitly(from.0, from.1, path, is_query);
-    }
+    found.is_none_or(|found| sources.is_data(found))
+        && provider.embed_file_implicitly(from.0, from.1, path, is_query)
 }
 
 /// In the executable `node:fs` lists every compiled file.
@@ -1266,11 +1401,12 @@ fn keep_where_parsers_refused_data(
             paths.display_path,
             b"\" could not be parsed as ",
             type_attribute_of(*loader).as_bytes(),
-        ];
+        ]
+        .concat();
         provider.keep_where_text_is_refused(&RefusedText {
             path: paths.public_path,
             is_syntax_error: *loader == Loader::Json,
-            message: said_by_bun_run.unwrap_or(&message.concat()),
+            message: said_by_bun_run.unwrap_or(&message),
             line: place.line,
             column: place.column,
             offset: place.offset,
@@ -1597,6 +1733,9 @@ impl Build<'_> {
         steps.end_with(|| format!("{project_name}: bind modules"));
         self.diagnostics.add_module_failures(view, &graph);
         let runs_tests = self.options.load.runs_tests;
+        if runs_tests {
+            known_helpers.leave_replaceable_variables(&graph);
+        }
         let files = view.files();
         let compiled = files.compiled_files().iter().copied();
         for file in compiled.filter(|&file| !files.analysis(file).errors.is_empty()) {
@@ -1702,6 +1841,7 @@ impl Build<'_> {
                         view.files(),
                         view.sources,
                         &graph,
+                        &self.started_workers.names_of_loads,
                         &left_out.files,
                         &in_parallel,
                     );
@@ -1764,6 +1904,10 @@ impl Build<'_> {
                         platform: self.platform,
                         library: None,
                         known_helpers: None,
+                        may_replace_evaluators: may_replace_evaluators(
+                            view.files(),
+                            loaded.can_load_code_at_run_time,
+                        ),
                     };
                     for &(file, place) in &reached.places_that_hand_module_cache_on {
                         if !hands_module_cache_to_code_out_of_sight(&linked, file, place) {

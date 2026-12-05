@@ -1,4 +1,4 @@
-import type { Subprocess } from "bun";
+import { RedisClient, type Subprocess } from "bun";
 import { afterAll, beforeAll, expect, it } from "bun:test";
 import { readFileSync } from "fs";
 import { bunEnv, bunExe, isIPv6, tls } from "harness";
@@ -650,26 +650,40 @@ it.concurrent.each([
 );
 
 // After its own close_notify the client cannot answer the request. That is the end of the client's own close, not an
-// error, and no second 'secureConnect'.
-it.concurrent.each(["TCP", "a Duplex"])(
-  "a request for a renegotiation after the client's own end() is not an 'error' over %s",
-  async transport => {
-    const { socket, raw } = connectOver(transport, afterEndPort, { ca: tls.cert });
+// error, and no second 'secureConnect'. With an untrusted chain the session keeps its handshake's verify error, which
+// must not be reported as the result of a second handshake.
+it.concurrent.each([
+  { transport: "TCP", trusted: true },
+  { transport: "a Duplex", trusted: true },
+  { transport: "TCP", trusted: false },
+  { transport: "a Duplex", trusted: false },
+] as const)(
+  "a request for a renegotiation after the client's own end() is not an 'error' over $transport (trusted chain: $trusted)",
+  async ({ transport, trusted }) => {
+    const { socket, raw } = connectOver(
+      transport,
+      afterEndPort,
+      trusted ? { ca: tls.cert } : { rejectUnauthorized: false },
+    );
     const events: string[] = [];
     const closed = Promise.withResolvers<void>();
     socket.on("secureConnect", () => {
-      events.push(`secureConnect authorized=${socket.authorized}`);
+      events.push(`secureConnect authorized=${socket.authorized} authError=${socket.authorizationError}`);
       socket.end("go");
     });
     socket.on("error", (err: NodeJS.ErrnoException) => events.push(`error ${err.code}: ${err.message}`));
     socket.on("close", (hadError: boolean) => {
-      events.push(`close hadError=${hadError}`);
+      events.push(`close hadError=${hadError} authError=${socket.authorizationError}`);
       closed.resolve();
     });
     socket.resume();
     try {
       await closed.promise;
-      expect(events).toEqual(["secureConnect authorized=true", "close hadError=false"]);
+      const authError = trusted ? null : "DEPTH_ZERO_SELF_SIGNED_CERT";
+      expect(events).toEqual([
+        `secureConnect authorized=${trusted} authError=${authError}`,
+        `close hadError=false authError=${authError}`,
+      ]);
     } finally {
       socket.destroy();
       raw?.destroy();
@@ -855,6 +869,58 @@ it("a Valkey client fails its command with the protocol error when the client re
     stderr: expect.any(String),
   });
 });
+
+// A second HELLO draws a reply too, and every later command then gets the reply to the one before it.
+it.concurrent.each(["HELLO", "GET a"])(
+  "a Valkey client sends HELLO once when the server renegotiates before it answers %s",
+  async renegotiateAt => {
+    await using server = Bun.spawn({
+      cmd: [
+        "node",
+        "-e",
+        `
+        const { SERVER_CERT: cert, SERVER_KEY: key, RENEGOTIATE_AT } = process.env;
+        const server = require("tls").createServer({ cert, key, maxVersion: "TLSv1.2" }, socket => {
+          const received = [];
+          socket.on("error", () => {});
+          socket.on("close", () => console.log(received.join()));
+          let pending = "";
+          socket.on("data", chunk => {
+            pending += chunk;
+            for (let match; (match = /HELLO|GET\\r\\n\\$1\\r\\n(.)/.exec(pending)); ) {
+              pending = pending.slice(match.index + match[0].length);
+              const name = match[1];
+              const command = name ? "GET " + name : "HELLO";
+              const answer = () => socket.write("+" + (name ?? "OK") + "\\r\\n");
+              if (command === RENEGOTIATE_AT && !received.includes(command)) socket.renegotiate({}, answer);
+              else answer();
+              received.push(command);
+            }
+          });
+        });
+        server.listen(0, "127.0.0.1", () => console.log(server.address().port));
+        `,
+      ],
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+      env: { ...bunEnv, SERVER_CERT: tls.cert, SERVER_KEY: tls.key, RENEGOTIATE_AT: renegotiateAt },
+    });
+    const output = lines(server.stdout);
+    const port = Number((await output.next()).value);
+    const client = new RedisClient(`rediss://localhost:${port}`, { tls: { ca: tls.cert }, autoReconnect: false });
+    const values: unknown[] = [];
+    try {
+      for (const key of ["a", "b", "c"]) values.push(await client.get(key));
+    } finally {
+      client.close();
+    }
+    expect({ values, received: (await output.next()).value }).toEqual({
+      values: ["a", "b", "c"],
+      received: "HELLO,GET a,GET b,GET c",
+    });
+  },
+);
 
 // A renegotiation reports the certificate check of its own handshake. The client ends its write side while the first
 // handshake still runs, which sends nothing but marks the TLS session as shut down. That state must not turn the
@@ -1156,6 +1222,26 @@ it("fetch through a CONNECT proxy sends the client certificate a renegotiation a
   }
 });
 
+// The server renegotiates once for each request, which the default budget (3 in 600 s) allows. A limit of 0 counts
+// only next to a window, since 0 for both means the default. Direct is the path of a socket, the proxy is the path of
+// a tunnel.
+it.each(["direct", "through a CONNECT proxy"])(
+  "fetch (%s) refuses a renegotiation when the tls options allow none",
+  async route => {
+    using proxy = route === "direct" ? undefined : await startRecordingProxy();
+    const outcome = await fetch(url, {
+      keepalive: false,
+      tls: { ca: tls.cert, ...agent3, clientRenegotiationLimit: 0, clientRenegotiationWindow: 600 },
+      // The environment must not choose the route.
+      proxy: proxy ? { url: `http://127.0.0.1:${proxy.port}`, respectNoProxy: false } : false,
+    }).then(
+      res => `status ${res.status}`,
+      (err: NodeJS.ErrnoException) => `${err.name} ${err.code}`,
+    );
+    expect(outcome).toBe("TypeError EPROTO");
+  },
+);
+
 it("Bun.connect sends the client certificate a renegotiation asks for", async () => {
   const response = Promise.withResolvers<string>();
   let received = "";
@@ -1402,7 +1488,8 @@ it.concurrent(
   },
 );
 
-it.concurrent("a write made in the middle of a renegotiation leaves when it ends, over a Duplex", async () => {
+const duplexes = ["a Duplex", "a Duplex that emits 'drain' in its write()"] as const;
+it.concurrent.each(duplexes)("sends a write made in the middle of a renegotiation once, over %s", async duplexKind => {
   const tcp = netConnect(quiet.staysOpen, "127.0.0.1");
   tcp.on("error", () => {});
   const APPLICATION_DATA = 23;
@@ -1413,6 +1500,7 @@ it.concurrent("a write made in the middle of a renegotiation leaves when it ends
   const duplex = new Duplex({
     read() {},
     write(chunk: Buffer, _encoding: string, callback: () => void) {
+      if (duplexKind !== "a Duplex") this.emit("drain");
       const forward = () => void tcp.write(chunk, callback);
       if (!established) return forward();
       if (sent.push(chunk[0]) === 1) clientHello.resolve(forward);
@@ -1430,7 +1518,10 @@ it.concurrent("a write made in the middle of a renegotiation leaves when it ends
     socket.write("parked", err => (err ? written.reject(err) : written.resolve()));
     forward();
     await Promise.race([written.promise, failed.promise]);
-    expect(sent.at(-1)).toBe(APPLICATION_DATA);
+    expect({ last: sent.at(-1), applicationData: sent.filter(type => type === APPLICATION_DATA).length }).toEqual({
+      last: APPLICATION_DATA,
+      applicationData: 1,
+    });
   } finally {
     socket.destroy();
     tcp.destroy();

@@ -1243,6 +1243,76 @@ test("CallFrame.p.isAsync", async () => {
   expect(prepare).toHaveBeenCalledTimes(1);
 });
 
+test("a function is in the stack of what it calls outside of tail position", () => {
+  function stored() {
+    const error = new TypeError("stored");
+    return error;
+  }
+  function returned() {
+    return new Error("returned");
+  }
+  function either(isFirst) {
+    return isFirst ? new RangeError("first") : new SyntaxError("second");
+  }
+  const arrow = () => new Error("arrow");
+  function compiled() {
+    return new Function("}");
+  }
+  function aggregate() {
+    return new AggregateError(1);
+  }
+  function required() {
+    const loaded = require("./throws-while-it-loads-fixture.cjs");
+    return loaded;
+  }
+  function stackAbove(fn) {
+    const target = {};
+    Error.captureStackTrace(target, fn);
+    return target.stack;
+  }
+  function hidden() {
+    const stack = stackAbove(hidden);
+    return stack;
+  }
+  function shown() {
+    const stack = hidden();
+    return stack;
+  }
+  function thrownBy(fn) {
+    try {
+      fn();
+    } catch (error) {
+      return error;
+    }
+  }
+  const functionsIn = stack => Array.from(stack.matchAll(/^ +at (?:new )?(\w+) \(/gm), match => match[1]);
+
+  expect({
+    stored: functionsIn(stored().stack)[0],
+    returned: functionsIn(returned().stack)[0],
+    first: functionsIn(either(true).stack)[0],
+    second: functionsIn(either(false).stack)[0],
+    arrow: functionsIn(arrow().stack)[0],
+    compiled: functionsIn(thrownBy(compiled).stack).slice(0, 3),
+    aggregate: functionsIn(thrownBy(aggregate).stack).slice(0, 3),
+    // A debug build also lists the frames of `require`.
+    required: functionsIn(thrownBy(required).stack)
+      .filter(name => name !== "anonymous" && name !== "require")
+      .slice(0, 2),
+    shown: functionsIn(shown())[0],
+  }).toEqual({
+    stored: "stored",
+    returned: "returned",
+    first: "either",
+    second: "either",
+    arrow: "arrow",
+    compiled: ["Function", "compiled", "thrownBy"],
+    aggregate: ["AggregateError", "aggregate", "thrownBy"],
+    required: ["required", "thrownBy"],
+    shown: "shown",
+  });
+});
+
 test("captureStackTrace with constructor function not in stack returns error string", () => {
   // When the second argument to captureStackTrace is a function that isn't in
   // the call stack, all frames are filtered out and .stack should still return
@@ -1454,6 +1524,48 @@ test("Error.stackTraceLimit default matches the limit captureStackTrace applies"
   const { reported, before, after } = JSON.parse(stdout);
   // Node.js defaults to 10 and the reported value must match the applied limit.
   expect({ reported, before, after, exitCode }).toEqual({ reported: 10, before: 10, after: 10, exitCode: 0 });
+});
+
+test.concurrent("Error.stackTraceLimit assignments keep applying after the assignment site gets hot", async () => {
+  // Runs in a fresh process so that the JIT state of each assignment site starts cold.
+  const src = `
+    // try/finally keeps each call out of tail position, so every helper stays on the stack.
+    function f3() { return new Error("L").stack.split("\\n").length - 1; }
+    function f2() { try { return f3(); } finally {} }
+    function f1() { try { return f2(); } finally {} }
+    function f0() { try { return f1(); } finally {} }
+
+    function store(n) { Error.stackTraceLimit = n; }
+    const key = "stackTraceLimit";
+    function storeByVal(n) { Error[key] = n; }
+    // The load gives the optimizing JIT a proven structure for the base of the store.
+    function loadThenStore(n) { const previous = Error.stackTraceLimit; Error.stackTraceLimit = n; return previous; }
+
+    const failures = [];
+    for (const site of [store, storeByVal, loadThenStore]) {
+      for (let i = 0; i < 3000; i++) {
+        const want = 1 + (i % 3);
+        site(want);
+        // Creating an Error is slow in debug builds. Check the first iterations, then a sample.
+        if (i >= 64 && i % 199 !== 0) continue;
+        const got = f0();
+        if (got !== want) {
+          failures.push({ site: site.name, iteration: i, assigned: want, readback: Error.stackTraceLimit, frames: got });
+          break;
+        }
+      }
+    }
+    process.stdout.write(JSON.stringify(failures));
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", src],
+    // Without compiler threads each site reaches the optimizing JIT at a fixed iteration.
+    env: { ...bunEnv, BUN_JSC_useConcurrentJIT: "0" },
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("[]");
+  expect(exitCode).toBe(0);
 });
 
 test("call sites inside a WebSocket message listener only contain script frames when the message arrives with the upgrade response", async () => {
@@ -1741,7 +1853,7 @@ test.concurrent(
       "define stack": error => (Object.defineProperty(error, "stack", { value: "defined" }), error.stack),
       // A clone is made from the complete string: it must not get a second first line.
       "structuredClone": error => structuredClone(error).stack.split("\\n").filter(line => line.includes("boom")),
-      "Bun.inspect": error => Bun.inspect(error).split("\\n").filter(line => line.includes("boom")).map(line => line.trim()),
+      "Bun.inspect": error => Bun.inspect(error).split("\\n").map(line => line.trim()).filter(line => line.startsWith("TypeError")),
       "JSON.stringify": error => JSON.stringify(error),
     };
     const rows = {};

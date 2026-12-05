@@ -41,7 +41,7 @@ const bufferedSource = {
   updateRef: members.updateRef,
 } as const;
 
-const source = { refCounted: true, finalize: true, memoryCost: true } as const;
+const source = { refCounted: true, finalize: true, thisValue: "this_jsvalue", memoryCost: true } as const;
 
 /** `owner` roots the peer that produces into this source, `sinkOwner` the peer it pipes into. */
 const internalFields = ["pendingPromise", "closeAdapter", "owner", "sinkOwner"] as const;
@@ -57,7 +57,7 @@ export const BlobInternalReadableStreamSource = b.class({
 export const FileInternalReadableStreamSource = b.class({
   ...source,
   rustPath: "crate::webcore::file_reader::Source",
-  /** `lockedStream` is the stream `ReadableStream__lockNative` locked, which `NewSource::end_locked_stream` closes or errors. */
+  /** `lockedStream` is the stream `ReadableStream__tryLockNative` locked, which `NewSource::end_locked_stream` closes or errors. */
   internalFields: [...internalFields, "lockedStream"],
   proto: {
     cancel: members.cancel,
@@ -65,7 +65,6 @@ export const FileInternalReadableStreamSource = b.class({
     isClosed: members.isClosed,
     pull: members.pull,
     setFlowing: { args: { flag: b.any }, capability: "js" },
-    setRawMode: { args: { flag: b.any }, returns: b.any.returning("object", "undefined"), capability: "js" },
     start: members.start,
     updateRef: members.updateRef,
   },

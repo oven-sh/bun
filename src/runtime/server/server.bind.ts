@@ -1,6 +1,22 @@
 import * as b from "../../codegen/bindgen-lib.ts";
+import { Request } from "../webcore/response.bind.ts";
 
 export const ServerProtocol = b.enumeration(["http", "https"]);
+
+/** The options of `Bun.serve` that are `ToBoolean` of a property. `ServerConfig::from_js` reads them between `app` and `maxRequestBodySize`. */
+export const ServeSwitches = b.dictionary(
+  {
+    reusePort: b.bool.loose.optional,
+    ipv6Only: b.bool.loose.default(false),
+    http3: b.bool.loose.default(false),
+    http2: b.bool.loose.default(false),
+    http1: b.bool.loose.default(true),
+  },
+  { fromJS: true, allowArray: true },
+);
+
+/** What only `node:http` passes, next to `onNodeHTTPRequest`. */
+export const NodeHTTPServeOptions = b.dictionary({ fd: b.i32.optional }, { fromJS: true, allowArray: true });
 
 /** What `Bun.serve` returns. There is one class for each `NewServer<SSL, DEBUG>`. */
 function server(name: string) {
@@ -8,6 +24,7 @@ function server(name: string) {
     rustPath: `crate::server::${name}`,
     refCounted: true,
     finalize: true,
+    thisValue: "js_value",
     memoryCost: true,
     lockedMembers: ["prototype"],
     /** GC roots for the handlers (the struct keeps raw copies for the request path) and for the C++ route list. */
@@ -17,7 +34,8 @@ function server(name: string) {
       "onError",
       "onNodeHTTPRequest",
       "onClientError",
-      "onConnection",
+      "socketHandlers",
+      "socketData",
       "wsOnOpen",
       "wsOnMessage",
       "wsOnClose",
@@ -62,7 +80,8 @@ function server(name: string) {
         length: 2,
       },
       requestIP: {
-        args: { request: b.any },
+        args: { request: Request },
+        expected: { request: "server.requestIP() expects a Request object" },
         returns: b.any.returning("object", "null"),
         capability: "js",
         throws: true,
@@ -81,7 +100,6 @@ function server(name: string) {
       },
       timeout: {
         args: { request: b.any, seconds: b.any },
-        returns: b.any.returning("undefined", "null"),
         capability: "heap",
         throws: true,
       },
@@ -131,6 +149,7 @@ const topic = { args: { topic: b.any }, returns: b.bool, capability: "js", throw
 /** The first argument of the `websocket` handlers of `Bun.serve`. */
 export const ServerWebSocket = b.class({
   rustPath: "crate::server::ServerWebSocket",
+  thisValue: "this_value",
   memoryCost: true,
   construct: { capability: "heap", throws: true },
   /** `server` keeps the handlers the struct points at alive. */

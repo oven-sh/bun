@@ -5,13 +5,11 @@ mod keys_of_cache;
 mod tests;
 
 use bun_paths::is_absolute;
-use bun_paths::platform::Posix;
-use bun_paths::resolve_path::dirname;
 use bun_sema::atom::Atom;
 use bun_sema::bind::{Bound, Parent};
 use bun_sema::hir::{ExprId, File, NodeData};
 use bun_sema::program::{CodeAnswer, ComputedTargets, FileId, Files};
-use bun_sema::resolve::FinishedFile;
+use bun_sema::resolve::{FinishedFile, parent_directory};
 use bun_sema::util::SharedSort;
 use bun_sema_driver::host::from_native;
 
@@ -82,18 +80,18 @@ impl WhyEveryFile {
 
     fn notice(self) -> Option<&'static [u8]> {
         match self {
-            WhyEveryFile::NamesPlugin => Some(b"This names Bun.plugin"),
-            WhyEveryFile::LoadsFileUnderQuery => Some(b"This loads a file under a query"),
+            WhyEveryFile::NamesPlugin => Some(b"This uses Bun.plugin"),
+            WhyEveryFile::LoadsFileUnderQuery => Some(b"This loads a file with a query string"),
             WhyEveryFile::TakesOutUnderUnknownKey => Some(
-                b"This takes a module out of the table of loaded modules under a key that the build can't tell",
+                b"This deletes a module from require.cache under a key that the build can't work out",
             ),
             WhyEveryFile::HandsEntryOnUnderUnknownKey => Some(
-                b"This hands on an entry of the table of loaded modules under a key that the build can't tell",
+                b"This passes on an entry of require.cache under a key that the build can't work out",
             ),
             WhyEveryFile::HandsTableOn => Some(
-                b"This file hands the table of loaded modules on to code that may take anything out of it",
+                b"This file passes require.cache to code that may delete anything from it",
             ),
-            WhyEveryFile::StoresLoader => Some(b"This file may store a loader for a kind of file"),
+            WhyEveryFile::StoresLoader => Some(b"This file may register a loader for a file extension"),
             WhyEveryFile::ResetsModules => None,
         }
     }
@@ -245,7 +243,7 @@ fn read_text_of_run(files: &Files<'_>, file: FileId, text: &TextOfRun) -> Option
             };
             files.module(named).file_name().to_vec()
         }
-        TextOfRun::Dirname(of) => dirname::<Posix>(&read_text_of_run(files, file, of)?).to_vec(),
+        TextOfRun::Dirname(of) => parent_directory(&read_text_of_run(files, file, of)?).to_vec(),
         TextOfRun::Concatenation(parts) => {
             let [first, second] = &**parts;
             let mut whole = read_text_of_run(files, file, first)?;
@@ -283,7 +281,7 @@ pub(crate) fn collect_loads_of_run(files: &Files<'_>, options: &Options<'_>) -> 
             );
             let start = match start {
                 [b'.', ..] => {
-                    write_whole_start(dirname::<Posix>(files.module(file).file_name()), start)
+                    write_whole_start(parent_directory(files.module(file).file_name()), start)
                 }
                 _ => start.to_vec(),
             };

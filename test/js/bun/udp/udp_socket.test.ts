@@ -4,9 +4,11 @@ import { describe, expect, test } from "bun:test";
 import {
   bunEnv,
   bunExe,
+  compileFixture,
   disableAggressiveGCScope,
   expectRssDeltaBelow,
   isIPv6,
+  isLinux,
   isWindows,
   randomPort,
   tempDir,
@@ -684,6 +686,8 @@ describe("udpSocket()", () => {
         // kernel recv queue before the event loop polls, so recvmmsg yields a
         // multi-packet batch and on_data iterates more than once.
         client.sendMany(payload);
+        const deadline = performance.now() + 3000;
+        while (trace.length === 0 && performance.now() < deadline) await new Promise(r => setImmediate(r));
         // Let the event loop drain any additional recvmmsg rounds.
         for (let i = 0; i < 8; i++) await new Promise(r => setImmediate(r));
         client.close();
@@ -704,6 +708,43 @@ describe("udpSocket()", () => {
     expect(stdout.trim()).toBe('["data:false"]');
     expect(exitCode).toBe(0);
   });
+
+  // In its own process, so a failure can't hold up the test's own timeout.
+  test("setImmediate() runs between batches of datagrams", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const first = Promise.withResolvers();
+        let stopped = false;
+        // Every datagram is answered with one to the same socket, so a read never finds it empty.
+        const socket = await Bun.udpSocket({
+          hostname: "127.0.0.1",
+          socket: {
+            data(socket) {
+              first.resolve();
+              if (!stopped) socket.send("x", socket.port, "127.0.0.1");
+            },
+          },
+        });
+        for (let i = 0; i < 64; i++) socket.send("x", socket.port, "127.0.0.1");
+        await first.promise;
+        await new Promise(resolve => setImmediate(resolve));
+        stopped = true;
+        socket.close();
+        console.log("setImmediate ran");
+      `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+      timeout: 10_000,
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout.trim()).toBe("setImmediate ran");
+    expect(exitCode).toBe(0);
+  }, 20_000);
 
   // sendMany() iterates the input array and may run user JS (array index
   // getters, port `valueOf()`, address `toString()`). That user JS can
@@ -850,4 +891,44 @@ test("udpSocket({ hostname }) does not leak the hostname", async () => {
 
   // Unfixed: ~100 MiB. Fixed: allocator slack only.
   await expectRssDeltaBelow(["--smol", "-e", code], { release: 40, debug: 55 });
+});
+
+test.skipIf(!isLinux || !Bun.which("cc"))("udpSocket() closes a socket that refuses IPV6_V6ONLY", async () => {
+  using dir = tempDir("udp-v6only", {
+    "shim.c": /* c */ `
+      #define _GNU_SOURCE
+      #include <sys/socket.h>
+      #include <sys/syscall.h>
+      #include <unistd.h>
+
+      // The kernel refuses the option on an IPv4 socket, whether or not the machine has IPv6.
+      int socket(int domain, int type, int protocol) {
+        return syscall(SYS_socket, domain == AF_INET6 ? AF_INET : domain, type, protocol);
+      }
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      /* js */ `
+        const open = () => require("fs").readdirSync("/proc/self/fd").length;
+        const before = open();
+        const codes = new Set();
+        for (let i = 0; i < 10; i++) {
+          try { await Bun.udpSocket({ hostname: "::1" }); } catch (error) { codes.add(error.code); }
+        }
+        console.log(JSON.stringify({ codes: [...codes], leaked: open() - before }));
+      `,
+    ],
+    env: { ...bunEnv, LD_PRELOAD: compileFixture(path.join(String(dir), "shim.c")) },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+    stdout: JSON.stringify({ codes: ["ENOPROTOOPT"], leaked: 0 }),
+    stderr: "",
+    exitCode: 0,
+  });
 });

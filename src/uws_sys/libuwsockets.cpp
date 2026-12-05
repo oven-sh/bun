@@ -7,7 +7,7 @@
 #include <string_view>
 #include <type_traits>
 
-extern "C" const char* ares_inet_ntop(int af, const char *src, char *dst, size_t size);
+extern "C" size_t Bun__formatIpAddress(char (&buffer)[64], bool is_ipv6);
 
 #define uws_res_r uws_res_t* nonnull_arg
 static inline std::string_view stringViewFromC(const char* message, size_t length) {
@@ -18,8 +18,10 @@ static inline std::string_view stringViewFromC(const char* message, size_t lengt
   return std::string_view();
 
 }
-using TLSWebSocket = uWS::WebSocket<true, true, void *>;
-using TCPWebSocket = uWS::WebSocket<false, true, void *>;
+/* For what is the same with and without TLS. */
+static inline uWS::AsyncSocket<false> *asyncSocket(us_socket_t *s) {
+  return (uWS::AsyncSocket<false> *)s;
+}
 
 /* Calls fn with std::true_type or std::false_type, for code that needs SSL as a template argument */
 template <typename F>
@@ -30,73 +32,6 @@ __attribute__((always_inline)) static inline auto withSSL(int ssl, F &&fn)
     return fn(std::true_type{});
   }
   return fn(std::false_type{});
-}
-
-template <typename F>
-__attribute__((always_inline)) static inline auto withWebSocket(int ssl, uws_websocket_t *ws, F &&fn)
-{
-  if (ssl)
-  {
-    return fn((TLSWebSocket *)ws);
-  }
-  return fn((TCPWebSocket *)ws);
-}
-
-/* upgradeContext and id are only passed to behavior.upgrade */
-template <bool SSL>
-static auto makeBehavior(const uws_socket_behavior_t &behavior, void *upgradeContext = nullptr, size_t id = 0)
-{
-  auto generic_handler = typename uWS::TemplatedApp<SSL>::template WebSocketBehavior<void *>{
-      .compression = (uWS::CompressOptions)(uint64_t)behavior.compression,
-      .maxPayloadLength = behavior.maxPayloadLength,
-      .idleTimeout = behavior.idleTimeout,
-      .maxBackpressure = behavior.maxBackpressure,
-      .closeOnBackpressureLimit = behavior.closeOnBackpressureLimit,
-      .resetIdleTimeoutOnSend = behavior.resetIdleTimeoutOnSend,
-      .sendPingsAutomatically = behavior.sendPingsAutomatically,
-      .maxLifetime = behavior.maxLifetime,
-      .autoPong = behavior.autoPong,
-      .skipUTF8Validation = behavior.skipUTF8Validation,
-  };
-
-  if (behavior.upgrade)
-    generic_handler.upgrade = [upgrade = behavior.upgrade, upgradeContext,
-                               id](auto *res, auto *req, auto *context)
-    {
-      upgrade(upgradeContext, (uws_res_t *)res, (uws_req_t *)req,
-              (uws_socket_context_t *)context, id);
-    };
-  if (behavior.open)
-    generic_handler.open = [open = behavior.open](auto *ws)
-    {
-      open((uws_websocket_t *)ws);
-    };
-  if (behavior.message)
-    generic_handler.message = [message = behavior.message](auto *ws, auto data, auto opcode)
-    {
-      message((uws_websocket_t *)ws, data.data(), data.length(), (uws_opcode_t)opcode);
-    };
-  if (behavior.drain)
-    generic_handler.drain = [drain = behavior.drain](auto *ws)
-    {
-      drain((uws_websocket_t *)ws);
-    };
-  if (behavior.ping)
-    generic_handler.ping = [ping = behavior.ping](auto *ws, auto data)
-    {
-      ping((uws_websocket_t *)ws, data.data(), data.length());
-    };
-  if (behavior.pong)
-    generic_handler.pong = [pong = behavior.pong](auto *ws, auto data)
-    {
-      pong((uws_websocket_t *)ws, data.data(), data.length());
-    };
-  if (behavior.close)
-    generic_handler.close = [close = behavior.close](auto *ws, int code, auto data)
-    {
-      close((uws_websocket_t *)ws, code, data.data(), data.length());
-    };
-  return generic_handler;
 }
 
 extern "C"
@@ -118,17 +53,32 @@ extern "C"
     ((uWS::Loop *) loop)->flushPendingWrites();
   }
 
-  uws_app_t *uws_create_app(int ssl, struct us_bun_socket_context_options_t options)
-  {
-    uWS::SocketContextOptions socket_context_options;
-    memcpy(&socket_context_options, &options,
-           sizeof(uWS::SocketContextOptions));
-    if (ssl)
-    {
-      return (uws_app_t *)uWS::SSLApp::create(socket_context_options);
-    }
+  void uws_loop_add_tick_handler(const void *key, void (*handler)(const void *key)) {
+    uWS::Loop::get()->addTickHandler(key, handler);
+  }
 
-    return (uws_app_t *)uWS::App::create(socket_context_options);
+  void uws_loop_remove_tick_handler(const void *key) {
+    uWS::Loop::get()->removeTickHandler(key);
+  }
+
+  const void *uws_loop_shared_deflate() {
+    auto &shared = uWS::Loop::data((us_loop_t *)uWS::Loop::get())->sharedDeflate;
+    if (!shared) shared.reset(Bun__SharedDeflate__create());
+    return shared.get();
+  }
+
+  uws_app_t *uws_create_app(struct ssl_ctx_st *ssl_ctx, const void *web_sockets)
+  {
+    return withSSL(ssl_ctx != nullptr, [&](auto isSSL) {
+      auto *app = uWS::TemplatedApp<isSSL>::create(ssl_ctx);
+      app->webSockets = web_sockets;
+      return (uws_app_t *)app;
+    });
+  }
+
+  const void *uws_app_web_sockets(int ssl, uws_app_t *app)
+  {
+    return withSSL(ssl, [&](auto isSSL) { return ((uWS::TemplatedApp<isSSL> *)app)->webSockets; });
   }
 
   void uws_app_clear_routes(int ssl, uws_app_t *app)
@@ -438,31 +388,17 @@ extern "C"
     }
   }
 
-  void uws_app_run(int ssl, uws_app_t *app)
+  void uws_app_close(int ssl, uws_app_t *app, int thread_ends)
   {
     if (ssl)
     {
       uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      uwsApp->run();
+      uwsApp->close(thread_ends);
     }
     else
     {
       uWS::App *uwsApp = (uWS::App *)app;
-      uwsApp->run();
-    }
-  }
-
-  void uws_app_close(int ssl, uws_app_t *app)
-  {
-    if (ssl)
-    {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      uwsApp->close();
-    }
-    else
-    {
-      uWS::App *uwsApp = (uWS::App *)app;
-      uwsApp->close();
+      uwsApp->close(thread_ends);
     }
   }
 
@@ -506,54 +442,46 @@ extern "C"
     }
   }
 
-  void uws_app_listen_with_config(int ssl, uws_app_t *app, const char *host,
-                                  uint16_t port, int32_t options,
-                                  uws_listen_handler handler, void *user_data)
+  struct us_listen_socket_t *uws_app_listen_with_config(int ssl, uws_app_t *app, const char *host,
+                                                        uint16_t port, int32_t options,
+                                                        int *error, int *dns_error)
   {
-    std::string hostname = host && host[0] ? std::string(host, strlen(host)) : "";
+    if (host && !host[0])
+    {
+      host = nullptr;
+    }
     if (ssl)
     {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      uwsApp->listen(
-          hostname, port, options,
-          [handler, user_data](struct us_listen_socket_t *listen_socket)
-          {
-            handler((struct us_listen_socket_t *)listen_socket, user_data);
-          });
+      return ((uWS::SSLApp *)app)->listen(host, port, options, error, dns_error);
     }
-    else
-    {
-      uWS::App *uwsApp = (uWS::App *)app;
-      uwsApp->listen(
-          hostname, port, options,
-          [handler, user_data](struct us_listen_socket_t *listen_socket)
-          {
-            handler((struct us_listen_socket_t *)listen_socket, user_data);
-          });
-    }
+    return ((uWS::App *)app)->listen(host, port, options, error, dns_error);
   }
 
-  /* callback, path to unix domain socket */
-  void uws_app_listen_domain_with_options(int ssl, uws_app_t *app, const char *domain, size_t pathlen, int options, uws_listen_domain_handler handler, void *user_data)
+  struct us_listen_socket_t *uws_app_listen_domain_with_options(int ssl, uws_app_t *app, const char *domain, size_t pathlen, int options, int *error)
   {
     if (ssl)
     {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      uwsApp->listen(
-          options, [handler, domain, options, user_data](struct us_listen_socket_t *listen_socket)
-          { handler((struct us_listen_socket_t *)listen_socket, domain, options, user_data); },
-          {domain, pathlen});
+      return ((uWS::SSLApp *)app)->listen_unix({domain, pathlen}, options, error);
     }
-    else
-    {
-      uWS::App *uwsApp = (uWS::App *)app;
-      uwsApp->listen(
-          options, [handler, domain, options, user_data](struct us_listen_socket_t *listen_socket)
-          { handler((struct us_listen_socket_t *)listen_socket, domain, options, user_data); },
-          {domain, pathlen});
-    }
+    return ((uWS::App *)app)->listen_unix({domain, pathlen}, options, error);
   }
 
+  struct us_listen_socket_t *uws_app_listen_fd(int ssl, uws_app_t *app, LIBUS_SOCKET_DESCRIPTOR fd, int options, int *error)
+  {
+    if (ssl)
+    {
+      return ((uWS::SSLApp *)app)->listen_fd(fd, options, error);
+    }
+    return ((uWS::App *)app)->listen_fd(fd, options, error);
+  }
+
+  void uws_app_set_idle_timeout(int ssl, uws_app_t *app, uint8_t seconds) {
+    if (ssl) {
+      ((uWS::SSLApp *)app)->setIdleTimeout(seconds);
+    } else {
+      ((uWS::App *)app)->setIdleTimeout(seconds);
+    }
+  }
   void uws_app_set_max_http_header_size(int ssl, uws_app_t *app, uint64_t max_header_size) {
     if (ssl) {
       uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
@@ -561,6 +489,15 @@ extern "C"
     } else {
       uWS::App *uwsApp = (uWS::App *)app;
       uwsApp->setMaxHTTPHeaderSize(max_header_size);
+    }
+  }
+  void uws_app_set_max_request_body_size(int ssl, uws_app_t *app, uint64_t max_request_body_size) {
+    if (ssl) {
+      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
+      uwsApp->setMaxRequestBodySize(max_request_body_size);
+    } else {
+      uWS::App *uwsApp = (uWS::App *)app;
+      uwsApp->setMaxRequestBodySize(max_request_body_size);
     }
   }
   void uws_app_set_max_headers_count(int ssl, uws_app_t *app, uint32_t max_headers_count) {
@@ -572,13 +509,13 @@ extern "C"
       uwsApp->setMaxHeadersCount(max_headers_count);
     }
   }
-  void uws_app_set_flags(int ssl, uws_app_t *app, bool require_host_header, bool use_strict_method_validation, uint8_t lenient_http_flags, bool http_allow_half_open) {
+  void uws_app_set_flags(int ssl, uws_app_t *app, uint8_t lenient_http_flags, bool http_allow_half_open) {
     if (ssl) {
       uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      uwsApp->setFlags(require_host_header, use_strict_method_validation, lenient_http_flags, http_allow_half_open);
+      uwsApp->setFlags(lenient_http_flags, http_allow_half_open);
     } else {
       uWS::App *uwsApp = (uWS::App *)app;
-      uwsApp->setFlags(require_host_header, use_strict_method_validation, lenient_http_flags, http_allow_half_open);
+      uwsApp->setFlags(lenient_http_flags, http_allow_half_open);
     }
   }
 
@@ -597,52 +534,9 @@ extern "C"
     }
   }
 
-  unsigned int uws_num_subscribers(int ssl, uws_app_t *app, const char *topic, size_t topic_length)
+  void uws_add_server_name(uws_app_t *app, const char *hostname_pattern, struct ssl_ctx_st *ssl_ctx, bool own_client_auth)
   {
-    if (ssl)
-    {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      return uwsApp->numSubscribers(stringViewFromC(topic, topic_length));
-    }
-    uWS::App *uwsApp = (uWS::App *)app;
-    return uwsApp->numSubscribers(stringViewFromC(topic, topic_length));
-  }
-  uws_sendstatus_t uws_publish(int ssl, uws_app_t *app, const char *topic,
-                               size_t topic_length, const char *message,
-                               size_t message_length, uws_opcode_t opcode, bool compress)
-  {
-    if (ssl)
-    {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      return (uws_sendstatus_t)uwsApp->publish(stringViewFromC(topic, topic_length),
-                                               stringViewFromC(message, message_length),
-                                               (uWS::OpCode)(unsigned char)opcode, compress);
-    }
-    uWS::App *uwsApp = (uWS::App *)app;
-    return (uws_sendstatus_t)uwsApp->publish(stringViewFromC(topic, topic_length),
-                                             stringViewFromC(message, message_length),
-                                             (uWS::OpCode)(unsigned char)opcode, compress);
-  }
-  int uws_add_server_name_with_options(
-      int ssl, uws_app_t *app, const char *hostname_pattern,
-      struct us_bun_socket_context_options_t options,
-      int apply_client_cert_policy)
-  {
-    uWS::SocketContextOptions sco;
-    memcpy(&sco, &options, sizeof(uWS::SocketContextOptions));
-    bool success = false;
-
-    if (ssl)
-    {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      uwsApp->addServerName(hostname_pattern, sco, &success, apply_client_cert_policy != 0);
-    }
-    else
-    {
-      uWS::App *uwsApp = (uWS::App *)app;
-      uwsApp->addServerName(hostname_pattern, sco, &success, apply_client_cert_policy != 0);
-    }
-    return !success;
+    ((uWS::SSLApp *)app)->addServerName(hostname_pattern, ssl_ctx, own_client_auth);
   }
 
   void uws_filter(int ssl, uws_app_t *app, uws_filter_handler handler,
@@ -663,128 +557,57 @@ extern "C"
     }
   }
 
-  void uws_ws(int ssl, uws_app_t *app, void *upgradeContext, const char *pattern,
-              size_t pattern_length, size_t id,
-              const uws_socket_behavior_t *behavior,
-              const void *context_key)
+  void uws_app_ws(int ssl, uws_app_t *app, const char *pattern, size_t pattern_length,
+                  uws_websocket_upgrade_handler handler, void *user_data, const void *context, size_t id)
   {
     withSSL(ssl, [&](auto isSSL) {
-      constexpr bool SSL = decltype(isSSL)::value;
-      ((uWS::TemplatedApp<SSL> *)app)->template ws<void *>(
-          std::string(pattern, pattern_length),
-          makeBehavior<SSL>(*behavior, upgradeContext, id), context_key);
+      ((uWS::TemplatedApp<isSSL> *)app)->ws(stringViewFromC(pattern, pattern_length), [=](auto *res, auto *req)
+                                            { handler(user_data, (uws_res_t *)res, (uws_req_t *)req, context, id); });
     });
   }
 
-  uws_socket_context_t *uws_app_ws_package_context(int ssl, uws_app_t *app,
-                                                   const uws_socket_behavior_t *behavior)
+  void uws_socket_on_upgraded_close(us_socket_r s)
   {
-    return withSSL(ssl, [&](auto isSSL) {
-      constexpr bool SSL = decltype(isSSL)::value;
-      return (uws_socket_context_t *)((uWS::TemplatedApp<SSL> *)app)->template wsPackageContext<void *>(
-          makeBehavior<SSL>(*behavior));
-    });
+    asyncSocket(s)->uncorkWithoutSending();
+    auto *data = (uWS::UpgradedSocketData *)us_socket_ext(s);
+    if (data->onSocketClosed)
+      data->onSocketClosed(data->socketData, s);
   }
 
-  void *uws_ws_get_user_data(int ssl, uws_websocket_t *ws)
+  us_socket_t *uws_socket_next(us_socket_r s) { return s->next; }
+  bool uws_socket_is_paused(us_socket_r s) { return s->flags.is_paused; }
+  void uws_socket_cork(us_socket_r s) { asyncSocket(s)->cork(); }
+  bool uws_socket_uncork(us_socket_r s) { return asyncSocket(s)->uncork().second; }
+  void uws_socket_uncork_without_sending(us_socket_r s) { asyncSocket(s)->uncorkWithoutSending(); }
+  bool uws_socket_is_corked(us_socket_r s) { return asyncSocket(s)->isCorked(); }
+
+  bool uws_socket_has_corked_bytes(us_socket_r s)
   {
-    return withWebSocket(ssl, ws, [](auto *uws) { return *uws->getUserData(); });
+    uWS::LoopData *loopData = asyncSocket(s)->getLoopData();
+    int slot = loopData->findCorkSlot(s);
+    return slot != uWS::LoopData::INVALID_CORK_SLOT && loopData->getCorkSlot(slot)->offset;
   }
 
-  void uws_ws_close(int ssl, uws_websocket_t *ws)
+  char *uws_socket_send_buffer(us_socket_r s, size_t length, uWS::SendBufferAttribute *attribute)
   {
-    withWebSocket(ssl, ws, [](auto *uws) { uws->close(); });
+    auto [buffer, needs] = asyncSocket(s)->getSendBuffer(length);
+    *attribute = needs;
+    return buffer;
   }
 
-  void uws_ws_fail_out_of_memory(int ssl, uws_websocket_t *ws)
+  bool uws_socket_write(us_socket_r s, const us_iovec_t *bytes)
   {
-    withWebSocket(ssl, ws, [](auto *uws) { uws->failOutOfMemory(); });
+    return asyncSocket(s)->write((const char *)bytes->iov_base, bytes->iov_len).second;
   }
 
-  void uws_ws_pause(int ssl, uws_websocket_t *ws)
+  void uws_socket_buffer(us_socket_r s, const us_iovec_t *bytes)
   {
-    withWebSocket(ssl, ws, [](auto *uws) { uws->pause(); });
+    asyncSocket(s)->getAsyncSocketData()->buffer.append((const char *)bytes->iov_base, bytes->iov_len);
   }
 
-  void uws_ws_resume(int ssl, uws_websocket_t *ws)
-  {
-    withWebSocket(ssl, ws, [](auto *uws) { uws->resume(); });
-  }
-
-  bool uws_ws_is_paused(int ssl, uws_websocket_t *ws)
-  {
-    return withWebSocket(ssl, ws, [](auto *uws) { return uws->isPaused(); });
-  }
-
-  uws_sendstatus_t uws_ws_send_with_options(int ssl, uws_websocket_t *ws,
-                                            const char *message, size_t length,
-                                            uws_opcode_t opcode, bool compress,
-                                            bool fin)
-  {
-    return withWebSocket(ssl, ws, [&](auto *uws) {
-      return (uws_sendstatus_t)uws->send(stringViewFromC(message, length),
-                                         (uWS::OpCode)(unsigned char)opcode,
-                                         compress, fin);
-    });
-  }
-
-  void uws_ws_end(int ssl, uws_websocket_t *ws, int code, const char *message,
-                  size_t length)
-  {
-    withWebSocket(ssl, ws, [&](auto *uws) { uws->end(code, stringViewFromC(message, length)); });
-  }
-
-  void uws_ws_cork(int ssl, uws_websocket_t *ws, void (*handler)(void *user_data),
-                   void *user_data)
-  {
-    withWebSocket(ssl, ws, [&](auto *uws) {
-      uws->cork([handler, user_data]()
-                { handler(user_data); });
-    });
-  }
-
-  bool uws_ws_subscribe(int ssl, uws_websocket_t *ws, const char *topic,
-                        size_t length)
-  {
-    return withWebSocket(ssl, ws, [&](auto *uws) { return uws->subscribe(stringViewFromC(topic, length)); });
-  }
-
-  bool uws_ws_unsubscribe(int ssl, uws_websocket_t *ws, const char *topic,
-                          size_t length)
-  {
-    return withWebSocket(ssl, ws, [&](auto *uws) { return uws->unsubscribe(stringViewFromC(topic, length)); });
-  }
-
-  bool uws_ws_is_subscribed(int ssl, uws_websocket_t *ws, const char *topic,
-                            size_t length)
-  {
-    return withWebSocket(ssl, ws, [&](auto *uws) { return uws->isSubscribed(stringViewFromC(topic, length)); });
-  }
-
-  uws_sendstatus_t uws_ws_publish_with_options(int ssl, uws_websocket_t *ws,
-                                               const char *topic, size_t topic_length,
-                                               const char *message, size_t message_length,
-                                               uws_opcode_t opcode, bool compress)
-  {
-    return withWebSocket(ssl, ws, [&](auto *uws) {
-      return (uws_sendstatus_t)uws->publish(stringViewFromC(topic, topic_length),
-                                            stringViewFromC(message, message_length),
-                                            (uWS::OpCode)(unsigned char)opcode, compress);
-    });
-  }
-
-  size_t uws_ws_get_buffered_amount(int ssl, uws_websocket_t *ws)
-  {
-    return withWebSocket(ssl, ws, [](auto *uws) { return uws->getBufferedAmount(); });
-  }
-
-  size_t uws_ws_get_remote_address(int ssl, uws_websocket_t *ws,
-                                   const char **dest)
-  {
-    std::string_view value = withWebSocket(ssl, ws, [](auto *uws) { return uws->getRemoteAddress(); });
-    *dest = value.data();
-    return value.length();
-  }
+  size_t uws_socket_buffered_amount(us_socket_r s) { return asyncSocket(s)->getBufferedAmount(); }
+  size_t uws_socket_buffer_capacity(us_socket_r s) { return asyncSocket(s)->getAsyncSocketData()->buffer.totalLength(); }
+  void uws_socket_clear_buffer(us_socket_r s) { asyncSocket(s)->getAsyncSocketData()->buffer.clear(); }
 
   void uws_res_end(int ssl, uws_res_r res, const char *data, size_t length,
                    bool close_connection)
@@ -826,50 +649,35 @@ extern "C"
     {
       return;
     }
-    if (ssl)
+    withSSL(ssl, [&](auto isSSL) {
+      constexpr bool SSL = decltype(isSSL)::value;
+      ((uWS::HttpResponse<SSL> *)res)->pauseReads(uWS::HttpResponseData<SSL>::READ_PAUSE_BODY);
+    });
+  }
+
+  bool uws_res_is_paused(int ssl, uws_res_r res)
+  {
+    if (us_socket_is_closed((struct us_socket_t *)res))
     {
-      uWS::HttpResponse<true> *uwsRes = (uWS::HttpResponse<true> *)res;
-      uwsRes->pause();
+      return false;
     }
-    else
-    {
-      uWS::HttpResponse<false> *uwsRes = (uWS::HttpResponse<false> *)res;
-      uwsRes->pause();
-    }
+    return withSSL(ssl, [&](auto isSSL) {
+      constexpr bool SSL = decltype(isSSL)::value;
+      return (((uWS::HttpResponse<SSL> *)res)->getHttpResponseData()->readPauseReasons & (uWS::HttpResponseData<SSL>::READ_PAUSE_BODY | uWS::HttpResponseData<SSL>::READ_PAUSE_SOCKET)) != 0;
+    });
   }
 
   void uws_res_resume(int ssl, uws_res_r res)
   {
-    /* No-op on a closed socket (resume's resetTimeout reads the destructed
-     * ext); see uws_res_on_aborted. */
+    /* No-op on a closed socket; see uws_res_on_aborted. */
     if (us_socket_is_closed((struct us_socket_t *)res))
     {
       return;
     }
-    if (ssl)
-    {
-      uWS::HttpResponse<true> *uwsRes = (uWS::HttpResponse<true> *)res;
-      uwsRes->resume();
-    }
-    else
-    {
-      uWS::HttpResponse<false> *uwsRes = (uWS::HttpResponse<false> *)res;
-      uwsRes->resume();
-    }
-  }
-
-  void uws_res_write_continue(int ssl, uws_res_r res)
-  {
-    if (ssl)
-    {
-      uWS::HttpResponse<true> *uwsRes = (uWS::HttpResponse<true> *)res;
-      uwsRes->writeContinue();
-    }
-    else
-    {
-      uWS::HttpResponse<false> *uwsRes = (uWS::HttpResponse<false> *)res;
-      uwsRes->writeContinue();
-    }
+    withSSL(ssl, [&](auto isSSL) {
+      constexpr bool SSL = decltype(isSSL)::value;
+      ((uWS::HttpResponse<SSL> *)res)->resumeReads(uWS::HttpResponseData<SSL>::READ_PAUSE_BODY);
+    });
   }
 
   void uws_res_write_informational(int ssl, uws_res_r res, const char *data,
@@ -902,33 +710,13 @@ extern "C"
     }
   }
 
-  void uws_res_mark_wrote_content_length_header(int ssl, uws_res_r res) {
+  void uws_res_mark_fixed_length_file_body(int ssl, uws_res_r res) {
     if (ssl) {
       uWS::HttpResponse<true> *uwsRes = (uWS::HttpResponse<true> *)res;
-      uwsRes->getHttpResponseData()->state |= uWS::HttpResponseData<true>::HTTP_WROTE_CONTENT_LENGTH_HEADER;
+      uwsRes->getHttpResponseData()->state |= uWS::HttpResponseData<true>::HTTP_FIXED_LENGTH_FILE_BODY;
     } else {
       uWS::HttpResponse<false> *uwsRes = (uWS::HttpResponse<false> *)res;
-      uwsRes->getHttpResponseData()->state |= uWS::HttpResponseData<false>::HTTP_WROTE_CONTENT_LENGTH_HEADER;
-    }
-  }
-
-  void uws_res_mark_wrote_date_header(int ssl, uws_res_r res) {
-    if (ssl) {
-      uWS::HttpResponse<true> *uwsRes = (uWS::HttpResponse<true> *)res;
-      uwsRes->getHttpResponseData()->state |= uWS::HttpResponseData<true>::HTTP_WROTE_DATE_HEADER;
-    } else {
-      uWS::HttpResponse<false> *uwsRes = (uWS::HttpResponse<false> *)res;
-      uwsRes->getHttpResponseData()->state |= uWS::HttpResponseData<false>::HTTP_WROTE_DATE_HEADER;
-    }
-  }
-
-  void uws_res_write_mark(int ssl, uws_res_r res) {
-    if (ssl) {
-      uWS::HttpResponse<true> *uwsRes = (uWS::HttpResponse<true> *)res;
-      uwsRes->writeMark();
-    } else {
-      uWS::HttpResponse<false> *uwsRes = (uWS::HttpResponse<false> *)res;
-      uwsRes->writeMark();
+      uwsRes->getHttpResponseData()->state |= uWS::HttpResponseData<false>::HTTP_FIXED_LENGTH_FILE_BODY;
     }
   }
 
@@ -971,6 +759,10 @@ extern "C"
       uWS::HttpResponse<true> *uwsRes = (uWS::HttpResponse<true> *)res;
       auto *data = uwsRes->getHttpResponseData();
       data->offset = offset;
+      if (close_connection)
+      {
+        data->state |= uWS::HttpResponseData<true>::HTTP_CONNECTION_CLOSE;
+      }
       data->state |= uWS::HttpResponseData<true>::HTTP_END_CALLED;
       data->markDone(uwsRes);
       uwsRes->resetTimeout();
@@ -980,6 +772,10 @@ extern "C"
       uWS::HttpResponse<false> *uwsRes = (uWS::HttpResponse<false> *)res;
       auto *data = uwsRes->getHttpResponseData();
       data->offset = offset;
+      if (close_connection)
+      {
+        data->state |= uWS::HttpResponseData<false>::HTTP_CONNECTION_CLOSE;
+      }
       data->state |= uWS::HttpResponseData<false>::HTTP_END_CALLED;
       data->markDone(uwsRes);
       uwsRes->resetTimeout();
@@ -1032,60 +828,49 @@ extern "C"
     }
   }
 
+  /* No close gate: callers keep using the response. A corked one relies on cork()'s gate unless JavaScript can run before cork() returns, and the others call uws_res_close_if_done_and_marked. */
   void uws_res_end_without_body(int ssl, uws_res_r res, bool close_connection)
+  {
+    withSSL(ssl, [&](auto isSSL) {
+      using Response = uWS::HttpResponse<decltype(isSSL)::value>;
+      ((Response *)res)->endWithoutBody(Response::NO_BODY, close_connection);
+    });
+  }
+
+  bool uws_res_accept_request_body(int ssl, uws_res_r res)
+  {
+    return withSSL(ssl, [&](auto isSSL) {
+      return ((uWS::HttpResponse<decltype(isSSL)::value> *)res)->acceptRequestBody();
+    });
+  }
+
+  /* The response to a HEAD whose GET would stream its body. */
+  void uws_res_end_head_of_stream(int ssl, uws_res_r res, bool close_connection)
+  {
+    withSSL(ssl, [&](auto isSSL) {
+      using Response = uWS::HttpResponse<decltype(isSSL)::value>;
+      ((Response *)res)->endWithoutBody(Response::UNKNOWN_LENGTH, close_connection);
+    });
+  }
+
+  /* uws_res_end_without_body(res, true) without its writes, which would complete a head that node:http's destroy() gave up on. */
+  void uws_res_abandon(int ssl, uws_res_r res)
   {
     if (ssl)
     {
       uWS::HttpResponse<true> *uwsRes = (uWS::HttpResponse<true> *)res;
       auto *data = uwsRes->getHttpResponseData();
-      /* Once write()/flushHeaders() (HTTP_WRITE_CALLED) or an earlier end
-       * (HTTP_END_CALLED) terminated the header section, header bytes written
-       * here would land inside the body (node:http res.destroy() mid-response
-       * ends up here). Setting HTTP_CONNECTION_CLOSE is what makes the close
-       * gates tear the connection down; the header itself is only advisory,
-       * same as in internalEnd(). */
-      bool headers_open = !(data->state & (uWS::HttpResponseData<true>::HTTP_WRITE_CALLED | uWS::HttpResponseData<true>::HTTP_END_CALLED));
-      if (close_connection)
-      {
-        if (headers_open && !(data->state & uWS::HttpResponseData<true>::HTTP_CONNECTION_CLOSE))
-        {
-          uwsRes->writeHeader("Connection", "close");
-        }
-        data->state |= uWS::HttpResponseData<true>::HTTP_CONNECTION_CLOSE;
-      }
-      if (headers_open)
-      {
-        uwsRes->AsyncSocket<true>::write("\r\n", 2);
-      }
-      data->state |= uWS::HttpResponseData<true>::HTTP_END_CALLED;
+      data->state |= uWS::HttpResponseData<true>::HTTP_CONNECTION_CLOSE | uWS::HttpResponseData<true>::HTTP_END_CALLED;
       data->markDone(uwsRes);
       uwsRes->resetTimeout();
-      /* No close gate here: a close runs the server's close callbacks under the caller, and on a stopped dev server they free the DevServer that DevServer::defer_request still uses. A caller that neither onData nor cork() gates runs uws_res_close_if_done_and_marked. */
     }
     else
     {
       uWS::HttpResponse<false> *uwsRes = (uWS::HttpResponse<false> *)res;
       auto *data = uwsRes->getHttpResponseData();
-      /* See the SSL arm above. */
-      bool headers_open = !(data->state & (uWS::HttpResponseData<false>::HTTP_WRITE_CALLED | uWS::HttpResponseData<false>::HTTP_END_CALLED));
-      if (close_connection)
-      {
-        if (headers_open && !(data->state & uWS::HttpResponseData<false>::HTTP_CONNECTION_CLOSE))
-        {
-          uwsRes->writeHeader("Connection", "close");
-        }
-        data->state |= uWS::HttpResponseData<false>::HTTP_CONNECTION_CLOSE;
-      }
-      if (headers_open)
-      {
-        // Some HTTP clients require the complete "<header>\r\n\r\n" to be sent.
-        // If not, they may throw a ConnectionError.
-        uwsRes->AsyncSocket<false>::write("\r\n", 2);
-      }
-      data->state |= uWS::HttpResponseData<false>::HTTP_END_CALLED;
+      data->state |= uWS::HttpResponseData<false>::HTTP_CONNECTION_CLOSE | uWS::HttpResponseData<false>::HTTP_END_CALLED;
       data->markDone(uwsRes);
       uwsRes->resetTimeout();
-      /* No close gate here; see the SSL arm above. */
     }
   }
 
@@ -1189,8 +974,8 @@ extern "C"
                           void (*handler)(uws_res_r res, void *optional_data),
                           void *optional_data)
   {
-    /* A closed socket's ext block is already destructed (HttpContext::onClose)
-     * and its callbacks can never fire again; registering or clearing one is a
+    /* HttpContext::onClose calls the handlers that are set, then destructs the
+     * ext block; registering or clearing one on a closed socket is a
      * no-op. Completion bookkeeping runs after ends that may have closed the
      * socket via a shouldCloseConnection() gate, so this must not touch ext. */
     if (us_socket_is_closed((struct us_socket_t *)res))
@@ -1301,34 +1086,9 @@ extern "C"
     return uwsReq->setYield(yield);
   }
 
-  size_t uws_req_get_url(uws_req_t *res, const char **dest)
+  const void *uws_req_get_parsed(uws_req_t *res)
   {
-    uWS::HttpRequest *uwsReq = (uWS::HttpRequest *)res;
-    std::string_view value = uwsReq->getFullUrl();
-    *dest = value.data();
-    return value.length();
-  }
-
-  size_t uws_req_get_method(uws_req_t *res, const char **dest)
-  {
-    uWS::HttpRequest *uwsReq = (uWS::HttpRequest *)res;
-    std::string_view value = uwsReq->getMethod();
-    *dest = value.data();
-    return value.length();
-  }
-
-size_t uws_req_get_header(uws_req_t *res, const char *lower_case_header,
-                            size_t lower_case_header_length, const char **dest) nonnull_fn_decl;
-
-  size_t uws_req_get_header(uws_req_t *res, const char *lower_case_header,
-                            size_t lower_case_header_length, const char **dest)
-  {
-    uWS::HttpRequest *uwsReq = (uWS::HttpRequest *)res;
-
-    std::string_view value = uwsReq->getHeader(
-        stringViewFromC(lower_case_header, lower_case_header_length));
-    *dest = value.data();
-    return value.length();
+    return ((uWS::HttpRequest *)res)->parsed;
   }
 
   size_t uws_req_get_parameter(uws_req_t *res, unsigned short index,
@@ -1340,45 +1100,32 @@ size_t uws_req_get_header(uws_req_t *res, const char *lower_case_header,
     return value.length();
   }
 
-  bool uws_req_has_transfer_encoding(uws_req_t *res)
+  void *uws_res_get_parser(int ssl, uws_res_r res)
   {
-    uWS::HttpRequest *uwsReq = (uWS::HttpRequest *)res;
-    return uwsReq->getHasTransferEncoding();
+    if (ssl ? uWS::HttpContext<true>::isClosedOrUpgraded((us_socket_t *)res) : uWS::HttpContext<false>::isClosedOrUpgraded((us_socket_t *)res))
+      return nullptr;
+    if (ssl)
+      return static_cast<uWS::HttpParser *>(((uWS::HttpResponse<true> *)res)->getHttpResponseData());
+    return static_cast<uWS::HttpParser *>(((uWS::HttpResponse<false> *)res)->getHttpResponseData());
   }
 
-  us_socket_t *uws_res_upgrade(int ssl, uws_res_r res, void *data,
-                             const char *sec_web_socket_key,
-                             size_t sec_web_socket_key_length,
-                             const char *sec_web_socket_protocol,
-                             size_t sec_web_socket_protocol_length,
-                             const char *sec_web_socket_extensions,
-                             size_t sec_web_socket_extensions_length,
-                             uws_socket_context_t *ws)
+  void uws_res_destroy_for_upgrade(int ssl, uws_res_r res)
   {
-    return withSSL(ssl, [&](auto isSSL) {
-      constexpr bool SSL = decltype(isSSL)::value;
-      return ((uWS::HttpResponse<SSL> *)res)->template upgrade<void *>(
-          data ? std::move(data) : nullptr,
-          stringViewFromC(sec_web_socket_key, sec_web_socket_key_length),
-          stringViewFromC(sec_web_socket_protocol, sec_web_socket_protocol_length),
-          stringViewFromC(sec_web_socket_extensions,
-                          sec_web_socket_extensions_length),
-          (uWS::WebSocketContext<SSL, true, void *> *)ws);
-    });
+    withSSL(ssl, [&](auto isSSL) { ((uWS::HttpResponse<isSSL> *)res)->destroyForUpgrade(); });
   }
 
-  us_socket_t *uws_res_upgrade_raw(int ssl, uws_res_r res, void *data,
-                                   const char *handshake, size_t handshake_length,
-                                   const uWS::PerMessageDeflateParams *deflate_params,
-                                   uws_socket_context_t *ws)
+  void uws_res_end_upgrade_headers(int ssl, uws_res_r res)
+  {
+    withSSL(ssl, [&](auto isSSL) { ((uWS::HttpResponse<isSSL> *)res)->terminateHeaders(uWS::HttpResponse<isSSL>::NO_BODY); });
+  }
+
+  const char *uws_res_parked_bytes(int ssl, uws_res_r res, size_t *length)
   {
     return withSSL(ssl, [&](auto isSSL) {
-      constexpr bool SSL = decltype(isSSL)::value;
-      return ((uWS::HttpResponse<SSL> *)res)->template upgradeRaw<void *>(
-          data ? std::move(data) : nullptr,
-          stringViewFromC(handshake, handshake_length),
-          deflate_params,
-          (uWS::WebSocketContext<SSL, true, void *> *)ws);
+      auto *data = ((uWS::HttpResponse<isSSL> *)res)->getHttpResponseData();
+      auto parked = data->parkedRequestBytes.span().subspan(data->parkedRequestBytesStart);
+      *length = parked.size();
+      return parked.data();
     });
   }
 
@@ -1386,10 +1133,12 @@ size_t uws_req_get_header(uws_req_t *res, const char *lower_case_header,
   {
     return (struct us_loop_t *)uWS::Loop::get();
   }
-  struct us_loop_t *uws_get_loop_with_native(void *existing_native_loop)
+#ifndef _WIN32
+  struct us_loop_t *uws_try_get_loop()
   {
-      return (struct us_loop_t *)uWS::Loop::get(existing_native_loop);
+    return (struct us_loop_t *)uWS::Loop::tryGet();
   }
+#endif
 
   void uws_res_uncork(int ssl, uws_res_r res)
   {
@@ -1452,30 +1201,18 @@ size_t uws_req_get_header(uws_req_t *res, const char *lower_case_header,
     }
   }
 
-  bool uws_res_close_after_message_if_parsing(int ssl, uws_res_r res)
+  bool uws_res_close_after_message_if_parsing(int ssl, uws_res_r res, bool drop_corked)
   {
     if (ssl)
     {
       uWS::HttpResponse<true> *uwsRes = (uWS::HttpResponse<true> *)res;
-      return uwsRes->closeAfterMessageIfParsing();
+      return uwsRes->closeAfterMessageIfParsing(drop_corked);
     }
     else
     {
       uWS::HttpResponse<false> *uwsRes = (uWS::HttpResponse<false> *)res;
-      return uwsRes->closeAfterMessageIfParsing();
+      return uwsRes->closeAfterMessageIfParsing(drop_corked);
     }
-  }
-
-  void us_socket_mark_needs_more_not_ssl(uws_res_r res)
-  {
-    us_socket_r s = (us_socket_t *)res;
-    if(us_socket_is_closed(s)) return;
-    s->flags.last_write_failed = 1;
-    /* Same gate as us_internal_rearm_writable (socket.c): re-adding READABLE
-     * would undo a pause mid-backpressure and re-surface a consumed EOF on a
-     * half-open socket. */
-    us_poll_change(&s->p, s->group->loop,
-                   LIBUS_SOCKET_WRITABLE | ((s->flags.is_paused || s->read_eof) ? 0 : LIBUS_SOCKET_READABLE));
   }
 
 __attribute__((callback (corker, ctx)))
@@ -1499,28 +1236,19 @@ __attribute__((callback (corker, ctx)))
     }
   }
 
+  void uws_res_request_writable(uws_res_r res)
+  {
+    ((uWS::HttpResponse<false> *)res)->requestWritable();
+  }
+
   void uws_res_prepare_for_sendfile(int ssl, uws_res_r res)
   {
-    if (ssl)
-    {
-      uWS::HttpResponse<true> *uwsRes = (uWS::HttpResponse<true> *)res;
-      uwsRes->writeMark();
-      auto pair = uwsRes->getSendBuffer(2);
-      char *ptr = pair.first;
-      ptr[0] = '\r';
-      ptr[1] = '\n';
+    withSSL(ssl, [&](auto isSSL) {
+      auto *uwsRes = (uWS::HttpResponse<decltype(isSSL)::value> *)res;
+      /* The caller declared the file's length. If sendfile(2) is refused, the rest of the body goes through write(). */
+      uwsRes->startBody();
       uwsRes->uncork();
-    }
-    else
-    {
-      uWS::HttpResponse<false> *uwsRes = (uWS::HttpResponse<false> *)res;
-      uwsRes->writeMark();
-      auto pair = uwsRes->getSendBuffer(2);
-      char *ptr = pair.first;
-      ptr[0] = '\r';
-      ptr[1] = '\n';
-      uwsRes->uncork();
-    }
+    });
   }
 
   bool uws_res_try_end(int ssl, uws_res_r res, const char *bytes, size_t len,
@@ -1579,16 +1307,6 @@ __attribute__((callback (corker, ctx)))
     }
   }
 
-  bool uws_res_is_corked(int ssl, uws_res_r res) {
-    if (ssl) {
-      uWS::HttpResponse<true> *uwsRes = (uWS::HttpResponse<true> *)res;
-      return uwsRes->isCorked();
-    } else {
-      uWS::HttpResponse<false> *uwsRes = (uWS::HttpResponse<false> *)res;
-      return uwsRes->isCorked();
-    }
-  }
-
   bool uws_res_is_connect_request(int ssl, uws_res_r res)
   {
     if (ssl) {
@@ -1599,6 +1317,17 @@ __attribute__((callback (corker, ctx)))
       return uwsRes->isConnectRequest();
     }
   }
+
+  bool uws_res_is_corked(int ssl, uws_res_r res) {
+    if (ssl) {
+      uWS::HttpResponse<true> *uwsRes = (uWS::HttpResponse<true> *)res;
+      return uwsRes->isCorked();
+    } else {
+      uWS::HttpResponse<false> *uwsRes = (uWS::HttpResponse<false> *)res;
+      return uwsRes->isCorked();
+    }
+  }
+
   void *uws_res_get_native_handle(int ssl, uws_res_r res)
   {
     if (ssl)
@@ -1613,24 +1342,6 @@ __attribute__((callback (corker, ctx)))
     }
   }
 
-  size_t uws_ws_memory_cost(int ssl, uws_websocket_t *ws) {
-    if (ssl) {
-      return ((TLSWebSocket*)ws)->memoryCost();
-    } else {
-      return ((TCPWebSocket*)ws)->memoryCost();
-    }
-  }
-
-  void us_socket_sendfile_needs_more(us_socket_r s) {
-    if(us_socket_is_closed(s)) return;
-    s->flags.last_write_failed = 1;
-    /* Same gate as us_internal_rearm_writable (socket.c): re-adding READABLE
-     * would undo a pause mid-backpressure and re-surface a consumed EOF on a
-     * half-open socket. */
-    us_poll_change(&s->p, s->group->loop,
-                   LIBUS_SOCKET_WRITABLE | ((s->flags.is_paused || s->read_eof) ? 0 : LIBUS_SOCKET_READABLE));
-  }
-
   LIBUS_SOCKET_DESCRIPTOR us_socket_get_fd(us_socket_r s) {
     return us_poll_fd(&s->p);
   }
@@ -1641,47 +1352,17 @@ __attribute__((callback (corker, ctx)))
   {
     // This function is manual inlining + modification of
     //      us_socket_remote_address
-    //      AsyncSocket::getRemoteAddress
-    //      AsyncSocket::addressAsText
     // To get { ip, port, is_ipv6 } for Bun.serve().requestIP()
     static thread_local char b[64];
-    auto length = us_get_remote_address_info(b, (us_socket_t *)res, dest, port, (int*)is_ipv6);
+    auto length = us_get_remote_address_info(b, (us_socket_t *)res, port);
 
     if (length == 0) return 0;
-    if (length == 4) {
-      ares_inet_ntop(AF_INET, b, &b[4], 64 - 4);
-      *dest = &b[4];
-      *is_ipv6 = false;
-      return strlen(*dest);
-    } else {
-      ares_inet_ntop(AF_INET6, b, &b[16], 64 - 16);
-      *dest = &b[16];
-      *is_ipv6 = true;
-      return strlen(*dest);
-    }
+    *dest = b;
+    *is_ipv6 = length != 4;
+    return Bun__formatIpAddress(b, *is_ipv6);
   }
 
-  uint64_t uws_res_get_local_address_info(uws_res_r res, const char **dest, int *port, bool *is_ipv6)
-  {
-    static thread_local char b[64];
-    auto length = us_get_local_address_info(b, (us_socket_t *)res, dest, port, (int*)is_ipv6);
-
-    if (length == 0) return 0;
-    if (length == 4) {
-      ares_inet_ntop(AF_INET, b, &b[4], 64 - 4);
-      *dest = &b[4];
-      *is_ipv6 = false;
-      return strlen(*dest);
-    } else {
-      ares_inet_ntop(AF_INET6, b, &b[16], 64 - 16);
-      *dest = &b[16];
-      *is_ipv6 = true;
-      return strlen(*dest);
-    }
-  }
-
-  // A thread that ran a uws loop (a Worker) is exiting; free its loop. On Windows the loop sits on
-  // the thread's libuv loop, which the caller closes after this returns.
+  // A thread that ran a uws loop (a Worker) is exiting; free its loop.
   extern "C" void bun_free_loop_at_thread_exit() {
       uWS::Loop::freeLoopAtThreadExit();
   }

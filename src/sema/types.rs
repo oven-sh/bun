@@ -713,6 +713,11 @@ bitflags::bitflags! {
         /// Set on a member that a class or an interface inherited, if `instantiateSymbol` returned the
         /// member itself (`m.MapsThisOnly() && isThisless(symbol)`). It then does so for every heir.
         const THISLESS = 1 << 18;
+        /// Set on a member that a class or an interface inherited, if the member's mapper maps to type references with so
+        /// many levels that instantiating them might reach the limit of depth. See `compose_for_member`.
+        const HAS_DEEP_MAPPER = 1 << 19;
+        /// What `THISLESS` and `HAS_DEEP_MAPPER` say doesn't distinguish two copies of a member.
+        const OF_INHERITANCE = Self::THISLESS.bits() | Self::HAS_DEEP_MAPPER.bits();
         /// A property without any of these is accessible everywhere except through `super`
         /// (`checkPropertyAccessibilityAtLocation`). For accessors it depends on which accessor is
         /// used, so they're always inspected.
@@ -963,11 +968,7 @@ unsafe impl<T: Sync> Sync for ListedItems<'_, T> {}
 impl<'s, T> ListedItems<'s, T> {
     #[inline]
     fn own(list: List<'s, T>) -> Self {
-        // SAFETY: the pointer of a box isn't null.
-        ListedItems(
-            unsafe { NonNull::new_unchecked(list.into_raw()) },
-            PhantomData,
-        )
+        ListedItems(list.into_non_null(), PhantomData)
     }
 
     fn lent(list: &[T]) -> Self {
@@ -2288,8 +2289,8 @@ impl<'s, V: Record> Interned<'s, V> {
     }
 
     /// Reserves `count` consecutive ids for the caller.
-    fn reserve(&self, count: u32) -> Placeholders<'s> {
-        self.items.add_placeholders(count, V::hole)
+    fn reserve(&self, count: u32, when_reserved: impl FnOnce()) -> Placeholders<'s> {
+        self.items.add_placeholders(count, when_reserved, V::hole)
     }
 
     /// Publishes `record` unless another thread has published an equal one since the caller's lookup. Returns the id of
@@ -3322,16 +3323,21 @@ impl<'s> TypeStore<'s> {
         // first range is cut short so that every later one starts at a multiple of its length.
         let count = ID_RANGE_LENS[kind as usize];
         let count = count - next % count;
+        // The memory of new ids is new to the process, and every task asks for a dozen ranges when it begins.
+        let unlock = || drop(spare);
         match kind {
             Kind::Atom => Placeholders::default(),
-            Kind::Components => self.components.reserve(count),
-            Kind::Mapper => self.mappers.reserve(count),
-            Kind::Sig => self.sigs.reserve(count),
+            Kind::Components => self.components.reserve(count, unlock),
+            Kind::Mapper => self.mappers.reserve(count, unlock),
+            Kind::Sig => self.sigs.reserve(count, unlock),
             Kind::Type => {
-                let ids = self.types.reserve(count);
                 let nothing = || Summary::new(TypeSummary::NOTHING);
-                let summaries = self.summaries.add_placeholders(count, nothing);
-                debug_assert_eq!(ids.first(), summaries.first());
+                let mut first_summary = None;
+                let ids = self.types.reserve(count, || {
+                    first_summary =
+                        (self.summaries.add_placeholders(count, unlock, nothing)).first();
+                });
+                debug_assert_eq!(ids.first(), first_summary);
                 ids
             }
         }
@@ -4250,11 +4256,8 @@ impl<'p, 's> Types<'p, 's> {
         writer.key_items
     }
 
-    /// Returns an atom's text, published or task-local. Empty for `Atom::NONE`.
+    /// Returns an atom's text, published or task-local.
     fn text(&self, atom: Atom) -> &'p [u8] {
-        if atom.is_none() {
-            return &[];
-        }
         if atom.is_own() {
             return self.own.atom_bytes(atom);
         }

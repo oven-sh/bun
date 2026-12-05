@@ -1,7 +1,7 @@
 // The objects that the host answers for `$cpp(file, symbol)`, each from the code of the function of that name. operand-changes.builtins.ts says which binding answers which of the objects whose functions change an operand.
 import * as b from "bun-builtins-table";
 import { fsOperandUses, heapsOfViews } from "./fs-operands.ts";
-import { answering, constructing, retainedByNativeCode } from "./native-code.ts";
+import { answering, constructing } from "./native-code.ts";
 
 const externalState = ["ExternalState"];
 const viewHeaps = ["TypedArrayStorage", "TypedArrayElements"];
@@ -38,19 +38,6 @@ const convertsDomain = {
   returns: b.string,
   implementation: b.generic,
 } satisfies b.FunctionField;
-
-// Native code keeps the server's flags and limits. It finds the server behind the wrapper, and throws for anything else.
-// It reads its operands without asking how many were passed.
-const configuresServer = (operands: Readonly<Record<string, readonly b.UseSpec[]>>) =>
-  ({
-    args: Object.fromEntries(Object.keys(operands).map(name => [name, b.any])),
-    returns: b.undefined,
-    capability: "js",
-    throws: true,
-    uses: operands,
-    writes: externalState,
-    implementation: b.generic,
-  }) satisfies b.FunctionField;
 
 // The options of a node:fs operation decide the type of its result (args::*::from_js in node_fs.rs).
 const parsesFsOptions = (args: Readonly<Record<string, b.TableType>>, returns: b.TableType) =>
@@ -94,6 +81,14 @@ const stringEncodings = b.enumeration([
 ]);
 
 export default b.declarations(
+  fsSyncFunction("appendFileSync", b.undefined),
+  fsSyncFunction("chmodSync", b.undefined),
+  fsSyncFunction("closeSync", b.undefined),
+  fsSyncFunction(
+    "fstatSync",
+    b.union(b.instance("Stats"), b.instance("BigIntStats")).fresh,
+    withoutFsOptions(b.instance("Stats").fresh),
+  ),
   fsSyncFunction("lstatSync", statsIfFound, withoutFsOptions(b.instance("Stats").fresh)),
   fsSyncFunction(
     "readdirSync",
@@ -115,7 +110,7 @@ export default b.declarations(
       reads: externalState,
       implementation: b.generic,
     },
-    // On Windows it takes a flag alone. Elsewhere the bytes hold the mode the terminal had before.
+    // The bytes hold the mode the terminal had before.
     setRawMode: {
       ...operandCodeOnly,
       args: { fd: b.any.optional, mode: b.any.optional, state: b.any.optional },
@@ -142,25 +137,6 @@ export default b.declarations(
     length: 0,
   }),
   bagOfFunctions(httpFunctions, {
-    // The two callbacks are called for each client error and each connection.
-    setServerCustomOptions: configuresServer({
-      server: retainedByNativeCode,
-      requireHostHeader: b.inspected,
-      useStrictMethodValidation: b.inspected,
-      lenientHttpFlags: converted,
-      maxHeaderSize: converted,
-      onClientError: retainedByNativeCode,
-      onConnection: retainedByNativeCode,
-      httpAllowHalfOpen: b.inspected,
-    }),
-    setServerAppFlags: configuresServer({
-      server: retainedByNativeCode,
-      requireHostHeader: b.inspected,
-      useStrictMethodValidation: b.inspected,
-      lenientHttpFlags: converted,
-      httpAllowHalfOpen: b.inspected,
-    }),
-    setServerMaxHeadersCount: configuresServer({ server: retainedByNativeCode, maxHeadersCount: converted }),
     drainMicrotasks: { returns: b.undefined, capability: "js", throws: true, implementation: b.generic },
   }),
   answers("native:Cpp:NodeHTTP.cpp:createNodeHTTPInternalBinding", b.builtin(httpFunctions)),
@@ -208,6 +184,32 @@ export default b.declarations(
   }),
   ["Script", "Module"].flatMap(name => b.class(`${vmBinding}.${name}`, { hasPrototype: false })),
   answers("native:Cpp:NodeVM.cpp:Bun::createNodeVMBinding", b.builtin(vmBinding)),
+
+  // create_constructor() in src/runtime/node/node_http_parser.rs. They are writable.
+  [
+    "REQUEST",
+    "RESPONSE",
+    "kOnMessageBegin",
+    "kOnHeaders",
+    "kOnHeadersComplete",
+    "kOnBody",
+    "kOnMessageComplete",
+    "kOnExecute",
+    "kOnTimeout",
+    "kLenientNone",
+    "kLenientHeaders",
+    "kLenientChunkedLength",
+    "kLenientKeepAlive",
+    "kLenientTransferEncoding",
+    "kLenientVersion",
+    "kLenientDataAfterClose",
+    "kLenientOptionalLFAfterCR",
+    "kLenientOptionalCRLFAfterChunk",
+    "kLenientOptionalCRBeforeLF",
+    "kLenientSpacesAfterChunkSize",
+    "kLenientHeaderValueRelaxed",
+    "kLenientAll",
+  ].flatMap(name => b.static(`%HTTPParser%.${name}`, b.property(b.any))),
 
   // Whether the process was started with --experimental-stream-iter.
   answers("native:Cpp:NodeModuleModule.cpp:createStreamIterEnabledFlag", b.bool),

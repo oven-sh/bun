@@ -9,7 +9,6 @@ type TODO = any;
 declare module "bun" {
   interface Socket {
     $write(data: string | BufferSource, encoding?: string): boolean | number;
-    $end(data?: string | BufferSource, encoding?: string): boolean;
   }
 }
 
@@ -439,7 +438,9 @@ declare function $requireCommonJS(
 ): JSCommonJSModule | -1;
 declare function $requireESM(path: string, requirer?: JSCommonJSModule): any;
 declare function $requireNativeModule(id: string): any;
-declare const $requireMap: Map<string, JSCommonJSModule>;
+declare const $requireMap: Map<string, JSCommonJSModule> & {
+  $traceRequire: ((parent: JSCommonJSModule, id: string, options: unknown) => unknown) | undefined;
+};
 declare const $internalModuleRegistry: InternalFieldObject<any[]>;
 declare function $resolve(name: string, from: string): Promise<string>;
 declare function $resolveSync(
@@ -472,7 +473,7 @@ declare function $createCommonJSModule(
 ): JSCommonJSModule;
 declare function $evaluateCommonJSModule(
   moduleToEvaluate: JSCommonJSModule,
-  sourceModule: JSCommonJSModule,
+  sourceModule: JSCommonJSModule | undefined,
 ): JSCommonJSModule[];
 declare function $evictIsolationSourceProviderCache(key?: string): void;
 
@@ -643,9 +644,10 @@ declare function $ERR_HTTP2_STATUS_INVALID(code: number): RangeError;
 declare function $ERR_HTTP2_INVALID_PSEUDOHEADER(name: string): TypeError;
 declare function $ERR_HTTP2_STREAM_ERROR(code): Error;
 declare function $ERR_HTTP2_SESSION_ERROR(code): Error;
-declare function $ERR_HTTP2_TOO_MANY_ORIGINS(max: number): Error;
 declare function $ERR_HTTP2_PAYLOAD_FORBIDDEN(status): Error;
 declare function $ERR_HTTP2_INVALID_INFO_STATUS(code): RangeError;
+declare function $ERR_HTTP2_UNSUPPORTED_PROTOCOL(protocol: string): Error;
+declare function $ERR_HTTP2_TOO_MANY_ORIGINS(maxOriginSetSize: number): Error;
 declare function $ERR_INVALID_URL(input, base?): TypeError;
 declare function $ERR_INVALID_CHAR(name, field?): TypeError;
 declare function $ERR_HTTP_INVALID_HEADER_VALUE(value: string, name: string): TypeError;
@@ -668,6 +670,12 @@ declare function $ERR_ASYNC_CALLBACK(name): TypeError;
 declare function $ERR_AMBIGUOUS_ARGUMENT(arg, message): TypeError;
 declare function $ERR_INVALID_FD_TYPE(type): TypeError;
 declare function $ERR_IP_BLOCKED(ip): Error;
+declare function $ERR_ZIP_ARCHIVE_TOO_LARGE(message: string): RangeError;
+declare function $ERR_ZIP_ENTRY_NOT_FOUND(quotedName: string): Error;
+declare function $ERR_ZIP_ENTRY_TOO_LARGE(message: string): RangeError;
+declare function $ERR_ZIP_INVALID_ARCHIVE(message: string): Error;
+declare function $ERR_ZIP_NOT_WRITABLE(): TypeError;
+declare function $ERR_ZIP_UNSUPPORTED_FEATURE(message: string): Error;
 
 declare function $ERR_IPC_CHANNEL_CLOSED(): Error;
 declare function $ERR_IPC_DISCONNECTED(): Error;
@@ -734,6 +742,7 @@ declare function $ERR_HTTP2_OUT_OF_STREAMS(): Error;
 declare function $ERR_HTTP_BODY_NOT_ALLOWED(): Error;
 declare function $ERR_HTTP_TRAILER_INVALID(): Error;
 declare function $ERR_HTTP_SOCKET_ASSIGNED(): Error;
+declare function $ERR_HTTP_SOCKET_ENCODING(): Error;
 declare function $ERR_DIR_CLOSED(): Error;
 declare function $ERR_SOCKET_CONNECTION_TIMEOUT(): Error;
 declare function $ERR_TLS_HANDSHAKE_TIMEOUT(): Error;

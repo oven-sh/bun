@@ -223,9 +223,24 @@ static void collectAsyncStackFramesFromPromise(JSC::VM& vm, JSC::JSCell* owner, 
     }
 }
 
-extern "C" void Bun__attachAsyncStackFromPromise(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue errorValue, JSC::JSPromise* promise)
+static bool setAsyncStackFrames(JSC::JSGlobalObject* globalObject, JSC::ErrorInstance* instance, JSC::JSPromise* promise)
 {
     auto& vm = JSC::getVM(globalObject);
+    size_t limit = globalObject->stackTraceLimit().value_or(10);
+    if (!limit)
+        return false;
+
+    WTF::Vector<JSC::StackFrame> frames;
+    collectAsyncStackFramesFromPromise(vm, instance, promise, frames, limit);
+    if (frames.isEmpty())
+        return false;
+
+    instance->setStackFrames(vm, WTF::move(frames));
+    return true;
+}
+
+extern "C" void Bun__attachAsyncStackFromPromise(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue errorValue, JSC::JSPromise* promise)
+{
     auto* instance = dynamicDowncast<JSC::ErrorInstance>(JSC::JSValue::decode(errorValue));
     if (!instance || !promise)
         return;
@@ -237,17 +252,14 @@ extern "C" void Bun__attachAsyncStackFromPromise(JSC::JSGlobalObject* globalObje
     // would desync m_stackTrace from the cached property.
     if (instance->hasMaterializedErrorInfo())
         return;
-    if (auto* existing = instance->stackTrace(); existing && !existing->isEmpty())
+    if (auto* existing = instance->stackTrace(); existing && existing->containsIf([](auto& frame) { return frame.hasLineAndColumnInfo() || frame.isWasmFrame(); }))
         return;
 
-    size_t limit = globalObject->stackTraceLimit().value_or(10);
-    if (!limit)
-        return;
+    setAsyncStackFrames(globalObject, instance, promise);
+}
 
-    WTF::Vector<JSC::StackFrame> frames;
-    collectAsyncStackFramesFromPromise(vm, instance, promise, frames, limit);
-    if (frames.isEmpty())
-        return;
-
-    instance->setStackFrames(vm, WTF::move(frames));
+extern "C" bool Bun__preferAsyncStackFromPromise(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue errorValue, JSC::JSPromise* promise)
+{
+    auto* instance = dynamicDowncast<JSC::ErrorInstance>(JSC::JSValue::decode(errorValue));
+    return instance && !instance->hasMaterializedErrorInfo() && setAsyncStackFrames(globalObject, instance, promise);
 }

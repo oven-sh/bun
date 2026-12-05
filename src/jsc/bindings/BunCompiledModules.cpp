@@ -22,7 +22,6 @@
 #include "ZigGlobalObject.h"
 #if ENABLE(AOT)
 #include "RemovableFeatures.h"
-#include <zstd.h>
 
 #include <JavaScriptCore/AOTImage.h>
 #include <JavaScriptCore/AOTPropertyWalk.h>
@@ -68,6 +67,7 @@ JSC::JSPromise* fetchedCompiledMockTurn(Zig::GlobalObject*, uint32_t module, con
 bool isInsideMockFactory(Zig::GlobalObject*);
 void releaseUnusedMockTurn(Zig::GlobalObject*, JSC::JSValue holder);
 bool isRequestedByCompiledFactory(Zig::GlobalObject*, JSC::AOT::ModuleID);
+bool mayCompiledFactoryRequestModules(Zig::GlobalObject*);
 bool isRequiredByCompiledFactory(Zig::GlobalObject*, JSC::AOT::ModuleID required, JSC::AOT::ModuleID requirer);
 }
 #endif
@@ -188,7 +188,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionPrepareHoldersBeforeLookupsUnder, (JSC::JSGlo
 extern "C" BunLoaderType Bun__getDefaultLoader(JSC::JSGlobalObject*, const BunString* specifier, const BunString* typeAttribute);
 extern "C" bool Bun__compiledProgramRunsInPlace();
 extern "C" bool Bun__compiledProgramNamesPlugin();
-extern "C" JSC::AOT::PluginResolveResult Bun__AOT__resolveWithPlugins(JSC::JSGlobalObject*, const BunString* name, const BunString* importer, BunString* resolvedWithoutPlugins);
+extern "C" JSC::AOT::PluginResolveResult Bun__AOT__resolveWithPlugins(JSC::JSGlobalObject*, const BunString* name, const BunString* importer, Bun::OwnedString* resolvedWithoutPlugins);
 extern "C" BunString Bun__AOT__resolveWithoutPlugins(JSC::JSGlobalObject*, const BunString* name, const BunString* importer);
 extern "C" bool Bun__compiledProgramHoldsFileAsItIs(const BunString*);
 extern "C" bool Bun__compiledProgramDataFileIsPrintedAsJavaScript(JSC::JSGlobalObject*, const BunString*);
@@ -306,7 +306,7 @@ void recordFileRunFromSource(JSGlobalObject*, const String& path, ASCIILiteral w
 // A module from `build.module()`, or an onResolve filter that matches. A mock is in the same table but is no function.
 static bool isGivenByPlugin(Zig::GlobalObject* global, const String& name)
 {
-    auto* modules = global->onLoadPlugins.virtualModules;
+    auto* modules = global->onLoadPlugins.virtualModules.get();
     auto given = modules ? modules->get(name) : JSC::Strong<JSC::JSObject>();
     return given && given->isCallable();
 }
@@ -316,7 +316,7 @@ static bool hasResolvePlugins(JSGlobalObject* globalObject)
     auto* global = uncheckedDowncast<Zig::GlobalObject>(globalObject);
     if (!global->onResolvePlugins.isEmpty())
         return true;
-    auto* modules = global->onLoadPlugins.virtualModules;
+    auto* modules = global->onLoadPlugins.virtualModules.get();
     if (!modules)
         return false;
     for (auto& given : modules->values()) {
@@ -336,7 +336,7 @@ struct AnswerOfPlugins {
 
 struct AnswersOfPlugins {
     Vector<Vector<AnswerOfPlugins>, 2> gotByEngine;
-    UncheckedKeyHashMap<String, Vector<AnswerOfPlugins, 1>> keptForLoader;
+    HashMap<String, Vector<AnswerOfPlugins, 1>> keptForLoader;
     bool engineAsks { false };
     bool pluginsAreSilent { false };
 };
@@ -430,9 +430,9 @@ static String resolveWithoutPlugins(JSGlobalObject* globalObject, const String& 
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(getVM(globalObject));
     BunString nameArgument = Bun::toString(name);
     BunString importerArgument = Bun::toString(importer);
-    BunString found = Bun__AOT__resolveWithoutPlugins(globalObject, &nameArgument, &importerArgument);
+    auto found = OwnedString::adopt(Bun__AOT__resolveWithoutPlugins(globalObject, &nameArgument, &importerArgument));
     (void)scope.tryClearException();
-    return found.isDead() ? String() : found.transferToWTFString();
+    return found.transferToWTFString();
 }
 
 static AOT::PluginResolveResult resolveWithPlugins(JSGlobalObject* globalObject, const String& name, const String& importer, String& resolvedWithoutPlugins)
@@ -443,7 +443,7 @@ static AOT::PluginResolveResult resolveWithPlugins(JSGlobalObject* globalObject,
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(getVM(globalObject));
         BunString nameArgument = Bun::toString(name);
         BunString importerArgument = Bun::toString(importer);
-        BunString found = { BunStringTag::Dead };
+        OwnedString found;
         {
             SetForScope engineAsks(threadPluginResolutions().engineAsks, true);
             SetForScope importStatement(global->onResolvePlugins.isResolvingImportStatement, true);
@@ -501,7 +501,7 @@ static std::optional<AOT::ModuleID> findDefaultForm(const String& path)
     if (!hasCompiledModules() || Bun__compiledProgramRunsInPlace())
         return std::nullopt;
     BunString pathArgument = Bun::toString(path);
-    BunString pathOfForm = Bun__AOT__pathOfDefaultForm(&pathArgument);
+    auto pathOfForm = OwnedString::adopt(Bun__AOT__pathOfDefaultForm(&pathArgument));
     if (pathOfForm.isDead())
         return std::nullopt;
     return findModuleForPath(pathOfForm.transferToWTFString());
@@ -585,9 +585,10 @@ static std::optional<AOT::ModuleID> compiledModuleForRequest(Zig::GlobalObject* 
 
 static String typeAttributeOf(const ScriptFetchParameters& attributes)
 {
-    // The path does not show what another attribute selects. The engine requests a statement that the loader links by type.
-    if (attributes.attributes().size() > 1)
-        return {};
+    for (auto& name : attributes.attributes().keys()) {
+        if (StringView(name.get()) == "embed"_s || StringView(name.get()) == "bunBakeGraph"_s)
+            return {};
+    }
     switch (attributes.type()) {
     case ScriptFetchParameters::Type::JSON:
         return "json"_s;
@@ -609,7 +610,7 @@ static std::optional<AOT::ModuleID> findFormOfModule(JSGlobalObject* globalObjec
     BunString pathArgument = Bun::toString(path);
     BunString typeArgument = Bun::toString(type);
     bool isFormWithoutAttributes = false;
-    BunString pathOfForm = Bun__AOT__pathOfForm(&pathArgument, &typeArgument, &isFormWithoutAttributes);
+    auto pathOfForm = OwnedString::adopt(Bun__AOT__pathOfForm(&pathArgument, &typeArgument, &isFormWithoutAttributes));
     if (pathOfForm.isDead())
         return std::nullopt;
     std::optional<AOT::ModuleID> module = compiledModuleForPath(pathOfForm.transferToWTFString());
@@ -663,11 +664,12 @@ static JSPromise* sourceAfterFactories(Zig::GlobalObject* globalObject, JSPromis
         bool hasCalledWaitingFactory = AOT::runMocksInGraph(globalObject, module);
         if (scope.exception()) [[unlikely]]
             return source->rejectWithCaughtException(vm, scope);
-        if (!hasCalledWaitingFactory)
-            break;
+        // The visit may have called the factory of a mock over a loaded file, which isn't counted.
         factory = AOT::pendingFactoryInGraph(globalObject, module, state);
         if (scope.exception()) [[unlikely]]
             return source->rejectWithCaughtException(vm, scope);
+        if (!hasCalledWaitingFactory)
+            break;
     }
     if (!factory) {
         auto* record = currentFetchRecord(globalObject, uncheckedDowncast<AbstractModuleRecord>(fetch->getIndexQuickly(0).asCell()), module);
@@ -735,12 +737,12 @@ static std::optional<AOT::ModuleID> evaluatedOriginalKeyModule(Zig::GlobalObject
     if (!isBunTest || !key.endsWith("?actual"_s))
         return std::nullopt;
     auto module = findModuleForPath(key.left(key.length() - "?actual"_s.length()));
-    if (!module || !((AOT::isUnderActualKey(globalObject, *module) && (AOT::evaluatedBy(globalObject, *module) != AOT::LoadedBy::EarlierTestFile || key.contains(makeString(PLATFORM_SEP, "node_modules"_s, PLATFORM_SEP)))) || (ranDuringWaitingMock(globalObject, *module) && !AOT::isRetainedByInFlightLoads(globalObject, *module))) || AOT::isEvicted(globalObject, *module) || AOT::wasReleasedByLoader(globalObject, *module) || AOT::isOriginalEvicted(globalObject, *module) || AOT::mockedModuleEvaluationError(globalObject, *module))
+    if (!module || !((AOT::isUnderActualKey(globalObject, *module) && !hasMockOverFileOfPreload(globalObject, key.left(key.length() - "?actual"_s.length())) && (AOT::evaluatedBy(globalObject, *module) != AOT::LoadedBy::EarlierTestFile || key.contains(makeString(PLATFORM_SEP, "node_modules"_s, PLATFORM_SEP)))) || (ranDuringWaitingMock(globalObject, *module) && !AOT::isRetainedByInFlightLoads(globalObject, *module))) || AOT::isEvicted(globalObject, *module) || AOT::wasReleasedByLoader(globalObject, *module) || AOT::isOriginalEvicted(globalObject, *module) || AOT::mockedModuleEvaluationError(globalObject, *module))
         return std::nullopt;
     return module;
 }
 
-JSPromise* compiledModuleSource(Zig::GlobalObject* globalObject, const String& key, const ScriptFetchParameters* attributes)
+JSPromise* compiledModuleSource(Zig::GlobalObject* globalObject, const String& key, const ScriptFetchParameters* attributes, const String& importer)
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -774,6 +776,10 @@ JSPromise* compiledModuleSource(Zig::GlobalObject* globalObject, const String& k
     AbstractModuleRecord* record = AOT::moduleRecord(globalObject, *module);
     if (scope.exception()) [[unlikely]]
         return rejected();
+    if (isBunTest) {
+        auto importing = importer.isEmpty() ? std::nullopt : findModuleForPath(importer);
+        AOT::noteImporterOfFetch(globalObject, *module, importing && !AOT::isEvicted(globalObject, *importing) ? *importing : AOT::ModuleID());
+    }
     // Another fetch in flight may request the module once it is mocked.
     bool isAlone = globalObject->onLoadPlugins.waitingMockFetches.isEmpty() && !AOT::hasBatchedFetches(globalObject);
     // A require() cannot wait.
@@ -858,13 +864,20 @@ static bool isReadAsCodeByRequire(Zig::GlobalObject* globalObject, AOT::ModuleID
 }
 
 // The library requires computed names. The build resolved this one, so ask the engine directly.
-JSValue requireCompiledModuleForTestRunner(Zig::GlobalObject* globalObject, const String& key)
+static JSCommonJSModule* boundModuleOf(JSValue require);
+
+JSValue requireCompiledModuleForTestRunner(Zig::GlobalObject* globalObject, const String& key, const String& from)
 {
+    auto& vm = getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
     auto module = findModuleForPath(key);
-    auto* virtualModules = globalObject->onLoadPlugins.virtualModules;
+    auto* virtualModules = globalObject->onLoadPlugins.virtualModules.get();
     if (!module || (virtualModules && virtualModules->contains(key)) || rejectsRequester(globalObject, *module, AOT::LoadKind::Require))
         return {};
-    return AOT::requireModule(globalObject, *module);
+    auto requirer = AOT::evaluatedBy(globalObject, *module) == AOT::LoadedBy::Nobody ? findModuleForPath(from) : std::nullopt;
+    JSObject* require = requirer ? JSCommonJSModule::createBoundRequireFunction(vm, globalObject, from, testFileModuleGraph(globalObject)) : nullptr;
+    RETURN_IF_EXCEPTION(scope, {});
+    RELEASE_AND_RETURN(scope, AOT::requireModule(globalObject, *module, requirer, AOT::ReadsExports::Yes, require ? boundModuleOf(require) : nullptr));
 }
 
 JSC_DECLARE_HOST_FUNCTION(jsLoaderJS);
@@ -1032,12 +1045,22 @@ static void requireCompiledModuleInto(Zig::GlobalObject* globalObject, JSCommonJ
     if (referrer)
         target->compiledModule = module.index();
     bool isAdopted = false;
+    String required;
+    String requiredBy;
     // Test runs manage their own entries of the require map.
     bool isOwnRequire = referrer && !reloadsFilesFromDisk() && requirer->compiledModule == referrer->index();
     if (requirer && (!referrer || isOwnRequire)) {
         if (!referrer) {
             target->compiledModuleLoadedInto = module.index();
             AOT::willRequireFromUncompiledCode(globalObject, module, requirer);
+            JSValue filename = isBunTest && AOT::evaluatedBy(globalObject, module) == AOT::LoadedBy::Nobody ? requirer->filename() : JSValue();
+            RETURN_IF_EXCEPTION(scope, void());
+            if (filename && filename.isString()) {
+                required = key->value(globalObject);
+                RETURN_IF_EXCEPTION(scope, void());
+                requiredBy = asString(filename)->value(globalObject);
+                RETURN_IF_EXCEPTION(scope, void());
+            }
         }
         isAdopted = tryAdoptModuleObject(globalObject, target, module, key);
         RETURN_IF_EXCEPTION(scope, void());
@@ -1057,12 +1080,14 @@ static void requireCompiledModuleInto(Zig::GlobalObject* globalObject, JSCommonJ
     }
     bool readsExportsOffVariable = tryBindExportsVariable(globalObject, target, module);
     RETURN_IF_EXCEPTION(scope, void());
-    if (readsExportsOffVariable || isAdopted) {
-        scope.release();
+    bool isBooked = !required.isNull() && globalObject->onLoadPlugins.requirersOfCompiledFiles.add(required, requiredBy).isNewEntry;
+    if (readsExportsOffVariable || isAdopted)
         AOT::requireModule(globalObject, module, referrer, AOT::ReadsExports::No);
-        return;
-    }
-    RELEASE_AND_RETURN(scope, requireInto(globalObject, target, module, referrer));
+    else
+        requireInto(globalObject, target, module, referrer);
+    // `bun test` takes the object of a file that failed away from its requirer, too.
+    if (scope.exception() && isBooked) [[unlikely]]
+        globalObject->onLoadPlugins.requirersOfCompiledFiles.remove(required);
 }
 
 JSObject* loaderOfCompiledESModule(Zig::GlobalObject* globalObject, const String& path, bool hasImportAttributes)
@@ -1182,10 +1207,12 @@ void didDeleteRequireCacheEntry(Zig::GlobalObject* globalObject, const String& k
 {
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     auto module = reloadsFilesFromDisk() ? compiledModuleForPath(key) : std::nullopt;
+    if (module)
+        willDeleteEntryOfModuleMock(globalObject, key);
     if (module && ranDuringWaitingMock(globalObject, *module))
         RELEASE_AND_RETURN(scope, AOT::didDeletePendingMockEntry(globalObject, *module));
     // Under a mock the original has its own key and outlives the entry. If the end of the mock moved it back under this key, it goes with the entry.
-    auto* mocks = globalObject->onLoadPlugins.virtualModules;
+    auto* mocks = globalObject->onLoadPlugins.virtualModules.get();
     if (module && AOT::isEvicted(globalObject, *module) && AOT::wasOriginalRestoredToOwnKey(globalObject, *module) && !(mocks && mocks->contains(key)))
         AOT::clearRetainedOriginalExports(globalObject, *module);
     evictFromProgram(globalObject, key, [](JSGlobalObject* realm, AOT::ModuleID module) {
@@ -1199,6 +1226,7 @@ void didDeleteRequireCacheEntry(Zig::GlobalObject* globalObject, const String& k
     RETURN_IF_EXCEPTION(scope, );
     if (module && AOT::isLoadInFlight(globalObject, *module))
         return;
+    globalObject->onLoadPlugins.requirersOfCompiledFiles.remove(key);
     RELEASE_AND_RETURN(scope, didDeleteModuleMockKey(globalObject, key));
 }
 
@@ -1375,6 +1403,13 @@ static std::optional<AOT::ModuleID> evaluatedProgramFile(Zig::GlobalObject* glob
     if (!reloadsFilesFromDisk())
         return std::nullopt;
     auto module = compiledModuleForPath(key);
+    // A mock that ended has taken the entry of the test file out, and `bun test` finds none in the registry either.
+    if (module && AOT::isTestFileOutOfRequireCache(globalObject, *module)) [[unlikely]] {
+        auto identifier = Identifier::fromString(getVM(globalObject), key);
+        if (auto* entry = testFileModuleLoader(globalObject)->registryEntry(identifier); entry && entry->record() && AOT::isCompiledModuleRecord(entry->record()))
+            testFileModuleLoader(globalObject)->removeEntry(identifier);
+        return std::nullopt;
+    }
     // `bun test` evicts a file that imported a mock together with the mock, and reloads it when a graph reaches it.
     // A mock that was loaded since then is under the key.
     if (!module || !AOT::hasRequireCacheEntry(globalObject, *module) || (AOT::wasReleasedByLoader(globalObject, *module) && !AOT::hasActiveMock(globalObject, *module)) || AOT::hasPendingMock(globalObject, *module) || AOT::wasActiveMockEntryRemoved(globalObject, *module))
@@ -1426,7 +1461,7 @@ void forEachEvaluatedCompiledFile(Zig::GlobalObject* globalObject, const WTF::Fu
 static void willSetNodeBuiltinCacheEntry(Zig::GlobalObject* globalObject, const String& name)
 {
     BunString nameArgument = Bun::toString(name);
-    BunString path = Bun__AOT__nodeModuleNamedWithoutPrefix(&nameArgument);
+    auto path = OwnedString::adopt(Bun__AOT__nodeModuleNamedWithoutPrefix(&nameArgument));
     if (path.isDead())
         return;
     if (auto module = findModuleForPath(path.transferToWTFString()))
@@ -1701,25 +1736,6 @@ static void pushObservableChild(JSGlobalObject* realm, JSObject* parent, JSObjec
     call(realm, function, getCallData(function), jsUndefined(), arguments);
 }
 
-static void createChildrenArray(JSGlobalObject* realm, JSCommonJSModule* parent)
-{
-    auto& vm = getVM(realm);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    MarkedArgumentBuffer children;
-    for (WriteBarrier<Unknown> child : parent->m_children) {
-        bool isListed = false;
-        for (size_t index = 0; index < children.size(); ++index)
-            isListed |= children.at(index) == child.get();
-        if (!isListed)
-            children.append(child.get());
-    }
-    JSArray* list = constructArray(realm, static_cast<ArrayAllocationProfile*>(nullptr), children);
-    RETURN_IF_EXCEPTION(scope, void());
-    parent->m_childrenValue.set(vm, parent, list);
-    WTF::Locker locker { parent->cellLock() };
-    parent->m_children.clear();
-}
-
 bool appendNewChildrenOfCompiledModule(JSGlobalObject* realm, JSCommonJSModule* parent)
 {
     auto compiled = compiledModuleOfRequirer(parent);
@@ -1729,16 +1745,14 @@ bool appendNewChildrenOfCompiledModule(JSGlobalObject* realm, JSCommonJSModule* 
     auto scope = DECLARE_THROW_SCOPE(vm);
     bool areShown = AOT::forEachNewChild(parent->globalObject(), *compiled, [&](JSObject* child) {
         if (!parent->m_childrenValue && !child->inherits<JSCommonJSModule>()) {
-            createChildrenArray(realm, parent);
+            parent->createChildrenArray(realm);
             RETURN_IF_EXCEPTION(scope, void());
         }
         if (parent->m_childrenValue) {
             pushObservableChild(realm, parent, child);
             return;
         }
-        WTF::Locker locker { parent->cellLock() };
-        parent->m_children.append(WriteBarrier<Unknown>());
-        parent->m_children.last().set(vm, parent, child);
+        parent->addChild(vm, uncheckedDowncast<JSCommonJSModule>(child));
     });
     RETURN_IF_EXCEPTION(scope, false);
     return areShown;
@@ -1760,16 +1774,13 @@ static void appendModuleChildren(JSGlobalObject* realm, JSObject* module, JSObje
     bool hasLeftCompiledModule = parent->compiledModule == JSCommonJSModule::noCompiledModule;
     // m_children only has module objects. Stand-ins go into the array itself.
     if (!parent->m_childrenValue && childOrNull && hasLeftCompiledModule && !childOrNull->inherits<JSCommonJSModule>()) {
-        createChildrenArray(realm, parent);
+        parent->createChildrenArray(realm);
         RETURN_IF_EXCEPTION(scope, void());
     }
     // The array is created when it is first read: from the compiled module or, if the object was detached, from m_children.
     if (!parent->m_childrenValue) {
-        if (childOrNull && hasLeftCompiledModule) {
-            WTF::Locker locker { parent->cellLock() };
-            parent->m_children.append(WriteBarrier<Unknown>());
-            parent->m_children.last().set(vm, parent, childOrNull);
-        }
+        if (childOrNull && hasLeftCompiledModule)
+            parent->addChild(vm, uncheckedDowncast<JSCommonJSModule>(childOrNull));
         return;
     }
     scope.release();
@@ -1801,15 +1812,18 @@ static void didDiscardModuleEvaluation(JSGlobalObject* realm, JSObject* object, 
         if (parent)
             module->m_overriddenParent.set(vm, module, parent);
     }
-    if (willEvaluateAgain)
-        module->compiledModule = JSCommonJSModule::noCompiledModule;
+    if (!willEvaluateAgain)
+        return;
+    // Whoever required a mock is a requirer of the file also once the mock has ended.
+    if (auto compiled = compiledModuleOf(module); compiled && AOT::hasActiveMock(realm, *compiled))
+        module->compiledModuleLoadedInto = compiled->index();
+    module->compiledModule = JSCommonJSModule::noCompiledModule;
 }
 
 String pathInExecutable(const String& path)
 {
     BunString pathArgument = Bun::toString(path);
-    BunString known = Bun__AOT__pathInExecutable(&pathArgument);
-    return known.isDead() ? String() : known.transferToWTFString();
+    return Bun__AOT__pathInExecutable(&pathArgument).transferToWTFString();
 }
 
 JSValue mainModuleOfExecutable(Zig::GlobalObject* globalObject)
@@ -2181,6 +2195,12 @@ static bool wasLinkedBeforeMock(JSGlobalObject* globalObject, const ScopedLambda
     return !linkedImporters.isEmpty() && linkedImporters.containsIf([mocked = path(), linkedImporter = importer()](const auto& linked) { return linked.mocked == mocked && linked.importer == linkedImporter; });
 }
 
+// The importer is linked anew, to the mocks of that time.
+static void didEvictImporter(JSGlobalObject* globalObject, const String& path)
+{
+    defaultGlobalObject(globalObject)->onLoadPlugins.compiledImportersLinkedBeforeMocks.removeAllMatching([&](const auto& linked) { return linked.importer == path; });
+}
+
 static bool shouldBypassMock(JSGlobalObject* globalObject, const String& path, const String& importer, bool isImport)
 {
     // A later mock waits over the active one, and a require() cannot wait for its factory: as in ModuleLoader.cpp.
@@ -2257,14 +2277,6 @@ static void crashWithReason(std::span<const char> reason)
     Bun__panic(reason.data(), reason.size());
 }
 
-bool decompressSource(std::span<uint8_t> text, std::span<const uint8_t> compressed)
-{
-    ZSTD_DCtx* context = ZSTD_createDCtx();
-    bool isOpened = context && ZSTD_decompressDCtx(context, text.data(), text.size(), compressed.data(), compressed.size()) == text.size();
-    ZSTD_freeDCtx(context);
-    return isOpened;
-}
-
 static bool loadsSynchronously(JSGlobalObject* globalObject, AOT::ModuleID module)
 {
     String path = AOT::modulePath(module);
@@ -2322,6 +2334,13 @@ static bool isRequestedByPendingFactory(JSGlobalObject* globalObject, AOT::Modul
     BUN_END_REMOVABLE_ENTRY_POINT
 }
 
+static bool mayFactoryRequestModules(JSGlobalObject* globalObject)
+{
+    BUN_BEGIN_REMOVABLE_ENTRY_POINT(Test, ReturnDefault, bool)
+    return Zig::mayCompiledFactoryRequestModules(defaultGlobalObject(globalObject));
+    BUN_END_REMOVABLE_ENTRY_POINT
+}
+
 static bool isESModuleInNode(JSGlobalObject* globalObject, const String& path)
 {
     BUN_BEGIN_REMOVABLE_ENTRY_POINT(Test, ReturnDefault, bool)
@@ -2348,6 +2367,13 @@ static bool isSpy(JSGlobalObject* globalObject, const String& mocked)
 {
     BUN_BEGIN_REMOVABLE_ENTRY_POINT(Test, ReturnDefault, bool)
     return isSpyMock(defaultGlobalObject(globalObject), mocked);
+    BUN_END_REMOVABLE_ENTRY_POINT
+}
+
+static bool isRequiringMock(JSGlobalObject* globalObject, const String& mocked)
+{
+    BUN_BEGIN_REMOVABLE_ENTRY_POINT(Test, ReturnDefault, bool)
+    return isRequiringModuleMock(defaultGlobalObject(globalObject), mocked);
     BUN_END_REMOVABLE_ENTRY_POINT
 }
 
@@ -2419,12 +2445,12 @@ const AOT::ModuleHost compiledModuleHost = {
     &isRequestedByPendingFactory,
     &hasSourceCache,
     &crashWithReason,
-    &decompressSource,
     &pendingFactoryCallID,
     &evaluateOriginalBeforeFactory,
     &isLoadingUnderVitest,
     &evictCachedSource,
     &printsDataFileAsJavaScript,
+    nullptr,
     &didDiscardModuleEvaluation,
     &isPatchPending,
     &hasRunningFactory,
@@ -2441,14 +2467,17 @@ const AOT::ModuleHost compiledModuleHost = {
     &wasFetchedByTestFile,
     &hasSynchronousFactory,
     &isSpy,
+    &isRequiringMock,
     &sourceAfterRelease,
     &hasPendingPatch,
     &evictOriginal,
     &requiresPatch,
     &isESModuleInNode,
+    &didEvictImporter,
+    &mayFactoryRequestModules,
 };
 // A member missing from the initializer is null, which tells the engine that the host does not support it.
-static_assert(sizeof(AOT::ModuleHost) == 68 * sizeof(void*));
+static_assert(sizeof(AOT::ModuleHost) == 71 * sizeof(void*));
 
 void recordRefusedLoad(JSGlobalObject*, const String& path);
 bool recordAddonLoadedFromDisk(JSGlobalObject*, const String& path);
@@ -2707,7 +2736,7 @@ extern "C" void Bun__AOT__forEachFilePathStartingWith(BunAOTBytes start, void* c
     if (startOfPath.isNull() && start.len)
         return;
     JSC::AOT::forEachFilePathWithPrefix(startOfPath, [&](const String& path) {
-        CString bytes = path.utf8();
+        CString bytes = makeUTF8CString(path);
         return each(context, BunAOTBytes { byteCast<uint8_t>(bytes.span().data()), bytes.length() }) ? IterationStatus::Continue : IterationStatus::Done;
     });
 }
@@ -2716,7 +2745,7 @@ extern "C" void Bun__AOT__forEachFilePathStartingWith(BunAOTBytes start, void* c
 extern "C" void Bun__AOT__forEachCountedFile(JSC::VM* vm, void* context, void (*each)(void* context, BunAOTBytes description, const uint64_t* counts, size_t count))
 {
     JSC::AOT::forEachCountedFile(*vm, [&](const String& description, std::span<const uint64_t> counts) {
-        CString bytes = description.utf8();
+        CString bytes = makeUTF8CString(description);
         each(context, BunAOTBytes { byteCast<uint8_t>(bytes.span().data()), bytes.length() }, counts.data(), counts.size());
     });
 }
@@ -2725,14 +2754,14 @@ extern "C" void Bun__AOT__forEachCountedFile(JSC::VM* vm, void* context, void (*
 extern "C" void Bun__AOT__forEachFirstLoad(JSC::VM* vm, void* context, void (*each)(void* context, BunAOTBytes path, bool wasSynchronous))
 {
     JSC::AOT::forEachFirstLoad(*vm, [&](const String& path, bool wasSynchronous) {
-        CString bytes = path.utf8();
+        CString bytes = makeUTF8CString(path);
         each(context, BunAOTBytes { byteCast<uint8_t>(bytes.span().data()), bytes.length() }, wasSynchronous);
     });
 }
 
-extern "C" void Bun__AOT__noteFirstLoadInEarlierProcess(JSC::VM* vm, BunAOTBytes path, bool wasSynchronous)
+extern "C" void Bun__AOT__noteFirstLoadInEarlierProcess(JSC::JSGlobalObject* globalObject, BunAOTBytes path, bool wasSynchronous)
 {
-    JSC::AOT::recordFirstLoadFromEarlierProcess(*vm, String::fromUTF8(std::span<const uint8_t> { path.ptr, path.len }), wasSynchronous);
+    JSC::AOT::recordFirstLoadFromEarlierProcess(globalObject->vm(), String::fromUTF8(std::span<const uint8_t> { path.ptr, path.len }), wasSynchronous);
 }
 
 extern "C" JSC::EncodedJSValue Bun__AOT__errorIfCodeOutsideImageIsRefused(JSC::JSGlobalObject* globalObject, Bun::ErrorCode code, const BunString* path)
@@ -2767,13 +2796,12 @@ using namespace JSC;
 
 const AOT::ModuleHost compiledModuleHost {};
 
-bool decompressSource(std::span<uint8_t>, std::span<const uint8_t>) { return false; }
 std::optional<AOT::ModuleID> compiledModuleForPath(const String&) { return std::nullopt; }
 std::optional<bool> isHiddenFromRequireCache(const String&) { return false; }
 std::optional<AOT::ModuleID> findMockedModule(const String&) { return std::nullopt; }
-JSPromise* compiledModuleSource(Zig::GlobalObject*, const String&, const ScriptFetchParameters*) { return nullptr; }
+JSPromise* compiledModuleSource(Zig::GlobalObject*, const String&, const ScriptFetchParameters*, const String&) { return nullptr; }
 JSPromise* importCompiledModule(Zig::GlobalObject*, const String&, const ScriptFetchParameters*, int64_t) { return nullptr; }
-JSValue requireCompiledModuleForTestRunner(Zig::GlobalObject*, const String&) { return {}; }
+JSValue requireCompiledModuleForTestRunner(Zig::GlobalObject*, const String&, const String&) { return {}; }
 bool requireCompiledModule(Zig::GlobalObject*, JSCommonJSModule*, const String&, bool) { return false; }
 JSObject* loaderOfCompiledESModule(Zig::GlobalObject*, const String&, bool) { return nullptr; }
 JSValue loadCompiledModuleNamespace(Zig::GlobalObject*, const String&) { return {}; }
@@ -2860,7 +2888,7 @@ extern "C" bool Bun__AOT__entryPointIsCommonJS(JSC::JSGlobalObject*) { return fa
 extern "C" void Bun__AOT__forEachFilePathStartingWith(BunAOTBytes, void*, bool (*)(void*, BunAOTBytes)) {}
 extern "C" void Bun__AOT__forEachCountedFile(JSC::VM*, void*, void (*)(void*, BunAOTBytes, const uint64_t*, size_t)) {}
 extern "C" void Bun__AOT__forEachFirstLoad(JSC::VM*, void*, void (*)(void*, BunAOTBytes, bool)) {}
-extern "C" void Bun__AOT__noteFirstLoadInEarlierProcess(JSC::VM*, BunAOTBytes, bool) {}
+extern "C" void Bun__AOT__noteFirstLoadInEarlierProcess(JSC::JSGlobalObject*, BunAOTBytes, bool) {}
 extern "C" JSC::EncodedJSValue Bun__AOT__errorIfCodeOutsideImageIsRefused(JSC::JSGlobalObject*, Bun::ErrorCode, const BunString*) { return JSC::JSValue::encode({}); }
 extern "C" JSC::EncodedJSValue Bun__AOT__errorIfCompiledFileChangedOutOfSight(JSC::JSGlobalObject*, Bun::ErrorCode, const BunString*) { return JSC::JSValue::encode({}); }
 extern "C" JSC::EncodedJSValue Bun__AOT__errorIfHostObjectOutsideImageIsRefused(JSC::JSGlobalObject*, Bun::ErrorCode, const BunString*) { return JSC::JSValue::encode({}); }

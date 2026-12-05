@@ -37,29 +37,29 @@ diagnostic_codes! {
         ProgramTooLarge = 100055, Error, "The program is too large to compile: its IR is {0} bytes, and the limit is 4 GB";
         FileNestedTooDeeply = 100060, Error, "The code in \"{0}\" is nested too deeply to be compiled";
         OutputNotWritten = 100061, Error, "Cannot write \"{0}\": {1}";
-        ShadowRealmIsAbsent = 100076, Warning, "A compiled program has no ShadowRealm. This throws a ReferenceError if it runs";
-        ModulesLoadAgainUncompiled = 100078, Warning, "What loads again after resetModules() runs from source, not compiled. The tests still work, but from there on they don't test compiled code";
-        EveryFileMayLoadAgain = 100079, Warning, "{0}. After that any file of this test run may load again, so the whole run is compiled for that, and not as an executable is. The tests still work, but they don't test the code that ships";
-        LoaderFunctionNotAsked = 100080, Warning, "A compiled program calls {0} only for a path that it computes when it runs. Every import, and every require() of a constant path, is resolved at build time and doesn't ask it. If the program depends on this hook, build it with --no-aot";
-        WorkerFileNotCompiled = 100081, Warning, "This Worker may start from a file that isn't compiled, and then it fails to load: {0}. Add the file as an entry point, or write its path as new URL(\"./file\", import.meta.url)";
+        ShadowRealmIsAbsent = 100076, Warning, "ShadowRealm is not available in a compiled program, so this throws a ReferenceError if it runs";
+        ModulesLoadAgainUncompiled = 100078, Warning, "Modules that load again after resetModules() run from source, not as compiled code. The tests still pass, but from then on they don't test the compiled code";
+        EveryFileMayLoadAgain = 100079, Warning, "{0}. After that, any file in this test run may load again, so the whole run is compiled to allow that, unlike an executable. The tests still pass, but they don't test the code that ships";
+        LoaderFunctionNotAsked = 100080, Warning, "A compiled program calls {0} only for paths that are computed at run time. Every import, and every require() of a constant path, is resolved at build time without calling it. If the program depends on this hook, build it with --no-aot";
+        WorkerFileNotCompiled = 100081, Warning, "This Worker may start from a file that isn't compiled into the executable, and then it fails to load: {0}. Add the file as an entry point, or write its path as new URL(\"./file\", import.meta.url)";
         WorkerStartedFromUnknownValue = 100082, Warning, "The build can't tell which file this Worker starts from. If that file isn't an entry point, the Worker fails to load{0}";
         WorkerTextNotCompiled = 100084, Warning, "This Worker may start from code in a text: a data: or blob: URL, or the text of a Worker with eval: true. That code isn't compiled, so it runs in the interpreter. To compile it, move it to a file and write the path as new URL(\"./file\", import.meta.url)";
-        FolderNamedAsParentIsSpelled = 100085, Error, "Two files would have the path \"{0}\" in the executable: \"{1}\" and \"{2}\". A folder above that of the entry point is written \"_.._\" there, so no folder beside it can have that name";
-        DeletionFromModuleCacheDoesNothing = 100091, Warning, "A compiled module that has run doesn't run again. Taking it out of require.cache does nothing in an executable, and the next require() returns the same exports";
-        EntryStoredInModuleCacheIsNotAsked = 100092, Warning, "require.cache doesn't list compiled modules. In an executable, require() doesn't ask an entry that's stored under the path of one: it runs the compiled file and returns that file's exports";
-        ModuleCacheIsHandedOn = 100093, Warning, "Code that the build doesn't follow gets require.cache here. In an executable, require.cache doesn't list compiled modules: deleting an entry or storing one changes nothing, and require() returns the same exports";
-        FunctionSourceReparseMismatch = 100090, Error, "A check of the compiler itself failed: the retained source of a function does not parse back to its syntax tree: {0}";
-        WorkerFilesGoByOnePath = 100086, Warning, "In the executable \"{0}\" is all that is left of the paths of two files: \"{1}\" and \"{2}\". A \"..\" above the root of the executable takes nothing away, so nothing tells the two apart, and a Worker that starts from either fails to load. Pass both files to the build as entry points";
+        FolderNamedAsParentIsSpelled = 100085, Error, "Two files would have the path \"{0}\" in the executable: \"{1}\" and \"{2}\". In the executable, a folder above the entry point's folder is named \"_.._\", so no other folder at that level can have that name";
+        DeletionFromModuleCacheDoesNothing = 100091, Warning, "A compiled module that has run doesn't run again. Deleting it from require.cache does nothing in an executable, and the next require() returns the same exports";
+        EntryStoredInModuleCacheIsNotAsked = 100092, Warning, "require.cache doesn't list compiled modules. In an executable, require() ignores an entry stored under a compiled module's path: it runs the compiled file and returns that file's exports";
+        ModuleCacheIsHandedOn = 100093, Warning, "require.cache is passed here to code that the build can't analyze. In an executable, require.cache doesn't list compiled modules: deleting or adding an entry changes nothing, and require() returns the same exports";
+        FunctionSourceReparseMismatch = 100090, Error, "Internal compiler error: the source text kept for a function doesn't parse back to the same syntax tree: {0}. This is a bug in Bun";
+        WorkerFilesGoByOnePath = 100086, Warning, "Two files end up at the same path \"{0}\" in the executable: \"{1}\" and \"{2}\". A \"..\" above the executable's root is dropped, so the two can't be told apart, and a Worker that starts from either fails to load. Pass both files to the build as entry points";
         FilesLeftOutByPattern = 100089, Warning, "The executable doesn't embed {0}, which this path may name. {1}";
         ModuleMayBeNamedAtRunTime = 100094, Warning, "This call may load a module, and the build can't work out its name. If it names code that isn't in the executable, the call throws at run time. Import the module by its name to keep it, or build with --aot-allow-code-from-disk";
-        FoldersOfResolveAreNotRead = 100095, Warning, "The build can't work out the folders that this call looks in, so what they hold may not be in the executable. The call may then find a module of the same name in a folder above them, or none. Write the list of folders in the call, each as a path from __dirname or import.meta.dirname";
-        MadeRequireGoesOutOfSight = 100096, Warning, "The build can't follow the require() that is made here to every call of it. If such a call names code that isn't in the executable, it throws at run time. Make it for the file's own path or URL, keep it in a const and call it by that name, or build with --aot-allow-code-from-disk";
-        SearchGoesOnAboveListedFolder = 100097, Warning, "One of the folders that this call looks in isn't there or doesn't hold the module, so the search goes on in the folders above it and finds {0}. In an executable the search doesn't go on above a listed folder, so the call may find another module of the same name, or none. List the folder that holds the module";
+        FoldersOfResolveAreNotRead = 100095, Warning, "The build can't work out which folders this call searches, so the modules in them may not be in the executable. At run time, the call may then find a module of the same name in a parent folder, or none. Write the list of folders in the call itself, each as a path built from __dirname or import.meta.dirname";
+        MadeRequireGoesOutOfSight = 100096, Warning, "The build can't follow every call of the require() function created here. If a call names code that isn't in the executable, or names a compiled file by a path that the build doesn't know, it throws at run time. Create it for the file's own path or URL, keep it in a const and call it by that name, pass the file to bun compile as another entry point, or build with --aot-allow-code-from-disk to load code that isn't in the executable";
+        SearchGoesOnAboveListedFolder = 100097, Warning, "One of the folders that this call searches doesn't exist or doesn't contain the module, so the search continues in its parent folders and finds {0}. In an executable the search doesn't continue above a listed folder, so the call may find another module of the same name, or none. List the folder that contains the module";
         ResolvedFileNotEmbedded = 100099, Warning, "This path names {0}, which isn't in the executable, so the call throws at run time. Pass the file to bun compile as another entry point";
-        IgnoreCommentSilencesNothing = 100073, Warning, "This comment silences nothing: {0}";
-        DataFilesFoundByPattern = 100088, Note, "This path isn't a constant, so the executable embeds every file that it may name. These aren't code: {0}";
+        IgnoreCommentSilencesNothing = 100073, Warning, "This ignore comment has no effect: {0}";
+        DataFilesFoundByPattern = 100088, Note, "This path isn't a constant, so the executable embeds every file that it may name. These files aren't code: {0}";
         UnembeddedFileRead = 100098, Warning, "This reads \"{0}\", but the executable has no file at that path. Embed it with --asset {0}";
-        EmbeddedFileUnreachable = 100087, Warning, "This reads \"{0}\", which is in the executable, but this path doesn't lead there: a path made from import.meta climbs at most one folder above the root of the executable. Make it from __dirname";
+        EmbeddedFileUnreachable = 100087, Warning, "This reads \"{0}\", which is in the executable, but this path doesn't reach it: a path built from import.meta can go up at most one folder above the executable's root. Build the path from __dirname instead";
 
 
     }
@@ -75,8 +75,8 @@ diagnostic_codes! {
         CommonJsBecauseExports = 100108, Note, "This file is CommonJS because '{0}' was used";
         CommonJsBecauseWith = 100110, Note, "This file is CommonJS because a \"with\" statement is used";
         TryRequireInstead = 100111, Note, "Try require({0}) instead";
-        MacroInExportStar = 100113, Error, "cannot use macro in export statement";
-        MacroInExportFrom = 100114, Error, "export from cannot be used with \"type\": \"macro\"";
+        MacroInExportStar = 100113, Error, "An \"export * from\" statement cannot import a macro";
+        MacroInExportFrom = 100114, Error, "An \"export {...} from\" statement cannot import a macro";
     }
     Resolve 100150..=100199 {
         ModuleNotFound = 100150, Error, "Could not resolve: \"{0}\"";
@@ -88,23 +88,27 @@ diagnostic_codes! {
         InvalidPackageTarget = 100156, Error, "The package target for \"{0}\" is not valid";
         InvalidPackageConfiguration = 100157, Error, "The package.json that \"{0}\" resolves through is not valid";
         UnsupportedDirectoryImport = 100158, Error, "\"{0}\" is a directory, which cannot be imported";
-        QueryStringInSpecifier = 100159, Error, "bun compile can't load \"{0}\": a query string works on an import of code, not in require(), on a data file, or as ?raw or ?url. Drop the query. Under bun run --aot, --aot-allow-code-from-disk loads it as bun run does";
+        QueryStringInSpecifier = 100159, Error, "bun compile can't load \"{0}\": a query string is only supported on an import of code, not in require(), on a data file, or as ?raw or ?url. Remove the query. With bun run --aot, --aot-allow-code-from-disk loads it the way bun run does";
         EntryPointNotFound = 100160, Error, "Entry point \"{0}\" was not found";
         EntryPointIsBuiltinModule = 100161, Error, "Cannot use \"{0}\" as an entry point: it resolves to a builtin module";
         EntryPointIsExternal = 100162, Error, "The entry point \"{0}\" cannot be marked as external";
-        FileIsNotAProgram = 100163, Error, "\"{0}\" is loaded as JavaScript, because nothing says what else it is, and it isn't JavaScript: {1}";
+        FileIsNotAProgram = 100163, Error, "\"{0}\" was loaded as JavaScript because no loader is set for its file type, but it isn't valid JavaScript: {1}";
         DataFileIsRefused = 100164, Error, "\"{0}\" could not be parsed as {1}: {2}";
+        FilesTakenByType = 100179, Warning, "The executable embeds {0} for this path. The path names no folder, and `type: \"{1}\"` accepts files of any kind: {2}. Include the folder or the extension in the path to embed fewer files";
         FileEmbeddedImplicitly = 100166, Note, "The executable embeds \"{0}\" because this reads it";
-        WorkerFileFoundByName = 100167, Note, "The executable holds \"{0}\", which this names, because a Worker may start from it";
-        WorkerFilesFoundByName = 100168, Note, "The build can't tell which file each Worker starts from, so the executable holds these files, which the program names: {0}";
-        WorkerFileIsRefused = 100169, Warning, "\"{0}\" is only compiled because a Worker may start from it, and it can't be: {1}. A Worker that loads it fails";
+        WorkerFileFoundByName = 100167, Note, "The executable includes \"{0}\", which is named here, because a Worker may start from it";
+        WorkerFilesFoundByName = 100168, Note, "The build can't tell which file each Worker starts from, so the executable includes these files that the program names: {0}";
+        WorkerFileIsRefused = 100169, Warning, "\"{0}\" is compiled only because a Worker may start from it, and it can't be compiled: {1}. A Worker that loads it fails";
         PackageJsonEmbeddedImplicitly = 100170, Note, "The executable embeds \"{0}\" because this reads a path that isn't known at build time";
         NearerPackageJsonEmbedded = 100171, Note, "The executable embeds \"{0}\" because a search for the nearest package.json would otherwise find \"{1}\"";
-        NamedPathNotEmbedded = 100172, Warning, "This passes on \"{0}\", but the executable has nothing at that path once it's moved. Embed it with --asset {0}, or ship it and find it through process.execPath";
-        PathNeededOnDisk = 100173, Warning, "This looks for \"{0}\" on the disk, and the executable has nothing there once it's moved. Ship it and find it through process.execPath";
-        SearchMissesPackageJson = 100174, Warning, "This hands on \"{0}\", and the executable doesn't hold the package.json that a search from there finds first. Once it's moved, the search finds another one or none";
-        FolderListedInPart = 100175, Warning, "This hands on \"{0}\" to code that may list it, and the executable holds some of its files alone. Once it's moved, the list is shorter. Embed the folder with --asset {0}";
-        FileBehindAssetSymlink = 100165, Warning, "This reads \"{0}\", but the executable has no file at that path: --asset follows no links inside a folder. Embed it with --asset {1}";
+        NamedPathNotEmbedded = 100172, Warning, "This passes \"{0}\" on to other code, but once the executable is moved, there is nothing at that path. Embed it with --asset {0}, or ship it next to the executable and find it through process.execPath";
+        PathNeededOnDisk = 100173, Warning, "This looks for \"{0}\" on disk, and once the executable is moved, there is nothing there. Ship it next to the executable and find it through process.execPath";
+        SearchMissesPackageJson = 100174, Warning, "This passes \"{0}\" on to other code, and the executable doesn't contain the nearest package.json above that path. Once the executable is moved, a search from there finds a different package.json, or none";
+        FolderListedInPart = 100175, Warning, "This passes \"{0}\" on to code that may list its contents, but the executable contains only some of its files. Once the executable is moved, the listing is shorter. Embed the folder with --asset {0}";
+        NamedFilesEmbedded = 100176, Note, "The executable embeds the files that this path refers to: {0}";
+        TextOfCodeEmbedded = 100178, Note, "The executable embeds the text of \"{0}\" ({1} bytes) because this reads it";
+        RequiredTypeIsNotRead = 100177, Warning, "The build can't work out the type that these options specify, so this require() loads the file according to its extension. Write the type as a literal, as in require(\"./a.json\", { type: \"file\" })";
+        FileBehindAssetSymlink = 100165, Warning, "This reads \"{0}\", but the executable has no file at that path: --asset doesn't follow symlinks inside a folder. Embed it with --asset {1}";
     }
     Link 100200..=100299 {
         ExportNotFound = 100200, Error, "No matching export in \"{0}\" for import \"{1}\"";
@@ -114,9 +118,9 @@ diagnostic_codes! {
     Lower 100300..=100699 {
         NestedTooDeeply = 100301, Error, "This code is nested more than {0} levels deep.";
         FunctionIntrospection = 100302, Warning, "'{0}' is always null on a compiled function.";
-        InvalidRuntimeSource = 100305, Error, "Bun's own source cannot be compiled: {0}";
+        InvalidRuntimeSource = 100305, Error, "Internal compiler error: Bun's built-in source code could not be compiled: {0}. This is a bug in Bun";
         InvalidRegExp = 100307, Error, "{0}";
-        DependencyHasTypeErrors = 100308, Warning, "The package \"{0}\" has {1} in the TypeScript that is compiled. Your build doesn't stop for them. To list them, run bun check --aot --all";
+        DependencyHasTypeErrors = 100308, Warning, "The package \"{0}\" has {1} in its compiled TypeScript. They don't stop your build. To list them, run bun check --aot --all";
         LibraryFileHasTopLevelCode = 100501, Error, "A library file can only declare functions and types";
         InvalidRegExpFlags = 100515, Error, "Invalid flags \"{0}\" in regular expression";
     }

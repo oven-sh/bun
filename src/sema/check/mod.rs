@@ -97,7 +97,7 @@ use crate::atom::{Atom, Atoms, known};
 use crate::bind::{AssignmentKind, AssignmentTarget, Bound, ModuleInstanceState, SymFlags};
 use crate::hir::{self, *};
 use crate::local::MaybeLocal;
-use crate::program::{FileId, Files, ModuleCell, Sym};
+use crate::program::{FileId, Files, ModuleCell, ModuleTrees, Sym};
 use crate::session::{Arena, ArenaBox, Session};
 use crate::session::{ArenaVec, vec_from_iter_in};
 use crate::table::{At, Bases, Buffered, ById, ByIdIndirect, ByKey, ByNode, ByNodeIndirect};
@@ -153,6 +153,7 @@ struct Provisional {
     /// - 16: the cycle passes a barrier (`is_behind_barrier`)
     /// - 32: a request for members got the members in place, which bit 1 doesn't cover
     /// - 64: `anySignature` was read
+    /// - 128: the query itself has reported something
     event_bits: u8,
     serial: u64,
 }
@@ -276,6 +277,8 @@ pub struct Program<'s> {
     /// symbol. Written at a commit and by `share_variances`, read on a cache miss in `variances_worker`. Any thread
     /// can add to this map, so it's on the regular heap. See `release`.
     serial_variances: Guarded<FxHashMap<Sym, &'s [u8]>>,
+    /// See `Checker::measures_again`.
+    variances_of_discarded_visits: Guarded<FxHashMap<Sym, FileId>>,
     /// See `commit`.
     commits: commit::Commits<'s>,
     /// The union of all tasks' `Checker::referenced_properties`. The task that checks a declaration's
@@ -293,7 +296,7 @@ pub struct Program<'s> {
     exporting_modules_stopped_at: std::sync::atomic::AtomicU32,
     #[cfg(any(test, feature = "test_support"))]
     modules_searched_for_exports: std::sync::atomic::AtomicUsize,
-    aot_symbols: std::sync::OnceLock<aot::ProgramSymbols>,
+    aot_symbols: aot::ProgramSymbols,
     aot_store_indexes: std::sync::OnceLock<&'s [std::sync::OnceLock<aot::StoreIndex<'s>>]>,
     aot_written_stores: std::sync::OnceLock<&'s [std::sync::OnceLock<aot::WrittenStores<'s>>]>,
     aot_prototype_links: std::sync::OnceLock<&'s [aot::LinksOfFile<'s>]>,
@@ -601,44 +604,54 @@ type Rechecked = (
     FxHashMap<(FileId, PropId), TypeId>,
 );
 
-/// For each file: whether it is a leaf, and how many nodes of each kind it has.
-pub type NodeCounts = Vec<(bool, [usize; 10])>;
+/// What a `Program` reads from the trees of all files, before the first task.
+pub struct ProgramInputs {
+    /// For each file: whether it is a leaf, and how many nodes of each kind it has.
+    node_counts: Vec<(bool, [usize; 10])>,
+    aot_symbols: aot::ProgramSymbols,
+}
 
-impl<'s> Program<'s> {
-    pub fn new(session: &'s Session, files: &'s Files<'s>) -> Program<'s> {
-        Program::with_node_counts(session, files, &Program::count_nodes(files))
-    }
-
-    /// While every file still has its tree.
-    pub fn count_nodes(files: &Files<'_>) -> NodeCounts {
+impl ProgramInputs {
+    pub fn read(files: &Files<'_>) -> ProgramInputs {
         // The counts are read in one pass because the modules are far apart in memory.
         let counts = files.modules.iter().map(|m| {
+            let ModuleTrees { hir, bound, .. } = m.trees();
             let counts = [
-                m.hir.exprs.len(),
-                m.hir.types.len(),
-                m.hir.fns.len(),
-                m.hir.pats.len(),
-                m.hir.props.len(),
-                m.hir.params.len(),
-                m.hir.enum_members.len(),
-                m.bound.scopes.len(),
-                m.hir.type_params.len(),
-                m.bound.symbols.len(),
+                hir.exprs.len(),
+                hir.types.len(),
+                hir.fns.len(),
+                hir.pats.len(),
+                hir.props.len(),
+                hir.params.len(),
+                hir.enum_members.len(),
+                bound.scopes.len(),
+                hir.type_params.len(),
+                bound.symbols.len(),
             ];
             (m.is_leaf, counts)
         });
-        counts.collect()
+        ProgramInputs {
+            node_counts: counts.collect(),
+            aot_symbols: aot::ProgramSymbols::resolve(files),
+        }
+    }
+}
+
+impl<'s> Program<'s> {
+    pub fn new(session: &'s Session, files: &'s Files<'s>) -> Program<'s> {
+        Program::with_inputs(session, files, &ProgramInputs::read(files))
     }
 
     #[allow(
-        clippy::large_stack_frames,
+        clippy::large_unopt_stack_frames,
         reason = "every table is made here and moved into the program, each with its chunks' addresses in line; runs once per program, close to the bottom of the stack"
     )]
-    pub fn with_node_counts(
+    pub fn with_inputs(
         session: &'s Session,
         files: &'s Files<'s>,
-        counts: &NodeCounts,
+        inputs: &ProgramInputs,
     ) -> Program<'s> {
+        let counts = &inputs.node_counts;
         // Nothing that mentions a leaf file's node is published, so the shared part has no capacity
         // for those nodes, and `Bases::at` returns `None` for them.
         let bases = |kind: usize| {
@@ -679,6 +692,7 @@ impl<'s> Program<'s> {
         let mut program = Program {
             session,
             serial_variances: Guarded::default(),
+            variances_of_discarded_visits: Guarded::default(),
             commits: commit::Commits::new_in(session.arena())
                 .for_files(files.ranks(), session.arena()),
             properties_referenced_before: Default::default(),
@@ -689,7 +703,7 @@ impl<'s> Program<'s> {
             exporting_modules_stopped_at: std::sync::atomic::AtomicU32::new(u32::MAX),
             #[cfg(any(test, feature = "test_support"))]
             modules_searched_for_exports: Default::default(),
-            aot_symbols: Default::default(),
+            aot_symbols: inputs.aot_symbols,
             aot_store_indexes: Default::default(),
             aot_written_stores: Default::default(),
             aot_prototype_links: Default::default(),
@@ -790,6 +804,7 @@ impl<'s> Program<'s> {
         self.types.release();
         self.commits.release();
         *self.serial_variances.get_mut() = FxHashMap::default();
+        *self.variances_of_discarded_visits.get_mut() = FxHashMap::default();
         *self.global_errors.get_mut() = Default::default();
         self.exporting_modules = Default::default();
         self.call_diagnostics = ByNodeIndirect::new_in(&no_nodes, session);
@@ -868,7 +883,7 @@ impl<'s> Program<'s> {
             left_frame: None,
             files: self.files,
             modules: &self.files.modules,
-            visited_module: std::cell::Cell::new((FileId(u32::MAX), None)),
+            visited_trees: std::cell::Cell::new((FileId(u32::MAX), None)),
             variance_type_parameter: Atom::NONE,
             auto_array_type: self.auto_array_type,
             stack: Vec::new(),
@@ -879,9 +894,13 @@ impl<'s> Program<'s> {
             last_enter: EnterOutcome::Entered,
             resolution_start: 0,
             eager: Vec::new(),
+            early_parameters: Vec::new(),
+            cut_parameters: 0,
             loop_values: Vec::new(),
             unmarked_rejections: 0,
             non_circular_returns: Vec::new(),
+            any_returns_in_resolution: 0,
+            comparisons_waiting_for_returns: Vec::new(),
             array_or_tuple_constraint_requests: Vec::new(),
             mapped_instantiations_in_progress: Vec::new(),
             contextual_binding_patterns: Vec::new(),
@@ -897,6 +916,9 @@ impl<'s> Program<'s> {
             instantiated_symbol_links: Default::default(),
             late_binding: Vec::new(),
             late_binding_by_symbol: Vec::new(),
+            declared_names: Vec::new(),
+            resolving_members_again: None,
+            symbol_names_in_progress: Vec::new(),
             permanently_early_bound: Default::default(),
             declared_members_in_progress: Vec::new(),
             reporting_nonexistent: Vec::new(),
@@ -964,6 +986,8 @@ impl<'s> Program<'s> {
             recent_instantiations: Default::default(),
             type_parameters_in: Default::default(),
             recent_composed: Default::default(),
+            composed_by_levels: Default::default(),
+            instantiated_by_levels: Default::default(),
             recent_with_this: Default::default(),
             recent_const_type_variables: Default::default(),
             recent_walks_outwards: Default::default(),
@@ -1001,6 +1025,7 @@ impl<'s> Program<'s> {
             records_cycles_entered: Default::default(),
             keys_of_properties_in_progress: Vec::new(),
             instantiations_up_to_a_limit: Default::default(),
+            mapped_constraints_up_to_a_limit: Default::default(),
             relations_cut_short: Default::default(),
             enum_relation: Default::default(),
             enum_literal_types: Default::default(),
@@ -1020,6 +1045,10 @@ impl<'s> Program<'s> {
             variances_in_progress: Vec::new(),
             variances_marked_empty: Vec::new(),
             suspended_variances: Vec::new(),
+            unfinished_measurements: Vec::new(),
+            last_measurement_cycle: MeasurementCycle::default(),
+            has_uncommitted_measurement_cycle: false,
+            variances_awaiting_commit: Default::default(),
             in_progress_variance_reads: 0,
             variances_measured: Vec::new(),
             failed_type_argument: 0,
@@ -1064,6 +1093,7 @@ impl<'s> Program<'s> {
             has_class_or_function_declaration: Default::default(),
             flow_containers_of_classes: Default::default(),
             generic_mapped_types_in_progress: Vec::new(),
+            stack_below_generic_mapped_types: 0,
             generic_mapped_types_cut_short: Vec::new(),
             recent_members: Box::new([shape::RecentMembers::NONE; shape::RECENT_MEMBERS]),
             recent_unions: Default::default(),
@@ -1168,6 +1198,7 @@ impl<'s> Program<'s> {
             unknown_symbols: Default::default(),
             withheld_until_the_file_ends: Vec::new(),
             files_with_errors: Default::default(),
+            work_at_last_error: 0,
             alias_targets_reported: Default::default(),
             alias_targets_in_progress: Vec::new(),
             is_deferred_node: Default::default(),
@@ -1241,6 +1272,18 @@ struct Scope {
     held_back: u64,
 }
 
+#[derive(Copy, Clone)]
+struct UnfinishedMeasurement {
+    sym: Sym,
+    stack_height: usize,
+}
+
+#[derive(Copy, Clone, Default)]
+struct MeasurementCycle {
+    innermost_query: u64,
+    stack_height: usize,
+}
+
 /// A query that may be circular.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum Query {
@@ -1294,6 +1337,8 @@ enum Query {
     /// overflow (`error_about_comparison_at_current_node`). The entry of a `MappedProp` gets one
     /// too (`circular_mapped_property`).
     Comparison(u64),
+    /// Never on the stack. A cycle that begins with a measurement is entered through it.
+    Variances(Sym),
 }
 
 /// Hashes what `#[derive(Hash)]` hashes. Written out so that it's inlined, which drops the `match` where the caller
@@ -1328,6 +1373,7 @@ impl Hash for Query {
             Query::Cond(file, node, mapper) => (file, node, mapper).hash(state),
             Query::InitializerIsUndefined(file, param) => (file, param).hash(state),
             Query::Comparison(names) => names.hash(state),
+            Query::Variances(sym) => sym.hash(state),
         }
     }
 }
@@ -1416,6 +1462,7 @@ impl Query {
             Query::AliasTarget(_) => 23,
             Query::WriteType(..) => 24,
             Query::Comparison(_) => 25,
+            Query::Variances(_) => 26,
         }
     }
 
@@ -1447,7 +1494,8 @@ impl Query {
             Query::Symbol(sym)
             | Query::Declared(sym)
             | Query::Bases(sym)
-            | Query::BaseConstructor(sym) => Some(sym.file),
+            | Query::BaseConstructor(sym)
+            | Query::Variances(sym) => Some(sym.file),
             Query::ReturnOfSignature(_)
             | Query::Shape(_)
             | Query::Properties(_)
@@ -1654,6 +1702,10 @@ struct QueryFrame {
     /// `checkExpression` doesn't store anything, and the next visit sees whatever members exist by then, so no
     /// type is stored here either. Not set if there's no next visit, see `note_members_in_place_read_above`.
     has_read_members_in_place: bool,
+    /// The next visit gets another type for a name that was read under it. See `note_unassigned_type`.
+    has_read_unassigned_type: bool,
+    /// Something was reported while it was the innermost one.
+    has_reported: bool,
     /// `getNarrowableTypeForReference` reached `isConstraintPosition` under it, so whether the
     /// constraints are substituted depends on the check mode and the contextual type. See `is_rechecked`.
     may_substitute_constraints: bool,
@@ -1681,6 +1733,8 @@ impl QueryFrame {
             incomplete_flow: false,
             is_stored_by_nested_visit: false,
             has_read_members_in_place: false,
+            has_read_unassigned_type: false,
+            has_reported: false,
             may_substitute_constraints: false,
             is_quick_type: false,
             source_element: None,
@@ -1841,7 +1895,7 @@ impl RecentSymbolTypes {
 pub struct Checker<'p, 's> {
     files: &'p Files<'s>,
     modules: &'s [ModuleCell<'s>],
-    visited_module: std::cell::Cell<(FileId, Option<&'s crate::program::Module<'s>>)>,
+    visited_trees: std::cell::Cell<(FileId, Option<&'s ModuleTrees<'s>>)>,
     pub p: &'p Program<'s>,
     /// The arena of the thread that runs the task. It's for the records the task creates, which may
     /// be published. Everything else that a task allocates is on the regular heap.
@@ -1882,7 +1936,7 @@ pub struct Checker<'p, 's> {
     /// The spans of `task.file` that `checkSourceFile` never visits. The passes that iterate over
     /// all nodes of a kind do visit them.
     never_checked: std::cell::RefCell<Vec<(u32, u32)>>,
-    /// `never_checked` as it was when the check of the last file ended. Kept where `Files::brings_declarations`.
+    /// `never_checked` as it was when the check of the last file ended. Kept in a compile build.
     never_checked_in_last_file: Vec<(u32, u32)>,
     /// `number_name` of each index, or `NONE` if it hasn't been requested.
     names_of_small_numbers: std::cell::RefCell<Vec<Atom>>,
@@ -1946,7 +2000,11 @@ pub struct Checker<'p, 's> {
     /// true if `limits` changed. While the mapper is active, no path to the limit is taken twice
     /// (`activeTypeMappersCaches`). The next caller hits the limit itself. An entry stored while no mapper was active has
     /// the number 0 and serves every caller until the end of the file.
-    instantiations_up_to_a_limit: FxHashMap<(TypeId, MapperId), (u32, TypeId, bool)>,
+    instantiations_up_to_a_limit: FxHashMap<(TypeId, MapperId), (u32, TypeId, Option<u64>)>,
+    /// The same for `mapped_constraint`: tsgo assigns `constraintType` at any depth, and each level of `Partial<Partial<..>>`
+    /// requests that of the next one twice. If `limits` changed, the number is that of the outermost activation, and
+    /// otherwise 0.
+    mapped_constraints_up_to_a_limit: FxHashMap<(FileId, TypeNodeId, MapperId), (u32, TypeId, u64)>,
     /// The same for the results of `check_type_related_to` and of `variances_of` during which `cuts` changed.
     relations_cut_short: FxHashMap<relate::Key, (u64, bool)>,
     /// `enumRelation`, keyed by the source and target symbols.
@@ -2026,8 +2084,10 @@ pub struct Checker<'p, 's> {
     /// `links.resolvedSymbol == c.unknownSymbol` for identifiers in the file being checked, meaning
     /// the `onFailedToResolveSymbol` error has been created. `true` if it was also discarded.
     unknown_symbols: FxHashMap<ExprId, bool>,
-    /// The other files in which this task has found an error since its last commit. See `View::hides`.
+    /// The files in which this task has found an error since its last commit. See `View::hides`.
     files_with_errors: crate::util::FxHashSet<FileId>,
+    /// `work` at the last error since the last commit. `files_with_errors` has the files of the frames in progress then.
+    work_at_last_error: u64,
     /// The aliases that `check_target_of_alias_symbol` has reported on since `check_file` began:
     /// `aliasSymbolLinks.aliasTarget != nil`, or `resolveAlias` is in progress.
     alias_targets_reported: crate::util::FxHashSet<Sym>,
@@ -2267,6 +2327,11 @@ pub struct Checker<'p, 's> {
     type_parameters_in: instantiate::TypeParametersIn,
     /// The entries most recently read from or written to `Program::composed`.
     recent_composed: instantiate::Recent,
+    /// The most recent results of `compose_by_levels`, and those of `instantiate_by_levels` by type and mapper. They aren't
+    /// in `recent_composed` and `recent_instantiations`, whose readers would get past the limit of depth with them. Both are
+    /// empty until a member has a deep mapper.
+    composed_by_levels: instantiate::Recent,
+    instantiated_by_levels: instantiate::Recent,
     /// The references that `type_with_this_argument_ex` made most recently, keyed by the reference and the argument.
     recent_with_this: instantiate::Recent,
     /// `is_const_type_variable`, keyed by the type and 1 + the depth.
@@ -2293,6 +2358,13 @@ pub struct Checker<'p, 's> {
     /// The containers (with true for the exports) for which `getLateBoundSymbol` itself is calling
     /// `getMembersOfSymbol` or `getExportsOfSymbol`.
     late_binding_by_symbol: Vec<(Sym, bool)>,
+    /// The classes and interfaces whose `declaredMembers` are in place and whose members are being resolved. A request in
+    /// the meantime resolves the members again, but it doesn't bind their names again.
+    declared_names: Vec<shape::DeclaredNames>,
+    /// The type whose members are about to be resolved again, for such a request.
+    resolving_members_again: Option<TypeId>,
+    /// The names `[Symbol.x]` that are being looked up in the type of the global `Symbol`.
+    symbol_names_in_progress: Vec<(FileId, ExprId)>,
     /// The `resolveDeclaredMembers` calls that are inside `getMembersOfSymbol`. Each assigns
     /// `declaredMembers` once the names are bound. See `gets_early_symbols_permanently`.
     declared_members_in_progress: Vec<shape::Declaring>,
@@ -2352,11 +2424,19 @@ pub struct Checker<'p, 's> {
     /// there, or not yet. A cycle through such a point may be an artifact of this resolver, so the
     /// result is unresolved rather than an error.
     eager: Vec<usize>,
+    /// The entries of `eager` that represent the type of a parameter, read before TypeScript requests it.
+    early_parameters: Vec<usize>,
+    /// How many parameters of the list being computed reached a limit early.
+    cut_parameters: u32,
     /// The entries of `eager` that represent the value assigned on the back edge of a loop in
     /// progress. TypeScript requests that value there as well. See `is_cycle_of_initializers`.
     loop_values: Vec<usize>,
     /// The height of `stack` at each request of `getNonCircularReturnTypeOfSignature` in progress.
     non_circular_returns: Vec<usize>,
+    /// How often `any` was read for one of those return types while it was being resolved.
+    any_returns_in_resolution: u64,
+    /// The comparisons in progress that have requested one of them.
+    comparisons_waiting_for_returns: Vec<relate::Key>,
     /// The height of `stack` at each request of `hasArrayOrTypeTypeConstraint` in progress.
     array_or_tuple_constraint_requests: Vec<usize>,
     /// The `getObjectTypeInstantiation` calls on mapped types that missed the cache on their key
@@ -2426,6 +2506,10 @@ pub struct Checker<'p, 's> {
     variances_marked_empty: Vec<Sym>,
     /// Measurements suspended by a restart. Their marker types still count as marker types.
     suspended_variances: Vec<Sym>,
+    unfinished_measurements: Vec<UnfinishedMeasurement>,
+    last_measurement_cycle: MeasurementCycle,
+    has_uncommitted_measurement_cycle: bool,
+    variances_awaiting_commit: std::cell::RefCell<Vec<(Sym, &'s [u8])>>,
     /// The entries cached since the outermost `variances_worker` call on the stack began.
     variances_measured: Vec<(Sym, &'s [u8])>,
     /// The computed names of `task.file` whose expression `GetConstantValue` was the first to
@@ -2450,6 +2534,8 @@ pub struct Checker<'p, 's> {
     identical_base_types_in_progress: Vec<(TypeId, usize)>,
     /// The mapped types with an `as` clause for which `isGenericMappedType` is in progress.
     generic_mapped_types_in_progress: Vec<(FileId, TypeNodeId)>,
+    /// `stack_in_use` when the first of them began.
+    stack_below_generic_mapped_types: isize,
     /// The ones for which it hit the `instantiation_count` limit since `check_file` began.
     generic_mapped_types_cut_short: Vec<TypeId>,
     /// The `stack` of `getResolvedBaseConstraint`: the recursion identities of the nested
@@ -2712,32 +2798,32 @@ impl<'p, 's> Checker<'p, 's> {
     // ───────────────────────────── access ─────────────────────────────
 
     #[inline]
-    fn module(&self, file: FileId) -> &'s crate::program::Module<'s> {
-        match self.visited_module.get() {
-            (visited, Some(module)) if visited == file => module,
-            _ => self.look_up_module(file),
+    fn module_trees(&self, file: FileId) -> &'s ModuleTrees<'s> {
+        match self.visited_trees.get() {
+            (visited, Some(trees)) if visited == file => trees,
+            _ => self.look_up_trees(file),
         }
     }
 
     #[inline(never)]
-    fn look_up_module(&self, file: FileId) -> &'s crate::program::Module<'s> {
-        &self.modules[file.idx()]
+    fn look_up_trees(&self, file: FileId) -> &'s ModuleTrees<'s> {
+        self.modules[file.idx()].trees()
     }
 
     /// Call where `task` begins to visit `file`.
-    fn note_visited_module(&self, file: FileId) {
-        self.visited_module
-            .set((file, Some(self.look_up_module(file))));
+    fn note_visited_trees(&self, file: FileId) {
+        self.visited_trees
+            .set((file, Some(self.look_up_trees(file))));
     }
 
     #[inline]
     pub fn hir(&self, file: FileId) -> &'p hir::File<'s> {
-        &self.module(file).hir
+        &self.module_trees(file).hir
     }
 
     #[inline]
     pub fn bound(&self, file: FileId) -> &'p Bound<'s> {
-        &self.module(file).bound
+        &self.module_trees(file).bound
     }
 
     #[inline]
@@ -2899,7 +2985,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     #[inline]
-    fn stack_in_use(&self) -> isize {
+    pub(super) fn stack_in_use(&self) -> isize {
         self.stack_base.wrapping_sub(stack_pointer()) as isize
     }
 
@@ -2932,6 +3018,18 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline]
     pub(crate) fn is_stack_low_for_printing(&self) -> bool {
         self.stack_base.saturating_sub(stack_pointer()) > self.stack_limit - self.stack_limit / 8
+    }
+
+    /// Call when the printer elides a type for lack of stack. `in_use` was in use when it began. If most of it isn't the
+    /// printer's own, what is elided isn't nested deeply, and the last round has the stack for it.
+    #[cold]
+    pub(crate) fn note_elided_for_lack_of_stack(&self, in_use: isize) {
+        let own = self.stack_in_use() - in_use;
+        if own < self.stack_limit as isize / 16 && !self.has_stack_of_last_round() {
+            self.ran_out_of_stack.set(true);
+            self.times_cut_short.set(self.times_cut_short.get() + 1);
+            self.note_gave_up();
+        }
     }
 
     /// True if half of the stack that queries may use is in use. It's for a recursion that
@@ -3025,7 +3123,9 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline]
     fn push_frame(&mut self, class: u32, next_of_class: u32) {
         // A query made under a context that a non-cacheable query has pushed is non-cacheable too.
-        let tainted = !self.inference_contexts.is_empty() && self.is_innermost_tainted();
+        let tainted = !self.inference_contexts.is_empty()
+            && self.is_innermost_tainted()
+            && !self.is_declared_outside_of_inference();
         // Diagnostics reported under a loop in progress are kept (`taint_from`).
         let drops_reported =
             tainted && (self.frames.last()).is_some_and(|frame| frame.marks.drops_reported());
@@ -3046,11 +3146,49 @@ impl<'p, 's> Checker<'p, 's> {
             incomplete_flow,
             is_stored_by_nested_visit: false,
             has_read_members_in_place: false,
+            has_read_unassigned_type: false,
+            has_reported: false,
             may_substitute_constraints: false,
             is_quick_type: false,
             source_element: self.current_source_element,
             held_back: self.task.held_back(),
         });
+    }
+
+    /// True if the innermost query is about the type of a variable that isn't declared in any of
+    /// the expressions being checked as arguments, and a visible loop in its own function asks for
+    /// it. Nothing about those calls is a context for its initializer, and tsgo stores its type.
+    /// Without the loop, the next check of the arguments finds the same.
+    #[cold]
+    #[inline(never)]
+    fn is_declared_outside_of_inference(&self) -> bool {
+        // The query has no frame yet.
+        let is_visible = |loop_at| self.is_flow_loop_visible_below(self.frames.len(), loop_at);
+        if !(self.flow_loops.last()).is_some_and(|pushed| is_visible(pushed.5)) {
+            return false;
+        }
+        let declared = match self.stack.last() {
+            Some(&Query::Symbol(sym)) => match self.files().value_declaration(sym) {
+                Some((file, crate::bind::Decl::Var(pat))) => Some((file, pat)),
+                _ => None,
+            },
+            Some(&Query::Pat(file, pat)) => Some((file, pat)),
+            _ => None,
+        };
+        let Some((file, pat)) = declared else {
+            return false;
+        };
+        let at = self.hir(file)[pat].pos;
+        let crate::bind::PatParent::Var(variable) = root_declaration(self.bound(file), pat) else {
+            return false;
+        };
+        self.is_in_function_of_innermost_loop(file, variable)
+            && self.inference_contexts.iter().all(|it| {
+                let is_inside = || {
+                    (self.start_of(file, it.node)..self.end_of_expr(file, it.node)).contains(&at)
+                };
+                it.file != file || !is_inside()
+            })
     }
 
     #[inline]
@@ -3119,26 +3257,30 @@ impl<'p, 's> Checker<'p, 's> {
             self.unwind_to = usize::MAX;
             self.restart_with = None;
         }
-        let is_low = self.is_stack_low();
-        if is_low {
-            self.reject_outermost_in_flight(q);
-            // Not every query is about an expression or a type node. One that continues regardless ends up here again.
-            self.unwind_to = 0;
-            self.unwind_work = self.work + 1;
-            self.restart_with = None;
+        if self.is_stack_low() || self.is_rejected(q) {
+            self.reject_all_in_flight(q);
+            self.last_enter = EnterOutcome::Rejected;
+            self.bailed_out();
+            return true;
         }
-        // Every later `enter` takes this path.
-        self.work_trap = if self.rejected_expressions.is_empty() && !is_low {
+        // While there are `rejected_expressions`, every later `enter` takes this path.
+        self.work_trap = if self.rejected_expressions.is_empty() {
             WORK_TRAP_DISARMED
         } else {
             self.work + 1
         };
-        if !is_low && !self.is_rejected(q) {
-            return false;
-        }
-        self.last_enter = EnterOutcome::Rejected;
-        self.bailed_out();
-        true
+        false
+    }
+
+    /// `q` is the innermost query. Nothing in flight is cacheable now, and nothing that a query in flight would still ask
+    /// for is either, so every query is rejected until `stack` is empty.
+    fn reject_all_in_flight(&mut self, q: Query) {
+        self.reject_outermost_in_flight(q);
+        // Not every query is about an expression or a type node. One that continues regardless ends up here again.
+        self.unwind_to = 0;
+        self.unwind_work = self.work + 1;
+        self.work_trap = self.work + 1;
+        self.restart_with = None;
     }
 
     /// Returns the file, start and end of the expression or type node that `q` is about.
@@ -3302,6 +3444,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if !is_resolved {
             self.ran_out_of_stack.set(true);
+            self.reject_all_in_flight(waiting);
             self.bailed_out();
         }
         is_resolved
@@ -3310,11 +3453,13 @@ impl<'p, 's> Checker<'p, 's> {
     /// Called when the checker has come back around to `stack[i]`. Calls `Task::close_cycle`, unless the ring
     /// gives the same result no matter where it's entered. tsgo goes around until it reaches a member that it
     /// guards. Type syntax and conditional types have no guard, so a ring with only one other member closes at
-    /// that member, wherever it was entered. And base constraints that lead to each other are all circular.
+    /// that member, wherever it was entered. And base constraints that lead to each other are all circular. The default
+    /// of a type parameter isn't a query, and is guarded.
     pub(super) fn close_ring_from(&self, i: usize) {
         let mut guarded = self.stack[i..].iter().filter(|&&q| is_guarded(q));
         let are_constraints = matches!(guarded.next(), Some(Query::Constraint(_)));
-        if guarded.any(|q| !are_constraints || !matches!(q, Query::Constraint(_))) {
+        let has_default = (self.defaults_in_progress.last()).is_some_and(|it| it.1 > i);
+        if has_default || guarded.any(|q| !are_constraints || !matches!(q, Query::Constraint(_))) {
             self.close_cycle(i);
         }
     }
@@ -3333,6 +3478,43 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     #[cold]
+    #[inline(never)]
+    fn close_cycle_of_measurement(
+        &mut self,
+        UnfinishedMeasurement { sym, stack_height }: UnfinishedMeasurement,
+    ) {
+        let serial = self.frames.last().map_or(0, |frame| frame.serial);
+        let last = self.last_measurement_cycle;
+        if last.innermost_query == serial && last.stack_height <= stack_height
+            || self.task.was_discarded()
+        {
+            return;
+        }
+        self.last_measurement_cycle = MeasurementCycle {
+            innermost_query: serial,
+            stack_height,
+        };
+        self.has_uncommitted_measurement_cycle = true;
+        let inside = self.stack[stack_height..].iter();
+        let outermost = inside.filter_map(|&q| self.positions_in_progress(q).last());
+        let from = outermost
+            .min()
+            .map_or(stack_height, |at| at.min(stack_height));
+        self.task.close_cycle_in_progress(
+            || self.is_reachable_only_by_importers(from),
+            &self.stack,
+            &self.frames,
+            from,
+        );
+        if self.records_cycles_entered.get() && !self.task.was_discarded() {
+            match from == stack_height {
+                true => self.add_cycle_entered(Query::Variances(sym)),
+                false => self.note_cycle_entered(from),
+            }
+        }
+    }
+
+    #[cold]
     fn note_cycle_entered(&self, from: usize) {
         let (below, members) = self.stack.split_at(from);
         let entry = below
@@ -3343,6 +3525,10 @@ impl<'p, 's> Checker<'p, 's> {
         let Some(&entry) = named.into_iter().find(|q| q.file_that_names_it().is_some()) else {
             return;
         };
+        self.add_cycle_entered(entry);
+    }
+
+    fn add_cycle_entered(&self, entry: Query) {
         let mut entered = self.cycles_entered.borrow_mut();
         if entered.last() != Some(&entry) {
             entered.push(entry);
@@ -3357,7 +3543,7 @@ impl<'p, 's> Checker<'p, 's> {
     ///
     /// The target of an alias is an exception. A file that prints the name of a type it doesn't import resolves the
     /// exports of every module in the program (`exporting_modules`), whether it imports them or not.
-    fn is_reachable_only_by_importers(&self, from: usize) -> bool {
+    pub(super) fn is_reachable_only_by_importers(&self, from: usize) -> bool {
         let (files, Some(visited)) = (self.files(), self.task.file) else {
             return false;
         };
@@ -3422,6 +3608,27 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// True if repeating the path from `stack[i]` ends at a call that has been assigned its signature since
+    /// (`resolved_meanwhile`), and the return type of that is written. The path gets there before it reaches a resolution, or
+    /// the call is in `q`, an expression or a member of an object literal.
+    fn ends_at_resolved_call(&self, q: Query, i: usize) -> bool {
+        if self.resolved_meanwhile.is_empty() {
+            return false;
+        }
+        let resolution = self.first_resolution_from(i);
+        let has_written_return = |sig: SigId| {
+            let declaration = self.sig_decl(self.types().sig_origin(sig));
+            declaration.is_some_and(|(file, func, _)| self.hir(file)[func].ret.is_some())
+        };
+        self.resolved_meanwhile.iter().rev().any(|it| {
+            let call = Query::Expr(it.file, it.call);
+            let is_on_path = it.height <= resolution
+                || q == call
+                || q.syntax() == Some(it.file) && self.is_part_of(call, q);
+            it.height > i && is_on_path && it.resolved.sig.is_some_and(has_written_return)
+        })
+    }
+
     /// Handles an `enter` of a `q` that's in progress at `stack[i]`. Returns false if `q` is restarted.
     #[cold]
     #[inline(never)]
@@ -3474,6 +3681,7 @@ impl<'p, 's> Checker<'p, 's> {
         // - It does without the base constraint that's being resolved.
         // - It finds the members in place, the intersection as is, no equivalent base type, or a
         //   function that gets its type immediately.
+        // - It gets the signature that a call has been assigned since, before the call's errors are reported.
         // - It's below a stale entry, where `findResolutionCycleStartIndex` stops.
         // - It reaches the `typeToStringEx` call that led here, with no type resolution on the way, and
         //   prints one serialization level higher. That can close a cycle through what the first call
@@ -3494,6 +3702,7 @@ impl<'p, 's> Checker<'p, 's> {
                 || self.ends_at_default_in_progress(i)
                 || self.ends_at_identical_base_type_in_progress(i)
                 || self.ends_at_function_in_context_check(i)
+                || self.ends_at_resolved_call(q, i)
                 || self.is_below_stale_resolution(i))
         {
             return false;
@@ -3815,7 +4024,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     fn height_of_nearest_resolution(&self, below: usize) -> usize {
-        debug_assert_eq!(self.stack.len(), self.frames.len());
+        debug_assert!(below <= self.frames.len());
         let mut known = self.nearest_resolutions.borrow_mut();
         if known.len() < below {
             known.resize(below, (0, 0));
@@ -4002,6 +4211,39 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// `getTypeOfVariableOrParameterOrProperty` has returned a type that isn't `links.resolvedType`, which a request in between
+    /// has assigned. The caller gets the one type, and the next check of the expressions in progress gets the other. So while
+    /// a loop is being analyzed, they are stored only where tsgo stores them.
+    #[cold]
+    #[inline(never)]
+    fn note_unassigned_type(&mut self) {
+        if !self.is_in_flow_loop() {
+            return;
+        }
+        let is_stored = |at: usize| match self.stack[at] {
+            Query::Expr(file, e) => {
+                !self.frames[at].is_quick_type
+                    && self.is_checked_by_check_expression_cached(file, e)
+            }
+            // `getResolvedSignature` doesn't store it then.
+            Query::Call(..) | Query::LiteralProp(..) => false,
+            _ => true,
+        };
+        let innermost = (0..self.stack.len()).rposition(is_stored);
+        let from = innermost.map_or(0, |at| at + 1);
+        if from == self.stack.len() {
+            return;
+        }
+        self.taints += 1;
+        self.lowest_taint = self.lowest_taint.min(from);
+        self.note_taint_event(from);
+        self.note_state_was_read();
+        for frame in &mut self.frames[from..] {
+            frame.marks.taint();
+            frame.has_read_unassigned_type = true;
+        }
+    }
+
     /// True if every check of `e` is a `checkExpressionCached`, because it's the initializer of a variable,
     /// parameter or property (`checkDeclarationInitializer`, `checkVariableLikeDeclaration`), or the
     /// expression of a `return` statement (`checkAndAggregateReturnExpressionTypes`, `checkReturnStatement`).
@@ -4033,6 +4275,10 @@ impl<'p, 's> Checker<'p, 's> {
     /// Call when a result that was cut short has been read. Records the same marks as recomputing
     /// it would, so that results computed from it are recorded in turn.
     fn cut_short_again(&mut self) {
+        if !self.is_comparing_for_query && !self.early_parameters.is_empty() {
+            self.note_gave_up();
+            return self.mark_tainted_by_limit();
+        }
         self.times_cut_short.set(self.times_cut_short.get() + 1);
         // Every other cut discards the task.
         if self.is_comparing_for_query {
@@ -4166,6 +4412,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// Returns `UNRESOLVED` where the recursion here isn't evidence of recursion in tsgo: after a
     /// rejection, and more than 60 levels of `instantiate` deep under a conditional type.
     pub(super) fn excessively_deep(&mut self) -> TypeId {
+        self.note_gave_up();
         if !self.is_limit_in_tsgo() {
             return TypeId::UNRESOLVED;
         }
@@ -4178,14 +4425,15 @@ impl<'p, 's> Checker<'p, 's> {
     /// `root.instantiations` and reports nothing.
     pub(super) fn too_many_tail_calls(&mut self) -> TypeId {
         if !self.is_limit_in_tsgo() {
+            self.note_gave_up();
             return TypeId::UNRESOLVED;
         }
-        self.report_at_current_node(2589);
+        self.note_limit_for_every_caller();
+        self.report_limit_at_current_node(2589);
         TypeId::ERROR
     }
 
     fn is_limit_in_tsgo(&mut self) -> bool {
-        self.note_gave_up();
         // Only the call right after a rejected `enter` sees the rejection.
         match std::mem::replace(&mut self.last_enter, EnterOutcome::Entered) {
             EnterOutcome::Rejected => false,
@@ -4297,6 +4545,30 @@ impl<'p, 's> Checker<'p, 's> {
         self.report_limit_at_current_node(code)
     }
 
+    /// Call in front of `report_limit_at_current_node` at a limit that every evaluation of the type reaches, whatever was
+    /// computed before. Only the node to report at depends on which file gets there first. So the task is trusted if every
+    /// earlier file is final, and the file doesn't wait for the last round.
+    #[cold]
+    fn note_limit_for_every_caller(&mut self) {
+        if self.span_to_report_limit_at().is_none() {
+            return self.note_gave_up();
+        }
+        self.note_state_was_read();
+        self.task.commit_only_between_files();
+        self.task.discard_unless_first(|| false);
+    }
+
+    /// `error_at_current_node(2590)` for a cross product of unions.
+    #[cold]
+    pub(super) fn refuse_cross_product(&mut self) {
+        // `error_at_current_node` doesn't let these queries store their results.
+        if self.frames.iter().any(|frame| frame.entry_depth > 0) {
+            return self.error_at_current_node(2590);
+        }
+        self.note_limit_for_every_caller();
+        self.report_limit_at_current_node(2590);
+    }
+
     /// `error_at_current_node(2590)` for the intersection of two unions, neither of which has primitive types alone.
     #[cold]
     fn refuse_cross_product_of_two_unions(&mut self) {
@@ -4337,8 +4609,7 @@ impl<'p, 's> Checker<'p, 's> {
             if self.eager.is_empty() && self.instantiation_count >= 5_000_000 {
                 self.ran_out_of_stack.set(true);
             }
-            self.note_limit();
-            self.mark_tainted_from(0);
+            self.mark_tainted_by_limit();
             return false;
         };
         // Past the limit of 5,000,000, every further instantiation in the statement reports the same error.
@@ -4533,6 +4804,47 @@ impl<'p, 's> Checker<'p, 's> {
         self.mark_tainted_by_pattern_from(from);
     }
 
+    /// A limit was hit where nothing can be reported. A caller that needs the type of a parameter requests it again
+    /// where TypeScript does, so what's below an early read of one doesn't depend on the limit.
+    pub(super) fn mark_tainted_by_limit(&mut self) {
+        self.note_limit();
+        let Some(&from) = self.early_parameters.last() else {
+            return self.mark_tainted_from(0);
+        };
+        let outer = std::mem::replace(&mut self.lowest_taint, usize::MAX);
+        self.mark_tainted_from(from);
+        self.lowest_taint = outer.min(from + 1);
+    }
+
+    fn begin_early_parameter(&mut self) -> (u64, u64, usize) {
+        self.eager.push(self.stack.len());
+        self.early_parameters.push(self.stack.len());
+        let outer = std::mem::replace(&mut self.lowest_taint, usize::MAX);
+        (self.limits, self.limit_at, outer)
+    }
+
+    fn end_early_parameter(&mut self, (limits, limit_at, outer): (u64, u64, usize)) {
+        self.eager.pop();
+        self.early_parameters.pop();
+        if self.limits != limits && self.lowest_taint > self.stack.len() {
+            (self.limits, self.limit_at) = (limits, limit_at);
+            self.cut_parameters += 1;
+        }
+        self.lowest_taint = self.lowest_taint.min(outer);
+    }
+
+    /// Identifies the outermost query in progress, or the outermost of the innermost early read of a parameter's type.
+    /// What was cut short under it is valid until it ends.
+    pub(super) fn serial_of_outermost(&self) -> u64 {
+        let early = self
+            .early_parameters
+            .last()
+            .and_then(|&at| self.frames.get(at));
+        early
+            .or_else(|| self.frames.first())
+            .map_or(0, |frame| frame.serial)
+    }
+
     /// `mark_tainted_from` for the case where an identifier declared in a pattern in
     /// `contextual_binding_patterns` evaluated to `any`. Not counted in `taints`.
     fn mark_tainted_by_pattern_from(&mut self, from: usize) {
@@ -4724,6 +5036,9 @@ impl<'p, 's> Checker<'p, 's> {
         let Some(frame) = self.left_frame.take() else {
             return;
         };
+        if frame.has_read_unassigned_type {
+            return;
+        }
         // A frame that `enter` pushed above a resolution inherits the mark of the frame below it, but it hasn't seen a
         // loop from below the resolution (`is_flow_loop_visible`). So its result is no more short-lived than that of
         // any other non-cacheable frame. It's also requested from places where the loop isn't visible, where a result
@@ -4772,7 +5087,8 @@ impl<'p, 's> Checker<'p, 's> {
                         | since(self.rejected_at) << 3
                         | u8::from(is_behind_barrier) << 4
                         | since(self.members_in_place_hit_at) << 5
-                        | since(self.any_signature_read_at) << 6,
+                        | since(self.any_signature_read_at) << 6
+                        | u8::from(frame.has_reported) << 7,
                     serial: scope.serial,
                 },
             );
@@ -4814,6 +5130,13 @@ impl<'p, 's> Checker<'p, 's> {
         if entry.event_bits & 8 != 0 && self.stack.len() < entry.height as usize {
             return None;
         }
+        // What it reported may have been dropped with an argument that was checked as one candidate expects it.
+        if entry.event_bits & 128 != 0
+            && self.is_checking_in_flow_loop
+            && matches!(q, Query::Expr(..))
+        {
+            return None;
+        }
         // `checkExpressionCached` empties `flowLoopStack`, so what follows from a loop's incomplete
         // type is recomputed where the loop isn't visible.
         if entry.event_bits & 4 != 0 && !self.is_flow_loop_visible(depth) {
@@ -4821,6 +5144,12 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // Without the barrier the cycle is marked.
         if entry.event_bits & 16 != 0 && !self.is_behind_barrier(entry.from as usize) {
+            return None;
+        }
+        // A limit that an early read of a parameter's type hit isn't one for other callers.
+        let has_limit = entry.event_bits & 2 != 0 && !matches!(entry.from, 0 | u32::MAX);
+        let early = self.early_parameters.last().copied();
+        if has_limit && early.is_none_or(|at| at < entry.from as usize) {
             return None;
         }
         // The same test as in `enter`.
@@ -4833,8 +5162,11 @@ impl<'p, 's> Checker<'p, 's> {
             self.rejected_at = self.work;
         }
         // The counters that guard the other memo tables change if they changed then.
+        let is_early_limit =
+            has_limit && early == Some(entry.from as usize) && entry.event_bits & 5 == 0;
         match (entry.from, entry.event_bits & 4) {
             (u32::MAX, _) => {}
+            _ if is_early_limit => self.mark_tainted_by_limit(),
             (from, 0) => self.mark_tainted_from(from as usize),
             (from, _) => self.taint_from(from as usize),
         }
@@ -4844,7 +5176,7 @@ impl<'p, 's> Checker<'p, 's> {
         if entry.event_bits & 32 != 0 {
             self.note_members_in_place();
         }
-        if entry.event_bits & 2 != 0 {
+        if entry.event_bits & 2 != 0 && !is_early_limit {
             self.note_limit();
         }
         if entry.event_bits & 64 != 0 {
@@ -4861,7 +5193,7 @@ impl<'p, 's> Checker<'p, 's> {
         let scope = self.frames.get(entry.depth as usize)?;
         let is_valid = scope.serial == entry.serial
             && entry.from != u32::MAX
-            && entry.event_bits & !(1 | 32) == 0;
+            && entry.event_bits & !(1 | 32 | 128) == 0;
         is_valid.then_some(entry.raw)
     }
 
@@ -4879,11 +5211,13 @@ impl<'p, 's> Checker<'p, 's> {
     /// comparison limit (2859), for lack of native stack, or at a depth at which a query is rejected. The
     /// result then isn't a function of the question alone. How far from the limit a computation begins, and
     /// how much of it is left to do, depends on what was computed before, which for a task that sees commits
-    /// includes what it found there. Such a task is discarded. The one exception is `refuse_cross_product_of_two_unions`.
+    /// includes what it found there. Such a task is discarded. The exceptions are `refuse_cross_product_of_two_unions` and
+    /// `note_limit_for_every_caller`.
     #[cold]
     #[inline(never)]
     pub(super) fn note_gave_up(&self) {
         self.note_state_was_read();
+        self.share_variances_awaiting_commit();
         self.task.discard();
     }
 
@@ -4949,15 +5283,22 @@ impl<'p, 's> Checker<'p, 's> {
         if self.quick_initializers.is_empty() {
             (self.fully_marked).taint_by_incomplete_flow_from(&mut self.frames, depth);
         } else {
+            // Those that aren't empty are in the order of their starts.
+            let mut next = 0;
+            let mut quick_to = 0;
             for at in depth..self.frames.len() {
-                let is_quick = |&(from, to): &(usize, usize)| (from..to).contains(&at);
-                if self.quick_initializers.iter().any(is_quick)
-                    && self.is_resolution(self.stack[at])
+                while let Some(&(from, to)) = self.quick_initializers.get(next)
+                    && (from <= at || from >= to)
                 {
+                    quick_to = quick_to.max(if from < to { to } else { 0 });
+                    next += 1;
+                }
+                if at < quick_to && self.is_resolution(self.stack[at]) {
                     continue;
                 }
-                self.frames[at].marks.taint();
-                self.frames[at].incomplete_flow = true;
+                let frame = &mut self.frames[at];
+                frame.marks.taint();
+                frame.incomplete_flow = true;
             }
         }
         self.taints += 1;

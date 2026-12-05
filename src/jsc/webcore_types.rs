@@ -5,7 +5,7 @@
 //! (S3 I/O, streaming, JS host-fns, async readers) on top via the `BlobExt` /
 //! `StoreExt` / … extension traits in that crate. Defining the data shapes here
 //! lets lower-tier crates (`bun_http_jsc`, `bun_sql_jsc`) downcast a `JSValue`
-//! to `*mut Blob` and read its bytes without a `bun_runtime` forward-dep.
+//! to `Blob` and read its bytes without a `bun_runtime` forward-dep.
 //!
 //! Everything that touches the
 //! event loop / fs / network stays in `bun_runtime`.
@@ -15,27 +15,20 @@
 
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use bun_core::strings::AsciiStatus;
+use bun_http_types::Encoding::Encoding;
 use bun_http_types::MimeType::MimeType;
 use bun_ptr::RefPtr;
 
 use crate::JsCell;
 use crate::node_path::{PathLike, PathOrFileDescriptor};
-use crate::{JSGlobalObject, JSValue, JsClass};
+use crate::{GlobalRef, JSGlobalObject, JSValue, JsClass, WrapperGuard};
 
 /// Blob size type. Values are masked to 52 bits at the boundary.
 pub type SizeType = u64;
 /// Maximum blob size (52 bits).
 pub const MAX_SIZE: SizeType = (1u64 << 52) - 1;
-
-#[repr(u8)]
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub enum ClosingState {
-    Running,
-    Closing,
-}
 
 /// A Blob's `type` string with ownership encoded in the variant, so assigning
 /// a new value drops the old one and a static pointer can never be freed.
@@ -139,6 +132,38 @@ impl From<MimeType> for BlobContentType {
     }
 }
 
+bitflags::bitflags! {
+    /// What is known about a body's bytes. It moves with them through every form a body takes.
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    pub struct BodyFacts: u8 {
+        /// They are a JS string's, which `Bun.serve` sends as `text/plain;charset=utf-8`.
+        const STRING = 1 << 0;
+        /// They reach a reader through a stream that Bun made, not one the program made.
+        const NATIVE_STREAM = 1 << 1;
+        const DECODED_GZIP = 1 << 2;
+        const DECODED_DEFLATE = 1 << 3;
+        const DECODED_BROTLI = 1 << 4;
+        const DECODED_ZSTD = 1 << 5;
+        /// `fetch()` took one of these codings off, so a `Content-Encoding` that names it no longer describes them.
+        const DECODED = Self::DECODED_GZIP.bits()
+            | Self::DECODED_DEFLATE.bits()
+            | Self::DECODED_BROTLI.bits()
+            | Self::DECODED_ZSTD.bits();
+    }
+}
+
+impl BodyFacts {
+    pub fn decoded_from(coding: Encoding) -> Self {
+        match coding {
+            Encoding::Gzip => Self::DECODED_GZIP,
+            Encoding::Deflate => Self::DECODED_DEFLATE,
+            Encoding::Brotli => Self::DECODED_BROTLI,
+            Encoding::Zstd => Self::DECODED_ZSTD,
+            Encoding::Identity | Encoding::Chunked => Self::empty(),
+        }
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // Blob
 // ──────────────────────────────────────────────────────────────────────────
@@ -162,20 +187,22 @@ pub struct Blob {
     pub charset: Cell<AsciiStatus>,
     /// Was it created via the `File` constructor?
     pub is_jsdom_file: Cell<bool>,
+    /// Set while these are, or were, the bytes of a Request or Response body.
+    pub body_facts: Cell<BodyFacts>,
     /// Zero for a by-value `Blob`. On a heap one, the JS wrapper, `BlobRefPtr`s and `ExternalShared`s each hold a ref.
     ///
     /// Public so `bun_runtime` can construct `Blob { ref_count: …, .. }`
     /// literals.
     pub ref_count: bun_ptr::RawRefCount,
-    pub global_this: Cell<*const JSGlobalObject>,
+    pub global_this: Cell<Option<GlobalRef>>,
     pub last_modified: Cell<f64>,
     /// Only used by `<input type="file">` / `File` (issue #10178).
     pub name: bun_ptr::JsCell<bun_core::String>,
 }
 
-// SAFETY: `global_this` is dereferenced only on its owning JS thread; blobs
-// that cross threads (object-URL registry entries, the standalone-graph
-// template) carry a null global and a `make_thread_shareable()`d `name`;
+// SAFETY: `global_this` is dereferenced only on its owning JS thread: pool jobs
+// carry it unread, and what VMs share (object-URL registry entries, the standalone-graph
+// template) has `None` and a `make_thread_shareable()`d `name`;
 // `store` (`RefPtr<Store>`) / `content_type` are atomically refcounted and
 // `Store::is_all_ascii` is atomic.
 unsafe impl Send for Blob {}
@@ -196,8 +223,9 @@ impl Default for Blob {
             content_type_was_set: Cell::new(false),
             charset: Cell::new(AsciiStatus::Unknown),
             is_jsdom_file: Cell::new(false),
+            body_facts: Cell::new(BodyFacts::empty()),
             ref_count: bun_ptr::RawRefCount::init(0),
-            global_this: Cell::new(core::ptr::null()),
+            global_this: Cell::new(None),
             last_modified: Cell::new(0.0),
             name: bun_ptr::JsCell::new(bun_core::String::DEAD),
         }
@@ -208,55 +236,55 @@ const _: () = {
     // The class is generated into `bun_runtime`, which has its members (`BlobExt`).
     unsafe extern "C" {
         safe fn Bun__Bindgen__Blob__fromJS(value: JSValue) -> *mut c_void;
-        safe fn Bun__Bindgen__Blob__fromJSDirect(value: JSValue) -> *mut c_void;
-        fn Bun__Bindgen__Blob__create(global: *mut JSGlobalObject, wrapped: *mut c_void)
-        -> JSValue;
+        fn Bun__Bindgen__Blob__fromJSDirect(value: JSValue) -> *mut c_void;
+        #[allow(improper_ctypes)]
+        safe fn Bun__Bindgen__Blob__create(
+            global: &JSGlobalObject,
+            wrapped: RefPtr<Blob>,
+        ) -> JSValue;
     }
 
     // `JSValue::as(Blob)` special-case: a `BuildArtifact`
     // wraps a `Blob`, so downcasting to `Blob` must also match it. The struct
     // lives in `bun_runtime`, so resolve the fallback at link time.
-    //
-    // safe: by-value `JSValue` (tagged i64); the Rust-ABI body in `bun_runtime`
-    // only type-checks the encoded value and returns the stored payload pointer
-    // (or `None`) — no precondition beyond the link succeeding.
-    unsafe extern "Rust" {
-        safe fn __bun_blob_from_build_artifact(value: JSValue) -> Option<*mut Blob>;
+    bun_core::declare_linked! {
+        fn __bun_blob_from_build_artifact(value: JSValue) -> *mut Blob;
     }
 
     impl JsClass for Blob {
-        fn from_js(value: JSValue) -> Option<*mut Self> {
-            let blob = match Bun__Bindgen__Blob__fromJS(value) {
-                blob if blob.is_null() => __bun_blob_from_build_artifact(value),
-                blob => Some(blob.cast()),
+        fn from_js(value: &JSValue) -> Option<WrapperGuard<'_, Self>> {
+            let blob = match Bun__Bindgen__Blob__fromJS(*value) {
+                blob if blob.is_null() => __bun_blob_from_build_artifact(*value),
+                blob => blob.cast(),
             };
             // C++ `mayHoldBlob` (blob.h) answers for a cell of any other type without this call.
-            debug_assert!(blob.is_none() || value.js_type() == crate::JSType::DOMWrapper);
-            blob
+            debug_assert!(blob.is_null() || value.js_type() == crate::JSType::DOMWrapper);
+            // SAFETY: a `JSBlob` holds a ref on what it wraps, and so does a `JSBuildArtifact`, of which the `Blob` is a field.
+            unsafe { WrapperGuard::new(value, blob) }
         }
-        fn from_js_direct(value: JSValue) -> Option<*mut Self> {
-            let blob = Bun__Bindgen__Blob__fromJSDirect(value);
-            (!blob.is_null()).then(|| blob.cast())
+        fn from_js_direct(value: &JSValue) -> Option<WrapperGuard<'_, Self>> {
+            if !value.is_cell() {
+                return None;
+            }
+            // SAFETY: `value` is a cell, and a `JSBlob` holds a ref on what it wraps.
+            unsafe { WrapperGuard::new(value, Bun__Bindgen__Blob__fromJSDirect(*value).cast()) }
         }
         fn to_js(self, global: &JSGlobalObject) -> JSValue {
             // Heap-promote and hand
             // ownership to the codegen wrapper. The S3File fast-path (different
             // JS wrapper) is layered on by `bun_runtime`'s `BlobExt::into_js` for
             // S3-backed blobs; lower-tier callers never construct S3 blobs.
-            let ptr = Blob::new(self);
-            // SAFETY: the new object takes the one ref `Blob::new` made.
-            unsafe { Bun__Bindgen__Blob__create(global.as_mut_ptr(), ptr.cast()) }
+            Bun__Bindgen__Blob__create(global, Blob::new(self))
         }
     }
 };
 
 impl Blob {
-    /// Heap-promote and mark as
-    /// heap-allocated so `deinit` knows to free the heap box.
+    /// Heap-promote.
     #[inline]
-    pub fn new(mut blob: Blob) -> *mut Blob {
+    pub fn new(mut blob: Blob) -> RefPtr<Blob> {
         blob.ref_count = bun_ptr::RawRefCount::init(1);
-        bun_core::heap::into_raw(Box::new(blob))
+        RefPtr::new(blob)
     }
 
     #[inline]
@@ -287,13 +315,12 @@ impl Blob {
     /// blobs (e.g. structured-clone payloads before the receiving thread
     /// patches it in); every JS-reachable `Blob` has it set at construction.
     #[inline]
-    pub fn global_this(&self) -> Option<&JSGlobalObject> {
-        // When non-null, `global_this` was stored from a live `&JSGlobalObject`
-        // whose VM outlives this `Blob` (the JS heap that owns the `Blob` is
-        // itself owned by that global). `JSGlobalObject` is an `opaque_ffi!`
-        // ZST handle; `opaque_ref` is the centralised non-null-ZST deref proof.
-        let p = self.global_this.get();
-        (!p.is_null()).then(|| JSGlobalObject::opaque_ref(p))
+    pub fn global_this(&self) -> Option<GlobalRef> {
+        self.global_this.get()
+    }
+
+    pub fn set_global_this(&self, global_this: &JSGlobalObject) {
+        self.global_this.set(Some(global_this.into()));
     }
 
     pub fn init_with_store(store: RefPtr<Store>, global_this: &JSGlobalObject) -> Blob {
@@ -307,7 +334,7 @@ impl Blob {
         blob.size.set(size);
         blob.store.set(Some(store));
         blob.content_type.set(content_type);
-        blob.global_this.set(global_this);
+        blob.set_global_this(global_this);
         blob
     }
 
@@ -322,14 +349,14 @@ impl Blob {
         let blob = Blob::default();
         blob.size.set(size);
         blob.store.set(store);
-        blob.global_this.set(global_this);
+        blob.set_global_this(global_this);
         blob
     }
 
     #[inline]
     pub fn init_empty(global_this: &JSGlobalObject) -> Blob {
         let blob = Blob::default();
-        blob.global_this.set(global_this);
+        blob.set_global_this(global_this);
         blob
     }
 
@@ -364,21 +391,6 @@ impl Blob {
     /// New view onto the same store, +1 ref.
     #[inline]
     pub fn dupe(&self) -> Blob {
-        self.dupe_with_content_type(false)
-    }
-
-    /// Alias for [`Self::dupe`].
-    #[inline]
-    pub fn borrowed_view(&self) -> Blob {
-        self.dupe()
-    }
-
-    /// Ignores
-    /// `include_content_type` and **always** deep-copies a heap-allocated
-    /// `content_type` so freeing one side does not dangle the other (the old
-    /// borrow path was removed because it dropped user-supplied parameters
-    /// like multipart boundaries on a static-mime miss).
-    pub fn dupe_with_content_type(&self, _include_content_type: bool) -> Blob {
         Blob {
             reported_estimated_size: Cell::new(self.reported_estimated_size.get()),
             size: Cell::new(self.size.get()),
@@ -388,6 +400,7 @@ impl Blob {
             content_type_was_set: Cell::new(self.content_type_was_set.get()),
             charset: Cell::new(self.charset.get()),
             is_jsdom_file: Cell::new(self.is_jsdom_file.get()),
+            body_facts: Cell::new(self.body_facts.get()),
             ref_count: bun_ptr::RawRefCount::init(0), // setNotHeapAllocated
             global_this: Cell::new(self.global_this.get()),
             last_modified: Cell::new(self.last_modified.get()),
@@ -403,15 +416,15 @@ impl Blob {
     // pulling the whole `BlobExt` trait into scope.
     // ────────────────────────────────────────────────────────────────────
 
-    /// `Blob.hasContentTypeFromUser()` — `true` when the user set a type
-    /// explicitly *or* the store is file/S3-backed (whose mime is sniffed).
+    /// Returns true if the type isn't empty and the user set it or the store is file/S3-backed (whose mime is sniffed).
     #[inline]
     pub fn has_content_type_from_user(&self) -> bool {
-        self.content_type_was_set.get()
-            || self
-                .store()
-                .map(|s| matches!(s.data, store::Data::File(_) | store::Data::S3(_)))
-                .unwrap_or(false)
+        !self.content_type_slice().is_empty()
+            && (self.content_type_was_set.get()
+                || self
+                    .store()
+                    .map(|s| matches!(s.data, store::Data::File(_) | store::Data::S3(_)))
+                    .unwrap_or(false))
     }
 
     /// `Blob.contentTypeOrMimeType()` — explicit `content_type` if set, else
@@ -470,21 +483,6 @@ impl Blob {
             store::Data::S3(s3) => Some(s3.path()),
         }
     }
-
-    /// Tear down owned resources; if
-    /// heap-allocated, also frees the heap box.
-    pub fn deinit(&mut self) {
-        self.detach();
-        self.name.set(bun_core::String::DEAD);
-
-        self.content_type.set(BlobContentType::default());
-
-        if self.is_heap_allocated() {
-            // SAFETY: `self` is the `*mut Blob` originally produced by
-            // `Blob::new` (`heap::alloc`).
-            unsafe { drop(bun_core::heap::take(std::ptr::from_mut::<Blob>(self))) };
-        }
-    }
 }
 
 // SAFETY: `Blob__ref`/`Blob__deref` operate on the intrusive `ref_count` and
@@ -525,9 +523,7 @@ impl bun_ptr::AnyRefCounted for Blob {
 ///
 /// # Safety
 /// `this` must point to a live `Blob` produced by [`Blob::new`], and the call
-/// must happen on the thread that owns it (the count is not atomic). A
-/// by-value `Blob` has a count of zero; bumping it would make a later
-/// [`Blob::deinit`] free an address that was never heap-allocated.
+/// must happen on the thread that owns it (the count is not atomic).
 #[unsafe(no_mangle)]
 unsafe extern "C" fn Blob__ref(this: *mut Blob) {
     // SAFETY: caller contract above.
@@ -551,18 +547,14 @@ unsafe extern "C" fn Blob__ref(this: *mut Blob) {
 /// last count frees the `Blob`, so `this` is dangling once this returns.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn Blob__deref(this: *mut Blob) {
-    // SAFETY: caller contract above. `deinit` frees the allocation, so `this`
-    // is not touched after it.
+    // SAFETY: caller contract above.
     unsafe {
         debug_assert!(
             (*this).is_heap_allocated(),
             "cannot deref: this Blob is not heap-allocated"
         );
         if (*this).ref_count.decrement() == bun_ptr::raw_ref_count::DecrementResult::ShouldDestroy {
-            // `deinit` has its own `is_heap_allocated()` guard around the
-            // `drop(heap::take)`, so re-arm so it returns true.
-            (*this).ref_count.increment();
-            (*this).deinit();
+            drop(bun_core::heap::take(this));
         }
     }
 }
@@ -580,7 +572,7 @@ pub mod store {
     pub struct Store {
         pub data: Data,
         pub mime_type: MimeType,
-        pub ref_count: bun_ptr::ThreadSafeRefCount<Store>,
+        ref_count: bun_ptr::ThreadSafeRefCount<Store>,
         pub is_all_ascii: IsAllAscii,
     }
 
@@ -652,171 +644,97 @@ pub mod store {
     // Bytes
     // ────────────────────────────────────────────────────────────────────
 
-    /// Kept as `(ptr,len,cap,allocator)`
-    /// rather than `Vec<u8>` so the memfd-backed path
-    /// (`LinuxMemFdAllocator::create` → `mmap`'d region freed via `munmap`)
-    /// can carry its allocator vtable with the buffer.
     pub struct Bytes {
-        pub ptr: Option<NonNull<u8>>,
-        pub len: SizeType,
-        pub cap: SizeType,
-        pub allocator: bun_alloc::StdAllocator,
+        storage: Storage,
+        /// What `Storage::Mapped` maps, if it can be mapped again for a copy-on-write clone.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        memfd: Option<bun_sys::File>,
         /// Used by standalone module graph and the `File` constructor.
-        /// Heap-owned (or empty); freed by `Bytes`'s `Drop`.
         pub stored_name: Box<[u8]>,
     }
 
-    // SAFETY: `Bytes` is morally `Vec<u8>`-with-custom-free. The raw
-    // `NonNull<u8>` is uniquely owned (`ptr` is the sole alias) and
-    // `StdAllocator` is `Send + Sync`.
-    unsafe impl Send for Bytes {}
-    // SAFETY: `&Bytes` only reads the uniquely-owned slice via `slice()`; no
-    // interior mutability, so sharing references across threads is sound.
-    unsafe impl Sync for Bytes {}
-
-    impl Default for Bytes {
-        fn default() -> Self {
-            Self {
-                ptr: None,
-                len: 0,
-                cap: 0,
-                allocator: bun_alloc::basic::C_ALLOCATOR,
-                stored_name: Box::default(),
-            }
-        }
+    enum Storage {
+        Heap(Vec<u8>),
+        Static(&'static [u8]),
+        #[cfg(unix)]
+        Mapped(bun_sys::Mmap),
     }
 
     impl Bytes {
-        /// Takes ownership of `bytes` (allocated by the global mimalloc allocator).
+        fn new(storage: Storage) -> Bytes {
+            Bytes {
+                storage,
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                memfd: None,
+                stored_name: Box::default(),
+            }
+        }
+
         pub fn init(bytes: Vec<u8>) -> Bytes {
-            let mut v = core::mem::ManuallyDrop::new(bytes);
-            let len = v.len();
-            let cap = v.capacity();
-            Bytes {
-                ptr: NonNull::new(v.as_mut_ptr()),
-                // We keep
-                // the real `cap` so `to_internal_blob` can soundly
-                // `Vec::from_raw_parts`.
-                len: len as SizeType,
-                cap: cap as SizeType,
-                allocator: bun_alloc::basic::C_ALLOCATOR,
-                stored_name: Box::default(),
-            }
+            Self::new(Storage::Heap(bytes))
         }
 
-        /// Takes ownership of a `Box<[u8]>` (global allocator, `cap == len`).
-        /// Paired with [`Bytes::into_boxed_slice`] for round-tripping the
-        /// `is_temporary` handoff in `read_file`.
-        pub fn init_owned(bytes: Box<[u8]>) -> Bytes {
-            let len = bytes.len();
-            let ptr = bun_core::heap::into_raw(bytes).cast::<u8>();
-            Bytes {
-                ptr: NonNull::new(ptr),
-                len: len as SizeType,
-                cap: len as SizeType,
-                allocator: bun_alloc::basic::C_ALLOCATOR,
-                stored_name: Box::default(),
-            }
+        pub fn init_static(bytes: &'static [u8]) -> Bytes {
+            Self::new(Storage::Static(bytes))
         }
 
-        /// Reclaim the buffer as a `Box<[u8]>`, shrinking if `cap > len`.
-        ///
-        /// Only valid for global-allocator-backed storage (the `init`/
-        /// `init_owned` paths) — asserts on a custom allocator (mmap/memfd).
-        pub fn into_boxed_slice(self) -> Box<[u8]> {
-            let mut this = core::mem::ManuallyDrop::new(self);
-            // `ManuallyDrop` suppresses the `Drop` impl, so free `stored_name`
-            // here explicitly (the buffer itself is reclaimed below).
-            drop(core::mem::take(&mut this.stored_name));
-            let Some(ptr) = this.ptr else {
-                return Box::new([]);
-            };
-            debug_assert!(
-                core::ptr::eq(this.allocator.vtable, bun_alloc::basic::C_ALLOCATOR.vtable),
-                "Bytes::into_boxed_slice on non-global allocator",
-            );
-            // SAFETY: `ptr[..cap]` is the live global-allocator allocation
-            // recorded by `init`/`init_owned`; `len <= cap`. `Vec::from_raw_parts`
-            // reconstitutes ownership, `into_boxed_slice` reallocates iff
-            // `cap > len` so the result has the canonical `Box<[u8]>` layout.
-            unsafe { Vec::from_raw_parts(ptr.as_ptr(), this.len as usize, this.cap as usize) }
-                .into_boxed_slice()
-        }
-
-        /// Construct from a raw `(ptr, len, cap)` triple owned by `allocator`.
-        ///
         /// # Safety
-        /// `ptr[..cap]` must be a live allocation owned by `allocator`'s vtable
-        /// and `len <= cap`. Ownership transfers to the returned `Bytes`.
-        pub unsafe fn from_raw_parts(
-            ptr: *mut u8,
-            len: SizeType,
-            cap: SizeType,
-            allocator: bun_alloc::StdAllocator,
-        ) -> Bytes {
+        /// As [`bun_sys::Mmap::as_mut_slice`], until `mapping` is dropped.
+        #[cfg(unix)]
+        pub unsafe fn from_mapping(mapping: bun_sys::Mmap) -> Bytes {
+            Self::new(Storage::Mapped(mapping))
+        }
+
+        /// # Safety
+        /// As [`Self::from_mapping`], and `mapping` maps `memfd` from its start.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        pub unsafe fn from_memfd_mapping(mapping: bun_sys::Mmap, memfd: bun_sys::File) -> Bytes {
             Bytes {
-                ptr: NonNull::new(ptr),
-                len,
-                cap,
-                allocator,
-                stored_name: Box::default(),
+                memfd: Some(memfd),
+                ..Self::new(Storage::Mapped(mapping))
             }
         }
 
-        #[inline]
-        pub fn allocator(&self) -> bun_alloc::StdAllocator {
-            self.allocator
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        pub fn memfd(&self) -> Option<bun_sys::Fd> {
+            self.memfd.as_ref().map(|file| file.handle)
         }
 
         #[inline]
         pub fn len(&self) -> SizeType {
-            self.len
+            self.slice().len() as SizeType
         }
 
         pub fn slice(&self) -> &[u8] {
-            match self.ptr {
-                // SAFETY: `ptr[..len]` is a live initialized region
-                // (init/from_raw_parts contract).
-                Some(p) => unsafe { core::slice::from_raw_parts(p.as_ptr(), self.len as usize) },
-                None => &[],
+            match &self.storage {
+                Storage::Heap(bytes) => bytes,
+                Storage::Static(bytes) => bytes,
+                // SAFETY: the contract of `from_mapping`.
+                #[cfg(unix)]
+                Storage::Mapped(mapping) => unsafe { mapping.as_slice() },
             }
         }
 
-        pub fn allocated_slice(&self) -> &[u8] {
-            match self.ptr {
-                // SAFETY: `ptr[..cap]` is the full allocation; bytes in
-                // `[len..cap]` may be uninitialized.
-                Some(p) => unsafe { core::slice::from_raw_parts(p.as_ptr(), self.cap as usize) },
-                None => &[],
+        /// The bytes of [`Self::init_static`] must not be written to.
+        pub fn slice_raw(&mut self) -> *mut [u8] {
+            match &mut self.storage {
+                Storage::Heap(bytes) => {
+                    core::ptr::slice_from_raw_parts_mut(bytes.as_mut_ptr(), bytes.len())
+                }
+                Storage::Static(bytes) => core::ptr::from_ref(*bytes).cast_mut(),
+                #[cfg(unix)]
+                Storage::Mapped(mapping) => {
+                    core::ptr::slice_from_raw_parts_mut(mapping.as_ptr(), mapping.size())
+                }
             }
         }
 
-        pub fn as_array_list(&mut self) -> &mut [u8] {
-            self.as_array_list_leak()
-        }
-
-        pub fn as_array_list_leak(&mut self) -> &mut [u8] {
-            match self.ptr {
-                // SAFETY: `ptr[..len]` is live and uniquely owned by `*self`.
-                Some(p) => unsafe {
-                    core::slice::from_raw_parts_mut(p.as_ptr(), self.len as usize)
-                },
-                None => &mut [],
+        /// Moves the bytes out if they are on the heap, and copies them otherwise.
+        pub fn take_vec(&mut self) -> Vec<u8> {
+            match &mut self.storage {
+                Storage::Heap(bytes) => core::mem::take(bytes),
+                _ => self.slice().to_vec(),
             }
-        }
-    }
-
-    impl Drop for Bytes {
-        fn drop(&mut self) {
-            // `stored_name` is a `Box<[u8]>`, so its field `Drop` frees it;
-            // only the custom-allocator buffer needs an explicit free here.
-            // Route through the existing accessor instead of re-deriving the
-            // slice from raw parts here: `allocated_slice` already encapsulates
-            // the `(ptr, cap)` → `&[u8]` invariant (and the `None` ⇒ `&[]`
-            // case), and `StdAllocator::free` is `raw_free` with byte alignment
-            // plus an empty-slice early-out — identical to the previous
-            // open-coded `raw_free(.., Alignment::of::<u8>(), 0)`.
-            self.allocator.free(self.allocated_slice());
         }
     }
 
@@ -827,6 +745,7 @@ pub mod store {
     /// A blob store referencing a file on disk.
     #[derive(Clone)]
     pub struct File {
+        /// Never written again. Pool jobs read it, `mode` and `seekable`, and write `last_modified`, without a lock.
         pub pathlike: PathOrFileDescriptor<'static>,
         pub mime_type: MimeType,
         pub is_atty: Option<bool>,
@@ -938,15 +857,23 @@ pub mod store {
     // ────────────────────────────────────────────────────────────────────
 
     impl Store {
+        #[inline]
+        pub fn new(data: Data, mime_type: MimeType) -> Store {
+            Store {
+                data,
+                mime_type,
+                ref_count: bun_ptr::ThreadSafeRefCount::init(),
+                is_all_ascii: IsAllAscii::default(),
+            }
+        }
+
         /// Takes ownership of
         /// `bytes`. Returns a +1-ref heap `Store`.
         pub fn init(bytes: Vec<u8>) -> RefPtr<Store> {
-            RefPtr::new(Store {
-                data: Data::Bytes(Bytes::init(bytes)),
-                mime_type: bun_http_types::MimeType::NONE,
-                ref_count: bun_ptr::ThreadSafeRefCount::init(),
-                is_all_ascii: IsAllAscii::default(),
-            })
+            RefPtr::new(Store::new(
+                Data::Bytes(Bytes::init(bytes)),
+                bun_http_types::MimeType::NONE,
+            ))
         }
 
         pub fn get_path(&self) -> Option<&[u8]> {
@@ -998,34 +925,6 @@ pub mod store {
         #[inline]
         pub fn has_one_ref(&self) -> bool {
             self.ref_count.has_one_ref()
-        }
-
-        /// Consumes one reference; on last
-        /// ref, drops & frees the heap `Store`.
-        ///
-        /// # Safety
-        /// `this` must point to a live `Store` originally allocated via
-        /// `Store::new` / `Box::new`, and the caller must own one outstanding
-        /// reference being released.
-        #[inline]
-        pub unsafe fn deref(this: NonNull<Store>) {
-            // SAFETY: caller contract.
-            unsafe { bun_ptr::ThreadSafeRefCount::<Self>::deref(this.as_ptr()) };
-        }
-
-        /// `JSCArrayBuffer` deallocator hook. Only ever passed as a
-        /// callback fn pointer, so no `#[unsafe(no_mangle)]` here.
-        pub extern "C" fn external(
-            ptr: *mut core::ffi::c_void,
-            _: *mut core::ffi::c_void,
-            _: usize,
-        ) {
-            let Some(this) = NonNull::new(ptr.cast::<Store>()) else {
-                return;
-            };
-            // SAFETY: caller passes a `*Store` (originally leaked via
-            // `heap::alloc`) as the opaque pointer.
-            unsafe { Store::deref(this) };
         }
 
         /// Mutable access to `data` through a shared handle. The caller must

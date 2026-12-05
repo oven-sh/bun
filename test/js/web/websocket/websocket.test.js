@@ -499,7 +499,7 @@ describe.concurrent("WebSocket", () => {
 
   // We want to test that the `onConnectError` callback gets called.
   it("should report failing websocket connection in onerror and onclose for connection refused", async () => {
-    const url = `ws://localhost:65412`;
+    const url = `ws://localhost:1`;
     const { promise, resolve, reject } = Promise.withResolvers();
     const { promise: promise2, resolve: resolve2, reject: reject2 } = Promise.withResolvers();
 
@@ -544,11 +544,7 @@ describe.concurrent("WebSocket", () => {
     const expected = payload.byteLength * iterations;
 
     let total_received = 0;
-    const timeout = setTimeout(() => {
-      ws.close();
-    }, 4000);
     ws.addEventListener("close", e => {
-      clearTimeout(timeout);
       resolve(total_received);
     });
 
@@ -718,14 +714,21 @@ describe.concurrent("websocket in subprocess", () => {
   });
 
   it("should exit after killed", async () => {
+    const opened = Promise.withResolvers();
+    using server = Bun.serve({
+      port: 0,
+      fetch: (req, server) => (server.upgrade(req) ? undefined : new Response("http response")),
+      websocket: { open: opened.resolve, message() {} },
+    });
     await using subprocess = Bun.spawn({
-      cmd: [bunExe(), import.meta.dir + "/websocket-subprocess.ts", TEST_WEBSOCKET_HOST],
+      cmd: [bunExe(), import.meta.dir + "/websocket-subprocess.ts", `http://${server.hostname}:${server.port}`],
       stderr: "inherit",
       stdin: "inherit",
       stdout: "inherit",
       env: bunEnv,
     });
 
+    await Promise.race([opened.promise, subprocess.exited]);
     subprocess.kill();
 
     expect(await subprocess.exited).toBe(143); // 128 + 15 (SIGTERM)

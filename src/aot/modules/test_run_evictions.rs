@@ -537,6 +537,7 @@ pub(super) fn find_reloadable_files(
     input: &BindInput<'_, '_>,
     scans: &Scans,
     absent: &[ModuleRef],
+    test_files_that_ask_loader: &[FileId],
 ) -> Vec<bool> {
     let files = input.files;
     let mut is_reloadable = vec![false; files.modules.len()];
@@ -554,7 +555,7 @@ pub(super) fn find_reloadable_files(
         }
         return is_reloadable;
     };
-    if named.is_empty() && absent.is_empty() {
+    if named.is_empty() && absent.is_empty() && test_files_that_ask_loader.is_empty() {
         return is_reloadable;
     }
     let mut importers: Vec<(FileId, FileId)> = Vec::new();
@@ -589,6 +590,12 @@ pub(super) fn find_reloadable_files(
     }
     importers.shared_sort_unstable();
     importers.dedup();
+    let is_imported = |file: FileId| {
+        let first = importers.partition_point(|import| import.0 < file);
+        importers.get(first).is_some_and(|import| import.0 == file)
+    };
+    let test_files_alone = test_files_that_ask_loader.iter().copied();
+    to_follow.extend(test_files_alone.filter(|&file| !is_imported(file)));
     while let Some(file) = to_follow.pop() {
         if replace(&mut is_reloadable[file.idx()], true) {
             continue;
@@ -603,17 +610,57 @@ pub(super) fn find_reloadable_files(
     is_reloadable
 }
 
+pub(super) fn is_any_module_mocked(input: &BindInput<'_, '_>) -> bool {
+    let mocks_modules = |file: FileId| {
+        let mut sites = input.files.analysis(file).import_sites.iter();
+        sites.any(|site| matches!(site.kind, ImportSiteKind::MockModule(_)))
+    };
+    let mut files = input.files.compiled_files().iter();
+    files.any(|&file| mocks_modules(file))
+}
+
+#[optimize(size)]
+pub(super) fn find_test_files_that_ask_loader(
+    input: &BindInput<'_, '_>,
+    scans: &Scans,
+    run_again: &mut Vec<ModuleRef>,
+) -> Vec<FileId> {
+    let mut asking = Vec::new();
+    for &file in &input.run.test_files {
+        let Some(scan) = scans.find(file) else {
+            continue;
+        };
+        let mut sites = input.files.analysis(file).import_sites.iter();
+        if sites.any(|site| matches!(site.kind, ImportSiteKind::MockModule(_))) {
+            continue;
+        }
+        match scan.interop.kind {
+            ModuleKind::CommonJs => run_again.push(ModuleRef::File(file)),
+            ModuleKind::SourceText if !scan.left_to_loader.is_empty() => asking.push(file),
+            _ => {}
+        }
+    }
+    asking.shared_sort_unstable();
+    asking
+}
+
 /// The CommonJS files that `bun test` may evict with a mocked module: the files that a mock names, and those that import
-/// or require one of them, directly or through other files. The requirer of a mocked built-in module stays loaded.
+/// or require one of them or an absent module that a mock names, directly or through other files. The requirer of a mocked
+/// built-in module stays loaded.
 pub(super) fn find_reloadable_commonjs_files(
     input: &BindInput<'_, '_>,
     scans: &Scans,
+    absent: &[ModuleRef],
     is_reloadable: &[bool],
 ) -> Vec<FileId> {
     let files = input.files;
     let mut is_started = vec![false; files.modules.len()];
     for entry_point in input.sources.entry_points() {
         is_started[entry_point.file.idx()] = entry_point.kind != EntryPointKind::LoadedByTestRunner;
+    }
+    let found_by_load = files.entry_points().iter();
+    for file in found_by_load.skip(input.written_entry_point_count) {
+        is_started[file.idx()] = false;
     }
     for file in input.run.preloads.iter().chain(&input.run.test_files) {
         is_started[file.idx()] = true;
@@ -655,7 +702,9 @@ pub(super) fn find_reloadable_commonjs_files(
             match target {
                 _ if !binds_importer_to_module(site.kind) => {}
                 ModuleRef::File(target) => importers.push((target, file)),
-                _ if is_es_module && named.contains(&target) => to_follow.push(file),
+                _ if absent.contains(&target) || (is_es_module && named.contains(&target)) => {
+                    to_follow.push(file);
+                }
                 _ => {}
             }
         }

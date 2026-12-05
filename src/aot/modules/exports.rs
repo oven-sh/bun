@@ -580,6 +580,7 @@ struct ResolutionGraph<'a> {
     nodes: &'a NameNodes,
     /// Names that fail in a file that may be mocked: only a mock has them.
     resolved_by_mocks: &'a FxHashSet<u32>,
+    mocked: &'a MockedModules,
     starts: Vec<Summary>,
     edges: Vec<Vec<u32>>,
     statements_ahead_of_stars: Vec<(NodeKey, Resolution)>,
@@ -639,9 +640,9 @@ impl ResolutionGraph<'_> {
             ) if has_stars
                 && export_name != known::default
                 && name != known::default
-                && self.commonjs.may_end_without(target, name) =>
+                && self.may_end_without(target, name) =>
             {
-                let named = captured_resolution(self.modules, target, name);
+                let named = self.resolution_named_ahead_of_stars(target, name);
                 let key = (importer, export_name);
                 self.statements_ahead_of_stars.push((key, named));
                 Resolution::LiveName {
@@ -677,6 +678,37 @@ impl ResolutionGraph<'_> {
         self.starts[node as usize].binding = binding;
     }
 
+    /// The stars that `name` of `target` comes by, where only stars may bring it and no mock does.
+    fn dynamic_targets_behind(&self, target: ModuleRef, name: Atom) -> Option<DynamicStarTargets> {
+        let table = &self.nodes.tables[find_table(self.files, target)?];
+        let ModuleRef::File(file) = target else {
+            return None;
+        };
+        let has_name = self.nodes.index.contains_key(&(file, name));
+        (!has_name && !table.may_be_mocked && !table.stars_lead_to_mocked_file)
+            .then_some(table.dynamic_targets)
+    }
+
+    fn may_end_without(&self, target: ModuleRef, name: Atom) -> bool {
+        self.commonjs.may_end_without(target, name)
+            || match self.dynamic_targets_behind(target, name) {
+                Some(DynamicStarTargets::One(module)) => {
+                    self.commonjs.may_end_without(module, name)
+                }
+                Some(DynamicStarTargets::Many) => true,
+                Some(DynamicStarTargets::Empty) | None => false,
+            }
+    }
+
+    fn resolution_named_ahead_of_stars(&self, target: ModuleRef, name: Atom) -> Resolution {
+        match (target, self.dynamic_targets_behind(target, name)) {
+            (ModuleRef::File(file), Some(targets)) => {
+                targets.for_name_exported_again(self.modules, file, name)
+            }
+            _ => captured_resolution(self.modules, target, name),
+        }
+    }
+
     fn is_resolved_by_mocks(&self, target: ModuleRef, name: Atom) -> bool {
         let ModuleRef::File(file) = target else {
             return false;
@@ -689,7 +721,10 @@ impl ResolutionGraph<'_> {
         let (nodes, modules) = (self.nodes, self.modules);
         let mut end = Summary::EMPTY;
         match (find_table(self.files, target), kind) {
-            (None, NodeKind::Indirect) => end.binding = captured_resolution(modules, target, name),
+            (None, NodeKind::Indirect) => {
+                end.binding = captured_resolution(modules, target, name);
+                end.ends_in_file_that_may_be_mocked = self.mocked.contains(target);
+            }
             (None, NodeKind::Star) => {
                 end.provider = captured_resolution(modules, target, name);
                 end.has_unmocked_provider = true;
@@ -996,7 +1031,7 @@ pub(super) fn resolve_exports(
     mocked: &MockedModules,
 ) -> ExportTables {
     let begun = begin_exports(input, scans, modules, entries, mocked);
-    finish_begun_exports(input.files, scans, modules, begun, commonjs)
+    finish_begun_exports(input.files, scans, modules, begun, commonjs, mocked)
 }
 
 #[cfg(test)]
@@ -1009,7 +1044,7 @@ pub(super) fn resolve_every_export(
     mocked: &MockedModules,
 ) -> ExportTables {
     let begun = begin_exports_for(scans, modules, entries, mocked, None);
-    finish_begun_exports(files, scans, modules, begun, commonjs)
+    finish_begun_exports(files, scans, modules, begun, commonjs, mocked)
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -1019,8 +1054,10 @@ fn finish_begun_exports(
     modules: &ModuleSet,
     begun: BegunExports,
     commonjs: &CommonJsTexts,
+    mocked: &MockedModules,
 ) -> ExportTables {
-    let (mut tables, imports) = resolve_begun_exports(files, scans, modules, begun, commonjs);
+    let (mut tables, imports) =
+        resolve_begun_exports(files, scans, modules, begun, commonjs, mocked);
     let found = tables.find_imports_from_commonjs_modules(modules, imports);
     tables.keep_imports_from_commonjs_modules(found);
     tables
@@ -1102,11 +1139,12 @@ pub(super) fn resolve_begun_exports(
     modules: &ModuleSet,
     begun: BegunExports,
     commonjs: &CommonJsTexts,
+    mocked: &MockedModules,
 ) -> (ExportTables, ImportsFromCommonJs) {
     #[cfg(debug_assertions)]
     let with_every_name = begun
         .with_every_name
-        .map(|begun| finish_begun_exports(files, scans, modules, *begun, commonjs));
+        .map(|begun| finish_begun_exports(files, scans, modules, *begun, commonjs, mocked));
     let BegunExports {
         entries,
         commonjs_imports,
@@ -1126,6 +1164,7 @@ pub(super) fn resolve_begun_exports(
             files: &table_files,
             nodes: &nodes,
             resolved_by_mocks,
+            mocked,
             starts: vec![Summary::EMPTY; nodes.keys.len()],
             edges: vec![Vec::new(); nodes.keys.len()],
             statements_ahead_of_stars: Vec::new(),
@@ -1580,6 +1619,18 @@ impl ExportTables {
         let key_of = |&((file, name), _): &(NodeKey, Resolution)| (file, name.0);
         let at = statements.binary_search_by_key(&(module, name.0), key_of);
         Some(statements[at.ok()?].1)
+    }
+
+    pub(super) fn find_statement_or_result(
+        &self,
+        module: FileId,
+        name: Atom,
+    ) -> Option<Resolution> {
+        let statement = self.find_statement_ahead_of_stars(module, name);
+        statement.or_else(|| {
+            let node = *self.index.get(&(module, name))?;
+            Some(self.results[node as usize].1.resolution)
+        })
     }
 
     fn keep_names_that_mocks_may_settle(&mut self, scans: &Scans) {

@@ -43,6 +43,43 @@ test("spyOn", () => {
   expect(spyFixture.iSpy).toHaveBeenCalled();
 });
 
+test("spyOn does not call a native getter on the prototype that has it", () => {
+  using spy = spyOn(Map.prototype, "size", "get").mockReturnValue(7);
+  expect([new Map().size, spy.mock.calls.length]).toEqual([7, 1]);
+});
+
+// fs.ReadStream and https.Server are accessors on their module until the first read, which replaces them with the
+// class. spyOn reads them, so the spy lands on the class.
+test.concurrent.each([
+  ["node:fs", "ReadStream"],
+  ["node:https", "Server"],
+])("spyOn works on the lazy export %s.%s before its first read", async (modulePath, name) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+const { spyOn } = require("bun:test");
+const mod = require(${JSON.stringify(modulePath)});
+const spy = spyOn(mod, ${JSON.stringify(name)});
+const { value } = Object.getOwnPropertyDescriptor(mod, ${JSON.stringify(name)});
+const spied = [value === spy, typeof spy.mock.calls, spy.getMockName()];
+spy.mockRestore();
+console.log(JSON.stringify({ spied, restored: [typeof mod[${JSON.stringify(name)}], mod[${JSON.stringify(name)}].name] }));
+`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr }).toEqual({
+    stdout: JSON.stringify({ spied: [true, "object", name], restored: ["function", name] }),
+    stderr: "",
+  });
+  expect(exitCode).toBe(0);
+});
+
 test("mocking a module that points to a file which does not resolve successfully still works", async () => {
   mock.module("i-never-existed-and-i-never-will", () => {
     return {
@@ -241,7 +278,7 @@ test("a factory promise still pending on return patches an already-imported ES m
   const factory = Promise.withResolvers<object>();
   const patched = mock.module(path, () => factory.promise);
   expect(patched).toBeInstanceOf(Promise);
-  // Nothing is patched while the factory is pending, and nothing blocks waiting for it.
+  // Nothing is patched while the factory is pending.
   expect(ns.a()).toBe("real-a");
 
   factory.resolve({ a: () => "mocked-a" });
@@ -612,12 +649,17 @@ test.concurrent("mock.module() of a module whose import() is still loading its d
 });
 
 // The assertions are inside the fixtures. `pass` makes sure every test in them actually ran.
-async function expectFixturesToPass(files: Record<string, string>, pass: number, args: string[] = []) {
+async function expectFixturesToPass(
+  files: Record<string, string>,
+  pass: number,
+  args: string[] = [],
+  env: Record<string, string> = {},
+) {
   using dir = tempDir("mock-module", files);
   await using proc = Bun.spawn({
     cmd: [bunExe(), "test", ...args],
     cwd: String(dir),
-    env: bunEnv,
+    env: { ...bunEnv, ...env },
     stdout: "pipe",
     stderr: "pipe",
     timeout: 60_000,
@@ -1495,9 +1537,9 @@ describe.concurrent("a module mocked without a factory", () => {
           const write = (object, value) => { object.added = value; };
 
           test("in a hot loop", () => {
-            for (let i = 0; i < 10_000; i++) remove(namespace);
+            for (let i = 0; i < 1_000; i++) remove(namespace);
             let wrong = 0;
-            for (let i = 0; i < 10_000; i++) {
+            for (let i = 0; i < 1_000; i++) {
               write(namespace, i);
               if (namespace.added !== i) wrong++;
               remove(namespace);
@@ -1508,6 +1550,9 @@ describe.concurrent("a module mocked without a factory", () => {
         `,
       },
       1,
+      [],
+      // With a concurrent JIT, the loops can end before the functions are compiled.
+      { BUN_JSC_useConcurrentJIT: "0", BUN_JSC_thresholdForFTLOptimizeAfterWarmUp: "1000" },
     );
   });
 

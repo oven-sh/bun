@@ -1,5 +1,5 @@
 use super::mention_use::MentionUse;
-use super::mentions::mentioned_id;
+use super::mentions::{STEPS_CLIMBED_WITHOUT_NOTES, keeps_what_is_laid_over_it, mentioned_id};
 use super::module_cache::{is_module_cache, name_of_module_cache};
 use super::resolver::{ExprState, ResolvedValue, Resolver};
 use super::{
@@ -15,6 +15,7 @@ use bun_sema::hir::{
     StmtKind, UnOp,
 };
 use bun_sema::import_sites::{OwnRequire, answers_with_require, find_own_require, is_made_require};
+use core::ops::Range;
 use smallvec::{SmallVec, smallvec};
 
 const HOLDER_ESCAPED: (ModuleObjectOwner, ModuleObjectUse) = (
@@ -25,6 +26,10 @@ const HOLDER_ESCAPED: (ModuleObjectOwner, ModuleObjectUse) = (
 fn leads_to_main_module(global: BuiltinId) -> bool {
     table::has_flag(global, BuiltinFlags::IS_GLOBAL_OBJECT)
         || table::canonical_id(global) == BuiltinId::Process
+}
+
+fn is_method_or_slot(member: BuiltinId) -> bool {
+    table::is_callable(member) || keeps_what_is_laid_over_it(member)
 }
 
 fn field_of(member: BuiltinId) -> Option<ModuleField> {
@@ -108,7 +113,7 @@ impl Resolver<'_, '_> {
         is_require.then(|| ResolvedValue::object(cache))
     }
 
-    fn is_nullish_constant(&self, e: ExprId) -> bool {
+    pub(super) fn is_nullish_constant(&self, e: ExprId) -> bool {
         let input = self.input;
         let e = input.hir.skip_type_assertions(e);
         let names_undefined =
@@ -129,7 +134,12 @@ impl Resolver<'_, '_> {
     pub(super) fn is_only_tested(&self, e: ExprId) -> bool {
         let (hir, bound) = (self.input.hir, self.input.bound);
         let mut node = e;
+        let mut steps = 0;
         loop {
+            steps += 1;
+            if steps % STEPS_CLIMBED_WITHOUT_NOTES == 0 {
+                node = self.find_end_of_row(node);
+            }
             let parent = match bound.parent_of_expr(node) {
                 Parent::Expr(parent) => parent,
                 Parent::Stmt(statement) => return is_test_or_dropped(hir, node, statement),
@@ -265,6 +275,23 @@ impl Resolver<'_, '_> {
         }
     }
 
+    fn names_this_within(&self, range: &Range<u32>) -> bool {
+        let hir = self.input.hir;
+        let places = self.places_of_this.get_or_init(|| {
+            let names_this = |it: &&hir::Expr| matches!(it.kind, ExprKind::This | ExprKind::Super);
+            let mut places: Vec<u32> = hir
+                .exprs
+                .iter()
+                .filter(names_this)
+                .map(|it| it.pos)
+                .collect();
+            places.sort_unstable();
+            places
+        });
+        let first = places.partition_point(|&place| place < range.start);
+        places.get(first).is_some_and(|&place| place < range.end)
+    }
+
     fn is_given_exports_by_descriptor(&self, e: ExprId) -> bool {
         let (hir, bound) = (self.input.hir, self.input.bound);
         let operand = self.outermost_assertion_of(e);
@@ -315,12 +342,7 @@ impl Resolver<'_, '_> {
             }
         });
         let written_at = hir[user].pos..hir[user].end;
-        names_exports
-            && is_written_out
-            && !(0..hir.exprs.len() as u32).map(ExprId).any(|it| {
-                matches!(hir[it].kind, ExprKind::This | ExprKind::Super)
-                    && written_at.contains(&hir[it].pos)
-            })
+        names_exports && is_written_out && !self.names_this_within(&written_at)
     }
 
     fn find_use_of_object(&self, e: ExprId, owner: ModuleObjectOwner) -> Option<ModuleObjectUse> {
@@ -430,6 +452,56 @@ impl Resolver<'_, '_> {
             }
             _ => false,
         }
+    }
+
+    fn stores_method_that_may_read_receiver(&self, member: ExprId, holder: BuiltinId) -> bool {
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        let stored_to = self.outermost_assertion_of(member);
+        let asks_every_function = matches!(holder, BuiltinId::Process | BuiltinId::ModuleRequire);
+        let Parent::Expr(store) = bound.parent_of_expr(stored_to) else {
+            return asks_every_function;
+        };
+        match hir[store].kind {
+            ExprKind::Assign { target, value, .. } if target == stored_to => {
+                match asks_every_function {
+                    true => self.may_read_this(value),
+                    false => self.is_function_reading_this(value),
+                }
+            }
+            _ => asks_every_function,
+        }
+    }
+
+    fn find_holder_that_member_hands_on(
+        &self,
+        member: ExprId,
+    ) -> Option<(ModuleObjectOwner, ModuleObjectUse)> {
+        let hir = self.input.hir;
+        let id = mentioned_id(self.state(member));
+        if id.is_some_and(|id| self.find_global_handed_out(member, id).is_some()) {
+            return Some(HOLDER_ESCAPED);
+        }
+        let (holder, key) = hir.member_key(member)?;
+        let holder = mentioned_id(self.state(hir.skip_type_assertions(holder)))?;
+        let holder = table::canonical_id(holder);
+        let handed = match holder {
+            BuiltinId::ModuleRequire => (ModuleObjectOwner::EntryPoint, ModuleObjectUse::Escaped),
+            holder if leads_to_main_module(holder) => HOLDER_ESCAPED,
+            _ => return None,
+        };
+        let is_handed_on = if self.input.bound.is_stored_to(hir, member) {
+            let may_be_method = match id {
+                Some(id) => is_method_or_slot(id),
+                None => holder == BuiltinId::Process && matches!(key, MemberKey::Computed(_)),
+            };
+            may_be_method && self.stores_method_that_may_read_receiver(member, holder)
+        } else {
+            id.is_some_and(|id| {
+                self.find_receiver_handed_to_operands(member, id).is_some()
+                    || self.find_receiver_held_as_answer(member, id).is_some()
+            })
+        };
+        is_handed_on.then_some(handed)
     }
 
     fn find_module_object_mention(
@@ -622,7 +694,7 @@ impl Resolver<'_, '_> {
             });
             return may_store_path;
         }
-        if matches!(hir[expr].kind, ExprKind::This) {
+        if matches!(hir[expr].kind, ExprKind::This | ExprKind::Super) {
             let is_evaluated = matches!(state, ExprState::Unresolved);
             let global = self.find_global_out_of_sight_through(expr);
             if is_evaluated && global.is_some_and(leads_to_main_module) {
@@ -643,7 +715,9 @@ impl Resolver<'_, '_> {
             return may_store_path;
         }
         let found = self.find_module_object_mention(expr).into_iter();
-        for (owner, object_use) in found.chain(self.find_way_that_computed_key_reads(expr)) {
+        let read_under_key = self.find_way_that_computed_key_reads(expr);
+        let handed_on = self.find_holder_that_member_hands_on(expr);
+        for (owner, object_use) in found.chain(read_under_key).chain(handed_on) {
             mentions.push(ModuleObjectMention {
                 expr,
                 owner,

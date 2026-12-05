@@ -1390,14 +1390,15 @@ impl Unused<'_, '_> {
                 }
             }
         }
-        // `export default I`, `export = I`: a type is accepted too.
-        for &(e, scope) in &bound.free_idents {
+        // `export default I`, `export = I`: a type is accepted too, also an imported one.
+        for &(e, scope) in bound.free_idents.iter().chain(bound.alias_idents.iter()) {
             if let Parent::Stmt(s) = bound.parent_of_expr(e)
                 && matches!(
                     hir[s].kind,
                     StmtKind::ExportDefault(_) | StmtKind::ExportAssign(_)
                 )
                 && let ExprKind::Ident(name) = hir[e].kind
+                && !is_parenthesized(hir, e)
                 && !self.is_never_checked(hir[e].pos)
             {
                 self.note_name(scope, name, SymFlags::all(), ALL);
@@ -1875,7 +1876,7 @@ impl Unused<'_, '_> {
     }
 
     fn starts_with_underscore(&self, name: Atom) -> bool {
-        name.is_some() && self.atoms.bytes(name).first() == Some(&b'_')
+        self.atoms.bytes(name).first() == Some(&b'_')
     }
 
     // `reportUnused` drops the diagnostics for a node that has `NodeFlagsThisNodeOrAnySubNodesHasError`. The parser

@@ -11,9 +11,9 @@ use core::ffi::c_void;
 use bun_core::strings;
 use bun_jsc::{ErrorCode, JSGlobalObject, JSValue, JsError, JsResult};
 
-use crate::webcore::blob::{self, Any as AnyBlob, Blob, BlobExt};
-use crate::webcore::body::{BodyMixin as _, Value as BodyValue};
-use crate::webcore::{ReadableStream, Response, response};
+use crate::webcore::blob::{self, Any as AnyBlob, BlobExt};
+use crate::webcore::body::{BodyMixin as _, Unusable, Value as BodyValue};
+use crate::webcore::{ReadableStream, Response};
 
 unsafe extern "C" {
     // `streaming_compiler` is the opaque C++ `StreamingCompiler*` handed in by
@@ -34,11 +34,8 @@ fn get_body_stream_or_bytes_for_wasm_streaming(
 ) -> JsResult<JSValue> {
     // `WebAssembly.compileStreaming` / `instantiateStreaming`, C++ host functions, call this.
     let context = this.bun_vm().context_of_caller();
-    let response: &mut Response = match response::from_js(response_value) {
-        // SAFETY: `from_js` returns a pointer to the GC-owned `Response` cell;
-        // the cell stays live for the duration of this host call (rooted on the
-        // C++ caller's stack).
-        Some(r) => unsafe { &mut *r },
+    let response = match response_value.as_class_ref::<Response>() {
+        Some(r) => r,
         None => {
             return Err(this.throw_invalid_argument_type_value2(
                 b"source",
@@ -51,7 +48,7 @@ fn get_body_stream_or_bytes_for_wasm_streaming(
     };
 
     {
-        let content_type_slice = response.get_content_type()?;
+        let content_type_slice = response.get_content_type();
         let content_type: &[u8] = match &content_type_slice {
             Some(ct) => ct.slice(),
             None => b"null",
@@ -86,7 +83,7 @@ fn get_body_stream_or_bytes_for_wasm_streaming(
             .throw());
     }
 
-    if response.body_stream_check(this, ReadableStream::is_disturbed) {
+    if response.body_unusable(this) == Some(Unusable::Disturbed) {
         return Err(this
             .err(
                 ErrorCode::WEBASSEMBLY_RESPONSE,
@@ -97,7 +94,7 @@ fn get_body_stream_or_bytes_for_wasm_streaming(
 
     // Holding `body = response.get_body_value()` as a single live pointer
     // through `getBodyReadableStream` would overlap two `&mut` borrows
-    // of `response`, so we re-borrow per use and capture scalars.
+    // of the body, so we re-borrow per use and capture scalars.
     {
         let body = response.get_body_value();
         if let BodyValue::Error(err) = body {
@@ -136,21 +133,14 @@ fn get_body_stream_or_bytes_for_wasm_streaming(
         let AnyBlob::Blob(blob) = any_blob else {
             unreachable!("Any::store() returned Some, so this is the Blob variant");
         };
-        // `defer blob.detach()` — RAII via scopeguard.
-        let blob = scopeguard::guard(blob, |b: Blob| b.detach());
         blob.resolve_size();
         let size = blob.size.get();
         return ReadableStream::from_blob_copy_ref(&this.js_thread(context), &blob, size);
     }
 
-    // `defer any_blob.detach()` — RAII via scopeguard.
-    let any_blob = scopeguard::guard(any_blob, |mut b: AnyBlob| b.detach());
-
     // Push the blob contents into the streaming compiler by passing a pointer and
     // length, and return null to signify this has been done.
     let slice = any_blob.slice();
-    // `slice` is kept alive by `any_blob` until `detach()` (scopeguard) runs
-    // at end of scope.
     JSC__Wasm__StreamingCompiler__addBytes(streaming_compiler, slice.as_ptr(), slice.len());
 
     Ok(JSValue::NULL)
@@ -160,16 +150,13 @@ fn get_body_stream_or_bytes_for_wasm_streaming(
 /// shim: returns `.zero` on thrown exception.
 ///
 /// # Safety
-/// `this` must be a valid, live `JSGlobalObject` pointer for the duration of
-/// the call (guaranteed by the C++ host caller).
+/// `streaming_compiler` must be a live `JSC::Wasm::StreamingCompiler`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn Zig__GlobalObject__getBodyStreamOrBytesForWasmStreaming(
-    this: *mut JSGlobalObject,
+    this: &JSGlobalObject,
     response_value: JSValue,
     streaming_compiler: *mut c_void,
 ) -> JSValue {
-    // SAFETY: C++ passes a live global object.
-    let this = unsafe { &*this };
     match get_body_stream_or_bytes_for_wasm_streaming(this, response_value, streaming_compiler) {
         Ok(v) => v,
         Err(JsError::OutOfMemory) => {

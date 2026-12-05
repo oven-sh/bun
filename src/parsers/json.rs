@@ -63,25 +63,20 @@ pub const PACKAGE_JSON_OPTS: JSONOptions = JSONOptions {
     ..JSONOptions::DEFAULT
 };
 
-static EMPTY_OBJECT: bun_core::RacyCell<E::Object> = bun_core::RacyCell::new(E::Object::EMPTY);
-
 #[inline]
 fn empty_object_expr() -> Expr {
-    Expr {
-        loc: bun_ast::Loc { start: 0 },
-        data: js_ast::expr::Data::EObject(js_ast::StoreRef::from_raw(EMPTY_OBJECT.get())),
-    }
+    Expr::init(E::Object::default(), bun_ast::Loc { start: 0 })
 }
 
 /// A parsed immutable-AST JSON document: the root expression plus the [`E::JsonTape`] it borrows.
 pub struct ParsedJson {
     pub root: Expr,
-    pub tape: Option<Box<E::JsonTape>>,
+    pub tape: Option<Box<E::JsonTape<'static>>>,
 }
 
-struct ParseOutput {
+struct ParseOutput<'t> {
     root: Expr,
-    tape: Option<Box<E::JsonTape>>,
+    tape: Option<Box<E::JsonTape<'t>>>,
     indentation: Indentation,
 }
 
@@ -90,17 +85,17 @@ fn parse_impl(
     log: &mut bun_ast::Log,
     opts: JSONOptions,
     check_len: bool,
-) -> crate::Result<ParseOutput> {
+) -> crate::Result<ParseOutput<'static>> {
     parse_impl_in(source, log, opts, check_len, E::TapeAlloc::Global)
 }
 
-fn parse_impl_in(
+fn parse_impl_in<'t>(
     source: &bun_ast::Source,
     log: &mut bun_ast::Log,
     opts: JSONOptions,
     check_len: bool,
-    tape_alloc: E::TapeAlloc,
-) -> crate::Result<ParseOutput> {
+    tape_alloc: E::TapeAlloc<'t>,
+) -> crate::Result<ParseOutput<'t>> {
     let contents: &[u8] = &source.contents;
 
     let mut opts = opts;
@@ -181,24 +176,22 @@ fn parse_impl_in(
     result
 }
 
-fn run_stage2<'s>(
+fn run_stage2<'s, 't>(
     source: &'s bun_ast::Source<'s>,
     log: &mut bun_ast::Log,
     sidx: &mut StructuralIndex<'s>,
     opts: JSONOptions,
     check_len: bool,
-    tape_alloc: E::TapeAlloc,
-) -> crate::Result<ParseOutput> {
+    tape_alloc: E::TapeAlloc<'t>,
+) -> crate::Result<ParseOutput<'t>> {
     let mut parser = Parser::new(source, log, sidx, opts, tape_alloc);
     let root = parser.parse_value()?;
     if check_len && !parser.at_trailing_end() {
         return Err(parser.unexpected_here());
     }
-    let tape = parser.take_tape();
-    drop(parser);
     Ok(ParseOutput {
         root,
-        tape,
+        tape: parser.into_tape(),
         indentation: if opts.guess_indentation {
             guess_indentation(&source.contents)
         } else {
@@ -331,7 +324,7 @@ fn parse_classic(
     bump: &Bump,
     opts: JSONOptions,
     check_len: bool,
-) -> crate::Result<ParseOutput> {
+) -> crate::Result<ParseOutput<'static>> {
     let opts = JSONOptions {
         record_value_locs: true,
         ..opts
@@ -471,7 +464,7 @@ fn parse_to_rows_in(
     opts: JSONOptions,
     arena: &Bump,
 ) -> crate::Result<Expr> {
-    let tape_alloc = E::TapeAlloc::Arena(core::ptr::NonNull::from(arena));
+    let tape_alloc = E::TapeAlloc::Arena(arena);
     if source.contents.is_empty() {
         let tape = arena.alloc(E::JsonTape::empty_in(tape_alloc));
         return Ok(Expr::init(
@@ -522,15 +515,13 @@ pub fn parse_package_json_utf8_with_opts(
     })
 }
 
-pub fn parse_for_macro(
-    source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
-    bump: &Bump,
-) -> crate::Result<Expr> {
-    if source.contents.is_empty() {
+/// The strings of the result are in `bump`: `json` belongs to an object that the next macro can free.
+pub fn parse_for_macro(json: &[u8], log: &mut bun_ast::Log, bump: &Bump) -> crate::Result<Expr> {
+    if json.is_empty() {
         return Ok(empty_object_expr());
     }
-    Ok(parse_classic(source, log, bump, MACRO_JSON_OPTS, false)?.root)
+    let source = bun_ast::Source::init_path_string(b"fetch.json", bump.alloc_slice_copy(json));
+    Ok(parse_classic(&source, log, bump, MACRO_JSON_OPTS, false)?.root)
 }
 
 /// `tsconfig.json` / `.jsonc` (comments, trailing commas) into the classic `E::Object` AST.
@@ -1101,7 +1092,7 @@ mod tests {
         warnings: usize,
         first_msg: String,
         _bump: Box<Bump>,
-        _tape: Option<Box<E::JsonTape>>,
+        _tape: Option<Box<E::JsonTape<'static>>>,
         _scope: js_ast::StoreResetGuard,
     }
 

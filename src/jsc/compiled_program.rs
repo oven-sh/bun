@@ -2,13 +2,13 @@ use core::sync::atomic::Ordering;
 use std::collections::BTreeSet;
 
 use bun_aot::ir::generated::{AdmittedCode, ImageVerdict};
-#[cfg(bun_locked_environment)]
-use bun_core::ZBox;
 use bun_core::ffi::FfiSlice;
+#[cfg(bun_locked_environment)]
+use bun_core::{CStrRef, ZBox};
 use bun_exe_format::identity::{HostDescription, IdentityError, find_process_identity};
 use bun_options_types::standalone_path::is_bun_standalone_file_path;
 use bun_resolver::StandaloneModuleGraph;
-use bun_resolver::compiled_program::{CompiledEntryPoint, CompiledProgram};
+use bun_resolver::compiled_program::{CompiledEntryPoint, CompiledProgram, compare_source_paths};
 
 use crate::virtual_machine::standalone_module_graph;
 use crate::{JSGlobalObject, JSValue};
@@ -65,17 +65,17 @@ unsafe extern "C" {
         each: unsafe extern "C" fn(*mut core::ffi::c_void, Bytes) -> bool,
     );
     fn Bun__AOT__forEachCountedFile(
-        vm: *mut crate::VM,
+        vm: &crate::VM,
         context: *mut core::ffi::c_void,
         each: unsafe extern "C" fn(*mut core::ffi::c_void, Bytes, *const u64, usize),
     );
     fn Bun__AOT__forEachFirstLoad(
-        vm: *mut crate::VM,
+        vm: &crate::VM,
         context: *mut core::ffi::c_void,
         each: unsafe extern "C" fn(*mut core::ffi::c_void, Bytes, bool),
     );
-    fn Bun__AOT__noteFirstLoadInEarlierProcess(
-        vm: *mut crate::VM,
+    safe fn Bun__AOT__noteFirstLoadInEarlierProcess(
+        global: &JSGlobalObject,
         path: FfiSlice<'_>,
         was_synchronous: bool,
     );
@@ -103,9 +103,9 @@ unsafe extern "C" {
 #[cfg(bun_locked_environment)]
 unsafe extern "C" {
     /// ZigGlobalObject.cpp
-    fn Bun__isOptionThatCompiledCodeDoesNotTake(entry: *const core::ffi::c_char) -> bool;
+    safe fn Bun__isOptionThatCompiledCodeDoesNotTake(entry: CStrRef<'_>) -> bool;
     /// mimalloc, compiled with MI_GETENV_ALLOWED (scripts/build/deps/mimalloc.ts)
-    fn mi_is_read_from_environment(name_in_lower_case: *const core::ffi::c_char) -> bool;
+    safe fn mi_is_read_from_environment(name_in_lower_case: CStrRef<'_>) -> bool;
 }
 
 /// The program that this thread runs.
@@ -183,8 +183,9 @@ fn find_without_plugins(
     unsafe extern "C" {
         safe fn Bun__AOT__setPluginsSilent(are_silent: bool);
     }
-    // SAFETY: the VM of this thread is live, and nothing else holds its resolver's options here.
-    let options = unsafe { &mut (*global.bun_vm_ptr()).transpiler.resolver.opts };
+    let transpiler = global.bun_vm().transpiler.as_ptr();
+    // SAFETY: nothing else holds the resolver's options here.
+    let options = unsafe { &mut (*transpiler).resolver.opts };
     let installs = core::mem::replace(
         &mut options.global_cache,
         bun_resolver::GlobalCache::disable,
@@ -199,7 +200,7 @@ fn find_without_plugins(
     );
     Bun__AOT__setPluginsSilent(false);
     // SAFETY: as above.
-    unsafe { (*global.bun_vm_ptr()).transpiler.resolver.opts.global_cache = installs };
+    unsafe { (*transpiler).resolver.opts.global_cache = installs };
     match found {
         Ok(Ok(found)) => Some(found),
         _ => None,
@@ -360,6 +361,14 @@ pub fn entry_module_key<'a>(path: &'a [u8]) -> &'a [u8] {
     standalone_module_graph().map_or(path, |graph| entry_module_key_in(graph, path))
 }
 
+/// The key of the module that a program names by the name of a file of the executable. `None`: another module lies at that path, and the resolver finds it. The file of an entry point `part.cjs` is called `part.js`.
+pub(crate) fn key_of_named_file(name: &'static [u8]) -> Option<&'static [u8]> {
+    let key = entry_module_key(name);
+    let is_other_module =
+        || compiled_program().is_some_and(|program| program.holds_module_at(name));
+    (compare_source_paths(key, name).is_eq() || !is_other_module()).then_some(key)
+}
+
 fn module_key_in(
     graph: &'static dyn StandaloneModuleGraph,
     entry: &'static CompiledEntryPoint,
@@ -429,11 +438,7 @@ pub fn is_entry_point_beside_thread(path: &[u8]) -> bool {
 
 // On Windows the path of a compiled module has backslashes, and the resolver joins the path of a file of the executable with forward slashes.
 fn with_separators_of_image(path: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    if cfg!(windows) && bun_core::strings::contains_char(path, b'/') {
-        let to_backslash = |&byte: &u8| if byte == b'/' { b'\\' } else { byte };
-        return path.iter().map(to_backslash).collect();
-    }
-    path.into()
+    bun_paths::to_native(path)
 }
 
 fn may_hold_module_path_starting_with(start: &[u8]) -> bool {
@@ -510,7 +515,7 @@ pub fn for_each_counted_file(global: &JSGlobalObject, mut each: &mut dyn FnMut(&
     }
     let context = (&raw mut each).cast::<core::ffi::c_void>();
     // SAFETY: the VM is that of this thread, and `context` outlives the call, which does not keep it.
-    unsafe { Bun__AOT__forEachCountedFile(global.vm_ptr(), context, call) };
+    unsafe { Bun__AOT__forEachCountedFile(global.vm(), context, call) };
 }
 
 /// `Bun__AOT__isLoadedSynchronously`: the first load of a CommonJS file decides for every realm of the process, as the text that
@@ -531,7 +536,7 @@ pub fn for_each_first_load(global: &JSGlobalObject, mut each: &mut dyn FnMut(&[u
     }
     let context = (&raw mut each).cast::<core::ffi::c_void>();
     // SAFETY: the VM is that of this thread, and `context` outlives the call, which does not keep it.
-    unsafe { Bun__AOT__forEachFirstLoad(global.vm_ptr(), context, call) };
+    unsafe { Bun__AOT__forEachFirstLoad(global.vm(), context, call) };
 }
 
 /// What `for_each_first_load` named in the process that ran the test files before those of this one.
@@ -543,14 +548,7 @@ pub fn note_first_load_in_earlier_process(
     if compiled_program().is_none() {
         return;
     }
-    // SAFETY: the VM is that of this thread, and `path` outlives the call, which copies it.
-    unsafe {
-        Bun__AOT__noteFirstLoadInEarlierProcess(
-            global.vm_ptr(),
-            FfiSlice::new(path),
-            was_synchronous,
-        )
-    };
+    Bun__AOT__noteFirstLoadInEarlierProcess(global, FfiSlice::new(path), was_synchronous);
 }
 
 /// `path` names JavaScript, TypeScript, WebAssembly or a native addon that is not compiled into the executable.
@@ -619,12 +617,11 @@ pub fn entry_point_is_commonjs(global: &JSGlobalObject) -> bool {
 
 #[cfg(target_os = "linux")]
 mod write_execute {
-    const PR_SET_MDWE: libc::c_int = 65;
-    const PR_GET_MDWE: libc::c_int = 66;
+    use bun_sys::linux::{PrctlOp, prctl};
+
     const PR_MDWE_REFUSE_EXEC_GAIN: libc::c_ulong = 1;
     #[cfg(not(bun_hardened))]
     const PR_MDWE_NO_INHERIT: libc::c_ulong = 2;
-    const UNUSED: libc::c_ulong = 0;
 
     static IS_FILTERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -679,8 +676,7 @@ mod write_execute {
     }
 
     fn is_denied_by_the_kernel() -> bool {
-        // SAFETY: the request takes and returns integers only.
-        let bits = unsafe { libc::prctl(PR_GET_MDWE, UNUSED, UNUSED, UNUSED, UNUSED) };
+        let bits = prctl(PrctlOp::GET_MDWE, 0);
         bits > 0 && bits as libc::c_ulong & PR_MDWE_REFUSE_EXEC_GAIN != 0
     }
 
@@ -722,18 +718,12 @@ mod write_execute {
     #[cfg(bun_hardened)]
     fn gain_no_new_privileges() -> Result<(), Failure> {
         let call = "prctl(PR_SET_NO_NEW_PRIVS)";
-        let yes: libc::c_ulong = 1;
-        // SAFETY: the requests take and return integers only.
-        let (set, in_force) = unsafe {
-            let set = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, yes, UNUSED, UNUSED, UNUSED);
-            let errno = last_errno();
-            let read = libc::prctl(libc::PR_GET_NO_NEW_PRIVS, UNUSED, UNUSED, UNUSED, UNUSED);
-            ((set, errno), read == 1)
-        };
-        match (in_force, set) {
+        let set = prctl(PrctlOp::SET_NO_NEW_PRIVS, 1);
+        let errno = last_errno();
+        match (prctl(PrctlOp::GET_NO_NEW_PRIVS, 0) == 1, set) {
             (true, _) => Ok(()),
-            (false, (0, _)) => Err(Failure::NotInForce { call }),
-            (false, (_, errno)) => Err(Failure::Failed { call, errno }),
+            (false, 0) => Err(Failure::NotInForce { call }),
+            (false, _) => Err(Failure::Failed { call, errno }),
         }
     }
 
@@ -791,10 +781,6 @@ mod write_execute {
         let version = (version.next().flatten(), version.next().flatten());
         // glibc 2.34 moved libutil, librt and the services `files` and `dns` into libc.so.6.
         let is_merged = version >= (Some(2), Some(34));
-        // pthread_exit() unwinds with it, and only a reload calls that.
-        if !is_removed(Feature::HotReload) {
-            load(c"libgcc_s.so.1");
-        }
         if !is_merged && !is_removed(Feature::Terminal) {
             load(c"libutil.so.1");
         }
@@ -852,8 +838,7 @@ mod write_execute {
             return;
         }
         let bits = PR_MDWE_REFUSE_EXEC_GAIN | PR_MDWE_NO_INHERIT;
-        // SAFETY: the request takes and returns integers only.
-        unsafe { libc::prctl(PR_SET_MDWE, bits, UNUSED, UNUSED, UNUSED) };
+        prctl(PrctlOp::SET_MDWE, bits);
     }
 
     /// Child processes inherit it. Whoever started this process may have set it already.
@@ -872,9 +857,7 @@ mod write_execute {
             return Ok(());
         }
         let call = "prctl(PR_SET_MDWE), which Linux has since 6.3,";
-        let bits = PR_MDWE_REFUSE_EXEC_GAIN;
-        // SAFETY: the request takes and returns integers only.
-        let set = unsafe { libc::prctl(PR_SET_MDWE, bits, UNUSED, UNUSED, UNUSED) };
+        let set = prctl(PrctlOp::SET_MDWE, PR_MDWE_REFUSE_EXEC_GAIN);
         let errno = last_errno();
         if is_denied_by_the_kernel() {
             return Ok(());
@@ -911,19 +894,16 @@ pub fn deny_write_execute_memory() {
 
 /// Each of the three tables is the one that keeps the variable from being read.
 #[cfg(bun_locked_environment)]
-fn is_never_read(entry: &core::ffi::CStr, name: &[u8]) -> bool {
+fn is_never_read(entry: CStrRef<'_>, name: &[u8]) -> bool {
     // The allocator compares names without regard to case.
     if name
         .get(..9)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"mimalloc_"))
     {
         let name = ZBox::from_vec(name.to_ascii_lowercase());
-        // SAFETY: `name` ends with a NUL and outlives the call.
-        return !unsafe { mi_is_read_from_environment(name.as_ptr()) };
+        return !mi_is_read_from_environment(name.as_zstr().into());
     }
-    // SAFETY: `entry` ends with a NUL and outlives the call.
-    bun_core::is_never_read(name)
-        || unsafe { Bun__isOptionThatCompiledCodeDoesNotTake(entry.as_ptr()) }
+    bun_core::is_never_read(name) || Bun__isOptionThatCompiledCodeDoesNotTake(entry)
 }
 
 #[cfg(bun_locked_environment)]
@@ -943,12 +923,11 @@ fn sentence_of_variables_never_read(names: &[&[u8]]) -> Option<String> {
 /// A setting that would be ignored is not lost without a word. By its name alone: so is one with an empty value.
 #[cfg(bun_locked_environment)]
 pub fn refuse_variables_that_are_never_read() {
-    let names: Vec<&[u8]> = bun_sys::environ()
+    // SAFETY: at startup, and nothing here changes the environment.
+    let names: Vec<&[u8]> = unsafe { bun_sys::environ() }
         .iter()
         .filter_map(|&entry| {
-            // SAFETY: an entry of the environment ends with a NUL and lives as long as the process.
-            let entry = unsafe { core::ffi::CStr::from_ptr(entry) };
-            let bytes = entry.to_bytes();
+            let bytes = entry.to_cstr().to_bytes();
             let end = bun_core::strings::index_of_char_usize(bytes, b'=').unwrap_or(bytes.len());
             let name = &bytes[..end];
             is_never_read(entry, name).then_some(name)
@@ -969,8 +948,8 @@ fn use_image_on_this_thread(program: &'static CompiledProgram) {
         descriptor: file.descriptor,
         offset: file.offset,
     });
-    // SAFETY: the image is part of the `'static` graph, which is never unmapped. `file` and
-    // `identity` outlive the call.
+    // SAFETY: the image is part of the `'static` graph, which stays mapped (its code may move and
+    // leave zeros behind). `file` and `identity` outlive the call.
     let raw_verdict = unsafe {
         Bun__AOT__useImage(
             image_of(program),
@@ -1038,7 +1017,7 @@ pub extern "C" fn Bun__AOT__isLoadedSynchronously(
 ) -> bool {
     let vm = global.bun_vm();
     vm.is_test_entry_point(path)
-        || !vm.transpiler_store.enabled
+        || !vm.transpiler_store.enabled.get()
         || crate::node_compile_cache::is_enabled()
 }
 
@@ -1048,8 +1027,8 @@ pub extern "C" fn Bun__AOT__setResolvesForCodeFromDisk(
     global: &JSGlobalObject,
     value: bool,
 ) -> bool {
-    let resolver = &mut global.bun_vm().as_mut().transpiler.resolver;
-    core::mem::replace(&mut resolver.resolves_for_code_from_disk, value)
+    (global.bun_vm().transpiler)
+        .with_mut(|t| core::mem::replace(&mut t.resolver.resolves_for_code_from_disk, value))
 }
 
 /// BunCompiledModules.cpp
@@ -1066,7 +1045,7 @@ pub(crate) fn use_no_image_on_this_thread(specifier: &[u8]) {
     }
 }
 
-pub(crate) fn use_image(graph: &'static dyn StandaloneModuleGraph) {
+pub(crate) fn use_image(graph: &'static bun_standalone_graph::Graph) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     let Some(program) = graph.compiled_program() else {
         return;
@@ -1096,6 +1075,7 @@ pub(crate) fn use_image(graph: &'static dyn StandaloneModuleGraph) {
             Err(error) => exit_with(identity_error_sentence(error)),
         };
         let _ = IDENTITY.set(identity);
+        bun_crash_handler::keep_own_segments();
         use_image_on_this_thread(program);
         Bun__AOT__takePagesForTablesOfFirstThread();
         #[cfg(not(bun_hardened))]
@@ -1117,6 +1097,8 @@ pub(crate) fn use_image(graph: &'static dyn StandaloneModuleGraph) {
         if is_verbose {
             settings_for_debugging::print_image_summary(program.image.len());
         }
+        #[cfg(not(bun_locked_environment))]
+        settings_for_debugging::record_order();
         bun_analytics::features::aot.fetch_add(1, Ordering::Relaxed);
     });
 }
@@ -1128,6 +1110,8 @@ mod settings_for_debugging {
 
     unsafe extern "C" {
         safe fn Bun__AOT__setVerbose(is_verbose: bool);
+        fn Bun__AOT__startOrderRecording(path: *const core::ffi::c_char) -> super::Bytes;
+        safe fn Bun__AOT__recordsOrder() -> bool;
     }
 
     pub(super) fn image_summary(
@@ -1144,11 +1128,43 @@ mod settings_for_debugging {
         bun_core::Output::flush();
     }
 
+    pub(super) fn record_order() {
+        if !Bun__AOT__recordsOrder() {
+            return;
+        }
+        let Some(path) = bun_core::env_var::BUN_AOT_ORDER_OUT.get_not_empty() else {
+            return;
+        };
+        let pid = std::process::id().to_string();
+        let path = bun_core::strings::replace_owned(path, b"%p", pid.as_bytes());
+        let Ok(path) = std::ffi::CString::new(path) else {
+            return;
+        };
+        // SAFETY: `path` ends with a NUL and outlives the call. The sentence is a literal.
+        let failure = unsafe { Bun__AOT__startOrderRecording(path.as_ptr()) };
+        if failure.len != 0 {
+            // SAFETY: as above.
+            let sentence = unsafe { core::slice::from_raw_parts(failure.ptr, failure.len) };
+            bun_core::Output::err_generic(
+                "BUN_AOT_ORDER_OUT: nothing is recorded: {}",
+                (bstr::BStr::new(sentence),),
+            );
+            bun_core::Output::flush();
+        }
+    }
+
     pub(super) fn set_verbose() -> bool {
         let is_verbose = bun_core::env_var::BUN_AOT_VERBOSE.get().unwrap_or(false);
         Bun__AOT__setVerbose(is_verbose);
         is_verbose
     }
+}
+
+pub(crate) fn finish_order_recording() {
+    unsafe extern "C" {
+        safe fn Bun__AOT__finishOrderRecording();
+    }
+    Bun__AOT__finishOrderRecording();
 }
 
 fn identity_error_sentence(error: IdentityError) -> &'static str {
@@ -1177,7 +1193,7 @@ fn sentence_of(verdict: ImageVerdict) -> Option<&'static str> {
         ImageVerdict::StampMismatch => "the compiler that built it doesn't match the runtime in this executable. Rebuild it",
         ImageVerdict::IdentityMismatch => "it was built for a different build of Bun than the one in this executable. Rebuild it",
         #[cfg(not(bun_refuses_execute_only_start))]
-        ImageVerdict::CodeAtFixedAddress => "its code can't be placed at a random address here, and it doesn't run at a fixed one. The system refuses to map the file as executable memory and to move the loaded code with mremap (Linux 5.13 or later)",
+        ImageVerdict::CodeAtFixedAddress => "its code can't be placed at a random address here, and it doesn't run at a fixed one. The system refuses to map the file as executable memory and to move the loaded code with mremap",
         #[cfg(bun_refuses_execute_only_start)]
         ImageVerdict::CodeAtFixedAddress => "its code can't be placed at a random address here, and it doesn't run at a fixed one. The system refuses to map the file as executable memory",
         ImageVerdict::OutsideItsSegments => "its header names code or data outside the segments the executable loads them in. Something modified the executable after it was built",
@@ -1232,9 +1248,6 @@ mod tests {
             None
         }
         fn base_public_path_with_default_suffix(&self) -> &'static [u8] {
-            b""
-        }
-        fn compile_exec_argv(&self) -> &[u8] {
             b""
         }
         fn compiled_program(&self) -> Option<&CompiledProgram> {

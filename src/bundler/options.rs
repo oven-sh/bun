@@ -4,13 +4,11 @@
 use bun_analytics as analytics;
 use bun_collections::{StringArrayHashMap, StringHashMap};
 use bun_core::strings;
-use bun_core::{Global, Output};
 use bun_dotenv as DotEnv;
 use bun_js_parser::parser::Runtime;
 use bun_options_types::schema::api;
 use bun_resolver::fs as Fs;
-use bun_resolver::fs::PathResolverExt as _;
-use bun_resolver::package_json::{MacroMap as MacroRemap, PackageJSON};
+use bun_resolver::package_json::MacroMap as MacroRemap;
 use enum_map::EnumMap;
 use std::borrow::Cow;
 
@@ -24,13 +22,11 @@ pub use bun_options_types::global_cache::GlobalCache;
 pub use bun_options_types::offline_mode::OfflineMode;
 
 // Canonical alias lives in the resolver.
-pub use bun_resolver::package_json::ConditionsMap;
-/// Owning directory handle (closes the fd on `Drop`).
-pub type Dir = bun_sys::Dir;
 /// Unified with the canonical
 /// `bun_ast::LoaderHashTable` so the resolver and
 /// bundler share one nominal map type (PORTING.md crate-tier rule).
 pub(crate) use bun_ast::LoaderHashTable;
+pub use bun_resolver::package_json::ConditionsMap;
 
 /// `bun.http.MimeType` lives in `bun_http_types` (lower tier), not `bun_http`.
 mod bun_http {
@@ -39,33 +35,49 @@ mod bun_http {
 /// `bun.StringSet` (re-exported for `BundleOptions.bundler_feature_flags`).
 pub use bun_collections::StringSet;
 
-pub(crate) fn validate_path(
-    log: &mut bun_ast::Log,
-    cwd: &[u8],
-    rel_path: &[u8],
-    path_kind: &[u8],
-) -> Box<[u8]> {
-    if rel_path.is_empty() {
-        return Box::default();
+/// The root of a build that names none. Outputs are named from it, so another answer moves them.
+pub fn default_root_dir(entry_points: &[Box<[u8]>]) -> &[u8] {
+    let root = match entry_points {
+        [] if cfg!(windows) => None,
+        [] => return b"",
+        [only] => bun_paths::dirname(only),
+        [first, rest @ ..] => shared_root_dir(first, rest),
+    };
+    match root {
+        None => b".",
+        // No drive, so nothing to open. `/a.js` is what a plugin's entry point looks like.
+        Some([b'/' | b'\\']) if cfg!(windows) => b".",
+        Some(root) => root,
     }
-    // TODO: switch to getFdPath()-based implementation
-    // `join_abs_string` resolves `.`/`..` against `cwd` into a threadlocal
-    // buffer which is then boxed.
-    let out =
-        bun_paths::resolve_path::join_abs_string::<bun_paths::platform::Auto>(cwd, &[rel_path]);
-    if out.is_empty() {
-        log.add_error_fmt(
-            None,
-            bun_ast::Loc::EMPTY,
-            format_args!(
-                "Invalid {}: {}",
-                bstr::BStr::new(path_kind),
-                bstr::BStr::new(rel_path),
-            ),
-        );
-        return Box::default();
+}
+
+/// Compares the entry points as they are written, so it is not always a directory that holds them all.
+fn shared_root_dir<'a>(first: &'a [u8], rest: &'a [Box<[u8]>]) -> Option<&'a [u8]> {
+    let all = || core::iter::once(first).chain(rest.iter().map(|it| &it[..]));
+    let shortest = all().map(<[u8]>::len).min()?;
+    let shared_len = |other: &[u8]| {
+        (first[..shortest].iter().zip(other))
+            .take_while(|(a, b)| a == b)
+            .count()
+    };
+    let shared = all().map(shared_len).min()?;
+    let is_many = rest.len() >= 8;
+    if shortest == 0 || (is_many && shortest == 1 && shared == 1) {
+        return Some(bun_paths::SEP_STR.as_bytes());
     }
-    Box::from(out)
+    // Nine or more nearly always get the working directory, and builds depend on that.
+    if is_many {
+        let start = &first[..shortest];
+        let is_dir = shared_len(&rest[0]) == shortest && bun_paths::has_trailing_sep(start);
+        return is_dir.then_some(start);
+    }
+    let sep = first[..shared]
+        .iter()
+        .rposition(|&c| bun_paths::is_sep(c))?;
+    match all().find(|it| bun_paths::has_leading_sep(&it[shared..])) {
+        Some(it) => Some(&it[..=shared]),
+        None => Some(&first[..=sep]),
+    }
 }
 
 // `AllowUnresolved` is defined canonically in
@@ -166,9 +178,13 @@ pub(crate) fn init_external_modules(
         } else if bun_paths::is_package_path(external) {
             result.node_modules.insert(external).expect("unreachable");
         } else {
-            let normalized = validate_path(log, cwd, external, b"external path");
-
-            if !normalized.is_empty() {
+            // On POSIX `import` reads `\` as `/`, and `require()` does not.
+            let mut imported = path.to_vec();
+            let below_cwd = bun_paths::strip_prefix(path, cwd).unwrap_or(path);
+            let start = path.len() - below_cwd.len();
+            strings::replace_char_in_place(&mut imported[start..], b'\\', bun_paths::SEP);
+            for spelling in [path, &imported] {
+                let normalized = bun_resolver::resolve_keeping_sep(&[cwd, spelling]);
                 result.abs_paths.insert(&normalized).expect("unreachable");
             }
         }
@@ -403,70 +419,6 @@ impl LoaderExt for Loader {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// CYCLEBREAK: jsc::VirtualMachine / jsc::WebCore::Blob are T6 GENUINE deps.
-// `normalize_specifier` and `get_loader_and_virtual_source` reach into VM
-// internals (origin, module_loader, ObjectURLRegistry) and are only called
-// from the runtime side. They take an opaque vtable now; runtime supplies the
-// static VmLoaderVTable instance (move-in pass).
-// ──────────────────────────────────────────────────────────────────────────
-
-/// Opaque erased blob handle. SAFETY: erased jsc::WebCore::Blob; bundler only
-/// stores/drops via vtable, never dereferences.
-pub type OpaqueBlob = *mut ();
-
-pub use crate::{VmLoaderCtx, VmLoaderCtxKind};
-
-pub(crate) fn normalize_specifier<'a>(
-    jsc_vm: &VmLoaderCtx,
-    slice_: &'a [u8],
-) -> (&'a [u8], &'a [u8], &'a [u8]) {
-    let mut slice = slice_;
-    if slice.is_empty() {
-        return (slice, slice, b"");
-    }
-
-    let host = jsc_vm.origin_host();
-    let opath = jsc_vm.origin_path();
-    if slice.starts_with(host) {
-        slice = &slice[host.len()..];
-    }
-
-    if opath.len() > 1 {
-        if slice.starts_with(opath) {
-            slice = &slice[opath.len()..];
-        }
-    }
-
-    let specifier = slice;
-    let mut query: &[u8] = b"";
-
-    if let Some(i) = strings::index_of_char(slice, b'?') {
-        let i = i as usize;
-        query = &slice[i..];
-        slice = &slice[..i];
-    }
-
-    (slice, specifier, query)
-}
-
-#[derive(Debug, thiserror::Error, strum::IntoStaticStr)]
-pub enum GetLoaderAndVirtualSourceErr {
-    #[error("BlobNotFound")]
-    BlobNotFound,
-}
-
-pub struct LoaderResult<'a> {
-    pub loader: Option<Loader>,
-    pub virtual_source: Option<&'a bun_ast::Source<'a>>,
-    pub path: Fs::Path<'a>,
-    pub is_main: bool,
-    pub specifier: &'a [u8],
-    /// NOTE: This is always `null` for non-js-like loaders since it's not
-    /// needed for them.
-    pub package_json: Option<&'a PackageJSON>,
-}
-
 /// Vite's import path suffixes, as in `./icon.svg?raw`.
 #[derive(Clone, Copy)]
 pub enum ImportSuffix {
@@ -566,109 +518,6 @@ impl ImportSuffix {
             contents.into_bytes(),
         ))
     }
-}
-
-pub fn get_loader_and_virtual_source<'a>(
-    specifier_str: &'a [u8],
-    jsc_vm: &'a VmLoaderCtx,
-    virtual_source_to_use: &'a mut Option<bun_ast::Source<'a>>,
-    blob_to_deinit: &mut Option<OpaqueBlob>,
-    type_attribute_str: Option<&[u8]>,
-) -> Result<LoaderResult<'a>, GetLoaderAndVirtualSourceErr> {
-    let (normalized_file_path_from_specifier, specifier, query) =
-        normalize_specifier(jsc_vm, specifier_str);
-    let mut path = Fs::Path::init(normalized_file_path_from_specifier);
-
-    // SAFETY: loaders() returns a borrow tied to jsc_vm.owner
-    let mut loader: Option<Loader> = path.loader(unsafe { &*jsc_vm.loaders() });
-    let mut virtual_source: Option<&'a bun_ast::Source<'a>> = None;
-    let attribute_loader = type_attribute_str.and_then(Loader::from_string);
-    let suffix = match attribute_loader {
-        Some(_) => None,
-        None => ImportSuffix::find(query, loader),
-    };
-
-    if let Some(eval_source) = jsc_vm.eval_source() {
-        // SAFETY: eval_source outlives jsc_vm
-        let eval_source: &'a bun_ast::Source<'a> = unsafe { &*eval_source };
-        // The eval/stdin entry path uses the platform path separator
-        // (`/` becomes `\` on Windows), so the suffix is per-platform.
-        const EVAL_SUFFIX: &[u8] = if cfg!(windows) {
-            b"\\[eval]"
-        } else {
-            b"/[eval]"
-        };
-        const STDIN_SUFFIX: &[u8] = if cfg!(windows) {
-            b"\\[stdin]"
-        } else {
-            b"/[stdin]"
-        };
-        if strings::ends_with(specifier, EVAL_SUFFIX) {
-            virtual_source = Some(eval_source);
-            loader = Some(Loader::Tsx);
-        }
-        if strings::ends_with(specifier, STDIN_SUFFIX) {
-            virtual_source = Some(eval_source);
-            loader = Some(Loader::Tsx);
-        }
-    }
-
-    if jsc_vm.is_blob_url(specifier) {
-        if let Some(blob) = jsc_vm.resolve_blob(&specifier[b"blob:".len()..]) {
-            *blob_to_deinit = Some(blob);
-            loader = jsc_vm.blob_loader(blob);
-
-            // "file:" loader makes no sense for blobs
-            // so let's default to tsx.
-            if let Some(filename) = jsc_vm.blob_store_path(blob) {
-                let current_path = Fs::Path::init(filename);
-
-                // Only treat it as a file if is a Bun.file()
-                if jsc_vm.blob_needs_read_file(blob) {
-                    path = current_path;
-                }
-            }
-
-            if !jsc_vm.blob_needs_read_file(blob) {
-                virtual_source = Some(virtual_source_to_use.insert(
-                    bun_ast::Source::init_path_string(path.text, jsc_vm.blob_shared_view(blob)),
-                ));
-            }
-        } else {
-            return Err(GetLoaderAndVirtualSourceErr::BlobNotFound);
-        }
-    } else if let Some(module) = suffix.and_then(|suffix| suffix.module(path.text, specifier)) {
-        *virtual_source_to_use = Some(module);
-        virtual_source = virtual_source_to_use.as_ref();
-        path = Fs::Path::init(specifier);
-    }
-
-    loader = attribute_loader
-        .or_else(|| suffix.map(ImportSuffix::loader))
-        .or(loader);
-
-    let is_main = jsc_vm
-        .main()
-        .is_some_and(|main| strings::eql_long(specifier, main, true));
-
-    let dir = path.name().dir;
-    // NOTE: we cannot trust `path.isFile()` since it's not always correct
-    // NOTE: assume we may need a package.json when no loader is specified
-    let is_js_like = loader.map(|l| l.is_js_like()).unwrap_or(true);
-    let package_json: Option<&PackageJSON> = if is_js_like && bun_paths::is_absolute(dir) {
-        jsc_vm.read_dir_info_package_json(dir)
-    } else {
-        None
-    };
-
-    Ok(LoaderResult {
-        loader,
-        virtual_source,
-        path,
-        is_main,
-        specifier,
-        package_json,
-    })
 }
 
 #[cfg(test)]
@@ -1324,12 +1173,10 @@ pub struct BundleOptions<'a> {
     // `bun_url::URL<'a>` borrows its input string; the owned variant keeps the
     // struct self-contained.
     pub(crate) origin: bun_url::OwnedURL,
-    pub(crate) output_dir_handle: Option<Dir>,
 
     pub output_dir: Box<[u8]>,
     pub root_dir: Box<[u8]>,
 
-    pub(crate) write: bool,
     pub(crate) preserve_symlinks: bool,
     pub(crate) preserve_extensions: bool,
     pub production: bool,
@@ -1458,6 +1305,8 @@ pub struct BundleOptions<'a> {
     pub compile_target_builtins: CompileTargetBuiltins,
 
     pub code_coverage: bool,
+    /// For a linter's configuration and plugins. See `Features::lists_loads` and `Features::defers_requires`.
+    pub defers_requires: bool,
     pub debugger: bool,
 
     pub compile_mode: CompileMode,
@@ -1474,7 +1323,7 @@ pub struct BundleOptions<'a> {
     // directly — all access goes through crate::dispatch::DevServerVTable.
     pub dev_server: *const (),
     /// Set when Bake is bundling. Affects module resolution.
-    pub framework: Option<&'a crate::bake_types::Framework>,
+    pub framework: Option<std::sync::Arc<crate::bake_types::Framework>>,
 
     pub serve_plugins: Option<Box<[Box<[u8]>]>>,
     pub bunfig_path: Box<[u8]>,
@@ -1523,11 +1372,6 @@ fn clone_macro_remap(src: &MacroRemap) -> MacroRemap {
 }
 
 impl<'a> BundleOptions<'a> {
-    pub(crate) fn clear_output_dir(&mut self) {
-        self.output_dir = Box::default();
-        self.output_dir_handle = None;
-    }
-
     pub(crate) fn is_test(&self) -> bool {
         self.rewrite_jest_for_tests
     }
@@ -1595,10 +1439,8 @@ impl<'a> BundleOptions<'a> {
             origin: self.origin.clone(),
             // The owning handle stays with the parent; copying it here would
             // close the parent's fd when the worker options drop.
-            output_dir_handle: None,
             output_dir: self.output_dir.clone(),
             root_dir: self.root_dir.clone(),
-            write: self.write,
             preserve_symlinks: self.preserve_symlinks,
             preserve_extensions: self.preserve_extensions,
             production: self.production,
@@ -1672,6 +1514,7 @@ impl<'a> BundleOptions<'a> {
             bytecode_order: self.bytecode_order.clone(),
             compile_target_builtins: self.compile_target_builtins.clone(),
             code_coverage: self.code_coverage,
+            defers_requires: self.defers_requires,
             debugger: self.debugger,
             compile_mode: self.compile_mode,
             compile_entry_point_name: self.compile_entry_point_name.clone(),
@@ -1679,7 +1522,7 @@ impl<'a> BundleOptions<'a> {
             metafile_json_path: self.metafile_json_path.clone(),
             metafile_markdown_path: self.metafile_markdown_path.clone(),
             dev_server: self.dev_server,
-            framework: self.framework,
+            framework: self.framework.clone(),
             serve_plugins: self.serve_plugins.clone(),
             bunfig_path: self.bunfig_path.clone(),
             unwrap_commonjs_packages: self.unwrap_commonjs_packages,
@@ -1835,7 +1678,6 @@ impl<'a> BundleOptions<'a> {
             loaders,
             output_dir: Box::from(transform.output_dir.as_deref().unwrap_or(b"out")),
             target,
-            write: transform.write.unwrap_or(false),
             external: ExternalModules::default(), // filled below
             entry_points: transform.entry_points.clone().into_boxed_slice(),
             out_extensions: StringHashMap::default(), // filled below
@@ -1866,7 +1708,6 @@ impl<'a> BundleOptions<'a> {
             react_compiler_filter: None,
             inject: None,
             origin: bun_url::OwnedURL::from_href(Box::default()),
-            output_dir_handle: None,
             root_dir: Box::default(),
             preserve_symlinks: false,
             preserve_extensions: false,
@@ -1928,6 +1769,7 @@ impl<'a> BundleOptions<'a> {
             bytecode_order: Vec::new(),
             compile_target_builtins: CompileTargetBuiltins::Host,
             code_coverage: false,
+            defers_requires: false,
             debugger: false,
             compile_mode: CompileMode::None,
             compile_entry_point_name: Box::default(),
@@ -2071,16 +1913,6 @@ impl<'a> BundleOptions<'a> {
             opts.import_path_format = ImportPathFormat::AbsoluteUrl;
         }
 
-        if opts.write && !opts.output_dir.is_empty() {
-            let handle = open_output_dir(&opts.output_dir)?;
-            // The inline `bun_resolver::fs::FileSystem` does
-            // not yet expose `get_fd_path`, so resolve via `bun_sys` and box.
-            let mut buf = bun_paths::path_buffer_pool::get();
-            let dir = bun_sys::get_fd_path(handle.fd(), &mut buf).map_err(crate::Error::from)?;
-            opts.output_dir = Box::from(&dir[..]);
-            opts.output_dir_handle = Some(handle);
-        }
-
         opts.polyfill_node_globals = opts.target == Target::Browser;
 
         if let Some(tsconfig) = &transform.tsconfig_override {
@@ -2098,15 +1930,6 @@ impl<'a> BundleOptions<'a> {
             );
         }
         Ok(opts)
-    }
-}
-
-impl Drop for BundleOptions<'_> {
-    fn drop(&mut self) {
-        // self.define dropped automatically (Box<Define>).
-        //
-        // bundler_feature_flags is `Option<Box<StringSet>>`; `None` ≡ the static
-        // empty set (nothing to free), `Some` drops the Box here automatically.
     }
 }
 
@@ -2139,45 +1962,6 @@ pub mod bundle_options_defaults {
         pub(crate) const MODULE_EXTENSION_ORDER: &[&[u8]] = &[
             b".mjs", b".jsx", b".mts", b".js", b".cjs", b".tsx", b".ts", b".cts", b".json",
         ];
-    }
-}
-
-pub(crate) fn open_output_dir(output_dir: &[u8]) -> Result<Dir, crate::Error> {
-    // Routed through `bun_sys` per CLAUDE.md (never `std::fs`).
-    match bun_sys::open_dir_at(bun_sys::Fd::cwd(), output_dir) {
-        Ok(d) => Ok(Dir::from_fd(d)),
-        Err(_) => {
-            // Single-level mkdir
-            // (fails ENOENT if parent missing). Do NOT use `make_path` (the
-            // recursive `mkdir -p` variant) here.
-            let mut buf = bun_paths::path_buffer_pool::get();
-            let len = output_dir.len().min(buf.0.len() - 1);
-            buf.0[..len].copy_from_slice(&output_dir[..len]);
-            buf.0[len] = 0;
-            // SAFETY: NUL-terminated above; `buf` outlives the `mkdirat` call.
-            let z = bun_core::ZStr::from_buf(&buf.0[..], len);
-            if let Err(err) = bun_sys::mkdirat(bun_sys::Fd::cwd(), z, 0o755) {
-                let err: crate::Error = err.into();
-                Output::print_errorln(format_args!(
-                    "error: Unable to mkdir \"{}\": \"{}\"",
-                    bstr::BStr::new(output_dir),
-                    err.name(),
-                ));
-                Global::crash();
-            }
-
-            match bun_sys::open_dir_at(bun_sys::Fd::cwd(), output_dir) {
-                Ok(handle) => Ok(Dir::from_fd(handle)),
-                Err(err2) => {
-                    Output::print_errorln(format_args!(
-                        "error: Unable to open \"{}\": \"{}\"",
-                        bstr::BStr::new(output_dir),
-                        bstr::BStr::new(err2.name()),
-                    ));
-                    Global::crash();
-                }
-            }
-        }
     }
 }
 
@@ -2246,6 +2030,19 @@ pub enum PlaceholderField {
     Ext,
     Hash,
     Target,
+}
+
+impl Placeholder {
+    /// For an output that is referenced by URL, where a `\` in the name of its source would be `/`.
+    pub(crate) fn replace_backslashes(&mut self) {
+        for text in [&mut self.dir, &mut self.name, &mut self.ext] {
+            if cfg!(not(windows))
+                && let Cow::Owned(replaced) = strings::replace_char(text, b'\\', b'_')
+            {
+                *text = replaced.into();
+            }
+        }
+    }
 }
 
 // Shared body for PathTemplate::needs / PathTemplateConst::needs (D064).
@@ -2415,13 +2212,17 @@ pub fn write_sanitized_parent_dirs<W: bun_io::Write>(
     writer: &mut W,
     dir: &[u8],
 ) -> bun_io::Result<()> {
-    let mut rest: &[u8] = dir;
+    // The path from one drive or share to another is absolute. `D:\a` becomes `D_\a`.
+    let (volume, mut rest) = dir.split_at(bun_paths::volume(dir).len());
+    for byte in volume {
+        let is_name = !matches!(byte, b'\\' | b'/' | b':' | b'?');
+        writer.write_all(&[if is_name { *byte } else { b'_' }])?;
+    }
+    if bun_paths::root(dir).len() == dir.len() {
+        return Ok(());
+    }
     loop {
-        // On POSIX `\` is a legal filename byte, not a separator, so only split
-        // on it under Windows (matches `write_replacing_slashes_on_windows`).
-        let sep = rest
-            .iter()
-            .position(|&b| b == b'/' || (cfg!(windows) && b == b'\\'));
+        let sep = rest.iter().position(|&b| bun_paths::is_sep(b));
         let seg = sep.map_or(rest, |i| &rest[..i]);
         PathTemplate::write_replacing_slashes_on_windows(
             writer,
@@ -2509,6 +2310,26 @@ impl PathTemplate {
         path_template_needs(&self.data, field)
     }
 
+    /// Makes `[dir]` lead to a real path, as `root_dir` is. On Windows the working directory keeps junctions and `subst` drives.
+    pub(crate) fn resolve_dir(&mut self, root_dir: &[u8]) {
+        use bun_paths::Path;
+        if !cfg!(windows) || !self.needs(PlaceholderField::Dir) {
+            return;
+        }
+        let dir = Path::resolve(&[root_dir, &self.placeholder.dir]);
+        if !matches!(bun_paths::volume(&dir), [_, b':']) {
+            return;
+        }
+        let mut buf = bun_paths::path_buffer_pool::get();
+        for ancestor in bun_paths::ancestors(&dir) {
+            if let Ok(real) = bun_sys::realpath(&Path::from(ancestor), &mut buf) {
+                let real = Path::join(&[real, &dir[ancestor.len()..]]);
+                self.placeholder.dir = Path::relative(root_dir, &real).as_bytes().into();
+                return;
+            }
+        }
+    }
+
     /// The width this template's `[hash]`/`[hashN]` asks for.
     pub(crate) fn hash_len(&self) -> usize {
         path_template_hash_len(&self.data).unwrap_or(bun_core::fmt::ContentHash::DEFAULT_LEN)
@@ -2530,21 +2351,7 @@ impl PathTemplate {
         w: &mut W,
         slice: &[u8],
     ) -> bun_io::Result<()> {
-        #[cfg(windows)]
-        {
-            let mut remain = slice;
-            while let Some(i) = strings::index_of_char(remain, b'/') {
-                let i = i as usize;
-                w.write_all(&remain[0..i])?;
-                w.write_all(&[b'\\'])?;
-                remain = &remain[i + 1..];
-            }
-            w.write_all(remain)
-        }
-        #[cfg(not(windows))]
-        {
-            w.write_all(slice)
-        }
+        w.write_all(&bun_paths::to_native(slice))
     }
 
     pub const CHUNK: PathTemplateConst = PathTemplateConst {

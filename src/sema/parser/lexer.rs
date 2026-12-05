@@ -482,11 +482,19 @@ impl<'a> Lexer<'a> {
         self.comments.truncate(keep_len);
     }
 
+    /// Forgets the comments from `pos` on, which is the end of a token.
+    pub(crate) fn discard_trivia_from(&mut self, pos: u32) {
+        self.discard_comments_from(pos);
+        let directives = (self.comment_directives).partition_point(|it| it.start < pos);
+        self.comment_directives.truncate(directives);
+        let ignored = self.ignore_comments.partition_point(|it| it.0 < pos);
+        self.ignore_comments.truncate(ignored);
+    }
+
     /// Returns the text of `atom`, which came from a token of this file. Empty for `Atom::NONE`.
     pub(crate) fn text_of(&self, atom: Atom) -> &[u8] {
         match self.names.is_own() {
             true => self.names.bytes(atom, self.src),
-            false if atom.is_none() => b"",
             false => self.atoms.bytes(atom),
         }
     }
@@ -1491,10 +1499,13 @@ impl<'a> Lexer<'a> {
             &c @ (b'8' | b'9') => (1488, u32::from(c)),
             _ => return None,
         };
-        // `bun run` reports an octal escape of one or two digits before an `8`, a `9` or the end of the string.
+        // `bun run` reports an octal escape of one or two digits before an `8`, a `9` or the end of the string or of
+        // the template piece.
         let next = self.at(end);
+        let ends_here =
+            next == quote || (quote == b'`' && next == b'$' && self.at(end + 1) == b'{');
         let is_reported_by_bun_run =
-            code == 1487 && digits.len() < 3 && (matches!(next, b'8' | b'9') || next == quote);
+            code == 1487 && digits.len() < 3 && (matches!(next, b'8' | b'9') || ends_here);
         if !self.flag(code, pos, end) {
             return None;
         }
@@ -1763,6 +1774,20 @@ impl<'a> Lexer<'a> {
                 }
                 Some(b'\\') => match self.escape(pos, &mut text) {
                     Some(end) => pos = end,
+                    None if reports && self.takes_legacy_escapes_in_templates() => {
+                        is_ascii = false;
+                        match self.legacy_escape(pos, b'`', &mut text) {
+                            Some(end) => pos = end,
+                            None if self.recovers => {
+                                self.has_escape |= pos + 1 < src.len();
+                                pos = self.invalid_escape(pos, &mut text, reports);
+                            }
+                            None => {
+                                self.buffer = text;
+                                return self.reject(Rejection::Reported);
+                            }
+                        }
+                    }
                     // An invalid escape is an error unless the template is tagged.
                     None => {
                         self.has_escape |= pos + 1 < src.len();
@@ -1803,11 +1828,16 @@ impl<'a> Lexer<'a> {
         self.template(self.start as usize, false);
     }
 
+    /// `bun run` decodes the octal escapes of a template that has no tag.
+    pub(crate) fn takes_legacy_escapes_in_templates(&self) -> bool {
+        self.compiles() || self.accepts_legacy_octal
+    }
+
     /// `ReScanTemplateToken(false)`, at a template piece that has an invalid escape.
     #[cold]
     #[inline(never)]
     pub(crate) fn rescan_template_without_tag(&mut self) {
-        if !self.recovers {
+        if !self.recovers && !self.takes_legacy_escapes_in_templates() {
             return self.reject(Rejection::Reported);
         }
         // TypeScript only scans the text after a `}` once.

@@ -8,7 +8,7 @@ use crate::diagnostics::{
     Diagnostic, Diagnostics, IgnoreCommentOptions, InternalError, LoadMessages, ProgramView, Span,
 };
 use crate::link::run_beside;
-use crate::load::contents::entry_points::NameLeftOut;
+use crate::load::contents::entry_points::{NameLeftOut, NameOfLoad};
 use crate::load::contents::worker_entries::source_path_of;
 use crate::load::contents::{
     ContentsInput, EntryPointFinder, FinderInput, FoundEntryPoint, ProgramContents,
@@ -27,7 +27,8 @@ use crate::load::runtime_roots::{
     may_interpret_files,
 };
 use crate::load::sources::{
-    FreezeInput, FrozenSources, check_unique_paths_across_projects, freeze_sources, parsed_source,
+    FreezeInput, FrozenSources, check_unique_paths_across_projects, freeze_sources,
+    may_evaluate_text, parsed_source,
 };
 use crate::load::{PerProject, ProjectId, Sources};
 use crate::modules::asks_for_original_beside_mock;
@@ -35,7 +36,7 @@ use crate::statistics::{Stage, StepClock};
 use bun_builtin_sources::{Archive, Manifest, VIRTUAL_ROOT};
 use bun_options_types::aot_options::DependencyTypeErrors;
 use bun_options_types::aot_options::ExplainSet;
-use bun_sema::atom::{Atom, Interner};
+use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{Binding, CommonJsVariable};
 use bun_sema::check::aot::FileOrigin;
 use bun_sema::fold::{Constant, FoldInputs, FoldedValue};
@@ -44,7 +45,9 @@ use bun_sema::import_sites::{
     ImportSiteKind, ImportSpecifier, find_made_requires_that_go_out_of_sight, is_load_found_late,
 };
 use bun_sema::node::NodeData;
-use bun_sema::program::{CodeAnswer, CodeView, EntryPointsFound, FileId, Files};
+use bun_sema::program::{
+    CodeAnswer, CodeView, EntryPointsFound, FileId, Files, may_name_type_at_run_time,
+};
 use bun_sema::resolve::{CodeHost, CodeOptions};
 use bun_sema::session::Session;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -93,12 +96,85 @@ fn start_asset_readers<'scope>(
     });
 }
 
+const NAMES_SPELLED: usize = 5;
+
+fn spell_first_names(
+    host: &LoadHost<'_>,
+    paths: &mut dyn ExactSizeIterator<Item = &[u8]>,
+) -> Vec<u8> {
+    let count = paths.len();
+    let spelled = paths.take(NAMES_SPELLED);
+    let spelled: Vec<Box<[u8]>> = spelled.map(|it| host.display_path_of(it)).collect();
+    let mut list = spelled.join(&b", "[..]);
+    if count > spelled.len() {
+        list.extend_from_slice(format!(" and {} more", count - spelled.len()).as_bytes());
+    }
+    list
+}
+
+fn warn_about_typed_files(
+    diagnostics: &mut Diagnostics,
+    view: ProgramView<'_, '_>,
+    host: &LoadHost<'_>,
+) {
+    let files = view.files();
+    let taken = host.files_taken_by_types();
+    if taken.is_empty() {
+        return;
+    }
+    for &file in files.compiled_files() {
+        let (analysis, atoms, hir) = (files.analysis(file), files.atoms(), files.hir(file));
+        let folder = host.directory_of(files.file_name(file));
+        let sites = analysis.import_sites.iter();
+        for site in sites.filter(|site| site.kind.loads_module()) {
+            let attributes = site.attributes.some();
+            let Some(written_type) =
+                attributes.and_then(|it| hir.import_attribute(it, known::r#type))
+            else {
+                continue;
+            };
+            for written in analysis.alternatives_of(&site.specifier) {
+                let ImportSpecifier::Pattern { prefix, suffix } = *written else {
+                    continue;
+                };
+                let written_at = [
+                    &folder[..],
+                    atoms.bytes(prefix),
+                    atoms.bytes(suffix),
+                    atoms.bytes(written_type),
+                ];
+                let start = taken.partition_point(|it| it.written_at() < written_at);
+                let length = taken[start..].partition_point(|it| it.written_at() == written_at);
+                let of_site = &taken[start..start + length];
+                if of_site.is_empty() {
+                    continue;
+                }
+                let sizes = of_site
+                    .iter()
+                    .map(|it| host.size_of_embedded_text(&it.path));
+                let size = bun_core::fmt::bytes(sizes.sum());
+                let count = match of_site.len() {
+                    1 => format!("1 file ({size})"),
+                    count => format!("{count} files ({size})"),
+                };
+                let list = spell_first_names(host, &mut of_site.iter().map(|it| &it.path[..]));
+                let node = NodeData::Expr(site.specifier_node);
+                let span = Span::of_node(hir, file, node);
+                let arguments: [&[u8]; 3] = [count.as_bytes(), atoms.bytes(written_type), &list];
+                diagnostics.add(
+                    Some(view),
+                    Diagnostic::new(Code::FilesTakenByType, Some(span), &arguments),
+                );
+            }
+        }
+    }
+}
+
 fn warn_of_files_left_out_by_patterns(
     diagnostics: &mut Diagnostics,
     view: ProgramView<'_, '_>,
     host: &LoadHost<'_>,
 ) {
-    const NAMES_SPELLED: usize = 5;
     const CURES: [&[u8]; 2] = [
         b"Write the extension (`./${lang}.json`) or `with: { type: \"json\" }` to embed them",
         b"A path that isn't a constant never finds a file whose name begins with a dot. Import it by a constant path",
@@ -136,14 +212,7 @@ fn warn_of_files_left_out_by_patterns(
                 [data, with_dot].into_iter().zip(CURES)
             });
             for (left_out, cure) in by_cure.filter(|(left_out, _)| !left_out.is_empty()) {
-                let spelled = left_out.iter().take(NAMES_SPELLED);
-                let spelled: Vec<Box<[u8]>> =
-                    spelled.map(|it| host.display_path_of(&it.path)).collect();
-                let mut list = spelled.join(&b", "[..]);
-                if left_out.len() > spelled.len() {
-                    let more = format!(" and {} more", left_out.len() - spelled.len());
-                    list.extend_from_slice(more.as_bytes());
-                }
+                let list = spell_first_names(host, &mut left_out.iter().map(|it| &it.path[..]));
                 let node = NodeData::Expr(site.specifier_node);
                 let span = Span::of_node(files.hir(file), file, node);
                 let code = Code::FilesLeftOutByPattern;
@@ -213,6 +282,22 @@ fn warn_of_names_unread_at_loads_found_late(
             {
                 let span = Span::of_node(hir, file, NodeData::Expr(site.specifier_node));
                 let code = Code::ModuleMayBeNamedAtRunTime;
+                diagnostics.add(Some(view), Diagnostic::new(code, Some(span), &[]));
+            }
+        }
+    }
+}
+
+fn warn_of_types_unread_at_requires(diagnostics: &mut Diagnostics, view: ProgramView<'_, '_>) {
+    let files = view.files();
+    for &file in files.compiled_files() {
+        let (analysis, hir) = (files.analysis(file), files.hir(file));
+        for site in analysis.import_sites {
+            if matches!(site.specifier, ImportSpecifier::Constant(_))
+                && may_name_type_at_run_time(hir, files.bound(file), &analysis.decisions, site)
+            {
+                let span = Span::of_node(hir, file, NodeData::Expr(site.specifier_node));
+                let code = Code::RequiredTypeIsNotRead;
                 diagnostics.add(Some(view), Diagnostic::new(code, Some(span), &[]));
             }
         }
@@ -376,7 +461,7 @@ fn find_worker_positions(
 ) -> Vec<(Vec<u8>, u32)> {
     let mut places = Vec::new();
     for &(file, start) in workers {
-        let hir = &files.module(file).hir;
+        let hir = files.hir(file);
         let ExprKind::New(call) = hir[start].kind else {
             continue;
         };
@@ -411,7 +496,7 @@ fn find_unknown_node_workers(
                 true => (Code::WorkerTextNotCompiled, &[]),
                 false => (Code::WorkerStartedFromUnknownValue, &[names_left_out]),
             };
-            let span = Span::of_node(&files.module(file).hir, file, start.at);
+            let span = Span::of_node(files.hir(file), file, start.at);
             said.push(Diagnostic::new(code, Some(span), arguments));
         }
     }
@@ -426,7 +511,7 @@ fn find_missing_node_workers(files: &Files<'_>, contents: &ProgramContents) -> V
         };
         let starts = source.contents.named_node_workers.iter();
         for &at in starts.filter(|&&at| !contents.is_followed_worker(file, at)) {
-            let span = Span::of_node(&files.module(file).hir, file, NodeData::Expr(at));
+            let span = Span::of_node(files.hir(file), file, NodeData::Expr(at));
             let code = Code::WorkerStartedFromUnknownValue;
             said.push(Diagnostic::new(code, Some(span), &[b""]));
         }
@@ -509,11 +594,12 @@ fn gets_at_module_loader(files: &Files<'_>, file: FileId, builtins: &ResolvedBui
         let mut builtins_held = expressions.filter_map(|it| builtins.builtin_of_expression(it));
         builtins_held.any(|id| is(id, BuiltinId::NodeModule))
     };
+    let hands_object_on = || (builtins.exposed().iter()).any(|&id| is(id, BuiltinId::NodeModule));
     builtins
         .mentioned()
         .iter()
         .any(|&id| match is(id, BuiltinId::NodeModule) {
-            true => holds_object(),
+            true => holds_object() || hands_object_on(),
             false => {
                 let mut members = table::members(BuiltinId::NodeModule).iter();
                 tables_of_loaders.iter().any(|&loaders| is(id, loaders))
@@ -548,6 +634,7 @@ fn may_run_code_outside_image(files: &Files<'_>, file: FileId) -> bool {
 struct FoundByLoad {
     entry_points: Vec<FoundEntryPoint>,
     followed_workers: Vec<(FileId, ExprId)>,
+    names_of_loads: Vec<NameOfLoad>,
     names_written: Vec<EntryPointPaths>,
     names_left_out: Vec<NameLeftOut>,
 }
@@ -631,7 +718,11 @@ impl<'a> Build<'a> {
             }
             Some(_) => Some(ChosenThreads::new(self.threads)),
         };
-        let disk = create_disk(options, self.threads);
+        let mut disk = create_disk(options, self.threads);
+        if self.provider.has_resolve_plugins() {
+            // A plugin may wait for another build.
+            disk = disk.without_reader_threads();
+        }
         let application_session = sessions.application;
         let atoms = Interner::new_in(application_session);
         let builtin_names = BuiltinNames::new(&atoms);
@@ -777,11 +868,12 @@ impl<'a> Build<'a> {
                 let application = application?;
                 let names_written = finder.take_names_written();
                 let names_left_out = finder.take_excluded_names();
-                let (entry_points, followed_workers) =
+                let (entry_points, followed_workers, names_of_loads) =
                     finder.finish(application.files(), options.entry_points.len());
                 let found = FoundByLoad {
                     entry_points,
                     followed_workers,
+                    names_of_loads,
                     names_written,
                     names_left_out,
                 };
@@ -894,9 +986,7 @@ impl<'a> Build<'a> {
         // A string can import code from disk, and that code any built-in module.
         let evaluates_text = options.aot.loads_code_from_disk
             && !options.load.runs_tests
-            && (files.compiled_files().iter())
-                .filter_map(|&file| parsed_source(files, file))
-                .any(|source| source.builtins.mentions_evaluator());
+            && may_evaluate_text(files);
         let inputs =
             self.create_runtime_load_inputs(shared, session, &roots, &contents, evaluates_text);
         let takes_known_regions = Cell::new(true);
@@ -951,7 +1041,9 @@ impl<'a> Build<'a> {
         }
         if !options.aot.checks_only && !options.aot.runs_in_place {
             warn_of_files_left_out_by_patterns(&mut self.diagnostics, view, host);
+            warn_about_typed_files(&mut self.diagnostics, view, host);
             warn_of_guesses_left_out(&mut self.diagnostics, view, host);
+            warn_of_types_unread_at_requires(&mut self.diagnostics, view);
             if !options.aot.loads_code_from_disk {
                 warn_of_names_unread_at_loads_found_late(&mut self.diagnostics, view);
                 warn_of_folders_unread_at_resolves(&mut self.diagnostics, view, host);
@@ -984,6 +1076,7 @@ impl<'a> Build<'a> {
                 found.names_written,
             );
             self.started_workers.names = names;
+            self.started_workers.names_of_loads = found.names_of_loads;
             for diagnostic in said {
                 self.diagnostics.add(None, diagnostic);
             }
@@ -1466,6 +1559,7 @@ mod tests {
             ),
             (r#"vi.mock("./helper.cjs");"#, PLAIN, false),
             (r#"await vi.importActual("./helper.cjs");"#, PLAIN, false),
+            (r#"await vi.importActual("node:module");"#, PLAIN, false),
             (r#"vi.resetModules();"#, PLAIN, false),
         ];
         let mut wrong = Vec::new();

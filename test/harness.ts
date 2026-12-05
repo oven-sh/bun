@@ -16,9 +16,7 @@ import os from "node:os";
 import { dirname, isAbsolute, join, sep } from "path";
 import { locksEnvironment } from "./aot/hardened";
 import { ownTemporaryFolder } from "./aot/harness/temporary-folders";
-import "./aot/harness/without-installing-packages";
-
-export const BREAKING_CHANGES_BUN_1_2 = false;
+import { temporaryFolderThatInstalls } from "./aot/harness/without-installing-packages";
 
 export const isMacOS = process.platform === "darwin";
 export const isLinux = process.platform === "linux";
@@ -54,7 +52,6 @@ export const libcFamily: "glibc" | "musl" =
 export const isMusl = isLinux && libcFamily === "musl";
 export const isGlibc = isLinux && libcFamily === "glibc";
 export const isBuildKite = process.env.BUILDKITE === "true";
-export const isVerbose = process.env.DEBUG === "1";
 
 // Use these to mark a test as flaky or broken.
 // This will help us keep track of these tests.
@@ -103,6 +100,7 @@ export const bunEnv: NodeJS.Dict<string> = {
   // Tests drive `bun update --interactive` by writing keystrokes to a pipe;
   // the real command refuses on non-TTY stdin. Bypass that gate under test.
   BUN_INTERNAL_INTERACTIVE_ASSUME_TTY: "1",
+  BUN_INTERNAL_CHECK_COMPRESSION: process.env.BUN_INTERNAL_CHECK_COMPRESSION || "1",
   BUN_GARBAGE_COLLECTOR_LEVEL: process.env.BUN_GARBAGE_COLLECTOR_LEVEL || "0",
   BUN_FEATURE_FLAG_EXPERIMENTAL_BAKE: "1",
   BUN_DEBUG_linkerctx: "0",
@@ -738,17 +736,20 @@ export function tempDirWithFiles(
   return base;
 }
 
+// On Windows a process that was just killed can hold the folder for a moment: a child that a job
+// object ends after its parent, for one. The folder is busy then. A program in it that has not quite ended may not be removed.
+const isHeldByEndingProcess = (error: any) => isWindows && (error?.code === "EBUSY" || error?.code === "EPERM");
+
 class DisposableString extends String {
   [Symbol.dispose]() {
-    // On Windows a process that was just killed can hold the folder for a moment: a child that a job
-    // object ends after its parent, for one. `rmSync` does not act on `maxRetries`.
+    // `rmSync` does not act on `maxRetries`.
     const deadline = Date.now() + 5000;
     while (true) {
       try {
         fs.rmSync(this + "", { recursive: true, force: true });
         return;
       } catch (error: any) {
-        if (!isWindows || error?.code !== "EBUSY" || Date.now() > deadline) throw error;
+        if (!isHeldByEndingProcess(error) || Date.now() > deadline) throw error;
         sleepSync(50);
       }
     }
@@ -759,7 +760,7 @@ class DisposableString extends String {
       try {
         return await fs.promises.rm(this + "", { recursive: true, force: true });
       } catch (error: any) {
-        if (!isWindows || error?.code !== "EBUSY" || Date.now() > deadline) throw error;
+        if (!isHeldByEndingProcess(error) || Date.now() > deadline) throw error;
         await Bun.sleep(50);
       }
     }
@@ -772,6 +773,16 @@ export function tempDir(
 ): string & DisposableString & AsyncDisposable {
   const base = tempDirWithFiles(basename, filesOrAbsolutePathToCopyFolderFrom);
 
+  return new DisposableString(base) as string & DisposableString & AsyncDisposable;
+}
+
+/** `tempDir`, but with no node_modules folder above it. Auto-install is off in the other temporary folders. */
+export function autoInstallTempDir(
+  basename: string,
+  filesOrAbsolutePathToCopyFolderFrom: DirectoryTree | string,
+): string & DisposableString & AsyncDisposable {
+  const base = ownTemporaryFolder(fs.mkdtempSync(join(temporaryFolderThatInstalls(), basename + "_")));
+  makeTreeSync(base, filesOrAbsolutePathToCopyFolderFrom);
   return new DisposableString(base) as string & DisposableString & AsyncDisposable;
 }
 
@@ -799,6 +810,68 @@ export function substDrive(dir: string): Disposable & { root: string } {
     }
   }
   throw new Error("no free drive letter for subst");
+}
+
+const withoutProcFd = ["unshare", "-Urm", "sh", "-c", 'mount -t tmpfs none /proc/$$/fd && exec "$@"', "sh"];
+
+/** Whether `dirWithoutFdPaths` works here. */
+export function canHideFdPaths(): boolean {
+  // diskpart needs elevation, as does `net session`.
+  const cmd = isWindows ? ["net", "session"] : [...withoutProcFd, "true"];
+  return (
+    (isWindows || (isLinux && Bun.which("unshare") !== null)) &&
+    Bun.spawnSync({ cmd, stdio: ["ignore", "ignore", "ignore"] }).exitCode === 0
+  );
+}
+
+/**
+ * A place where the system can't say which path an open file has. On Linux, what runs behind `cmd` has an empty
+ * `/proc/self/fd`. On Windows, `dir` is a junction into a volume that has neither a drive letter nor a mount folder,
+ * which takes a few seconds to make and to remove.
+ */
+export function dirWithoutFdPaths(): Disposable & { dir: string; cmd: string[] } {
+  using stack = new DisposableStack();
+  let dir = String(stack.use(tempDir("no-fd-paths", {})));
+  if (isWindows) {
+    const run = (...cmd: string[]) => Bun.spawnSync({ cmd, stdio: ["ignore", "pipe", "pipe"] });
+    const script = join(dir, "diskpart.txt");
+    const diskpart = (...lines: string[]) => {
+      fs.writeFileSync(script, lines.join("\r\n") + "\r\n");
+      const deadline = Date.now() + 30_000;
+      let result;
+      // 11: nothing ran, because the Virtual Disk service is stopping after another diskpart.
+      do result = run("diskpart", "/s", script);
+      while (result.exitCode === 11 && Date.now() < deadline);
+      if (result.exitCode !== 0) throw new Error(`diskpart exited with ${result.exitCode}: ${result.stdout}`);
+    };
+    const vdisk = `vdisk file="${join(dir, "disk.vhd")}"`;
+    const label = basename(dir);
+    stack.defer(() => diskpart(`select ${vdisk}`, "detach vdisk"));
+    diskpart(
+      `create ${vdisk} maximum=256 type=expandable`,
+      `select ${vdisk}`,
+      "attach vdisk",
+      "create partition primary",
+      `format fs=ntfs label="${label}" quick`,
+    );
+    // `*** NO MOUNT POINTS ***`, in the language of the system.
+    const volume = Array.from(
+      `${run("mountvol").stdout}`.matchAll(/(\\\\\?\\Volume\{.{36}\}\\)\s+\*\*\*/g),
+      match => match[1],
+    ).find(volume => run("fsutil", "fsinfo", "volumeinfo", volume).stdout.includes(label));
+    if (!volume) throw new Error("the new volume is missing or has a name");
+    // Not to the root: Windows can take such a junction for a mount folder.
+    const junction = join(dir, "volume");
+    fs.mkdirSync(volume + "folder");
+    // `fs.symlinkSync` only makes junctions to drive letters.
+    if (run("cmd.exe", "/d", "/c", "mklink", "/J", junction, volume + "folder").exitCode !== 0) {
+      throw new Error("mklink failed");
+    }
+    stack.defer(() => fs.rmdirSync(junction));
+    dir = junction;
+  }
+  const kept = stack.move();
+  return { dir, cmd: isWindows ? [] : withoutProcFd, [Symbol.dispose]: () => kept.dispose() };
 }
 
 export function tempDirWithFilesAnon(filesOrAbsolutePathToCopyFolderFrom: DirectoryTree | string): string {
@@ -841,7 +914,7 @@ export function unprivilegedSpawnOptions(dir: string): { uid?: number; gid?: num
     for (const entry of fs.readdirSync(dir, { recursive: true, encoding: "utf8" })) {
       fs.lchownSync(join(dir, entry), NOBODY, NOBODY);
     }
-    const tmp = fs.realpathSync(os.tmpdir());
+    const tmp = fs.realpathSync(temporaryFolderThatInstalls());
     for (let parent = dirname(fs.realpathSync(dir)); parent !== dirname(parent); parent = dirname(parent)) {
       const mode = fs.statSync(parent).mode & 0o7777;
       if (mode & 0o001) continue;
@@ -2203,6 +2276,24 @@ export function waitForFileToExist(path: string, interval_ms: number) {
   }
 }
 
+/** Linux only. `state` is the third field of `/proc/<pid>/task/<tid>/stat`: "T" is stopped, "Z" is a zombie. */
+export async function untilEveryThreadIs(state: string, pid: number) {
+  const states = () =>
+    fs.readdirSync(`/proc/${pid}/task`).map(tid => {
+      try {
+        const stat = fs.readFileSync(`/proc/${pid}/task/${tid}/stat`, "utf8");
+        return stat[stat.lastIndexOf(")") + 2];
+      } catch {
+        return "X";
+      }
+    });
+  const deadline = performance.now() + 30_000;
+  while (states().some(other => other !== state)) {
+    if (performance.now() > deadline) throw new Error(`threads of ${pid}: ${states()}`);
+    await Bun.sleep(1);
+  }
+}
+
 export function libcPathForDlopen() {
   switch (process.platform) {
     case "linux":
@@ -2293,7 +2384,7 @@ export async function hostedGitRepository(cloneUrls: string[], files: Record<str
     return stdout.trim();
   };
   await git("-c", "init.defaultBranch=main", "init", "--quiet");
-  await git("add", "-A");
+  await git("add", "-A", "--force");
   await git("-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "init");
   const key = `url.${Bun.pathToFileURL(String(dir)).href}.insteadOf`;
   const config: Record<string, string> = { GIT_ALLOW_PROTOCOL: "file", GIT_CONFIG_COUNT: `${cloneUrls.length}` };

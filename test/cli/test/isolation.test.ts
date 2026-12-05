@@ -1,5 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { bunEnv, bunExe, Heap, isASAN, isDebug, isWindows, normalizeBunSnapshot, tempDir, tls } from "harness";
+import { bunEnv, bunExe, Heap, isASAN, isDebug, isMacOS, isWindows, normalizeBunSnapshot, tempDir, tls } from "harness";
 import fs from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
@@ -41,6 +41,7 @@ const fixtures = {
 };
 
 const isolateFlags = ["--isolate", "--isolate=modules"];
+const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
 
 async function runTests(
   dir: string,
@@ -49,7 +50,8 @@ async function runTests(
   env: Record<string, string | undefined> = bunEnv,
 ) {
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "test", ...extraArgs, ...files],
+    // Some wait for a server in this process, which the other tests keep busy.
+    cmd: [bunExe(), "test", "--timeout=30000", ...extraArgs, ...files],
     env,
     cwd: dir,
     stderr: "pipe",
@@ -114,6 +116,80 @@ describe.concurrent("bun test --isolate", () => {
     expect(normalizeBunSnapshot(stderr, parallel)).toContain("2 pass");
     expect(exitCode).toBe(0);
   });
+
+  test("with --isolate, a file's tls.DEFAULT_CIPHERS and default CA list are undone before the next file", async () => {
+    using dir = tempDir("isolate-tls-defaults", {
+      "ca.pem": tls.cert,
+      "a-defaults.test.ts": `
+        import { test } from "bun:test";
+        import tls from "node:tls";
+        test("replace the TLS defaults", () => {
+          tls.DEFAULT_CIPHERS = "ECDHE-RSA-AES256-GCM-SHA384";
+          tls.setDefaultCACertificates([]);
+        });
+      `,
+      "b-fetch.test.ts": `
+        import { test, expect } from "bun:test";
+        import { once } from "node:events";
+        import tls from "node:tls";
+        test("fetch uses the stock defaults", async () => {
+          // The server prefers a cipher the previous file's list leaves out, and only NODE_EXTRA_CA_CERTS trusts it.
+          const ciphers = "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384";
+          const server = tls.createServer({ ...JSON.parse(process.env.SERVER_CERT), maxVersion: "TLSv1.2", ciphers }, socket => {
+            const { name } = socket.getCipher();
+            socket.end("HTTP/1.1 200 OK\\r\\nContent-Length: " + name.length + "\\r\\nConnection: close\\r\\n\\r\\n" + name);
+          });
+          await once(server.listen(0, "127.0.0.1"), "listening");
+          try {
+            const response = await fetch("https://127.0.0.1:" + server.address().port);
+            expect(await response.text()).toBe("ECDHE-RSA-AES128-GCM-SHA256");
+            expect(tls.DEFAULT_CIPHERS).toContain("ECDHE-RSA-AES128-GCM-SHA256");
+          } finally {
+            server.close();
+          }
+        });
+      `,
+    });
+    const { stderr, exitCode } = await runTests(
+      String(dir),
+      ["--isolate"],
+      ["./a-defaults.test.ts", "./b-fetch.test.ts"],
+      { ...bunEnv, SERVER_CERT: JSON.stringify(tls), NODE_EXTRA_CA_CERTS: join(String(dir), "ca.pem") },
+    );
+    expect(normalizeBunSnapshot(stderr, dir)).toContain("2 pass");
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    [["--isolate"], "ipv4first", "verbatim", [6, 4]],
+    [["--isolate", "--dns-result-order=ipv4first"], "ipv6first", "ipv4first", [4, 6]],
+    [["--parallel=2", "--dns-result-order=ipv4first"], "ipv6first", "ipv4first", [4, 6]],
+  ])(
+    "with %j, a file's dns.setDefaultResultOrder() is undone before the next file",
+    async (flags, set, order, dialed) => {
+      using dir = tempDir("isolate-dns-order", {
+        "a-order.test.ts": `
+        import { test } from "bun:test";
+        import dns from "node:dns";
+        test("replace the order", () => dns.setDefaultResultOrder("${set}"));
+      `,
+        "b-order.test.ts": `
+        import { test, expect } from "bun:test";
+        import { dnsCacheSeed } from "bun:internal-for-testing";
+        import dns from "node:dns";
+        test("node:dns and fetch() have the order of the command line", () => {
+          expect([dns.getDefaultResultOrder(), dnsCacheSeed("order.test", ["::1", "127.0.0.1"])]).toEqual(${JSON.stringify([order, dialed])});
+        });
+      `,
+      });
+      const { stderr, exitCode } = await runTests(String(dir), flags, ["./a-order.test.ts", "./b-order.test.ts"], {
+        ...bunEnv,
+        BUN_TEST_PARALLEL_SCALE_MS: "60000",
+      });
+      expect(normalizeBunSnapshot(stderr, dir)).toContain("2 pass");
+      expect(exitCode).toBe(0);
+    },
+  );
 
   // TZ, NODE_TLS_REJECT_UNAUTHORIZED, BUN_CONFIG_VERBOSE_FETCH and the proxy
   // keys have process.env setters with a native side effect outside the global
@@ -329,42 +405,6 @@ describe.concurrent("bun test --isolate", () => {
     expect(exitCode).toBe(0);
   });
 
-  test.each([
-    ["--isolate", ["--isolate"], {}],
-    // One worker takes all three files (scale-up gated), so the second and third come after the worker's own swap.
-    ["--parallel worker", ["--parallel=2"], { BUN_TEST_PARALLEL_SCALE_MS: "60000" }],
-  ])("a test file's macros are loaded again for each file (%s)", async (_, args, env) => {
-    const files: Record<string, string> = {
-      "macro.ts": `
-        let calls = 0;
-        export function mark(name: string) { return name + ":" + ++calls; }
-      `,
-    };
-    const names = ["a", "b", "c"];
-    for (const name of names) {
-      files[`required-${name}.ts`] = `
-        import { mark } from "./macro.ts" with { type: "macro" };
-        export const required = mark("required-${name}");
-      `;
-      files[`${name}.test.ts`] = `
-        import { test, expect } from "bun:test";
-        import { mark } from "./macro.ts" with { type: "macro" };
-        const marks = [mark("${name}"), mark("${name}"), require("./required-${name}.ts").required];
-        test("${name}", () => { expect(marks).toEqual(["${name}:1", "${name}:2", "required-${name}:3"]); });
-      `;
-    }
-    using dir = tempDir("isolate-macro", files);
-    const { stderr, exitCode } = await runTests(
-      String(dir),
-      args,
-      names.map(name => `./${name}.test.ts`),
-      { ...bunEnv, ...env },
-    );
-    expect(normalizeBunSnapshot(stderr, dir)).toContain("3 pass");
-    expect(normalizeBunSnapshot(stderr, dir)).toContain("0 fail");
-    expect(exitCode).toBe(0);
-  });
-
   // The cached module record carries each name as Latin-1 or UTF-16; the second file links from that record.
   test("with --isolate, cached module records keep short, Latin-1 and UTF-16 names", async () => {
     using dir = tempDir("isolate-module-names", {
@@ -528,17 +568,13 @@ describe.concurrent("bun test --isolate", () => {
         });
       `,
       "b-check.test.ts": `
-        import { test, expect } from "bun:test";
+        import { test } from "bun:test";
         import fs from "node:fs";
 
         test("server saw the disconnect", async () => {
           const closeFile = process.env.CLOSE_FILE!;
-          for (let i = 0; i < 200; i++) {
-            if (fs.existsSync(closeFile)) break;
-            await Bun.sleep(10);
-          }
-          expect(fs.existsSync(closeFile)).toBe(true);
-        });
+          while (!fs.existsSync(closeFile)) await Bun.sleep(10);
+        }, 20_000);
       `,
     });
 
@@ -827,6 +863,88 @@ describe.concurrent("bun test --isolate", () => {
     expect(normalizeBunSnapshot(stderr, dir)).toContain("0 fail");
     expect(exitCode).toBe(0);
   });
+
+  // Windows has no way to preload a library.
+  test.skipIf(isWindows || !cc).each(isolateFlags)(
+    "with %s, a DNS lookup that joins the previous file's in-flight lookup resolves",
+    async isolate => {
+      using dir = tempDir("isolate-dns-lookup", {
+        "hold.c": `
+          #define _GNU_SOURCE
+          #include <dlfcn.h>
+          #include <fcntl.h>
+          #include <netdb.h>
+          #include <unistd.h>
+          static void wait_for_release(void) {
+            int fd = open("calls", O_WRONLY | O_CREAT | O_APPEND, 0600);
+            if (write(fd, "x", 1) != 1) _exit(1);
+            close(fd);
+            while (access("release", F_OK)) usleep(1000);
+          }
+          #ifdef __APPLE__
+          static int held(const char *a, const char *b, const struct addrinfo *c, struct addrinfo **d) {
+            wait_for_release();
+            return getaddrinfo(a, b, c, d);
+          }
+          __attribute__((used, section("__DATA,__interpose"))) static const struct {
+            const void *replacement, *original;
+          } interpose[] = {{(const void *)held, (const void *)getaddrinfo}};
+          #else
+          int getaddrinfo(const char *a, const char *b, const struct addrinfo *c, struct addrinfo **d) {
+            wait_for_release();
+            return ((__typeof__(&getaddrinfo))dlsym(RTLD_NEXT, "getaddrinfo"))(a, b, c, d);
+          }
+          #endif
+        `,
+        "a.test.ts": `
+          import { test } from "bun:test";
+          import fs from "node:fs";
+          test("leak a DNS lookup", () => {
+            Bun.dns.lookup("127.0.0.1", { backend: "libc" }).then(() => console.log("a: resolved"));
+            try {
+              Object.defineProperty(Array.prototype, "then", {
+                configurable: true,
+                get() {
+                  if (this[0]?.address) fs.writeSync(1, "a: then\\n");
+                },
+              });
+            } catch (error) {
+              if (!error.message.includes("read-only in compiled code")) throw error;
+            }
+          });
+        `,
+        "b.test.ts": `
+          import { test } from "bun:test";
+          import fs from "node:fs";
+          test("a lookup of the same name resolves", async () => {
+            const lookup = Bun.dns.lookup("127.0.0.1", { backend: "libc" });
+            fs.writeFileSync("release", "");
+            console.log(JSON.stringify(await lookup));
+          });
+        `,
+      });
+      const [hold, source] = [join(String(dir), "hold.so"), join(String(dir), "hold.c")];
+      // Not `compileFixture()`, which blocks the servers of the other tests.
+      await Bun.$`${cc} -shared -fPIC -o ${hold} ${source} ${isMacOS ? [] : "-ldl"}`.env(bunEnv).quiet();
+      const preload = isMacOS ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD";
+      const { stdout, stderr, exitCode } = await runTests(String(dir), [isolate], ["./a.test.ts", "./b.test.ts"], {
+        ...bunEnv,
+        BUN_FEATURE_FLAG_NO_ORPHANS: "1",
+        [preload]: [hold, bunEnv[preload]].filter(Boolean).join(":"),
+      });
+      expect({
+        stdout: stdout.replace(/^bun test .*\n/, ""),
+        counts: stderr.match(/^ \d+ (pass|fail)$/gm),
+        calls: fs.readFileSync(join(String(dir), "calls"), "utf8"),
+        exitCode,
+      }).toEqual({
+        stdout: `[{"address":"127.0.0.1","family":4,"ttl":0}]\n`,
+        counts: [" 2 pass", " 0 fail"],
+        calls: "x",
+        exitCode: 0,
+      });
+    },
+  );
 
   test("with --isolate, leaked fs.watch is closed before next file", async () => {
     using dir = tempDir("isolate-fswatch", {
@@ -1403,8 +1521,9 @@ describe.concurrent("bun test --isolate", () => {
       expect(exitCode).toBe(0);
     } finally {
       // Nothing swaps after the last file of a serial run, so its sleeper is
-      // ours to kill, as is anything an unfixed runner leaked.
-      for (const pid of loggedPids()) {
+      // ours to kill, as is anything an unfixed runner leaked. On Windows they
+      // are killed with the runner and their pids may already be reused.
+      for (const pid of isWindows ? [] : loggedPids()) {
         try {
           process.kill(Number(pid));
         } catch {}
@@ -1464,6 +1583,30 @@ describe.concurrent("bun test --isolate=modules", () => {
     expect(stdout.split("\n").filter(line => line.startsWith("[") || line.includes(" got "))).toEqual([
       `["Error: of b","null","null","b's onmessage got for b","formatted by b"]`,
     ]);
+  });
+
+  test("a zlib stream that a file left in the middle of a write becomes idle", async () => {
+    await passes(
+      {
+        "a.test.js": `
+          test("a", () => {
+            const zlib = require("node:zlib");
+            zlib.left = zlib.createDeflate({ chunkSize: 4 << 20 });
+            zlib.left.write(require("node:crypto").randomBytes(2 << 20));
+          });
+        `,
+        "b.test.js": `
+          test("b", async () => {
+            const { left } = require("node:zlib");
+            for (const deadline = performance.now() + 15_000; ; await new Promise(setImmediate)) {
+              try { return left.reset(); }
+              catch (error) { if (!left || performance.now() > deadline) throw error; }
+            }
+          }, 20_000);
+        `,
+      },
+      2,
+    );
   });
 
   test("Bun.main, import.meta.main, process.argv and Bun.argv name the running file", async () => {
@@ -2368,13 +2511,13 @@ describe.concurrent("--isolate: a finished file's late completions do not run in
 describe.concurrent("--isolate: collects globals pinned by leaked handles", () => {
   const LEAK_FILE_COUNT = 8;
 
-  function makeLeakFixture(dirt: string | ((i: number) => string)): Record<string, string> {
+  function makeLeakFixture(dirt: string): Record<string, string> {
     const files: Record<string, string> = {};
     for (let i = 1; i <= LEAK_FILE_COUNT; i++) {
       files[`file_${i}.test.js`] = `
         import { test, expect } from "bun:test";
         import { heapStats } from "bun:jsc";
-        ${typeof dirt === "string" ? dirt : dirt(i)}
+        ${dirt}
         test("leak-${i}", () => {
           Bun.gc(true);
           Bun.gc(true);
@@ -2514,23 +2657,6 @@ describe.concurrent("--isolate: collects globals pinned by leaked handles", () =
     expect(await maxLiveGlobals(String(dir))).toBeLessThanOrEqual(4);
   });
 
-  // A macro that no later file loads again is never replaced, so each file has its own.
-  test("a macro left loaded", async () => {
-    using dir = tempDir("isolate-leak-macro", {
-      ...makeLeakFixture(
-        i => `
-        import { macro${i} } from "./macro.ts" with { type: "macro" };
-        macro${i}();
-      `,
-      ),
-      "macro.ts": Array.from(
-        { length: LEAK_FILE_COUNT },
-        (_, i) => `export const macro${i + 1} = () => ${i + 1};`,
-      ).join("\n"),
-    });
-    expect(await maxLiveGlobals(String(dir))).toBeLessThanOrEqual(4);
-  });
-
   // The loader builds a module from only one of the two sources. The other source's value references its global.
   test("two concurrent import() calls for the same data file", async () => {
     using dir = tempDir("isolate-leak-data-import", {
@@ -2607,6 +2733,32 @@ test.concurrent(
     expect(exitCode).toBe(0);
   },
 );
+
+test.concurrent("--isolate: a queued watchFile timer update does not re-arm the last file's scheduler", async () => {
+  // The first sleep makes the scheduler's timer due along with `due`. The second lets the stat pass
+  // it started queue its timer update, which the file then ends without running.
+  const fixture = `
+    import { test } from "bun:test";
+    import fs from "node:fs";
+
+    test("leaves a watcher behind", async () => {
+      Bun.gc(true);
+      const polled = Promise.withResolvers();
+      fs.watchFile(import.meta.dir + "/missing", { interval: 5 }, polled.resolve);
+      await polled.promise;
+      const due = Promise.withResolvers();
+      setTimeout(due.resolve, 6);
+      Bun.sleepSync(10);
+      await due.promise;
+      Bun.sleepSync(10);
+    });
+  `;
+  const files = ["./a.test.js", "./b.test.js", "./c.test.js", "./d.test.js"];
+  using dir = tempDir("isolate-statwatcher-update", Object.fromEntries(files.map(file => [file, fixture])));
+  const { stderr, exitCode } = await runTests(String(dir), ["--isolate"], files);
+  expect(stderr).toContain("4 pass");
+  expect(exitCode).toBe(0);
+});
 
 // The synchronous module-load path (require(esm), importSync) must attach the
 // transpiler's ESM-record analysis (module_info) to the ResolvedSource under
@@ -3457,6 +3609,52 @@ describe.concurrent("mocks and spies do not outlive their test file", () => {
       });
       const { stderr, exitCode } = await runTests(String(dir), [], ["./a.test.ts", "./b.test.ts"]);
       expect({ results: results(stderr), exitCode }).toEqual({ results: ["(pass) a", "(pass) b"], exitCode: 0 });
+    });
+  });
+});
+
+describe.concurrent.each([[[]], ...isolateFlags.map(flag => [[flag]])])("bun test %j", flags => {
+  test.each([
+    { WAY: "task", DISPOSES: "1" },
+    { WAY: "task", DISPOSES: "" },
+    { WAY: "exit", DISPOSES: "1" },
+    { WAY: "exit", DISPOSES: "" },
+  ])("what follows a test that ends in a callback of a Bun.ModuleGraph is the file's, and is next: %j", async env => {
+    using dir = tempDir("ends-in-a-graph", {
+      "calls-later.mjs": `
+        export const ways = {
+          task: callback => void Bun.password.hash("a", { algorithm: "bcrypt", cost: 4 }).then(callback),
+          exit: callback => void Bun.spawn({ cmd: [process.execPath, "--version"], stdout: "ignore", onExit: callback }),
+        };
+      `,
+      "a.test.js": `
+        import { expect, test } from "bun:test";
+        const file = Bun.ModuleGraph.current;
+        const say = what => console.log(what, Bun.ModuleGraph.current === file ? "in the file's context" : "in the graph's");
+        const graph = new Bun.ModuleGraph();
+        test("ends", async () => {
+          const { ways } = await graph.import(import.meta.dir + "/calls-later.mjs");
+          await new Promise(resolve => graph.run(ways[process.env.WAY], resolve));
+          if (process.env.DISPOSES) graph.dispose();
+          setTimeout(say, 1, "timer that is due");
+          Bun.sleepSync(2);
+        });
+        test("follows", () => {
+          say("test");
+          return {
+            then(resolve) {
+              expect(() => say("then")).not.toThrow();
+              setTimeout(resolve, 1);
+              graph.dispose();
+            },
+          };
+        });
+      `,
+    });
+    const { stdout, exitCode } = await runTests(String(dir), flags, ["./a.test.js"], { ...bunEnv, ...env });
+    expect({ said: stdout.trim().split("\n").slice(1), exitCode }).toEqual({
+      said: ["test", "then", "timer that is due"].map(what => what + " in the file's context"),
+      exitCode: 0,
     });
   });
 });

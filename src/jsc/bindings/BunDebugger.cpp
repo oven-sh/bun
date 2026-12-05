@@ -3,6 +3,7 @@
 #include "BunDebugger.h"
 #include "BunCompiledModules.h"
 #include "CodeGenerationFromStrings.h"
+#include "EventLoopKeepAlive.h"
 #include "ZigGlobalObject.h"
 
 #include <JavaScriptCore/InspectorFrontendChannel.h>
@@ -22,8 +23,6 @@
 #include "InspectorBunFrontendDevServerAgent.h"
 #include "InspectorHTTPServerAgent.h"
 
-extern "C" void Bun__tickWhilePaused(bool*);
-
 namespace Bun {
 using namespace JSC;
 using namespace WebCore;
@@ -32,7 +31,7 @@ class BunInspectorConnection;
 
 static WebCore::ScriptExecutionContext* debuggerScriptExecutionContext = nullptr;
 static WTF::Lock inspectorConnectionsLock = WTF::Lock();
-static WTF::UncheckedKeyHashMap<ScriptExecutionContextIdentifier, Vector<RefPtr<BunInspectorConnection>, 8>>* inspectorConnections = nullptr;
+static WTF::HashMap<ScriptExecutionContextIdentifier, Vector<RefPtr<BunInspectorConnection>, 8>>* inspectorConnections = nullptr;
 
 // When the inspected JS thread is paused at a breakpoint (inside runWhilePaused),
 // it waits on this condition for the debugger thread to deliver new messages or
@@ -103,7 +102,7 @@ public:
         : Inspector::FrontendChannel()
         , globalObject(globalObject)
         , scriptExecutionContextIdentifier(scriptExecutionContext.identifier())
-        , unrefOnDisconnect(shouldRefEventLoop)
+        , shouldRefEventLoop(shouldRefEventLoop)
     {
     }
 
@@ -123,11 +122,12 @@ public:
 
     void doConnect(WebCore::ScriptExecutionContext& context)
     {
-        this->status = ConnectionStatus::Connected;
+        // The debugger thread may have asked to disconnect since the caller looked.
+        auto pending = ConnectionStatus::Pending;
+        if (!this->status.compare_exchange_strong(pending, ConnectionStatus::Connected))
+            return;
         auto* globalObject = context.jsGlobalObject();
-        if (this->unrefOnDisconnect) {
-            Bun__VmHandle__refKeepAlive(WebCore::clientData(JSC::getVM(globalObject))->vmHandle, BunLoopKind::Regular, 1);
-        }
+        this->keepAlive.setActive(this->shouldRefEventLoop);
         globalObject->setInspectable(true);
         auto& inspector = globalObject->inspectorDebuggable();
         inspector.setInspectable(true);
@@ -201,30 +201,30 @@ public:
         }
 
         ScriptExecutionContext::ensureOnContextThread(scriptExecutionContextIdentifier, [connection = Ref { *this }](ScriptExecutionContext& context) {
-            if (connection->status == ConnectionStatus::Disconnected)
-                return;
-
-            connection->status = ConnectionStatus::Disconnected;
-
-            // Do not call .disconnect() if we never actually connected.
-            if (connection->hasEverConnected) {
-                connection->inspector().disconnect(connection.get());
-            }
-
-            if (connection->unrefOnDisconnect) {
-                connection->unrefOnDisconnect = false;
-                Bun__VmHandle__refKeepAlive(WebCore::clientData(context.vm())->vmHandle, BunLoopKind::Regular, -1);
-            }
-
-            {
-                Locker<Lock> locker(inspectorConnectionsLock);
-                if (inspectorConnections) {
-                    auto it = inspectorConnections->find(connection->scriptExecutionContextIdentifier);
-                    if (it != inspectorConnections->end())
-                        it->value.removeFirstMatching([&](auto& c) { return c.get() == connection.ptr(); });
-                }
-            }
+            connection->doDisconnect();
         });
+    }
+
+    void doDisconnect()
+    {
+        if (this->status == ConnectionStatus::Disconnected)
+            return;
+
+        this->status = ConnectionStatus::Disconnected;
+
+        // Do not call .disconnect() if we never actually connected.
+        if (this->hasEverConnected) {
+            this->inspector().disconnect(*this);
+        }
+
+        this->keepAlive.setActive(false);
+
+        Locker<Lock> locker(inspectorConnectionsLock);
+        if (inspectorConnections) {
+            auto it = inspectorConnections->find(scriptExecutionContextIdentifier);
+            if (it != inspectorConnections->end())
+                it->value.removeFirstMatching([&](auto& c) { return c.get() == this; });
+        }
     }
 
     JSC::JSGlobalObjectDebuggable& inspector()
@@ -295,6 +295,39 @@ public:
                     wait.condition.waitFor(wait.lock, Seconds(1));
                 }
             }
+        }
+    }
+
+    // Blocks until a client says to run. As in Node, only inspector messages are handled meanwhile.
+    static void waitForDebugger(Zig::GlobalObject* global)
+    {
+        auto& context = *global->scriptExecutionContext();
+        auto currentConnections = [&] {
+            Locker<Lock> locker(inspectorConnectionsLock);
+            return inspectorConnections->get(context.identifier());
+        };
+
+        // A client can evaluate waitForDebugger() during this.
+        if (std::exchange(waitingForConnection, true))
+            return;
+
+        while (true) {
+            auto connections = currentConnections();
+            for (auto& connection : connections) {
+                // Read first: a client can send its last messages and close.
+                bool isDisconnecting = connection->status == ConnectionStatus::Disconnecting;
+                connection->receiveMessagesOnInspectorThread(context, global, true);
+                if (isDisconnecting)
+                    connection->doDisconnect();
+            }
+
+            if (!waitingForConnection)
+                return;
+
+            auto& wait = pausedWait();
+            Locker<Lock> waitLocker(wait.lock);
+            if (connections == currentConnections() && !anyConnectionHasPendingWork(connections, 0))
+                wait.condition.wait(wait.lock);
         }
     }
 
@@ -440,7 +473,7 @@ public:
         notifyPausedThread();
 
         if (this->jsThreadMessageScheduledCount++ == 0) {
-            ScriptExecutionContext::postTaskTo(scriptExecutionContextIdentifier, BunLoopKind::Regular, [connection = Ref { *this }](ScriptExecutionContext& context) {
+            ScriptExecutionContext::postTaskTo(scriptExecutionContextIdentifier, [connection = Ref { *this }](ScriptExecutionContext& context) {
                 connection->receiveMessagesOnInspectorThread(context, static_cast<Zig::GlobalObject*>(context.jsGlobalObject()), true);
             });
         }
@@ -456,7 +489,7 @@ public:
         notifyPausedThread();
 
         if (this->jsThreadMessageScheduledCount++ == 0) {
-            ScriptExecutionContext::postTaskTo(scriptExecutionContextIdentifier, BunLoopKind::Regular, [connection = Ref { *this }](ScriptExecutionContext& context) {
+            ScriptExecutionContext::postTaskTo(scriptExecutionContextIdentifier, [connection = Ref { *this }](ScriptExecutionContext& context) {
                 connection->receiveMessagesOnInspectorThread(context, static_cast<Zig::GlobalObject*>(context.jsGlobalObject()), true);
             });
         }
@@ -476,7 +509,9 @@ public:
 
     std::atomic<ConnectionStatus> status = ConnectionStatus::Pending;
 
-    bool unrefOnDisconnect = false;
+    const bool shouldRefEventLoop;
+    // The inspected context's thread only. inspectorConnections holds the connection while it is active.
+    EventLoopKeepAlive keepAlive;
 
     bool hasEverConnected = false;
 };
@@ -581,7 +616,7 @@ extern "C" unsigned int Bun__createJSDebugger(Zig::GlobalObject* globalObject)
     {
         Locker<Lock> locker(inspectorConnectionsLock);
         if (inspectorConnections == nullptr) {
-            inspectorConnections = new WTF::UncheckedKeyHashMap<ScriptExecutionContextIdentifier, Vector<RefPtr<BunInspectorConnection>, 8>>();
+            inspectorConnections = new WTF::HashMap<ScriptExecutionContextIdentifier, Vector<RefPtr<BunInspectorConnection>, 8>>();
         }
 
         inspectorConnections->add(globalObject->scriptExecutionContext()->identifier(), Vector<RefPtr<BunInspectorConnection>, 8>());
@@ -589,7 +624,6 @@ extern "C" unsigned int Bun__createJSDebugger(Zig::GlobalObject* globalObject)
 
     return static_cast<unsigned int>(globalObject->scriptExecutionContext()->identifier());
 }
-extern "C" void Bun__tickWhilePaused(bool*);
 
 extern "C" void Bun__ensureDebugger(ScriptExecutionContextIdentifier scriptId, bool pauseOnStart)
 {
@@ -602,7 +636,7 @@ extern "C" void Bun__ensureDebugger(ScriptExecutionContextIdentifier scriptId, b
     // wait-for-debugger). Once installed, never recreate: destroying a
     // controller that ever had a frontend attached — even a since-disconnected
     // one — trips the CheckedPtr ordering bug (see the exit-path comment
-    // below). node:inspector re-enters this from waitForDebugger() at runtime.
+    // below).
     if (!bunControllerInstalled) {
         bunControllerInstalled = true;
         globalObject->m_inspectorController = makeUnique<Inspector::JSGlobalObjectInspectorController>(*globalObject, Bun::BunInjectedScriptHost::create());
@@ -740,9 +774,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReportNodeInspectorServerStarted, (JSGlobalOb
     return JSValue::encode(jsUndefined());
 }
 
-extern "C" bool Debugger__startNodeInspectorServer(BunString* url, bool waitForConnection);
-extern "C" void Debugger__waitForNodeInspectorConnection();
-extern "C" void Debugger__abandonNodeInspectorWait();
+extern "C" bool Debugger__startNodeInspectorServer(BunString* url);
 
 // Posts a control message to the node-inspector server's debugger thread
 // without checking whether the server is currently listening (the reopen path
@@ -803,7 +835,6 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
 
     String requestedUrl = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    bool waitForConnection = callFrame->argument(1).toBoolean(globalObject);
 
     auto& state = nodeInspectorState();
     bool reopen = false;
@@ -831,7 +862,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
         }
     } else {
         BunString urlString = Bun::toString(requestedUrl);
-        if (!Debugger__startNodeInspectorServer(&urlString, waitForConnection)) {
+        if (!Debugger__startNodeInspectorServer(&urlString)) {
             return JSValue::encode(jsNull());
         }
     }
@@ -851,12 +882,10 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
     }
 
     if (!error.isEmpty()) {
-        Debugger__abandonNodeInspectorWait();
         throwException(globalObject, scope, createError(globalObject, makeString("Failed to start inspector: "_s, error)));
         return {};
     }
     if (resolvedUrl.isEmpty()) {
-        Debugger__abandonNodeInspectorWait();
         throwException(globalObject, scope, createError(globalObject, "Failed to start inspector: the inspector server did not start"_s));
         return {};
     }
@@ -864,9 +893,15 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
     return JSValue::encode(jsString(vm, resolvedUrl));
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunction_waitForNodeInspectorConnection, (JSGlobalObject*, CallFrame*))
+JSC_DEFINE_HOST_FUNCTION(jsFunction_waitForNodeInspectorConnection, (JSGlobalObject * globalObject, CallFrame*))
 {
-    Debugger__waitForNodeInspectorConnection();
+    {
+        auto& state = nodeInspectorState();
+        Locker<Lock> locker(state.lock);
+        if (state.url.isEmpty())
+            return JSValue::encode(jsUndefined());
+    }
+    BunInspectorConnection::waitForDebugger(defaultGlobalObject(JSC::getVM(globalObject)));
     return JSValue::encode(jsUndefined());
 }
 
@@ -899,10 +934,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_postNodeInspectorControl, (JSGlobalObject * 
 // the debugger thread's acknowledgement here is required, not just tidy.
 JSC_DEFINE_HOST_FUNCTION(jsFunction_closeNodeInspector, (JSGlobalObject*, CallFrame*))
 {
-    // close() called from a callback that runs inside waitForDebugger()'s
-    // event-loop tick must disarm the Rust-side wait (wait_for_connection /
-    // poll_ref), or the wait loop spins forever against a stopped server.
-    Debugger__abandonNodeInspectorWait();
+    // A client can evaluate close() during waitForDebugger(), which nothing could end afterwards.
+    waitingForConnection = false;
 
     auto& state = nodeInspectorState();
     {

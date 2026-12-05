@@ -138,23 +138,6 @@ pub fn host_fn_lazy_passthrough(
     f(global)
 }
 
-/// Finalizer for a `refCounted: true` class: the wrapper held one ref on an
-/// intrusively refcounted payload. Runs the type's `&self` hook (clear a
-/// `this_value`, mark finalized, …) and drops that ref.
-///
-/// # Safety
-/// `this` is the live pointer the wrapper holds a ref on.
-#[inline]
-pub unsafe fn host_fn_finalize_ref_counted<T: bun_ptr::AnyRefCounted>(
-    this: *mut T,
-    f: impl FnOnce(&T),
-) {
-    // SAFETY: fn contract; other refs may exist, so only `&T` is formed.
-    f(unsafe { &*this });
-    // SAFETY: fn contract — releases the wrapper's ref.
-    unsafe { T::rc_deref(this) };
-}
-
 /// Convert the return value of a function returning an error union into a maybe-empty `JSValue`.
 ///
 /// The caller (the proc-macro expansion) passes a closure that performs the call, so this only
@@ -286,27 +269,6 @@ pub fn new_function_with_data(
         function,
         data,
     )
-}
-
-// ───────────────────────── DOMCall codegen helpers ─────────────────────────
-//
-// The hand-written [`DomCall`] descriptor below is the mechanism for DOMJIT
-// entries — call sites write the slow/fast paths and the
-// `<class>__<fn>__put` extern themselves.
-
-/// Runtime descriptor for a DOMJIT entry.
-///
-/// Until the `#[bun_jsc::dom_call]` proc-macro lands,
-/// callers (e.g. `bun:ffi`'s `FFIObject`) hand-write the slow/fast paths and
-/// declare the C++-side `*__put` extern themselves; this struct carries just
-/// enough to drive `to_js` (the `put(global, obj)` call that installs the
-/// DOMJIT-backed property on a JS object).
-#[derive(Clone, Copy)]
-pub struct DomCall {
-    pub class_name: &'static str,
-    pub function_name: &'static str,
-    /// `<class>__<fn>__put`, defined in `ZigGeneratedCode.cpp`.
-    pub put: unsafe extern "C" fn(*mut JSGlobalObject, JSValue),
 }
 
 // ───────────────────────── instance/static method wrapping ─────────────────────────

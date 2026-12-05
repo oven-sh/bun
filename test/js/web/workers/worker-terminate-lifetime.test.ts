@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, tls } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isMacOS, isWindows, tempDir, tls } from "harness";
 import { join } from "path";
 
 // Worker VM startup/teardown is much slower under debug and/or ASAN; these
@@ -121,14 +121,14 @@ test(
   timeout,
 );
 
-// Regression: the per-VM c-ares channel was destroyed in deinit_runtime_state
+// Regression: the per-VM DNS client was closed in deinit_runtime_state
 // (RuntimeState drop) AFTER JSC teardown and RareData.file_polls drop.
-// ares_destroy() synchronously fires EDESTRUCTION query callbacks and socket-
-// state callbacks, which then dereferenced the freed JSGlobalObject and the
+// Closing it fails its queries with EDESTRUCTION and drops its polls, which
+// then dereferenced the freed JSGlobalObject and the
 // freed FilePoll hive. ASAN-only: release builds read freed memory without
 // crashing. Upstream Node test-worker-dns-terminate.js.
 test.skipIf(!isASAN)(
-  "terminate() while dns.lookup() is in flight does not UAF on c-ares channel teardown",
+  "terminate() while dns.lookup() is in flight does not UAF on DNS client teardown",
   async () => {
     await using proc = Bun.spawn({
       cmd: [
@@ -139,12 +139,12 @@ test.skipIf(!isASAN)(
         let done = 0;
         for (let i = 0; i < 4; i++) {
           const w = new Worker(
-            // Hermetic: point the global resolver's c-ares channel at a local
+            // Hermetic: point the global resolver at a local
             // UDP socket that never replies, so both queries are guaranteed
             // in-flight (socket registered, no completion) when terminate()
             // lands. node:dns.lookup() uses the getaddrinfo backend, so opt
-            // into c-ares explicitly to put an ares_getaddrinfo request in
-            // flight alongside resolve4's ares_query.
+            // into "c-ares" explicitly to put a lookup in flight alongside
+            // resolve4's query.
             'const dgram = require("dgram");' +
             'const dns = require("dns");' +
             'const s = dgram.createSocket("udp4");' +
@@ -571,6 +571,79 @@ test.skipIf(!isDebug)(
     expect(stderr).toBe("");
     expect(stdout).toBe("PASS\n");
     expect(exitCode).toBe(0);
+  },
+  timeout,
+);
+
+// ASAN builds do not allocate through mimalloc.
+test.skipIf(isASAN)(
+  "a worker's end frees the pool of request contexts its Bun.serve() made",
+  async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const { Worker } = require("node:worker_threads");
+        const { once } = require("node:events");
+        const held = () => require("bun:jsc").heapStats().mimalloc.malloc_huge.current / 1024 / 1024;
+        const src = "const s = Bun.serve({ port: 0, fetch: () => new Response('x') }); await fetch(s.url); await s.stop();";
+        await once(new Worker(src, { eval: true }), "exit");
+        const before = held();
+        for (let i = 0; i < 16; i++) await once(new Worker(src, { eval: true }), "exit");
+        console.log(held() - before);
+      `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    // Unfixed: 16 MiB.
+    expect(parseFloat(stdout)).toBeLessThan(8);
+    expect(exitCode).toBe(0);
+  },
+  timeout,
+);
+
+test.skipIf(!isASAN)(
+  "terminate() while formData() waits for a fetch() body does not leak its boundary",
+  async () => {
+    using server = Bun.serve({
+      port: 0,
+      fetch: () =>
+        new Response(new ReadableStream({ start: c => c.enqueue(new Uint8Array(1)) }), {
+          headers: { "content-type": "multipart/form-data; boundary=abcdefgh" },
+        }),
+    });
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const { Worker } = require("node:worker_threads");
+        // leaksan.supp hides what module evaluation allocates.
+        const w = new Worker(
+          'const { parentPort, workerData } = require("worker_threads");' +
+          'setImmediate(async () => {' +
+          '  (await fetch(workerData)).formData().catch(() => {});' +
+          '  parentPort.postMessage(0);' +
+          '});',
+          { eval: true, workerData: "${server.url}" },
+        );
+        w.on("message", () => w.terminate().then(() => console.log("ok")));
+      `,
+      ],
+      env: {
+        ...bunEnv,
+        ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=1"].filter(Boolean).join(":"),
+        LSAN_OPTIONS: `print_suppressions=0:suppressions=${join(import.meta.dirname, "../../../leaksan.supp")}`,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
   },
   timeout,
 );
@@ -1210,10 +1283,10 @@ test(
 
 // A worker that ends while a stream is still being piped into a FileSink (Bun.write(file, body), a
 // Bun.spawn() stdin). The pipe's controller cell holds no ref on the sink and dies attached only in
-// the VM's last sweep, where its destructor ran the JS wrapper's FileSink::finalize: that releases
+// the VM's last sweep, where its destructor ran the JS wrapper's teardown: that releases
 // the keep-alive ref and then a ref of its own. For a native source (a fetch() body, a child's
-// stdout) the keep-alive ref was the last one, so the rest of finalize ran on the freed sink (ASAN
-// heap-use-after-free in FileSink::finalize), and for every source the freed sink's Drop detached
+// stdout) the keep-alive ref was the last one, so the rest of it ran on the freed sink (ASAN
+// heap-use-after-free), and for every source the freed sink's Drop detached
 // the cell being destroyed (debug JSC "ASSERTION FAILED: decontaminate()").
 test(
   "a worker ends while a stream is still being piped into a FileSink",
@@ -1227,9 +1300,7 @@ test(
       ["Bun.write(path, new Response(child.stdout))", "terminate()"],
       ["Bun.write(path, new Response(jsStream))", "terminate()"],
       ["Bun.spawn({ stdin: response.body })", "terminate()"],
-      // Windows closes a worker's pipes in the stop phase, before the last sweep, and the sink then
-      // keeps the ref of its pending JS pump: a leak on another path than the one tested here.
-      ...(isWindows ? [] : [["Bun.spawn({ stdin: jsStream })", "terminate()"]]),
+      ["Bun.spawn({ stdin: jsStream })", "terminate()"],
     ];
     using dir = tempDir("worker-ends-mid-pipe", {
       "worker.js": `
@@ -1305,3 +1376,281 @@ test(
   },
   timeout,
 );
+
+// The servers start after a tick because leaksan.supp suppresses everything allocated under
+// JSModuleLoader::evaluateNonVirtual, which is on the stack during module evaluation.
+describe.skipIf(!isASAN || isWindows)("Bun.serve request pools", () => {
+  const suppressions = join(import.meta.dirname, "../../../leaksan.supp");
+  const asanOptions = (option: string) => [bunEnv.ASAN_OPTIONS, option].filter(Boolean).join(":");
+
+  async function run(files: Record<string, string>, env: Record<string, string>) {
+    using dir = tempDir("worker-serve-pool", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.ts"],
+      cwd: String(dir),
+      env: { ...bunEnv, BUN_DESTRUCT_VM_ON_EXIT: "1", ...env },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+  }
+
+  const runWorker = `
+    const worker = new Worker(new URL("./worker.ts", import.meta.url).href);
+    const closed = new Promise((resolve, reject) => {
+      worker.addEventListener("close", resolve);
+      worker.addEventListener("error", e => reject(e.message));
+    });
+  `;
+
+  test.concurrent.each([
+    ["http", `{}`],
+    ["https and http3", `{ tls: ${JSON.stringify({ cert: tls.cert, key: tls.key })}, http3: true }`],
+  ])(
+    "are freed when a Worker that served %s exits",
+    (_, options) =>
+      run(
+        {
+          "main.ts": `${runWorker} await closed; console.log("ok");`,
+          "worker.ts": `
+            await Bun.sleep(0);
+            const server = Bun.serve({ ...${options}, port: 0, fetch: () => new Response("ok") });
+            await (await fetch(server.url, { tls: { rejectUnauthorized: false } })).text();
+            await server.stop(true);
+          `,
+        },
+        {
+          ASAN_OPTIONS: asanOptions("detect_leaks=1"),
+          LSAN_OPTIONS: `print_suppressions=0:suppressions=${suppressions}`,
+        },
+      ),
+    timeout,
+  );
+
+  const parkedServer = (onRequest: string) => `
+    await Bun.sleep(0);
+    const server = Bun.serve({
+      port: 0,
+      idleTimeout: 0,
+      fetch() {
+        ${onRequest}
+        return new Promise(() => {});
+      },
+    });
+    fetch(server.url).catch(() => {});
+  `;
+
+  // Malloc=1 lets ASAN see a destructor touch the dead JSC VM. It needs leak detection off.
+  test.concurrent(
+    "keep a request that is in flight when the Worker is terminated",
+    () =>
+      run(
+        {
+          "main.ts": `
+            ${runWorker}
+            await new Promise(resolve => (worker.onmessage = resolve));
+            worker.terminate();
+            await closed;
+            console.log("ok");
+          `,
+          "worker.ts": parkedServer(`postMessage("in flight");`),
+        },
+        { Malloc: "1", ASAN_OPTIONS: asanOptions("detect_leaks=0") },
+      ),
+    timeout,
+  );
+
+  // Only the parked request still references the server, so this runs without the entries that hide a server.
+  test.concurrent(
+    "keep a request that is in flight when the main thread exits",
+    async () =>
+      run(
+        {
+          "lsan.supp": (await Bun.file(suppressions).text())
+            .split("\n")
+            .filter(line => !/uws|ServerAllConnectionsClosedTask/.test(line))
+            .join("\n"),
+          "main.ts": parkedServer(`setImmediate(() => { console.log("ok"); process.exit(0); });`),
+        },
+        { ASAN_OPTIONS: asanOptions("detect_leaks=1"), LSAN_OPTIONS: "print_suppressions=0:suppressions=lsan.supp" },
+      ),
+    timeout,
+  );
+});
+
+// On macOS every event loop allocates a mach port as its cross-thread wakeup channel. The child
+// counts its own receive rights with mach_port_names across Worker create/terminate cycles.
+test.skipIf(!isMacOS)(
+  "terminated Workers do not leak mach receive rights",
+  async () => {
+    const cycles = slow ? 6 : 10;
+    using dir = tempDir("worker-machport-leak", {
+      "worker.js": `postMessage("ready");\nsetInterval(() => {}, 1e9);\n`,
+      "main.js": `
+        import { dlopen, ptr, toArrayBuffer } from "bun:ffi";
+
+        const { symbols } = dlopen("/usr/lib/libSystem.B.dylib", {
+          task_self_trap: { args: [], returns: "u32" },
+          mach_port_names: { args: ["u32", "ptr", "ptr", "ptr", "ptr"], returns: "i32" },
+        });
+
+        const task = symbols.task_self_trap();
+        const MACH_PORT_TYPE_RECEIVE = 1 << 17;
+
+        function countReceiveRights() {
+          const names = new BigUint64Array(1);
+          const namesCnt = new Uint32Array(1);
+          const types = new BigUint64Array(1);
+          const typesCnt = new Uint32Array(1);
+          const kr = symbols.mach_port_names(task, ptr(names), ptr(namesCnt), ptr(types), ptr(typesCnt));
+          if (kr !== 0) throw new Error("mach_port_names failed: " + kr);
+          const cnt = typesCnt[0];
+          const arr = new Uint32Array(toArrayBuffer(Number(types[0]), 0, cnt * 4));
+          let n = 0;
+          for (let i = 0; i < cnt; i++) {
+            if (arr[i] & MACH_PORT_TYPE_RECEIVE) n++;
+          }
+          return n;
+        }
+
+        const workerUrl = new URL("./worker.js", import.meta.url).href;
+
+        async function cycle() {
+          const w = new Worker(workerUrl);
+          await new Promise((resolve, reject) => {
+            w.onmessage = resolve;
+            w.onerror = e => reject(new Error("worker error: " + (e && e.message)));
+          });
+          await w.terminate();
+        }
+
+        // Warm up lazy one-time allocations (thread pools, dispatch state).
+        for (let i = 0; i < 3; i++) await cycle();
+
+        const CYCLES = ${cycles};
+        const baseline = countReceiveRights();
+        for (let i = 0; i < CYCLES; i++) await cycle();
+
+        // The worker thread releases the port on its exit path, which can lag terminate().
+        const deadline = Date.now() + 15_000;
+        let current = countReceiveRights();
+        while (current - baseline > CYCLES / 2 && Date.now() < deadline) {
+          await Bun.sleep(50);
+          current = countReceiveRights();
+        }
+
+        if (current - baseline > CYCLES / 2) {
+          console.log("LEAK baseline=" + baseline + " final=" + current + " cycles=" + CYCLES);
+          process.exit(1);
+        }
+        console.log("OK baseline=" + baseline + " final=" + current);
+      `,
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+
+    expect(stdout).toStartWith("OK ");
+    expect(exitCode).toBe(0);
+  },
+  timeout,
+);
+
+test.skipIf(!isASAN).concurrent.each([
+  [
+    "the strings its FileSystemRouter interned",
+    `new Bun.FileSystemRouter({ dir: __dirname + "/pages", style: "nextjs" })`,
+  ],
+  ["its require.extensions", `require.extensions[".foo"] = () => {}`],
+])(
+  "a worker's end frees %s",
+  async (_, code) => {
+    using dir = tempDir("worker-end-frees", {
+      "pages/index.js": "",
+      "main.js": `
+        const { Worker, isMainThread } = require("node:worker_threads");
+        if (isMainThread) new Worker(__filename).on("exit", () => console.log("ok"));
+        // leaksan.supp hides what module evaluation allocates.
+        else setImmediate(() => { ${code} });
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.js"],
+      cwd: String(dir),
+      env: {
+        ...bunEnv,
+        ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=1"].filter(Boolean).join(":"),
+        LSAN_OPTIONS: `print_suppressions=0:suppressions=${join(import.meta.dirname, "../../../leaksan.supp")}`,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "ok\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+  timeout,
+);
+
+test.concurrent.each(["Bun.TOML.parse('a = 1')", "new Bun.Transpiler({ macro: { a: { b: 'c' } } })"])(
+  "a worker's end frees the heap that %s keeps",
+  async code => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const { Worker } = require("node:worker_threads");
+        const { once } = require("node:events");
+        const heaps = () => require("bun:jsc").heapStats().mimalloc.heaps.current;
+        const run = () => once(new Worker(${JSON.stringify(code)}, { eval: true }), "exit");
+        await run();
+        const before = heaps();
+        for (let i = 0; i < 8; i++) await run();
+        console.log(heaps() - before);
+      `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    // Unfixed: 8.
+    expect(parseInt(stdout)).toBeLessThan(4);
+    expect(exitCode).toBe(0);
+  },
+  timeout,
+);
+
+// More lookups than there are threads for them, so that the worker's end finds some not yet started.
+test("a worker can end while system lookups wait for a thread", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      const { Worker } = require("node:worker_threads");
+      new Worker(
+        'for (let port = 1; port <= 32; port++) Bun.dns.lookup("localhost", { port, backend: "libc" }); process.exit(0);',
+        { eval: true },
+      ).on("exit", code => console.log("exit", code));
+    `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "exit 0\n", stderr: "", exitCode: 0 });
+});

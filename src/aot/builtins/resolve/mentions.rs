@@ -4,7 +4,9 @@ use super::module_cache::{is_function_that_loader_calls, is_module_cache, is_tab
 use super::resolver::{ExprState, FunctionsReadingThis, ResolvedValue, Resolver, evaluates_text};
 use super::unnamed_uses::MOST_VARIABLES_FOLLOWED;
 use super::written_members::holder_of;
-use crate::builtins::runtime_uses::is_evaluator;
+use crate::builtins::runtime_uses::{
+    RoadsToNamespaces, holds_name_of_member_with_code, is_evaluator,
+};
 use crate::builtins::table::{
     self, BuiltinFlags, BuiltinId, BuiltinKind, BuiltinName, CallsForTexts, Intrinsic, Prototype,
     QuietCall, Scope, WrittenOperand,
@@ -23,11 +25,15 @@ use bun_sema::hir::{
 use bun_sema::import_sites::ImportSiteKind;
 use smallvec::{SmallVec, smallvec};
 
-enum WhoseThis {
+#[derive(Copy, Clone)]
+pub(super) enum WhoseThis {
     OfFunction(FnId),
     OfFileOrMember,
     Unknown,
 }
+
+/// A climb from an expression that is longer than this notes where it came.
+pub(super) const STEPS_CLIMBED_WITHOUT_NOTES: u32 = 32;
 
 pub(super) fn expose_in(called: &mut Vec<BuiltinId>, exposed: &mut Vec<BuiltinId>, id: BuiltinId) {
     called.push(id);
@@ -41,7 +47,7 @@ pub(super) fn expose_in(called: &mut Vec<BuiltinId>, exposed: &mut Vec<BuiltinId
     }
 }
 
-fn keeps_what_is_laid_over_it(id: BuiltinId) -> bool {
+pub(super) fn keeps_what_is_laid_over_it(id: BuiltinId) -> bool {
     let entry = table::entry(table::canonical_id(id));
     entry.kind != BuiltinKind::Accessor && entry.scope == Scope::Realm
 }
@@ -207,7 +213,17 @@ impl Resolver<'_, '_> {
     }
 
     pub(super) fn expose(&mut self, id: BuiltinId) {
+        if self.input.dialect == SourceDialect::Program {
+            self.output.roads_to_namespaces |= RoadsToNamespaces::HANDS_ON_BUILTIN;
+        }
+        self.note_escaped_object(id);
         expose_in(&mut self.output.called, &mut self.output.exposed, id);
+    }
+
+    fn note_escaped_object(&mut self, id: BuiltinId) {
+        if holds_name_of_member_with_code(id) {
+            self.output.escaped_objects.push(table::canonical_id(id));
+        }
     }
 
     pub(super) fn may_be_global_object(&self, this: ExprId) -> bool {
@@ -224,11 +240,30 @@ impl Resolver<'_, '_> {
     }
 
     fn find_whose_this(&self, this: ExprId) -> WhoseThis {
+        let mut climbed = Vec::new();
+        let found = self.climb_to_whose_this(this, &mut climbed);
+        if !climbed.is_empty() {
+            let mut answers = self.whose_this_is_below.borrow_mut();
+            answers.extend(climbed.into_iter().map(|expr| (expr, found)));
+        }
+        found
+    }
+
+    /// Adds to `climbed` what a later climb need not climb again.
+    fn climb_to_whose_this(&self, this: ExprId, climbed: &mut Vec<ExprId>) -> WhoseThis {
         let (hir, bound) = (self.input.hir, self.input.bound);
         let mut parent = bound.parent_of_expr(this);
+        let mut steps = 0;
         loop {
             let function = match parent {
                 Parent::Expr(user) => {
+                    steps += 1;
+                    if steps > STEPS_CLIMBED_WITHOUT_NOTES {
+                        if let Some(&found) = self.whose_this_is_below.borrow().get(&user) {
+                            return found;
+                        }
+                        climbed.push(user);
+                    }
                     parent = bound.parent_of_expr(user);
                     continue;
                 }
@@ -300,7 +335,7 @@ impl Resolver<'_, '_> {
         }
     }
 
-    fn may_read_this(&self, operand: ExprId) -> bool {
+    pub(super) fn may_read_this(&self, operand: ExprId) -> bool {
         self.may_read_this_behind_constants(operand, 0)
     }
 
@@ -387,8 +422,10 @@ impl Resolver<'_, '_> {
         let stored_to = self.outermost_assertion_of(member);
         match bound.parent_of_expr(stored_to) {
             Parent::Expr(store) => match hir[store].kind {
-                ExprKind::Assign { target, value, .. } if target == stored_to => {
-                    self.may_read_this(value)
+                ExprKind::Assign { op, target, value } if target == stored_to => {
+                    // `process += x` stores what the operator makes, which is no function.
+                    matches!(op, None | Some(BinOp::And | BinOp::Or | BinOp::Nullish))
+                        && self.may_read_this(value)
                 }
                 _ => bound.is_write_only_access(hir, stored_to),
             },
@@ -489,7 +526,7 @@ impl Resolver<'_, '_> {
         self.names_of(variable).chain([assignment]).collect()
     }
 
-    fn find_receiver_handed_to_operands(
+    pub(super) fn find_receiver_handed_to_operands(
         &self,
         function: ExprId,
         id: BuiltinId,
@@ -523,7 +560,11 @@ impl Resolver<'_, '_> {
         may_read_receiver.then_some(receiver)
     }
 
-    fn find_receiver_held_as_answer(&self, function: ExprId, id: BuiltinId) -> Option<BuiltinId> {
+    pub(super) fn find_receiver_held_as_answer(
+        &self,
+        function: ExprId,
+        id: BuiltinId,
+    ) -> Option<BuiltinId> {
         let hir = self.input.hir;
         let (receiver, _) = hir.member_key(function)?;
         let receiver = mentioned_id(self.state(hir.skip_type_assertions(receiver)))?;
@@ -554,6 +595,9 @@ impl Resolver<'_, '_> {
         if !self.may_be_global_object(this) {
             return None;
         }
+        if matches!(self.input.hir[this].kind, ExprKind::Super) {
+            return Some(BuiltinId::GlobalThis);
+        }
         match self.classify_use(this) {
             MentionUse::Inspected | MentionUse::Called(_) => None,
             MentionUse::Holder => self.find_global_read_off(this),
@@ -579,7 +623,9 @@ impl Resolver<'_, '_> {
 
     fn classify_mention(&mut self, expr: ExprId) {
         let state = match self.state(expr) {
-            ExprState::Unresolved if matches!(self.input.hir[expr].kind, ExprKind::This) => {
+            ExprState::Unresolved
+                if matches!(self.input.hir[expr].kind, ExprKind::This | ExprKind::Super) =>
+            {
                 if let Some(global) = self.find_global_out_of_sight_through(expr) {
                     self.mention(global);
                     self.expose(global);
@@ -613,14 +659,10 @@ impl Resolver<'_, '_> {
         } else if makes_value {
             self.output.mentioned.push(id);
         }
-        if self.input.dialect == SourceDialect::Program
-            && (self.takes_method_that_hands_out_global_object_off(expr, id)
-                || (hands_out_global_object(id)
-                    && !self.listens_for_event_that_program_alone_dispatches(expr, id)))
-        {
+        if let Some(global) = self.find_global_handed_out(expr, id) {
             self.output.method_that_hands_out_global_object_may_come_out = true;
-            self.mention(BuiltinId::GlobalThis);
-            self.expose(BuiltinId::GlobalThis);
+            self.mention(global);
+            self.expose(global);
         }
         if is_module_cache(id) {
             self.note_use_of_module_cache(expr);
@@ -641,15 +683,29 @@ impl Resolver<'_, '_> {
         if let Some(receiver) = self.find_receiver_held_as_answer(expr, id) {
             self.expose(receiver);
         }
-        if self.is_stored_over_by_what_may_read_this(expr, id)
-            && let Some((holder, _)) = self.input.hir.member_key(expr)
-            && let Some(holder) =
-                mentioned_id(self.state(self.input.hir.skip_type_assertions(holder)))
-        {
-            self.expose(holder);
+        if self.is_stored_over_by_what_may_read_this(expr, id) {
+            let holder = match self.input.hir.member_key(expr) {
+                Some((holder, _)) => {
+                    mentioned_id(self.state(self.input.hir.skip_type_assertions(holder)))
+                }
+                // `escape = reader` lays it on the global object, which may call it as a method. `saved = reader` stores into a variable alone, whatever it held.
+                None if matches!(self.state(expr), ExprState::Builtin(_)) => table::entry(id)
+                    .holder
+                    .filter(|&holder| table::canonical_id(holder) == BuiltinId::GlobalThis),
+                None => None,
+            };
+            if let Some(holder) = holder {
+                self.expose(holder);
+            }
         }
         self.mention_members_read_under_written_keys(expr);
-        match self.classify_use(expr) {
+        let mention_use = self.classify_use(expr);
+        let changes_member = self.is_stored_to_member(expr)
+            && !table::has_flag(table::canonical_id(id), BuiltinFlags::IS_GLOBAL_OBJECT);
+        if matches!(mention_use, MentionUse::Exposed) || self.is_stored_to(expr) || changes_member {
+            self.note_escaped_object(id);
+        }
+        match mention_use {
             MentionUse::Called(call) if self.is_import_site(call) => {}
             MentionUse::Called(call) if self.asks_for_symbol_that_host_ignores(call, id) => {}
             MentionUse::Called(call) => {
@@ -695,6 +751,15 @@ impl Resolver<'_, '_> {
                 }
             }
         }
+    }
+
+    fn is_stored_to_member(&self, object: ExprId) -> bool {
+        let object = self.outermost_assertion_of(object);
+        let Parent::Expr(member) = self.input.bound.parent_of_expr(object) else {
+            return false;
+        };
+        let holder = self.input.hir.member_key(member).map(|read| read.0);
+        holder == Some(object) && (self.is_stored_to(member) || self.is_deleted(member))
     }
 
     /// `Reflect.get(Bun, "ModuleGraph")`, `Object.getOwnPropertyDescriptor(Bun, "ModuleGraph")` and `Bun["Module" + "Graph"]` read
@@ -756,42 +821,50 @@ impl Resolver<'_, '_> {
     fn count_steps_up_where_only_looked_at(&self, value: ExprId) -> Option<u32> {
         let (hir, bound) = (self.input.hir, self.input.bound);
         let is_of_bun = self.input.dialect == SourceDialect::Runtime;
-        match self.classify_use(value) {
-            MentionUse::Inspected => Some(0),
-            MentionUse::Aliased => {
-                let Parent::VarInit(declaration) =
-                    bound.parent_of_expr(self.outermost_assertion_of(value))
-                else {
-                    return None;
-                };
-                let Binding::Symbol(holder) = bound.initialized_binding(hir[declaration].pat)
-                else {
-                    return None;
-                };
-                let reads = self.names_of(holder);
-                let mut steps = reads.map(|read| self.count_steps_up_where_only_looked_at(read));
-                steps.try_fold(0, |most, steps| Some(most.max(steps?)))
-            }
-            MentionUse::Exposed => {
-                let operand = self.outermost_assertion_of(value);
-                match self.find_call_taking_first(operand)? {
-                    (
-                        answer,
-                        _,
-                        BuiltinId::ObjectGetPrototypeOf | BuiltinId::ReflectGetPrototypeOf,
-                    ) => Some(self.count_steps_up_where_only_looked_at(answer)? + 1),
-                    (_, _, BuiltinId::ReflectSetPrototypeOf) => is_of_bun.then_some(0),
-                    (answer, _, BuiltinId::ObjectSetPrototypeOf) => {
-                        (is_of_bun && self.is_answer_dropped(answer)).then_some(0)
-                    }
-                    _ => None,
+        let mut most = 0;
+        let mut pending: SmallVec<[(ExprId, u32); 4]> = smallvec![(value, 0)];
+        while let Some((value, steps)) = pending.pop() {
+            match self.classify_use(value) {
+                MentionUse::Inspected => most = most.max(steps),
+                MentionUse::Aliased => {
+                    let Parent::VarInit(declaration) =
+                        bound.parent_of_expr(self.outermost_assertion_of(value))
+                    else {
+                        return None;
+                    };
+                    let Binding::Symbol(holder) = bound.initialized_binding(hir[declaration].pat)
+                    else {
+                        return None;
+                    };
+                    most = most.max(steps);
+                    pending.extend(self.names_of(holder).map(|read| (read, steps)));
                 }
+                MentionUse::Exposed => {
+                    let operand = self.outermost_assertion_of(value);
+                    match self.find_call_taking_first(operand)? {
+                        (
+                            answer,
+                            _,
+                            BuiltinId::ObjectGetPrototypeOf | BuiltinId::ReflectGetPrototypeOf,
+                        ) => pending.push((answer, steps + 1)),
+                        (_, _, BuiltinId::ReflectSetPrototypeOf) if is_of_bun => {
+                            most = most.max(steps);
+                        }
+                        (answer, _, BuiltinId::ObjectSetPrototypeOf)
+                            if is_of_bun && self.is_answer_dropped(answer) =>
+                        {
+                            most = most.max(steps);
+                        }
+                        _ => return None,
+                    }
+                }
+                MentionUse::Holder
+                | MentionUse::ReadByComputedKey
+                | MentionUse::Called(_)
+                | MentionUse::Destructured(_) => return None,
             }
-            MentionUse::Holder
-            | MentionUse::ReadByComputedKey
-            | MentionUse::Called(_)
-            | MentionUse::Destructured(_) => None,
         }
+        Some(most)
     }
 
     fn hands_holder_to_nobody(&self, descriptor: ExprId) -> bool {
@@ -1197,6 +1270,14 @@ impl Resolver<'_, '_> {
                 finds_method_that_hands_out_global_object(id, None)
             }
         }
+    }
+
+    pub(super) fn find_global_handed_out(&self, expr: ExprId, id: BuiltinId) -> Option<BuiltinId> {
+        let hands_it_out = self.input.dialect == SourceDialect::Program
+            && (self.takes_method_that_hands_out_global_object_off(expr, id)
+                || (hands_out_global_object(id)
+                    && !self.listens_for_event_that_program_alone_dispatches(expr, id)));
+        hands_it_out.then_some(BuiltinId::GlobalThis)
     }
 
     fn listens_for_event_that_program_alone_dispatches(

@@ -1,6 +1,6 @@
 use super::support::{
-    ClaimsNodeFs, DEPENDENCY_MANIFEST, GLOBAL_TYPES, HostScript, PROJECT, ScriptedHost,
-    SlowToQueueAgain, check_whole_files, codes, from_bun_check,
+    CannotRead, ClaimsNodeFs, DEPENDENCY_MANIFEST, GLOBAL_TYPES, HostScript, PROJECT, ScriptedHost,
+    SlowToQueueAgain, check_only, check_whole_files, codes, from_bun_check,
     from_bun_check_without_configuration, load, load_in_place, load_with_host,
     load_with_tsconfig_override, project_disk, with_host, with_program, with_runtime_project,
 };
@@ -189,6 +189,49 @@ fn tsconfig_override_replaces_nearest_configuration() {
 }
 
 #[test]
+fn unreadable_file_stops_the_build_only_if_code_or_configuration_names_it() {
+    let default = r#"{ "compilerOptions": { "noLib": true, "types": [] } }"#;
+    let included =
+        r#"{ "compilerOptions": { "noLib": true, "types": [] }, "include": ["./*.ts"] }"#;
+    let listed = r#"{ "compilerOptions": { "noLib": true, "types": [] }, "files": ["main.ts", "globals.d.ts", "beside.ts"] }"#;
+    let listed_and_included = r#"{ "compilerOptions": { "noLib": true, "types": [] }, "files": ["./beside.ts"], "include": ["./*.ts"] }"#;
+    let alone = "export const a = 1;\n";
+    for (configuration, main, effect) in [
+        (default, alone, Effect::Warns),
+        (included, alone, Effect::Warns),
+        (listed, alone, Effect::StopsBuild),
+        (listed_and_included, alone, Effect::StopsBuild),
+        (default, "import './beside.ts';\n", Effect::StopsBuild),
+        (
+            default,
+            "import type { B } from './beside.ts';\nexport const b: B[] = [];\n",
+            Effect::StopsBuild,
+        ),
+        (
+            default,
+            "/// <reference path=\"./beside.ts\" />\nexport const a = 1;\n",
+            Effect::StopsBuild,
+        ),
+    ] {
+        let files = [
+            ("tsconfig.json", configuration),
+            ("main.ts", main),
+            ("beside.ts", "export type B = 1;\n"),
+        ];
+        let disk = project_disk(&files, 1);
+        let host = CannotRead::new(&disk, "beside.ts");
+        with_host(&host, PROJECT, "./main.ts", |program| {
+            let checked = check_only(program);
+            let effects: Vec<Effect> = (checked.diagnostics())
+                .filter(|it| it.diagnostic.code == 5083)
+                .map(|it| it.effect)
+                .collect();
+            assert_eq!(effects, [effect], "{configuration} {main}");
+        });
+    }
+}
+
+#[test]
 fn tree_of_leaf_that_no_task_reads_is_freed() {
     let files = [
         (
@@ -217,8 +260,8 @@ fn tree_of_leaf_that_no_task_reads_is_freed() {
     ];
     with_program(&files, &["./main.ts"], 1, |program| {
         let files = program.files();
-        let has_tree = |name: &str| !files.module(program.file(name)).hir.stmts.is_empty();
-        let has_text = |name: &str| !files.module(program.file(name)).hir.text.is_empty();
+        let has_tree = |name: &str| !files.hir(program.file(name)).stmts.is_empty();
+        let has_text = |name: &str| !files.hir(program.file(name)).text.is_empty();
         for name in ["unread.test.ts", "helper.ts", "each-other.ts"] {
             assert!(files.module(program.file(name)).is_leaf, "{name}");
             assert!(!has_tree(name), "{name}");
@@ -259,8 +302,8 @@ fn tree_of_file_with_export_star_that_no_task_reads_is_freed() {
     ];
     with_program(&files, &["./main.ts"], 1, |program| {
         let files = program.files();
-        let has_tree = |name: &str| !files.module(program.file(name)).hir.stmts.is_empty();
-        let has_text = |name: &str| !files.module(program.file(name)).hir.text.is_empty();
+        let has_tree = |name: &str| !files.hir(program.file(name)).stmts.is_empty();
+        let has_text = |name: &str| !files.hir(program.file(name)).text.is_empty();
         for name in ["unread-barrel.ts", "only-behind-barrel.ts"] {
             assert!(files.module(program.file(name)).is_leaf, "{name}");
             assert!(!has_tree(name), "{name}");
@@ -367,8 +410,8 @@ fn file_that_is_not_compiled_is_bound_when_a_file_that_is_read_refers_to_it() {
     ];
     with_program(&files, &["./main.ts"], 1, |program| {
         let files = program.files();
-        let is_unbound = |name: &str| files.module(program.file(name)).bound.is_unbound;
-        let symbol_count = |name: &str| files.module(program.file(name)).bound.symbols.len();
+        let is_unbound = |name: &str| files.bound(program.file(name)).is_unbound;
+        let symbol_count = |name: &str| files.bound(program.file(name)).symbols.len();
         for name in ["unread.test.ts", "helper.ts", "hands-on.ts"] {
             assert!(files.module(program.file(name)).is_leaf, "{name}");
             assert_eq!(symbol_count(name), 0, "{name}");
@@ -377,7 +420,7 @@ fn file_that_is_not_compiled_is_bound_when_a_file_that_is_read_refers_to_it() {
             assert!(!is_unbound(name), "{name}");
             assert!(symbol_count(name) > 0, "{name}");
         }
-        let inner = &files.module(program.file("inner.ts")).hir;
+        let inner = files.hir(program.file("inner.ts"));
         let is_spelled_for_class = |member: &bun_sema::hir::Member| match member.key {
             bun_sema::hir::PropKey::Private(name) => files.atoms.bytes(name).starts_with(b"\xFE"),
             _ => true,
@@ -405,7 +448,7 @@ fn module_that_is_reached_has_the_bodies_of_its_functions() {
     with_program(&files, &["./main.ts"], 1, |program| {
         let files = program.files();
         let returns = |name: &str| {
-            let statements = files.module(program.file(name)).hir.stmts.iter();
+            let statements = files.hir(program.file(name)).stmts.iter();
             statements
                 .filter(|it| matches!(it.kind, bun_sema::hir::StmtKind::Return(_)))
                 .count()

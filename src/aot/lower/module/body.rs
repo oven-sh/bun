@@ -13,7 +13,7 @@ use crate::ir::generated::{
     ModuleInstance, ModuleLink, SourcePositions,
 };
 use crate::ir::{FunctionId, FunctionKey, ModuleId, TypeTable, ValueId, VariableKey};
-use crate::lower::fragment::ModuleFragment;
+use crate::lower::fragment::{AppendedText, ModuleFragment};
 use crate::lower::member::PropertyName;
 use crate::lower::{FileLowering, FunctionLowering, commonjs, function, scope};
 use crate::modules::{ExportBinding, ModuleKind, ModuleRef};
@@ -227,6 +227,7 @@ impl FileLowering<'_, '_, '_, '_> {
         if let Some(failure) = load_failure {
             lowering.emit_module_failure(failure, false);
         }
+        lowering.store_namespaces_found_by_loader();
         lowering.initialize_path_variables();
         lowering.lower_file_statements();
         finish_body(lowering, Some(scope));
@@ -343,6 +344,15 @@ impl FileLowering<'_, '_, '_, '_> {
         }
     }
 
+    fn find_appended_texts(&self) -> Vec<AppendedText> {
+        let hir = self.hir;
+        let texts = hir.known_evaluations.iter().map(|it| AppendedText {
+            start: it.start.min(hir[it.function].pos),
+            call_at: hir[hir[it.call].callee].pos,
+        });
+        texts.collect()
+    }
+
     pub(crate) fn finish_module(&mut self, roots: ModuleRoots) -> ModuleFragment {
         self.add_instance_records();
         let is_placeholder = self.inputs.modules.is_placeholder(self.file);
@@ -362,6 +372,7 @@ impl FileLowering<'_, '_, '_, '_> {
             data: roots.data,
             positions,
             erased_type_ranges,
+            appended_texts: self.find_appended_texts(),
             throws_at_load: false,
         }
     }

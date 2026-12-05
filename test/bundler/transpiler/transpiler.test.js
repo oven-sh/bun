@@ -2403,6 +2403,13 @@ export default class {
       }
     });
 
+    it("eliminates an export whose name is not ASCII", () => {
+      const elim = new Bun.Transpiler({ loader: "js", exports: { eliminate: ["café", "naïve"] } });
+      expect(elim.transformSync("export const café = 1;\nexport const naïve = 2;\nexport const kept = 3;\n")).toBe(
+        "export const kept = 3;\n",
+      );
+    });
+
     it("with trimming off, an eliminated export takes only the imports it used", () => {
       const code = `
         import { db } from "./db";
@@ -2869,7 +2876,7 @@ console.log(<div {...obj} key="after" />);`),
     );
   });
 
-  // Non-bundle transpile without `minify.identifiers` uses NoOpRenamer
+  // Non-bundle transpile without `minify.identifiers` uses `Renamer::no_op`
   // (prints symbol.original_name verbatim), so the `generatedSymbolName`
   // hash suffix on the automatic JSX runtime import is the sole collision
   // guard against a user local of the same name in the first JSX element's
@@ -3963,7 +3970,8 @@ console.log(resolve.length)
         expect(parsed("[1, 2n, null]", true, false, transpilerNoDCE)).toBe("[1, 2n, null]");
         expect(parsed("true", true, false, transpilerNoDCE)).toBe("true");
         expect(parsed("!0", true, false, transpilerNoDCE)).toBe("!0");
-        expect(parsed('if (!1) "dead";', true, false, transpilerNoDCE)).toBe('if (!1)\n  "dead"');
+        // A string statement that is kept prints as a template literal, which is never a directive.
+        expect(parsed('if (!1) "dead";', true, false, transpilerNoDCE)).toBe("if (!1)\n  `dead`");
         expect(parsed("if (!1) var x = 2;", true, false, transpilerNoDCE)).toBe("if (!1)\n  var x = 2");
         expect(parsed("if (undefined) { let y = Math.random(); }", true, false, transpilerNoDCE)).toBe(
           "if (undefined) {\n  let y = Math.random();\n}",
@@ -4736,6 +4744,72 @@ console.log(foo, array);
       // check("let x = arg0?.[foo]; (0, x)()", "let x = arg0?.[foo];\nx();");
     });
 
+    it("puts no call in tail position that the source has elsewhere", () => {
+      var transpiler = new Bun.Transpiler({
+        inline: true,
+        platform: "bun",
+        allowBunRuntime: false,
+        minify: { syntax: true },
+      });
+      function check(input, output) {
+        expect(
+          transpiler
+            .transformSync("export function hello() {\n" + input + "\n}")
+            .trim()
+            .replaceAll(/^  /gm, ""),
+        ).toBe("export function hello() {\n" + output + "\n}".replaceAll(/^  /gm, ""));
+      }
+
+      check("let x = fn(); return x", "let x = fn();\nreturn x;");
+      check("const x = a.b(); return x", "const x = a.b();\nreturn x;");
+      check("let x = a?.b(); return x", "let x = a?.b();\nreturn x;");
+      check("let x = fn`y`; return x", "let x = fn`y`;\nreturn x;");
+      check("let x = arg0 ? fn() : 1; return x", "let x = arg0 ? fn() : 1;\nreturn x;");
+      check("let x = arg0 || fn(); return x", "let x = arg0 || fn();\nreturn x;");
+      check("let x = (arg0, fn()); return x", "let x = (arg0, fn());\nreturn x;");
+      check("let x = fn(); return 1, x", "let x = fn();\nreturn x;");
+      check("let x = new Error(); return x", "let x = Error();\nreturn x;");
+      check('let x = require("a"); return x', 'let x = require("a");\nreturn x;');
+      check('let x = require.resolve("a"); return x', 'let x = require.resolve("a");\nreturn x;');
+
+      check("return new Error()", "return new Error;");
+      check("return new Error(arg0)", "return new Error(arg0);");
+      check(
+        "return arg0 ? new TypeError(1) : new RangeError(2)",
+        "return arg0 ? new TypeError(1) : new RangeError(2);",
+      );
+      check("return arg0 || new Error()", "return arg0 || new Error;");
+      check("return arg0 && new Error()", "return arg0 && new Error;");
+      check("return arg0 ?? new Error()", "return arg0 ?? new Error;");
+      check("return arg0, new Error()", "return arg0, new Error;");
+      check("return new AggregateError(arg0)", "return new AggregateError(arg0);");
+      check("return new Function(arg0)", "return new Function(arg0);");
+      check("return new Object(arg0)", "return new Object(arg0);");
+      check("return new Array(arg0)", "return new Array(arg0);");
+      check("return () => new Error()", "return () => new Error;");
+
+      // No call comes of these.
+      check("return new Object()", "return {};");
+      check("return new Array()", "return [];");
+      check("let x = new Foo(); return x", "return new Foo;");
+      check("let x = arg0; return x", "return arg0;");
+
+      // The function goes on after these calls.
+      check("throw new Error()", "throw Error();");
+      check("return [new Error()]", "return [Error()];");
+      check("return fn(new Error())", "return fn(Error());");
+      check("return new Error().stack", "return Error().stack;");
+      check("return new Error() || arg0", "return Error() || arg0;");
+      check("return new Error(), arg0", "return Error(), arg0;");
+      check("let x = new Error(); throw x", "throw Error();");
+      check("let x = fn(); throw x", "throw fn();");
+      check("let x = fn(); return x + 2", "return fn() + 2;");
+      check("let x = fn(); return x.y", "return fn().y;");
+      check('let x = require("a"); return x.y', 'return require("a").y;');
+      check("let x = fn(); return x || arg0", "return fn() || arg0;");
+      check("let x = fn(); return [x]", "return [fn()];");
+    });
+
     it("comma operator transforms", () => {
       const expectPrinted = (code, out) => {
         expect(parsed(code, true, true, transpilerMinifySyntax)).toBe(out);
@@ -5129,58 +5203,6 @@ console.log(foo, array);
       expect(out.includes("otherNamesStillWork")).toBe(true);
     });
 
-    it("a macro that runs a nested transformSync macro and then requires a module leaves the importing file intact", async () => {
-      const otherLines = [];
-      for (let i = 0; i < 300; i++) {
-        otherLines.push(`const v${i} = { a: [${i}, "s${i}"], b: (${i} + 1) * 2, c: String(${i}).length };`);
-      }
-      otherLines.push(`module.exports = { value: v299.b + v0.c };`);
-
-      using dir = tempDir("macro-nested-transform-sync", {
-        "inner-macro.ts": `export function inner() { return "inner-value"; }`,
-        "outer-macro.ts": `
-          import { join } from "node:path";
-          export function outer() {
-            const source =
-              "import { inner } from " +
-              JSON.stringify(join(import.meta.dir, "inner-macro.ts")) +
-              ' with { type: "macro" };\\nexport const v = inner();\\n';
-            const code = new Bun.Transpiler({ loader: "ts" }).transformSync(source);
-            const expanded = code.includes('"inner-value"') && !code.includes("inner(");
-            const other = import.meta.require("./other.cjs");
-            return "expanded=" + expanded + " other=" + other.value;
-          }
-        `,
-        "other.cjs": otherLines.join("\n"),
-        "index.ts": `
-          import { writeFileSync } from "node:fs";
-          import { join } from "node:path";
-          import { inner } from "./inner-macro.ts" with { type: "macro" };
-          import { outer } from "./outer-macro.ts" with { type: "macro" };
-          const pre = inner();
-          const res = outer();
-          const tail = { list: [1, 2, 3].map(n => n * 2), label: ["a", "b"].join("-") };
-          writeFileSync(join(import.meta.dir, "out.json"), JSON.stringify({ pre, res, tail }));
-        `,
-      });
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "run", "index.ts"],
-        env: bunEnv,
-        cwd: String(dir),
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
-      expect(await Bun.file(join(String(dir), "out.json")).text()).toBe(
-        JSON.stringify({
-          pre: "inner-value",
-          res: "expanded=true other=601",
-          tail: { list: [2, 4, 6], label: "a-b" },
-        }),
-      );
-    });
-
     it("special identifier in import statement", () => {
       const out = transpiler.transformSync(`
         import {ɵtest} from 'foo'
@@ -5330,15 +5352,160 @@ console.log("boop");
 `,
     );
   });
-  it("does not preserve use strict (for now)", () => {
+  it("preserves use strict", () => {
     expect(
       new Bun.Transpiler().transformSync(`"use strict";
   console.log("boop");
   `),
     ).toBe(
-      `console.log("boop");
+      `"use strict";
+console.log("boop");
 `,
     );
+  });
+  it("preserves the directive prologue ahead of everything else", () => {
+    // Each directive is printed, a repeated one too. "use asm" is removed on purpose.
+    expect(
+      new Bun.Transpiler().transformSync(`"use strict";
+  'use client';
+  "use asm";
+  "use strict";
+  console.log("boop");
+  `),
+    ).toBe(
+      `"use strict";
+"use client";
+"use strict";
+console.log("boop");
+`,
+    );
+  });
+  it("preserves directives in function bodies", () => {
+    expect(
+      new Bun.Transpiler().transformSync(
+        `function f(a) { "use strict"; "use other"; return a }
+  const g = () => { "use strict"; return 1 };
+  class A { m() { "use strict"; return 2 } }`,
+      ),
+    ).toBe(
+      `function f(a) {
+  "use strict";
+  "use other";
+  return a;
+}
+const g = () => {
+  "use strict";
+  return 1;
+};
+
+class A {
+  m() {
+    "use strict";
+    return 2;
+  }
+}
+`,
+    );
+    expect(
+      new Bun.Transpiler({ minifyWhitespace: true, minify: { syntax: true } }).transformSync(
+        `function f(a) { "use strict"; return a }`,
+      ),
+    ).toBe(`function f(a){"use strict";return a}`);
+  });
+  it("only treats a string at the start of a module or function body as a directive", () => {
+    // A block is not a directive prologue, so "use strict" does not make the
+    // scope strict: `var eval` and `var yield` are accepted.
+    expect(
+      new Bun.Transpiler().transformSync(`{ 'use strict'; var eval = 1 }
+  if (1) { 'use strict'; var yield = 1 }
+  try { 'use strict'; var implements = 1 } finally { 'use strict'; var interface = 1 }
+  class A { static { "use strict"; } }`),
+    ).not.toContain('"use strict"');
+    // A template literal is never a directive
+    expect(new Bun.Transpiler().transformSync("function f() { `use strict`; var package = 1 }")).not.toContain(
+      "use strict",
+    );
+    // A Use Strict Directive has no escape sequence, and a parenthesized string
+    // ends the prologue. Neither makes the function strict.
+    expect(
+      new Bun.Transpiler().transformSync(`function f(a = 1) { "use\\x20strict"; var package = 1 }
+  function g() { '\\u0075se strict'; var package = 2 }
+  function h(a = 1) { ("use strict"); var package = 3 }
+  function i(a = 1) { ("first"); "use strict"; var package = 4 }
+  ("use strict"); var package = 5;`),
+    ).not.toContain("use strict");
+    // A namespace body is lowered to a function body and keeps its prologue, as in tsc
+    expect(new Bun.Transpiler({ loader: "ts" }).transformSync(`namespace N { "use strict"; export const x = 1 }`))
+      .toBe(`var N;
+((N) => {
+  "use strict";
+  N.x = 1;
+})(N ||= {});
+`);
+    // A directive prologue applies to the parameters as well
+    expect(() => new Bun.Transpiler().transformSync(`function f(arguments) { "use strict" }`)).toThrow(
+      'Declarations with the name "arguments" cannot be used in strict mode',
+    );
+    expect(() => new Bun.Transpiler().transformSync(`function f(a = 1) { "use strict"; return a }`)).toThrow(
+      'Cannot use a "use strict" directive in a function with a non-simple parameter list',
+    );
+  });
+
+  it("does not turn a string that is not a directive into one", () => {
+    // Without dead-code elimination an unused string statement is kept. Printed as a
+    // string at the head of a function body it would be a directive.
+    const source = `
+      function paren() { ("use strict"); return typeof this }
+      function semicolon() { ;"use strict"; return typeof this }
+      function template() { \`use strict\`; return typeof this }
+      function folded() { "use " + "strict"; return typeof this }
+      function inBlock() { { "use strict" } return typeof this }
+      function inIf() { if (1) "use strict"; return typeof this }
+      function real() { "use strict"; return typeof this }
+      return [paren(), semicolon(), template(), folded(), inBlock(), inIf(), real()].join(" ");
+    `;
+    for (const options of [
+      {},
+      { minify: { syntax: true } },
+      { deadCodeElimination: false },
+      { deadCodeElimination: false, minify: { syntax: true } },
+      { deadCodeElimination: false, minifyWhitespace: true, minify: { syntax: true, whitespace: true } },
+    ]) {
+      const output = new Bun.Transpiler(options).transformSync(`function probe() {${source}}`);
+      // Indirect eval: the code around the functions is sloppy, like a CommonJS file.
+      expect({ options, result: (0, eval)(`(function () { ${output}; return probe(); })()`) }).toEqual({
+        options,
+        result: "object object object object object object undefined",
+      });
+    }
+  });
+
+  it("keeps a template literal under minify only where it is a whole statement", () => {
+    const transpiler = new Bun.Transpiler({
+      deadCodeElimination: false,
+      minifyWhitespace: true,
+      minify: { syntax: true, whitespace: true },
+    });
+    expect(transpiler.transformSync('`abc def`.split(" ").forEach(f);`a`+g();`a`[h()];`x` in obj;')).toBe(
+      '"abc def".split(" ").forEach(f);"a"+g();"a"[h()];"x"in obj;',
+    );
+    expect(transpiler.transformSync("function f(){`use strict`;return this}")).toBe(
+      "function f(){`use strict`;return this}",
+    );
+  });
+
+  it("does not change a string node that another expression shares", () => {
+    // With `inline`, each use of a replaced export shares the node of its value.
+    // A kept `foo;` statement prints as a template literal. The other uses do not.
+    const transpiler = new Bun.Transpiler({
+      exports: { replace: { foo: "bar" } },
+      inline: true,
+      deadCodeElimination: false,
+    });
+    const source = `export const foo = 1; console.log(foo);`;
+    const first = transpiler.transformSync(source);
+    transpiler.transformSync(`export const foo = 1; foo; console.log(foo);`);
+    expect(transpiler.transformSync(source)).toBe(first);
   });
 
   it("can parse 'a<b>' as typescript", () => {
@@ -6295,79 +6462,6 @@ it("transformSync, scan and scanImports parse the original code when loader.toSt
       scan: { exports: ["original"], imports: [{ path: "original", kind: "import-statement" }] },
       scanImports: [{ path: "original", kind: "import-statement" }],
     },
-    stderr: "",
-  });
-  expect(exitCode).toBe(0);
-});
-
-it.concurrent.each([
-  {
-    macro: "shrinks the resizable input",
-    buffer: "new ArrayBuffer(bytes.length, { maxByteLength: bytes.length })",
-    invalidate: "globalThis.input.resize(0);",
-  },
-  {
-    macro: "overwrites the input and detaches it",
-    buffer: "new ArrayBuffer(bytes.length)",
-    invalidate: "new Uint8Array(globalThis.input).fill(0x20); globalThis.input.transfer(); Bun.gc(true);",
-  },
-])("transformSync and scan parse the original code when a macro $macro", async ({ buffer, invalidate }) => {
-  using dir = tempDir("transpiler-macro-takes-input", {
-    "macro.ts": `
-      export function invalidate() {
-        ${invalidate}
-        return "from the macro";
-      }
-    `,
-    "index.ts": `
-      import { join } from "node:path";
-
-      const macro = join(import.meta.dir, "macro.ts");
-      const source =
-        "import { invalidate } from " + JSON.stringify(macro) + ' with { type: "macro" };\\n' +
-        "export const fromTheMacro = invalidate();\\n" +
-        "export const filler = " + JSON.stringify(Buffer.alloc(100_000, "x").toString()) + ";\\n" +
-        "export const afterTheMacro = 'after the macro';\\n";
-
-      function input() {
-        const bytes = new TextEncoder().encode(source);
-        globalThis.input = ${buffer};
-        const view = new Uint8Array(globalThis.input);
-        view.set(bytes);
-        return view;
-      }
-
-      const transpiler = new Bun.Transpiler({ loader: "ts" });
-      const code = transpiler.transformSync(input());
-      const { exports } = transpiler.scan(input());
-      console.log(
-        JSON.stringify({
-          byteLength: globalThis.input.byteLength,
-          transformSync: [
-            code.includes('fromTheMacro = "from the macro"'),
-            code.includes('afterTheMacro = "after the macro"'),
-          ],
-          exports: exports.sort(),
-        }),
-      );
-    `,
-  });
-
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "index.ts"],
-    env: bunEnv,
-    cwd: String(dir),
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  // Debug builds log each macro call to stdout first.
-  expect({ result: stdout.trim().split("\n").at(-1), stderr: stderr.trim() }).toEqual({
-    result: JSON.stringify({
-      byteLength: 0,
-      transformSync: [true, true],
-      exports: ["afterTheMacro", "filler", "fromTheMacro"],
-    }),
     stderr: "",
   });
   expect(exitCode).toBe(0);

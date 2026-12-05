@@ -365,8 +365,7 @@ describe.each(["TLSv1.3", "TLSv1.2"] as const)(
       await using srv = await mtlsServer({ maxVersion });
       const client = new RedisClient(`rediss://localhost:${srv.port}`, { tls: mtls, maxRetries: 0 } as any);
       const err = await settle(client.connect());
-      // connect() settles from the close event, not from the handshake verdict.
-      expect(err?.code).toBe("ERR_REDIS_CONNECTION_CLOSED");
+      expect(err?.code).toBe("DEPTH_ZERO_SELF_SIGNED_CERT");
       client.close();
       await srv.seen.closed;
       expect(srv.seen.peerCN).toBeNull();
@@ -548,9 +547,8 @@ describe.each(["TLSv1.3", "TLSv1.2"] as const)(
       await using srv = await mtlsServer({ identity: otherHost, maxVersion });
       const client = new RedisClient(`rediss://localhost:${srv.port}`, { tls: otherHostMtls, maxRetries: 0 } as any);
       const [err, commandErr] = await Promise.all([settle(client.connect()), settle(client.send("PING", []))]);
-      // connect() settles from the close event. The handshake verdict goes to
-      // the queued commands, and it is the one of the check after the handshake.
-      expect(err?.code).toBe("ERR_REDIS_CONNECTION_CLOSED");
+      // The verdict is the one of the check after the handshake.
+      expect(err).toBe(commandErr);
       expect({ code: commandErr?.code, message: commandErr?.message }).toEqual({
         code: "ERR_TLS_CERT_ALTNAME_INVALID",
         message: "Hostname/IP does not match certificate's altnames: Host: localhost",
@@ -1049,11 +1047,11 @@ describe("a client that accepts a bad chain still completes the handshake", () =
   });
 });
 
-// A host in IP shorthand is a name for these clients, as it is for
+// A host in IP shorthand is no address for these clients, as it is none for
 // tls.checkServerIdentity(). The native check asked ares_inet_pton, which reads
 // "0x7f000001" and "127.0.0.1/32" as 127.0.0.1, an address in the harness
 // certificate.
-describe("a rejecting client takes a host in IP shorthand for a name", () => {
+describe("a rejecting client takes a host in IP shorthand for no address", () => {
   const pinned = { ca: trustedCA };
   const certificate = new X509Certificate(serverCert).toLegacyObject();
   const mismatch = (host: string) => {
@@ -1062,7 +1060,7 @@ describe("a rejecting client takes a host in IP shorthand for a name", () => {
   };
 
   // "1.2.3.4" is an address, and it is not in the certificate.
-  test.each(["0x7f000001", "127.000.000.001", "127.0.0.1/32", "127.1", "::1/64", "1.2.3.4"])(
+  test.each(["0x7f000001", "127.000.000.001", "127.0.0.1/32", "127.1", "127.1...", "127\u30021", "::1/64", "1.2.3.4"])(
     "Bun.connect under %j",
     async serverName => {
       await using srv = await mtlsServer({});

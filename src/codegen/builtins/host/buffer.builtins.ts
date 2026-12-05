@@ -71,9 +71,10 @@ const constructed: b.FunctionField[] = [
   },
   ...createdFrom(b.hostCall),
   // Of any other object it makes the bytes as `new Uint8Array(value)` does: it goes over an iterable, or reads `length` and the elements, and makes a number of each.
+  // Uint8Array constructs that one for Buffer as new.target, so its Structure is not the one that instances of Buffer are made with.
   {
     args: { value: b.any, encoding: b.any.optional },
-    returns: newBuffer,
+    returns: b.instance("Buffer"),
     capability: "js",
     throws: true,
     runsOnlyOperandCode: true,

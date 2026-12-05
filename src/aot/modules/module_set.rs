@@ -507,13 +507,23 @@ fn answer_require_with_what_the_loader_holds(
             }
         }
     }
+    // require() of a text file as text answers with the file that an import has loaded without a type.
+    let mut is_required_as_text = is_required.clone();
+    for &(file, form) in forms {
+        is_required_as_text[file.idx()] |= is_required[form.idx()]
+            && stands_for_string(input, file)
+            && stands_for_string(input, form);
+    }
     for &file in compiled_files {
         let is_named_both_ways = (is_any_imported || is_imported[file.idx()])
-            && (is_any_required || is_required[file.idx()]);
+            && (is_any_required || is_required_as_text[file.idx()]);
         let is_text = stands_for_string(input, file);
         let is_value = is_text
-            || parsed_source(input.files, file)
-                .is_some_and(|it| parses_text_as_data(it.loader) || it.loader == Loader::Css);
+            || parsed_source(input.files, file).is_some_and(|it| {
+                parses_text_as_data(it.loader)
+                    || it.loader == Loader::Css
+                    || input.runs_in_place && it.loader == Loader::Wasm
+            });
         if let Some(interop) = interops[file.idx()].as_mut().filter(|it| {
             is_named_both_ways
                 && is_value
@@ -528,11 +538,24 @@ fn answer_require_with_what_the_loader_holds(
     }
     let mut checked_first: Vec<(FileId, FileId)> = Vec::new();
     let mut code_checked_first: Vec<(FileId, FileId)> = Vec::new();
+    let mut keeps_entries = None;
     for &(file, form) in forms {
         let Some(interop) = interops[file.idx()].filter(|it| it.kind == ModuleKind::Data) else {
+            if interops[file.idx()].is_none() {
+                continue;
+            }
             // Once the code at the path has been required, require() of a typed form answers with its exports.
-            if interops[file.idx()].is_some() && (is_any_required || is_required[form.idx()]) {
+            if is_any_required || is_required[form.idx()] {
                 code_checked_first.push((form, file));
+            }
+            let is_imported_after_require = (is_any_required || is_required[form.idx()])
+                && (is_any_imported || is_imported[file.idx()]);
+            if (is_any_required || is_required[file.idx()] || is_imported_after_require)
+                && *keeps_entries.get_or_insert_with(|| {
+                    !runs_code_out_of_sight && keeps_entries_of_module_cache(input, compiled_files)
+                })
+            {
+                checked_first.push((file, form));
             }
             continue;
         };
@@ -576,7 +599,28 @@ fn answer_require_with_what_the_loader_holds(
     checked_first
 }
 
-/// The CommonJS files that are ES modules too where an import loads them, each with that module.
+fn keeps_entries_of_module_cache(input: &BindInput<'_, '_>, compiled_files: &[FileId]) -> bool {
+    if input.runs_tests || input.files_are_named_out_of_sight {
+        return false;
+    }
+    compiled_files.iter().all(|&file| {
+        if input.sources.kind(file) != SourceKind::Program {
+            return true;
+        }
+        parsed_source(input.files, file).is_some_and(|source| {
+            let builtins = &source.builtins;
+            !builtins.reaches_module_cache()
+                && !builtins.loses_sight_of_module_cache()
+                && !builtins.resets_modules()
+                && builtins.keys_taken_out_of_module_cache().is_empty()
+                && builtins.places_that_hand_module_cache_on().is_empty()
+                && !builtins.evaluator_comes_out()
+        })
+    })
+}
+
+/// The CommonJS files that are ES modules too where an import loads them, each with that module. In a test run also the ES modules that an import loads
+/// under a type of code: while nothing has loaded such a file without a type, a require() is answered with that module.
 fn find_module_forms(
     input: &BindInput<'_, '_>,
     compiled_files: &[FileId],
@@ -606,7 +650,10 @@ fn find_module_forms(
         return Vec::new();
     }
     let files = compiled_files.iter().copied();
-    let files = files.filter(|&file| is_kind(file, ModuleKind::CommonJs));
+    let files = files.filter(|&file| {
+        is_kind(file, ModuleKind::CommonJs)
+            || (input.runs_tests && is_kind(file, ModuleKind::SourceText))
+    });
     let file_by_path: FxHashMap<&[u8], FileId> = files.map(|it| (path_of(it), it)).collect();
     let forms = forms.into_iter();
     forms

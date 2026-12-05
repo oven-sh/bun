@@ -261,7 +261,7 @@ pub(crate) fn helper(name: &[u8]) -> *const () {
     }} }
     #[cfg(target_os = "linux")]
     find!(
-        __addtf3 __subtf3 __multf3 __divtf3 __eqtf2 __lttf2 __letf2 __gttf2 __getf2 __unordtf2
+        __addtf3 __subtf3 __multf3 __divtf3 __eqtf2 __netf2 __lttf2 __letf2 __gttf2 __getf2 __unordtf2
         __extendsftf2 __extenddftf2 __trunctfsf2 __trunctfdf2
         __fixtfsi __fixtfdi __fixunstfdi __floatsitf __floatditf __floatunditf
     );

@@ -10,7 +10,7 @@ use crate::opt::func::*;
 use crate::opt::known::{mask_of, swapped};
 use crate::opt::library::*;
 use crate::opt::mir::*;
-use crate::opt::place::{self, FUSED, IS_COMPUTED, Select, Selector};
+use crate::opt::place::{self, *};
 
 struct Arm64;
 type S<'a> = Selector<'a>;
@@ -61,27 +61,8 @@ enum Form {
     Other,
 }
 
-fn operand(r: R, how: u8, ty: u8) -> Operand {
-    Operand {
-        r,
-        how,
-        fixed: 0,
-        ty,
-    }
-}
-fn fixed(r: R, how: u8, register: u8, ty: u8) -> Operand {
-    Operand {
-        r,
-        how: how | FIXED,
-        fixed: register,
-        ty,
-    }
-}
 fn is_only(s: &S<'_>, v: V) -> bool {
     s.f.uses[v] == 1 && s.f.at(v).floats()
-}
-fn is_fused_load(s: &S<'_>, v: V) -> bool {
-    s.is_fused(v) && s.f.at(v).op == LOAD
 }
 fn is_zero(s: &S<'_>, v: V) -> bool {
     let d = s.f.at(v);
@@ -438,24 +419,24 @@ fn flags_for(cc: u8) -> u32 {
     [4, 0, 2, 0, 8, 0, 1, 0, 2, 0, 0, 8, 0, 4][cc as usize]
 }
 /// The number of comparisons, if it can be done with nothing else.
-fn length_of_chain(s: &S<'_>, c: V, is_first: bool) -> Option<usize> {
+fn length_of_chain(s: &S<'_>, c: V, is_first: bool, most: usize) -> Option<usize> {
     let d = s.f.at(c);
     match d.op {
         _ if !d.floats() || !(is_first || s.f.uses[c] == 1) => None,
         CMP => Some(1),
-        AND | OR if d.ty == I32 => {
+        AND | OR if d.ty == I32 && most > 1 => {
             let (a, b) = (
-                length_of_chain(s, d.a, false)?,
-                length_of_chain(s, d.b, false)?,
+                length_of_chain(s, d.a, false, most - 1)?,
+                length_of_chain(s, d.b, false, most - 1)?,
             );
-            (a.min(b) == 1 && a + b <= MOST_COMPARISONS).then_some(a + b)
+            (a.min(b) == 1).then_some(a + b)
         }
         _ => None,
     }
 }
 fn test_of(s: &S<'_>, c: V, is_itself: bool) -> Test {
     let d = *s.f.at(c);
-    let is_chain = d.op != CMP && length_of_chain(s, c, is_itself).is_some();
+    let is_chain = d.op != CMP && length_of_chain(s, c, is_itself, MOST_COMPARISONS).is_some();
     if !is_chain {
         let (first, cc) = if d.floats() || is_itself {
             comparison(s, c)
@@ -502,7 +483,7 @@ fn jump_on_register(s: &S<'_>, c: V) -> Option<Word> {
             return Some(on_bit(d.a, bits_of(f.ty(d.a)) - 1, d.x == C_LT));
         }
         (CMP, ..) => return None,
-        _ if length_of_chain(s, c, false).is_some() => return None,
+        _ if length_of_chain(s, c, false, MOST_COMPARISONS).is_some() => return None,
         _ => (c, true),
     };
     match f.as_op(v, AND) {
@@ -526,7 +507,7 @@ fn as_truth(s: &S<'_>, v: V) -> Option<Test> {
     } else {
         v
     };
-    length_of_chain(s, c, false).map(|_| test_of(s, c, false))
+    length_of_chain(s, c, false, MOST_COMPARISONS).map(|_| test_of(s, c, false))
 }
 
 fn logical(s: &S<'_>, d: &Inst) -> Word {
@@ -549,7 +530,7 @@ fn logical(s: &S<'_>, d: &Inst) -> Word {
     word(ins | how, a, m)
 }
 /// The factors, and the instruction that adds their product.
-fn product(s: &S<'_>, d: &Inst) -> (u32, V, V) {
+fn product(s: &S<'_>, d: &Inst, more_bits: u32) -> Word {
     let half = |v: V, how: u32| match (as_field(s, v), s.f.constant(v)) {
         (Some((of, 32, it)), _) if it == how => Some(of),
         (_, Some(c))
@@ -565,10 +546,10 @@ fn product(s: &S<'_>, d: &Inst) -> (u32, V, V) {
     };
     for (how, ins) in [(SBFM, SMADDL), (UBFM, UMADDL)] {
         if let (I64, Some(x), Some(y)) = (d.ty, half(d.a, how), half(d.b, how)) {
-            return (ins, x, y);
+            return word(ins | more_bits, x, y);
         }
     }
-    (wide(d.ty) | MADD, d.a, d.b)
+    word(wide(d.ty) | MADD | more_bits, d.a, d.b)
 }
 /// With shifts and additions.
 fn times(ty: u8, a: V, c: i64) -> Option<Form> {
@@ -627,14 +608,9 @@ fn sum(s: &S<'_>, v: V, d: &Inst) -> Form {
         .take(2 - subtracts as usize)
     {
         if is_product(s, y) {
-            let (ins, n, m) = product(s, f.at(y));
-            return Form::Word(with_zeros(
-                s,
-                Word {
-                    bits: ins | (subtracts as u32 * SUBTRACTS_PRODUCT),
-                    values: [n, m, x],
-                },
-            ));
+            let mut it = product(s, f.at(y), subtracts as u32 * SUBTRACTS_PRODUCT);
+            it.values[2] = x;
+            return Form::Word(with_zeros(s, it));
         } else if let Some(test) = as_truth(s, y).filter(|_| !subtracts) {
             return Form::Tested(
                 word(wide(ty) | CSINC, x, x),
@@ -785,16 +761,13 @@ fn form_of(s: &S<'_>, v: V) -> Form {
         MUL => f
             .constant(d.b)
             .and_then(|c| times(ty, d.a, c))
-            .unwrap_or_else(|| {
-                let (ins, n, m) = product(s, &d);
-                Form::Word(word(ins | 31 << 10, n, m))
-            }),
+            .unwrap_or_else(|| Form::Word(product(s, &d, 31 << 10))),
         DIV => two(w | SDIV_REG),
         UDIV => two(w | UDIV_REG),
         MULHI => two(0x9b40_7c00),
         UMULHI => two(0x9bc0_7c00),
         CMP => Form::Tested(word(CSINC | BOTH_ZERO, 0, 0), opposite(test_of(s, v, true))),
-        AND | OR if length_of_chain(s, v, true).is_some() => {
+        AND | OR if length_of_chain(s, v, true, MOST_COMPARISONS).is_some() => {
             Form::Tested(word(CSINC | BOTH_ZERO, 0, 0), opposite(test_of(s, v, true)))
         }
         AND if let Some(it) = as_field(s, v) => Form::Word(field(s, ty, it)),
@@ -819,8 +792,7 @@ fn form_of(s: &S<'_>, v: V) -> Form {
             Form::Tested(word(w | CSINV | BOTH_ZERO, 0, 0), opposite(test))
         }
         NEG if is_product(s, d.a) => {
-            let (ins, n, m) = product(s, f.at(d.a));
-            Form::Word(word(ins | SUBTRACTS_PRODUCT | 31 << 10, n, m))
+            Form::Word(product(s, f.at(d.a), SUBTRACTS_PRODUCT | 31 << 10))
         }
         NEG | NOT => {
             let (m, how) = Some(second(s, ty, d.a, true))
@@ -872,9 +844,6 @@ fn needs_test(test: &Test, out: &mut Vec<V>) {
 }
 fn needs_place(place: Place, out: &mut Vec<V>) {
     out.extend([place.base, place.index].into_iter().filter(|&it| it != 0));
-}
-fn is_number_in_pattern(s: &S<'_>, how: u32, v: V) -> bool {
-    how & H_NUMBER != 0 && s.f.at(v).op == CONST
 }
 
 /// An instruction that is being put together.

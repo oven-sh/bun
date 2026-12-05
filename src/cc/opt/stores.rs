@@ -201,7 +201,7 @@ pub(super) fn keep_in_variables(f: &mut Func, c: &Cfg, world: &World<'_>) -> boo
     let (objects, often) = (&Objects::of(f, c, world), frequencies(f, c));
     let mut has_changed = false;
     for (it, l) in c.loops.iter().zip(0..c.loops.len() as u32).rev() {
-        let ahead = c.idom[it.header as usize];
+        let ahead = c.idom(it.header);
         let is_access = |&v: &V| {
             matches!(
                 f.at(v).op,

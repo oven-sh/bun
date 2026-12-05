@@ -332,6 +332,8 @@ pub fn append_with_huge_pages<R>(
     append(vector)
 }
 
+pub(crate) fn take_no_signals() {}
+
 /// The program does not notice what happens meanwhile.
 pub(crate) struct Undisturbed(u32);
 

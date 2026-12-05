@@ -159,12 +159,12 @@ impl<'a> World<'a> {
         (self.link.may_be_null(symbol) as u8 * MAY_BE_NULL) | (is_constant as u8 * IS_CONSTANT)
     }
     /// What goes into `x` of a call. None if it cannot be called by its name.
-    fn manner_of_call(&self, symbol: u32, caller: u32) -> Option<u8> {
+    fn manner_of_call(&self, callee: u32, caller: u32) -> Option<u8> {
         let l = self.link;
-        let is_near = (!l.indirect && l.defines(symbol))
-            || symbol == caller
-            || l.syms[symbol].fl & G_OPTIMIZED != 0;
-        (l.syms[symbol].fl & G_FUNC != 0).then_some(if is_near { 0 } else { THROUGH_WORD })
+        let is_near = (!l.indirect && l.defines(callee))
+            || callee == caller
+            || l.syms[callee].fl & G_OPTIMIZED != 0;
+        (l.syms[callee].fl & G_FUNC != 0).then_some(if is_near { 0 } else { THROUGH_WORD })
     }
     /// Where the address points, and how many bytes lie there to which nothing ever writes.
     fn place_of_constant(&self, f: &Func, address: V) -> Option<(u32, u32)> {
@@ -271,7 +271,7 @@ fn simplify(f: &mut Func, mut c: Cfg, world: &World<'_>, phase: Phase) -> Cfg {
         {
             continue;
         }
-        let new_order = (!fits).then(|| f.what_is_reached().0);
+        let new_order = (!fits).then(|| f.what_is_reached().order);
         let order = new_order.as_ref().unwrap_or(&c.order);
         let has_news = f.count_uses(order);
         #[cfg(debug_assertions)]
@@ -313,8 +313,12 @@ fn prepare(input: &Input, world: &World<'_>) -> Option<(Func, Cfg)> {
     if debug::is_left_out(input.header.func, world) {
         return None;
     }
+    const MOST_NESTED_LOOPS: u32 = 64;
     let f = &mut build::build(input, world)?;
     let c = Cfg::of(f);
+    if c.loops.iter().any(|it| it.depth > MOST_NESTED_LOOPS) {
+        return None;
+    }
     if f.flags & FN_TWICE != 0 {
         rename::keep_in_memory_what_is_needed_twice(f, &c);
     }

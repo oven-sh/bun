@@ -8,27 +8,11 @@ use crate::opt::fold::is_unsigned;
 use crate::opt::func::*;
 use crate::opt::known::{bits_of, mask_of};
 use crate::opt::mir::*;
-use crate::opt::place::{self, FUSED, IS_COMPUTED, Select, Selector};
+use crate::opt::place::{self, *};
 
 struct X64;
 type S<'a> = Selector<'a>;
 
-fn operand(r: R, how: u8, ty: u8) -> Operand {
-    Operand {
-        r,
-        how,
-        fixed: 0,
-        ty,
-    }
-}
-fn fixed(r: R, how: u8, register: u8, ty: u8) -> Operand {
-    Operand {
-        r,
-        how: how | FIXED,
-        fixed: register,
-        ty,
-    }
-}
 fn wide(ty: u8) -> i64 {
     if ty == I64 { WIDE } else { 0 }
 }
@@ -106,9 +90,6 @@ enum Form {
 
 fn small(s: &S<'_>, v: V) -> Option<i64> {
     s.f.constant(v).filter(|&c| c as i32 as i64 == c)
-}
-fn is_fused_load(s: &S<'_>, v: V) -> bool {
-    s.is_fused(v) && s.f.at(v).op == LOAD
 }
 fn is_literal(s: &S<'_>, v: V) -> bool {
     let d = s.f.at(v);
@@ -552,9 +533,6 @@ fn change_in_place(s: &S<'_>, store: &Inst) -> Option<(Inst, V)> {
     let d = *s.f.at(store.b);
     let other = || if is_fused_load(s, d.a) { d.b } else { d.a };
     (s.is_fused(store.b) && d.floats()).then(|| (d, other()))
-}
-fn is_number_in_pattern(s: &S<'_>, how: u32, v: V) -> bool {
-    how & H_NUMBER != 0 && s.f.at(v).op == CONST
 }
 
 fn needs_place(place: Place, out: &mut Vec<V>) {

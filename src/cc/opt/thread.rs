@@ -178,7 +178,7 @@ pub(super) fn take_shortcuts(f: &mut Func, c: &Cfg, shortcuts: &[Shortcut]) -> b
 pub(super) fn rotate_loops(f: &mut Func, c: &Cfg) -> bool {
     let (mut copier, mut repair, mut has_changed) = (Copier::default(), Repair::default(), false);
     for (it, l) in c.loops.iter().zip(0..).filter(|_| !c.is_irreducible) {
-        let (head, ahead) = (it.header, c.idom[it.header as usize]);
+        let (head, ahead) = (it.header, c.idom(it.header));
         let (&[x, y], &[yes, no]) = (&f.block(head).preds[..], &f.block(head).succs[..]) else {
             continue;
         };

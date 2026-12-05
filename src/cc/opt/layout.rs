@@ -143,7 +143,7 @@ impl Code {
             return (vec![false; self.blocks.len()], NONE);
         };
         while c.loop_of[first as usize] != NONE {
-            first = c.idom[first as usize];
+            first = c.idom(first);
         }
         if first == 0 || c.is_irreducible || self.blocks[first as usize].often > 0.95 {
             return everywhere;
@@ -251,7 +251,7 @@ impl Code {
             let is_rare = head != 0 && chain(head as B).all(is_rare);
             (
                 is_rare,
-                chain(head as B).map(|b| c.entered[b as usize]).min(),
+                chain(head as B).map(|b| c.entered(b)).min(),
                 head as B,
             )
         };

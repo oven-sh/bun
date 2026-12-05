@@ -1387,7 +1387,7 @@ impl Emitter<'_> {
                     self.touch_stack_down_to(r, cursor.r as u8);
                     self.copy(I64, RSP, r);
                 } else {
-                    self.alu(5, I64, Rm::Register(RSP), to);
+                    self.alu(5, I64, Rm::Register(RSP), Rm::Register(r));
                 }
                 self.rm(WIDE | 0x8d, r, Rm::Memory(RSP, NO, 0, self.frame.arguments));
             }

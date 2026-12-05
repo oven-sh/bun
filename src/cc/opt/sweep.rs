@@ -79,7 +79,7 @@ impl Func {
     pub(super) fn take_for_swept(&mut self, c: &Cfg) {
         let mut at_end = vec![1; self.blocks.len()];
         for &b in &c.order {
-            let context = self.context_of(b, at_end[c.idom[b as usize] as usize]);
+            let context = self.context_of(b, at_end[c.idom(b) as usize]);
             let assumed = self
                 .block(b)
                 .insts
@@ -309,7 +309,7 @@ impl Sweep<'_> {
                         at = above;
                     }
                     _ if at == head => break,
-                    _ => at = c.idom[at as usize],
+                    _ => at = c.idom(at),
                 }
             }
             all = all.or(facts.known_below(f, f.find(v), 5, true));
@@ -401,7 +401,7 @@ impl Sweep<'_> {
             return has_news;
         }
         let index = self.f.index_of_pred(to, from);
-        let goes_back = self.c.entered[to as usize] <= self.c.entered[from as usize];
+        let goes_back = self.c.entered(to) <= self.c.entered(from);
         for i in 0..self.f.block(to).phis.len() {
             let phi = self.f.block(to).phis[i];
             let old = self.f.incoming(phi, index);
@@ -677,7 +677,7 @@ pub(super) fn sweep(
     f.begin_epoch();
     let (mut phis, mut has_other_preds) = (0, vec![true; f.blocks.len()]);
     for &b in &c.order {
-        let lies_behind = |&p: &B| c.entered[p as usize] >= c.entered[b as usize];
+        let lies_behind = |&p: &B| c.entered(p) >= c.entered(b);
         let x = f.block(b).preds.iter().any(lies_behind) as u8 * HEADS_LOOP;
         let (mut block, rank) = (core::mem::take(f.block_mut(b)), c.rank(b));
         for &phi in &block.phis {

@@ -55,6 +55,13 @@ pub(super) struct Selector<'a> {
     needs: fn(&Selector<'_>, V, B, &mut Vec<V>),
 }
 
+pub(super) fn is_fused_load(s: &Selector<'_>, v: V) -> bool {
+    s.is_fused(v) && s.f.at(v).op == LOAD
+}
+pub(super) fn is_number_in_pattern(s: &Selector<'_>, how: u32, v: V) -> bool {
+    how & H_NUMBER != 0 && s.f.at(v).op == CONST
+}
+
 impl Selector<'_> {
     pub(super) fn is_fused(&self, v: V) -> bool {
         self.marks[v as usize] & FUSED != 0
@@ -78,7 +85,7 @@ impl Selector<'_> {
             let (d, succs) = (f.at(switch), &f.block(f.block_of[switch]).succs);
             let ranges = (0..d.c).map(|i| f.range(d, i));
             let entries = ranges.flat_map(|(first, last, to)| (first..=last).map(move |_| to));
-            let blocks = entries.map(|to| self.c.entered[succs[to as usize] as usize]);
+            let blocks = entries.map(|to| self.c.entered(succs[to as usize]));
             tables.push((switch, blocks.collect()));
             tables.len() - 1
         }) as u32
@@ -182,7 +189,7 @@ impl Selector<'_> {
             let last = f
                 .operands(v)
                 .map(place)
-                .max_by_key(|&(b, i)| (c.height[b as usize], i));
+                .max_by_key(|&(b, i)| (c.height(b), i));
             (self.earliest[v as usize], self.position[v as usize]) = last.unwrap_or((0, 0));
         }
         let outside = c.loops.len() as u32;
@@ -269,7 +276,7 @@ impl Selector<'_> {
         while let Some(it) = c.loops.get(l as usize)
             && !c.is_in(earliest, l)
         {
-            let ahead = c.idom[it.header as usize];
+            let ahead = c.idom(it.header);
             if self.often[ahead as usize] * 2.0 < self.often[best as usize] {
                 best = ahead;
             }
@@ -290,8 +297,8 @@ impl Selector<'_> {
         let (count, mut sum, mut rest) = (out.len(), 0.0, blocks);
         while let [first, ..] = *rest {
             let mut child = first;
-            while c.idom[child as usize] != above {
-                child = c.idom[child as usize];
+            while c.idom(child) != above {
+                child = c.idom(child);
             }
             let (group, others) = rest.split_at(rest.partition_point(|&b| c.dominates(child, b)));
             sum += self.spread(v, group, out, depth - 1);
@@ -348,17 +355,17 @@ impl Selector<'_> {
             } else if T::is_trivial(self, v) {
                 let ahead = |&b: &B| Some(self.out_of_loops(v, b)).filter(|&it| it != b);
                 chosen.extend(blocks.iter().filter_map(ahead));
-                chosen.sort_unstable_by_key(|&b| c.entered[b as usize]);
+                chosen.sort_unstable_by_key(|&b| c.entered(b));
                 chosen.dedup();
                 let loops: Vec<u32> = (chosen.iter())
                     .map(|&b| c.loop_of[f.block(b).succs[0] as usize])
                     .collect();
                 blocks.retain(|&b| !loops.iter().any(|&l| c.is_in(b, l)));
                 chosen.extend(&blocks);
-                chosen.sort_unstable_by_key(|&b| c.entered[b as usize]);
+                chosen.sort_unstable_by_key(|&b| c.entered(b));
                 chosen.dedup();
             } else {
-                blocks.sort_unstable_by_key(|&b| c.entered[b as usize]);
+                blocks.sort_unstable_by_key(|&b| c.entered(b));
                 blocks.dedup_by(|b, above| c.dominates(*above, *b));
                 self.spread(v, &blocks, &mut chosen, 32);
             }
@@ -374,7 +381,7 @@ impl Selector<'_> {
         plan.reverse();
         Lists::of(f.blocks.len(), &plan)
     }
-    fn find_zeroed(&mut self, is_zeroed: impl Fn(&Self, V) -> bool) {
+    fn find_zeroed(&mut self, is_zeroed: fn(&Selector<'_>, V) -> bool) {
         let f = self.f;
         let phis = || self.c.order.iter().flat_map(|&b| &f.block(b).phis);
         let phis: Vec<V> = phis().copied().filter(|&it| f.ty(it) == I32).collect();
@@ -403,7 +410,7 @@ impl Selector<'_> {
             let (v, ty) = (f.incoming(phi, index), f.ty(phi));
             #[cfg(debug_assertions)]
             if v == 0 {
-                let block = &mut self.code.blocks[self.c.entered[from as usize] as usize];
+                let block = &mut self.code.blocks[self.c.entered(from) as usize];
                 block.undefined.push(self.register_of[phi as usize]);
             }
             if v != 0 && v != phi {
@@ -478,44 +485,57 @@ impl Selector<'_> {
             self.copy_to_phis(b, to);
         }
         T::emit(self, end);
-        let it = &mut self.code.blocks[self.c.entered[b as usize] as usize];
+        let it = &mut self.code.blocks[self.c.entered(b) as usize];
         (it.first, it.end) = (first, self.code.insts.len() as u32);
     }
 }
 
+impl<'a> Selector<'a> {
+    fn new(
+        f: &'a Func,
+        c: &'a Cfg,
+        world: &'a World<'a>,
+        emit: fn(&mut Selector<'_>, V),
+        needs: fn(&Selector<'_>, V, B, &mut Vec<V>),
+    ) -> (Selector<'a>, Estimate) {
+        let (count, mut estimate) = (f.insts.len(), Estimate::of(f, c));
+        let mut s = Selector {
+            f,
+            c,
+            world,
+            code: Code::default(),
+            often: core::mem::take(&mut estimate.often),
+            marks: vec![0; count],
+            earliest: vec![0; count],
+            used_in: vec![NONE; count],
+            user_of: vec![0; count],
+            position: vec![0; count],
+            register_of: vec![0; count],
+            planned_in: vec![NONE; count],
+            placed: Vec::new(),
+            at: 0,
+            is_supported: true,
+            emit,
+            needs,
+        };
+        s.code.new_register(VOID);
+        s.survey();
+        (s, estimate)
+    }
+}
+
 /// Uses have just been counted.
-pub(super) fn select<T: Select>(
-    f: &Func,
-    c: &Cfg,
-    world: &World<'_>,
-    is_zeroed: impl Fn(&Selector<'_>, V) -> bool,
+pub(super) fn select<'a, T: Select>(
+    f: &'a Func,
+    c: &'a Cfg,
+    world: &'a World<'a>,
+    is_zeroed: fn(&Selector<'_>, V) -> bool,
 ) -> Option<Code> {
-    let (count, mut estimate) = (f.insts.len(), Estimate::of(f, c));
-    let mut s = Selector {
-        f,
-        c,
-        world,
-        code: Code::default(),
-        often: core::mem::take(&mut estimate.often),
-        marks: vec![0; count],
-        earliest: vec![0; count],
-        used_in: vec![NONE; count],
-        user_of: vec![0; count],
-        position: vec![0; count],
-        register_of: vec![0; count],
-        planned_in: vec![NONE; count],
-        placed: Vec::new(),
-        at: 0,
-        is_supported: true,
-        emit: T::emit,
-        needs: T::needs,
-    };
-    s.code.new_register(VOID);
-    s.survey();
+    let (mut s, estimate) = Selector::new(f, c, world, T::emit, T::needs);
     s.find_zeroed(is_zeroed);
     for &b in &c.walk {
         T::fuse(&mut s, b);
-        let (it, number) = (f.block(b), |&b: &B| c.entered[b as usize]);
+        let (it, number) = (f.block(b), |&b: &B| c.entered(b));
         let phis = it.phis.iter().map(|&phi| s.result(phi)).collect();
         s.code.blocks.push(MBlock {
             succs: it.succs.iter().map(number).collect(),

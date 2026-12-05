@@ -405,22 +405,22 @@ impl Switch<'_> {
         rest
     }
     /// The distance from the first, unless it lies outside.
-    fn index(&mut self, mut from: B, ranges: &[Range], known: (i64, i64)) -> (B, V) {
+    fn index(&mut self, from: &mut B, ranges: &[Range], known: (i64, i64)) -> V {
         let (first, last) = (ranges[0].0, ranges[ranges.len() - 1].1);
         let index = self.f.plus(self.value, first.wrapping_neg());
         if !self.lacks_default && (known.0 < first || known.1 > last) {
             let span = self.f.int(self.f.ty(index), last - first);
             let is_outside = self.f.cmp(C_A, index, span);
-            from = self.branch(from, is_outside, self.succs[0]);
+            *from = self.branch(*from, is_outside, self.succs[0]);
         }
-        (from, index)
+        index
     }
-    fn table(&mut self, from: B, ranges: &[Range], known: (i64, i64)) {
+    fn table(&mut self, mut from: B, ranges: &[Range], known: (i64, i64)) {
         const MOST_WASTED: i64 = 4;
         let from_zero = [&[(0, -1, 0)], ranges].concat();
         let starts_near_zero = (1..=MOST_WASTED).contains(&ranges[0].0);
         let ranges = if starts_near_zero { &from_zero } else { ranges };
-        let (from, index) = self.index(from, ranges, known);
+        let index = self.index(&mut from, ranges, known);
         let index = self.f.widened(ZEXT, index);
         let (at, mut next, mut numbers) =
             (self.f.extra.n(), ranges[0].0, vec![NONE; self.succs.len()]);
@@ -452,11 +452,11 @@ impl Switch<'_> {
         let distance = f.un(SEXT, I64, 0, distance);
         f.insts[end].a = f.bin(ADD, I64, distance, table);
     }
-    fn test_bits(&mut self, from: B, ranges: &[Range], known: (i64, i64), targets: &[u32]) {
+    fn test_bits(&mut self, mut from: B, ranges: &[Range], known: (i64, i64), targets: &[u32]) {
         let from_zero = [&[(0, -1, 0)], ranges].concat();
         let fits = ranges[0].0 > 0 && ranges[ranges.len() - 1].1 < 64;
         let ranges = if fits { &from_zero } else { ranges };
-        let (mut from, index) = self.index(from, ranges, known);
+        let index = self.index(&mut from, ranges, known);
         let count = self.f.narrowed_to(I32, index);
         let count = if self.f.ty(index) == I32 {
             index

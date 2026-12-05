@@ -505,18 +505,20 @@ impl Func {
     pub(super) fn mark_current(&mut self, v: V) {
         self.epoch_of[v] = self.epoch;
     }
+    fn with_words(&mut self, mut d: Inst, operands: &[V]) -> Inst {
+        if operands != self.extra.slice(d.b, d.b + d.c) {
+            d.b = self.extra.n();
+            self.extra.extend(operands);
+            self.extra.push(d.ty as u32);
+        }
+        d
+    }
     /// Of what floats.
     pub(super) fn with_operands(&mut self, v: V, mut map: impl FnMut(&mut Func, V) -> V) -> Inst {
         let mut d = *self.at(v);
         if d.op == INSN {
-            let at = self.extra.n();
             let new: Vec<V> = (d.b..d.b + d.c).map(|i| map(self, self.extra[i])).collect();
-            if new != self.extra.slice(d.b, d.b + d.c) {
-                d.b = self.extra.n().max(at);
-                self.extra.extend(&new);
-                self.extra.push(d.ty as u32);
-            }
-            return d;
+            return self.with_words(d, &new);
         }
         let n = d.arity();
         if n >= 1 {
@@ -743,18 +745,18 @@ impl Func {
         self.block_mut(block).preds.push(pred);
     }
     /// Leaves the successors of the predecessor alone.
-    pub(super) fn remove_pred(&mut self, block: B, pred: B) {
-        let index = self.index_of_pred(block, pred);
-        let last = self.block(block).preds.len() as u32 - 1;
-        for i in 0..self.block(block).phis.len() {
-            let at = self.at(self.block(block).phis[i]).a;
+    pub(super) fn remove_pred(&mut self, of: B, pred: B) {
+        let index = self.index_of_pred(of, pred);
+        let last = self.block(of).preds.len() as u32 - 1;
+        for i in 0..self.block(of).phis.len() {
+            let at = self.at(self.block(of).phis[i]).a;
             self.extra[at + index] = self.extra[at + last];
         }
-        self.block_mut(block).preds.swap_remove(index as usize);
+        self.block_mut(of).preds.swap_remove(index as usize);
     }
-    pub(super) fn replace_pred(&mut self, block: B, old: B, new: B) {
-        let index = self.index_of_pred(block, old);
-        self.block_mut(block).preds[index as usize] = new;
+    pub(super) fn replace_pred(&mut self, of: B, old: B, new: B) {
+        let index = self.index_of_pred(of, old);
+        self.block_mut(of).preds[index as usize] = new;
     }
     pub(super) fn replace_succ(&mut self, block: B, old: B, new: B) {
         let mut all = self.block_mut(block).succs.iter_mut();

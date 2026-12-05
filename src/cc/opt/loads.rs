@@ -48,21 +48,33 @@ struct Loads<'a> {
 
 impl Loads<'_> {
     fn home(&mut self, v: V) -> B {
-        if !self.f.at(v).floats() {
-            return self.f.block_of[v];
-        } else if let Some(known) = self.homes.get(v as usize).filter(|it| it.1 == self.moves) {
-            return known.0;
-        }
-        let mut last = 0;
-        for it in self.f.operands(v).collect::<Vec<V>>() {
-            let b = self.home(self.f.find(it));
-            if self.c.height[b as usize] > self.c.height[last as usize] {
-                last = b;
-            }
+        if let Some(known) = self.known_home(v) {
+            return known;
         }
         self.homes.resize(self.f.insts.len(), (NONE, 0));
-        self.homes[v as usize] = (last, self.moves);
-        last
+        let mut stack = vec![v];
+        while let Some(&top) = stack.last() {
+            let (count, mut last) = (stack.len(), 0);
+            for it in self.f.operands(top).map(|it| self.f.find(it)) {
+                match self.known_home(it) {
+                    None => stack.push(it),
+                    Some(b) if self.c.height(b) > self.c.height(last) => last = b,
+                    Some(_) => {}
+                }
+            }
+            if stack.len() == count {
+                stack.pop();
+                self.homes[top as usize] = (last, self.moves);
+            }
+        }
+        self.homes[v as usize].0
+    }
+    fn known_home(&self, v: V) -> Option<B> {
+        if !self.f.at(v).floats() {
+            return Some(self.f.block_of[v]);
+        }
+        let known = self.homes.get(v as usize).filter(|it| it.1 == self.moves);
+        known.map(|it| it.0)
     }
     /// As it is computed from what the predecessor hands over to the phis.
     fn translated(&mut self, v: V, b: B, index: u32, depth: u32) -> Option<V> {
@@ -337,7 +349,7 @@ impl Loads<'_> {
     }
     fn same_division(&self, b: B, at: usize, v: V) -> Option<V> {
         let (f, c) = (&*self.f, self.c);
-        let above = core::iter::successors(Some(b), |&it| (it != 0).then(|| c.idom[it as usize]));
+        let above = core::iter::successors(Some(b), |&it| (it != 0).then(|| c.idom(it)));
         let ahead = f.block(b).insts[..at].iter();
         let all = ahead.chain(above.skip(1).flat_map(|it| &f.block(it).insts));
         all.take(200).copied().find(|&it| f.at(it) == f.at(v))
@@ -368,7 +380,7 @@ impl Loads<'_> {
             if block == 0 || (reads && f.block(block).preds.len() != 1) {
                 return None;
             }
-            block = self.c.idom[block as usize];
+            block = self.c.idom(block);
             end = f.block(block).insts.len();
         }
     }
@@ -401,7 +413,7 @@ impl Loads<'_> {
     fn move_ahead_of_loop(&mut self, l: u32) -> bool {
         const MOST_WRITES: usize = 64;
         let (c, it) = (self.c, &self.c.loops[l as usize]);
-        let ahead = c.idom[it.header as usize];
+        let ahead = c.idom(it.header);
         if self.f.block(ahead).succs[..] != [it.header] {
             return false;
         }

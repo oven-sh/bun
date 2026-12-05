@@ -450,12 +450,17 @@ impl Tu {
                 Some(rvx(n, self.t_voidp))
             }
             (k @ L_EXCEPTION_INFO..=L_ABNORMAL_TERMINATION, 0) => {
-                let i = (k - L_EXCEPTION_INFO) as usize;
-                if self.f.of_exception[i] == 0 {
+                let [information, code, is_abnormal] = self.f.of_exception;
+                // Not from an array: for ARM64, LLVM 23.1.1 drops the store of its first element.
+                let (v, ty) = match k {
+                    L_EXCEPTION_INFO => (information, self.t_voidp),
+                    L_EXCEPTION_CODE => (code, T_ULONG),
+                    _ => (is_abnormal, T_INT),
+                };
+                if v == 0 {
                     return self.err("there is no exception to ask about here");
                 }
-                let n = self.var_node(self.f.of_exception[i]);
-                Some(rvx(n, [self.t_voidp, T_ULONG, T_INT][i]))
+                Some(rvx(self.var_node(v), ty))
             }
             (L_ALLOCA | L_ALLOCA_OF_MICROSOFT, 1) => {
                 let size = self.conv(

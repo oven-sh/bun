@@ -1,10 +1,10 @@
 //! The compiler has a stack of its own, because compiled code may run on a small one.
 use crate::cpu::DefaultRounding;
-use crate::os::{Stack, Undisturbed, at_fork};
+use crate::os::{Stack, Undisturbed, at_fork, take_no_signals};
 use bun_cc::Diagnostic;
 use core::cell::{Cell, UnsafeCell};
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed, Ordering::SeqCst};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 #[allow(
     clippy::disallowed_types,
     reason = "the child of a fork may not unlock a mutex of bun_threading"
@@ -23,7 +23,8 @@ static STACK: Mutex<Option<Stack>> = Mutex::new(None);
 /// Held by the thread that works aside. It comes ahead of `STACK`.
 #[allow(clippy::disallowed_types, reason = "as above")]
 static WORK: Mutex<()> = Mutex::new(());
-static IS_OCCUPIED: AtomicBool = AtomicBool::new(false);
+/// The thread that holds `STACK`, or zero.
+static OCCUPANT: AtomicUsize = AtomicUsize::new(0);
 static PROCESS: AtomicU32 = AtomicU32::new(0);
 
 static IS_AT_WORK: AtomicBool = AtomicBool::new(false);
@@ -38,6 +39,10 @@ static HELD_ACROSS_FORK: HeldAcrossFork = HeldAcrossFork(UnsafeCell::new(None));
 
 thread_local! {
     static IS_IN_THE_COMPILER: Cell<bool> = const { Cell::new(false) };
+}
+
+fn this_thread() -> usize {
+    IS_IN_THE_COMPILER.with(|it| it.as_ptr().addr())
 }
 
 fn lock() -> Held {
@@ -89,6 +94,7 @@ pub(crate) fn work_aside(mut step: impl FnMut() -> bool + Send + 'static) -> boo
             IS_AT_WORK.store(false, SeqCst);
         }
     };
+    take_no_signals();
     thread.stack_size(BYTES).spawn(run).is_ok()
 }
 
@@ -149,15 +155,30 @@ pub(crate) fn no_address_space() -> Diagnostic {
 
 /// One thread at a time gets in. `work` takes the `stack_limit` of the compiler.
 pub(crate) fn enter<R>(work: impl FnOnce(usize) -> Result<R, Diagnostic>) -> Result<R, Diagnostic> {
+    if OCCUPANT.load(Relaxed) == this_thread() {
+        return Err(String::from(
+            "the C compiler has been interrupted by code that it has yet to compile",
+        )
+        .into());
+    }
     let _undisturbed = Undisturbed::begin();
     run_with(lock(), work)
+}
+
+/// For a step of the work aside, which has a stack of the same size to itself.
+pub(crate) fn enter_from_aside<R>(work: impl FnOnce(usize) -> R) -> R {
+    let held = lock();
+    OCCUPANT.store(this_thread(), Relaxed);
+    let result = work((&raw const held).addr() - (BYTES - BYTES_KEPT_FREE));
+    OCCUPANT.store(0, Relaxed);
+    result
 }
 
 /// The one who is in may be waiting for the caller, which has taken the place of a function of the system.
 pub(crate) fn enter_unless_occupied<R: Default>(
     work: impl FnOnce(usize) -> Result<R, Diagnostic>,
 ) -> Result<R, Diagnostic> {
-    if IS_OCCUPIED.load(Relaxed) {
+    if OCCUPANT.load(Relaxed) != 0 {
         return Ok(R::default());
     }
     let _undisturbed = Undisturbed::begin();
@@ -188,7 +209,7 @@ fn run_on_stack(mut stack: Held, work: &mut dyn FnMut(usize)) {
         return;
     };
     let was_in = IS_IN_THE_COMPILER.replace(true);
-    IS_OCCUPIED.store(true, Relaxed);
+    OCCUPANT.store(this_thread(), Relaxed);
     let bottom = stack.bottom();
     let mut run: &mut dyn FnMut() = &mut || work(bottom.addr() + BYTES_KEPT_FREE);
     // SAFETY: the stack belongs to the holder of the lock.
@@ -201,6 +222,6 @@ fn run_on_stack(mut stack: Held, work: &mut dyn FnMut(usize)) {
         #[cfg(bun_asan)]
         __sanitizer_finish_switch_fiber(fake_stack, core::ptr::null_mut(), core::ptr::null_mut());
     }
-    IS_OCCUPIED.store(false, Relaxed);
+    OCCUPANT.store(0, Relaxed);
     IS_IN_THE_COMPILER.set(was_in);
 }

@@ -104,7 +104,7 @@ pub(super) fn verify(f: &Func) {
                     c.dominates(at.0, last.0) || c.dominates(last.0, at.0),
                     "operands of {top}"
                 );
-                if (c.height[at.0 as usize], at.1) > (c.height[last.0 as usize], last.1) {
+                if (c.height(at.0), at.1) > (c.height(last.0), last.1) {
                     last = at;
                 }
             }

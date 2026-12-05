@@ -381,6 +381,16 @@ pub(crate) fn is_main_thread() -> bool {
     }
 }
 
+/// Until `Undisturbed` ends. Threads that are started meanwhile never do.
+pub(crate) fn take_no_signals() {
+    let mut all = core::mem::MaybeUninit::uninit();
+    // SAFETY: `sigfillset` initializes `all`.
+    unsafe {
+        libc::sigfillset(all.as_mut_ptr());
+        libc::pthread_sigmask(libc::SIG_BLOCK, all.as_ptr(), core::ptr::null_mut());
+    }
+}
+
 /// Holds back the signals whose handler could be C code that has yet to be compiled, and leaves `errno` as it was.
 pub(crate) struct Undisturbed {
     errno: c_int,
@@ -397,14 +407,7 @@ impl Undisturbed {
         unsafe {
             let errno = *errno_location();
             libc::sigfillset(all.as_mut_ptr());
-            for fault in [
-                libc::SIGSEGV,
-                libc::SIGBUS,
-                libc::SIGILL,
-                libc::SIGFPE,
-                libc::SIGTRAP,
-                libc::SIGABRT,
-            ] {
+            for fault in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE] {
                 libc::sigdelset(all.as_mut_ptr(), fault);
             }
             libc::pthread_sigmask(libc::SIG_BLOCK, all.as_ptr(), mask.as_mut_ptr());

@@ -1345,7 +1345,8 @@ impl Func {
         let compares = d.op == CMP && d.floats();
         if compares && d.x == C_EQ && self.constant(d.b) == Some(0) && self.ty(d.a) == I32 {
             if self.known[d.a].is_truth() {
-                return self.select(d.a, no, yes);
+                let (if_set, if_clear) = (no, yes);
+                return self.select(d.a, if_set, if_clear);
             }
         }
         if ty > I64 {

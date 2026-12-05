@@ -1,7 +1,8 @@
 use crate::os::{Region, Undisturbed};
 use crate::segments::Segments;
 use crate::stack::{
-    enter, enter_unless_occupied, no_address_space, this_process, work_aside, works_aside,
+    enter, enter_from_aside, enter_unless_occupied, no_address_space, this_process, work_aside,
+    works_aside,
 };
 use crate::{cpu, support};
 use bun_cc::relocatable::Role;
@@ -98,6 +99,14 @@ impl Context {
         result.unwrap_or_else(|error| self.system.fail(&error))
     }
 
+    fn enter_from_aside<R>(
+        &self,
+        work: impl FnOnce(&mut Compiler, usize) -> Result<R, Diagnostic>,
+    ) -> R {
+        let result = enter_from_aside(|stack_limit| self.with_compiler(|it| work(it, stack_limit)));
+        result.unwrap_or_else(|error| self.system.fail(&error))
+    }
+
     /// False if the caller has to do it.
     fn set_to_work(&self) -> bool {
         if !works_aside() {
@@ -118,11 +127,11 @@ impl Context {
 
     /// False if there is no more to do.
     fn work(&self) -> bool {
-        if let Some(mut work) = self.enter(|it, stack_limit| it.take_work(stack_limit)) {
+        if let Some(mut work) = self.enter_from_aside(Compiler::take_work) {
             work.run();
-            self.enter(|it, stack_limit| it.hand_in(work, stack_limit));
+            self.enter_from_aside(|it, stack_limit| it.hand_in(work, stack_limit));
         }
-        self.enter(|it, _| {
+        self.enter_from_aside(|it, _| {
             if !it.has_work() {
                 self.at_work_in.store(0, Relaxed);
             }

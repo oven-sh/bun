@@ -12,17 +12,30 @@ pub(super) struct Loop {
     pub(super) blocks: Vec<B>,
 }
 
+/// Where a block stands among the dominators.
+#[derive(Copy, Clone)]
+struct InTree {
+    idom: B,
+    height: u32,
+    /// In `walk`: its own place, and the first behind all that it dominates.
+    entered: u32,
+    left: u32,
+}
+
+pub(super) struct Reached {
+    /// Reverse postorder.
+    pub(super) order: Vec<B>,
+    index: Vec<u32>,
+}
+
 #[derive(Default)]
 pub(super) struct Cfg {
     /// Reverse postorder.
     pub(super) order: Vec<B>,
     pub(super) index: Vec<u32>,
-    pub(super) idom: Vec<B>,
     /// The tree of dominators in preorder, where those come first that do so in `order`.
     pub(super) walk: Vec<B>,
-    pub(super) entered: Vec<u32>,
-    left: Vec<u32>,
-    pub(super) height: Vec<u32>,
+    tree: Vec<InTree>,
     /// The innermost.
     pub(super) loop_of: Vec<u32>,
     /// Inner ones come first.
@@ -51,7 +64,7 @@ impl Graph for Func {
     }
 }
 
-fn reverse_postorder(g: &impl Graph) -> (Vec<B>, Vec<u32>) {
+fn reverse_postorder(g: &impl Graph) -> Reached {
     let mut index = vec![NONE; g.count()];
     let (mut order, mut stack) = (Vec::with_capacity(g.count()), vec![(0, 0)]);
     index[0] = 0;
@@ -69,33 +82,39 @@ fn reverse_postorder(g: &impl Graph) -> (Vec<B>, Vec<u32>) {
             stack.push((to, 0));
         }
     }
-    order.reverse();
-    for (i, &b) in order.iter().enumerate() {
-        index[b as usize] = i as u32;
+    Reached { order, index }.reversed()
+}
+
+impl Reached {
+    fn reversed(mut self) -> Reached {
+        self.order.reverse();
+        for (i, &b) in self.order.iter().enumerate() {
+            self.index[b as usize] = i as u32;
+        }
+        self
     }
-    (order, index)
 }
 
 impl Func {
-    /// In reverse postorder, and the place of each block in it. Does away with the rest.
-    pub(super) fn what_is_reached(&mut self) -> (Vec<B>, Vec<u32>) {
-        let (order, index) = reverse_postorder(self);
-        if order.len() != self.blocks.len() {
+    /// Does away with the rest.
+    pub(super) fn what_is_reached(&mut self) -> Reached {
+        let it = reverse_postorder(self);
+        if it.order.len() != self.blocks.len() {
             for b in 0..self.blocks.len() as B {
-                if index[b as usize] == NONE && !self.block(b).insts.is_empty() {
+                if it.index[b as usize] == NONE && !self.block(b).insts.is_empty() {
                     self.detach(b);
                 }
             }
         }
-        (order, index)
+        it
     }
 }
 
 impl Cfg {
     /// Does away with what cannot be reached.
     pub(super) fn of(f: &mut Func) -> Cfg {
-        let (order, index) = f.what_is_reached();
-        let mut c = Cfg::with_order(f, order, index);
+        let reached = f.what_is_reached();
+        let mut c = Cfg::with_order(f, reached);
         c.edges.reserve(f.blocks.len() * 5 / 2);
         for it in &f.blocks {
             c.edges.push(it.succs.len() as u32);
@@ -122,21 +141,22 @@ impl Cfg {
     }
     /// All that has edges can be reached.
     pub(super) fn of_graph(g: &impl Graph) -> Cfg {
-        let (order, index) = reverse_postorder(g);
-        Cfg::with_order(g, order, index)
+        Cfg::with_order(g, reverse_postorder(g))
     }
-    fn with_order(g: &impl Graph, order: Vec<B>, index: Vec<u32>) -> Cfg {
+    fn with_order(g: &impl Graph, Reached { order, index }: Reached) -> Cfg {
         let mut c = Cfg {
             order,
             index,
             ..Cfg::default()
         };
-        c.find_dominators(g);
+        let up = c.find_dominators(g);
+        c.build_tree(&up);
         c.find_loops(g);
+        c.fill_loops();
         c
     }
     // Cooper, Harvey and Kennedy, "A Simple, Fast Dominance Algorithm", on the numbers in `order`.
-    fn find_dominators(&mut self, g: &impl Graph) {
+    fn find_dominators(&self, g: &impl Graph) -> Vec<u32> {
         let n = self.order.len();
         let mut up = vec![NONE; n];
         up[0] = 0;
@@ -166,28 +186,36 @@ impl Cfg {
             }
             has_changed &= goes_back;
         }
-        let count = g.count();
-        self.idom = vec![NONE; count];
-        self.height = vec![0; count];
+        up
+    }
+    fn build_tree(&mut self, up: &[u32]) {
+        let n = up.len();
         let mut size = vec![1u32; n];
         for i in (1..n).rev() {
             size[up[i] as usize] += size[i];
         }
-        (self.entered, self.left) = (vec![NONE; count], vec![0; count]);
-        self.walk = vec![0; n];
-        let mut next = vec![0u32; n];
+        let nowhere = InTree {
+            idom: NONE,
+            height: 0,
+            entered: NONE,
+            left: 0,
+        };
+        self.tree = vec![nowhere; self.index.len()];
+        let (mut walk, mut next) = (vec![0; n], vec![0u32; n]);
         for i in 0..n {
-            let (b, above) = (self.order[i] as usize, up[i] as usize);
-            let at = if i == 0 { 0 } else { next[above] };
-            if i != 0 {
-                next[above] += size[i];
-                self.height[b] = self.height[self.order[above] as usize] + 1;
-            }
+            let (b, above) = (self.order[i], up[i] as usize);
+            let (idom, at) = (self.order[above], if i == 0 { 0 } else { next[above] });
+            next[above] += size[i];
             next[i] = at + 1;
-            self.idom[b] = self.order[above];
-            (self.entered[b], self.left[b]) = (at, at + size[i]);
-            self.walk[at as usize] = b as B;
+            self.tree[b as usize] = InTree {
+                idom,
+                height: self.height(idom) + (i != 0) as u32,
+                entered: at,
+                left: at + size[i],
+            };
+            walk[at as usize] = b;
         }
+        self.walk = walk;
     }
     fn find_loops(&mut self, g: &impl Graph) {
         self.loop_of = vec![NONE; g.count()];
@@ -229,6 +257,8 @@ impl Cfg {
                 blocks: Vec::new(),
             });
         }
+    }
+    fn fill_loops(&mut self) {
         for l in (0..self.loops.len()).rev() {
             let parent = self.loops[l].parent;
             self.loops[l].depth = 1 + self.loops.get(parent as usize).map_or(0, |it| it.depth);
@@ -243,12 +273,24 @@ impl Cfg {
     }
     #[inline(always)]
     pub(super) fn dominates(&self, a: B, b: B) -> bool {
-        let at = self.entered[b as usize];
-        self.entered[a as usize] <= at && at < self.left[a as usize]
+        let (above, at) = (&self.tree[a as usize], self.entered(b));
+        above.entered <= at && at < above.left
+    }
+    #[inline(always)]
+    pub(super) fn idom(&self, b: B) -> B {
+        self.tree[b as usize].idom
+    }
+    #[inline(always)]
+    pub(super) fn height(&self, b: B) -> u32 {
+        self.tree[b as usize].height
+    }
+    #[inline(always)]
+    pub(super) fn entered(&self, b: B) -> u32 {
+        self.tree[b as usize].entered
     }
     pub(super) fn common_dominator(&self, mut a: B, b: B) -> B {
         while !self.dominates(a, b) {
-            a = self.idom[a as usize];
+            a = self.idom(a);
         }
         a
     }
@@ -284,16 +326,16 @@ impl Cfg {
         (self.loops.get(l as usize)).is_some_and(|it| it.header == b)
     }
     /// Where what a block dominates ends, as lists that begin at `starts`.
-    pub(super) fn frontiers(&self, g: &impl Graph) -> Lists {
+    pub(super) fn frontiers(&self, g: &Func) -> Lists {
         let mut pairs = Vec::new();
         let mut last = vec![NONE; g.count()];
         for &to in self.order.iter().filter(|&&b| g.preds(b).len() > 1) {
             for &from in g.preds(to) {
                 let mut runner = from;
-                while runner != self.idom[to as usize] && last[runner as usize] != to {
+                while runner != self.idom(to) && last[runner as usize] != to {
                     last[runner as usize] = to;
                     pairs.push([runner, to]);
-                    runner = self.idom[runner as usize];
+                    runner = self.idom(runner);
                 }
             }
         }
@@ -573,7 +615,6 @@ impl Estimate {
         Estimate::of_graph(f, &straightened, &Cfg::of_graph(&straightened))
     }
     fn of_graph(f: &Func, g: &impl Graph, c: &Cfg) -> Estimate {
-        let (mut first, mut chances) = (vec![0; f.blocks.len()], Vec::new());
         let mut ways_out = vec![0; c.loops.len()];
         for &b in c.order.iter().filter(|&&b| c.loop_of[b as usize] != NONE) {
             let leaves = |&&to: &&B| !c.is_in(to, c.loop_of[b as usize]) && !f.block(to).is_cold;
@@ -582,11 +623,17 @@ impl Estimate {
                 .filter(leaves)
                 .for_each(|&to| ways_out[c.last_left(b, to) as usize] += 1);
         }
+        let mut it = Estimate::of_branches(f, c, &ways_out);
+        it.often = c.frequencies(g, &|b, i| it.chances_of_successors(b)[i]);
+        it
+    }
+    fn of_branches(f: &Func, c: &Cfg, ways_out: &[u32]) -> Estimate {
+        let (mut first, mut chances) = (vec![0; f.blocks.len()], Vec::new());
         for &b in &c.order {
             first[b as usize] = chances.len() as u32;
             let succs = &f.block(b).succs;
             if f.end(b).op == BR {
-                let chance = chance_of_branch(f, c, b, &ways_out);
+                let chance = chance_of_branch(f, c, b, ways_out);
                 chances.extend([chance, 1.0 - chance]);
                 continue;
             }
@@ -594,11 +641,10 @@ impl Estimate {
             let sum: f32 = succs.iter().map(weight).sum();
             chances.extend(succs.iter().map(|to| weight(to) / sum));
         }
-        let often = c.frequencies(g, &|b, i| chances[first[b as usize] as usize + i]);
         Estimate {
             first,
             chances,
-            often,
+            often: Vec::new(),
         }
     }
     /// And those of other blocks behind them.

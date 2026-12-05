@@ -33,13 +33,30 @@ pub(super) type Holds = (Loc, i64);
 
 #[derive(Copy, Clone)]
 pub(super) struct Operand {
-    /// A `Loc` once registers have been chosen.
-    pub(super) r: R,
+    /// An `R`, and a `Loc` once registers have been chosen.
+    pub(super) r: u32,
     pub(super) how: u8,
     /// Or else not zero for those of an instruction of which only one may lie in memory.
     pub(super) fixed: u8,
     /// In which it is read or written.
     pub(super) ty: u8,
+}
+
+pub(super) fn operand(r: R, role: u8, ty: u8) -> Operand {
+    Operand {
+        r,
+        how: role,
+        fixed: 0,
+        ty,
+    }
+}
+pub(super) fn fixed(r: R, role: u8, register: u8, ty: u8) -> Operand {
+    Operand {
+        r,
+        how: role | FIXED,
+        fixed: register,
+        ty,
+    }
 }
 
 // What all processors have. `COPIES`: pairs of a result and an operand, all at once. `MOVE`: in the type of the instruction.

@@ -1006,6 +1006,55 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
   });
 
+  test("a deeply nested function is compiled again", async () => {
+    const source = `${caller}
+      __attribute__((noinline)) static long long hot(void) { return ${Buffer.alloc(1500, "(")}(long long)caller()${Buffer.alloc(4500, "+1)")}; }
+      int main(void) {
+        long long first = hot();
+        while (hot() == first);
+        return 5;
+      }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test("deeply nested loops do not hold up the optimizer", async () => {
+    using dir = tempDir("c-nested-loops", {
+      "main.c": `volatile int go; int x;
+        __attribute__((noinline)) static void f(void) { ${Buffer.alloc(24_000, "while(go){x++;  ")} ${Buffer.alloc(1500, "}")} }
+        int main(void) { f(); f(); f(); return 5; }`,
+    });
+    const result = await spawn([bunExe(), "main.c"], String(dir), { BUN_DEBUG_C_OPTIMIZE_AFTER: "1" });
+    expect(result).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test.skipIf(!isLinux)("the thread that optimizes takes no signals", async () => {
+    const source = `#include <pthread.h>
+      #include <signal.h>
+      #include <unistd.h>
+      static const int numbers[] = { SIGABRT, SIGTRAP, SIGSEGV, SIGBUS, SIGILL, SIGFPE };
+      static pthread_t main_thread;
+      static volatile int here;
+      static void note(int number) { here += pthread_equal(pthread_self(), main_thread) != 0; }
+      static void send_signals(void) {
+        sigset_t all, former;
+        sigfillset(&all);
+        pthread_sigmask(SIG_BLOCK, &all, &former);
+        for (int i = 0; i < 6; i++) kill(getpid(), numbers[i]);
+        pthread_sigmask(SIG_SETMASK, &former, 0);
+      }
+      #define HOT(n) __attribute__((noinline)) static unsigned f##n(unsigned x) { for (int i = 0; i < 9; i++) x = x * 31 + (x >> n ^ i); return x; }
+      HOT(1) HOT(2) HOT(3) HOT(4) HOT(5)
+      #define CALL(n) for (int i = 0; i < 3000; i++) x = f##n(x); send_signals();
+      int main(void) {
+        unsigned x = 1;
+        main_thread = pthread_self();
+        for (int i = 0; i < 6; i++) signal(numbers[i], note);
+        CALL(1) CALL(2) CALL(3) CALL(4) CALL(5)
+        return here;
+      }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 30 });
+  });
+
   test.skipIf(isWindows)("the child of a fork optimizes what is hot in it", async () => {
     const source = `${caller}
       #include <sys/wait.h>

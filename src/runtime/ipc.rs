@@ -691,6 +691,11 @@ impl Drop for ImportedSocket {
 }
 
 #[cfg(windows)]
+type ReceivedFd = ImportedSocket;
+#[cfg(not(windows))]
+type ReceivedFd = CloseOnDrop;
+
+#[cfg(windows)]
 fn import_socket(info: &[u8; ipc_frame::SOCKET_INFO_LEN]) -> Option<ImportedSocket> {
     let mut info = ProtocolInfo(*info);
     let mut err = 0;
@@ -749,8 +754,9 @@ pub(crate) enum CallbackList {
 
 impl CallbackList {
     /// protects the callback
-    pub(crate) fn init(callback: JSValue) -> Self {
+    pub(crate) fn init(callback: JSValue, global: &JSGlobalObject) -> Self {
         if callback.is_callable() {
+            let callback = callback.with_async_context_if_needed(global);
             return CallbackList::Callback(callback.protected());
         }
         CallbackList::None
@@ -758,6 +764,7 @@ impl CallbackList {
 
     /// protects the callback
     pub(crate) fn push(&mut self, callback: JSValue, global: &JSGlobalObject) -> JsResult<()> {
+        let callback = callback.with_async_context_if_needed(global);
         match self {
             CallbackList::AckNack => unreachable!(),
             CallbackList::None => {
@@ -782,19 +789,19 @@ impl CallbackList {
         Ok(())
     }
 
-    fn call_next_tick(&mut self, global: &JSGlobalObject) -> JsResult<()> {
+    fn call_next_tick(&mut self, global: &JSGlobalObject, result: JSValue) -> JsResult<()> {
         match self {
             CallbackList::AckNack => {}
             CallbackList::None => {}
             CallbackList::Callback(cb) => {
-                JSValue::call_next_tick_1(cb.value(), global, JSValue::NULL)?;
+                JSValue::call_next_tick_1(cb.value(), global, result)?;
                 // Assignment drops the old `Callback(cb)` guard → unprotect.
                 *self = CallbackList::None;
             }
             CallbackList::CallbackArray(arr, _) => {
                 let mut iter = arr.value().array_iterator(global)?;
                 while let Some(item) = iter.next()? {
-                    JSValue::call_next_tick_1(item, global, JSValue::NULL)?;
+                    JSValue::call_next_tick_1(item, global, result)?;
                 }
                 // Assignment drops the old `CallbackArray(arr)` guard → unprotect.
                 *self = CallbackList::None;
@@ -802,6 +809,17 @@ impl CallbackList {
         }
         Ok(())
     }
+}
+
+fn broken_pipe_error(global: &JSGlobalObject) -> JSValue {
+    jsc::SystemError {
+        errno: bun_sys::Error::from_code(bun_sys::E::EPIPE, bun_sys::Tag::write).js_errno(),
+        code: BunString::static_("EPIPE"),
+        message: BunString::static_("write EPIPE"),
+        syscall: BunString::static_("write"),
+        ..Default::default()
+    }
+    .to_error_instance(global)
 }
 
 pub(crate) struct SendHandle {
@@ -819,28 +837,25 @@ impl SendHandle {
     }
 
     /// Call the callback and deinit
-    pub(crate) fn complete(mut self, global: &JSGlobalObject) {
-        if let Some(handle) = &self.handle {
-            if handle.close_on_complete {
-                let js = handle.js.value();
-                if js.is_object() {
-                    let _ = JSValue::call_next_tick_1(close_sent_handle_fn(global), global, js);
-                }
-            }
-        }
-        let _ = self.callbacks.call_next_tick(global); // TODO: properly propagate exception upwards
-        // self drops here → data/callbacks/handle Drop.
+    pub(crate) fn complete(self, global: &JSGlobalObject) {
+        let _ = self.call_back(global, Some(JSValue::NULL)); // TODO: properly propagate exception upwards
     }
 
-    pub(crate) fn abort_unsent(self, global: &JSGlobalObject) {
+    /// Closes a handle that was given away. `result`: what the callbacks get, if they are called.
+    fn call_back(mut self, global: &JSGlobalObject, result: Option<JSValue>) -> JsResult<()> {
         if let Some(handle) = &self.handle {
             if handle.close_on_complete {
                 let js = handle.js.value();
                 if js.is_object() {
-                    let _ = JSValue::call_next_tick_1(close_sent_handle_fn(global), global, js);
+                    JSValue::call_next_tick_1(close_sent_handle_fn(global), global, js)?;
                 }
             }
         }
+        match result {
+            Some(result) => self.callbacks.call_next_tick(global, result),
+            None => Ok(()),
+        }
+        // self drops here → data/callbacks/handle Drop.
     }
 }
 
@@ -908,6 +923,8 @@ pub(crate) enum AckNack {
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum ContinueSendReason {
+    /// To an empty queue, and without a handle. Node reports the failure of no other write.
+    OnlyMessageAppended,
     NewMessageAppended,
     OnWritable,
 }
@@ -929,10 +946,7 @@ pub(crate) struct SendQueue {
     pub(crate) mode: Mode,
     pub internal_msg_queue: JsCell<InternalMsgHolder>,
     incoming: JsCell<IncomingBuffer>,
-    #[cfg(not(windows))]
-    pub(crate) incoming_fd: Cell<Option<CloseOnDrop>>,
-    #[cfg(windows)]
-    pub(crate) incoming_fd: Cell<Option<ImportedSocket>>,
+    pub(crate) incoming_fd: Cell<Option<ReceivedFd>>,
 
     #[cfg(windows)]
     socket: JsCell<SocketUnion>,
@@ -1092,14 +1106,14 @@ impl SendQueue {
         this.into()
     }
 
-    /// `None` if the loop does not take `fd`.
+    /// `Err` if the loop does not take `fd`.
     #[cfg(not(windows))]
     pub(crate) fn open(
         mode: Mode,
         owner: Option<SendQueueOwner>,
         vm: &VirtualMachine,
         fd: Fd,
-    ) -> Option<Attached<SendQueue>> {
+    ) -> bun_sys::Result<Attached<SendQueue>> {
         let group = vm.rare_data().spawn_ipc_group(vm.uws_loop());
         let (kind, fd) = (bun_uws::SocketKind::SpawnIpc, fd.native());
         let target = bun_uws::ConnectTarget::Fd { fd, ipc: true };
@@ -1107,10 +1121,20 @@ impl SendQueue {
         // SAFETY: a queue is on the heap and closes its socket before it drops. `on_close` lets go of the socket.
         unsafe {
             let ext = ExtSlot::<Self>::new(&this);
-            let socket = group.connect_with_ext(kind, None, target, 0, ext).ok()?;
+            let Ok(socket) = group.connect_with_ext(kind, None, target, 0, ext) else {
+                let syscall = if cfg!(any(target_os = "linux", target_os = "android")) {
+                    bun_sys::Tag::epoll_ctl
+                } else {
+                    bun_sys::Tag::kevent
+                };
+                return Err(bun_sys::Error::from_code_int(
+                    bun_sys::last_errno(),
+                    syscall,
+                ));
+            };
             this.socket.set(bun_uws::SocketCell::new(socket));
         }
-        Some(this)
+        Ok(this)
     }
 
     #[inline]
@@ -1206,8 +1230,13 @@ impl SendQueue {
 
     /// `task_tag::SendQueueDeferred` dispatch, under the task's ref: drain the pending flags.
     pub(crate) fn run_deferred(&self) {
-        let _alive = self.hold_owner();
         self.deferred_scheduled.set(false);
+        self.run_pending();
+    }
+
+    /// Does now what the queued task would do.
+    pub(crate) fn run_pending(&self) {
+        let _alive = self.hold_owner();
         if self.pending_close.get() {
             log!("SendQueue#closeSocketTask");
             #[cfg(not(windows))]
@@ -1234,12 +1263,18 @@ impl SendQueue {
                 #[cfg(windows)]
                 self.incoming_fd.set(None);
                 self.write_in_progress.set(false);
-                if let Some(item) = self.waiting_for_ack.with_mut(|w| w.take()) {
-                    item.complete(&global);
-                }
-                // on_write_complete already dequeued everything fully written; the rest was never delivered.
-                for item in self.queue.with_mut(std::mem::take) {
-                    item.abort_unsent(&global);
+                let _entered = global.bun_vm().enter_event_loop_scope();
+                let mut answer = true;
+                let unacked = self.waiting_for_ack.with_mut(|w| w.take());
+                // on_write_complete already dequeued everything fully written. Node doesn't look at how the other writes ended.
+                for item in unacked
+                    .into_iter()
+                    .chain(self.queue.with_mut(std::mem::take))
+                {
+                    let has_handle = item.handle.is_some();
+                    crate::dispatch::fold(item.call_back(&global, answer.then_some(JSValue::NULL)));
+                    // Like node, a message held back until an earlier handle is acked gets no answer.
+                    answer &= !has_handle;
                 }
                 if let Some(owner) = self.owner.get() {
                     owner.handle_ipc_close();
@@ -1338,7 +1373,7 @@ impl SendQueue {
                 queue.push_back(SendHandle {
                     data: payload,
                     handle,
-                    callbacks: CallbackList::init(callback),
+                    callbacks: CallbackList::init(callback, global),
                 });
             }
             Ok(())
@@ -1500,6 +1535,7 @@ impl SendQueue {
         log!(
             "IPC continueSend: {}",
             match reason {
+                ContinueSendReason::OnlyMessageAppended => "only_message_appended",
                 ContinueSendReason::NewMessageAppended => "new_message_appended",
                 ContinueSendReason::OnWritable => "on_writable",
             }
@@ -1551,7 +1587,7 @@ impl SendQueue {
             Next::Send => {
                 debug_assert!(!self.write_in_progress.get());
                 self.write_in_progress.set(true);
-                self.write().then_some(ContinueSendReason::OnWritable)
+                self.write(reason).then_some(ContinueSendReason::OnWritable)
             }
         }
     }
@@ -1656,7 +1692,7 @@ impl SendQueue {
                 handle_oom(queue[last].data.write(bytes));
             });
             log!("IPC call continueSend() from version packet");
-            self.continue_send(global, ContinueSendReason::NewMessageAppended);
+            self.continue_send(global, ContinueSendReason::OnlyMessageAppended);
         }
         #[cfg(debug_assertions)]
         {
@@ -1686,17 +1722,28 @@ impl SendQueue {
             let unsent = SendHandle {
                 data: payload,
                 handle,
-                callbacks: CallbackList::None,
+                callbacks: CallbackList::init(callback, global),
             };
-            unsent.abort_unsent(global);
-        } else if self
-            .start_message(global, callback, handle, payload)
-            .is_err()
-        {
-            return SerializeAndSendResult::Failure;
+            if unsent
+                .call_back(global, Some(broken_pipe_error(global)))
+                .is_err()
+            {
+                return SerializeAndSendResult::Failure;
+            }
         } else {
+            let reason = if handle.is_none() && self.queue.get().is_empty() {
+                ContinueSendReason::OnlyMessageAppended
+            } else {
+                ContinueSendReason::NewMessageAppended
+            };
+            if self
+                .start_message(global, callback, handle, payload)
+                .is_err()
+            {
+                return SerializeAndSendResult::Failure;
+            }
             log!("IPC call continueSend() from serializeAndSend");
-            self.continue_send(global, ContinueSendReason::NewMessageAppended);
+            self.continue_send(global, reason);
         }
 
         if indicate_backoff {
@@ -1742,11 +1789,11 @@ impl SendQueue {
     /// call _onWriteComplete later.
     ///
     /// The outbound bytes are read from `queue[0]` *inside* this method. Returns whether to write on.
-    fn write(&self) -> bool {
+    fn write(&self, reason: ContinueSendReason) -> bool {
         #[cfg(windows)]
         {
             if !self.socket_is_open() {
-                return self.on_write_complete(-1);
+                return self.on_write_failed(reason);
             }
             let first = &self.queue.get()[0];
             let data = &first.data.list[first.data.cursor..];
@@ -1757,31 +1804,58 @@ impl SendQueue {
             let mut header = [0; ipc_frame::MAX_HEADER_LEN];
             let header_len = ipc_frame::write_header(&mut header, data.len() as u32, socket);
             let header = &header[..header_len];
-            self.windows.inflight_write_len.set(Some(data.len()));
-            if self.windows.writer.try_write(self, &[header, data]) {
-                self.windows.inflight_write_len.set(None);
-                return self.on_write_complete(data.len() as i32);
+            if !self.windows.writer.is_done() {
+                self.windows.inflight_write_len.set(Some(data.len()));
+                if self.windows.writer.try_write(self, &[header, data]) {
+                    self.windows.inflight_write_len.set(None);
+                    return self.on_write_complete(data.len() as i32);
+                }
+            }
+            // `on_error` has run, for this write or an earlier one.
+            if reason == ContinueSendReason::OnlyMessageAppended
+                && self.windows.inflight_write_len.get().is_none()
+            {
+                return self.on_write_failed(reason);
             }
             false
         }
         #[cfg(not(windows))]
         {
             let Some(socket) = self.get_socket() else {
-                return self.on_write_complete(-1);
+                return self.on_write_failed(reason);
             };
-            let n: i32 = self.queue.with_mut(|queue| {
+            let (n, errno) = self.queue.with_mut(|queue| {
                 let first = &queue[0];
                 let data = &first.data.list[first.data.cursor..];
                 log!("SendQueue#write len {}", data.len());
                 let data = &data[..data.len().min(MAX_WRITE_LEN)];
                 if let Some(handle) = first.handle.as_ref().filter(|_| first.data.cursor == 0) {
-                    socket.write_fd(data, handle.fd().native())
+                    (socket.write_fd(data, handle.fd().native()), 0)
+                } else if reason == ContinueSendReason::OnlyMessageAppended {
+                    socket.write_check_error(data)
                 } else {
-                    socket.write(data)
+                    (socket.write(data), 0)
                 }
             });
+            if errno != 0 {
+                // The socket stays open, for what the peer wrote before it left.
+                return self.on_write_failed(reason);
+            }
             self.on_write_complete(n)
         }
+    }
+
+    /// Returns whether to write on.
+    fn on_write_failed(&self, reason: ContinueSendReason) -> bool {
+        if reason != ContinueSendReason::OnlyMessageAppended {
+            return self.on_write_complete(-1);
+        }
+        self.write_in_progress.set(false);
+        let global = self.get_global_this();
+        if let Some(item) = self.queue.with_mut(VecDeque::pop_front) {
+            crate::dispatch::fold(item.call_back(&global, Some(broken_pipe_error(&global))));
+        }
+        false
     }
 
     #[cfg(windows)]
@@ -1960,10 +2034,44 @@ fn received_fd_to_js(fd: Fd) -> JSValue {
     }
 }
 
+fn deliver_handle(
+    global: &JSGlobalObject,
+    target: JSValue,
+    message: JSValue,
+    received: ReceivedFd,
+) -> JsResult<()> {
+    let _scope = global.bun_vm().enter_event_loop_scope();
+    let emit = ipc_parse(global, target, message, received_fd_to_js(received.fd()))?;
+    // The object that `ipc_parse` made closes it. Before the listener, which can end the thread.
+    received.into_raw();
+    if emit.is_callable() {
+        emit.call_for_running_script(global, JSValue::UNDEFINED, &[])?;
+    }
+    Ok(())
+}
+
+/// A `NODE_HANDLE` message that `Process__holdMessage` kept, with what `received_fd_to_js` made of its descriptor.
+pub(crate) fn deliver_held_handle(
+    global: &JSGlobalObject,
+    message: JSValue,
+    fd: JSValue,
+) -> JsResult<()> {
+    #[cfg(windows)]
+    let received = ImportedSocket(Fd::from_system(fd.as_number() as usize as *mut c_void));
+    #[cfg(not(windows))]
+    let received = CloseOnDrop::new(Fd::from_crt(fd.as_int32()));
+    deliver_handle(global, JSValue::NULL, message, received)
+}
+
 enum IPCCommand {
     Handle(JSValue),
     Ack,
     Nack,
+}
+
+unsafe extern "C" {
+    /// `fd`: the descriptor of a `NODE_HANDLE` message, or `undefined`.
+    safe fn Process__holdMessage(global: &JSGlobalObject, message: JSValue, fd: JSValue) -> bool;
 }
 
 /// One decoded message's delivery. A JS exception raised while inspecting or delivering it is this message's
@@ -2052,17 +2160,15 @@ fn handle_ipc_message(
                     SendQueueOwnerKind::VirtualMachine => JSValue::NULL,
                 };
 
-                // RAII: `enter()` now, `exit()` on drop — covers both the
-                // early-error return and the fall-through.
-                let _scope = global_this.bun_vm().enter_event_loop_scope();
-                let fd_js = received_fd_to_js(received.fd());
-                let emit = ipc_parse(global_this, target, msg_data, fd_js)?;
-                // The object that `ipc_parse` made closes it. Before the listener, which can end the thread.
-                received.into_raw();
-                if emit.is_callable() {
-                    emit.call_for_running_script(global_this, JSValue::UNDEFINED, &[])?;
+                if target.is_null()
+                    && Process__holdMessage(global_this, msg_data, received_fd_to_js(received.fd()))
+                {
+                    // The held message has it.
+                    received.into_raw();
+                    return Ok(());
                 }
-                drop(_scope);
+
+                deliver_handle(global_this, target, msg_data, received)?;
 
                 // ipc_parse will call the callback which calls handleIPCMessage()
                 // we have sent the ack already so the next message could arrive at any time. maybe even before
@@ -2080,6 +2186,12 @@ fn handle_ipc_message(
             }
         }
     } else {
+        if let DecodedIPCMessage::Data(data) = message
+            && matches!(send_queue.owner.get(), Some(SendQueueOwner::Instance))
+            && Process__holdMessage(global_this, data, JSValue::UNDEFINED)
+        {
+            return Ok(());
+        }
         // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/cluster/utils.js#L33-L49
         let mut received = None;
         if let DecodedIPCMessage::Internal(msg_data) = &message {
@@ -2255,7 +2367,7 @@ fn on_data2(send_queue: &SendQueue, all_data: &[u8]) {
                 }
             }
 
-            // `data` is the loop's receive buffer, which a handler that runs the event loop overwrites.
+            // Before the first handler: one that runs the event loop reads on from the buffer.
             let capacity = send_queue.incoming.with_mut(|inc| {
                 let IncomingBuffer::Advanced(adv_buf) = inc else {
                     unreachable!()

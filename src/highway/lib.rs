@@ -1876,7 +1876,7 @@ pub fn with_bmi2<R>(run: impl FnOnce() -> R) -> R {
     out_of_line(run)
 }
 
-/// The same with AVX2 too, for loops that the compiler vectorizes.
+/// The same with AVX2 too, for the kernels in [`brotli`] that get inlined, and for wider stores to tables.
 #[inline(always)]
 pub fn with_avx2<R>(run: impl FnOnce() -> R) -> R {
     #[cfg(all(target_arch = "x86_64", not(miri)))]

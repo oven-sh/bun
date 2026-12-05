@@ -1,3 +1,5 @@
+use bun_highway::brotli::text_length;
+
 /// Whether more than three quarters of a sample are text in UTF-8.
 #[inline(never)]
 pub(super) fn is_mostly_utf8(parts: [&[u8]; 2]) -> bool {
@@ -12,27 +14,11 @@ pub(super) fn is_mostly_utf8(parts: [&[u8]; 2]) -> bool {
                 &padded
             });
             // They do not overlap, because none starts with a continuation byte.
-            valid += usize::from((0..BATCH).fold(0, |sum, i| {
-                sum + sequence_length(batch[i], batch[i + 1], batch[i + 2], batch[i + 3])
-            }));
+            valid += text_length(batch) as usize;
             seen += BATCH.min(rest.len());
         }
     }
     valid * 4 > seen * 3
-}
-
-/// Zero for control characters, and for what is not UTF-8. Surrogates count.
-#[inline(always)]
-fn sequence_length(lead: u8, b: u8, c: u8, d: u8) -> u8 {
-    let continues = |byte: u8| (byte as i8) < -0x40;
-    let (two, three, four) = (continues(b), continues(c), continues(d));
-    let out_of_range =
-        (lead == 0xE0) & (b < 0xA0) | (lead == 0xF0) & (b < 0x90) | (lead == 0xF4) & (b >= 0x90);
-    let two = two & !out_of_range;
-    u8::from(matches!(lead, 9..=13 | 0x20..=0x7F))
-        + 2 * u8::from(matches!(lead, 0xC2..=0xDF) & two)
-        + 3 * u8::from(matches!(lead, 0xE0..=0xEF) & two & three)
-        + 4 * u8::from(matches!(lead, 0xF0..=0xF4) & two & three & four)
 }
 
 #[cfg(test)]

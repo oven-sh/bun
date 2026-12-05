@@ -122,6 +122,7 @@ bun_websocket.workspace = true
 bun_which.workspace = true
 bun_hash.workspace = true
 bun_wyhash.workspace = true
+bun_zip.workspace = true
 bun_zlib.workspace = true
 bun_zstd.workspace = true
 bun_global_allocator.workspace = true

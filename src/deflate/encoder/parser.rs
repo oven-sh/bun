@@ -18,7 +18,10 @@ use crate::{Result, wrapped, wrapped_mut};
 pub enum Effort {
     /// Few positions are hashed.
     Lowest,
+    /// Half of them in text.
     Lower,
+    /// The same, but like the next with anything else.
+    LowerInText,
     /// All are, once.
     Low,
     /// With a second length where it pays most.
@@ -136,8 +139,11 @@ pub struct Parser {
     hasty_batches: u8,
     /// In 256ths of the last batch that was.
     sampled_literals: u32,
-    /// So many batches are not, as that misses too much.
-    careful_batches: u8,
+    /// There, samples miss little.
+    is_text: bool,
+    were_matches_short: bool,
+    /// In the last batch that was not sampled.
+    would_samples_do: bool,
     /// So much input has been in blocks that were too short to learn from.
     unlearned: u32,
     price_per_byte: Option<u16>,
@@ -168,7 +174,7 @@ impl Parser {
         };
         let len = Self::table_len(effort, window, window.bytes.capacity() as u32);
         let tables = match effort {
-            Effort::Lowest | Effort::Lower | Effort::Low => 1,
+            Effort::Lowest | Effort::Lower | Effort::LowerInText | Effort::Low => 1,
             Effort::Medium | Effort::High => 2,
             Effort::Highest => 3,
             Effort::Thorough(_) => {
@@ -192,6 +198,7 @@ impl Parser {
         // A longer one takes time to clear.
         len.min(match positions as u32 {
             ..=EARLY_LEN if effort < Effort::High => MAX_TABLE_LEN / 4,
+            _ if effort == Effort::Lowest => MAX_TABLE_LEN / 2,
             ..=EARLY_LEN => MAX_TABLE_LEN / 2,
             _ => MAX_TABLE_LEN,
         })
@@ -214,7 +221,8 @@ impl Parser {
         };
     }
 
-    fn look_at(&mut self, window: &Window, min_len: u8) {
+    /// Samples of text are better off with `more` bytes.
+    fn look_at(&mut self, window: &Window, min_len: u8, more: u8) {
         self.grams.shortest = min_len;
         let start = (window.position).min(window.end.saturating_sub(SHORT_LEN));
         let input = window
@@ -226,7 +234,9 @@ impl Parser {
             256..SHORT_LEN => Window::START + SHORT_LEN,
             _ => u32::MAX,
         };
-        let Some(last) = input.last_chunk::<32>().filter(|_| input.len() >= 256) else {
+        let last = input.last_chunk::<32>();
+        self.is_text = last.is_some_and(|it| it.iter().fold(true, |all, &it| all & (it as i8 > 0)));
+        let Some(last) = last.filter(|_| input.len() >= 256) else {
             return;
         };
         let seen = last.iter().fold(0u64, |seen, byte| seen | 1 << (byte % 64));
@@ -244,12 +254,16 @@ impl Parser {
         self.were_tokens_rare = periodic > 250;
         if self.were_matches_long {
             self.prices = Prices::default();
+            self.grams.shortest += more / 2;
         } else {
             let count = |seen: &[bool]| seen.iter().map(|&it| u8::from(it)).sum::<u8>().into();
             let (low, high): (u32, u32) = (count(&seen[..128]), count(&seen[128..]));
             let different = low + high;
             self.grams
                 .choose(different, high >= 8, input.len(), min_len);
+            self.is_text = 6 * high < low && !seen[0];
+            let less = u8::from(different >= 70 || input.len() <= 4096) + u8::from(!self.is_text);
+            self.grams.shortest = (self.grams.shortest).max(min_len + more.saturating_sub(less));
             self.prices.of_literal = (log2(different) / 16 + 12).max(Prices::MIN);
             // So short blocks have the fixed codes.
             if window.lookahead() < 100 && (4..20).contains(&different) {
@@ -261,7 +275,7 @@ impl Parser {
     /// What has been learned holds, unless the input looks different.
     fn look_again(&mut self, window: &Window, min_len: u8) {
         let before = (self.grams, self.prices, self.were_matches_long);
-        self.look_at(window, min_len);
+        self.look_at(window, min_len, 0);
         let looks = replace(&mut self.looks, self.grams.shortest);
         if (looks == self.looks && !self.were_literals_dear)
             || (before.0.shortest == 4 && !self.were_matches_long)
@@ -271,8 +285,8 @@ impl Parser {
         self.were_matches_long = before.2;
     }
 
-    /// Returns how many of the tables are not used, and which know nothing yet.
-    fn prepare_tables(&mut self, effort: Effort, window: &Window) -> (usize, [bool; MAX_TABLES]) {
+    /// Returns how many of the tables are not used, and a bit for each of the others that knows nothing yet.
+    fn prepare_tables(&mut self, effort: Effort, window: &Window) -> (usize, u8) {
         let gram_lens = match (window.end - Window::START, effort) {
             (len, Effort::Thorough(passes)) => self.grams.ladder(len, passes),
             (..=SHORT_LEN, _) => self.grams.lens(Effort::Low),
@@ -287,17 +301,17 @@ impl Parser {
             |(it, &gram_len): (&Table, _)| (it.gram_len, it.len) == (gram_len, len as u32);
         if idle.last().is_none_or(|it| it.gram_len == 0) && used.iter().zip(gram_lens).all(is_ready)
         {
-            return (unused, [false; _]);
+            return (unused, 0);
         }
         for (at, &gram_len) in (unused..).zip(gram_lens) {
             if let Some(known) = self.tables.iter().position(|it| it.gram_len == gram_len) {
                 self.tables.swap(at, known);
             }
         }
-        let mut are_new = [false; _];
+        let mut are_new = 0;
         let (idle, used) = self.tables.split_at_mut(unused);
         idle.iter_mut().for_each(|it| it.gram_len = 0);
-        for ((table, &gram_len), is_new) in used.iter_mut().zip(gram_lens).zip(&mut are_new) {
+        for ((table, &gram_len), at) in used.iter_mut().zip(gram_lens).zip(0..) {
             if table.entries.is_empty() {
                 table.entries.resize(len, 0);
             }
@@ -305,7 +319,7 @@ impl Parser {
                 table.entries.extend_from_within(..);
             }
             table.len = len as u32;
-            *is_new = replace(&mut table.gram_len, gram_len) != gram_len;
+            are_new |= u8::from(replace(&mut table.gram_len, gram_len) != gram_len) << at;
         }
         (unused, are_new)
     }
@@ -314,6 +328,7 @@ impl Parser {
     pub fn has_no_time_for_codes(&self, method: Method, window: &Window, end: u32) -> bool {
         matches!(method, Method::Matches { effort: Effort::Lowest, min_len } if min_len + u8::from(end == window.end) >= self.grams.shortest)
             && i64::from(end) - window.block_start <= SHORT_LEN.into()
+            && (end <= Window::START + 1280 || window.block_start != Window::START.into())
     }
 
     /// How much more input [`Self::parse`] wants.
@@ -345,54 +360,75 @@ impl Parser {
         self.learn_from_short_batches(method, block);
         let scratch = scratch.parsing.spare_capacity_mut().first_chunk_mut()?;
         let (mut unused, mut shortest, mut is_sampled) = (MAX_TABLES, MIN_MATCH_LEN as u8, false);
-        let (mut least, mut are_new) = (shortest, [false; _]);
-        let (mut is_hasty, mut is_greedy, mut is_probe) = (false, false, false);
+        let (mut least, mut are_new) = (shortest, 0);
+        let [mut is_hasty, mut is_greedy, mut is_probe, mut is_dense] = [false; _];
+        let is_first = window.position == Window::START;
+        let is_lowest =
+            matches!(method, Method::Matches { effort, .. } if effort == Effort::Lowest);
         if let Method::Matches { effort, min_len } = method {
             let is_long = window.lookahead() > SHORT_LEN;
             let are_rare = is_long
-                && self.were_matches_rare
+                && (self.were_matches_rare || (is_lowest && self.sampled_literals > 240))
                 && (effort <= Effort::Highest || self.prices.of_literal >= 60);
-            is_hasty = is_long && effort == Effort::Lowest && self.careful_batches == 0;
-            self.careful_batches = self.careful_batches.saturating_sub(1);
+            is_hasty = is_long
+                && effort < Effort::Low
+                && !has_fixed_codes
+                && (is_lowest
+                    || is_first
+                    || (self.is_text
+                        && !self.were_matches_short
+                        && (effort > Effort::Lower || !self.were_matches_long)));
             // The input may have changed.
             if are_rare || is_hasty || effort > Effort::Highest {
                 self.hasty_batches = self.hasty_batches.wrapping_add(1);
                 let is_time = self.hasty_batches % if are_rare { 4 } else { 16 } == 3;
-                is_probe = is_time && (are_rare || (is_hasty && self.sampled_literals > 128));
+                is_probe = is_time && (are_rare || is_lowest);
                 if is_time {
                     self.next_look = 0;
                 }
             }
-            if take(&mut self.were_literals_common) && self.grams.shortest > min_len {
+            if take(&mut self.were_literals_common)
+                && self.grams.shortest > min_len
+                && !(is_lowest && self.would_samples_do)
+            {
                 self.look_again(window, min_len);
             }
             if has_fixed_codes {
                 self.grams = Grams::for_dear_literals(min_len);
             } else if self.grams.shortest < min_len || window.end >= self.next_look {
-                self.look_at(window, min_len + u8::from(is_hasty && !is_probe));
+                let more = u8::from(is_hasty && (is_lowest || !is_probe)) << u8::from(is_lowest);
+                self.look_at(window, min_len, more);
                 self.looks = self.grams.shortest;
             }
             ((unused, are_new), shortest) =
                 (self.prepare_tables(effort, window), self.grams.shortest);
             // What is found by chance is welcome, unless it is filtered.
             least = if min_len > 4 { min_len } else { least };
+            let are_samples_quicker =
+                is_lowest && self.is_text && (1..=20).contains(&self.bytes_per_token);
             // For so little, it does not pay to set up more.
-            let little = if window.position == Window::START {
-                128
-            } else if shortest == min_len {
-                400
-            } else {
-                SHORT_LEN
-            };
-            is_greedy = (effort <= Effort::Lower && self.were_matches_long)
-                || (effort == Effort::Low && self.bytes_per_token > 64 && min_len > 3)
-                || (effort == Effort::Lowest && window.lookahead() < little);
-            is_hasty |= are_rare;
-            is_sampled = !is_probe
-                && (is_hasty || (effort == Effort::Lowest && !is_long && shortest > min_len));
+            is_greedy = (is_lowest && window.lookahead() < 128)
+                || (effort <= Effort::Lower && self.were_matches_long && !are_samples_quicker)
+                || (effort <= Effort::Low && self.bytes_per_token > 64 && min_len > 3);
+            is_hasty = are_rare
+                || (is_hasty
+                    && (is_lowest
+                        || (self.is_text
+                            && !(is_first && self.were_matches_long)
+                            && shortest < 8)));
+            (is_sampled, is_dense) = (is_hasty && !is_probe, !is_lowest && !are_rare);
+            if is_lowest && (self.is_text || is_greedy) {
+                (is_sampled, is_probe) = (true, false);
+            } else if is_lowest && is_first && ends_input {
+                (is_sampled, is_dense) = (is_sampled || shortest == 8, true);
+            } else if is_lowest {
+                is_sampled = self.would_samples_do && !is_probe;
+                is_probe = is_first || (is_probe && self.would_samples_do);
+            }
         }
+        let has_no_time = self.has_no_time_for_codes(method, window, window.end);
         let prices = if has_fixed_codes
-            || self.has_no_time_for_codes(method, window, window.end)
+            || has_no_time
             || (block.was_fixed && window.lookahead() < SHORT_LEN)
         {
             Prices::FIXED
@@ -422,6 +458,7 @@ impl Parser {
             expects_few_matches: self.were_matches_long,
             were_tokens_few: self.were_tokens_few,
             is_hasty: matches!(method, Method::Matches { effort, .. } if effort <= Effort::Low),
+            is_dense,
             max_distance: window.size - window.margin,
             stamp: window.stamp,
         };
@@ -436,7 +473,11 @@ impl Parser {
             }
             Some(batch.end)
         };
-        for (table, _) in tables.chunks_mut(1).zip(are_new).filter(|it| it.1) {
+        for (table, _) in tables
+            .chunks_mut(1)
+            .zip(0..)
+            .filter(|it| are_new >> it.1 & 1 != 0)
+        {
             let is_sampled = is_hasty && table.first()?.gram_len <= 8;
             hash(Window::START, window.hashed, table, is_sampled)?;
         }
@@ -450,18 +491,33 @@ impl Parser {
                 is_sampled,
             )?,
         };
-        // It soon shows if there is a quicker way.
-        let len = match is_probe || (is_sampled && window.position == Window::START) {
-            true => SHORT_LEN,
-            false => MAX_BATCH as u32,
+        let len = if is_probe {
+            SHORT_LEN >> u8::from(is_lowest)
+        } else {
+            MAX_BATCH as u32
         };
         batch.hashed = start..hashable.clamp(start, start + len);
         batch.end = window.end.min(start + len + MAX_OVERRUN as u32);
-        batch.ends_input &= batch.end == window.end;
+        batch.is_dense |= has_no_time;
+        batch.ends_input = ends_input && batch.end == window.end;
         let is_last = batch.ends_input && batch.hashed.end >= hashable;
         batch.parsed = window.position..if is_last { batch.end } else { batch.hashed.end };
         let is_alone = is_last && block.is_empty();
-        let is_first = window.position == Window::START;
+        if is_first && is_hasty && is_sampled && !is_greedy {
+            // It soon shows if there is a quicker way.
+            let end = start + SHORT_LEN / 2;
+            let trial = Batch {
+                hashed: start..end,
+                parsed: start..end,
+                end: end + MAX_OVERRUN as u32,
+                ends_input: false,
+                ..batch
+            };
+            let finder = finder(method, tables, true)?;
+            let parsed = parse(&trial, finder, None, costs, scratch, &mut block.tokens)?;
+            (batch.hashed.start, batch.parsed.start) = (end, parsed.position);
+            is_greedy = parsed.run_distance != 0 || block.tokens.len() < 85;
+        }
         let (tokens, known) = block.room()?;
         let finder = match method {
             _ if is_greedy => Finder::Gaps(tables.first_mut()?),
@@ -481,7 +537,7 @@ impl Parser {
             _ if self.without_links.0 != 0 => 0,
             Method::Matches { effort, .. } => match effort {
                 Effort::Lowest | Effort::Lower => 0,
-                Effort::Low => 1,
+                Effort::LowerInText | Effort::Low => 1,
                 Effort::Medium => 2,
                 Effort::High => 3,
                 _ => 10,
@@ -507,17 +563,20 @@ impl Parser {
             self.were_matches_long = 24 * (block.tokens.len() as u32) < latest.len;
             self.flushed = Some(latest);
         } else {
-            let estimate = block.take_in_or_end()?;
+            let input = window
+                .bytes
+                .get(batch_start as usize..parsed.position as usize);
+            let estimate = block.take_in_or_end(input.filter(|_| is_lowest && !is_last))?;
             if !is_last {
                 let literals = 256 * estimate.literals / latest.len.max(1);
-                let needed = if self.prices.of_literal > 120 { 32 } else { 80 };
-                if is_sampled {
-                    if replace(&mut self.sampled_literals, literals) + 64 < literals && !is_first {
-                        self.hasty_batches = 2;
-                    }
-                } else if is_probe && literals + needed < self.sampled_literals {
-                    (self.careful_batches, self.hasty_batches) = (64, 1);
+                if is_sampled
+                    && replace(&mut self.sampled_literals, literals) + 64 < literals
+                    && !is_first
+                {
+                    self.hasty_batches = 2;
                 }
+                self.were_matches_short = literals > if is_sampled { 96 } else { 72 }
+                    || 16 * estimate.high_bytes > estimate.literals;
                 self.learn(method, &estimate, latest, is_sampled);
             }
         }
@@ -527,17 +586,28 @@ impl Parser {
     fn learn(&mut self, method: Method, latest: &Estimate, extent: Extent, is_sampled: bool) {
         let Extent { len, candidates } = extent;
         self.prices = Prices::after(latest);
+        if !is_sampled {
+            let missed = (7 * self.prices.of_literal).saturating_sub(self.prices.of_match)
+                * latest.elusive_matches;
+            self.would_samples_do =
+                16 * missed < latest.literal_cost + latest.match_cost + 1536 * latest.matches;
+        } else if self.hasty_batches % 4 == 0 && 24 * latest.matches > len {
+            // If so many are found by luck, there are more.
+            self.would_samples_do &= 16 * latest.elusive_matches < 15 * latest.matches;
+        }
         self.unlearned = 0;
         self.bytes_per_token = len / (latest.literals + latest.matches + 1);
         self.were_tokens_few = 2 * latest.literals + 9 * latest.matches < len;
         self.were_literals_dear = latest.literal_cost > 6 * 256 * len;
         self.were_literals_common = !is_sampled && 5 * latest.literals > 2 * len;
-        self.were_matches_rare = (len - latest.literals) * if is_sampled { 256 } else { 64 } < len;
+        self.were_matches_rare =
+            len.saturating_sub(latest.literals) * if is_sampled { 256 } else { 64 } < len;
         self.were_matches_long = 4 * latest.literals + 32 * latest.matches < len;
         self.were_tokens_rare = 224 * (latest.literals + latest.matches) < len;
         if let (Method::Matches { effort, min_len }, false) = (method, is_sampled)
             && (Effort::Lower..=Effort::Highest).contains(&effort)
             && (effort > Effort::Low || candidates != 0)
+            && (effort >= Effort::Low || !self.is_text)
         {
             self.grams.adapt(latest, candidates, effort, min_len);
         }

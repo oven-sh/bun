@@ -1,4 +1,3 @@
-#![feature(core_io_borrowed_buf)]
 #![warn(unused_must_use)]
 //! `bun_sourcemap` — source map parsing, encoding, and lookup.
 //!
@@ -286,23 +285,18 @@ pub(crate) fn append_mapping_to_buffer(
         ),
     ];
 
-    // Count exactly how many bytes we need to write
-    let total_len =
-        vlqs[0].len as usize + vlqs[1].len as usize + vlqs[2].len as usize + vlqs[3].len as usize;
-
-    // Instead of updating .len 5 times, we only need to update it once.
-    buffer
-        .grow_if_needed(total_len + needs_comma as usize)
-        .expect("unreachable");
-    bun_core::vec::append_with(&mut buffer.list, usize::MAX, |mut out| {
-        // Put commas in between mappings
-        if needs_comma {
-            out.append(b",");
-        }
-        for item in &vlqs {
-            out.append(item.slice());
-        }
-    });
+    // More than a comma and four of the longest take.
+    const ROOM: usize = 4 * size_of::<VLQ>();
+    let start = buffer.list.len();
+    buffer.list.extend_from_slice(&[b','; ROOM]);
+    let room = &mut buffer.list[start..][..ROOM];
+    let mut len = usize::from(needs_comma);
+    for item in &vlqs {
+        let bytes = item.padded();
+        room[len..len + bytes.len()].copy_from_slice(bytes);
+        len += usize::from(item.len);
+    }
+    buffer.list.truncate(start + len);
 }
 
 /// https://github.com/getsentry/rfcs/blob/main/text/0081-sourcemap-debugid.md

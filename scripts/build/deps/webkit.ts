@@ -2165,6 +2165,7 @@ export const webkit: Dependency = {
         // same version stamp would skip, leaving the wrong ABI on disk.
         identity: `${cfg.webkitVersion}${prebuiltSuffix(cfg)}`,
         destDir: prebuiltDestDir(cfg),
+        contentsDecideGraph: true,
       };
       // Nothing pins what `--webkit-version` asks for.
       if (webkitReleaseTag(cfg.webkitVersion) === webkitReleaseTag(WEBKIT_VERSION)) {
@@ -2212,7 +2213,7 @@ export const webkit: Dependency = {
         ...(cfg.aot && !cfg.executeOnlyStart ? ["JSC__AOT__startsOnlyWhereItsFileCanBeRead"] : []),
       ];
       const requireDefined = symbols.length > 0 ? { lib: wkLib(cfg, "JavaScriptCore"), symbols } : undefined;
-      return { libs, includes, files, contentsDecideGraph: true, ...(requireDefined && { requireDefined }) };
+      return { libs, includes, files, ...(requireDefined && { requireDefined }) };
     }
 
     // The objects go straight on the link line; consumers see the framework

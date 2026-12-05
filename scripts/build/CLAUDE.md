@@ -71,7 +71,7 @@ Edge dependency types:
 
 **`earlyOutputs`** — a command can announce an output as complete while it is still running, and what reads that output starts then (a crate's `.rmeta`).
 
-**`followsFrom(file)`** — configure reads `file` to make the graph, and an edge writes it (cargo's plan, the stamp of the WebKit tarball). When that edge changes the file, configure makes the graph again and the build goes on with the new one; the commands that are running are taken over. An edge that would come out differently must wait for that edge. A target the graph does not have is looked for again once those files are up to date.
+**`followsFrom(file)`** — configure reads `file` to make the graph, and an edge writes it (cargo's plan, the stamp of the WebKit tarball). When that edge changes the file, configure makes the graph again and the build goes on with the new one; the commands that are running are taken over. An edge that would come out differently must wait for that edge. Call it before reading the file. A target the graph does not have is looked for again once those files are up to date.
 
 **`console` pool** — depth 1 and owns the terminal. Only for jobs with a TTY UI worth watching (cargo, dsymutil); never for links, checks, or anything else the graph has several of, since it serializes them.
 
@@ -82,7 +82,7 @@ Edge dependency types:
 - **The log is written as commands start and end**, and a start withdraws what vouched for those outputs. A build can be killed at any point. Deleting the log rebuilds everything.
 - **Order:** the longest remaining chain first, by how long each command last took (a crate up to its `.rmeta`). With no log, as in CI, every command counts the same; ties go by emission order.
 - **Priority:** the C and C++ compiles, and the links of the test programs, are niced, so that the Rust crate chain and bun's link do not share their cores with work that can wait.
-- **One build per build directory at a time** (`lock.ts`): a second one says so and waits, until the first exits or has stopped touching the lock.
+- **One build per build directory at a time** (`lock.ts`): a second one says so and waits, until the first exits or, without being suspended, has stopped touching the lock.
 
 ## Iterating on the build system
 
@@ -93,7 +93,7 @@ bun run build --target=<target>             # build a specific target (e.g. tiny
 bun run build -n -d explain                 # what would rebuild, and why (dry run)
 bun run build -t targets                    # the names --target takes (`-t targets all`: every file)
 bun run build -t query <path>               # what <path> is made from, and what is made from it
-bun run build -t commands <target>          # the command that writes <target>, to run in the build directory
+bun run build -t commands <target>          # the command that writes <target> (or what a phony names), to run in the build directory
 bun run build -t commands | grep <flag>     # every command of the graph
 bun run build -t deps <target>              # what headers does foo.o depend on?
 bun run build --timings                     # where the build's time went (see "Timings")
@@ -152,13 +152,13 @@ Tables: `cpuTargetFlags` (`-march`/`-mcpu`/`-mtune`), `globalFlags` (bun + all d
 
 1. Windows: re-exec inside VS dev shell if `VSINSTALLDIR` unset (provides PATH/INCLUDE/LIB for msbuild, which builds a local WebKit's ICU).
 2. Parse CLI: `--profile=<name>`, `--<field>=<value>` overrides, `--target=<name>`, `-j`/`-v`/`-k`, bare positionals = exec args for built binary.
-3. Resolve `PartialConfig` from profile + overrides, and lock the build directory.
+3. Resolve `PartialConfig` from profile + overrides, `validateBunConfig(cfg)`, and lock the build directory.
 
 ### Phase 1 — Configure (`configure.ts::configure`)
 
 1. `resolveToolchain()` — find clang/ar/lld/strip/cmake/cargo/bun/esbuild. Version-checked where it matters; paths stored on `Toolchain`.
 2. `resolveConfig(partial, toolchain)` — produce the flat `Config`. Detect host, derive all target booleans, compute paths, read package.json version + git sha. Fails if clang's LLVM and rustc's LLVM are not the same major version: the link reads LLVM bitcode from both compilers. So the pinned LLVM (`pins.llvm.version`) and the nightly in `rust-toolchain.toml` move together.
-3. `validateBunConfig(cfg)` + `checkWorkarounds(cfg)` — fail early with clear errors.
+3. `checkWorkarounds(cfg)` — fail early with clear errors.
    - `generateCargoConfig(cfg)` — write the repo-root `.cargo/config.toml` (git-ignored) with the per-target `linker = ` from the discovered `cfg.hostCxx`. Advisory only for `bun bd` (the rustc edges pass `-C linker` themselves); it's there for `cargo build`/`cargo check`/rust-analyzer run directly.
 4. `globAllSources()` — one filesystem snapshot of all `.cpp`/`.c`/`.rs`/codegen-input globs.
 5. `new Graph({buildDir})` + `registerAllRules(n, cfg)` — register every rule template.
@@ -201,7 +201,7 @@ It is configured by `configureCodegen()`, not `configure()`, and resolves a `Cod
 ### Phase 3 — Execute
 
 - **CI:** collapsible log groups, compiler errors parsed into Buildkite annotations (`reportBuildFailure`), upload/download artifacts.
-- **Local:** on a terminal, one status line naming the command that has been running longest; the rules with `stream` (fetches, generators, checks) print as they go, the others when they end. If positionals given, nothing is printed unless a command fails, and the built binary is exec'd with them.
+- **Local:** on a terminal, one status line naming the command that last started or ended; the rules with `stream` (fetches, generators, checks) print as they go, the others when they end. If positionals given, nothing is printed unless a command fails, and the built binary is exec'd with them.
 
 ## Module inventory
 

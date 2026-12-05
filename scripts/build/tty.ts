@@ -16,7 +16,8 @@ import { isatty } from "node:tty";
  */
 const interactive: boolean = isatty(2);
 
-export const useColor: boolean = interactive && (globalThis.Bun?.enableANSIColors ?? true);
+export const useColor: boolean =
+  interactive && (globalThis.Bun?.enableANSIColors ?? (!process.env.NO_COLOR && process.env.TERM !== "dumb"));
 
 export const bold = (s: string): string => (useColor ? `\x1b[1m${s}\x1b[22m` : s);
 export const dim = (s: string): string => (useColor ? `\x1b[2m${s}\x1b[22m` : s);

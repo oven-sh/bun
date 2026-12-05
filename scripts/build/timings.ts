@@ -171,7 +171,7 @@ export function loadBuild(graph: Graph, cwd: string): Build {
       .replaceAll(cwd + sep, "")
       .replaceAll(cwd, ".");
 
-  const log = new BuildLog(graph.buildDir);
+  const log = new BuildLog(graph.buildDir, "read");
   const runs = new Map<number, Run>();
   const last = new Map<Edge, Execution>();
   const epochOf = new Map<Execution, number>();

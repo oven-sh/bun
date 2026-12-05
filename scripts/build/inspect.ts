@@ -46,7 +46,7 @@ const tools: Record<string, (graph: Graph, args: string[]) => string[]> = {
 
   /** What the command read the last time it ran, beyond its edge's inputs: the headers of an object. */
   deps(graph, targets) {
-    const log = new BuildLog(graph.buildDir);
+    const log = new BuildLog(graph.buildDir, "read");
     return targets.flatMap(target => {
       const ran = log.writerOf(log.id(graph.target(target).outputs[0]!));
       if (ran === undefined) return [`${target}: has not been built`];
@@ -54,10 +54,14 @@ const tools: Record<string, (graph: Graph, args: string[]) => string[]> = {
     });
   },
 
-  /** The command that writes each target; with none named, every command of the graph. */
+  /** The command that writes each target, or each file a phony names; with none named, every command of the graph. */
   commands(graph, targets) {
-    const edges = targets.length > 0 ? targets.map(t => graph.target(t)) : graph.edges.filter(e => e.rule !== "phony");
-    return edges.map(edge => graph.commandLine(edge));
+    const edges = new Set(targets.length > 0 ? targets.map(t => graph.target(t)) : graph.edges);
+    for (const edge of edges) {
+      if (edge.rule !== "phony") continue;
+      for (const named of edge.inputs.flatMap(input => graph.producer(input) ?? [])) edges.add(named);
+    }
+    return [...edges].filter(edge => edge.rule !== "phony").map(edge => graph.commandLine(edge));
   },
 };
 

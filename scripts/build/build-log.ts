@@ -47,23 +47,24 @@ export class BuildLog {
   /** When this build started: the `build` of what it records. */
   readonly build = Date.now();
 
+  private readonly mode: "read" | "write";
   private readonly zero = performance.now();
   private readonly ids = new Map<string, number>();
   private readonly lastWriter: (Ran | undefined)[] = [];
   /** How many of `paths` the file has. */
   private written = 0;
 
-  constructor(buildDir: string) {
+  /** With `"read"`, nothing on disk changes. */
+  constructor(buildDir: string, mode: "read" | "write") {
     this.file = join(buildDir, ".build-log");
+    this.mode = mode;
     // Older commits build this directory with ninja. Neither log knows what the other's commands wrote over.
-    if (existsSync(join(buildDir, ".ninja_log"))) {
-      for (const name of [".build-log", "build.ninja", ".ninja_deps", ".ninja_log"]) {
-        rmSync(join(buildDir, name), { force: true });
-      }
-    }
-    if (!this.load()) {
-      this.reset();
+    const loaded = !existsSync(join(buildDir, ".ninja_log")) && this.load();
+    if (!loaded) this.reset();
+    if (mode === "read") return;
+    if (!loaded) {
       writeFileSync(this.file, SIGNATURE);
+      for (const name of ["build.ninja", ".ninja_deps", ".ninja_log"]) rmSync(join(buildDir, name), { force: true });
     }
     const last = new Set(this.lastWriter);
     const dead = this.history.length - this.history.filter(ran => last.has(ran)).length;
@@ -110,7 +111,7 @@ export class BuildLog {
   }
 
   private append(line: number[] | Ran): void {
-    appendFileSync(this.file, this.unwrittenPaths() + JSON.stringify(line) + "\n");
+    if (this.mode === "write") appendFileSync(this.file, this.unwrittenPaths() + JSON.stringify(line) + "\n");
   }
 
   private unwrittenPaths(): string {
@@ -149,7 +150,7 @@ export class BuildLog {
       else return false;
     }
     this.written = this.paths.length;
-    if (whole < bytes.length) truncateSync(this.file, whole);
+    if (whole < bytes.length && this.mode === "write") truncateSync(this.file, whole);
     return true;
   }
 

@@ -35,7 +35,7 @@ let build: Build;
 
 /** Logs that the build that began at `build` ran what writes `output`, and released `early` on the way. */
 function logged(n: Graph, build: number, output: string, start: number, end: number, early?: [string, number]): void {
-  const log = new BuildLog(n.buildDir);
+  const log = new BuildLog(n.buildDir, "write");
   log.finished({
     outputs: (n.producer(output)?.outputs ?? [n.abs(output)]).map(path => log.id(path)),
     command: "f00d",

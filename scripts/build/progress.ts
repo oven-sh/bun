@@ -33,8 +33,8 @@ export class Progress {
   done = 0;
 
   private readonly options: ProgressOptions;
-  /** Oldest first. */
-  private readonly running = new Set<Command>();
+  /** The command that last started or ended, unless it has been given a line to keep. */
+  private latest: Command | undefined;
   private statusShown = false;
   /** What there is to write once the command that has the terminal gives it back. */
   private held: string | undefined;
@@ -72,12 +72,11 @@ export class Progress {
       this.hideStatus();
       this.held = "";
     }
-    this.running.add(command);
+    this.latest = command;
     this.showStatus();
   }
 
   finished(command: Command, tookTerminal: boolean, output: string, failure?: string): void {
-    this.running.delete(command);
     this.done++;
     let text = "";
     if (tookTerminal) {
@@ -87,6 +86,7 @@ export class Progress {
     const said = failure !== undefined || output !== "";
     const named = said || (this.isTerminal ? this.options.verbose : !this.options.quiet);
     if (named && !tookTerminal) text += this.line(command) + "\n";
+    this.latest = named || tookTerminal ? undefined : command;
     if (failure !== undefined) {
       text = `${this.unsaid ?? ""}${text}\x1b[31mFAILED:\x1b[0m ${failure}\n`;
       this.unsaid = undefined;
@@ -97,9 +97,13 @@ export class Progress {
     else this.showStatus();
   }
 
+  wouldRun(command: Command): void {
+    this.done++;
+    this.print(this.line(command) + "\n");
+  }
+
   /** A command that was stopped. Whoever reads the log of a build that timed out is looking for this one. */
   abandoned(command: Command, tookTerminal: boolean, output: string): void {
-    this.running.delete(command);
     if (!this.isTerminal) this.print(`stopped: ${command.description}\n${output}`);
     if (tookTerminal) this.giveTerminalBack();
   }
@@ -111,7 +115,7 @@ export class Progress {
 
   /** Nothing more is coming from the commands, even those that were not waited for. */
   end(): void {
-    this.running.clear();
+    this.latest = undefined;
     this.giveTerminalBack();
     this.hideStatus();
   }
@@ -131,13 +135,10 @@ export class Progress {
     return `[${this.done}/${this.total}] ${this.options.verbose ? command.commandLine : command.description}`;
   }
 
-  /** Names the command that has been running longest: when a build seems stuck, that is the one it is waiting for. */
   private showStatus(): void {
     const { terminal } = this.options;
-    const [oldest] = this.running;
-    if (terminal === undefined || this.held !== undefined || oldest === undefined) return;
-    const others = this.running.size > 1 ? ` (+${this.running.size - 1})` : "";
-    const status = `[${this.done}/${this.total}] ${oldest.description}${others}`;
+    if (terminal === undefined || this.held !== undefined || this.latest === undefined) return;
+    const status = `[${this.done}/${this.total}] ${this.latest.description}`;
     // The last column is left empty: some terminals wrap on writing it.
     const width = terminal.columns() - 1;
     const half = Math.max(0, (width - 3) >> 1);

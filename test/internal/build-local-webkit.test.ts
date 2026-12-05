@@ -99,7 +99,7 @@ describe("which builds compile WebKit", () => {
     if (source.kind !== "prebuilt") throw new Error(`a ${source.kind} source`);
     const objects = (name: string) => `lib/lib${name}-objects.a`;
 
-    expect(webkit.provides(cfg).contentsDecideGraph).toBe(true);
+    expect(source.contentsDecideGraph).toBe(true);
     expect(prebuiltHasProgramObjects(cfg)).toBe(false);
     expect(jscPrograms(cfg)).toEqual([]);
     expect(webkit.provides(cfg).files).not.toContain(objects("testaot"));
@@ -855,7 +855,8 @@ describe("DirectBuild groups and steps", () => {
       return { rule, inputs: inputs.map(rel), orderOnly: orderOnlyInputs.map(rel) };
     };
     expect(edge("deps/lsquic/gen.h")).toEqual({ rule: "dep_gen", inputs: ["deps/lsquic/bin/tool"], orderOnly: [] });
-    expect(n.commandLine(n.target("deps/lsquic/gen.h"))).toBe(`cd ${out} && K=V ruby gen.rb > ${join(out, "gen.h")}`);
+    const setUp = isWindows ? `cd /d ${out} && set "K=V"` : `cd ${out} && export K=V`;
+    expect(n.commandLine(n.target("deps/lsquic/gen.h"))).toBe(`${setUp} && ruby gen.rb > ${join(out, "gen.h")}`);
     expect(edge("deps/lsquic/bin/tool")).toEqual({
       rule: "link",
       inputs: ["obj/vendor/lsquic/tool.cpp.o"],
@@ -912,7 +913,7 @@ describe("Provides.files", () => {
     using g = graph();
     resolveDep(g.n, g.cfg, webkit, new Map<DepName, ResolvedDep>());
     const fetch = g.n.edges.find(edge => edge.rule === "dep_fetch_prebuilt")!;
-    expect(g.n.decidedBy).toEqual(fetch.outputs);
+    expect([...g.n.decidedBy.keys()]).toEqual(fetch.outputs);
   });
 
   test("are only for a prebuilt source", () => {

@@ -261,16 +261,18 @@ export function writeDepfile(unit: RustcUnitManifest): void {
 // build scripts (cargo custom_build::build_work + BuildOutput::parse)
 // ───────────────────────────────────────────────────────────────────────────
 
-/** Every regular file under `dir` (relative path → [content hash, mtime]). */
-function snapshotDir(dir: string): Map<string, [string, Date]> {
-  const out = new Map<string, [string, Date]>();
+/** Every regular file under `dir` (relative path → [content hash, mtime in whole seconds]). */
+function snapshotDir(dir: string): Map<string, [string, number]> {
+  const out = new Map<string, [string, number]>();
   const walk = (abs: string, rel: string): void => {
     for (const e of readdirSync(abs, { withFileTypes: true })) {
       const a = join(abs, e.name);
       const r = rel === "" ? e.name : `${rel}/${e.name}`;
       if (e.isDirectory()) walk(a, r);
-      else if (e.isFile())
-        out.set(r, [createHash("sha256").update(readFileSync(a)).digest("hex").slice(0, 16), statSync(a).mtime]);
+      else if (e.isFile()) {
+        const hash = createHash("sha256").update(readFileSync(a)).digest("hex").slice(0, 16);
+        out.set(r, [hash, Math.floor(statSync(a).mtimeMs / 1000)]);
+      }
     }
   };
   if (existsSync(dir)) walk(dir, "");
@@ -309,12 +311,13 @@ function runBuildScript(unit: Extract<UnitManifest, { kind: "build-script-run" }
     process.exit(1);
   }
   // Files the script regenerated with the same bytes keep their old mtime (crates `include!` them; a fresh mtime on
-  // identical content would recompile the package and everything downstream).
+  // identical content would recompile the package and everything downstream). Every one is dated to a whole second,
+  // which utimes() can set again exactly; output.json has the hashes, for two versions in the same second.
   const after = snapshotDir(script.outDir);
   for (const [rel, [hash, mtime]] of after) {
     const prev = before.get(rel);
-    if (prev !== undefined && prev[0] === hash && prev[1].getTime() !== mtime.getTime())
-      utimesSync(join(script.outDir, rel), prev[1], prev[1]);
+    const time = prev?.[0] === hash ? prev[1] : mtime;
+    utimesSync(join(script.outDir, rel), time, time);
   }
   out.outDirFiles = [...after]
     .map(([rel, [hash]]): [string, string] => [rel, hash])

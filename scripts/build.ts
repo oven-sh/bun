@@ -24,8 +24,9 @@
 
 import { spawnSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
-import { availableParallelism } from "node:os";
+import { availableParallelism, constants } from "node:os";
 import { join, relative } from "node:path";
+import { validateBunConfig } from "./build/bun.ts";
 import {
   inheritOrderFile,
   orderFileContext,
@@ -137,19 +138,21 @@ async function main(): Promise<void> {
       throw new BuildError("mode=codegen builds no binary to run", { hint: "Drop the positional args." });
     }
     const cfg = codegenConfigOf(input);
-    await lock(cfg);
+    const unlock = await lock(cfg);
     const graph = configureCodegen(cfg);
     if (args.tool !== undefined) return void process.stdout.write(inspect(graph, args.tool));
     if (!args.quiet) {
       process.stderr.write(`codegen only → ${cfg.codegenDir} (configured in ${Math.round(performance.now())}ms)\n`);
     }
     if (configureOnly) return;
-    process.exitCode = (await run(graph, () => configureCodegen(cfg), commandEnv({}, false), quiet)).exitCode;
-    return;
+    const built = await run(graph, () => configureCodegen(cfg), commandEnv({}, false), quiet);
+    return leave(built.exitCode, unlock);
   }
 
   const lockAndConfigure = async () => {
     const { cfg, toolchain } = configOf(input);
+    // First: it refuses a build directory that is another checkout's.
+    validateBunConfig(cfg);
     const unlock = await lock(cfg);
     const result = await configure(cfg, toolchain);
     return { ...result, cfg, unlock, env: commandEnv(result.env, cfg.windows && cfg.host.os !== "windows") };
@@ -184,8 +187,7 @@ async function main(): Promise<void> {
     });
     if (built.exitCode !== 0) {
       reportBuildFailure(built.output);
-      process.exitCode = built.exitCode;
-      return;
+      return leave(built.exitCode, result.unlock);
     }
 
     // No build traces its own binary: the order file is the one a main build's trace-order step published
@@ -236,10 +238,7 @@ async function main(): Promise<void> {
     }
 
     const built = await run(result.graph, result.again, result.env, quiet);
-    if (built.exitCode !== 0) {
-      process.exitCode = built.exitCode;
-      return;
-    }
+    if (built.exitCode !== 0) return leave(built.exitCode, result.unlock);
 
     if (args.timings) reportTimings(result.cfg, built.graph, t => process.stderr.write(t));
     result.unlock();
@@ -267,6 +266,14 @@ async function main(): Promise<void> {
     }
     process.exit(child.status ?? 0);
   }
+}
+
+/** A shell goes on with its loop or script after ^C, unless what it was waiting for died of the signal. */
+function leave(exitCode: number, unlock: () => void): void {
+  process.exitCode = exitCode;
+  if (exitCode !== 128 + constants.signals.SIGINT || process.platform === "win32") return;
+  unlock();
+  process.kill(process.pid, "SIGINT");
 }
 
 /** The environment of the build's commands: this process's, `env`, and two corrections. */

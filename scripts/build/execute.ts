@@ -9,7 +9,7 @@
 
 import { type ChildProcess, type SpawnOptions, spawn, spawnSync } from "node:child_process";
 import { hash } from "node:crypto";
-import { type Stats, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { type Stats, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { constants, getPriority, setPriority } from "node:os";
 import { dirname, join } from "node:path";
 import type { Readable } from "node:stream";
@@ -75,7 +75,7 @@ interface Task {
   startedOn: string | undefined;
   /** Set when the graph was made again while it ran: the tasks that write its outputs now. */
   successors: Task[] | undefined;
-  /** What it announces can be acted on: it is what the graph would run, on files that are not about to change. */
+  /** What it announces, and that it failed, count: it is what the graph would run, on files not about to change. */
   heeded: boolean;
 }
 
@@ -97,8 +97,11 @@ const MAX_GRAPHS = 10;
 const INTERRUPTS: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
 /** One signal can come twice: to the process group, and from a parent that passes it on (`bun run`, timeout(1)). */
 const ECHO_MS = 500;
-/** As a shell reports it, and Windows' STATUS_CONTROL_C_EXIT. */
-const CONTROL_C_EXIT_CODES: (number | null)[] = [128 + constants.signals.SIGINT, 0xc000013a];
+/** As a shell reports it, and Windows' STATUS_CONTROL_C_EXIT, of which Bun passes on the low byte. */
+const CONTROL_C_EXIT_CODES: (number | null)[] = [
+  128 + constants.signals.SIGINT,
+  ...(process.platform === "win32" ? [0xc000013a, 0x3a] : []),
+];
 
 class Cycle extends Error {
   /** The task that only its last run's depfile puts on the cycle. */
@@ -120,7 +123,7 @@ export async function build(
   options: BuildOptions,
 ): Promise<number> {
   const { progress } = options;
-  const log = new BuildLog(graph.buildDir);
+  const log = new BuildLog(graph.buildDir, options.dryRun ? "read" : "write");
   const ids = (files: File[]) => files.map(f => f.id);
   const name = (file: File) => graph.rel(file.path);
 
@@ -232,6 +235,8 @@ export async function build(
   let indices: Map<Edge, number>;
   let path: { task: Task; followingDepfile: boolean }[];
   let validations: File[];
+  /** Runs whose depfile closes a cycle in today's graph. */
+  const disproved = new Set<Ran>();
   /** While planning: what can start. It is queued once it is known what waits for it. */
   let startable: Task[] | undefined;
 
@@ -278,8 +283,9 @@ export async function build(
     };
     for (const file of task.reads) need(file, true);
     for (const input of edge.orderOnlyInputs) need(fileAt(input), false);
-    const ran = edge.rule === "phony" ? undefined : lastRun(task);
-    if (typeof ran === "object") {
+    // Even when it is out of date: what it read last time is the best guess at what it is going to read.
+    const ran = edge.rule === "phony" ? undefined : log.writerOf(task.outputs[0]!.id);
+    if (ran !== undefined && !disproved.has(ran)) {
       step.followingDepfile = true;
       for (const id of ran.discovered) {
         const file = fileById(id);
@@ -336,19 +342,23 @@ export async function build(
       // What a running command has announced stays announced, if want() finds the same command in this graph.
       if (file.writer === undefined) file.ready = false;
     });
-    for (const task of running.values()) task.successors = [];
+    for (const task of running.values()) {
+      task.successors = [];
+      task.heeded = false;
+    }
     for (const pool of pools.values()) pool.queue = [];
     progress.total = progress.done + running.size;
 
     // A target that the graph does not have may be in the one that follows.
     const known = targets.every(target => graph.producer(target) !== undefined);
     try {
-      for (const target of !known ? graph.decidedBy : targets.length > 0 ? targets : graph.defaults) {
+      for (const target of !known ? graph.decidedBy.keys() : targets.length > 0 ? targets : graph.defaults) {
         want(graph.target(target));
       }
       for (const file of validations) want(graph.target(file.path));
     } catch (error) {
       if (!(error instanceof Cycle)) throw error;
+      disproved.add(log.writerOf(error.stale.outputs[0]!.id)!);
       log.started(ids(error.stale.outputs));
       return plan();
     }
@@ -359,9 +369,14 @@ export async function build(
 
   // ─── The graph that follows ───
 
-  const mtimesOfDeciders = () => new Map(graph.decidedBy.map(fileAt).map(file => [file, look(file).mtime]));
-  /** As they were before the graph was made from them. */
-  let deciders = mtimesOfDeciders();
+  const decidersOfGraph = () =>
+    new Map(
+      [...graph.decidedBy].map(([path, mtime]) => {
+        assert(graph.producer(path) !== undefined, `the graph follows from ${path}, which no edge writes`);
+        return [fileAt(path), mtime];
+      }),
+    );
+  let deciders = decidersOfGraph();
   let graphs = 1;
 
   const decides = (task: Task) => task.outputs.some(out => deciders.has(out));
@@ -370,10 +385,9 @@ export async function build(
 
   function makeGraphAgain(): void {
     assert(++graphs <= MAX_GRAPHS, `${[...deciders.keys()].map(name).join(", ")} change with every configure`);
-    const before = mtimesOfDeciders();
     graph = configureAgain();
     epoch++;
-    deciders = new Map([...mtimesOfDeciders(), ...before]);
+    deciders = decidersOfGraph();
   }
 
   // ─── In what order ───
@@ -427,7 +441,7 @@ export async function build(
   if (options.dryRun) {
     let undecided = false;
     for (let task = next(); task !== undefined; task = next()) {
-      progress.finished(describe(task), false, "");
+      progress.wouldRun(describe(task));
       undecided ||= decides(task);
       task.outputs.forEach(release);
     }
@@ -579,7 +593,10 @@ export async function build(
           code = 1;
         }
       }
+      // What it reads may have been pulled from under it. Its successor finds it unfinished, and runs.
+      const excused = code !== 0 && !task.heeded;
       if (code === 0) progress.finished(command, takesTerminal, output);
+      else if (excused) progress.finished(command, takesTerminal, "");
       else {
         for (const out of task.outputs) out.failed = true;
         failures++;
@@ -589,7 +606,9 @@ export async function build(
       }
       if (newGraph) plan();
       else if (code === 0 && task.successors === undefined) task.outputs.forEach(release);
-      else if (code === 0) for (const successor of task.successors!) if (--successor.waits === 0) settle(successor);
+      else if (code === 0 || excused) {
+        for (const successor of task.successors!) if (--successor.waits === 0) settle(successor);
+      }
       dispatch();
     };
 
@@ -699,13 +718,32 @@ function spawnCommand(command: string, nice: number, options: SpawnOptions): Chi
   const { program, argv0, rest } = splitWindowsCommand(command);
   const child = spawn(program, rest === "" ? [] : [rest], { ...options, argv0, windowsVerbatimArguments: true });
   try {
+    // The class under this one is idle, which gets nothing at all while anything else can run.
     if (nice > 0 && child.pid !== undefined) {
-      setPriority(child.pid, Math.min(getPriority() + nice, constants.priority.PRIORITY_LOW));
+      setPriority(child.pid, Math.max(getPriority(), constants.priority.PRIORITY_BELOW_NORMAL));
     }
   } catch {
     // It has exited.
   }
   return child;
+}
+
+function processes(): { pid: number; parent: number }[] {
+  if (process.platform !== "linux") {
+    const ps = spawnSync("ps", ["-A", "-o", "pid=", "-o", "ppid="], { encoding: "utf8" });
+    return [...(ps.stdout ?? "").matchAll(/(\d+)\s+(\d+)/g)].map(m => ({ pid: Number(m[1]), parent: Number(m[2]) }));
+  }
+  // A slim container has no ps.
+  return readdirSync("/proc").flatMap(pid => {
+    if (!/^\d+$/.test(pid)) return [];
+    try {
+      const parent = /^PPid:\s*(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))![1];
+      return { pid: Number(pid), parent: Number(parent) };
+    } catch {
+      // It has exited.
+      return [];
+    }
+  });
 }
 
 /** Signal the commands and what they started: a shell's compiler, ccache's clang, run.ts's rustc. */
@@ -716,10 +754,9 @@ function killTrees(commands: Iterable<ChildProcess>, signal: NodeJS.Signals): vo
     spawnSync("taskkill", ["/T", "/F", ...[...pids].flatMap(pid => ["/PID", String(pid)])], { stdio: "ignore" });
     return;
   }
-  const ps = spawnSync("ps", ["-A", "-o", "ppid=", "-o", "pid="], { encoding: "utf8" });
-  const children = Map.groupBy((ps.stdout ?? "").matchAll(/(\d+)\s+(\d+)/g), ([, parent]) => Number(parent));
+  const children = Map.groupBy(processes(), ({ parent }) => parent);
   // A set visits what is added to it on the way.
-  for (const pid of pids) for (const [, , child] of children.get(pid) ?? []) pids.add(Number(child));
+  for (const pid of pids) for (const child of children.get(pid) ?? []) pids.add(child.pid);
   for (const pid of pids) {
     try {
       process.kill(pid, signal);

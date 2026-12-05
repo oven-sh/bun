@@ -121,6 +121,8 @@ export type Source =
        * Paths, not a shell command — cross-platform via fs.rm.
        */
       rmAfterExtract?: string[];
+      /** The graph follows from what the tarball holds (`Graph.followsFrom`), as it does from the Rust plans. */
+      contentsDecideGraph?: boolean;
       /**
        * Where extracted files land. Default: `vendor/<name>/`. Prebuilt deps
        * (WebKit, nodejs-headers) override to `cacheDir/<name>-<version>/`.
@@ -349,8 +351,6 @@ export interface Provides {
    * like `libs`. Only for a `prebuilt` source.
    */
   files?: string[];
-  /** The graph follows from what the tarball holds (`Graph.followsFrom`), as it does from the Rust plans. */
-  contentsDecideGraph?: boolean;
   /**
    * Symbols that one of `libs` has to name: each stands for an option the tarball must have been compiled with, which
    * nothing else in it tells. The build fails where one is missing. Only for a `prebuilt` source.
@@ -617,6 +617,7 @@ export function resolveDep(
   }
 
   const source = depSource(cfg, dep);
+  if (source.kind === "prebuilt" && source.contentsDecideGraph) n.followsFrom(prebuiltStamp(cfg, dep.name, source));
   const buildSpec = dep.build(cfg);
   const provides = dep.provides(cfg);
 
@@ -789,6 +790,10 @@ function emitFetch(
   return refStamp;
 }
 
+function prebuiltStamp(cfg: Config, name: DepName, source: Extract<Source, { kind: "prebuilt" }>): string {
+  return resolve(source.destDir ?? depSourceDir(cfg, name), ".identity");
+}
+
 /**
  * Emit a prebuilt fetch rule. Returns a complete ResolvedDep — no further
  * build steps needed, the tarball IS the output.
@@ -806,7 +811,7 @@ function emitPrebuilt(
   // Dest dir: default to vendor/<name>/, but deps like WebKit override to
   // a shared cache location (WebKit's ~200MB, you don't want it per-buildDir).
   const destDir = source.destDir ?? depSourceDir(cfg, name);
-  const stamp = resolve(destDir, ".identity");
+  const stamp = prebuiltStamp(cfg, name, source);
 
   // Libs: prebuilt tarballs ship full filenames — `provides.libs` entries
   // are taken as-is relative to destDir.
@@ -839,7 +844,6 @@ function emitPrebuilt(
       rm_paths: (source.rmAfterExtract ?? []).join(" "),
     },
   });
-  if (provides.contentsDecideGraph) n.followsFrom(stamp);
   // Downstream should depend on: libs if there are any (compile-link deps),
   // otherwise the stamp (header-only deps like nodejs-headers — downstream
   // just needs the files to EXIST, stamp proves extraction happened).

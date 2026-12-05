@@ -1,16 +1,24 @@
 /**
  * One build of a build directory at a time: a second one waits for the first.
+ *
+ * `<buildDir>/.build-lock/` has a numbered file for each turn, and the highest is the one that counts. The next turn
+ * goes to whoever creates the next number, so taking over from a build that was killed removes nothing that another
+ * waiter could have replaced in the meantime.
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 
 /**
- * In milliseconds. The pid in a lock that a killed build left can be another process's by now (a reboot, a new
- * container), so the holder also touches the file, and one that has been watched for long enough untouched is taken.
+ * In milliseconds. The pid that a killed build left can be another process's by now (a reboot, a new container), so
+ * the holder also touches its file, and a turn that has been watched for long enough untouched is over.
  */
 const TIMES = { poll: 100, touch: 1000, abandoned: 30_000 };
+
+const OVER = "over";
 
 function isRunning(pid: number): boolean {
   try {
@@ -21,57 +29,87 @@ function isRunning(pid: number): boolean {
   }
 }
 
+/** By ^Z: it touches nothing, and is going to go on. */
+function isSuspended(pid: number): boolean {
+  if (process.platform === "win32") return false;
+  if (process.platform !== "linux") {
+    return /^\s*T/.test(spawnSync("ps", ["-o", "state=", "-p", String(pid)], { encoding: "utf8" }).stdout ?? "");
+  }
+  try {
+    return /^State:\s*T/m.test(readFileSync(`/proc/${pid}/status`, "utf8"));
+  } catch {
+    return false;
+  }
+}
+
 /** Returns the function that gives the directory back, which this process's exit also does. */
 export async function lockBuildDir(
   buildDir: string,
   onWait: (message: string) => void,
   times = TIMES,
 ): Promise<() => void> {
-  mkdirSync(buildDir, { recursive: true });
-  const path = join(buildDir, ".build-lock");
+  const directory = join(buildDir, ".build-lock");
+  mkdirSync(directory, { recursive: true });
+  const fileOf = (turn: number) => join(directory, String(turn));
+  const turns = () => readdirSync(directory).map(Number).filter(Number.isInteger);
+  const latest = () => Math.max(0, ...turns());
+
   let told = false;
   let touched = NaN;
   // Counted in polls: a machine that slept has not been watching.
   let untouched = 0;
+  const isOver = (turn: number): boolean => {
+    const holder = readFileSync(fileOf(turn), "utf8");
+    if (holder === OVER) return true;
+    // No pid: the holder has created the file and is about to write it.
+    const pid = Number(holder);
+    if (pid > 0 && (pid === process.pid || !isRunning(pid))) return true;
+    const { mtimeMs } = statSync(fileOf(turn));
+    const alive = mtimeMs !== touched || (untouched > times.touch && pid > 0 && isSuspended(pid));
+    untouched = alive ? 0 : untouched + times.poll;
+    touched = mtimeMs;
+    if (pid > 0 && !told) onWait(`waiting for process ${pid}, which is building ${buildDir}`);
+    told ||= pid > 0;
+    return untouched > times.abandoned;
+  };
+
+  let mine: number;
   for (;;) {
+    const last = latest();
     try {
-      writeFileSync(path, String(process.pid), { flag: "wx" });
-      break;
+      if (last > 0 && !isOver(last)) {
+        await sleep(times.poll);
+        continue;
+      }
+      mine = last + 1;
+      writeFileSync(fileOf(mine), String(process.pid), { flag: "wx" });
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    }
-    let pid: number;
-    try {
-      pid = Number(readFileSync(path, "utf8"));
-      const { mtimeMs } = statSync(path);
-      untouched = mtimeMs === touched ? untouched + times.poll : 0;
-      touched = mtimeMs;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      // Someone else has the next turn.
+      if (["EEXIST", "ENOENT"].includes((error as NodeJS.ErrnoException).code!)) continue;
       throw error;
     }
-    // No pid: the holder has created the file and is about to write it.
-    if ((pid > 0 && (pid === process.pid || !isRunning(pid))) || untouched > times.abandoned) {
-      rmSync(path, { force: true });
-      continue;
-    }
-    if (!told && pid > 0) {
-      told = true;
-      onWait(`waiting for process ${pid}, which is building ${buildDir}`);
-    }
-    await sleep(times.poll);
+    if (latest() === mine) break;
+    // The number was free because that turn has come and gone.
+    rmSync(fileOf(mine), { force: true });
   }
-  const touching = setInterval(() => {
-    try {
-      utimesSync(path, new Date(), new Date());
-    } catch {
-      // The directory was deleted under the build, which is about to say so.
-    }
-  }, times.touch).unref();
+  for (const turn of turns()) if (turn < mine) rmSync(fileOf(turn), { force: true });
+
+  // On a thread of its own: configure can sit in spawnSync() for minutes, unpacking an SDK.
+  const touching = new Worker(
+    `const { utimes } = require("node:fs");
+     setInterval(() => utimes(${JSON.stringify(fileOf(mine))}, new Date(), new Date(), () => {}), ${times.touch});`,
+    { eval: true },
+  );
+  touching.unref();
   const unlock = () => {
     process.off("exit", unlock);
-    clearInterval(touching);
-    if (existsSync(path) && readFileSync(path, "utf8") === String(process.pid)) rmSync(path);
+    void touching.terminate();
+    try {
+      // The file stays, so that the numbers only go up.
+      writeFileSync(fileOf(mine), OVER);
+    } catch {
+      // The build directory was deleted.
+    }
   };
   process.on("exit", unlock);
   return unlock;

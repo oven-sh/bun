@@ -4,9 +4,10 @@
 
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { isBuildkite } from "../buildkite.ts";
 import { type Sources, globAllSources } from "../glob-sources.ts";
-import { type BunOutput, bunExeName, emitBun, shouldStrip, validateBunConfig } from "./bun.ts";
+import { type BunOutput, bunExeName, emitBun, shouldStrip } from "./bun.ts";
 import { generateCargoConfig } from "./cargo-config.ts";
 import { emitCodegen, registerCodegenRules } from "./codegen.ts";
 import {
@@ -20,6 +21,7 @@ import {
   type Toolchain,
   detectHost,
   findRepoRoot,
+  formatConfig,
   resolveCodegenConfig,
   resolveConfig,
 } from "./config.ts";
@@ -137,7 +139,7 @@ export interface ConfigureResult {
   env: Record<string, string>;
   /** Wall-clock ms from the start of this process to the end of configure. */
   elapsed: number;
-  /** True if what is compiled, or how, changed (vs an idempotent re-run). */
+  /** True if the options, or what is compiled and how, changed (vs an idempotent re-run). */
   changed: boolean;
   /** Final executable name (e.g. "bun-debug"). For status messages. */
   exe: string;
@@ -252,7 +254,6 @@ export async function configure(cfg: Config, toolchain: Toolchain): Promise<Conf
   const mark = tracer();
   mark("resolveConfig");
 
-  validateBunConfig(cfg);
   // Not cfg.ci or cfg.buildkite: those are what a ci-* profile asks for, and a
   // developer can build one (`bun run build:ci`) on a machine that is no image.
   if (isBuildkite) {
@@ -311,14 +312,18 @@ export async function configure(cfg: Config, toolchain: Toolchain): Promise<Conf
   }
   mark("orderFile");
 
+  const exe = bunExeName(cfg) + (shouldStrip(cfg) ? " → bun (stripped)" : "");
+  const summary = stripVTControlCharacters(formatConfig(cfg, exe));
+  const optionsChanged = writeIfChanged(resolve(cfg.buildDir, ".configured"), summary);
+
   return {
     graph,
     output,
     again: () => emitGraph(cfg, sources, mark).graph,
     env: ccacheEnv(cfg),
     elapsed: Math.round(performance.now()),
-    changed,
-    exe: bunExeName(cfg) + (shouldStrip(cfg) ? " → bun (stripped)" : ""),
+    changed: changed || optionsChanged,
+    exe,
   };
 }
 

@@ -5,7 +5,16 @@
  */
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { appendFileSync, existsSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { getPriority } from "node:os";
 import { join } from "node:path";
 
@@ -21,7 +30,8 @@ import { quoteArgs } from "../../scripts/build/shell.ts";
 const scripts = join(import.meta.dirname, "..", "..", "scripts", "build");
 
 const stepScript = `
-import { appendFileSync, existsSync, readFileSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { getPriority } from "node:os";
 import { join, resolve } from "node:path";
 const [name, ...actions] = process.argv.slice(2);
 appendFileSync(join(import.meta.dirname, "ran"), name + "\\n");
@@ -37,17 +47,17 @@ for (const action of actions) {
   else if (verb === "wait") while (!existsSync(a)) Bun.sleepSync(2);
   else if (verb === "write-later-than") {
     // The filesystem's clock ticks coarsely: write until it has passed the other file's time.
-    const { statSync } = require("node:fs");
     do writeFileSync(a, "edited"); while (statSync(a).mtimeMs <= statSync(b).mtimeMs);
   } else if (verb === "alone") {
     writeFileSync(a, "", { flag: "wx" });
-    process.on("exit", () => require("node:fs").rmSync(a));
+    process.on("exit", () => rmSync(a));
   } else if (verb === "stdout") writeSync(1, a + "\\n");
   else if (verb === "stderr") writeSync(2, a + "\\n");
   else if (verb === "env") writeSync(1, process.env[a] + "\\n");
-  else if (verb === "nice") writeSync(1, require("node:os").getPriority() + "\\n");
+  else if (verb === "nice") writeSync(1, getPriority() + "\\n");
   else if (verb === "cwd") writeSync(1, process.cwd() + "\\n");
   else if (verb === "fail-unless") { if (!existsSync(a)) process.exit(3); }
+  else if (verb === "note-unless") { if (!existsSync(a)) { writeFileSync(b, ""); process.exit(3); } }
   else if (verb === "exit") process.exit(Number(a));
   else throw new Error("no such action: " + action);
 }
@@ -190,6 +200,9 @@ describe.concurrent("what runs", () => {
         "",
       ].join("\n"),
     );
+    expect((await p.run(n, ["out"], { dryRun: true, terminal: { columns: () => 80 } })).output).toBe(
+      "[1/3] make gen\n[2/3] make mid\n[3/3] make out\n",
+    );
     expect(p.read("ran")).toBe("");
     expect((await p.run(n, ["out"])).ran).toEqual(["gen"]);
     expect((await p.run(n, ["out"])).output).toBe("no work to do.\n");
@@ -322,6 +335,33 @@ describe.concurrent("what a command says it read", () => {
     );
   });
 
+  test("is still waited for after the command did not finish", async () => {
+    using p = project({ table: "old", ok: "" });
+    const n = p.graph((step, n) => {
+      step(["fail-unless=ok", "copy=gen=out", "depfile=out.d=gen"], {
+        outputs: ["out"],
+        inputs: ["ok"],
+        depfile: "out.d",
+      });
+      step(["copy=table=gen"], { outputs: ["gen"], inputs: ["table"] });
+      n.phony("all", ["out", "gen"]);
+    });
+    await p.run(n, ["gen"]);
+    await p.run(n, ["all"]);
+    const log = new BuildLog(p.dir, "write");
+    log.started([log.id(p.at("out"))]);
+
+    p.edit("table", "new");
+    // A command is explained when it is queued.
+    expect((await p.run(n, ["all"], { explain: true })).output.match(/^(explain:|\[\d\/\d\]) make \w+/gm)).toEqual([
+      "explain: make gen",
+      "[1/2] make gen",
+      "explain: make out",
+      "[2/2] make out",
+    ]);
+    expect(p.read("out")).toBe("new");
+  });
+
   test("is forgotten when, in today's graph, it closes a cycle", async () => {
     using p = project({ "x.h": "" });
     const object = ["write=a.o=x", "depfile=a.d=x.h"];
@@ -407,7 +447,7 @@ describe.concurrent("how commands run", () => {
     await p.run(n, ["all"]);
     expect(p.read("b.rlib")).toBe("22");
 
-    const log = new BuildLog(p.dir);
+    const log = new BuildLog(p.dir, "write");
     const { start, end, released } = log.writerOf(log.id(p.at("a.rlib")))!;
     expect(released).toEqual([[log.id(p.at("a.rmeta")), expect.any(Number)]]);
     expect(released[0]![1]).toBeWithin(start, end + 1);
@@ -437,7 +477,7 @@ describe.concurrent("how commands run", () => {
     });
     expect((await p.run(n, ["all"], { jobs: 1 })).ran).toEqual(["head", "slow", "tail"]);
 
-    const log = new BuildLog(p.dir);
+    const log = new BuildLog(p.dir, "write");
     log.finished({ ...log.writerOf(log.id(p.at("slow")))!, start: 0, end: 3_600_000 });
     for (const out of ["slow", "head", "tail"]) rmSync(p.at(out));
     expect((await p.run(n, ["all"], { jobs: 1 })).ran).toEqual(["slow", "head", "tail"]);
@@ -452,7 +492,7 @@ describe.concurrent("how commands run", () => {
       n.phony("all", ["lib", "reader", "other"]);
     });
     await p.run(n, ["all"]);
-    const log = new BuildLog(p.dir);
+    const log = new BuildLog(p.dir, "write");
     const took = (out: string, end: number, released: Ran["released"] = []) => {
       log.finished({ ...log.writerOf(log.id(p.at(out)))!, start: 0, end, released });
       rmSync(p.at(out));
@@ -472,7 +512,7 @@ describe.concurrent("how commands run", () => {
       n.phony("first", ["console"]);
       n.phony("all", ["first", "after"]);
     });
-    const log = new BuildLog(p.dir);
+    const log = new BuildLog(p.dir, "write");
     const slowest = { command: "", inputs: "", discovered: [], build: 0, start: 0, end: 60_000, released: [] };
     log.finished({ outputs: [log.id(p.at("console"))], ...slowest });
     const shown: [string, boolean][] = [];
@@ -595,11 +635,43 @@ describe.concurrent("how commands run", () => {
       "[0/1] out",
       "[make] it two (time)\n",
       "[0/1] out",
+      "[1/1] out",
       "",
     ]);
 
     rmSync(p.at("out"));
     expect((await p.run(n, ["out"])).output).toMatch(/^\[1\/1\] out\n\[make\] it one\n\[make\] it two \(\d.*\)\n$/);
+  });
+
+  test("the status line names the command that last started or ended", () => {
+    let shown = "";
+    const progress = new Progress({
+      write: text => void (shown += text),
+      terminal: { columns: () => 80 },
+      color: false,
+      quiet: false,
+      verbose: false,
+      failedCommandLines: false,
+    });
+    const [slow, quick, warns] = ["slow", "quick", "warns"].map(name => ({ description: name, commandLine: name }));
+    progress.total = 3;
+    progress.started(slow, false);
+    progress.started(quick, false);
+    progress.finished(quick, false, "");
+    progress.started(warns, false);
+    progress.finished(warns, false, "a warning\n");
+    progress.finished(slow, false, "");
+    progress.end();
+    expect(shown.split("\r\x1b[K")).toEqual([
+      "",
+      "[0/3] slow",
+      "[0/3] quick",
+      "[1/3] quick",
+      "[1/3] warns",
+      "[2/3] warns\na warning\n",
+      "[3/3] slow",
+      "",
+    ]);
   });
 
   test("the log of an interrupted build says what was running", async () => {
@@ -678,7 +750,7 @@ describe.concurrent("how commands run", () => {
       expect(stdout).toEndWith("build stopped: interrupted by SIGTERM.\n");
       expect(stdout).not.toContain("FAILED");
       expect(await proc.exited).toBe(143);
-      const log = new BuildLog(p.dir);
+      const log = new BuildLog(p.dir, "write");
       expect(log.writerOf(log.id(p.at("out")))).toBeUndefined();
     },
   );
@@ -686,6 +758,7 @@ describe.concurrent("how commands run", () => {
   test.skipIf(isWindows)("a signal's echo lets the commands clean up, and insisting kills them", async () => {
     using p = project({
       "driver.ts": `
+        import { writeFileSync } from "node:fs";
         import { build } from ${JSON.stringify(join(scripts, "execute.ts"))};
         import { Graph } from ${JSON.stringify(join(scripts, "graph.ts"))};
         import { Progress } from ${JSON.stringify(join(scripts, "progress.ts"))};
@@ -704,7 +777,7 @@ describe.concurrent("how commands run", () => {
           if (text.includes("started")) process.emit("SIGTERM", "SIGTERM");
           if (text.includes("asked")) {
             process.emit("SIGTERM", "SIGTERM");
-            require("node:fs").writeFileSync(import.meta.dirname + "/go", "");
+            writeFileSync(import.meta.dirname + "/go", "");
           }
           if (text.includes("tidied")) {
             now += 60_000;
@@ -765,6 +838,39 @@ describe.concurrent("a graph that follows from a file it writes", () => {
     };
     return { again, made };
   }
+
+  test("is made again when the file appeared after it was made, and before the build started", async () => {
+    using p = project({ manifest: "a" });
+    const { again } = planned(p);
+    const first = again();
+    writeFileSync(p.at("plan"), "a");
+    expect((await p.run(first, ["exe"], { again })).ran).toEqual(["plan", "a", "exe"]);
+  });
+
+  test("excuses a command whose input it is making again", async () => {
+    using p = project({ manifest: "a", src: "1" });
+    const { again } = planned(
+      p,
+      (step, n) => {
+        // The second time round, this lets the reader go on, and the reader finds that it must fail.
+        const second = existsSync(p.at("plan"));
+        step([...(second ? ["write=go=x", "wait=failing", "write=whole=x"] : []), "copy=src=lib"], {
+          outputs: ["lib"],
+          inputs: ["src"],
+        });
+        step(["write=reading=x", "wait=go", "note-unless=whole=failing", "copy=lib=reader"], {
+          outputs: ["reader"],
+          inputs: ["lib"],
+        });
+        n.phony("all", ["exe", "reader"]);
+      },
+      ["wait=reading"],
+    );
+    const { exitCode, output, ran } = await p.run(again(), ["all"], { again });
+    expect(output).not.toContain("FAILED");
+    expect(ran.filter(name => name === "lib" || name === "reader")).toEqual(["lib", "reader", "lib", "reader"]);
+    expect(exitCode).toBe(0);
+  });
 
   test("can follow from a file that only the second graph has", async () => {
     using p = project({ manifest: "a" });
@@ -918,16 +1024,16 @@ describe("BuildLog", () => {
     released: [],
   });
   const summary = (dir: string) => {
-    const log = new BuildLog(dir);
+    const log = new BuildLog(dir, "write");
     return log.history.map(r => [log.paths[r.outputs[0]!], r.discovered.map(d => log.paths[d]), r.superseded ?? false]);
   };
 
   test("drops a line that a kill cut short, and goes on after the one before it", () => {
     using dir = tempDir("build-log", {});
-    const first = new BuildLog(String(dir));
+    const first = new BuildLog(String(dir), "write");
     first.finished(ran(first, "/a", ["/h"]));
     appendFileSync(first.file, `{"outputs":[0],"comm`);
-    const second = new BuildLog(String(dir));
+    const second = new BuildLog(String(dir), "write");
     second.finished(ran(second, "/b"));
     second.started([second.id("/a")]);
     expect(summary(String(dir))).toEqual([
@@ -943,7 +1049,7 @@ describe("BuildLog", () => {
     ["a file that is not in the table", (text: string) => text.replace(`"/h"\n`, "")],
   ])("starts over on %s", (_, damage) => {
     using dir = tempDir("build-log", {});
-    const log = new BuildLog(String(dir));
+    const log = new BuildLog(String(dir), "write");
     log.finished(ran(log, "/a", ["/h"]));
     writeFileSync(log.file, damage(readFileSync(log.file, "utf8")));
     expect(summary(String(dir))).toEqual([]);
@@ -951,17 +1057,30 @@ describe("BuildLog", () => {
 
   test("starts over where ninja has built since, and makes ninja start over too", () => {
     using dir = tempDir("build-log", {});
-    const log = new BuildLog(String(dir));
+    const log = new BuildLog(String(dir), "write");
     log.finished(ran(log, "/a"));
     writeFileSync(join(String(dir), ".ninja_log"), "");
+    expect(new BuildLog(String(dir), "read").history).toEqual([]);
+    expect(readdirSync(String(dir)).sort()).toEqual([".build-log", ".ninja_log"]);
     expect(summary(String(dir))).toEqual([]);
     expect(existsSync(join(String(dir), ".ninja_log"))).toBe(false);
+  });
+
+  test("is left as it is by a reader", () => {
+    using dir = tempDir("build-log", {});
+    const first = new BuildLog(String(dir), "write");
+    first.finished(ran(first, "/a"));
+    appendFileSync(first.file, `{"outp`);
+    const before = readFileSync(first.file, "utf8");
+    const log = new BuildLog(String(dir), "read");
+    log.started([log.id("/a")]);
+    expect(readFileSync(log.file, "utf8")).toBe(before);
   });
 
   test("is rewritten with the last run of what is still on disk", () => {
     using dir = tempDir("build-log", { kept: "", interrupted: "" });
     const [kept, interrupted] = [join(String(dir), "kept"), join(String(dir), "interrupted")];
-    const log = new BuildLog(String(dir));
+    const log = new BuildLog(String(dir), "write");
     log.finished(ran(log, join(String(dir), "deleted"), ["/only-it-read.h"]));
     log.finished(ran(log, interrupted));
     log.started([log.id(interrupted)]);
@@ -973,19 +1092,24 @@ describe("BuildLog", () => {
     ];
     expect(summary(String(dir))).toEqual(expected);
     expect(summary(String(dir))).toEqual(expected);
-    expect(new BuildLog(String(dir)).paths).toEqual([interrupted, kept, "/500.h"]);
+    expect(new BuildLog(String(dir), "write").paths).toEqual([interrupted, kept, "/500.h"]);
   });
 });
 
 describe.concurrent("lockBuildDir", () => {
-  test("waits for the process that has the directory, and takes it from one that was killed", async () => {
-    using dir = tempDir("build-lock", {});
-    await using holder = Bun.spawn({
+  const turns = (dir: string) =>
+    Object.fromEntries(
+      readdirSync(join(dir, ".build-lock")).map(turn => [turn, readFileSync(join(dir, ".build-lock", turn), "utf8")]),
+    );
+  const [me, other] = [String(process.pid), String(process.ppid)];
+
+  async function holderOf(dir: string) {
+    const holder = Bun.spawn({
       cmd: [
         bunExe(),
         "-e",
-        `const { lockBuildDir } = await import(${JSON.stringify(join(scripts, "lock.ts"))});
-         await lockBuildDir(${JSON.stringify(String(dir))}, () => {});
+        `import { lockBuildDir } from ${JSON.stringify(join(scripts, "lock.ts"))};
+         await lockBuildDir(${JSON.stringify(dir)}, () => {});
          console.log("locked");
          await Bun.stdin.text();`,
       ],
@@ -995,51 +1119,94 @@ describe.concurrent("lockBuildDir", () => {
       stderr: "inherit",
     });
     await holder.stdout.getReader().read();
+    return holder;
+  }
 
+  test("waits for the process that has the directory, and takes it from one that was killed", async () => {
+    using dir = tempDir("build-lock", {});
+    await using holder = await holderOf(String(dir));
     const told: string[] = [];
     const unlock = await lockBuildDir(String(dir), message => {
       told.push(message);
       holder.kill("SIGKILL");
     });
     expect(told).toEqual([expect.stringContaining(`waiting for process ${holder.pid}, `)]);
-    expect(readFileSync(join(String(dir), ".build-lock"), "utf8")).toBe(String(process.pid));
+    expect(turns(String(dir))).toEqual({ 2: me });
     unlock();
-    expect(existsSync(join(String(dir), ".build-lock"))).toBe(false);
+    expect(turns(String(dir))).toEqual({ 2: "over" });
   });
 
-  test("takes a lock that nobody touches, whatever process has its pid now", async () => {
-    using dir = tempDir("build-lock", { ".build-lock": String(process.ppid) });
-    const unlock = await lockBuildDir(String(dir), () => {}, { poll: 1, touch: 1000, abandoned: 3 });
-    expect(readFileSync(join(String(dir), ".build-lock"), "utf8")).toBe(String(process.pid));
-    unlock();
-  });
-
-  test("leaves a lock that is touched", async () => {
-    using dir = tempDir("build-lock", { ".build-lock": String(process.ppid) });
-    const path = join(String(dir), ".build-lock");
+  test.skipIf(isWindows)("waits for a process that is suspended", async () => {
+    using dir = tempDir("build-lock", {});
+    await using holder = await holderOf(String(dir));
+    holder.kill("SIGSTOP");
     let polls = 0;
     const times = {
+      poll: 1,
+      touch: 0,
+      // From the tenth look on, by when the signal has long been delivered.
+      get abandoned() {
+        if (++polls === 40) holder.kill("SIGKILL");
+        return polls < 10 ? Infinity : 3;
+      },
+    };
+    (await lockBuildDir(String(dir), () => {}, times))();
+    expect(polls).toBeGreaterThanOrEqual(40);
+  });
+
+  test("takes a turn that nobody touches, whatever process has its pid now", async () => {
+    using dir = tempDir("build-lock", { ".build-lock/1": other });
+    const unlock = await lockBuildDir(String(dir), () => {}, { poll: 1, touch: 1000, abandoned: 3 });
+    expect(turns(String(dir))).toEqual({ 2: me });
+    unlock();
+  });
+
+  test("leaves a turn that is touched", async () => {
+    using dir = tempDir("build-lock", { ".build-lock/1": other });
+    let polls = 0;
+    const times = {
+      poll: 1,
       touch: 1000,
-      abandoned: 3,
       // Read between one look at the file and the next.
-      get poll() {
-        if (++polls < 20) utimesSync(path, polls, polls);
-        return 1;
+      get abandoned() {
+        if (++polls < 20) utimesSync(join(String(dir), ".build-lock", "1"), polls, polls);
+        return 3;
       },
     };
     (await lockBuildDir(String(dir), () => {}, times))();
     expect(polls).toBeGreaterThanOrEqual(20);
   });
 
-  test("touches its own, and does not give back one that was taken from it", async () => {
+  test.each([
+    ["the next turn", 2],
+    ["a turn after the next", 3],
+  ])("waits again when someone else has taken %s in the meantime", async (_, taken) => {
+    using dir = tempDir("build-lock", { ".build-lock/1": other });
+    const path = join(String(dir), ".build-lock", String(taken));
+    let looks = 0;
+    const times = {
+      poll: 1,
+      touch: 1000,
+      // The last thing read before the turn is called over.
+      get abandoned() {
+        writeFileSync(path, ++looks === 1 ? other : "over");
+        return looks === 1 ? -1 : Infinity;
+      },
+    };
+    const unlock = await lockBuildDir(String(dir), () => {}, times);
+    expect({ looks, turns: turns(String(dir)) }).toEqual({ looks: 2, turns: { [taken + 1]: me } });
+    unlock();
+  });
+
+  test("touches its own while the thread is busy", async () => {
     using dir = tempDir("build-lock", {});
-    const path = join(String(dir), ".build-lock");
+    const path = join(String(dir), ".build-lock", "1");
     const unlock = await lockBuildDir(String(dir), () => {}, { poll: 1, touch: 1, abandoned: 3 });
     utimesSync(path, 1, 1);
-    while (statSync(path).mtimeMs === 1000) await new Promise(setImmediate);
-    writeFileSync(path, String(process.ppid));
+    const giveUp = performance.now() + 30_000;
+    while (statSync(path).mtimeMs === 1000 && performance.now() < giveUp) Bun.sleepSync(1);
+    expect(statSync(path).mtimeMs).not.toBe(1000);
     unlock();
-    expect(existsSync(path)).toBe(true);
   });
 });
 
@@ -1089,6 +1256,8 @@ describe("Graph", () => {
     `);
     const commands = (...outs: string[]) => outs.map(out => n.commandLine(n.target(out)) + "\n").join("");
     expect(inspect(n, ["commands", "gen"])).toBe(commands("gen"));
+    n.phony("more", ["all", "gen", "src"]);
+    expect(inspect(n, ["commands", "more"])).toBe(commands("gen", "exe"));
     expect(inspect(n, ["commands"])).toBe(commands("exe", "a.o", "gen", "ok"));
     expect(() => inspect(n, ["browse"])).toThrow("Unknown tool: -t browse");
   });

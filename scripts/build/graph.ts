@@ -5,6 +5,7 @@
  * configure makes it on every run and execute.ts runs it.
  */
 
+import { statSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { BuildError, assert } from "./error.ts";
 import { writeIfChanged } from "./fs.ts";
@@ -188,8 +189,8 @@ export class Graph {
   readonly pools = new Map<PoolName, number>([["console", 1]]);
   /** What is built when no target is named. */
   readonly defaults: string[] = [];
-  /** See `followsFrom()`. */
-  readonly decidedBy: string[] = [];
+  /** See `followsFrom()`. With the mtime each had then, or -1. */
+  readonly decidedBy = new Map<string, number>();
 
   private readonly niceOfPool = new Map<PoolName | undefined, number>();
   private readonly rules = new Map<RuleName, Rule>();
@@ -308,10 +309,12 @@ export class Graph {
    * `output`, which an edge writes, is something configure reads to make this graph (cargo's plan, what a tarball
    * holds). When the edge changes it the graph is made again, with everything else still running. An edge that
    * would come out differently has to wait for that edge, by naming one of its outputs among its inputs.
+   *
+   * Call it before reading: the edge can be running, or another checkout's can be filling the cache they share.
    */
   followsFrom(output: string): void {
-    assert(this.producer(output) !== undefined, `the graph follows from ${output}, which no edge writes`);
-    this.decidedBy.push(this.abs(output));
+    const path = this.abs(output);
+    this.decidedBy.set(path, statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? -1);
   }
 
   producer(path: string): Edge | undefined {
@@ -347,9 +350,12 @@ export class Graph {
 
   /** `command()` with its directory, environment and redirection spelled out: what to type in the build directory. */
   commandLine(edge: Edge): string {
+    const windows = process.platform === "win32";
     return [
-      ...(edge.cwd !== undefined ? [`cd ${quoteForHost(edge.cwd)} &&`] : []),
-      ...Object.entries(edge.env).map(([name, value]) => `${name}=${quoteForHost(value)}`),
+      ...(edge.cwd !== undefined ? [`cd ${windows ? "/d " : ""}${quoteForHost(edge.cwd)} &&`] : []),
+      ...Object.entries(edge.env).map(([name, value]) =>
+        windows ? `set "${name}=${value}" &&` : `export ${name}=${quoteForHost(value)} &&`,
+      ),
       this.command(edge),
       ...(edge.stdoutIsOutput ? [`> ${quoteForHost(edge.outputs[0]!)}`] : []),
     ].join(" ");

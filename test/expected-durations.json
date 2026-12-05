@@ -8213,6 +8213,10 @@
     "default": 2000,
     "asan": 9000
   },
+  "cli/check/declarations-of-a-file-that-exports-from-itself.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/names-that-a-literal-assigns-twice.test.ts": {
     "default": 500,
     "asan": 2500

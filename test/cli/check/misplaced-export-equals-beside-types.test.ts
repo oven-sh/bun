@@ -253,7 +253,7 @@ export * as self from './a';
       "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
       "a.ts(3,3): error TS2309: An export assignment cannot be used in a module with other exported elements.",
       "a.ts(3,12): error TS2304: Cannot find name 'y'.",
-      `a.ts(5,23): error TS2498: Module '"/w/work/a class and an \`export *\` as a name of the file itself/a"' uses 'export =' and cannot be used with 'export *'.`,
+      `a.ts(5,23): error TS2498: Module '"<dir>/a"' uses 'export =' and cannot be used with 'export *'.`,
     ],
   },
   {
@@ -401,7 +401,8 @@ test.concurrent.each(cases)("$name", async ({ a, b, errors }) => {
     ...bunEnv,
     NO_COLOR: "1",
   });
-  const told = [...(stdout + stderr).matchAll(/^(\w+\.ts)\((\d+),(\d+)\): error .*$/gm)];
+  const output = (stdout + stderr).replaceAll("\\", "/").replaceAll(String(dir).replaceAll("\\", "/"), "<dir>");
+  const told = [...output.matchAll(/^(\w+\.ts)\((\d+),(\d+)\): error .*$/gm)];
   const sorted = told.sort((x, y) =>
     x[1] < y[1] ? -1 : x[1] > y[1] ? 1 : +x[2] - +y[2] || +x[3] - +y[3] || (x[0] < y[0] ? -1 : 1),
   );

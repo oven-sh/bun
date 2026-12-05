@@ -43,10 +43,22 @@ fn import_kind_label(kind: ImportKind) -> &'static [u8] {
 }
 
 /// Host-agnostic bare-specifier check for Node ESM error shaping. Must not vary by host:
-/// relative, separator-led, and ASCII-letter drive forms are path-like; everything else is a
-/// package. Unlike `bun_paths::is_absolute`, the drive byte must be alphabetic.
+/// relative, separator-led, and ASCII-letter drive forms are path-like, and a `#` specifier
+/// is a key of "imports"; everything else is a package. Unlike `bun_paths::is_absolute`,
+/// the drive byte must be alphabetic.
+///
+/// Node resolves `#` with `packageImportsResolve`, before the bare-package step. Its failure
+/// is ERR_PACKAGE_IMPORT_NOT_DEFINED, ERR_INVALID_MODULE_SPECIFIER (`#`, or a name that ends
+/// in `/`), or ERR_MODULE_NOT_FOUND with the path of the target of a key that matches. Bun
+/// reports ERR_MODULE_NOT_FOUND with the specifier for each: the resolver does not carry its
+/// reason to the error.
+/// https://github.com/nodejs/node/blob/v26.3.0/lib/internal/modules/esm/resolve.js#L695-L699
+/// https://github.com/nodejs/node/blob/v26.3.0/lib/internal/modules/esm/resolve.js#L847-L848
 fn is_bare_esm_specifier(s: &[u8]) -> bool {
     use bun_paths::portable::is_sep;
+    if bun_paths::is_package_imports_specifier(s) {
+        return false;
+    }
     match s {
         [] | [b'.'] | [b'.', b'.'] => return false,
         [b, ..] if is_sep(*b) => return false,
@@ -159,6 +171,7 @@ impl ResolveMessage {
                 }
                 if bun_resolver::is_package_path(specifier)
                     && !strings::contains_char(specifier, b'/')
+                    && !bun_paths::is_package_imports_specifier(specifier)
                 {
                     let _ = write!(
                         &mut out,
@@ -197,7 +210,9 @@ impl ResolveMessage {
             _ => {}
         }
         // else
-        if bun_resolver::is_package_path(specifier) {
+        if bun_resolver::is_package_path(specifier)
+            && !bun_paths::is_package_imports_specifier(specifier)
+        {
             let _ = write!(
                 &mut out,
                 "{} while resolving package '{}' from '{}'",

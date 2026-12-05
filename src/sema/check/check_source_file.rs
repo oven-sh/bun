@@ -1070,6 +1070,15 @@ impl<'s> Checker<'_, 's> {
         self.leave_heritage_expressions_unvisited(file, decl.extends);
         self.leave_heritage_expressions_unvisited(file, decl.other_heritage);
         self.check_members(file, decl.members);
+        // Its accessors may pair with those of a class it merges with.
+        if symbol.is_some() {
+            let files = self.files();
+            if (files.flags(files.sym(file, symbol))).contains(SymFlags::CLASS) {
+                for m in decl.members.iter() {
+                    self.check_abstract_member_or_accessor_pair(file, m);
+                }
+            }
+        }
     }
 
     /// `checkTypeAliasDeclaration`
@@ -1266,30 +1275,36 @@ impl<'s> Checker<'_, 's> {
     /// `checkAccessorDeclaration`, "Accessors for the same member name must specify the same
     /// accessibility": 2676, 2808. `accessor` belongs to a class or an object literal.
     fn check_accessor_pair(&mut self, file: FileId, accessor: Decl) {
-        let hir = self.hir(file);
         // `GetDeclarationOfKind(symbol, KindGetAccessor)`, `KindSetAccessor`
         let declarations = self.declarations_of_member(file, accessor);
         let declaration_of_kind = |kind: Kind| {
-            let mut here = declarations.iter().filter(|it| it.0 == file);
-            here.find(|it| hir.kind(hir.node(it.1)) == kind)
+            (declarations.iter()).find(|&&(declared_in, declaration)| {
+                let hir = self.hir(declared_in);
+                hir.kind(hir.node(declaration)) == kind
+            })
         };
-        let (Some(&(_, getter)), Some(&(_, setter))) = (
+        let (Some(&getter), Some(&setter)) = (
             declaration_of_kind(Kind::GetAccessor),
             declaration_of_kind(Kind::SetAccessor),
         ) else {
             return;
         };
         // `ModifierFlags()`
-        let modifier_flags = |declaration: Decl| match declaration {
-            Decl::Member(m) => hir[m].flags,
-            Decl::Property(p) => hir.modifiers_to_flags(hir.prop_modifiers(p)),
-            _ => Flags::empty(),
+        let modifier_flags = |(declared_in, declaration): (FileId, Decl)| {
+            let hir = self.hir(declared_in);
+            match declaration {
+                Decl::Member(m) => hir[m].flags,
+                Decl::Property(p) => hir.modifiers_to_flags(hir.prop_modifiers(p)),
+                _ => Flags::empty(),
+            }
         };
         let (get, set) = (modifier_flags(getter), modifier_flags(setter));
         let is_less_accessible = get.contains(Flags::PROTECTED)
             && !set.intersects(Flags::PROTECTED | Flags::PRIVATE)
             || get.contains(Flags::PRIVATE) && !set.contains(Flags::PRIVATE);
-        for accessor in [getter, setter] {
+        // Each file reports its own.
+        let hir = self.hir(file);
+        for (_, accessor) in [getter, setter].into_iter().filter(|it| it.0 == file) {
             let name = hir.name(hir.node(accessor));
             if get.contains(Flags::ABSTRACT) != set.contains(Flags::ABSTRACT) {
                 self.error(file, name, 2676, &[]);

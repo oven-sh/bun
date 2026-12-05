@@ -9175,7 +9175,7 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_deferred(ty) {
             self.base_constraint(ty)
         } else {
-            ty
+            self.base_constraint_or_type(ty)
         }
     }
 

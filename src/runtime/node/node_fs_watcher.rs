@@ -49,7 +49,6 @@ pub(crate) struct FSWatcher {
     /// VM while this watcher is attached. Weak: `detach()` — close, the VM's stop
     /// phase, or finalize — is what ends the thread's access to `self`.
     handle: bun_jsc::VmHandle,
-    loop_kind: bun_jsc::LoopKind,
     verbose: bool,
 
     mutex: Mutex,
@@ -182,8 +181,7 @@ impl FSWatcher {
             concurrent_task: ConcurrentTask::default(),
             ctx,
         });
-        let _ =
-            (self.handle).post_intrusive(self.loop_kind, batch, |batch| &mut batch.concurrent_task);
+        let _ = (self.handle).post_intrusive(batch, |batch| &mut batch.concurrent_task);
     }
 }
 
@@ -734,7 +732,6 @@ impl FSWatcher {
         let watcher = RefPtr::new(FSWatcher {
             ctx: bun_ptr::BackRef::new(vm_ref),
             handle: vm_ref.handle(),
-            loop_kind: vm_ref.current_loop_kind(),
             pending_events: JsCell::new(Events::new()),
             mutex: Mutex::default(),
             signal: JsCell::new(args.signal),

@@ -3328,18 +3328,6 @@ describe.concurrent("Bun.build while another build waits for its plugins", () =>
     expect({ stdout, exitCode }).toEqual({ stdout: "200\n", exitCode: 0 });
   });
 
-  test("a setup() can end while a macro runs", async () => {
-    const script = `
-      const built = build("entry.ts", async b => (await null, b.onLoad({ filter: /embedded/ }, () => {})));
-      require("./calls.ts");
-      console.log((await built).success);`;
-    const files = {
-      "calls.ts": `import { one } from "./macro.ts" with { type: "macro" }; one();`,
-      "macro.ts": `export const one = () => 1;`,
-    };
-    expect(await run(script, files)).toEqual(printed("true\n"));
-  });
-
   test.skipIf(!isLinux)("builds without plugins share one thread", async () => {
     const script = `
       await Promise.all(Array.from({ length: 12 }, () => build("entry.ts")));
@@ -3361,9 +3349,9 @@ describe.concurrent("Bun.build while another build waits for its plugins", () =>
       "b.ts": uses,
       "c.ts": uses,
       "macro.ts": `import { appendFileSync } from "node:fs";
-        export function work() {
+        export async function work() {
           appendFileSync(import.meta.dir + "/log", "(");
-          Bun.sleepSync(30);
+          await Bun.sleep(30);
           appendFileSync(import.meta.dir + "/log", ")");
         }`,
     };

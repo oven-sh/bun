@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 59291b13cc34aba83aa0fbd8715f7c2b252649df1ba79b17f3d62448e3ed98e7.
+// Written against that file with the SHA-256 d14abf1784e33afc8bda9aa8a648210b30fb91d86e2d960318e7cf7c97bef795.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -767,27 +767,37 @@ export function createOnWarning(
     if (!trace && !traceWarningHelperShown) {
       traceWarningHelperShown = true;
       const argv0: unknown = processObject.argv0 || "node";
-      let program: string;
+      let program = "node";
+      const basename =
+        process.platform === "win32"
+          ? $bindgen("node_path.bind.ts", "basenameWin32")
+          : $bindgen("node_path.bind.ts", "basenamePosix");
       // A string goes to the native path.basename(), so a path.basename() that the program replaced is not called.
-      // Anything else goes to node:path, which throws unless the program replaced basename().
-      if (typeof argv0 !== "string" && CAN_LOAD_NODE_PATH) {
-        program = require("node:path").basename(argv0);
+      if (typeof argv0 === "string") {
+        program = basename(argv0);
+      } else if (CAN_LOAD_NODE_PATH) {
+        // In Node process.argv0 is read-only, so this cannot throw there.
+        try {
+          program = require("node:path").basename(argv0);
+        } catch {}
       } else {
         // Nothing can have replaced basename(), so the module stays out of the executable. Object lists a member from when it is first read,
         // and node:path reads these three when it loads.
-        if (typeof argv0 !== "string") {
-          const { freeze: _ObjectFreeze, create: _ObjectCreate, defineProperty: _ObjectDefineProperty } = Object;
-        }
-        program = (
-          process.platform === "win32"
-            ? $bindgen("node_path.bind.ts", "basenameWin32")
-            : $bindgen("node_path.bind.ts", "basenamePosix")
-        )(argv0 as string);
+        const { freeze: _ObjectFreeze, create: _ObjectCreate, defineProperty: _ObjectDefineProperty } = Object;
+        try {
+          const string = $bindgen("node_path.bind.ts", "stringOf")(argv0);
+          if (string !== undefined) program = basename(string);
+        } catch {}
       }
       msg += `\n(Use \`${program} --trace-warnings ...\` to show where the warning was created)`;
     }
     writeOut(msg);
   };
+}
+
+export function getEnvAsString(processObject: any, name: string) {
+  const value = processObject.env[name];
+  return value ? `${value}` : null;
 }
 
 export function loadEnvFile(path?: string) {

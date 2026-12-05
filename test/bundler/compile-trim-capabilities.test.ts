@@ -251,3 +251,33 @@ test.each([
   file.write(distances, functionStarts, "hex");
   expect(placesThatCall(file, ["posix_spawn"]).map(({ address }) => address)).toEqual([base + text + place]);
 });
+
+// The slot lies 0x588 bytes into the page that is 0x20 pages behind the code.
+test.each([
+  // adrp x8, the page; strb w9, [x8, #0x8ec]; adrp x8, another page; add x8, x8, #0x588
+  ["an `add` behind a second `adrp` of the register belongs to the second", "0801009009b123390802009008211691", []],
+  // the same with ldr x8, [x8, #0x588]
+  ["an `ldr` behind a second `adrp` of the register belongs to the second", "0801009009b123390802009008c542f9", []],
+  // the same with adr x8, .+0x100
+  ["an `add` behind an `adr` of the register belongs to the `adr`", "0801009009b123390808001008211691", []],
+  // adrp x8, another page; strb w9, [x8, #0x8ec]; adrp x8, the page; add x8, x8, #0x588
+  ["the second `adrp` of a register is a place", "0802009009b123390801009008211691", [8]],
+  // adrp x8, the page; a branch to .+8; adrp x8, another page; ldr x8, [x8, #0x588]
+  ["the first `adrp` is a place if `cbz` can jump over the second", "08010090400000340802009008c542f9", [0]],
+  ["the first `adrp` is a place if `tbz` can jump over the second", "08010090400000360802009008c542f9", [0]],
+  ["the first `adrp` is a place if `b.eq` can jump over the second", "08010090400000540802009008c542f9", [0]],
+  ["the first `adrp` is a place if `b` jumps over the second", "08010090020000140802009008c542f9", [0]],
+  // adrp x8, the page; an instruction that ends in 8 and leaves x8 alone; ldr x8, [x8, #0x588]
+  ["`str x8, [sp]` changes nothing", "08010090e80300f908c542f9", [0]],
+  ["`ldr d8, .+0x40` changes nothing", "080100900802005c08c542f9", [0]],
+  // adrp x8, the page; adrp of a register whose number differs in one bit; ldr x8, [x8, #0x588]
+  ...["09", "0a", "0c", "00", "18"].map(register => [
+    `an \`adrp x${parseInt(register, 16)}\` changes nothing`,
+    `08010090${register}02009008c542f9`,
+    [0],
+  ]),
+] as [string, string, number[]][])("in a Mach-O file for arm64 %s", (_, code, places) => {
+  const { file, base, text } = machOWithOneStub(false);
+  file.write(code, text, "hex");
+  expect(placesThatCall(file, ["posix_spawn"]).map(({ address }) => address - base - text)).toEqual(places);
+});

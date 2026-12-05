@@ -74,11 +74,8 @@ A function of a `node:*` module names what Node's own source expects of an argum
   dictionary's name.
 - A range has errors of its own, so it isn't named in `expected`.
 
-`validatorExpects: { path: "string" }` throws what `src/runtime/node/util/validators.rs` throws instead: "The "path"
-property must be of type string, got number".
-
 `name` is the JS function's `name` where the export is called something else: `basenamePosix` and
-`basenameWin32` are both `"basename"`. `convertedFirst: ["ext"]` converts those arguments before
+`basenameWin32` are both `"basename"`. `convertedFirst: ["suffix"]` converts those arguments before
 the others, for a function whose error is about its second argument when both are wrong.
 
 Nothing else is written by hand, except once per crate: `src/<crate>/generated_bindgen.rs`
@@ -398,29 +395,32 @@ and not in an array.
 `b.string.local` is the JS string itself. Passing it resolves, counts and copies nothing, so it costs least, and compiled
 code passes the string it holds as it is. To read the characters:
 
-| Method                         | Gives                                                                                                                       |
-| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
-| `string.latin1()`              | the characters of an 8-bit string, in place and without a call; `None` for a 16-bit string or a rope that isn't a substring |
-| `string.flat_latin1()`         | the same in a few instructions, to inline ahead of everything else, for a string that is no rope at all                     |
-| `string.resolved_latin1(heap)` | the same, after resolving a rope, so `None` only for a 16-bit string                                                        |
-| `string.view(heap)`            | a view that also serves a 16-bit string                                                                                     |
+- `string.characters(heap)` gives the characters where they are, in Latin-1 or UTF-16 (`.units()`). It resolves a rope
+  that isn't a substring, and nothing else. If that fails it throws at once, so a `mutates: true` method doesn't call
+  it. The result is a guard that keeps the owner of the characters alive until it is dropped. Like a `JsLocal`, the
+  guard doesn't go in a `Vec` or a `Box`.
+- `string.first_characters::<N>()` copies the first `N` characters without resolving a rope, and gives 0 for those that
+  the string doesn't have.
 
 To return a string:
 
-- `latin1.substring(heap, start, end)` is part of an argument and shares its characters. If it takes all of them, it is
-  the argument itself. `latin1.substrings_unchecked(heap, ranges)` makes several with one call.
-- `heap.create_latin1_string(characters)` makes a new string, and `heap.create_latin1_string_with(length, fill)` one
-  that `fill` writes in place. Both end the process when the characters can't be allocated, and `create_latin1_string`
-  returns the empty string for more characters than a string can hold.
-- `heap.try_create_latin1_string(characters)` returns an error in both cases, for as many characters as JavaScript cares
-  to pass. Its error isn't thrown, so a `mutates: true` method can call it.
+- `characters.substring(heap, range)` shares the characters with the string, and returns the string itself for the whole
+  range. A few characters of a long string are copied, so that they don't keep it alive.
+  `characters.substrings(heap, &ranges)` makes several with one call. `characters.detached_substring(heap, range)` copies
+  up to 4096 characters of a long string.
+- `heap.create_latin1_string(characters)` makes a new string. It ends the process when the characters can't be
+  allocated, and returns the empty string for more characters than a string can hold.
+- `heap.try_create_latin1_string(characters)`, `heap.try_create_string_from_units(units)` and
+  `heap.try_create_latin1_string_with(length, fill)` return an error in both cases, for as many characters as JavaScript
+  cares to pass. Their error isn't thrown, so a `mutates: true` method can call them. `length` is at least 2, and `fill`
+  writes all of the characters in place: anything else ends the process.
 
 `b.string.local` is also a result. `b.string.allowStringObject.local` takes a `String` object too: the `String` objects
 among the arguments are converted first, in the order of the arguments, and the types are checked after that.
 `src/runtime/node/path.rs` is written this way.
 
 `b.rest(T)` is the last argument and every one after it, as a slice of the caller's frame. `T` is
-`b.string.local` or `b.any`. An error names the one it is about: "paths[2]". `b.any.stringObjectAsString`
+`b.string.local` or `b.any`. `b.any.stringObjectAsString`
 is for a body that tells a string from anything else itself, because it does not look at every
 argument: a `String` object arrives as its string, and anything else as it is.
 

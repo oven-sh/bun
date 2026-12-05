@@ -1411,6 +1411,7 @@ dependencies = [
  "bun_highway",
  "bun_paths",
  "bun_sys",
+ "thiserror",
 ]
 
 [[package]]

@@ -695,6 +695,82 @@ describe.concurrent("fs.promises.cp recursive rejects an empty destination with 
   });
 });
 
+describe.concurrent("relative paths start at the cwd of the process", () => {
+  const eachCopy = `
+    import fs from "node:fs";
+    import path from "node:path";
+    const copies = [
+      (src, dest) => fs.cpSync(src, dest, { recursive: true }),
+      (src, dest) => fs.cpSync(src, dest, { recursive: true, filter: () => true }),
+      (src, dest) => fs.promises.cp(src, dest, { recursive: true }),
+    ];
+    async function eachCopy(src, dest) {
+      for (const [index, copy] of copies.entries()) {
+        try {
+          await copy(src, dest + index);
+          console.log("copied");
+        } catch (error) {
+          console.log(error.code);
+        }
+      }
+    }`;
+
+  test("when process.cwd is replaced", async () => {
+    using dir = tempDir("cp-replaced-cwd", { "real/src/file": "x", "other/file": "x" });
+    const script = `${eachCopy}
+      const src = path.resolve("src");
+      const other = path.resolve("..", "other");
+      process.cwd = () => other;
+      await eachCopy(src, "src/inner");
+      await eachCopy("src", path.join(src, "inner"));
+      console.log(fs.readdirSync(src).join());`;
+    expect(await bunRun(["--cwd", join(String(dir), "real"), "-e", script])).toSpawn(
+      [...Array(6).fill("ERR_FS_CP_EINVAL"), "file"].join("\n"),
+    );
+  });
+
+  test("when path.normalize is replaced", async () => {
+    using dir = tempDir("cp-replaced-normalize", { "src/inner/file": "x" });
+    const script = `${eachCopy}
+      path.normalize = () => "replaced";
+      await eachCopy("src", "dest");
+      console.log([0, 1, 2].map(index => fs.readdirSync("dest" + index + "/inner")).join());`;
+    expect(await bunRun(["--cwd", String(dir), "-e", script])).toSpawn("copied\ncopied\ncopied\nfile,file,file");
+  });
+
+  test.skipIf(isWindows)("when the cwd is removed, absolute paths do not need it", async () => {
+    using dir = tempDir("cp-removed-cwd", { "removed": {}, "kept/file": "x" });
+    const script = `${eachCopy}
+      const kept = path.join(path.dirname(fs.realpathSync(".")), "kept");
+      fs.rmdirSync("../removed");
+      await eachCopy(path.join(kept, "file"), path.join(kept, "copy"));`;
+    expect(await bunRun(["--cwd", join(String(dir), "removed"), "-e", script])).toSpawn("copied\ncopied\ncopied");
+  });
+
+  test.skipIf(!isLinux)("when the cwd is removed, `..` is still its parent", async () => {
+    using dir = tempDir("cp-removed-cwd-parent", { "removed": {}, "kept/file": "x" });
+    const script = `${eachCopy}
+      process.cwd = () => "/";
+      fs.rmdirSync("../removed");
+      await eachCopy("../kept/file", "../kept/copy");
+      await eachCopy("../kept", "../kept/a/b");`;
+    expect(await bunRun(["--cwd", join(String(dir), "removed"), "-e", script])).toSpawn(
+      [...Array(3).fill("copied"), ...Array(3).fill("ERR_FS_CP_EINVAL")].join("\n"),
+    );
+  });
+
+  // Where names are UTF-8, a lone surrogate is written as U+FFFD.
+  test.skipIf(isWindows)("a lone surrogate names the same directory as U+FFFD", async () => {
+    using dir = tempDir("cp-lone-surrogate", { "d\ufffd/file": "x" });
+    const script = `${eachCopy}
+      await eachCopy("d\\ud800", "d\\ufffd/a/b");
+      console.log(fs.readdirSync("d\\ufffd").join());`;
+    expect(await bunRun(["--cwd", String(dir), "-e", script])).toSpawn(
+      [...Array(3).fill("ERR_FS_CP_EINVAL"), "file"].join("\n"),
+    );
+  });
+});
+
 test.skipIf(!isLinux)("fs.cp and fs.copyFile create the destination with the source file's mode", async () => {
   using dir = tempDir("cp-dest-mode", {});
   const destNames = ["dest-copyFile.bin", "dest-cp.bin"];

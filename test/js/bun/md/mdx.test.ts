@@ -163,6 +163,36 @@ describe("Bun.mdx.compile", () => {
     expect(Mdx.compile(source.replaceAll("\n", "\r\n"))).toBe(Mdx.compile(source));
   });
 
+  // The rule of #47980 for `---` blocks (`bun_md::front_matter::detect` with `Rule::MARKDOWN`).
+  test.each([
+    ["a plain block", "---\ntitle: Demo\n---\n# Body"],
+    ["a byte order mark first", "\uFEFF---\ntitle: Demo\n---\n# Body"],
+    ["a `...` closing fence", "---\ntitle: Demo\n...\n# Body"],
+    ["CR line endings", "---\rtitle: Demo\r---\r# Body"],
+    ["blanks after the fences", "--- \t\ntitle: Demo\n---  \n# Body"],
+    ["a blank line after the first one", "---\ntitle: Demo\n\n---\n# Body"],
+  ])("front matter: %s", (_, source) => {
+    const output = Mdx.compile(source);
+    expect(output).toContain('export const frontmatter = {"title": "Demo"}');
+    expect(output).toContain("<_components.h1>Body</_components.h1>");
+    expect(output).not.toContain("title: Demo");
+  });
+
+  test.each([
+    ["a thematic break, a blank line and a paragraph", "---\n\nHello\n\n---\n\nWorld", "Hello"],
+    ["a blank first line", "---\n \t\ntitle: Demo\n---\n# Body", "title: Demo"],
+    ["a blank line before the fence", "\n---\ntitle: Demo\n---\n# Body", "title: Demo"],
+    ["a space before the fence", " ---\ntitle: Demo\n---\n# Body", "title: Demo"],
+    ["four dashes", "----\ntitle: Demo\n----\n# Body", "title: Demo"],
+    ["text after the fence", "--- yaml\ntitle: Demo\n---\n# Body", "title: Demo"],
+    ["no closing fence", "---\ntitle: Demo\n# Body", "title: Demo"],
+    ["a `+++` block, which is TOML", '+++\ntitle = "Demo"\n+++\n# Body', 'title = "Demo"'],
+  ])("not front matter: %s", (_, source, kept) => {
+    const output = Mdx.compile(source);
+    expect(output).not.toContain("export const frontmatter");
+    expect(output).toContain(kept);
+  });
+
   test.each(["import", "export"])("keeps %s at the start of a paragraph continuation as prose", keyword => {
     const source = `A paragraph about the\n${keyword} map and its entries.`;
     const output = Mdx.compile(source);
@@ -664,8 +694,7 @@ describe("MDX loader integration", () => {
         console.log(typeof Post);
         console.log(frontmatter.title);
       `,
-      "post.mdx": `
----
+      "post.mdx": `---
 title: Integration
 ---
 
@@ -741,8 +770,7 @@ title: Integration
         console.log(frontmatter.title);
         console.log(meta.version);
       `,
-      "page.mdx": `
----
+      "page.mdx": `---
 title: Heavy
 ---
 import { Box } from "./Box";

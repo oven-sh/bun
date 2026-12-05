@@ -76,11 +76,6 @@ impl Default for MdxOptions<'_> {
     }
 }
 
-pub struct FrontmatterResult<'a> {
-    pub yaml_content: &'a [u8],
-    pub content_start: u32,
-}
-
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum StmtKind {
     Import,
@@ -103,26 +98,57 @@ fn first_line(text: &[u8]) -> &[u8] {
     &text[..strings::index_of_char_usize(text, b'\n').unwrap_or(text.len())]
 }
 
-/// Splits a leading `---` fenced YAML block off the front of `source`.
-pub fn extract_frontmatter(source: &[u8]) -> Option<FrontmatterResult<'_>> {
-    let first_nl = strings::index_of_char_usize(source, b'\n')?;
-    if source[..first_nl].trim_ascii_end() != b"---" {
-        return None;
-    }
+/// A YAML block at the start of a document, as #47980's `bun_md::front_matter::detect` finds it with `Rule::MARKDOWN`.
+pub struct FrontMatter {
+    /// The lines between the fences, with their line breaks.
+    pub content: core::ops::Range<usize>,
+    /// Behind the closing fence's line break: where the Markdown starts.
+    pub end: usize,
+}
 
-    let body_start = first_nl + 1;
-    let mut line_start = body_start;
-    for line in source[body_start..].split_inclusive(|&c| c == b'\n') {
-        if line.trim_ascii_end() == b"---" {
-            return Some(FrontmatterResult {
-                yaml_content: &source[body_start..line_start],
-                content_start: (line_start + line.len()) as u32,
-            });
+/// The rule: a byte order mark can come first. Then a `---` line, a first line that is not blank (or is the
+/// closing fence), and a `---` or `...` line; spaces and tabs can follow a fence, and LF, CRLF and CR end lines.
+/// `+++` (TOML) blocks are not read. An unclosed block is Markdown.
+pub fn detect_front_matter(text: &[u8]) -> Option<FrontMatter> {
+    let is_line_of = |line: &[u8], three: &[u8]| {
+        line.starts_with(three) && line[3..].iter().all(|&b| b == b' ' || b == b'\t')
+    };
+    let mut start = if text.starts_with(b"\xEF\xBB\xBF") {
+        3
+    } else {
+        0
+    };
+    let mut content = None;
+    loop {
+        let rest = &text[start..];
+        let line_end = strings::index_of_any(rest, b"\r\n");
+        let line = &rest[..line_end.unwrap_or(rest.len())];
+        let mut next = start + line.len();
+        if line_end.is_some() {
+            next += if rest[line.len()..].starts_with(b"\r\n") {
+                2
+            } else {
+                1
+            };
         }
-        line_start += line.len();
+        let is_fence = is_line_of(line, b"---");
+        match content {
+            None if is_fence => content = Some(next),
+            None => return None,
+            Some(content) if is_fence || is_line_of(line, b"...") => {
+                return Some(FrontMatter {
+                    content: content..start,
+                    end: next,
+                });
+            }
+            Some(content) if start == content && line.iter().all(|&b| b == b' ' || b == b'\t') => {
+                return None;
+            }
+            Some(_) => {}
+        }
+        line_end?;
+        start = next;
     }
-
-    None
 }
 
 // ========================================
@@ -651,25 +677,18 @@ pub fn compile(src: &[u8], options: &MdxOptions<'_>) -> Result<Vec<u8>, MdxError
     if src.len() > crate::parser::MAX_INPUT_LEN {
         return Err(ParserError::InputTooLarge.into());
     }
-    let source = src.trim_ascii();
-    let frontmatter = extract_frontmatter(source);
-    let content_start = frontmatter
-        .as_ref()
-        .map_or(0usize, |f| f.content_start as usize);
+    let frontmatter = detect_front_matter(src);
+    let source = src[frontmatter.as_ref().map_or(0, |f| f.end)..].trim_ascii();
 
     let mut names = std::collections::HashSet::new();
-    let (mut stmts, remaining) = extract_top_level_statements(
-        &source[content_start..],
-        b"_MdxLayout",
-        &mut names,
-        options.md_options.tables,
-    )?;
+    let (mut stmts, remaining) =
+        extract_top_level_statements(source, b"_MdxLayout", &mut names, options.md_options.tables)?;
     let (preprocessed, slots) =
         replace_expressions(&remaining, &mut names, options.md_options.tables)?;
     let layout_name = unique_name(source, &names, b"_MdxLayout")?;
     if layout_name != b"_MdxLayout" {
         (stmts, _) = extract_top_level_statements(
-            &source[content_start..],
+            source,
             &layout_name,
             &mut names,
             options.md_options.tables,
@@ -711,7 +730,7 @@ pub fn compile(src: &[u8], options: &MdxOptions<'_>) -> Result<Vec<u8>, MdxError
 
     if let Some(f) = frontmatter.as_ref() {
         push_all(&mut out, b"export const frontmatter = ")?;
-        emit_frontmatter_as_json(&mut out, f.yaml_content)?;
+        emit_frontmatter_as_json(&mut out, &src[f.content.clone()])?;
         push_all(&mut out, b";\n")?;
     }
 

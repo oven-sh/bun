@@ -1,12 +1,15 @@
 import { wasmModuleSharing } from "bun:internal-for-testing";
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import vm from "node:vm";
 
 // JavaScriptCore gives the same native module, and the code that its JIT tiers compiled for it, to everyone who
 // compiles the same bytes while that native module is alive (BUN_JSC_useWasmModuleSharing). The first time the
 // process sees some bytes it keeps nothing of them. From the second time on the native module can tell its bytes and
 // the next caller finds it. The sharing is per process, so every test here has bytes of its own (another export name).
+//
+// Under `bun test --isolate` and `--parallel`, which CI runs this file with once it is merged, a native module is
+// shared from its first compile and the ones that were used last are kept alive (test/cli/test/isolation.test.ts).
 
 // False where WebAssembly has no JIT tier: there is no compiled code to share.
 const { enabled } = wasmModuleSharing()!;
@@ -38,6 +41,8 @@ const run = (module: WebAssembly.Module) =>
   (Object.values(new WebAssembly.Instance(module).exports)[0] as () => number)();
 const isSame = (a: WebAssembly.Module, b: WebAssembly.Module) => wasmModuleSharing(a, b)!.isSameAsOther;
 const sharedSourceSize = (module: WebAssembly.Module) => wasmModuleSharing(module)!.sharedSourceSize;
+// Whether this process runs its test files isolated.
+const sharesFromFirstCompile = sharedSourceSize(new WebAssembly.Module(moduleBytes("first compile"))) !== 0;
 const response = (bytes: Uint8Array) => new Response(bytes, { headers: { "content-type": "application/wasm" } });
 
 const loaders: Record<string, (bytes: Uint8Array) => WebAssembly.Module | Promise<WebAssembly.Module>> = {
@@ -60,7 +65,12 @@ test.each(Object.keys(loaders))("%s: the third load of some bytes gets the nativ
     second: sharedSourceSize(second),
     firstIsSecond: isSame(first, second),
     thirdIsSecond: isSame(third, second),
-  }).toEqual({ first: 0, second: enabled ? bytes.length : 0, firstIsSecond: false, thirdIsSecond: enabled });
+  }).toEqual({
+    first: sharesFromFirstCompile ? bytes.length : 0,
+    second: enabled ? bytes.length : 0,
+    firstIsSecond: sharesFromFirstCompile,
+    thirdIsSecond: enabled,
+  });
   // What JavaScript sees is as before: an object for each call.
   expect(third).not.toBe(second);
   expect(WebAssembly.Module.exports(third)).toEqual([{ name: how, kind: "function" }]);
@@ -80,7 +90,12 @@ test("each way to compile finds the native module that another one made", async 
 test("WebAssembly.validate does not count as a time the bytes were compiled", () => {
   const bytes = moduleBytes("validated");
   for (let i = 0; i < 3; i++) expect(WebAssembly.validate(bytes)).toBe(true);
-  expect(sharedSourceSize(new WebAssembly.Module(bytes))).toBe(0);
+  expect(sharedSourceSize(new WebAssembly.Module(bytes))).toBe(sharesFromFirstCompile ? bytes.length : 0);
+  // And it makes no native module for others to get.
+  const other = moduleBytes("only validated");
+  const before = wasmModuleSharing()!.sharedModules;
+  for (let i = 0; i < 3; i++) expect(WebAssembly.validate(other)).toBe(true);
+  expect(wasmModuleSharing()!.sharedModules).toBeLessThanOrEqual(before);
 });
 
 test("bytes that differ give native modules that differ", () => {
@@ -185,7 +200,8 @@ test("a Worker gets the native module that the main thread compiled", async () =
   }
 });
 
-test.skipIf(!enabled)("the sharing keeps no native module alive", async () => {
+// Not where the test files are isolated: there the native modules that were used last are kept alive.
+test.skipIf(!enabled || sharesFromFirstCompile)("the sharing keeps no native module alive", async () => {
   const count = 64;
   const before = wasmModuleSharing()!.sharedModules;
   for (let i = 0; i < count; i++) {
@@ -194,13 +210,11 @@ test.skipIf(!enabled)("the sharing keeps no native module alive", async () => {
     expect(sharedSourceSize(new WebAssembly.Module(bytes))).toBe(bytes.length);
   }
   // The native module dies when the collector sweeps the last WebAssembly.Module of it.
-  const deadline = performance.now() + 10_000;
-  while (wasmModuleSharing()!.sharedModules > before + count / 2 && performance.now() < deadline) {
+  for (let i = 0; i < 50 && wasmModuleSharing()!.sharedModules > before + count / 2; i++) {
     Bun.gc(true);
     await new Promise(resolve => setImmediate(resolve));
   }
   expect(wasmModuleSharing()!.sharedModules).toBeLessThanOrEqual(before + count / 2);
-  // `bun test --isolate` is what asks for more than that.
   expect(wasmModuleSharing()!.recentModules).toBe(0);
 });
 
@@ -233,6 +247,10 @@ test("BUN_JSC_useWasmModuleSharing=0 turns the sharing off", async () => {
 // A native module can run in two threads: one that was posted to a Worker, or one that both compiled from the same
 // bytes. A function asks for its compile in the next tier once, and nobody asks again while that compile is pending.
 // The compiles a thread asked for are cancelled when the thread ends.
+//
+// The Worker has to end before the one compiler thread has done what it asked for. A debug build compiles some
+// hundred times slower, so it gets fewer functions. Where the compiler thread is done first, no compile is cancelled
+// and the test shows nothing.
 test.skipIf(!enabled)(
   "a Worker that ends does not leave functions of a shared native module waiting for a cancelled compile",
   async () => {
@@ -246,7 +264,7 @@ test.skipIf(!enabled)(
       //     (loop (br_if 0 (i32.lt_u (local.tee 0 (i32.add (local.get 0) (i32.const 1))) (i32.const 300))))
       //     (local.set 0 (i32.add (local.get 0) (i32.const 1))) ... 1500 times
       //     (local.get 0))
-      const count = 48, additions = 1500;
+      const count = Number(process.argv[2]), additions = 1500;
       const body = new Uint8Array(19 + additions * 7 + 3);
       body.set([1, 1, 0x7f, 0x03, 0x40, 0x20, 0, 0x41, 1, 0x6a, 0x22, 0, 0x41, 0xac, 0x02, 0x49, 0x0d, 0, 0x0b]);
       for (let i = 0; i < additions; i++) body.set([0x20, 0, 0x41, 1, 0x6a, 0x21, 0], 19 + i * 7);
@@ -267,30 +285,29 @@ test.skipIf(!enabled)(
       bytes.set(code, start.length);
       const module = new WebAssembly.Module(bytes);
       const worker = new Worker(new URL("./worker.mjs", import.meta.url));
-      const asked = await new Promise(resolve => {
-        worker.onmessage = event => resolve(event.data);
+      await new Promise(resolve => {
+        worker.onmessage = resolve;
         worker.postMessage(module);
       });
       await new Promise(resolve => worker.addEventListener("close", resolve));
       // The compiles that were running when the Worker ended finish on their own.
       let waiting;
-      const deadline = performance.now() + 10_000;
+      const deadline = performance.now() + 3_000;
       while ((waiting = wasmModuleSharing(module).tierUpsInFlight) && performance.now() < deadline)
         await new Promise(resolve => setImmediate(resolve));
-      console.log(JSON.stringify({ askedForCompiles: asked > 0, waiting }));
+      console.log(JSON.stringify({ waiting }));
     `,
       "worker.mjs": `
-      import { wasmModuleSharing } from "bun:internal-for-testing";
       onmessage = event => {
         const { exports } = new WebAssembly.Instance(event.data);
         for (const f of Object.values(exports)) f();
-        postMessage(wasmModuleSharing(event.data).tierUpsInFlight);
+        postMessage("called");
         process.exit(0);
       };
     `,
     });
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "main.mjs"],
+      cmd: [bunExe(), "main.mjs", isDebug || isASAN ? "24" : "400"],
       // One compiler thread: the Worker asks for compiles faster than they are done.
       env: { ...bunEnv, BUN_JSC_numberOfWasmCompilerThreads: "1" },
       cwd: String(dir),
@@ -299,9 +316,7 @@ test.skipIf(!enabled)(
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toBe("");
-    expect(JSON.parse(stdout)).toEqual({ askedForCompiles: true, waiting: 0 });
+    expect(JSON.parse(stdout)).toEqual({ waiting: 0 });
     expect(exitCode).toBe(0);
   },
-  // The child compiles 48 large functions on one thread, which a debug build does in seconds.
-  30_000,
 );

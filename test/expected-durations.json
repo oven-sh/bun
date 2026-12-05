@@ -8185,6 +8185,10 @@
     "windows": 55700,
     "windows-aarch64": 51600
   },
+  "cli/check/circular-re-exports-another-file-adds-to.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/comparisons-in-printed-defaults.test.ts": {
     "default": 400,
     "asan": 2000

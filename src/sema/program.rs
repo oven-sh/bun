@@ -800,8 +800,8 @@ pub struct Files<'s> {
     /// non-module entity at the time (2671).
     pub augmentations_of_non_modules: ArenaVec<'s, Sym>,
     /// The aliases `resolveAlias` found to be circular (2303) while `mergeSymbol` resolved the target of a merge. Their
-    /// `aliasTarget` stays `unknownSymbol`, even if the merge breaks the cycle.
-    pub circular_at_merge: ArenaVec<'s, Sym>,
+    /// `aliasTarget` stays `unknownSymbol`, even if the merge breaks the cycle, and their `immediateTarget` stays too.
+    pub circular_at_merge: ArenaVec<'s, (Sym, Option<Sym>)>,
     /// The aliases that `mergeSymbol` resolved so that it could merge into their target, with the
     /// links they got then. `aliasTarget` has since become a part of a merged symbol
     /// (`cloneSymbol`), and `resolveAlias` doesn't call `getMergedSymbol`.
@@ -8850,8 +8850,9 @@ impl<'s> Files<'s> {
         let symbols = Bases::new_in(counts.into_iter(), &session);
         self.alias_symbol_links = ByNodeIndirect::new_in(&symbols, session);
         // Their `aliasTarget` stays `unknownSymbol`, even if the merge broke the cycle.
-        for &alias in &self.circular_at_merge {
+        for &(alias, immediate_target) in &self.circular_at_merge {
             let links = AliasSymbolLinks {
+                immediate_target,
                 is_circular: true,
                 ..AliasSymbolLinks::default()
             };
@@ -9530,10 +9531,10 @@ impl<'s> Files<'s> {
         while self.is_non_local_alias(alias) {
             let links = self.alias_links(alias);
             if links.is_circular {
-                if self.circular_at_merge.contains(&alias) {
+                if self.circular_at_merge.iter().any(|it| it.0 == alias) {
                     return;
                 }
-                self.circular_at_merge.push(alias);
+                self.circular_at_merge.push((alias, links.immediate_target));
             }
             match links.immediate_target {
                 Some(next) if links.is_circular || next != alias => alias = next,
@@ -10951,7 +10952,7 @@ impl<'s> Files<'s> {
             asleep: Guarded::new(0),
             has_published: bun_threading::Condvar::new(),
             aliases_at_merge: at_merge
-                .chain(self.circular_at_merge.iter().copied())
+                .chain(self.circular_at_merge.iter().map(|it| it.0))
                 .collect(),
             modules_at_merge: self.modules_resolved_at_merge.iter().copied().collect(),
             share_by_file,

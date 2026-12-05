@@ -2160,6 +2160,70 @@ export function left(xs: Iterable<number>): number & { r | r === 0 } { let x = 0
 `);
   });
 
+  test("destructured parameters with conditions, and branded numbers", async () => {
+    await expectMarkedLines(`
+type Size = { w: number } & { s | s.w > 0 };
+declare function takesPositive(n: number & { n | n > 0 }): void;
+declare function later(f: () => void): void;
+export function area({ w }: Size = { w: 1 }): number { return w; }
+area(); area({ w: 2 });
+area({ w: -2 }); // error
+export function width({ w }: Size): number & { r | r > 0 } { return w; }
+export function width2({ w: v }: Size): number & { r | r > 0 } { return v; }
+export function width3({ w }: Size = { w: 1 }): number & { r | r > 0 } { return w; }
+export function width4({ w }: { w: number }): number & { r | r > 0 } { return w; } // error
+export function width5({ w }: Size = { w: -1 }): number { return w; } // error
+export function drain(xs?: number[] & { a | a.length > 0 }) { if (!xs) xs = [1]; xs.pop(); later(() => xs && takesPositive(xs.length)); } // error
+type Id = number & { __brand: "Id" };
+export function abs(x: Id): number & { r | r >= 0 } { return x < 0 ? -x : x; } // error
+export function abs2(x: Id & { x | x === x }): number & { r | r >= 0 } { return x < 0 ? -x : x; }
+export function str(x: string & {}): number & { r | r >= 0 } { return x.length; }
+interface P { ok: boolean }
+export function canEdit(p: P): boolean { return p.ok; }
+export function canRead({ ok }: P): boolean refines canEdit on grant { return ok; }
+export function canRead2({ ok }: P): boolean refines canEdit on grant { return true; } // error
+export function two(a: boolean, b: P) { return a && b.ok; }
+export function twoToo(_: boolean, { ok }: P): boolean refines two on grant { return _ && ok; }
+export function twoBad(_: boolean, { ok }: P): boolean refines two on grant { return ok; } // error
+export function rest(a: boolean, ...b: boolean[]) { return a && b[0]!; }
+export function restToo(a: boolean, ...b: boolean[]): boolean refines rest on grant { return false; } // error
+export function swap({ w }: { w: number }) { w = 3; takesPositive(w); }
+export function mut({ w }: Size, o: { w: number }) { o.w = -1; takesPositive(w); }
+export function cap({ w }: Size) { later(() => takesPositive(w)); }
+export function opt({ w }: { w?: number }): number & { r | r > 0 } { return w ?? 1; } // error
+const { w }: Size = { w: -1 }; // error
+`);
+  });
+
+  test("conditions in declaration files", async () => {
+    const { errors } = await check(
+      {
+        "a.ts": `import { f } from "./t";
+f(1);
+v = 1;
+v = -1;
+`,
+        "t.d.ts": `type Nat = number & { n | n >= 0 };
+export interface P { age: Nat }
+export declare class C { m(n: Nat): number; }
+export declare function f(n: Nat): Nat;
+export declare const c: Nat;
+declare global { function g(n: Nat): Nat; var v: Nat; }
+declare module "x" { export function h(n: Nat): Nat; export const w: Nat; }
+declare namespace N { function i(n: Nat): Nat; let z: Nat; }
+`,
+      },
+      { skipLibCheck: false },
+    );
+    expect(errors).toMatchInlineSnapshot(`
+      [
+        "a.ts(4,1): error TS100812: Can't prove 'n >= 0'.",
+        "t.d.ts(2,27): error TS100817: A condition can only be on a variable, or on a parameter or the result of a function with a name.",
+        "t.d.ts(3,31): error TS100817: A condition can only be on a variable, or on a parameter or the result of a function with a name.",
+      ]
+    `);
+  });
+
   test("a condition that calls a function with conditions", async () => {
     expect(
       await errorsOf(`

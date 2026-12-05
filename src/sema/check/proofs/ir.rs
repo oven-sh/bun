@@ -217,6 +217,16 @@ pub(super) struct Variable {
     pub(super) is_owned: bool,
 }
 
+impl Variable {
+    /// What it holds unless the argument was left out.
+    pub(super) fn kind_if_given(&self) -> Kind {
+        match &self.kind {
+            Kind::Union(parts) if self.can_miss => parts[0].base(),
+            kind => kind.base(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Function {
     pub(super) name: Rc<str>,

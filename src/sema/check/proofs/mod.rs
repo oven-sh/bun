@@ -17,7 +17,7 @@ mod term;
 use super::sink::Arg;
 use super::*;
 use crate::bind::PatParent;
-use crate::hir::{ExprKind, FnBody, FnId, PatId, QualifierKind};
+use crate::hir::{ExprKind, FnBody, FnId, PatId, PatKind, QualifierKind};
 use ir::{Expr, Function, Program};
 use lower::Lowering;
 use run::Counterexample;
@@ -53,7 +53,7 @@ fn says_something(program: &Program, function: &Function) -> bool {
 impl<'p, 's> Checker<'p, 's> {
     #[optimize(size)]
     pub(super) fn check_conditions(&mut self, file: FileId) {
-        if !self.p.has_conditions || self.hir(file).kind == FileKind::Declaration {
+        if !self.p.has_conditions || self.files().module(file).is_lib {
             return;
         }
         let count = self.hir(file).fns.len();
@@ -85,6 +85,14 @@ impl<'p, 's> Checker<'p, 's> {
         for index in 0..lowering.c.hir(file).aliases.len() {
             let ty = lowering.c.hir(file).aliases[index].ty;
             lowering.conditions(file, ty, &mut Vec::new(), &mut Vec::new());
+        }
+        // Those in a namespace or `declare global` are checked where they're assigned to.
+        for index in 0..lowering.c.hir(file).var_decls.len() {
+            let hir = lowering.c.hir(file);
+            let declaration = &hir.var_decls[index];
+            if matches!(hir[declaration.pat].kind, PatKind::Ident(_)) {
+                lowering.conditions(file, declaration.ty, &mut Vec::new(), &mut Vec::new());
+            }
         }
         let top_level = lowering.top_level(file);
         lowering.program.functions.push(top_level);

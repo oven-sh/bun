@@ -172,6 +172,17 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             let parts = parts.iter().map(|&it| self.kind(it, depth - 1));
             return Kind::Union(parts.collect());
         }
+        // `number & { __brand: "Id" }`
+        if let TypeData::Intersection(parts) = self.c.data(ty) {
+            let kinds = parts.iter().map(|&it| self.kind(it, depth - 1));
+            let is_primitive = |it: &Kind| {
+                !matches!(
+                    it,
+                    Kind::Array(_) | Kind::Object(_) | Kind::Union(_) | Kind::Other
+                )
+            };
+            return kinds.into_iter().find(is_primitive).unwrap_or(Kind::Other);
+        }
         if flags & tf::OBJECT == 0 || self.c.is_tuple(ty) {
             return Kind::Other;
         }
@@ -529,14 +540,15 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
                 }
                 kind = Kind::Union([kind, undefined].into());
             }
-            let PatKind::Ident(name) = hir[pat].kind else {
-                indexes.push(scope.variable("_".into(), Kind::Other));
-                continue;
-            };
             if flags.contains(Flags::REST) {
-                indexes.push(scope.variable("_".into(), Kind::Other));
+                indexes.push(scope.variable("...".into(), Kind::Other));
                 continue;
             }
+            let PatKind::Ident(name) = hir[pat].kind else {
+                let name = format!("{UNNAMED}{}", scope.variables.len());
+                indexes.push(scope.variable(name.into(), kind));
+                continue;
+            };
             let name = self.text(name);
             let index = scope.variable(name, kind);
             let id = self.c.bound(file).pat_symbol[pat.idx()];
@@ -612,7 +624,8 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             let is_pattern = !matches!(hir[pat].kind, PatKind::Ident(_));
             if is_pattern || hir[param].flags.contains(Flags::REST) {
                 self.defaults(&mut scope, pat, &mut list);
-                self.declare_all(&mut scope, pat, &mut list);
+                let from = is_pattern.then_some(index);
+                self.declare_all(&mut scope, pat, from, &mut list);
             }
         }
         if scope.is_understood {
@@ -1317,7 +1330,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             let value = init.some().map(|it| self.expr(scope, it));
             list.extend(value.map(ir::Stmt::Expr));
             self.defaults(scope, pat, list);
-            self.declare_all(scope, pat, list);
+            self.declare_all(scope, pat, None, list);
             return;
         };
         let value = init.some().map(|it| self.expr(scope, it));
@@ -1335,14 +1348,51 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         list.push(ir::Stmt::Declare(index, value, at));
     }
 
-    /// Declares the variables of a pattern. What they hold isn't known.
+    /// Declares the variables of a pattern. Only what `{ a }` takes from the variable `from` is known.
     #[optimize(size)]
-    fn declare_all(&mut self, scope: &mut Scope, pat: PatId, list: &mut Vec<ir::Stmt>) {
+    fn declare_all(
+        &mut self,
+        scope: &mut Scope,
+        pat: PatId,
+        from: Option<usize>,
+        list: &mut Vec<ir::Stmt>,
+    ) {
+        let hir = self.c.hir(scope.file);
         let mut names = Vec::new();
         self.names(scope.file, pat, &mut names);
+        // Another default can change the object.
+        let props = match hir[pat].kind {
+            PatKind::Object(props)
+                if props.iter().all(|it| {
+                    hir[it].default.is_none() && !matches!(hir[it].key, PropKey::Computed(_))
+                }) =>
+            {
+                Some(props)
+            }
+            _ => None,
+        };
         for pat in names {
             let index = self.declare(scope, pat);
-            let value = ir::Expr::Opaque(scope.variables[index].kind.clone());
+            let kind = scope.variables[index].kind.clone();
+            let mut value = ir::Expr::Opaque(kind.clone());
+            let prop = (props.iter().flat_map(|it| it.iter()))
+                .find(|&it| hir[it].value == pat && !hir[it].is_rest);
+            if let Some(from) = from
+                && let Some(PropKey::Name(name)) = prop.map(|it| hir[it].key)
+            {
+                let name = self.text(name);
+                let object = match &scope.variables[from].kind {
+                    Kind::Union(parts) if scope.variables[from].can_miss => parts[0].clone(),
+                    kind => kind.clone(),
+                };
+                if let Kind::Object(all) = &object
+                    && all.iter().any(|it| it.0 == name)
+                {
+                    let object = ir::Expr::Narrow(object, boxed(ir::Expr::Variable(from)));
+                    let property = ir::Expr::Property(boxed(object), name);
+                    value = ir::Expr::Narrow(kind, boxed(property));
+                }
+            }
             list.push(ir::Stmt::Declare(index, Some(value), (0, 0)));
         }
     }
@@ -2347,6 +2397,9 @@ impl Scope {
     }
 }
 
+/// Starts the name of a parameter that has none. No name in a program starts with it.
+const UNNAMED: char = '\u{e000}';
+
 /// The names that a condition can use.
 struct Names<'n, 'a, 'p, 's> {
     names: Vec<(String, usize)>,
@@ -2360,6 +2413,10 @@ impl predicate::Scope for Names<'_, '_, '_, '_> {
     fn name(&mut self, name: &str) -> Option<Named> {
         if let Some(found) = self.names.iter().rev().find(|it| it.0 == name) {
             return Some(Named::Variable(found.1));
+        }
+        if name.starts_with(UNNAMED) {
+            let at = self.scope.variables.iter().position(|it| &*it.name == name);
+            return at.map(Named::Variable);
         }
         let c = &mut *self.lowering.c;
         let atom = c.files().atoms.lookup(name.as_bytes())?;

@@ -294,10 +294,10 @@ impl Prover<'_> {
         value: Term,
     ) -> Term {
         let variable = &of.variables[variable];
-        let kind = match &variable.kind {
-            Kind::Union(parts) if variable.can_miss => parts[0].base(),
-            _ => return self.holds(of, state, predicate, value),
-        };
+        if !variable.can_miss {
+            return self.holds(of, state, predicate, value);
+        }
+        let kind = variable.kind_if_given();
         let undefined = self.terms.literal(&Literal::Undefined);
         let is_missing = self.terms.same(value, undefined);
         let given = match self.terms.kind(value) == kind || kind == Kind::Other {
@@ -416,11 +416,10 @@ impl Prover<'_> {
         let value = self.unknown_of(of, variable, state);
         // What an object or an array holds can have changed since the conditions were checked.
         let is_plain = matches!(
-            self.terms.kind(value),
+            of.variables[variable].kind_if_given(),
             Kind::Number | Kind::String | Kind::Boolean
         );
         let predicates = of.variables[variable].predicates.iter();
-        let is_plain = is_plain || of.variables[variable].can_miss;
         for predicate in predicates.filter(|it| is_plain && is_about_value(it)) {
             let holds = self.meets(of, state, variable, predicate, value);
             state.facts.push(holds);

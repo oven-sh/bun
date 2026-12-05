@@ -574,7 +574,7 @@ function largest(all: number[]): number & { r | all.every(x => !(x > r)) } {
 app.ts(3,26): error TS100811: 'Number.isInteger(n) && n >= 0' is false for half(2147483648), which returns -1073741824.
 ```
 
-A condition can be on a parameter, on a result, or on a variable. A condition on a result can use the parameters. The function needs a name, because Bun checks the condition where the function is called. A type predicate such as `n is Index` has to establish the condition.
+A condition can be on a parameter, on a result, or on a variable. A condition on a result can use the parameters, but not rest parameters or destructured ones. The function needs a name, because Bun checks the condition where the function is called. A type predicate such as `n is Index` has to establish the condition.
 
 `refines` compares the result with that of another function:
 

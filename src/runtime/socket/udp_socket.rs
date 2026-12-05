@@ -508,8 +508,6 @@ impl UDPSocket {
         this.config
             .set(UDPSocketConfig::from_js(cx.global(), options, js_value)?);
 
-        let mut err: c_int = 0;
-
         let config = this.config.get();
         let hostname_z = config.hostname.to_owned_slice_z();
         if config.fd.is_none() && !bun_dns::is_valid_hostname(hostname_z.as_bytes()) {
@@ -571,49 +569,64 @@ impl UDPSocket {
                 on_close,
                 on_recv_error,
                 host_or_fd,
-                &mut err,
                 this_ptr,
             )
         };
-        drop(hostname_z);
-        let Some(socket) = created else {
-            if err == 0 && config.fd.is_some() {
-                err = libc::EINVAL;
-            }
-            if err != 0 {
-                let code: &'static str = SystemErrno::init(err as i64)
-                    .map(Into::into)
-                    .unwrap_or("UNKNOWN");
-                // Adopting a descriptor has no meaningful address: Node throws a
-                // bare `open <code>` ErrnoException there, and `bind <code> <host>`
-                // with `.address` for hostname binds.
-                let is_fd = config.fd.is_some();
-                let syscall: &'static str = if is_fd { "open" } else { "bind" };
-                let message = if is_fd {
-                    BunString::create_format(format_args!("{} {}", syscall, code))
-                } else {
-                    BunString::create_format(format_args!(
-                        "{} {} {}",
-                        syscall, code, config.hostname
-                    ))
-                };
-                let sys_err = SystemError {
-                    errno: if is_fd { -err } else { err },
-                    code: BunString::static_(code),
-                    message,
-                    syscall: BunString::static_(syscall),
-                    ..Default::default()
-                };
-                let error_value = sys_err.to_error_instance(cx.global());
-                if !is_fd {
-                    error_value.put(cx.global(), b"address", config.hostname.to_js(cx.global())?);
+        let socket = match created {
+            Ok(socket) => socket,
+            Err(failure) => {
+                if let Some(dns_error) = crate::dns_jsc::answer_jsc::getaddrinfo_error(
+                    failure.dns_error,
+                    hostname_z.as_bytes(),
+                ) {
+                    return Err(cx
+                        .global()
+                        .throw_value(dns_error.to_error_instance(cx.global())));
+                }
+                let mut err = failure.error;
+                if err == 0 && config.fd.is_some() {
+                    err = libc::EINVAL;
+                }
+                if err != 0 {
+                    let code: &'static str = SystemErrno::init(err as i64)
+                        .map(Into::into)
+                        .unwrap_or("UNKNOWN");
+                    // Adopting a descriptor has no meaningful address: Node throws a
+                    // bare `open <code>` ErrnoException there, and `bind <code> <host>`
+                    // with `.address` for hostname binds.
+                    let is_fd = config.fd.is_some();
+                    let syscall: &'static str = if is_fd { "open" } else { "bind" };
+                    let message = if is_fd {
+                        BunString::create_format(format_args!("{} {}", syscall, code))
+                    } else {
+                        BunString::create_format(format_args!(
+                            "{} {} {}",
+                            syscall, code, config.hostname
+                        ))
+                    };
+                    let sys_err = SystemError {
+                        errno: if is_fd { -err } else { err },
+                        code: BunString::static_(code),
+                        message,
+                        syscall: BunString::static_(syscall),
+                        ..Default::default()
+                    };
+                    let error_value = sys_err.to_error_instance(cx.global());
+                    if !is_fd {
+                        error_value.put(
+                            cx.global(),
+                            b"address",
+                            config.hostname.to_js(cx.global())?,
+                        );
+                    }
+
+                    return Err(cx.global().throw_value(error_value));
                 }
 
-                return Err(cx.global().throw_value(error_value));
+                return Err(cx.global().throw(format_args!("Failed to bind socket")));
             }
-
-            return Err(cx.global().throw(format_args!("Failed to bind socket")));
         };
+        drop(hostname_z);
 
         // Register this socket's live descriptor (adopted or freshly created)
         // so a later adoption of the same number fails with EEXIST; a wrap

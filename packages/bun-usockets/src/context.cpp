@@ -80,15 +80,10 @@ void us_socket_group_deinit(struct us_socket_group_t *group) {
  * closes it in finalize(), so closing+freeing it here turns that into a UAF
  * (the original LSAN was only the *accepted* sockets, not the listener). */
 void us_socket_group_close_all_ex(struct us_socket_group_t *group, int also_listeners, int thread_ends) {
-    struct us_loop_t *loop = group->loop;
-    if (!loop) {
+    if (!group->loop) {
         /* A Windows named-pipe Listener never initializes its group. */
         return;
     }
-
-    /* A close handler can tick the loop (waitForPromise). Bump tick_depth so
-     * that nested tick doesn't free the sockets closed here while this loop still reads them. */
-    loop->data.tick_depth++;
 
     if (also_listeners) {
         /* Listeners first — stops new sockets from being accepted into
@@ -164,8 +159,6 @@ void us_socket_group_close_all_ex(struct us_socket_group_t *group, int also_list
         }
         US_ASSERT(group->low_prio_count == 0);
     }
-
-    loop->data.tick_depth--;
 }
 
 void us_socket_group_close_all(struct us_socket_group_t *group) {

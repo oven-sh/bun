@@ -1,4 +1,3 @@
-import { runEventLoopUntil } from "bun:internal-for-testing";
 import { Database } from "bun:sqlite";
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir, tls as tlsCert } from "harness";
@@ -512,20 +511,14 @@ describe("WebSocket", () => {
     expect(exitCode).toBe(0);
   });
 
-  test("a message that arrives while a handler runs the event loop has a span of its own, and both end at the close", async () => {
-    const second = Promise.withResolvers<void>();
+  test("a handler that terminates its socket and stays pending ends its span, and that of the pending one before it", async () => {
     using server = Bun.serve({
       port: 0,
       fetch: (req, srv) => void srv.upgrade(req),
       websocket: {
         message(ws, m) {
-          if (m === "second") {
-            second.resolve();
-          } else {
-            client.send("second");
-            runEventLoopUntil(second.promise);
-            ws.terminate();
-          }
+          if (m === "second") ws.terminate();
+          else client.send("second");
           Bun.otel.span(`in ${m}`, () => {});
           return new Promise(() => {});
         },

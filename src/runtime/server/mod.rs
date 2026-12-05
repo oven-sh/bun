@@ -1246,20 +1246,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             return;
         }
 
+        // The task frees the server, outside the finalizer that can drop the last ref.
         let vm = server.vm;
         vm.enqueue_task(bun_event_loop::Task::new::<Self>(server));
-    }
-
-    /// `schedule_deinit`'s task: frees the server outside the finalizer that can drop the last ref.
-    pub(crate) fn run_scheduled_deinit(server: bun_ptr::AliasableBox<Self>) {
-        let vm = server.vm;
-        if vm.uws_loop().internal_loop_data.is_ticking() {
-            // A listener turned the event loop, and the app's handler that called it goes on afterwards.
-            return vm
-                .event_loop()
-                .enqueue_task_for_outermost_tick(bun_event_loop::Task::new::<Self>(server));
-        }
-        drop(server);
     }
 
     pub(crate) fn on_listen(

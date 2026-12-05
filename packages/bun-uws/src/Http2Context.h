@@ -39,7 +39,6 @@
 #include <cstring>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <ranges>
 #include <span>
 #include <string_view>
@@ -279,9 +278,6 @@ struct Http2Connection {
 
     /* Inbound: partial frame reassembly, and HEADERS+CONTINUATION block. */
     BackPressure in;
-    /* Received while a handler under onData ticks the loop (waitForPromise). It goes behind what onData still has to parse. */
-    WTF::Vector<char> inBehindHandler;
-    bool parsing = false;
     BackPressure headerBlock;
     uint32_t headerBlockStream = 0;
     uint8_t headerBlockFlags = 0;
@@ -605,11 +601,9 @@ struct Http2Context {
     BackPressure sharedOut;
     Http2Connection *sharedOutHolder = nullptr;
 
-    /* Scratch shared by every connection on this context. dispatchDepth guards
-     * the (node:http-only) case of a dispatch nesting another. */
+    /* Scratch shared by every connection on this context. */
     HpackBuffer decodeBuffer;
     HpackBuffer encodeBuffer;
-    int dispatchDepth = 0;
 
     std::vector<Http2Connection::Pin> sweepList;
 
@@ -822,9 +816,7 @@ struct Http2Context {
     /* Delete retired streams, telling each holder first. Returns false if the connection closed meanwhile. */
     static bool sweepConnection(const Http2Connection::Pin &conn) {
         if (!conn.isOutermost()) {
-            /* A frame of ours further up the stack (a nested event-loop tick
-             * got us here) may still hold one of these streams; its epilogue
-             * sweeps when it unwinds. */
+            /* The sweep list holds it too, so sweep() gets to it. */
             return !conn->closed;
         }
         while (!conn->pendingFree.isEmpty() && !conn->closed) {
@@ -1142,21 +1134,8 @@ inline bool Http2Connection::streamError(uint32_t streamId, Http2Response *strea
 }
 
 inline void Http2Connection::onData(const char *data, size_t length) {
-    if (parsing) [[unlikely]] {
-        inBehindHandler.append(std::span<const char>(data, length));
-        us_socket_pause(s);
-        return;
-    }
     Pin pin(this);
-    parsing = true;
-    bool reads = parse(data, length);
-    while (!inBehindHandler.isEmpty()) [[unlikely]] {
-        WTF::Vector<char> held = std::exchange(inBehindHandler, {});
-        us_socket_resume(s);
-        reads = reads && parse(held.span().data(), held.size());
-    }
-    parsing = false;
-    if (reads) {
+    if (parse(data, length)) {
         /* Only frames that move a stream count as activity: a peer holding
          * streams open at a zero window can't keep the connection alive on PINGs.
          * After a graceful stop, neither can a peer with no stream. */
@@ -1443,11 +1422,9 @@ inline bool Http2Connection::handleHeaderBlock(uint32_t streamId, uint8_t flags,
     uint32_t limit = maxHeaderListSize();
     size_t hardCap = std::max<size_t>((size_t) limit * http2::HEADER_BLOCK_HARD_CAP_FACTOR, http2::LOCAL_MAX_FRAME_SIZE);
     if (length > hardCap) return connectionError(http2::ERR_ENHANCE_YOUR_CALM);
-    std::optional<HpackBuffer> nestedBuffer;
-    HpackBuffer &buffer = ctx->dispatchDepth > 0 ? nestedBuffer.emplace() : ctx->decodeBuffer;
     /* Past the 431 thresholds decoding goes on only to keep HPACK state in
      * sync; a block that expands far beyond them is an attack, not a request. */
-    auto [list, status] = hpack.decode(buffer, {block, length}, {limit, http2::MAX_HEADER_FIELDS, hardCap, http2::MAX_HEADER_FIELDS * 2});
+    auto [list, status] = hpack.decode(ctx->decodeBuffer, {block, length}, {limit, http2::MAX_HEADER_FIELDS, hardCap, http2::MAX_HEADER_FIELDS * 2});
     if (status == Hpack::Status::Malformed) return connectionError(http2::ERR_COMPRESSION_ERROR);
     if (status == Hpack::Status::OverHardLimit) return connectionError(http2::ERR_ENHANCE_YOUR_CALM);
     bool tooLarge = status == Hpack::Status::OverLimit;
@@ -1524,10 +1501,8 @@ inline bool Http2Connection::handleHeaderBlock(uint32_t streamId, uint8_t flags,
     } else if (req.getExpectsContinue() && !(ctx->parentFlags && ctx->parentFlags->usingCustomExpectHandler)) {
         stream->writeContinue();
     }
-    ctx->dispatchDepth++;
     ctx->router.getUserData() = {stream, &req};
     bool routed = ctx->router.route(req.getMethod(), req.getUrl());
-    ctx->dispatchDepth--;
     if (closed) return false;
     if (!routed && !stream->dead) {
         stream->writeStatus("404 Not Found")->end();

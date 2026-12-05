@@ -391,7 +391,11 @@ fn flush_configured(when: Flush) {
         (Flush::AtEndOfTestFile, Some(state)) if !state.js_exporters.borrow().is_empty() => {
             processor::global().flush_for_owner(state.owner_key());
         }
-        (Flush::AtEndOfTestFile, _) => {}
+        (Flush::BeforeScriptStops, Some(state)) if !state.js_exporters.borrow().is_empty() => {
+            state.vm.flush_writes_at_exit();
+            state.exit();
+        }
+        (Flush::AtEndOfTestFile | Flush::BeforeScriptStops, _) => {}
         (Flush::AtExit, Some(state)) => state.exit(),
         // Only workers have traced.
         (Flush::AtExit, None) => {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir, tls } from "harness";
 import { mkfifo } from "mkfifo";
 import { open } from "node:fs/promises";
 import { basename, join } from "node:path";
@@ -1817,6 +1817,66 @@ describe.concurrent("OTLP/HTTP exporter", () => {
       { URL: c.url },
     );
     expect([exitCode, c.spans().length]).toEqual([5, 1]);
+  });
+
+  test.each([
+    ["an HTTP/3 response", "http3", ""],
+    ["a chunk of an HTTP/1.1 response", "http1.1", ""],
+    ["a chunk of an HTTP/1.1 response, next to a function exporter,", "http1.1", ", { export() {} }"],
+  ] as const)("%s that is written right before the exit does not wait for the collector", async (_, protocol, more) => {
+    const read = Promise.withResolvers<void>();
+    const exported = Promise.withResolvers<void>();
+    using collector = Bun.serve({
+      port: 0,
+      idleTimeout: 0,
+      async fetch() {
+        await read.promise;
+        exported.resolve();
+        return new Response();
+      },
+    });
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `Bun.otel.start({ exporters: [{ url: ${JSON.stringify(collector.url.href)} }${more}] });
+         Bun.otel.span("s", () => {});
+         const server = Bun.serve({
+           port: 0,
+           http3: true,
+           tls: ${JSON.stringify(tls)},
+           fetch() {
+             if (${protocol === "http3"}) {
+               const response = Bun.sleep(1).then(() => new Response("last"));
+               response.then(() => queueMicrotask(() => process.exit()));
+               return response;
+             }
+             return new Response(new ReadableStream({
+               type: "direct",
+               async pull(controller) {
+                 await Bun.sleep(1);
+                 controller.write("last");
+                 process.exit();
+               },
+             }));
+           },
+         });
+         console.log(server.port);`,
+      ],
+      env: {
+        ...bunEnv,
+        OTEL_BSP_SCHEDULE_DELAY: "600000",
+        OTEL_BSP_EXPORT_TIMEOUT: "600000",
+        OTEL_EXPORTER_OTLP_TIMEOUT: "600000",
+      },
+      stderr: "inherit",
+    });
+    const port = new TextDecoder().decode((await proc.stdout.getReader().read()).value).trim();
+    const response = await fetch(`https://127.0.0.1:${port}/`, { protocol, tls: { ca: tls.cert } });
+    expect(new TextDecoder().decode((await response.body!.getReader().read()).value)).toBe("last");
+    read.resolve();
+    await exported.promise;
+    expect(await proc.exited).toBe(0);
   });
 
   test("a request that was sent before the exit and times out gets one more try", async () => {

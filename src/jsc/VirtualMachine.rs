@@ -2041,16 +2041,9 @@ impl VirtualMachine {
 
         ExitHandler::dispatch_on_exit(self);
 
-        flush_telemetry(TelemetryFlush::AtExit);
+        flush_telemetry(TelemetryFlush::BeforeScriptStops);
 
-        // process.exit() never reaches drain_microtasks; flush AutoFlusher sinks here.
-        if !self.is_inside_deferred_task_queue.get() {
-            let _inside = self.is_inside_deferred_task_queue.raise_for_scope();
-            self.event_loop().deferred_tasks.run();
-        }
-
-        // The loop won't tick again, so flush now.
-        uws::Loop::get().flush_pending_writes();
+        self.flush_writes_at_exit();
 
         self.is_shutting_down.set(true);
 
@@ -2063,6 +2056,9 @@ impl VirtualMachine {
             uws::Loop::get().drain_quic_if_necessary();
         }
 
+        // After the last writes, whose peers should not wait for the collector.
+        flush_telemetry(TelemetryFlush::AtExit);
+
         if self.exit_tears_down_napi_envs() {
             self.run_cleanup_hooks();
         }
@@ -2074,6 +2070,17 @@ impl VirtualMachine {
             crate::node_compile_cache::persist_at_exit();
             crate::bytecode_order_recorder::write_at_exit(self, standalone_module_graph());
         }
+    }
+
+    pub fn flush_writes_at_exit(&self) {
+        // process.exit() never reaches drain_microtasks; flush AutoFlusher sinks here.
+        if !self.is_inside_deferred_task_queue.get() {
+            let _inside = self.is_inside_deferred_task_queue.raise_for_scope();
+            self.event_loop().deferred_tasks.run();
+        }
+
+        // The loop won't tick again, so flush now.
+        uws::Loop::get().flush_pending_writes();
     }
 
     /// Whether `on_exit()` runs `RareData::cleanup_hooks`, i.e. `NapiEnv::cleanup` for
@@ -2525,6 +2532,8 @@ pub struct TimersLeft {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TelemetryFlush {
+    /// [`AtExit`](Self::AtExit) follows, too late for an exporter that is a function.
+    BeforeScriptStops,
     /// The VM of this thread runs no more script.
     AtExit,
     /// The process is replaced or kills itself, from any thread. A collector that is down must not hold it up.

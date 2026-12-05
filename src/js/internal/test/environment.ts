@@ -405,12 +405,14 @@ function createHappyDOM(_: NodeJS.Require, exports: any, options: any): Environm
   return {
     ...globals,
     async close() {
-      // Since happy-dom 18, `win.close()` only closes a window that a script has opened.
-      if (!win.closed && win.happyDOM.close) {
-        await win.happyDOM.close();
-      } else if (win.close && win.happyDOM.abort) {
+      if (win.close && win.happyDOM.abort) {
+        // First, because closing empties the document before what handles an aborted task has run.
         await win.happyDOM.abort();
-        win.close();
+        // Since happy-dom 18, `win.close()` only closes a window that a script has opened.
+        if (win.closed || !win.happyDOM.close) return win.close();
+        const closing = win.happyDOM.close();
+        // Without iframes it's closed at once, and the promise only waits for a timer.
+        if (!win.closed) await closing;
       } else {
         win.happyDOM.cancelAsync();
       }
@@ -425,6 +427,14 @@ const failedToLoad = new $Map<string, unknown>();
 
 function isClosed(window: Environment["window"]) {
   return window.closed || !window.document;
+}
+
+// With --rerun-each, for a file that closed its window. Its preloads don't run again, so what they patched has to stay.
+let isOpeningAgain = false;
+
+function beforeLoadingFileAgain(environment: Environment) {
+  environment.forgetLastFile?.();
+  return (isOpeningAgain = isClosed(environment.window));
 }
 
 // jsdom parses its default style sheet with the first window that's asked for a computed style, and keeps that window.
@@ -476,9 +486,9 @@ function find(name: string, file: string, outlivesTestFiles: boolean) {
   return {
     packagePath,
     requireFromTest,
-    load() {
+    load(isForSameFile: boolean) {
       if (failedToLoad.$has(packagePath)) throw failedToLoad.$get(packagePath);
-      restoreClassesOfHappyDOM();
+      if (!isForSameFile) restoreClassesOfHappyDOM();
       const isLoaded = packagePath in requireFromTest.cache;
       let exports;
       try {
@@ -503,6 +513,8 @@ function open(
   beforeCreating: () => void,
   sharesGlobal = false,
 ) {
+  const isForSameFile = isOpeningAgain;
+  isOpeningAgain = false;
   // With --isolate every file has a new global. Loaded into that, the package would be evaluated and compiled again for each file.
   const lasting = keep || sharesGlobal ? undefined : lastingCopyOfThisModule();
   const found = (lasting ? lasting.find : find)(name, file, !keep);
@@ -523,7 +535,8 @@ function open(
   } catch (error) {
     return `its options are not JSON: ${(error as Error).message}`;
   }
-  const environment = (name === "jsdom" ? createJSDOM : createHappyDOM)(requireFromTest, found.load(), options ?? {});
+  const exports = found.load(isForSameFile);
+  const environment = (name === "jsdom" ? createJSDOM : createHappyDOM)(requireFromTest, exports, options ?? {});
   if (typeof environment === "string") return environment;
   if (keep) kept.$set(id, environment);
   if (forgetTestFile) {
@@ -532,7 +545,7 @@ function open(
       try {
         await close();
       } finally {
-        forgetTestFile();
+        if (!isOpeningAgain) forgetTestFile();
       }
     };
   }
@@ -580,10 +593,7 @@ function enter(name: string, environment: Environment, keep: boolean) {
   environment.forgetLastFile?.();
 
   function teardown(isLoadingFileAgain: boolean) {
-    if (isLoadingFileAgain) {
-      environment.forgetLastFile?.();
-      return isClosed(environment.window);
-    }
+    if (isLoadingFileAgain) return beforeLoadingFileAgain(environment);
     // What can't be put back is this file's error, not the next one's.
     if (!keep || !isExtensible(globalThis)) return leave();
     for (let i = 0; i < defined.length; i++) if (ownProperty(defined[i])?.configurable === false) return leave();
@@ -695,9 +705,7 @@ function setupSharedGlobal(
   const environment = result;
   installOnSharedGlobal(environment);
   return function teardown(isLoadingFileAgain: boolean) {
-    if (!isLoadingFileAgain) return environment.close();
-    environment.forgetLastFile?.();
-    return isClosed(environment.window);
+    return isLoadingFileAgain ? beforeLoadingFileAgain(environment) : environment.close();
   };
 }
 

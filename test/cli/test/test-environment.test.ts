@@ -1076,6 +1076,25 @@ describe.concurrent("test environment", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each(["--isolate", "--isolate=modules"])("%s: tasks are aborted before happyDOM.close()", async flag => {
+    using dir = tempDir("test-environment", {
+      ...fakePackages,
+      "node_modules/happy-dom/index.js": `${fakePackages["node_modules/happy-dom/index.js"]}
+        const { Window } = exports;
+        exports.Window = class extends Window {
+          constructor(...args) {
+            super(...args);
+            this.happyDOM.close = async () => console.log("happyDOM.close", this.environment);
+          }
+        };`,
+      "1.test.js": `// ${VITEST} happy-dom\n${logEnvironment}`,
+    });
+    const { stdout, stderr, exitCode } = await bunTest(String(dir), flag);
+    expect(stdout.slice(2)).toEqual(["abort happy-dom#1", "happyDOM.close happy-dom#1"]);
+    expect(summary(stderr)).toEqual(["1 pass", "0 fail"]);
+    expect(exitCode).toBe(0);
+  });
+
   test("--isolate: happyDOM.close() is not called again for a window that the file closed", async () => {
     using dir = tempDir("test-environment", {
       ...fakePackages,
@@ -1160,7 +1179,10 @@ describe.concurrent("test environment", () => {
         const NodeFilter = { SHOW_ALL: -1 };
         exports.Window = class Window {
           document = {};
-          happyDOM = { close: ${close}, cancelAsync: ${close} };
+          happyDOM = { async abort() {}, close: ${close} };
+          closed = false;
+          close() {}
+          closeNow = () => void (this.closed = true);
           WritableStream = require("node:stream").Writable;
           Uint8Array = Uint8Array;
           HTMLElement = HTMLElement;
@@ -1231,6 +1253,32 @@ describe.concurrent("test environment", () => {
       expect(summary(stderr)).toEqual(["4 pass", "0 fail"]);
       expect(exitCode).toBe(0);
     });
+
+    test.each(["--isolate", "--isolate=modules"])(
+      "keep what a preload patched while --rerun-each opens another window for the file: %s",
+      async flag => {
+        const closes = `
+          import { test } from "bun:test";
+          test("closes", () => {
+            console.log(HTMLElement.prototype.preloads, closed);
+            closeNow();
+          });`;
+        using dir = tempDir("test-environment", {
+          ...sharesClasses("async () => {}"),
+          "1.test.js": closes,
+          "2.test.js": closes,
+        });
+        const { stdout, stderr, exitCode } = await bunTest(
+          String(dir),
+          "--preload=./preload.js",
+          "--rerun-each=2",
+          flag,
+        );
+        expect(stdout).toEqual(["1 false", "1 false", "1 false", "1 false"]);
+        expect(summary(stderr)).toEqual(["4 pass", "0 fail"]);
+        expect(exitCode).toBe(0);
+      },
+    );
 
     test.each(["--isolate", "--isolate=modules"])("keep a method that cannot be put back: %s", async flag => {
       using dir = tempDir("test-environment", {

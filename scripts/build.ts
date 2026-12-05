@@ -23,7 +23,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { availableParallelism, constants } from "node:os";
 import { join, relative } from "node:path";
 import { validateBunConfig } from "./build/bun.ts";
@@ -44,12 +44,14 @@ import {
   configure,
   configureCodegen,
   modeOf,
+  optionsOf,
   type ConfigureInput,
 } from "./build/configure.ts";
 import { BuildError } from "./build/error.ts";
 import { build } from "./build/execute.ts";
+import { writeIfChanged } from "./build/fs.ts";
 import type { Graph } from "./build/graph.ts";
-import { inspect } from "./build/inspect.ts";
+import { inspector } from "./build/inspect.ts";
 import { lockBuildDir } from "./build/lock.ts";
 import { Progress } from "./build/progress.ts";
 import { chartHtml, formatReport, loadBuild } from "./build/timings.ts";
@@ -87,7 +89,8 @@ async function main(): Promise<void> {
     process.exit(result.status ?? 1);
   }
 
-  const configureOnly = args.configureOnly || args.tool !== undefined;
+  const inspect = args.tool === undefined ? undefined : inspector(args.tool);
+  const configureOnly = args.configureOnly || inspect !== undefined;
   // Only the build's commands use the network, and behind a silent-drop
   // firewall the probe takes its whole 2s.
   if (!configureOnly) {
@@ -95,7 +98,21 @@ async function main(): Promise<void> {
   }
 
   const input: ConfigureInput = { profile: args.profile, overrides: args.overrides };
-  const lock = (cfg: { buildDir: string }) => lockBuildDir(cfg.buildDir, status);
+  const lock = async ({ buildDir }: { buildDir: string }) => {
+    const file = join(buildDir, ".options");
+    const options = optionsOf(input);
+    // With the same options configure writes what is there, unless sources changed: a question need not wait.
+    if (inspect !== undefined && existsSync(file)) {
+      const last = readFileSync(file, "utf8");
+      if (last === options) return () => {};
+      throw new BuildError(`${buildDir} was configured with other options: ${last}`, {
+        hint: "Give the same ones, in front of -t, or configure it with these: --configure-only",
+      });
+    }
+    const unlock = await lockBuildDir(buildDir, status);
+    writeIfChanged(file, options);
+    return unlock;
+  };
 
   // Quiet mode: suppress build output unless the build fails. Enabled by
   // --quiet or automatically when positionals are present (you want to see
@@ -113,7 +130,7 @@ async function main(): Promise<void> {
       write: text => {
         if (!terminal) output += text;
         // In quiet mode stdout is the built binary's.
-        (quiet ? process.stderr : process.stdout).write(text);
+        write(quiet ? process.stderr : process.stdout, text);
       },
       terminal: terminal ? { columns: () => process.stdout.columns || 80 } : undefined,
       color: useColor && (terminal || quiet),
@@ -126,7 +143,7 @@ async function main(): Promise<void> {
       return { exitCode, output, graph };
     } catch (error) {
       if (!(error instanceof BuildError)) throw error;
-      process.stderr.write(error.format());
+      write(process.stderr, error.format());
       return { exitCode: 1, output: output + error.format(), graph };
     }
   };
@@ -140,7 +157,10 @@ async function main(): Promise<void> {
     const cfg = codegenConfigOf(input);
     const unlock = await lock(cfg);
     const graph = configureCodegen(cfg);
-    if (args.tool !== undefined) return void process.stdout.write(inspect(graph, args.tool));
+    if (inspect !== undefined) {
+      unlock();
+      return void process.stdout.write(inspect(graph));
+    }
     if (!args.quiet) {
       process.stderr.write(`codegen only → ${cfg.codegenDir} (configured in ${Math.round(performance.now())}ms)\n`);
     }
@@ -158,9 +178,10 @@ async function main(): Promise<void> {
     return { ...result, cfg, unlock, env: commandEnv(result.env, cfg.windows && cfg.host.os !== "windows") };
   };
 
-  if (args.tool !== undefined) {
-    process.stdout.write(inspect((await lockAndConfigure()).graph, args.tool));
-    return;
+  if (inspect !== undefined) {
+    const { graph, unlock } = await lockAndConfigure();
+    unlock();
+    return void process.stdout.write(inspect(graph));
   }
 
   if (isCI) {
@@ -232,6 +253,7 @@ async function main(): Promise<void> {
     }
 
     if (configureOnly) {
+      result.unlock();
       // The report describes the build directory, so it needs no build: this is how to ask for it without one.
       if (args.timings) reportTimings(result.cfg, result.graph, t => process.stderr.write(t));
       return;
@@ -240,8 +262,8 @@ async function main(): Promise<void> {
     const built = await run(result.graph, result.again, result.env, quiet);
     if (built.exitCode !== 0) return leave(built.exitCode, result.unlock);
 
-    if (args.timings) reportTimings(result.cfg, built.graph, t => process.stderr.write(t));
     result.unlock();
+    if (args.timings) reportTimings(result.cfg, built.graph, t => write(process.stderr, t));
 
     if (args.execArgs.length === 0) {
       // Targets named when explicit so it's clear what was actually built.
@@ -254,6 +276,7 @@ async function main(): Promise<void> {
     // binary — bun-debug for debug, bun-profile for release. That's the one
     // you want for dev iteration (has symbols + assertions in debug).
     const exe = result.output.exe;
+    await written();
     const child = spawnSync(exe, args.execArgs, { stdio: "inherit" });
     if (child.error) {
       throw new BuildError(`Failed to exec ${exe}`, { cause: child.error });
@@ -268,11 +291,20 @@ async function main(): Promise<void> {
   }
 }
 
+/** What is written to a pipe is queued, and goes with the process: wait for `written()` before ending it. */
+const lastWrites = new Map<NodeJS.WriteStream, Promise<unknown>>();
+function write(stream: NodeJS.WriteStream, text: string): void {
+  lastWrites.set(stream, new Promise(done => stream.write(text, done)));
+}
+const written = () => Promise.all(lastWrites.values());
+
 /** A shell goes on with its loop or script after ^C, unless what it was waiting for died of the signal. */
-function leave(exitCode: number, unlock: () => void): void {
+async function leave(exitCode: number, unlock: () => void): Promise<void> {
   process.exitCode = exitCode;
-  if (exitCode !== 128 + constants.signals.SIGINT || process.platform === "win32") return;
+  // A pager can take its time over the output.
   unlock();
+  if (exitCode !== 128 + constants.signals.SIGINT || process.platform === "win32") return;
+  await written();
   process.kill(process.pid, "SIGINT");
 }
 
@@ -471,7 +503,7 @@ const configFlags: { [K in keyof Required<PartialConfig>]: ConfigFlagKind<NonNul
 
 /**
  * Parse argv. Format:
- *   --profile=<name>          Profile (required, no default here — caller picks)
+ *   --profile=<name>          Profile (default: debug)
  *   --<field>=<value>         Override any PartialConfig field (configFlags)
  *   --target=<name>           Build a specific target (repeatable)
  *   --configure-only          Make the graph, don't run it
@@ -521,16 +553,12 @@ function parseArgs(argv: string[]): CliArgs {
       i++;
       continue;
     }
-    if (arg === "-n") {
-      dryRun = true;
-      continue;
-    }
-    if (arg === "-v") {
-      verbose = true;
-      continue;
-    }
-    if (/^-[jk]/.test(arg)) {
-      limits[arg[1] as keyof typeof limits] = parseInteger(arg.slice(0, 2), arg.slice(2)) || Infinity;
+    // Alone or together: -n, -nv, -vj8.
+    const [, switches, limit, count] = /^-(?=.)([nv]*)(?:([jk])(.*))?$/.exec(arg) ?? [];
+    if (switches !== undefined) {
+      dryRun ||= switches.includes("n");
+      verbose ||= switches.includes("v");
+      if (limit !== undefined) limits[limit as keyof typeof limits] = parseInteger(`-${limit}`, count!) || Infinity;
       continue;
     }
 
@@ -671,6 +699,7 @@ Options:
                                   winsysroot (Windows cross-compile SDK root)
   --target=<name>         Build a specific target (repeatable)
   --configure-only        Make the graph, don't run it
+  --quiet                 Print nothing unless a command fails
   --timings               After the build (or, with --configure-only, without
                           one), report where the time went: totals per rule,
                           the slowest edges, the critical path, and how
@@ -686,7 +715,9 @@ Options:
   -n                      Print what would run, and run nothing
   -d explain              Print why each command runs
   -t <tool> [args...]     Instead of building: targets [all], query <path>,
-                          deps <target>, commands [target]
+                          deps <target>, commands [target]. Paths are from
+                          the build directory. Other options go in front,
+                          and are the ones it was last configured with.
   --help                  Show this help
 
 Any bare positional and everything after is passed to the built binary:
@@ -709,7 +740,8 @@ try {
   await main();
 } catch (err) {
   if (err instanceof BuildError) {
-    process.stderr.write(err.format());
+    write(process.stderr, err.format());
+    await written();
     process.exit(1);
   }
   throw err;

@@ -28,6 +28,7 @@ import { spawnSync } from "node:child_process";
 import { closeSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { type BinaryExpectations, symbolList, versionScriptGlobals } from "./binary-expectations.ts";
 import { BuildError, assert } from "./error.ts";
+import { unquote } from "./shell.ts";
 
 export interface VerifySpec {
   /** Display name (`bun-profile`). */
@@ -851,7 +852,7 @@ function verifyDuplicates(
   // no object format nm reads; everything else on the line must scan.
   const inputs = readFileSync(rspfile, "utf8")
     .split("\n")
-    .map(l => l.trim())
+    .map(l => unquote(l.trim()))
     .filter(l => l.length > 0 && !l.endsWith(".res"));
   assert(inputs.length > 0, `duplicates: ${rspfile} lists no inputs`);
   const defs: Definition[] = [];

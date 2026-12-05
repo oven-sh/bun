@@ -10,6 +10,7 @@ import { basename, join, relative, resolve } from "node:path";
 
 import { cxx } from "../../scripts/build/compile.ts";
 import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../scripts/build/config.ts";
+import { lsqpack } from "../../scripts/build/deps/lsqpack.ts";
 import {
   jscPrograms,
   prebuiltHasProgramObjects,
@@ -792,6 +793,15 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
 });
 
 describe("DirectBuild groups and steps", () => {
+  test.each([false, true])("what uses a dep without sources waits for its fetch, archiveDeps: %p", archiveDeps => {
+    using dir = tempDir("build-direct-headers", {});
+    const cfg = { ...linux({ buildDir: join(String(dir), "build"), archiveDeps }), vendorDir: String(dir) };
+    const n = new Graph({ buildDir: cfg.buildDir });
+    registerAllRules(n, cfg);
+    const { outputs } = resolveDep(n, cfg, lsqpack, new Map<DepName, ResolvedDep>())!;
+    expect(outputs).toContain(join(String(dir), "lsqpack", ".ref"));
+  });
+
   // The graph spells paths with the host's separator; the expectations are written with `/`.
   test.skipIf(isWindows)("become compile, generator and link edges ordered by the files they name", () => {
     using dir = tempDir("build-direct-groups", {

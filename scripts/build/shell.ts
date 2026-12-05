@@ -46,7 +46,7 @@
  * Quote a single argument for a shell command.
  *
  * @param windows If true, use cmd.exe quoting (`""`). If false, posix (`'`).
- *   Pass `cfg.windows` from the build config.
+ *   It is the host that decides: `cfg.host.os === "windows"`.
  */
 export function quote(arg: string, windows: boolean): string {
   // Fast path: safe characters only, no quoting needed. Keeps
@@ -60,6 +60,13 @@ export function quote(arg: string, windows: boolean): string {
     return `"${arg.replace(/"/g, '""')}"`;
   }
   return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+/** The inverse of quote(). */
+export function unquote(arg: string): string {
+  if (arg.startsWith('"')) return arg.slice(1, -1).replaceAll('""', '"');
+  if (arg.startsWith("'")) return arg.slice(1, -1).replaceAll(`'\\''`, "'");
+  return arg;
 }
 
 /**

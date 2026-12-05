@@ -30,6 +30,12 @@ import { globAllSources } from "../../../scripts/glob-sources.ts";
 // `runtime/generated_host_exports.rs` and `jsc/cpp.rs`) are intentionally not counted.
 const ESCAPE = /#\[\s*(?:cfg_attr\([^\]]+?,\s*)?allow\([^)]*\bdead_code\b[^)]*\)[^\]]*\]/g;
 
+// A unit const whose name starts with `_` is an escape too: the underscore keeps `dead_code` quiet, and
+// rustc evaluates an associated const only where code names it. So `const _FITS: () = assert!(..);` in an
+// `impl` never runs. The spellings that run are `const _: () = assert!(..);` at module level and
+// `const { assert!(..) }` in a function. A name without the underscore is one that `dead_code` checks.
+const UNDERSCORE_UNIT_CONST = /\bconst\s+_[A-Za-z0-9]\w*\s*:\s*\(\s*\)\s*=(?!>)/g;
+
 const root = path.resolve(import.meta.dir, "..", "..", "..");
 const rustSources = globAllSources().rust.filter(p => p.endsWith(".rs"));
 
@@ -48,6 +54,7 @@ const tracked: Set<string> | null = (() => {
 })();
 
 const counts: Record<string, number> = {};
+const underscoreUnitConsts: string[] = [];
 for (const abs of rustSources) {
   const source = path.relative(root, abs).replaceAll(path.sep, "/");
   // `src/cli` is a symlink into `src/runtime/cli`; count each file once
@@ -60,8 +67,15 @@ for (const abs of rustSources) {
   const stripped = content.replace(/^\s*\/\/.*$/gm, "");
   const n = [...stripped.matchAll(ESCAPE)].length;
   if (n > 0) counts[source] = n;
+  for (const [found] of stripped.matchAll(UNDERSCORE_UNIT_CONST)) {
+    underscoreUnitConsts.push(`${source}: ${found.replace(/\s+/g, " ")}`);
+  }
 }
 
 test("no #[allow(dead_code)] escapes", () => {
   expect(counts).toEqual({});
+});
+
+test("no unit const named with a leading underscore", () => {
+  expect(underscoreUnitConsts).toEqual([]);
 });

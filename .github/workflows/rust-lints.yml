@@ -155,6 +155,7 @@ jobs:
           bun-version: ${{ env.BUN_VERSION }}
           llvm-version: ${{ env.LLVM_VERSION_MAJOR }}
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          webkit-generators-only: "1"
 
       - name: Write package.bin again, and compare
         if: steps.changes.outputs.found || github.event_name == 'workflow_dispatch'

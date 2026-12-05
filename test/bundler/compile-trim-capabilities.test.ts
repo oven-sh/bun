@@ -14,7 +14,12 @@ import {
   trimFeatureNamed,
   withoutFeatures,
 } from "./compile-trim-features";
-import { addressesOf, placesThatCall, placesThatMakeSystemCalls } from "./what-an-executable-can-call";
+import {
+  addressesOf,
+  placesThatCall,
+  placesThatMakeSystemCalls,
+  withAddressTaken,
+} from "./what-an-executable-can-call";
 
 const featuresOf = (...names: string[]) => names.flatMap(name => trimFeatureNamed(name).features);
 
@@ -134,7 +139,7 @@ if (isASAN)
       async () => {
         const { file } = await build([]);
         const free = (file.indexOf(Buffer.alloc(24), 1 << 20) + 15) & ~7;
-        const newPlaces = (name: string) => {
+        const newPlaces = (file: Uint8Array, name: string) => {
           const before = placesThatCall(file, [name]).length;
           return addressesOf(file, name).map(address => {
             const changed = Buffer.from(file);
@@ -142,9 +147,9 @@ if (isASAN)
             return placesThatCall(changed, [name]).length - before;
           });
         };
-        // Bun takes the address of dlopen. It only calls execve.
-        expect(newPlaces("dlopen")).toEqual([1, 1]);
-        expect(newPlaces("execve")).toEqual([0, 0]);
+        // Bun only calls execve.
+        expect(newPlaces(withAddressTaken(file, "execve"), "execve")).toEqual([1, 1]);
+        expect(newPlaces(file, "execve")).toEqual([0, 0]);
       },
     );
 

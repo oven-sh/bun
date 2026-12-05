@@ -22,7 +22,6 @@ import { computeDepFlags, computeTargetLinkFlags } from "./flags.ts";
 import { writeIfChanged } from "./fs.ts";
 import type { Graph } from "./graph.ts";
 import { quote, quoteArgs } from "./shell.ts";
-import { toolIdentityFile } from "./tools.ts";
 
 /**
  * Remove the identity stamp when it is not the one this configuration asks
@@ -264,14 +263,6 @@ export interface DirectBuild {
    * instead of probing.
    */
   headers?: Record<string, string>;
-  /**
-   * Build-time host tool that generates headers the library sources
-   * include. Compiled WITHOUT sanitizers — it runs once on the build
-   * machine and gets discarded, so sanitizer coverage is useless and
-   * risks compiler-rt/OS incompatibility (macOS 26.4 ASAN deadlock,
-   * Linux ASLR/shadow-map collision).
-   */
-  codegen?: DirectCodegen;
   /** Further source groups beside the top-level one (which may then be empty). */
   groups?: SourceGroup[];
   /** Generators and executables, in any order; they are ordered by their inputs/outputs. */
@@ -312,20 +303,6 @@ export const LIBC_ALLOCATION_SYMBOLS: readonly string[] = [
   "wcsdup",
   "_wcsdup",
 ];
-
-export interface DirectCodegen {
-  /** Tool source relative to srcDir. Compiled+linked to a host executable. */
-  tool: string;
-  /** Defines for the tool only. Same typing rules as DirectBuild.defines. */
-  toolDefines?: Record<string, string | number | true>;
-  /**
-   * Argv for the tool. "$out" is replaced with the output path; everything
-   * else is resolved relative to srcDir. Tool runs with srcDir as cwd.
-   */
-  args: string[];
-  /** Generated output relative to buildDir/deps/<name>/. */
-  output: string;
-}
 
 /**
  * What a dependency provides to bun's build: libraries to link, headers to
@@ -373,8 +350,7 @@ export type DepName =
   | "mimalloc"
   | "nodejs"
   | "rust-argon2"
-  | "sqlite"
-  | "tinycc";
+  | "sqlite";
 
 /**
  * A vendored dependency definition. Lives in scripts/build/deps/<name>.ts.
@@ -409,7 +385,7 @@ export interface Dependency {
 
   /**
    * Whether this dep participates in the build at all. Defaults to always-on.
-   * E.g. tinycc is disabled on Android/FreeBSD.
+   * E.g. sqlite is disabled where the system's is used.
    */
   enabled?: (cfg: Config) => boolean;
 
@@ -504,26 +480,6 @@ export function registerDepRules(n: Graph, cfg: Config): void {
     description: "fetch $name (prebuilt)",
     stream,
     pool: "dep",
-  });
-
-  // DirectBuild host tool: compile+link in one clang invocation with NO
-  // cfg target/arch flags — the tool runs on the build host. cc()/link()
-  // would add --target which breaks cross-compiles. cfg.hostCc (not cfg.cc):
-  // when cross-compiling for windows, cc is clang-cl and defaults to a
-  // *-windows-msvc triple — host tools must stay plain clang.
-  n.rule("dep_host_cc", {
-    command: `${q(cfg.hostCc)} $flags -o $out $in`,
-    description: "host-cc $out",
-  });
-
-  // DirectBuild codegen: runs a host tool built by this graph to produce a
-  // header. cwd is the dep source dir so the tool sees its inputs; output
-  // path is absolute.
-  n.rule("dep_codegen", {
-    command: "$tool $args",
-    description: "codegen $name",
-    cwd: "$cwd",
-    stream,
   });
 
   // DirectBuild `gen` steps.
@@ -647,8 +603,6 @@ export function resolveDep(
 
   // DirectBuild sources are compiled in our graph, so they are declared
   // as implicit outputs of fetch: the graph then knows where they come from.
-  // Include the codegen tool source and its input — both read at build time
-  // from the fetched tree.
   const directSources: string[] = [];
   if (buildSpec.kind === "direct") {
     assert(
@@ -657,12 +611,6 @@ export function resolveDep(
     );
     for (const s of buildSpec.sources) {
       directSources.push(resolve(srcDir, typeof s === "string" ? s : s.path));
-    }
-    if (buildSpec.codegen !== undefined) {
-      directSources.push(resolve(srcDir, buildSpec.codegen.tool));
-      for (const a of buildSpec.codegen.args) {
-        if (a !== "$out") directSources.push(resolve(srcDir, a));
-      }
     }
   }
 
@@ -935,11 +883,6 @@ export function groupCompileFlags(
  * (via objectPath) and go onto bun's link line. `groups` are further flag
  * sets; `steps` add generators and target executables, and everything is
  * ordered by the paths the steps and groups name.
- *
- * If spec.codegen is set, first compile+link the tool WITHOUT sanitizers,
- * run it to produce the header, and make all library objects depend on it.
- * The no-sanitize policy is the point of DirectBuild existing: host tools
- * are disposable and inherit compiler-rt/OS incompatibilities for no gain.
  */
 function emitDirect(
   n: Graph,
@@ -973,7 +916,6 @@ function emitDirect(
   // Written at configure time via writeIfChanged (mtime only moves when
   // contents change).
   const headers = Object.entries(spec.headers ?? {});
-  const needsBuildDirInc = headers.length > 0 || spec.codegen !== undefined;
   if (headers.length > 0) {
     mkdirSync(buildDir, { recursive: true });
     for (const [h, body] of headers) {
@@ -981,58 +923,8 @@ function emitDirect(
     }
   }
 
-  // ─── Codegen (optional) ───
-  let generatedHeader: string | undefined;
-  if (spec.codegen !== undefined) {
-    const cg = spec.codegen;
-    const toolSrc = resolve(srcDir, cg.tool);
-    // Host exe suffix: clang on Windows auto-appends .exe to `-o foo`, so
-    // the output name must match or the edge is permanently dirty.
-    const toolOut = resolve(buildDir, `codegen-tool${cfg.host.exeSuffix}`);
-
-    // Host tool: runs at build time to generate headers, so it must target
-    // the BUILD host, not the bun target. cc()/link() add cfg's target/arch
-    // flags which break cross-compiles (musl CI: "file format not
-    // recognized"). Emit a bare clang invocation instead — no opt, no
-    // target triple, just the tool defines and -w. Compile+link in one go
-    // so host-arch objects never land in obj/ (which would dirty ccache
-    // for the target build).
-    const toolDefs = Object.entries(cg.toolDefines ?? {}).map(([k, v]) => defineFlag(k, v));
-    n.build({
-      outputs: [toolOut],
-      rule: "dep_host_cc",
-      inputs: [toolSrc],
-      implicitInputs: [toolIdentityFile(cfg, "hostCc")],
-      orderOnlyInputs: orderOnly,
-      vars: { flags: ["-w", ...toolDefs].join(" ") },
-    });
-    const toolExe = toolOut;
-
-    // Run tool. "$out" in args expands to the generated header's absolute
-    // path; other args resolve against srcDir. Tool runs with srcDir as
-    // cwd so relative input paths it opens internally Just Work.
-    generatedHeader = resolve(buildDir, cg.output);
-    const argv = cg.args.map(a => (a === "$out" ? generatedHeader! : resolve(srcDir, a)));
-
-    n.build({
-      outputs: [generatedHeader],
-      rule: "dep_codegen",
-      inputs: [toolExe],
-      vars: {
-        name,
-        cwd: srcDir,
-        tool: q(toolExe),
-        args: quoteArgs(argv, hostWin),
-      },
-    });
-  }
-
   // ─── Compile + archive ───
-  // The codegen header is an implicit input to every .o — library sources
-  // include it. buildDir goes on -I so #include "foo.h" finds literal and
-  // codegen headers alike.
-  const implicit = generatedHeader === undefined ? [] : [generatedHeader];
-  const genInc = needsBuildDirInc ? [`-I${q(buildDir)}`] : [];
+  const genInc = headers.length > 0 ? [`-I${q(buildDir)}`] : [];
 
   const objects = spec.sources.map(s => {
     const path = typeof s === "string" ? s : s.path;
@@ -1050,7 +942,6 @@ function emitDirect(
     const opts = {
       flags: [...(isC && isCxx ? ["-x", "c++"] : []), ...libFlags, ...genInc, ...extra],
       orderOnlyInputs: orderOnly,
-      implicitInputs: implicit,
     };
     return isC || isAsm ? cc(n, cfg, abs, opts) : cxx(n, cfg, abs, opts);
   });
@@ -1169,12 +1060,11 @@ function emitDirect(
   }
   n.phony(name, [...objects, ...checks]);
   // headerOutputs: what downstream needs to wait on for HEADERS to be
-  // ready. For no-archive direct deps that's the codegen header
-  // plus the fetch stamp — not the .o files.
+  // ready. For no-archive direct deps that's the fetch stamp — not the .o files.
   return {
     libs: spec.libs ?? [],
     objects,
-    headerOutputs: sourceStamp === undefined ? implicit : [...implicit, sourceStamp],
+    headerOutputs: sourceStamp === undefined ? [] : [sourceStamp],
     checks,
   };
 }

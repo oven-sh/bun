@@ -1801,6 +1801,10 @@ impl CodeHost for LoadHost<'_> {
             if !is_refused_under_type && (!is_named_as_code || parsed.failure.is_none()) {
                 said_of_text.hand_on_to(self.input.messages);
             }
+            let (kind, loader_of_tree) = match parsed.hir.has_module_syntax {
+                true => (SourceKind::Data, loader),
+                false => (SourceKind::Program, Loader::Js),
+            };
             ParsedCode {
                 hir: parsed.hir,
                 host_values: parsed.host_values,
@@ -1808,12 +1812,13 @@ impl CodeHost for LoadHost<'_> {
                     plugin_module,
                     file_with_query: self.file_with_query(path),
                     web_assembly: parsed.web_assembly,
+                    is_c_that_may_reach_engine: parsed.is_c_that_may_reach_engine,
                     said_where_type_is_written: (is_refused_under_type && !is_named_as_code)
                         .then_some(said_of_text),
                     parse_failure: parsed.failure,
                     refused_at: parsed.failed_at.map(|place| (loader, place)),
                     byte_count: text.len(),
-                    ..ParsedSource::new(SourceKind::Data, loader)
+                    ..ParsedSource::new(kind, loader_of_tree)
                 })),
             }
         };

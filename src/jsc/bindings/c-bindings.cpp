@@ -865,6 +865,21 @@ static NEVER_INLINE void openDevNullIfStdioIsClosed(int fd)
 }
 #endif
 
+#if !OS(WINDOWS)
+// Undoes what bun_initialize_process has done to them, for a program in C that has the process to itself.
+extern "C" void bun_give_back_file_descriptors()
+{
+    for (int fd = 0; fd < 3; fd++) {
+        if (bun_is_stdio_null[fd])
+            close(fd);
+    }
+#if OS(LINUX)
+    for (int fd : inheritedFileDescriptors())
+        unset_cloexec(fd);
+#endif
+}
+#endif
+
 extern "C" void bun_initialize_process()
 {
 #if OS(DARWIN)
@@ -999,126 +1014,6 @@ extern "C" [[ZIG_EXPORT(nothrow)]] size_t Bun__ramSize()
 {
     // This value is cached internally.
     return WTF::ramSize();
-}
-
-extern "C" int ffi_vprintf(const char* fmt, va_list ap)
-{
-    int ret = vfprintf(stderr, fmt, ap);
-    fflush(stderr);
-    return ret;
-}
-
-extern "C" int ffi_vfprintf(FILE* stream, const char* fmt, va_list ap)
-{
-    int ret = vfprintf(stream, fmt, ap);
-    fflush(stream);
-    return ret;
-}
-
-extern "C" int ffi_printf(const char* __restrict fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    int r = vprintf(fmt, ap);
-    va_end(ap);
-    fflush(stdout);
-    return r;
-}
-
-extern "C" int ffi_fprintf(FILE* stream, const char* fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    int r = vfprintf(stream, fmt, ap);
-    va_end(ap);
-    fflush(stream);
-    return r;
-}
-
-extern "C" int ffi_scanf(const char* fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    int r = vscanf(fmt, ap);
-    va_end(ap);
-    return r;
-}
-
-extern "C" int ffi_fscanf(FILE* stream, const char* fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    int r = vfscanf(stream, fmt, ap);
-    va_end(ap);
-    return r;
-}
-
-extern "C" int ffi_vsscanf(const char* str, const char* fmt, va_list ap)
-{
-    va_list ap_copy;
-    va_copy(ap_copy, ap);
-    int result = vsscanf(str, fmt, ap_copy);
-    va_end(ap_copy);
-    return result;
-}
-
-extern "C" int ffi_sscanf(const char* str, const char* fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    int r = vsscanf(str, fmt, ap);
-    va_end(ap);
-    return r;
-}
-
-extern "C" FILE* ffi_fopen(const char* path, const char* mode)
-{
-    return fopen(path, mode);
-}
-
-extern "C" int ffi_fclose(FILE* file)
-{
-    return fclose(file);
-}
-
-extern "C" int ffi_fgetc(FILE* file)
-{
-    return fgetc(file);
-}
-
-extern "C" int ffi_fputc(int c, FILE* file)
-{
-    return fputc(c, file);
-}
-
-extern "C" int ffi_ungetc(int c, FILE* file)
-{
-    return ungetc(c, file);
-}
-
-extern "C" int ffi_feof(FILE* file)
-{
-    return feof(file);
-}
-
-extern "C" int ffi_fseek(FILE* file, long offset, int whence)
-{
-    return fseek(file, offset, whence);
-}
-
-extern "C" long ffi_ftell(FILE* file)
-{
-    return ftell(file);
-}
-
-extern "C" int ffi_fflush(FILE* file)
-{
-    return fflush(file);
-}
-
-extern "C" int ffi_fileno(FILE* file)
-{
-    return fileno(file);
 }
 
 // Handle signals in bun.spawnSync.

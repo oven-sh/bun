@@ -843,7 +843,6 @@ it("process.versions", async () => {
   const deps = {
     boringssl: "boringssl",
     mimalloc: "mimalloc",
-    tinycc: "tinycc",
     lolhtml: "lolhtml",
   };
 

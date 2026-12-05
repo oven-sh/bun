@@ -7046,6 +7046,7 @@ declare module "bun" {
     | "xml"
     | "file"
     | "napi"
+    | "c"
     | "wasm"
     | "text"
     | "md"

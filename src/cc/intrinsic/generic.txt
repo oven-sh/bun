@@ -1,0 +1,295 @@
+Builtin functions for arguments of any type, in the format of x64.txt. src/cc/intrinsic/generic.rs says what the letters mean.
+
+v. a
+ annotation arithmetic_fence assoc_barrier launder preserve_access_index speculation_safe_value
+v (long)a
+ unpredictable
+u (void)0
+ assume
+u (T){0}
+ nondeterministic_value
+t sizeof(T)/sizeof((T){0}[0])
+ vectorelements
+. __builtin_trap()
+ verbose_trap
+. ({__asm__ volatile("@");})
+ debugtrap:int3 Adebugtrap:brk`#0xf000
+. ({void*r;__asm__ volatile("@":"=r"(r));r;})
+ stack_address:mov`%%rsp,%0 Astack_address:mov`%0,sp thread_pointer:mov`%%fs:0,%0 Athread_pointer:mrs`%0,tpidr_el0
+. __builtin_ia32_rdtsc()
+ readcyclecounter readsteadycounter
+. ({unsigned long long r;__asm__ volatile("mrs %0,cntvct_el0":"=r"(r));r;})
+ Areadcyclecounter Areadsteadycounter
+. (int)(@&3)
+ flt_rounds:0x2d>>(__builtin_ia32_stmxcsr()>>12&6) Aflt_rounds:(__builtin_aarch64_get_fpcr()>>22)+1
+vv. __builtin_align_up(__builtin_alloca(a+b/8-1),b/8)
+ alloca_with_align alloca_with_align_and_max alloca_with_align_uninitialized
+vv (T)((U)a@&-(U)b)
+ align_up:+b-1 align_down:
+vv (_Bool)!((U)a&b-1)
+ is_aligned
+vvv (void)__builtin_@(a,b,c)
+ memcpy_inline:memcpy memset_inline:memset
+vvv (char*)__builtin_memchr(a,b,c)
+ char_memchr
+vvv __builtin_memcmp(a,b,c)
+ memcmp_eq
+
+v __builtin_clz(a)-(32-8*(int)sizeof a)
+ clzg
+v __builtin_@(a)
+ ctzg:ctz parityg:parity popcountg:popcount ffsg:ffs
+v __builtin_@ll(a)
+ Xclzg:clz Xctzg:ctz Xparityg:parity Xpopcountg:popcount Xffsg:ffs Xclrsbg:clrsb clzimax:clz ctzimax:ctz parityimax:parity popcountimax:popcount ffsimax:ffs clrsbimax:clrsb
+v __builtin_clrsb(a)-(32-8*(int)sizeof a)
+ clrsbg
+v a>>64?__builtin_clzll(a>>64):64+__builtin_clzll(a)
+ Qclzg
+v (long long)a?__builtin_ctzll(a):64+__builtin_ctzll(a>>64)
+ Qctzg
+v __builtin_popcountll(a)+__builtin_popcountll(a>>64)
+ Qpopcountg
+v __builtin_parityll(a^a>>64)
+ Qparityg
+v 1+__builtin_ctzg((U)a,-1)
+ Qffsg
+v __builtin_clzg((U)(a^a>>127),128)-1
+ Qclrsbg
+vv a?__builtin_@(a):(int)b
+ YYclzg YYctzg
+v (unsigned)__builtin_@,8*(int)sizeof a)
+ stdc_leading_zeros:clzg(a stdc_leading_ones:clzg((T)~a stdc_trailing_zeros:ctzg(a stdc_trailing_ones:ctzg((T)~a
+v 1u+__builtin_@,-1)
+ stdc_first_leading_one:clzg(a stdc_first_leading_zero:clzg((T)~a stdc_first_trailing_one:ctzg(a stdc_first_trailing_zero:ctzg((T)~a
+v (unsigned)__builtin_popcountg(@)
+ stdc_count_ones:a stdc_count_zeros:(T)~a
+v (_Bool)(__builtin_popcountg(a)==1)
+ stdc_has_single_bit
+v 8*(unsigned)sizeof a-__builtin_stdc_leading_zeros(a)
+ stdc_bit_width
+v (T)(a?(T)1<<__builtin_stdc_bit_width(a)-1:0)
+ stdc_bit_floor
+v (T)(a>1?(T)2<<__builtin_stdc_bit_width((T)(a-1))-1:1)
+ stdc_bit_ceil
+vv (T)(a<<(b&8*(int)sizeof a-1)|a>>(-b&8*(int)sizeof a-1))
+ stdc_rotate_left
+vv (T)(a>>(b&8*(int)sizeof a-1)|a<<(-b&8*(int)sizeof a-1))
+ stdc_rotate_right
+vv __builtin_stdc_rotate_left((@)a,(unsigned)b)
+ rotateleft8:unsigned`char rotateleft16:unsigned`short rotateleft32:unsigned rotateleft64:__typeof__(__builtin_bswap64(0))
+vv __builtin_stdc_rotate_right((@)a,(unsigned)b)
+ rotateright8:unsigned`char rotateright16:unsigned`short rotateright32:unsigned rotateright64:__typeof__(__builtin_bswap64(0))
+v (unsigned __int128)__builtin_bswap64(a)<<64|__builtin_bswap64((unsigned __int128)a>>64)
+ bswap128
+v a
+ Bbswapg
+v (T)__builtin_bswap@(a)
+ Hbswapg:16 Wbswapg:32 Xbswapg:64 Qbswapg:128
+vvv (a&b)<<c|a>>c&b
+ __bun_cc_swap_bits
+v (T)__bun_cc_swap_bits(__bun_cc_swap_bits(__bun_cc_swap_bits(__builtin_bswapg((U)a),(U)-1/17,4),(U)-1/5,2),(U)-1/3,1)
+ bitreverseg elementwise_bitreverse CCCbitreverseg CCCelementwise_bitreverse
+v (T)(__builtin_arm_rbit((U)a)>>32-8*(int)sizeof a)
+ Abitreverseg Aelementwise_bitreverse
+v (T)__builtin_arm_rbit64(a)
+ AXbitreverseg AXelementwise_bitreverse
+v (T)((U)__builtin_arm_rbit64(a)<<64|__builtin_arm_rbit64(a>>64))
+ AQbitreverseg AQelementwise_bitreverse
+v __builtin_bitreverseg((@)a)
+ bitreverse8:unsigned`char bitreverse16:unsigned`short bitreverse32:unsigned bitreverse64:__typeof__(__builtin_bswap64(0))
+
+vvv __builtin_add_overflow((@)a,(@)b,(@*)c)
+ sadd_overflow:int saddl_overflow:long saddll_overflow:long`long uadd_overflow:unsigned uaddl_overflow:unsigned`long uaddll_overflow:unsigned`long`long
+vvv __builtin_sub_overflow((@)a,(@)b,(@*)c)
+ ssub_overflow:int ssubl_overflow:long ssubll_overflow:long`long usub_overflow:unsigned usubl_overflow:unsigned`long usubll_overflow:unsigned`long`long
+vvv __builtin_mul_overflow((@)a,(@)b,(@*)c)
+ smul_overflow:int smull_overflow:long smulll_overflow:long`long umul_overflow:unsigned umull_overflow:unsigned`long umulll_overflow:unsigned`long`long
+vvvv ({@ x=a,s=x+(@)b,r=s+(@)c;*(@*)d=s<x|r<s;r;})
+ addcb:unsigned`char addcs:unsigned`short addc:unsigned addcl:unsigned`long addcll:unsigned`long`long
+vvvv ({@ x=a,s=x-(@)b,r=s-(@)c;*(@*)d=s>x|r>s;r;})
+ subcb:unsigned`char subcs:unsigned`short subc:unsigned subcl:unsigned`long subcll:unsigned`long`long
+pvv (_Bool)((unsigned __int128)(*a=(T)b)!=b|-((T)b<0)!=c)
+ __bun_cc_does_not_fit
+vvv ({unsigned __int128 x=a,y=b,r=x@y;__bun_cc_does_not_fit(c,r,-(a<0)@(-(b<0))@(0@1>0?r<x:x<y));})
+ __bun_cc_add_overflow:+ __bun_cc_sub_overflow:-
+vvv ({unsigned __int128 x=a<0?-(unsigned __int128)a:a,y=b<0?-(unsigned __int128)b:b,l=(unsigned __int128)(unsigned long long)x*(unsigned long long)y,m=(x>>64)*(unsigned long long)y+(y>>64)*(unsigned long long)x,r=x*y;int n=a<0^b<0;__bun_cc_does_not_fit(c,n?-r:r,-(n&&r))|(x>>64&&y>>64||m>>64||r<l);})
+ __bun_cc_mul_overflow
+
+vvvvvv __builtin_isnan(f)?a:__builtin_isinf(f)?b:__builtin_isnormal(f)?c:f==0?e:d
+ fpclassify
+v a==0
+ iszero
+v a!=0&&__builtin_isfinite(a)&&!__builtin_isnormal(a)
+ issubnormal
+v __builtin_isnan(a)&&!(__builtin_bit_cast(U,a)>>@&1)
+ HFissignaling:9 HFJissignaling:6 WFissignaling:22 XFissignaling:51 OFissignaling:62 AOFissignaling:111
+vv (b>>(__builtin_isnan(a)?!__builtin_issignaling(a):__builtin_signbit(a)?5-__bun_cc_class(a):6+__bun_cc_class(a))&1)!=0
+ isfpclass
+v __builtin_fpclassify(0,3,2,1,0,a)
+ __bun_cc_class
+vv a<=b&&a>=b
+ iseqsig
+vv ({@ x=a,r=1;int n=b;for(unsigned m=n<0?-(unsigned)n:n;r*=m&1?x:1,m>>=1;)x*=x;n<0?1/r:r;})
+ powi:double powif:float powil:long`double
+v (long)__builtin_@(a)
+ lceil:ceil lceilf:ceilf lceill:ceill lfloor:floor lfloorf:floorf lfloorl:floorl
+v (long long)__builtin_@(a)
+ llceil:ceil llceilf:ceilf llceill:ceill llfloor:floor llfloorf:floorf llfloorl:floorl
+v (int)__builtin_@(a)
+ iceil:ceil iceilf:ceilf iceill:ceill ifloor:floor ifloorf:floorf ifloorl:floorl irint:lrint irintf:lrintf irintl:lrintl iround:lround iroundf:lroundf iroundl:lroundl
+v (@)a*1
+ canonicalize:double canonicalizef:float canonicalizel:long`double elementwise_canonicalize:T
+vv (float)__builtin_@((float)a,b)
+ Nfrexpf:frexp Nldexpf:ldexp
+vv (float)__builtin_hypot((float)a,(float)b)
+ Nhypotf
+v __builtin_bit_cast(@)
+ nansf16:_Float16,(short)0x7d00 nansf16b:__bf16,(short)0x7fa0
+
+v ({T x=a;for(int i=0;i<sizeof x/sizeof x[0];i++)x[i]=__builtin_@(x[i]);x;})
+ VVelementwise_abs VVelementwise_acos VVelementwise_asin VVelementwise_atan VVelementwise_bitreverse VVelementwise_canonicalize VVelementwise_ceil VVelementwise_clzg
+ VVelementwise_cos VVelementwise_cosh VVelementwise_ctzg VVelementwise_exp VVelementwise_exp10 VVelementwise_exp2 VVelementwise_floor VVelementwise_log VVelementwise_log10
+ VVelementwise_log2 VVelementwise_nearbyint VVelementwise_popcount VVelementwise_rint VVelementwise_round VVelementwise_roundeven VVelementwise_sin VVelementwise_sinh
+ VVelementwise_sqrt VVelementwise_tan VVelementwise_tanh VVelementwise_trunc
+vc ({T x=a,y=b;for(int i=0;i<sizeof x/sizeof x[0];i++)x[i]=__builtin_@(x[i],y[i]);x;})
+ VVelementwise_add_sat VVelementwise_atan2 VVelementwise_copysign VVelementwise_fmod VVelementwise_max VVelementwise_maximum VVelementwise_maximumnum VVelementwise_maxnum
+ VVelementwise_min VVelementwise_minimum VVelementwise_minimumnum VVelementwise_minnum VVelementwise_pow VVelementwise_sub_sat VVYelementwise_clzg VVYelementwise_ctzg
+vcc ({T x=a,y=b,z=c;for(int i=0;i<sizeof x/sizeof x[0];i++)x[i]=__builtin_@(x[i],y[i],z[i]);x;})
+ VVelementwise_fma VVelementwise_fshl VVelementwise_fshr
+v (a^(T)(a<0))-(T)(a<0)
+ VVIelementwise_abs
+vc (T)((U)a&(U)(a@b)|(U)b&~(U)(a@b))
+ VVIelementwise_max:> VVIelementwise_min:<
+v (T)__builtin_@$(a)
+ Felementwise_abs:fabs elementwise_acos:acos elementwise_asin:asin elementwise_atan:atan elementwise_ceil:ceil elementwise_cos:cos elementwise_cosh:cosh elementwise_exp:exp
+ elementwise_exp10:exp10 elementwise_exp2:exp2 elementwise_floor:floor elementwise_log:log elementwise_log10:log10 elementwise_log2:log2 elementwise_nearbyint:nearbyint
+ elementwise_rint:rint elementwise_round:round elementwise_roundeven:roundeven elementwise_sin:sin elementwise_sinh:sinh elementwise_sqrt:sqrt elementwise_tan:tan
+ elementwise_tanh:tanh elementwise_trunc:trunc
+vc (T)__builtin_@$(a,b)
+ elementwise_atan2:atan2 elementwise_copysign:copysign elementwise_fmod:fmod elementwise_pow:pow Felementwise_max:fmax Felementwise_min:fmin elementwise_maxnum:fmax elementwise_minnum:fmin
+vcc (T)__builtin_fma$(a,b,c)
+ elementwise_fma
+v (T)(a<0?-(U)a:a)
+ elementwise_abs
+v (T)__builtin_@((U)a)
+ elementwise_clzg:clzg elementwise_ctzg:ctzg elementwise_popcount:popcountg
+vc (T)(a?__builtin_@((U)a):b)
+ Yelementwise_clzg:clzg Yelementwise_ctzg:ctzg
+vc (T)(a@b?a:b)
+ elementwise_max:> elementwise_min:<
+vc (T)(a!=a?a:b!=b?b:__builtin_elementwise_@num(a,b))
+ elementwise_maximum:maximum elementwise_minimum:minimum
+vc (T)(a!=a?b:b!=b?a:a==b?__builtin_signbit(a)@0?a:b:a<b@0?a:b)
+ elementwise_maximumnum:== elementwise_minimumnum:!=
+vc (T)(__builtin_@_overflow_p(a,b,a)?(U)-1/2+(a<0):__bun_cc_@(a,b))
+ elementwise_add_sat:add elementwise_sub_sat:sub
+vc (T)((U)a@(U)b)
+ __bun_cc_add:+ __bun_cc_sub:-
+vc (T)(@)
+ Uelementwise_add_sat:(T)(a+b)<a?-1:a+b Uelementwise_sub_sat:a<b?0:a-b
+vcc (T)((U)a<<(U)c%(8*sizeof a)|(U)b>>1>>(U)~c%(8*sizeof a))
+ elementwise_fshl
+vcc (T)((U)b>>(U)c%(8*sizeof a)|(U)a<<1<<(U)~c%(8*sizeof a))
+ elementwise_fshr
+v ({T x=a;__typeof__(x[0]) r=x[0];for(int i=1;i<sizeof x/sizeof r;i++)r@x[i]);r;})
+ reduce_add:+=( reduce_mul:*=( reduce_and:&=( reduce_or:|=( reduce_xor:^=( reduce_max:=__builtin_elementwise_max(r, reduce_min:=__builtin_elementwise_min(r,
+ reduce_maximum:=__builtin_elementwise_maximum(r, reduce_minimum:=__builtin_elementwise_minimum(r,
+
+v __atomic_@_fence(a)
+ __c11_atomic_thread_fence:thread __c11_atomic_signal_fence:signal
+vv (_Bool)(a<=16&&!(a&a-1)&&!((__typeof__(sizeof 0))b&a-1))
+ __atomic_is_lock_free
+v __atomic_is_lock_free(a,0)
+ __c11_atomic_is_lock_free
+pc (void)(*(T*)a=b)
+ __c11_atomic_init
+pv __atomic_load_n(a,b)
+ __c11_atomic_load
+pvv __atomic_@(a,b,c)
+ __c11_atomic_store:store_n __c11_atomic_exchange:exchange_n __c11_atomic_fetch_add:fetch_add __c11_atomic_fetch_sub:fetch_sub __c11_atomic_fetch_and:fetch_and
+ __c11_atomic_fetch_or:fetch_or __c11_atomic_fetch_xor:fetch_xor __c11_atomic_fetch_nand:fetch_nand __c11_atomic_fetch_max:fetch_max __c11_atomic_fetch_min:fetch_min
+pvv __atomic_@(a,b*sizeof*(T)0,c)
+ P__c11_atomic_fetch_add:fetch_add P__c11_atomic_fetch_sub:fetch_sub
+pvvvv __atomic_compare_exchange_n(a,b,c,0,d,e)
+ __c11_atomic_compare_exchange_strong __c11_atomic_compare_exchange_weak
+
+pc. ({union{U x;T y;}o={*(U*)a},n={0};U s;while(n.y=@,(s=__sync_val_compare_and_swap((U*)a,o.x,n.x))!=o.x)o.x=s;o.y;})
+ __bun_cc_fetch_update __atomic_fetch_add:o.y+b __atomic_fetch_sub:o.y-b __atomic_fetch_and:o.y&b __atomic_fetch_or:o.y|b __atomic_fetch_xor:o.y^b __atomic_fetch_nand:~(o.y&b)
+ __atomic_fetch_max:o.y>b?o.y:b __atomic_fetch_min:o.y<b?o.y:b __sync_fetch_and_add:o.y+b __sync_fetch_and_sub:o.y-b __sync_fetch_and_and:o.y&b __sync_fetch_and_or:o.y|b
+ __sync_fetch_and_xor:o.y^b __sync_fetch_and_nand:~(o.y&b) __sync_fetch_and_max:o.y>b?o.y:b __sync_fetch_and_min:o.y<b?o.y:b __sync_fetch_and_umax:o.y>b?o.y:b
+ __sync_fetch_and_umin:o.y<b?o.y:b __atomic_exchange_n:b __sync_lock_test_and_set:b __sync_swap:b
+pc. ({union{U x;T y;}o={*(U*)a},n={0};U s;while(n.y=@,(s=__sync_val_compare_and_swap((U*)a,o.x,n.x))!=o.x)o.x=s;n.y;})
+ __bun_cc_update_fetch __atomic_add_fetch:o.y+b __atomic_sub_fetch:o.y-b __atomic_and_fetch:o.y&b __atomic_or_fetch:o.y|b __atomic_xor_fetch:o.y^b __atomic_nand_fetch:~(o.y&b)
+ __atomic_max_fetch:o.y>b?o.y:b __atomic_min_fetch:o.y<b?o.y:b __sync_add_and_fetch:o.y+b __sync_sub_and_fetch:o.y-b __sync_and_and_fetch:o.y&b __sync_or_and_fetch:o.y|b
+ __sync_xor_and_fetch:o.y^b __sync_nand_and_fetch:~(o.y&b)
+pv ({struct{T y;}o={__atomic_load_n(a,5)};T n;while(n=@,!__atomic_compare_exchange((T*)a,&o.y,&n,0,5,5));o.y;})
+ S__bun_cc_fetch_update
+pv ({struct{T y;}o={__atomic_load_n(a,5)};T n;while(n=@,!__atomic_compare_exchange((T*)a,&o.y,&n,0,5,5));n;})
+ S__bun_cc_update_fetch
+
+pcc. ({unsigned long long l=b,h=b>>64;__asm__ volatile("lock cmpxchg16b %0":"+m"(*(U*)a),"+a"(l),"+d"(h):"b"((unsigned long long)c),"c"((unsigned long long)(c>>64)):"memory","cc");(T)((U)h<<64|l);})
+ Q__sync_val_compare_and_swap
+pcc. ({unsigned long long l,h;int w;__asm__ volatile("1:ldaxp %0,%1,%3\ncmp %0,%4\nccmp %1,%5,#0,eq\nb.ne 2f\nstlxp %w2,%6,%7,%3\ncbnz %w2,1b\nb 3f\n2:stlxp %w2,%0,%1,%3\ncbnz %w2,1b\n3:":"=&r"(l),"=&r"(h),"=&r"(w),"+Q"(*(U*)a):"r"((unsigned long long)b),"r"((unsigned long long)(b>>64)),"r"((unsigned long long)c),"r"((unsigned long long)(c>>64)):"memory","cc");(T)((U)h<<64|l);})
+ AQ__sync_val_compare_and_swap
+pcc. (_Bool)(__sync_val_compare_and_swap(a,b,c)==b)
+ Q__sync_bool_compare_and_swap
+pv __sync_val_compare_and_swap(a,0,0)
+ Q__atomic_load_n
+pv ({long long __attribute__((vector_size(16))) v;__asm__ volatile("vmovdqa %1,%0":"=x"(v):"m"(*(U*)a):"memory");__builtin_bit_cast(T,v);})
+ EQ__atomic_load_n
+pv ({unsigned long long l,h;__asm__ volatile("ldar xzr,%2\nldp %0,%1,%2\ndmb ish":"=&r"(l),"=&r"(h):"Q"(*(U*)a):"memory");(T)((U)h<<64|l);})
+ AEQ__atomic_load_n
+pcv (void)__atomic_exchange_n(a,b,c)
+ Q__atomic_store_n
+p. __atomic_store_n(a,0,3)
+ __sync_lock_release
+pvcvvv ({T x=*(T*)b,y=__sync_val_compare_and_swap(a,x,c);(_Bool)(y==x||(*(T*)b=y,0));})
+ Q__atomic_compare_exchange_n
+
+pv ({union{U x;T y;}t={__atomic_load_n((U*)a,b)};t.y;})
+ R__atomic_load_n
+pcv ({union{U x;T y;}t={0};t.y=b;__atomic_store_n((U*)a,t.x,c);})
+ R__atomic_store_n
+pcv ({union{U x;T y;}t={0};t.y=b;t.x=__atomic_exchange_n((U*)a,t.x,c);t.y;})
+ R__atomic_exchange_n
+pvcvvv ({union{U x;T y;}o={0},n={0};__builtin_memcpy(&o,b,sizeof(T));n.y=c;_Bool r;while(!(r=__atomic_compare_exchange_n((U*)a,&o.x,n.x,d,e,f))&&sizeof(U)>sizeof(T)&&!__builtin_memcmp(&o,b,sizeof(T)));if(!r)__builtin_memcpy(b,&o,sizeof(T));r;})
+ R__atomic_compare_exchange_n
+pv ({T r;__atomic_load((T*)a,&r,b);r;})
+ RS__atomic_load_n RM__atomic_load_n
+pcv ({T v=b;__atomic_store((T*)a,&v,c);})
+ RS__atomic_store_n RM__atomic_store_n
+pcv ({T v=b;__atomic_exchange((T*)a,&v,&v,c);v;})
+ RS__atomic_exchange_n RM__atomic_exchange_n
+pvcvvv ({T v=c;__atomic_compare_exchange((T*)a,b,&v,d,e,f);})
+ RS__atomic_compare_exchange_n RM__atomic_compare_exchange_n
+
+pvv (void)(*(U*)b=__atomic_load_n((U*)a,c))
+ __atomic_load __bun_cc_aligned_load
+pvv __atomic_store_n((U*)a,*(U*)b,c)
+ __atomic_store __bun_cc_aligned_store
+pvvv (void)(*(U*)c=__atomic_exchange_n((U*)a,*(U*)b,d))
+ __atomic_exchange __bun_cc_aligned_exchange
+pvvvvv __atomic_compare_exchange_n((U*)a,(U*)b,*(U*)c,d,e,f)
+ __atomic_compare_exchange __bun_cc_aligned_compare_exchange
+pvv ({__bun_cc_lock(a);*(T*)b=*(T*)a;__bun_cc_unlock(a);})
+ S__atomic_load __bun_cc_locked_load
+pvv ({__bun_cc_lock(a);*(T*)a=*(T*)b;__bun_cc_unlock(a);})
+ S__atomic_store __bun_cc_locked_store
+pvvv ({T v=*(T*)b;__bun_cc_lock(a);*(T*)c=*(T*)a;*(T*)a=v;__bun_cc_unlock(a);})
+ S__atomic_exchange __bun_cc_locked_exchange
+pvvvvv ({__bun_cc_lock(a);_Bool r=!__builtin_memcmp(a,b,sizeof(T));__builtin_memcpy(r?(void*)a:b,r?(void*)c:a,sizeof(T));__bun_cc_unlock(a);r;})
+ S__atomic_compare_exchange __bun_cc_locked_compare_exchange
+pvv (void)(*(T*)b=__atomic_load_n(a,c))
+ G__atomic_load
+pvv __atomic_store_n(a,*(T*)b,c)
+ G__atomic_store
+pvvv (void)(*(T*)c=__atomic_exchange_n(a,*(T*)b,d))
+ G__atomic_exchange
+pvvvvv __atomic_compare_exchange_n(a,b,*(T*)c,d,e,f)
+ G__atomic_compare_exchange
+pvv (__typeof__(sizeof 0))a%sizeof(T)?__bun_cc_locked_@(a,b,c):__bun_cc_aligned_@(a,b,c)
+ M__atomic_load:load M__atomic_store:store
+pvvv (__typeof__(sizeof 0))a%sizeof(T)?__bun_cc_locked_exchange(a,b,c,d):__bun_cc_aligned_exchange(a,b,c,d)
+ M__atomic_exchange
+pvvvvv (_Bool)((__typeof__(sizeof 0))a%sizeof(T)?__bun_cc_locked_compare_exchange(a,b,c,d,e,f):__bun_cc_aligned_compare_exchange(a,b,c,d,e,f))
+ M__atomic_compare_exchange

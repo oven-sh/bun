@@ -2620,6 +2620,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                         | Loader::Ts
                         | Loader::Tsx
                         | Loader::Napi
+                        | Loader::C
                         | Loader::Sqlite
                         | Loader::Json
                         | Loader::Jsonc

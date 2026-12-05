@@ -21,6 +21,8 @@ interface Image {
   stubs: Set<number>;
   // The imports to which a word of the data may point, or undefined where the file does not say.
   addressIsTaken?: Set<string>;
+  // Where in the file it says so.
+  valueOfSymbolAt?: Map<string, number>;
   ownTables: [number, number][];
   // The addresses at which functions begin, in order, or none where the file does not say.
   functionStarts: number[];
@@ -110,7 +112,7 @@ function readElf(file: Uint8Array): Image {
     const segment = segments.find(each => address >= each.address && address < each.address + (each.end - each.offset));
     return segment && segment.offset + (address - segment.address);
   };
-  const elf: Image = { file, view, isArm64, segments, importAt: new Map(), stubs: new Set(), addressIsTaken: new Set(), ownTables: [], functionStarts: [] };
+  const elf: Image = { file, view, isArm64, segments, importAt: new Map(), stubs: new Set(), addressIsTaken: new Set(), valueOfSymbolAt: new Map(), ownTables: [], functionStarts: [] };
   if (!dynamic) return elf;
   const tags = new Map<number, number>();
   for (let at = dynamic[0]; at < dynamic[1]; at += 16) if (!tags.has(u64(at))) tags.set(u64(at), u64(at + 8));
@@ -135,6 +137,7 @@ function readElf(file: Uint8Array): Image {
       if (type === jumpSlot[kind] || type === globalData[kind] || type === absolute[kind]) elf.importAt.set(u64(at), nameOf(symbol));
       // Where something takes the address of an import, all have to get the same one: the linker writes the stub's address there, and into the symbol for the loader.
       if (u64(symbols + symbol * 24 + 8) !== 0) elf.addressIsTaken!.add(nameOf(symbol));
+      elf.valueOfSymbolAt!.set(nameOf(symbol), symbols + symbol * 24 + 8);
     }
   }
   for (const { offset, end, address, isExecutable } of segments) {
@@ -248,6 +251,13 @@ export function importsOf(file: Uint8Array): string[] {
 /** Where the slots and the stubs of an import lie. */
 export function addressesOf(file: Uint8Array, name: string): number[] {
   return [...readImage(file).importAt].filter(([, each]) => each === name).map(([address]) => address);
+}
+
+/** A copy of an ELF file that says that the address of an import is taken. */
+export function withAddressTaken(file: Uint8Array, name: string): Uint8Array {
+  const copy = Buffer.from(file);
+  copy.writeBigUInt64LE(BigInt(addressesOf(file, name).at(-1)!), readElf(file).valueOfSymbolAt!.get(name)!);
+  return copy;
 }
 
 export function placesThatCall(file: Uint8Array, names: readonly string[]): Place[] {

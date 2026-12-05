@@ -1,0 +1,1147 @@
+use crate::program::{Failed, Host, Memory, Res, Sink};
+use crate::target::{Arch, Target};
+use crate::unit::Tu;
+use crate::util::*;
+use crate::{arm64, asm, library, object, x64};
+
+pub(crate) const G_DEFINED: u16 = 1;
+pub(crate) const G_INIT: u16 = 2;
+pub(crate) const G_WEAK: u16 = 4;
+pub(crate) const G_FUNC: u16 = 8;
+pub(crate) const G_LOCAL: u16 = 16;
+pub(crate) const G_WANTED: u16 = 32;
+/// Holds numbers only, which are known and stay.
+pub(crate) const G_CONSTANT: u16 = 64;
+pub(crate) const G_IMPORT: u16 = 128;
+pub(crate) const G_OPTIMIZED: u16 = 256;
+/// Holds addresses of labels.
+pub(crate) const G_LABELS: u16 = 512;
+pub(crate) const G_PROVISIONAL: u16 = 1024;
+pub(crate) const G_OF_OBJECT: u16 = 2048;
+/// To a definition in another object file.
+pub(crate) const G_YIELDS: u16 = 4096;
+
+/// By data, or by code that has not been optimized.
+pub(crate) const G_POINTED_TO: u16 = 8192;
+/// It has been read, for it may be needed.
+pub(crate) const G_CONSIDERED: u16 = 16384;
+pub(crate) const G_HOLDS_ADDRESSES: u16 = 32768;
+
+#[derive(Copy, Clone)]
+pub(crate) struct GSym {
+    name: u32,
+    len: u32,
+    pub(crate) addr: u64,
+    pub(crate) fl: u16,
+    pub(crate) size: u32,
+    pub(crate) align: u32,
+    pub(crate) slot: u32, // holds the address
+    pub(crate) stub: u32, // jumps through the slot
+    pub(crate) body: u32, // yet to be read
+    pub(crate) fix: u32,  // the last of the displacements that wait for the address
+    pub(crate) alias: u32,
+    pub(crate) hash: u32,
+}
+const MB: u32 = 1 << 20;
+/// An address that is this close to an area belongs to it.
+const MARGIN: u32 = MB;
+pub(crate) const AREAS: [u32; 11] = [
+    MARGIN + 64,
+    64 * MB,
+    256 * MB,
+    288 * MB,
+    480 * MB,
+    496 * MB,
+    512 * MB,
+    536 * MB,
+    1256 * MB,
+    1272 * MB,
+    1280 * MB,
+];
+pub const BYTES_OF_PROGRAM: usize = 1536 << 20;
+/// The parts of a program's memory that hold code.
+pub const EXECUTABLE: [core::ops::Range<usize>; 2] = [
+    AREAS[STUBS] as usize..AREAS[STUBS + 1] as usize,
+    AREAS[CODE] as usize..BYTES_OF_PROGRAM,
+];
+/// In place of a place that is not to be written to after all.
+pub(crate) const UNUSED: u32 = MARGIN + 8;
+pub(crate) const DOES_NOT_FIT: &str =
+    "an earlier definition is smaller or less aligned, which takes -fcommon";
+const NO_MEMORY: &str = "there is not enough memory for the program";
+/// Of a program that is not going to run where it is compiled. No symbol of the host lies near.
+const BASE_ELSEWHERE: u64 = 1 << 62;
+static AREA_OF_8_MB: [u8; BYTES_OF_PROGRAM >> 23] = {
+    let (mut t, mut i, mut area) = ([0; BYTES_OF_PROGRAM >> 23], 0, 0);
+    while i < t.len() {
+        if area + 1 < AREAS.len() && AREAS[area + 1] as usize >> 23 == i {
+            area += 1;
+        }
+        t[i] = area as u8;
+        i += 1;
+    }
+    t
+};
+pub(crate) const LITERALS: usize = 0;
+pub(crate) const CONSTANTS: usize = 1;
+/// Constants with addresses in them.
+pub(crate) const FIXED: usize = 2;
+pub(crate) const DATA: usize = 3;
+pub(crate) const STUBS: usize = 6;
+pub(crate) const BSS: usize = 7;
+pub(crate) const SLOTS: usize = 8;
+/// As `SLOTS`, but written while the program runs.
+pub(crate) const WORDS: usize = 9;
+pub(crate) const CODE: usize = 10;
+/// No area, but the place from which offsets count.
+pub(crate) const ORIGIN: usize = AREAS.len();
+
+/// What an object holds.
+#[derive(Copy, Clone, PartialEq)]
+pub(crate) enum Holds {
+    Zeros,
+    /// An initializer may follow.
+    ZerosSoFar,
+    Variables,
+    Constants,
+    ConstantAddresses,
+}
+
+/// How what has been written depends on the place of an area.
+#[derive(Copy, Clone)]
+pub(crate) enum Depends {
+    Distance32,
+    Distance64,
+    Page21,
+    Add32,
+    Add64,
+    Subtract32,
+    Subtract64,
+}
+
+/// Stays in the cache.
+const BYTES_OF_CODE_HELD_BACK: usize = 1 << 16;
+
+/// What has yet to be written to the memory of the program. Zeros at its end may be left out.
+#[derive(Default)]
+pub(crate) struct Piece {
+    pub(crate) at: u32,
+    pub(crate) bytes: Vec<u8>,
+}
+impl Piece {
+    /// False if there is not enough memory.
+    fn flush(&mut self, top: u32, memory: &mut dyn Memory) -> bool {
+        if self.at != top {
+            if !memory.provide(self.at..top) {
+                return false;
+            }
+            let size = self.bytes.len().min((top - self.at) as usize);
+            memory.write(self.at, &self.bytes[..size]);
+            self.at = top;
+            self.bytes.clear();
+        }
+        true
+    }
+    #[cold]
+    fn grow(&mut self, at: usize, bytes: &[u8]) {
+        if bytes.iter().any(|&b| b > 0) {
+            self.bytes
+                .resize((at + bytes.len()).next_multiple_of(4096), 0);
+        }
+        let room = self.bytes.get_mut(at..).unwrap_or_default();
+        let n = room.len().min(bytes.len());
+        room[..n].copy_from_slice(&bytes[..n]);
+    }
+}
+
+struct NoHost;
+impl Host for NoHost {
+    fn read_file(&self, _: &[u8], _: Sink<'_>) -> bool {
+        false
+    }
+    fn is_same_file(&self, _: &[u8], _: &[u8]) -> bool {
+        false
+    }
+    fn names_in(&self, _: &[u8]) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+    fn symbol(&self, _: &[u8]) -> u64 {
+        0
+    }
+    fn link_with(&self, _: &[u8], _: &[&[u8]]) -> bool {
+        false
+    }
+}
+impl Default for Box<dyn Host> {
+    fn default() -> Self {
+        Box::new(NoHost)
+    }
+}
+
+pub(crate) type Noted = [u32; 3];
+
+/// A weak definition, which counts if there is no other.
+#[derive(Copy, Clone)]
+pub(crate) struct Provisional {
+    pub(crate) of: u32,
+    pub(crate) stand_in: u32,
+    pub(crate) tu: u32,
+    pub(crate) sym: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct Link {
+    pub(crate) host: Box<dyn Host>,
+    pub(crate) target: Target,
+    memory: Option<Box<dyn Memory>>,
+    pub(crate) base: u64,
+    pub(crate) top: [u32; AREAS.len()],
+    pub(crate) alignments: [u32; AREAS.len()],
+    /// By area. All that lies ahead of them may be in use.
+    pub(crate) pieces: [Piece; AREAS.len()],
+    /// The objects in `BSS` that have an initializer, and their ends.
+    pub(crate) large: Vec<(Piece, u32)>,
+    /// The first that has happened. From then on what is linked is of no use.
+    pub(crate) error: Option<String>,
+    /// A place in the text, or zero.
+    pub(crate) origin_of_error: u32,
+    names: Vec<u8>,
+    pub(crate) syms: UVec<GSym>,
+    table: UVec<u32>,
+    pub(crate) absolute: UVec<u32>,
+    /// As `absolute`, with the area to which they belong, for they lie far from it.
+    pub(crate) astray: Vec<[u32; 2]>,
+    /// How and on which area, and the place.
+    pub(crate) dependent: Vec<[u32; 2]>,
+    pub(crate) pending: UVec<[u32; 2]>,
+    pub(crate) labels: UVec<[u32; 3]>,
+    pub(crate) wanted: UVec<u32>,
+    /// Functions that are needed unless they are inlined.
+    pub(crate) considered: Vec<u32>,
+    pub(crate) stubbed: UVec<u32>,
+    thread_locals: Vec<[u32; 2]>,
+    thread_locals_with_size: usize,
+    pub(crate) provisional: Vec<Provisional>,
+    /// With the size and the alignment.
+    pub(crate) common: Vec<(u32, u64, u32)>,
+    /// The hash, the place and the size.
+    strings: UVec<[u32; 3]>,
+    table_of_strings: UVec<u32>,
+    /// The entry of the table that the last string has taken, if it was new.
+    new_string: Option<u32>,
+    /// With their priorities.
+    pub(crate) ctors: Vec<(u16, u32)>,
+    pub(crate) dtors: Vec<(u16, u32)>,
+    pub(crate) callbacks_for_threads: Vec<(u16, u32)>,
+    /// The words of the `RUNTIME_FUNCTION`s of which Windows has yet to be told.
+    pub(crate) functions: Vec<u32>,
+    /// To that of functions with `__try`, and to that of the entry point.
+    ways_to_handlers: [u32; 2],
+    /// The shared ones, as the program names them.
+    pub(crate) libraries: Vec<Vec<u8>>,
+    pub(crate) objects: object::State,
+    pub(crate) statements: Vec<asm::Statement>,
+    pub(crate) patterns: asm::Patterns,
+    pub(crate) encoder: asm::Encoder,
+    /// Of the function that is being generated: the node, and where its code lies.
+    pub(crate) statements_placed: Vec<[u32; 2]>,
+    pub(crate) search: library::Search,
+    missing_libraries: String,
+    pub(crate) strbuf: Vec<u8>,
+    spare: Vec<u8>,
+    pub(crate) indirect: bool,
+    pub(crate) sealed: bool,
+    pub(crate) imports: UVec<[u32; 2]>,
+    pub(crate) first_call: u32,
+    pub(crate) counter_ran_out: u32,
+}
+pub(crate) fn could_not_load(library: &[u8]) -> String {
+    format!("; could not load the library \"{}\"", lossy(library))
+}
+pub(crate) fn hash(s: &[u8]) -> u32 {
+    let mut h = s.len() as u64;
+    let (words, rest) = s.as_chunks::<8>();
+    for &w in words {
+        h = (h ^ u64::from_le_bytes(w))
+            .wrapping_mul(0x9e3779b97f4a7c15)
+            .rotate_left(29);
+    }
+    for &b in rest {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    (h ^ h >> 32) as u32
+}
+#[inline(always)]
+pub(crate) fn area_of(at: u32) -> usize {
+    (AREA_OF_8_MB[at as usize >> 23] as usize).min(CODE)
+}
+pub(crate) fn area_near(at: i64) -> Option<usize> {
+    let is_inside = (1..(BYTES_OF_PROGRAM - MARGIN as usize) as i64).contains(&at);
+    is_inside.then(|| area_of(at as u32 + MARGIN))
+}
+impl Link {
+    pub(crate) fn new(
+        host: Box<dyn Host>,
+        target: Target,
+        memory: Option<Box<dyn Memory>>,
+    ) -> Link {
+        let mut l = Link {
+            host,
+            target,
+            base: memory.as_ref().map_or(BASE_ELSEWHERE, |it| it.base()),
+            memory,
+            top: AREAS,
+            alignments: AREAS.map(|_| 64),
+            pieces: AREAS.map(|at| Piece {
+                at,
+                bytes: Vec::new(),
+            }),
+            names: Vec::with_capacity(4096),
+            absolute: UVec::new(1024),
+            strings: UVec::with_first(256, [0; 3]),
+            ..Link::default()
+        };
+        l.table.fill(1024, 0);
+        l.table_of_strings.fill(1024, 0);
+        l.local(b"", false);
+        l.syms[0].addr = l.base;
+        l.syms[0].fl = G_DEFINED;
+        l
+    }
+    /// What there is to know about a program that runs. All has been written to its memory.
+    pub(crate) fn snapshot(&self) -> Link {
+        Link {
+            target: self.target,
+            memory: self.memory.as_ref().map(|it| it.share()),
+            base: self.base,
+            top: self.top,
+            pieces: self.top.map(|at| Piece {
+                at,
+                bytes: Vec::new(),
+            }),
+            #[cfg(debug_assertions)]
+            names: self.names.clone(),
+            syms: self.syms.clone(),
+            patterns: self.patterns.clone(),
+            indirect: self.indirect,
+            ..Link::default()
+        }
+    }
+    #[cold]
+    pub(crate) fn fail(&mut self, message: String) {
+        self.error.get_or_insert(message);
+    }
+    /// An object in `BSS` is about to be initialized.
+    pub(crate) fn back(&mut self, at: u32, size: u32) {
+        if area_of(at) == BSS && self.piece(at).is_none() {
+            let bytes = Vec::new();
+            self.large.push((Piece { at, bytes }, at + size));
+        }
+    }
+    #[inline(always)]
+    fn piece(&mut self, at: u32) -> Option<&mut Piece> {
+        let area = area_of(at);
+        if area == BSS {
+            let mut objects = self.large.iter_mut().rev();
+            return objects
+                .find(|it| (it.0.at..it.1).contains(&at))
+                .map(|it| &mut it.0);
+        }
+        Some(&mut self.pieces[area]).filter(|piece| at >= piece.at)
+    }
+    #[inline(always)]
+    pub(crate) fn write(&mut self, at: u32, bytes: &[u8]) {
+        let Some(piece) = self.piece(at) else {
+            return self.write_to_memory(at, bytes);
+        };
+        let at = (at - piece.at) as usize;
+        match piece.bytes.get_mut(at..at + bytes.len()) {
+            Some(room) => room.copy_from_slice(bytes),
+            None => piece.grow(at, bytes),
+        }
+    }
+    #[cold]
+    fn write_to_memory(&mut self, at: u32, bytes: &[u8]) {
+        if let Some(memory) = &mut self.memory
+            && self.error.is_none()
+        {
+            memory.write(at, bytes);
+        }
+    }
+    pub(crate) fn read(&self, at: u32, into: &mut [u8]) {
+        let piece = match area_of(at) {
+            BSS => (self
+                .large
+                .iter()
+                .rev()
+                .find(|it| (it.0.at..it.1).contains(&at)))
+            .map(|it| &it.0),
+            area => Some(&self.pieces[area]).filter(|piece| at >= piece.at),
+        };
+        if let Some(piece) = piece {
+            let known = piece
+                .bytes
+                .get((at - piece.at) as usize..)
+                .unwrap_or_default();
+            let n = known.len().min(into.len());
+            into[..n].copy_from_slice(&known[..n]);
+            into[n..].fill(0);
+        } else if let Some(memory) = &self.memory {
+            memory.read(at, into);
+        } else {
+            into.fill(0);
+        }
+    }
+    pub(crate) fn read_array<const N: usize>(&self, at: u32) -> [u8; N] {
+        let mut bytes = [0; N];
+        self.read(at, &mut bytes);
+        bytes
+    }
+    pub(crate) fn copy(&mut self, from: u32, to: u32, size: usize) {
+        let mut bytes = core::mem::take(&mut self.spare);
+        bytes.resize(size, 0);
+        self.read(from, &mut bytes);
+        self.write(to, &bytes);
+        self.spare = bytes;
+    }
+    pub(crate) fn add_to_word(&mut self, at: u32, value: u64) {
+        let word = u64::from_le_bytes(self.read_array(at));
+        self.write(at, &word.wrapping_add(value).to_le_bytes());
+    }
+    /// A word that running code may look at.
+    pub(crate) fn store(&mut self, at: u32, word: u64) {
+        if at >= self.pieces[SLOTS].at {
+            self.write(at, &word.to_le_bytes());
+        } else if let Some(memory) = &mut self.memory {
+            memory.store(at, word);
+        }
+    }
+    fn flush(&mut self) {
+        let Some(memory) = &mut self.memory else {
+            return;
+        };
+        for (piece, top) in self.pieces.iter_mut().zip(self.top) {
+            if !piece.flush(top, &mut **memory) {
+                return self.fail(NO_MEMORY.into());
+            }
+            piece.bytes.shrink_to(BYTES_OF_CODE_HELD_BACK);
+        }
+        for (piece, end) in self.large.drain(..) {
+            let size = piece.bytes.len().min((end - piece.at) as usize);
+            memory.write(piece.at, &piece.bytes[..size]);
+        }
+        if !self.functions.is_empty() && !memory.add_functions(&self.functions) {
+            return self.fail(NO_MEMORY.into());
+        }
+        self.functions.clear();
+        self.absolute.clear();
+        self.imports.clear();
+        self.new_string = None;
+    }
+    /// Fills in a chain of instructions that wait for an address.
+    fn patch(&mut self, at: u32, target: u32) {
+        match self.target.arch {
+            Arch::X64 => x64::patch(self, at, target),
+            Arch::Arm64 => arm64::patch(self, at, target),
+        }
+    }
+    pub(crate) fn way_into_compiler(&mut self, context: u64, to: u64) -> u32 {
+        match self.target.arch {
+            Arch::X64 => x64::write_way_into_compiler(self, context, to),
+            Arch::Arm64 => arm64::write_way_into_compiler(self, context, to),
+        }
+    }
+    pub(crate) fn write_addresses_of_labels(&mut self, place_of: impl Fn(u32) -> u32) {
+        for i in 0..self.labels.n() {
+            let [at, label, other] = self.labels[i];
+            if other == 0 {
+                let address = self.base + place_of(label) as u64;
+                self.write(at, &address.to_le_bytes());
+                self.absolute.push(at);
+            } else {
+                let distance = place_of(label).wrapping_sub(place_of(other & 0xff_ffff));
+                let bytes = (distance as i32 as i64).to_le_bytes();
+                self.write(at, &bytes[..(other >> 24) as usize]);
+            }
+        }
+        self.labels.clear();
+    }
+    /// What follows the description of a frame: the handler and its `SCOPE_TABLE`. Empty if there is nothing to handle.
+    pub(crate) fn handler_for(
+        &mut self,
+        tries: &[[u32; 4]],
+        is_entry_point: bool,
+        place_of: &dyn Fn(u32) -> u32,
+    ) -> Vec<u8> {
+        if tries.is_empty() && !is_entry_point {
+            return Vec::new();
+        }
+        let kind = is_entry_point as usize;
+        if self.ways_to_handlers[kind] == 0 {
+            let names: [&[u8]; 2] = [b"__C_specific_handler", b"__bun_cc_handler_of_main"];
+            let handler = self.global(names[kind], true);
+            self.ways_to_handlers[kind] = self.write_jump_to(handler, STUBS);
+        }
+        let labels = tries.as_flattened().iter();
+        let places = labels.map(|&l| if l == 0 { 0 } else { place_of(l) });
+        let head = [self.ways_to_handlers[kind], tries.len() as u32];
+        head.into_iter()
+            .chain(places)
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+    /// Of what `handler_for` has made.
+    pub(crate) fn note_handler(&mut self, at: u32, handler: &[u8]) {
+        for (i, &word) in handler.as_chunks().0.iter().enumerate() {
+            let place = u32::from_le_bytes(word);
+            if i != 1 && place != 0 {
+                self.note(at + i as u32 * 4, Depends::Add32, area_of(place));
+            }
+        }
+    }
+    pub(crate) fn note(&mut self, at: u32, how: Depends, area: usize) {
+        use Depends::*;
+        let is_distance = matches!(how, Distance32 | Distance64 | Page21);
+        if !self.runs_here() && !(is_distance && area == area_of(at)) {
+            self.dependent.push([how as u32 | (area as u32) << 8, at]);
+        }
+    }
+    pub(crate) fn note_distance(&mut self, at: u32, how: Depends, to: u32) {
+        self.note(at, how, area_of(to + MARGIN));
+    }
+    /// To which an address belongs that is written as a symbol and an addend.
+    pub(crate) fn area_meant(&self, g: u32, offset_of_symbol: u64, addend: i64) -> usize {
+        match (g, offset_of_symbol) {
+            (0, _) => area_near(addend).unwrap_or(ORIGIN),
+            (_, 0) => ORIGIN,
+            _ => area_of(offset_of_symbol as u32),
+        }
+    }
+    /// None if it cannot be told from the place that it belongs to the symbol, which lies in the program.
+    #[inline(always)]
+    pub(crate) fn place_beside(&self, g: u32, addend: i64) -> Option<u32> {
+        let at = self.syms[g].addr.wrapping_sub(self.base);
+        let place = addend.wrapping_add(at as i64);
+        let area = area_near(place)?;
+        (g == 0 || (at != 0 && area == area_of(at as u32))).then_some(place as u32)
+    }
+    pub(crate) fn symbol_at(&mut self, place: u32) -> u32 {
+        let g = self.local(b"", false);
+        self.syms[g].addr = self.base + place as u64;
+        self.syms[g].fl |= G_DEFINED | G_POINTED_TO;
+        g
+    }
+    fn area_unless_it_runs_here(&self, area: usize, otherwise: usize) -> usize {
+        if self.runs_here() { otherwise } else { area }
+    }
+    pub(crate) fn words_to_write(&mut self, size: u64) -> u32 {
+        self.bump(self.area_unless_it_runs_here(WORDS, SLOTS), size, 8)
+    }
+    pub(crate) fn runs_here(&self) -> bool {
+        self.memory.is_some()
+    }
+    pub(crate) fn read_file(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.host.read_file(path, Sink(&mut bytes)).then_some(bytes)
+    }
+    /// False if it cannot be loaded. It may not be needed.
+    pub(crate) fn link_with_shared(&mut self, library: &[u8], directories: &[&[u8]]) -> bool {
+        self.libraries.push(library.to_vec());
+        let is_missing = self.runs_here() && !self.host.link_with(library, directories);
+        if is_missing {
+            self.missing_libraries += &could_not_load(library);
+        }
+        !is_missing
+    }
+    pub(crate) fn note_code_of(&mut self, g: u32) {
+        if self.error.is_some() {
+            return;
+        }
+        let fix = core::mem::take(&mut self.syms[g].fix);
+        self.patch(fix, (self.syms[g].addr - self.base) as u32);
+        if let Some(memory) = &mut self.memory
+            && self.pieces[CODE].bytes.len() > BYTES_OF_CODE_HELD_BACK
+            && !self.pieces[CODE].flush(self.top[CODE], &mut **memory)
+        {
+            self.fail(NO_MEMORY.into());
+        }
+    }
+    #[inline(always)]
+    fn end_of(&self, area: usize) -> u64 {
+        let end_of_code = match self.target.arch {
+            Arch::X64 => EXECUTABLE[1].end as u32,
+            Arch::Arm64 => AREAS[CODE] + arm64::REACH_OF_CALL,
+        };
+        (AREAS.get(area + 1).copied().unwrap_or(end_of_code) - 2 * MARGIN) as u64
+    }
+    /// To the end of the area.
+    pub(crate) fn room_at(&self, address: u64) -> i64 {
+        let at = address - self.base;
+        self.end_of(area_of(at as u32)) as i64 - at as i64
+    }
+    pub(crate) fn end_function(&mut self, end: usize) {
+        self.bump(CODE, end as u64 - self.top[CODE] as u64, 1);
+    }
+    /// The words that hold the number of a thread-local variable and its size.
+    pub(crate) fn description_of_thread_local(&mut self, g: u32) -> u32 {
+        if let Some(known) = self.thread_locals.iter().find(|known| known[0] == g) {
+            return known[1];
+        }
+        let words = self.words_to_write(16);
+        self.thread_locals.push([g, words]);
+        words
+    }
+    fn write_sizes_of_thread_locals(&mut self) {
+        for i in self.thread_locals_with_size..self.thread_locals.len() {
+            let [g, words] = self.thread_locals[i];
+            if !self.defines(g) {
+                let name = lossy(self.name(g));
+                self.fail(format!("undefined thread-local variable \"{name}\""));
+            }
+            self.store(words + 8, self.syms[self.aliased(g)].size as u64);
+        }
+        self.thread_locals_with_size = self.thread_locals.len();
+    }
+    pub(crate) fn name(&self, g: u32) -> &[u8] {
+        &self.names[self.syms[g].name as usize..][..self.syms[g].len as usize]
+    }
+    pub(crate) fn local(&mut self, name: &[u8], is_fn: bool) -> u32 {
+        self.names.extend_from_slice(name);
+        self.syms.add(GSym {
+            name: (self.names.len() - name.len()) as u32,
+            addr: 0,
+            len: name.len() as u32,
+            fl: G_LOCAL | if is_fn { G_FUNC } else { 0 },
+            size: 0,
+            align: 0,
+            slot: 0,
+            stub: 0,
+            body: 0,
+            fix: 0,
+            alias: 0,
+            hash: 0,
+        })
+    }
+    pub(crate) fn global(&mut self, name: &[u8], is_fn: bool) -> u32 {
+        let h = hash(name);
+        let mut mask = self.table.n() - 1;
+        let mut i = h & mask;
+        loop {
+            let g = self.table[i];
+            if g == 0 {
+                break;
+            }
+            if self.syms[g].hash == h && self.name(g) == name {
+                return g;
+            }
+            i = (i + 1) & mask;
+        }
+        let g = self.local(name, is_fn);
+        self.syms[g].fl &= !G_LOCAL;
+        self.syms[g].hash = h;
+        self.table[i] = g;
+        if g * 2 > mask {
+            mask = mask * 4 + 3;
+            self.table.fill(mask as usize + 1, 0);
+            for g in 1..=g {
+                if self.syms[g].fl & G_LOCAL == 0 {
+                    let mut i = self.syms[g].hash & mask;
+                    while self.table[i] != 0 {
+                        i = (i + 1) & mask;
+                    }
+                    self.table[i] = g;
+                }
+            }
+        }
+        g
+    }
+    #[inline(always)]
+    pub(crate) fn bump(&mut self, area: usize, size: u64, align: u64) -> u32 {
+        let at = align_up(self.top[area] as u64, align);
+        if at.saturating_add(size) > self.end_of(area) {
+            self.fail("the program is too large".into());
+            return self.top[area] - 1;
+        }
+        self.top[area] = (at + size) as u32;
+        self.alignments[area] = self.alignments[area].max(align as u32);
+        at as u32
+    }
+    pub(crate) fn literal_space(&mut self, size: u64, align: u64) -> u32 {
+        self.bump(LITERALS, size, align)
+    }
+    pub(crate) fn literal(&mut self, bytes: &[u8], align: u64) -> u32 {
+        let at = self.bump(LITERALS, bytes.len() as u64, align);
+        self.write(at, bytes);
+        at
+    }
+    pub(crate) fn holds_literals(&self, at: u32, size: u32) -> bool {
+        at >= AREAS[LITERALS] && at.saturating_add(size) <= self.top[LITERALS]
+    }
+    /// Stays where it is, however often a body is read.
+    pub(crate) fn string(&mut self, bytes: &[u8], align: u64) -> u32 {
+        if self.strings.n() * 2 > self.table_of_strings.n() {
+            let mask = self.table_of_strings.n() * 4 - 1;
+            self.table_of_strings.fill(mask as usize + 1, 0);
+            for s in 1..self.strings.n() {
+                let mut i = self.strings[s][0] & mask;
+                while self.table_of_strings[i] != 0 {
+                    i = (i + 1) & mask;
+                }
+                self.table_of_strings[i] = s;
+            }
+        }
+        let (h, mask) = (hash(bytes), self.table_of_strings.n() - 1);
+        let mut i = h & mask;
+        while self.table_of_strings[i] != 0 {
+            let [known, at, size] = self.strings[self.table_of_strings[i]];
+            if known == h
+                && (at as u64).is_multiple_of(align)
+                && size as usize == bytes.len()
+                && self.holds(at, bytes)
+            {
+                self.new_string = None;
+                return at;
+            }
+            i = (i + 1) & mask;
+        }
+        let at = self.literal(bytes, align);
+        self.table_of_strings[i] = self.strings.add([h, at, bytes.len() as u32]);
+        self.new_string = Some(i);
+        at
+    }
+    fn holds(&mut self, at: u32, bytes: &[u8]) -> bool {
+        let mut known = core::mem::take(&mut self.spare);
+        known.resize(bytes.len(), 0);
+        self.read(at, &mut known);
+        self.spare = known;
+        self.spare == bytes
+    }
+    fn zero(&mut self, at: u32, size: usize) {
+        if let Some(piece) = self.piece(at) {
+            let known = piece.bytes.iter_mut().skip((at - piece.at) as usize);
+            known.take(size).for_each(|byte| *byte = 0);
+        }
+    }
+    pub(crate) fn drop_string(&mut self, at: u32, size: u32) {
+        if at + size == self.top[LITERALS]
+            && let Some(entry) = self.new_string.take()
+        {
+            self.table_of_strings[entry] = 0;
+            self.strings.pop();
+            self.zero(at, size as usize);
+            self.top[LITERALS] = at;
+        }
+    }
+    pub(crate) fn place(&mut self, g: u32, size: u64, align: u64, depth: u32, holds: Holds) {
+        let area = match holds {
+            _ if depth != 0 => DATA + depth.min(2) as usize,
+            _ if self.runs_here() => [DATA, BSS][(size >= 4096) as usize],
+            Holds::Zeros => BSS,
+            Holds::ZerosSoFar if size >= 4096 => BSS,
+            Holds::Variables if size + align > self.end_of(DATA) - self.top[DATA] as u64 => BSS,
+            Holds::ZerosSoFar | Holds::Variables => DATA,
+            Holds::Constants => CONSTANTS,
+            Holds::ConstantAddresses => FIXED,
+        };
+        if depth >= 3 {
+            self.fail(
+                "unsupported: compound literals nested this deeply in a static initializer".into(),
+            );
+        }
+        let at = self.bump(area, size, align.max(1));
+        let s = &mut self.syms[g];
+        s.addr = self.base + at as u64;
+        s.size = size as u32;
+        s.fl = s.fl & !G_WEAK | G_DEFINED;
+    }
+    /// False if an earlier definition has given it a place that does not do.
+    pub(crate) fn place_unless_placed(
+        &mut self,
+        g: u32,
+        size: u64,
+        align: u64,
+        depth: u32,
+        holds: Holds,
+    ) -> bool {
+        let s = self.syms[g];
+        if s.fl & G_DEFINED != 0 {
+            return s.size as u64 >= size && s.addr.is_multiple_of(align.max(1));
+        }
+        self.place(g, size, align, depth, holds);
+        true
+    }
+    /// Of an object that has just been placed and initialized.
+    pub(crate) fn take_no_room_for_zeros(&mut self, g: u32, align: u64, since: Noted) {
+        let (at, size) = ((self.syms[g].addr - self.base) as u32, self.syms[g].size);
+        if self.runs_here() || at + size != self.top[DATA] || since != self.noted() {
+            return;
+        }
+        let known = self.pieces[DATA].bytes.get((at - AREAS[DATA]) as usize..);
+        if bun_highway::index_of_not_char(known.unwrap_or_default(), 0).is_none() {
+            self.top[DATA] = at;
+            self.place(g, size as u64, align, 0, Holds::Zeros);
+        }
+    }
+    /// The largest of the definitions without an initializer counts, if there is no other.
+    pub(crate) fn place_common(&mut self) {
+        let mut all = core::mem::take(&mut self.common);
+        all.sort_unstable();
+        for same in all.chunk_by(|a, b| a.0 == b.0) {
+            let (g, size, _) = same[same.len() - 1];
+            let align = same.iter().map(|it| it.2).max().unwrap_or(1);
+            if !self.defines(g) {
+                self.place(g, size, align as u64, 0, Holds::Zeros);
+            }
+        }
+    }
+    pub(crate) fn extend(&mut self, g: u32, size: u64) {
+        self.syms[g].size = size as u32;
+        let area = area_of((self.syms[g].addr - self.base) as u32);
+        self.bump(area, size.max(1), 1);
+    }
+    pub(crate) fn aliased(&self, mut g: u32) -> u32 {
+        while self.syms[g].alias != 0 {
+            g = self.syms[g].alias;
+        }
+        g
+    }
+    pub(crate) fn defines(&self, g: u32) -> bool {
+        let s = &self.syms[self.aliased(g)];
+        s.fl & G_DEFINED != 0 || s.body != 0
+    }
+    pub(crate) fn alias(&mut self, g: u32, to: u32) {
+        if self.aliased(to) == g {
+            return self.fail(format!("\"{}\" is an alias of itself", lossy(self.name(g))));
+        }
+        self.syms[g].alias = to;
+        self.syms[to].fl |= G_POINTED_TO;
+        self.want(g);
+        self.want(to);
+    }
+    pub(crate) fn set_body(&mut self, g: u32, body: u32, soft: bool) {
+        let s = &mut self.syms[g];
+        if soft && (s.fl & G_DEFINED != 0 || s.body != 0) {
+            return;
+        }
+        s.body = body;
+        s.fl &= !G_WEAK;
+    }
+    pub(crate) fn may_be_null(&self, g: u32) -> bool {
+        self.syms[g].fl & G_WEAK != 0
+    }
+    #[inline(always)]
+    pub(crate) fn address(&self, g: u32) -> u64 {
+        self.syms[g].addr
+    }
+    /// Notes that the address has to be found by the time of linking.
+    #[inline(always)]
+    pub(crate) fn want(&mut self, g: u32) {
+        if self.syms[g].fl & G_WANTED == 0 {
+            self.syms[g].fl |= G_WANTED;
+            self.wanted.push(g);
+        }
+    }
+    pub(crate) fn slot(&mut self, g: u32) -> u32 {
+        if self.syms[g].slot == 0 {
+            self.syms[g].slot = self.bump(SLOTS, 16, 8);
+            self.want(g);
+        }
+        self.syms[g].slot
+    }
+    fn write_jump_to(&mut self, g: u32, area: usize) -> u32 {
+        let slot = self.slot(g);
+        self.write_jump_through(area, slot)
+    }
+    pub(crate) fn write_jump_through(&mut self, area: usize, slot: u32) -> u32 {
+        match self.target.arch {
+            Arch::X64 => x64::write_jump_through(self, area, slot),
+            Arch::Arm64 => arm64::write_jump_through(self, area, slot),
+        }
+    }
+    /// The slot through which a function is called. At first it leads to the compiler.
+    pub(crate) fn call_slot(&mut self, g: u32) -> u32 {
+        if self.syms[g].stub == 0 {
+            self.stub(g);
+        }
+        self.syms[g].slot
+    }
+    pub(crate) fn stub(&mut self, g: u32) -> u32 {
+        if self.syms[g].stub != 0 {
+            return self.syms[g].stub;
+        }
+        let slot = self.bump(SLOTS, 16, 8);
+        let at = match self.target.arch {
+            Arch::X64 => x64::write_stub(self, slot, g),
+            Arch::Arm64 => arm64::write_stub(self, slot, g),
+        };
+        let s = &mut self.syms[g];
+        (s.slot, s.stub) = (slot, at);
+        self.stubbed.push(g);
+        at
+    }
+    pub(crate) fn pointer(&mut self, at: u32, g: u32, addend: i64) {
+        self.syms[g].fl |= G_POINTED_TO;
+        let s = self.syms[g];
+        let known = s.addr != 0
+            && s.fl & G_IMPORT == 0
+            && !(self.indirect && s.fl & G_FUNC != 0)
+            && (self.runs_here() || self.place_beside(g, addend).is_some());
+        let value = addend.wrapping_add(if known { s.addr as i64 } else { 0 });
+        self.write(at, &value.to_le_bytes());
+        if known {
+            self.absolute.push(at);
+        } else {
+            self.pending.push([at, g]);
+            self.want(g);
+        }
+    }
+    /// How many addresses have been noted, which spares a look at those of other objects.
+    pub(crate) fn noted(&self) -> Noted {
+        [self.absolute.n(), self.pending.n(), self.labels.n()]
+    }
+    pub(crate) fn replicate(&mut self, from: u32, to: u32, size: usize, since: Noted) {
+        self.copy(from, to, size);
+        let moved = |at: u32| Some(at.wrapping_sub(from)).filter(|&x| (x as usize) < size);
+        for i in since[0]..self.absolute.n() {
+            if let Some(x) = moved(self.absolute[i]) {
+                self.absolute.push(to + x);
+            }
+        }
+        for i in since[1]..self.pending.n() {
+            let [at, g] = self.pending[i];
+            if let Some(x) = moved(at) {
+                self.pending.push([to + x, g]);
+            }
+        }
+        for i in since[2]..self.labels.n() {
+            let [at, label, other] = self.labels[i];
+            if let Some(x) = moved(at) {
+                self.labels.push([to + x, label, other]);
+            }
+        }
+    }
+    pub(crate) fn clear(&mut self, at: u32, size: usize, since: Noted) {
+        self.zero(at, size);
+        let [absolute, pending, labels] = since.map(|n| n as usize);
+        let places = (self.absolute.all_mut()[absolute..].iter_mut())
+            .chain(
+                self.pending.all_mut()[pending..]
+                    .iter_mut()
+                    .map(|it| &mut it[0]),
+            )
+            .chain(
+                self.labels.all_mut()[labels..]
+                    .iter_mut()
+                    .map(|it| &mut it[0]),
+            );
+        for place in places {
+            if (place.wrapping_sub(at) as usize) < size {
+                *place = UNUSED;
+            }
+        }
+    }
+    fn ask_host_for(&self, g: u32) -> u64 {
+        // What another platform has shows when the program is loaded.
+        match self.target == Target::HOST {
+            true => self.host.symbol(self.name(g)),
+            false => 0,
+        }
+    }
+    pub(crate) fn import(&mut self, g: u32) -> u64 {
+        if self.target.follows_microsoft() {
+            self.define_if_word_for_objects(g);
+        }
+        if self.objects.may_define_more() {
+            self.define_ahead_of_host(g);
+        }
+        let mut a = if self.defines(g) || self.syms[g].alias != 0 {
+            return self.final_address(g);
+        } else {
+            self.ask_host_for(g)
+        };
+        if a == 0 && self.define_as_last_resort(g) {
+            self.link_with_what_objects_name();
+            if self.defines(g) || self.syms[g].alias != 0 {
+                return self.final_address(g);
+            }
+            a = self.ask_host_for(g);
+        }
+        // So does what a library has, to load which is to run it.
+        let is_known =
+            self.target == Target::HOST && (self.runs_here() || self.libraries.is_empty());
+        if a == 0 && is_known && self.syms[g].fl & G_WEAK == 0 {
+            let (name, missing) = (lossy(self.name(g)), &self.missing_libraries);
+            self.fail(format!("undefined symbol \"{name}\"{missing}"));
+        }
+        self.syms[g].fl |= G_IMPORT;
+        self.syms[g].addr = a;
+        a
+    }
+    /// To find out may add code, which has to wait for the end of the function that is being generated.
+    pub(crate) fn has_address_to_come(&self, g: u32) -> bool {
+        !self.sealed || (!self.defines(g) && self.syms[self.aliased(g)].fl & G_IMPORT == 0)
+    }
+    /// The address that a program sees.
+    pub(crate) fn final_address(&mut self, g: u32) -> u64 {
+        let g = self.aliased(g);
+        let s = self.syms[g];
+        if self.indirect
+            && s.fl & (G_FUNC | G_OF_OBJECT) == G_FUNC
+            && (s.body != 0 || s.fl & G_DEFINED != 0)
+        {
+            return self.base + self.stub(g) as u64;
+        }
+        if s.addr != 0 || s.fl & G_IMPORT != 0 {
+            s.addr
+        } else if self.defines(g) {
+            self.fail(format!("undefined symbol \"{}\"", lossy(self.name(g))));
+            0
+        } else {
+            self.import(g)
+        }
+    }
+    /// From now on any thread may run the code.
+    pub(crate) fn publish(&mut self, g: u32, code: u64) {
+        self.store(self.syms[g].slot, code);
+    }
+    fn fill_in_what_waits_for(&mut self, g: u32) {
+        let s = self.syms[g];
+        if s.stub != 0 || (s.slot == 0 && s.fix == 0) {
+            return;
+        }
+        let a = self.final_address(g);
+        let foreign = a.wrapping_sub(self.base) >= BYTES_OF_PROGRAM as u64;
+        if s.fix != 0 {
+            let mut target = (a - if foreign { a } else { self.base }) as u32;
+            if foreign {
+                target = self.write_jump_to(g, CODE);
+            }
+            self.patch(s.fix, target);
+            self.syms[g].fix = 0;
+        }
+        let slot = self.syms[g].slot;
+        if slot != 0 && self.syms[g].stub == 0 {
+            self.store(slot, a);
+            if foreign {
+                self.imports.push([slot, self.aliased(g)])
+            } else {
+                self.note_address(slot, g, a)
+            }
+        }
+    }
+    /// Of a word to which the address of a symbol has been added.
+    fn note_address(&mut self, at: u32, g: u32, address: u64) {
+        if !self.runs_here() {
+            let place = u64::from_le_bytes(self.read_array(at)).wrapping_sub(self.base) as i64;
+            let area = self.area_meant(g, address - self.base, place);
+            if area_near(place) != Some(area) {
+                return self.astray.push([at, area as u32]);
+            }
+        }
+        self.absolute.push(at)
+    }
+    /// Code that runs elsewhere is never written to.
+    pub(crate) fn refuse_addresses_in_code(&mut self) {
+        let words = self.astray.iter().chain(self.imports.all()).map(|it| it[0]);
+        let mut words = words.chain(self.absolute.all().iter().copied());
+        if words.any(|at| area_of(at) == CODE) {
+            self.fail("there is an address in the code of an object file or in assembly. It has to be position-independent".into());
+        }
+    }
+    /// Fills in every address.
+    fn finish(&mut self) {
+        self.write_sizes_of_thread_locals();
+        let (mut wanted, mut pending) = (0, 0);
+        // An address may come with a member of an archive, which wants more.
+        while wanted < self.wanted.n() || pending < self.pending.n() || self.has_to_relocate() {
+            self.relocate_objects();
+            while wanted < self.wanted.n() {
+                self.fill_in_what_waits_for(self.wanted[wanted]);
+                wanted += 1;
+            }
+            while pending < self.pending.n() {
+                let [at, g] = self.pending[pending];
+                let a = self.final_address(g);
+                self.add_to_word(at, a);
+                if a.wrapping_sub(self.base) >= BYTES_OF_PROGRAM as u64 {
+                    self.imports.push([at, self.aliased(g)])
+                } else {
+                    self.note_address(at, g, a)
+                }
+                pending += 1;
+            }
+        }
+        self.describe_functions_of_objects();
+        self.pending.clear();
+        self.wanted.clear();
+        self.sealed = true;
+        if self.error.is_none() {
+            self.flush();
+        }
+    }
+}
+
+impl Tu {
+    #[inline(always)]
+    pub(crate) fn check_linking(&mut self) -> Res {
+        let Some(error) = self.g.link.error.take() else {
+            return Ok(());
+        };
+        if self.g.link.origin_of_error != 0 {
+            return self.err_in_assembly(self.g.link.origin_of_error, &error);
+        }
+        self.g.error = error.into();
+        Err(Failed)
+    }
+    pub(crate) fn finish_linking(&mut self) -> Res {
+        self.g.link.finish();
+        self.check_linking()
+    }
+    pub(crate) fn compile_if_skipped(&mut self, g: u32) -> Res {
+        let s = self.g.link.syms[g];
+        if s.body != 0 && s.fl & G_DEFINED == 0 {
+            self.turn_into(self.g.bodies[s.body].tu);
+            self.compile_late(g)?;
+        }
+        Ok(())
+    }
+    /// Makes the slot of a function lead to its code.
+    pub(crate) fn settle(&mut self, g: u32) -> Res<u64> {
+        let to = self.g.link.aliased(g);
+        self.compile_if_skipped(to)?;
+        let l = &mut self.g.link;
+        if l.syms[to].addr == 0 {
+            l.import(to);
+        }
+        self.finish_linking()?;
+        let to = self.g.link.aliased(to);
+        self.compile_if_skipped(to)?;
+        self.finish_linking()?;
+        let a = self.g.link.syms[to].addr;
+        self.g.link.publish(g, a);
+        Ok(a)
+    }
+    pub(crate) fn compile_what_is_used(&mut self) -> Res {
+        let mut i = 0;
+        if self.g.optimizes_ahead() {
+            return self.optimize_what_is_used();
+        } else if !self.g.link.indirect {
+            while i < self.g.link.wanted.n() {
+                let g = self.g.link.wanted[i];
+                self.compile_if_skipped(g)?;
+                // A member of an archive may want more.
+                if self.g.link.objects.may_define_more() {
+                    self.g.link.final_address(g);
+                }
+                i += 1;
+            }
+            return Ok(());
+        }
+        self.finish_linking()?;
+        while i < self.g.link.stubbed.n() {
+            self.settle(self.g.link.stubbed[i])?;
+            i += 1;
+        }
+        Ok(())
+    }
+}

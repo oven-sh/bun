@@ -188,6 +188,7 @@ export default b.declarations(
   b.extend("process.dlopen", { loadsMachineCodeAs: "process.dlopen" }),
   b.extend("%NativeFunctions%.FfiBindTsCc", { loadsMachineCodeAs: "bun:ffi.cc" }),
   b.extend("Bun.FFI.dlopen", { loadsMachineCodeAs: "bun:ffi.dlopen" }),
+  b.extend("Bun.FFI.loadEmbeddedAddon", { loadsMachineCodeAs: "bun:ffi.dlopen" }),
   b.extend("Bun.FFI.linkSymbols", { loadsMachineCodeAs: "bun:ffi.linkSymbols" }),
   b.extend("Bun.FFI.cfunction", { loadsMachineCodeAs: "bun:ffi.CFunction" }),
   b.extend("%NativeFunctions%.FfiBindTsOpenLibrary", { loadsMachineCodeAs: "bun:ffi.dlopen" }),

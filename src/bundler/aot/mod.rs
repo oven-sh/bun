@@ -208,7 +208,8 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             root_directory: Box::from(&options.paths.root_directory[..]),
         },
     )
-    .with_assets(assets_by_absolute_paths, assets_root);
+    .with_assets(assets_by_absolute_paths, assets_root)
+    .with_options(&options, working_directory);
     let mut said_by_compiler = Log::init();
     let result = bun_aot::compile(&options, &services, &mut said_by_compiler);
     // SAFETY: the log outlives the build, and the reference ends with the statement.

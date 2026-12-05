@@ -1,0 +1,35 @@
+mistakes 0
+shuffle f e d c b a 9 8 7 6 5 4 3 2 1 0
+shuffle 0 10 1 11 2 12 3 13 4 14 5 15 6 16 7 17
+shuffle 5 6 7 8 9 a b c d e f 10 11 12 13 14
+shuffle 0 2 4 6 8 a c e 10 12 14 16 18 1a 1c 1e
+shuffle 1f 3 11 3 0 9 1e 2 2 10 f 1d 1 1 14 7
+shuffle 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3
+shuffle 8 9 18 19 a b 1a 1b c d 1c 1d e f 1e 1f
+shuffle 0 1 12 13 4 5 16 17 8 9 1a 1b c d 1e 1f
+shuffle 2 3 0 1 6 7 4 5 a b 8 9 e f c d
+shuffle 4 5 6 7 0 1 2 3 1c 1d 1e 1f 18 19 1a 1b
+shuffle 10 11 12 13 4 5 6 7 8 9 a b c d e f
+shuffle 18 19 1a 1b 8 9 a b 14 15 16 17 4 5 6 7
+shuffle c d e f 8 9 a b 4 5 6 7 0 1 2 3
+shuffle 8 9 a b c d e f 10 11 12 13 14 15 16 17
+shuffle 18 19 1a 1b 1c 1d 1e 1f 8 9 a b c d e f
+S(w, W, 5, 2) 14 15 16 17 8 9 a b
+S(w, W, 0, 1, 2, 3, 4, 5, 6, 7) 0 1 2 3 4 5 6 7 8 9 a b c d e f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f
+S(S(w, W, 7, 6, 5, 4, 3, 2, 1, 0), S(w, W, 0, 1, 2, 3, 4, 5, 6, 7), 1, 9, 6, 14, 3, 3, 15, 0) 18 19 1a 1b 4 5 6 7 4 5 6 7 18 19 1a 1b 10 11 12 13 10 11 12 13 1c 1d 1e 1f 1c 1d 1e 1f
+168 257 9 15 63 75 2 1 65 95 9 36
+global 1 0 0 0 2 0 0 0 3 0 0 0 0 0 0 0
+nested.v[0] + nested.v[1] 0 0 90 40 0 0 d0 40 0 0 a0 40 0 0 c0 40
+folded 4 0 0 0 7 0 0 0 a 0 0 0 d 0 0 0
+watched 2 0 0 0 3 0 0 0 4 0 0 0 1 0 0 0
+global 2 0 0 0 20 0 0 0 3 0 0 0 9 0 0 0
+global 2 0 0 0 20 0 0 0 4d 0 0 0 9 0 0 0
+((int16_tx2){1, 2} + (int16_tx2){3, 4}) 4 0 6 0
+((int64_t)(int32_tx2){1, 2}) 1 0 0 0 2 0 0 0
+(int32_tx2)0x100000002ll 2 0 0 0 1 0 0 0
+(unsigned __int128)global >> 8 0 0 0 20 0 0 0 4d 0 0 0 9 0 0 0 0
+(int4)5 5 0 0 0 5 0 0 0 5 0 0 0 5 0 0 0
+16 16 1 4 9
+askew 1 4 0 0 0 6 0 0 0 8 0 0 0 a 0 0 0
+alignment 1020
+under_pressure(in, 100) 5e 4f 62 d0 7a e0 c5 54 6a e0 8 c7 4c b0 bb b4

@@ -1,5 +1,3 @@
-// cc() (TinyCC) treats #warning as a hard error, so the bundled header must
-// compile cleanly with NAPI_EXPERIMENTAL defined.
 #define NAPI_EXPERIMENTAL
 #define NODE_API_EXPERIMENTAL_NOGC_ENV_OPT_OUT
 #include <node_api.h>

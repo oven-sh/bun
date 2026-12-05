@@ -1,0 +1,1593 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import {
+  bunEnv,
+  bunExe,
+  isArm64,
+  isASAN,
+  isLinux,
+  isMacOS,
+  isMusl,
+  isWindows,
+  normalizeBunSnapshot,
+  tempDir,
+} from "harness";
+import { mkfifo } from "mkfifo";
+import { appendFileSync, chmodSync, cpSync, existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { delimiter, join } from "node:path";
+
+const isSupported = isLinux || isMacOS || isWindows;
+const otherProcessor =
+  (isWindows ? "windows" : process.platform) + (isArm64 ? "-x64" : "-arm64") + (isMusl ? "-musl" : "");
+const executable = isWindows ? "./out.exe" : "./out";
+
+async function spawn(cmd: string[], cwd: string, env = {}) {
+  await using proc = Bun.spawn({ cmd, cwd, env: { ...bunEnv, ...env }, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return {
+    stdout: normalizeBunSnapshot(stdout, cwd),
+    stderr: normalizeBunSnapshot(stderr, cwd),
+    exitCode,
+    signalCode: proc.signalCode,
+  };
+}
+
+async function run(files: Record<string, string>, ...args: string[]) {
+  using dir = tempDir("import-c", files);
+  return await spawn([bunExe(), ...args], String(dir));
+}
+
+const add = "int add(int a, int b) { return a + b; }";
+
+const asLeftByParent = `
+  #include <fcntl.h>
+  #include <stdio.h>
+  #include <string.h>
+  __attribute__((constructor)) static void start(int argc, char **argv) { printf("%d %s ", argc, argv[argc - 1]); }
+  int main(int argc, char **argv) {
+    printf("%d %d %d", argv[1] == argv[0] + strlen(argv[0]) + 1, fcntl(0, F_GETFD), fcntl(7, F_GETFD));
+  }`;
+
+test.concurrent('with { type: "file" } imports the path', async () => {
+  const { stdout, exitCode } = await run(
+    { "add.c": add, "index.js": `import path from "./add.c" with { type: "file" }; console.log(path);` },
+    "index.js",
+  );
+  expect(stdout).toBe("<dir>/add.c");
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent("HTML and CSS refer to a C file as to any other", async () => {
+  using dir = tempDir("c-as-asset", {
+    "add.c": add,
+    "index.html": `<link rel="stylesheet" href="./index.css"><img src="./add.c">`,
+    "index.css": `a { background: url(./add.c) }`,
+  });
+  const { exitCode, stderr } = await spawn([bunExe(), "build", "index.html", "--outdir=out"], String(dir));
+  expect(stderr).not.toContain("error");
+  const asset = readdirSync(join(String(dir), "out")).find(name => name.endsWith(".c"))!;
+  expect(await Bun.file(join(String(dir), "out", asset)).text()).toBe(add);
+  expect(exitCode).toBe(0);
+});
+
+test.skipIf(isSupported)("other platforms say how to get the path", async () => {
+  const { stderr, exitCode } = await run({ "add.c": add, "index.js": `import "./add.c";` }, "index.js");
+  expect(stderr).toContain('with { type: "file" }');
+  expect(exitCode).toBe(1);
+});
+
+describe.skipIf(!isSupported).concurrent("import", () => {
+  test("what assembly defines and C declares", async () => {
+    const define = (name: string, value: number) =>
+      `.globl ${name}\n${name}: ${isArm64 ? `mov w0, #${value}` : `movl $${value}, %eax`}\nret\n`;
+    const prefix = isMacOS ? "_" : "";
+    const files = {
+      "a.c": `#pragma comment(lib, "b.s")\nasm(${JSON.stringify(define(prefix + "a", 1))});\nint a(void), b(void);`,
+      "b.s": define(prefix + "b", 2) + define(prefix + "c", 3),
+      "main.c": `#pragma comment(lib, "main.s")`,
+      "main.s": define(prefix + "main", 4),
+      "index.js": `import * as c from "./a.c"; console.log(c.a(), c.b(), c.c);`,
+    };
+    expect(await run(files, "index.js")).toMatchObject({ stdout: "1 2 undefined", stderr: "", exitCode: 0 });
+    expect(await run(files, "main.c")).toMatchObject({ stdout: "", stderr: "", exitCode: 4 });
+  });
+
+  test.each([
+    ["named", `import { add } from "./add.c"; console.log(add(1, 2));`],
+    ["namespace", `import * as c from "./add.c"; console.log(c.add(1, 2));`],
+    ["default", `import c from "./add.c"; console.log(c.add(1, 2));`],
+    ["dynamic", `console.log((await import("./add.c")).add(1, 2));`],
+    ["require", `console.log(require("./add.c").add(1, 2));`],
+    ["attribute", `import { add } from "./add.txt" with { type: "c" }; console.log(add(1, 2));`],
+    [
+      "plugin",
+      `Bun.plugin({ name: "c", setup(build) {
+         build.onLoad({ filter: /\\.txt$/ }, () => ({ loader: "c", contents: "int add(int a, int b) { return a + b; }" }));
+       } });
+       console.log(require("./add.txt").add(1, 2));`,
+    ],
+  ])("%s", async (_, index) => {
+    const { stdout, stderr, exitCode } = await run({ "add.c": add, "add.txt": add, "index.js": index }, "index.js");
+    expect(stderr).toBe("");
+    expect(stdout).toBe("3");
+    expect(exitCode).toBe(0);
+  });
+
+  test("signatures come from the declarations", async () => {
+    const { stdout, stderr, exitCode } = await run(
+      {
+        "types.c": `
+          #include <stdbool.h>
+          #include <stdint.h>
+          #include <string.h>
+          enum color { red, green = 7 };
+          int8_t i8(int8_t x) { return x - 1; }
+          uint8_t u8(uint8_t x) { return x + 1; }
+          int16_t i16(int16_t x) { return x - 1; }
+          uint16_t u16(uint16_t x) { return x + 1; }
+          int32_t i32(int32_t x) { return -x; }
+          uint32_t u32(uint32_t x) { return ~x; }
+          int64_t i64(int64_t x) { return -x; }
+          uint64_t u64(uint64_t x) { return x << 1; }
+          float f32(float x) { return x / 2; }
+          double f64(double x) { return x / 3; }
+          bool negate(bool x) { return !x; }
+          enum color next(enum color x) { return x == red ? green : red; }
+          size_t length(const char *s) { return strlen(s); }
+          const char *text(int none) { return none ? 0 : "h\\xc3\\xa9llo"; }
+          void fill(uint8_t bytes[], int n) { memset(bytes, 9, n); }
+          void *same(void *p) { return p; }
+          int apply(int (*f)(int), int x) { return f ? f(x) : -1; }
+          double mixed(int a, double b, long c, float d, int e, int f, int g, int h, int i, double j) { return a + b + c + d + e + f + g + h + i + j; }
+          int old_style(a, b) char a; float b; { return a + b * 2; }
+          static int hidden(void) { return 1; }
+          inline int only_inline(void) { return hidden(); }
+          int declared(void);
+          int variable = 1;
+        `,
+        "index.js": `
+          import * as c from "./types.c";
+          import { JSCallback } from "bun:ffi";
+          const bytes = new Uint8Array(4);
+          const twice = new JSCallback(x => x * 2, { args: ["int"], returns: "int" });
+          console.log(JSON.stringify({
+            names: Object.keys(c).join(" "),
+            narrow: [c.i8(-128), c.u8(255), c.i16(-32768), c.u16(65535)],
+            words: [c.i32(5), c.u32(0), c.i64(5), String(c.i64(2n ** 62n)), c.u64(4), String(c.u64(2n ** 62n))],
+            floats: [c.f32(3), c.f64(1)],
+            others: [c.negate(false), c.next(0), c.length("héllo"), c.text(0), c.text(1), c.same(null), c.same(4096)],
+            fill: [c.fill(bytes, 3) === undefined, ...bytes],
+            calls: [c.apply(twice, 21), c.apply(null, 21), c.mixed(1, 2.5, 3, 4.5, 5, 6, 7, 8, 9, 10.25), c.old_style(1, 1.5)],
+            function: [c.mixed.name, c.mixed.length],
+          }, null, 1).replace(/\\n  +/g, " "));
+          twice.close();
+        `,
+      },
+      "index.js",
+    );
+    expect(stderr).toBe("");
+    expect(stdout).toMatchInlineSnapshot(`
+      "{
+       "names": "apply default f32 f64 fill i16 i32 i64 i8 length mixed negate next old_style same text u16 u32 u64 u8",
+       "narrow": [ 127, 0, 32767, 0
+       ],
+       "words": [ -5, 4294967295, -5, "-4611686018427387904", 8, "9223372036854775808"
+       ],
+       "floats": [ 1.5, 0.3333333333333333
+       ],
+       "others": [ true, 7, 6, "héllo", null, null, 4096
+       ],
+       "fill": [ true, 9, 9, 9, 0
+       ],
+       "calls": [ 42, -1, 56.25, 4
+       ],
+       "function": [ "mixed", 10
+       ]
+      }"
+    `);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a signature that JavaScript cannot call throws at the call", async () => {
+    const { stdout, exitCode } = await run(
+      {
+        "a.c": `
+          struct point { int x, y; };
+          struct point returns(void) { return (struct point){ 1, 2 }; }
+          int takes(struct point p) { return p.x; }
+          __int128 wide(void) { return 1; }
+          int variadic(int n, ...) { return n; }
+          int many(${Array.from({ length: 33 }, (_, i) => "int p" + i)}) { return p0; }
+          int most(${Array.from({ length: 32 }, (_, i) => "int p" + i)}) { return p31; }
+        `,
+        "index.js": `
+          const { most, ...others } = require("./a.c");
+          for (const f of Object.values(others)) try { f(); } catch (e) { console.log(f.name, e.name, e.message); }
+          console.log(most(...Array.from({ length: 32 }, (_, i) => i)));
+        `,
+      },
+      "index.js",
+    );
+    expect(stdout).toMatchInlineSnapshot(`
+      "returns TypeError This C function cannot be called from JavaScript yet, because it returns a struct, a union, a long double or a 128-bit integer
+      takes TypeError This C function cannot be called from JavaScript yet, because it takes a struct, a union, a long double or a 128-bit integer
+      wide TypeError This C function cannot be called from JavaScript yet, because it returns a struct, a union, a long double or a 128-bit integer
+      variadic TypeError This C function cannot be called from JavaScript yet, because it takes a variable number of arguments
+      many TypeError This C function cannot be called from JavaScript yet, because it has more than 32 parameters
+      31"
+    `);
+    expect(exitCode).toBe(0);
+  });
+
+  test("constructors run at the import, atexit handlers and destructors at the exit", async () => {
+    const { stdout, exitCode } = await run(
+      {
+        "a.c": `
+          #include <stdio.h>
+          #include <stdlib.h>
+          static void first(void) { puts("registered first"); }
+          static void second(void) { puts("registered second"); }
+          __attribute__((constructor)) static void start(void) { puts("constructor"); atexit(first); atexit(second); }
+          __attribute__((destructor)) static void stop(void) { puts("destructor"); }
+          int main(void) { puts("main is not called"); }
+        `,
+        "index.js": `import "./a.c"; console.log("imported");`,
+      },
+      "index.js",
+    );
+    expect(stdout).toMatchInlineSnapshot(`
+      "constructor
+      imported
+      registered second
+      registered first
+      destructor"
+    `);
+    expect(exitCode).toBe(0);
+  });
+
+  test("workers share the variables of a file", async () => {
+    const { stdout, exitCode } = await run(
+      {
+        "counter.c": `
+          static _Atomic long shared; static _Thread_local long own = 100;
+          long bump(int n) { for (int i = 0; i < n; i++) shared++, own++; return own; }
+          long total(void) { return shared; }
+        `,
+        "worker.js": `import { bump } from "./counter.c"; postMessage(bump(100000));`,
+        "index.js": `
+          const results = await Promise.all([0, 1, 2].map(() => new Promise(resolve => {
+            new Worker("./worker.js").onmessage = event => resolve(event.data);
+          })));
+          const { bump, total } = require("./counter.c");
+          console.log(results, bump(1), total());
+        `,
+      },
+      "index.js",
+    );
+    expect(stdout).toBe("[ 100100, 100100, 100100 ] 101 300001");
+    expect(exitCode).toBe(0);
+  });
+
+  test("a worker does not run main()", async () => {
+    const { stdout, exitCode } = await run(
+      {
+        "main.c": `#include <stdio.h>\nint main(void) { puts("main"); return 3; }`,
+        "index.js": `new Worker("./main.c").addEventListener("close", event => console.log(event.code));`,
+      },
+      "index.js",
+    );
+    expect(stdout).toBe("0");
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["--no-ffi-cc", "index.js"],
+    ["--no-addons", "index.js"],
+    ["--no-ffi-cc", "main.c"],
+    ["--no-addons", "main.c"],
+  ])("%s %s throws", async (flag, file) => {
+    const files = { "main.c": "int main(void) { return 3; }", "index.js": `import "./main.c";` };
+    const { stderr, exitCode } = await run(files, flag, file);
+    expect(stderr).toContain("ERR_FFI_CC_DISABLED");
+    expect(exitCode).toBe(1);
+  });
+
+  test.skipIf(isWindows)("a header may come in pieces", async () => {
+    using dir = tempDir("c-from-pipe", { "main.c": `#include "pipe.h"` });
+    mkfifo(join(String(dir), "pipe.h"));
+    // More than the pipe holds, so that no read returns all of it.
+    const text = Buffer.alloc(300_000, "\n") + "int main(void) { return 9; }";
+    const [result] = await Promise.all([
+      spawn([bunExe(), "main.c"], String(dir)),
+      writeFile(join(String(dir), "pipe.h"), text),
+    ]);
+    expect(result).toMatchObject({ stderr: "", exitCode: 9 });
+  });
+
+  test("a file is compiled again if it or a header has changed", async () => {
+    const { stdout, exitCode } = await run(
+      {
+        "a.c": `#include "a.h"\nstatic int calls; int f(void) { return BASE + ++calls; }`,
+        "a.h": `#define BASE 10`,
+        "index.js": `
+          const { writeFileSync } = require("fs");
+          const again = () => (delete require.cache[require.resolve("./a.c")], require("./a.c").f);
+          const first = again();
+          console.log(first(), again()());
+          writeFileSync("a.h", "#define BASE 20");
+          console.log(again()(), first());
+          writeFileSync("a.c", "int f(void) { return 0; }");
+          console.log(again()(), first());
+        `,
+      },
+      "index.js",
+    );
+    expect(stdout).toBe("11 12\n21 13\n0 14");
+    expect(exitCode).toBe(0);
+  });
+
+  const fromText = `
+    const urls = [URL.createObjectURL(new File([${JSON.stringify(add)}], "a.c")), "data:text/x-c," + ${JSON.stringify(add)}, "./add.c"];
+    for (const url of urls) console.log(await import(url, { with: { type: "c" } }).then(it => it.add(1, 2), e => e.name));
+  `;
+  test.each([
+    [[], "3\n3\n3"],
+    [["--disallow-code-generation-from-strings"], "3\n3\n3"],
+    [["--disallow-code-generation-from-strings=strict"], "EvalError\nEvalError\n3"],
+  ])("blob: and data: URLs with %j", async (flags, stdout) => {
+    const result = await run({ "add.c": add, "index.js": fromText }, ...flags, "index.js");
+    expect(result).toMatchObject({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test("--watch knows the headers of a file that a worker has loaded first", async () => {
+    using dir = tempDir("watch-c", {
+      "value.h": "#define VALUE 1",
+      "value.c": `#include "value.h"\nint value(void) { return VALUE; }`,
+      "worker.js": `require("./value.c"); postMessage(0);`,
+      "index.js": `new Worker("./worker.js").onmessage = () => console.log("value", require("./value.c").value());`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--watch", "--no-clear-screen", "index.js"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    let output = "";
+    let hasChanged = false;
+    for await (const chunk of proc.stdout.pipeThrough(new TextDecoderStream())) {
+      output += chunk;
+      if (output.includes("value 2")) break;
+      if (output.includes("value 1") && !hasChanged) {
+        hasChanged = true;
+        await Bun.write(join(String(dir), "value.h"), "#define VALUE 2");
+      }
+    }
+    proc.kill();
+    expect(output).toContain("value 2");
+  });
+
+  test("memory goes to and comes from the C library", async () => {
+    const { stdout, exitCode } = await run(
+      {
+        "a.c": `
+          #include <stdlib.h>
+          #include <string.h>
+          char *copy(const char *s) { return strdup(s); }
+          void release(void *p) { free(realloc(p, 100000)); }
+        `,
+        "index.js": `
+          import { copy, release } from "./a.c";
+          import { CString } from "bun:ffi";
+          const p = copy("abc");
+          console.log(String(new CString(p)));
+          release(p);
+        `,
+      },
+      "index.js",
+    );
+    expect(stdout).toBe("abc");
+    expect(exitCode).toBe(0);
+  });
+});
+
+describe.skipIf(!isSupported).concurrent("Node-API", () => {
+  const files = {
+    "plain.c": `
+      #include <node_api.h>
+      napi_value hello(napi_env env) { napi_value s; napi_create_string_utf8(env, "hello", NAPI_AUTO_LENGTH, &s); return s; }
+      napi_value pair(int a, napi_env env, napi_value b) {
+        napi_value array, first;
+        napi_create_array(env, &array);
+        napi_create_int32(env, a, &first);
+        napi_set_element(env, array, 0, first);
+        napi_set_element(env, array, 1, b);
+        return array;
+      }
+      napi_value same(napi_value value) { return value; }
+      napi_value nothing(node_api_basic_env env) { return NULL; }
+      napi_value count(napi_env env, napi_callback_info info) {
+        size_t n = 0;
+        napi_value result;
+        napi_get_cb_info(env, info, &n, NULL, NULL, NULL);
+        napi_create_uint32(env, n, &result);
+        return result;
+      }
+      void keep(napi_env env, void *data) { napi_set_instance_data(env, data, NULL, NULL); }
+      void *kept(napi_env env) { void *data; napi_get_instance_data(env, &data); return data; }
+      int fail(napi_env env, const char *message) { napi_throw_range_error(env, "CODE", message); return 1; }
+      napi_value call(napi_env env, napi_value f) { napi_value result = NULL; napi_call_function(env, f, f, 0, NULL, &result); return result; }
+      const char *file(napi_env env) { const char *name; node_api_get_module_file_name(env, &name); return name; }
+      napi_status refer(napi_env env, napi_value value) {
+        napi_ref ref;
+        napi_status status = napi_create_reference(env, value, 1, &ref);
+        return status ? status : napi_delete_reference(env, ref);
+      }
+      int odd(napi_callback_info info) { return 0; }
+      napi_env back(napi_env env) { return env; }
+    `,
+    "plain.js": `
+      import * as c from "./plain.c";
+      c.keep(4096);
+      console.log(JSON.stringify([c.hello(), c.pair(1, { b: 2 }), c.same("x"), c.count(1, 2, 3), c.kept(), c.call(() => 5)]));
+      console.log(c.same(), c.nothing(), c.pair.name, c.pair.length, c.count.name, /^file:.*plain.*c$/.test(c.file()), c.refer(1));
+      for (const f of [() => c.fail("message"), () => c.call(() => { throw new Error("thrown"); }), () => c.pair(Symbol()), c.odd, c.back])
+        try { f(); } catch (e) { console.log(e.name, e.code, e.message); }
+    `,
+    "addon.c": `
+      #define NAPI_VERSION 9
+      #include <node/node_api.h>
+      static int loads;
+      int hidden(void) { return 1; }
+      static napi_value file(napi_env env, napi_callback_info info) {
+        const char *name;
+        napi_value result;
+        node_api_get_module_file_name(env, &name);
+        napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &result);
+        return result;
+      }
+      NAPI_MODULE_INIT() {
+        napi_value f, n;
+        napi_create_function(env, "file", NAPI_AUTO_LENGTH, file, NULL, &f);
+        napi_set_named_property(env, exports, "file", f);
+        napi_create_int32(env, ++loads, &n);
+        napi_set_named_property(env, exports, "loads", n);
+        return NULL;
+      }
+    `,
+    "addon.js": `import { file, loads } from "./addon.c"; import * as all from "./addon.c"; console.log(file().slice(0, 8), loads, "hidden" in all);`,
+    "again.js": `
+      const first = require("./addon.c");
+      delete require.cache[require.resolve("./addon.c")];
+      console.log(first.file(), first.loads, require("./addon.c").loads);
+      new Worker("./addon.js");
+    `,
+    "returns.c": `#include <node_api.h>\nNAPI_MODULE_INIT() { napi_value n; napi_create_int32(env, 7, &n); return n; }`,
+    "throws.c": `#include <node_api.h>\nNAPI_MODULE_INIT() { napi_throw_error(env, NULL, "not today"); return NULL; }`,
+    "registers.c": `
+      #include <node_api.h>
+      static napi_value init(napi_env env, napi_value exports) { napi_value array; napi_create_array_with_length(env, 3, &array); return array; }
+      __attribute__((constructor)) static void start(void) { napi_module_register(&(napi_module){ .nm_register_func = init, .nm_modname = "old" }); }
+    `,
+    "others.js": `
+      import seven from "./returns.c";
+      console.log(seven, require("./registers.c").length);
+      try { require("./throws.c"); } catch (e) { console.log(e.message); }
+    `,
+    "function.c": `
+      #include <node_api.h>
+      static napi_value seven(napi_env env, napi_callback_info info) { napi_value n; napi_create_int32(env, 7, &n); return n; }
+      NAPI_MODULE_INIT() { napi_value f; napi_create_function(env, "seven", NAPI_AUTO_LENGTH, seven, NULL, &f); return f; }
+    `,
+    "both.js": `
+      import seven from "./function.c";
+      const required = require("./addon.c");
+      const imported = await import("./addon.c");
+      console.log(required.loads, imported.loads, required === imported.default, require("./function.c")(), require("./function.c") === seven);
+      for (const turn of [1, 2]) await import("./throws.c").catch(e => console.log(e.message));
+      try { require("./throws.c"); } catch (e) { console.log(e.message); }
+    `,
+    "main.c": `#include <js_native_api.h>\nint main(void) { return NAPI_VERSION; }`,
+  };
+  const plain = `["hello",[1,{"b":2}],"x",3,4096,5]
+undefined undefined pair 2 count true 0
+RangeError CODE message
+Error undefined thrown
+TypeError undefined bun:ffi cannot convert argument to 'i32'
+TypeError undefined This C function cannot be called from JavaScript yet, because it takes a napi_callback_info, and is not a napi_callback
+TypeError undefined This C function cannot be called from JavaScript yet, because it returns a napi_env`;
+  const cases = [
+    ["plain.js", plain],
+    ["addon.js", "file:/// 1 false"],
+    ["others.js", "7 3\nnot today"],
+  ];
+  const both = ["both.js", "1 1 true 7 true\nnot today\nnot today\nnot today"];
+
+  test.each([...cases, both, ["again.js", `file://${isWindows ? "/" : ""}<dir>/addon.c 1 2\nfile:/// 3 false`]])(
+    "%s",
+    async (entry, stdout) => {
+      expect(await run(files, entry)).toMatchObject({ stdout, stderr: "", exitCode: 0 });
+    },
+  );
+
+  test.each(cases)("%s, bundled", async (entry, stdout) => {
+    using dir = tempDir("napi-c", files);
+    const built = await spawn([bunExe(), "build", "--target=bun", entry, "--outdir=out"], String(dir));
+    expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(await spawn([bunExe(), "out/" + entry], String(dir))).toMatchObject({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  const program = (parameters: string, body: string) => `
+    #include <node_api.h>
+    #include <stdio.h>
+    static volatile int turns;
+    __attribute__((constructor)) static void becomes_hot(void) { while (turns < 1000000) turns++; }
+    static napi_status run(napi_env env, const char *text) {
+      napi_value script, result;
+      napi_create_string_utf8(env, text, NAPI_AUTO_LENGTH, &script);
+      return napi_run_script(env, script, &result);
+    }
+    int main(${parameters}) { ${body} }`;
+
+  test.each([
+    ["napi_env env", `return run(env, "console.log(1 + 1)") + 3;`, "2"],
+    ["int argc, char **argv, napi_env env", `return run(env, argv[argc - 1]) + 3;`, "argument"],
+    ["napi_env env, int argc, char **argv", `return run(env, argv[argc - 1]) + 3;`, "argument"],
+    ["int argc, char **argv, char **envp, napi_env env", `return run(env, argv[1]) + (*envp ? 3 : 0);`, "argument"],
+  ])("main(%s)", async (parameters, body, stdout) => {
+    const result = await run({ "main.c": program(parameters, body) }, "main.c", `console.log("argument")`);
+    expect(result).toMatchObject({ stdout, stderr: "", exitCode: 3 });
+  });
+
+  test("the event loop runs once main() has returned", async () => {
+    const body = `run(env, "setTimeout(() => console.log('timer')); Promise.resolve().then(() => console.log('promise'))"); return 3;`;
+    expect(await run({ "main.c": program("napi_env env", body) }, "main.c")).toMatchObject({
+      stdout: "promise\ntimer",
+      stderr: "",
+      exitCode: 3,
+    });
+  });
+
+  test("what main() loads may import a file of an unknown type, and the functions of the program", async () => {
+    const load = "process.getBuiltinModule('module').createRequire(Bun.main)('./loaded.mjs')";
+    const files = {
+      "main.c": `int seven(void) { return 7; }` + program("napi_env env", `return run(env, "${load}");`),
+      "loaded.mjs": `import path from "./file.dat"; console.log(path.endsWith("file.dat"), require("./main.c").seven());`,
+      "file.dat": "<<<",
+    };
+    expect(await run(files, "main.c")).toMatchObject({ stdout: "true 7", stderr: "", exitCode: 0 });
+  });
+
+  test("what main() leaves pending is thrown", async () => {
+    const body = `napi_throw_error(env, NULL, "left behind"); return 3;`;
+    const { stderr, exitCode } = await run({ "main.c": program("napi_env env", body) }, "main.c");
+    expect(stderr).toContain("left behind");
+    expect(exitCode).toBe(1);
+  });
+
+  test.each(["", `require("./main.c");`, `import "./main.c";`])("main() runs once: %j", async preload => {
+    const body = `return run(env, "process.getBuiltinModule('module').createRequire(Bun.main)(Bun.main); console.log(1)");`;
+    const files = { "main.c": program("napi_env env", body), "preload.js": preload };
+    expect(await run(files, "--preload=./preload.js", "main.c")).toMatchObject({
+      stdout: "1",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("main() that takes a napi_env and returns an unsigned int", async () => {
+    const files = { "main.c": `#include <node_api.h>\nunsigned main(napi_env env) { return -1; }` };
+    expect(await run(files, "main.c")).toMatchObject({ stderr: "", exitCode: 255 });
+  });
+
+  test("main() that returns zero leaves process.exitCode alone", async () => {
+    const files = { "main.c": program("napi_env env", `return run(env, "process.exitCode = 9");`) };
+    expect(await run(files, "main.c")).toMatchObject({ stderr: "", exitCode: 9 });
+  });
+
+  test("the process stays as JavaScript needs it", async () => {
+    // (func (export "f") (result i32) (i32.load (i32.const -4))) (memory 1)
+    const wasm = "0061736d010000000105016000017f030201000503010001070501016600000a09010700417c2802000b";
+    const trap = `try { new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('${wasm}', 'hex'))).exports.f() } catch (e) { console.log(e.name) }`;
+    const body = `atexit(last); puts("first"); run(env, "${trap}"); return run(env, "setTimeout(() => console.log('timer'))");`;
+    const last = `#include <stdio.h>\n#include <stdlib.h>\nstatic void last(void) { puts("last"); }`;
+    expect(await run({ "main.c": last + program("napi_env env", body) }, "main.c")).toMatchObject({
+      stdout: "first\nRuntimeError\ntimer\nlast",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("--compile of a program that takes a napi_env", async () => {
+    using dir = tempDir("napi-main-c", {
+      "main.c": program("napi_env env", `return run(env, "console.log(1 + 1)") + 3;`),
+    });
+    const built = await spawn([bunExe(), "build", "--compile", "main.c", "--outfile=out"], String(dir));
+    expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(await spawn([executable], String(dir))).toMatchObject({ stdout: "2", stderr: "", exitCode: 3 });
+  });
+
+  test("a program may include the headers", async () => {
+    expect(await run(files, "main.c")).toMatchObject({ stderr: "", exitCode: 10 });
+  });
+});
+
+describe.skipIf(!isSupported).concurrent("errors", () => {
+  test("are build messages with a position", async () => {
+    const { stdout, exitCode } = await run(
+      {
+        "a.c": `#include "a.h"`,
+        "a.h": `int ok;\nint f(void) { return missing; }\n`,
+        "b.c": add,
+        "index.js": `
+          try { require("./a.c"); } catch ({ name, message, position: { file, line, lineText } }) {
+            console.log(name, message, file, line, lineText);
+          }
+          console.log(require("./b.c").add(1, 2));
+        `,
+      },
+      "index.js",
+    );
+    expect(stdout).toMatchInlineSnapshot(`
+      "BuildMessage missing is not declared <dir>/a.h 2 int f(void) { return missing; }
+      3"
+    `);
+    expect(exitCode).toBe(0);
+  });
+
+  test("point to what is wrong", async () => {
+    const sources = [
+      "int f(void) {\n  return missing\n  ;\n}",
+      "int x = 1 $y;",
+      "#define T 1\nint a[] = { T\n  T };",
+      "#define F(a) a\nint x =\n  F(1, 2);",
+      "#define F(1) a\n\nint x = F(1);",
+      "#define F(a) 1\nint x = F(\n#",
+      "int x;\n#include <nothing/here.h>",
+      "int x;\n#if 1 +\n#endif",
+      "int f(void) {\n  return 1;\n",
+      "int x;\n#define 1",
+      '#include "/dev/zero"',
+      'void f(void) {\n  asm("nop");\n  int x;\n  asm(".error \\"stop\\"");\n}',
+      'asm(".text");\nasm(".data\\n.long 1f");\nint x;',
+      '#pragma comment(lib, "broken.S")',
+      "int f(void *p) {\n  return __builtin_stdc_bit_width(*p);\n}",
+      "_Atomic struct { int a; } s;\nvoid f(void) {\n  s += 1;\n}",
+    ];
+    const { stdout, exitCode } = await run(
+      {
+        ...Object.fromEntries(sources.map((source, i) => [`${i}.c`, source])),
+        "broken.S": "#define X .what\n.text\n  X\n",
+        "index.js": `
+          for (let i = 0; i < ${sources.length}; i++)
+            try { require("./" + i + ".c"); } catch ({ message, position: { line, column } }) {
+              console.log(line + ":" + column, message);
+            }
+        `,
+      },
+      "index.js",
+    );
+    expect(stdout).toMatchInlineSnapshot(`
+      "2:10 missing is not declared
+      1:11 ';' expected
+      3:3 '}' expected
+      3:3 too many macro arguments
+      3:9 bad macro parameter
+      2:9 unterminated macro call
+      2:26 could not find "nothing/here.h"
+      2:8 bad #if
+      3:1 '}' expected
+      2:10 macro name expected
+      1:21 could not find "/dev/zero"
+      4:3 stop in \`.error "stop"\`
+      2:1 this is no address, or a label is missing
+      3:3 unknown directive in \`.what\`
+      2:37 bad arguments for __builtin_stdc_bit_width
+      3:9 bad operands"
+    `);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["syntax", "int f( { }", "')' expected"],
+    ["missing header", "#include <nothing/here.h>", 'could not find "nothing/here.h"'],
+    ["napi.h", "#include <napi.h>", 'could not find "napi.h", which is for C++. Node-API for C is in "node_api.h"'],
+    ["function defined twice", "int f(void) { return 1; } int f(void) { return 2; }", "redefinition"],
+    [
+      "static function defined twice",
+      "static int f(void) { return 1; } static int f(void) { return 2; }",
+      "redefinition",
+    ],
+    ["inline function defined twice", "static inline void f(void) {} static inline void f(void) {}", "redefinition"],
+    ["#error", "#error stop here", "error: #error stop here"],
+    ["undefined symbol", "int nowhere(void); int main(void) { return nowhere(); }", 'undefined symbol "nowhere"'],
+    [
+      "missing library",
+      '#pragma comment(lib, "nothing")\nint nowhere(void); int main(void) { return nowhere(); }',
+      'undefined symbol "nowhere"; could not load the library "nothing"',
+    ],
+    ["duplicate case", "int f(int x) { switch (x) { case 1: case 0 ... 2: return 1; } }", "duplicate case value"],
+    ["recursive include", '#include "main.c"', "nested too deeply"],
+    ["deep expression", `int x = ${Buffer.alloc(200_000, "(")}1;`, "nesting is too deep"],
+    ["deep blocks", `void f(void) ${Buffer.alloc(200_000, "{")}`, "nesting is too deep"],
+    ["deep declarator", `int ${Buffer.alloc(200_000, "(")}x;`, "nesting is too deep"],
+    ["long sum", `int f(int x) { return x${Buffer.alloc(100_000, "+x")}; }`, "nested too deeply"],
+    ["alias of itself", 'void a(void) __attribute__((alias("a"))); int main(void) { a(); }', "alias of itself"],
+    ["unterminated attribute", "int x __attribute__((", "identifier expected"],
+    ["unterminated __label__", "void f(void) { __label__ a,", "identifier expected"],
+    ["unterminated character", "int c = 'a", "unterminated character constant"],
+    ["unterminated string", 'char *s = "abc', "unterminated string"],
+    ["unterminated #if", "#if 0\nint x;\n#", "unterminated #if"],
+    ["void variable", "int main(void) { void x = 0; }", "incomplete type"],
+    ["incomplete static", "int main(void) { static struct s x; }", "incomplete type"],
+    ["unordered integers", "int f(int x) { return __builtin_isunordered(x, x); }", "floating point number required"],
+    ["too few arguments for a builtin", "int f(void) { return __builtin_clzg(); }", "bad arguments for __builtin_clzg"],
+    ["atomic load of no object", "void f(void *p) { __atomic_load_n(p, 0); }", "bad arguments for __atomic_load_n"],
+    ["atomic array", "_Atomic(int[2]) a;", "this type cannot be atomic"],
+    ["bits of another size", "int f(char c) { return __builtin_bit_cast(int, c); }", "the types differ in size"],
+    ["vector of structures", "struct s { int a; } v __attribute__((vector_size(16)));", "bad type of vector elements"],
+    ["huge vector", "int v __attribute__((vector_size(1ll << 40)));", "bad size of a vector"],
+    [
+      "vectors of different sizes",
+      "int a __attribute__((vector_size(16))), b __attribute__((vector_size(32))); void f(void) { a += b; }",
+      "the vectors",
+    ],
+    [
+      "intrinsic without a constant",
+      isArm64
+        ? "#include <arm_neon.h>\nint f(int32x4_t v, int i) { return vgetq_lane_s32(v, i); }"
+        : "#include <immintrin.h>\n__m128i f(__m128i v, int i) { return _mm_shuffle_epi32(v, i); }",
+      "has to be constant",
+    ],
+    ["cleanup by a variable", "void f(void) { int x __attribute__((cleanup(x))); }", "cleanup takes a function"],
+    ["shift of a struct", "struct s { int a; } v; int main(void) { v >>= 1; }", "invalid operands"],
+    ["tag of another kind", "struct s { int a; }; enum s { a };", "the tag has been declared differently"],
+    ["structure defined in two ways", "struct s { int a; }; struct s { long a; };", "has been defined differently"],
+    ["static assertion", 'static_assert(0, "be" "cause");', "static assertion failed: because"],
+    ["unterminated [[", "[[gnu::", "identifier expected"],
+    ["attribute that is none", "void f(void) { if (1) [0]; }", "expression expected"],
+    ["nothing to embed", 'char a[] = {\n#embed "missing"\n};', "could not embed this"],
+    ["negative limit", "char a[] = {\n#embed __FILE__ limit(-1)\n};", "bad parameter of #embed"],
+    ["unterminated prefix", "char a[] = {\n#embed __FILE__ prefix(\n};", "')' expected"],
+    [
+      "flexible member on the stack",
+      "struct s { int n, a[]; }; void f(void) { struct s x = {1, 2}; }",
+      "only a static object",
+    ],
+    ["unterminated raw string", 'char *s = R"x(abc)";', "R is not declared"],
+    ["enumeration of another type", "enum e { a }; enum e : long;", "the tag has been declared differently"],
+    ["enumerator out of range", "enum : unsigned char { a = 256 };", "does not fit the type of the enumeration"],
+    ["no such register", 'register long x asm("");', 'there is no register ""'],
+    ["no such clobber", 'void f(void) { asm("" : : : "r99"); }', 'there is no register "r99"'],
+    ["no such instruction", 'void f(void) { asm("nop\\nfrobnicate"); }', "in `frobnicate`"],
+    ["no such constraint", 'void f(int x) { asm("nop" : : "~"(x)); }', 'the constraint "~"'],
+    ["no such operand", 'void f(int x) { asm("nop %1" : : "r"(x)); }', 'there is no operand "1"'],
+    ["no such output", 'void f(int x) { asm("nop" : : "0"(x)); }', "there is no output 0"],
+    ["no such label", `void f(void) { asm("${isArm64 ? "b" : "jmp"} 1f"); }`, "a label is missing"],
+    ["output that is no lvalue", 'void f(int x) { asm("nop" : "=r"(x + 1)); }', "lvalue required"],
+    ["immediate that is not constant", 'void f(int x) { asm("nop %0" : : "i"(x)); }', "has to be constant"],
+    ["too many registers", `void f(int x) { asm("nop" : : ${Array(40).fill('"r"(x)')}); }`, "not enough registers"],
+    ["label defined twice", 'asm("a: a:");', '"a" is defined twice'],
+    ["macro that expands itself", 'asm(".macro m\\nm\\n.endm\\nm");', "macros do not come to an end"],
+    ["endless repetition", 'asm(".rept 1 << 40\\nnop\\n.endr");', "too many repetitions"],
+    ["huge section", 'asm(".space 1 << 40");', "the section is too large"],
+    ["symbol equal to itself", 'asm(".set a, b\\n.set b, a\\n.data\\n.quad a");', "is not defined"],
+    ["huge designator", "int a[] = { [200000000] = 1 };", "object is too large"],
+    ["huge local", "int main(void) { char a[1ll << 40]; }", "local variables are too large"],
+    ["no main", add, "has no main()"],
+  ])("%s", async (_, source, message) => {
+    const { stderr, exitCode, signalCode } = await run({ "main.c": source }, "main.c");
+    expect(stderr.slice(-300)).toContain("error: ");
+    expect(stderr.slice(-300)).toContain(message);
+    expect({ exitCode, signalCode }).toEqual({ exitCode: 1, signalCode: null });
+  });
+});
+
+describe.skipIf(!isSupported).concurrent("bun file.c", () => {
+  test("global register variables", async () => {
+    const source = `
+      register long long reserved asm("${isArm64 ? "x27" : "r14"}");
+      register char *stack asm("${isArm64 ? "sp" : "rsp"}");
+      __attribute__((noinline)) static void count(int n) { while (n--) reserved++; }
+      int main(void) { char local; reserved = 1; count(2); count(3); return reserved + (stack > &local); }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 6 });
+  });
+
+  const echo = `
+    #include <stdio.h>
+    #include <stdlib.h>
+    int main(int argc, char **argv) {
+      for (int i = 0; i < argc; i++) printf("%s|", argv[i]);
+      printf("%d %d", argv[argc] == NULL, getenv("PATH") != NULL);
+      return 7;
+    }
+  `;
+
+  test.each([[["main.c"]], [["run", "main.c"]], [["./main.c"]], [["--preload=./empty.js", "main.c"]]])(
+    "%j",
+    async args => {
+      const { stdout, stderr, exitCode } = await run({ "main.c": echo, "empty.js": "" }, ...args, "a", "--b", 'c "d');
+      expect(stderr).toBe("");
+      expect(stdout).toBe('<dir>/main.c|a|--b|c "d|1 1');
+      expect(exitCode).toBe(7);
+    },
+  );
+
+  test("the exit code is as wide as the system allows", async () => {
+    // Bun.spawn tells of eight bits only.
+    const shell = isWindows
+      ? ["cmd", "/v:on", "/c", `"${bunExe()}" main.c & echo !errorlevel!`]
+      : ["sh", "-c", `"$0" main.c; echo $?`, bunExe()];
+    using dir = tempDir("c-exit-code", { "main.c": "int main(void) { return 256 + 7; }" });
+    await using proc = Bun.spawn({ cmd: shell, cwd: String(dir), env: bunEnv, windowsVerbatimArguments: true });
+    expect((await proc.stdout.text()).trim()).toBe(isWindows ? "263" : "7");
+  });
+
+  test.skipIf(isWindows)("the C library knows the name of the program", async () => {
+    const source = `#include <err.h>\nint main(void) { errx(3, "message"); }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "main.c: message", exitCode: 3 });
+  });
+
+  test.skipIf(isWindows)("the process is as the parent has left it", async () => {
+    using dir = tempDir("c-process", { "main.c": asLeftByParent });
+    expect(await spawn(["sh", "-c", `"$0" main.c a b <&- 7>&1`, bunExe()], String(dir))).toMatchObject({
+      stdout: "3 b 1 -1 0",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.skipIf(isWindows).each([
+    ["0", "a\nbcd"],
+    ["L", "a\nbdc"],
+    ["4096", "bda\nc"],
+  ])("stdbuf -o%s", async (_STDBUF_O, stdout) => {
+    using dir = tempDir("c-stdbuf", {
+      "main.c": `#include <stdio.h>\n#include <unistd.h>\nint main(void) { puts("a"); write(1, "b", 1); putchar('c'); write(1, "d", 1); }`,
+    });
+    expect(await spawn([bunExe(), "main.c"], String(dir), { _STDBUF_O })).toMatchObject({ stdout, exitCode: 0 });
+  });
+
+  const debuggingAllocator = ["/lib/x86_64-linux-gnu", "/lib/aarch64-linux-gnu", "/lib64", "/usr/lib"]
+    .map(directory => join(directory, "libc_malloc_debug.so.0"))
+    .find(existsSync);
+  test.skipIf(!debuggingAllocator || isASAN)("a preloaded libc_malloc_debug.so is the allocator", async () => {
+    using dir = tempDir("c-malloc-debug", {
+      "main.c": `#include <malloc.h>\nint main(void) { return malloc_usable_size(malloc(5)); }`,
+    });
+    const env = { LD_PRELOAD: debuggingAllocator, MALLOC_CHECK_: "3" };
+    expect(await spawn([bunExe(), "main.c"], String(dir), env)).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test.skipIf(!isWindows).each([
+    ["int wmain(int argc, wchar_t **argv, wchar_t **envp)", `argc == 3 && !wcscmp(argv[2], L"\\u4e2d b") && *envp`],
+    [
+      "int WINAPI WinMain(HINSTANCE self, HINSTANCE none, LPSTR line, int show)",
+      `self && !none && !strncmp(line, "a \\"", 3)`,
+    ],
+    [
+      "int WINAPI wWinMain(HINSTANCE self, HINSTANCE none, LPWSTR line, int show)",
+      `!wcscmp(line, L"a \\"\\u4e2d b\\"")`,
+    ],
+  ])("%s", async (entry, condition) => {
+    const source = `#include <windows.h>\n#include <string.h>\n#include <wchar.h>\n${entry} { return ${condition} ? 3 : 1; }`;
+    expect(await run({ "main.c": source }, "main.c", "a", "\u4e2d b")).toMatchObject({ stderr: "", exitCode: 3 });
+  });
+
+  test.each([
+    ["return 3", "first last"],
+    ["exit(3)", "first last"],
+    ...(isWindows ? [] : [[`errx(3, "")`, "first last"]]),
+    // The C library of Windows flushes its streams when it is unloaded.
+    ["quick_exit(3)", isWindows ? "quickfirst" : "quick"],
+    ["_Exit(3)", isWindows ? "first" : ""],
+  ])("%s runs the handlers that it should", async (end, expected) => {
+    const { stdout, exitCode } = await run(
+      {
+        "main.c": `
+          ${isWindows ? "#include <io.h>" : "#include <err.h>\n#include <unistd.h>"}
+          #include <stdio.h>
+          #include <stdlib.h>
+          static void last(void) { printf("last"); }
+          static void quick(void) { write(1, "quick", 5); }
+          int main(void) { atexit(last); at_quick_exit(quick); printf("first "); ${end}; }
+        `,
+      },
+      "main.c",
+    );
+    expect(stdout).toBe(expected);
+    expect(exitCode).toBe(3);
+  });
+
+  test("C_INCLUDE_PATH comes ahead of the system's headers", async () => {
+    using dir = tempDir("c-include-path", {
+      "main.c": `#include <errno.h>\nint main(void) { return OWN; }`,
+      "headers/errno.h": "#define OWN 7",
+    });
+    const C_INCLUDE_PATH = ["nowhere", "", "headers"].join(delimiter);
+    expect(await spawn([bunExe(), "main.c"], String(dir), { C_INCLUDE_PATH })).toMatchObject({
+      stderr: "",
+      exitCode: 7,
+    });
+  });
+
+  test.each([[["main.c"]], [["out/main.js"]]])("#pragma comment(lib) links with a library: %j", async args => {
+    const [library, declaration, call] = isWindows
+      ? ["crypt32.lib", "int CertCloseStore(void *, unsigned long);", "CertCloseStore(0, 0)"]
+      : ["z", "const char *zlibVersion(void);", "zlibVersion()[0] == '1'"];
+    using dir = tempDir("c-library", {
+      "main.c": `${declaration}\nint main(void) { return ${call} ? 3 : 1; }\n#pragma comment(lib, "unused")\n#pragma comment(lib, "${library}")`,
+    });
+    if (args[0] !== "main.c") await spawn([bunExe(), "build", "--target=bun", "main.c", "--outdir=out"], String(dir));
+    expect(await spawn([bunExe(), ...args], String(dir))).toMatchObject({ stderr: "", exitCode: 3 });
+  });
+
+  test("the handler that a constructor gives a signal stays", async () => {
+    const source = `
+      #include <signal.h>
+      #include <stdlib.h>
+      static void handle(int signal) { _Exit(9); }
+      __attribute__((constructor)) static void first(void) { signal(SIGSEGV, handle); }
+      int main(void) { return *(volatile int *)8; }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 9 });
+  });
+
+  test("#pragma once goes by the file, not by its path or text", async () => {
+    const once = `#pragma once\n#include "value.h"\n`;
+    const files = {
+      "a/once.h": once,
+      "a/value.h": "+ 1",
+      "b/once.h": once,
+      "b/value.h": "+ 10",
+      "main.c": `int main(void) { return 0\n#include "a/once.h"\n#include "b/../a/once.h"\n#include "b/once.h"\n; }`,
+    };
+    expect(await run(files, "main.c")).toMatchObject({ stderr: "", exitCode: 11 });
+  });
+
+  test.skipIf(isWindows)("the functions in .init_array and .fini_array are called", async () => {
+    const source = `
+      #include <stdio.h>
+      static void a(void) { printf("a"); } static void b(void) { printf("b"); } static void c(void) { printf("c"); }
+      __attribute__((section(".init_array"), used)) static void (*last[])(void) = { b, 0, c };
+      __attribute__((section(".init_array.00200"), used)) static void (*first)(void) = a;
+      __attribute__((section(".fini_array"), used)) static void (*at_end[])(void) = { a, b };
+      __attribute__((section(".elsewhere"), used)) static void (*never)(void) = c;
+      int main(void) { printf("-"); }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stdout: "abc-ba", stderr: "", exitCode: 0 });
+  });
+
+  // It ends the process if the code that calls it is not replaced.
+  const caller = `
+    #include <stdlib.h>
+    #include <time.h>
+    __attribute__((noinline)) static void *caller(void) {
+      static time_t end;
+      static unsigned calls;
+      if (calls++ % 65536 == 0 && (end = end ? end : time(0) + 30) < time(0)) _Exit(9);
+      return __builtin_return_address(0);
+    }`;
+
+  test("what is hot is compiled again", async () => {
+    const source = `${caller}
+      static long long hot(void) { return (long long)caller() + 1; }
+      int main(void) {
+        long long first = hot();
+        while (hot() == first);
+        return 5;
+      }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test.each([
+    ["a computed goto", "static void *to[] = { &&again, &&out }; again: goto *to[caller() != first]; out:;"],
+    ["a long double", "long double x = 1; while (caller() == first) x = x * 0.5L + 1; if (x > 2) return 1;"],
+    ["an entry in the middle", "if (argc) goto middle; while (caller() == first) { argc++; middle: argc *= 3; }"],
+  ])("a loop with %s is taken over while it runs", async (_, loop) => {
+    const source = `${caller}
+      int main(int argc, char **argv) {
+        void *volatile first = 0;
+        #define caller() (now = caller(), first = first ? first : now, now)
+        void *now;
+        ${loop}
+        return 5;
+      }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test("a function that calls setjmp is compiled again", async () => {
+    const source = `${caller}
+      #include <setjmp.h>
+      __attribute__((noinline)) static long long hot(void) { jmp_buf b; if (setjmp(b)) return 0; return (long long)caller() + 1; }
+      int main(void) {
+        long long first = hot();
+        while (hot() == first);
+        return 5;
+      }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test("a deeply nested function is compiled again", async () => {
+    const source = `${caller}
+      __attribute__((noinline)) static long long hot(void) { return ${Buffer.alloc(1500, "(")}(long long)caller()${Buffer.alloc(4500, "+1)")}; }
+      int main(void) {
+        long long first = hot();
+        while (hot() == first);
+        return 5;
+      }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test("deeply nested loops do not hold up the optimizer", async () => {
+    using dir = tempDir("c-nested-loops", {
+      "main.c": `volatile int go; int x;
+        __attribute__((noinline)) static void f(void) { ${Buffer.alloc(24_000, "while(go){x++;  ")} ${Buffer.alloc(1500, "}")} }
+        int main(void) { f(); f(); f(); return 5; }`,
+    });
+    const result = await spawn([bunExe(), "main.c"], String(dir), { BUN_DEBUG_C_OPTIMIZE_AFTER: "1" });
+    expect(result).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test.skipIf(!isLinux)("the thread that optimizes takes no signals", async () => {
+    const source = `#include <pthread.h>
+      #include <signal.h>
+      #include <unistd.h>
+      static const int numbers[] = { SIGABRT, SIGTRAP, SIGSEGV, SIGBUS, SIGILL, SIGFPE };
+      static pthread_t main_thread;
+      static volatile int here;
+      static void note(int number) { here += pthread_equal(pthread_self(), main_thread) != 0; }
+      static void send_signals(void) {
+        sigset_t all, former;
+        sigfillset(&all);
+        pthread_sigmask(SIG_BLOCK, &all, &former);
+        for (int i = 0; i < 6; i++) kill(getpid(), numbers[i]);
+        pthread_sigmask(SIG_SETMASK, &former, 0);
+      }
+      #define HOT(n) __attribute__((noinline)) static unsigned f##n(unsigned x) { for (int i = 0; i < 9; i++) x = x * 31 + (x >> n ^ i); return x; }
+      HOT(1) HOT(2) HOT(3) HOT(4) HOT(5)
+      #define CALL(n) for (int i = 0; i < 3000; i++) x = f##n(x); send_signals();
+      int main(void) {
+        unsigned x = 1;
+        main_thread = pthread_self();
+        for (int i = 0; i < 6; i++) signal(numbers[i], note);
+        CALL(1) CALL(2) CALL(3) CALL(4) CALL(5)
+        return here;
+      }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 30 });
+  });
+
+  test.skipIf(isWindows)("the child of a fork optimizes what is hot in it", async () => {
+    const source = `${caller}
+      #include <sys/wait.h>
+      #include <unistd.h>
+      #define HOT(name) __attribute__((noinline)) static long long name(void) { return (long long)caller() + 1; }
+      HOT(in_parent) HOT(in_child)
+      int main(void) {
+        long long first = in_parent();
+        for (int i = 1; in_parent() == first; i++) {
+          if (i % 500) continue;
+          int status;
+          if (fork() == 0) {
+            for (first = in_child(); in_child() == first;);
+            _exit(7);
+          }
+          if (wait(&status) < 0 || status != 7 << 8) return 1;
+        }
+        return 5;
+      }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test.skipIf(isWindows)("what gets hot in the child of a vfork is left to the parent", async () => {
+    const source = `${caller}
+      #include <sys/wait.h>
+      #include <unistd.h>
+      __attribute__((noinline)) static long long hot(void) { return (long long)caller() + 1; }
+      int main(void) {
+        long long first = hot();
+        if (vfork() == 0) {
+          for (int i = 0; i < 20000; i++) hot();
+          _exit(0);
+        }
+        wait(0);
+        if (fork() == 0) _exit(0);
+        wait(0);
+        while (hot() == first);
+        return 5;
+      }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test.skipIf(!isLinux).each([
+    ["_Fork", "extern int _Fork(void) __attribute__((weak)); int child = (_Fork ? _Fork : fork)();"],
+    ["syscall", "int child = syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);"],
+    ["clone", "static char stack[1 << 16]; int child = clone(cold, stack + sizeof stack, SIGCHLD, 0);"],
+  ])("the child of %s compiles while the parent reads what is hot", async (_, start) => {
+    const source = `
+      #define _GNU_SOURCE
+      #include <sched.h>
+      #include <signal.h>
+      #include <sys/syscall.h>
+      #include <sys/wait.h>
+      #include <time.h>
+      #include <unistd.h>
+      __attribute__((noinline)) void hot(void) { ${Buffer.alloc(1 << 18, ";")} }
+      __attribute__((noinline)) int cold(void *p) { return 7; }
+      int main(void) {
+        time_t end = time(0) + 30;
+        for (int turn = 0; turn < 10; turn++) {
+          for (int i = 0; i < 1000; i++) hot();
+          ${start}
+          if (child == 0) _exit(cold(0));
+          int status = 0;
+          while (waitpid(child, &status, WNOHANG) == 0) if (time(0) > end) kill(child, SIGKILL);
+          if (status != 7 << 8) return 1;
+        }
+        return 5;
+      }${Buffer.alloc(1 << 20, "\n")}`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test("an address may be a constant", async () => {
+    const files = {
+      "index.js": `
+        const { ptr } = require("bun:ffi");
+        const memory = new Uint8Array(16);
+        require("fs").writeFileSync("base.h", "#define BASE ((unsigned char *)" + ptr(memory) + "ull)");
+        const { fill, through_call, in_member } = require("./fixed.c");
+        console.log(fill(4), through_call(), in_member(1), memory[0]);`,
+      "fixed.c": `
+        #include "base.h"
+        int fill(unsigned long long n) { int before = BASE[0]; for (unsigned long long i = 0; i < n; i++) BASE[i] = 7; return before + BASE[0]; }
+        __attribute__((noinline)) static void set(unsigned long long i) { BASE[i] = 9; }
+        int through_call(void) { int before = BASE[5]; set(5); set(6); return before + BASE[5]; }
+        int in_member(long long i) { BASE[9] = 1; ((struct { char a, b; } *)(BASE + 7 + i))->b = 3; return BASE[9]; }`,
+    };
+    using dir = tempDir("fixed-c", files);
+    const result = await spawn([bunExe(), "index.js"], String(dir), { BUN_DEBUG_C_OPTIMIZE_AFTER: "1" });
+    expect(result).toMatchObject({ stdout: "7 9 3 7", stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(!isWindows).each([
+    ["a fault", "return fault();", 0xc0000005],
+    ["a fault that is left to the filter of the process", "SetUnhandledExceptionFilter(filter); return fault();", 7],
+    // Without the guarantee there is no room left for the registers of some processors, which is a fault of its own.
+    ["an overflow of the stack", "SetThreadStackGuarantee(&(ULONG){ 65536 }); return deeper();", 0xc00000fd],
+  ])("%s ends the program as it ends any other", async (_, body, code) => {
+    const source = `
+      #include <windows.h>
+      static int fault(void) { return *(volatile int *)8; }
+      static int deeper(void) { volatile int n = deeper(); return n; }
+      static LONG filter(EXCEPTION_POINTERS *info) { ExitProcess(7); }
+      int main(void) { ${body} }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: code & 255 });
+  });
+
+  test.skipIf(isWindows)("a signal ends the program as it ends any other", async () => {
+    const { stderr, signalCode } = await run(
+      {
+        "main.c": `
+          #include <sys/resource.h>
+          int main(void) { setrlimit(RLIMIT_CORE, &(struct rlimit){ 0, 0 }); return *(volatile int *)8; }
+        `,
+      },
+      "main.c",
+    );
+    expect({ stderr, signalCode }).toEqual({ stderr: "", signalCode: "SIGSEGV" });
+  });
+
+  test.skipIf(isWindows)("JavaScript gets its signal handlers back", async () => {
+    const files = {
+      "main.c": "int main(void) { return 0; }",
+      "main.js": "",
+      "handlers.c": `
+        #include <signal.h>
+        int kind(int number) { struct sigaction a; sigaction(number, 0, &a); return a.sa_handler == SIG_DFL ? 0 : a.sa_handler == SIG_IGN ? 1 : 2; }
+      `,
+      "preload.js": `
+        const { kind } = require("./handlers.c");
+        process.on("exit", () => console.log(Array.from({ length: 31 }, (_, i) => kind(i + 1)).join("")));
+      `,
+    };
+    const [c, js] = await Promise.all(["main.c", "main.js"].map(main => run(files, "--preload=./preload.js", main)));
+    expect(c.stdout).toMatch(/^[012]*1[012]*$/);
+    expect(c).toEqual(js);
+  });
+
+  test.each([
+    ["a byte order mark", `\ufeff#define A 3\nint main(void) { return A; }`],
+    ["CRLF", `#define A 1 + \\\r\n 2\r\nint ma\\\r\nin(void) { // \\\r\n return 1;\r\n return A; }\r\n`],
+    ["blanks behind a backslash", `#define A 1 + \\ \t\n 2\nint main(void) { return A; }`],
+    ["DEL", `int main(void) { /* \x7f */ return "a\x7f"[1] - 124; }`],
+  ])("the text may have %s", async (_, source) => {
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 3 });
+  });
+
+  test("tokens may lie far apart", async () => {
+    const far = (fill: string) => Buffer.alloc(70_000, fill);
+    const source = `#include <stdio.h>
+      #include <string.h>
+      #define LINE(unused) __LINE__
+      int ${far("a")} = 1;
+      int string(void) { return strlen("${far("{a")}"); }
+      int name(void) { return ${far("a")}; }
+      int number(void) { return 2.${far("0")}; }
+      int spaces(void) { int x = 3; ${far(" ")} return x; }
+      int comments(void) { int x = 4; ${far("/* { */")} ${far("// { \\\n{\n\n")} return x; }
+      int lines(void) { int x = __LINE__ - LINE(
+        ); ${far("\n")} return x; }
+      int main(void) {
+        for (int i = 0; i < 20000; i++) string(), name(), number(), spaces(), comments(), lines();
+        printf("%d %d %d %d %d %d", string(), name(), number(), spaces(), comments(), lines());
+      }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({
+      stdout: "70000 1 2 3 4 -1",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.skipIf(!isLinux || isASAN)("memory that is counted is taken as it is needed", async () => {
+    using dir = tempDir("c-counted-memory", {
+      "main.c": `#include <stdio.h>
+        static char zeros[1 << 20];
+        int main(void) { int all = 0; for (int i = 0; i < 1 << 20; i++) all += ++zeros[i]; printf("%d", all); }`,
+    });
+    const result = await spawn(["sh", "-c", `ulimit -d 1000000 && exec "$0" main.c`, bunExe()], String(dir));
+    expect(result).toMatchObject({ stdout: "1048576", stderr: "", exitCode: 0 });
+  });
+
+  test.each(["main.c", "includes.c"])("a large program is compiled function by function: %s", async entry => {
+    const functions = Array.from({ length: 3000 }, (_, i) => `int f${i}(int x) { return x + ${i}; }`);
+    const filler = functions.join("\n") + Buffer.alloc(1 << 20, "\n");
+    const files = {
+      "main.c": `#include <stdio.h>\n${filler}
+        int broken(void) { return missing; }
+        int hot(int argc) { return argc > 1 ? broken() : 0; }
+        int main(int argc, char **argv) { printf("%d", f2999(1)); for (int i = 0; i < 10000; i++) hot(argc); }`,
+      "includes.c": `#include "./parts/all.c"`,
+      "parts/all.c": `#if 0\n#include "nothing.c"\n#include "./all.c"\n#endif\n#include "../main.c"`,
+    };
+    const [unused, used] = await Promise.all([run(files, entry), run(files, entry, "call")]);
+    expect(unused).toMatchObject({ stdout: "3000", stderr: "", exitCode: 0 });
+    expect(used.stderr).toContain("missing");
+    expect(used).toMatchObject({ stdout: "3000", exitCode: 1 });
+  });
+});
+
+// Every fixture prints what is in the file beside it, which is the output of clang's build.
+describe.skipIf(!isSupported).concurrent("programs", () => {
+  const fixtures = join(import.meta.dir, "fixtures");
+  const forOthers = isWindows ? ["end-of-threads.c", "endless.c", "process.c"] : ["windows.c"];
+  const names = readdirSync(fixtures).filter(name => name.endsWith(".c") && !forOthers.includes(name));
+  let bundles: ReturnType<typeof tempDir>, large: ReturnType<typeof tempDir>;
+  beforeAll(async () => {
+    large = tempDir("large-c", {});
+    cpSync(fixtures, String(large), { recursive: true });
+    for (const name of names) appendFileSync(join(String(large), name), Buffer.alloc(1 << 20, "\n"));
+    bundles = tempDir("bundled-c", {});
+    const built = await spawn([bunExe(), "build", "--target=bun", ...names, "--outdir=" + bundles], fixtures);
+    expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+    const start = join(String(large), "start.js");
+    await Bun.write(start, `require(import.meta.dir + "/" + process.env.PROGRAM);`);
+    const all = ["--compile", "start.js", ...names, "--outfile=" + join(String(bundles), "out")];
+    expect(await spawn([bunExe(), "build", ...all], String(large))).toMatchObject({ stderr: "", exitCode: 0 });
+  });
+  afterAll(() => {
+    bundles[Symbol.dispose]();
+    large[Symbol.dispose]();
+  });
+
+  async function check(name: string, entry: string | undefined, cwd = fixtures, env = {}) {
+    const digits = isWindows || (isArm64 && isMacOS) ? 53 : isArm64 ? 113 : 64;
+    const variants = [...(isWindows ? [".windows"] : []), "." + digits, ""];
+    const outputs = variants.map(variant => join(fixtures, name.replace(/\.c$/, variant + ".out")));
+    const expected = await Bun.file(outputs.find(path => existsSync(path))!).text();
+    const cmd = entry ? [bunExe(), entry] : [join(String(bundles), executable)];
+    const { stdout, stderr, exitCode } = await spawn(cmd, cwd, env);
+    expect(stderr).toBe("");
+    expect(stdout).toBe(normalizeBunSnapshot(expected));
+    expect(exitCode).toBe(0);
+  }
+  test.each(names)("%s", name => check(name, name));
+  test.each(names)("%s, function by function", name => check(name, name, String(large)));
+  test.each(names)("%s, optimized early", name => check(name, name, fixtures, { BUN_DEBUG_C_OPTIMIZE_AFTER: "20" }));
+  test.each(names)("%s, bundled", name => check(name, join(String(bundles), name.replace(/\.c$/, ".js"))));
+  test.each(names)("%s, in an executable", name =>
+    check(name, undefined, fixtures, { PROGRAM: name.replace(/\.c$/, ".js") }),
+  );
+});
+
+test.concurrent.skipIf(!isMacOS).each(["term.h", "xar/xar.h", "Accelerate/Accelerate.h"])("<%s>", async header => {
+  const files = { "main.c": `#include <${header}>\nint main(void) { return 3; }` };
+  expect(await run(files, "main.c")).toMatchObject({ stderr: "", exitCode: 3 });
+});
+
+describe.skipIf(!isSupported).concurrent("bun build", () => {
+  const files = {
+    "table.h": `static const char *const names[] = { "zero", "one", "two" };`,
+    "lib.c": `
+      #include <stdio.h>
+      #include "table.h"
+      static int started;
+      __attribute__((constructor)) static void start(void) { started = 40; }
+      static int (*const print)(char *, size_t, const char *, ...) = snprintf;
+      const char *name(int i) { static char text[32]; print(text, sizeof text, "%s %d", names[i], started + i); return text; }
+    `,
+    "index.js": `import { name } from "./lib.c"; console.log(name(2));`,
+    "main.c": `#include <stdio.h>\nint main(int argc, char **argv) { printf("%d %s", argc, argv[1]); return 5; }`,
+    "start.c": `#include <stdio.h>\n__attribute__((constructor)) static void start(void) { puts("constructor"); }`,
+    "large.c": `char a[200 << 20] = { 1 }; int main(int n) { a[sizeof a - n] = 2; return a[0] + a[sizeof a - 1]; }`,
+    "bare.js": `import "./start.c";`,
+    "add.txt": add,
+    "attribute.js": `import { add } from "./add.txt" with { type: "c" }; console.log(add(1, 2));`,
+    "lacks.c": `#include <nothing.h>`,
+    "broken.js": `import "./broken.c";`,
+    "broken.c": `int f(void) {\n  return missing;\n}`,
+    "tail.c": `
+      __attribute__((noinline)) static void *deepest(void) { return __builtin_frame_address(0); }
+      __attribute__((noinline)) static void *down(int n) { return n ? down(n - 1) : deepest(); }
+      int main(void) { return down(0) == down(9) ? 5 : 6; }`,
+    "as-left.c": asLeftByParent,
+    "address-in-code.c": `void f(void) {}\n__asm__(".text\\n.quad ${isMacOS ? "_" : ""}f");`,
+    "unused.c": `void nowhere(void);\nstatic void unused(void) { nowhere(); }\nint main(void) {}`,
+    "unused-and-broken.c": `static int unused(void) { return missing; }\nint main(void) {}`,
+  };
+
+  async function build(run: string[], ...args: string[]) {
+    using dir = tempDir("build-c", files);
+    const built = await spawn([bunExe(), "build", ...args], String(dir));
+    expect(built.stderr).not.toContain("error");
+    expect(built.exitCode).toBe(0);
+    for (const name of Object.keys(files)) rmSync(join(String(dir), name));
+    return await spawn(run, String(dir));
+  }
+
+  test("--compile embeds machine code", async () => {
+    expect(await build([executable], "--compile", "index.js", "--outfile=out")).toMatchObject({
+      stdout: "two 42",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("--compile with --disallow-code-generation-from-strings=strict runs embedded C only", async () => {
+    using dir = tempDir("strict-c", {
+      "add.c": add,
+      "index.js": `
+        import { add } from "./add.c";
+        console.log(add(1, 2));
+        try { require(process.cwd() + "/add.c"); } catch (e) { console.log(e.name); }
+      `,
+    });
+    const flags = ["--compile", "--disallow-code-generation-from-strings=strict", "--outfile=out"];
+    expect(await spawn([bunExe(), "build", ...flags, "index.js"], String(dir))).toMatchObject({ exitCode: 0 });
+    expect(await spawn([executable], String(dir))).toMatchObject({ stdout: "3\nEvalError", stderr: "", exitCode: 0 });
+  });
+
+  test("--compile of a C program", async () => {
+    expect(await build([executable, "arg"], "--compile", "main.c", "--outfile=out")).toMatchObject({
+      stdout: "2 arg",
+      stderr: "",
+      exitCode: 5,
+    });
+  });
+
+  test("--compile of a C program starts no script but that of the build", async () => {
+    using dir = tempDir("c-alone", {
+      "main.c": files["main.c"],
+      "bunfig.toml": `preload = ["./preload.js"]`,
+      "preload.js": `console.log("preload")`,
+    });
+    const stdoutOf = async (...flags: string[]) => {
+      await spawn([bunExe(), "build", "--compile", ...flags, "main.c", "--outfile=out"], String(dir));
+      return (await spawn([executable, "arg"], String(dir))).stdout;
+    };
+    expect(await stdoutOf()).toBe("2 arg");
+    expect(await stdoutOf(`--banner=console.log("banner")`)).toBe("preload\nbanner\n2 arg");
+  });
+
+  test.skipIf(isWindows)("--compile of a C program leaves the process as it is", async () => {
+    expect(await build(["sh", "-c", "./out a b <&- 7>&1"], "--compile", "as-left.c", "--outfile=out")).toMatchObject({
+      stdout: "3 b 1 -1 0",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("--compile for another processor", async () => {
+    using dir = tempDir("cross-c", {
+      "add.c": `#include <stdint.h>\nvoid missing_here(void);\nstatic int32_t half = 0x1234;\nint32_t whole(void) { return half * 2; }\nvoid call(void) { missing_here(); }`,
+      "index.js": `try { require("./add.c"); } catch (error) { console.log(error.message); }`,
+    });
+    const args = ["--target=bun-" + otherProcessor, "--compile-executable-path=" + bunExe(), "--outfile=out"];
+    expect(await spawn([bunExe(), "build", "--compile", ...args, "index.js"], String(dir))).toMatchObject({
+      exitCode: 0,
+    });
+    const file = readFileSync(join(String(dir), executable));
+    const segments = file.subarray(file.lastIndexOf("\0bun c \0"));
+    const code = segments.subarray(segments.readUInt32LE(16), segments.readUInt32LE(20));
+    expect(code.toString("hex")).toContain(isArm64 ? "b868240000" : "008d8452");
+    expect(await spawn([executable], String(dir))).toMatchObject({
+      stdout: "the compiled C code of this executable is damaged, or for another platform or version of Bun",
+      exitCode: 0,
+    });
+  });
+
+  describe("the segments of an executable", () => {
+    const expected =
+      "code r-x executable\nliteral r-- executable\nconstant r-- executable\naddress r-- executable\ndata rw- executable";
+    let dir: ReturnType<typeof tempDir>;
+    beforeAll(async () => {
+      dir = tempDir("segments-c", {
+        "main.c": files["main.c"],
+        "index.js": "console.log(1)",
+        "deny.c": `
+          #include <sys/prctl.h>
+          #include <unistd.h>
+          int main(void) { return prctl(65, 1, 0, 0, 0) ? 77 : execl("out", "out", NULL); }`,
+        "fix.c": `
+          #include <sys/personality.h>
+          #include <unistd.h>
+          int main(void) { return personality(ADDR_NO_RANDOMIZE) < 0 ? 77 : execl("out", "out", NULL); }`,
+      });
+      const args = ["build", "--compile", join(import.meta.dir, "protection.c"), "--outfile=out"];
+      expect(await spawn([bunExe(), ...args], String(dir))).toMatchObject({ stderr: "", exitCode: 0 });
+    });
+    afterAll(() => dir[Symbol.dispose]());
+
+    test("hold code, constants and data", async () => {
+      expect(await spawn([executable], String(dir))).toMatchObject({ stdout: expected, exitCode: 0 });
+    });
+
+    test.skipIf(!isLinux || isASAN)("have another address each time", async () => {
+      const [first, second] = await Promise.all([1, 2].map(() => spawn([executable], String(dir))));
+      expect(first.stderr).not.toBe(second.stderr);
+    });
+
+    test.skipIf(!isLinux)("need no memory that is written and then run", async () => {
+      const { stdout, exitCode } = await spawn([bunExe(), "deny.c"], String(dir));
+      expect({ stdout, exitCode }).toEqual(
+        exitCode === 77 ? { stdout: "", exitCode } : { stdout: expected, exitCode: 0 },
+      );
+    });
+
+    test.skipIf(!isLinux)("stay where they are without address randomization", async () => {
+      const [first, second] = await Promise.all([1, 2].map(() => spawn([bunExe(), "fix.c"], String(dir))));
+      expect(first).toEqual(second);
+      expect(first.stdout).toBe(first.exitCode === 77 ? "" : expected);
+    });
+
+    test.skipIf(!isLinux)("are moved if the file cannot be read", async () => {
+      const copy = join(String(dir), "unreadable");
+      cpSync(join(String(dir), "out"), copy);
+      chmodSync(copy, 0o111);
+      expect(await spawn([copy], String(dir))).toMatchObject({
+        stderr: expect.stringMatching(/^0x[0-9a-f]{9,}$/),
+        exitCode: 0,
+      });
+    });
+
+    test.skipIf(!isWindows)("stay where they are when resources grow", async () => {
+      const icon = Buffer.alloc(22 + (1 << 20));
+      icon.set([0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 32, 0, 0, 0, 16, 0, 22]);
+      using dir = tempDir("icon-c", {
+        "icon.ico": icon,
+        "main.c": `
+          #include <stdio.h>
+          int main(void) {
+            __try { *(volatile int *)0 = 1; } __except (1) { puts("caught"); }
+          }`,
+      });
+      const args = ["build", "--compile", "main.c", "--windows-icon=icon.ico", "--outfile=out"];
+      expect(await spawn([bunExe(), ...args], String(dir))).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(await spawn([executable], String(dir))).toMatchObject({ stdout: "caught", exitCode: 0 });
+    });
+
+    test.each([
+      ["main.c", "2 arg", 5],
+      ["index.js", "1", 0],
+    ])("are replaced in an executable that is made of this one: %s", async (entry, stdout, exitCode) => {
+      const outfile = join(String(dir), "again-" + entry + ".exe");
+      const args = ["build", "--compile", entry, "--outfile=" + outfile];
+      expect(await spawn([executable, ...args], String(dir), { BUN_BE_BUN: "1" })).toMatchObject({ exitCode: 0 });
+      expect(await spawn([outfile, "arg"], String(dir))).toMatchObject({ stdout, stderr: "", exitCode });
+    });
+  });
+
+  test.each(["esm", "cjs"])("--target=bun --format=%s", async format => {
+    const args = ["--target=bun", "--format=" + format, "index.js", "--outdir=out"];
+    expect(await build([bunExe(), "out/index.js"], ...args)).toMatchObject({
+      stdout: "two 42",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.each([
+    ["bare.js", "constructor"],
+    ["attribute.js", "3"],
+  ])("%s", async (entry, stdout) => {
+    const args = ["--target=bun", entry, "--outdir=out"];
+    expect(await build([bunExe(), "out/" + entry], ...args)).toMatchObject({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test("the code is optimized", async () => {
+    expect(await build([bunExe(), "out/tail.js"], "--target=bun", "tail.c", "--outdir=out")).toMatchObject({
+      stderr: "",
+      exitCode: 5,
+    });
+  });
+
+  test("a large object with an initializer", async () => {
+    expect(await build([bunExe(), "out/large.js"], "--target=bun", "large.c", "--outdir=out")).toMatchObject({
+      stderr: "",
+      exitCode: 3,
+    });
+  });
+
+  test.each([
+    ["unused.c", 0, ""],
+    ["unused-and-broken.c", 1, "missing is not declared"],
+  ])("%s", async (entry, exitCode, message) => {
+    for (const args of [[entry], ["build", "--target=bun", entry, "--outdir=out"]]) {
+      const result = await run(files, ...args);
+      expect(result.stderr).toContain(message);
+      expect(result.exitCode).toBe(exitCode);
+    }
+  });
+
+  test("a plugin's C is compiled", async () => {
+    const { stdout, stderr, exitCode } = await run(
+      {
+        "add.virtual": "",
+        "index.js": `import { add } from "./add.virtual"; console.log(add(1, 2));`,
+        "build.js": `
+          const setup = build => build.onLoad({ filter: /virtual$/ }, () => ({ contents: ${JSON.stringify(add)}, loader: "c" }));
+          const { outputs } = await Bun.build({ entrypoints: ["index.js"], target: "bun", outdir: "out", plugins: [{ name: "c", setup }] });
+          console.log((await outputs[1].text()).includes("return"));
+          await import("./out/index.js");
+        `,
+      },
+      "build.js",
+    );
+    expect({ stdout, stderr }).toEqual({ stdout: "false\n3", stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
+  test("--watch builds again when a header changes", async () => {
+    using dir = tempDir("watch-c", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--watch", "--no-clear-screen", "--target=bun", "index.js", "--outdir=out"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    let output = "";
+    let hasChanged = false;
+    for await (const chunk of proc.stdout.pipeThrough(new TextDecoderStream())) {
+      output += chunk;
+      const builds = output.split("(asset)").length - 1;
+      if (builds >= 2) break;
+      if (builds === 1 && !hasChanged) {
+        hasChanged = true;
+        await Bun.write(join(String(dir), "table.h"), files["table.h"].replace("two", "dos"));
+      }
+    }
+    proc.kill();
+    expect(await spawn([bunExe(), "out/index.js"], String(dir))).toMatchObject({ stdout: "dos 42", exitCode: 0 });
+  });
+
+  test.each([
+    [["--target=browser", "index.js"], 'To import a C file, set target to "bun"'],
+    [["--target=node", "index.js"], 'To import a C file, set target to "bun"'],
+    [["--compile", "--target=bun-freebsd-x64", "index.js"], "C cannot be compiled for this target yet"],
+    [["--compile", "--target=bun-" + otherProcessor, "lacks.c"], `could not find "nothing.h" for ${otherProcessor}`],
+    [["--target=bun", "broken.js"], "broken.c:2:"],
+    [["--target=bun", "address-in-code.c"], "It has to be position-independent"],
+  ])("%j fails", async (args, message) => {
+    const { stderr, exitCode } = await run(files, "build", ...args);
+    expect(stderr).toContain(message);
+    expect(exitCode).toBe(1);
+  });
+});

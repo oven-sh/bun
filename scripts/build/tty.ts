@@ -39,7 +39,7 @@ export function formatElapsed(ms: number): string {
 
 /**
  * Hash a name to a stable 256-color. Same name → same color across runs,
- * so `[tinycc]` in stream output and `tinycc` in the done line match.
+ * so `[lsquic]` in stream output and `lsquic` in the done line match.
  */
 export function nameColor(name: string, text: string = name): string {
   if (!useColor) return text;

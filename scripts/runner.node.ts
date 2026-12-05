@@ -331,6 +331,7 @@ const aotTestsThatAskTheSystem = [
   "aot/packed-relocations",
   "aot/static-tls-size",
   "aot/inserted-library",
+  "aot/c-files",
   // Processes, their arguments, environment and streams.
   "aot/compile-exec-argv",
   "aot/channel-of-process-by-use",

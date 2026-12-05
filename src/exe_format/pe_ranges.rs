@@ -8,7 +8,8 @@ use crate::image::{
     subtract_cuts,
 };
 use crate::pe::{
-    self, DataDirectory, OptionalHeader64, PEFile, PEHeader, PELayout, SectionHeader, align_up_u32,
+    self, DataDirectory, IMAGE_DIRECTORY_ENTRY_BASERELOC, OptionalHeader64, PEFile, PEHeader,
+    PELayout, SectionHeader, align_up_u32,
 };
 use crate::{Error, read_struct, write_struct};
 
@@ -23,7 +24,6 @@ const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
 const IMAGE_DIRECTORY_ENTRY_SECURITY: usize = 4;
-const IMAGE_DIRECTORY_ENTRY_BASERELOC: usize = 5;
 const IMAGE_DIRECTORY_ENTRY_DEBUG: usize = 6;
 const DEBUG_DIRECTORY_ENTRY_SIZE: usize = 28;
 const DEBUG_ENTRY_SIZE_OF_DATA: usize = 16;
@@ -36,6 +36,7 @@ struct Headers {
     file_header: PEHeader,
     optional: OptionalHeader64,
     sections: Vec<SectionHeader>,
+    slots_wanted: usize,
 }
 
 struct NewSection {
@@ -116,9 +117,25 @@ pub(crate) fn remove_ranges(pe: &mut Vec<u8>, cuts: &[AddressRange]) -> Result<(
     result
 }
 
-/// Lays the data of the sections anew, behind a table that has a free slot. The table ends in front of the address of the first section.
-pub(crate) fn make_room_for_a_section_header(file: &mut PEFile) -> Result<(), Error> {
-    remove_ranges_in(file, &[])
+/// Lays the data of the sections anew, behind a table that has free slots. The table ends in front of the address of the first section.
+pub(crate) fn make_room_for_section_headers(file: &mut PEFile, count: usize) -> Result<(), Error> {
+    let mut headers = read_checked_headers(file)?;
+    headers.slots_wanted = count;
+    let new_sections = create_new_sections(&headers, &[])?;
+    write_sections(file, &headers, new_sections)
+}
+
+/// Adds the sections that a program with `NativeCode` has, so that no cut takes their slots.
+pub fn keep_slots_for_native_code(pe: &mut Vec<u8>) -> Result<(), Error> {
+    let layout = PEFile::layout_of(pe)?;
+    let mut file = PEFile::from_layout(core::mem::take(pe), layout);
+    let mut result = file.add_sections_for_native_code().map_err(Error::from);
+    if result.is_err() {
+        result =
+            fill_holes_in(&mut file, &[]).and_then(|()| Ok(file.add_sections_for_native_code()?));
+    }
+    *pe = core::mem::take(&mut file.data);
+    result
 }
 
 /// The holes that an earlier cut has left are zeros in the file again, each in the section that it was cut out of, and their slots
@@ -183,6 +200,7 @@ fn read_headers(pe: &[u8]) -> Result<Headers, pe::Error> {
             .take(usize::from(layout.num_sections))
             .map(|bytes| read_struct(bytes))
             .collect(),
+        slots_wanted: 0,
     })
 }
 
@@ -632,7 +650,8 @@ fn slots_kept_for_a_program(sections: &[SectionHeader]) -> usize {
 }
 
 fn compute_size_of_headers(headers: &Headers, section_count: usize) -> Result<u32, Error> {
-    let slot_count = section_count + slots_kept_for_a_program(&headers.sections);
+    let slot_count =
+        section_count + slots_kept_for_a_program(&headers.sections).max(headers.slots_wanted);
     let table_size = size_of::<SectionHeader>() * slot_count;
     let table_end = to_u32((headers.layout.section_headers_offset + table_size) as u64)?;
     let size_of_headers = align_up_u32(table_end, headers.optional.file_alignment)?

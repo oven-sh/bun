@@ -760,7 +760,7 @@ test("compile --compile-executable-path rejects a Mach-O template whose __BUN se
   }
 
   // __BUN filesize (32 KB) is in-bounds but larger than the 16 KB aligned bundle slot, as in a
-  // template that is itself a compiled executable. write_section only grows, so the segment
+  // template that is itself a compiled executable. write_sections only grows, so the segment
   // keeps its size, nothing behind it moves, and what the bundle leaves of the slot is zeroed.
   const largerTemplate = join(cwd, "template-larger-slot");
   const largerBytes = machoTemplate({ bunFileSize: 0x8000, fileSize: 0xc100 });
@@ -924,7 +924,7 @@ test("compile --compile-executable-path rejects a template shorter than the exec
   await Bun.write(join(cwd, "badcmds"), Buffer.concat([machHeader(2, 10000), Buffer.alloc(8)]));
 
   // mach_header_64 + one LC_SEGMENT_64 whose cmdsize (8) is smaller than sizeof(segment_command_64)
-  // (72) — exercises the cast-site guard in write_section().
+  // (72) — exercises the cast-site guard in write_sections().
   const lc = Buffer.alloc(8);
   lc.writeUInt32LE(0x19, 0); // LC_SEGMENT_64
   lc.writeUInt32LE(8, 4); // cmdsize

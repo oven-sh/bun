@@ -24,9 +24,11 @@ feature OpenInEditor "Bun.openInEditor"
 
 feature Unsafe "Bun.unsafe"
 
-feature Ffi "bun:ffi and its C compiler"
+feature Ffi "bun:ffi"
   exports
   minimum 20000
+
+feature CCompiler "the C compiler"
 
 feature Plugin "Bun.plugin"
 

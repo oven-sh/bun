@@ -20,6 +20,7 @@ macro_rules! not_called_by_tests {
 not_called_by_tests! {
     __bun_resolver_parse_dependency @ bun_resolver
     __bun_resolver_init_package_manager @ bun_resolver
+    __bun_runtime_engine_for_c @ bun_bundler
     __bun_macro_context_call @ bun_js_parser
     __bun_jsc_wtf_string_hash @ bun_bundler
     __bun_jsc_host_builtins @ bun_bundler
@@ -54,6 +55,8 @@ not_called_by_tests! {
     JSBundlerPlugin__freezeFilters
     JSBundlerPlugin__callOnBeforeParsePlugins
     JSBundlerPlugin__anyMatches
+    highway_byte_set_prefix_length
+    highway_classify_c
 }
 
 #[unsafe(no_mangle)]

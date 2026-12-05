@@ -795,6 +795,9 @@ pub struct Files<'s> {
     ambient_patterns: ArenaVec<'s, (&'s [u8], &'s [u8], Sym)>,
     /// Only used during the symbol merge: see `redirect_name_to`.
     placeholders: ArenaVec<'s, (Sym, SymbolId)>,
+    /// Only used during the symbol merge: the `exportSymbol` of each local symbol that was cloned, with the local
+    /// symbol. The clone has none (`cloneSymbol`), so the identifiers in the file are the clone.
+    cloned_locals: ArenaVec<'s, (Sym, SymbolId)>,
     pub rejected_merges: ArenaVec<'s, RejectedMerge<'s>>,
     /// `mergeModuleAugmentation`: the symbols of the augmentations whose module resolved to a
     /// non-module entity at the time (2671).
@@ -7296,6 +7299,7 @@ impl<'s> Files<'s> {
             merged_symbols: map_in(arena),
             merged_parts: map_in(arena),
             placeholders: ArenaVec::new_in(arena),
+            cloned_locals: ArenaVec::new_in(arena),
             rejected_exports: set_in(arena),
             merged_exports: map_in(arena),
             merged_members: map_in(arena),
@@ -8845,6 +8849,32 @@ impl<'s> Files<'s> {
                 .map(|e| &mut e.1)
                 .for_each(is_placeholder);
         }
+        // The binder resolved the identifiers of the local symbols to the exports.
+        let mut cloned_locals =
+            std::mem::replace(&mut self.cloned_locals, ArenaVec::new_in(self.arena));
+        cloned_locals.shared_sort_unstable();
+        for file_locals in cloned_locals.chunk_by(|a, b| a.0.file == b.0.file) {
+            let ModuleTrees { hir, bound, .. } =
+                self.modules[file_locals[0].0.file.idx()].trees_mut();
+            let names = file_locals.iter().map(|it| bound.symbol(it.1).name);
+            let names: SmallVec<[Atom; 4]> = names.collect();
+            let mut exprs = (0..).map(ExprId);
+            (bound.expr_symbol).change_each_in(self.arena, |symbol| {
+                let e = exprs.next();
+                let first = file_locals.partition_point(|it| it.0.id < *symbol);
+                if file_locals.get(first).is_none_or(|it| it.0.id != *symbol) {
+                    return;
+                }
+                // Several local symbols can have one `exportSymbol`.
+                if let Some(ExprKind::Ident(name)) = e.map(|e| hir[e].kind)
+                    && let Some(local) = (first..file_locals.len())
+                        .take_while(|&at| file_locals[at].0.id == *symbol)
+                        .find(|&at| names[at] == name)
+                {
+                    *symbol = file_locals[local].1;
+                }
+            });
+        }
         // `addUndefinedToGlobalsOrErrorOnRedeclaration`
         if !self.modules.is_empty() && !self.globals.contains_key(known::undefined) {
             self.globals.insert(known::undefined, self.undefined_symbol);
@@ -9265,11 +9295,21 @@ impl<'s> Files<'s> {
         let members = self.merged_members.remove(&symbol);
         let arena = self.arena;
         let cloned = self.symbol(symbol);
+        let is_exported = cloned.flags.contains(SymFlags::EXPORT_VALUE);
+        let export = cloned.export_symbol.some().filter(|_| is_exported);
         let clone = Symbol {
             flags: cloned.flags | SymFlags::MERGED | SymFlags::TRANSIENT,
             decls: slice_in(cloned.decls, arena),
+            export_symbol: SymbolId::NONE,
             ..cloned
         };
+        if let Some(id) = export {
+            let export = Sym {
+                file: symbol.file,
+                id,
+            };
+            self.cloned_locals.push((export, symbol.id));
+        }
         let symbols = self.symbols_mut(symbol.file);
         let result = Sym {
             file: symbol.file,

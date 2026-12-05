@@ -2493,7 +2493,7 @@ impl<'p, 's> Checker<'p, 's> {
             // error, and the alias is the only symbol available.
             if !files.flags(sym).intersects(SymFlags::VALUE)
                 && let Ok(i) = bound.alias_idents.binary_search_by_key(&e, |alias| alias.0)
-                && !files.means(sym, SymFlags::VALUE)
+                && !files.means(sym, SymFlags::VALUE | SymFlags::EXPORT_VALUE)
                 && let Some(outer) =
                     files.resolve_name(file, bound.alias_idents[i].1, name, SymFlags::VALUE)
             {
@@ -2620,7 +2620,7 @@ impl<'p, 's> Checker<'p, 's> {
         let own = self.files().flags(found);
         if !own.contains(SymFlags::ALIAS)
             || own.intersects(SymFlags::VALUE)
-            || self.get_symbol(Some(found), SymFlags::VALUE).is_some()
+            || (self.get_symbol(Some(found), SymFlags::VALUE | SymFlags::EXPORT_VALUE)).is_some()
         {
             return Some((found, own));
         }

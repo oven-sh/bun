@@ -781,11 +781,7 @@ extern "C"
       uwsRes->resetTimeout();
     }
   }
-  /* Completion gate for response-end paths that bypass internalEnd (the
-   * sendfile path): closes the socket when the connection is marked to close
-   * (Connection: close, peer FIN, close-when-idle), the response is complete,
-   * and every outgoing byte has been flushed. Corked responses are left to the
-   * cork() wrapper's own post-uncork gate. */
+  /* Completion gate for the ends that bypass internalEnd (sendfile, uws_res_end_without_body). Uncorks first, as internalEnd does: cork() skips its own gate when another socket's cork() took this response's slot. */
   void uws_res_close_if_done_and_marked(int ssl, uws_res_r res)
   {
     /* A callback upstream of this gate may already have closed the socket;
@@ -797,17 +793,19 @@ extern "C"
     if (ssl)
     {
       uWS::HttpResponse<true> *uwsRes = (uWS::HttpResponse<true> *)res;
-      if (!uwsRes->AsyncSocket<true>::isCorked())
+      auto *data = uwsRes->getHttpResponseData();
+      if (!(data->state & uWS::HttpResponseData<true>::HTTP_RESPONSE_PENDING) && uwsRes->uncorkCompletedResponse())
       {
-        uwsRes->closeIfDoneAndMarked(uwsRes->getHttpResponseData());
+        uwsRes->closeIfDoneAndMarked(data);
       }
     }
     else
     {
       uWS::HttpResponse<false> *uwsRes = (uWS::HttpResponse<false> *)res;
-      if (!uwsRes->AsyncSocket<false>::isCorked())
+      auto *data = uwsRes->getHttpResponseData();
+      if (!(data->state & uWS::HttpResponseData<false>::HTTP_RESPONSE_PENDING) && uwsRes->uncorkCompletedResponse())
       {
-        uwsRes->closeIfDoneAndMarked(uwsRes->getHttpResponseData());
+        uwsRes->closeIfDoneAndMarked(data);
       }
     }
   }
@@ -830,7 +828,7 @@ extern "C"
     }
   }
 
-  /* No close gate: callers keep using the response, so a corked one relies on cork()'s gate and the others call uws_res_close_if_done_and_marked. */
+  /* No close gate: callers keep using the response. A corked one relies on cork()'s gate unless JavaScript can run before cork() returns, and the others call uws_res_close_if_done_and_marked. */
   void uws_res_end_without_body(int ssl, uws_res_r res, bool close_connection)
   {
     withSSL(ssl, [&](auto isSSL) {

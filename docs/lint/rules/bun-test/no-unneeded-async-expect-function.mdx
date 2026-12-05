@@ -57,7 +57,7 @@ test("rejects an empty name", async () => {
 });
 ```
 
-Without `.rejects` or `.resolves` the function is needed, so it isn't reported. `toThrow` calls it and returns a promise to await. Given the promise itself, it fails with `Expected value must be a function`:
+Without `.rejects` or `.resolves` the function is needed, so it isn't reported. `toThrow` calls it, and returns a promise if the result is still pending. Given the promise itself, it fails with `Expected value must be a function`:
 
 {/* good */}
 ```ts

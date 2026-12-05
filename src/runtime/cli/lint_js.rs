@@ -22,7 +22,6 @@ use core::cell::{Cell, RefCell};
 use core::ptr::NonNull;
 
 use bun_collections::HashMap;
-use bun_core::strings;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, Strong, virtual_machine::VirtualMachine};
 use bun_lint_driver::js_plugin::{
     Demand, Engine, HEAVY, Serve, Vm, Work, can_be_answered_ahead, drop_spare_lists,
@@ -342,51 +341,6 @@ impl Vm for ThreadVm {
     }
 }
 
-/// Parses one line of `/proc/self/cgroup` into (group, mount point, name of the limit file). That file exists in the
-/// group's directory and in every directory above it. A cgroup v2 line looks like `0::/a/b`, a v1 line like
-/// `9:memory:/a/b`.
-#[cfg_attr(not(any(target_os = "linux", test)), expect(dead_code))]
-fn parse_cgroup_line(line: &[u8]) -> Option<(&[u8], &'static [u8], &'static [u8])> {
-    let (_, rest) = strings::split_once_char(line, b':')?;
-    let (controllers, group) = strings::split_once_char(rest, b':')?;
-    if controllers.is_empty() {
-        return Some((group, b"/sys/fs/cgroup", b"memory.max"));
-    }
-    (strings::split(controllers, b",").any(|it| it == b"memory")).then_some((
-        group,
-        b"/sys/fs/cgroup/memory",
-        b"memory.limit_in_bytes",
-    ))
-}
-
-/// Parses a limit file. `max` means no limit.
-fn parse_limit(text: &[u8]) -> Option<usize> {
-    core::str::from_utf8(text.trim_ascii()).ok()?.parse().ok()
-}
-
-/// The lowest memory limit among this process's control groups. That's how a container limits it.
-#[cfg(target_os = "linux")]
-fn cgroup_memory_limit() -> Option<usize> {
-    use bun_sys::{Fd, File};
-    let groups = File::read_from(Fd::cwd(), b"/proc/self/cgroup").ok()?;
-    let limits = strings::split(&groups, b"\n")
-        .filter_map(parse_cgroup_line)
-        .flat_map(|(group, root, file)| {
-            let above = core::iter::successors(Some(group), |it| {
-                Some(&it[..strings::last_index_of_char(it, b'/')?])
-            });
-            above.filter_map(move |it| {
-                parse_limit(&File::read_from(Fd::cwd(), &[root, it, b"/", file].concat()).ok()?)
-            })
-        });
-    limits.min()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn cgroup_memory_limit() -> Option<usize> {
-    None
-}
-
 /// The memory budget for all VMs together: half of what's available on the machine or in the container. A linter
 /// shouldn't take over the machine.
 fn memory_for_engines() -> usize {
@@ -407,15 +361,12 @@ fn memory_for_engines() -> usize {
 }
 
 fn memory_override_for_tests() -> Option<usize> {
-    bun_core::getenv_z(bun_core::zstr!("BUN_LINT_MEMORY")).and_then(parse_limit)
+    bun_core::getenv_z(bun_core::zstr!("BUN_LINT_MEMORY")).and_then(bun_sys::memory_limit::parse)
 }
 
 /// Total memory of the machine or the container. Tests override it with `BUN_LINT_MEMORY`.
 pub(super) fn memory() -> usize {
-    memory_override_for_tests().unwrap_or_else(|| {
-        let machine = bun_core::get_total_memory_size();
-        cgroup_memory_limit().map_or(machine, |it| it.min(machine))
-    })
+    memory_override_for_tests().unwrap_or_else(bun_sys::memory_limit::of_machine_or_container)
 }
 
 /// Runs the `exit` handlers of this thread's VM, if it has one. Also frees the VM if `frees` or
@@ -1414,36 +1365,5 @@ impl Engine for Engines {
 
     fn expect(&self, files: usize, size: u64, most: usize) {
         self.0.start.expect(&self.0.demand, files, size, most);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{parse_cgroup_line, parse_limit};
-
-    #[test]
-    fn parses_cgroup_lines() {
-        let unified = (
-            &b"/a/b.scope"[..],
-            &b"/sys/fs/cgroup"[..],
-            &b"memory.max"[..],
-        );
-        assert_eq!(parse_cgroup_line(b"0::/a/b.scope"), Some(unified));
-        let own = (
-            &b"/docker/1"[..],
-            &b"/sys/fs/cgroup/memory"[..],
-            &b"memory.limit_in_bytes"[..],
-        );
-        assert_eq!(parse_cgroup_line(b"9:memory:/docker/1"), Some(own));
-        assert_eq!(parse_cgroup_line(b"4:cpu,memory:/docker/1"), Some(own));
-        assert_eq!(parse_cgroup_line(b"1:name=systemd:/"), None);
-        assert_eq!(parse_cgroup_line(b""), None);
-    }
-
-    #[test]
-    fn parses_limit_file() {
-        assert_eq!(parse_limit(b"629145600\n"), Some(629_145_600));
-        assert_eq!(parse_limit(b"max\n"), None);
-        assert_eq!(parse_limit(b""), None);
     }
 }

@@ -1277,6 +1277,13 @@ impl<'s> Program<'s> {
             prepared_exprs: (FileId(u32::MAX), Vec::new()),
             stack_base: stack_pointer(),
             stack_limit: 6 << 20,
+            stack_limit_of_rings: 6 << 20,
+            most_stack_of_rings: 6 << 20,
+            has_little_memory: false,
+            lacks_stack_of_rings: false,
+            is_stack_of_rings_known: false,
+            work_of_rings: WorkOfRings::default(),
+            resolution_starts: Vec::new(),
             has_stack_for_questions: false,
             work: 0,
             copies_of_types_by_spread: Default::default(),
@@ -1294,7 +1301,11 @@ impl<'s> Program<'s> {
             lowest_to_start_over: 0,
             failed_restart_search: FailedRestartSearch::default(),
             unwound: Vec::new(),
-            unwound_set: Default::default(),
+            unwound_at: Default::default(),
+            unwound_marked: 0..0,
+            circular_when_unwound: Default::default(),
+            returns_before_predicates: Vec::new(),
+            trap_of_unwound: WORK_TRAP_DISARMED,
             deeper_than_stack: Default::default(),
             unwind_work: 0,
             restart_with: None,
@@ -2319,7 +2330,7 @@ pub struct Checker<'p, 's> {
     provisional_shapes: crate::util::memory::LocalVec<shape::Resolved<'s>>,
     /// The innermost resolution that was in progress at the rejection. The frame at `unwind_to`
     /// resolves it and starts over.
-    restart_with: Option<(Query, usize)>,
+    restart_with: Option<Restart>,
     /// The `errorNode` of the comparison that began while no query or instantiation was in progress
     /// and hasn't ended yet. See `begin_comparison`.
     outermost_comparison: Option<Option<(FileId, u32, u32)>>,
@@ -2427,7 +2438,21 @@ pub struct Checker<'p, 's> {
     /// The stack pointer when the checker was created, and how far below that it may go.
     stack_base: usize,
     stack_limit: usize,
-    /// The thread has `stack_limit` twice: `begin_stack_of_question`.
+    /// The same for what can't start over (`starts_over_from_lower`).
+    stack_limit_of_rings: usize,
+    /// What `stack_limit_of_rings` is raised to for the rest of a file, if a ring in it fits (`raise_stack_limit_of_rings`).
+    most_stack_of_rings: usize,
+    /// True if `raise_stack_limit_of_rings` has been called for this file.
+    is_stack_of_rings_known: bool,
+    /// See `set_has_little_memory`.
+    has_little_memory: bool,
+    /// There's no more stack for a ring than for anything else, so the last round restarts where a shorter stack ends. Also true
+    /// in every round of a process with little memory.
+    lacks_stack_of_rings: bool,
+    work_of_rings: WorkOfRings,
+    /// See `note_resolution_start`. The heights rise.
+    resolution_starts: Vec<ResolutionStart>,
+    /// The thread has `most_stack_of_rings` twice: `begin_stack_of_question`.
     has_stack_for_questions: bool,
     /// Number of queries made so far.
     pub work: u64,
@@ -2439,7 +2464,7 @@ pub struct Checker<'p, 's> {
     /// another scope for the same question without computing anything new.
     scopes_begun: u64,
     /// `enter` takes its slow path when `work` reaches this value. It's the next value of `work`
-    /// while `rejected_expressions` isn't empty, and `WORK_TRAP_DISARMED` otherwise.
+    /// while `trap_next_enter_if_needed` says so, and `WORK_TRAP_DISARMED` otherwise.
     work_trap: u64,
     /// `is_side_effect_free` of the binary expressions with a long chain of binary expressions on their left.
     side_effect_free: std::cell::RefCell<FxHashMap<(FileId, ExprId), bool>>,
@@ -2458,10 +2483,19 @@ pub struct Checker<'p, 's> {
     /// looked for from here up.
     lowest_to_start_over: usize,
     failed_restart_search: FailedRestartSearch,
-    /// The queries that the waiting ones in `retry_too_deep_query` unwound.
-    unwound: Vec<Query>,
-    /// The same. A query that gets back to one of them from a full stack is part of a ring that needs more stack than there is.
-    unwound_set: crate::util::FxHashSet<Query>,
+    /// The queries that the waiting ones in `retry_too_deep_query` unwound. For tsgo they're in progress.
+    unwound: Vec<UnwoundQuery>,
+    /// The position in `unwound`. A query that gets back to one of them from a full stack is part of a ring that needs more
+    /// stack than there is.
+    unwound_at: crate::util::FxHashMap<Query, usize>,
+    /// The positions in `unwound` that were marked circular last.
+    unwound_marked: std::ops::Range<usize>,
+    /// The resolutions that were circular when they were unwound. They are when they start over too.
+    circular_when_unwound: crate::util::FxHashSet<Query>,
+    /// The heights of `stack` where `resolve_return_type_before_predicate` resolves a return type.
+    returns_before_predicates: Vec<usize>,
+    /// `work_trap` if it's set for what was unwound alone. Only an `enter` of what may start over is about that.
+    trap_of_unwound: u64,
     /// Those whose retry failed. They're rejected until the end of `check_file`, like the `rejected_expressions`.
     deeper_than_stack: crate::util::FxHashSet<Query>,
     /// `work` of the next `enter` while unwinding. That `enter` takes the slow path (`work_trap`).
@@ -3011,6 +3045,60 @@ fn stack_pointer() -> usize {
     bun_core::StackCheck::default().remaining()
 }
 
+/// What the query that waits resolves before it starts over.
+#[derive(Clone, Copy)]
+struct Restart {
+    innermost: Query,
+    /// Where its part of `Checker::unwound` begins.
+    unwound: usize,
+    resolution_start: usize,
+    has_resolutions_of_typescript: bool,
+}
+
+/// How many times the queries up to where a ring is known to be deeper than the stack the rings in one file may take.
+const WORK_OF_RINGS: u64 = 4;
+
+/// How many queries in flight `starts_over_from_lower` may look at for each query in a ring while there's stack left.
+const SEARCHES_OF_RINGS: u64 = 256;
+
+/// The queries that were made since the outermost one in flight, where that led to a ring that's deeper than the stack.
+#[derive(Default)]
+struct WorkOfRings {
+    /// In this file before the outermost query in flight.
+    before: u64,
+    /// `QueryFrame::serial` of the outermost query in flight, and `work` when this was last looked at.
+    outermost: u64,
+    seen: u64,
+    /// How many there may be. None until a ring is known to be deeper than the stack.
+    most: Option<u64>,
+    /// How many queries in flight `starts_over_from_lower` looked at.
+    searched: std::cell::Cell<u64>,
+}
+
+/// See `Checker::note_resolution_start`.
+struct ResolutionStart {
+    /// The position in `stack`.
+    height: usize,
+    /// `QueryFrame::serial`
+    serial: u64,
+    start: usize,
+}
+
+/// See `Checker::unwound`.
+struct UnwoundQuery {
+    query: Query,
+    /// False if it's a resolution that's here only so that it's circular when it's entered again.
+    starts_over: bool,
+    is_twice: bool,
+    /// The height of `stack` above the query that waits.
+    height: usize,
+    is_circular: bool,
+    /// False if a call hides it from what starts over.
+    is_visible: bool,
+    /// False if a function's body was in progress for its type predicate. TypeScript has no resolution of the function then.
+    is_resolution_of_typescript: bool,
+}
+
 /// `starts_over_from_lower` has looked at `stack` up to `height`, while the frame below that had this serial, and found no
 /// two queries that start over. Without it, every query made in the last quarter of the stack would look at the whole `stack`.
 #[derive(Clone, Copy, Default)]
@@ -3019,6 +3107,8 @@ struct FailedRestartSearch {
     serial: u64,
     /// True if nothing above `height` starts over either.
     is_final: bool,
+    /// True if it may start over when most of `stack_limit_of_rings` is in use.
+    is_twice: bool,
     contexts: RestartContexts,
 }
 
@@ -3216,6 +3306,49 @@ impl<'p, 's> Checker<'p, 's> {
     pub fn set_stack_limit(&mut self, bytes: usize) {
         self.stack_base = stack_pointer();
         self.stack_limit = bytes;
+        self.most_stack_of_rings = bytes;
+        self.begin_stack_of_file();
+    }
+
+    /// A ring in the file before says nothing about the next.
+    pub(super) fn begin_stack_of_file(&mut self) {
+        self.stack_limit_of_rings = self.stack_limit;
+        self.is_stack_of_rings_known = false;
+        self.lacks_stack_of_rings = self.has_little_memory
+            || self.has_stack_of_last_round() && self.most_stack_of_rings == self.stack_limit;
+        self.work_of_rings = WorkOfRings::default();
+    }
+
+    /// Counts the queries up to now.
+    fn work_of_rings(&mut self) -> u64 {
+        let outermost = self.frames.first().map_or(self.work, |it| it.serial);
+        let of_rings = &mut self.work_of_rings;
+        if of_rings.outermost != outermost {
+            of_rings.before += of_rings.seen - of_rings.outermost;
+            of_rings.outermost = outermost;
+        }
+        of_rings.seen = self.work;
+        of_rings.before + self.work - outermost
+    }
+
+    /// Call when a ring is deeper than `stack_limit`. The ring stack and the queries that start over answer it, but in a ring
+    /// where every function leads to many others, TypeScript goes around so many times that nobody waits for it.
+    #[cold]
+    fn note_ring_is_deeper_than_stack(&mut self) {
+        if self.work_of_rings.most.is_none() {
+            self.work_of_rings.most = Some(WORK_OF_RINGS * self.work_of_rings());
+        }
+    }
+
+    /// True if the rings in this file took so many queries that the rest of it gets no more than a shorter stack answers.
+    #[cold]
+    fn is_work_of_rings_exhausted(&mut self) -> bool {
+        let is_low = self.stack_in_use() > self.stack_limit as isize;
+        if is_low {
+            self.note_ring_is_deeper_than_stack();
+        }
+        let work = self.work_of_rings();
+        self.work_of_rings.most.is_some_and(|most| work > most)
     }
 
     /// The thread has that much stack a second time. A thread of the tests says that it has less than it has.
@@ -3257,7 +3390,7 @@ impl<'p, 's> Checker<'p, 's> {
     pub(crate) fn is_stack_low(&self) -> bool {
         let used = self.stack_in_use();
         self.note_stack_in_use(used);
-        if used > self.stack_limit as isize {
+        if used > self.stack_limit_of_rings as isize {
             cold_path();
             self.ran_out_of_stack.set(true);
             self.times_cut_short.set(self.times_cut_short.get() + 1);
@@ -3272,7 +3405,8 @@ impl<'p, 's> Checker<'p, 's> {
     /// stack for the queries that the printer makes.
     #[inline]
     pub(crate) fn is_stack_low_for_printing(&self) -> bool {
-        self.stack_base.saturating_sub(stack_pointer()) > self.stack_limit - self.stack_limit / 8
+        let limit = self.stack_limit_of_rings;
+        self.stack_base.saturating_sub(stack_pointer()) > limit - limit / 8
     }
 
     /// Call when the printer elides a type for lack of stack. `in_use` was in use when it began. If most of it isn't the
@@ -3292,6 +3426,18 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline]
     pub(crate) fn is_half_of_stack_in_use(&self) -> bool {
         self.stack_base.saturating_sub(stack_pointer()) > self.stack_limit / 2
+    }
+
+    #[inline]
+    fn is_most_of_stack_of_rings_in_use(&self) -> bool {
+        let limit = self.stack_limit_of_rings;
+        self.stack_base.saturating_sub(stack_pointer()) > limit - limit / 4
+    }
+
+    /// The same for what can't start over.
+    #[inline]
+    pub(crate) fn is_half_of_stack_of_rings_in_use(&self) -> bool {
+        self.stack_base.saturating_sub(stack_pointer()) > self.stack_limit_of_rings / 2
     }
 
     /// True if three quarters of the stack that queries may use are in use. A chain of declarations
@@ -3320,7 +3466,7 @@ impl<'p, 's> Checker<'p, 's> {
         let used = self.stack_in_use();
         let height = self.stack.len();
         if self.work == self.work_trap
-            || used > (self.stack_limit - self.stack_limit / 4) as isize
+            || used > (self.stack_limit / 2) as isize
             || height >= self.in_progress.len()
             || height == self.stack.capacity()
             || self.frames.len() == self.frames.capacity()
@@ -3343,8 +3489,14 @@ impl<'p, 's> Checker<'p, 's> {
     #[cold]
     #[inline(never)]
     fn enter_slowly(&mut self, q: Query) -> bool {
-        if (self.work == self.work_trap || self.is_stack_low()) && self.reject_for_lack_of_stack(q)
-        {
+        let may_start_over = matches!(q, Query::Symbol(_) | Query::Return(..) | Query::Declared(_));
+        let mut is_trapped = self.work == self.work_trap;
+        if self.work == self.trap_of_unwound && !may_start_over && self.unwind_to == usize::MAX {
+            is_trapped = false;
+            self.work_trap = self.work + 1;
+            self.trap_of_unwound = self.work + 1;
+        }
+        if (is_trapped || self.is_stack_low()) && self.reject_for_lack_of_stack(q) {
             return false;
         }
         let mut class = self.class_in_progress(q);
@@ -3358,8 +3510,38 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return false;
         }
-        if self.is_most_of_stack_in_use() && self.starts_over_from_lower(q) {
+        if may_start_over
+            && !self.lacks_stack_of_rings
+            && !self.unwound.is_empty()
+            && self.closes_cycle_at_unwound(q)
+        {
             return false;
+        }
+        if !self.lacks_stack_of_rings
+            && !self.answers_lowering
+            && (!self.unwound.is_empty() || self.is_half_of_stack_in_use())
+            && self.is_work_of_rings_exhausted()
+        {
+            self.ran_out_of_stack.set(true);
+            self.stack_limit_of_rings = self.stack_limit;
+            self.is_stack_of_rings_known = true;
+            self.lacks_stack_of_rings = true;
+            self.reject_all_in_flight(q);
+            self.last_enter = EnterOutcome::Rejected;
+            self.bailed_out();
+            return false;
+        }
+        if self.is_half_of_stack_in_use() {
+            if !self.is_stack_of_rings_known {
+                self.is_stack_of_rings_known = true;
+                self.raise_stack_limit_of_rings();
+            }
+            if may_start_over && !self.lacks_stack_of_rings {
+                self.note_resolution_start();
+            }
+            if self.is_most_of_stack_in_use() && self.starts_over_from_lower(q) {
+                return false;
+            }
         }
         self.last_enter = EnterOutcome::Entered;
         if self.stack.is_empty() {
@@ -3372,6 +3554,12 @@ impl<'p, 's> Checker<'p, 's> {
         let next_of_class = self.in_progress[class as usize];
         self.in_progress[class as usize] = self.stack.len() as u32;
         self.push_frame(class, next_of_class);
+        if !self.circular_when_unwound.is_empty()
+            && self.circular_when_unwound.remove(&q)
+            && let Some(frame) = self.frames.last_mut()
+        {
+            frame.circular = true;
+        }
         true
     }
 
@@ -3504,7 +3692,9 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn forget_unwound(&mut self) {
         self.restart_with = None;
         self.unwound.clear();
-        self.unwound_set.clear();
+        self.unwound_at.clear();
+        self.unwound_marked = 0..0;
+        self.circular_when_unwound.clear();
     }
 
     /// True if nothing that the rest of the visit computes is kept, and the last round is going to compute it. Every query
@@ -3550,14 +3740,114 @@ impl<'p, 's> Checker<'p, 's> {
             self.bailed_out();
             return true;
         }
-        // While there are `rejected_expressions`, every later `enter` takes this path.
-        self.work_trap =
-            if self.rejected_expressions.is_empty() && self.deeper_than_stack.is_empty() {
-                WORK_TRAP_DISARMED
-            } else {
-                self.work + 1
-            };
+        self.trap_next_enter_if_needed();
         false
+    }
+
+    /// Every `enter` takes the slow path while there are `rejected_expressions`, or queries that were unwound, or the last
+    /// round is waited for.
+    fn trap_next_enter_if_needed(&mut self) {
+        let rejects = !self.rejected_expressions.is_empty()
+            || !self.deeper_than_stack.is_empty()
+            || self.waits_for_last_round();
+        let has_unwound = !self.unwound.is_empty() || !self.circular_when_unwound.is_empty();
+        let next = |is_needed: bool| match is_needed {
+            true => self.work + 1,
+            false => WORK_TRAP_DISARMED,
+        };
+        self.work_trap = next(rejects || has_unwound);
+        self.trap_of_unwound = next(has_unwound && !rejects);
+    }
+
+    /// Handles an `enter` of a `q` that a waiting query has unwound. For tsgo it's in progress, with the ones that were unwound
+    /// after it and everything above the waiting query inside. Returns false if `q` isn't circular.
+    #[cold]
+    #[inline(never)]
+    fn closes_cycle_at_unwound(&mut self, q: Query) -> bool {
+        // Lowering asks for the types alone, and every one of them has its type when it's entered once more.
+        if self.answers_lowering {
+            return false;
+        }
+        let Some(&at) = self.unwound_at.get(&q) else {
+            return false;
+        };
+        let unwound = &self.unwound[at];
+        let height = unwound.height;
+        if !unwound.is_visible {
+            return false;
+        }
+        // TypeScript goes around once more then, from where it is. What has started over does that from a lower height, and the
+        // cycles that it finds may be others.
+        let goes_around_once_more = !unwound.is_resolution_of_typescript
+            || self.is_resolution(q)
+                && (height < self.resolution_start || self.is_resolved_since(height));
+        if goes_around_once_more {
+            self.ran_out_of_stack.set(true);
+        }
+        if goes_around_once_more || !self.is_resolution(q) {
+            return false;
+        }
+        let barriers = self.eager.iter().filter(|&&from| from >= height).count();
+        let loop_values = (self.loop_values.iter().filter(|&&from| from >= height)).count();
+        if barriers > loop_values || barriers > 0 && !self.is_cycle_of_initializers(height) {
+            return false;
+        }
+        self.close_cycle(height - 1);
+        self.last_enter = EnterOutcome::Rejected;
+        if height < self.stack.len() {
+            self.mark_tainted_from(height);
+        }
+        self.mark_frames_circular_from(height);
+        self.mark_unwound_circular_from(at);
+        self.found_cycle = true;
+        self.note_cycle();
+        self.task.closed_a_cycle = true;
+        true
+    }
+
+    fn mark_unwound_circular_from(&mut self, from: usize) {
+        let len = self.unwound.len();
+        let marked = self.unwound_marked.clone();
+        let new = match from <= marked.end {
+            true => [from..marked.start.max(from), marked.end..len],
+            false => [from..len, 0..0],
+        };
+        for at in new.into_iter().flatten() {
+            let q = self.unwound[at].query;
+            self.unwound[at].is_circular |= self.is_resolution(q);
+        }
+        self.unwound_marked = match from <= marked.end {
+            true => from.min(marked.start)..len,
+            false => from..len,
+        };
+    }
+
+    /// Removes `unwound[from..]`. Calls `forget` with each.
+    fn truncate_unwound(&mut self, from: usize, mut forget: impl FnMut(&mut Self, Query)) {
+        while self.unwound.len() > from {
+            let unwound = self.unwound.pop().unwrap();
+            if self.unwound_at.get(&unwound.query) == Some(&self.unwound.len()) {
+                self.unwound_at.remove(&unwound.query);
+            }
+            if unwound.is_twice {
+                let below = self
+                    .unwound
+                    .iter()
+                    .rposition(|it| it.starts_over && it.query == unwound.query);
+                if let Some(below) = below {
+                    self.unwound_at.insert(unwound.query, below);
+                }
+            }
+            if unwound.is_circular {
+                self.circular_when_unwound.insert(unwound.query);
+            }
+            if unwound.starts_over {
+                forget(self, unwound.query);
+            }
+        }
+        let marked = &mut self.unwound_marked;
+        marked.start = marked.start.min(from);
+        marked.end = marked.end.min(from);
     }
 
     /// `q` is the innermost query. Nothing in flight is cacheable now, and nothing that a query in flight would still ask
@@ -3589,11 +3879,8 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Call when the queries that `starts_over_from_lower` unwound last don't start over.
     fn forget_restart(&mut self) {
-        if let Some((_, unwound)) = self.restart_with.take() {
-            let unwound = unwound.min(self.unwound.len());
-            for q in self.unwound.drain(unwound..) {
-                self.unwound_set.remove(&q);
-            }
+        if let Some(restart) = self.restart_with.take() {
+            self.truncate_unwound(restart.unwound, |_, _| {});
         }
     }
 
@@ -3681,6 +3968,31 @@ impl<'p, 's> Checker<'p, 's> {
         if !has_no_context {
             return false;
         }
+        // Its type is its declaration: that takes no stack, and what starts over for it would end up here again.
+        if let Query::Symbol(sym) = q {
+            let flags = self.files().flags(sym);
+            let has_other_type =
+                flags.intersects(SymFlags::VARIABLE | SymFlags::PROPERTY | SymFlags::ACCESSOR);
+            if flags.contains(SymFlags::FUNCTION) && !has_other_type && !self.lacks_stack_of_rings {
+                return false;
+            }
+        }
+        // TypeScript has no resolution of a function whose body is in progress for its type predicate.
+        let has_resolutions_of_typescript =
+            !self.lacks_stack_of_rings && self.flow_memo.type_predicates_in_progress.is_empty();
+        if !has_resolutions_of_typescript
+            && !self.lacks_stack_of_rings
+            && !self.task.was_discarded()
+            && !self.is_most_of_stack_of_rings_in_use()
+        {
+            return false;
+        }
+        if self.stack_limit_of_rings > self.stack_limit
+            && !self.is_most_of_stack_of_rings_in_use()
+            && self.work_of_rings.searched.get() > SEARCHES_OF_RINGS * self.work_of_rings()
+        {
+            return false;
+        }
         let starts_over = |q: &Query| {
             matches!(q, Query::Symbol(_) | Query::Return(..) | Query::Declared(_))
                 && !self.has_context_in_progress(*q)
@@ -3695,39 +4007,73 @@ impl<'p, 's> Checker<'p, 's> {
         let is_known = frame.is_some_and(|frame| frame.serial == known.serial)
             && self.are_restart_contexts_open(&known.contexts, floor)
             && (!known.is_final || known.contexts.floor == floor);
-        if is_known && known.is_final {
+        if is_known
+            && known.is_final
+            && !(known.is_twice && self.is_most_of_stack_of_rings_in_use())
+        {
             return false;
         }
         let looked_at = match is_known {
             true => known.height.max(floor),
             false => floor,
         };
+        // `has_context_in_progress` looks at all of them for each query.
+        let contexts = self.inference_contexts.len()
+            + self.context_checking.checks.len()
+            + self.context_checked_under.len();
+        let searched = &self.work_of_rings.searched;
+        let of_this_search = self.stack.len().saturating_sub(floor) * (contexts + 1);
+        searched.set(searched.get() + of_this_search as u64);
         let starts_over_at = |at: &usize| {
             let sees_loops =
                 || (self.quick_initializers.iter()).any(|it| (it.0..it.1).contains(at));
             starts_over(&self.stack[*at]) && (self.flow_loops.is_empty() || !sees_loops())
         };
+        // `resolutionStart` where the innermost one was requested.
+        let mut resolution_start = self.resolution_start;
         let innermost = match starts_over(&q) {
             true => Some(q),
-            false => (looked_at..self.stack.len())
-                .rev()
-                .find(starts_over_at)
-                .map(|at| self.stack[at]),
+            false => {
+                let at = (looked_at..self.stack.len()).rev().find(starts_over_at);
+                if let Some(at) = at {
+                    match self.resolution_start_of(at) {
+                        Some(start) => resolution_start = start,
+                        // If a call above it has changed it, nobody knows what it was.
+                        None if at < resolution_start
+                            && !self.lacks_stack_of_rings
+                            && !self.answers_lowering
+                            && !self.task.was_discarded() =>
+                        {
+                            return false;
+                        }
+                        None => {}
+                    }
+                }
+                at.map(|at| self.stack[at])
+            }
         };
         let outermost = innermost.and_then(|_| {
             let floor = floor.max(self.innermost_barrier().unwrap_or(0));
             (floor..self.stack.len()).find(starts_over_at)
         });
-        let is_deeper =
-            |q: &Query| self.unwound_set.contains(q) || self.deeper_than_stack.contains(q);
+        // Lowering asks for the types alone. Where the stack ends in a ring has no say in which of them it gets.
+        let is_deeper = |q: &Query| {
+            !self.answers_lowering
+                && (self.unwound_at.contains_key(q) || self.deeper_than_stack.contains(q))
+        };
         let is_final = innermost.is_some_and(|innermost| {
             innermost != q && is_deeper(&innermost) || self.stack[floor..].iter().any(is_deeper)
         });
         let has_come_around = is_final || innermost.as_ref().is_some_and(is_deeper);
         let (outermost, innermost, between) = match (outermost, innermost) {
             (Some(at), Some(innermost)) if self.stack[at] != innermost && !has_come_around => {
-                let between = self.stack[at + 1..].iter().copied();
-                let between = between.filter(|q| *q != innermost && starts_over(q));
+                let between = (at + 1..self.stack.len()).filter(|&at| self.stack[at] != innermost);
+                let between = between.filter_map(|at| {
+                    let starts_over = starts_over(&self.stack[at]);
+                    let is_unwound = starts_over
+                        || !self.lacks_stack_of_rings && self.is_resolution(self.stack[at]);
+                    is_unwound.then_some((at, starts_over))
+                });
                 (at, innermost, between.collect::<Vec<_>>())
             }
             _ => {
@@ -3736,12 +4082,36 @@ impl<'p, 's> Checker<'p, 's> {
                         height: self.stack.len(),
                         serial: self.frames.last().map_or(0, |frame| frame.serial),
                         is_final,
+                        is_twice: false,
                         contexts: self.restart_contexts(floor),
                     };
                 }
                 return false;
             }
         };
+        // Every one of them is in progress twice: `resolutionStart` of a call hid the first one, and the second one ends at what
+        // it finds above that. From a lower height it would end somewhere else.
+        let mut above = outermost..self.stack.len();
+        let cannot_be_twice =
+            self.task.was_discarded() || self.answers_lowering || self.lacks_stack_of_rings;
+        let twice = match cannot_be_twice {
+            true => None,
+            false => above.find(|&at| self.is_in_progress_below(at)),
+        };
+        if let Some(at) = twice
+            && !self.is_most_of_stack_of_rings_in_use()
+        {
+            self.note_ring_is_deeper_than_stack();
+            self.failed_restart_search = FailedRestartSearch {
+                height: at + 1,
+                serial: self.frames[at].serial,
+                is_final: true,
+                is_twice: true,
+                contexts: self.restart_contexts(floor),
+            };
+            return false;
+        }
+        let has_resolutions_of_typescript = has_resolutions_of_typescript && twice.is_none();
         self.note_gave_up();
         if self.task.was_discarded() {
             match self.answers_lowering {
@@ -3754,8 +4124,22 @@ impl<'p, 's> Checker<'p, 's> {
             return true;
         }
         let unwound = self.unwound.len();
-        self.unwound_set.extend(&between);
-        self.unwound.extend(between);
+        for (at, starts_over) in between {
+            let query = self.stack[at];
+            let below = match starts_over {
+                true => self.unwound_at.insert(query, self.unwound.len()),
+                false => None,
+            };
+            self.unwound.push(UnwoundQuery {
+                query,
+                starts_over,
+                is_twice: below.is_some(),
+                height: outermost + 1,
+                is_circular: false,
+                is_visible: at >= resolution_start,
+                is_resolution_of_typescript: has_resolutions_of_typescript,
+            });
+        }
         bun_core::scoped_log!(
             SemaCycles,
             "too deep: {:?}",
@@ -3765,15 +4149,100 @@ impl<'p, 's> Checker<'p, 's> {
         self.unwind_work = self.work + 1;
         self.work_trap = self.work + 1;
         self.unwind_to = outermost;
-        self.restart_with = Some((innermost, unwound));
+        self.restart_with = Some(Restart {
+            innermost,
+            unwound,
+            resolution_start: resolution_start.min(outermost + 1),
+            has_resolutions_of_typescript,
+        });
         self.bailed_out_from(outermost);
         true
+    }
+
+    /// Notes `resolution_start` of the query that's entered, because it's of use only when the stack is full.
+    #[cold]
+    fn note_resolution_start(&mut self) {
+        let height = self.stack.len();
+        while (self.resolution_starts.last()).is_some_and(|noted| noted.height >= height) {
+            self.resolution_starts.pop();
+        }
+        self.resolution_starts.push(ResolutionStart {
+            height,
+            serial: self.work,
+            start: self.resolution_start,
+        });
+    }
+
+    /// `resolution_start` when `stack[at]` was entered, if less than half of the stack was left then.
+    fn resolution_start_of(&self, at: usize) -> Option<usize> {
+        let noted = (self.resolution_starts.iter()).rfind(|noted| noted.height <= at)?;
+        let is_noted = noted.height == at && self.frames[at].serial == noted.serial;
+        is_noted.then_some(noted.start)
+    }
+
+    /// Every function in the files of what is in flight may be part of the same ring. If that would need more stack
+    /// than `most_stack_of_rings`, `stack_limit` is all it gets, because stack that has been used once takes memory.
+    #[cold]
+    fn raise_stack_limit_of_rings(&mut self) {
+        if self.most_stack_of_rings == self.stack_limit {
+            return;
+        }
+        let mut symbols = crate::util::FxHashSet::<Query>::default();
+        let mut returns = crate::util::FxHashSet::<Query>::default();
+        let mut calls = crate::util::FxHashSet::<Query>::default();
+        let mut files = crate::util::FxHashSet::<FileId>::default();
+        for &q in &self.stack {
+            let file = match q {
+                Query::Return(file, _) => {
+                    returns.insert(q);
+                    file
+                }
+                Query::Symbol(sym) => {
+                    symbols.insert(q);
+                    sym.file
+                }
+                Query::Call(file, _) => {
+                    calls.insert(q);
+                    file
+                }
+                _ => continue,
+            };
+            files.insert(file);
+        }
+        let in_flight = symbols.len().max(returns.len()).max(calls.len());
+        if in_flight == 0 {
+            return;
+        }
+        let functions: usize = files.iter().map(|&file| self.hir(file).fns.len()).sum();
+        // A ring of calls, or of variables, goes around once more for what the functions return.
+        let rounds = match returns.len() < in_flight / 2 {
+            true => 2,
+            false => 1,
+        };
+        let needed = self.stack_in_use() as usize / in_flight * functions * rounds;
+        if needed <= self.most_stack_of_rings - self.most_stack_of_rings / 8 {
+            self.stack_limit_of_rings = self.most_stack_of_rings;
+        }
+    }
+
+    /// True if the query at `stack[at]` is a resolution that's in progress further down too.
+    fn is_in_progress_below(&self, at: usize) -> bool {
+        let q = self.stack[at];
+        let mut next = self.frames[at].next_of_class;
+        while next != 0 && self.is_resolution(q) {
+            let below = next as usize - 1;
+            if self.stack[below] == q {
+                return true;
+            }
+            next = self.frames[below].next_of_class;
+        }
+        false
     }
 
     fn restart_contexts(&self, floor: usize) -> RestartContexts {
         RestartContexts {
             floor,
-            unwound: self.unwound_set.len(),
+            unwound: self.unwound_at.len(),
             has_flow_loops: !self.flow_loops.is_empty(),
             inference_context: last_entry(&self.inference_contexts, |it| (it.file, it.node)),
             context_check: last_entry(&self.context_checking.checks, |it| it.function),
@@ -3786,7 +4255,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// False if one of `contexts` has ended.
     fn are_restart_contexts_open(&self, contexts: &RestartContexts, floor: usize) -> bool {
         contexts.floor <= floor
-            && contexts.unwound <= self.unwound_set.len()
+            && contexts.unwound <= self.unwound_at.len()
             && (!contexts.has_flow_loops || !self.flow_loops.is_empty())
             && still_has(&self.inference_contexts, contexts.inference_context, |it| {
                 (it.file, it.node)
@@ -3861,53 +4330,71 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let restart_with = self.restart_with.take();
         self.unwind_to = usize::MAX;
-        self.work_trap = if self.rejected_expressions.is_empty()
-            && self.deeper_than_stack.is_empty()
-            && !self.waits_for_last_round()
-        {
-            WORK_TRAP_DISARMED
-        } else {
-            self.work + 1
-        };
-        if restart_with.is_none() {
+        self.trap_next_enter_if_needed();
+        let Some(restart) = restart_with else {
             return false;
-        }
+        };
         // For tsgo `waiting` is in progress all the while.
         let is_waiting = self.enter(waiting);
         let lowest_to_start_over =
             std::mem::replace(&mut self.lowest_to_start_over, self.stack.len());
-        let is_resolved = match restart_with {
-            Some((Query::Symbol(sym), _)) => {
+        let resolution_start = match self.answers_lowering || self.lacks_stack_of_rings {
+            true => self.resolution_start,
+            false => restart.resolution_start,
+        };
+        let resolution_start = std::mem::replace(&mut self.resolution_start, resolution_start);
+        let mut is_resolved = match restart.innermost {
+            Query::Symbol(sym) => {
                 self.type_of_symbol(sym);
                 self.p.symbol_types.get(&self.task, &sym).is_some()
             }
-            Some((Query::Declared(sym), _)) => {
+            Query::Declared(sym) => {
                 self.declared_type(sym);
                 self.p.declared_types.get(&self.task, &sym).is_some()
             }
-            Some((Query::Return(file, func), _)) => {
+            Query::Return(file, func) => {
                 self.return_type_of_fn(file, func);
                 let key = (file, func);
                 self.p.fn_return_types.get(&self.task, &key).is_some()
             }
             _ => false,
         };
+        self.resolution_start = resolution_start;
         self.lowest_to_start_over = lowest_to_start_over;
         if is_waiting {
             let _ = self.leave(waiting);
-            // The ring is cut here. tsgo reports every member, and the ones that were unwound don't know.
-            // Every one of them has its type all the same, and lowering reads types alone.
-            if self.left_a_cycle && !self.answers_lowering {
-                self.ran_out_of_stack.set(true);
+            if self.left_a_cycle {
+                self.note_ring_is_deeper_than_stack();
+            }
+            match restart.has_resolutions_of_typescript {
+                // tsgo reports every member, and the ones that were unwound don't know.
+                // Every one of them has its type all the same, and lowering reads types alone.
+                false if self.left_a_cycle && !self.answers_lowering => {
+                    self.ran_out_of_stack.set(true);
+                }
+                _ if self.left_a_cycle && !self.answers_lowering => {
+                    self.circular_when_unwound.insert(waiting);
+                }
+                _ if self.answers_lowering && !is_resolved => {
+                    is_resolved = match waiting {
+                        // The result of a circular function is `any`, whatever its body has.
+                        Query::Return(file, func) if self.left_a_cycle => {
+                            self.store_circular_return_type(file, func);
+                            true
+                        }
+                        // It's part of a cycle with what is below.
+                        _ => self.provisional(restart.innermost).is_some(),
+                    };
+                }
+                _ => {}
             }
         }
-        let unwound = restart_with.map_or(0, |it| it.1).min(self.unwound.len());
-        for q in self.unwound.drain(unwound..) {
-            self.unwound_set.remove(&q);
+        self.truncate_unwound(restart.unwound, |checker, q| {
             if !is_resolved {
-                self.deeper_than_stack.insert(q);
+                checker.deeper_than_stack.insert(q);
             }
-        }
+        });
+        self.trap_next_enter_if_needed();
         if !is_resolved {
             self.ran_out_of_stack.set(true);
             self.reject_all_in_flight(waiting);
@@ -4104,6 +4591,12 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline(never)]
     fn on_reentry(&mut self, q: Query, i: usize) -> bool {
         self.close_ring_from(i);
+        if (self.returns_before_predicates.last()).is_some_and(|&from| from > i)
+            && !self.answers_lowering
+        {
+            cold_path();
+            self.ran_out_of_stack.set(true);
+        }
         // `findResolutionCycleStartIndex` doesn't search below a resolution that has its result, so
         // the query is restarted and arrives at that result.
         if self.is_resolution(q) && self.is_resolved_since(i) {
@@ -4534,6 +5027,18 @@ impl<'p, 's> Checker<'p, 's> {
             self.interrupted_cycle_at = self.work;
             return false;
         }
+        self.mark_frames_circular_from(i);
+        if !self.unwound.is_empty() && !self.answers_lowering && !self.lacks_stack_of_rings {
+            let above = self.unwound.partition_point(|it| it.height <= i);
+            self.mark_unwound_circular_from(above);
+        }
+        for in_progress in &mut self.mapped_constraints_in_progress {
+            in_progress.2 |= in_progress.1 > i;
+        }
+        true
+    }
+
+    fn mark_frames_circular_from(&mut self, i: usize) {
         // Nearly every member of one cycle is a member of the cycle before.
         let mut unmarked: smallvec::SmallVec<[std::ops::Range<usize>; 2]> = Default::default();
         match self.assigned_parameters.is_empty() {
@@ -4553,10 +5058,6 @@ impl<'p, 's> Checker<'p, 's> {
             }
             self.frames[j].circular = true;
         }
-        for in_progress in &mut self.mapped_constraints_in_progress {
-            in_progress.2 |= in_progress.1 > i;
-        }
-        true
     }
 
     /// The end of `getTypeOfMappedSymbol`, where `popTypeResolution` finds the cycle. Reports 2615 at `c.currentNode`.
@@ -5242,7 +5743,19 @@ impl<'p, 's> Checker<'p, 's> {
         debug_assert!(popped == Some(q));
         self.task.leaves_the_cycles_below(self.stack.len());
         self.last_enter = EnterOutcome::Entered;
-        let frame = self.frames.pop().unwrap();
+        let mut frame = self.frames.pop().unwrap();
+        // It's still in progress for what starts over, and circular when it's entered again.
+        if frame.circular
+            && !self.answers_lowering
+            && !self.lacks_stack_of_rings
+            && self.restart_with.is_some()
+            && self.unwind_to <= self.stack.len()
+            && self.unwind_work == self.work + 1
+        {
+            cold_path();
+            frame.circular = false;
+            self.circular_when_unwound.insert(q);
+        }
         self.in_progress[frame.class as usize] = frame.next_of_class;
         if frame.next_of_class != 0 {
             cold_path();
@@ -5607,6 +6120,14 @@ impl<'p, 's> Checker<'p, 's> {
             return;
         };
         if frame.has_read_unassigned_type {
+            return;
+        }
+        // What starts over would find it: a frame below may be tainted by something else, and then that's the one that is
+        // looked at.
+        if !self.lacks_stack_of_rings
+            && self.restart_with.is_some()
+            && self.rejected_at >= frame.serial
+        {
             return;
         }
         // A frame that `enter` pushed above a resolution inherits the mark of the frame below it, but it hasn't seen a

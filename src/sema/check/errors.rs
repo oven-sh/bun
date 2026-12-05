@@ -356,6 +356,7 @@ impl Checker<'_, '_> {
     }
 
     fn run_checks(&mut self, file: FileId) -> Checked {
+        self.begin_stack_of_file();
         self.begin_visit(file);
         let hir = self.hir(file);
         // `GetSyntacticDiagnostics` and `getBindAndCheckDiagnosticsWithChecker` are separate. Only the second depends

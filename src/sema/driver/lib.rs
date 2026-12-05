@@ -458,8 +458,41 @@ pub const WORKER_STACK_SIZE: u32 = 8 * bun_threading::thread_pool::DEFAULT_THREA
 /// Whoever lowers walks the tree too and asks the checker from wherever it stands, so there is as much again for a question.
 pub const LOWERING_STACK_SIZE: u32 = 2 * WORKER_STACK_SIZE;
 
-/// For the last round, if a file in it needs more stack than a thread of the pool has. TypeScript's stack grows to 1 GB.
-const LAST_ROUND_STACK_SIZE: usize = 512 << 20;
+/// For the last round, if a file in it needs more stack than a thread of the pool has. TypeScript's stack grows to 1 GB. A
+/// frame of ours is larger, and there is as much again for a question. The second is for a process that can't reserve that.
+const LAST_ROUND_STACK_SIZES: [usize; 2] = [2048 << 20, 512 << 20];
+
+/// For each of the last rounds that run now. A ring may use a quarter of this. A process with less memory gets the second size, so
+/// that it says that it ran out of stack and isn't killed.
+const MEMORY_FOR_FIRST_STACK_SIZE: usize = 4 << 30;
+
+static LAST_ROUNDS_NOW: AtomicUsize = AtomicUsize::new(0);
+
+/// True if even the only last round has the second size.
+fn has_little_memory() -> bool {
+    bun_sys::memory_limit::of_process() < MEMORY_FOR_FIRST_STACK_SIZE
+}
+
+fn last_round_stack_sizes(memory: usize, last_rounds: usize) -> &'static [usize] {
+    match memory / last_rounds < MEMORY_FOR_FIRST_STACK_SIZE {
+        true => &LAST_ROUND_STACK_SIZES[1..],
+        false => &LAST_ROUND_STACK_SIZES,
+    }
+}
+
+#[test]
+fn a_last_round_has_the_smaller_stack_if_there_is_little_memory() {
+    assert_eq!(last_round_stack_sizes(1 << 30, 1), [512 << 20]);
+    assert_eq!(last_round_stack_sizes((4 << 30) - 1, 1), [512 << 20]);
+    assert_eq!(last_round_stack_sizes(4 << 30, 1), LAST_ROUND_STACK_SIZES);
+    assert_eq!(last_round_stack_sizes(4 << 30, 2), [512 << 20]);
+    assert_eq!(last_round_stack_sizes(16 << 30, 4), LAST_ROUND_STACK_SIZES);
+    assert_eq!(last_round_stack_sizes(16 << 30, 5), [512 << 20]);
+    assert_eq!(
+        last_round_stack_sizes(usize::MAX, 64),
+        LAST_ROUND_STACK_SIZES
+    );
+}
 
 static INLINE_REGION_THREADS: Guarded<Vec<ThreadId>> = Guarded::new(Vec::new());
 
@@ -495,15 +528,36 @@ fn runs_regions_inline() -> bool {
         .contains(&std::thread::current().id())
 }
 
-/// Runs `work` on a thread with `LAST_ROUND_STACK_SIZE`, or on a thread of the pool if there can be no such thread.
+/// The place of a last round among the ones that run now, from 1. Nothing waits for a place: what waits may be what the others
+/// wait for.
+struct PlaceOfThread(usize);
+
+impl PlaceOfThread {
+    fn take() -> Self {
+        Self(LAST_ROUNDS_NOW.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+}
+
+impl Drop for PlaceOfThread {
+    fn drop(&mut self) {
+        LAST_ROUNDS_NOW.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Runs `work` on a thread with one of the `LAST_ROUND_STACK_SIZES`, or on a thread of the pool if there can be no such thread.
 fn run_with_stack_of_last_round(host: &dyn Host, work: &(dyn Fn() + Sync)) {
-    let started = std::thread::scope(|scope| {
-        let thread = std::thread::Builder::new().stack_size(LAST_ROUND_STACK_SIZE);
-        let started = thread.spawn_scoped(scope, || {
-            bun_core::Output::Source::configure_named_thread(bun_core::zstr!("Bun Check Last"));
-            host.run_regions_inline(&mut || work());
-        });
-        started.is_ok()
+    let place = PlaceOfThread::take();
+    let memory = bun_sys::memory_limit::of_process();
+    let sizes = last_round_stack_sizes(memory, place.0);
+    let started = sizes.iter().any(|&size| {
+        std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(size);
+            let started = thread.spawn_scoped(scope, || {
+                bun_core::Output::Source::configure_named_thread(bun_core::zstr!("Bun Check Last"));
+                host.run_regions_inline(&mut || work());
+            });
+            started.is_ok()
+        })
     });
     if !started {
         host.parallel(1, &|_| work());
@@ -5558,11 +5612,13 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         true => Requested::Types,
         false => Requested::All,
     };
+    let has_little_memory = has_little_memory();
     let new_checker = |expected: Requested, spare| {
         let mut checker = boxed_checker(spare);
         checker.set_requested(expected);
         checker.set_left_out_bodies(file_work.and_then(|work| work.left_out_bodies));
         checker.set_files_left_to_loader(files_left_to_loader);
+        checker.set_has_little_memory(has_little_memory);
         checker.begin_stack_budget();
         checker
     };

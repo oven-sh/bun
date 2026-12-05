@@ -3428,6 +3428,10 @@ impl<'p, 's> Checker<'p, 's> {
             checker.copy_left_out_from(self);
             checker.stack_base = self.stack_base;
             checker.stack_limit = self.stack_limit;
+            checker.stack_limit_of_rings = self.stack_limit_of_rings;
+            checker.most_stack_of_rings = self.most_stack_of_rings;
+            checker.is_stack_of_rings_known = self.is_stack_of_rings_known;
+            checker.lacks_stack_of_rings = self.lacks_stack_of_rings;
             checker.begin_task(u32::MAX, 0);
             checker.begin_probe();
             // Inside another measurement a task neither claims nor shares.

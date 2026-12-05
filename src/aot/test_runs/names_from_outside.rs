@@ -9,7 +9,7 @@ use bun_sema::hir::{
     NodeData, ParamId, PatId, PatKind, PropId, PropKey, PropKind, StmtKind, TypeNodeId,
     TypeNodeKind, UnOp,
 };
-use bun_sema::import_sites::{ImportSiteKind, find_values_of_parameter};
+use bun_sema::import_sites::{ImportSiteKind, find_identifiers_written, find_values_of_parameter};
 use bun_sema::program::{CodeAnswer, FileId, Files};
 use bun_sema::resolve::{CodeResolution, FinishedFile, SiteResolution};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -600,9 +600,9 @@ impl<'a, 's> NamesFromOutside<'a, 's> {
             hir, bound, atoms, ..
         } = self.request;
         let text = bound.symbol(holder).name;
-        let mentions = (0..hir.exprs.len() as u32).map(ExprId).filter(|&it| {
+        let written = find_identifiers_written(hir, text).into_iter();
+        let mentions = written.filter(|&it| {
             it != arrived_by
-                && matches!(hir[it].kind, ExprKind::Ident(name) if name == text)
                 && bound.is_evaluated_ident(it)
                 && bound.binding(it) == Binding::Symbol(holder)
         });
@@ -621,6 +621,10 @@ impl<'a, 's> NamesFromOutside<'a, 's> {
             if object != mention {
                 return false;
             }
+            let stored = find_outermost_assertion(self.request, read);
+            if bound.get_assignment_target(hir, stored).is_some() {
+                return false;
+            }
             match bound.parent_of_expr(read) {
                 Parent::Expr(user) => match hir[user].kind {
                     ExprKind::Call(call) if hir[call].callee == read => matches!(
@@ -629,11 +633,7 @@ impl<'a, 's> NamesFromOutside<'a, 's> {
                             if find_member_of(BuiltinId::ArrayPrototype, atoms, method)
                                 .is_some_and(leaves_its_list_as_it_is)
                     ),
-                    ExprKind::Assign { target, .. } => target != read,
-                    ExprKind::Unary { op, .. } => !matches!(
-                        op,
-                        UnOp::Delete | UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec
-                    ),
+                    ExprKind::Unary { op, .. } => op != UnOp::Delete,
                     ExprKind::Dot { .. } | ExprKind::Index { .. } | ExprKind::New(_) => false,
                     _ => true,
                 },

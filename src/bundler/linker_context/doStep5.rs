@@ -373,8 +373,8 @@ impl LinkerContext<'_, '_> {
 
         let initial_flags = *meta_flags;
         let needs_exports_variable = initial_flags.needs_exports_variable;
-        let force_include_exports_for_entry_point = self.options.output_format == Format::Cjs
-            && initial_flags.force_include_exports_for_entry_point;
+        let force_include_exports_for_entry_point =
+            initial_flags.force_include_exports_for_entry_point;
 
         let stmts_count =
             // 1 statement for every export

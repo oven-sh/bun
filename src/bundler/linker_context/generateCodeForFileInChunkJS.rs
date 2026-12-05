@@ -254,8 +254,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
         let mut ns_part_stmts: &[Stmt] = parts[namespace_export_part_index as usize].stmts.slice();
         // Step 5 ends this part of a CommonJS entry point with
         // `module.exports = __toCommonJS(exports)`. Only the chunk of that entry point runs it.
-        if output_format == OutputFormat::Cjs
-            && flags.force_include_exports_for_entry_point
+        if flags.force_include_exports_for_entry_point
             && !chunk.is_entry_point_file(source_index as u32)
             && let Some((_module_exports, rest)) = ns_part_stmts.split_last()
         {

@@ -983,7 +983,7 @@ pub(crate) fn scan_imports_and_exports(
                 )?;
 
                 // Pull in the "__toCommonJS" symbol if we need it due to being an entry point
-                if force_include_exports && output_format != Format::InternalBakeDev {
+                if force_include_exports {
                     uses.generate_runtime_symbol_import_and_use(
                         source_index,
                         Index::part(entry_point_part_index),

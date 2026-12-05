@@ -245,16 +245,25 @@ impl Loop {
         unsafe { &*c::uws_get_loop() }
     }
 
+    /// [`get`](Self::get) panics if epoll/kqueue cannot be created (EMFILE).
+    #[cfg(not(windows))]
+    pub fn try_get() -> Result<&'static ThreadLoop, bun_errno::SystemErrno> {
+        // SAFETY: as in `get`, or null.
+        unsafe { c::uws_try_get_loop().as_ref() }.ok_or_else(|| {
+            bun_errno::SystemErrno::init(bun_errno::posix::errno() as i64)
+                .unwrap_or(bun_errno::SystemErrno::EUNKNOWN)
+        })
+    }
+
+    #[cfg(windows)]
+    pub fn try_get() -> Result<&'static ThreadLoop, bun_errno::SystemErrno> {
+        Ok(Self::get())
+    }
+
     /// Packetize HTTP/3 stream writes that happened since the last
     /// process_conns. Early-returns when nothing wrote, so safe to call
     /// from drainMicrotasks without per-iteration cost.
     pub fn drain_quic_if_necessary(&self) {
-        if !self.internal_loop_data.nq_head.get().is_null() {
-            // Full pass with close dispatch deferred to the next loop point.
-            // SAFETY: `self` is this thread's live loop. The walk holds its successor while JS
-            // runs, and relies on an endpoint staying rooted until its close is delivered.
-            unsafe { c::us_nq_loop_drain(self) };
-        }
         if !self.internal_loop_data.has_quic() {
             return;
         }
@@ -295,8 +304,7 @@ impl Loop {
     /// than read again. `NOW_NS_UNKNOWN` if the caller has none to share.
     pub fn tick_with_timeout(&self, timespec: Option<&Timespec>, now_ns: u64) {
         // SAFETY: `self` is this thread's live loop, and `jsc_vm` is null or its live VM. A handler
-        // may tick (`tick_depth`), but that refills the receive buffer and can dispatch the same
-        // socket again: such a handler is done with what the dispatch lent it.
+        // may tick (`tick_depth`). That can dispatch the same socket again, with another receive buffer.
         unsafe { c::us_loop_run_bun_tick(self, timespec, now_ns) };
     }
 
@@ -308,6 +316,12 @@ impl Loop {
         // handlers ran, so none may free another group. The one caller runs at teardown, with the
         // owners of the groups stopped and script forbidden.
         unsafe { c::us_loop_close_all_groups(self) != 0 }
+    }
+
+    /// Whether `fd` is the descriptor of a listen socket of this loop.
+    #[cfg(not(windows))]
+    pub fn listens_on(&self, fd: c_int) -> bool {
+        c::us_loop_listens_on(self, fd) != 0
     }
 
     pub fn should_enable_date_header_timer(&self) -> bool {
@@ -369,7 +383,6 @@ mod c {
         ) -> *mut Loop;
         pub(super) fn us_loop_free(loop_: *mut Loop);
         pub(super) fn us_quic_loop_flush_if_pending(loop_: &Loop);
-        pub(super) fn us_nq_loop_drain(loop_: &Loop);
         pub fn us_wakeup_loop(loop_: *const Loop);
         pub(super) fn us_loop_run_bun_tick(
             loop_: &Loop,
@@ -380,8 +393,14 @@ mod c {
         ///
         /// SAFETY: no frame that holds a closed socket resumes.
         pub fn us_internal_free_closed_sockets(loop_: &Loop);
+        /// One pass of the socket timeout sweep. Must not run recursively.
+        pub fn us_internal_timer_sweep(loop_: &Loop);
         pub(super) fn us_loop_close_all_groups(loop_: &Loop) -> c_int;
+        #[cfg(not(windows))]
+        pub(super) safe fn us_loop_listens_on(loop_: &Loop, fd: c_int) -> c_int;
         pub(super) safe fn uws_get_loop() -> *mut ThreadLoop;
+        #[cfg(not(windows))]
+        pub(super) safe fn uws_try_get_loop() -> *mut ThreadLoop;
         pub(super) safe fn uws_loop_date_header_timer_update(loop_: &ThreadLoop);
         pub(super) fn uws_loop_flush_pending_writes(loop_: &ThreadLoop);
     }
@@ -391,21 +410,11 @@ pub use c::us_internal_free_closed_sockets;
 // `HTTPThread::wakeup`): `Loop` is `!Sync`.
 pub use c::us_wakeup_loop;
 
+/// For `bun:internal-for-testing` only.
+pub use c::us_internal_timer_sweep;
+
 unsafe extern "C" {
     fn bun_free_loop_at_thread_exit();
-    #[cfg(not(windows))]
-    safe fn uws_try_create_thread_loop() -> bool;
-}
-
-/// Creates the loop that `Loop::get` returns on this thread. `Loop::get` ends the process
-/// where this returns the errno.
-#[cfg(not(windows))]
-pub fn try_create_thread_loop() -> Result<(), c_int> {
-    if uws_try_create_thread_loop() {
-        Ok(())
-    } else {
-        Err(bun_core::ffi::errno())
-    }
 }
 
 /// Frees this thread's uws loop. Call after everything registered on it is gone.

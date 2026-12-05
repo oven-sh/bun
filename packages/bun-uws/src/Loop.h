@@ -37,6 +37,11 @@ private:
     static void preCb(us_loop_t *loop) {
         LoopData *loopData = (LoopData *) us_loop_ext(loop);
 
+        for (LoopData::Read *read = loopData->reading; read && !read->isHeld; read = read->outer) {
+            read->isHeld = true;
+            read->hold(read->socket);
+        }
+
         postCb(loop);
 
         /* Drain any leftover corks. Two slots max. */
@@ -68,13 +73,8 @@ private:
         return this;
     }
 
-    static Loop *tryCreate() {
-        Loop *loop = (Loop *) us_create_loop(preCb, postCb, sizeof(LoopData));
-        return loop ? loop->init() : nullptr;
-    }
-
     static Loop *create() {
-        Loop *loop = tryCreate();
+        Loop *loop = (Loop *) us_create_loop(preCb, postCb, sizeof(LoopData));
         if (!loop) {
             /* Every caller of get() dereferences the loop. A thread that can do
              * without one calls tryGet() first. */
@@ -85,7 +85,7 @@ private:
             Bun__panic(msg, sizeof(msg) - 1);
 #endif
         }
-        return loop;
+        return loop->init();
     }
 
     static Loop *&getLazyLoop() {
@@ -103,10 +103,14 @@ public:
         return getLazyLoop();
     }
 
-    /* Like get(), but returns null with errno set if the loop cannot be created. */
+    /* Like get(), but null with errno set if the loop cannot be created. */
     static Loop *tryGet() {
         if (!getLazyLoop()) {
-            getLazyLoop() = tryCreate();
+            Loop *loop = (Loop *) us_create_loop(preCb, postCb, sizeof(LoopData));
+            if (!loop) {
+                return nullptr;
+            }
+            getLazyLoop() = loop->init();
         }
 
         return getLazyLoop();

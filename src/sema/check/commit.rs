@@ -1351,11 +1351,7 @@ impl<'s> Checker<'_, 's> {
             p.note_errors_met_in_later_files(&mut self.errors_met_in_later_files);
         }
         if !self.unions_awaited.is_empty() {
-            let mut awaited = p.unions_awaited.lock();
-            for (union, rank) in self.unions_awaited.drain() {
-                let first = awaited.entry(union).or_insert(rank);
-                *first = rank.min(*first);
-            }
+            p.note_unions_awaited(&mut self.unions_awaited);
         }
         if !self.imports_referenced_in_later_files.is_empty() {
             let mut referenced = p.imports_referenced_before.lock();

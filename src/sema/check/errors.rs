@@ -83,6 +83,17 @@ impl Program<'_> {
         }
     }
 
+    /// Adds the unions with a member that can't be awaited that a task has awaited, when it commits.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_unions_awaited(&self, unions: &mut FxHashMap<TypeId, u32>) {
+        let mut awaited = self.unions_awaited.lock();
+        for (union, rank) in unions.drain() {
+            let first = awaited.entry(union).or_insert(rank);
+            *first = rank.min(*first);
+        }
+    }
+
     /// Retracts what the check of a file reported for imports that the check of an earlier file has marked as referenced, and
     /// leaves one error per declaration of which every import is unused.
     fn retract_unused_imports(&self, mut unused: Vec<UnusedImport>, out: &mut Vec<Reported>) {

@@ -1563,11 +1563,7 @@ it(
         import { once } from "node:events";
         import net from "node:net";
 
-        const free = net.createServer().listen(${await reservedPort()}, "127.0.0.1");
-        await once(free, "listening");
-        const { port } = free.address();
-        free.close();
-        await once(free, "close");
+        const port = ${await reservedPort()};
 
         const app = net.createServer(socket => socket.end("app"));
         await once(app.listen(port, "127.0.0.1"), "listening");

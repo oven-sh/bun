@@ -4069,11 +4069,13 @@ impl VirtualMachine {
     }
 
     /// Calls the handlers of an unhandled rejection: the owner's `onError`, the
-    /// `'unhandledRejection'` listeners, and what the `--unhandled-rejections` mode adds
-    /// (`'uncaughtException'`, the warning). The tracker queue calls this in the async context the
-    /// promise was rejected in, and [`finish_unhandled_rejection`](Self::finish_unhandled_rejection)
-    /// after it has put the previous one back: nothing here drains microtasks or starts work that is
-    /// not a handler's.
+    /// `'unhandledRejection'` listeners, and what the `--unhandled-rejections` mode adds (the
+    /// warning, and for `strict` and `throw` the whole of [`uncaught_exception`](Self::uncaught_exception):
+    /// with no `'uncaughtException'` listener that is the fatal report and, once `'beforeExit'` has
+    /// been emitted, the exit). The tracker queue calls this in the async context the promise was
+    /// rejected in, as node calls its mode handler, and
+    /// [`finish_unhandled_rejection`](Self::finish_unhandled_rejection) after it has put the previous
+    /// one back: nothing here drains microtasks.
     ///
     /// `owner`: the `Bun.ModuleGraph` in whose context the promise was rejected (its `onError`
     /// takes it), or null.

@@ -131,8 +131,7 @@ describe.concurrent("the handlers of an unhandled rejection run in the async con
     process.on("uncaughtExceptionMonitor", ofUncaught("uncaughtExceptionMonitor"));
     if (how === "capture-callback") process.setUncaughtExceptionCaptureCallback(error => seen.push("capture callback (" + error.message + "): " + als.getStore()));
     else process.on("uncaughtException", ofUncaught("uncaughtException"));
-    // node gives up on the warning when the listener throws, bun does not.
-    if (how !== "listener-throws") process.on("warning", warning => seen.push("warning (" + warning.name + "): " + als.getStore()));
+    process.on("warning", warning => seen.push("warning (" + warning.name + "): " + als.getStore()));
     process.on("exit", () => console.log(seen.join("\\n")));
     als.run("store", () => void Promise.reject(new Error("rejected")));
   `;
@@ -165,7 +164,8 @@ describe.concurrent("the handlers of an unhandled rejection run in the async con
     ],
     [[], "listener-throws", ["unhandledRejection: store", ...listenerThrew]],
     [["--unhandled-rejections=none"], "listener-throws", ["unhandledRejection: store", ...listenerThrew]],
-    [["--unhandled-rejections=warn"], "listener-throws", ["unhandledRejection: store", ...listenerThrew]],
+    // node gives up on the warning when the listener throws. bun emits it, from the rejection's store.
+    [["--unhandled-rejections=warn"], "listener-throws", ["unhandledRejection: store", ...listenerThrew, ...warnings]],
     [
       ["--unhandled-rejections=warn-with-error-code"],
       "listener-throws",
@@ -206,16 +206,167 @@ describe.concurrent("the handlers of an unhandled rejection run in the async con
     });
   });
 
-  // These are rejected by a job of the engine that runs with no async context, so there is none to keep.
-  test.todo("a promise derived with then() or finally() from a rejected one", async () => {
-    const { stdout } = await run(`
+  // One promise per way of rejecting it, each rejected in a store of its own. node's listener reads that
+  // store for every one of them.
+  test("every way a promise is rejected", async () => {
+    const { stdout, stderr, exitCode } = await run(`
+      const { AsyncLocalStorage } = require("node:async_hooks");
+      const { EventEmitter, once } = require("node:events");
+      const fs = require("node:fs");
+      const als = new AsyncLocalStorage();
+      const missing = require("node:path").join(__dirname, "no such file");
+      const shapes = {
+        "Promise.reject()": error => void Promise.reject(error()),
+        "reject() in an executor": error => void new Promise((_, reject) => reject(error())),
+        "an executor that throws": error => void new Promise(() => { throw error(); }),
+        "an async function that throws": error => void (async () => { throw error(); })(),
+        "an async function that throws after an await": error => void (async () => { await null; throw error(); })(),
+        "an async function that awaits a rejected promise": error => void (async () => { await Promise.reject(error()); })(),
+        "an async function that awaits a rejecting async function": error => { const inner = async () => { await null; throw error(); }; (async () => await inner())(); },
+        "an async generator that throws after an await": error => void (async function* () { await null; throw error(); })().next(),
+        "yield* of a rejecting async generator": error => { async function* inner() { await null; throw error(); } (async function* () { yield* inner(); })().next(); },
+        "for await of a rejecting async generator": error => void (async () => { for await (const _ of (async function* () { await null; throw error(); })()); })(),
+        "Promise.try()": error => void Promise.try(() => { throw error(); }),
+        "Promise.withResolvers(), rejected from a timer": error => { const { reject } = Promise.withResolvers(); setTimeout(() => reject(error()), 1); },
+        "a catch() handler that throws": error => void Promise.reject(new Error("caught")).catch(() => { throw error(); }),
+        "a then() handler that throws": error => void Promise.resolve().then(() => { throw error(); }),
+        "finally() with a handler that returns, on a rejected promise": error => void Promise.reject(error()).finally(() => {}),
+        "await Promise.all() in an async function": error => void (async () => { await Promise.all([Promise.reject(error())]); })(),
+        "Promise.resolve() of a thenable that rejects": error => void Promise.resolve({ then(_, reject) { reject(error()); } }),
+        "await of a thenable that rejects": error => void (async () => { await { then(_, reject) { reject(error()); } }; })(),
+        "Array.fromAsync()": error => void Array.fromAsync((async function* () { await null; throw error(); })()),
+        "queueMicrotask()": error => queueMicrotask(() => void Promise.reject(error())),
+        "process.nextTick()": error => process.nextTick(() => void Promise.reject(error())),
+        "setImmediate()": error => setImmediate(() => void Promise.reject(error())),
+        "setTimeout()": error => setTimeout(() => void Promise.reject(error()), 1),
+        "an EventEmitter listener": error => { const emitter = new EventEmitter(); emitter.on("x", () => void Promise.reject(error())); setTimeout(() => emitter.emit("x"), 1); },
+        "an EventTarget listener": error => { const target = new EventTarget(); target.addEventListener("x", () => void Promise.reject(error())); setTimeout(() => target.dispatchEvent(new Event("x")), 1); },
+        "an fs callback": error => fs.readFile(missing, () => void Promise.reject(error())),
+        "read() of a web stream that errors": error => { const stream = new ReadableStream({ start(controller) { setTimeout(() => controller.error(error()), 1); } }); stream.getReader().read(); },
+        "then() with a rejection handler that throws, on a rejected fs.promises.readFile()": error => void fs.promises.readFile(missing).then(() => {}, () => { throw error(); }),
+      };
+      // bun rejects these with no async context current, so there is none to keep: the listener reads
+      // what is current when the queue of rejections is drained. The first group is settled by a job
+      // of the engine, the last one by native code from the event loop.
+      const notYet = {
+        "then() with no rejection handler, on a rejected promise": error => void Promise.reject(error()).then(() => {}),
+        "a then() handler that returns a rejected promise": error => void Promise.resolve().then(() => Promise.reject(error())),
+        "a finally() handler that returns a rejected promise": error => void Promise.resolve().finally(() => Promise.reject(error())),
+        "an async function that returns a rejected promise": error => void (async () => Promise.reject(error()))(),
+        "an async function that returns a rejecting async function's promise": error => { const inner = async () => { await null; throw error(); }; (async () => inner())(); },
+        "resolve() of a rejected promise": error => void new Promise(resolve => resolve(Promise.reject(error()))),
+        "Promise.all()": error => void Promise.all([Promise.reject(error())]),
+        "Promise.race()": error => void Promise.race([Promise.reject(error())]),
+        "events.once(), on 'error'": error => { const emitter = new EventEmitter(); once(emitter, "x"); setTimeout(() => emitter.emit("error", error()), 1); },
+        "fs.promises.readFile() with no handler": () => void fs.promises.readFile(missing),
+      };
+      const names = [...Object.keys(shapes), ...Object.keys(notYet)];
+      const seen = {};
+      process.on("unhandledRejection", reason => {
+        seen[names.includes(reason.message) ? reason.message : "fs.promises.readFile() with no handler"] = String(als.getStore());
+        if (Object.keys(seen).length < names.length) return;
+        const readsItsStore = name => seen[name] === name;
+        console.log(JSON.stringify({
+          "not in its store": Object.keys(shapes).filter(name => !readsItsStore(name)),
+          "in its store by now": Object.keys(notYet).filter(readsItsStore),
+        }));
+      });
+      for (const name of names) als.run(name, () => (shapes[name] ?? notYet[name])(() => new Error(name)));
+    `);
+    // When an engine or runtime change moves a shape into its store, move it up to `shapes`.
+    expect({ stdout: JSON.parse(stdout[0]), stderr, exitCode }).toEqual({
+      stdout: { "not in its store": [], "in its store by now": [] },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a second listener still runs in the store after the first one throws", async () => {
+    const { stdout, exitCode } = await run(`
       const { AsyncLocalStorage } = require("node:async_hooks");
       const als = new AsyncLocalStorage();
-      process.on("unhandledRejection", reason => console.log(reason.message + ": " + als.getStore()));
-      als.run("A", () => void Promise.reject(new Error("then() with no rejection handler")).then(() => {}));
-      als.run("B", () => void Promise.resolve().finally(() => Promise.reject(new Error("finally() returns a rejected promise"))));
+      process.on("unhandledRejection", () => {
+        console.log("first listener: " + als.getStore());
+        throw new Error("thrown by the first listener");
+      });
+      process.on("unhandledRejection", () => console.log("second listener: " + als.getStore()));
+      process.on("uncaughtException", error => console.log("uncaughtException (" + error.message + "): " + als.getStore()));
+      als.run("store", () => void Promise.reject(new Error("rejected")));
+      // What is current when the queue of rejections is drained, and so what the throw is reported in.
+      als.enterWith("entered at the top level");
     `);
-    expect(stdout).toEqual(["then() with no rejection handler: A", "finally() returns a rejected promise: B"]);
+    // node does not call the second listener.
+    expect({ stdout, exitCode }).toEqual({
+      stdout: [
+        "first listener: store",
+        "uncaughtException (thrown by the first listener): entered at the top level",
+        "second listener: store",
+      ],
+      exitCode: 0,
+    });
+  });
+
+  // expect(fn).toThrow() reports the rejections `fn` left, from inside the listener that called it.
+  test("a listener that makes the queue of rejections drain again", async () => {
+    const { stdout, exitCode } = await run(`
+      const { AsyncLocalStorage } = require("node:async_hooks");
+      const { expect } = require("bun:test");
+      const als = new AsyncLocalStorage();
+      process.on("uncaughtException", error => console.log("uncaughtException (" + error.message + "): " + als.getStore()));
+      process.on("unhandledRejection", reason => {
+        console.log("listener for " + reason.message + ": " + als.getStore());
+        if (reason.message === "outer") {
+          expect(() => als.run("inner", () => void Promise.reject(new Error("inner")))).not.toThrow();
+          console.log("back in the listener for outer: " + als.getStore());
+        }
+        throw new Error("thrown by the listener for " + reason.message);
+      });
+      setTimeout(() => als.run("outer", () => void Promise.reject(new Error("outer"))), 1);
+    `);
+    expect({ stdout, exitCode }).toEqual({
+      stdout: [
+        "listener for outer: outer",
+        "listener for inner: inner",
+        // Outside the inner rejection's context is the listener that was running.
+        "uncaughtException (thrown by the listener for inner): outer",
+        "back in the listener for outer: outer",
+        "uncaughtException (thrown by the listener for outer): undefined",
+      ],
+      exitCode: 0,
+    });
+  });
+
+  // With no handler at all, --unhandled-rejections=throw ends the process or the worker from inside the
+  // rejection's context, as node does: an 'exit' listener called from there reads its store.
+  test("--unhandled-rejections=throw with no handler: the 'exit' listener of a worker, and of a process past 'beforeExit'", async () => {
+    const { stdout, exitCode } = await run(
+      `
+        const { AsyncLocalStorage } = require("node:async_hooks");
+        const { Worker } = require("node:worker_threads");
+        const fs = require("node:fs");
+        const inWorker = () => {
+          const { AsyncLocalStorage } = require("node:async_hooks");
+          const als = new AsyncLocalStorage();
+          process.on("exit", () => require("node:worker_threads").parentPort.postMessage("'exit' listener of the worker: " + als.getStore()));
+          als.run("store of the worker", () => void Promise.reject(new Error("rejected in a worker")));
+        };
+        const worker = new Worker("(" + inWorker + ")()", { eval: true });
+        worker.on("message", console.log);
+        worker.on("error", error => console.log("'error' of the worker: " + error.message));
+        const als = new AsyncLocalStorage();
+        process.on("exit", () => fs.writeSync(1, "'exit' listener of the process: " + als.getStore() + "\\n"));
+        process.once("beforeExit", () => als.run("store", () => void Promise.reject(new Error("rejected in 'beforeExit'"))));
+      `,
+      "--unhandled-rejections=throw",
+    );
+    expect({ stdout: stdout.toSorted(), exitCode }).toEqual({
+      stdout: [
+        "'error' of the worker: rejected in a worker",
+        "'exit' listener of the process: store",
+        "'exit' listener of the worker: store of the worker",
+      ],
+      exitCode: 1,
+    });
   });
 
   test("bun test: the test after one that leaves an unhandled rejection is not in its store", async () => {

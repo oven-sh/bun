@@ -4093,9 +4093,11 @@ void GlobalObject::handleRejectedPromises()
             auto* rejectionOwner = Bun::moduleGraphRejecting(this, asyncContext);
             uint8_t whatIsLeft;
             {
-                // Only the handlers: the microtask checkpoint after them, the default report and the
-                // test runner's next step are not the rejection's, and run once this is over.
-                Bun::RejectionHandlersScope inContextOfRejection(this, asyncContext);
+                // Its AsyncLocalStorage stores, not the Bun.ModuleGraph it was in: each handler is entered as
+                // its owner, and what a handler starts must not keep the graph that failed.
+                // The microtask checkpoint after the handlers, the report of a rejection none of them took
+                // and the test runner's next step are not the rejection's, and run once this is over.
+                Bun::RejectionHandlersScope inContextOfRejection(this, Bun::asyncContextWithoutModuleGraphs(this, asyncContext));
                 whatIsLeft = Bun__handleRejectedPromise(this, promise, JSValue::encode(rejectionOwner ? JSValue(rejectionOwner) : jsNull()));
             }
             if (!reportWhatEscaped()) [[unlikely]]

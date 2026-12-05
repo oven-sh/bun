@@ -113,6 +113,10 @@ const dir = String(
 );
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const file = (name: string) => join(dir, name);
+// Closures of the module's scope: what calls them keeps nothing of the caller's through them.
+const nothing = () => {};
+const startsAnInterval = () => setInterval(nothing, 1_000_000);
+const rejectsAPromise = () => void Promise.reject(new Error("rejected"));
 
 const count = (type: string) => heapStats().objectTypeCounts[type] ?? 0;
 /** Collects until the count of each type is at most its limit (bounded); returns the counts. When
@@ -538,6 +542,34 @@ describe("ModuleGraph GC: what the graph's context owns", () => {
       expect(await lifetimes.stillAlive("graph")).toEqual([]);
     });
   }
+
+  // onError is called with the AsyncLocalStorage stores the rejection had, not inside the graph that
+  // failed: a supervisor that starts the replacement from it does not keep every graph it disposed.
+  test("what onError starts for an unhandled rejection does not keep the graph that failed", async () => {
+    const lifetimes = new Lifetimes();
+    const started: Timer[] = [];
+    const told = Promise.withResolvers<string | undefined>();
+    const als = new AsyncLocalStorage<string>();
+    try {
+      await (async () => {
+        const graph = lifetimes.track(
+          "graph",
+          new ModuleGraph({
+            onError: () => {
+              graph.dispose();
+              started.push(startsAnInterval());
+              told.resolve(als.getStore());
+            },
+          }),
+        );
+        als.run("the request's", () => graph.run(rejectsAPromise));
+      })();
+      expect(await told.promise).toBe("the request's");
+      expect(await lifetimes.stillAlive("graph")).toEqual([]);
+    } finally {
+      started.forEach(clearInterval);
+    }
+  });
 
   test("run(): what the host opens inside the graph's context keeps the graph alive until it is closed", async () => {
     const lifetimes = new Lifetimes();

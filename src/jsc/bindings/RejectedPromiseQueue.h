@@ -56,6 +56,7 @@ private:
 // handleRejectedPromises(): the handlers of an unhandled rejection ('unhandledRejection', and what the
 // --unhandled-rejections mode adds) run in the async context the promise was rejected in, as node's do.
 // What a handler leaves there (enterWith()) ends with the scope.
+// They nest: a handler that calls bun:test's expect(fn).toThrow() drains the queue from inside one.
 class RejectionHandlersScope {
     WTF_MAKE_NONCOPYABLE(RejectionHandlersScope);
     WTF_FORBID_HEAP_ALLOCATION;

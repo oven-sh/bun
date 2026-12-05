@@ -2942,6 +2942,71 @@ describe.concurrent("behavior depends on the module a function is imported from"
     expect(bun.exitCode).toBe(1);
   });
 
+  // As node calls them: in the async context the promise was rejected in, which ends with the listener.
+  test("a vitest test's process listener for a rejection runs in the AsyncLocalStorage store it was rejected in", async () => {
+    const { log, results, exitCode } = await runTests({
+      "a.test.js": `
+        import { afterEach, test } from "vitest";
+        import { AsyncLocalStorage } from "node:async_hooks";
+        const als = new AsyncLocalStorage();
+        const heard = event => new Promise(resolve => process.once(event, () => resolve(als.getStore())));
+        afterEach(() => {
+          console.log("afterEach: " + als.getStore());
+          process.removeAllListeners("unhandledRejection");
+          process.removeAllListeners("uncaughtException");
+        });
+        test("Promise.reject() in run()", async () => {
+          const listener = heard("unhandledRejection");
+          als.run("first", () => void Promise.reject(new Error("rejected")));
+          console.log("listener: " + (await listener));
+          console.log("the test, afterwards: " + als.getStore());
+        });
+        test("an async function that throws after an await", async () => {
+          const listener = heard("unhandledRejection");
+          als.run("second", async () => { await null; throw new Error("thrown"); });
+          console.log("listener: " + (await listener));
+        });
+        test("a listener that calls enterWith()", async () => {
+          const listener = new Promise(resolve => process.once("unhandledRejection", () => { als.enterWith("entered by the listener"); resolve(); }));
+          als.run("third", () => void Promise.reject(new Error("rejected")));
+          await listener;
+          console.log("the test, afterwards: " + als.getStore());
+        });
+        test("a listener that throws", async () => {
+          const thrown = heard("uncaughtException");
+          process.once("unhandledRejection", () => { console.log("listener: " + als.getStore()); throw new Error("thrown by the listener"); });
+          als.run("fourth", () => void Promise.reject(new Error("rejected")));
+          console.log("uncaughtException listener: " + (await thrown));
+        });
+        test("the next test", () => { console.log("the next test: " + als.getStore()); });
+      `,
+    });
+    expect({ log, results }).toEqual({
+      log: [
+        "listener: first",
+        "the test, afterwards: undefined",
+        "afterEach: undefined",
+        "listener: second",
+        "afterEach: undefined",
+        "the test, afterwards: undefined",
+        "afterEach: undefined",
+        "listener: fourth",
+        "uncaughtException listener: undefined",
+        "afterEach: undefined",
+        "the next test: undefined",
+        "afterEach: undefined",
+      ],
+      results: [
+        "(pass) Promise.reject() in run()",
+        "(pass) an async function that throws after an await",
+        "(pass) a listener that calls enterWith()",
+        "(pass) a listener that throws",
+        "(pass) the next test",
+      ],
+    });
+    expect(exitCode).toBe(0);
+  });
+
   test(`"bun:test" and "@jest/globals" keep the done callback`, async () => {
     const { log, results, exitCode } = await runTests({
       "a.test.js": `

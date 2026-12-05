@@ -183,6 +183,7 @@ A compiled executable is stored in itself. With `=strict`, what it loads from di
 | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
 | `import()`, `require()` or `new Worker()` of a file in the executable                               | works                                                 |
 | `import()`, `require()` or `new Worker()` of a JavaScript or TypeScript file on disk                | refused, including a file that the program just wrote |
+| `import()` or `require()` of a C file on disk                                                       | refused                                               |
 | `--preload`, `--import` or `--require` in `BUN_OPTIONS`                                             | refused: Bun prints the error and exits               |
 | `import()` or `require()` of a `.json`, `.jsonc`, `.json5`, `.toml`, `.yaml` or `.xml` file on disk | works: Bun makes the value without making code        |
 | `import()` of a database on disk with `{ type: "sqlite" }`                                          | works                                                 |

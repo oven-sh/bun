@@ -18,6 +18,7 @@
 #include <JavaScriptCore/JSObject.h>
 #include <wtf/text/MakeString.h>
 
+#include "CodeGenerationFromStrings.h"
 #include "ZigGlobalObject.h"
 #include "headers-handwritten.h"
 #include "napi.h"
@@ -315,6 +316,12 @@ extern "C" bool Bun__FFI__isDisabled()
 #else
     return false;
 #endif
+}
+
+extern "C" void Bun__FFI__throwIfOnlyStaticCodeRuns(JSC::JSGlobalObject* globalObject)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    THROW_AND_RETURN_IF_CODE_GENERATION_FROM_STRINGS_IS_STRICT(globalObject, scope, );
 }
 
 extern "C" void Bun__FFI__throwIfDisabled(JSC::JSGlobalObject* globalObject)

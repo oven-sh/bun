@@ -2574,26 +2574,22 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
 
         L::C => {
             use bun_jsc::resolved_source::Tag as ResolvedSourceTag;
-            if disable_transpilying {
-                return Ok(ResolvedSource {
-                    source_url: input_specifier.create_if_different(path.text),
-                    tag: ResolvedSourceTag::Esm,
-                    ..Default::default()
-                });
+            if jsc_vm.main() == Some(path.text) {
+                jsc_vm.has_loaded.set(true);
             }
-            let exports = crate::ffi::c_module::load(
+            let evaluate = crate::ffi::c_module::load(
                 global_object,
                 path.text,
                 args.virtual_source.map(|source| &*source.contents),
-                jsc_vm.main() == Some(path.text),
+                is_input_static(jsc_vm, args),
                 &mut |file| auto_watch_file(jsc_vm, file),
-                // SAFETY: `args.log` is the caller's live `Log`; nothing else borrows it in this arm.
+                // SAFETY: nothing else borrows `args.log` in this arm.
                 unsafe { &mut *args.log.get() },
             )?;
             Ok(ResolvedSource {
-                jsvalue_for_export: exports,
+                jsvalue_for_export: evaluate,
                 source_url: input_specifier.create_if_different(path.text),
-                tag: ResolvedSourceTag::ExportsObject,
+                tag: ResolvedSourceTag::NativeCommonJs,
                 ..Default::default()
             })
         }

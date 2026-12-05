@@ -1465,6 +1465,19 @@ void JSCommonJSModule::setExportsObject(JSC::JSValue exportsObject)
     this->putDirect(vm(), JSC::PropertyName(clientData(vm())->builtinNames().exportsPublicName()), exportsObject, 0);
 }
 
+void JSCommonJSModule::evaluateNative(Zig::GlobalObject* globalObject, JSValue evaluate)
+{
+    if (std::exchange(this->hasEvaluated, true))
+        return;
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    MarkedArgumentBuffer arguments;
+    arguments.append(exportsObject());
+    RETURN_IF_EXCEPTION(scope, );
+    JSValue exports = JSC::call(globalObject, evaluate, JSC::getCallData(evaluate), jsUndefined(), arguments);
+    RETURN_IF_EXCEPTION(scope, );
+    setExportsObject(exports);
+}
+
 Structure* createCommonJSModuleStructure(
     Zig::GlobalObject* globalObject)
 {
@@ -1991,6 +2004,34 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     moduleObject->ignoreESModuleAnnotation = ignoreESModuleAnnotation;
 
     return commonJSModuleSyntheticSourceCode(sourceOrigin, sourceURL, graph);
+}
+
+std::optional<JSC::SourceCode> createNativeCommonJSModule(
+    Zig::GlobalObject* globalObject,
+    JSModuleGraph* graph,
+    JSC::JSString* requireMapKey,
+    ResolvedSource& source)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue evaluate = JSValue::decode(source.jsvalue_for_export);
+    String sourceURL = source.source_url.toWTFString();
+    auto code = createCommonJSModule(globalObject, graph, requireMapKey, JSC::StringSourceProvider::create(emptyString(), Zig::toSourceOrigin(sourceURL, false), sourceURL, SourceTaintedOrigin::Untainted), false);
+    RETURN_IF_EXCEPTION(scope, {});
+
+    JSMap* requireMap = requireMapOf(globalObject, graph);
+    JSValue entry = requireMap->get(globalObject, requireMapKey);
+    RETURN_IF_EXCEPTION(scope, {});
+    uncheckedDowncast<JSCommonJSModule>(entry)->evaluateNative(globalObject, evaluate);
+    if (auto* exception = scope.exception()) [[unlikely]] {
+        if (!scope.tryClearException())
+            return {};
+        JSC__JSMap__remove(requireMap, globalObject, JSValue::encode(requireMapKey));
+        RETURN_IF_EXCEPTION(scope, {});
+        scope.throwException(globalObject, exception);
+        return {};
+    }
+    return code;
 }
 
 JSObject* JSCommonJSModule::createBoundRequireFunction(VM& vm, JSGlobalObject* lexicalGlobalObject, const WTF::String& pathString, JSModuleGraph* graph, JSCommonJSModule* requestingModule)

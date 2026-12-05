@@ -1056,6 +1056,10 @@ JSValue fetchCommonJSModuleNonBuiltin(
         target->putDirect(vm, WebCore::clientData(vm)->builtinNames().exportsPublicName(), value, 0);
         target->hasEvaluated = true;
         RELEASE_AND_RETURN(scope, target);
+    } else if (res->result.value.tag == SyntheticModuleType::NativeCommonJS) {
+        target->evaluateNative(globalObject, JSC::JSValue::decode(res->result.value.jsvalue_for_export));
+        RETURN_IF_EXCEPTION(scope, {});
+        RELEASE_AND_RETURN(scope, target);
     } else if (res->result.value.tag == SyntheticModuleType::CommonJSCustomExtension) {
         if constexpr (isExtension) {
             ASSERT_NOT_REACHED();
@@ -1417,11 +1421,15 @@ static JSValue fetchESMSourceCode(
         Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, res, false, false, BunLoaderTypeNone);
     }
 
-    if (res->success && res->result.value.isCommonJSModule) {
-        auto provider = commonJSProviderOfPluginContents(globalObject, specifier->toWTFString(BunString::ZeroCopy), typeAttribute, pluginContents, res->result.value);
-        auto created = provider
-            ? Bun::createCommonJSModule(globalObject, graph, specifierJS, provider.releaseNonNull(), res->result.value.tag == ResolvedSourceTagPackageJSONTypeModule)
-            : Bun::createCommonJSModule(globalObject, graph, specifierJS, res->result.value);
+    bool isNative = res->success && res->result.value.tag == SyntheticModuleType::NativeCommonJS;
+    if (isNative || (res->success && res->result.value.isCommonJSModule)) {
+        std::optional<JSC::SourceCode> created;
+        if (isNative)
+            created = Bun::createNativeCommonJSModule(globalObject, graph, specifierJS, res->result.value);
+        else if (auto provider = commonJSProviderOfPluginContents(globalObject, specifier->toWTFString(BunString::ZeroCopy), typeAttribute, pluginContents, res->result.value))
+            created = Bun::createCommonJSModule(globalObject, graph, specifierJS, provider.releaseNonNull(), res->result.value.tag == ResolvedSourceTagPackageJSONTypeModule);
+        else
+            created = Bun::createCommonJSModule(globalObject, graph, specifierJS, res->result.value);
         EXCEPTION_ASSERT(created.has_value() == !scope.exception());
         if (created.has_value()) {
             RELEASE_AND_RETURN(scope, rejectOrResolve(JSSourceCode::create(vm, WTF::move(created.value()))));

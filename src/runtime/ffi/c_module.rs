@@ -7,7 +7,7 @@ use bun_jsc::{JSGlobalObject, JSValue, JsResult, host_fn};
 use bun_removable_features::Feature;
 use bun_standalone_graph::{File, Graph, is_bun_standalone_file_path};
 
-pub(crate) use platform::copy_code_of;
+pub(crate) use platform::{copy_code_of, evaluate};
 
 unsafe extern "C" {
     /// Defined in `JSCFFIBridge.cpp`.
@@ -20,11 +20,12 @@ fn report(log: &mut bun_ast::Log, error: bun_ast::Msg) -> crate::Error {
     crate::Error::ParseError
 }
 
+/// Returns the function for `ResolvedSourceTag::NativeCommonJs`.
 pub(crate) fn load(
     global: &JSGlobalObject,
     path: &[u8],
     contents: Option<&[u8]>,
-    is_main: bool,
+    is_static: bool,
     watch: &mut dyn FnMut(&[u8]),
     log: &mut bun_ast::Log,
 ) -> crate::Result<JSValue> {
@@ -36,7 +37,7 @@ pub(crate) fn load(
         global,
         path,
         contents,
-        is_main,
+        is_static,
         watch,
         log
     )
@@ -74,9 +75,8 @@ pub(crate) fn load_embedded_addon(cx: &mut JsScope<'_>, path: &[u8]) -> JsResult
         let path = bstr::BStr::new(path);
         return Err(global.throw_type_error(format_args!("\"{path}\" is no embedded C file")));
     };
-    let (is_main, mut log) = (!is_bun_standalone_file_path(path), bun_ast::Log::init());
-    let is_main = is_main && platform::is_program(contents);
-    match platform::load(global, path, Some(contents), is_main, &mut |_| {}, &mut log) {
+    let mut log = bun_ast::Log::init();
+    match platform::load_and_evaluate(global, path, contents, &mut log) {
         Err(_) if log.errors != 0 => {
             let text = bstr::BStr::new(&log.msgs[0].data.text);
             Err(global.throw(format_args!("{text}")))
@@ -141,6 +141,14 @@ mod platform {
 
     pub(crate) fn copy_code_of(_: &'static Graph) {}
 
+    pub(crate) fn evaluate(
+        _: &mut JsScope<'_>,
+        _: JsLocal<'_>,
+        exports: JsLocal<'_>,
+    ) -> JsResult<JSValue> {
+        Ok(exports.to_js())
+    }
+
     #[inline(never)]
     pub(super) fn load(
         _: &JSGlobalObject,
@@ -148,6 +156,15 @@ mod platform {
         _: Option<&[u8]>,
         _: bool,
         _: &mut dyn FnMut(&[u8]),
+        log: &mut bun_ast::Log,
+    ) -> crate::Result<JSValue> {
+        Err(report(log, *unsupported_platform()))
+    }
+
+    pub(super) fn load_and_evaluate(
+        _: &JSGlobalObject,
+        _: &[u8],
+        _: &[u8],
         log: &mut bun_ast::Log,
     ) -> crate::Result<JSValue> {
         Err(report(log, *unsupported_platform()))
@@ -183,12 +200,14 @@ mod platform {
     use bun_cc::{Export, Interface, Options, Signature, Source, Target, ValueType};
     use bun_cc_runtime::{Bound, Program, Purpose};
     use bun_core::{EncodedSlice, Mutex};
+    use bun_resolver::DataURL;
     use core::cell::OnceCell;
     use core::ffi::{CStr, c_int, c_void};
     use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
     use std::sync::{Arc, OnceLock};
 
     unsafe extern "C" {
+        safe fn Bun__FFI__throwIfOnlyStaticCodeRuns(global: &JSGlobalObject);
         fn Bun__CreateJSCFFIFunctionWithNapiEnv(
             global: &JSGlobalObject,
             env: *mut c_void,
@@ -238,9 +257,16 @@ mod platform {
         fn entry_point(&self) -> Option<&Export> {
             self.interface().entry_point(Target::HOST)
         }
+
+        fn watch_headers(&self, watch: &mut dyn FnMut(&[u8])) {
+            if let Code::Program(program) = self {
+                program.files().iter().skip(1).for_each(|file| watch(file));
+            }
+        }
     }
 
     struct Loaded {
+        path: Box<[u8]>,
         code: Code,
         /// By its constructors, once they have run.
         registered: OnceLock<Vec<NapiModule>>,
@@ -256,7 +282,7 @@ mod platform {
     }
 
     /// Like a shared library, a file is loaded once for all threads and stays: its code may have left pointers anywhere.
-    static LOADED: Mutex<Vec<(Box<[u8]>, &'static Loaded)>> = Mutex::new(Vec::new());
+    static LOADED: Mutex<Vec<&'static Loaded>> = Mutex::new(Vec::new());
 
     /// Text is left to the compiler, which reads it to where it is needed.
     fn read_if_compiled(path: &[u8]) -> bun_sys::Maybe<Option<Vec<u8>>> {
@@ -299,6 +325,13 @@ mod platform {
         let read;
         let contents = match contents {
             Some(contents) => Some(contents),
+            None if path.starts_with(b"data:") => {
+                let url = DataURL::parse_without_check(path).ok();
+                read = url.and_then(|it| it.decode_data().ok());
+                let malformed =
+                    || message([b"Could not decode the data URL \"", path, b"\""].concat());
+                Some(read.as_deref().ok_or_else(malformed)?)
+            }
             None => {
                 watch(path);
                 read = read_if_compiled(path).map_err(|error| {
@@ -312,16 +345,17 @@ mod platform {
 
         let mut loaded = LOADED.lock();
         let placed = compiled.and_then(|it| index_in_executable(path, it));
-        let latest = loaded.iter().rfind(|entry| match &entry.1.code {
+        let latest = loaded.iter().rfind(|entry| match &entry.code {
             Code::Bound(_, bytes) if placed.is_some() => index_in(bytes) == placed,
-            _ => *entry.0 == *path,
+            _ => *entry.path == *path,
         });
-        if let Some(&(_, latest)) = latest
+        if let Some(&latest) = latest
             && match &latest.code {
                 Code::Program(program) => compiled.is_none() && program.has_been_made_of(source),
                 Code::Bound(_, bytes) => placed.is_some() || compiled == Some(bytes),
             }
         {
+            latest.code.watch_headers(watch);
             return Ok(latest);
         }
 
@@ -353,15 +387,14 @@ mod platform {
             watch(&error.path);
             message_of(&error)
         })?;
-        if let Code::Program(program) = &code {
-            program.files().iter().skip(1).for_each(|file| watch(file));
-        }
+        code.watch_headers(watch);
         let latest: &'static Loaded = Box::leak(Box::new(Loaded {
+            path: path.into(),
             code,
             registered: OnceLock::new(),
             main_ran_after: AtomicU32::new(u32::MAX),
         }));
-        loaded.push((path.into(), latest));
+        loaded.push(latest);
         Ok(latest)
     }
 
@@ -567,25 +600,78 @@ mod platform {
         files.any(|it| it.loader == Loader::C && core::ptr::eq(it.contents.as_bytes(), contents))
     }
 
+    fn find_or_compile_if_allowed(
+        global: &JSGlobalObject,
+        path: &[u8],
+        contents: Option<&[u8]>,
+        is_static: bool,
+        watch: &mut dyn FnMut(&[u8]),
+        log: &mut bun_ast::Log,
+    ) -> crate::Result<&'static Loaded> {
+        throw_if_disabled(global)?;
+        if !contents.is_some_and(comes_with_program) {
+            throw_if_compiler_is_disabled(global)?;
+            throw_if_code_cannot_be_written(global)?;
+            if !is_static {
+                bun_jsc::call_check_slow(global, || Bun__FFI__throwIfOnlyStaticCodeRuns(global))?;
+            }
+        }
+        find_or_compile(path, contents, Engine::Runs, watch).map_err(|error| report(log, *error))
+    }
+
     #[inline(never)]
     pub(super) fn load(
         global: &JSGlobalObject,
         path: &[u8],
         contents: Option<&[u8]>,
-        is_main: bool,
+        is_static: bool,
         watch: &mut dyn FnMut(&[u8]),
         log: &mut bun_ast::Log,
     ) -> crate::Result<JSValue> {
-        throw_if_disabled(global)?;
-        if !contents.is_some_and(comes_with_program) {
-            throw_if_compiler_is_disabled(global)?;
-            throw_if_code_cannot_be_written(global)?;
-        }
-        let loaded = find_or_compile(path, contents, Engine::Runs, watch)
-            .map_err(|error| report(log, *error))?;
-        let code = &loaded.code;
+        let loaded = find_or_compile_if_allowed(global, path, contents, is_static, watch, log)?;
+        Ok(host_fn::new_function_with_data(
+            global,
+            None,
+            1,
+            crate::generated_bindgen::c_module::Bun__CModule__evaluate,
+            core::ptr::from_ref(loaded).cast_mut().cast(),
+        ))
+    }
+
+    pub(crate) fn evaluate(
+        cx: &mut JsScope<'_>,
+        callee: JsLocal<'_>,
+        exports: JsLocal<'_>,
+    ) -> JsResult<JSValue> {
+        let loaded = host_fn::get_function_data(callee.to_js()).expect("set in `load`");
+        // SAFETY: `load` has stored what `find_or_compile` has leaked.
+        let loaded: &'static Loaded = unsafe { &*loaded.cast() };
+        let is_main = cx.global().bun_vm().main() == Some(&*loaded.path);
+        evaluate_into(cx.global(), loaded, is_main, exports.to_js())
+    }
+
+    /// Of what is embedded.
+    pub(super) fn load_and_evaluate(
+        global: &JSGlobalObject,
+        path: &[u8],
+        contents: &[u8],
+        log: &mut bun_ast::Log,
+    ) -> crate::Result<JSValue> {
+        let loaded =
+            find_or_compile_if_allowed(global, path, Some(contents), true, &mut |_| {}, log)?;
+        let is_main = !is_bun_standalone_file_path(path) && is_program(contents);
+        let exports = JSValue::create_empty_object(global, 0);
+        Ok(evaluate_into(global, loaded, is_main, exports)?)
+    }
+
+    fn evaluate_into(
+        global: &JSGlobalObject,
+        loaded: &'static Loaded,
+        is_main: bool,
+        exports: JSValue,
+    ) -> JsResult<JSValue> {
+        let (code, path, vm) = (&loaded.code, &*loaded.path, global.bun_vm());
         let is_program = is_main || matches!(code, Code::Bound(_, bytes) if is_program(bytes));
-        let vm = global.bun_vm();
         let reloads = vm.hot_reload_counter.get();
         let main = code.entry_point().filter(|_| {
             is_program
@@ -601,36 +687,43 @@ mod platform {
         let registered = loaded.start(main.as_ref().map(|it| it.1));
         let made = OnceCell::new();
         let env = NapiEnv { code, path, made };
-        if let Some((main, arguments, alone)) = main {
-            let status = match alone {
-                Some(alone) => call_main_alone(main, arguments, alone),
-                None => call_main_from_js(global, function_for(global, main, &env)?, arguments)?,
-            };
-            if status as u8 != 0 {
-                vm.exit_handler.exit_code.set(status as u8);
-            }
-        }
-
         let initialize = code.export(b"napi_register_module_v1");
-        if initialize.is_some() || !registered.is_empty() {
-            return Ok(bun_removable_features::call_removable_or!(
-                NativeAddons,
-                Throw,
-                { Err(throw_for_removed_feature(global, Feature::NativeAddons)) },
-                initialize_addon,
-                global,
-                registered,
-                initialize,
-                &env
-            )?);
+        let is_addon = initialize.is_some() || !registered.is_empty();
+        let export_functions = || {
+            for export in code.interface().exports.iter().filter(|_| !is_addon) {
+                let function = function_for(global, export, &env)?;
+                exports.put(global, EncodedSlice::utf8(&export.name), function);
+            }
+            JsResult::Ok(())
+        };
+        let status = match main {
+            Some((main, arguments, Some(alone))) => {
+                let status = call_main_alone(main, arguments, alone);
+                export_functions().map(|()| status)?
+            }
+            // What it runs may ask for them.
+            Some((main, arguments, None)) => {
+                export_functions()?;
+                call_main_from_js(global, function_for(global, main, &env)?, arguments)?
+            }
+            None => export_functions().map(|()| 0)?,
+        };
+        if status as u8 != 0 {
+            vm.exit_handler.exit_code.set(status as u8);
         }
-
-        let exports = JSValue::create_empty_object(global, code.interface().exports.len());
-        for export in &code.interface().exports {
-            let function = function_for(global, export, &env)?;
-            exports.put(global, EncodedSlice::utf8(&export.name), function);
+        if !is_addon {
+            return Ok(exports);
         }
-        Ok(exports)
+        bun_removable_features::call_removable_or!(
+            NativeAddons,
+            Throw,
+            { Err(throw_for_removed_feature(global, Feature::NativeAddons)) },
+            initialize_addon,
+            global,
+            registered,
+            initialize,
+            &env
+        )
     }
 
     /// Leaves a program alone that needs the engine, which has to start ahead of its code.

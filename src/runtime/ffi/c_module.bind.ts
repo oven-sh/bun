@@ -13,6 +13,16 @@ const loader = {
 export const loadEmbedded = b.fn({ ...loader, export: "Bun__CModule__loadEmbedded" });
 export const loadEmbeddedAddon = b.fn({ ...loader, export: "Bun__CModule__loadEmbeddedAddon" });
 
+/** Runs what a file that has been compiled does when it is loaded. Carries the file as function data. */
+export const evaluate = b.fn({
+  args: { exports: b.any },
+  returns: b.any,
+  passCallee: true,
+  capability: "js",
+  throws: true,
+  export: "Bun__CModule__evaluate",
+});
+
 /** Exported in place of a C function whose signature has no counterpart in JavaScript. Carries the reason as function data. */
 export const refuseCall = b.fn({
   passCallee: true,

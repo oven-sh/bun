@@ -326,6 +326,47 @@ describe.skipIf(!isSupported).concurrent("import", () => {
     expect(exitCode).toBe(0);
   });
 
+  const fromText = `
+    const urls = [URL.createObjectURL(new File([${JSON.stringify(add)}], "a.c")), "data:text/x-c," + ${JSON.stringify(add)}, "./add.c"];
+    for (const url of urls) console.log(await import(url, { with: { type: "c" } }).then(it => it.add(1, 2), e => e.name));
+  `;
+  test.each([
+    [[], "3\n3\n3"],
+    [["--disallow-code-generation-from-strings"], "3\n3\n3"],
+    [["--disallow-code-generation-from-strings=strict"], "EvalError\nEvalError\n3"],
+  ])("blob: and data: URLs with %j", async (flags, stdout) => {
+    const result = await run({ "add.c": add, "index.js": fromText }, ...flags, "index.js");
+    expect(result).toMatchObject({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test("--watch knows the headers of a file that a worker has loaded first", async () => {
+    using dir = tempDir("watch-c", {
+      "value.h": "#define VALUE 1",
+      "value.c": `#include "value.h"\nint value(void) { return VALUE; }`,
+      "worker.js": `require("./value.c"); postMessage(0);`,
+      "index.js": `new Worker("./worker.js").onmessage = () => console.log("value", require("./value.c").value());`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--watch", "--no-clear-screen", "index.js"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    let output = "";
+    let hasChanged = false;
+    for await (const chunk of proc.stdout.pipeThrough(new TextDecoderStream())) {
+      output += chunk;
+      if (output.includes("value 2")) break;
+      if (output.includes("value 1") && !hasChanged) {
+        hasChanged = true;
+        await Bun.write(join(String(dir), "value.h"), "#define VALUE 2");
+      }
+    }
+    proc.kill();
+    expect(output).toContain("value 2");
+  });
+
   test("memory goes to and comes from the C library", async () => {
     const { stdout, exitCode } = await run(
       {
@@ -433,6 +474,19 @@ describe.skipIf(!isSupported).concurrent("Node-API", () => {
       console.log(seven, require("./registers.c").length);
       try { require("./throws.c"); } catch (e) { console.log(e.message); }
     `,
+    "function.c": `
+      #include <node_api.h>
+      static napi_value seven(napi_env env, napi_callback_info info) { napi_value n; napi_create_int32(env, 7, &n); return n; }
+      NAPI_MODULE_INIT() { napi_value f; napi_create_function(env, "seven", NAPI_AUTO_LENGTH, seven, NULL, &f); return f; }
+    `,
+    "both.js": `
+      import seven from "./function.c";
+      const required = require("./addon.c");
+      const imported = await import("./addon.c");
+      console.log(required.loads, imported.loads, required === imported.default, require("./function.c")(), require("./function.c") === seven);
+      for (const turn of [1, 2]) await import("./throws.c").catch(e => console.log(e.message));
+      try { require("./throws.c"); } catch (e) { console.log(e.message); }
+    `,
     "main.c": `#include <js_native_api.h>\nint main(void) { return NAPI_VERSION; }`,
   };
   const plain = `["hello",[1,{"b":2}],"x",3,4096,5]
@@ -447,8 +501,9 @@ TypeError undefined This C function cannot be called from JavaScript yet, becaus
     ["addon.js", "file:/// 1 false"],
     ["others.js", "7 3\nnot today"],
   ];
+  const both = ["both.js", "1 1 true 7 true\nnot today\nnot today\nnot today"];
 
-  test.each([...cases, ["again.js", `file://${isWindows ? "/" : ""}<dir>/addon.c 1 2\nfile:/// 3 false`]])(
+  test.each([...cases, both, ["again.js", `file://${isWindows ? "/" : ""}<dir>/addon.c 1 2\nfile:/// 3 false`]])(
     "%s",
     async (entry, stdout) => {
       expect(await run(files, entry)).toMatchObject({ stdout, stderr: "", exitCode: 0 });
@@ -491,6 +546,16 @@ TypeError undefined This C function cannot be called from JavaScript yet, becaus
       stderr: "",
       exitCode: 3,
     });
+  });
+
+  test("what main() loads may import a file of an unknown type, and the functions of the program", async () => {
+    const load = "process.getBuiltinModule('module').createRequire(Bun.main)('./loaded.mjs')";
+    const files = {
+      "main.c": `int seven(void) { return 7; }` + program("napi_env env", `return run(env, "${load}");`),
+      "loaded.mjs": `import path from "./file.dat"; console.log(path.endsWith("file.dat"), require("./main.c").seven());`,
+      "file.dat": "<<<",
+    };
+    expect(await run(files, "main.c")).toMatchObject({ stdout: "true 7", stderr: "", exitCode: 0 });
   });
 
   test("what main() leaves pending is thrown", async () => {
@@ -1103,6 +1168,20 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  test("--compile with --disallow-code-generation-from-strings=strict runs embedded C only", async () => {
+    using dir = tempDir("strict-c", {
+      "add.c": add,
+      "index.js": `
+        import { add } from "./add.c";
+        console.log(add(1, 2));
+        try { require(process.cwd() + "/add.c"); } catch (e) { console.log(e.name); }
+      `,
+    });
+    const flags = ["--compile", "--disallow-code-generation-from-strings=strict", "--outfile=out"];
+    expect(await spawn([bunExe(), "build", ...flags, "index.js"], String(dir))).toMatchObject({ exitCode: 0 });
+    expect(await spawn([executable], String(dir))).toMatchObject({ stdout: "3\nEvalError", stderr: "", exitCode: 0 });
   });
 
   test("--compile of a C program", async () => {

@@ -1318,6 +1318,7 @@ impl<'s> Program<'s> {
             context_sensitivity_visits: Default::default(),
             augmentation_ranges: Default::default(),
             file_without_augmentation: Default::default(),
+            last_class_with_late_property: Default::default(),
             reach_of_augmentations: Default::default(),
             unwind_to: usize::MAX,
             lowest_to_start_over: 0,
@@ -2504,6 +2505,8 @@ pub struct Checker<'p, 's> {
     context_sensitive_functions: std::cell::RefCell<FxHashMap<(FileId, FnId), bool>>,
     /// How many functions it has visited.
     context_sensitivity_visits: std::cell::Cell<u64>,
+    /// The last class that `may_have_accessors` was asked about, and the answer.
+    last_class_with_late_property: std::cell::Cell<Option<(FileId, ClassId, bool)>>,
     /// The ranges of the outermost `declare module "m"` and `declare global` of these files, and of their namespaces and
     /// enums that other files declare too, in order.
     augmentation_ranges: std::cell::RefCell<FxHashMap<FileId, Box<[hir::TextRange]>>>,

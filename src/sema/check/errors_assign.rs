@@ -462,6 +462,12 @@ impl Checker<'_, '_> {
         m: MemberId,
         symbol: Sym,
     ) -> Option<TypeId> {
+        let crate::bind::MemberOwner::Class(c) = self.bound(file).member_owner[m.idx()] else {
+            return None;
+        };
+        if !self.may_have_accessors(file, c) {
+            return None;
+        }
         let (flags, value_declaration, _) = self.merged_symbol_of_property(symbol);
         if !flags.contains(SymFlags::PROPERTY)
             || !flags.intersects(SymFlags::ACCESSOR)
@@ -469,9 +475,6 @@ impl Checker<'_, '_> {
         {
             return None;
         }
-        let crate::bind::MemberOwner::Class(c) = self.bound(file).member_owner[m.idx()] else {
-            return None;
-        };
         let member = &self.hir(file)[m];
         let name = self.member_name(file, member.key)?;
         let class = self.class_sym(file, c);
@@ -480,6 +483,27 @@ impl Checker<'_, '_> {
             false => self.declared_type(class),
         };
         self.type_of_property(holder, name)
+    }
+
+    /// False if neither `c` nor another declaration of its symbol has an accessor.
+    fn may_have_accessors(&self, file: FileId, c: ClassId) -> bool {
+        if let Some((of, class, known)) = self.last_class_with_late_property.get()
+            && (of, class) == (file, c)
+        {
+            return known;
+        }
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let symbol = bound.symbol(bound.class_symbol[c.idx()]);
+        let mut members = hir[c].members.iter().map(|m| &hir[m]);
+        let found = symbol.flags.contains(SymFlags::MERGED)
+            || symbol.decls.len() > 1
+            || members.any(|it| {
+                matches!(it.kind, MemberKind::Getter | MemberKind::Setter)
+                    || it.flags.contains(Flags::ACCESSOR)
+            });
+        self.last_class_with_late_property
+            .set(Some((file, c, found)));
+        found
     }
 
     /// True if `pat` is, or is part of, a parameter of a function without a body.

@@ -1,6 +1,15 @@
 #include "repeat.h"
 #include "line.h"
 #include <string.h>
+#include "imported.h"
+#import "imported.h"
+#include "imported.h"
+#import "imported-first.h"
+#import "imported-first.h"
+#import "directives.c"
+#if !defined __APPLE__ && (__has_include(<AvailabilityInternalLegacy.h>) || !__has_extension(enumerator_attributes))
+#error
+#endif
 
 #define KEPT 1
 #pragma push_macro("KEPT")
@@ -64,6 +73,6 @@ static u64 lines(void) { return __LINE__ + strlen(__FILE__) * 1000; }
 #include "line.h"
 
 int main(void) {
-  REPEAT(pops); REPEAT(packs); REPEAT(splices); REPEAT(numbers); REPEAT(names); REPEAT(lines);
+  printf("%d\n", imported + first); REPEAT(pops); REPEAT(packs); REPEAT(splices); REPEAT(numbers); REPEAT(names); REPEAT(lines);
   printf("%d %d %d %d %s %s %d %s\n", popped, AFTER(), BEFORE(), line, strrchr(file, 'l'), strrchr(base, 'd'), __LINE__, __FILE__);
 }

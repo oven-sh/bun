@@ -1,7 +1,7 @@
 use crate::decl::Section;
 use crate::lex::*;
 use crate::program::{Diagnostic, Failed, Global, Res, Sink, Source};
-use crate::target::Target;
+use crate::target::{System, Target};
 use crate::util::*;
 use crate::{MOST_BYTES_OF_TEXT, MOST_TOKENS, Tu};
 
@@ -101,7 +101,7 @@ macro_rules! specials { ($($n:ident $s:literal),* $(,)?) => {
 } }
 specials! {
     D_DEFINE "define", D_UNDEF "undef", D_INCLUDE "include", D_INCLUDE_NEXT "include_next", D_EMBED "embed", D_IF "if", D_IFDEF "ifdef", D_IFNDEF "ifndef", D_ELIF "elif", D_ELSE "else", D_ENDIF "endif",
-    D_ELIFDEF "elifdef", D_ELIFNDEF "elifndef", D_LINE "line", D_ERROR "error", D_WARNING "warning", D_PRAGMA "pragma", D_IDENT "ident", S_DEFINED "defined", S_VA_ARGS "__VA_ARGS__", S_VA_OPT "__VA_OPT__",
+    D_ELIFDEF "elifdef", D_ELIFNDEF "elifndef", D_LINE "line", D_ERROR "error", D_WARNING "warning", D_PRAGMA "pragma", D_IDENT "ident", D_IMPORT "import", S_DEFINED "defined", S_VA_ARGS "__VA_ARGS__", S_VA_OPT "__VA_OPT__",
     S_ONCE "once", S_PACK "pack", S_PUSH "push", S_POP "pop", S_PUSH_MACRO "push_macro", S_POP_MACRO "pop_macro", S_COMMENT "comment", S_DATA_SEG "data_seg", S_CONST_SEG "const_seg", S_GCC "GCC", S_CLANG "clang",
     S_TRY "__try", S_EXCEPT "__except", S_FINALLY "__finally", S_LEAVE "__leave",
     B_FILE "__FILE__", B_LINE "__LINE__", B_COUNTER "__COUNTER__", B_PRAGMA "_Pragma", B_HAS_INCLUDE "__has_include", B_HAS_INCLUDE_NEXT "__has_include_next", B_HAS_EMBED "__has_embed", B_HAS_BUILTIN "__has_builtin",
@@ -111,7 +111,7 @@ specials! {
 pub(crate) const OWN_HEADERS: &[u8] = b"<bun>/";
 macro_rules! own { ($($dir:literal: $($name:literal),*;)*) => { static OWN: &[(&[u8], &[u8])] = &[$($(($name.as_bytes(), include_bytes!(concat!($dir, $name)))),*),*]; } }
 own! {
-    "include/": "AvailabilityInternalLegacy.h", "arm_acle.h", "arm_neon.h", "complex.h", "cpuid.h", "float.h", "immintrin.h", "iso646.h", "limits.h", "mm_malloc.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbit.h", "stdbool.h", "stdckdint.h", "stddef.h", "stdint.h", "stdnoreturn.h", "tgmath.h", "varargs.h",
+    "include/": "macos/AvailabilityInternalLegacy.h", "macos/AvailabilityMacros.h", "arm_acle.h", "arm_neon.h", "complex.h", "cpuid.h", "float.h", "immintrin.h", "iso646.h", "limits.h", "mm_malloc.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbit.h", "stdbool.h", "stdckdint.h", "stddef.h", "stdint.h", "stdnoreturn.h", "tgmath.h", "varargs.h",
         "windows/crtdefs.h", "windows/excpt.h", "windows/intrin.h", "windows/intrin0.h", "windows/setjmp.h", "windows/vadefs.h", "windows/vcruntime.h", "windows/vcruntime_new_debug.h", "windows/vcruntime_startup.h", "windows/vcruntime_string.h";
     "../runtime/napi/": "js_native_api.h", "js_native_api_types.h", "node_api.h", "node_api_types.h";
 }
@@ -156,12 +156,17 @@ fn is_part_of_immintrin(name: &[u8]) -> bool {
             | b"xsave"
     )
 }
-fn is_feature(name: &[u8]) -> bool {
+fn is_feature(name: &[u8], target: Target) -> bool {
     let bare = name
         .strip_prefix(b"__")
         .and_then(|it| it.strip_suffix(b"__"));
+    let name = bare.unwrap_or(name);
+    if name == b"enumerator_attributes" {
+        // vImage would want the macros of Apple's AvailabilityInternalLegacy.h.
+        return target.system != System::MacOs;
+    }
     matches!(
-        bare.unwrap_or(name),
+        name,
         b"attribute_deprecated_with_message"
             | b"attribute_unavailable_with_message"
             | b"c_alignas"
@@ -170,13 +175,14 @@ fn is_feature(name: &[u8]) -> bool {
             | b"c_generic_selections"
             | b"c_static_assert"
             | b"c_thread_local"
-            | b"enumerator_attributes"
             | b"gnu_asm"
             | b"gnu_asm_goto_with_outputs"
             | b"tls"
     )
 }
 const MOST_NESTED_INCLUDES: usize = 200;
+/// In `once`: only `#import` leaves the file out.
+const JUST_ENTERED: u32 = 1 << 31;
 const MOST_BYTES_OF_LIST_OF_PARTS: u32 = 1 << 16;
 
 impl Global {
@@ -1110,7 +1116,9 @@ impl Tu {
                     && match sp {
                         B_HAS_BUILTIN => self.is_builtin(a.v()),
                         B_HAS_ATTRIBUTE => self.knows_attribute(a.v()),
-                        B_HAS_FEATURE | B_HAS_EXTENSION => is_feature(self.name(a.v())),
+                        B_HAS_FEATURE | B_HAS_EXTENSION => {
+                            is_feature(self.name(a.v()), self.g.options.target)
+                        }
                         _ => false,
                     };
                 self.num_tok(yes as u32, t)
@@ -1253,6 +1261,7 @@ impl Tu {
     }
     pub(crate) fn enter_file(&mut self, f: u32, dir: i32) -> Res {
         self.push_frame();
+        self.once.push(f | JUST_ENTERED);
         self.file = f;
         self.dir = dir;
         self.guard = 0;
@@ -1305,12 +1314,12 @@ impl Tu {
         let mut x = false;
         self.p = skip_directive(&self.g.text, self.p, &mut x);
     }
-    fn include(&mut self, next: bool) -> Res {
+    fn include(&mut self, directive: u8) -> Res {
         let (name, quoted) = self.header_name()?;
         self.drop_ctxs();
         self.end_line();
         self.in_directive = false;
-        let Some((f, dir)) = self.find_include(&name, quoted, next) else {
+        let Some((f, dir)) = self.find_include(&name, quoted, directive == D_INCLUDE_NEXT) else {
             let mut message = format!("could not find \"{}\"", lossy(&name));
             if name == b"napi.h" {
                 message += ", which is for C++. Node-API for C is in \"node_api.h\"";
@@ -1323,19 +1332,27 @@ impl Tu {
             return self.err_at(At::Text, "#include is nested too deeply");
         }
         let guard = self.g.files[f as usize].guard;
-        if guard != 0 {
+        let is_guarded = guard != 0 && {
             let id = self.lex_ident(guard as usize).0;
-            if self.is_defined(id) {
-                return Ok(());
-            }
-        }
-        let [from, to] = self.once_hidden;
+            self.is_defined(id)
+        };
+        let ([from, to], imports) = (self.once_hidden, directive == D_IMPORT);
         let once = [self.once.slice(0, from), self.once.slice(to, self.once.n())];
-        if once
-            .into_iter()
-            .flatten()
-            .any(|&it| self.g.is_same_file(it, f))
-        {
+        let counts = |it: u32| imports || it & JUST_ENTERED == 0;
+        let mut open = self
+            .frames
+            .all()
+            .iter()
+            .map(|it| it.file)
+            .chain([self.file]);
+        let is_done = is_guarded
+            || (imports && open.any(|it| self.g.is_same_file(it, f)))
+            || (once.into_iter().flatten())
+                .any(|&it| counts(it) && self.g.is_same_file(it & !JUST_ENTERED, f));
+        if imports {
+            self.once.push(f);
+        }
+        if is_done {
             return Ok(());
         }
         let g = &mut self.g;
@@ -1525,13 +1542,9 @@ impl Tu {
                 self.skip_group()?;
             }
             D_ENDIF => self.endif(),
-            D_INCLUDE => {
+            directive @ (D_INCLUDE | D_INCLUDE_NEXT | D_IMPORT) => {
                 self.in_directive = true;
-                self.include(false)?
-            }
-            D_INCLUDE_NEXT => {
-                self.in_directive = true;
-                self.include(true)?
+                self.include(directive)?
             }
             D_EMBED => {
                 self.in_directive = true;

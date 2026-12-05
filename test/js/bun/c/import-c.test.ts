@@ -1052,6 +1052,11 @@ describe.skipIf(!isSupported).concurrent("programs", () => {
   );
 });
 
+test.concurrent.skipIf(!isMacOS).each(["term.h", "xar/xar.h", "Accelerate/Accelerate.h"])("<%s>", async header => {
+  const files = { "main.c": `#include <${header}>\nint main(void) { return 3; }` };
+  expect(await run(files, "main.c")).toMatchObject({ stderr: "", exitCode: 3 });
+});
+
 describe.skipIf(!isSupported).concurrent("bun build", () => {
   const files = {
     "table.h": `static const char *const names[] = { "zero", "one", "two" };`,

@@ -465,6 +465,8 @@ impl Compiler {
         let mut own = vec![OWN_HEADERS.to_vec()];
         if o.target.follows_microsoft() {
             own.push([OWN_HEADERS, b"windows/"].concat());
+        } else if o.target.system == System::MacOs {
+            own.push([OWN_HEADERS, b"macos/"].concat());
         }
         let of_system = |dirs| if o.no_system_headers { &[][..] } else { dirs };
         let with_slashes = |lists: &[&[Vec<u8>]]| -> Vec<Vec<u8>> {

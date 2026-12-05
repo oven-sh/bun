@@ -116,11 +116,13 @@ const notAllowed = { ...allowed, BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: undefine
           }
           const refused = await run([join(folder, "whole")], folder, notAllowed);
           expect(refused.exitCode).toBe(entry === "asks.js" ? 0 : 1);
-          expect(refused.stdout + refused.stderr).toContain(`ENOENT reading "bun:internal-for-testing"`);
+          expect(refused.stdout + refused.stderr).toContain(
+            `Could not read "bun:internal-for-testing": No such file or directory (ENOENT)`,
+          );
           const notFound =
             entry === "asks.js"
               ? {
-                  stdout: `import throws ${wasLeftOut}\nrequire throws ${wasLeftOut}\nbinding throws ENOENT reading "internal/test/binding"\ngetBuiltinModule undefined\n`,
+                  stdout: `import throws ${wasLeftOut}\nrequire throws ${wasLeftOut}\nbinding throws Could not read "internal/test/binding": No such file or directory (ENOENT)\ngetBuiltinModule undefined\n`,
                   stderr: "",
                   exitCode: 0,
                 }

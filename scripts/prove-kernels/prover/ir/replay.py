@@ -32,7 +32,7 @@ def compiled(kernel, size):
     run(
         "clang++",
         f"--target={TARGETS[first.target]}",
-        CPUS[first.target][0],
+        CPUS[first.target],
         *CLANG_FLAGS,
         *link,
         *sources,

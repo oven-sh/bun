@@ -1,6 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { bunEnv, bunExe, Heap, isASAN, isDebug, isWindows, normalizeBunSnapshot, tempDir, tls } from "harness";
-import { mkfifo } from "mkfifo";
+import { bunEnv, bunExe, Heap, isASAN, isDebug, isMacOS, isWindows, normalizeBunSnapshot, tempDir, tls } from "harness";
 import fs from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
@@ -42,6 +41,7 @@ const fixtures = {
 };
 
 const isolateFlags = ["--isolate", "--isolate=modules"];
+const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
 
 async function runTests(
   dir: string,
@@ -116,6 +116,80 @@ describe.concurrent("bun test --isolate", () => {
     expect(normalizeBunSnapshot(stderr, parallel)).toContain("2 pass");
     expect(exitCode).toBe(0);
   });
+
+  test("with --isolate, a file's tls.DEFAULT_CIPHERS and default CA list are undone before the next file", async () => {
+    using dir = tempDir("isolate-tls-defaults", {
+      "ca.pem": tls.cert,
+      "a-defaults.test.ts": `
+        import { test } from "bun:test";
+        import tls from "node:tls";
+        test("replace the TLS defaults", () => {
+          tls.DEFAULT_CIPHERS = "ECDHE-RSA-AES256-GCM-SHA384";
+          tls.setDefaultCACertificates([]);
+        });
+      `,
+      "b-fetch.test.ts": `
+        import { test, expect } from "bun:test";
+        import { once } from "node:events";
+        import tls from "node:tls";
+        test("fetch uses the stock defaults", async () => {
+          // The server prefers a cipher the previous file's list leaves out, and only NODE_EXTRA_CA_CERTS trusts it.
+          const ciphers = "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384";
+          const server = tls.createServer({ ...JSON.parse(process.env.SERVER_CERT), maxVersion: "TLSv1.2", ciphers }, socket => {
+            const { name } = socket.getCipher();
+            socket.end("HTTP/1.1 200 OK\\r\\nContent-Length: " + name.length + "\\r\\nConnection: close\\r\\n\\r\\n" + name);
+          });
+          await once(server.listen(0, "127.0.0.1"), "listening");
+          try {
+            const response = await fetch("https://127.0.0.1:" + server.address().port);
+            expect(await response.text()).toBe("ECDHE-RSA-AES128-GCM-SHA256");
+            expect(tls.DEFAULT_CIPHERS).toContain("ECDHE-RSA-AES128-GCM-SHA256");
+          } finally {
+            server.close();
+          }
+        });
+      `,
+    });
+    const { stderr, exitCode } = await runTests(
+      String(dir),
+      ["--isolate"],
+      ["./a-defaults.test.ts", "./b-fetch.test.ts"],
+      { ...bunEnv, SERVER_CERT: JSON.stringify(tls), NODE_EXTRA_CA_CERTS: join(String(dir), "ca.pem") },
+    );
+    expect(normalizeBunSnapshot(stderr, dir)).toContain("2 pass");
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    [["--isolate"], "ipv4first", "verbatim", [6, 4]],
+    [["--isolate", "--dns-result-order=ipv4first"], "ipv6first", "ipv4first", [4, 6]],
+    [["--parallel=2", "--dns-result-order=ipv4first"], "ipv6first", "ipv4first", [4, 6]],
+  ])(
+    "with %j, a file's dns.setDefaultResultOrder() is undone before the next file",
+    async (flags, set, order, dialed) => {
+      using dir = tempDir("isolate-dns-order", {
+        "a-order.test.ts": `
+        import { test } from "bun:test";
+        import dns from "node:dns";
+        test("replace the order", () => dns.setDefaultResultOrder("${set}"));
+      `,
+        "b-order.test.ts": `
+        import { test, expect } from "bun:test";
+        import { dnsCacheSeed } from "bun:internal-for-testing";
+        import dns from "node:dns";
+        test("node:dns and fetch() have the order of the command line", () => {
+          expect([dns.getDefaultResultOrder(), dnsCacheSeed("order.test", ["::1", "127.0.0.1"])]).toEqual(${JSON.stringify([order, dialed])});
+        });
+      `,
+      });
+      const { stderr, exitCode } = await runTests(String(dir), flags, ["./a-order.test.ts", "./b-order.test.ts"], {
+        ...bunEnv,
+        BUN_TEST_PARALLEL_SCALE_MS: "60000",
+      });
+      expect(normalizeBunSnapshot(stderr, dir)).toContain("2 pass");
+      expect(exitCode).toBe(0);
+    },
+  );
 
   // TZ, NODE_TLS_REJECT_UNAUTHORIZED, BUN_CONFIG_VERBOSE_FETCH and the proxy
   // keys have process.env setters with a native side effect outside the global
@@ -826,30 +900,42 @@ describe.concurrent("bun test --isolate", () => {
     expect(exitCode).toBe(0);
   });
 
-  // Windows has no FIFOs.
-  test.skipIf(isWindows).each(isolateFlags)(
+  // Windows has no way to preload a library.
+  test.skipIf(isWindows || !cc).each(isolateFlags)(
     "with %s, a DNS lookup that joins the previous file's in-flight lookup resolves",
     async isolate => {
       using dir = tempDir("isolate-dns-lookup", {
+        "hold.c": `
+          #define _GNU_SOURCE
+          #include <dlfcn.h>
+          #include <fcntl.h>
+          #include <netdb.h>
+          #include <unistd.h>
+          static void wait_for_release(void) {
+            int fd = open("calls", O_WRONLY | O_CREAT | O_APPEND, 0600);
+            if (write(fd, "x", 1) != 1) _exit(1);
+            close(fd);
+            while (access("release", F_OK)) usleep(1000);
+          }
+          #ifdef __APPLE__
+          static int held(const char *a, const char *b, const struct addrinfo *c, struct addrinfo **d) {
+            wait_for_release();
+            return getaddrinfo(a, b, c, d);
+          }
+          __attribute__((used, section("__DATA,__interpose"))) static const struct {
+            const void *replacement, *original;
+          } interpose[] = {{(const void *)held, (const void *)getaddrinfo}};
+          #else
+          int getaddrinfo(const char *a, const char *b, const struct addrinfo *c, struct addrinfo **d) {
+            wait_for_release();
+            return ((__typeof__(&getaddrinfo))dlsym(RTLD_NEXT, "getaddrinfo"))(a, b, c, d);
+          }
+          #endif
+        `,
         "a.test.ts": `
           import { test } from "bun:test";
           import fs from "node:fs";
-          test("leak a DNS lookup queued on the thread pool", async () => {
-            // Each read blocks one of the two pool threads until its writer is closed.
-            const writerFds = [];
-            for (const fifo of ["fifo-0", "fifo-1"]) {
-              fs.readFile(fifo, () => {});
-              for (;;) {
-                try {
-                  writerFds.push(fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK));
-                  break;
-                } catch (error) {
-                  if (error.code !== "ENXIO") throw error;
-                  await Bun.sleep(1);
-                }
-              }
-            }
-            fs.writeFileSync("writer-fds.json", JSON.stringify(writerFds));
+          test("leak a DNS lookup", () => {
             Bun.dns.lookup("127.0.0.1", { backend: "libc" }).then(() => console.log("a: resolved"));
             try {
               Object.defineProperty(Array.prototype, "then", {
@@ -868,24 +954,29 @@ describe.concurrent("bun test --isolate", () => {
           import fs from "node:fs";
           test("a lookup of the same name resolves", async () => {
             const lookup = Bun.dns.lookup("127.0.0.1", { backend: "libc" });
-            for (const fd of JSON.parse(fs.readFileSync("writer-fds.json", "utf8"))) fs.closeSync(fd);
+            fs.writeFileSync("release", "");
             console.log(JSON.stringify(await lookup));
           });
         `,
       });
-      for (const fifo of ["fifo-0", "fifo-1"]) mkfifo(join(String(dir), fifo));
+      const [hold, source] = [join(String(dir), "hold.so"), join(String(dir), "hold.c")];
+      // Not `compileFixture()`, which blocks the servers of the other tests.
+      await Bun.$`${cc} -shared -fPIC -o ${hold} ${source} ${isMacOS ? [] : "-ldl"}`.env(bunEnv).quiet();
+      const preload = isMacOS ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD";
       const { stdout, stderr, exitCode } = await runTests(String(dir), [isolate], ["./a.test.ts", "./b.test.ts"], {
         ...bunEnv,
-        UV_THREADPOOL_SIZE: "2",
-        BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: "1",
+        BUN_FEATURE_FLAG_NO_ORPHANS: "1",
+        [preload]: [hold, bunEnv[preload]].filter(Boolean).join(":"),
       });
       expect({
         stdout: stdout.replace(/^bun test .*\n/, ""),
         counts: stderr.match(/^ \d+ (pass|fail)$/gm),
+        calls: fs.readFileSync(join(String(dir), "calls"), "utf8"),
         exitCode,
       }).toEqual({
         stdout: `[{"address":"127.0.0.1","family":4,"ttl":0}]\n`,
         counts: [" 2 pass", " 0 fail"],
+        calls: "x",
         exitCode: 0,
       });
     },
@@ -3571,6 +3662,52 @@ describe.concurrent("mocks and spies do not outlive their test file", () => {
       });
       const { stderr, exitCode } = await runTests(String(dir), [], ["./a.test.ts", "./b.test.ts"]);
       expect({ results: results(stderr), exitCode }).toEqual({ results: ["(pass) a", "(pass) b"], exitCode: 0 });
+    });
+  });
+});
+
+describe.concurrent.each([[[]], ...isolateFlags.map(flag => [[flag]])])("bun test %j", flags => {
+  test.each([
+    { WAY: "task", DISPOSES: "1" },
+    { WAY: "task", DISPOSES: "" },
+    { WAY: "exit", DISPOSES: "1" },
+    { WAY: "exit", DISPOSES: "" },
+  ])("what follows a test that ends in a callback of a Bun.ModuleGraph is the file's, and is next: %j", async env => {
+    using dir = tempDir("ends-in-a-graph", {
+      "calls-later.mjs": `
+        export const ways = {
+          task: callback => void Bun.password.hash("a", { algorithm: "bcrypt", cost: 4 }).then(callback),
+          exit: callback => void Bun.spawn({ cmd: [process.execPath, "--version"], stdout: "ignore", onExit: callback }),
+        };
+      `,
+      "a.test.js": `
+        import { expect, test } from "bun:test";
+        const file = Bun.ModuleGraph.current;
+        const say = what => console.log(what, Bun.ModuleGraph.current === file ? "in the file's context" : "in the graph's");
+        const graph = new Bun.ModuleGraph();
+        test("ends", async () => {
+          const { ways } = await graph.import(import.meta.dir + "/calls-later.mjs");
+          await new Promise(resolve => graph.run(ways[process.env.WAY], resolve));
+          if (process.env.DISPOSES) graph.dispose();
+          setTimeout(say, 1, "timer that is due");
+          Bun.sleepSync(2);
+        });
+        test("follows", () => {
+          say("test");
+          return {
+            then(resolve) {
+              expect(() => say("then")).not.toThrow();
+              setTimeout(resolve, 1);
+              graph.dispose();
+            },
+          };
+        });
+      `,
+    });
+    const { stdout, exitCode } = await runTests(String(dir), flags, ["./a.test.js"], { ...bunEnv, ...env });
+    expect({ said: stdout.trim().split("\n").slice(1), exitCode }).toEqual({
+      said: ["test", "then", "timer that is due"].map(what => what + " in the file's context"),
+      exitCode: 0,
     });
   });
 });

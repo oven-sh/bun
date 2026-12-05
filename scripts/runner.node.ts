@@ -300,8 +300,8 @@ const buildsManyExecutables = (testPath: string) =>
     testPath.replaceAll("\\", "/"),
   );
 // Every test of the ahead-of-time compiler runs on every push, on x64 and on arm64. Two lanes share them, so that neither carries
-// all of it: Ubuntu runs the programs under test/aot/parallel and the test files that distroOfAotTest() names, which evens the two;
-// Debian runs the other test files. Nearly all that they cost is compiling,
+// all of it: Ubuntu runs the programs under test/aot/parallel and the test files that distroOfAotTest() names;
+// Debian runs the other test files. Their numbers of shards in .buildkite/ci.ts even the two. Nearly all that they cost is compiling,
 // and the compiler is deterministic. A test whose verdict hangs on what it makes of a program (listings, counts, pins, sizes,
 // reports, the errors of a build, the builds of frameworks and packages, what a program of the language alone prints) runs there
 // alone. What asks the system also runs on every lane with another system: musl, Windows, macOS. Debian and Ubuntu have one libc
@@ -544,12 +544,6 @@ function getNodeParallelTestTimeout(testPath: string): number {
   if (testPath.includes("test-cluster-")) return 60_000; // cluster IPC + socket-handle passing is process-heavy under runner concurrency
   if (testPath.includes("-docker-")) return 60_000;
   if (testPath.includes("test-stdin-pipe-large")) return 60_000; // pipes 1MB stdin->stdout through an extra child process; slow under runner concurrency
-  // test-fs-read-stream-pos.js exit condition is a pure timing race (writer must append
-  // between two consecutive ReadStream preads) with a 90s upstream safety timer; solo
-  // runtimes are ~1s on linux-x64 but 1-40s on Windows since #34834 raised its timer
-  // resolution, and aarch64 CI retries running alone have exceeded 20s (builds 85866,
-  // 85400). 120s lets the safety timer fire.
-  if (testPath.includes("test-fs-read-stream-pos")) return 120_000;
   if (!isCI) return 60_000; // everything slower in debug mode
   if (options.step?.includes("-asan-")) return 60_000;
   return 20_000;
@@ -1236,14 +1230,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         );
   const isParallelSafeTest = (testPath: string) => {
     const p = testPath.replaceAll("\\", "/");
-    if (!p.includes("js/node/test/parallel/") && !p.includes("js/bun/test/parallel/")) return false;
-    // test-fs-read-stream-pos.js arms a common.mustCallAtLeast per stream; under
-    // I/O-heavy neighbours (e.g. test-fs-read-stream-fd-leak) the 1ms append
-    // interval is starved long enough for a stream to catch cur == EOF and get
-    // zero 'data' events, failing the mustCallAtLeast check on exit. Run it in
-    // the serial phase so the writer keeps its 1ms cadence.
-    if (p.endsWith("test-fs-read-stream-pos.js")) return false;
-    return true;
+    return p.includes("js/node/test/parallel/") || p.includes("js/bun/test/parallel/");
   };
   console.log("parallel-safe width", parallelSafeWidth);
   const validationApplies = basename(execPath).includes("asan") || !isCI;

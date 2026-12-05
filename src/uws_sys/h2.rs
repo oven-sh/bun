@@ -12,12 +12,13 @@ use std::time::Instant;
 
 use bun_core::ffi::slice;
 use bun_http_types::Method::Method;
-use bun_http2::server;
+use bun_http2::server::{self, Close, Socket as _};
 use bun_ptr::{AnyRefCounted, BackRef, RefPtr};
 
 use crate::app::{self, BUN_DEFAULT_MAX_HTTP_HEADER_SIZE, ConnectionChange, Http2, Http2App};
 use crate::h3::Head;
 use crate::http1::{VACATED_LEN, VACATED_OFFSET};
+use crate::idle_timeout::{IdleTimeout, seconds_after_stop};
 use crate::quic::Header;
 use crate::request::Routes;
 use crate::response::{State, WriteResult};
@@ -54,6 +55,9 @@ impl Response {
     pub(crate) fn try_end(&mut self, data: &[u8], total: usize, _close_connection: bool) -> bool {
         self.stream().try_end(data, total as u64)
     }
+    pub(crate) fn accept_request_body(&mut self) -> bool {
+        self.stream().accept_request_body()
+    }
     pub fn end_without_body(&mut self, _close_connection: bool) {
         self.stream().end_without_body()
     }
@@ -89,18 +93,6 @@ impl Response {
     pub(crate) fn write_header_int(&mut self, key: &[u8], value: u64) {
         self.stream().write_header_int(key, value)
     }
-    pub(crate) fn write_mark(&mut self) {
-        self.stream().write_date()
-    }
-    pub(crate) fn mark_wrote_content_length_header(&mut self) {
-        self.stream().mark(server::State::WROTE_CONTENT_LENGTH)
-    }
-    pub(crate) fn mark_wrote_date_header(&mut self) {
-        self.stream().mark(server::State::WROTE_DATE)
-    }
-    pub(crate) fn write_continue(&mut self) {
-        self.stream().write_continue()
-    }
     pub(crate) fn write_informational(&mut self, _data: &[u8]) {
         // node:http (the only caller) never reaches HTTP/2; kept for AnyResponse dispatch parity.
     }
@@ -118,7 +110,7 @@ impl Response {
     pub(crate) fn resume(&mut self) {
         self.stream().resume()
     }
-    pub fn timeout(&mut self, seconds: u8) {
+    pub(crate) fn timeout(&mut self, seconds: u8) {
         self.stream().set_timeout(seconds)
     }
     pub(crate) fn reset_timeout(&mut self) {
@@ -154,7 +146,6 @@ impl Response {
         false
     }
     pub(crate) fn prepare_for_sendfile(&mut self) {}
-    pub(crate) fn mark_needs_more(&mut self) {}
     pub(crate) fn get_remote_socket_info(&mut self) -> Option<SocketAddress> {
         let socket = self.stream().socket()?.get();
         // SAFETY: from `adopt`.
@@ -237,16 +228,6 @@ unsafe extern "C" fn uws_h2_res_write_header(
     unsafe { res.write_header(slice(key, key_len), slice(value, value_len)) }
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn uws_h2_res_write_mark(res: &mut Response) {
-    res.write_mark()
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn uws_h2_res_state(res: &mut Response) -> *mut server::State {
-    res.stream().state.as_ptr()
-}
-
 // ──────────────────────────────────────────────────────────────────────────
 // App
 // ──────────────────────────────────────────────────────────────────────────
@@ -268,16 +249,22 @@ impl Socket {
             .cast()
     }
 
+    fn data<'a>(self) -> &'a SocketData {
+        // SAFETY: from `adopt`.
+        unsafe { &*self.data_ptr() }
+    }
+
     fn connection(self) -> ManuallyDrop<Rc<Connection>> {
         // SAFETY: from `adopt`, and `on_close` is the last event.
-        ManuallyDrop::new(unsafe { Rc::from_raw((*self.data_ptr()).connection) })
+        ManuallyDrop::new(unsafe { Rc::from_raw(self.data().connection) })
     }
 }
 
 struct SocketData {
     connection: *const Connection,
-    /// It counts the socket until it closes.
-    parent: BackRef<app::Context>,
+    /// While it counts the socket.
+    parent: Cell<Option<BackRef<app::Context>>>,
+    idle_timer: IdleTimeout,
 }
 
 const _: () = assert!(size_of::<SocketData>() <= VACATED_LEN);
@@ -287,16 +274,38 @@ impl server::Socket for Socket {
         self.get().write(bytes).max(0) as usize
     }
     fn request_writable(self) {
-        self.get().send_file_needs_more()
+        self.get().request_writable()
+    }
+    fn pause(self) {
+        self.get().pause()
+    }
+    fn resume(self) {
+        self.get().resume()
     }
     fn shutdown(self) {
         self.get().shutdown()
     }
-    fn close(self) {
-        self.get().close(CloseCode::normal)
+    fn is_shut_down(self) -> bool {
+        self.get().is_shutdown()
     }
-    fn set_timeout(self, seconds: u32) {
-        self.get().set_timeout(seconds)
+    fn close(self, how: Close) {
+        match how {
+            Close::Normally => self.get().close(CloseCode::normal),
+            Close::Now => self.get().close_now(),
+            Close::Lingering => self.get().close_lingering(),
+            Close::AsThreadEnds => self.get().close(CloseCode::fast_shutdown),
+        }
+    }
+    fn report_gone(self) {
+        if let Some(parent) = self.data().parent.take() {
+            parent.report(ConnectionChange::Gone);
+        }
+    }
+    fn set_timeout(self, seconds: u8) {
+        self.data().idle_timer.arm(self.get(), seconds)
+    }
+    fn extend_timeout(self, seconds: u8) -> bool {
+        (self.data().idle_timer).rearm_if_peer_still_reads(self.get(), seconds)
     }
 }
 
@@ -317,6 +326,7 @@ impl server::Host for Host {
         let head = Head {
             target: request.path,
             authority: request.authority,
+            content_length: request.content_length,
             fields: request.fields,
         };
         head.dispatch(request.method, &self.routes, Response::of(stream))
@@ -343,7 +353,7 @@ struct Context {
 }
 
 impl Context {
-    fn new(idle_timeout_s: u32) -> Rc<Self> {
+    fn new(idle_timeout_s: u8, max_request_body_size: u64) -> Rc<Self> {
         let host = Host {
             routes: Routes::default(),
             date: &Loop::get().data().date,
@@ -351,9 +361,9 @@ impl Context {
         };
         let context = Rc::new(Self {
             group: SocketGroup::default(),
-            server: Server::new(host, idle_timeout_s),
+            server: Server::new(host, idle_timeout_s, max_request_body_size),
         });
-        // SAFETY: the parent holds it, and counts its sockets.
+        // SAFETY: the parent holds it, and `OwnedApp` closes its sockets.
         unsafe { (context.group).init(Loop::get(), Some(&VTABLE), ptr::null_mut()) };
         context
     }
@@ -365,22 +375,28 @@ impl Context {
 }
 
 impl Http2App for Context {
-    fn adopt(&self, res: &uws_res, preface_len: usize, data: &[u8]) {
-        if !res.can_upgrade() {
+    fn adopt(&self, res: &uws_res, parent: &app::Context, preface_len: usize, data: &[u8]) {
+        if res.has_ended() {
             return;
         }
-        let (parent, socket) = (res.vacate_for_http2(), Socket(res.raw().as_mut_ptr()));
-        // SAFETY: there is room, and no event comes before the write. The move resets the timeout.
+        let (is_counted, socket) = (res.vacate_for_http2(), Socket(res.raw().as_mut_ptr()));
+        // SAFETY: there is room, and no event comes before the write.
         unsafe {
             let group = self.group.initialized().expect("by `new`");
             socket.get().move_to(group, SocketKind::Dynamic);
             let connection = Connection::new(Rc::clone(&self.server), socket, preface_len);
             socket.data_ptr().write(SocketData {
                 connection: Rc::into_raw(connection),
-                parent: BackRef::new(parent),
+                parent: Cell::new(is_counted.then(|| BackRef::new(parent))),
+                idle_timer: IdleTimeout::default(),
             });
         }
         socket.get().set_allows_half_open(false);
+        // Until the first stream.
+        socket.set_timeout(match self.server.is_stopping() {
+            true => seconds_after_stop(self.server.idle_timeout()),
+            false => self.server.idle_timeout(),
+        });
         if data.is_empty() {
             socket.connection().flush();
         } else {
@@ -388,12 +404,16 @@ impl Http2App for Context {
         }
     }
 
-    fn close_all(&self) {
-        Connection::close_all(self.connections());
+    fn close_all(&self, thread_ends: bool) {
+        let how = match thread_ends {
+            true => Close::AsThreadEnds,
+            false => Close::Now,
+        };
+        Connection::close_all(self.connections(), how);
     }
 
     fn close_idle(&self, close_when_idle: bool) -> usize {
-        Connection::close_idle(self.connections(), close_when_idle)
+        Connection::close_idle(&self.server, self.connections(), close_when_idle)
     }
 }
 
@@ -404,7 +424,6 @@ static VTABLE: VTable = VTable {
     on_writable: Some(on_writable),
     on_close: Some(on_close),
     on_timeout: Some(on_timeout),
-    on_long_timeout: None,
     on_end: Some(on_end),
     on_connect_error: None,
     on_connecting_error: None,
@@ -429,8 +448,7 @@ extern "C" fn on_writable(socket: &us_socket_t) -> *mut us_socket_t {
 extern "C" fn on_close(socket: &us_socket_t, _: c_int, _: *mut c_void) -> *mut us_socket_t {
     let socket = socket.as_mut_ptr();
     ManuallyDrop::into_inner(Socket(socket).connection()).on_close();
-    // SAFETY: from `adopt`.
-    unsafe { &(*Socket(socket).data_ptr()).parent }.report(ConnectionChange::Gone);
+    Socket(socket).report_gone();
     socket
 }
 
@@ -457,9 +475,10 @@ impl OwnedApp {
     pub fn new<const SSL: bool>(
         parent: &mut crate::app::App<SSL>,
         allow_http1: bool,
-        idle_timeout_s: u32,
+        idle_timeout_s: u8,
+        max_request_body_size: u64,
     ) -> Self {
-        let context = Context::new(idle_timeout_s);
+        let context = Context::new(idle_timeout_s, max_request_body_size);
         parent.attach_http2(Http2 {
             app: Rc::<Context>::clone(&context),
             allows_http1: allow_http1,
@@ -475,7 +494,7 @@ impl OwnedApp {
 impl Drop for OwnedApp {
     #[inline(never)]
     fn drop(&mut self) {
-        self.0.close_all();
+        self.0.close_all(false);
         self.0.server.cancel_drain();
     }
 }

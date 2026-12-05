@@ -334,21 +334,22 @@ impl WebSockets {
         worst.unwrap_or(SendStatus::Dropped)
     }
 
-    pub(crate) fn close(&self) {
+    /// The caller keeps the closed sockets.
+    pub(crate) fn close(&self, thread_ends: bool) {
         for index in 0.. {
             let Some(context) = self.contexts.borrow().get(index).cloned() else {
                 break;
             };
             // A close handler can close the others.
-            let sockets = context.group.sockets();
-            context.loop_data.keeping_closed_sockets(|| {
-                for socket in sockets {
-                    if !socket.is_closed() {
-                        AnyWebSocket(socket.as_mut_ptr()).end(1001, b"Server closed");
-                    }
+            for socket in context.group.sockets() {
+                if !socket.is_closed() {
+                    AnyWebSocket(socket.as_mut_ptr()).end(1001, b"Server closed");
                 }
-            });
-            context.group.close_all();
+            }
+            match thread_ends {
+                true => context.group.close_all_as_thread_ends(),
+                false => context.group.close_all(),
+            }
         }
     }
 }
@@ -373,7 +374,7 @@ impl uws_res {
         sec_web_socket_extensions: &[u8],
         ctx: &WebSocketUpgradeContext,
     ) -> bool {
-        if !self.can_upgrade() {
+        if self.has_ended() {
             return false;
         }
         // The 101 and what the open handler sends go out in one write.
@@ -412,54 +413,84 @@ impl uws_res {
             self.write_header(b"Sec-WebSocket-Extensions", &response);
             deflate_params = Some(params);
         }
-        self.write_mark();
-        self.socket().write(b"\r\n");
+        self.end_head_of_upgrade();
         // TLS refused the 101. The next writable event closes the connection.
-        if !self.can_upgrade() {
+        if self.has_ended() {
             return false;
         }
-        self.become_web_socket(data, deflate_params, ctx);
+
+        let (socket, is_ssl) = (self.raw(), self.is_ssl());
+        let mut early_frames = self.vacate_for_web_socket();
+        // SAFETY: it is open, and was just vacated.
+        let ws = unsafe { ctx.take_socket(socket, is_ssl, data, deflate_params) };
+        // Every reason for a pause belonged to the HTTP connection.
+        ws.socket().resume();
+        // From a client that didn't wait for the 101 (RFC 6455 4.1).
+        if !early_frames.is_empty() {
+            ws.state().phase.set(Phase::OpenWithUnreadFrames);
+        }
+        ws.cork_always(|| {
+            ws.emit(Event::Open);
+            if !early_frames.is_empty() && !ws.has_stopped_reading() {
+                ws.state().phase.set(Phase::Open);
+                read(socket, &mut early_frames);
+            }
+        });
         true
     }
+}
 
-    /// The complete response head, for a caller that negotiates by itself. False if TLS refused it.
-    pub(crate) fn write_handshake(&self, handshake: &[u8]) -> bool {
-        if !self.can_upgrade() {
-            return false;
-        }
-        self.socket().cork();
-        self.socket().write(handshake);
-        self.can_upgrade()
-    }
-
-    pub(crate) fn become_web_socket(
+impl WebSocketUpgradeContext {
+    /// For a caller that negotiates by itself: `handshake` is the complete response head.
+    ///
+    /// # Safety
+    /// `socket` is neither closed nor shut down and is from `uws_res::leave_http`. Its ext holds only the ref on `handle`, which hears of the close.
+    pub unsafe fn adopt(
         &self,
+        socket: &us_socket_t,
+        ssl: bool,
+        handle: *mut c_void,
         user_data: *mut c_void,
         deflate_params: Option<Params>,
-        ctx: &WebSocketUpgradeContext,
+        handshake: &[u8],
     ) {
-        assert!(self.can_upgrade());
-        let state = State::new(user_data, deflate_params, ctx.behavior.get().compression);
-        let ws = AnyWebSocket(self.raw().as_mut_ptr());
-        let kind = if self.is_ssl() {
+        // SAFETY: forwarded.
+        let ws = unsafe { self.take_socket(socket, ssl, user_data, deflate_params) };
+        ws.writer().data().node_socket.set(handle);
+        ws.cork_always(|| {
+            ws.write(handshake);
+            ws.emit(Event::Open);
+        });
+    }
+
+    /// # Safety
+    /// `socket` is neither closed nor shut down, and its HTTP connection has vacated.
+    unsafe fn take_socket(
+        &self,
+        socket: &us_socket_t,
+        ssl: bool,
+        user_data: *mut c_void,
+        deflate_params: Option<Params>,
+    ) -> AnyWebSocket {
+        assert!(!socket.is_closed() && !socket.is_shutdown());
+        let state = State::new(user_data, deflate_params, self.behavior.get().compression);
+        let ws = AnyWebSocket(socket.as_mut_ptr());
+        let group = self.group.initialized().expect("by `WebSockets::context`");
+        let kind = if ssl {
             SocketKind::UwsWsTls
         } else {
             SocketKind::UwsWs
         };
-        self.vacate_for_web_socket();
         // SAFETY: there is room, and `VTABLE` finds it written.
         unsafe {
             ws.state_ptr().write(state);
-            let group = ctx.group.initialized().expect("by `WebSockets::context`");
-            ws.socket().move_to(group, kind);
+            socket.move_to(group, kind);
         }
-        node::on_upgraded(ws.writer());
         // Until the socket is closed, which can be long after the close event.
         #[cfg(windows)]
         Loop::get().ref_();
-        ws.set_timeout(ctx.timeouts.get().idle);
-        (ctx.loop_data).keeping_closed_sockets(|| ws.emit(Event::Open));
-        ws.writer().uncork();
+        ws.set_timeout(self.timeouts.get().idle);
+        ws
     }
 }
 
@@ -607,6 +638,10 @@ impl AnyWebSocket {
         if self.writer().is_corked() {
             return f();
         }
+        self.cork_always(f)
+    }
+
+    fn cork_always<R>(self, f: impl FnOnce() -> R) -> R {
         self.writer().cork();
         let result = self.context().loop_data.keeping_closed_sockets(f);
         self.writer().uncork();
@@ -1025,7 +1060,6 @@ static VTABLE: VTable = VTable {
     on_writable: Some(on_writable),
     on_close: Some(on_close),
     on_timeout: Some(on_timeout),
-    on_long_timeout: None,
     on_end: Some(on_end),
     on_connect_error: None,
     on_connecting_error: None,
@@ -1040,7 +1074,7 @@ extern "C" fn on_data(socket: &us_socket_t, data: *mut u8, len: c_int) -> *mut u
     socket.as_mut_ptr()
 }
 
-pub(crate) fn read(socket: &us_socket_t, data: &mut [u8]) {
+fn read(socket: &us_socket_t, data: &mut [u8]) {
     let socket = socket.as_mut_ptr();
     let ws = AnyWebSocket(socket);
     let state = ws.state();
@@ -1118,7 +1152,7 @@ extern "C" fn on_close(socket: &us_socket_t, _: c_int, reason: *mut c_void) -> *
     #[cfg(windows)]
     Loop::get().unref();
     ws.writer().uncork_without_sending();
-    node::on_closed(ws.writer(), 0, false);
+    node::on_web_socket_closed(ws.writer());
     if !state.is_shutting_down() {
         ws.leave_topics();
         let reason = if reason.is_null() {
@@ -1155,7 +1189,7 @@ extern "C" fn on_timeout(socket: &us_socket_t) -> *mut us_socket_t {
     socket
 }
 
-pub(crate) extern "C" fn on_end(socket: &us_socket_t) -> *mut us_socket_t {
+extern "C" fn on_end(socket: &us_socket_t) -> *mut us_socket_t {
     let socket = socket.as_mut_ptr();
     let ws = AnyWebSocket(socket);
     ws.writer().uncork_without_sending();

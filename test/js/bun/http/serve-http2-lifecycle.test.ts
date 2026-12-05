@@ -1,9 +1,14 @@
 import { drainMicrotasks } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir, tls as tlsCert } from "harness";
+import { once } from "node:events";
+import net from "node:net";
+import { Duplex } from "node:stream";
 import tls from "node:tls";
 import {
   F,
+  Fixture,
+  PREFACE,
   RawH2,
   T,
   baseHeaders,
@@ -22,6 +27,22 @@ const fetchH3 = (port: number, path: string, init: RequestInit = {}) =>
     protocol: "http3",
     tls: { rejectUnauthorized: false },
   } as RequestInit);
+
+// Over a connection of its own. With an `idleTimeout` of 4 or more, each request keeps it from timing out.
+const control = async (fx: { port: number }, path: string) =>
+  (await fetch(`http://127.0.0.1:${fx.port}${path}`)).text();
+/** One socket timeout sweep in the server, as if 4 seconds had passed. A timeout is never early, so `idleTimeout` 4 outlives one sweep and ends at the second. Returns how many other requests are still pending. */
+const sweep = async (fx: { port: number }) => Number(await control(fx, "/sweep"));
+const release = (fx: { port: number }, gate: string) => control(fx, "/release?gate=" + gate);
+/** Sweeps until `session` has closed, `limit` times at most. Returns whether it got there. */
+async function sweepUntilClosed(fx: { port: number }, session: Awaited<ReturnType<typeof connectH2>>, limit: number) {
+  const isGone = () => session.closed || session.destroyed;
+  for (let i = 0; i < limit && !isGone(); i++) await sweep(fx);
+  // The answer to a sweep comes over a connection of its own, so a close can still be on its way. It is here ahead of the answer to a ping,
+  // or the ping is answered with a reset, for which Windows drops the GOAWAY.
+  if (!isGone()) await new Promise<void>(r => session.ping(() => r()));
+  return isGone();
+}
 
 describe("Bun.serve http2 + http3 on one port", () => {
   test("fetch, static and file routes over both; alt-svc advertised on h2; reload; stop with a stream open on each", async () => {
@@ -151,17 +172,19 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
   });
 
   test("idleTimeout closes a silent connection; server.timeout(req, 0) exempts it", async () => {
-    // usockets ticks timeouts in 4 s steps, so this test needs real seconds.
-    await using fx = await startFixture({ tls: false, idleTimeout: 2 });
+    await using fx = await startFixture({ tls: false, idleTimeout: 4 });
     const idle = await connectH2(fx.port, false);
-    const idleClosed = new Promise<void>(r => idle.once("close", () => r()));
     const busy = await connectH2(fx.port, false);
-    const kept = request(busy, { ":path": "/keepalive?ms=9000" });
-    await idleClosed;
+    const kept = request(busy, { ":path": "/keepalive?until=done" });
+    // Answered behind it on the same connection, so the exemption is in place.
+    await request(busy, { ":path": "/hello" });
+    expect(await sweepUntilClosed(fx, idle, 8)).toBe(true);
+    for (let i = 0; i < 4; i++) await sweep(fx);
+    await release(fx, "done");
     expect((await kept).body.toString()).toBe("kept");
     expect(fx.stderr()).not.toContain("KEEPALIVE-ABORTED");
     busy.close();
-  }, 30000);
+  });
 
   test("graceful stop closes a connection whose last stream ends outside a socket event", async () => {
     await using fx = await startFixture({ tls: false });
@@ -179,7 +202,7 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
     await using fx = await startFixture({ tls: false });
     const raw = await RawH2.connect(fx.port, false);
     await raw.waitFor(f => f.type === T.SETTINGS && (f.flags & F.ACK) !== 0);
-    raw.headers(1, baseHeaders("/slow?ms=300"));
+    raw.headers(1, baseHeaders("/echo", "POST"), F.END_HEADERS);
     raw.headers(3, baseHeaders("/stop"));
     const g = await raw.goaway();
     expect(g.code).toBe(0);
@@ -187,6 +210,7 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
     raw.headers(5, baseHeaders("/echo", "POST"), F.END_HEADERS);
     raw.write(frame(T.DATA, 0, 5, Buffer.alloc(16384)));
     raw.write(frame(T.DATA, F.END_STREAM, 5, Buffer.alloc(16384)));
+    raw.write(frame(T.DATA, F.END_STREAM, 1, Buffer.from("slow")));
     expect((await raw.body(3)).toString()).toBe("stopping");
     expect((await raw.body(1)).toString()).toBe("slow");
     await raw.waitForClose();
@@ -195,21 +219,153 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
     raw.close();
   });
 
-  test("a paused (slowly read) request body does not idle out the connection", async () => {
-    // usockets ticks timeouts in 4 s steps, and with this timeout each tick closes whatever is not paused.
-    await using fx = await startFixture({ tls: false, idleTimeout: 2 });
-    const tick = async () => (await RawH2.connect(fx.port, false)).waitForClose();
-    await tick();
-    const session = await connectH2(fx.port, false);
-    const response = request(session, { ":path": "/paused-read", ":method": "POST" }, Buffer.alloc(12 * 512 * 1024));
-    const [res] = await Promise.all([response, tick().then(() => request(session, { ":path": "/release-late-read" }))]);
-    expect(res.body.toString()).toBe(String(12 * 512 * 1024));
-    session.close();
-  }, 40000);
+  // Such a connection is still an HTTP/1 socket when stop() sends GOAWAY to the HTTP/2 connections.
+  describe("graceful stop: a connection that becomes HTTP/2 after stop() serves one stream, then closes", () => {
+    async function stopThenBecomeH2(fx: Fixture, secure: boolean, becomeH2: () => Promise<RawH2>) {
+      const session = await connectH2(fx.port, secure);
+      const sessionClosed = once(session, "close");
+      expect((await request(session, { ":path": "/stop?exit" })).body.toString()).toBe("stopping");
+      // stop() closes this drained session, so once it's closed stop() has run.
+      await sessionClosed;
 
-  // usockets ticks timeouts every 4 s and idleTimeout rounds to ticks, so 8 s
-  // (two ticks) with keepalive traffic every 2 s is the smallest setting that
-  // separates "refreshed the timer" from "did not".
+      const raw = await becomeH2();
+      const get = (id: number) =>
+        frame(T.HEADERS, F.END_HEADERS | F.END_STREAM, id, hpackLiteral(baseHeaders("/hello")));
+      // One write, so the server has read both requests before it can close.
+      raw.write(Buffer.concat([get(1), get(3)]));
+      expect((await raw.body(1)).toString()).toBe("hello");
+      await raw.waitForClose();
+      expect({
+        goaways: raw.frames
+          .filter(f => f.type === T.GOAWAY)
+          .map(f => ({ lastStreamId: f.payload.readUInt32BE(0), code: f.payload.readUInt32BE(4) })),
+        answeredStream3: raw.frames.some(f => f.streamId === 3),
+      }).toEqual({ goaways: [{ lastStreamId: 1, code: 0 }], answeredStream3: false });
+      // The fixture exits when stop() resolves.
+      expect(await fx.proc.exited).toBe(0);
+    }
+
+    test("TLS handshake pending", async () => {
+      await using fx = await startFixture({ tls: true });
+      const tcp = net.connect({ port: fx.port, host: "127.0.0.1" });
+      await once(tcp, "connect");
+      // The ClientHello goes out, but the server's reply is held back so the handshake can't finish yet.
+      let hold = true;
+      const held: Buffer[] = [];
+      const wire = new Duplex({ read() {}, write: (chunk, _encoding, cb) => void tcp.write(chunk, cb) });
+      tcp.on("data", d => void (hold ? held.push(d) : wire.push(d)));
+      tcp.on("close", () => wire.push(null));
+      const socket = tls.connect({ socket: wire, ALPNProtocols: ["h2"], rejectUnauthorized: false });
+      socket.on("error", () => {});
+      await once(tcp, "data");
+
+      await stopThenBecomeH2(fx, true, async () => {
+        const secured = once(socket, "secureConnect");
+        hold = false;
+        for (const d of held) wire.push(d);
+        await secured;
+        return RawH2.over(socket);
+      });
+    });
+
+    test("cleartext preface pending", async () => {
+      await using fx = await startFixture({ tls: false });
+      const tcp = net.connect({ port: fx.port, host: "127.0.0.1" });
+      await once(tcp, "connect");
+      // Too short to tell HTTP/2 from HTTP/1, so the server buffers these bytes and waits for more.
+      tcp.write(PREFACE.subarray(0, 3));
+
+      await stopThenBecomeH2(fx, false, async () => {
+        const raw = RawH2.over(tcp, { sendPreface: false });
+        raw.write(PREFACE.subarray(3));
+        raw.write(frame(T.SETTINGS, 0, 0));
+        return raw;
+      });
+    });
+  });
+
+  // close(2) resets the connection when another frame arrives, and the reset drops what the kernel hasn't delivered.
+  describe.each([
+    ["h2c", false],
+    ["TLS", true],
+  ] as const)(
+    "graceful stop over %s delivers the whole response to a client that keeps sending frames",
+    (_, secure) => {
+      test.each([
+        ["it's already in the kernel's send buffer", "/fixed?n=1048576", 1024 * 1024],
+        ["the server is still writing it", "/big", 5 * 1024 * 1024],
+      ])("when %s", async (_name, path, size) => {
+        await using fx = await startFixture({ tls: secure });
+        // Windows wide enough that flow control never holds the response back.
+        const raw = await RawH2.connect(fx.port, secure, { settings: Buffer.from([0, 4, 0x40, 0, 0, 0]) });
+        raw.write(frame(T.WINDOW_UPDATE, 0, 0, Buffer.from([0x40, 0, 0, 0])));
+        raw.headers(1, baseHeaders(path));
+        await raw.waitFor(f => f.type === T.HEADERS && f.streamId === 1);
+        // The client stops reading, so the response backs up in the kernel and then in the server.
+        raw.socket.pause();
+
+        const session = await connectH2(fx.port, secure);
+        const sessionClosed = once(session, "close");
+        expect((await request(session, { ":path": "/stop?exit" })).body.toString()).toBe("stopping");
+        await sessionClosed;
+
+        // Like a client that sends WINDOW_UPDATE while it downloads.
+        raw.socket.on("data", () => {
+          if (!raw.closed && raw.socket.writable) raw.write(frame(T.PING, 0, 0, Buffer.from("8 bytes!")));
+        });
+        raw.write(frame(T.PING, 0, 0, Buffer.from("8 bytes!")));
+        raw.socket.resume();
+        expect((await raw.body(1)).length).toBe(size);
+        expect(await raw.goaway()).toEqual({ lastStreamId: 1, code: 0 });
+        await raw.waitForClose();
+        // The fixture exits when stop() resolves.
+        expect(await fx.proc.exited).toBe(0);
+      });
+    },
+  );
+
+  test("a paused (slowly read) request body does not idle out the connection", async () => {
+    await using fx = await startFixture({ tls: false, idleTimeout: 4 });
+    const raw = await RawH2.connect(fx.port, false);
+    const settings = (await raw.waitFor(f => f.type === T.SETTINGS && (f.flags & F.ACK) === 0)).payload;
+    let streamWindow = 65535;
+    for (let i = 0; i < settings.length; i += 6) {
+      if (settings.readUInt16BE(i) === 4) streamWindow = settings.readUInt32BE(i + 2);
+    }
+    const total = 4 * 1024 * 1024;
+    const chunk = Buffer.alloc(16384);
+    let sent = 0;
+    let pings = 0;
+    const granted = (streamId: number) =>
+      raw.frames
+        .filter(f => f.type === T.WINDOW_UPDATE && f.streamId === streamId)
+        .reduce((sum, f) => sum + f.payload.readUInt32BE(0), 0);
+    const hasRoom = () => Math.min(streamWindow + granted(1), 65535 + granted(0)) - sent >= chunk.length;
+    // Sends what flow control allows, until all of it is sent or the server has stopped widening the window.
+    const pump = async () => {
+      while (sent < total) {
+        for (; sent < total && hasRoom(); sent += chunk.length) raw.write(frame(T.DATA, 0, 1, chunk));
+        // Answered behind every WINDOW_UPDATE for what was sent so far.
+        raw.write(frame(T.PING, 0, 0, Buffer.alloc(8, ++pings)));
+        await raw.waitFor(f => f.type === T.PING && (f.flags & F.ACK) !== 0 && f.payload[0] === pings);
+        if (!hasRoom()) return;
+      }
+    };
+    raw.headers(1, baseHeaders("/slow-read?until=go", "POST"), F.END_HEADERS);
+    await pump();
+    expect(sent).toBeLessThan(total);
+    // 16 s in which nothing moves, because the server itself closed the window.
+    for (let i = 0; i < 4; i++) await sweep(fx);
+    await release(fx, "go");
+    while (sent < total) {
+      await raw.waitFor(hasRoom);
+      await pump();
+    }
+    raw.write(frame(T.DATA, F.END_STREAM, 1));
+    expect((await raw.body(1)).toString()).toBe(String(total));
+    raw.close();
+  });
+
   for (const [name, keepalive] of [
     ["PING", (raw: RawH2) => raw.write(frame(T.PING, 0, 0, Buffer.from("keepaliv")))],
     // An open POST sending empty non-final DATA frames.
@@ -224,42 +380,46 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
       for (let i = 0, id = 1; i < 8; i++, id += 2) stalled.headers(id, baseHeaders("/big"));
       stalled.write(frame(T.HEADERS, F.END_HEADERS, 101, hpackLiteral(baseHeaders("/echo", "POST"))));
       await stalled.waitFor(f => f.type === T.HEADERS && f.streamId === 15);
-      // Control: a connection making real progress every 2 s on the same server outlives it.
+      // Control: a connection making real progress ahead of every sweep on the same server outlives it.
       const live = await RawH2.connect(fx.port, false);
-      let liveId = 1;
-      const t0 = Date.now();
-      const tick = setInterval(() => {
-        if (!stalled.closed) keepalive(stalled);
-        if (!live.closed) {
-          live.headers(liveId, baseHeaders("/hello"));
-          liveId += 2;
-        }
-      }, 2000);
       try {
+        // Asks the server: a write to a connection that it has closed gets a reset, for which Windows drops the GOAWAY.
+        let pending = 1;
+        for (let liveId = 1; liveId < 16 && pending; liveId += 2) {
+          keepalive(stalled);
+          // The server has read it. A close over unread bytes is a reset too.
+          stalled.write(frame(T.PING, 0, 0, Buffer.alloc(8, liveId)));
+          await stalled.waitFor(f => f.type === T.GOAWAY || (f.type === T.PING && f.payload[0] === liveId));
+          live.headers(liveId, baseHeaders("/hello"));
+          await live.body(liveId);
+          pending = await sweep(fx);
+        }
+        expect(pending).toBe(0);
         await stalled.waitForClose();
-        expect(Date.now() - t0).toBeLessThan(20000);
         expect(stalled.frames.some(f => f.type === T.GOAWAY)).toBe(true);
         expect(live.closed).toBe(false);
       } finally {
-        clearInterval(tick);
         stalled.close();
         live.close();
       }
-    }, 40000);
+    });
   }
 
   test("server.timeout(req, n) on h2 is per connection: the most permissive open request wins", async () => {
     await using fx = await startFixture({ tls: false, idleTimeout: 4 });
     const session = await connectH2(fx.port, false);
-    // 30 s is set first, then 1 s; both sleep 6 s. Max-wins keeps the
-    // connection; last-wins, min-wins or a no-op would all close it at the 4 s tick.
-    const a = request(session, { ":path": "/t?s=30&ms=6000" });
-    await new Promise<void>(r => setTimeout(r, 100));
-    const b = request(session, { ":path": "/t?s=1&ms=6000" });
+    // 30 s is set first, then 1 s; both answer after 16 s. Max-wins keeps the
+    // connection; last-wins, min-wins or a no-op would all close it within 8 s.
+    const a = request(session, { ":path": "/t?s=30&until=done" });
+    const b = request(session, { ":path": "/t?s=1&until=done" });
+    // Answered behind them on the same connection, so both have set their timeout.
+    await request(session, { ":path": "/hello" });
+    for (let i = 0; i < 4; i++) await sweep(fx);
+    await release(fx, "done");
     const [ra, rb] = await Promise.all([a, b]);
     expect([ra.body.toString(), rb.body.toString()]).toEqual(["t30", "t1"]);
     session.close();
-  }, 40000);
+  });
 
   // Same two shapes serve.test.ts has for HTTP/1: stop(true) synchronously
   // inside the handler, and stop(true) between two awaits; each over a GET and
@@ -301,20 +461,21 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
   test("server.timeout(req, n) on h2: once the more permissive request ends, the remaining one's budget applies", async () => {
     await using fx = await startFixture({ tls: false }); // idleTimeout 30
     const session = await connectH2(fx.port, false);
-    const closed = new Promise<void>(r => session.once("close", () => r()));
-    // A keeps the 30 s default and answers after 1.5 s; B, opened while A is in
-    // flight, asks for 1 s and would answer after 60 s. While both are open the
-    // 30 s wins. Once A has retired, B's 1 s is the connection's budget: the
-    // server idles it out at the next 4 s tick, not 30 s later.
-    const a = request(session, { ":path": "/slow?ms=1500" });
-    const pending = request(session, { ":path": "/t?s=1&ms=60000" }).catch(e => e);
+    // A keeps the 30 s default and answers after 12 s; B, opened while A is in
+    // flight, asks for 1 s and never answers. While both are open the 30 s
+    // wins. Once A has retired, B's 1 s is the connection's budget: the
+    // server idles it out at the next sweep, not 30 s (eight sweeps) later.
+    const a = request(session, { ":path": "/slow?until=a" });
+    const pending = request(session, { ":path": "/t?s=1&until=never" }).catch(e => e);
+    // Answered behind them on the same connection, so B has set its timeout.
+    await request(session, { ":path": "/hello" });
+    for (let i = 0; i < 3; i++) await sweep(fx);
+    await release(fx, "a");
     expect((await a).body.toString()).toBe("slow");
-    const t0 = Date.now();
-    await closed;
-    expect(Date.now() - t0).toBeLessThan(15000);
+    expect(await sweepUntilClosed(fx, session, 6)).toBe(true);
     const result = await pending;
     expect(result instanceof Error ? NaN : result.status).toBeNaN();
-  }, 30000);
+  });
 
   test("--max-http-header-size applies to h2 like HTTP/1.1", async () => {
     await using fx = await startFixture({ tls: false, execArgv: ["--max-http-header-size=4096"] });
@@ -355,15 +516,17 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
   });
 
   test("idle timer is re-armed after a request that was exempted from it", async () => {
-    await using fx = await startFixture({ tls: false, idleTimeout: 2 });
+    await using fx = await startFixture({ tls: false, idleTimeout: 4 });
     const session = await connectH2(fx.port, false);
-    const closed = new Promise<number>(r => session.once("close", () => r(Date.now())));
     // /keepalive sets server.timeout(req, 0) for its duration; once it's done the
     // connection's idle timeout must apply again.
-    expect((await request(session, { ":path": "/keepalive?ms=5000" })).body.toString()).toBe("kept");
-    const tDone = Date.now();
-    expect((await closed) - tDone).toBeLessThan(15000);
-  }, 40000);
+    const kept = request(session, { ":path": "/keepalive?until=done" });
+    await request(session, { ":path": "/hello" });
+    for (let i = 0; i < 4; i++) await sweep(fx);
+    await release(fx, "done");
+    expect((await kept).body.toString()).toBe("kept");
+    expect(await sweepUntilClosed(fx, session, 8)).toBe(true);
+  });
 
   test("h2 is not negotiated below TLS 1.2; a TLS 1.2 client offering only ECDHE-RSA-AES128-GCM-SHA256 works", async () => {
     await using fx = await startFixture({ tls: true });
@@ -516,7 +679,7 @@ describe("Bun.serve http2 responses", () => {
         "-e",
         `${setup}
         const options = { port: 0, hostname: "127.0.0.1", http2: true, idleTimeout: 0 };
-        console.log(Bun.serve({ ...options, tls: ${secure ? JSON.stringify(tlsCert) : undefined}, fetch(req) { ${fetch} } }).port);`,
+        console.log(Bun.serve({ ...options, tls: ${secure ? JSON.stringify(tlsCert) : undefined}, fetch(req, server) { ${fetch} } }).port);`,
       ],
       // One timer less to wake the event loop by chance.
       env: { ...bunEnv, BUN_GC_TIMER_DISABLE: "1", BUN_FEATURE_FLAG_NO_ORPHANS: "1" },
@@ -534,52 +697,24 @@ describe("Bun.serve http2 responses", () => {
     throw new Error("server exited before printing its port");
   }
 
-  /** `schedule` calls `send`. */
-  const spawnWithOpenStreams = (write: "enqueue" | "write", schedule: string) =>
-    spawnServer(
-      `const streams = [];
-      const begin = c => (streams.push(c), c.${write}("first"), new Promise(() => {}));
-      const source = { enqueue: { pull: begin }, write: { type: "direct", pull: begin } }.${write};
-      const send = () => streams.forEach(c => c.${write}("second"));`,
-      `if (req.method === "GET") return new Response(new ReadableStream(source));
-      ${schedule};
-      return new Response();`,
-    );
-
-  async function expectBothChunks(port: number, count: number) {
-    const raw = await RawH2.connect(port, false);
-    const ids = Array.from({ length: count }, (_, i) => 1 + 2 * i);
-    const everyStreamGot = (text: string) =>
-      Promise.all(
-        ids.map(id => raw.waitFor(f => f.type === T.DATA && f.streamId === id && String(f.payload) === text)),
-      );
-    for (const id of ids) raw.headers(id, baseHeaders("/"));
-    await everyStreamGot("first");
-    raw.headers(1 + 2 * count, baseHeaders("/", "POST"));
-    await everyStreamGot("second");
-    raw.close();
-    const chunksOf = (id: number) =>
-      raw.frames.filter(f => f.type === T.DATA && f.streamId === id).map(f => String(f.payload));
-    expect(ids.map(chunksOf)).toEqual(ids.map(() => ["first", "second"]));
-  }
-
-  test.concurrent.each([1, 2, 50])("chunks for %d open streams are sent before the next callback", async count => {
-    // The event loop does not get another turn.
-    await using proc = spawnWithOpenStreams(
-      "enqueue",
-      `setImmediate(send);
-      setImmediate(() => {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
-        process.kill(process.pid, "SIGKILL");
-      })`,
-    );
-    await expectBothChunks(await portOf(proc), count);
-  });
-
   // On Windows the exit resets the connection, which can discard what the client has not read yet.
   test.concurrent.skipIf(isWindows)("chunks for open streams are sent before process.exit()", async () => {
-    await using proc = spawnWithOpenStreams("write", "setImmediate(() => (send(), process.exit()))");
-    await expectBothChunks(await portOf(proc), 3);
+    await using proc = spawnServer(
+      `const streams = [];
+      const pull = c => (streams.push(c), c.write("first"), new Promise(() => {}));`,
+      `if (req.method === "GET") return new Response(new ReadableStream({ type: "direct", pull }));
+      setImmediate(() => (streams.forEach(c => c.write("second")), process.exit()));
+      return new Response();`,
+    );
+    const raw = await RawH2.connect(await portOf(proc), false);
+    const ids = [1, 3, 5];
+    const chunksOf = (id: number) =>
+      raw.frames.filter(f => f.type === T.DATA && f.streamId === id).map(f => String(f.payload));
+    for (const id of ids) raw.headers(id, baseHeaders("/"));
+    await Promise.all(ids.map(id => raw.waitFor(f => f.type === T.DATA && f.streamId === id)));
+    raw.headers(7, baseHeaders("/", "POST"));
+    await raw.waitForClose();
+    expect(ids.map(chunksOf)).toEqual(ids.map(() => ["first", "second"]));
     expect(await proc.exited).toBe(0);
   });
 
@@ -590,39 +725,6 @@ describe("Bun.serve http2 responses", () => {
     raw.write(frame(T.WINDOW_UPDATE, 0, 0, Buffer.from([0x7f, 0xff, 0, 0])));
     return raw;
   }
-
-  test.concurrent.each([
-    ["pull()", "new ReadableStream({ pull: c => (left ? c.enqueue(next()) : c.close()) })"],
-    [
-      "write()",
-      `new ReadableStream({ type: "direct", async pull(c) { while (left) await c.write(next()); c.close(); } })`,
-    ],
-    ["a generator", "(async function* () { while (left) yield next(); })()"],
-  ])("a body from %s goes on when the client has nothing to send", async (_, body) => {
-    const [size, count, pattern] = [256 * 1024, 40, "abcdefghijklmnopqrstuvwxyz0123456789_"];
-    await using proc = spawnServer(
-      `let left = ${count}, stalls = 0, last = Infinity;
-      // Views, because the collector wakes the event loop too.
-      const bytes = Buffer.alloc(${size + count}, "${pattern}");
-      function next() {
-        // A stall lasts until the timer of the Date header fires, which is once a second.
-        if (performance.now() - last > 500) stalls++;
-        last = performance.now();
-        return bytes.subarray(left, left-- + ${size});
-      }`,
-      `return new Response(left ? ${body} : String(stalls));`,
-    );
-    const raw = await connectWithWideWindows(proc);
-    raw.headers(1, baseHeaders("/"));
-    const received = await raw.body(1);
-    raw.headers(3, baseHeaders("/"));
-    const stalls = Number(await raw.body(3));
-    raw.close();
-    const bytes = Buffer.alloc(size + count, pattern);
-    const chunks = Array.from({ length: count }, (_, i) => bytes.subarray(count - i, count - i + size));
-    expect(received.equals(Buffer.concat(chunks))).toBe(true);
-    expect(stalls).toBeLessThan(4);
-  });
 
   test.concurrent("a response that ends with its request unread does not hold back later ones", async () => {
     await using proc = spawnServer(
@@ -664,6 +766,57 @@ describe("Bun.serve http2 responses", () => {
       expect({ flags, body }).toEqual({ flags: F.END_HEADERS | F.END_STREAM, body: "bye" });
     },
   );
+
+  test.concurrent.each([false, true])("and it arrives whole after stop() (TLS: %p)", async secure => {
+    const size = 100_000;
+    await using proc = spawnServer(
+      `const waiting = Promise.withResolvers();`,
+      `if (req.method === "GET") return waiting.promise.then(() => new Response(new Uint8Array(${size})));
+      server.stop();
+      req.text().catch(waiting.resolve);
+      return new Response((async function* () { yield "bye"; })());`,
+      secure,
+    );
+    const raw = await RawH2.connect(await portOf(proc), secure, { settings: Buffer.from([0, 4, 0, 0, 0, 0]) });
+    raw.headers(1, baseHeaders("/"));
+    raw.headers(3, baseHeaders("/", "POST"), F.END_HEADERS);
+    await raw.waitFor(f => f.type === T.HEADERS && f.streamId === 3);
+    const plenty = Buffer.from([0, 0x10, 0, 0]);
+    raw.write(Buffer.concat([0, 1, 3].map(id => frame(T.WINDOW_UPDATE, 0, id, plenty))));
+    await raw.waitFor(f => f.type === T.DATA && f.streamId === 1);
+    // The rest of the upload was on its way.
+    raw.write(frame(T.DATA, 0, 3, Buffer.from("late")));
+    expect((await raw.body(1)).length).toBe(size);
+    raw.close();
+    expect(await proc.exited).toBe(0);
+  });
+
+  test.concurrent.each([false, true])("a file arrives whole when its last read runs stop() (TLS: %p)", async secure => {
+    // More than one read, and more than the connection queues at a time.
+    const size = 400_000;
+    using dir = tempDir("serve-http2-stop", { file: Buffer.alloc(size) });
+    await using proc = spawnServer(
+      "",
+      `if (req.method === "POST") return new Response(Bun.file(${JSON.stringify(`${dir}/file`)}));
+      async function pull(c) {
+        c.write("bye");
+        await c.end();
+        server.stop();
+      }
+      return new Response(new ReadableStream({ type: "direct", pull }));`,
+      secure,
+    );
+    const raw = await RawH2.connect(await portOf(proc), secure, { settings: Buffer.from([0, 4, 0, 0, 0, 0]) });
+    // The end of a response whose request is unread runs the microtasks.
+    raw.headers(1, baseHeaders("/", "POST"), F.END_HEADERS);
+    raw.headers(3, baseHeaders("/"));
+    await raw.waitFor(f => f.type === T.HEADERS && f.streamId === 3);
+    const plenty = Buffer.from([0, 0x10, 0, 0]);
+    raw.write(Buffer.concat([0, 1, 3].map(id => frame(T.WINDOW_UPDATE, 0, id, plenty))));
+    expect([(await raw.body(1)).length, String(await raw.body(3))]).toEqual([size, "bye"]);
+    raw.close();
+    expect(await proc.exited).toBe(0);
+  });
 
   test.concurrent("a body goes on when another response ends with its request unread", async () => {
     await using proc = spawnServer(

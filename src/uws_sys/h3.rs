@@ -9,7 +9,7 @@ use std::rc::Rc;
 use bun_http_types::Method::Method;
 use bun_http_types::router::Parameters;
 use bun_http1::byte_sets::NOT_QUESTION_MARK;
-use bun_http1::request::is_path_for;
+use bun_http2::server::is_valid_trailer;
 
 use crate::SocketAddress;
 use crate::http1::Out;
@@ -58,32 +58,12 @@ pub(crate) struct Head<'a> {
     pub(crate) target: &'a [u8],
     /// Or `host`, if there is none (RFC 9114 §4.3.1).
     pub(crate) authority: &'a [u8],
+    pub(crate) content_length: Option<u64>,
     /// Their names are in lowercase.
     pub(crate) fields: &'a [Header],
 }
 
 impl<'a> Head<'a> {
-    /// With the method.
-    fn new(fields: &'a [Header]) -> (&'a [u8], Self) {
-        let (mut method, mut target, mut authority) = (&b""[..], &b""[..], &b""[..]);
-        for field in fields {
-            let value = field.value_bytes();
-            match field.name_bytes() {
-                b":method" => method = value,
-                b":path" => target = value,
-                b":authority" => authority = value,
-                b"host" if authority.is_empty() => authority = value,
-                _ => {}
-            }
-        }
-        let head = Self {
-            target,
-            authority,
-            fields,
-        };
-        (method, head)
-    }
-
     fn field(&self, name: &[u8]) -> &'a [u8] {
         if name == b"host" {
             return self.authority;
@@ -120,6 +100,9 @@ impl Request {
     pub fn method(&self) -> Method {
         self.routed().method
     }
+    pub fn content_length(&self) -> Option<u64> {
+        self.routed().head.content_length
+    }
     pub fn header(&self, name: &[u8]) -> Option<&[u8]> {
         Some(self.routed().head.field(name)).filter(|value| !value.is_empty())
     }
@@ -137,16 +120,14 @@ extern "C" fn Bun__MuxRequest__nextField(
     value: Out<'_>,
 ) -> bool {
     let head = &request.routed().head;
-    let has_authority = !head.authority.is_empty();
     let field = loop {
         *index += 1;
         match head.fields.get(*index - 1) {
             Some(field) => match field.name_bytes() {
-                [b':', ..] => {}
-                b"host" if has_authority => {}
+                [b':', ..] | b"host" => {}
                 name => break (name, field.value_bytes()),
             },
-            None if has_authority && *index == head.fields.len() + 1 => {
+            None if *index == head.fields.len() + 1 => {
                 break (&b"host"[..], head.authority);
             }
             None => return false,
@@ -168,14 +149,24 @@ unsafe extern "C" fn uws_h3_dispatch(
     len: c_uint,
 ) {
     // SAFETY: forwarded.
-    let (method, head) = Head::new(unsafe { bun_core::ffi::slice(fields, len as usize) });
-    let status: &[u8] = match Method::find_uppercase(method) {
+    let fields = unsafe { bun_core::ffi::slice(fields, len as usize) };
+    let mut checked = bun_http2::server::Head::default();
+    for field in fields {
+        checked.add_field(field.name_bytes(), field.value_bytes(), 0);
+    }
+    let status: &[u8] = match checked.known_method() {
+        _ if checked.is_malformed() => b"400 Bad Request",
         None => b"501 Not Implemented",
-        Some(_) if !is_path_for(method, head.target) => b"400 Bad Request",
         Some(method) => {
-            if head.field(b"expect") == b"100-continue" {
-                response.write_continue();
-            }
+            let content_length = checked.content_length;
+            let declared = content_length.unwrap_or(u64::MAX);
+            c::uws_h3_res_begin_request_body(response, declared, checked.expects_continue);
+            let head = Head {
+                target: checked.path,
+                authority: checked.authority(),
+                content_length,
+                fields,
+            };
             if head.dispatch(method, routes, response) {
                 return;
             }
@@ -184,6 +175,14 @@ unsafe extern "C" fn uws_h3_dispatch(
     };
     response.write_status(status);
     response.end(b"", false);
+}
+
+/// SAFETY: there are `len` of the `fields`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn uws_h3_are_trailers_valid(fields: *const Header, len: c_uint) -> bool {
+    // SAFETY: forwarded.
+    (unsafe { bun_core::ffi::slice(fields, len as usize) }.iter())
+        .all(|field| is_valid_trailer(field.name_bytes(), field.value_bytes()))
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -201,8 +200,11 @@ impl Response {
         // SAFETY: self is a live FFI handle; data ptr/len valid for read
         unsafe { c::uws_h3_res_try_end(self, data.as_ptr(), data.len(), total, close_connection) }
     }
-    pub fn end_without_body(&mut self, close_connection: bool) {
-        c::uws_h3_res_end_without_body(self, close_connection)
+    pub(crate) fn accept_request_body(&mut self) -> bool {
+        c::uws_h3_res_accept_request_body(self)
+    }
+    pub fn end_without_body(&mut self, _close_connection: bool) {
+        c::uws_h3_res_end_without_body(self)
     }
     pub(crate) fn end_stream(&mut self, close_connection: bool) {
         c::uws_h3_res_end_stream(self, close_connection)
@@ -245,18 +247,6 @@ impl Response {
         // SAFETY: self is a live FFI handle; key ptr/len valid for read
         unsafe { c::uws_h3_res_write_header_int(self, key.as_ptr(), key.len(), value) }
     }
-    pub(crate) fn write_mark(&mut self) {
-        c::uws_h3_res_write_mark(self)
-    }
-    pub(crate) fn mark_wrote_content_length_header(&mut self) {
-        c::uws_h3_res_mark_wrote_content_length_header(self)
-    }
-    pub(crate) fn mark_wrote_date_header(&mut self) {
-        c::uws_h3_res_mark_wrote_date_header(self)
-    }
-    pub(crate) fn write_continue(&mut self) {
-        c::uws_h3_res_write_continue(self)
-    }
     pub(crate) fn write_informational(&mut self, _data: &[u8]) {
         // node:http (the only caller) never reaches HTTP/3; kept for AnyResponse dispatch parity.
     }
@@ -269,7 +259,7 @@ impl Response {
     pub(crate) fn resume(&mut self) {
         c::uws_h3_res_resume(self)
     }
-    pub fn timeout(&mut self, seconds: u8) {
+    pub(crate) fn timeout(&mut self, seconds: u8) {
         c::uws_h3_res_timeout(self, seconds)
     }
     pub(crate) fn reset_timeout(&mut self) {
@@ -299,7 +289,6 @@ impl Response {
         false
     }
     pub(crate) fn prepare_for_sendfile(&mut self) {}
-    pub(crate) fn mark_needs_more(&mut self) {}
     pub(crate) fn get_remote_socket_info(&mut self) -> Option<SocketAddress> {
         let mut port: i32 = 0;
         let mut is_ipv6: bool = false;
@@ -439,13 +428,20 @@ pub struct OwnedApp<const SSL: bool> {
 }
 
 impl<const SSL: bool> OwnedApp<SSL> {
-    pub fn new(opts: &BunSocketContextOptions, idle_timeout_s: u32) -> Option<Self> {
+    pub fn new(
+        opts: &BunSocketContextOptions,
+        idle_timeout_s: u32,
+        max_request_body_size: u64,
+    ) -> Option<Self> {
         if !SSL {
             return None;
         }
         let routes = Rc::<Routes>::default();
         // SAFETY: `routes` is dropped after the app is destroyed.
-        let p = unsafe { c::uws_h3_create_app(*opts, idle_timeout_s, Rc::as_ptr(&routes).cast()) };
+        let p = unsafe {
+            let routes = Rc::as_ptr(&routes).cast();
+            c::uws_h3_create_app(*opts, idle_timeout_s, max_request_body_size, routes)
+        };
         Some(Self {
             app: ptr::NonNull::new(p)?,
             _routes: routes,
@@ -480,6 +476,15 @@ impl App {
     }
     pub fn close(&mut self) {
         c::uws_h3_app_close(self)
+    }
+    /// Returns true if the app has no open UDP socket and no QUIC connection left.
+    pub fn is_released(&mut self) -> bool {
+        c::uws_h3_app_is_released(self)
+    }
+    /// `cb(user)` runs when [`Self::is_released`] becomes true. It must not enter the QUIC engine or destroy the app.
+    pub fn on_released(&mut self, cb: unsafe extern "C" fn(user: *mut c_void), user: *mut c_void) {
+        // SAFETY: live handle; cb/user are stored and invoked on this thread.
+        unsafe { c::uws_h3_app_on_released(self, cb, user) }
     }
     fn routes(&mut self) -> &Routes {
         // SAFETY: `OwnedApp` owns both.
@@ -628,17 +633,28 @@ mod c {
         pub(super) fn uws_h3_create_app(
             opts: BunSocketContextOptions,
             idle_timeout_s: u32,
+            max_request_body_size: u64,
             routes: *const c_void,
         ) -> *mut App;
         pub(super) fn uws_h3_app_destroy(app: *mut App);
         pub(super) safe fn uws_h3_app_close(app: &mut App);
+        pub(super) safe fn uws_h3_app_is_released(app: &mut App) -> bool;
+        pub(super) fn uws_h3_app_on_released(
+            app: *mut App,
+            cb: unsafe extern "C" fn(user: *mut c_void),
+            user: *mut c_void,
+        );
         pub(super) safe fn uws_h3_app_routes(app: &mut App) -> *const c_void;
         pub(super) fn uws_h3_app_add_server_name(
             app: *mut App,
             hostname: *const c_char,
             opts: BunSocketContextOptions,
         ) -> bool;
-        pub(super) safe fn uws_h3_res_write_continue(res: &mut Response);
+        pub(super) safe fn uws_h3_res_begin_request_body(
+            res: &mut Response,
+            content_length: u64,
+            expects_continue: bool,
+        );
         pub(super) fn uws_h3_app_listen_with_config(
             app: *mut App,
             host: *const c_char,
@@ -666,7 +682,8 @@ mod c {
             total: usize,
             close: bool,
         ) -> bool;
-        pub(super) safe fn uws_h3_res_end_without_body(res: &mut Response, close: bool);
+        pub(super) safe fn uws_h3_res_accept_request_body(res: &mut Response) -> bool;
+        pub(super) safe fn uws_h3_res_end_without_body(res: &mut Response);
         pub(super) safe fn uws_h3_res_pause(res: &mut Response);
         pub(super) safe fn uws_h3_res_resume(res: &mut Response);
         pub(super) fn uws_h3_res_write_status(res: *mut Response, p: *const u8, n: usize);
@@ -683,9 +700,6 @@ mod c {
             kn: usize,
             v: u64,
         );
-        pub(super) safe fn uws_h3_res_mark_wrote_content_length_header(res: &mut Response);
-        pub(super) safe fn uws_h3_res_mark_wrote_date_header(res: &mut Response);
-        pub(super) safe fn uws_h3_res_write_mark(res: &mut Response);
         pub(super) safe fn uws_h3_res_flush_headers(res: &mut Response, immediate: bool);
         pub(super) fn uws_h3_res_write(res: *mut Response, p: *const u8, len: *mut usize) -> bool;
         pub(super) safe fn uws_h3_res_has_responded(res: &mut Response) -> bool;
@@ -695,7 +709,7 @@ mod c {
         pub(super) safe fn uws_h3_res_end_sendfile(res: &mut Response, off: u64, close: bool);
         // safe: `&mut Response` is ABI-identical to a non-null `*mut`;
         // `cb`/`ud` are stored opaquely (never dereferenced by the C++ shim
-        // itself) — no preconditions on this call. Mirrors `uws_res_on_*`.
+        // itself) — no preconditions on this call.
         pub(super) safe fn uws_h3_res_on_writable(
             res: &mut Response,
             cb: Option<extern "C" fn(&mut Response, u64, *mut c_void) -> bool>,

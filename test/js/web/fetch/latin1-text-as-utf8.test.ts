@@ -43,6 +43,8 @@ test.skipIf(!isLinux || process.arch !== "x64" || isDebug || isASAN)(
       const fastestOf = (send, text) => {
         let fastest = Infinity;
         for (let run = 0; run < 15; run++) {
+          // Frees the pages of the run before.
+          require("bun:jsc").edenGC();
           const began = performance.now();
           send(text);
           fastest = Math.min(fastest, performance.now() - began);

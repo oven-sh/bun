@@ -15,7 +15,6 @@ unsafe extern "C" {
     safe fn JSC__VM__reportExtraMemoryAllocated(vm: &VM, owner: JSValue, size: usize);
     safe fn JSC__VM__shrinkFootprint(vm: &VM);
     safe fn JSC__VM__runGC(vm: &VM, sync: bool) -> usize;
-    safe fn JSC__VM__sanitizeStack(vm: &VM);
     safe fn JSC__VM__heapSize(vm: &VM) -> usize;
     safe fn JSC__VM__collectAsync(vm: &VM, full: bool);
     safe fn JSC__VM__collectAsyncIdle(vm: &VM);
@@ -24,6 +23,7 @@ unsafe extern "C" {
     safe fn JSC__VM__executionForbidden(vm: &VM) -> bool;
     safe fn JSC__VM__notifyNeedTermination(vm: &VM);
     safe fn JSC__VM__isEntered(vm: &VM) -> bool;
+    safe fn JSC__VM__isTerminatingScript(vm: &VM) -> bool;
     safe fn JSC__VM__terminationException(vm: &VM) -> JSValue;
     safe fn JSC__VM__throwError(vm: &VM, global_object: &JSGlobalObject, value: JSValue);
     safe fn JSC__VM__releaseWeakRefs(vm: &VM);
@@ -78,11 +78,6 @@ impl VM {
         JSC__VM__runGC(self, sync)
     }
 
-    /// Zeroes the stack below the caller, down to where the engine last did that, as it does in a collection.
-    pub(crate) fn sanitize_stack(&self) {
-        JSC__VM__sanitizeStack(self)
-    }
-
     pub(crate) fn heap_size(&self) -> usize {
         JSC__VM__heapSize(self)
     }
@@ -125,6 +120,12 @@ impl VM {
     /// A script frame is on this VM's stack (JSC::VM::isEntered — a VMEntryScope is live).
     pub fn is_entered(&self) -> bool {
         JSC__VM__isEntered(self)
+    }
+
+    /// The script on the stack is unwinding from a termination, or will at the next check for
+    /// exceptions. This is not one.
+    pub fn is_terminating_script(&self) -> bool {
+        JSC__VM__isTerminatingScript(self)
     }
 
     /// The VM's TerminationException cell (created on demand) — what a pending one reads as; inert

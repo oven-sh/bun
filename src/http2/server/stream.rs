@@ -5,16 +5,17 @@ use std::rc::Rc;
 
 use bun_core::fmt::{ItoaBuf, itoa};
 use bun_hpack::Indexing;
-use bun_http_types::h2::{ErrorCode, FrameType};
+use bun_http_types::ResponseField;
+use bun_http_types::h2::frame::flags::END_STREAM;
+use bun_http_types::h2::frame::{ErrorCode, FrameType};
 use bun_http1::queue::Queue;
 
 use super::connection::{Connection, Pin};
-use super::output::{END_STREAM, Fields};
+use super::output::Fields;
 use super::{Host, INITIAL_STREAM_WINDOW, WIDE_STREAM_WINDOW};
 
 bitflags::bitflags! {
     /// With the values of an HTTP/1 response.
-    #[repr(transparent)]
     #[derive(Clone, Copy)]
     pub struct State: u8 {
         const STATUS_CALLED = 1;
@@ -23,6 +24,7 @@ bitflags::bitflags! {
         const RESPONSE_PENDING = 8;
         const WROTE_CONTENT_LENGTH = 32;
         const WROTE_DATE = 64;
+        const REQUEST_BODY_TOO_LARGE = 128;
     }
 }
 
@@ -34,19 +36,6 @@ pub type OnData<H> = fn(&Rc<Stream<H>>, &[u8], bool, *mut c_void);
 /// That of the server.
 pub(super) const DEFAULT_TIMEOUT: u8 = 255;
 
-/// RFC 9113 §8.2.2
-fn is_connection_specific(name: &[u8], value: &[u8]) -> bool {
-    let is = |other: &[u8]| name.eq_ignore_ascii_case(other);
-    match name.len() {
-        2 => is(b"te") && !value.eq_ignore_ascii_case(b"trailers"),
-        7 => is(b"upgrade"),
-        10 => is(b"connection") || is(b"keep-alive"),
-        16 => is(b"proxy-connection"),
-        17 => is(b"transfer-encoding"),
-        _ => false,
-    }
-}
-
 /// A request and its response. It lasts until `on_aborted` has run, which is never under a call on it.
 pub struct Stream<H: Host> {
     connection: Rc<Connection<H>>,
@@ -57,9 +46,10 @@ pub struct Stream<H: Host> {
     unacknowledged: Cell<u32>,
     content_length: Option<u64>,
     received: Cell<u64>,
+    /// How much more of the body the handler may get.
+    body_budget: Cell<u64>,
 
     pub(super) is_remote_closed: Cell<bool>,
-    is_end_delivered: Cell<bool>,
     is_paused: Cell<bool>,
     /// It is in `Connection::waiting`.
     pub(super) is_waiting: Cell<bool>,
@@ -76,7 +66,7 @@ pub struct Stream<H: Host> {
     on_timeout: Cell<Option<OnEvent<H>>>,
     on_data: Cell<Option<OnData<H>>>,
 
-    pub state: Cell<State>,
+    state: Cell<State>,
     fields: RefCell<Fields>,
     unsent: RefCell<Queue>,
     ends_after_unsent: Cell<bool>,
@@ -99,8 +89,8 @@ impl<H: Host> Stream<H> {
             unacknowledged: Cell::new(0),
             content_length,
             received: Cell::new(0),
+            body_budget: Cell::new(u64::MAX),
             is_remote_closed: Cell::new(is_remote_closed),
-            is_end_delivered: Cell::new(false),
             is_paused: Cell::new(false),
             is_waiting: Cell::new(false),
             is_retired: Cell::new(false),
@@ -129,7 +119,7 @@ impl<H: Host> Stream<H> {
         self.state.get()
     }
 
-    pub fn mark(&self, state: State) {
+    pub(super) fn mark(&self, state: State) {
         self.state.set(self.state() | state);
     }
 
@@ -186,23 +176,33 @@ impl<H: Host> Stream<H> {
 
     pub fn write_header(&self, name: &[u8], value: &[u8]) {
         self.write_status(b"200");
-        if !is_connection_specific(name, value) {
-            (self.fields.borrow_mut().push(name, value)).make_ascii_lowercase();
+        match ResponseField::new(name, value) {
+            ResponseField::Other => {}
+            ResponseField::Date => self.mark(State::WROTE_DATE),
+            // The body that is sent decides the length.
+            _ => return,
         }
+        (self.fields.borrow_mut().push(name, value)).make_ascii_lowercase();
     }
 
+    /// `content-length` declares the length of the body.
     pub fn write_header_int(&self, name: &[u8], value: u64) {
-        self.write_header(name, itoa(&mut ItoaBuf::new(), value));
+        self.write_status(b"200");
+        if name.eq_ignore_ascii_case(b"content-length") {
+            self.mark(State::WROTE_CONTENT_LENGTH);
+        }
+        let (fields, mut digits) = (&mut *self.fields.borrow_mut(), ItoaBuf::new());
+        (fields.push(name, itoa(&mut digits, value))).make_ascii_lowercase();
     }
 
-    pub fn write_date(&self) {
+    fn write_date(&self) {
         if self.mark_once(State::WROTE_DATE) {
             self.write_status(b"200");
             (self.fields.borrow_mut()).push(b"date", &self.connection.server.host.date());
         }
     }
 
-    pub fn write_continue(&self) {
+    pub(super) fn write_continue(&self) {
         if !self.is_retired() {
             let mut fields = self.connection.server.take_fields();
             fields.push(b":status", b"100");
@@ -240,7 +240,7 @@ impl<H: Host> Stream<H> {
     }
 
     fn send_end(&self) {
-        (self.connection.output()).frame(FrameType::HTTP_FRAME_DATA, END_STREAM, self.id, b"");
+        (self.connection.output()).frame(FrameType::Data, END_STREAM, self.id, b"");
     }
 
     /// Returns how much was sent, as `Err` if there is something to wait for. The rest is kept.
@@ -332,6 +332,31 @@ impl<H: Host> Stream<H> {
             self.send_end();
         }
         self.finish();
+    }
+
+    /// For a handler that can read the body. False if it has been refused.
+    pub fn accept_request_body(self: &Rc<Self>) -> bool {
+        if self.state().contains(State::REQUEST_BODY_TOO_LARGE) {
+            self.write_status(b"413");
+            self.end_without_body();
+            return false;
+        }
+        (self.body_budget).set(self.connection.server.max_request_body_size);
+        true
+    }
+
+    /// The abort handler finds the reason in the state.
+    #[cold]
+    fn refuse_request_body(self: &Rc<Self>) {
+        self.mark(State::REQUEST_BODY_TOO_LARGE);
+        self.on_data.set(None);
+        self.emit_aborted();
+        if self.state().contains(State::STATUS_CALLED) {
+            self.abort();
+        } else if !self.is_retired() {
+            self.write_status(b"413");
+            self.end_without_body();
+        }
     }
 
     /// After the chunks of `write`.
@@ -477,8 +502,9 @@ impl<H: Host> Stream<H> {
         }
         connection.retired.borrow_mut().extend(retired);
         connection.flush_later();
-        if self.timeout.get() != DEFAULT_TIMEOUT {
-            connection.update_idle_timeout();
+        match connection.has_stream_timeouts.get() {
+            true => connection.update_idle_timeout(),
+            false => connection.restart_idle_timeout(),
         }
     }
 
@@ -515,18 +541,26 @@ impl<H: Host> Stream<H> {
         }
         if is_last {
             self.is_remote_closed.set(true);
-            self.deliver_end(body);
+        } else {
+            self.unacknowledged.set(unacknowledged + frame_len);
+            if window == WIDE_STREAM_WINDOW
+                && !self.is_paused.get()
+                && self.unacknowledged.get() >= window / 2
+            {
+                (self.connection.output()).window_update(self.id, self.unacknowledged.take());
+            }
+        }
+        let Some(handler) = self.on_data.get() else {
             return Ok(());
-        }
-        self.unacknowledged.set(unacknowledged + frame_len);
-        if window == WIDE_STREAM_WINDOW
-            && !self.is_paused.get()
-            && self.unacknowledged.get() >= window / 2
-        {
-            (self.connection.output()).window_update(self.id, self.unacknowledged.take());
-        }
-        if let Some(handler) = self.on_data.get() {
-            handler(self, body, false, self.user_data.get());
+        };
+        let Some(budget) = self.body_budget.get().checked_sub(body.len() as u64) else {
+            self.refuse_request_body();
+            return Ok(());
+        };
+        self.body_budget.set(budget);
+        match is_last {
+            true => self.deliver_end(body),
+            false => handler(self, body, false, self.user_data.get()),
         }
         Ok(())
     }
@@ -534,7 +568,6 @@ impl<H: Host> Stream<H> {
     pub(super) fn deliver_end(self: &Rc<Self>, body: &[u8]) {
         if let Some(handler) = self.on_data.get()
             && !self.is_retired()
-            && !self.is_end_delivered.replace(true)
         {
             handler(self, body, true, self.user_data.get());
         }

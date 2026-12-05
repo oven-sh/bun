@@ -1234,8 +1234,30 @@ fn is_js_like(path: &[u8]) -> bool {
 }
 
 fn is_only_read(path: &[u8], text: &[u8]) -> bool {
-    const ENDINGS: [&[u8]; 5] = [b".d.ts", b".d.mts", b".d.cts", b".md", b".txt"];
-    ENDINGS.iter().any(|it| path.ends_with(it)) && !text.starts_with(b"#!")
+    #[rustfmt::skip]
+    const ENDINGS: [&[u8]; 7] =
+        [b".d.ts", b".d.mts", b".d.cts", b".md", b".markdown", b".rst", b".txt"];
+    #[rustfmt::skip]
+    const NAMES: [&[u8]; 7] =
+        [b"authors", b"changelog", b"copying", b"licence", b"license", b"notice", b"readme"];
+    let name = bun_paths::basename(path).to_ascii_lowercase();
+    (ENDINGS.iter().any(|it| name.ends_with(it)) || NAMES.contains(&&*name))
+        && name != b"cmakelists.txt"
+        && !text.starts_with(b"#!")
+}
+
+/// To a shell, make or Perl, the `\r` is part of the last word of the line.
+fn reads_crlf_as_lf(path: &[u8], text: &[u8]) -> bool {
+    #[rustfmt::skip]
+    const ALSO: &[&[u8]] = &[
+        b".bat", b".c", b".cc", b".cmd", b".cpp", b".cs", b".csv", b".flow", b".gyp", b".gypi", b".h",
+        b".hpp", b".htm", b".html", b".jsonc", b".less", b".mdx", b".ps1", b".py", b".scss", b".svelte",
+        b".svg", b".toml", b".vue", b".xml", b".yaml", b".yml",
+    ];
+    normalize::kind_for(path).is_some()
+        || is_only_read(path, text)
+        || ALSO.contains(&&*bun_paths::extension(path).to_ascii_lowercase())
+            && !text.starts_with(b"#!")
 }
 
 fn has_terminal_escapes(bytes: &[u8]) -> bool {
@@ -1566,10 +1588,16 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
     if change.binary || change.sourcemap {
         return;
     }
+    let style = Style {
+        shows_cr: !(old.iter().chain(&new)).all(|side| reads_crlf_as_lf(path, side)),
+        ..style
+    };
     if style.pretty {
         if let (Some(o), Some(n)) = (old, new) {
-            if (strings::contains_char(o, b'\r') || strings::contains_char(n, b'\r'))
-                && strip_cr(o) == strip_cr(n)
+            if (o.len().abs_diff(n.len()) == 1
+                || strings::contains_char(o, b'\r')
+                || strings::contains_char(n, b'\r'))
+                && view_bytes(o, style) == view_bytes(n, style)
             {
                 change.semantic = Semantic::LineEndingsOnly;
                 return;
@@ -1597,7 +1625,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         minify_syntax: flags.minify,
         dce: false,
         relayout: true,
-        source_map: style.pretty,
+        source_map: style.pretty && (style.hunks || (old.is_some() && new.is_some())),
     };
     let popts = if readable_js {
         normalize::Options {
@@ -1620,17 +1648,18 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         }
         (true, false, Some(o), Some(n)) if js_family && style.pretty => {
             match normalize::normalize_minified_pair(path, o, n, nopts, threads) {
-                Pair::Renamed { old, new, .. } => {
+                Pair::Renamed {
+                    old, new, apart, ..
+                } => {
                     renamed = Some((old, new));
-                    let not_shown = nopts.without_source_map();
-                    threads.join(
-                        o.len().min(n.len()),
-                        || normalize::normalize(path, o, not_shown),
-                        || normalize::normalize(path, n, not_shown),
-                    )
+                    *apart
                 }
                 Pair::Apart { old, new } => (old, new),
             }
+        }
+        // The print of a removed file is only ever shown in place of minified code.
+        (true, _, Some(o), None) if !normalize::looks_minified(o) => {
+            (normalize::parse_only(path, o, popts), None)
         }
         _ => (
             old.and_then(|b| normalize::normalize(path, b, popts)),
@@ -1759,7 +1788,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
             // Readable code: decide on the aggressive canonical form, show the author's lines.
             match (ko, kn) {
                 (ko, kn) if !ko.map.is_empty() && !kn.map.is_empty() => {
-                    let (old_v, new_v) = (view_bytes(o), view_bytes(n));
+                    let (old_v, new_v) = (view_bytes(o, style), view_bytes(n, style));
                     let (projection, unfolded) = semantic::project(&old_v, &new_v, ko, kn, threads);
                     let shown = projection
                         .ops
@@ -3077,6 +3106,8 @@ struct Style {
     escape: bool,
     /// False with `--name-only` and `--stat`, which only count the changed lines.
     hunks: bool,
+    /// The `\r` of a `\r\n` is compared and drawn.
+    shows_cr: bool,
     width: usize,
     palette: &'static Palette,
 }
@@ -3111,6 +3142,7 @@ impl Style {
             pretty,
             escape: pretty || (!flags.json && Output::is_stdout_tty()),
             hunks: !flags.name_only && !flags.stat,
+            shows_cr: false,
             width,
             palette,
         }
@@ -3163,7 +3195,7 @@ impl Style {
             return;
         }
         // Nothing from the package may drive the terminal: CR, ESC and friends become visible marks.
-        let text = text.strip_suffix(b"\r").unwrap_or(text);
+        let text = (text.strip_suffix(b"\r").filter(|_| !self.shows_cr)).unwrap_or(text);
         // Each part on its own, so that a joiner or a selector is drawn if it is all that differs.
         let (lo, hi) = emph.map_or((0, 0), |(lo, hi)| (lo.min(text.len()), hi.min(text.len())));
         let parts = [&text[..lo], &text[lo..hi], &text[hi..]].map(defang);
@@ -3418,15 +3450,26 @@ struct Tinted<'a> {
 
 impl core::fmt::Write for Tinted<'_> {
     fn write_str(&mut self, text: &str) -> core::fmt::Result {
-        const RESET: &[u8] = b"\x1b[0m";
+        const RESET: &[u8; 4] = b"\x1b[0m";
+        // `defang` leaves no ESC in code, and the highlighter's resets start or end what it writes.
         let mut rest = text.as_bytes();
-        while let Some(at) = strings::index_of(rest, RESET) {
-            let part;
-            (part, rest) = rest.split_at(at + RESET.len());
-            self.out.extend_from_slice(part);
+        if rest.first_chunk() == Some(RESET) {
+            self.out.extend_from_slice(RESET);
             self.out.extend_from_slice(self.bg.as_bytes());
+            rest = &rest[RESET.len()..];
         }
         self.out.extend_from_slice(rest);
+        if rest.last_chunk() == Some(RESET) {
+            self.out.extend_from_slice(self.bg.as_bytes());
+        }
+        Ok(())
+    }
+
+    fn write_char(&mut self, c: char) -> core::fmt::Result {
+        match u8::try_from(c) {
+            Ok(byte) if byte.is_ascii() => self.out.push(byte),
+            _ => (self.out).extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
         Ok(())
     }
 }
@@ -3499,7 +3542,7 @@ fn unified_hunks(
     // The terminal view compares CRLF files as if they were LF, so a line-ending flip is not a wall of -/+.
     let (old_v, new_v);
     let (old, new) = if style.pretty {
-        (old_v, new_v) = (view_bytes(old), view_bytes(new));
+        (old_v, new_v) = (view_bytes(old, style), view_bytes(new, style));
         (&*old_v, &*new_v)
     } else {
         (old, new)
@@ -3630,11 +3673,16 @@ fn origin_of(norm: &normalize::Normalized) -> Vec<(u32, u32)> {
 }
 
 /// What the terminal view compares and shows for a text file: line-ending CRs dropped.
-fn view_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+fn view_bytes(bytes: &[u8], style: Style) -> std::borrow::Cow<'_, [u8]> {
     // A missing newline at EOF is the patch's business (`\ No newline…`), not a visible -/+ pair of equal lines.
     let terminated = bytes.is_empty() || bytes.ends_with(b"\n");
-    if strings::contains_char(bytes, b'\r') || !terminated {
-        let mut v = strip_cr(bytes);
+    let drops_cr = !style.shows_cr && strings::contains_char(bytes, b'\r');
+    if drops_cr || !terminated {
+        let mut v = if drops_cr {
+            strip_cr(bytes)
+        } else {
+            bytes.to_vec()
+        };
         if !v.is_empty() && !v.ends_with(b"\n") {
             v.push(b'\n');
         }

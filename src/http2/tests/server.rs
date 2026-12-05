@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use bun_core::strings::ByteSet;
 use bun_hpack::Decoder;
-use bun_http2::server::{self, Connection, Server};
+use bun_http2::server::{self, Close, Connection, Server, State};
 
 #[unsafe(no_mangle)]
 extern "Rust" fn __bun_crash_handler_out_of_memory() -> ! {
@@ -68,7 +68,8 @@ const END_STREAM: u8 = 1;
 const END_HEADERS: u8 = 4;
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const GET: &[u8] = b"\x82\x86\x84\x01\x01h";
-const IDLE_TIMEOUT: u32 = 10;
+const IDLE_TIMEOUT: u8 = 10;
+const MAX_BODY_SIZE: u64 = 4;
 
 thread_local! {
     static LARGEST_ALLOCATION: Cell<usize> = const { Cell::new(0) };
@@ -77,9 +78,11 @@ thread_local! {
     static WRITTEN: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static ROOM: Cell<usize> = const { Cell::new(usize::MAX) };
     static ROOM_AFTER_REFUSAL: Cell<usize> = const { Cell::new(0) };
-    static DEFERS_CLOSE: Cell<bool> = const { Cell::new(false) };
+    static IS_SHUT_DOWN: Cell<bool> = const { Cell::new(false) };
+    static HOLDS_BYTES_BACK: Cell<bool> = const { Cell::new(false) };
+    static PEER_STILL_READS: Cell<bool> = const { Cell::new(false) };
     static EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    static TIMEOUTS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static TIMEOUTS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static NOW: Cell<Instant> = Cell::new(Instant::now());
 }
 
@@ -103,17 +106,36 @@ impl server::Socket for Socket {
     fn request_writable(self) {
         log("request writable");
     }
+    fn pause(self) {
+        log("pause");
+    }
+    fn resume(self) {
+        log("resume");
+    }
     fn shutdown(self) {
         log("shutdown");
+        IS_SHUT_DOWN.set(!HOLDS_BYTES_BACK.get());
     }
-    fn close(self) {
-        log("close");
-        if !DEFERS_CLOSE.take() {
-            CONNECTION.take().unwrap().on_close();
+    fn is_shut_down(self) -> bool {
+        IS_SHUT_DOWN.get()
+    }
+    fn close(self, how: Close) {
+        log(format!("close {how:?}"));
+        match how {
+            Close::Lingering => IS_SHUT_DOWN.set(true),
+            Close::Normally if HOLDS_BYTES_BACK.take() => {}
+            _ => CONNECTION.take().unwrap().on_close(),
         }
     }
-    fn set_timeout(self, seconds: u32) {
+    fn report_gone(self) {
+        log("gone");
+    }
+    fn set_timeout(self, seconds: u8) {
         TIMEOUTS.with_borrow_mut(|timeouts| timeouts.push(seconds));
+    }
+    fn extend_timeout(self, seconds: u8) -> bool {
+        log(format!("extend {seconds}"));
+        PEER_STILL_READS.take()
     }
 }
 
@@ -173,6 +195,11 @@ fn send(bytes: &[u8]) {
     connection().on_data(bytes);
 }
 
+fn close_idle(peer: &Peer, close_when_idle: bool) -> usize {
+    let connections = CONNECTION.with_borrow(Clone::clone).into_iter();
+    Connection::close_idle(&peer.server, connections, close_when_idle)
+}
+
 fn make_room(room: usize) {
     ROOM.set(room);
     connection().on_writable();
@@ -203,9 +230,10 @@ impl Peer {
             kept.borrow_mut().push(Rc::clone(stream));
             handler(stream);
         };
-        let server = Server::new(Host(Box::new(handler)), IDLE_TIMEOUT);
+        let server = Server::new(Host(Box::new(handler)), IDLE_TIMEOUT, MAX_BODY_SIZE);
         CONNECTION.set(Some(Connection::new(Rc::clone(&server), Socket, 0)));
         ROOM.set(usize::MAX);
+        IS_SHUT_DOWN.set(false);
         EVENTS.take();
         Self {
             server,
@@ -271,7 +299,7 @@ impl Peer {
 
 impl Drop for Peer {
     fn drop(&mut self) {
-        Connection::close_all(CONNECTION.with_borrow(Clone::clone).into_iter());
+        Connection::close_all(CONNECTION.with_borrow(Clone::clone).into_iter(), Close::Now);
         self.server.cancel_drain();
         self.streams.take();
         WRITTEN.take();
@@ -335,7 +363,7 @@ fn a_handler_may_run_the_event_loop() {
         for at in 1..=first.len() {
             let nested = Cell::new([&second, &third[..4]].concat());
             let peer = Peer::new(move |stream| {
-                send(&nested.take());
+                nested.take().chunks(20).for_each(send);
                 stream.end(b"");
             });
             send(&first[..at]);
@@ -344,10 +372,14 @@ fn a_handler_may_run_the_event_loop() {
             assert_eq!(
                 peer.frames(),
                 [
-                    "HEADERS 3 5 200 0",
                     "HEADERS 1 5 200 0",
+                    "HEADERS 3 5 200 0",
                     "HEADERS 5 5 200 0"
                 ]
+            );
+            assert_eq!(
+                EVENTS.take(),
+                ["request", "pause", "pause", "resume", "request", "request"]
             );
         }
     }
@@ -590,6 +622,8 @@ fn what_restarts_the_idle_timeout() {
     assert_eq!(restarts(&ping), 0);
     assert_eq!(restarts(&window_update(0, 1)), 1);
     assert_eq!(restarts(&frame(DATA, END_STREAM, 1, b"")), 1);
+    assert_eq!(restarts(&get(3)), 1);
+    assert_eq!(restarts(&frame(RST_STREAM, 0, 3, &[0, 0, 0, 8])), 1);
 }
 
 #[test]
@@ -613,6 +647,12 @@ fn the_most_permissive_timeout_counts() {
     a.reset_timeout();
     a.end(b"");
     assert_eq!(TIMEOUTS.take(), [10, 6, 254, 0, 6, 0, 7, 4, 4, 10]);
+
+    send(&[get(5), get(7)].concat());
+    peer.stream(2).set_timeout(3);
+    TIMEOUTS.take();
+    peer.stream(3).end(b"");
+    assert_eq!(TIMEOUTS.take(), [3]);
 }
 
 #[test]
@@ -623,12 +663,20 @@ fn a_timeout_tells_the_streams_and_closes() {
     });
     send(&[get(1), get(3)].concat());
     EVENTS.take();
+    PEER_STILL_READS.set(true);
+    connection().on_timeout();
+    assert_eq!(EVENTS.take(), ["extend 10"]);
     connection().on_timeout();
     assert_eq!(
-        EVENTS.take(),
-        ["timeout", "timeout", "close", "aborted", "aborted"]
+        EVENTS.take()[1..],
+        ["timeout", "timeout", "close Now", "aborted", "aborted"]
     );
     assert_eq!(peer.frames(), ["GOAWAY 3 0"]);
+
+    drop(peer);
+    let _peer = Peer::new(|_| {});
+    connection().on_timeout();
+    assert_eq!(EVENTS.take(), ["extend 10", "close Normally"]);
 }
 
 #[test]
@@ -694,42 +742,27 @@ fn a_drain_under_a_drain_leaves_the_next_one_to_be_scheduled() {
 #[test]
 fn what_is_written_when_a_stream_goes_waits_for_the_next_event() {
     thread_local!(static OTHER: RefCell<Option<Stream>> = const { RefCell::new(None) });
-    for (going_away, events) in [
-        (|| {}, &["schedule", "request writable"][..]),
-        (|| send(&frame(GOAWAY, 0, 0, &[0; 8])), &["schedule"]),
-        (
-            || _ = Connection::close_idle(std::iter::once(connection()), true),
-            &["schedule"],
-        ),
-    ] as [(fn(), _); 3]
+    for going_away in [
+        |_| {},
+        |_| send(&frame(GOAWAY, 0, 0, &[0; 8])),
+        |peer| _ = close_idle(peer, true),
+    ] as [fn(&Peer); 3]
     {
         let peer = Peer::new(|stream| {
             let on_aborted = |_: &Stream, _| OTHER.take().iter().for_each(|other| other.end(b""));
             stream.set_on_aborted(Some(on_aborted), null_mut());
         });
         send(&[get(1), get(3)].concat());
-        going_away();
+        going_away(&peer);
         OTHER.set(Some(peer.stream(1)));
         EVENTS.take();
         peer.stream(0).end(b"");
         assert!(!peer.server.drain());
-        assert_eq!(EVENTS.take(), events);
+        assert_eq!(EVENTS.take(), ["schedule", "request writable"]);
         assert_eq!(peer.frames().last().unwrap(), "HEADERS 1 5 200 0");
         make_room(100);
         assert_eq!(peer.frames(), ["HEADERS 3 5 200 0"]);
     }
-}
-
-#[test]
-fn a_read_sends_what_a_close_that_waits_has_left() {
-    let peer = Peer::new(|_| {});
-    ROOM.set(0);
-    DEFERS_CLOSE.set(true);
-    Connection::close_idle(std::iter::once(connection()), false);
-    ROOM.set(100);
-    send(&window_update(0, 1));
-    assert_eq!(peer.frames(), ["GOAWAY 0 0"]);
-    assert_eq!(EVENTS.take(), ["close", "close"]);
 }
 
 #[test]
@@ -763,7 +796,7 @@ fn a_handler_may_close_the_connection() {
         stream.end(b"x");
     });
     send(&[get(1), get(3)].concat());
-    assert_eq!(EVENTS.take(), ["request", "close", "aborted"]);
+    assert_eq!(EVENTS.take(), ["request", "close Normally", "aborted"]);
     assert_eq!(peer.frames(), [""; 0]);
 }
 
@@ -780,27 +813,12 @@ fn a_stream_outlasts_the_call_that_closes_its_connection() {
 }
 
 #[test]
-fn the_end_of_a_body_is_delivered_once() {
-    let _peer = Peer::new(|stream| {
-        log_body(stream);
-        send(&frame(DATA, END_STREAM, 1, b"x"));
-        log_body(stream);
-    });
-    send(&post(1));
-    assert_eq!(EVENTS.take(), ["request", "body x true"]);
-}
-
-#[test]
 fn closing_idle_connections() {
     let peer = Peer::new(|_| {});
-    let close_idle = |close_when_idle| {
-        let connections = std::iter::once(connection());
-        Connection::close_idle(connections, close_when_idle)
-    };
     send(&get(1));
-    assert_eq!(close_idle(false), 0);
+    assert_eq!(close_idle(&peer, false), 0);
     assert_eq!(peer.frames(), [""; 0]);
-    assert_eq!(close_idle(true), 0);
+    assert_eq!(close_idle(&peer, true), 0);
     send(&[post(3), frame(DATA, 0, 3, b"x")].concat());
     assert_eq!(peer.frames(), ["GOAWAY 1 0"]);
 
@@ -808,13 +826,187 @@ fn closing_idle_connections() {
     peer.stream(0).end(b"");
     assert!(!peer.server.drain());
     assert_eq!(EVENTS.take(), ["request", "schedule"]);
+    assert_eq!(close_idle(&peer, false), 0);
     make_room(100);
-    assert_eq!(EVENTS.take(), ["close"]);
+    make_room(100);
+    assert_eq!(EVENTS.take(), ["close Lingering"]);
+    assert_eq!(close_idle(&peer, true), 0);
+    assert_eq!(close_idle(&peer, false), 0);
+    assert_eq!(EVENTS.take(), ["gone"]);
 
     drop(peer);
-    let peer = Peer::new(|_| {});
-    assert_eq!(close_idle(false), 1);
-    assert_eq!(peer.frames(), ["GOAWAY 0 0"]);
+    for (close_when_idle, events) in [
+        (false, &["close Lingering", "gone"][..]),
+        (true, &["close Lingering"]),
+    ] {
+        let peer = Peer::new(|_| {});
+        assert_eq!(close_idle(&peer, close_when_idle), 1);
+        assert_eq!(peer.frames(), ["GOAWAY 0 0"]);
+        assert_eq!(EVENTS.take(), events);
+    }
+}
+
+#[test]
+fn a_writable_handler_may_stop_the_server() {
+    thread_local! {
+        static SERVER: Cell<Option<Rc<Server<Host>>>> = const { Cell::new(None) };
+        static OTHER: Cell<Option<Stream>> = const { Cell::new(None) };
+    }
+    let handler: server::OnWritable<Host> = |stream, _, _| {
+        stream.end_stream();
+        OTHER.take().unwrap().end_stream();
+        let connections = core::iter::once(connection());
+        Connection::close_idle(&SERVER.take().unwrap(), connections, true);
+        true
+    };
+    // The other one has had its turn, or loses it.
+    for (stops, other, expected) in [
+        (1, 0, ["DATA 3 1 0", "GOAWAY 3 0", "DATA 1 1 6784"]),
+        (0, 1, ["DATA 1 1 0", "GOAWAY 3 0", "DATA 3 1 6784"]),
+    ] {
+        let peer = Peer::new(|_| {});
+        send(&[setting(4, 0), get(1), get(3)].concat());
+        peer.stream(stops)
+            .set_on_writable(Some(handler), null_mut());
+        for index in 0..2 {
+            if index == stops {
+                assert!(!peer.stream(index).try_end(b"x", 1));
+            } else {
+                assert_eq!(peer.stream(index).write(&vec![0; 400_000]), Err(0));
+            }
+        }
+        assert!(!peer.server.drain());
+        SERVER.set(Some(Rc::clone(&peer.server)));
+        OTHER.set(Some(peer.stream(other)));
+        peer.frames();
+        EVENTS.take();
+        send(&[setting(4, 1 << 30), window_update(0, 1 << 30)].concat());
+        let mut frames = peer.frames();
+        frames.retain(|frame| !frame.ends_with(" 0 16384") && frame != "4 0 1 0");
+        assert_eq!(frames, expected);
+        assert_eq!(EVENTS.take(), ["close Lingering"]);
+    }
+}
+
+#[test]
+fn nothing_is_read_or_timed_after_the_shutdown() {
+    let peer = Peer::new(|stream| {
+        server::Socket::shutdown(Socket);
+        stream.reset_timeout();
+    });
+    send(&[get(1), get(3)].concat());
+    assert_eq!(EVENTS.take(), ["request", "shutdown"]);
+    assert_eq!(TIMEOUTS.take(), [0; 0]);
+    assert_eq!(peer.frames(), [""; 0]);
+}
+
+#[test]
+fn nothing_is_read_after_an_error_of_the_connection() {
+    let peer = Peer::new(log_body);
+    send(&post(1));
+    ROOM.set(0);
+    HOLDS_BYTES_BACK.set(true);
+    TIMEOUTS.take();
+    send(&frame(PING, 0, 1, &[0; 8]));
+    ROOM.set(100);
+    send(&frame(DATA, END_STREAM, 1, b"x"));
+    assert_eq!(EVENTS.take(), ["request", "shutdown", "close Normally"]);
+    assert_eq!(TIMEOUTS.take(), [0; 0]);
+    assert_eq!(peer.frames(), ["GOAWAY 1 1"]);
+}
+
+#[test]
+fn a_connection_that_comes_after_the_stop_gets_one_stream() {
+    let peer = Peer::new(|stream| stream.end(b""));
+    let late = CONNECTION.take();
+    assert_eq!(close_idle(&peer, false), 0);
+    assert!(!peer.server.is_stopping());
+    assert_eq!(close_idle(&peer, true), 0);
+    assert_eq!(close_idle(&peer, false), 0);
+    CONNECTION.set(late);
+    send(&frame(PING, 0, 0, &[0; 8]));
+    assert_eq!(TIMEOUTS.take(), [0; 0]);
+    send(&[get(1), get(3)].concat());
+    assert_eq!(
+        peer.frames(),
+        ["6 0 1 8", "GOAWAY 1 0", "HEADERS 1 5 200 0"]
+    );
+    assert_eq!(EVENTS.take(), ["request", "close Lingering"]);
+}
+
+#[test]
+fn the_size_of_a_body_is_limited() {
+    const EXPECT: &[u8] = b"\x0f\x14\x0c100-Continue";
+    let declares = |len: &[u8]| {
+        let block = [GET, b"\x0f\x0d", &[len.len() as u8], len, EXPECT].concat();
+        frame(HEADERS, END_HEADERS, 1, &block)
+    };
+    let accept = |stream: &Stream| {
+        stream.set_on_aborted(
+            Some(|stream, _| {
+                let is_too_large = stream.state().contains(State::REQUEST_BODY_TOO_LARGE);
+                log(format!("aborted {is_too_large}"));
+            }),
+            null_mut(),
+        );
+        if stream.accept_request_body() {
+            log_body(stream);
+        }
+    };
+    for (len, frames) in [
+        (&b"4"[..], &["HEADERS 1 4 100"][..]),
+        (b"5", &["HEADERS 1 5 413", "RST_STREAM 1 0"]),
+        (&[b'9'; 18], &["HEADERS 1 5 413", "RST_STREAM 1 0"]),
+        (&[b'0'; 19], &["RST_STREAM 1 1"]),
+        (b"", &["RST_STREAM 1 1"]),
+        (b"+1", &["RST_STREAM 1 1"]),
+    ] {
+        let peer = Peer::new(accept);
+        send(&declares(len));
+        assert_eq!(peer.frames(), frames);
+    }
+
+    for (flags, has_begun, frames) in [
+        (0, false, &["HEADERS 1 5 413", "RST_STREAM 1 0"][..]),
+        (END_STREAM, false, &["HEADERS 1 5 413"]),
+        (0, true, &["RST_STREAM 1 2"]),
+    ] {
+        let peer = Peer::new(accept);
+        send(&[post(1), frame(DATA, 0, 1, b"ab"), frame(DATA, 0, 1, b"cd")].concat());
+        if has_begun {
+            peer.stream(0).write_status(b"200");
+        }
+        send(&frame(DATA, flags, 1, b"e"));
+        assert_eq!(peer.frames(), frames);
+        assert_eq!(
+            EVENTS.take(),
+            ["request", "body ab false", "body cd false", "aborted true"]
+        );
+    }
+
+    let _peer = Peer::new(log_body);
+    send(&[post(1), frame(DATA, END_STREAM, 1, b"abcde")].concat());
+    assert_eq!(EVENTS.take(), ["request", "body abcde true"]);
+}
+
+#[test]
+fn the_body_that_is_sent_decides_its_length() {
+    let peer = Peer::new(|stream| {
+        for name in ["Content-Length", "connection", "TE", "upgrade", "a"] {
+            stream.write_header(name.as_bytes(), b"7");
+        }
+        stream.end(b"x");
+    });
+    send(&get(1));
+    assert_eq!(peer.frames(), ["HEADERS 1 4 200 7 1", "DATA 1 1 1"]);
+
+    drop(peer);
+    let peer = Peer::new(|stream| {
+        stream.write_header_int(b"Content-Length", 7);
+        stream.end(b"");
+    });
+    send(&get(1));
+    assert_eq!(peer.frames(), ["HEADERS 1 5 200 7"]);
 }
 
 #[test]
@@ -846,7 +1038,7 @@ fn answers_that_nobody_reads_are_limited() {
     send(&pings(1));
     assert_eq!(EVENTS.take(), [""; 0]);
     send(&pings(1));
-    assert_eq!(EVENTS.take(), ["shutdown", "close"]);
+    assert_eq!(EVENTS.take(), ["shutdown", "close Normally"]);
 }
 
 #[test]

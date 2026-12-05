@@ -14,12 +14,12 @@ use crate::http1::events::{NODE_TCP, NODE_TLS, TCP, TLS};
 use crate::http1::{Connection, Routes};
 use crate::request::Handler;
 use crate::response::Response;
-use crate::socket_context::BunSocketContextOptions;
 use crate::socket_group::VTable;
 use crate::web_socket::{UpgradeRoute, WebSocketHandler, WebSocketUpgradeServer, WebSockets};
 use crate::{
-    AnyRequest, AnyResponse, ListenTarget, Loop, OwnedListenSocket, Request, SocketGroup,
-    SocketKind, SslCtx, WebSocketBehavior, create_bun_socket_error_t, thunk, us_socket_t, uws_res,
+    AnyRequest, AnyResponse, CloseCode, LIBUS_LISTEN_DEFER_ACCEPT, LIBUS_SOCKET_DESCRIPTOR,
+    ListenTarget, Loop, OwnedListenSocket, Request, SocketGroup, SocketKind, WebSocketBehavior,
+    thunk, us_socket_t, uws_res,
 };
 use bun_ptr::{AnyRefCounted, RefPtr};
 
@@ -27,23 +27,23 @@ use bun_ptr::{AnyRefCounted, RefPtr};
 pub enum ConnectionChange {
     /// Before the TLS handshake.
     Accepted,
-    /// It has closed, or become a WebSocket.
+    /// It has closed, has another owner, or only lingers.
     Gone,
-    /// At the end of its input, with nothing left to send.
-    TunnelIdle,
-    TunnelBusy,
-    IdleTunnelGone,
+    /// See `uws_res::park`.
+    Parked,
+    Unparked,
+    ParkedGone,
 }
 
 type OnConnectionChange = fn(*mut c_void, ConnectionChange);
-type OnOpen = fn(*mut c_void, &us_socket_t);
+type OnAccept = fn(*mut c_void, &us_socket_t);
 type OnClientError = fn(*mut c_void, &us_socket_t, u8, &[u8]);
 
 /// Behind a pointer, so that a program without HTTP/2 can be trimmed.
 pub(crate) trait Http2App {
     /// `preface_len` bytes of the preface came before `data`.
-    fn adopt(&self, res: &uws_res, preface_len: usize, data: &[u8]);
-    fn close_all(&self);
+    fn adopt(&self, res: &uws_res, parent: &Context, preface_len: usize, data: &[u8]);
+    fn close_all(&self, thread_ends: bool);
     fn close_idle(&self, close_when_idle: bool) -> usize;
 }
 
@@ -54,21 +54,26 @@ pub(crate) struct Http2 {
 
 pub(crate) struct Context {
     group: SocketGroup,
-    /// The connection whose read is being parsed.
-    pub(crate) reading: Cell<*const uws_res>,
     pub(crate) request_options: Cell<RequestOptions>,
     pub(crate) answers_expect: Cell<bool>,
     pub(crate) allows_half_open: Cell<bool>,
-    pub(crate) rejects_unauthorized: bool,
+    pub(crate) idle_timeout: Cell<u8>,
+    pub(crate) max_request_body_size: Cell<u64>,
     pub(crate) routes: Routes,
     pub(crate) http2: OnceCell<Http2>,
     on_connection_change: Cell<Option<(OnConnectionChange, *mut c_void)>>,
-    pub(crate) on_open: Cell<Option<(OnOpen, *mut c_void)>>,
+    pub(crate) on_accept: Cell<Option<(OnAccept, *mut c_void)>>,
     pub(crate) on_client_error: Cell<Option<(OnClientError, *mut c_void)>>,
     web_sockets: WebSockets,
     ssl_ctx: Option<OwnedSslCtx>,
     /// For listeners to come.
-    server_names: RefCell<Vec<(ZBox, OwnedSslCtx)>>,
+    server_names: RefCell<Vec<ServerName>>,
+}
+
+struct ServerName {
+    pattern: ZBox,
+    ssl_ctx: OwnedSslCtx,
+    has_own_client_auth: bool,
 }
 
 impl Context {
@@ -78,12 +83,18 @@ impl Context {
         }
     }
 
+    pub(crate) fn report_client_error(&self, socket: &us_socket_t, error: u8, data: &[u8]) {
+        if let Some((handler, user_data)) = self.on_client_error.get() {
+            handler(user_data, socket, error, data);
+        }
+    }
+
     fn init_group(&self, vtable: &'static VTable<uws_res>) {
         assert!(self.group.is_empty());
         let owner = ptr::from_ref(self).cast_mut().cast();
         // SAFETY: only the pointee types of the `unsafe fn` entries differ.
         let vtable = unsafe { &*ptr::from_ref(vtable).cast() };
-        // SAFETY: its server drops it after its listeners, with no connection left and under no event of one that resumes.
+        // SAFETY: its server drops it after its listeners, outside of a tick or at exit, once it has closed the sockets.
         unsafe { self.group.init(Loop::get(), Some(vtable), owner) };
     }
 
@@ -93,16 +104,41 @@ impl Context {
         self.request_options.set(options);
     }
 
+    /// A handler that runs under the iteration can close the others.
+    fn open_connections(&self) -> impl Iterator<Item = &uws_res> {
+        (self.group.sockets().into_iter())
+            // SAFETY: they are in the group.
+            .map(|socket| unsafe { uws_res::of(socket) })
+            .filter(|res| !res.is_closed_or_upgraded())
+    }
+
+    fn close(&self, thread_ends: bool) {
+        Loop::get().internal_loop_data.keeping_closed_sockets(|| {
+            // The close of the group looks like the end of a whole stream.
+            for res in self.open_connections() {
+                if (res.is_ssl() && !(res.has_responded() && res.has_fully_drained()))
+                    || res.is_close_delimited_and_unfinished()
+                {
+                    res.raw().close(CloseCode::failure);
+                }
+            }
+            match thread_ends {
+                true => self.group.close_all_as_thread_ends(),
+                false => self.group.close_all(),
+            }
+            self.web_sockets.close(thread_ends);
+            if let Some(http2) = self.http2.get() {
+                http2.app.close_all(thread_ends);
+            }
+        });
+    }
+
     fn close_idle_connections(&self, close_when_idle: bool) -> usize {
-        let (loop_data, mut closed) = (&Loop::get().internal_loop_data, 0);
-        // SAFETY: only called with the sockets of the group.
-        let connection = |socket| unsafe { uws_res::of(socket) };
-        loop_data.keeping_closed_sockets(|| {
-            // A close handler can close the others.
-            for res in (self.group.sockets().into_iter().map(connection))
-                .filter(|res| !res.is_closed_or_upgraded())
-            {
-                if res.close_if_idle() {
+        let mut closed = 0;
+        Loop::get().internal_loop_data.keeping_closed_sockets(|| {
+            for res in self.open_connections() {
+                // A program that exits once `stop()` resolves would reset what the kernel has not delivered.
+                if res.close_if_idle(close_when_idle) {
                     closed += 1;
                 } else if close_when_idle {
                     res.close_when_idle();
@@ -111,7 +147,8 @@ impl Context {
         });
         if close_when_idle {
             for socket in self.group.low_priority_sockets() {
-                connection(socket).close_when_idle();
+                // SAFETY: it is in the group.
+                unsafe { uws_res::of(socket) }.close_when_idle();
             }
         }
         let http2 = self.http2.get();
@@ -129,36 +166,33 @@ pub struct App<const SSL: bool> {
 pub struct OwnedApp<const SSL: bool>(Rc<Context>);
 
 impl<const SSL: bool> OwnedApp<SSL> {
-    pub fn new(opts: &BunSocketContextOptions) -> Option<Self> {
-        let ssl_ctx = match SSL {
-            true => Some(opts.create_ssl_context(&mut create_bun_socket_error_t::none)?),
-            false => None,
-        };
+    /// `ctx` is what every accepted socket starts from, verify mode included. `Some` exactly when `SSL`.
+    pub fn new(ctx: Option<&OwnedSslCtx>) -> Self {
+        debug_assert_eq!(SSL, ctx.is_some());
         let context = Rc::new(Context {
             group: SocketGroup::default(),
-            reading: Cell::new(ptr::null()),
             request_options: Cell::new(RequestOptions {
                 max_header_size: 0,
                 max_headers_count: 0,
                 requires_host: true,
-                has_strict_methods: false,
                 has_lenient_values: false,
                 has_lenient_transfer_encoding: false,
             }),
             answers_expect: Cell::new(true),
             allows_half_open: Cell::new(false),
-            rejects_unauthorized: opts.request_cert != 0 && opts.reject_unauthorized != 0,
+            idle_timeout: Cell::new(0),
+            max_request_body_size: Cell::new(u64::MAX),
             routes: Routes::default(),
             http2: OnceCell::new(),
             on_connection_change: Cell::new(None),
-            on_open: Cell::new(None),
+            on_accept: Cell::new(None),
             on_client_error: Cell::new(None),
             web_sockets: WebSockets::default(),
-            ssl_ctx,
+            ssl_ctx: ctx.cloned(),
             server_names: RefCell::default(),
         });
         context.init_group(if SSL { &TLS } else { &TCP });
-        Some(Self(context))
+        Self(context)
     }
 
     pub fn as_ptr(&self) -> *mut App<SSL> {
@@ -179,12 +213,12 @@ impl<const SSL: bool> App<SSL> {
 
     /// All but the listeners.
     pub fn close(&mut self) {
-        let context = self.context();
-        context.group.close_all();
-        context.web_sockets.close();
-        if let Some(http2) = context.http2.get() {
-            http2.app.close_all();
-        }
+        self.context().close(false);
+    }
+
+    /// [`close`](Self::close) for a thread that ends: see `thread_ends` in libusockets.h.
+    pub fn close_as_thread_ends(&mut self) {
+        self.context().close(true);
     }
 
     pub fn web_sockets(&mut self) -> &WebSockets {
@@ -197,6 +231,7 @@ impl<const SSL: bool> App<SSL> {
 
     pub fn enable_node_http(&mut self) {
         (self.context()).init_group(if SSL { &NODE_TLS } else { &NODE_TCP });
+        (self.context()).update_request_options(|options| options.requires_host = false);
     }
 
     pub fn set_using_custom_expect_handler(&mut self, value: bool) {
@@ -205,12 +240,8 @@ impl<const SSL: bool> App<SSL> {
 
     pub(crate) fn attach_http2(&mut self, http2: Http2) {
         let context = self.context();
-        debug_assert!(context.http2.get().is_none() && context.server_names.borrow().is_empty());
-        let http2 = context.http2.get_or_init(|| http2);
-        if SSL && let Some(ssl_ctx) = &context.ssl_ctx {
-            // SAFETY: a live `SSL_CTX`.
-            unsafe { us_ssl_ctx_enable_http2_alpn(ssl_ctx.as_ptr(), http2.allows_http1.into()) };
-        }
+        debug_assert!(context.http2.get().is_none() && context.group.is_empty());
+        context.http2.get_or_init(|| http2);
     }
 
     /// Close every HTTP connection that is idle (no request being received, no
@@ -222,20 +253,21 @@ impl<const SSL: bool> App<SSL> {
         self.context().close_idle_connections(close_when_idle)
     }
 
-    pub fn set_flags(
-        &mut self,
-        require_host_header: bool,
-        use_strict_method_validation: bool,
-        lenient_http_flags: u8,
-        http_allow_half_open: bool,
-    ) {
+    pub fn set_flags(&mut self, lenient_http_flags: u8, http_allow_half_open: bool) {
         self.context().update_request_options(|options| {
-            options.requires_host = require_host_header;
-            options.has_strict_methods = use_strict_method_validation;
             options.has_lenient_values = lenient_http_flags & 1 != 0;
             options.has_lenient_transfer_encoding = lenient_http_flags & 2 != 0;
         });
         self.context().allows_half_open.set(http_allow_half_open);
+    }
+
+    /// Seconds a connection may stay silent before it is closed, 0 for never. `Response::timeout` overrides it for one request.
+    pub fn set_idle_timeout(&mut self, seconds: u8) {
+        self.context().idle_timeout.set(seconds);
+    }
+
+    pub fn set_max_request_body_size(&mut self, max_request_body_size: u64) {
+        (self.context().max_request_body_size).set(max_request_body_size);
     }
 
     pub fn set_max_http_header_size(&mut self, max_header_size: u64) {
@@ -344,74 +376,97 @@ impl<const SSL: bool> App<SSL> {
         (self.context().on_client_error).set(Some((handler, user_data)));
     }
 
-    /// On failure, `errno` says why.
     pub fn listen(
         &mut self,
         host: Option<&ZStr>,
         port: u16,
         options: c_int,
-    ) -> Option<OwnedListenSocket> {
+    ) -> Result<OwnedListenSocket, ListenError> {
         let target = ListenTarget::Host(host.filter(|host| !host.is_empty()), port.into());
         // The client speaks first.
-        self.listen_at(target, options | crate::LIBUS_LISTEN_DEFER_ACCEPT)
+        self.listen_at(target, options | LIBUS_LISTEN_DEFER_ACCEPT)
     }
 
-    /// On failure, `errno` says why.
     pub fn listen_on_unix_socket(
         &mut self,
         path: &ZStr,
         options: c_int,
-    ) -> Option<OwnedListenSocket> {
+    ) -> Result<OwnedListenSocket, ListenError> {
         self.listen_at(ListenTarget::Unix(path.as_bytes()), options)
     }
 
-    fn listen_at(&self, target: ListenTarget<'_>, options: c_int) -> Option<OwnedListenSocket> {
-        let context = self.context();
-        let (group, ssl_ctx) = (context.group.initialized()?, context.ssl_ctx.as_deref());
-        // SAFETY: the kind leads to the vtable from `init_group`, whose open event writes the ext.
-        let listener = unsafe {
-            group.listen_with_ext::<Connection>(Self::SOCKET_KIND, ssl_ctx, target, options, &mut 0)
-        }?;
-        if SSL {
-            for (name, ssl_ctx) in &*context.server_names.borrow() {
-                listener.add_server_name(name, ssl_ctx);
-            }
-        }
-        Some(listener)
+    /// Listens on a descriptor the caller already bound. On failure the caller keeps `fd`.
+    pub fn listen_fd(
+        &mut self,
+        fd: LIBUS_SOCKET_DESCRIPTOR,
+        options: c_int,
+    ) -> Result<OwnedListenSocket, ListenError> {
+        // Node's default.
+        let target = ListenTarget::Fd { fd, backlog: 511 };
+        self.listen_at(target, options | LIBUS_LISTEN_DEFER_ACCEPT)
     }
 
-    pub fn add_server_name_with_options(
-        &mut self,
-        hostname_pattern: &CStr,
-        opts: &BunSocketContextOptions,
-        apply_client_cert_policy: bool,
-    ) -> Result<(), AddServerNameError> {
+    fn listen_at(
+        &self,
+        target: ListenTarget<'_>,
+        options: c_int,
+    ) -> Result<OwnedListenSocket, ListenError> {
         let context = self.context();
-        debug_assert!(SSL && context.group.is_empty());
-        let ssl_ctx = (opts.create_ssl_context(&mut create_bun_socket_error_t::none))
-            .ok_or(AddServerNameError::FailedToAddServerName)?;
-        // SAFETY: a live `SSL_CTX`.
-        unsafe {
-            if apply_client_cert_policy {
-                let (requests, rejects) = (opts.request_cert, opts.reject_unauthorized);
-                us_ssl_ctx_set_sni_policy(ssl_ctx.as_ptr(), requests, rejects);
+        let group = context.group.initialized().expect("by `OwnedApp::new`");
+        let (kind, ssl_ctx) = (Self::SOCKET_KIND, context.ssl_ctx.as_deref());
+        let (mut error, mut dns_error) = (0, 0);
+        // SAFETY: the kind leads to the vtable from `init_group`, whose open event writes the ext.
+        let listener = unsafe {
+            group.listen_with_ext::<Connection>(
+                kind,
+                ssl_ctx,
+                target,
+                options,
+                &mut error,
+                &mut dns_error,
+            )
+        };
+        let listener = listener.ok_or(ListenError { error, dns_error })?;
+        if SSL {
+            for name in &*context.server_names.borrow() {
+                match name.has_own_client_auth {
+                    true => listener.add_server_name_with_client_auth(&name.pattern, &name.ssl_ctx),
+                    false => listener.add_server_name(&name.pattern, &name.ssl_ctx),
+                }
             }
             if let Some(http2) = context.http2.get() {
-                us_ssl_ctx_enable_http2_alpn(ssl_ctx.as_ptr(), http2.allows_http1.into());
+                match http2.allows_http1 {
+                    true => listener.set_alpn(b"\x02h2\x08http/1.1", false),
+                    false => listener.set_alpn(b"\x02h2", true),
+                }
             }
         }
-        let name = ZBox::from_bytes(hostname_pattern.to_bytes());
-        context.server_names.borrow_mut().push((name, ssl_ctx));
-        Ok(())
+        Ok(listener)
+    }
+
+    /// With `own_client_auth`, a connection that names `hostname_pattern` adds `ctx`'s verify mode to the app's.
+    pub fn add_server_name(
+        &mut self,
+        hostname_pattern: &CStr,
+        ctx: &OwnedSslCtx,
+        own_client_auth: bool,
+    ) {
+        let context = self.context();
+        debug_assert!(SSL && context.group.is_empty());
+        context.server_names.borrow_mut().push(ServerName {
+            pattern: ZBox::from_bytes(hostname_pattern.to_bytes()),
+            ssl_ctx: ctx.clone(),
+            has_own_client_auth: own_client_auth,
+        });
     }
 
     pub fn on_connection_change(&mut self, handler: OnConnectionChange, user_data: *mut c_void) {
         (self.context().on_connection_change).set(Some((handler, user_data)));
     }
 
-    /// Only for `node:http`. With TLS, after the handshake.
-    pub fn on_open(&mut self, handler: OnOpen, user_data: *mut c_void) {
-        self.context().on_open.set(Some((handler, user_data)));
+    /// Only for `node:http`. With TLS, before the handshake.
+    pub fn on_accept(&mut self, handler: OnAccept, user_data: *mut c_void) {
+        self.context().on_accept.set(Some((handler, user_data)));
     }
 
     /// Calls with the same `context_key` share one context. It keeps the first call's `T` and
@@ -431,14 +486,13 @@ impl<const SSL: bool> App<SSL> {
     }
 }
 
-#[derive(strum::IntoStaticStr, Debug)]
-pub enum AddServerNameError {
-    FailedToAddServerName,
+/// `us_socket_group_listen`'s two out-params after it returned null.
+#[derive(Clone, Copy, Default)]
+pub struct ListenError {
+    pub error: c_int,
+    pub dns_error: c_int,
 }
-bun_core::impl_tag_error!(AddServerNameError);
 
 unsafe extern "C" {
     pub(crate) safe static BUN_DEFAULT_MAX_HTTP_HEADER_SIZE: AtomicUsize;
-    fn us_ssl_ctx_set_sni_policy(ctx: *mut SslCtx, request_cert: c_int, reject_unauthorized: c_int);
-    fn us_ssl_ctx_enable_http2_alpn(ctx: *mut SslCtx, allow_http1: c_int);
 }

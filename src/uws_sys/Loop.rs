@@ -8,6 +8,7 @@ use bun_ptr::BackRef;
 use crate::InternalLoopData;
 use crate::Timespec;
 use crate::async_socket::CorkSlots;
+use crate::http1::events::Read;
 use crate::web_socket::{SharedDeflate, WebSockets};
 
 bun_core::declare_scope!(Loop, visible);
@@ -248,16 +249,25 @@ impl Loop {
         unsafe { &*c::uws_get_loop() }
     }
 
+    /// [`get`](Self::get) panics if epoll/kqueue cannot be created (EMFILE).
+    #[cfg(not(windows))]
+    pub fn try_get() -> Result<&'static ThreadLoop, bun_errno::SystemErrno> {
+        // SAFETY: as in `get`, or null.
+        unsafe { c::uws_try_get_loop().as_ref() }.ok_or_else(|| {
+            bun_errno::SystemErrno::init(bun_errno::posix::errno() as i64)
+                .unwrap_or(bun_errno::SystemErrno::EUNKNOWN)
+        })
+    }
+
+    #[cfg(windows)]
+    pub fn try_get() -> Result<&'static ThreadLoop, bun_errno::SystemErrno> {
+        Ok(Self::get())
+    }
+
     /// Packetize HTTP/3 stream writes that happened since the last
     /// process_conns. Early-returns when nothing wrote, so safe to call
     /// from drainMicrotasks without per-iteration cost.
     pub fn drain_quic_if_necessary(&self) {
-        if !self.internal_loop_data.nq_head.get().is_null() {
-            // Full pass with close dispatch deferred to the next loop point.
-            // SAFETY: `self` is this thread's live loop. The walk holds its successor while JS
-            // runs, and relies on an endpoint staying rooted until its close is delivered.
-            unsafe { c::us_nq_loop_drain(self) };
-        }
         if !self.internal_loop_data.has_quic() {
             return;
         }
@@ -298,8 +308,7 @@ impl Loop {
     /// than read again. `NOW_NS_UNKNOWN` if the caller has none to share.
     pub fn tick_with_timeout(&self, timespec: Option<&Timespec>, now_ns: u64) {
         // SAFETY: `self` is this thread's live loop, and `jsc_vm` is null or its live VM. A handler
-        // may tick (`tick_depth`), but that refills the receive buffer and can dispatch the same
-        // socket again: such a handler is done with what the dispatch lent it.
+        // may tick (`tick_depth`). That can dispatch the same socket again, with another receive buffer.
         unsafe { c::us_loop_run_bun_tick(self, timespec, now_ns) };
     }
 
@@ -311,6 +320,12 @@ impl Loop {
         // handlers ran, so none may free another group. The one caller runs at teardown, with the
         // owners of the groups stopped and script forbidden.
         unsafe { c::us_loop_close_all_groups(self) != 0 }
+    }
+
+    /// Whether `fd` is the descriptor of a listen socket of this loop.
+    #[cfg(not(windows))]
+    pub fn listens_on(&self, fd: c_int) -> bool {
+        c::us_loop_listens_on(self, fd) != 0
     }
 
     pub fn should_enable_date_header_timer(&self) -> bool {
@@ -363,6 +378,9 @@ impl ThreadLoop {
 pub(crate) struct LoopData {
     /// Http3Response.h reads it.
     pub(crate) date: Cell<[u8; 29]>,
+    date_second: Cell<u64>,
+    /// The innermost one.
+    pub(crate) reading: Cell<*const Read>,
     pub(crate) cork_slots: CorkSlots,
     /// Before and after an iteration. Through a pointer, so that a program without a server can be trimmed.
     pub(crate) topic_drains: RefCell<Vec<(BackRef<WebSockets>, fn(&WebSockets))>>,
@@ -380,12 +398,20 @@ impl LoopData {
 
     fn update_date(&self) {
         let now = bun_core::time::milli_timestamp().max(1) as u64;
+        // Every connection that finds the server idle gets here.
+        if self.date_second.replace(now / 1000) == now / 1000 {
+            return;
+        }
         if let Ok(date) = write_http_date(&mut [0; 32], now).try_into() {
             self.date.set(date);
         }
     }
 
     fn flush_pending_writes(&self) {
+        if !self.reading.get().is_null() {
+            // SAFETY: it is.
+            unsafe { Read::hold_all(self.reading.get()) };
+        }
         self.drain_topics();
         self.cork_slots.uncork_all();
     }
@@ -423,6 +449,8 @@ extern "C" fn Bun__ThreadLoop__create() -> *mut Loop {
         if !loop_.is_null() {
             c::us_loop_ext(loop_).cast::<LoopData>().write(LoopData {
                 date: Cell::new([0; 29]),
+                date_second: Cell::new(u64::MAX),
+                reading: Cell::new(core::ptr::null()),
                 cork_slots: CorkSlots::new(),
                 topic_drains: RefCell::default(),
                 shared_deflate: OnceCell::new(),
@@ -461,7 +489,6 @@ mod c {
         ) -> *mut Loop;
         pub(super) fn us_loop_free(loop_: *mut Loop);
         pub(super) fn us_quic_loop_flush_if_pending(loop_: &Loop);
-        pub(super) fn us_nq_loop_drain(loop_: &Loop);
         pub fn us_wakeup_loop(loop_: *const Loop);
         pub(super) fn us_loop_run_bun_tick(
             loop_: &Loop,
@@ -472,8 +499,14 @@ mod c {
         ///
         /// SAFETY: no frame that holds a closed socket resumes.
         pub fn us_internal_free_closed_sockets(loop_: &Loop);
+        /// One pass of the socket timeout sweep. Must not run recursively.
+        pub fn us_internal_timer_sweep(loop_: &Loop);
         pub(super) fn us_loop_close_all_groups(loop_: &Loop) -> c_int;
+        #[cfg(not(windows))]
+        pub(super) safe fn us_loop_listens_on(loop_: &Loop, fd: c_int) -> c_int;
         pub(super) safe fn uws_get_loop() -> *mut ThreadLoop;
+        #[cfg(not(windows))]
+        pub(super) safe fn uws_try_get_loop() -> *mut ThreadLoop;
         pub(super) fn us_loop_ext(loop_: *const Loop) -> *mut c_void;
     }
 }
@@ -481,6 +514,9 @@ pub use c::us_internal_free_closed_sockets;
 // Raw, for callers on another thread that hold only a pointer (e.g. bun_http's
 // `HTTPThread::wakeup`): `Loop` is `!Sync`.
 pub use c::us_wakeup_loop;
+
+/// For `bun:internal-for-testing` only.
+pub use c::us_internal_timer_sweep;
 
 unsafe extern "C" {
     fn bun_free_loop_at_thread_exit();

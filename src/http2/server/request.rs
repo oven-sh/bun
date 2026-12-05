@@ -1,7 +1,8 @@
 use bun_core::strings::ByteSet;
 use bun_hpack::{Decoder, Error};
 use bun_http_types::Method::Method;
-use bun_http_types::h2::ErrorCode;
+use bun_http_types::h2::fields::has_edge_whitespace;
+use bun_http_types::h2::frame::ErrorCode;
 use bun_http1::byte_sets::{CONTENT_OR_DELETE, TOKEN};
 use bun_http1::request::is_path_for;
 
@@ -35,18 +36,18 @@ fn is_valid_name(name: &[u8]) -> bool {
 }
 
 fn is_valid_value(value: &[u8]) -> bool {
-    let is_blank = |byte: Option<&u8>| matches!(byte, Some(b' ' | b'\t'));
-    !is_blank(value.first())
-        && !is_blank(value.last())
-        && CONTENT_OR_DELETE.prefix_len(value) == value.len()
+    !has_edge_whitespace(value) && CONTENT_OR_DELETE.prefix_len(value) == value.len()
+}
+
+/// RFC 9113 §8.1: it is no pseudo-header.
+pub fn is_valid_trailer(name: &[u8], value: &[u8]) -> bool {
+    is_valid_name(name) && is_valid_value(value)
 }
 
 fn parse_content_length(value: &[u8]) -> Option<u64> {
-    let digits = value.iter().try_fold(0i64, |len, byte| {
-        let digit = byte.is_ascii_digit().then(|| byte - b'0')?;
-        len.checked_mul(10)?.checked_add(digit.into())
-    });
-    digits.filter(|_| !value.is_empty()).map(|len| len as u64)
+    let add = |len: u64, digit: &u8| len * 10 + u64::from(digit - b'0');
+    (matches!(value.len(), 1..=18) && value.iter().all(u8::is_ascii_digit))
+        .then(|| value.iter().fold(0, add))
 }
 
 enum Name {
@@ -93,22 +94,23 @@ impl Name {
     }
 }
 
-/// What the fields say about their request. What is missing is empty.
+/// What the fields say about their request, in HTTP/3 too. What is missing is empty.
 #[derive(Default)]
-pub(super) struct Head<'a> {
+pub struct Head<'a> {
     method: &'a [u8],
     scheme: &'a [u8],
-    pub(super) path: &'a [u8],
+    pub path: &'a [u8],
     authority: &'a [u8],
     host: &'a [u8],
-    expect: Option<&'a [u8]>,
-    pub(super) content_length: Option<u64>,
+    pub content_length: Option<u64>,
+    pub expects_continue: bool,
     has_regular_field: bool,
     pub(super) has_malformed_field: bool,
 }
 
 impl<'a> Head<'a> {
-    fn add_field(&mut self, name: &[u8], value: &'a [u8], static_index: u8) {
+    /// `static_index` is that of the name in the table of HPACK, or 0.
+    pub fn add_field(&mut self, name: &[u8], value: &'a [u8], static_index: u8) {
         let name = Name::new(name, static_index);
         let pseudo_header = match name {
             Name::Method => Some(&mut self.method),
@@ -133,7 +135,7 @@ impl<'a> Head<'a> {
                     is_repeated || self.content_length.is_none()
                 }
                 Name::Expect => {
-                    self.expect.get_or_insert(value);
+                    self.expects_continue = value.eq_ignore_ascii_case(b"100-continue");
                     false
                 }
                 _ => false,
@@ -143,7 +145,7 @@ impl<'a> Head<'a> {
     }
 
     /// RFC 9113 §8.3.1
-    pub(super) fn is_malformed(&self) -> bool {
+    pub fn is_malformed(&self) -> bool {
         let is_target_valid = is_path_for(self.method, self.path)
             && match self.method {
                 b"CONNECT" => self.scheme.is_empty() && !self.authority.is_empty(),
@@ -163,19 +165,16 @@ impl<'a> Head<'a> {
             || TOKEN.prefix_len(self.method) != self.method.len()
     }
 
-    pub(super) fn known_method(&self) -> Option<Method> {
+    pub fn known_method(&self) -> Option<Method> {
         Method::find_uppercase(self.method)
     }
 
-    pub(super) fn authority(&self) -> &'a [u8] {
+    /// Or `host`, if there is none.
+    pub fn authority(&self) -> &'a [u8] {
         match self.authority {
             b"" => self.host,
             authority => authority,
         }
-    }
-
-    pub(super) fn expects_continue(&self) -> bool {
-        self.expect == Some(b"100-continue")
     }
 }
 
@@ -216,8 +215,7 @@ impl<F> DecodeBuffer<F> {
                 continue;
             }
             if is_trailer_section {
-                head.has_malformed_field |=
-                    !is_valid_name(field.name) || !is_valid_value(field.value);
+                head.has_malformed_field |= !is_valid_trailer(field.name, field.value);
                 continue;
             }
             let name = match field.static_index {

@@ -2,17 +2,32 @@ use core::ffi::c_void;
 use core::ptr;
 
 use bun_core::fmt::{ItoaBuf, itoa};
-use bun_core::strings::eql_case_insensitive_ascii_check_length as eql_ignoring_case;
+use bun_core::strings;
+use bun_http_types::ResponseField;
 use bun_http1::request::RequestParser;
 
-use super::{OnData, OnEvent, OnWritable};
+use super::{OnData, OnEvent, OnWritable, Pause};
+use crate::app::ConnectionChange;
 use crate::async_socket::{MAX_CORKED_WRITE_LEN, Rest, Written};
+use crate::idle_timeout::seconds_after_stop;
 use crate::response::{State, WriteResult};
-use crate::uws_res;
+use crate::{CloseCode, QueuedInput, uws_res};
 
-const NOT_CHUNKED: State = (State::HTTP_WROTE_CONTENT_LENGTH_HEADER)
-    .union(State::HTTP_ANCIENT_REQUEST)
-    .union(State::HTTP_CLOSE_DELIMITED);
+/// It fits TCP's initial window, so that a reset finds nothing unsent.
+const MAX_LEN_WITHOUT_LINGERING: u64 = 8 * 1024;
+
+#[derive(Clone, Copy)]
+enum BodyLen {
+    Known(u64),
+    Unknown,
+    /// The caller has written the fields that would frame it.
+    NotSent,
+}
+
+fn has_close(connection: &[u8]) -> bool {
+    strings::split(connection, b",")
+        .any(|option| strings::trim(option, b" \t").eq_ignore_ascii_case(b"close"))
+}
 
 fn chunk_head(out: &mut [u8; 10], mut len: u32) -> &[u8] {
     let (digits, line_end) = out.split_at_mut(8);
@@ -47,9 +62,9 @@ impl uws_res {
         self.raw().is_closed()
     }
 
-    /// False if the socket is closed or already sent its FIN / close_notify.
-    pub(crate) fn can_upgrade(&self) -> bool {
-        !self.is_closed() && !self.raw().is_shutdown()
+    /// The socket is closed or already sent its FIN / close_notify.
+    pub(crate) fn has_ended(&self) -> bool {
+        self.is_closed() || self.raw().is_shutdown()
     }
 
     pub(crate) fn is_connect_request(&self) -> bool {
@@ -65,24 +80,87 @@ impl uws_res {
 
     pub fn timeout(&self, seconds: u8) {
         self.connection().idle_timeout.set(seconds);
-        self.reset_timeout();
+        self.raw().set_timeout(seconds.into());
     }
 
     pub(crate) fn reset_timeout(&self) {
-        (self.raw()).set_timeout(self.connection().idle_timeout.get().into());
+        let connection = self.connection();
+        (connection.idle_timer).arm(self.raw(), connection.idle_timeout.get());
     }
 
     pub(crate) fn pause(&self) {
         if !self.is_closed() {
-            self.raw().pause();
-            self.raw().set_timeout(0);
+            self.pause_reads(Pause::BODY);
         }
     }
 
     pub(crate) fn resume(&self) {
         if !self.is_closed() {
+            self.resume_reads(Pause::BODY);
+        }
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        !self.is_closed()
+            && (self.connection().pauses.get()).intersects(Pause::BODY | Pause::SOCKET)
+    }
+
+    /// The idle timeout goes on: nothing else ends a blocked write.
+    pub(super) fn pause_reads(&self, reason: Pause) {
+        let connection = self.connection();
+        // The others hold back more HTTP.
+        if !reason.contains(Pause::SOCKET) && connection.has(State::HTTP_NODE_PARSER_DETACHED) {
+            return;
+        }
+        if connection.pauses.get().is_empty() {
+            self.raw().pause();
+        }
+        connection.pauses.update(|pauses| pauses | reason);
+    }
+
+    pub(super) fn resume_reads(&self, reasons: Pause) {
+        let connection = self.connection();
+        if !connection.pauses.get().intersects(reasons) {
+            return;
+        }
+        let rest = connection.pauses.get() - reasons;
+        connection.pauses.set(rest);
+        if !Pause::NESTED_TICK.contains(rest) {
+            return;
+        }
+        if rest.is_empty() {
             self.raw().resume();
-            self.reset_timeout();
+        }
+        self.reset_timeout();
+        self.set_parked(false);
+    }
+
+    /// The timeout and the writes stay as they are.
+    pub(super) fn hold_reads(&self) {
+        let connection = self.connection();
+        if !self.is_closed_or_upgraded() && !connection.has(State::HTTP_NODE_PARSER_DETACHED) {
+            self.raw().hold_reads();
+            connection
+                .pauses
+                .update(|pauses| pauses | Pause::NESTED_TICK);
+        }
+    }
+
+    pub(super) fn release_reads(&self) {
+        let pauses = &self.connection().pauses;
+        pauses.update(|pauses| pauses - Pause::NESTED_TICK);
+        if pauses.get().is_empty() {
+            self.raw().release_reads();
+        }
+    }
+
+    pub(super) fn set_parked(&self, is_parked: bool) {
+        let connection = self.connection();
+        if connection.is_counted.get() && connection.is_parked.replace(is_parked) != is_parked {
+            self.context().report(match is_parked {
+                true => ConnectionChange::Parked,
+                false => ConnectionChange::Unparked,
+            });
         }
     }
 
@@ -106,27 +184,31 @@ impl uws_res {
 
     /// Run `f` while the response is corked.
     pub(crate) fn corked<F: FnOnce()>(&self, f: F) {
-        if self.is_corked() {
-            return f();
-        }
-        self.socket().cork();
-        f();
-        // Else it was sent, or a WebSocket has the socket.
-        if self.is_corked() {
-            self.uncork_and_close_if_done();
-        }
+        self.socket().keeping_closed_sockets(|| {
+            let was_corked = self.is_corked();
+            self.socket().cork();
+            f();
+            // Else it was sent, or a WebSocket has the socket.
+            if !was_corked && self.is_corked() {
+                self.uncork_and_close_if_done();
+            }
+        });
     }
 
     pub(crate) fn run_corked_with_type<U>(&self, handler: fn(&U), data: &U) {
         self.corked(|| handler(data));
     }
 
-    pub(super) fn uncork_and_close_if_done(&self) {
+    fn uncork_and_close_if_done(&self) {
+        self.uncork_and_reset_timeout();
+        self.close_if_done();
+    }
+
+    pub(super) fn uncork_and_reset_timeout(&self) {
         let written = self.socket().uncork();
         if written.len != 0 || written.has_backpressure {
             self.reset_timeout();
         }
-        self.close_if_done();
     }
 
     pub(crate) fn get_buffered_amount(&self) -> u64 {
@@ -138,22 +220,25 @@ impl uws_res {
         self.socket().has_fully_drained()
     }
 
-    pub(crate) fn mark_needs_more(&self) {
-        if !self.is_ssl() {
-            self.raw().send_file_needs_more();
+    /// For a body that does not go through `write`. The wait counts as a blocked write.
+    pub(crate) fn request_writable(&self) {
+        self.raw().request_writable();
+        self.reset_timeout();
+    }
+
+    /// It may go on after the peer's FIN.
+    pub(crate) fn mark_fixed_length_file_body(&self) {
+        self.connection().mark(State::HTTP_FIXED_LENGTH_FILE_BODY);
+    }
+
+    /// RFC 9110 §10.1.1
+    pub(super) fn answer_expect(&self) {
+        if self.state().is_request_body_too_large() {
+            // The client may send the body or skip it.
+            self.mark_close(true);
+        } else {
+            self.write_informational(b"HTTP/1.1 100 Continue\r\n\r\n");
         }
-    }
-
-    pub(crate) fn mark_wrote_content_length_header(&self) {
-        (self.connection()).mark(State::HTTP_WROTE_CONTENT_LENGTH_HEADER);
-    }
-
-    pub(crate) fn mark_wrote_date_header(&self) {
-        self.connection().mark(State::HTTP_WROTE_DATE_HEADER);
-    }
-
-    pub(crate) fn write_continue(&self) {
-        self.write_informational(b"HTTP/1.1 100 Continue\r\n\r\n");
     }
 
     pub(crate) fn write_informational(&self, data: &[u8]) {
@@ -173,7 +258,7 @@ impl uws_res {
         if let [b'1', _, _] | [b'1', _, _, b' ', ..] | b"204" | [b'2', b'0', b'4', b' ', ..] =
             status
         {
-            connection.mark(State::HTTP_NO_BODY_STATUS);
+            connection.mark(State::HTTP_BODY_NONE | State::HTTP_FRAMING_DECIDED);
         }
         connection.mark(State::HTTP_STATUS_CALLED);
         self.socket().write_all([b"HTTP/1.1 ", status, b"\r\n"]);
@@ -181,51 +266,145 @@ impl uws_res {
 
     pub fn write_header(&self, key: &[u8], value: &[u8]) {
         self.write_status(b"200 OK");
-        self.socket().write_all([key, b": ", value, b"\r\n"]);
+        let connection = self.connection();
+        match ResponseField::new(key, value) {
+            ResponseField::Other | ResponseField::HopByHop => {}
+            ResponseField::Date => connection.mark(State::HTTP_WROTE_DATE_HEADER),
+            ResponseField::Connection => {
+                if !connection.has(State::HTTP_WROTE_CONNECTION_HEADER) && has_close(value) {
+                    connection.mark(State::HTTP_CONNECTION_CLOSE);
+                }
+                connection.mark(State::HTTP_WROTE_CONNECTION_HEADER);
+            }
+            // `Bun.serve()` frames what it sends, whatever the handler says.
+            _ if !connection.is_node.get() => return,
+            ResponseField::ContentLength => {
+                connection.mark(State::HTTP_WROTE_CONTENT_LENGTH_HEADER);
+            }
+            ResponseField::TransferEncoding => {
+                connection.mark(State::HTTP_WROTE_TRANSFER_ENCODING_HEADER);
+            }
+        }
+        let len = (key.len() + value.len()) as u32;
+        (connection.fields_len).update(|fields_len| fields_len.wrapping_add(len));
+        self.write_field(key, value);
     }
 
+    /// `Content-Length` frames the body.
     pub fn write_header_int(&self, key: &[u8], value: u64) {
         self.write_status(b"200 OK");
-        if !self.connection().has(State::HTTP_NO_BODY_STATUS)
-            || !eql_ignoring_case(key, b"content-length")
+        if key.eq_ignore_ascii_case(b"content-length") {
+            if self.connection().framing() == State::HTTP_BODY_NONE {
+                return;
+            }
+            (self.connection()).mark(State::HTTP_WROTE_CONTENT_LENGTH_HEADER);
+        }
+        self.write_field(key, itoa(&mut ItoaBuf::new(), value));
+    }
+
+    fn write_field(&self, name: &[u8], value: &[u8]) {
+        self.socket().write_all([name, b": ", value, b"\r\n"]);
+    }
+
+    fn is_head_open(&self) -> bool {
+        !(self.connection()).has(State::HTTP_WRITE_CALLED | State::HTTP_END_CALLED)
+    }
+
+    fn is_chunked(&self) -> bool {
+        self.connection().framing() == State::HTTP_BODY_CHUNKED
+    }
+
+    /// Only a reset tells the client. Node sends the FIN.
+    pub(crate) fn is_close_delimited_and_unfinished(&self) -> bool {
+        self.connection().framing() == State::HTTP_BODY_UNTIL_CLOSE
+            && !(self.has_responded() && self.has_fully_drained())
+            && !self.connection().is_node.get()
+    }
+
+    /// Before the head ends, or it cannot say so.
+    fn mark_close(&self, close_connection: bool) {
+        if close_connection && !self.connection().has(State::HTTP_END_CALLED) {
+            self.connection().mark(State::HTTP_CONNECTION_CLOSE);
+        }
+    }
+
+    fn end_head(&self, body_len: BodyLen) {
+        self.write_status(b"200 OK");
+        let (socket, connection) = (self.socket(), self.connection());
+        let (mut content_length, mut adds_transfer_encoding) = (None, false);
+        if !connection.has(State::HTTP_FRAMING_DECIDED) {
+            let is_http_1_0 = connection.has(State::HTTP_ANCIENT_REQUEST);
+            let has_transfer_encoding = connection.has(State::HTTP_WROTE_TRANSFER_ENCODING_HEADER);
+            let has_trailers = connection.has(State::HTTP_NODE_HAS_RESPONSE_TRAILERS);
+            let framing = match body_len {
+                BodyLen::NotSent => State::HTTP_BODY_NONE,
+                _ if connection.has(State::HTTP_WROTE_CONTENT_LENGTH_HEADER) => State::empty(),
+                BodyLen::Known(len) if !has_transfer_encoding && (is_http_1_0 || !has_trailers) => {
+                    content_length = Some(len);
+                    State::empty()
+                }
+                _ if is_http_1_0 => State::HTTP_BODY_UNTIL_CLOSE,
+                _ => {
+                    adds_transfer_encoding = !has_transfer_encoding;
+                    State::HTTP_BODY_CHUNKED
+                }
+            };
+            connection.mark(framing | State::HTTP_FRAMING_DECIDED);
+        }
+        if connection.framing() == State::HTTP_BODY_UNTIL_CLOSE {
+            connection.mark(State::HTTP_CONNECTION_CLOSE);
+        }
+
+        if !connection.has(State::HTTP_WROTE_DATE_HEADER) {
+            self.write_field(b"Date", &socket.loop_data().date.get());
+            connection.mark(State::HTTP_WROTE_DATE_HEADER);
+        }
+        if adds_transfer_encoding {
+            self.write_field(b"Transfer-Encoding", b"chunked");
+        }
+        // RFC 9112 §9.6
+        if connection.has(State::HTTP_CONNECTION_CLOSE)
+            && !connection.has(State::HTTP_WROTE_CONNECTION_HEADER)
         {
-            self.write_header(key, itoa(&mut ItoaBuf::new(), value));
+            self.write_field(b"Connection", b"close");
+            connection.mark(State::HTTP_WROTE_CONNECTION_HEADER);
+        }
+        if let Some(len) = content_length {
+            let mut digits = ItoaBuf::new();
+            socket.write_all([b"Content-Length: ", itoa(&mut digits, len), b"\r\n\r\n"]);
+        } else {
+            socket.write(b"\r\n");
         }
     }
 
-    pub(crate) fn write_mark(&self) {
-        if !self.connection().has(State::HTTP_WROTE_DATE_HEADER) {
-            self.write_header(b"Date", &self.socket().loop_data().date.get());
-            self.mark_wrote_date_header();
-        }
+    pub(crate) fn end_head_of_upgrade(&self) {
+        self.end_head(BodyLen::NotSent);
     }
 
-    /// Before the first part of a body that is streamed.
-    fn end_head(&self, is_chunked: bool) {
-        let connection = self.connection();
-        if connection.has(State::HTTP_WRITE_CALLED) {
-            return;
+    fn start_body(&self) {
+        if self.is_head_open() {
+            self.end_head(BodyLen::Unknown);
+            self.connection().mark(State::HTTP_WRITE_CALLED);
         }
-        self.write_mark();
-        if is_chunked && !connection.has(State::HTTP_WROTE_TRANSFER_ENCODING_HEADER) {
-            self.write_header(b"Transfer-Encoding", b"chunked");
-        }
-        self.socket().write(b"\r\n");
-        connection.mark(State::HTTP_WRITE_CALLED);
     }
 
     pub(crate) fn flush_headers(&self, flush_immediately: bool) {
-        self.write_status(b"200 OK");
-        self.end_head(!(self.connection()).has(NOT_CHUNKED | State::HTTP_NO_BODY_STATUS));
+        self.start_body();
         if flush_immediately {
             self.uncork();
         }
     }
 
+    pub(crate) fn commit_head(&self) {
+        let has_begun = State::HTTP_STATUS_CALLED | State::HTTP_RESPONSE_PENDING;
+        if self.connection().has_all(has_begun) && self.is_head_open() {
+            self.corked(|| self.start_body());
+        }
+    }
+
+    /// If `sendfile` is refused, the rest goes through `write`.
     pub(crate) fn prepare_for_sendfile(&self) {
-        self.write_mark();
-        self.socket().append(2, |mut out| out.append(b"\r\n"));
-        self.uncork();
+        self.flush_headers(true);
     }
 
     pub(crate) fn write(&self, data: &[u8]) -> WriteResult {
@@ -247,10 +426,9 @@ impl uws_res {
         };
         let mut chunks = data.chunks(u32::MAX as usize);
         while let Some(chunk) = chunks.next() {
-            let is_chunked = !self.connection().has(NOT_CHUNKED);
-            self.end_head(is_chunked);
+            self.start_body();
             let mut head = [0; 10];
-            let (head, tail) = match (is_chunked, chunks.len()) {
+            let (head, tail) = match (self.is_chunked(), chunks.len()) {
                 (false, _) => (&b""[..], &b""[..]),
                 (true, 0) => (chunk_head(&mut head, chunk.len() as u32), after_chunk),
                 (true, _) => (chunk_head(&mut head, chunk.len() as u32), &b"\r\n"[..]),
@@ -265,11 +443,10 @@ impl uws_res {
 
     /// Returns how much was taken. The caller keeps the rest, for a call that `is_first` is false in.
     pub(crate) fn try_write_body(&self, data: &[u8], is_first: bool) -> usize {
-        let is_chunked = !self.connection().has(NOT_CHUNKED);
         if is_first {
-            self.write_status(b"200 OK");
-            self.end_head(is_chunked);
+            self.start_body();
         }
+        let is_chunked = self.is_chunked();
         let mut head = [0; 10];
         let head = match is_first && is_chunked {
             true => chunk_head(&mut head, data.len() as u32),
@@ -286,34 +463,25 @@ impl uws_res {
         if !data.is_empty() {
             self.socket().write(data);
         }
-        if !self.connection().has(NOT_CHUNKED) {
+        if self.is_chunked() {
             self.socket().write(b"\r\n");
         }
     }
 
     pub fn end(&self, data: &[u8], close_connection: bool) {
-        let connection = self.connection();
-        connection.clear_response_handlers();
-        let adds_content_length = if connection.has(State::HTTP_NO_BODY_STATUS) {
-            false
-        } else if connection.has(State::HTTP_CLOSE_DELIMITED) {
-            connection.mark(State::HTTP_CONNECTION_CLOSE);
-            false
-        } else if connection.has(State::HTTP_WROTE_TRANSFER_ENCODING_HEADER) {
-            if !connection.has(NOT_CHUNKED | State::HTTP_WRITE_CALLED) {
-                self.write_status(b"200 OK");
-                self.end_head(true);
-            }
-            false
-        } else {
-            !connection.has(State::HTTP_WROTE_CONTENT_LENGTH_HEADER)
-        };
-        self.finish(data, 0, Rest::Buffer, adds_content_length, close_connection);
+        self.connection().clear_response_handlers();
+        self.finish(data, 0, Rest::Buffer, close_connection);
+    }
+
+    /// It closes, for nothing reads the body of the request.
+    #[cold]
+    pub(super) fn refuse(&self, status: &[u8]) {
+        self.write_status(status);
+        self.finish(b"", 0, Rest::Buffer, true);
     }
 
     pub(crate) fn try_end(&self, data: &[u8], total: usize, close_connection: bool) -> bool {
-        let rest = Rest::LeaveToCaller;
-        let is_written = self.finish(data, total as u64, rest, true, close_connection);
+        let is_written = self.finish(data, total as u64, Rest::LeaveToCaller, close_connection);
         if is_written {
             self.connection().clear_response_handlers();
         }
@@ -321,42 +489,74 @@ impl uws_res {
     }
 
     pub(crate) fn end_stream(&self, close_connection: bool) {
-        let connection = self.connection();
-        connection.clear_response_handlers();
-        self.write_status(b"200 OK");
-        if !connection.has(State::HTTP_WROTE_CONTENT_LENGTH_HEADER) {
-            self.end_head(true);
-        }
-        if connection.has(State::HTTP_CLOSE_DELIMITED) {
-            connection.mark(State::HTTP_CONNECTION_CLOSE);
-        }
-        self.finish(b"", 0, Rest::Buffer, false, close_connection);
+        self.connection().clear_response_handlers();
+        self.mark_close(close_connection);
+        self.start_body();
+        self.finish(b"", 0, Rest::Buffer, close_connection);
     }
 
     /// The caller may go on using the response: it does not close the socket.
     pub fn end_without_body(&self, close_connection: bool) {
-        let connection = self.connection();
-        let is_in_head = !connection.has(State::HTTP_WRITE_CALLED | State::HTTP_END_CALLED);
+        self.end_with_head(BodyLen::NotSent, close_connection);
+    }
+
+    pub(crate) fn end_head_of_stream(&self, close_connection: bool) {
+        self.end_with_head(BodyLen::Unknown, close_connection);
+    }
+
+    fn end_with_head(&self, body_len: BodyLen, close_connection: bool) {
         if close_connection {
-            if is_in_head && !connection.has(State::HTTP_CONNECTION_CLOSE) {
-                self.write_header(b"Connection", b"close");
-            }
-            connection.mark(State::HTTP_CONNECTION_CLOSE);
+            self.connection().mark(State::HTTP_CONNECTION_CLOSE);
         }
-        if is_in_head {
-            self.socket().write(b"\r\n");
+        if self.is_head_open() {
+            self.end_head(body_len);
         }
-        connection.mark(State::HTTP_END_CALLED);
-        connection.end_response();
+        self.end_silently();
+    }
+
+    pub(crate) fn end_send_file(&self, write_offset: u64, close_connection: bool) {
+        self.connection().offset.set(write_offset);
+        if close_connection {
+            self.connection().mark(State::HTTP_CONNECTION_CLOSE);
+        }
+        self.end_silently();
+    }
+
+    pub(crate) fn abandon(&self) {
+        self.connection().mark(State::HTTP_CONNECTION_CLOSE);
+        self.end_silently();
+    }
+
+    fn end_silently(&self) {
+        self.connection().mark(State::HTTP_END_CALLED);
+        self.end_response();
         self.reset_timeout();
     }
 
-    pub(crate) fn end_send_file(&self, write_offset: u64, _close_connection: bool) {
-        let connection = self.connection();
-        connection.http().offset.set(write_offset);
-        connection.mark(State::HTTP_END_CALLED);
-        connection.end_response();
-        self.reset_timeout();
+    pub(crate) fn accept_request_body(&self) -> bool {
+        if self.state().is_request_body_too_large() {
+            self.write_status(b"413 Request Entity Too Large");
+            self.end_without_body(true);
+            return false;
+        }
+        (self.connection().body_budget).set(self.context().max_request_body_size.get());
+        true
+    }
+
+    /// The abort handler finds the reason in the state.
+    #[cold]
+    pub(super) fn refuse_request_body(&self) {
+        self.connection().mark(State::HTTP_REQUEST_BODY_TOO_LARGE);
+        self.abort_request();
+        if self.is_closed() {
+            return;
+        }
+        if self.state().is_http_status_called() {
+            // The last chunk would make a truncated body look complete.
+            return self.raw().close(CloseCode::failure);
+        }
+        self.write_status(b"413 Payload Too Large");
+        self.end_without_body(true);
     }
 
     /// `total_len` is 0 if `data` is all of the body. False on backpressure.
@@ -365,83 +565,97 @@ impl uws_res {
         mut data: &[u8],
         mut total_len: u64,
         rest: Rest,
-        mut adds_content_length: bool,
         close_connection: bool,
     ) -> bool {
-        self.write_status(b"200 OK");
-        let (socket, connection) = (self.socket(), self.connection());
-        if connection.has(State::HTTP_NO_BODY_STATUS) {
-            (data, total_len, adds_content_length) = (b"", 0, false);
-        } else if total_len == 0 {
+        let connection = self.connection();
+        if total_len == 0 {
             total_len = data.len() as u64;
         }
-        if close_connection && !connection.has(State::HTTP_END_CALLED) {
-            if !connection.has(State::HTTP_CONNECTION_CLOSE | State::HTTP_WRITE_CALLED) {
-                self.write_header(b"Connection", b"close");
-            }
-            connection.mark(State::HTTP_CONNECTION_CLOSE);
+        self.mark_close(close_connection);
+        if self.is_head_open() {
+            self.end_head(BodyLen::Known(total_len));
         }
-        if connection.has(State::HTTP_WRITE_CALLED | State::HTTP_NODE_HAS_RESPONSE_TRAILERS)
-            && !connection.has(NOT_CHUNKED | State::HTTP_NO_BODY_STATUS)
-        {
-            self.finish_chunked(data);
-            return true;
+        if self.is_chunked() {
+            return self.finish_chunked(data, total_len, rest);
         }
-
-        if !connection.has(State::HTTP_END_CALLED | State::HTTP_WRITE_CALLED) {
-            self.write_mark();
-            if adds_content_length {
-                let mut digits = ItoaBuf::new();
-                let digits = itoa(&mut digits, total_len);
-                socket.write_all([b"Content-Length: ", digits, b"\r\n\r\n"]);
-                self.mark_wrote_content_length_header();
-            } else {
-                socket.write(b"\r\n");
-            }
+        if connection.framing() == State::HTTP_BODY_NONE {
+            (data, total_len) = (b"", 0);
         }
         connection.mark(State::HTTP_END_CALLED);
 
         let mut is_written = true;
         // An empty write would try to send the buffer.
         if !data.is_empty() {
-            let written = socket.write_with(data, rest, 0);
-            (connection.http().offset).update(|offset| offset + written.len as u64);
+            let written = self.socket().write_with(data, rest, 0);
+            (connection.offset).update(|offset| offset + written.len as u64);
             is_written = written.len == data.len() && !written.has_backpressure;
         }
         self.reset_timeout();
-        if connection.http().offset.get() == total_len {
+        if connection.offset.get() == total_len {
             self.complete();
         }
         is_written
     }
 
-    fn finish_chunked(&self, data: &[u8]) {
+    fn finish_chunked(&self, data: &[u8], total_len: u64, rest: Rest) -> bool {
+        const AFTER_LAST_DATA: &[u8] = b"\r\n0\r\n\r\n";
         let connection = self.connection();
-        self.end_head(true);
+        connection.mark(State::HTTP_WRITE_CALLED);
         if connection.has(State::HTTP_NODE_HAS_RESPONSE_TRAILERS) {
             self.write_body(data, b"\r\n");
             self.socket().write(&connection.http().last_chunk.take());
             connection.unmark(State::HTTP_NODE_HAS_RESPONSE_TRAILERS);
         } else if data.is_empty() {
             self.socket().write(b"0\r\n\r\n");
+        } else if rest == Rest::LeaveToCaller
+            && let Ok(chunk_len) = u32::try_from(total_len)
+        {
+            let mut head = [0; 10];
+            let head = match connection.has(State::HTTP_END_CALLED) {
+                true => b"",
+                false => chunk_head(&mut head, chunk_len),
+            };
+            connection.mark(State::HTTP_END_CALLED);
+            let written = (self.socket()).write_framed(head, data, AFTER_LAST_DATA, rest);
+            (connection.offset).update(|offset| offset + written.len as u64);
+            if connection.offset.get() != total_len {
+                self.reset_timeout();
+                return false;
+            }
         } else {
-            self.write_body(data, b"\r\n0\r\n\r\n");
+            self.write_body(data, AFTER_LAST_DATA);
         }
         if !self.complete() {
             self.reset_timeout();
+        }
+        true
+    }
+
+    pub(super) fn end_response(&self) {
+        let connection = self.connection();
+        connection.clear_response_handlers();
+        // The body of a request to `node:http` outlives its response.
+        if !connection.is_node.get() {
+            connection.on_data.set(None);
+        }
+        connection.unmark(State::HTTP_RESPONSE_PENDING);
+        let has_parked_bytes = connection.has(State::HTTP_HAS_PARKED_BYTES);
+        (connection.is_idle).set(connection.queued_responses.get() == 0 && !has_parked_bytes);
+        if has_parked_bytes {
+            self.raw().request_writable();
         }
     }
 
     /// True if that closed the socket.
     pub(super) fn complete(&self) -> bool {
         let connection = self.connection();
-        connection.end_response();
-        let is_being_read = self.is_being_read();
+        self.end_response();
+        let is_parsing = connection.is_parsing.get();
         if !self.is_corked() {
             // The rest of the read can be the body of the request.
-            return !(is_being_read && connection.is_node.get()) && self.close_if_done();
+            return !(is_parsing && connection.is_node.get()) && self.close_if_done();
         }
-        if !is_being_read {
+        if !is_parsing {
             self.uncork();
             return self.close_if_done();
         }
@@ -460,15 +674,79 @@ impl uws_res {
     fn close_if_sent(&self) -> bool {
         let is_sent = self.has_responded() && self.has_fully_drained();
         if is_sent {
-            self.shut_down_and_close();
+            self.close_after_last_byte();
         }
         is_sent
     }
 
-    /// The close keeps a client from sending more.
-    pub(super) fn shut_down_and_close(&self) {
+    /// What the peer still sends must not reset the connection under it. `node:http` closes like `destroySoon()`.
+    pub(super) fn close_after_last_byte(&self) {
+        let connection = self.connection();
+        if !connection.is_node.get() {
+            self.uncork();
+            // Nothing waits for the peer to answer the FIN.
+            self.report_gone();
+            self.abort_request();
+            if self.is_closed() {
+                return;
+            }
+            // So that what TLS still delivers is dropped.
+            connection.mark(State::HTTP_CONNECTION_CLOSE);
+            connection.unmark(State::HTTP_RESPONSE_PENDING);
+            if !self.can_close_without_lingering() {
+                return self.raw().close_lingering();
+            }
+        }
         self.raw().shutdown();
-        self.socket().close();
+        self.close();
+    }
+
+    fn can_close_without_lingering(&self) -> bool {
+        let connection = self.connection();
+        let len = u64::from(connection.fields_len.get()) + connection.offset.get();
+        connection.has(State::HTTP_PEER_SENT_ALL)
+            && !connection.has(State::HTTP_WRITE_CALLED)
+            && len <= MAX_LEN_WITHOUT_LINGERING
+            && connection.pauses.get().is_empty()
+            && ((connection.is_parsing.get() && !self.is_ssl())
+                || self.raw().queued_input() != QueuedInput::Data)
+    }
+
+    /// The last that the handler of the request hears.
+    pub(super) fn abort_request(&self) {
+        let connection = self.connection();
+        connection.on_data.set(None);
+        connection.on_writable.set(None);
+        connection.on_timeout.set(None);
+        if let Some(on_aborted) = connection.on_aborted.take() {
+            on_aborted(self, connection.user_data.get());
+        }
+    }
+
+    pub(super) fn close(&self) {
+        self.uncork();
+        match self.get_buffered_amount() {
+            0 => self.raw().close(CloseCode::normal),
+            _ => self.close_truncated(),
+        }
+    }
+
+    /// A close_notify would say that the stream is whole.
+    pub(super) fn close_truncated(&self) {
+        self.uncork();
+        self.raw().close(match self.is_ssl() {
+            true => CloseCode::fast_shutdown,
+            false => CloseCode::normal,
+        });
+    }
+
+    pub(super) fn close_over_unfinished_response(&self) {
+        if self.is_close_delimited_and_unfinished() {
+            return self.raw().close(CloseCode::failure);
+        }
+        self.raw().close(CloseCode::fast_shutdown);
+        // It drops what TLS holds back.
+        self.raw().close(CloseCode::fast_shutdown);
     }
 
     /// For what ends with `end_without_body` or `end_send_file`, outside of `corked`.
@@ -478,30 +756,55 @@ impl uws_res {
         }
     }
 
-    pub(crate) fn close_if_idle(&self) -> bool {
+    pub(crate) fn close_if_idle(&self, waits_for_close_notify: bool) -> bool {
         let connection = self.connection();
         if !connection.is_idle.get() {
             return false;
         }
         if connection.is_node.get() {
-            let is_request_open = connection.http().request_start_ms.get() != 0;
+            let is_request_open = connection.request_start_ms.get() != 0;
+            // The parser still counts its body.
+            let has_refused_head = !is_request_open
+                && connection.has(State::HTTP_NODE_PARSING_STOPPED)
+                && connection.parse_error.get().is_none();
             // In the handler of a request, the parser has not begun a chunked body yet.
-            if is_request_open && connection.on_data.get().is_some()
-                || connection.is_receiving_request()
+            if !has_refused_head
+                && (is_request_open && connection.on_data.get().is_some()
+                    || connection.is_receiving_request())
             {
                 return false;
             }
             if is_request_open && !self.has_fully_drained() {
-                self.close_when_idle();
+                connection.mark(State::HTTP_CLOSE_WHEN_IDLE);
                 return false;
             }
+        } else if !self.has_fully_drained() {
+            return false;
         }
-        self.socket().close();
+        self.uncork();
+        if self.is_ssl() && !waits_for_close_notify && self.get_buffered_amount() == 0 {
+            self.close_after_last_byte();
+        } else {
+            self.close();
+        }
         true
     }
 
+    /// For the graceful stop of `Bun.serve()`. At most one more request is handled.
     pub(crate) fn close_when_idle(&self) {
-        self.connection().mark(State::HTTP_CLOSE_WHEN_IDLE);
+        let connection = self.connection();
+        connection.mark(State::HTTP_CLOSE_WHEN_IDLE);
+        if connection.has(State::HTTP_HAS_PARKED_BYTES) {
+            return;
+        }
+        if !self.has_responded() || connection.is_idle.get() {
+            return connection.mark(State::HTTP_CONNECTION_CLOSE);
+        }
+        connection.idle_timeout.update(seconds_after_stop);
+        // A handshake keeps its own timeout.
+        if connection.is_open.get() {
+            self.reset_timeout();
+        }
     }
 
     pub(crate) fn set_on_writable(&self, handler: OnWritable, user_data: *mut c_void) {

@@ -4,22 +4,21 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use bun_hpack::Decoder;
-use bun_http_types::h2::{
-    CLIENT_PREFACE, DEFAULT_MAX_FRAME_SIZE, DEFAULT_WINDOW_SIZE, ErrorCode, FrameHeader, FrameType,
-    MAX_STREAM_ID, MAX_WINDOW_SIZE, SettingsType,
+use bun_http_types::h2::flow_control::{DEFAULT_WINDOW_SIZE, MAX_WINDOW_SIZE};
+use bun_http_types::h2::frame::flags::{ACK, END_HEADERS, END_STREAM, PADDED, PRIORITY};
+use bun_http_types::h2::frame::{
+    CONNECTION_PREFACE, ErrorCode, FrameHeader, FrameType, MAX_STREAM_ID,
 };
+use bun_http_types::h2::settings::{self, DEFAULT_MAX_FRAME_SIZE, MAX_MAX_FRAME_SIZE, SettingId};
 use bun_http1::queue::Queue;
 
-use super::output::{ACK, END_HEADERS, END_STREAM, Output, RecentStreams};
+use super::output::{Output, RecentStreams};
 use super::request::DecodeBuffer;
-use super::stream::{DEFAULT_TIMEOUT, Stream};
+use super::stream::{DEFAULT_TIMEOUT, State, Stream};
 use super::{
-    CONNECTION_WINDOW, HIGH_WATER_MARK, Host, INITIAL_STREAM_WINDOW, MAX_CONCURRENT_STREAMS,
+    CONNECTION_WINDOW, Close, HIGH_WATER_MARK, Host, INITIAL_STREAM_WINDOW, MAX_CONCURRENT_STREAMS,
     MAX_FRAME_SIZE, Request, Server, Socket,
 };
-
-const PADDED: u8 = 0x8;
-const PRIORITY: u8 = 0x20;
 
 /// Each INITIAL_WINDOW_SIZE walks the open streams.
 const MAX_SETTINGS_PER_FRAME: usize = 32;
@@ -61,10 +60,17 @@ pub struct Connection<H: Host> {
     pins: Cell<u32>,
     /// A call under a pin has left something to send.
     is_flush_due: Cell<bool>,
-    idle_timeout: Cell<u32>,
+    idle_timeout: Cell<u8>,
+    /// So `idle_timeout` depends on which streams are open.
+    pub(super) has_stream_timeouts: Cell<bool>,
     output: RefCell<Output>,
 
     decoder: RefCell<Decoder>,
+    is_reading: Cell<bool>,
+    /// TLS goes on reading until it has sent what it holds back.
+    has_failed: Cell<bool>,
+    /// What has arrived while a handler under `on_data` ran the event loop.
+    held_back: RefCell<Vec<u8>>,
     partial_frame: RefCell<Queue>,
     partial_header_block: RefCell<Option<PartialHeaderBlock>>,
     missing_preface: Cell<&'static [u8]>,
@@ -120,8 +126,10 @@ impl<H: Host> Pin<H> {
     fn end_event(&self) {
         self.flush();
         while self.output().queue.is_empty() && self.can_serve_waiting() {
+            let written = self.output().written;
             self.serve_waiting();
-            if self.output().queue.is_empty() {
+            // A handler that stops the server flushes the queue.
+            if self.output().queue.is_empty() && self.output().written == written {
                 break;
             }
             self.flush();
@@ -135,11 +143,10 @@ impl<H: Host> Pin<H> {
             stream.emit_aborted();
         }
         if self.has_sent_goaway.get() || self.has_received_goaway.get() {
-            if self.streams.borrow().is_empty() && self.output().queue.is_empty() {
-                self.close();
-            }
-        } else if self.is_flush_due.get()
-            && let Some(socket) = self.socket()
+            self.finish_if_drained();
+        }
+        if self.is_flush_due.get()
+            && let Some(socket) = self.live_socket()
         {
             socket.request_writable();
         }
@@ -165,47 +172,39 @@ impl<H: Host> Deref for Pin<H> {
 }
 
 impl<H: Host> Connection<H> {
-    /// `preface_len` bytes have arrived. `on_data` or `flush` follows.
+    /// `preface_len` bytes have arrived. The caller sets the first timeout, and `on_data` or `flush` follows.
     pub fn new(server: Rc<Server<H>>, socket: H::Socket, preface_len: usize) -> Rc<Self> {
         let mut output = Output::new();
-        let mut settings = [[0; 6]; 4];
-        for (setting, (id, value)) in settings.iter_mut().zip([
+        let settings = [
             (
-                SettingsType::SETTINGS_MAX_CONCURRENT_STREAMS,
+                SettingId::MaxConcurrentStreams,
                 MAX_CONCURRENT_STREAMS as u32,
             ),
+            (SettingId::InitialWindowSize, INITIAL_STREAM_WINDOW),
+            (SettingId::MaxFrameSize, MAX_FRAME_SIZE),
             (
-                SettingsType::SETTINGS_INITIAL_WINDOW_SIZE,
-                INITIAL_STREAM_WINDOW,
-            ),
-            (SettingsType::SETTINGS_MAX_FRAME_SIZE, MAX_FRAME_SIZE),
-            (
-                SettingsType::SETTINGS_MAX_HEADER_LIST_SIZE,
+                SettingId::MaxHeaderListSize,
                 server.max_header_list_size() as u32,
             ),
-        ]) {
-            setting[..2].copy_from_slice(&id.0.to_be_bytes());
-            setting[2..].copy_from_slice(&value.to_be_bytes());
-        }
-        output.frame(
-            FrameType::HTTP_FRAME_SETTINGS,
-            0,
-            0,
-            settings.as_flattened(),
-        );
+        ]
+        .map(|(id, value)| settings::entry(id as u16, value));
+        output.frame(FrameType::Settings, 0, 0, settings.as_flattened());
         output.window_update(0, CONNECTION_WINDOW - DEFAULT_WINDOW_SIZE);
-        socket.set_timeout(server.idle_timeout);
 
         Rc::new(Self {
             socket: Cell::new(Some(socket)),
             pins: Cell::new(0),
             is_flush_due: Cell::new(false),
             idle_timeout: Cell::new(server.idle_timeout),
+            has_stream_timeouts: Cell::new(false),
             output: RefCell::new(output),
             decoder: RefCell::new(Decoder::new()),
+            is_reading: Cell::new(false),
+            has_failed: Cell::new(false),
+            held_back: RefCell::default(),
             partial_frame: RefCell::default(),
             partial_header_block: RefCell::new(None),
-            missing_preface: Cell::new(CLIENT_PREFACE.get(preface_len..).unwrap_or_default()),
+            missing_preface: Cell::new(CONNECTION_PREFACE.get(preface_len..).unwrap_or_default()),
             has_received_settings: Cell::new(false),
             has_progressed: Cell::new(false),
             initial_send_window: Cell::new(DEFAULT_WINDOW_SIZE as i32),
@@ -233,10 +232,25 @@ impl<H: Host> Connection<H> {
         self.socket().is_none()
     }
 
-    fn close(&self) {
+    /// `None` once it is shut down.
+    fn live_socket(&self) -> Option<H::Socket> {
+        self.socket().filter(|socket| !socket.is_shut_down())
+    }
+
+    fn close(&self, how: Close) {
         if let Some(socket) = self.socket() {
-            socket.close();
+            socket.close(how);
         }
+    }
+
+    /// After a GOAWAY. True if it has.
+    fn finish_if_drained(&self) -> bool {
+        let is_drained = self.streams.borrow().is_empty() && self.output().queue.is_empty();
+        let Some(socket) = self.live_socket().filter(|_| is_drained) else {
+            return false;
+        };
+        socket.close(Close::Lingering);
+        true
     }
 
     pub(super) fn output(&self) -> RefMut<'_, Output> {
@@ -244,16 +258,49 @@ impl<H: Host> Connection<H> {
     }
 
     pub fn on_data(self: &Rc<Self>, data: &[u8]) {
+        self.borrow_shared_queue();
+        if self.is_reading.replace(true) {
+            return self.hold_back(data);
+        }
         let this = Pin::new(self);
-        this.borrow_shared_queue();
-        if let Err(code) = this.read(data) {
-            this.go_away(code);
+        this.read_or_fail(data);
+        while !this.held_back.borrow().is_empty() {
+            let held_back = this.held_back.take();
             if let Some(socket) = this.socket() {
-                socket.shutdown();
-                socket.close();
+                socket.resume();
             }
+            this.read_or_fail(&held_back);
+        }
+        this.is_reading.set(false);
+        // PINGs do not keep a connection alive whose streams are stalled, or whose server has stopped.
+        if !this.has_failed.get()
+            && (this.has_progressed.take()
+                || (this.streams.borrow().is_empty() && !this.server.is_stopping()))
+        {
+            this.restart_idle_timeout();
         }
         this.end_event();
+    }
+
+    #[cold]
+    fn hold_back(&self, data: &[u8]) {
+        self.held_back.borrow_mut().extend_from_slice(data);
+        if let Some(socket) = self.socket() {
+            socket.pause();
+        }
+    }
+
+    fn read_or_fail(self: &Rc<Self>, data: &[u8]) {
+        if !self.has_failed.get()
+            && let Err(code) = self.read(data)
+        {
+            self.has_failed.set(true);
+            self.go_away(code);
+            if let Some(socket) = self.socket() {
+                socket.shutdown();
+                socket.close(Close::Normally);
+            }
+        }
     }
 
     pub fn on_writable(self: &Rc<Self>) {
@@ -282,49 +329,72 @@ impl<H: Host> Connection<H> {
 
     pub fn on_timeout(self: &Rc<Self>) {
         let this = Pin::new(self);
+        if (this.socket()).is_some_and(|socket| socket.extend_timeout(this.idle_timeout.get())) {
+            return;
+        }
         let streams = this.streams.borrow().clone();
         for stream in &streams {
             stream.emit_timeout();
         }
         this.go_away(ErrorCode::NO_ERROR);
-        this.close();
+        // With none to abort it can wait, so that a request that crosses the GOAWAY is not reset.
+        let has_streams = !this.streams.borrow().is_empty();
+        this.close(match has_streams {
+            true => Close::Now,
+            false => Close::Normally,
+        });
     }
 
     pub fn on_end(&self) {
         self.flush();
-        self.close();
+        self.close(Close::Normally);
     }
 
     /// Aborts the streams.
-    pub fn close_all(connections: impl Iterator<Item = Rc<Self>>) {
+    pub fn close_all(connections: impl Iterator<Item = Rc<Self>>, how: Close) {
         for connection in pin_all(connections) {
             connection.go_away(ErrorCode::NO_ERROR);
-            connection.close();
+            connection.close(how);
         }
     }
 
     /// Returns how many it has closed. With `close_when_idle` the others follow after their last stream.
-    pub fn close_idle(connections: impl Iterator<Item = Rc<Self>>, close_when_idle: bool) -> usize {
+    pub fn close_idle(
+        server: &Server<H>,
+        connections: impl Iterator<Item = Rc<Self>>,
+        close_when_idle: bool,
+    ) -> usize {
+        (server.is_stopping).update(|is_stopping| is_stopping || close_when_idle);
         let mut closed = 0;
         for connection in pin_all(connections) {
-            let is_idle = connection.streams.borrow().is_empty();
-            if !connection.is_closed() && (is_idle || close_when_idle) {
+            if !close_when_idle && !connection.streams.borrow().is_empty() {
+                continue;
+            }
+            if connection.live_socket().is_some() {
                 connection.go_away(ErrorCode::NO_ERROR);
-                if is_idle {
-                    connection.close();
-                    closed += 1;
+                if !connection.finish_if_drained() {
+                    continue;
                 }
+                closed += 1;
+            }
+            // Only the graceful stop waits for the peer to answer.
+            if !close_when_idle && let Some(socket) = connection.socket() {
+                socket.report_gone();
             }
         }
         closed
     }
 
     fn go_away(&self, code: ErrorCode) {
+        self.queue_goaway(code);
+        self.flush();
+    }
+
+    fn queue_goaway(&self, code: ErrorCode) {
         if !self.has_sent_goaway.replace(true) {
             let payload = [self.last_processed_stream.get(), code.0].map(u32::to_be_bytes);
-            (self.output()).frame(FrameType::HTTP_FRAME_GOAWAY, 0, 0, payload.as_flattened());
+            (self.output()).frame(FrameType::GoAway, 0, 0, payload.as_flattened());
         }
-        self.flush();
     }
 
     pub fn flush(&self) {
@@ -397,7 +467,7 @@ impl<H: Host> Connection<H> {
     }
 
     pub(super) fn restart_idle_timeout(&self) {
-        if let Some(socket) = self.socket() {
+        if let Some(socket) = self.live_socket() {
             socket.set_timeout(self.idle_timeout.get());
         }
     }
@@ -408,8 +478,10 @@ impl<H: Host> Connection<H> {
         let streams = self.streams.borrow();
         let timeouts = streams.iter().map(|stream| match stream.timeout.get() {
             DEFAULT_TIMEOUT => default,
-            seconds => seconds.into(),
+            seconds => seconds,
         });
+        (self.has_stream_timeouts)
+            .set((streams.iter()).any(|stream| stream.timeout.get() != DEFAULT_TIMEOUT));
         let longest = timeouts.max_by_key(|seconds| seconds.wrapping_sub(1));
         self.idle_timeout.set(longest.unwrap_or(default));
         self.restart_idle_timeout();
@@ -527,21 +599,16 @@ impl<H: Host> Connection<H> {
                 self.partial_frame.replace(joined);
             }
         }
-
-        // A peer that holds streams open cannot keep the connection alive with PINGs.
-        if self.has_progressed.take() || self.streams.borrow().is_empty() {
-            self.restart_idle_timeout();
-        }
         Ok(())
     }
 
     /// Returns the start of a frame.
     fn read_frames<'a>(self: &Rc<Self>, mut data: &'a [u8]) -> Result<&'a [u8]> {
         while let Some((header, rest)) = data.split_first_chunk() {
-            if self.is_closed() {
+            if self.live_socket().is_none() {
                 return Ok(b"");
             }
-            let header = FrameHeader::decode(header);
+            let header = FrameHeader::parse(header);
             check(header.length <= MAX_FRAME_SIZE, ErrorCode::FRAME_SIZE_ERROR)?;
             let Some((payload, rest)) = rest.split_at_checked(header.length as usize) else {
                 break;
@@ -553,21 +620,10 @@ impl<H: Host> Connection<H> {
     }
 
     fn handle_frame(self: &Rc<Self>, header: FrameHeader, payload: &[u8]) -> Result {
-        const DATA: u8 = FrameType::HTTP_FRAME_DATA as u8;
-        const HEADERS: u8 = FrameType::HTTP_FRAME_HEADERS as u8;
-        const PRIORITY: u8 = FrameType::HTTP_FRAME_PRIORITY as u8;
-        const RST_STREAM: u8 = FrameType::HTTP_FRAME_RST_STREAM as u8;
-        const SETTINGS: u8 = FrameType::HTTP_FRAME_SETTINGS as u8;
-        const PUSH_PROMISE: u8 = FrameType::HTTP_FRAME_PUSH_PROMISE as u8;
-        const PING: u8 = FrameType::HTTP_FRAME_PING as u8;
-        const GOAWAY: u8 = FrameType::HTTP_FRAME_GOAWAY as u8;
-        const WINDOW_UPDATE: u8 = FrameType::HTTP_FRAME_WINDOW_UPDATE as u8;
-        const CONTINUATION: u8 = FrameType::HTTP_FRAME_CONTINUATION as u8;
-
-        let (kind, flags) = (header.type_, header.flags);
-        let id = header.stream_identifier & MAX_STREAM_ID;
+        let kind = FrameType::from_u8(header.frame_type);
+        let (flags, id) = (header.flags, header.stream_id);
         check(
-            self.has_received_settings.get() || kind == SETTINGS,
+            self.has_received_settings.get() || kind == Some(FrameType::Settings),
             ErrorCode::PROTOCOL_ERROR,
         )?;
         check(
@@ -576,16 +632,19 @@ impl<H: Host> Connection<H> {
         )?;
         if let Some(block) = &*self.partial_header_block.borrow() {
             check(
-                kind == CONTINUATION && id == block.frame.stream,
+                kind == Some(FrameType::Continuation) && id == block.frame.stream,
                 ErrorCode::PROTOCOL_ERROR,
             )?;
         }
 
+        let Some(kind) = kind else {
+            return Ok(());
+        };
         match kind {
-            DATA => self.handle_data(id, flags, payload),
-            HEADERS => self.handle_headers(id, flags, payload),
-            CONTINUATION => self.handle_continuation(flags, payload),
-            PRIORITY => {
+            FrameType::Data => self.handle_data(id, flags, payload),
+            FrameType::Headers => self.handle_headers(id, flags, payload),
+            FrameType::Continuation => self.handle_continuation(flags, payload),
+            FrameType::Priority => {
                 check(id != 0, ErrorCode::PROTOCOL_ERROR)?;
                 let &[a, b, c, d, _] = payload else {
                     return Err(ErrorCode::FRAME_SIZE_ERROR);
@@ -599,36 +658,36 @@ impl<H: Host> Connection<H> {
                 self.output().rst_stream(id, ErrorCode::PROTOCOL_ERROR);
                 Ok(())
             }
-            RST_STREAM => {
+            FrameType::RstStream => {
                 self.check_was_opened(id)?;
                 check(payload.len() == 4, ErrorCode::FRAME_SIZE_ERROR)?;
                 self.reset_by_peer.borrow_mut().add(id);
                 (self.find_stream(id)).map_or(Ok(()), |stream| self.abort_stream(&stream))
             }
-            SETTINGS => {
+            FrameType::Settings => {
                 check(id == 0, ErrorCode::PROTOCOL_ERROR)?;
                 self.handle_settings(flags, payload)
             }
-            PUSH_PROMISE => Err(ErrorCode::PROTOCOL_ERROR),
-            PING => {
+            FrameType::PushPromise => Err(ErrorCode::PROTOCOL_ERROR),
+            FrameType::Ping => {
                 check(id == 0, ErrorCode::PROTOCOL_ERROR)?;
                 check(payload.len() == 8, ErrorCode::FRAME_SIZE_ERROR)?;
                 if flags & ACK == 0 {
-                    (self.output()).control_frame(FrameType::HTTP_FRAME_PING, ACK, 0, payload);
+                    (self.output()).control_frame(FrameType::Ping, ACK, 0, payload);
                 }
                 Ok(())
             }
-            GOAWAY => {
+            FrameType::GoAway => {
                 check(id == 0, ErrorCode::PROTOCOL_ERROR)?;
                 check(payload.len() >= 8, ErrorCode::FRAME_SIZE_ERROR)?;
                 self.has_received_goaway.set(true);
                 Ok(())
             }
-            WINDOW_UPDATE => {
+            FrameType::WindowUpdate => {
                 let increment = payload.try_into().map(read_u31);
                 self.handle_window_update(id, increment.map_err(|_| ErrorCode::FRAME_SIZE_ERROR)?)
             }
-            _ => Ok(()),
+            FrameType::AltSvc | FrameType::Origin => Ok(()),
         }
     }
 
@@ -645,12 +704,12 @@ impl<H: Host> Connection<H> {
         )?;
         for &[a, b, c, d, e, f] in settings {
             let value = u32::from_be_bytes([c, d, e, f]);
-            match SettingsType(u16::from_be_bytes([a, b])) {
-                SettingsType::SETTINGS_HEADER_TABLE_SIZE => {
+            match SettingId::from_u16(u16::from_be_bytes([a, b])) {
+                Some(SettingId::HeaderTableSize) => {
                     self.output().encoder.set_max_table_size(value);
                 }
-                SettingsType::SETTINGS_ENABLE_PUSH => check(value <= 1, ErrorCode::PROTOCOL_ERROR)?,
-                SettingsType::SETTINGS_INITIAL_WINDOW_SIZE => {
+                Some(SettingId::EnablePush) => check(value <= 1, ErrorCode::PROTOCOL_ERROR)?,
+                Some(SettingId::InitialWindowSize) => {
                     let window = i32::try_from(value).map_err(|_| ErrorCode::FLOW_CONTROL_ERROR)?;
                     let delta = window - self.initial_send_window.replace(window);
                     for stream in &*self.streams.borrow() {
@@ -661,8 +720,8 @@ impl<H: Host> Connection<H> {
                         }
                     }
                 }
-                SettingsType::SETTINGS_MAX_FRAME_SIZE => {
-                    let range = DEFAULT_MAX_FRAME_SIZE..=bun_http_types::h2::MAX_FRAME_SIZE;
+                Some(SettingId::MaxFrameSize) => {
+                    let range = DEFAULT_MAX_FRAME_SIZE..=MAX_MAX_FRAME_SIZE;
                     check(range.contains(&value), ErrorCode::PROTOCOL_ERROR)?;
                     self.output().max_frame_size = value;
                 }
@@ -670,7 +729,7 @@ impl<H: Host> Connection<H> {
             }
         }
         self.has_received_settings.set(true);
-        (self.output()).control_frame(FrameType::HTTP_FRAME_SETTINGS, ACK, 0, b"");
+        (self.output()).control_frame(FrameType::Settings, ACK, 0, b"");
         Ok(())
     }
 
@@ -844,6 +903,9 @@ impl<H: Host> Connection<H> {
             return Ok(());
         }
         self.last_processed_stream.set(id);
+        if server.is_stopping() {
+            self.queue_goaway(ErrorCode::NO_ERROR);
+        }
 
         let Some((head, fields)) = decoded else {
             self.open_stream(frame, None).end_with_status(b"431");
@@ -862,13 +924,16 @@ impl<H: Host> Connection<H> {
             stream.end_with_status(b"501");
             return Ok(());
         };
-        if head.expects_continue() {
+        if (head.content_length).is_some_and(|len| len > server.max_request_body_size) {
+            stream.mark(State::REQUEST_BODY_TOO_LARGE);
+        } else if head.expects_continue {
             stream.write_continue();
         }
         let request = Request {
             method,
             path: head.path,
             authority: head.authority(),
+            content_length: head.content_length,
             fields,
         };
         if !server.host.route(&stream, request) && !stream.is_retired() {

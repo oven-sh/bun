@@ -13,6 +13,7 @@ use bun_http_types::Method::Method;
 use bun_http1::queue::Queue;
 
 pub use connection::Connection;
+pub use request::{Head, is_valid_trailer};
 pub use stream::{OnData, OnEvent, OnWritable, State, Stream};
 
 use connection::Pin;
@@ -28,15 +29,32 @@ const MAX_CONCURRENT_STREAMS: usize = 256;
 /// With this much queued for the socket, the rest of a body waits.
 const HIGH_WATER_MARK: usize = 256 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Close {
+    /// TLS waits for the close_notify of the peer.
+    Normally,
+    Now,
+    /// What the peer still sends does not reset the connection under what the kernel holds.
+    Lingering,
+    AsThreadEnds,
+}
+
 pub trait Socket: Copy {
     /// Returns how much it took. Nothing runs under it.
     fn write(self, bytes: &[u8]) -> usize;
     /// [`Connection::on_writable`] follows, as after a short write.
     fn request_writable(self);
+    fn pause(self);
+    fn resume(self);
     fn shutdown(self);
+    fn is_shut_down(self) -> bool;
     /// [`Connection::on_close`] runs under it, or later.
-    fn close(self);
-    fn set_timeout(self, seconds: u32);
+    fn close(self, how: Close);
+    /// Nothing waits for its close any more.
+    fn report_gone(self);
+    fn set_timeout(self, seconds: u8);
+    /// True if the peer still takes a blocked write, however slowly.
+    fn extend_timeout(self, seconds: u8) -> bool;
 }
 
 pub struct Request<'a, F> {
@@ -44,6 +62,7 @@ pub struct Request<'a, F> {
     pub path: &'a [u8],
     /// Or `host`, if there is none.
     pub authority: &'a [u8],
+    pub content_length: Option<u64>,
     /// With the pseudo-headers.
     pub fields: &'a [F],
 }
@@ -66,7 +85,10 @@ pub trait Host: Sized {
 pub struct Server<H: Host> {
     pub host: H,
     /// In seconds. 0 is none.
-    idle_timeout: u32,
+    idle_timeout: u8,
+    max_request_body_size: u64,
+    /// A connection that comes now gets one stream.
+    is_stopping: Cell<bool>,
     /// A connection swaps its empty one for it during an event.
     shared_queue: RefCell<Queue>,
     is_shared_queue_lent: Cell<bool>,
@@ -78,10 +100,12 @@ pub struct Server<H: Host> {
 }
 
 impl<H: Host> Server<H> {
-    pub fn new(host: H, idle_timeout: u32) -> Rc<Self> {
+    pub fn new(host: H, idle_timeout: u8, max_request_body_size: u64) -> Rc<Self> {
         Rc::new(Self {
             host,
             idle_timeout,
+            max_request_body_size,
+            is_stopping: Cell::new(false),
             shared_queue: RefCell::default(),
             is_shared_queue_lent: Cell::new(false),
             decode_buffer: RefCell::default(),
@@ -89,6 +113,14 @@ impl<H: Host> Server<H> {
             to_drain: RefCell::default(),
             is_drain_scheduled: Cell::new(false),
         })
+    }
+
+    pub fn idle_timeout(&self) -> u8 {
+        self.idle_timeout
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.is_stopping.get()
     }
 
     fn max_header_list_size(&self) -> usize {

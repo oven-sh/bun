@@ -71,7 +71,7 @@ async function bun(root: string, folder: string, ...args: string[]) {
 }
 
 const build = (root: string, folder = "library") =>
-  bun(root, folder, "compile", "--library", "src/index.ts", "src/version.ts");
+  bun(root, folder, "build", "--library", "src/index.ts", "src/version.ts");
 
 async function pack(root: string, folder = "library") {
   await build(root, folder);
@@ -152,7 +152,7 @@ const scene = (
   );
 
 describe.concurrent(
-  "bun compile, with no flag and no setup, compiles the .aot.ts files of a package from bun compile --library",
+  "bun compile, with no flag and no setup, compiles the .aot.ts files of a package from bun build --library",
   () => {
     scene("that bun add installed from its tarball", async root => {
       await bun(root, "app", "add", await pack(root));
@@ -182,7 +182,7 @@ describe.concurrent(
 
     scene("that --minify-syntax and --minify-whitespace made smaller", async root => {
       const flags = ["--minify-syntax", "--minify-whitespace"];
-      await bun(root, "library", "compile", "--library", "src/index.ts", "src/version.ts", ...flags);
+      await bun(root, "library", "build", "--library", "src/index.ts", "src/version.ts", ...flags);
       await bun(root, "app", "add", "../library/dist");
       expect(await compile(root)).toEqual(compiled(shapes()));
     });
@@ -225,7 +225,7 @@ describe.concurrent(
     scene(
       "whose entry points share a chunk",
       async root => {
-        await bun(root, "library", "compile", "--library", "src/index.ts", "src/make.ts", "--splitting");
+        await bun(root, "library", "build", "--library", "src/index.ts", "src/make.ts", "--splitting");
         const chunks = readdirSync(join(root, "library/dist"))
           .filter(name => /^index-\w+\./.test(name))
           .sort();
@@ -428,7 +428,7 @@ describe.concurrent(
       "library/src/index.ts": source,
     });
     const install = async (root: string) => {
-      await bun(root, "library", "compile", "--library");
+      await bun(root, "library", "build", "--library");
       const tarball = await bun(root, "library/dist", "pm", "pack", "--quiet", "--destination", root);
       await bun(root, "app", "add", tarball.trim());
     };
@@ -522,7 +522,7 @@ console.log(pick(["a"], 0), pick(["a"], 1), count({ name: "x" }), count({ name: 
     scene(
       "a package that bun link links",
       async root => {
-        await bun(root, "library", "compile", "--library");
+        await bun(root, "library", "build", "--library");
         await bun(root, "library/dist", "link");
         await bun(root, "app", "link", "joined");
         expect(await compile(root)).toEqual(compiled(typed(1, "library/dist/index.aot.ts"), "a,b\n"));
@@ -1390,9 +1390,9 @@ console.log(sum, numbers.join(), all.map(mine => mine.n + ":" + mine.on).join(),
       "two versions whose interfaces of one name differ, one of them under another typed package",
       async root => {
         await install(root);
-        await bun(root, "newer", "compile", "--library");
+        await bun(root, "newer", "build", "--library");
         cpSync(join(root, "newer/dist"), join(root, "between/node_modules/shapes"), { recursive: true });
-        await bun(root, "between", "compile", "--library");
+        await bun(root, "between", "build", "--library");
         cpSync(join(root, "between/dist"), join(root, "app/node_modules/between"), { recursive: true });
         cpSync(join(root, "newer/dist"), join(root, "app/node_modules/between/node_modules/shapes"), {
           recursive: true,

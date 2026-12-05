@@ -6,10 +6,7 @@ use core::ptr::{self, NonNull};
 use bun_boringssl_sys::OwnedSslCtx;
 use bun_core::Fd;
 
-use crate::{
-    InitializedGroup, LIBUS_SOCKET_DESCRIPTOR, Loop, SocketGroup, SocketKind, SslCtx,
-    us_bun_verify_error_t,
-};
+use crate::{InitializedGroup, LIBUS_SOCKET_DESCRIPTOR, Loop, SocketGroup, SocketKind, SslCtx};
 
 bun_core::declare_scope!(uws, visible);
 
@@ -138,6 +135,11 @@ impl us_socket_t {
         let _ = c::us_socket_close_now(self);
     }
 
+    pub(crate) fn close_lingering(&self) {
+        bun_core::scoped_log!(uws, "us_socket_close_lingering({:p})", self);
+        let _ = c::us_socket_close_lingering(self);
+    }
+
     pub fn shutdown(&self) {
         bun_core::scoped_log!(uws, "us_socket_shutdown({:p})", self);
         c::us_socket_shutdown(self);
@@ -229,7 +231,7 @@ impl us_socket_t {
 
     fn endpoint(&self, get_address_info: c::GetAddressInfo) -> Option<SocketAddr> {
         let (mut ip, mut port) = ([0; 16], 0);
-        let ip = match get_address_info(&mut ip, self, &mut ptr::null(), &mut port, &mut false) {
+        let ip = match get_address_info(&mut ip, self, &mut port) {
             4 => IpAddr::from(*ip.first_chunk::<4>()?),
             16 => IpAddr::from(ip),
             _ => return None,
@@ -239,10 +241,6 @@ impl us_socket_t {
 
     pub(crate) fn set_timeout(&self, seconds: u32) {
         c::us_socket_timeout(self, seconds);
-    }
-
-    pub(crate) fn set_long_timeout(&self, minutes: u32) {
-        c::us_socket_long_timeout(self, minutes);
     }
 
     pub(crate) fn set_nodelay(&self, enabled: bool) {
@@ -267,13 +265,6 @@ impl us_socket_t {
     /// `None` falls through to the default context; `error` aborts instead.
     pub(crate) fn sni_resolve(&self, ctx: Option<OwnedSslCtx>, error: bool) {
         c::us_socket_sni_resolve(self, ctx, error as c_int);
-    }
-
-    /// Install a socket-level SNI resolver on an already-adopted server-side
-    /// TLS socket (there is no listen socket to hang it off). Must run before
-    /// the handshake is driven.
-    pub fn on_server_name(&self) {
-        c::us_socket_on_server_name(self);
     }
 
     /// Node-compat `_handle` shape: `SSL*` for TLS sockets, fd-as-pointer for
@@ -319,15 +310,13 @@ impl us_socket_t {
         c::us_socket_start_tls_handshake(self);
     }
 
-    /// Refuse a bad server chain during the handshake, before the client
-    /// certificate goes out. No-op on a server socket or after the handshake.
-    pub fn set_inline_reject(&self) {
-        c::us_socket_set_inline_reject(self);
-    }
-
     /// Drop the handshake flight that is held across the handshake callback.
     pub fn release_held_flight(&self) {
         c::us_socket_release_held_flight(self);
+    }
+
+    pub fn set_owner_holds_tail(&self) {
+        c::us_socket_set_owner_holds_tail(self);
     }
 
     /// A shutdown before the first handshake step sends its FIN after that step.
@@ -371,6 +360,20 @@ impl us_socket_t {
         rc
     }
 
+    /// Plain TCP only.
+    pub(crate) fn write2(&self, first: &[u8], second: &[u8]) -> i32 {
+        // SAFETY: both slices valid for their respective lengths
+        unsafe {
+            c::us_socket_write2(
+                self,
+                first.as_ptr(),
+                i32::try_from(first.len()).expect("int cast"),
+                second.as_ptr(),
+                i32::try_from(second.len()).expect("int cast"),
+            )
+        }
+    }
+
     #[cfg(not(windows))]
     pub(crate) fn write_fd(&self, data: &[u8], file_descriptor: Fd) -> i32 {
         let rc = unsafe {
@@ -388,28 +391,6 @@ impl us_socket_t {
             self,
             data.len(),
             file_descriptor.native(),
-            rc
-        );
-        rc
-    }
-
-    pub fn write2(&self, first: &[u8], second: &[u8]) -> i32 {
-        let rc = unsafe {
-            // SAFETY: both slices valid for their respective lengths
-            c::us_socket_write2(
-                self,
-                first.as_ptr(),
-                first.len(),
-                second.as_ptr(),
-                second.len(),
-            )
-        };
-        bun_core::scoped_log!(
-            uws,
-            "us_socket_write2({:p}, {}, {}) = {}",
-            self,
-            first.len(),
-            second.len(),
             rc
         );
         rc
@@ -454,8 +435,8 @@ impl us_socket_t {
         c::us_socket_flush(self);
     }
 
-    pub(crate) fn send_file_needs_more(&self) {
-        c::us_socket_sendfile_needs_more(self);
+    pub(crate) fn request_writable(&self) {
+        c::us_socket_request_writable(self);
     }
 
     /// SO_RCVBUF / SO_SNDBUF. `size == 0` reads the current value, non-zero sets it. Returns 0
@@ -479,10 +460,6 @@ impl us_socket_t {
         }
     }
 
-    pub(crate) fn get_verify_error(&self) -> us_bun_verify_error_t {
-        c::us_socket_verify_error(self)
-    }
-
     pub(crate) fn get_error(&self) -> i32 {
         c::us_socket_get_error(self)
     }
@@ -491,40 +468,83 @@ impl us_socket_t {
         c::us_socket_is_established(self) > 0
     }
 
-    pub(crate) fn ssl_send_rejected(&self) -> bool {
-        c::us_socket_ssl_send_rejected(self) > 0
+    pub(crate) fn reject_send(&self, error: i32) {
+        c::us_internal_socket_reject_send(self, error);
     }
 
-    pub(crate) fn has_ssl_spill(&self) -> bool {
-        c::us_socket_ssl_spill_pending(self) != 0
+    pub(crate) fn rejected_send_error(&self) -> i32 {
+        c::us_socket_rejected_send_error(self)
+    }
+
+    pub(crate) fn ssl_spill_pending(&self) -> u32 {
+        c::us_socket_ssl_spill_pending(self)
     }
 
     pub(crate) fn has_dropped_ssl_spill(&self) -> bool {
         c::us_socket_ssl_spill_dropped(self) != 0
     }
 
+    pub(crate) fn close_waits_for_ssl_spill(&self) -> bool {
+        c::us_socket_ssl_close_waits_for_spill(self) != 0
+    }
+
     pub(crate) fn has_negotiated_http2(&self) -> bool {
         c::us_socket_alpn_is_h2(self) != 0
     }
 
-    pub(crate) fn server_name_rejects_unauthorized(&self) -> bool {
-        c::us_socket_server_name_reject_unauthorized(self) != 0
+    pub(crate) fn rejects_unauthorized(&self) -> bool {
+        c::us_socket_rejects_unauthorized(self) != 0
     }
 
     pub(crate) fn stalled_write_means_peer_gone(&self) -> bool {
         c::us_socket_stalled_write_means_peer_gone(self) != 0
     }
 
+    pub(crate) fn delivered_bytes(&self) -> Option<u64> {
+        let mut bytes = 0;
+        (c::us_socket_delivered_bytes(self, &mut bytes) == 0).then_some(bytes)
+    }
+
+    /// The new count, if it is at least `min_bytes` above `mark`.
+    pub(crate) fn delivered_since(&self, mut mark: u64, min_bytes: u64) -> Option<u64> {
+        (c::us_socket_delivered_since(self, &mut mark, min_bytes) != 0).then_some(mark)
+    }
+
+    /// A pause that asks for no writable event.
+    pub(crate) fn hold_reads(&self) {
+        c::us_socket_hold_reads(self);
+    }
+
+    pub(crate) fn release_reads(&self) {
+        c::us_socket_release_reads(self);
+    }
+
     pub(crate) fn is_paused(&self) -> bool {
         c::uws_socket_is_paused(self)
+    }
+
+    pub(crate) fn has_blocked_write(&self) -> bool {
+        c::uws_socket_has_blocked_write(self)
     }
 
     pub(crate) fn set_allows_half_open(&self, allows: bool) {
         c::uws_socket_set_allow_half_open(self, allows);
     }
 
-    pub(crate) fn set_hangup_closes_unsent(&self) {
-        c::uws_socket_set_hangup_closes_unsent(self);
+    pub(crate) fn set_hangup_closes_unsent(&self, closes: bool) {
+        c::uws_socket_set_hangup_closes_unsent(self, closes);
+    }
+
+    /// SAFETY: it is open, `data` is what follows all that its handlers have read, and fits an `int`.
+    pub(crate) unsafe fn dispatch_data(&self, data: &mut [u8]) {
+        // SAFETY: forwarded.
+        unsafe { c::us_dispatch_data(self, data.as_mut_ptr(), data.len() as c_int) };
+    }
+
+    /// SAFETY: it is open, and the peer has ended.
+    pub(crate) unsafe fn dispatch_end(&self) {
+        // SAFETY: forwarded.
+        unsafe { c::us_dispatch_end(self) };
     }
 
     /// SAFETY: the old kind and `kind` lead to the vtable of the group, whose handlers find their ext, which stays in place.
@@ -546,13 +566,8 @@ impl us_socket_t {
 pub(crate) mod c {
     use super::*;
 
-    pub(super) type GetAddressInfo = extern "C" fn(
-        &mut [u8; 16],
-        &us_socket_t,
-        &mut *const c_char,
-        &mut c_int,
-        &mut bool,
-    ) -> c_uint;
+    pub(super) type GetAddressInfo =
+        extern "C" fn(&mut [u8; 16], &us_socket_t, &mut c_int) -> c_uint;
 
     // Every C-side decl takes `us_socket_r` (= `us_socket_t* nonnull_arg`), so
     // mirror that here — passing null is UB and the typed methods above never do.
@@ -576,23 +591,18 @@ pub(crate) mod c {
             buf: *mut u8,
             length: *mut i32,
         );
-        // Both write an `in_addr` or an `in6_addr` to `buf`. Neither follows `is_ipv6`: C++ passes a `bool*`.
+        // Both write an `in_addr` or an `in6_addr` to `buf`.
         pub(super) safe fn us_get_remote_address_info(
             buf: &mut [u8; 16],
             s: &us_socket_t,
-            dest: &mut *const c_char,
             port: &mut c_int,
-            is_ipv6: &mut bool,
         ) -> c_uint;
         pub(super) safe fn us_get_local_address_info(
             buf: &mut [u8; 16],
             s: &us_socket_t,
-            dest: &mut *const c_char,
             port: &mut c_int,
-            is_ipv6: &mut bool,
         ) -> c_uint;
         pub(super) safe fn us_socket_timeout(s: &us_socket_t, seconds: c_uint);
-        pub(super) safe fn us_socket_long_timeout(s: &us_socket_t, minutes: c_uint);
         pub(super) safe fn us_socket_nodelay(s: &us_socket_t, enable: c_int);
         pub(super) safe fn us_socket_set_tos(s: &us_socket_t, tos: c_int) -> c_int;
         pub(super) safe fn us_socket_get_tos(s: &us_socket_t) -> c_int;
@@ -601,7 +611,6 @@ pub(crate) mod c {
             ctx: Option<OwnedSslCtx>,
             error: c_int,
         );
-        pub(super) safe fn us_socket_on_server_name(s: &us_socket_t);
         pub(super) safe fn us_socket_keepalive(
             s: &us_socket_t,
             enable: c_int,
@@ -618,19 +627,19 @@ pub(crate) mod c {
         pub fn us_socket_set_ssl_raw_tap(s: &us_socket_t, enabled: c_int);
 
         pub(super) fn us_socket_write(s: &us_socket_t, data: *const u8, length: i32) -> i32;
+        pub(super) fn us_socket_write2(
+            s: &us_socket_t,
+            header: *const u8,
+            header_length: i32,
+            payload: *const u8,
+            payload_length: i32,
+        ) -> i32;
         #[cfg(not(windows))]
         pub(super) fn us_socket_ipc_write_fd(
             s: &us_socket_t,
             data: *const u8,
             length: i32,
             fd: i32,
-        ) -> i32;
-        pub(super) fn us_socket_write2(
-            s: &us_socket_t,
-            header: *const u8,
-            len: usize,
-            payload: *const u8,
-            len2: usize,
         ) -> i32;
         pub(super) fn us_socket_raw_writev(
             s: &us_socket_t,
@@ -655,6 +664,7 @@ pub(crate) mod c {
             reason: *mut c_void,
         ) -> *mut us_socket_t;
         pub(super) safe fn us_socket_close_now(s: &us_socket_t) -> *mut us_socket_t;
+        pub(super) safe fn us_socket_close_lingering(s: &us_socket_t) -> *mut us_socket_t;
         pub(super) safe fn us_socket_shutdown(s: &us_socket_t);
         pub(super) safe fn us_socket_is_closed(s: &us_socket_t) -> i32;
         pub(super) fn us_socket_write_check_error(
@@ -665,7 +675,7 @@ pub(crate) mod c {
         ) -> i32;
         pub(super) safe fn us_socket_shutdown_read(s: &us_socket_t);
         pub(super) safe fn us_socket_is_shut_down(s: &us_socket_t) -> i32;
-        pub(super) safe fn us_socket_sendfile_needs_more(socket: &us_socket_t);
+        pub(super) safe fn us_socket_request_writable(s: &us_socket_t);
         pub(super) safe fn us_socket_get_fd(s: &us_socket_t) -> LIBUS_SOCKET_DESCRIPTOR;
         pub(super) safe fn us_socket_buffer_size(
             s: &us_socket_t,
@@ -673,19 +683,35 @@ pub(crate) mod c {
             size: c_int,
             out: &mut c_int,
         ) -> c_int;
-        pub(super) safe fn us_socket_verify_error(s: &us_socket_t) -> us_bun_verify_error_t;
         pub(super) safe fn us_socket_get_error(s: &us_socket_t) -> c_int;
         pub(super) safe fn us_socket_is_established(s: &us_socket_t) -> i32;
-        pub(super) safe fn us_socket_ssl_send_rejected(s: &us_socket_t) -> c_int;
-        pub(super) safe fn us_socket_ssl_spill_pending(s: &us_socket_t) -> c_uint;
+        pub(super) safe fn us_internal_socket_reject_send(s: &us_socket_t, error: c_int);
+        pub(super) safe fn us_socket_rejected_send_error(s: &us_socket_t) -> c_int;
         pub(super) safe fn us_socket_ssl_spill_dropped(s: &us_socket_t) -> c_int;
+        pub(super) safe fn us_socket_ssl_close_waits_for_spill(s: &us_socket_t) -> c_int;
         pub(super) safe fn us_socket_alpn_is_h2(s: &us_socket_t) -> c_int;
-        pub(super) safe fn us_socket_server_name_reject_unauthorized(s: &us_socket_t) -> c_int;
+        pub(super) safe fn us_socket_rejects_unauthorized(s: &us_socket_t) -> c_int;
         pub(super) safe fn us_socket_stalled_write_means_peer_gone(s: &us_socket_t) -> c_int;
+        pub(super) safe fn us_socket_delivered_bytes(s: &us_socket_t, bytes: &mut u64) -> c_int;
+        pub(super) safe fn us_socket_delivered_since(
+            s: &us_socket_t,
+            mark: &mut u64,
+            min_bytes: u64,
+        ) -> c_int;
+        pub(super) safe fn us_socket_hold_reads(s: &us_socket_t);
+        pub(super) safe fn us_socket_release_reads(s: &us_socket_t);
         pub(super) safe fn uws_socket_is_paused(s: &us_socket_t) -> bool;
+        pub(super) safe fn uws_socket_has_blocked_write(s: &us_socket_t) -> bool;
         pub(super) safe fn uws_socket_set_allow_half_open(s: &us_socket_t, allows: bool);
-        pub(super) safe fn uws_socket_set_hangup_closes_unsent(s: &us_socket_t);
+        pub(super) safe fn uws_socket_set_hangup_closes_unsent(s: &us_socket_t, closes: bool);
+        pub(super) fn us_dispatch_data(
+            s: &us_socket_t,
+            data: *mut u8,
+            len: c_int,
+        ) -> *mut us_socket_t;
+        pub(super) fn us_dispatch_end(s: &us_socket_t) -> *mut us_socket_t;
         pub(super) safe fn us_socket_queued_input(s: &us_socket_t) -> c_int;
+        pub(super) safe fn us_socket_ssl_spill_pending(s: &us_socket_t) -> c_uint;
 
         pub(crate) fn us_socket_adopt(
             s: &us_socket_t,
@@ -714,85 +740,10 @@ pub(crate) mod c {
             length: i32,
         ) -> *mut us_socket_t;
         pub(super) safe fn us_socket_start_tls_handshake(s: &us_socket_t);
-        pub(super) safe fn us_socket_set_inline_reject(s: &us_socket_t);
         pub(super) safe fn us_socket_release_held_flight(s: &us_socket_t);
         pub(super) safe fn us_socket_set_first_flight_before_fin(s: &us_socket_t);
+        pub(super) safe fn us_socket_set_owner_holds_tail(s: &us_socket_t);
     }
 }
 
 pub use c::us_socket_set_ssl_raw_tap;
-
-#[repr(C)]
-pub struct us_socket_stream_buffer_t {
-    pub(crate) list_ptr: *mut u8,
-    pub(crate) list_cap: usize,
-    pub(crate) list_len: usize,
-    pub(crate) total_bytes_written: usize,
-    pub(crate) cursor: usize,
-}
-
-/// Minimal structural mirror of `bun_io::StreamBuffer` for tier-0 interop.
-/// The higher-tier `bun_io::StreamBuffer` is field-identical and converts via
-/// `From`/`Into` (added in the move-in pass).
-pub struct StreamBuffer {
-    pub list: Vec<u8>,
-    pub cursor: usize,
-}
-
-impl us_socket_stream_buffer_t {
-    pub fn update(&mut self, stream_buffer: StreamBuffer) {
-        // Decompose the Vec<u8> backing `stream_buffer.list` into raw parts so
-        // the C side can read ptr/len/cap directly.
-        let mut list = core::mem::ManuallyDrop::new(stream_buffer.list);
-        if list.capacity() > 0 {
-            self.list_ptr = list.as_mut_ptr();
-        } else {
-            self.list_ptr = ptr::null_mut();
-        }
-        self.list_len = list.len();
-        self.list_cap = list.capacity();
-        self.cursor = stream_buffer.cursor;
-    }
-
-    pub fn wrote(&mut self, written: usize) {
-        self.total_bytes_written = self.total_bytes_written.saturating_add(written);
-    }
-
-    pub fn to_stream_buffer(&self) -> StreamBuffer {
-        StreamBuffer {
-            list: if !self.list_ptr.is_null() {
-                unsafe {
-                    // SAFETY: list_ptr/list_len/list_cap were produced by decomposing a
-                    // Vec<u8> in `update`; global allocator (mimalloc) matches.
-                    Vec::from_raw_parts(self.list_ptr, self.list_len, self.list_cap)
-                }
-            } else {
-                Vec::new()
-            },
-            cursor: self.cursor,
-        }
-    }
-
-    /// Explicit teardown — this struct is `#[repr(C)]` and freed via the
-    /// exported `us_socket_free_stream_buffer`, so no `Drop` impl.
-    ///
-    /// SAFETY: `list_ptr`/`list_cap` were produced by `update` (decomposed
-    /// `Vec<u8>` on the global mimalloc allocator). Not called more than once.
-    pub(crate) unsafe fn destroy(&mut self) {
-        if !self.list_ptr.is_null() {
-            unsafe {
-                // SAFETY: list_ptr/list_cap came from a decomposed Vec<u8> (global mimalloc).
-                drop(Vec::from_raw_parts(self.list_ptr, 0, self.list_cap));
-            }
-            self.list_ptr = core::ptr::null_mut();
-            self.list_cap = 0;
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn us_socket_free_stream_buffer(buffer: *mut us_socket_stream_buffer_t) {
-    // SAFETY: caller (C) passes a live us_socket_stream_buffer_t*
-    unsafe { (*buffer).destroy() };
-}
-// us_socket_buffered_js_write moved to src/runtime/socket/uws_jsc.rs

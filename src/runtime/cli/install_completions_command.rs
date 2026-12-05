@@ -176,10 +176,8 @@ impl InstallCompletionsCommand {
         {
             let filename: &[u8] = match shell {
                 Shell::Unknown => {
-                    Output::err_generic(
-                        "Unknown or unsupported shell. Please set $SHELL to one of zsh, fish, or bash.",
-                        format_args!(""),
-                    );
+                    Output::err_generic("Unknown or unsupported shell", format_args!(""));
+                    note!("Set $SHELL to zsh, fish, or bash");
                     note!("To manually output completions, run 'bun getcompletes'");
                     Global::exit(fail_exit_code);
                 }
@@ -214,9 +212,10 @@ impl InstallCompletionsCommand {
 
                             if !bun_paths::is_absolute(completions_dir) {
                                 pretty_errorln!(
-                                    "<r><red>error:<r> Please pass an absolute path. {} is invalid",
+                                    "<r><red>error:<r> {} is a relative path",
                                     bstr::BStr::new(completions_dir),
                                 );
+                                note!("Pass an absolute path");
                                 Global::exit(fail_exit_code);
                             }
 
@@ -224,7 +223,7 @@ impl InstallCompletionsCommand {
                                 Ok(d) => break 'found d,
                                 Err(err) => {
                                     pretty_errorln!(
-                                        "<r><red>error:<r> accessing {} errored {}",
+                                        "<r><red>error:<r> could not open {}: {}",
                                         bstr::BStr::new(completions_dir),
                                         bstr::BStr::new(err.name()),
                                     );
@@ -371,12 +370,12 @@ impl InstallCompletionsCommand {
 
                 if shell == Shell::Zsh {
                     pretty_errorln!(
-                        "\nzsh tip: One of the directories in $fpath might work. If you use oh-my-zsh, try mkdir $HOME/.oh-my-zsh/completions; and bun completions again\n.",
+                        "\nzsh tip: one of the directories in $fpath might work. If you use oh-my-zsh, run mkdir $HOME/.oh-my-zsh/completions and then bun completions again.\n",
                     );
                 }
 
                 print_errorln!(
-                    "Please either pipe it:\n   bun completions > /to/a/file\n\n Or pass a directory:\n\n   bun completions /my/completions/dir\n",
+                    "Pipe the completions to a file:\n   bun completions > /to/a/file\n\nOr pass a directory:\n   bun completions /my/completions/dir\n",
                 );
                 Global::exit(fail_exit_code);
             });

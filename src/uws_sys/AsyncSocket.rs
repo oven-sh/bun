@@ -8,7 +8,7 @@ use bun_core::vec::{BorrowedCursor, append_with};
 use bun_http1::queue::Queue;
 
 use crate::loop_::LoopData;
-use crate::{CloseCode, UsIoVec, us_socket_t};
+use crate::{UsIoVec, us_socket_t};
 
 const CORK_CAPACITY: usize = 128 * 1024;
 /// A longer write goes out behind the corked bytes, in the same system call.
@@ -89,7 +89,7 @@ impl CorkSlots {
 #[repr(C)]
 #[derive(Default)]
 pub(crate) struct SocketData {
-    /// The `JSNodeHTTPServerSocket`.
+    /// The `JSNodeHTTPServerSocket`, or what the next owner keeps here.
     pub(crate) node_socket: Cell<*mut c_void>,
     unsent: RefCell<Queue>,
 }
@@ -157,9 +157,9 @@ impl AsyncSocket {
         self.raw().write(bytes).max(0) as usize
     }
 
-    pub(crate) fn close(&self) {
-        self.uncork();
-        self.raw().close(CloseCode::normal);
+    pub(crate) fn keeping_closed_sockets<R>(&self, f: impl FnOnce() -> R) -> R {
+        // SAFETY: as in `loop_data`.
+        (unsafe { &*self.raw().group_loop() }.internal_loop_data).keeping_closed_sockets(f)
     }
 
     #[inline]
@@ -238,12 +238,16 @@ impl AsyncSocket {
     }
 
     pub(crate) fn clear_buffer(&self) {
-        self.data().unsent.take();
+        self.take_buffer();
+    }
+
+    pub(crate) fn take_buffer(&self) -> Queue {
+        self.data().unsent.take()
     }
 
     /// TLS can hold back records of what it has taken.
     pub(crate) fn has_fully_drained(&self) -> bool {
-        self.buffered_amount() == 0 && !self.raw().has_ssl_spill()
+        self.buffered_amount() == 0 && self.raw().ssl_spill_pending() == 0
     }
 
     fn send_buffered(&self) -> usize {

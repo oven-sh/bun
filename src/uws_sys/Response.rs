@@ -8,7 +8,6 @@ use crate::thunk;
 use crate::thunk::OpaqueHandle;
 use bun_core::{BoundedArray, Fd};
 use bun_ptr::{AnyRefCounted, RefPtr};
-use bun_websocket::deflate::Params;
 
 // ─── Forward-declared opaques (cycle-break: were `bun_uws::*`, tier > 0) ───
 /// Remote socket address as returned by uWS. The IP text is copied into
@@ -71,7 +70,7 @@ impl<const SSL: bool> core::ops::Deref for Response<SSL> {
 impl<const SSL: bool> Response<SSL> {
     /// The `AnyResponse` variant for this `SSL` flag.
     #[inline]
-    pub(crate) fn res_to_any(res: *mut uws_res) -> AnyResponse {
+    pub fn res_to_any(res: *mut uws_res) -> AnyResponse {
         if SSL {
             AnyResponse::SSL(res.cast())
         } else {
@@ -228,40 +227,18 @@ macro_rules! variant_dispatch {
 }
 
 impl AnyResponse {
-    pub fn assert_ssl(self) -> *mut TLSResponse {
-        match self {
-            AnyResponse::SSL(resp) => resp,
-            AnyResponse::TCP(_) => panic!("Expected SSL response, got TCP response"),
-            AnyResponse::H3(_) | AnyResponse::H2(_) => {
-                panic!("Expected SSL response, got a stream response")
-            }
+    /// Calls `on_writable` once the socket takes more, and arms the idle timeout for the wait. For sendfile, which is plain HTTP/1 only.
+    pub fn request_writable(self) {
+        if let AnyResponse::TCP(ptr) = self {
+            TCPResponse::as_handle(ptr).request_writable();
         }
     }
 
-    pub fn assert_no_ssl(self) -> *mut TCPResponse {
-        match self {
-            AnyResponse::SSL(_) => panic!("Expected TCP response, got SSL response"),
-            AnyResponse::TCP(resp) => resp,
-            AnyResponse::H3(_) | AnyResponse::H2(_) => {
-                panic!("Expected TCP response, got a stream response")
-            }
+    /// An H2 or H3 stream keeps sending after the peer ends its side.
+    pub fn mark_fixed_length_file_body(self) {
+        if let Some(res) = self.http1() {
+            res.mark_fixed_length_file_body();
         }
-    }
-
-    pub fn mark_needs_more(self) {
-        any_dispatch!(self, |r| r.mark_needs_more())
-    }
-
-    pub fn mark_wrote_content_length_header(self) {
-        any_dispatch!(self, |r| r.mark_wrote_content_length_header())
-    }
-
-    pub fn mark_wrote_date_header(self) {
-        any_dispatch!(self, |r| r.mark_wrote_date_header())
-    }
-
-    pub fn write_mark(self) {
-        any_dispatch!(self, |r| r.write_mark())
     }
 
     pub fn end_send_file(self, write_offset: u64, close_connection: bool) {
@@ -309,12 +286,42 @@ impl AnyResponse {
         any_dispatch!(self, |r| r.flush_headers(flush_immediately))
     }
 
+    /// Ends the header section of a live HTTP/1 response whose body has sent nothing yet.
+    pub fn commit_head(self) {
+        // HTTP/2 and HTTP/3 send HEADERS with the first DATA frame.
+        if let Some(res) = self.http1() {
+            res.commit_head();
+        }
+    }
+
     pub fn is_corked(self) -> bool {
         any_dispatch!(self, |r| r.is_corked())
     }
 
     pub fn uncork(self) {
         any_dispatch!(self, |r| r.uncork())
+    }
+
+    /// See `uws_res::send_corked`. H2 and H3 have no cork buffer.
+    pub fn send_corked(self) {
+        if let Some(res) = self.http1() {
+            res.send_corked();
+        }
+    }
+
+    /// See `uws_res::send_when_complete`. HTTP/1 only.
+    pub fn send_when_complete(self) {
+        if let Some(res) = self.http1() {
+            res.send_when_complete();
+        }
+    }
+
+    /// HTTP/2: END_STREAM on the HEADERS frame, or `content-length: 0`. A QUIC FIN is only seen by a read after dispatch.
+    pub fn request_body_ended(self) -> bool {
+        match self {
+            AnyResponse::H2(ptr) => H2Response::as_handle(ptr).request_body_ended(),
+            AnyResponse::SSL(_) | AnyResponse::TCP(_) | AnyResponse::H3(_) => false,
+        }
     }
 
     pub fn get_buffered_amount(self) -> u64 {
@@ -327,10 +334,6 @@ impl AnyResponse {
             Some(res) => res.has_fully_drained(),
             None => self.get_buffered_amount() == 0,
         }
-    }
-
-    pub fn write_continue(self) {
-        any_dispatch!(self, |r| r.write_continue())
     }
 
     pub fn write_informational(self, data: &[u8]) {
@@ -397,12 +400,18 @@ impl AnyResponse {
             bun_opaque::opaque_deref_mut(r).grow_request_window();
         }
     }
+    /// Stops reading the request body. uWS keeps the socket paused until everyone who paused it has resumed it.
     pub fn pause(self) {
         any_dispatch!(self, |r| r.pause())
     }
 
     pub fn resume(self) {
         any_dispatch!(self, |r| r.resume())
+    }
+
+    /// Returns true between `pause()` and `resume()`. node:http only, so HTTP/1 only.
+    pub fn is_paused(self) -> bool {
+        self.http1().is_some_and(uws_res::is_paused)
     }
 
     pub fn write_header_int(self, key: &[u8], value: u64) {
@@ -413,6 +422,26 @@ impl AnyResponse {
         any_dispatch!(self, |r| r.end_without_body(close_connection))
     }
 
+    /// For a handler that can read the request body: `maxRequestBodySize` holds from here on. Returns false, with 413 sent, if the Content-Length is already over it.
+    pub fn accept_request_body(self) -> bool {
+        any_dispatch!(self, |r| r.accept_request_body())
+    }
+
+    /// Ends the response to a HEAD whose GET would stream its body: HTTP/1.1 says `Transfer-Encoding: chunked`, as that GET would.
+    pub fn end_head_of_stream(self, close_connection: bool) {
+        match self.http1() {
+            Some(res) => res.end_head_of_stream(close_connection),
+            None => self.end_without_body(close_connection),
+        }
+    }
+
+    /// Marks the response ended without writing anything. HTTP/1 only: node:http's `destroy()` is the one caller.
+    pub fn abandon(self) {
+        if let Some(res) = self.http1() {
+            res.abandon();
+        }
+    }
+
     /// HTTP/1 only: the handlers of an HTTP/2 or HTTP/3 stream belong to one response.
     pub fn clear_handlers_of<U>(self, user_data: *mut U) {
         if let Some(res) = self.http1() {
@@ -421,8 +450,8 @@ impl AnyResponse {
     }
 
     /// HTTP/1 only: an HTTP/2 or HTTP/3 stream has no socket read to finish.
-    pub fn close_after_message_if_parsing(self) -> bool {
-        (self.http1()).is_some_and(uws_res::close_after_message_if_parsing)
+    pub fn close_after_message_if_parsing(self, drop_corked: bool) -> bool {
+        (self.http1()).is_some_and(|res| res.close_after_message_if_parsing(drop_corked))
     }
 
     pub fn force_close(self) {
@@ -498,6 +527,13 @@ impl AnyResponse {
         any_dispatch!(self, |r| r.reset_timeout())
     }
 
+    /// Disarms an HTTP/1 connection's idle timer until the next write, for a response that waits on the server's own work (a bundle build).
+    pub fn suspend_timeout(self) {
+        if let Some(res) = self.http1() {
+            res.raw().set_timeout(0);
+        }
+    }
+
     pub fn clear_on_data(self) {
         any_dispatch!(self, |r| r.clear_on_data())
     }
@@ -523,9 +559,9 @@ impl AnyResponse {
         any_dispatch!(self, |r| r.run_corked_with_type(handler, data))
     }
 
-    /// See `uws_res::can_upgrade`.
+    /// False if the socket is closed or already sent its FIN / close_notify.
     pub fn can_upgrade(self) -> bool {
-        self.http1().is_some_and(uws_res::can_upgrade)
+        self.http1().is_some_and(|res| !res.has_ended())
     }
 
     /// Returns false if the socket can't be upgraded (see `can_upgrade`). Nothing was written and
@@ -546,21 +582,6 @@ impl AnyResponse {
             sec_web_socket_extensions,
             ctx,
         )
-    }
-
-    /// See `uws_res::write_handshake`.
-    pub fn write_handshake(self, handshake: &[u8]) -> bool {
-        (self.http1()).is_some_and(|res| res.write_handshake(handshake))
-    }
-
-    /// After `write_handshake` succeeded.
-    pub fn become_web_socket<D>(
-        self,
-        data: *mut D,
-        deflate_params: Option<Params>,
-        ctx: &WebSocketUpgradeContext,
-    ) {
-        (self.http1().unwrap()).become_web_socket(data.cast(), deflate_params, ctx)
     }
 }
 
@@ -604,17 +625,18 @@ bitflags::bitflags! {
         const HTTP_CONNECTION_CLOSE            = 16;
         const HTTP_WROTE_CONTENT_LENGTH_HEADER = 32;
         const HTTP_WROTE_DATE_HEADER           = 64;
-        const HTTP_WROTE_TRANSFER_ENCODING_HEADER = 128;
+        const HTTP_REQUEST_BODY_TOO_LARGE      = 128;
         /// HTTP/1.0
         const HTTP_ANCIENT_REQUEST             = 1 << 8;
-        const HTTP_NO_BODY_STATUS              = 1 << 9;
-        const HTTP_CLOSE_DELIMITED             = 1 << 10;
-        /// The request whose handler runs has to queue its response.
-        const HTTP_NODE_PIPELINED_DISPATCH     = 1 << 11;
+        /// One value in two bits, which is 0 for `Content-Length`.
+        const HTTP_BODY_CHUNKED                = 1 << 9;
+        const HTTP_BODY_UNTIL_CLOSE            = 2 << 9;
+        const HTTP_BODY_NONE                   = 3 << 9;
+        /// 'connect' or 'upgrade' has the socket, and responses ahead of that request are still owed.
+        const HTTP_NODE_PARSER_DETACHED        = 1 << 11;
         const HTTP_NODE_PARSING_STOPPED        = 1 << 12;
-        /// Until the responses have drained.
-        const HTTP_NODE_READS_PAUSED           = 1 << 13;
-        const HTTP_NODE_TUNNEL_AFTER_BODY      = 1 << 14;
+        const HTTP_FRAMING_DECIDED             = 1 << 13;
+        const HTTP_NODE_LEAVE_AFTER_BODY       = 1 << 14;
         /// With something left to send.
         const HTTP_NODE_RECEIVED_FIN           = 1 << 15;
         const HTTP_NODE_HAS_RESPONSE_TRAILERS  = 1 << 16;
@@ -627,20 +649,36 @@ bitflags::bitflags! {
         /// Before we did.
         const HTTP_NODE_PEER_ENDED             = 1 << 22;
         const HTTP_NODE_HALF_CLOSED            = 1 << 23;
+        const HTTP_FIXED_LENGTH_FILE_BODY      = 1 << 24;
+        /// The JS socket gets each read before the parser does.
+        const HTTP_NODE_RAW_READS              = 1 << 25;
+        /// Even if the response never ends.
+        const HTTP_NODE_SHUTDOWN_AFTER_DRAIN   = 1 << 26;
+        const HTTP_WROTE_CONNECTION_HEADER     = 1 << 27;
+        const HTTP_WROTE_TRANSFER_ENCODING_HEADER = 1 << 28;
+        /// The first request says that it is the last.
+        const HTTP_ONLY_REQUEST                = 1 << 29;
+        /// The last read ended where that request ends.
+        const HTTP_PEER_SENT_ALL               = 1 << 30;
+        const HTTP_HAS_PARKED_BYTES            = 1 << 31;
     }
 }
 
 impl State {
     /// What outlives a response.
-    pub(crate) const OF_CONNECTION: Self = (Self::HTTP_NODE_PARSING_STOPPED)
-        .union(Self::HTTP_NODE_READS_PAUSED)
-        .union(Self::HTTP_NODE_TUNNEL_AFTER_BODY)
+    pub(crate) const OF_CONNECTION: Self = (Self::HTTP_NODE_PARSER_DETACHED)
+        .union(Self::HTTP_NODE_PARSING_STOPPED)
+        .union(Self::HTTP_NODE_LEAVE_AFTER_BODY)
         .union(Self::HTTP_NODE_RECEIVED_FIN)
         .union(Self::HTTP_CLOSE_WHEN_IDLE)
+        .union(Self::HTTP_NODE_NOTIFY_READ_PARSED)
         .union(Self::HTTP_NODE_CLOSE_AFTER_MESSAGE)
         .union(Self::HTTP_NODE_CLOSE_AFTER_DRAIN)
         .union(Self::HTTP_NODE_PEER_ENDED)
-        .union(Self::HTTP_NODE_HALF_CLOSED);
+        .union(Self::HTTP_NODE_HALF_CLOSED)
+        .union(Self::HTTP_NODE_RAW_READS)
+        .union(Self::HTTP_NODE_SHUTDOWN_AFTER_DRAIN)
+        .union(Self::HTTP_HAS_PARKED_BYTES);
 
     #[inline]
     pub fn is_response_pending(self) -> bool {
@@ -648,8 +686,8 @@ impl State {
     }
 
     #[inline]
-    pub fn has_written_content_length_header(self) -> bool {
-        self.bits() & State::HTTP_WROTE_CONTENT_LENGTH_HEADER.bits() != 0
+    pub fn is_request_body_too_large(self) -> bool {
+        self.bits() & State::HTTP_REQUEST_BODY_TOO_LARGE.bits() != 0
     }
 
     #[inline]
@@ -670,6 +708,11 @@ impl State {
     #[inline]
     pub fn is_http_connection_close(self) -> bool {
         self.bits() & State::HTTP_CONNECTION_CLOSE.bits() != 0
+    }
+
+    #[inline]
+    pub fn wrote_connection_header(self) -> bool {
+        self.contains(State::HTTP_WROTE_CONNECTION_HEADER)
     }
 
     #[inline]

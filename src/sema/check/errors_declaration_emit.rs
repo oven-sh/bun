@@ -1516,8 +1516,14 @@ impl<'p, 's> Checker<'p, 's> {
         at: Enclosing,
         should_compute_alias_to_make_visible: bool,
     ) -> Access {
+        // With `SymbolFlagsExportValue`, an exported declaration is found as its local symbol. That has only the
+        // declarations of this file, also if the export merges with an alias.
+        let flags = match meaning {
+            Meaning::ValueOfName => SymFlags::VALUE | SymFlags::EXPORT_VALUE,
+            _ => meaning.flags(),
+        };
         let found = self
-            .resolve(at.file, at.scope, first, meaning.flags(), false)
+            .resolve(at.file, at.scope, first, flags, false)
             .unwrap_or(None);
         let mut result = Access {
             accessibility: Accessibility::NotResolved,

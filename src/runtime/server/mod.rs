@@ -282,7 +282,7 @@ pub(crate) struct NewServer<const SSL: bool, const DEBUG: bool> {
     terminated: core::cell::Cell<bool>,
 
     /// Shared plugin state; also passed through `JSValue::then` as a promise context.
-    pub(crate) plugins: JsCell<Option<bun_ptr::RefPtr<ServePlugins>>>,
+    pub(crate) plugins: OnceCell<bun_ptr::RefPtr<ServePlugins>>,
 
     pub(crate) dev_server: JsCell<Option<Box<crate::bake::DevServer::DevServer>>>,
 
@@ -336,10 +336,7 @@ impl<const SSL: bool, const DEBUG: bool> Drop for NewServer<SSL, DEBUG> {
         // Before `config`, which owns the arena the dev server's transpilers borrow.
         drop(self.dev_server.take());
         if let Some(plugins) = self.plugins.get() {
-            // SAFETY: the intrusive refcount permits mutation through any owner. Each server has its
-            // own `ServePlugins`, so no other `&mut` to it is live while the server is being freed.
-            unsafe { &mut *plugins.as_ptr() }
-                .forget_server(AnyServer::from(std::ptr::from_ref::<Self>(self)));
+            plugins.forget_server(AnyServer::from(std::ptr::from_ref::<Self>(self)));
         }
         // The remaining owned fields (config, base_url, h3_alt_svc,
         // user_routes, all_closed_promise) drop automatically.
@@ -1350,7 +1347,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             all_closed_promise: JsCell::new(jsc::JSPromiseStrong::default()),
             poll_ref: KeepAlive::default(),
             terminated: core::cell::Cell::new(false),
-            plugins: JsCell::new(None),
+            plugins: OnceCell::new(),
             user_routes: JsCell::new(Vec::new()),
             on_clienterror: core::cell::Cell::new(JSValue::ZERO),
             node_socket_config: JsCell::new(None),
@@ -1406,7 +1403,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             dev.plugin_state = crate::bake::DevServer::PluginState::Pending;
             let server = AnyServer::from(std::ptr::from_ref(self));
             let plugins = ServePlugins::init_pending(self.global_this(), plugin, setup, server);
-            self.plugins.set(Some(plugins));
+            assert!(self.plugins.set(plugins).is_ok());
         }
         // A reload gets here after `set_inspector_server_id` ran.
         dev.inspector_server_id = self.inspector_server_id.get();
@@ -1689,7 +1686,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 .unwrap_or_default();
             // `load_and_resolve_plugins` adds the plugins of `bake.config.ts`.
             if !names.is_empty() || vm.bake_config_plugins.get().has() {
-                self.plugins.set(Some(ServePlugins::init(names)));
+                let _ = self.plugins.set(ServePlugins::init(names));
             }
         }
 

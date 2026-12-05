@@ -38,14 +38,14 @@ enum Kind {
     Copy { distance: usize },
 }
 
-/// For each place from `start` on: the longest copy for each size of a distance.
-fn copies(bytes: &[u8], start: usize) -> Vec<Vec<(usize, usize)>> {
+/// For each place: the longest copy for each size of a distance.
+fn copies(bytes: &[u8]) -> Vec<Vec<(usize, usize)>> {
     let mut places: BTreeMap<&[u8; MIN_COPY], Vec<usize>> = BTreeMap::new();
     let mut all = Vec::new();
     for (at, key) in bytes.array_windows().enumerate() {
         let earlier = places.entry(key).or_default();
         let mut best = BTreeMap::new();
-        for &from in earlier.iter().rev().take(2000).filter(|_| at >= start) {
+        for &from in earlier.iter().rev().take(2000) {
             let length = bytes[at..]
                 .iter()
                 .zip(&bytes[from..])
@@ -65,11 +65,10 @@ fn copies(bytes: &[u8], start: usize) -> Vec<Vec<(usize, usize)>> {
     all
 }
 
-pub(crate) fn squeeze(number: usize, base: &[u8], item: &[u8]) -> Vec<u8> {
-    let bytes = [base, item].concat();
-    let copies = copies(&bytes, base.len());
+pub(crate) fn squeeze(number: usize, bytes: &[u8]) -> Vec<u8> {
+    let copies = copies(bytes);
     let mut best = vec![(0, 0, Kind::Literal); bytes.len() + 1];
-    for at in (base.len()..bytes.len()).rev() {
+    for at in (0..bytes.len()).rev() {
         let literals = (1..=MAX_LITERALS.min(bytes.len() - at)).map(|it| (it, Kind::Literal));
         let units = bytes[at..].as_chunks::<2>().0.iter().take(MAX_LITERALS);
         let narrow =
@@ -80,7 +79,7 @@ pub(crate) fn squeeze(number: usize, base: &[u8], item: &[u8]) -> Vec<u8> {
         });
         let ways = literals.chain(narrow).chain(copies).map(|(length, kind)| {
             (
-                best[at + length].0 + command(&bytes, at, length, kind).len(),
+                best[at + length].0 + command(bytes, at, length, kind).len(),
                 length,
                 kind,
             )
@@ -88,16 +87,15 @@ pub(crate) fn squeeze(number: usize, base: &[u8], item: &[u8]) -> Vec<u8> {
         best[at] = ways.min().expect("a way");
     }
     let mut squeezed = Vec::new();
-    assert!(number < MAX_ITEMS && item.len().is_multiple_of(2));
-    [number, item.len(), base.len()]
-        .into_iter()
-        .for_each(|it| push_number(&mut squeezed, it));
-    let mut at = base.len();
+    assert!(number < MAX_ITEMS && bytes.len().is_multiple_of(2));
+    push_number(&mut squeezed, number);
+    push_number(&mut squeezed, bytes.len());
+    let mut at = 0;
     while at < bytes.len() {
-        squeezed.extend(command(&bytes, at, best[at].1, best[at].2));
+        squeezed.extend(command(bytes, at, best[at].1, best[at].2));
         at += best[at].1;
     }
-    let mut expanded = [base, &vec![0; item.len()]].concat();
+    let mut expanded = vec![0; bytes.len()];
     Squeezed::new(&squeezed).expand(&mut expanded);
     assert!(expanded == bytes);
     squeezed

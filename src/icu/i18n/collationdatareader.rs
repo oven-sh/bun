@@ -124,20 +124,8 @@ pub(crate) fn read_tailoring(
         return Err(U_COLLATOR_VERSION_MISMATCH);
     }
     let image = Image::new(bytes.get(header_size..).ok_or(U_INVALID_FORMAT_ERROR)?)?;
-
-    // The ranges follow the codes. The upper 16 bits of a range are its limit, which is never 0.
     let codes_and_ranges = image.part(REORDER_CODES)?.unwrap_or_default();
-    let is_range = |entry: &&[u8; 4]| u32::from_ne_bytes(**entry) > 0xffff;
-    let ranges_length = codes_and_ranges
-        .as_chunks()
-        .0
-        .iter()
-        .rev()
-        .take_while(is_range)
-        .count();
-    let codes_length = codes_and_ranges.len() / 4 - ranges_length;
-    let reorder_table = image.part(REORDER_TABLE)?.and_then(<[u8]>::first_chunk);
-    check((codes_length != 0) == reorder_table.is_some())?;
+    let reorder_table = image.part(REORDER_TABLE)?.unwrap_or_default();
     check(numeric_primary(image.options()) == base.data.numeric_primary)?;
 
     let data = match image.part(TRIE)? {
@@ -147,40 +135,48 @@ pub(crate) fn read_tailoring(
         }
         None => Arc::clone(&base.data),
     };
-
-    let options = image.index(IX_OPTIONS) & 0xffff;
-    let reorder_codes = I32s::of(codes_and_ranges).slice(0..codes_length);
-    tailor(base, data, options, reorder_codes, &|settings| {
-        if let Some(table) = reorder_table {
-            let ranges = U32s::of(codes_and_ranges).slice(codes_length..);
-            settings.set_reorder_arrays(codes_length, ranges.try_to_vec()?, table);
-        }
-        Ok(())
-    })
+    tailor(base, data, image.options(), codes_and_ranges, reorder_table)
 }
 
 fn tailor(
     base: &CollationTailoring,
     data: Arc<CollationData>,
-    options: i32,
-    reorder_codes: I32s<'static>,
-    reorder: &dyn Fn(&mut CollationSettings) -> Result<(), UErrorCode>,
+    options: u32,
+    codes_and_ranges: &'static [u8],
+    reorder_table: &[u8],
 ) -> Result<CollationTailoring, UErrorCode> {
+    // The ranges follow the codes. The upper 16 bits of a range are its limit, which is never 0.
+    let is_range = |entry: &&[u8; 4]| u32::from_ne_bytes(**entry) > 0xffff;
+    let ranges_length = codes_and_ranges
+        .as_chunks()
+        .0
+        .iter()
+        .rev()
+        .take_while(is_range)
+        .count();
+    let codes_length = codes_and_ranges.len() / 4 - ranges_length;
+    let reorder_table = reorder_table.first_chunk();
+    check((codes_length != 0) == reorder_table.is_some())?;
+
     let mut settings = Arc::clone(&base.settings);
+    let options = (options & 0xffff) as i32;
     // The base settings have no reordering.
     if options != settings.options
-        || !reorder_codes.is_empty()
+        || reorder_table.is_some()
         || !collationfastlatin::options_are_current(&data, &settings)
     {
         let settings = try_make_mut(&mut settings)?;
         set_options(settings, options, &data)?;
-        reorder(settings)?;
+        if let Some(table) = reorder_table {
+            let ranges = U32s::of(codes_and_ranges).slice(codes_length..);
+            settings.set_reorder_arrays(codes_length, ranges.try_to_vec()?, table);
+        }
         collationfastlatin::set_options(&data, settings);
     }
     Ok(CollationTailoring {
         data,
         settings,
-        reorder_codes,
+        reorder_codes: I32s::of(codes_and_ranges).slice(0..codes_length),
         ..*base
     })
 }
@@ -206,16 +202,8 @@ pub(crate) fn read_packed_tailoring(
         Some(mappings) => read_mappings(&base.data, &mappings, &root, tailoring.options)?,
         None => Arc::clone(&base.data),
     };
-    let (options, codes) = (
-        tailoring.options & 0xffff,
-        I32s::of(tailoring.reorder_codes),
-    );
-    tailor(base, data, options as i32, codes, &|settings| {
-        if codes.is_empty() {
-            return Ok(());
-        }
-        settings.set_reordering(&base.data, &codes.try_to_vec()?)
-    })
+    let (codes_and_ranges, table) = (tailoring.reorder_codes_and_ranges, tailoring.reorder_table);
+    tailor(base, data, tailoring.options, codes_and_ranges, table)
 }
 
 struct Expanded {
@@ -250,8 +238,11 @@ fn open_packed(
     mappings: &Mappings<'static>,
     root: &Root<'static>,
 ) -> Result<CollationData, UErrorCode> {
-    let expanded = expand(mappings, root)?;
-    let trie = CollationTrie::open_packed(mappings, &expanded.index);
+    let (index, fast_latin_table): (&[_], &[_]) = match mappings.trie_in_place() {
+        Some(_) => (&[], &[]),
+        None => expand(mappings, root).map(|it| (&it.index[..], &it.fast_latin_table[..]))?,
+    };
+    let trie = CollationTrie::open_packed(mappings, index);
     let trie = trie.ok_or(U_INVALID_FORMAT_ERROR)?;
     let mut data = match base {
         Some(base) => CollationData::for_tailoring(base, trie),
@@ -262,7 +253,7 @@ fn open_packed(
     if mappings.jamo != 0 {
         data.jamo_ce32s = data.ce32s.slice(mappings.jamo..);
     }
-    data.fast_latin_table = U16s::from_chunks(&expanded.fast_latin_table);
+    data.fast_latin_table = U16s::from_chunks(fast_latin_table);
     Ok(data)
 }
 

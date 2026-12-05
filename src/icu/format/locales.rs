@@ -1,47 +1,28 @@
 //! The directories: of the names of locales that have packed bundles, and of all other files.
 
+use crate::key::Key;
 use crate::schema::Target;
 use crate::words::Words;
 use core::cmp::Ordering;
 
-/// Compares `name` with the key at the start of `key`, which ends with a NUL.
+/// Returns the index of `name` among the sorted keys whose offsets `offset_at` gives.
 #[inline]
-pub fn compare_with_key(name: &[u8], key: &[u8]) -> Ordering {
-    if let Some((a, b)) = name.iter().zip(key).find(|(a, b)| a != b) {
-        return a.cmp(b);
-    }
-    match key.get(name.len()) {
-        Some(0) => Ordering::Equal,
-        Some(_) => Ordering::Less,
-        None => Ordering::Greater,
-    }
-}
-
-#[inline]
-fn search(count: usize, compare: impl Fn(usize) -> Ordering) -> Option<usize> {
-    let (mut start, mut limit) = (0, count);
+fn search(
+    keys: &[u8],
+    count: usize,
+    name: &[u8],
+    offset_at: impl Fn(usize) -> u16,
+) -> Option<usize> {
+    let (name, mut start, mut limit) = (Key::new(name), 0, count);
     while start < limit {
         let middle = (start + limit) / 2;
-        match compare(middle) {
+        match name.compare(keys, offset_at(middle))? {
             Ordering::Less => limit = middle,
             Ordering::Greater => start = middle + 1,
             Ordering::Equal => return Some(middle),
         }
     }
     None
-}
-
-/// Returns the index of `name` among the sorted keys whose offsets `offset_at` gives.
-#[inline]
-pub fn search_keys(
-    keys: &[u8],
-    count: usize,
-    name: &[u8],
-    offset_at: impl Fn(usize) -> usize,
-) -> Option<usize> {
-    search(count, |i| {
-        compare_with_key(name, keys.get(offset_at(i)..).unwrap_or_default())
-    })
 }
 
 /// The count, four words for each locale in the order of their names, the strings that links lead to.
@@ -51,7 +32,7 @@ pub struct Locales<'a>(Words<'a>);
 #[derive(Clone, Copy)]
 pub struct Locale {
     pub unit: usize,
-    /// The index of the locale whose text predicts the text of this one. English refers to itself.
+    /// The index of the locale whose text predicts the text of this one, or its own.
     pub reference: usize,
     /// The index of its record in a cell.
     pub record: usize,
@@ -103,8 +84,8 @@ impl<'a> Locales<'a> {
     }
 
     pub fn find(self, keys: &[u8], name: &[u8]) -> Option<usize> {
-        let name_at = |i| self.0.index_at(1 + Locale::WORDS * i);
-        search_keys(keys, self.count(), name, name_at)
+        let name_at = |i| self.0.at(1 + Locale::WORDS * i);
+        search(keys, self.count(), name, name_at)
     }
 
     pub fn get(self, index: usize) -> Locale {
@@ -148,13 +129,14 @@ impl File {
 }
 
 impl<'a> Files<'a> {
-    pub fn new(item: &'a [u8]) -> Self {
-        Self(Words::of(item))
+    /// `bytes` has the item and what follows it.
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self(Words::of(bytes))
     }
 
     pub fn find(self, path: &[u8]) -> Option<File> {
-        let name_at = |i| self.0.index_at(1 + File::WORDS * i);
-        let index = search_keys(self.0.as_bytes(), self.0.index_at(0), path, name_at)?;
+        let name_at = |i| self.0.at(1 + File::WORDS * i);
+        let index = search(self.0.as_bytes(), self.0.index_at(0), path, name_at)?;
         let words = self.0.from(1 + File::WORDS * index);
         let (item, root) = (
             words.at(1),

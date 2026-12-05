@@ -7,12 +7,12 @@ use crate::common::cstring::{find_last_byte, split_once, until_nul};
 use crate::common::localefallback_data::*;
 use crate::common::maps::Map;
 use crate::common::memory::{
-    self, Appendable, best_effort, fail_on_oom, oom_checked, try_box, try_map_insert, try_push,
-    try_to_vec,
+    self, Appendable, best_effort, defer_oom, fail_on_oom, oom_checked, try_box, try_map_insert,
+    try_push, try_to_vec,
 };
 use crate::common::resource::{ResourceSink, ResourceValue};
 use crate::common::slice_ext::{SliceExt, SoftUnwrap};
-use crate::common::udata::bundle_may_be_replaced;
+use crate::common::udata::{bundle_may_be_replaced, searches_files};
 use crate::common::uinvchar::{append_invariant_chars, invariant_chars, invariant_prefix};
 use crate::common::uloc::{
     Language, Script, Subtag, Subtags, UKeywordsContext, find_row, uloc_get_default,
@@ -22,6 +22,7 @@ use crate::common::umutex::{Mutex, StaticMap, StaticSet, hash_of};
 use crate::common::unicode::uloc::{ULOC_FULLNAME_CAPACITY, ULOC_KEYWORD_AND_VALUES_CAPACITY};
 use crate::common::unicode::ures::*;
 use crate::common::uresdata::*;
+use crate::common::uresimp::{U_ICUDATA_BRKITR, U_ICUDATA_COLL};
 use crate::common::utypes::*;
 use bun_core::strings;
 use std::ffi::{CStr, CString};
@@ -227,6 +228,10 @@ fn find_entry(name: &[u8], tree: Tree) -> Result<Option<Entry>, UErrorCode> {
 #[cold]
 fn remember_missing(name: &[u8], tree: Tree) -> Option<Entry> {
     static ROOM: AtomicU32 = AtomicU32::new(1024);
+    // Most locales are missing there, and are looked up once for an object.
+    if matches!(tree, Some(U_ICUDATA_BRKITR | U_ICUDATA_COLL)) && !defer_oom(searches_files())? {
+        return None;
+    }
     (ROOM.try_update(Relaxed, Relaxed, |room| room.checked_sub(1))).ok()?;
     best_effort(|| missing_entry(name, tree))
 }
@@ -1378,15 +1383,16 @@ impl UResourceBundle {
         let mut entry = self.resource.entry;
         let mut helper: Option<Self> = None;
         let mut aliases = 0;
-        let mut did_root_once = false;
+        let mut path = create_path(self.path(), self.path(), keys);
+        let (mut did_root_once, mut lacks_path) = (false, false);
         loop {
             match entry.parent() {
                 Some(parent) => entry = parent,
-                None if did_root_once => return Err(U_MISSING_RESOURCE_ERROR),
+                None if did_root_once || lacks_path => return Err(U_MISSING_RESOURCE_ERROR),
                 // The last bundle is searched once more, to follow the aliases on the path.
                 None => did_root_once = true,
             }
-            let path = create_path(self.path(), helper.as_ref().unwrap_or(self).path(), keys);
+            let aliases_before = aliases;
             let (mut rest, mut container) = (&*path, entry.data.root_res);
             let mut step = rest;
             while let Some(res) = res_find_resource(&entry.data, container, &mut rest) {
@@ -1406,6 +1412,10 @@ impl UResourceBundle {
                     let target = helper.insert(resolve_alias(item, Some(self), Place::Unnamed)?);
                     (entry, container) = (target.resource.entry, target.resource.res);
                 }
+            }
+            lacks_path = aliases == aliases_before;
+            if let Some(helper) = helper.as_ref().filter(|_| !lacks_path) {
+                path = create_path(self.path(), helper.path(), keys);
             }
         }
     }

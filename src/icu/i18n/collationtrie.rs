@@ -88,7 +88,7 @@ pub(crate) enum Mapping {
 
 #[derive(Clone, Copy)]
 struct Packed {
-    index: &'static BmpIndex,
+    index: &'static [AtomicU16],
     values: &'static Values,
     null_entry: u16,
     runs: Runs<'static>,
@@ -96,6 +96,11 @@ struct Packed {
 
 /// There is room for one call for each trie.
 pub(crate) fn expand(mappings: &Mappings, root: &Root, index: &mut BmpIndex) {
+    if mappings.number == 0 {
+        // A page that is read first takes a second, slow fault when it is written. The other tries need this one.
+        let pages = PACKED_INDEX_2.iter().step_by(4096 / size_of::<u16>());
+        (pages.chain(PACKED_INDEX_2.last())).for_each(|it| it.store(0, Relaxed));
+    }
     let values = Values::of(mappings);
     let first_block = values.set_aside(mappings.values, root);
     mappings.expand_trie(root, index, &values.all, first_block);
@@ -151,16 +156,25 @@ impl CollationTrie {
         })
     }
 
-    /// `index` has been expanded.
+    /// `expanded` is the index, or empty if the trie is read in place.
     pub(crate) fn open_packed(
         mappings: &Mappings<'static>,
-        index: &'static BmpIndex,
+        expanded: &'static [AtomicU16],
     ) -> Option<Self> {
-        let values = LoadOnly::slice_of(&Values::of(mappings).all);
+        let (index, values) = match mappings.trie_in_place() {
+            Some((index, values)) => (
+                LoadOnly::<AtomicU16>::slice_in(index)?,
+                LoadOnly::<AtomicU32>::slice_in(values)?,
+            ),
+            None => (
+                LoadOnly::slice_of(expanded),
+                LoadOnly::slice_of(&Values::of(mappings).all),
+            ),
+        };
         let index_1 = U16s::of(mappings.index_1);
-        let ascii = usize::from(index.first()?.load(Relaxed)) * GRANULARITY;
+        let ascii = usize::from(index.first()?.load()) * GRANULARITY;
         Some(Self {
-            index: LoadOnly::slice_of(index).first_chunk()?,
+            index: index.first_chunk()?,
             values,
             bias: LAZY_CE32,
             primaries: U16s::of(mappings.primaries),
@@ -171,7 +185,7 @@ impl CollationTrie {
             high_start: 0x10000 + ((index_1.len() as u32) << INDEX_1_SHIFT),
             high_value: (values.get(mappings.null_block())?.load()).wrapping_add(LAZY_CE32),
             packed: Some(Packed {
-                index,
+                index: expanded,
                 values: Values::of(mappings),
                 null_entry: (mappings.null_block() / GRANULARITY) as u16,
                 runs: mappings.runs,

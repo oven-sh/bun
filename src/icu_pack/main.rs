@@ -133,7 +133,7 @@ fn group_of<'a>(bundle: &Bundle<'a>) -> (&'a str, &'a str) {
 
 /// Squeezes what is read as a whole, and rarely.
 fn squeeze(named: &mut [Named]) {
-    let (mut number, mut before) = (0, (String::new(), Vec::new()));
+    let mut number = 0;
     for item in named {
         let path = &item.files[0].path;
         let is_rare = match split_once(path, b'/') {
@@ -142,17 +142,7 @@ fn squeeze(named: &mut [Named]) {
             _ => path.strip_suffix(".res").is_some_and(reach::is_cold),
         };
         if is_rare {
-            let is_variant = matches!(
-                (&before.0[..], &path[..]),
-                ("brkitr/sent.brk", "brkitr/sent_el.brk")
-                    | ("brkitr/word.brk", "brkitr/word_POSIX.brk")
-            );
-            let squeezed = squeezed::squeeze(
-                number,
-                if is_variant { &before.1 } else { &[] },
-                &item.bytes,
-            );
-            before = (path.clone(), std::mem::replace(&mut item.bytes, squeezed));
+            item.bytes = squeezed::squeeze(number, &item.bytes);
             (number, item.is_squeezed) = (number + 1, true);
         }
     }

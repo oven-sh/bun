@@ -1,4 +1,4 @@
-//! Collation data. The root and all tailorings share one pool. Their tries are filled in as they are read.
+//! Collation data. The root and all tailorings share one pool. Most tries are filled in as they are read.
 
 use crate::runs::{self, Runs};
 use crate::words::{Slots, Words, take_bytes, take_number};
@@ -70,7 +70,8 @@ impl<'a> Root<'a> {
     }
 }
 
-/// The tries are like `UTrie2`. The root has an array of values, the tailorings share one, and all share the supplementary indexes.
+/// The tries are like `UTrie2`. The root has an array of values, the tailorings share one unless they are read in place, and all
+/// share the supplementary indexes.
 pub mod trie {
     use core::ops::Range;
 
@@ -84,7 +85,7 @@ pub mod trie {
     pub const INDEX_2_BLOCK_LENGTH: usize = 1 << (INDEX_1_SHIFT - BLOCK_SHIFT);
 
     /// The entries of the first index from here on lead to `Mappings::sparse`.
-    pub const INDEX_2_LENGTH: usize = 0x4000;
+    pub const INDEX_2_LENGTH: usize = 0x1480;
     /// The lengths of the arrays of values, which have room for all blocks.
     pub const ROOT_VALUES: usize = 0x2_3000;
     /// The entries from here on lead to `Mappings::primaries`.
@@ -116,8 +117,9 @@ pub mod trie {
 /// `%%CollationBin` has these fields in this order, as numbers unless they are slices.
 pub struct Tailoring<'a> {
     pub options: u32,
-    /// The count, then 32 bits each.
-    pub reorder_codes: &'a [u8],
+    /// The offset in the pool and the length of each. They are as in ICU's format.
+    pub reorder_codes_and_ranges: &'a [u8],
+    pub reorder_table: &'a [u8],
     /// `None` if nothing follows.
     pub mappings: Option<Mappings<'a>>,
 }
@@ -133,6 +135,8 @@ pub struct Mappings<'a> {
     /// The offset in the pool and the length, as for each of the layers. The root adds nothing to collunsafe.h.
     pub unsafe_backward: &'a [u8],
     fast_latin: &'a [u8],
+    /// The count, the length in bytes of what aligns them in the binary and these bytes, then 32 bits each.
+    in_place: &'a [u8],
     /// The length of these numbers in bytes, and the numbers.
     layers: &'a [u8],
     /// The count, then 16 bits each.
@@ -179,11 +183,18 @@ fn take_counted<'a>(bytes: &mut &'a [u8], size: usize) -> &'a [u8] {
     take_bytes(bytes, size * count)
 }
 
+fn take_aligned<'a>(bytes: &mut &'a [u8]) -> &'a [u8] {
+    let count = take_number(bytes);
+    take_counted(bytes, 1);
+    take_bytes(bytes, 4 * count)
+}
+
 impl<'a> Tailoring<'a> {
     pub fn new(mut bytes: &'a [u8], root: &Root<'a>) -> Self {
         Self {
             options: take_number(&mut bytes) as u32,
-            reorder_codes: take_counted(&mut bytes, 4),
+            reorder_codes_and_ranges: take_part(&mut bytes, root.pool),
+            reorder_table: take_part(&mut bytes, root.pool),
             mappings: (!bytes.is_empty()).then(|| Mappings::new(bytes, root.pool)),
         }
     }
@@ -200,9 +211,10 @@ impl Trie<'_> {
     /// Each block of `units` is `step` values after the one before.
     fn point(&mut self, units: Range<usize>, first_block: usize, step: usize) {
         let entries = units.start >> trie::BLOCK_SHIFT..units.end >> trie::BLOCK_SHIFT;
-        let entries = self.index.get_mut(entries).unwrap_or_default();
-        for (i, entry) in entries.iter_mut().enumerate() {
-            *entry.get_mut() = ((first_block + step * i) / trie::GRANULARITY) as u16;
+        let [mut next, step] = [first_block, step].map(|it| (it / trie::GRANULARITY) as u16);
+        for entry in self.index.get_mut(entries).unwrap_or_default() {
+            *entry.get_mut() = next;
+            next = next.wrapping_add(step);
         }
     }
 
@@ -268,6 +280,7 @@ impl<'a> Mappings<'a> {
             hangul_block: take_number(bytes),
             unsafe_backward: take_part(bytes, pool),
             fast_latin: take_part(bytes, pool),
+            in_place: take_aligned(bytes),
             layers: take_counted(bytes, 1),
             index_1: take_counted(bytes, 2),
             primaries: take_counted(bytes, 2),
@@ -285,6 +298,11 @@ impl<'a> Mappings<'a> {
             0 => trie::UNASSIGNED_BLOCK,
             _ => trie::FALLBACK_BLOCK,
         }
+    }
+
+    /// Returns the index for the BMP and the values if nothing is expanded. The entries beyond these values lead to `primaries`.
+    pub fn trie_in_place(&self) -> Option<(&'a [u8], &'a [u8])> {
+        self.in_place.split_at_checked(2 * trie::BMP_INDEX_LENGTH)
     }
 
     /// Writes the index for the BMP, and `self.values` values from `first_block` on.

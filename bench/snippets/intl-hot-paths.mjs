@@ -295,6 +295,14 @@ for (const [locale, text] of [
     return i => compare(at(all, i), at(all, i + 1));
   });
 }
+for (const text of ["emoji", "rare Han", "many scripts"]) {
+  add("Collator", `compare ${text} in en, after other text`, () => {
+    const [{ compare }, all] = [new Intl.Collator("en"), words[text]];
+    words.ru.toSorted(compare);
+    startClock();
+    return i => compare(at(all, i), at(all, i + 1));
+  });
+}
 
 for (const [locale, sentence] of Object.entries(sentences)) {
   const text = longText(locale);
@@ -452,8 +460,9 @@ for (const [service, call] of Object.entries(once)) {
   }
   add("4 threads", `new ${service}, and one call`, () => i => call(at(popular, i), i));
 }
-for (const locale of few) {
+for (const locale of [...few, "bs-Cyrl", "zh-Hans-CN"]) {
   for (const [name, all, make] of [
+    ["currency symbol", codes.currency, currency => ({ style: "currency", currency })],
     ["currency", codes.currency, currency => ({ style: "currency", currency, currencyDisplay: "name" })],
     ["unit", units, unit => ({ style: "unit", unit, unitDisplay: "long" })],
     ["numbering system", systems, numberingSystem => ({ numberingSystem })],
@@ -474,6 +483,35 @@ for (const locale of few) {
       `each ${name} ${locale}`,
       () => i => new Intl.DateTimeFormat(locale, make(at(all, i))).format(at(times, i)),
     );
+  }
+}
+const allNames = type => locale => {
+  const names = new Intl.DisplayNames(locale, { type });
+  return codes[type].map(code => names.of(code));
+};
+for (const type of ["currency", "language", "region"]) {
+  for (const locale of ["cs", "hr", "nn"]) {
+    add("new, and one call", `all names, ${type} ${locale}`, () => allNames(type).bind(undefined, locale));
+  }
+}
+// With FIRST: what a locale costs when others have paid for what they share.
+for (const [name, call, some] of [
+  ["Collator", once.Collator, ["ja", "ko"]],
+  ["Collator, Han", (locale, i) => new Intl.Collator(locale).compare(at(words.ja, i), at(words.Han, i)), ["ja", "ko"]],
+  ["DateTimeFormat", once.DateTimeFormat, ["nds", "rwk"]],
+  ["DurationFormat", once.DurationFormat, ["haw", "nds"]],
+  ["RelativeTimeFormat", once.RelativeTimeFormat, ["kl", "sah"]],
+  ["Segmenter", locale => count(new Intl.Segmenter(locale, { granularity: "sentence" }).segment(sentences.el)), ["el"]],
+  ["all names, currency", allNames("currency"), ["bm", "mfe"]],
+  ["all names, language", allNames("language"), ["dyo", "yi"]],
+  ["all names, region", allNames("region"), ["bm", "seh"]],
+]) {
+  for (const locale of some) {
+    add("new, and one call", `${name} ${locale}, after other locales`, () => {
+      for (const other of popular) if (!other.startsWith(locale + "-")) call(other, 0);
+      startClock();
+      return i => call(locale, i);
+    });
   }
 }
 for (const name of [

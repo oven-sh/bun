@@ -1,6 +1,7 @@
 //! Items that are read as a whole, and rarely: literal bytes, and copies of earlier ones.
 
 use crate::words::{Slots, take_bytes, take_number};
+use core::ops::Range;
 
 pub const MAX_ITEMS: usize = 32;
 
@@ -15,13 +16,11 @@ pub mod command {
     pub const MIN_COPY: usize = 3;
 }
 
-/// The number of the item, below `MAX_ITEMS`, the length, the length of what the item before it has to supply, the commands.
+/// The number of the item, below `MAX_ITEMS`, the length, the commands.
 #[derive(Clone, Copy)]
 pub struct Squeezed<'a> {
     pub number: usize,
     pub length: usize,
-    /// Copies can reach back into the item before this one unless it is 0.
-    pub base_length: usize,
     commands: &'a [u8],
 }
 
@@ -30,14 +29,13 @@ impl<'a> Squeezed<'a> {
         Self {
             number: take_number(&mut bytes),
             length: take_number(&mut bytes),
-            base_length: take_number(&mut bytes),
             commands: bytes,
         }
     }
 
-    /// `out` is zeroed but for the base at its start, and has room for no more than the item after that.
+    /// `out` has the length of the item.
     pub fn expand(&self, out: &mut [u8]) {
-        let (mut rest, mut at) = (self.commands, self.base_length);
+        let (mut rest, mut at) = (self.commands, 0);
         while at < out.len()
             && let Some((&head, after)) = rest.split_first()
         {
@@ -47,28 +45,41 @@ impl<'a> Squeezed<'a> {
                 if head == command::LONG_COPY {
                     length += take_number(&mut rest);
                 }
-                let distance = take_number(&mut rest) + 1;
-                let end = at + length;
-                while let Some(from) = at.checked_sub(distance)
-                    && let Some((before, to)) = out.get_mut(..end).map(|it| it.split_at_mut(at))
-                    && let Some(last) = before.last().filter(|_| !to.is_empty())
-                {
-                    if distance == 1 {
-                        to.fill(*last);
-                        break;
-                    }
-                    let (to, from) = (to.iter_mut(), before.get(from..).unwrap_or_default());
-                    at += to.len().min(distance);
-                    to.zip(from).for_each(|(to, &from)| *to = from);
-                }
+                let (distance, end) = (take_number(&mut rest) + 1, at + length);
+                copy(out, at..end.min(out.len()), distance);
                 at = end;
             } else {
-                let step = 1 + usize::from(head >= command::NARROW);
+                let is_narrow = head >= command::NARROW;
                 for &byte in take_bytes(&mut rest, usize::from(head % command::NARROW) + 1) {
                     out.put(at, byte);
-                    at += step;
+                    at += 1;
+                    if is_narrow {
+                        out.put(at, 0);
+                        at += 1;
+                    }
                 }
             }
+        }
+    }
+}
+
+/// Overwrites some bytes after the copy.
+#[inline(always)]
+fn copy(out: &mut [u8], to: Range<usize>, mut distance: usize) {
+    const STEP: usize = 16;
+    let mut at = to.start;
+    while at < to.end {
+        let from = at.wrapping_sub(distance);
+        if let Some(&source) = out.get(from..).and_then(<[_]>::first_chunk::<STEP>)
+            && let Some(target) = out.get_mut(at..).and_then(<[_]>::first_chunk_mut)
+        {
+            *target = source;
+            at += distance.min(STEP);
+            // What repeats after so many bytes does so after twice as many.
+            distance <<= u32::from(distance < STEP);
+        } else {
+            out.put(at, out.at(from));
+            at += 1;
         }
     }
 }

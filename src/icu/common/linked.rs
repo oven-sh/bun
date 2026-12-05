@@ -5,7 +5,6 @@ use crate::common::cstring::find_last_byte;
 use crate::common::memory::{
     defer_oom, get_or_try_init, try_box, try_to_vec, try_with_capacity, try_zeroed,
 };
-use crate::common::slice_ext::SliceExt;
 use crate::common::udata::Data;
 use crate::common::umutex::{OnceBox, OnceUnits};
 use crate::common::uresdata::Form;
@@ -45,7 +44,7 @@ pub(crate) fn find(
         let text = exists.then(|| Text::new(bundles, index, tree));
         return Ok(text.transpose()?.map(Data::Text));
     }
-    let file = Files::new(package.item(FILES)).find(path);
+    let file = Files::new(package.from_item(FILES)).find(path);
     let Some(file) = file.filter(|file| exists(package, file.item)) else {
         return Ok(None);
     };
@@ -75,21 +74,17 @@ fn expand(package: Package<'static>, item: usize) -> Result<&'static [u8], UErro
         .get(squeezed.number)
         .ok_or(U_INVALID_FORMAT_ERROR)?;
     let units = cell.get_or_try_init(|| {
-        let mut units = try_zeroed((squeezed.base_length + squeezed.length) / 2)?;
-        let bytes = slice_as_bytes_mut(&mut units);
-        if squeezed.base_length != 0 {
-            Squeezed::new(package.item(item - 1)).expand(bytes.slice_mut(..squeezed.base_length));
-        }
-        squeezed.expand(bytes);
+        let mut units = try_zeroed(squeezed.length / 2)?;
+        squeezed.expand(slice_as_bytes_mut(&mut units));
         Ok(units)
     })?;
-    Ok(slice_as_bytes(units).slice(squeezed.base_length..))
+    Ok(slice_as_bytes(units))
 }
 
 /// Returns an item that `ICU_DATA` does not replace.
 pub(crate) fn file(path: &[u8]) -> Option<&'static [u8]> {
     let package = linked();
-    let file = Files::new(package.item(FILES)).find(path)?;
+    let file = Files::new(package.from_item(FILES)).find(path)?;
     exists(package, file.item).then(|| package.item(file.item))
 }
 

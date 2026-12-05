@@ -82,11 +82,17 @@ pub(crate) fn verify(package: &[u8], expected: &[&Bundle]) {
         let locale = locales.get(index);
         assert!(locale.trees >> tree & 1 == 1);
         let (record, mut images) = (bundles.record(locale, tree), BTreeMap::new());
+        let path = format!("{}/{}", bundle.tree, bundle.name);
         let schema = bundles.schema(tree);
         let sources: Vec<_> = bundles.sources(index, tree).collect();
         for part in (schema.hosts()..MAX_PARTS).filter(|&part| record.has(part)) {
-            let mut keep = |image: &[u16]| _ = images.insert(part, image.to_vec());
-            bundles.read_chunk(&sources, tree, part, &mut keep);
+            let mut image = Vec::new();
+            bundles.read_chunk(&sources, tree, part, &mut |it| image = it.to_vec());
+            assert!(
+                !image.is_empty(),
+                "{path}: part {part} is broken or too long"
+            );
+            images.insert(part, image);
         }
         let reader = Reader {
             keys: bundles.keys(tree),
@@ -96,10 +102,6 @@ pub(crate) fn verify(package: &[u8], expected: &[&Bundle]) {
             names: locales.words(),
             images,
         };
-        let (tree, name) = (bundle.tree, bundle.name);
-        assert!(
-            reader.host(ROOT) == bundle.root,
-            "{tree}/{name} has changed"
-        );
+        assert!(reader.host(ROOT) == bundle.root, "{path} has changed");
     });
 }

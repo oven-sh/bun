@@ -53,6 +53,7 @@ and nothing twice.
 | Text of locales                     | Pieces from a table of the language, and copies from a similar language | In chunks of about 1 KB |
 | Collation                           | Runs of weights, and for each tailoring what it changes                 | 32 code points          |
 | Han in Chinese and Japanese order   | A weight for each character, and above U+FFFF a bitmap to find it       | No                      |
+| The rest of the Japanese order      | A trie, as in ICU4C                                                     | No                      |
 | Dictionaries for breaking text      | A trie with bitmaps in the place of pointers                            | No                      |
 | Break rules, `rbnf/`, `CurrencyMap` | Literal bytes and copies                                                | A file                  |
 | Other bundles                       | As in `.res` files, with shared keys and strings                        | No                      |

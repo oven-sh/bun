@@ -32,7 +32,7 @@ impl<'a> Bundles<'a> {
     /// Returns the index of a locale.
     #[inline]
     pub fn find(self, name: &[u8]) -> Option<usize> {
-        self.locales().find(self.0.item(KEYS), name)
+        self.locales().find(self.0.from_item(KEYS), name)
     }
 
     #[inline]

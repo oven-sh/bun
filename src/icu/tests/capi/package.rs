@@ -257,7 +257,7 @@ pub(crate) fn german_of(package: &str) -> Vec<u8> {
 
 /// Has literal bytes only.
 fn squeezed(file: &[u8]) -> Vec<u8> {
-    let mut item = vec![0, file.len() as u8 | 0x80, (file.len() >> 7) as u8, 0];
+    let mut item = vec![0, file.len() as u8 | 0x80, (file.len() >> 7) as u8];
     for literal in file.chunks(32) {
         item.push(literal.len() as u8 - 1);
         item.extend(literal);

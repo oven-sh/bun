@@ -48,6 +48,7 @@ declare! {
     uloc_canonicalize(*const c_char, *mut u8, i32, *mut Status) -> i32;
     uloc_countAvailable() -> i32;
     uloc_getAvailable(i32) -> *const c_char;
+    uloc_getBaseName(*const c_char, *mut u8, i32, *mut Status) -> i32;
     uloc_getDefault() -> *const c_char;
     uloc_openKeywords(*const c_char, *mut Status) -> Handle;
     uloc_setDefault(*const c_char, *mut Status);
@@ -208,6 +209,45 @@ fn locale_ids() {
             set(c"numbers", c"".as_ptr())?,
         ])
     });
+}
+
+#[test]
+fn names_that_are_nearly_canonical() {
+    for (id, expected) in [
+        (c"de", ["de", "de"]),
+        (c"vun_TZ", ["vun_TZ", "vun_TZ"]),
+        (c"es_419", ["es_419", "es_419"]),
+        (c"sr_Latn_RS", ["sr_Latn_RS", "sr_Latn_RS"]),
+        (c"deu_CH", ["de_CH", "de_CH"]),
+        (c"de_CHE", ["de_CH", "de_CH"]),
+        (c"und", ["", ""]),
+        (c"und_CH", ["_CH", "_CH"]),
+        (c"root", ["", ""]),
+        (c"de_", ["de", "de"]),
+        (c"de_ch", ["de_CH", "de_CH"]),
+        (c"de-CH", ["de_CH", "de_CH"]),
+        (c"sr_LATN", ["sr_Latn", "sr_Latn"]),
+        (c"sr_Latnx", ["sr__LATNX", "sr__LATNX"]),
+        (c"zh_GAN", ["zh_GAN", "gan"]),
+        (c"de_CH_posix", ["de_CH_POSIX", "de_CH_POSIX"]),
+        (c"de_CH.utf8", ["de_CH.utf8", "de_CH"]),
+        (c"de_CH@euro", ["de_CH@euro", "de_CH_EURO"]),
+        (c"de_CH@Numbers=arab", ["de_CH", "de_CH@numbers=arab"]),
+        (
+            c"de_CH.utf8@numbers=arab",
+            ["de_CH.utf8", "de_CH@numbers=arab"],
+        ),
+        (c"de_x_foo", ["de", "de@x=foo"]),
+    ] {
+        let id = id.as_ptr();
+        // SAFETY: as above.
+        check(expected.map(str::as_bytes), || unsafe {
+            Ok([
+                written(|to, room, status| uloc_getBaseName(id, to, room, status))?,
+                written(|to, room, status| uloc_canonicalize(id, to, room, status))?,
+            ])
+        });
+    }
 }
 
 #[test]

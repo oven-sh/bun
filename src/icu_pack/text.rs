@@ -23,7 +23,7 @@ type ChunkId = (usize, usize);
 struct Stem<'a> {
     name: &'a str,
     unit: usize,
-    /// Itself, unless it is the head of a unit.
+    /// Itself, unless it is the head of a unit and in `REFERENCES`.
     reference: usize,
     link: Option<(&'a str, Vec<u16>)>,
     /// By tree: the hosts that the bundle has, if it exists.
@@ -45,50 +45,37 @@ const POPULAR: [&str; 32] = [
     "fa", "ms",
 ];
 
-/// Locales, each with those that copy text from it. All others copy from English.
-const REFERENCES: [(&str, &str); 27] = [
-    ("ak", "vai_Latn"),
-    ("az", "tr az_Cyrl kgp lrc ug uz uz_Cyrl"),
+/// Locales, each with those that copy text from it. Its text is read before theirs, which takes too long for locales with
+/// little text, and does not pay where little can be copied.
+const REFERENCES: [(&str, &str); 25] = [
+    ("az", "az_Cyrl kgp tr ug uz uz_Cyrl"),
     ("bn", "as brx ccp or"),
     ("ceb", "fil so"),
-    ("da", "sv no hu fo is kl nn"),
-    ("de", "gsw ksh lb nds wae"),
+    ("da", "fo hu is nn no sv"),
+    ("de", "gsw lb"),
     (
-        "es",
-        "fr pt ast ca eu gl ia ie kea ku oc qu seh syr vmw yrl",
+        "en",
+        "ak blo ceb da de ee fi fy gd hi_Latn hsb id ig it jv kea kk kok_Latn ksh kxv nl pcm scn sk sr wo xh",
     ),
-    ("fi", "et se smn"),
+    ("es", "ast ca eu fr gl ia ku pt qu syr yrl"),
+    ("fi", "et"),
     ("gd", "ga"),
-    (
-        "hi",
-        "bgc bho doi gu kok kxv_Deva kxv_Orya mai mni mr my ne nqo pa raj sa sd_Deva xnr",
-    ),
-    ("hsb", "dsb szl"),
-    (
-        "id",
-        "vi he el fa ms bas ckb cy ff_Adlm ha haw jgo jv km mg mi mt mua nmg shn su tg yo",
-    ),
-    ("ig", "bem nus om sn tn"),
-    (
-        "it",
-        "pl ar ro br dyo fur kkj lij lmo mfe pms rm sc scn sg sq sw to vec",
-    ),
-    (
-        "ki",
-        "agq asa bez cgg dav ebu ewo guz jmc kab kam kde kln ksb ksf lag lg ln lu luo luy mas mer mgh nyn rn rof rwk saq sbp shi shi_Latn teo tzm vun xog yav zgh",
-    ),
-    ("kk", "ba bua cv kk_Arab ky mn sah tk tt"),
-    ("nl", "af dua fy nnh"),
-    ("ru", "uk be bg ce hy ka os tyv"),
-    ("sk", "cs prg"),
-    ("sr", "bm bs bs_Cyrl csw eo hr lt lv mgo mk sl sr_Latn yi"),
-    ("te", "dz kn kxv_Telu ml si ta"),
+    ("hi", "gu kok kxv_Deva kxv_Orya mai mr ne pa xnr"),
+    ("hsb", "dsb"),
+    ("id", "cy el fa ff_Adlm ha he mi ms mt tg vi"),
+    ("ig", "om"),
+    ("it", "ar br pl rm ro sc sq sw vec"),
+    ("kk", "ba cv kk_Arab ky mn tk tt"),
+    ("nl", "af"),
+    ("ru", "be bg ce hy ka uk"),
+    ("sk", "cs"),
+    ("sr", "bs bs_Cyrl eo hr lt lv mk sl sr_Latn"),
+    ("te", "kn kxv_Telu ml si ta"),
     ("th", "lo"),
-    ("ti", "am chr gv kw vai"),
-    ("ur", "ks ks_Deva mzn pa_Arab ps sd uz_Arab"),
-    ("wo", "ff"),
-    ("xh", "nd nso rw st tok zu"),
-    ("yue", "ja zh ko zh_Hant bo ii yue_Hans za"),
+    ("ti", "am chr"),
+    ("ur", "ks ps sd"),
+    ("xh", "zu"),
+    ("yue", "ja yue_Hans zh zh_Hant"),
 ];
 
 pub(crate) struct Text<'a> {
@@ -128,9 +115,9 @@ fn parent_of<'a>(name: &'a str, links: &BTreeMap<&'a str, Option<String>>) -> Op
     (language_of(parent) == language_of(name)).then_some(parent)
 }
 
-fn reference_of(head: &str) -> &'static str {
-    let has_it = |names: &str| names.split_ascii_whitespace().any(|it| it == head);
-    (REFERENCES.iter().find(|it| has_it(it.1))).map_or("en", |it| it.0)
+fn reference_of(name: &str) -> &str {
+    let has_it = |names: &str| names.split_ascii_whitespace().any(|it| it == name);
+    (REFERENCES.iter().find(|it| has_it(it.1))).map_or(name, |it| it.0)
 }
 
 impl<'a> Text<'a> {
@@ -192,15 +179,12 @@ impl<'a> Text<'a> {
                         .collect()
                 })
             });
-            let (head, has_text) = (head_of(name), !chunks.is_empty());
+            let (head, reference) = (head_of(name), reference_of(name));
+            assert!(name == head || name == reference);
             Stem {
                 name,
                 unit: heads.iter().position(|&&it| it == head).expect("a unit"),
-                reference: index_of(if name == head && has_text {
-                    reference_of(name)
-                } else {
-                    name
-                }),
+                reference: index_of(reference),
                 link: links[name].clone(),
                 hosts: hosts.collect(),
                 chunks,

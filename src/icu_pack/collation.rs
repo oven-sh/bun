@@ -177,7 +177,8 @@ fn as_hanja(ces: &[u64]) -> Option<([u8; 4], u32)> {
 /// What ICU's format has.
 struct Source<'a> {
     options: u32,
-    reorder_codes: Vec<u8>,
+    reorder_codes_and_ranges: &'a [u8],
+    reorder_table: &'a [u8],
     /// By code unit or supplementary code point, unless it is the initial value.
     values: BTreeMap<u32, Value>,
     /// By supplementary code point: the CE that its primary weight is computed from.
@@ -229,15 +230,11 @@ impl<'a> Source<'a> {
                 .filter_map(with_ce)
                 .collect();
         }
-        let codes = part(5)
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|it| it[2..] == [0; 2]);
         let jamo = index(4).filter(|it| it.cast_signed() >= 0);
         Self {
             options: u32_at(bytes, 4),
-            reorder_codes: codes.flatten().copied().collect(),
+            reorder_codes_and_ranges: part(5),
+            reorder_table: part(6),
             values,
             offset_ces,
             jamo: read_jamo(jamo.map(|it| it as usize), tables),
@@ -457,6 +454,36 @@ fn untailored(unit: u32, root: &BTreeMap<u32, u32>) -> u32 {
     }
 }
 
+/// Returns what `Mappings::trie_in_place` reads. `own` has the CE32s of code units other than `Mappings::primaries`.
+fn write_trie(own: &BTreeMap<u32, u32>, hangul: usize, root: &BTreeMap<u32, u32>) -> Vec<u8> {
+    use trie::{BLOCK_LENGTH, BLOCK_SHIFT, BMP_INDEX_LENGTH, GRANULARITY, UNIFIED_HAN};
+    let (mut index, mut values) = (Vec::new(), write_shared_values(root));
+    let hangul = values[hangul];
+    let value = |unit: u32| match own.get(&unit) {
+        None if HANGUL.contains(&unit) => hangul,
+        own => (own.copied().unwrap_or_else(|| untailored(unit, root))).wrapping_sub(LAZY_CE32),
+    };
+    for first in (0..BMP_INDEX_LENGTH << BLOCK_SHIFT).step_by(BLOCK_LENGTH) {
+        let block: [_; BLOCK_LENGTH] = std::array::from_fn(|i| value((first + i) as u32));
+        let known = (values.array_windows().step_by(GRANULARITY)).position(|it| *it == block);
+        index.push(known.unwrap_or(values.len() / GRANULARITY) as u16);
+        values.extend(block.iter().filter(|_| known.is_none()));
+    }
+    for first in UNIFIED_HAN.step_by(BLOCK_LENGTH) {
+        if (own
+            .range(first as u32..(first + BLOCK_LENGTH) as u32)
+            .next())
+        .is_none()
+        {
+            let entry = (values.len() + first - UNIFIED_HAN.start) / GRANULARITY;
+            index[first >> BLOCK_SHIFT] = entry as u16;
+        }
+    }
+    assert!(usize::from(index[0]) * GRANULARITY == trie::ASCII_BLOCKS);
+    let values = values.into_iter().flat_map(u32::to_le_bytes);
+    to_bytes(&index).into_iter().chain(values).collect()
+}
+
 /// Removes the syllables from `ce32s`, and returns their block.
 fn take_hangul(ce32s: &mut BTreeMap<u32, u32>, range: Range<u32>) -> usize {
     let hangul = ce32s[&HANGUL.start];
@@ -521,6 +548,16 @@ fn push_sparse(packed: &mut Vec<u8>, sparse: &BTreeMap<u32, u32>) {
     );
 }
 
+/// A binary starts at a multiple of 4.
+fn push_aligned(binary: &mut Vec<u8>, bytes: &[u8]) {
+    push_number(binary, bytes.len() / 4);
+    let padding = (3 - binary.len() % 4) * usize::from(!bytes.is_empty());
+    push_number(binary, padding);
+    binary.resize(binary.len() + padding, 0);
+    assert!(bytes.is_empty() || binary.len().is_multiple_of(4));
+    binary.extend(bytes);
+}
+
 /// Removes from `in_runs` what `Mappings::primaries` can have, unless that is little.
 fn take_primaries(in_runs: &mut BTreeMap<u32, u32>) -> Vec<u16> {
     let (han, mut rest) = (trie::UNIFIED_HAN, in_runs.clone());
@@ -559,20 +596,21 @@ fn share_offsets(in_runs: &mut BTreeMap<u32, u32>, source: &Source, pool: &mut P
 
 fn push_runs(
     packed: &mut Vec<u8>,
-    mut in_runs: BTreeMap<u32, u32>,
+    in_runs: &BTreeMap<u32, u32>,
+    primaries: &[u16],
     sparse: &BTreeMap<u32, u32>,
     empty: usize,
     next: &mut usize,
 ) {
     let mut index_1 = Vec::new();
-    point_index_1(&mut index_1, &in_runs, empty, next);
+    point_index_1(&mut index_1, in_runs, empty, next);
     point_index_1(&mut index_1, sparse, empty, &mut { trie::INDEX_2_LENGTH });
-    for numbers in [index_1, take_primaries(&mut in_runs)] {
+    for numbers in [&index_1, primaries] {
         push_number(packed, numbers.len());
-        packed.extend(to_bytes(&numbers));
+        packed.extend(to_bytes(numbers));
     }
     push_sparse(packed, sparse);
-    packed.extend(runs::write(&in_runs));
+    packed.extend(runs::write(in_runs));
 }
 
 /// The CE32s of the code units that a tailoring changes.
@@ -631,8 +669,8 @@ pub(crate) fn pack<'a>(root_file: &[u8], files: &[&'a [u8]]) -> Packed<'a> {
     for (file, source) in &sources {
         let mut packed = Vec::new();
         push_number(&mut packed, source.options as usize & 0xff_ffff);
-        push_number(&mut packed, source.reorder_codes.len() / 4);
-        packed.extend(&source.reorder_codes);
+        pool.push_part(&mut packed, source.reorder_codes_and_ranges);
+        pool.push_part(&mut packed, source.reorder_table);
         if !source.values.is_empty() {
             let (mut ce32s, jamo) = pool.add_values(source);
             let hangul = take_hangul(&mut ce32s, HANGUL);
@@ -666,14 +704,24 @@ pub(crate) fn pack<'a>(root_file: &[u8], files: &[&'a [u8]]) -> Packed<'a> {
                 &mut packed,
                 &fast_latin::changes(root.fast_latin, source.fast_latin),
             );
+            let (primaries, mut in_place) = (take_primaries(&mut in_runs), Vec::new());
+            // ICU4C prepares nothing for it, and few blocks are left.
+            if ce32s.is_empty()
+                && source.fast_latin.is_empty()
+                && !primaries.is_empty()
+                && in_runs.keys().all(|&c| c < 0x10000)
+            {
+                in_place = write_trie(&std::mem::take(&mut in_runs), hangul, &root_ce32s);
+            }
+            push_aligned(&mut packed, &in_place);
             let mut numbers = Vec::new();
             layers
                 .iter()
                 .for_each(|it| pool.push_part(&mut numbers, it));
             push_number(&mut packed, numbers.len());
             packed.extend(numbers);
-            let empty = empty_of_tailorings;
-            push_runs(&mut packed, in_runs, &sparse, empty, &mut next_index_2);
+            let (empty, next) = (empty_of_tailorings, &mut next_index_2);
+            push_runs(&mut packed, &in_runs, &primaries, &sparse, empty, next);
             all_changes.push(ce32s);
             all_layers.push(layers);
         }
@@ -690,11 +738,11 @@ pub(crate) fn pack<'a>(root_file: &[u8], files: &[&'a [u8]]) -> Packed<'a> {
     in_runs.retain(|c, _| !matches!(c, 0..0x80 | 0xc0..0x100));
     share_offsets(&mut in_runs, &root, &mut pool);
     let mut mappings = Vec::new();
-    for number in [0, 0, root_jamo, hangul, 0, 0, 0, 0, 0] {
+    for number in [0, 0, root_jamo, hangul, 0, 0, 0, 0, 0, 0, 0] {
         push_number(&mut mappings, number);
     }
-    let (sparse, empty) = (BTreeMap::new(), empty_of_root);
-    push_runs(&mut mappings, in_runs, &sparse, empty, &mut next_index_2);
+    let (sparse, next) = (BTreeMap::new(), &mut next_index_2);
+    push_runs(&mut mappings, &in_runs, &[], &sparse, empty_of_root, next);
     assert!(next_index_2 <= trie::INDEX_2_LENGTH);
 
     let mut header = split_header(root_file).0;
@@ -752,19 +800,20 @@ fn verify(
     };
     // Returns the number of values that the trie adds to its array.
     let check = |mappings: &Mappings, source: &Source| {
-        let shared = packed
-            .shared_values
-            .as_chunks()
-            .0
-            .iter()
-            .map(|&it| u32::from_le_bytes(it));
-        let mut values: Vec<_> = shared.map(AtomicU32::new).collect();
-        values.resize_with(trie::SHARED_VALUES + mappings.values, AtomicU32::default);
-        let mut index: Vec<_> = (0..trie::BMP_INDEX_LENGTH)
-            .map(|_| AtomicU16::new(0))
-            .collect();
-        mappings.expand_trie(packed, &mut index, &values, trie::SHARED_VALUES);
-        let value = |at: usize| match at.checked_sub(trie::TAILORED_VALUES) {
+        let in_place = mappings.trie_in_place();
+        let (index, values) = in_place.unwrap_or((&[], packed.shared_values));
+        let mut index: Vec<_> = Words::of(index).iter().map(AtomicU16::new).collect();
+        let values = values.as_chunks().0.iter();
+        let values = values.map(|&it| AtomicU32::new(u32::from_le_bytes(it)));
+        let mut values: Vec<_> = values.collect();
+        let mut first_primary = values.len();
+        if in_place.is_none() {
+            values.resize_with(trie::SHARED_VALUES + mappings.values, AtomicU32::default);
+            index.resize_with(trie::BMP_INDEX_LENGTH, AtomicU16::default);
+            mappings.expand_trie(packed, &mut index, &values, trie::SHARED_VALUES);
+            first_primary = trie::TAILORED_VALUES;
+        }
+        let value = |at: usize| match at.checked_sub(first_primary) {
             Some(index) => ce32_of_primary(Words::of(mappings.primaries).at(index)),
             None => values[at].load(Relaxed).wrapping_add(LAZY_CE32),
         };
@@ -806,13 +855,16 @@ fn verify(
         let blocks = (0..high_start).step_by(trie::BLOCK_LENGTH);
         mappings.values + trie::BLOCK_LENGTH * blocks.filter(is_added).count()
     };
-    assert!(packed.mappings().primaries.is_empty());
     assert!(trie::SHARED_VALUES + check(&packed.mappings(), root) <= trie::ROOT_VALUES);
     let unsafe_backward: Vec<_> = Words::of(root.unsafe_backward).iter().collect();
     let known = code_points(&collunsafe::UNSAFE_SERIALIZED_DATA);
     assert!(code_points(&unsafe_backward).is_subset(&known));
     let added = crate::parallel::map(sources, |(file, source)| {
-        let Some(mappings) = Tailoring::new(&tailorings[file], packed).mappings else {
+        let tailoring = Tailoring::new(&tailorings[file], packed);
+        assert!(tailoring.options == source.options & 0xff_ffff);
+        assert!(tailoring.reorder_codes_and_ranges == source.reorder_codes_and_ranges);
+        assert!(tailoring.reorder_table == source.reorder_table);
+        let Some(mappings) = tailoring.mappings else {
             assert!(source.values.is_empty());
             return 0;
         };

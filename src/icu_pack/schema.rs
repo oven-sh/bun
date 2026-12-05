@@ -32,6 +32,8 @@ enum Kind {
 pub(crate) struct Shape<'a> {
     bundles: usize,
     characters: usize,
+    /// Of the bundle that has the most.
+    most_characters: usize,
     not_ascii: usize,
     /// Hashes of the pieces of the text in some languages.
     pieces: BTreeSet<u32>,
@@ -94,6 +96,7 @@ impl<'a> Shape<'a> {
         };
         self.bundles += 1;
         self.characters += characters;
+        self.most_characters = self.most_characters.max(characters);
         characters
     }
 
@@ -205,6 +208,7 @@ fn place_of(tree: &str, path: &[&str]) -> Place {
         ("", &["NumberElements", "default" | "minimumGroupingDigits"]) => place(&["numbers"], path),
         ("", ["NumberElements", _]) => place(&["systems"], path),
         ("", &["NumberElements", system, _]) => place(&["system", system], path),
+        ("curr", &["CurrencyPlurals", code]) => place(&["plurals"], &[code]),
         ("curr", &[_, code]) => place(&["names"], &[code]),
         ("curr", [_]) => place(&["patterns"], path),
         ("lang", &["Languages" | "Languages%short", code]) => place(&["languages"], &[code]),
@@ -314,6 +318,8 @@ struct Writer<'k> {
 const LARGE_BUNDLES: usize = 125;
 /// The number of characters of such a bundle after which a chunk ends.
 const CHUNK_CHARACTERS: usize = 400;
+/// The most that any bundle has in a chunk, which decides for what few bundles have.
+const MOST_CHARACTERS: usize = 1800;
 
 impl Writer<'_> {
     fn container(&mut self, kind: u16, children: &[u16], keys: &[u16]) -> u16 {
@@ -420,16 +426,15 @@ fn cut_chunks<'s, 'a>(tree: &str, slots: Found<'s, 'a>) -> Vec<Found<'s, 'a>> {
                 .max_by_key(similarity)
                 .filter(|_| !is_sorted);
             let row = &rows[next.unwrap_or(0)].0;
-            let sum =
-                |of: fn(&Shape) -> usize, slots: &Found| slots.iter().map(|it| of(it.1)).sum();
-            let (characters, leaves): (usize, usize) = (
-                sum(|it| it.characters, &chunk),
-                sum(|it| it.leaves(), &chunk) + sum(|it| it.leaves(), row),
-            );
-            if characters >= CHUNK_CHARACTERS * LARGE_BUNDLES
+            let characters: usize = chunk.iter().map(|it| it.1.characters).sum();
+            let with_row = |of: fn(&Shape) -> usize| -> usize {
+                chunk.iter().chain(row).map(|it| of(it.1)).sum()
+            };
+            let is_full = characters >= CHUNK_CHARACTERS * LARGE_BUNDLES
                 || chunk.len() + row.len() > Target::MAX_SLOTS
-                || leaves > MAX_LEAVES
-            {
+                || with_row(|it| it.leaves()) > MAX_LEAVES
+                || with_row(|it| it.most_characters) > MOST_CHARACTERS;
+            if is_full && !chunk.is_empty() {
                 chunks.push(std::mem::take(&mut chunk));
                 pieces.clear();
                 continue;

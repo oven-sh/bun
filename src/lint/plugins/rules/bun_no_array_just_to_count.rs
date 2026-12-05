@@ -1,7 +1,7 @@
 use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
-use bun_lint_oxlint::ast_util::static_string;
+use bun_lint_oxlint::ast_util::{could_be_asi_hazard, static_string};
 
 /// Disallow `.split(separator).length` with a one-character separator, which builds an array only to count.
 pub struct NoArrayJustToCount {
@@ -39,19 +39,29 @@ fn binds_tighter_than_addition(e: Expr) -> bool {
     }
 }
 
-/// True if `symbol` is an imported value or a function declaration, and not the function that `at` is in. A variable
-/// isn't accepted, because it might not have its value yet when the call runs.
+/// True if `symbol` is an imported value or a function declaration that nothing assigns to, and not the function that
+/// `at` is in. A variable isn't accepted, because it might not have its value yet when the call runs.
 fn is_count_function<'a>(symbol: Symbol<'a>, at: Expr<'a>) -> bool {
-    symbol.declaration_count() > 0
-        && symbol.declarations().all(|it| match it {
-            Declaration::ImportSpec(it) => !it.is_type_only() && !it.import().is_type_only(),
-            Declaration::ImportDefault(it) => !it.is_type_only(),
-            Declaration::Fn(it) => {
-                let is_plain = it.kind() == FnKind::Decl && !it.is_async() && !it.is_generator();
-                is_plain && !it.span().contains(at.span())
+    let (mut is_import, mut is_function) = (false, false);
+    for declaration in symbol.declarations() {
+        match declaration {
+            // A type with the same name, or a namespace that adds properties, leaves the value callable.
+            Declaration::Interface(_) | Declaration::TypeAlias(_) | Declaration::Module(_) => {}
+            Declaration::ImportSpec(it) if !it.is_type_only() && !it.import().is_type_only() => is_import = true,
+            // `import source count from ".."` is a `WebAssembly.Module`.
+            Declaration::ImportDefault(it) if !it.is_type_only() && it.phase().is_none() => is_import = true,
+            Declaration::Fn(it)
+                if it.kind() == FnKind::Decl
+                    && !it.is_async()
+                    && !it.is_generator()
+                    && !it.span().contains(at.span()) =>
+            {
+                is_function = true
             }
-            _ => false,
-        })
+            _ => return false,
+        }
+    }
+    is_import || (is_function && !symbol.has_modifying_references())
 }
 
 impl Rule for NoArrayJustToCount {
@@ -99,7 +109,10 @@ impl Rule for NoArrayJustToCount {
                 let call = [function.as_bytes(), b"(", string.text(), b", ", separator.text(), b")"].concat();
                 let text = match (minus_one, binds_tighter_than_addition(e)) {
                     (Some(_), _) => call,
-                    (None, true) => [b"(", &call[..], b" + 1)"].concat(),
+                    (None, true) => {
+                        let open: &[u8] = if could_be_asi_hazard(e) { b";(" } else { b"(" };
+                        [open, &call[..], b" + 1)"].concat()
+                    }
                     (None, false) => [&call[..], b" + 1"].concat(),
                 };
                 Some(fixer.replace(reported, text))

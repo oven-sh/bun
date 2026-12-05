@@ -440,6 +440,7 @@ const rules: Record<string, Case[]> = {
       `async function count(s, c) {}\nconst a = «b.split(",").length»;`,
       `function* count(s, c) {}\nconst a = «b.split(",").length»;`,
       `function count(s, c) {}\nvar count;\nconst a = «b.split(",").length»;`,
+      `function count(s, c) {}\ncount = 0;\nconst a = «b.split(",").length»;`,
       // It would call itself.
       `function count(s) {\n  return «s.split(",").length - 1»;\n}`,
       `function count(s, c, a = «s.split(",").length») {}`,
@@ -482,6 +483,9 @@ const rules: Record<string, Case[]> = {
       `function count(s, c) {}\nfunction f() {\n  return «b.split(",").length»;\n}`,
       `declare function count(s: string, c: string): number;\nconst a = «b.split(",").length»;`,
       `{\n  function count(s, c) {}\n  a = «b.split(",").length»;\n}`,
+      `function count(s, c) {}\nnamespace count {\n  export const separator = ",";\n}\nconst a = «b.split(",").length»;`,
+      `function count(s, c) {}\ninterface count {}\nconst a = «b.split(",").length»;`,
+      `${count}interface count {}\nconst a = «b.split(",").length»;`,
       // A type with the same name doesn't hide the function.
       `${count}function f() {\n  type count = number;\n  return «b.split(",").length»;\n}`,
       `${count}function f<count>() {\n  return «b.split(",").length»;\n}`,
@@ -492,6 +496,17 @@ const rules: Record<string, Case[]> = {
       `${count}class A {\n  m(count: number, @d(«b.split(",").length») p: number) {}\n}`,
       `${count}class A {\n  m(count: number, @d(() => «b.split(",").length») p: number) {}\n}`,
     ].map(code => ({ code, options: countFunction, output: code.replace(/«.*»/, `count(b, ",") + 1`) })),
+    // The `(` of the fix would continue a line that has no semicolon.
+    {
+      code: `${count}const c = d\n«b.split(",").length».toFixed();`,
+      options: countFunction,
+      output: `${count}const c = d\n;(count(b, ",") + 1).toFixed();`,
+    },
+    {
+      code: `${count}const c = d;\n«b.split(",").length».toFixed();`,
+      options: countFunction,
+      output: `${count}const c = d;\n(count(b, ",") + 1).toFixed();`,
+    },
     // The name of a function or class expression that the code starts with isn't visible in front of it.
     ...[
       [`«function count() {}.name.split(",").length»`, `count(function count() {}.name, ",") + 1`],
@@ -2428,6 +2443,35 @@ describe.concurrent("the bun plugin", () => {
   const name = "bun/no-eager-dynamic-import";
   const flat = (rules: unknown) => `export default [{ rules: ${JSON.stringify(rules)} }];\n`;
   const eager = `import("a");\n`;
+
+  // Only with an oxlint config does `import source` parse.
+  test("no-array-just-to-count doesn't call a source phase import", async () => {
+    const split = `export const a = b.split(",").length;\n`;
+    const files = {
+      ".oxlintrc.json": JSON.stringify({ rules: { "bun/no-array-just-to-count": ["error", ...countFunction] } }),
+      "source.js": `import source count from "./count.wasm";\n${split}`,
+      "default.js": `import count from "./count";\n${split}`,
+    };
+    using dir = tempDir("bun-rules", files);
+    await using proc = spawn({
+      cmd: [bunExe(), "lint", "--fix", "-f", "unix", "."],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({
+      source: await Bun.file(`${dir}/source.js`).text(),
+      default: await Bun.file(`${dir}/default.js`).text(),
+      reported: stdout.split("\n").filter(it => it.includes("no-array-just-to-count")),
+    }).toEqual({
+      source: files["source.js"],
+      default: `import count from "./count";\nexport const a = count(b, ",") + 1;\n`,
+      reported: [expect.stringContaining("source.js:2:18")],
+    });
+    expect(exitCode).toBe(1);
+  });
 
   test("works without being listed in a config file's plugins", async () => {
     const legacy = {

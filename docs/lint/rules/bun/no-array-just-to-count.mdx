@@ -78,7 +78,7 @@ const paragraphCount = source.split("\n\n").length;
 | --- | --- | --- |
 | `countFunction` | none | The name of a function that's called as `countFunction(string, separator)` and returns how often the separator occurs. |
 
-Without `countFunction`, the rule only reports. With it, `--fix` rewrites `source.split("\n").length` to `count(source, "\n") + 1`, and `source.split("\n").length - 1` to `count(source, "\n")`. The fix only applies where that name is a function that the file imports with `import` or declares with `function`, and not inside that function. A parameter, a class or a type with that name isn't one, nor is an `async` function or a generator. A variable isn't one either, even if it holds a function: `const count = require("./strings.js").count`, `const count = (text, separator) => ..`.
+Without `countFunction`, the rule only reports. With it, `--fix` rewrites `source.split("\n").length` to `count(source, "\n") + 1`, and `source.split("\n").length - 1` to `count(source, "\n")`. The fix only applies where that name is a function that the file imports with `import` or declares with `function` and never assigns to, and not inside that function. A parameter, a class or a type with that name isn't one, nor is an `async` function or a generator. A variable isn't one either, even if it holds a function: `const count = require("./strings.js").count`, `const count = (text, separator) => ..`.
 
 ```toml bunfig.toml
 [lint.rules]

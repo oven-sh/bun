@@ -24,9 +24,7 @@ const common = require('../common');
 const assert = require('assert');
 
 const spawn = require('child_process').spawn;
-// bun: upstream uses '-i'; that short flag is --install=fallback in bun, so the
-// REPL is reached through the long form.
-const args = ['--interactive'];
+const args = ['-i'];
 const child = spawn(process.execPath, args);
 
 const input = '(function(){"use strict"; const y=1;y=2})()\n';

@@ -22,9 +22,9 @@ for (const prop in url) {
 const expected = ['toString',
                   'href', 'origin', 'protocol',
                   'username', 'password', 'host', 'hostname', 'port',
-                  'pathname', 'search', 'searchParams', 'hash', 'toJSON'].sort();
+                  'pathname', 'search', 'searchParams', 'hash', 'toJSON'];
 
-assert.deepStrictEqual(props.sort(), expected);
+assert.deepStrictEqual(props, expected);
 
 // `href` is writable (not readonly) and is stringifier
 assert.strictEqual(url.toString(), url.href);
@@ -44,7 +44,7 @@ assert.strictEqual(url.searchParams, oldParams);  // [SameObject]
 // Note: this error message is subject to change in V8 updates
 assert.throws(
   () => url.origin = 'http://foo.bar.com:22',
-  /Attempted to assign to readonly property/
+  /^TypeError: Cannot set property origin of \[object URL\] which has only a getter$/
 );
 assert.strictEqual(url.origin, 'http://foo.bar.com:21');
 assert.strictEqual(url.toString(),
@@ -121,7 +121,7 @@ assert.strictEqual(url.hash, '#abcd');
 // Note: this error message is subject to change in V8 updates
 assert.throws(
   () => url.searchParams = '?k=88',
-  /Attempted to assign to readonly property/
+  /^TypeError: Cannot set property searchParams of \[object URL\] which has only a getter$/
 );
 assert.strictEqual(url.searchParams, oldParams);
 assert.strictEqual(url.toString(),

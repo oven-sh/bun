@@ -22,7 +22,7 @@ if (process.argv[2] === 'child') {
   const [cmd, opts] = common.escapePOSIXShell`ulimit -f 1 && "${process.execPath}" "${__filename}" child`;
   const result = child_process.spawnSync('/bin/sh', ['-c', cmd], opts);
   const haystack = result.stderr.toString();
-  const needle = 'EFBIG: file too large, write';
+  const needle = 'Error: EFBIG: file too large, write';
   const ok = haystack.includes(needle);
   if (!ok) console.error(haystack);
   assert(ok);

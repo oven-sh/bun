@@ -1,7 +1,4 @@
 'use strict';
-// bun: ci sets process.env["FORCE_COLOR"], which makes the test fail in both node and bun
-delete process.env["FORCE_COLOR"];
-
 require('../common');
 const { Duplex } = require('stream');
 const { inspect } = require('util');

@@ -60,9 +60,7 @@ describe('process.loadEnvFile()', () => {
 
     try {
       if (isMainThread) {
-        // Bun's repository has no `lib/` directory; `src/` serves the same
-        // purpose (a tracked directory that will not contain a stray .env).
-        process.chdir(join(originalCwd, 'src'));
+        process.chdir(join(originalCwd, 'lib'));
       }
 
       assert.throws(() => {
@@ -75,8 +73,7 @@ describe('process.loadEnvFile()', () => {
     }
   });
 
-  // Bun does not implement Node's permission model (--permission).
-  it.skip('should check for permissions', async () => {
+  it('should check for permissions', async () => {
     const code = `
       process.loadEnvFile(${JSON.stringify(missingEnvFile)});
     `.trim();

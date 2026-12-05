@@ -12,10 +12,9 @@ cares.getaddrinfo = () => internalBinding('uv').UV_ENOMEM;
 const dnsPromises = require('dns/promises');
 
 common.expectWarning({
-  // Bun: the module emits no warning.
-  // 'internal/test/binding': [
-  //   'These APIs are for internal testing only. Do not use them.',
-  // ],
+  'internal/test/binding': [
+    'These APIs are for internal testing only. Do not use them.',
+  ],
 });
 
 assert.throws(() => {

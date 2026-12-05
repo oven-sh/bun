@@ -4,7 +4,7 @@ const tmpdir = require('../common/tmpdir');
 const assert = require('node:assert');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
-const { describe, it, jest } = require('bun:test');
+const test = require('node:test');
 const data = 'foo';
 let cnt = 0;
 
@@ -14,8 +14,8 @@ function nextFile() {
 
 tmpdir.refresh();
 
-describe('synchronous version', () => {
-  it('validation', () => {
+test('synchronous version', async (t) => {
+  await t.test('validation', (t) => {
     for (const v of ['true', '', 0, 1, [], {}, Symbol()]) {
       assert.throws(() => {
         fs.appendFileSync(nextFile(), data, { flush: v });
@@ -23,22 +23,21 @@ describe('synchronous version', () => {
     }
   });
 
-  // Bun: fsync is called in native code, so it is not possible to spy on it
-  // it('performs flush', () => {
-  //   const spy = jest.spyOn(fs, 'fsyncSync');
-  //   const file = nextFile();
-  //   fs.appendFileSync(file, data, { flush: true });
-  //   const calls = spy.mock.calls;
-  //   assert.strictEqual(calls.length, 1);
-  //   assert.strictEqual(calls[0].result, undefined);
-  //   assert.strictEqual(calls[0].error, undefined);
-  //   assert.strictEqual(calls[0].arguments.length, 1);
-  //   assert.strictEqual(typeof calls[0].arguments[0], 'number');
-  //   assert.strictEqual(fs.readFileSync(file, 'utf8'), data);
-  // });
+  await t.test('performs flush', (t) => {
+    const spy = t.mock.method(fs, 'fsyncSync');
+    const file = nextFile();
+    fs.appendFileSync(file, data, { flush: true });
+    const calls = spy.mock.calls;
+    assert.strictEqual(calls.length, 1);
+    assert.strictEqual(calls[0].result, undefined);
+    assert.strictEqual(calls[0].error, undefined);
+    assert.strictEqual(calls[0].arguments.length, 1);
+    assert.strictEqual(typeof calls[0].arguments[0], 'number');
+    assert.strictEqual(fs.readFileSync(file, 'utf8'), data);
+  });
 
-  it('does not perform flush', () => {
-    const spy = jest.spyOn(fs, 'fsyncSync');
+  await t.test('does not perform flush', (t) => {
+    const spy = t.mock.method(fs, 'fsyncSync');
 
     for (const v of [undefined, null, false]) {
       const file = nextFile();
@@ -50,8 +49,8 @@ describe('synchronous version', () => {
   });
 });
 
-describe('callback version', () => {
-  it('validation', () => {
+test('callback version', async (t) => {
+  await t.test('validation', (t) => {
     for (const v of ['true', '', 0, 1, [], {}, Symbol()]) {
       assert.throws(() => {
         fs.appendFileSync(nextFile(), data, { flush: v });
@@ -59,27 +58,25 @@ describe('callback version', () => {
     }
   });
 
-  // Bun: fsync is called in native code, so it is not possible to spy on it
-  // it('performs flush', () => {
-  //   const spy = jest.spyOn(fs, 'fsync');
-  //   const file = nextFile();
-  //   fs.appendFile(file, data, { flush: true }, common.mustSucceed(() => {
-  //     const calls = spy.mock.calls;
-  //     assert.strictEqual(calls.length, 1);
-  //     assert.strictEqual(calls[0].result, undefined);
-  //     assert.strictEqual(calls[0].error, undefined);
-  //     assert.strictEqual(calls[0].arguments.length, 2);
-  //     assert.strictEqual(typeof calls[0].arguments[0], 'number');
-  //     assert.strictEqual(typeof calls[0].arguments[1], 'function');
-  //     assert.strictEqual(fs.readFileSync(file, 'utf8'), data);
-  //     done();
-  //   }));
-  // });
+  await t.test('performs flush', (t, done) => {
+    const spy = t.mock.method(fs, 'fsync');
+    const file = nextFile();
+    fs.appendFile(file, data, { flush: true }, common.mustSucceed(() => {
+      const calls = spy.mock.calls;
+      assert.strictEqual(calls.length, 1);
+      assert.strictEqual(calls[0].result, undefined);
+      assert.strictEqual(calls[0].error, undefined);
+      assert.strictEqual(calls[0].arguments.length, 2);
+      assert.strictEqual(typeof calls[0].arguments[0], 'number');
+      assert.strictEqual(typeof calls[0].arguments[1], 'function');
+      assert.strictEqual(fs.readFileSync(file, 'utf8'), data);
+      done();
+    }));
+  });
 
-  it('does not perform flush', () => {
-    const { promise, resolve: done } = Promise.withResolvers();
+  await t.test('does not perform flush', (t, done) => {
     const values = [undefined, null, false];
-    const spy = jest.spyOn(fs, 'fsync');
+    const spy = t.mock.method(fs, 'fsync');
     let cnt = 0;
 
     for (const v of values) {
@@ -95,12 +92,11 @@ describe('callback version', () => {
         }
       }));
     }
-    return promise;
   });
 });
 
-describe('promise based version', () => {
-  it('validation', async () => {
+test('promise based version', async (t) => {
+  await t.test('validation', async (t) => {
     for (const v of ['true', '', 0, 1, [], {}, Symbol()]) {
       await assert.rejects(() => {
         return fsp.appendFile(nextFile(), data, { flush: v });
@@ -108,7 +104,7 @@ describe('promise based version', () => {
     }
   });
 
-  it('success path', async () => {
+  await t.test('success path', async (t) => {
     for (const v of [undefined, null, false, true]) {
       const file = nextFile();
       await fsp.appendFile(file, data, { flush: v });

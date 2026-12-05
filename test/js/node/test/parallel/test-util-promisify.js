@@ -5,7 +5,7 @@ const assert = require('assert');
 const fs = require('fs');
 const vm = require('vm');
 const { promisify } = require('util');
-// const { customPromisifyArgs } = require('internal/util');
+const { customPromisifyArgs } = require('internal/util');
 
 {
   const warningHandler = common.mustNotCall();
@@ -27,7 +27,7 @@ promisify(async (callback) => { callback(); })().then(common.mustCall(() => {
     'DeprecationWarning',
     'Calling promisify on a function that returns a Promise is likely a mistake.',
     'DEP0174');
-  promisify(async () => {})().then(common.mustNotCall());
+  promisify(async () => {})().then(common.mustNotCall('never settling promise expected'));
 }));
 
 const stat = promisify(fs.stat);
@@ -80,23 +80,20 @@ const stat = promisify(fs.stat);
   );
 }
 
-// This test is commented out because Bun does not support getting the
-// internal customPromisifyArgs symbol.
+{
+  const firstValue = 5;
+  const secondValue = 17;
 
-// {
-//   const firstValue = 5;
-//   const secondValue = 17;
+  function fn(callback) {
+    callback(null, firstValue, secondValue);
+  }
 
-//   function fn(callback) {
-//     callback(null, firstValue, secondValue);
-//   }
+  fn[customPromisifyArgs] = ['first', 'second'];
 
-//   fn[customPromisifyArgs] = ['first', 'second'];
-
-//   promisify(fn)().then(common.mustCall((obj) => {
-//     assert.deepStrictEqual(obj, { first: firstValue, second: secondValue });
-//   }));
-// }
+  promisify(fn)().then(common.mustCall((obj) => {
+    assert.deepStrictEqual(obj, { first: firstValue, second: secondValue });
+  }));
+}
 
 {
   const fn = vm.runInNewContext('(function() {})');
@@ -169,7 +166,7 @@ const stat = promisify(fs.stat);
 
   o.fn = fn;
 
-  o.fn().then(common.mustCall((val) => assert(val)));
+  o.fn().then(common.mustCall((val) => { assert(val); }));
 }
 
 {
@@ -204,7 +201,8 @@ const stat = promisify(fs.stat);
   });
   thrower(1, 2, 3)
     .then(assert.fail)
-    .then(assert.fail, (e) => assert.strictEqual(e, errToThrow));
+    .then(assert.fail, (e) => assert.strictEqual(e, errToThrow))
+    .then(common.mustCall());
 }
 
 {

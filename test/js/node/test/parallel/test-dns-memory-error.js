@@ -15,5 +15,4 @@ const memoryError = new errors.DNSException(UV_EAI_MEMORY, 'fhqwhgads');
 
 assert.strictEqual(memoryError.code, 'EAI_MEMORY');
 const stack = memoryError.stack.split('\n');
-// Bun: the frame of a module has no `Object.` in front.
-assert.match(stack[1], /^ {4}at <anonymous> \(.*test-dns-memory-error\.js/);
+assert.match(stack[1], /^ {4}at Object/);

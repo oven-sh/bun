@@ -533,6 +533,53 @@ fn many_ways_back_to_the_head_of_a_loop_do_not_double_the_wait_between_far_skips
     assert_eq!(skipping, through);
 }
 
+/// `typeof box.part` and `box.part` behind a chain, with `between` in front of the two.
+fn write_program_of_a_type_query(between: &str) -> String {
+    let mut text = String::from(
+        "type Part = { kind: \"a\"; n: number } | { kind: \"b\"; s: string };
+declare const box: { part?: Part };
+declare const flag: boolean;
+declare function step(): void;
+export function run() {
+  if (box.part?.kind !== \"a\") return;
+",
+    );
+    text.push_str(between);
+    text.push_str(
+        "  const read = box.part;\n  let queried: typeof box.part;\n  return [read, queried];\n}\n",
+    );
+    text
+}
+
+/// The name of a type query is narrowed by other rules from its first loop label on. A far skip for it ends at a
+/// loop, and it takes no leap over the antecedents of a label, of which only the first here has a loop. A loop that
+/// never repeats has one antecedent and keeps no type (`getTypeAtFlowNode`), so the rules don't change there.
+#[test]
+fn a_walk_for_the_name_of_a_type_query_that_skips_gets_to_the_loop_that_a_walk_through_gets_to() {
+    let branches = "  if (flag) step();\n".repeat(40);
+    let behind_a_loop = format!("  while (flag) {{\n    step();\n  }}\n{branches}");
+    let behind_one_turn = format!("  for (;;) {{\n    step();\n    break;\n  }}\n{branches}");
+    let ways = "    if (flag) break out;\n".repeat(20);
+    let around_a_loop = format!(
+        "  out: {{\n    if (flag) {{\n      while (flag) {{}}\n      break out;\n    }}\n{ways}  }}\n{branches}"
+    );
+    for (between, queried) in [
+        (behind_a_loop, "{ kind: \"a\"; n: number; }"),
+        (behind_one_turn, "{ kind: \"a\"; n: number; } | undefined"),
+        (around_a_loop, "{ kind: \"a\"; n: number; } | undefined"),
+    ] {
+        let text = write_program_of_a_type_query(&between);
+        let (through, _) = ask_for_names(&text, u32::MAX);
+        let at = bun_core::strings::index_of(unchecked(&text).as_bytes(), b"typeof box.part");
+        let asked = format!("{}: {queried}", at.unwrap() + "typeof ".len());
+        assert!(through.contains(&asked), "{asked}: {through:?}");
+        for far_walk in [0, 32, 64] {
+            let (skipping, _) = ask_for_names(&text, far_walk);
+            assert_eq!(skipping, through, "{between}: {far_walk}");
+        }
+    }
+}
+
 #[test]
 fn what_walks_have_left_goes_with_the_file() {
     const PARTS: usize = 300;

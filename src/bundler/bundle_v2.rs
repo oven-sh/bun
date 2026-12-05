@@ -7637,7 +7637,13 @@ pub mod bv2_impl {
         /// `Found` an `export default X` where `X` is an import in that file
         /// (`Ast::export_default_alias_of_import`).
         pub(crate) default_alias_of: bun_ast::Ref,
+        /// `Found` in the resolved exports of this file. `value.source_index`
+        /// is another file if the export came through `export *`
+        /// (`LinkerGraph::export_star_statements`). Invalid otherwise.
+        pub(crate) exporter: Index,
     }
+
+    const _: () = assert!(core::mem::size_of::<ImportTrackerIterator>() == 48);
 
     impl Default for ImportTrackerIterator<'_> {
         fn default() -> Self {
@@ -7646,6 +7652,7 @@ pub mod bv2_impl {
                 value: crate::ImportTracker::default(),
                 import_data: &[],
                 default_alias_of: bun_ast::Ref::NONE,
+                exporter: Index::INVALID,
             }
         }
     }

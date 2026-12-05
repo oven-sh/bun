@@ -1513,7 +1513,7 @@ struct KeyConstant {
 }
 
 /// `IsFunctionOrSourceFile`
-fn is_function_or_source_file(kind: Kind) -> bool {
+pub(super) fn is_function_or_source_file(kind: Kind) -> bool {
     kind.is_function_like() || kind == Kind::SourceFile
 }
 
@@ -3117,7 +3117,11 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `isParameterOrMutableLocalVariable`
-    fn is_parameter_or_mutable_local_variable(&self, file: FileId, symbol: SymbolId) -> bool {
+    pub(super) fn is_parameter_or_mutable_local_variable(
+        &self,
+        file: FileId,
+        symbol: SymbolId,
+    ) -> bool {
         self.is_parameter_or_mutable_local_declaration(file, self.root_declaration(file, symbol))
     }
 

@@ -2357,9 +2357,19 @@ impl Checker<'_, '_> {
                 names.push((e, name));
             }
         }
-        if names.is_empty() {
+        let mut aliases = Vec::new();
+        for &(e, _) in bound.alias_idents.iter() {
+            if is_never_checked(self, e)
+                && bound.get_assignment_target_kind(hir, e) != AssignmentKind::None
+                && !self.modules_is_identifier_checked(file, e)
+            {
+                aliases.push((e, self.files().sym(file, bound.symbol_of_expr(e))));
+            }
+        }
+        if names.is_empty() && aliases.is_empty() {
             return;
         }
+        let mut captured_in = crate::util::FxHashSet::default();
         let mut markers = Vec::new();
         for e in (0..hir.exprs.len()).map(|i| ExprId(i as u32)) {
             let symbol = bound.symbol_of_expr(e);
@@ -2369,6 +2379,16 @@ impl Checker<'_, '_> {
                 || bound.get_assignment_target_kind(hir, e) == AssignmentKind::Definite
             {
                 continue;
+            }
+            // An immediately invoked function may ask too.
+            if !aliases.is_empty()
+                && self.is_parameter_or_mutable_local_variable(file, symbol)
+                && let Some(function) = self.function_that_declares(file, symbol)
+                && hir.find_ancestor(hir.parent(hir.node(e)), |n| {
+                    super::flow::is_function_or_source_file(hir.kind(n))
+                }) != function
+            {
+                captured_in.insert(function);
             }
             if self.is_declared_without_initializer(file, e)
                 || self.is_captured_with_outer_flow(file, symbol, e)
@@ -2413,6 +2433,12 @@ impl Checker<'_, '_> {
         for (e, name) in names {
             if super::flow::is_marked(hir, &marked, hir.node(e)) {
                 self.report_unresolved_identifier_if(file, e, name, !bound.is_unchecked(e.idx()));
+            }
+        }
+        may_be_marked.extend(captured_in);
+        for (e, alias) in aliases {
+            if super::flow::is_marked(hir, &may_be_marked, hir.node(e)) {
+                self.check_target_of_alias_symbol(alias);
             }
         }
     }

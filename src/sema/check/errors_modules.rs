@@ -1253,6 +1253,9 @@ impl Checker<'_, '_> {
         if import.flags.contains(Flags::AMBIENT) {
             return false;
         }
+        // Another file may name it.
+        let is_global = (aliases.get(&Decl::ImportEquals(i)))
+            .is_some_and(|sym| files.globals.get(import.name) == Some(sym));
         // `markImportEqualsAliasReferenced`, `markExportSpecifierAliasReferenced`, `markIdentifierAliasReferenced`
         let is_exported = import.flags.contains(Flags::EXPORT);
         let is_referenced = is_exported && is_in_appropriate_context(bound, import.stmt)
@@ -1273,6 +1276,7 @@ impl Checker<'_, '_> {
                         .symbol(bound.symbol_of_expr(e))
                         .decls
                         .contains(&Decl::ImportEquals(i))
+                    && (is_global || self.modules_is_identifier_checked(file, e))
             });
         if is_referenced {
             return true;
@@ -1293,6 +1297,21 @@ impl Checker<'_, '_> {
                 && files.resolve_name(file, from, import.name, value) == Some(symbol)
                 && self.modules_is_marked_as_referenced(file, aliases, other, seen)
         })
+    }
+
+    /// False if `checkIdentifier` is only called for the identifier `e` when a query gets to it, as in the body of a
+    /// `with`.
+    pub(super) fn modules_is_identifier_checked(&self, file: FileId, e: ExprId) -> bool {
+        // `MarkLinkedReferencesRecursively`
+        if self.files().options.emits_first {
+            return true;
+        }
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let pos = hir[e].pos;
+        let export = hir.find_ancestor(hir.node(e), |n| hir.kind(n) == Kind::ExportAssignment);
+        let is_in_misplaced_export =
+            matches!(hir.data(export), NodeData::Stmt(s) if !is_in_appropriate_context(bound, s));
+        is_in_misplaced_export || !hir.is_in_with(pos) || !self.is_never_checked(pos)
     }
 
     /// `checkModuleExportName` for the name of an import or an export at `pos`, where a string literal is allowed:

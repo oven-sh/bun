@@ -503,7 +503,7 @@ impl UvLoop {
             if global.has_exception()
                 && bun_jsc::task::report_error_or_terminate(global, JsError::Thrown).is_err()
             {
-                // The VM outlives the termination of a `node:vm` script.
+                // For the handles not reached: a `work_cb` may wait for them.
                 self.shared.schedule_dispatch();
                 break;
             }

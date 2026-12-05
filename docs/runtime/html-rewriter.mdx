@@ -386,8 +386,7 @@ try {
 
 If a handler creates a Promise but neither returns nor awaits it, a rejection
 from that Promise reaches neither channel. Like any detached rejection, it goes
-to the process-global `unhandledRejection` path. Earlier versions of Bun could
-surface it from `transform()` itself.
+to the process-global `unhandledRejection` path.
 
 ---
 

@@ -1517,7 +1517,6 @@ impl BunTest {
 
 struct OnStack<'a> {
     cell: &'a Cell<Option<EntryData>>,
-    outer: Option<EntryData>,
 }
 
 impl<'a> OnStack<'a> {
@@ -1526,13 +1525,14 @@ impl<'a> OnStack<'a> {
             RefDataValue::Execution { entry_data, .. } => entry_data,
             _ => None,
         };
-        OnStack { cell, outer: cell.replace(entry) }
+        cell.set(entry);
+        OnStack { cell }
     }
 }
 
 impl Drop for OnStack<'_> {
     fn drop(&mut self) {
-        self.cell.set(self.outer);
+        self.cell.set(None);
     }
 }
 

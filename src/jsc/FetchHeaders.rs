@@ -1,19 +1,18 @@
 use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use crate::webcore_types::BodyFacts;
-use crate::{JSGlobalObject, JSValue, JsResult, VM, host_fn};
+use crate::{JSGlobalObject, JSValue, JsResult, WrapperGuard, host_fn};
 use bun_core::ffi::FfiSlice;
 use bun_core::{EncodedSlice, String as BunString, StringPointer};
 use bun_http_types::ETag::{HeaderEntryColumns as _, Headers};
 use bun_uws::ResponseKind;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque C++ `WebCore::FetchHeaders` handle (ref-counted on the C++ side; see `HeadersRef`).
     pub struct FetchHeaders;
 }
 
-// `FetchHeaders`/`JSGlobalObject`/`VM` are opaque `UnsafeCell`-backed ZST
+// `FetchHeaders`/`JSGlobalObject` are opaque `UnsafeCell`-backed ZST
 // handles, so `&T` is ABI-identical to a non-null `*const T` and C++ mutating
 // header storage / VM state through them is interior mutation invisible to
 // Rust. `EncodedSlice` and `String` (`BunString`) are plain `#[repr(C)]` structs;
@@ -23,7 +22,7 @@ bun_opaque::opaque_ffi! {
 // that take raw `*mut c_void` / unsized `*mut StringPointer` arrays / `deref`
 // (which may free) keep their `unsafe fn` body.
 unsafe extern "C" {
-    safe fn WebCore__FetchHeaders__cast_(value0: JSValue, arg1: &VM) -> *mut FetchHeaders;
+    safe fn WebCore__FetchHeaders__cast_(value0: JSValue) -> *mut FetchHeaders;
     safe fn WebCore__FetchHeaders__castAsInit(value0: JSValue) -> *mut FetchHeaders;
     safe fn WebCore__FetchHeaders__cloneThis(
         arg0: &FetchHeaders,
@@ -51,12 +50,12 @@ unsafe extern "C" {
     ) -> HeadersRef;
     // safe: `arg1` is an opaque handle to a C++-owned uWS HttpRequest, never dereferenced here.
     safe fn WebCore__FetchHeaders__createFromUWS(arg1: *mut c_void) -> HeadersRef;
-    fn WebCore__FetchHeaders__deref(arg0: NonNull<FetchHeaders>);
+    fn WebCore__FetchHeaders__deref(arg0: *mut FetchHeaders);
     safe fn WebCore__FetchHeaders__fastGet_(arg0: &FetchHeaders, arg1: u8, arg2: &mut EncodedSlice);
     safe fn WebCore__FetchHeaders__fastHas_(arg0: &FetchHeaders, arg1: u8) -> bool;
-    safe fn WebCore__FetchHeaders__fastRemove_(arg0: &FetchHeaders, arg1: u8);
+    safe fn WebCore__FetchHeaders__fastRemove_(arg0: &mut FetchHeaders, arg1: u8);
     safe fn WebCore__FetchHeaders__bodyFacts(arg0: &FetchHeaders) -> u8;
-    safe fn WebCore__FetchHeaders__setBodyFacts(arg0: &FetchHeaders, arg1: u8);
+    safe fn WebCore__FetchHeaders__setBodyFacts(arg0: &mut FetchHeaders, arg1: u8);
     safe fn WebCore__FetchHeaders__get_(
         arg0: &FetchHeaders,
         arg1: &EncodedSlice,
@@ -65,16 +64,16 @@ unsafe extern "C" {
     );
     safe fn WebCore__FetchHeaders__isEmpty(arg0: &FetchHeaders) -> bool;
     safe fn WebCore__FetchHeaders__toJS(arg0: &FetchHeaders, arg1: &JSGlobalObject) -> JSValue;
-    // safe: `FetchHeaders` is an opaque ZST handle (`&mut` ≡ non-null `*mut`);
+    // safe: `FetchHeaders` is an opaque ZST handle (`&` ≡ non-null `*mut`);
     // `arg2` is an opaque handle to a C++-owned uWS response (never dereferenced
     // as Rust data).
     safe fn WebCore__FetchHeaders__toUWSResponse(
-        arg0: &mut FetchHeaders,
+        arg0: &FetchHeaders,
         kind: ResponseKind,
         arg2: *mut c_void,
     );
     safe fn WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(
-        arg0: &mut FetchHeaders,
+        arg0: &FetchHeaders,
         ssl: bool,
         arg1: *mut c_void,
     );
@@ -86,46 +85,27 @@ unsafe extern "C" {
     ) -> Option<HeadersRef>;
 
     safe fn WebCore__FetchHeaders__put(
-        this: &FetchHeaders,
+        this: &mut FetchHeaders,
         name_: HTTPHeaderName,
         value: &BunString,
         global: &JSGlobalObject,
     );
 }
 
-/// Owns one ref on a `WebCore::FetchHeaders`. Not `Clone`: `clone_this()` makes a deep copy.
-#[repr(transparent)]
-pub struct HeadersRef(NonNull<FetchHeaders>);
-
-impl core::ops::Deref for HeadersRef {
-    type Target = FetchHeaders;
-    #[inline]
-    fn deref(&self) -> &FetchHeaders {
-        FetchHeaders::opaque_ref(self.as_ptr())
-    }
+bun_opaque::owned_handle! {
+    /// Owns one ref on a `WebCore::FetchHeaders`. Not `Clone`: `clone_this()` makes a deep copy.
+    pub HeadersRef(FetchHeaders) => #[inline] WebCore__FetchHeaders__deref;
 }
 
 impl core::ops::DerefMut for HeadersRef {
     #[inline]
     fn deref_mut(&mut self) -> &mut FetchHeaders {
-        FetchHeaders::opaque_mut(self.as_ptr())
-    }
-}
-
-impl Drop for HeadersRef {
-    #[inline]
-    fn drop(&mut self) {
-        // SAFETY: releases the ref that `self` owns.
-        unsafe { WebCore__FetchHeaders__deref(self.0) }
+        // SAFETY: `self` owns a ref. `FetchHeaders` is zero-sized in Rust, so the `&mut` aliases nothing.
+        unsafe { self.0.as_mut() }
     }
 }
 
 impl HeadersRef {
-    #[inline]
-    pub fn as_ptr(&self) -> *mut FetchHeaders {
-        self.0.as_ptr()
-    }
-
     /// Construct a `Headers` object from a JSValue.
     ///
     /// This can be:
@@ -176,16 +156,16 @@ impl FetchHeaders {
         self.put(name_, value, global)
     }
 
-    pub fn is_empty(&mut self) -> bool {
+    pub fn is_empty(&self) -> bool {
         WebCore__FetchHeaders__isEmpty(self)
     }
 
-    pub fn to_uws_response(&mut self, kind: ResponseKind, uws_response: *mut c_void) {
+    pub fn to_uws_response(&self, kind: ResponseKind, uws_response: *mut c_void) {
         WebCore__FetchHeaders__toUWSResponse(self, kind, uws_response)
     }
 
     /// For the 101 response of an HTTP/1 WebSocket upgrade. Skips headers that `upgrade()` writes.
-    pub fn to_uws_response_for_websocket_upgrade(&mut self, ssl: bool, uws_response: *mut c_void) {
+    pub fn to_uws_response_for_websocket_upgrade(&self, ssl: bool, uws_response: *mut c_void) {
         WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(self, ssl, uws_response)
     }
 
@@ -203,7 +183,7 @@ impl FetchHeaders {
     }
 
     pub(crate) fn get_(
-        &mut self,
+        &self,
         name_: &EncodedSlice,
         out: &mut EncodedSlice,
         global: &JSGlobalObject,
@@ -211,7 +191,7 @@ impl FetchHeaders {
         WebCore__FetchHeaders__get_(self, name_, out, global)
     }
 
-    pub fn get(&mut self, name_: &[u8], global: &JSGlobalObject) -> Option<EncodedSlice<'_>> {
+    pub fn get(&self, name_: &[u8], global: &JSGlobalObject) -> Option<EncodedSlice<'_>> {
         let mut out = EncodedSlice::EMPTY;
         self.get_(&EncodedSlice::latin1(name_), &mut out, global);
         if !out.is_empty() {
@@ -224,11 +204,11 @@ impl FetchHeaders {
         None
     }
 
-    pub fn fast_has(&mut self, name_: HTTPHeaderName) -> bool {
+    pub fn fast_has(&self, name_: HTTPHeaderName) -> bool {
         self.fast_has_(name_ as u8)
     }
 
-    pub fn fast_get(&mut self, name_: HTTPHeaderName) -> Option<EncodedSlice<'_>> {
+    pub fn fast_get(&self, name_: HTTPHeaderName) -> Option<EncodedSlice<'_>> {
         let mut str = EncodedSlice::EMPTY;
         self.fast_get_(name_ as u8, &mut str);
         if str.is_empty() {
@@ -242,7 +222,7 @@ impl FetchHeaders {
         WebCore__FetchHeaders__fastHas_(self, name_)
     }
 
-    pub(crate) fn fast_get_(&mut self, name_: u8, str: &mut EncodedSlice) {
+    pub(crate) fn fast_get_(&self, name_: u8, str: &mut EncodedSlice) {
         WebCore__FetchHeaders__fastGet_(self, name_, str)
     }
 
@@ -263,16 +243,18 @@ impl FetchHeaders {
         WebCore__FetchHeaders__setBodyFacts(self, facts.bits())
     }
 
-    pub fn cast_(value: JSValue, vm: &VM) -> Option<NonNull<FetchHeaders>> {
-        NonNull::new(WebCore__FetchHeaders__cast_(value, vm))
+    pub fn cast(value: &JSValue) -> Option<WrapperGuard<'_, FetchHeaders>> {
+        // SAFETY: a `JSFetchHeaders` owns a ref on its `FetchHeaders`, which is zero-sized in Rust.
+        unsafe { WrapperGuard::new(value, WebCore__FetchHeaders__cast_(*value)) }
     }
 
-    /// [`Self::cast_`] for a HeadersInit. Returns `None` if `Symbol.iterator` isn't `Headers.prototype.entries`.
-    pub fn cast_as_init(value: JSValue) -> Option<NonNull<FetchHeaders>> {
-        NonNull::new(WebCore__FetchHeaders__castAsInit(value))
+    /// [`Self::cast`] for a HeadersInit. Returns `None` if `Symbol.iterator` isn't `Headers.prototype.entries`.
+    pub fn cast_as_init(value: &JSValue) -> Option<WrapperGuard<'_, FetchHeaders>> {
+        // SAFETY: as in `cast`.
+        unsafe { WrapperGuard::new(value, WebCore__FetchHeaders__castAsInit(*value)) }
     }
 
-    pub fn to_js(&mut self, global_this: &JSGlobalObject) -> JSValue {
+    pub fn to_js(&self, global_this: &JSGlobalObject) -> JSValue {
         WebCore__FetchHeaders__toJS(self, global_this)
     }
 

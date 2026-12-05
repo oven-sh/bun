@@ -307,6 +307,11 @@ impl JSGlobalObject {
         crate::cpp::Bun__localTimeZoneID(self)
     }
 
+    /// The same on any thread, and without a cache.
+    pub fn process_time_zone_id() -> u32 {
+        crate::cpp::Bun__processTimeZoneID()
+    }
+
     /// On any thread.
     pub fn utc_offset_seconds_in_zone(ms: i64, tz_id: u32) -> i64 {
         crate::cpp::Bun__utcOffsetNanosecondsInZone(ms, tz_id) / 1_000_000_000
@@ -1016,7 +1021,7 @@ impl JSGlobalObject {
     /// to destroy the JSC VM: finalizers still come here, and the global object
     /// goes in no particular order with them.
     fn names_bun_vm(&self, vm: &VirtualMachine) -> bool {
-        vm.regular_event_loop.global_is_going() || core::ptr::eq(self.bun_vm_unsafe().cast(), vm)
+        vm.event_loop.global_is_going() || core::ptr::eq(self.bun_vm_unsafe().cast(), vm)
     }
 
     /// Shared-reference accessor for the Bun `VirtualMachine`. Alias of

@@ -101,9 +101,14 @@ fn stream_that_tells_the_sizes() {
         listing[0].1.clone().map(|it| assert!(it.is_empty()))
     };
     let stream = b"\x4b\x04\0-";
-    for (method, flags) in [(0, 0), (8, 0), (0, DEFERRED)] {
+    for (method, flags) in [(0, 0), (0, DEFERRED)] {
         assert_eq!(empty(method, flags, stream), Ok(()));
     }
+    assert_eq!(empty(8, 0, stream), Err(Problem::SizesDisagree));
+    assert_eq!(
+        [b"", b"\x03\0".as_slice()].map(|it| empty(8, 0, it)),
+        [Ok(()); 2]
+    );
     for method in [8, 9, 93] {
         for behind in [b"", &b"PK\x07\x08"[..], LOCAL, CENTRAL, &[0; 200]] {
             assert_eq!(empty(method, DEFERRED, behind), Ok(()));
@@ -177,6 +182,7 @@ fn few_bytes_for_nothing() {
             assert_eq!(with("a", 0, len, stream), [true, true, false]);
             assert_eq!(with("a", 0x10, len, stream), [true, false, false]);
             assert_eq!(with("a/", 0, len, stream), [true, true, false]);
+            assert_eq!(with("a", 0o120777 << 16, len, stream), [true, true, false]);
         }
     }
 }
@@ -190,10 +196,11 @@ fn file_that_is_a_directory_in_its_local_header() {
         }))
     };
     let disagree = Err(Problem::NamesDisagree);
-    assert_eq!(with("é".as_bytes(), b"e", "é"), Ok(()));
+    assert_eq!(with("é".as_bytes(), b"?", "é"), Ok(()));
+    assert_eq!(with("é".as_bytes(), b"e", "é"), disagree);
     assert_eq!(with("表".as_bytes(), b"\x95\\", "表"), Ok(()));
-    assert_eq!(with("é".as_bytes(), b"e/", "é"), disagree);
-    assert_eq!(with("é".as_bytes(), b"e\\", "é"), disagree);
+    assert_eq!(with("é".as_bytes(), b"?/", "é"), disagree);
+    assert_eq!(with("é".as_bytes(), b"?\\", "é"), disagree);
     assert_eq!(with(b"?", b"?", "é/"), disagree);
 }
 
@@ -278,14 +285,25 @@ fn sizes_in_a_zip64_field() {
     assert_eq!(wide(DEFERRED, vec![]), Ok(()));
     for flags in [0, DEFERRED] {
         let [most, less] = [u64::MAX, u64::MAX - 1];
-        for values in [&[][..], &[5], &[most, most], &[5, most], &[most, 5]] {
-            assert_eq!(wide(flags, zip64(values)), Ok(()));
+        assert_eq!(wide(flags, zip64(&[most, 5])), Ok(()));
+        for values in [&[][..], &[5], &[most, most], &[5, most]] {
+            let expected = if flags == 0 { disagree } else { Ok(()) };
+            assert_eq!(wide(flags, zip64(values)), expected);
+            let unfilled = |entry: Raw| {
+                verdict(entry.with(|it| {
+                    (it.local.size, it.local.compressed_size) = (WIDE, WIDE);
+                    (it.local.flags, it.local.extra) = (flags, zip64(values));
+                }))
+            };
+            assert_eq!(unfilled(entry().both(|it| it.method = 8)), Ok(()));
+            assert_eq!(unfilled(Raw::stored("name/", "12345")), Ok(()));
         }
         for values in [&[4][..], &[less, 5], &[5, less]] {
             assert_eq!(wide(flags, zip64(values)), disagree);
         }
     }
-    assert_eq!(wide(0, vec![]), Ok(()));
+    assert_eq!(wide(0, vec![]), disagree);
+    assert_eq!(local(|it| it.size = WIDE), Ok(()));
     for values in [[0, 0], [5, 4], [4, 5]] {
         assert_eq!(wide(0, zip64(&values)), disagree);
     }
@@ -293,10 +311,10 @@ fn sizes_in_a_zip64_field() {
     assert_eq!(wide(0, bytes![1u16, 1u16]), Err(Problem::MalformedExtra));
 
     let twice = |first: &[u64], second: &[u64]| wide(0, bytes![zip64(first), zip64(second)]);
-    for other in [&[5, 5][..], &[5, 5, 9], &[5], &[]] {
+    for other in [&[5, 5][..], &[5, 5, 9]] {
         assert_eq!([twice(other, &[5, 5]), twice(&[5, 5], other)], [Ok(()); 2]);
     }
-    for other in [&[5, 4][..], &[4, 5, 9], &[9]] {
+    for other in [&[5, 4][..], &[4, 5, 9], &[9], &[5], &[]] {
         assert_eq!(
             [twice(other, &[5, 5]), twice(&[5, 5], other)],
             [disagree; 2]
@@ -355,7 +373,7 @@ fn spelling_that_is_the_name_of_another_entry() {
     assert_eq!(verdicts(&[a.clone(), c]), [shared; 2]);
     assert_eq!(verdicts(&[a.clone(), d.clone()]), [shared, fine]);
     assert_eq!(verdicts(&[d, a]), [fine, shared]);
-    let led_back = spelled("é", "x").with(|it| it.local.extra = unicode_path(b"x", "é".as_bytes()));
+    let led_back = spelled("é", "%").with(|it| it.local.extra = unicode_path(b"%", "é".as_bytes()));
     assert_eq!(verdicts(&[led_back, in_field]), [fine, shared]);
     let moved_up = [spelled("é", "ü"), spelled("ö", "é")];
     assert_eq!(verdicts(&moved_up), [fine; 2]);
@@ -431,8 +449,7 @@ fn spellings_of_a_name() {
         [disagree.clone(), disagree.clone()]
     );
     for extras in [[&path[..], b""], [b"", &path], [&path, &path]] {
-        let kept = if extras[0].is_empty() { b"" } else { new };
-        assert_eq!(spelled([old, new], extras), Ok(bytes![old, kept]));
+        assert_eq!(spelled([old, new], extras), Ok(bytes![old, new]));
         assert_eq!(spelled([old, "示".as_bytes()], extras), disagree);
     }
     assert_eq!(spelled([new, old], [b"", &path]), Ok(new.to_vec()));
@@ -449,7 +466,15 @@ fn spellings_of_a_name() {
     let [path, other] = ["я", "ю"].map(|path| unicode_path(cp866, path.as_bytes()));
     let names = [cp866, as_cp437];
     assert_eq!(spelled(names, [&path, &path]), Ok(bytes![cp866, "я"]));
-    assert_eq!(spelled(names, [b"", &path]), Ok(cp866.to_vec()));
+    assert_eq!(spelled(names, [b"", &path]), Ok(bytes![cp866, "я"]));
+    assert_eq!(spelled(names, [b"", &unicode_path(cp866, b"a")]), disagree);
+    let stays = unicode_path(cp866, as_cp437);
+    assert_eq!(spelled(names, [&stays, &path]), disagree);
+    let slashes = [&b"a\\b"[..], b"a/b"];
+    assert_eq!(
+        spelled(slashes, [b"", &unicode_path(slashes[0], b"c")]),
+        disagree
+    );
     assert_eq!(spelled(names, [&path, b""]), Ok(bytes![cp866, "я"]));
     assert_eq!(spelled(names, [&path, &other]), disagree);
     let of_central = unicode_path(b"\xee", "ю".as_bytes());
@@ -603,6 +628,21 @@ fn unicode_paths() {
         [not_unicode(name), not_unicode(b"\x95")],
         [Ok(()), ambiguous]
     );
+    for (name, expected) in [
+        (&b"\xc1\xa1"[..], ambiguous),
+        (b"a\xe0\x81\xa1", ambiguous),
+        (b"\xfc\x80\x80\x80\x81\xa1", ambiguous),
+        (b"\xe0\x9f\xbf", ambiguous),
+        (b"\xf0\x8f\xbf\xbf", ambiguous),
+        (b"\xc2\x80\xe0\xa0\x80\xf0\x90\x80\x80", Ok(())),
+        (b"\xed\xa0\xbd\xed\xb8\x80", Ok(())),
+        (b"\xc1\xa1\xc1", Ok(())),
+        (b"\xc1a", Ok(())),
+        (b"\xc1\xa1\xa1", Ok(())),
+        (b"\xfe\x80\x80\x80\x80\x81\xa1", Ok(())),
+    ] {
+        assert_eq!(delete(name, name), expected);
+    }
     let unknown = patched(&stale, stale.len() - 4, 2u8);
     assert_eq!(with(none, &unknown, &unknown), Ok(()));
     assert_eq!(with(none, &both, &same), ambiguous);

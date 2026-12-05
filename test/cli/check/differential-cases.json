@@ -18961,5 +18961,490 @@
       "c.ts": "import c = a.I;\nnamespace a { export interface I { x: number } }\nimport a = bbbbbbbbbbbb.I;\nlet v: c = { x: \"\" };\nenum E { A = a as any }\nexport {};\n",
       "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
     }
+  },
+  "pattern-default-reads-an-earlier-name-of-the-pattern": {
+    "files": {
+      "main.ts": "declare const n: () => \"x\" | \"y\";\nexport const [a, b = a] = [n, () => \"x\"];\nexport const t: \"x\" | \"y\" = b();\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "pattern-default-reads-an-earlier-name-through-a-call": {
+    "files": {
+      "main.ts": "declare function id<T>(x: T): T;\ndeclare const n: () => \"x\" | \"y\";\nexport const [a, b = id(a)] = [n, () => \"x\"];\nexport const t: \"x\" | \"y\" = b();\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "pattern-default-reads-an-earlier-name-in-a-parameter": {
+    "files": {
+      "main.ts": "type Render = () => \"row\" | \"column\";\ndeclare const defaultRender: Render;\nexport function layout({ render = defaultRender, fallback = render } = { fallback: () => \"row\" }) {\n  const dir: \"row\" | \"column\" = fallback();\n  return dir;\n}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "pattern-default-is-a-function-with-a-parameter-without-a-type": {
+    "files": {
+      "main.ts": "declare const n: () => (v: number) => void;\nexport const [a, b = a] = [n, () => (v) => { v.nope; }];\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "pattern-default-reads-an-earlier-name-fifth-form": {
+    "files": {
+      "main.ts": "declare const n: (v: number) => { k: \"x\" | \"y\" };\nexport const [a, b = a] = [n, (v) => ({ k: \"x\" })];\nexport const t: \"x\" | \"y\" = b(1).k;\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "pattern-default-reads-a-member-of-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\ndeclare class Builder<I> {\n  input<P extends Record<string, number | object>>(p: P): Builder<P>;\n  query(f: (i: I) => void): { in: I };\n  done(): { in: I };\n  readonly self: I;\n}\ndeclare const pub: Builder<void>;\ndeclare function tap<D>(d: D): D;\ndeclare const cond: boolean;\nexport function f({ a = need({ get self() { return f().a; }, bad: \"x\" }).bad } = {}) { return { a }; }\n",
+      "tsconfig.json": "{\"compilerOptions\": {\"strict\": true, \"noEmit\": true, \"target\": \"esnext\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"lib\": [\"esnext\"], \"types\": []}, \"files\": [\"main.ts\"]}\n"
+    }
+  },
+  "pattern-default-reads-an-element-of-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\ndeclare class Builder<I> {\n  input<P extends Record<string, number | object>>(p: P): Builder<P>;\n  query(f: (i: I) => void): { in: I };\n  done(): { in: I };\n  readonly self: I;\n}\ndeclare const pub: Builder<void>;\nexport function f({ a = need({ get self() { return f().a; }, bad: \"x\" })[\"bad\"] } = {}) { return { a }; }\n",
+      "tsconfig.json": "{\"compilerOptions\": {\"strict\": true, \"noEmit\": true, \"target\": \"esnext\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"lib\": [\"esnext\"], \"types\": []}, \"files\": [\"main.ts\"]}\n"
+    }
+  },
+  "pattern-default-reads-the-getter-of-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\ndeclare class Builder<I> {\n  input<P extends Record<string, number | object>>(p: P): Builder<P>;\n  query(f: (i: I) => void): { in: I };\n  done(): { in: I };\n  readonly self: I;\n}\ndeclare const pub: Builder<void>;\ndeclare function tap<D>(d: D): D;\ndeclare const cond: boolean;\nexport function f({ a = pub.input({ get self() { return f().a; }, bad: \"x\" }).self } = {}) { return { a }; }\n",
+      "tsconfig.json": "{\"compilerOptions\": {\"strict\": true, \"noEmit\": true, \"target\": \"esnext\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"lib\": [\"esnext\"], \"types\": []}, \"files\": [\"main.ts\"]}\n"
+    }
+  },
+  "pattern-default-calls-a-method-of-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\ndeclare function tap<D>(d: D): D;\ndeclare class Builder<I> {\n  input<P extends Record<string, number | object>>(p: P): Builder<P>;\n  query(f: (i: I) => void): { in: I };\n  done(): { in: I };\n  readonly self: I;\n}\ndeclare const pub: Builder<void>;\ntype Filter<T, U> = T extends U ? T : never;\ndeclare function has<T extends object>(x: T): x is Filter<T, { id: unknown }>;\ndeclare function ok(value: unknown): asserts value;\ndeclare const request: { id: number } | { method: string } | undefined;\nexport function f({ a = pub.input({ get self() { return f().a; }, bad: \"x\" }).done() } = {}) { return { a }; }\n",
+      "tsconfig.json": "{\"compilerOptions\": {\"strict\": true, \"noEmit\": true, \"target\": \"esnext\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"lib\": [\"esnext\"], \"types\": []}, \"files\": [\"main.ts\"]}\n"
+    }
+  },
+  "two-pattern-defaults-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\ndeclare function tap<D>(d: D): D;\ndeclare class Builder<I> {\n  input<P extends Record<string, number | object>>(p: P): Builder<P>;\n  query(f: (i: I) => void): { in: I };\n  done(): { in: I };\n  readonly self: I;\n}\ndeclare const pub: Builder<void>;\ntype Filter<T, U> = T extends U ? T : never;\ndeclare function has<T extends object>(x: T): x is Filter<T, { id: unknown }>;\ndeclare function ok(value: unknown): asserts value;\ndeclare const request: { id: number } | { method: string } | undefined;\nexport function f({ a = need({ get self() { return f().a; }, bad: \"x\" }), b = pub.input({ get self() { return f().b; }, bad: \"x\" }).done() } = {}) { return { a, b }; }\n",
+      "tsconfig.json": "{\"compilerOptions\": {\"strict\": true, \"noEmit\": true, \"target\": \"esnext\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"lib\": [\"esnext\"], \"types\": []}, \"files\": [\"main.ts\"]}\n"
+    }
+  },
+  "array-pattern-default-reads-a-member-of-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\ndeclare function tap<D>(d: D): D;\ndeclare class Builder<I> {\n  input<P extends Record<string, number | object>>(p: P): Builder<P>;\n  query(f: (i: I) => void): { in: I };\n  done(): { in: I };\n  readonly self: I;\n}\ndeclare const pub: Builder<void>;\ntype Filter<T, U> = T extends U ? T : never;\ndeclare function has<T extends object>(x: T): x is Filter<T, { id: unknown }>;\ndeclare function ok(value: unknown): asserts value;\ndeclare const request: { id: number } | { method: string } | undefined;\nexport function f([a = need({ get self() { return f()[0]; }, bad: \"x\" }).bad] = []) { return [a] as const; }\n",
+      "tsconfig.json": "{\"compilerOptions\": {\"strict\": true, \"noEmit\": true, \"target\": \"esnext\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"lib\": [\"esnext\"], \"types\": []}, \"files\": [\"main.ts\"]}\n"
+    }
+  },
+  "pattern-default-with-a-getter-that-narrows-by-the-name": {
+    "files": {
+      "a.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\ndeclare const w: { x: number } | { readonly self: unknown; bad: string }; export class C { b; constructor({ a = need({ get self() { return new C().b; }, bad: \"x\" }) } = {}) { if (w === a) { this.b = w.x; } else { this.b = 1; } } }\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"a.ts\"]}\n"
+    }
+  },
+  "pattern-default-with-a-call-that-fails-in-a-parameter": {
+    "files": {
+      "a.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\nexport function f({ a = need({ get self() { return f().a; }, bad: \"x\" }) } = {}) { return { a }; }\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"a.ts\"]}\n"
+    }
+  },
+  "pattern-default-with-a-call-that-fails-in-an-arrow-function": {
+    "files": {
+      "a.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\nexport const f = ({ a = need({ get self() { return f().a; }, bad: \"x\" }) } = {}) => ({ a });\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"a.ts\"]}\n"
+    }
+  },
+  "pattern-default-with-a-call-that-fails-in-a-method": {
+    "files": {
+      "a.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\nexport class C { m({ a = need({ get self() { return new C().m().a; }, bad: \"x\" }) } = {}) { return { a }; } }\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"a.ts\"]}\n"
+    }
+  },
+  "pattern-default-with-a-call-that-fails-under-another-name": {
+    "files": {
+      "a.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\nexport function f({ a: b = need({ get self() { return f().b; }, bad: \"x\" }) } = {}) { return { b }; }\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"a.ts\"]}\n"
+    }
+  },
+  "pattern-default-with-a-call-that-fails-in-a-rest-parameter": {
+    "files": {
+      "a.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\nexport function f(...[a = need({ get self() { return f(); }, bad: \"x\" })]: [any?]) { return a; }\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"a.ts\"]}\n"
+    }
+  },
+  "property-that-the-constructor-assigns-a-pattern-name-with-a-call-that-fails": {
+    "files": {
+      "a.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\nexport class C { a; constructor({ a = need({ get self() { return new C().a; }, bad: \"x\" }) } = {}) { this.a = a; } }\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"a.ts\"]}\n"
+    }
+  },
+  "name-read-by-a-type-only-check-in-checked-javascript": {
+    "files": {
+      "main.js": "/**\n * @template T\n * @param {() => T} f\n * @returns {{ v: T }}\n */\nfunction box(f) { return /** @type {any} */ (null); }\n/** @param {C} c */\nexport function use(c) { c.p.q.zzz; }\nexport class C {\n  constructor(a = box(() => new C().p)) { this.p = { q: a }; }\n}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"allowJs\":true,\"checkJs\":true,\"strict\":false,\"noImplicitAny\":false,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.js\"]}\n"
+    }
+  },
+  "object-literal-assigned-to-a-name-without-a-type-that-reads-a-circular-name": {
+    "files": {
+      "main.ts": "declare function box<T>(f: () => T): { v: T };\nexport const early = g();\nexport function g(a = box(() => a)) {\n  let x;\n  x = { q: a };\n  return x;\n}\nexport const s: string = early.q;\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "object-literal-with-both-types-of-a-circular-name": {
+    "files": {
+      "main.ts": "declare function box<T>(f: () => T): { v: T };\ndeclare function id<T>(x: T): T;\ndeclare function takesNum(x: number): number;\ndeclare function need<T extends Record<string, number | object>>(x: T): T;\ndeclare const cond: boolean;\ndeclare const w: { x: number } | { bad: string };\ndeclare class K { k: number }\nexport const early = g();\nexport function g(a = box(() => a)) {\n  let x;\n  x = { q: a };\n  const y = x;\n  return [y, x] as const;\n}\nexport const n: never = early;\n",
+      "tsconfig.json": "{\"compilerOptions\": {\"strict\": true, \"noEmit\": true, \"target\": \"esnext\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"lib\": [\"esnext\"], \"types\": []}, \"files\": [\"main.ts\"]}\n"
+    }
+  },
+  "statement-checked-again-after-a-type-only-check-of-a-circular-name": {
+    "files": {
+      "main.ts": "declare function box<T>(f: () => T): { v: T };\ndeclare function id<T>(x: T): T;\ndeclare function wrap<T>(x: T): { w: T };\ndeclare function need<T extends Record<string, unknown>>(x: T): T;\ndeclare function needo<T extends object>(x: T): T;\ndeclare function lazy<T>(f: () => T): () => T;\ndeclare function pair<A, B>(a: A, b: () => B): [A, B];\ndeclare function map<A, B>(a: A, f: (a: A) => B): B;\ndeclare function both<A extends object, B>(a: A, b: (a: A) => B): A & { b: B };\ndeclare const cond: boolean;\n\nexport const n0: never = g0();\nexport function g0(a = box(() => { let q; q = a; return q; })) {\n  let x: number | string;\n  x = { ...{ q: a } };\n  return [x, a] as const;\n}\n",
+      "tsconfig.json": "{\"compilerOptions\": {\"strict\": true, \"noEmit\": true, \"target\": \"esnext\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"lib\": [\"esnext\"], \"types\": []}, \"files\": [\"main.ts\"]}\n"
+    }
+  },
+  "chained-assignment-of-a-circular-name": {
+    "files": {
+      "main.ts": "declare function box<T>(f: () => T): { v: T };\ndeclare function id<T>(x: T): T;\ndeclare function wrap<T>(x: T): { w: T };\ndeclare function need<T extends Record<string, unknown>>(x: T): T;\ndeclare function needo<T extends object>(x: T): T;\ndeclare function lazy<T>(f: () => T): () => T;\ndeclare function pair<A, B>(a: A, b: () => B): [A, B];\ndeclare function map<A, B>(a: A, f: (a: A) => B): B;\ndeclare function both<A extends object, B>(a: A, b: (a: A) => B): A & { b: B };\ndeclare const cond: boolean;\n\nexport const e0 = g0();\nexport const a1 = box(() => [a1] as const);\nexport function g1() {\n  let x: number | string, y: number | boolean;\n  x = y = a1 ?? 1;\n  return [x, y] as const;\n}\nexport function g0() {\n  const a = need({ get peer() { return g1(); }, k: 1 });\n  let x: number | string;\n  x = a;\n  return x;\n}\nexport const n1: never = g1();\nexport const n2: never = a1;\n",
+      "tsconfig.json": "{\"compilerOptions\": {\"strict\": true, \"noEmit\": true, \"target\": \"esnext\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"lib\": [\"esnext\"], \"types\": []}, \"files\": [\"main.ts\"]}\n"
+    }
+  },
+  "comparison-of-a-circular-name-in-a-type-only-check": {
+    "files": {
+      "main.ts": "declare function box<T>(f: () => T): { v: T };\ndeclare function id<T>(x: T): T;\ndeclare function need<T extends Record<string, number | object>>(x: T): T;\ndeclare const cond: boolean;\ndeclare const w: { x: number } | { bad: string };\nexport const early = g();\nexport function g(a = box(() => a)) {\n  let x: number | boolean;\n  x = a === 1;\n  return x;\n}\n",
+      "tsconfig.json": "{\"compilerOptions\": {\"strict\": true, \"noEmit\": true, \"target\": \"esnext\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"lib\": [\"esnext\"], \"types\": []}, \"files\": [\"main.ts\"]}\n"
+    }
+  },
+  "type-only-check-inside-an-argument-with-a-circular-name": {
+    "files": {
+      "main.ts": "declare function box<T>(f: () => T): { v: T };\ndeclare function id<T>(x: T): T;\ndeclare function two<T, U>(x: T, y: U): [T, U];\ndeclare function takes(x: { q: { v: number } } | number): void;\ndeclare const cond: boolean;\ndeclare const w: { x: number } | { bad: string };\nexport const early = g();\nexport function g() {\n  const a = box(() => a);\n  let y: number | boolean = 1;\n  let x;\n  x = { q: a };\n  return id(x);\n}\nexport const n: never = early;\n",
+      "tsconfig.json": "{\"compilerOptions\": {\"strict\": true, \"noEmit\": true, \"target\": \"esnext\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"lib\": [\"esnext\"], \"types\": []}, \"files\": [\"main.ts\"]}\n"
+    }
+  },
+  "type-only-check-in-a-loop-with-a-circular-name": {
+    "files": {
+      "main.ts": "declare function box<T>(f: () => T): { v: T };\ndeclare function id<T>(x: T): T;\ndeclare const cond: boolean;\ndeclare const w: { x: number } | { bad: string };\nexport const early = g();\nexport function g(a = box(() => a)) {\n  let x;\n  while (cond) { x = { q: a }; }\n  return x;\n}\nexport const n: never = early;\n",
+      "tsconfig.json": "{\"compilerOptions\": {\"strict\": true, \"noEmit\": true, \"target\": \"esnext\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"lib\": [\"esnext\"], \"types\": []}, \"files\": [\"main.ts\"]}\n"
+    }
+  },
+  "type-only-checks-nested-around-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\ndeclare const w: { x: number } | { bad: string };\nexport const early = f();\nexport function f({ a = need({ get self() { return f(); }, bad: \"x\" }) } = {}) {\n  let v;\n  if (w === a) {\n    v = w;\n    v.bad;\n  } else {\n    v = w;\n  }\n  return v;\n}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "type-only-check-at-the-top-level-around-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\ndeclare const w: { x: number } | { bad: string };\nexport class C {\n  a;\n  constructor({ a = need({ get self() { return new C().a; }, bad: \"x\" }) } = {}) {\n    this.a = w;\n    if (this.a === a) {\n      this.a.bad;\n    }\n  }\n}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "parameter-defaults-of-generic-function-expressions-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends () => number>(x: T): T;\ndeclare function run(cb: unknown): void;\nexport const g = function <U>(a = need(() => a)) { return a; };\nexport const h = <U,>(a = need(() => a)) => a;\nexport const o = { m<U>(a = need(() => a)) { return a; } };\nrun(function <U>(a = need(() => a)) { return a; });\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "return-type-inferred-before-the-parameter-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends () => number>(x: T): T;\ndeclare function run(cb: (...args: any[]) => unknown): void;\nrun(<U,>(a = need(() => a)) => a);\nrun(<U,>(a = need(() => a)) => { a; });\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "parameter-property-read-earlier-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends () => number>(x: T): T;\nexport function early() { return new C().p; }\nexport class C { constructor(public p = need(() => p)) { const z: number = p; } }\nexport const q: number = new C().p;\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "parameter-property-read-in-its-default-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends () => number>(x: T): T;\nexport function early() { return new C().p; }\nexport class C { constructor(public p = need(() => new C().p)) { const z: number = p; } }\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "parameter-property-read-in-its-default-first-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends () => number>(x: T): T;\nexport class C { constructor(public p = need(() => new C().p)) { const z: number = p; } }\nexport const q: number = new C().p;\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "parameter-typed-before-its-property-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends () => number>(x: T): T;\nexport const early = new C(() => 1);\nexport class C { constructor(public p = need(() => p)) {} }\nexport const q: number = new C().p;\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "parameter-property-object-literal-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\nexport function early(c: C) { return c.p; }\nexport class C { constructor(readonly p = need({ get self() { return p; }, bad: \"x\" })) {} m() { return this.p.nope; } }\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "class-properties-read-earlier-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\nexport type S = typeof C.s;\nexport type I = C[\"i\"];\nexport class C { static s = need({ get self() { return C.s; }, bad: \"x\" }); i = need({ get self() { return new C().i; }, bad: \"x\" }); }\nexport class D { static s = need({ get self() { return D.s; }, bad: \"x\" }); i = need({ get self() { return new D().i; }, bad: \"x\" }); }\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "class-expression-property-read-before-the-deferred-check": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\nexport const K = class { static p = need({ get self() { return K.p; }, bad: \"x\" }); };\nexport const r = K.p;\nexport const L = class { static p = need({ get self() { return L.p; }, bad: \"x\" }); };\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "parameter-default-of-a-generic-arrow-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends () => number>(x: T): T;\nexport const h = <U>(a = need(() => a)) => a;\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "parameter-property-with-an-earlier-reader-and-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\nexport function early(c: C) { return c.p; }\nexport class C { constructor(readonly p = need({ get self() { return p; }, bad: \"x\" })) {} }\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "call-that-fails-inside-a-resolution-whose-result-is-not-used": {
+    "files": {
+      "lib.ts": "export declare function need<T extends Record<string, number | object>>(x: T): T;\nexport declare function needf<T extends Record<string, number | (() => unknown)>>(x: T): T;\nexport declare class Builder<I> {\n  input<P extends Record<string, number | object>>(p: P): Builder<P>;\n  use<E extends object>(f: (i: I) => E): Builder<I>;\n  query(f: (i: I) => void): { in: I };\n  done(): { in: I };\n}\nexport declare const pub: Builder<void>;\nexport declare function proc<M extends { id: number }, I = void>(meta: M, run?: (i: I) => void): { meta: M; run: (i: I) => void };\nexport declare class Router<D> { def: D; }\nexport declare function router<D extends object>(d: D): Router<D>;\nexport declare function tap<D>(d: D): D;\nexport declare function merge<A extends object, B extends object>(a: A, b: B): A & B;\nexport declare const cond: boolean;\nexport declare function has<T extends object>(x: T): x is T & { bad: string };\nexport declare function ok(value: unknown): asserts value;\ntype Fn<P> = P extends { bad: string } ? (i: number) => void : () => void;\ntype Leaf0<P> = P extends { in: infer I } ? Fn<I> : P extends { meta: infer M } ? (M extends { id: string } ? (i: number) => void : () => void) : P extends readonly [infer E] ? Fn<E> : Fn<P>;\nexport type Leaf<P> = P extends () => infer R ? Leaf0<R> : Leaf0<P>;\nexport type Caller<D> = { [K in keyof D]: Leaf<D[K]> };\nexport declare function caller<D>(d: D): Caller<D>;\nexport declare function hasT<T extends object>(x: T): x is T;\nexport declare function use(x: unknown): void;\nexport declare function hasT2<T extends object>(x: T, y?: unknown): x is T;\nexport declare function use2(x: unknown, y?: unknown): void;\nexport declare function use3(x: { bad: string }): 1;\n",
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\ndeclare function needf<T extends Record<string, number | (() => unknown)>>(x: T): T;\ndeclare function tap<D>(d: D): D;\ndeclare function use3(x: { bad: string }): 1;\ndeclare function query(f: (i: any) => void): 2;\nexport const r3 = tap({ p0: need({ get peer() { return r1.p1; } }), p1: use3(needf({ peer: () => r3.p1, bad: \"x\" })) });\nexport const r1 = { p0: query((j = r1.p0) => {}), p1: needf({ peer() { return r3.p0; } }) };\n",
+      "tsconfig.json": "{\"compilerOptions\": {\"strict\": true, \"noEmit\": true, \"target\": \"esnext\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"lib\": [\"esnext\"], \"types\": []}, \"files\": [\"main.ts\"]}\n"
+    }
+  },
+  "call-that-fails-inside-a-wrapper-that-is-resolved-again": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\ndeclare function needf<T extends Record<string, number | (() => unknown)>>(x: T): T;\ndeclare class Builder<I> {\n  input<P extends Record<string, number | object>>(p: P): Builder<P>;\n  use<E extends object>(f: (i: I) => E): Builder<I>;\n  query(f: (i: I) => void): { in: I };\n  done(): { in: I };\n}\ndeclare const pub: Builder<void>;\ndeclare function tap<D>(d: D): D;\ndeclare const cond: boolean;\ndeclare function has<T extends object>(x: T): x is T & { bad: string };\ndeclare function ok(value: unknown): asserts value;\ntype Fn<P> = P extends { bad: string } ? (i: number) => void : () => void;\ntype Leaf0<P> = P extends { in: infer I } ? Fn<I> : P extends readonly [infer E] ? Fn<E> : Fn<P>;\ntype Leaf<P> = P extends () => infer R ? Leaf0<R> : Leaf0<P>;\ntype Caller<D> = { [K in keyof D]: Leaf<D[K]> };\ndeclare function caller<D>(d: D): Caller<D>;\nexport const r0 = () => ({ p0: need({ inner: need({ get g1() { return caller(r1.all).p1; }}), get g0() { return caller(r1.all).p0; } })});\nexport const r1 = { get all() { return { p0: pub.input({ inner: pub.input({ f0: (v = r0().p0) => v }).use(i => ({ u: 1 }))}).input({ inner: pub.input({ inner: need({ bad: \"x\", get g0() { return r1.all.p1; } }), bad: \"x\"}).use(i => ({ u: 1 })).done() }), p1: pub.input({ inner: pub.input({ inner: need({ get g0() { return caller(r1.all).p0; }})})}), p2: pub.input({ get g0() { return r1.all.p1; } }) }; } };\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "decorator-that-fails-on-a-call-that-has-a-signature": {
+    "files": {
+      "main.ts": "declare function mark<T extends <U, V extends Array<U>>(x: U, y: V) => void>(cb: T): (target: T, context: ClassDecoratorContext) => T;\n@mark((x, y) => {})\nclass C {}\nexport { C };\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "call-that-fails-in-a-frame-that-is-not-stored-keeps-its-error": {
+    "files": {
+      "main.ts": "declare function has(x: string): ReturnType<typeof f>[];\ndeclare function has<T extends { g: () => { id: number } }>(x: T): x is T;\ndeclare function ok(value: unknown): asserts value;\ndeclare const request: { g: typeof f };\nexport const f = () => {\n  ok(has(request) === true);\n  return request;\n};\nexport const c0 = f();\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noImplicitAny\":false,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "call-that-fails-in-a-frame-that-is-not-stored-keeps-its-error-second": {
+    "files": {
+      "main.ts": "declare class Builder<I> {\n  input<P extends Record<string, number | object>>(p: P): Builder<P>;\n  use<E extends object>(f: (i: I) => E): Builder<I>;\n}\ndeclare const pub: Builder<void>;\ndeclare function need<T extends Record<string, number | object>>(x: T): T;\nexport const r = {\n  p0: pub.input({ get peer() { return r.p0; }, good: 1 }).use(i => ({ u: 1 })),\n  p1: need({ get peer() { return r.p1; }, bad: \"x\" }),\n};\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noImplicitAny\":false,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "two-calls-that-compare-the-same-types-while-a-return-type-is-resolved": {
+    "files": {
+      "main.ts": "declare function has(x: string): ReturnType<typeof f>[];\ndeclare function has<T extends { g: () => { id: number } }>(x: T): x is T;\ndeclare function ok(value: unknown): asserts value;\ndeclare const request: { g: typeof f };\ndeclare const cond: boolean;\nexport const f = () => {\n  ok(has(request) === true);\n  ok(has(request) === true);\n  return request;\n};\nexport const c0 = f();\n",
+      "tsconfig.json": "{\"compilerOptions\": {\"strict\": true, \"noEmit\": true, \"target\": \"esnext\", \"module\": \"esnext\", \"lib\": [\"esnext\"], \"types\": [], \"experimentalDecorators\": false}, \"files\": [\"main.ts\"]}\n"
+    }
+  },
+  "three-calls-that-compare-the-same-types-while-a-return-type-is-resolved": {
+    "files": {
+      "main.ts": "declare function has(x: string): ReturnType<typeof f>[];\ndeclare function has<T extends { g: () => { id: number } }>(x: T): x is T;\ndeclare function ok(value: unknown): asserts value;\ndeclare const request: { g: typeof f };\ndeclare const cond: boolean;\nexport const f = () => {\n  ok(has(request) === true);\n  ok(has(request) === true);\n  ok(has(request) === true);\n  return request;\n};\nexport const c0 = f();\n",
+      "tsconfig.json": "{\"compilerOptions\": {\"strict\": true, \"noEmit\": true, \"target\": \"esnext\", \"module\": \"esnext\", \"lib\": [\"esnext\"], \"types\": []}, \"files\": [\"main.ts\"]}\n"
+    }
+  },
+  "name-typed-in-a-cycle-that-tsc-does-not-make": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\ndeclare function needf<T extends Record<string, number | (() => unknown)>>(x: T): T;\ndeclare function tapc<D extends Record<string, number | object>>(d: D): D;\ndeclare function query(f: (i: any) => void): 2;\nexport const r3 = tapc({ p0: need({ get peer() { return r1.p1; } }), s: \"x\" });\nexport const r1 = { p0: query((j = r1.p0) => {}), p1: needf({ peer() { return r3.p0; } }) };\n",
+      "tsconfig.json": "{\"compilerOptions\": {\"strict\": true, \"noEmit\": true, \"target\": \"esnext\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"lib\": [\"esnext\"], \"types\": []}, \"files\": [\"main.ts\"]}\n"
+    }
+  },
+  "assignment-in-an-initializer-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\nexport const f = () => {\n  let x: { bad: string } | undefined;\n  const v = (x = need({ get self() { return v; }, bad: \"x\" }));\n  return x;\n};\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "assignment-in-an-initializer-in-a-member-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\nexport const early = g();\nexport function g() {\n    let x: { bad: string } | undefined;\n    const v = { c: (x = need({ get self() { return v.c; }, bad: \"x\" })) };\n    return x;\n}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "assignment-in-an-initializer-in-a-tuple-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\nexport const early = new (class {\n  m() {\n    let x: { bad: string } | undefined;\n    const v = [(x = need({ get self() { return v[0]; }, bad: \"x\" }))] as const;\n    return x;\n  }\n})().m();\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "assignment-to-a-property-in-an-initializer-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\nexport class K {\n  x: { bad: string } | undefined;\n  m = () => {\n    const v = (this.x = need({ get self() { return v; }, bad: \"x\" }));\n    return this.x;\n  };\n}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "assignment-in-a-circular-initializer-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "type Route = () => unknown;\ndeclare function createRouter<T extends Record<string, Route>>(routes: T): T;\nexport const init = () => {\n  let current: { home: Route } | undefined;\n  const router = (current = createRouter({ home: () => router, version: 1 }));\n  return current;\n};\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "later-read-after-an-assignment-in-an-initializer-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\nexport const f = () => {\n  let x: { bad: string } | undefined;\n  const v = (x = need({ get self() { return v; }, bad: \"x\" }));\n  x.bad;\n  return x;\n};\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "chained-assignment-in-an-initializer-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\nexport const f = () => {\n  let x: { bad: string } | undefined;\n  let x2: { bad: string } | undefined;\n  const v = (x = x2 = need({ get self() { return v; }, bad: \"x\" }));\n  return x;\n};\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "conditional-assignment-in-an-initializer-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\ndeclare const c: boolean;\nexport const f = () => {\n  let x: { bad: string } | undefined;\n  const v = (x = c ? need({ get self() { return v; }, bad: \"x\" }) : undefined);\n  return x;\n};\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "getter-that-narrows-by-the-name-of-an-initializer-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\ndeclare const y: unknown;\nexport const f = () => {\n  let x: { bad: string } | undefined;\n  const v = (x = need({ get self() { if (y === v) { return y; } return 1; }, bad: \"x\" }));\n  return x;\n};\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "call-that-fails-under-a-loop-that-is-being-analyzed": {
+    "files": {
+      "main.ts": "type Filter<T, U> = T extends U ? T : never;\ndeclare function has<T extends object, P extends Record<string, boolean | undefined>>(x: T, probe: P): x is Filter<T, { id: unknown }>;\ndeclare const r: { id: number } | { method: string } | undefined;\ndeclare const cond: boolean;\nexport function f() {\n  let b: boolean | undefined = undefined;\n  while (cond) {\n    b;\n    const v = (b = has(r, { get self() { return v; } }));\n    if (v) {\n      r.id;\n    }\n  }\n  return b;\n}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "call-that-fails-under-a-for-loop-that-is-being-analyzed": {
+    "files": {
+      "main.ts": "type Filter<T, U> = T extends U ? T : never;\ndeclare function has<T extends object, P extends Record<string, boolean | undefined>>(x: T, probe: P): x is Filter<T, { id: unknown }>;\ndeclare const r: { id: number } | { method: string } | undefined;\ndeclare const cond: boolean;\nexport function f() {\n  let b: boolean | undefined = undefined;\n  for (;;) {\n    b;\n    const v = (b = has(r, { get self() { return v; } }));\n    if (v) { r.id; }\n    if (cond) break;\n  }\n  return b;\n}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "assignment-in-an-initializer-in-a-loop-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\ndeclare const cond: boolean;\nexport function f() {\n  let x: { bad: string } | undefined = undefined;\n  while (cond) {\n    x;\n    const v = (x = need({ get self() { return v; }, bad: \"x\" }));\n  }\n  return x;\n}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "assignment-in-an-initializer-in-a-do-loop-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\ndeclare const c: boolean;\ndeclare function use(...a: unknown[]): void;\nexport function f() {\n  let x: { bad: string } | undefined = undefined;\n  do {\n    x;\n    const v = (x = need({ get self() { return v; }, bad: \"x\" }));\n  } while (c);\n  return x;\n}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "assignment-in-an-initializer-in-a-for-loop-with-a-call-that-fails": {
+    "files": {
+      "main.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\ndeclare const c: boolean;\ndeclare function use(...a: unknown[]): void;\nexport function f() {\n  let x: { bad: string } | undefined = undefined;\n  for (;;) {\n    x;\n    const v = (x = need({ get self() { return v; }, bad: \"x\" }));\n    if (c) break;\n  }\n  return x;\n}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "assertion-on-a-call-that-fails-read-through-the-returned-literal": {
+    "files": {
+      "main.ts": "type Filter<T, U> = T extends U ? T : never;\ndeclare function has<T extends { g: unknown }>(x: T): x is Filter<T, { id: unknown }>;\ndeclare function ok(value: unknown): asserts value;\ndeclare const request: { g: typeof f; id: number } | { method: string } | undefined;\nexport const f = () => {\n  ok(has(request) || request === undefined);\n  return { request };\n};\nconst q = f().request;\nif (q) q.id;\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "assertion-on-a-call-that-fails-printed-with-the-type-of-the-function": {
+    "files": {
+      "main.ts": "declare function has<T extends { g: () => { id: number } }>(x: T): x is T & { ok: true };\ndeclare function ok(value: unknown): asserts value;\ndeclare const request: { g: typeof f } | undefined;\nexport const f = () => {\n  ok(has(request) || !request);\n  return { request };\n};\nexport const r: string = f();\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "two-assertions-on-a-call-that-fails-printed-with-the-type-of-the-function": {
+    "files": {
+      "main.ts": "type Filter<T, U> = T extends U ? T : never;\ndeclare function nope(x: unknown): x is never;\ndeclare function isU(x: unknown): x is undefined;\ndeclare function same<X>(x: X): x is X;\ndeclare function wrap<U>(u: U): U;\ndeclare function use(...a: unknown[]): void;\ndeclare const other: boolean;\ndeclare function has<T extends { g: () => { id: number } }>(x: T): x is T & { ok: true };\ndeclare function ok(value: unknown, m?: unknown): asserts value;\ndeclare const request: { g: typeof f } | undefined;\nexport const f = () => {\n  ok(has(request) || request === undefined); if (other) { ok(has(request)); }\n  return { request };\n};\nexport function h() { return f(); }\nexport const r: string = h();\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "assignment-in-an-initializer-with-a-call-that-fails-read-by-an-earlier-file": {
+    "files": {
+      "a.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\nexport const f = () => {\n  let x: { bad: string } | undefined;\n  const v = (x = need({ get self() { return v; }, bad: \"x\" }));\n  x.bad;\n  return x;\n};\n",
+      "b.ts": "import { f } from \"./a\";\nexport const r: string = f();\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"b.ts\",\"a.ts\"]}\n"
+    }
+  },
+  "call-that-fails-under-an-expected-error-comment": {
+    "files": {
+      "main.ts": "type Filter<T, U> = T extends U ? T : never;\ndeclare function has<T extends object>(x: T): x is Filter<T, { id: unknown }>;\ndeclare function ok(value: unknown): asserts value;\ndeclare const request: { id: number } | { method: string } | undefined;\nexport const f = () => {\n  // @ts-expect-error request may be undefined\n  ok(has(request));\n  // @ts-expect-error narrowed to never\n  return request.id;\n};\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "call-that-fails-under-an-expected-error-comment-second": {
+    "files": {
+      "main.ts": "declare function has<T extends object>(x: T): x is T;\ndeclare function use(x: unknown): void;\ndeclare let r: { a: 1 } | undefined;\nexport const f = () => {\n  // @ts-expect-error r may be undefined\n  use(has(r) || (r = { a: 1 }));\n  return r.a;\n};\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "ring-of-two-files-around-a-call-that-fails": {
+    "files": {
+      "a.ts": "import { c0, num } from \"./b\";\nexport async function c1() { return c2(); }\nexport function c2(a = num(c0)) { return a; }\n",
+      "b.ts": "import { c1 } from \"./a\";\nexport declare function tap<T>(x: T): T;\nexport declare function num<T extends number>(x: T): { n: T };\nexport declare function str<T extends string>(x: T): T[];\nexport const c0 = tap({ go() { return str(num(c1())); } });\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"a.ts\",\"b.ts\"]}\n"
+    }
+  },
+  "ring-of-two-files-around-a-call-that-fails-other-order": {
+    "files": {
+      "a.ts": "import { c0, num } from \"./b\";\nexport async function c1() { return c2(); }\nexport function c2(a = num(c0)) { return a; }\n",
+      "b.ts": "import { c1 } from \"./a\";\nexport declare function tap<T>(x: T): T;\nexport declare function num<T extends number>(x: T): { n: T };\nexport declare function str<T extends string>(x: T): T[];\nexport const c0 = tap({ go() { return str(num(c1())); } });\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"b.ts\",\"a.ts\"]}\n"
+    }
+  },
+  "ring-of-two-files-around-a-call-that-fails-in-declarations": {
+    "files": {
+      "a.ts": "import { other } from \"./b\";\ntype Filter<T, U> = T extends U ? T : never;\ndeclare function has<T extends object>(x: T): x is Filter<T, { id: unknown }>;\ndeclare function ok(value: unknown): asserts value;\ndeclare const request: { id: number } | { method: string } | undefined;\nexport function f() {\n  ok(has(request));\n  return request.id;\n}\nexport const used = other;\n",
+      "b.ts": "import { f } from \"./a\";\nexport const r: string = f();\nexport const other = 1;\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"a.ts\",\"b.ts\"]}\n"
+    }
+  },
+  "ring-of-two-files-around-a-call-that-fails-in-declarations-other-order": {
+    "files": {
+      "a.ts": "import { other } from \"./b\";\ntype Filter<T, U> = T extends U ? T : never;\ndeclare function has<T extends object>(x: T): x is Filter<T, { id: unknown }>;\ndeclare function ok(value: unknown): asserts value;\ndeclare const request: { id: number } | { method: string } | undefined;\nexport function f() {\n  ok(has(request));\n  return request.id;\n}\nexport const used = other;\n",
+      "b.ts": "import { f } from \"./a\";\nexport const r: string = f();\nexport const other = 1;\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"b.ts\",\"a.ts\"]}\n"
+    }
+  },
+  "ring-of-two-files-with-a-callback-after-a-call-that-fails": {
+    "files": {
+      "lib.ts": "export declare function need<T extends Record<string, number | object>>(x: T): T;\nexport declare class Builder<I> {\n  input<P extends Record<string, number | object>>(p: P): Builder<P>;\n  query(f: (i: I) => void): { in: I };\n}\nexport declare const pub: Builder<void>;\n",
+      "m0.ts": "import { pub } from \"./lib\";\nimport { r3 } from \"./m3\";\nexport function r0() { return pub.input({ get peer() { return r3(); }, bad: \"x\" }).query(i => {}); }\n",
+      "m3.ts": "import { need } from \"./lib\";\nimport { r0 } from \"./m0\";\nexport function r3() { return need({ bad: \"x\", get peer() { return r0(); } }); }\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"m0.ts\",\"m3.ts\"]}\n"
+    }
+  },
+  "call-that-fails-around-a-second-resolution-without-a-cycle-in-two-files": {
+    "files": {
+      "a.ts": "import { c0, num } from \"./b\";\nexport async function c1() { return c2(); }\nexport function c2(a = num(c0)) { return a; }\n",
+      "b.ts": "import { c1 } from \"./a\";\nexport declare function tap<T>(x: T): T;\nexport declare function num<T extends number>(x: T): { n: T };\nexport declare function str<T extends string>(x: T): T[];\nexport const c0 = tap({ go() { return str(num(c1())); } });\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"b.ts\",\"a.ts\"]}\n"
+    }
+  },
+  "callback-in-the-default-of-a-parameter-in-a-cycle": {
+    "files": {
+      "a.ts": "declare function tap<T>(x: T, f?: (x: T) => void): T;\nfunction c0(a = tap(c0(), x => { const p: never = x; })) { return a; }\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"a.ts\"]}\n"
+    }
+  },
+  "member-of-an-object-literal-with-a-call-that-fails-read-through-a-mapped-type": {
+    "files": {
+      "a.ts": "declare function need<T extends Record<string, number | object>>(x: T): T;\ntype Caller<D> = { [K in keyof D]: D[K] extends { bad: string } ? (i: number) => void : () => void };\ndeclare function caller<D>(d: D): Caller<D>;\nexport const v = { c: need({ get self() { return v.c; }, bad: \"x\" }) };\ncaller(v).c(1);\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"a.ts\"]}\n"
+    }
+  },
+  "members-of-two-files-with-calls-that-fail-read-through-a-mapped-type": {
+    "files": {
+      "a.ts": "import { need, caller } from \"./lib\"; import { two } from \"./b\";\nexport const one = { c: need({ get peer() { return two.d; }, bad: \"x\" }) };\ncaller(one).c(1);\ncaller(two).d(1);\n",
+      "b.ts": "import { need, caller } from \"./lib\"; import { one } from \"./a\";\nexport const two = { d: need({ get peer() { return one.c; }, bad: \"y\" }) };\ncaller(one).c(2);\ncaller(two).d(2);\n",
+      "lib.ts": "export declare function need<T extends Record<string, number | object>>(x: T): T;\nexport type Caller<D> = { [K in keyof D]: D[K] extends { bad: string } ? (i: number) => void : () => void };\nexport declare function caller<D>(d: D): Caller<D>;\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"a.ts\",\"b.ts\"]}\n"
+    }
+  },
+  "member-of-a-schema-with-a-getter-and-a-call-that-fails": {
+    "files": {
+      "a.ts": "interface Schema<O> { readonly out: O; optional(): Schema<O | undefined>; }\ntype Shape = Record<string, Schema<any>>;\ndeclare function object<S extends Shape>(shape: S): Schema<{ [K in keyof S]: S[K][\"out\"] }>;\ndeclare function array<T extends Schema<any>>(el: T): Schema<T[\"out\"][]>;\ndeclare const str: Schema<string>;\nexport const schemas = { Category: object({ name: str, get sub() { return array(schemas.Category); }, bad: 1 }) };\ntype Category = typeof schemas.Category.out;\nexport function f(c: Category) {\n  c.name.toFixed();\n  c.sub[0]!.missing;\n  const n: number = c.name;\n  return n;\n}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"a.ts\"]}\n"
+    }
+  },
+  "call-that-fails-with-the-type-that-a-for-loop-has-so-far": {
+    "files": {
+      "main.ts": "type Filter<T, U> = T extends U ? T : never;\ndeclare function has<T extends object, U, P extends Record<string, unknown>>(x: T, y: U, probe: P): x is Filter<T, { id: U }>;\ndeclare const request: { id: number } | { id: string } | { method: string } | undefined;\ndeclare const again: boolean;\nexport function f() {\n  let found: boolean | undefined = undefined;\n  let n: string | number = 0;\n  for (;;) {\n    if (found) {}\n    const v = (found = has(request, n, { get self() { return v; } }));\n    if (v) {\n      request.id;\n    }\n    if (again) n = \"s\";\n    if (again) break;\n  }\n  return found;\n}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
+  },
+  "call-that-fails-with-the-type-that-a-do-loop-has-so-far": {
+    "files": {
+      "main.ts": "type Filter<T, U> = T extends U ? T : never;\ndeclare function has<T extends object, U, P extends Record<string, unknown>>(x: T, y: U, probe: P): x is Filter<T, { id: U }>;\ndeclare const request: { id: number } | { id: string } | { method: string } | undefined;\ndeclare const again: boolean;\nexport function f() {\n  let found: boolean | undefined = undefined;\n  let n: string | number = 0;\n  do {\n    if (found) {}\n    const v = (found = has(request, n, { get self() { return v; } }));\n    if (v) {\n      request.id;\n    }\n    if (again) n = \"s\";\n  } while (again);\n  return found;\n}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]},\"files\":[\"main.ts\"]}\n"
+    }
   }
 }

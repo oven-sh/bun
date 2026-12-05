@@ -211,7 +211,7 @@ macro_rules! buffered_fields {
             expr_types flows_too_deep calls call_return_types call_diagnostics diagnostics_of_re_resolved_calls
             effects_signatures resolved_effects_signatures context_free_expr_types context_free_types
             type_predicates_from_body initializer_is_undefined circular_initializers circular_returns deferred_nodes
-            resolved_parameter_symbols
+            resolved_parameter_symbols unassigned_types_of_names
             calls_before_signatures untyped_signatures_in_js jsx_fragment_types
             blocks_too_large_for_flow_analysis
         )
@@ -459,6 +459,11 @@ pub struct Program<'s> {
     /// type is in `pat_types` either way.
     resolved_parameter_symbols:
         ByNode<(FileId, ParamId), (), buffered!(resolved_parameter_symbols), &'s Session>,
+    /// `t` of `checkVariableLikeDeclaration` for the name of a parameter of a function expression, where `getTypeOfSymbol`
+    /// returned what its own request computed and `links.resolvedType` is what a request inside that one assigned.
+    /// `precheck_signature` makes the request. `check_parameter` reports with its type.
+    unassigned_types_of_names:
+        ByNode<(FileId, PatId), TypeId, buffered!(unassigned_types_of_names), &'s Session>,
     /// See `is_untyped_signature_in_js_file`.
     untyped_signatures_in_js:
         ByNode<(FileId, FnId), bool, buffered!(untyped_signatures_in_js), &'s Session>,
@@ -795,6 +800,7 @@ impl<'s> Program<'s> {
             mapped_types_with_errors: ById::new_in(session),
             initializer_is_undefined: ByNode::new_in(&params, session),
             resolved_parameter_symbols: ByNode::new_in(&params, session),
+            unassigned_types_of_names: ByNode::new_in(&pats, session),
             untyped_signatures_in_js: ByNode::new_in(&fns, session),
             declared_types: ByNode::new_in(&symbols, session),
             shapes: ByIdIndirect::new_in(session),
@@ -965,6 +971,7 @@ impl<'s> Program<'s> {
             array_or_tuple_constraint_requests: Vec::new(),
             mapped_instantiations_in_progress: Vec::new(),
             contextual_binding_patterns: Vec::new(),
+            defaults_of_implied_types: Vec::new(),
             requested_assignment_target: None,
             looked_at_type_node: None,
             late_bound_members: Default::default(),
@@ -1038,6 +1045,9 @@ impl<'s> Program<'s> {
             rechecks_at: usize::MAX,
             mode_of_recheck: CheckMode::empty(),
             type_only_node: None,
+            type_only_roots: Vec::new(),
+            type_of_node_in_cycle: None,
+            members_that_read_unassigned_type: Vec::new(),
             rechecked_exprs: Default::default(),
             rechecked_members: Default::default(),
             spare_rechecked: Vec::new(),
@@ -1280,6 +1290,7 @@ impl<'s> Program<'s> {
             untyped_call_resolved_again: None,
             assigned_parameters: Vec::new(),
             parameters_resolved_as_properties: Vec::new(),
+            unassigned_type_of_name: None,
             assigned_unknown: Vec::new(),
             context_checking: ContextChecks::default(),
             contextual_signature_in_check: None,
@@ -1291,14 +1302,14 @@ impl<'s> Program<'s> {
             in_check_identifier: Vec::new(),
             resolved_meanwhile: Vec::new(),
             calls_with_own_instantiation: Vec::new(),
-            last_call_outcome: call::CallOutcome::Chosen,
             call_resolution_stack: Vec::new(),
+            replaced_signatures: Vec::new(),
             resolved_meanwhile_of_class: [0; 256],
             fully_marked: FullyMarked::default(),
             resolutions_marked_circular: Default::default(),
             frames_with_result: Default::default(),
             signatures_resolved_within: Vec::new(),
-            resolutions_with_unused_result: 0,
+            innermost_resolution_with_unused_result: 0,
             errors_of_nested_resolutions: Vec::new(),
             restrictive_instantiations: Default::default(),
             unresolved_renamed_params: Default::default(),
@@ -1536,6 +1547,19 @@ impl Query {
             Query::Comparison(_) => 25,
             Query::Variances(_) => 26,
         }
+    }
+
+    /// True for a resolution whose result tsgo stores no matter what's in progress: `links.resolvedType` of a
+    /// variable, a parameter or a property, and `signature.resolvedReturnType`.
+    fn is_stored_in_any_state(self) -> bool {
+        matches!(
+            self,
+            Query::Pat(..)
+                | Query::ParameterSymbol(..)
+                | Query::Symbol(_)
+                | Query::Return(..)
+                | Query::ReturnAtFirstLook(..)
+        )
     }
 
     /// Returns the file whose syntax the key refers to, or `None` if the key is a type or a signature.
@@ -1816,10 +1840,13 @@ struct QueryFrame {
     /// It's a `Query::Expr` or a `Query::LiteralProp`, and has read members from `anonymous_members_in_place`.
     /// `checkExpression` doesn't store anything, and the next visit sees whatever members exist by then, so no
     /// type is stored here either. Not set if there's no next visit, see `note_members_in_place_read_above`.
+    /// `assign_signature_of_failed_call` sets it on a `Query::LiteralProp` whose type is stored already, and
+    /// `note_stored_by_nested_visit` on the node of a `getTypeOfExpression` (`is_node_checked_with_statement`).
     has_read_members_in_place: bool,
     /// It `has_read_members_in_place` because of `note_checked_again_with_assigned_type`.
     is_checked_again_by_next_pass: bool,
-    /// The next visit gets another type for a name that was read under it. See `note_unassigned_type`.
+    /// The next visit gets another type for a name that was read under it. See `note_unassigned_type` and
+    /// `note_unassigned_type_under_type_only_roots`.
     has_read_unassigned_type: bool,
     /// Something was reported while it was the innermost one.
     has_reported: bool,
@@ -2456,6 +2483,9 @@ pub struct Checker<'p, 's> {
     /// The patterns whose implied type is being computed as the contextual type of their
     /// initializer, and the stack depth when that began.
     contextual_binding_patterns: Vec<(FileId, PatId, usize)>,
+    /// The defaults that `getTypeFromBindingElement` is checking, and the stack depth when each check began. See
+    /// `is_checked_by_get_type_from_binding_element`.
+    defaults_of_implied_types: Vec<(FileId, ExprId, usize)>,
     /// The interfaces for which `has_this_type` is in progress.
     this_types_in_progress: Vec<Sym>,
     /// The `getResolvedMembersOrExportsOfSymbol` calls that are binding computed names, with `earlySymbols` in
@@ -2807,6 +2837,16 @@ pub struct Checker<'p, 's> {
     /// `node` of the innermost `getTypeOfExpression` in progress, which is checked under
     /// `CheckModeTypeOnly`. See `is_checked_type_only`.
     type_only_node: Option<(FileId, ExprId)>,
+    /// The depth of `stack` at each `getTypeOfExpression` in progress, the innermost last, which is the index of the
+    /// frame of its node. With `READ_UNASSIGNED_TYPE` for those that `note_unassigned_type_under_type_only_roots` found,
+    /// and with `RECHECKS` for one that's made while expressions are rechecked.
+    type_only_roots: Vec<u32>,
+    /// The index and the serial number of the frame of such a node, and the type that `note_type_of_node_in_cycle` has
+    /// for the node.
+    type_of_node_in_cycle: Option<(usize, u64, TypeId)>,
+    /// The members of the object literals in progress whose frame `has_read_unassigned_type`, each with the type that
+    /// it has in this check of its literal. See `object_literal_in_flow_loop`.
+    members_that_read_unassigned_type: Vec<(FileId, PropId, TypeId)>,
     /// The call whose arguments `resolveUntypedCall` is checking, if the call was already being
     /// resolved and its callee is `any`. See
     /// `contextually_check_function_expression_or_object_literal_method`.
@@ -2875,7 +2915,8 @@ pub struct Checker<'p, 's> {
     /// The innermost `before_check_in_flow_loop` whose `check_expression_in_flow_loop` hasn't returned.
     check_in_flow_loop: Option<CheckInFlowLoop>,
     /// The types and signatures that follow from a loop's incomplete type, each with the `work` of
-    /// the check that computed it. They're for the second visit of that check.
+    /// the check that computed it. They're for the second visit of that check. Also the types that aren't stored under
+    /// an entry of `type_only_roots` with `READ_UNASSIGNED_TYPE`, each with `CHECK_OF_ROOT` and that entry.
     checked_in_flow_loop: FxHashMap<Query, (u64, u64)>,
     /// The results of `first_unit_property`. A class without such a property has all its properties read each time.
     first_unit_properties: FxHashMap<TypeId, Option<(Atom, TypeId)>>,
@@ -2896,6 +2937,9 @@ pub struct Checker<'p, 's> {
     /// The indices in `stack` of the `Query::Pat` of a parameter that stands for the resolution of the property that the
     /// parameter declares. See `type_of_property_of_parameter_in_flight`.
     parameters_resolved_as_properties: Vec<usize>,
+    /// The name for which `getTypeOfVariableOrParameterOrProperty` last returned a `t` that it didn't assign, because a
+    /// request inside it had assigned `links.resolvedType`, and that `t`. A caller that keeps `t` clears it first.
+    unassigned_type_of_name: Option<((FileId, PatId), TypeId)>,
     /// `getContextualSignature` of the innermost of them, if no inference context covers it.
     contextual_signature_in_check: Option<ContextualSignatureInCheck>,
     /// The operator that `parent_of_logical_chain` was last called for, and the result.
@@ -2913,13 +2957,13 @@ pub struct Checker<'p, 's> {
     /// The calls in `resolved_meanwhile` that no candidate accepts and whose signature `pickLongestCandidateSignature`
     /// made with `createSignatureInstantiation`. See `with_return_type_of_call`.
     calls_with_own_instantiation: Vec<(FileId, ExprId)>,
-    /// How the last `resolve_call` got the signature it returned.
-    last_call_outcome: call::CallOutcome,
     /// `callResolutionStack`
     call_resolution_stack: Vec<(FileId, ExprId)>,
-    /// The number of resolutions in progress of a call that has an entry there. `getResolvedSignature` would return that
-    /// signature and check nothing.
-    resolutions_with_unused_result: u32,
+    /// What `assign_signature_of_failed_call` replaced for each call whose resolution hasn't ended since.
+    replaced_signatures: Vec<(FileId, ExprId, call::ResolvedCall)>,
+    /// One more than the position in `stack` of the innermost resolution in progress of a call that has an entry there, or
+    /// 0. `getResolvedSignature` would return that signature and check nothing.
+    innermost_resolution_with_unused_result: u32,
     /// A node that `checkExpressionEx` is checking while no query for it is in `stack`, and the depth of `stack` when
     /// that began. It's the argument whose generic signature `instantiateTypeWithSingleGenericCallSignature` is
     /// instantiating, or the `JsxAttributes` of an element.
@@ -3367,18 +3411,21 @@ impl<'p, 's> Checker<'p, 's> {
     fn position_in_progress(&self, q: Query, from: usize) -> Option<usize> {
         let innermost = self.positions_in_progress(q).next();
         let at = innermost.and_then(|it| it.checked_sub(from));
-        // A resolution that's in progress below `resolution_start` begins again and reports nothing. If the checker had
-        // entered the ring at a resolution above it, it would come back around to that one.
         if at.is_none()
             && self.is_resolution(q)
             && let Some(hidden) = innermost
         {
-            self.task.hold_back();
-            let members = self.stack[hidden..].iter().map(crate::util::fx_hash);
-            (self.task)
-                .enter_ring_silently(|| self.is_reachable_only_by_importers(hidden), members);
+            self.begin_again_above(hidden);
         }
         at
+    }
+
+    /// A resolution that's in progress at `stack[hidden]`, below `resolution_start`, begins again and reports nothing.
+    /// If the checker had entered the ring at a resolution above it, it would come back around to that one.
+    fn begin_again_above(&self, hidden: usize) {
+        self.task.hold_back();
+        let members = self.stack[hidden..].iter().map(crate::util::fx_hash);
+        (self.task).enter_ring_silently(|| self.is_reachable_only_by_importers(hidden), members);
     }
 
     /// Returns the positions of `q` in `stack`, from the innermost one down.
@@ -3987,7 +4034,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// parameter whose name is a pattern is a resolution in TypeScript, which finds the cycle.
     fn ends_at_resolution_with_result(&self, i: usize) -> bool {
         // tsc doesn't get here at all, so the visit ends as early as it can.
-        if self.resolutions_with_unused_result != 0 {
+        if self.innermost_resolution_with_unused_result != 0 {
             return matches!(self.stack[i], Query::Expr(..))
                 && (self.frames.get(self.first_resolution_from(i)))
                     .is_some_and(|frame| frame.has_result);
@@ -4387,12 +4434,108 @@ impl<'p, 's> Checker<'p, 's> {
             return;
         }
         cold_path();
+        let to = self.stack.len();
         let mut next = self.in_progress[self.class_in_progress(q) as usize];
         while next != 0 {
             let at = next as usize - 1;
             next = self.frames[at].next_of_class;
             self.frames[at].is_stored_by_nested_visit |= self.stack[at] == q;
+            // The frame of the node stores nothing over that type, as in `note_members_in_place_read_above`.
+            if let Query::Expr(file, e) = q
+                && self.is_node_checked_with_statement(at, file, e, to)
+            {
+                self.frames[at].has_read_members_in_place = true;
+            }
         }
+    }
+
+    /// `getTypeOfExpression` assigns no `links.resolvedType`: its caller gets the type, and `flowTypeCache` at most. If
+    /// a visit of its node inside its own check belongs to a `checkExpressionCached` of the node or of an expression
+    /// around it, tsgo has checked the statement there and doesn't check it again.
+    ///
+    /// True if `stack[node]`, in `stack[..to]`, is the frame of the node `e` of a `getTypeOfExpression`, and a
+    /// `checkExpressionCached` above that frame has led to another visit of `e`: one of `e` itself, or one of an
+    /// expression around `e` that's in progress in `stack[..to]`.
+    fn is_node_checked_with_statement(
+        &self,
+        node: usize,
+        file: FileId,
+        e: ExprId,
+        to: usize,
+    ) -> bool {
+        let q = Query::Expr(file, e);
+        if node >= to
+            || self.stack[node] != q
+            || self.frames[node].is_quick_type
+            || !self.is_node_of_type_only_root(node)
+        {
+            return false;
+        }
+        // tsc caches a `return` statement's expression without its parentheses, so the walk checks it again.
+        let is_cached = |e: ExprId| {
+            self.is_checked_by_check_expression_cached(file, e)
+                && !(is_parenthesized(self.hir(file), e)
+                    && matches!(
+                        self.bound(file).parent_of_expr(e),
+                        crate::bind::Parent::Stmt(_)
+                    ))
+        };
+        // `getQuickTypeOfExpression` checks the callee alone, and the initializer isn't assigned a type there.
+        let is_around = |at: usize| match self.stack[at] {
+            Query::Expr(of, around) => {
+                of == file
+                    && !self.frames[at].is_quick_type
+                    && is_cached(around)
+                    && self.is_part_of(q, Query::Expr(of, around))
+            }
+            _ => false,
+        };
+        is_cached(e) || (node + 1..to).any(is_around)
+    }
+
+    /// True if `stack[node]` is the frame of the node of a `getTypeOfExpression` that isn't a recheck, which stores
+    /// nothing. The heights in `type_only_roots` ascend.
+    fn is_node_of_type_only_root(&self, node: usize) -> bool {
+        let roots = &self.type_only_roots;
+        let first = roots.partition_point(|&root| Self::height_of_type_only_root(root) < node);
+        (roots[first..].iter())
+            .take_while(|&&root| Self::height_of_type_only_root(root) == node)
+            .any(|&root| root & Self::RECHECKS == 0)
+    }
+
+    /// `is_node_checked_with_statement` for a visit of the node that ends in a cycle and stores nothing, which is the
+    /// innermost frame: `checkExpressionCached` assigns `links.resolvedType` of the statement's expression no matter
+    /// what's in progress. The walk computes that type again, from the type that the node has then. So if a call in the
+    /// node fails, `assign_signature_of_failed_call` stores `ty`, which is what that check computed for the node.
+    #[cold]
+    #[inline(never)]
+    fn note_type_of_node_in_cycle(&mut self, file: FileId, e: ExprId, ty: TypeId) {
+        let at = self.frames.len() - 1;
+        // Another visit of `e` is in progress only if another frame of its class is.
+        if self.frames[at].next_of_class == 0 {
+            return;
+        }
+        let Some(node) = (self.positions_in_progress(Query::Expr(file, e)))
+            .find(|&node| self.is_node_checked_with_statement(node, file, e, at))
+        else {
+            return;
+        };
+        let since = |event: u64| event >= self.frames[at].serial;
+        if !since(self.cycle_at)
+            || self.frames[at].incomplete_flow
+            || !self.contextual_binding_patterns.is_empty()
+            || since(self.limit_at)
+            || since(self.rejected_at)
+            || since(self.any_signature_read_at)
+            || since(self.members_in_place_hit_at)
+            || !self.check_mode().is_empty()
+            || self.is_under_eager_request_without_result()
+            || ty == TypeId::UNRESOLVED
+            || (self.types().object_flags(ty)).contains(ObjectFlags::HAS_UNRESOLVED)
+        {
+            return;
+        }
+        self.type_of_node_in_cycle = Some((node, self.frames[node].serial, ty));
     }
 
     /// See `QueryFrame::has_read_members_in_place`. `height` is that of the
@@ -5086,12 +5229,16 @@ impl<'p, 's> Checker<'p, 's> {
         self.mark_tainted_by_pattern_from(from);
     }
 
-    /// The innermost expressions are being checked with a type of a variable or property that later requests don't get.
-    /// No type is stored for them, as in `note_members_in_place_read_above`, if tsc checks them again:
+    /// The expressions above the innermost call or resolution are being checked with a type of a variable or property
+    /// that later requests don't get. No type is stored for them, as in `note_members_in_place_read_above`, if tsc
+    /// checks them again:
     /// - They're part of an argument of the call that's being resolved, and not of another call in it. That's not for
     ///   a property.
     /// - They're part of the callee that `getQuickTypeOfExpression` checks. It doesn't resolve the call. That's not for
     ///   a getter in progress.
+    /// - `getTypeOfExpression` checks them, also as part of such an argument or callee, and no loop is being analyzed
+    ///   (for a loop, see `note_unassigned_type`). That's not for a getter in progress. See
+    ///   `note_unassigned_type_under_type_only_roots`.
     fn note_checked_again_with_assigned_type(&mut self, of: CheckedAgain) {
         let is_part = |&q: &Query| match q {
             Query::Expr(file, e) => !matches!(
@@ -5122,6 +5269,54 @@ impl<'p, 's> Checker<'p, 's> {
             for frame in &mut self.frames[at + 1..] {
                 frame.is_checked_again_by_next_pass = frame.has_read_members_in_place;
             }
+        }
+        if of != CheckedAgain::GetterInProgress
+            && self.first_flow_loop_pushed_at().is_none()
+            && let Some(first) = (self.type_only_roots.iter())
+                .position(|&root| Self::height_of_type_only_root(root) > at)
+        {
+            self.note_unassigned_type_under_type_only_roots(first);
+        }
+    }
+
+    /// See `type_only_roots`.
+    const READ_UNASSIGNED_TYPE: u32 = 1 << 31;
+    const RECHECKS: u32 = 1 << 30;
+
+    /// The index of the frame of the node of `type_only_roots[root]`. `None` for a recheck, which stores nothing.
+    fn frame_of_type_only_root(&self, root: usize) -> Option<usize> {
+        let root = self.type_only_roots[root];
+        (root & Self::RECHECKS == 0).then_some(Self::height_of_type_only_root(root))
+    }
+
+    pub(super) fn height_of_type_only_root(root: u32) -> usize {
+        (root & !(Self::READ_UNASSIGNED_TYPE | Self::RECHECKS)) as usize
+    }
+    /// See `checked_in_flow_loop`.
+    const CHECK_OF_ROOT: u64 = 1 << 63;
+
+    /// `stack[type_only_roots[first]..]` is what `getTypeOfExpression` is checking with a type that
+    /// `getTypeOfVariableOrParameterOrProperty` returned and didn't assign. One `getTypeOfExpression` is inside
+    /// another where a walk for a reference in the outer one narrows by an operand or reads an assigned value, so
+    /// that's every expression from the outermost of them up.
+    ///
+    /// `checkExpressionEx(node, CheckModeTypeOnly)` stores none of their types, and the check of the statement checks
+    /// them again with the assigned type. What the first check computed stays where tsgo keeps it:
+    /// - `flowTypeCache` has the type of each `node` (`check_type_only`).
+    /// - `checkObjectLiteral` gave an object literal the members it just checked (`members_that_read_unassigned_type`).
+    /// - What it found is reported (`check_type_only_root_again`).
+    #[cold]
+    #[inline(never)]
+    fn note_unassigned_type_under_type_only_roots(&mut self, first: usize) {
+        let height = Self::height_of_type_only_root(self.type_only_roots[first]);
+        for root in &mut self.type_only_roots[first..] {
+            *root |= Self::READ_UNASSIGNED_TYPE;
+        }
+        self.taints_not_by_circular_returns += 1;
+        self.lowest_taint = self.lowest_taint.min(height);
+        for frame in &mut self.frames[height..] {
+            frame.has_read_members_in_place = true;
+            frame.has_read_unassigned_type = true;
         }
     }
 

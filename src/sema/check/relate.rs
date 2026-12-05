@@ -100,6 +100,8 @@ pub(super) const FAILED: u8 = 2;
 const REPORTS_UNMEASURABLE: u8 = 8;
 const REPORTS_UNRELIABLE: u8 = 16;
 pub(super) const COMPLEXITY_OVERFLOW: u8 = 32;
+/// Only in `relations_of_this_task`: a comparison of the same two types that waits for a return type stores over it.
+const AWAITS_OUTER_RESULT: u8 = 64;
 
 /// A comparison shares its first entries right away (`Task::may_write_immediately`). Once it has stored this many, the
 /// rest wait for the commit. If the comparison then exceeds its budget (2859), the task is discarded, and they are
@@ -4881,8 +4883,8 @@ impl<'p, 's> Checker<'p, 's> {
             self.task.hold_back();
         }
         let limits = scope.counters.1;
-        let has_any_for_return =
-            self.any_returns_in_resolution != any_returns && self.lowest_taint == self.frames.len();
+        let has_read_any_for_return = self.any_returns_in_resolution != any_returns;
+        let has_any_for_return = has_read_any_for_return && self.lowest_taint == self.frames.len();
         let stored = self.end_scope(scope).ok();
         // tsc stores the result no matter what the comparison ran into. One that got the error type from a circular
         // type resolution is found from then on, so it doesn't ask for that type again.
@@ -4895,6 +4897,9 @@ impl<'p, 's> Checker<'p, 's> {
             || stored.is_some() && self.returns_inferred != returns_inferred && self.task.commits();
         let replaces = self.in_progress_variance_reads != variance_reads;
         let propagating = self.reliability;
+        if has_read_any_for_return {
+            self.replace_any_return_comparison(key, result, r.is_for_query);
+        }
         if has_any_for_return && !r.is_for_query && !r.overflow {
             self.keep_any_return_comparison(key, result, propagating);
         }
@@ -5030,7 +5035,8 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `relation.set(key, entry)` for a comparison that read `any` for a return type another comparison waits for. Nothing
-    /// replaces the entry, unless that one compares the same types. It's only valid for the task, which began there.
+    /// replaces the entry, unless that one compares the same types: until it ends, every `relation.get` finds this one
+    /// (`replace_any_return_comparison`). It's only valid for the task, which began there.
     #[cold]
     #[inline(never)]
     fn keep_any_return_comparison(&mut self, key: Key, result: Ternary, propagating: u8) {
@@ -5039,9 +5045,27 @@ impl<'p, 's> Checker<'p, 's> {
             _ if result.holds() => return,
             _ => FAILED,
         };
-        if !self.comparisons_waiting_for_returns.contains(&key) {
-            let entries = &mut self.relations_of_this_task;
+        let entries = &mut self.relations_of_this_task;
+        if self.comparisons_waiting_for_returns.contains(&key) {
+            entries.insert(key, entry | propagating | AWAITS_OUTER_RESULT);
+        } else {
             entries.entry(key).or_insert(entry | propagating);
+        }
+    }
+
+    /// `relation.set(key, ..)` of a comparison during which `keep_any_return_comparison` kept an entry for the same two
+    /// types. The entry stays if it says the same. A comparison for a query sets nothing, so the entry goes.
+    #[cold]
+    #[inline(never)]
+    fn replace_any_return_comparison(&mut self, key: Key, result: Ternary, is_for_query: bool) {
+        if let Some(kept) = self.relations_of_this_task.get_mut(&key)
+            && *kept & AWAITS_OUTER_RESULT != 0
+        {
+            if !is_for_query && (*kept & SUCCEEDED != 0) == result.holds() {
+                *kept &= !AWAITS_OUTER_RESULT;
+            } else {
+                self.relations_of_this_task.remove(&key);
+            }
         }
     }
 

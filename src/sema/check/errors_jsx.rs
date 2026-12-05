@@ -10,7 +10,7 @@
 //! `getCandidateForOverloadFailure` in its checker.go. `getJsxNamespaceContainerForImplicitImport` mirrors TypeScript
 //! 7.1.
 
-use super::call::{CallLike, ExpectsReturn, ResolvedMeanwhile};
+use super::call::{CallLike, CallOutcome, ExpectsReturn, ResolvedMeanwhile};
 use super::errors_names_and_exports::is_valid_type_only_alias_use_site;
 use super::infer::Inference;
 use super::jsx::{JsxName, JsxReferenceKind};
@@ -403,7 +403,7 @@ impl Checker<'_, '_> {
         file: FileId,
         e: ExprId,
         j: JsxId,
-    ) -> ResolvedCall {
+    ) -> (ResolvedCall, CallOutcome) {
         let hir = self.hir(file);
         let jsx = &hir[j];
         let is_jsx_open_fragment = jsx.tag.is_none();
@@ -446,7 +446,7 @@ impl Checker<'_, '_> {
                 let args = [Arg::Number(0), Arg::Number(jsx.type_args.len())];
                 self.error_at((file, start_of_type(hir, first), end), 2558, &args);
             }
-            return resolved;
+            return (resolved, CallOutcome::Chosen);
         } else {
             self.type_of_expr(file, jsx.tag)
         };
@@ -457,7 +457,7 @@ impl Checker<'_, '_> {
                 c.jsx_attributes_type(file, e);
                 c.expression_without_query = outer;
             }
-            ResolvedCall { sig: None, ret }
+            (ResolvedCall { sig: None, ret }, CallOutcome::Chosen)
         };
         let apparent_type = self.apparent_type(expr_types);
         if self.is_error_type(apparent_type) {

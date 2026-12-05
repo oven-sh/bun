@@ -486,17 +486,7 @@ impl<'p, 's> Checker<'p, 's> {
         // the innermost resolution down. tsgo stores `links.resolvedType` and
         // `signature.resolvedReturnType` no matter what's in progress, and reports what it finds.
         let floor = floor.min(self.stack.len());
-        let is_stored = |q: &Query| {
-            matches!(
-                q,
-                Query::Pat(..)
-                    | Query::ParameterSymbol(..)
-                    | Query::Symbol(_)
-                    | Query::Return(..)
-                    | Query::ReturnAtFirstLook(..)
-            )
-        };
-        let innermost = self.stack[floor..].iter().rposition(is_stored);
+        let innermost = (self.stack[floor..].iter()).rposition(|q| q.is_stored_in_any_state());
         self.mark_tainted_by_pattern_from(innermost.map_or(floor, |at| floor + at + 1));
         self.note_cycle();
         true
@@ -678,6 +668,8 @@ impl<'p, 's> Checker<'p, 's> {
                 .unwrap_or(TypeId::UNKNOWN);
             // `checkDeclarationInitializer(element, CheckModeNormal, contextualType)`
             let root = root_declaration(self.bound(file), pat);
+            self.defaults_of_implied_types
+                .push((file, default, self.stack.len()));
             let ty = match self.quick_type_of_expr(file, default) {
                 Some(quick) => quick,
                 None => {
@@ -693,6 +685,7 @@ impl<'p, 's> Checker<'p, 's> {
                     )
                 }
             };
+            self.defaults_of_implied_types.pop();
             let ty = match root {
                 PatParent::Param(_) => self.padded_for_pattern(file, pat, ty),
                 _ => ty,

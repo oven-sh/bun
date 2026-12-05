@@ -643,7 +643,7 @@ impl<'p, 's> Checker<'p, 's> {
         let node = CallLike::Decorator(owner);
         let args = self.effective_call_arguments(file, e, node);
         let this_arg = self.this_argument_of_call(file, e, node);
-        let resolved = self.resolve_call(
+        let (resolved, _) = self.resolve_call(
             file,
             e,
             node,

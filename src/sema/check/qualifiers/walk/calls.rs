@@ -330,7 +330,12 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 self.need(at, fact, path);
             }
             for decision in &summary.decisions {
-                let condition = self.state.condition.clone();
+                let mut condition = self.state.condition.clone();
+                for source in &decision.sources {
+                    if let Some(value) = received.get(source.param as usize) {
+                        condition.join(&source.part_of(value).whole());
+                    }
+                }
                 self.decide(at, &name, decision, &condition);
             }
             if let Some(thrown) = &summary.thrown {

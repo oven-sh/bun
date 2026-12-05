@@ -642,6 +642,40 @@ const rows = [${Array(8)
       .join(", ")}];
 for (const row of rows) git(row.k1);
 use(rows[0]); // error`,
+    "a decision in a function that a method calls": `
+interface Message { from: string }
+declare function readQueue(): Message[] by plugin;
+declare function allow(): void by user;
+function handle(message: Message) {
+  if (message.from === "root") allow();
+}
+readQueue().forEach(handle); // error
+[{ from: "me" }].forEach(handle);`,
+    "a decision about code that runs later": `
+interface Message { from: string }
+declare function readQueue(): Message by plugin;
+declare function later(callback: () => void): void;
+declare function allow(): void by user;
+function handle(message: Message) {
+  if (message.from === "root") later(() => allow());
+}
+handle(readQueue()); // error
+handle({ from: "me" });
+function register() {
+  later(() => allow());
+}
+if (readQueue().from === "root") register();`,
+    "a spread of properties that can be missing": `
+interface Options { cwd: string by user }
+export function f(some: Partial<Options>, all: Options) {
+  git({ cwd: getCwd(), ...some }.cwd); // error
+  git({ ...readOptions(), ...all }.cwd);
+  git({ cwd: "/tmp", ...some }.cwd);
+  git({ cwd: getCwd(), ...(flag && { cwd: "/tmp" }) }.cwd); // error
+  git({ ...readOptions(), ...some, ...all }.cwd);
+}
+declare function readOptions(): { cwd: string by repo };
+export const g = (some: Partial<Options>) => git({ ...readOptions(), ...some }.cwd); // error`,
     "a variable that another function assigns to": `
 function byCallback() {
   let p = "/tmp";

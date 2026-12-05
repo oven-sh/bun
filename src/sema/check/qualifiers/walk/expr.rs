@@ -115,10 +115,21 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                                 let before: &mut Value = before;
                                 before.join(&part.property(Some(*name)));
                             }
+                            for (name, mut given) in part.known_properties() {
+                                if !self.always_has(value, name) {
+                                    let before = named.iter().rfind(|it| it.0 == name);
+                                    let before = before.map(|it| it.1.clone());
+                                    given.join(&before.unwrap_or_else(|| {
+                                        let mut before = spread.property(Some(name));
+                                        before.join(&rest);
+                                        before
+                                    }));
+                                }
+                                named.push((name, given));
+                            }
                             rest.join(&part.unnamed_parts());
                             spread.join(&part.without_parts());
                             folded.join(&part.folded_parts());
-                            named.extend(part.known_properties());
                         }
                         Some(name) => named.push((name, part)),
                         None => rest.join(&part),

@@ -10,7 +10,7 @@ use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, SymbolId};
 use crate::check::sink::Arg;
 use crate::check::symbols::AliasTarget;
 use crate::hir::*;
-use crate::types::{ElemFlags, PropSource, TypeData, tf};
+use crate::types::{ElemFlags, PropFlags, PropSource, TypeData, tf};
 use smallvec::SmallVec;
 use std::rc::Rc;
 
@@ -321,7 +321,13 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         }
         if !outer.is_called {
             needed.clear();
-            self.summary.decisions = outer.decisions;
+            // Those that a parameter of the function around it decides about stay.
+            let is_outer = |it: &Decision| {
+                let mut known = outer.decisions.iter();
+                known.any(|outer| outer.least == it.least && outer.function == it.function)
+            };
+            let decisions = &mut self.summary.decisions;
+            decisions.retain(|it| !it.sources.is_empty() || is_outer(it));
         }
         (std::mem::replace(&mut self.frame, outer.frame), needed)
     }

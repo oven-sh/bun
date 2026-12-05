@@ -207,6 +207,13 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         }
     }
 
+    /// False if the property can be missing.
+    pub(super) fn always_has(&mut self, obj: ExprId, name: Atom) -> bool {
+        let ty = self.c.type_of_expr(self.file, obj);
+        let property = self.c.get_property_of_type(ty, name);
+        property.is_some_and(|(it, _)| !it.flags.contains(PropFlags::OPTIONAL))
+    }
+
     /// The variable that `obj.name` is, if `obj` is a namespace.
     fn exported_variable(&mut self, obj: ExprId, name: Atom) -> Option<Sym> {
         let ExprKind::Ident(of) = self.hir()[obj].kind else {

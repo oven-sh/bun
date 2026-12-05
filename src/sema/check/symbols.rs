@@ -2641,6 +2641,11 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(raw) = self.provisional(query) {
             return TypeId(raw as u32);
         }
+        if !self.early_reads.is_empty()
+            && let Some(raw) = self.early_read(query)
+        {
+            return TypeId(raw as u32);
+        }
         if self.is_flow_loop_or_exhaustive_state_in_progress()
             && let Some(ty) = self.recheck_pat_in_flow_loop(file, pat, query)
         {

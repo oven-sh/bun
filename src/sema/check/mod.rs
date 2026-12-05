@@ -135,6 +135,13 @@ pub use spans::compute_ecma_line_starts;
 const RECENT_SIGS: usize = 256;
 const RECENT_TYPE_PARAMS: usize = 64;
 
+struct EarlyRead {
+    raw: u64,
+    has_cycle: bool,
+    has_members_in_place: bool,
+    has_any_signature: bool,
+}
+
 /// A non-cacheable query result. It's valid while `frames[depth]` has the serial number `serial`.
 #[derive(Copy, Clone)]
 struct Provisional {
@@ -1163,6 +1170,8 @@ impl<'s> Program<'s> {
             shared_indexes: None,
             provisional_shapes: Default::default(),
             provisional: Default::default(),
+            early_reads: Default::default(),
+            early_reads_serial: 0,
             taint_events: Vec::new(),
             queries_seen_to_allow_caching: Default::default(),
             query_that_forbids_caching: std::cell::Cell::new((usize::MAX, 0)),
@@ -2227,6 +2236,10 @@ pub struct Checker<'p, 's> {
     /// Non-cacheable query results, kept for reuse while the computation that made them
     /// non-cacheable is in flight. See `cache_provisionally`.
     provisional: FxHashMap<Query, Provisional>,
+    /// Results of early reads of parameters, kept until the outermost query ends. See `remember_early_read`.
+    early_reads: FxHashMap<Query, EarlyRead>,
+    /// The serial number of that query.
+    early_reads_serial: u64,
     aliases_in_tables: errors_declaration_emit::AliasesInTables,
     /// `undefinedProperties`
     undefined_properties: FxHashMap<Atom, Prop<'s>>,
@@ -6162,6 +6175,9 @@ impl<'p, 's> Checker<'p, 's> {
             false => None,
         };
         let scope = scope.map(|depth| barrier.map_or(depth, |barrier| depth.max(barrier)));
+        if scope.is_none() && from.is_none() && !flow && !frame.circular {
+            self.remember_early_read(q, raw, &frame);
+        }
         if !frame.circular
             && let Some(depth) = scope
             && let Some(scope) = self.frames.get(depth)
@@ -6190,6 +6206,84 @@ impl<'p, 's> Checker<'p, 's> {
                 },
             );
         }
+    }
+
+    /// Stores `raw`, the result of `q`, which was an early read of the type of a pattern that is a parameter
+    /// (`begin_early_parameter`). It depended on no query in progress but `q` itself, at which a cycle closed that
+    /// isn't marked. Another early read of `q` closes the same cycle, so until the outermost query ends, it gets `raw`.
+    /// Otherwise each caller of the function computes the type again, and a ring of `n` functions takes `2^n` of them.
+    fn remember_early_read(&mut self, q: Query, raw: u64, frame: &QueryFrame) {
+        let is_early = self.early_parameters.last() == Some(&self.stack.len());
+        let Some(outermost) = self.frames.first() else {
+            return;
+        };
+        let outermost = outermost.serial;
+        if !is_early
+            || self.is_resolution(q)
+            || self.limit_at >= frame.serial
+            || self.rejected_at >= frame.serial
+            || self.interrupted_barrier_in_progress().is_some()
+        {
+            return;
+        }
+        let since = |at: u64| at >= frame.serial;
+        if self.early_reads_serial != outermost {
+            self.early_reads.clear();
+            self.early_reads_serial = outermost;
+        }
+        self.early_reads.insert(
+            q,
+            EarlyRead {
+                raw,
+                has_cycle: since(self.cycle_at),
+                has_members_in_place: since(self.members_in_place_hit_at),
+                has_any_signature: since(self.any_signature_read_at),
+            },
+        );
+    }
+
+    /// True if the type of the parameter whose pattern is `q` is being resolved. A cycle closes there instead of at an
+    /// early read of `q`.
+    fn is_parameter_requested(&self, q: Query) -> bool {
+        match q {
+            Query::Pat(file, pat) => {
+                self.is_in_flight(q) || self.is_in_flight(Query::ParameterSymbol(file, pat))
+            }
+            _ => false,
+        }
+    }
+
+    /// The result that `remember_early_read` stored for `q`, for an early read of it.
+    #[inline(never)]
+    fn early_read(&mut self, q: Query) -> Option<u64> {
+        if self.early_parameters.last() != Some(&self.stack.len()) {
+            return None;
+        }
+        let outermost = self.frames.first()?.serial;
+        if self.early_reads_serial != outermost
+            || self.interrupted_barrier_in_progress().is_some()
+            || self.is_parameter_requested(q)
+        {
+            return None;
+        }
+        let entry = self.early_reads.get(&q)?;
+        let (raw, cycle, members, any_signature) = (
+            entry.raw,
+            entry.has_cycle,
+            entry.has_members_in_place,
+            entry.has_any_signature,
+        );
+        self.unmarked_rejections += 1;
+        if cycle {
+            self.note_cycle();
+        }
+        if members {
+            self.note_members_in_place();
+        }
+        if any_signature {
+            self.note_any_signature();
+        }
+        Some(raw)
     }
 
     /// True if `mark_cycle_from` rejects a cycle whose head is `stack[from - 1]` because of `eager`.

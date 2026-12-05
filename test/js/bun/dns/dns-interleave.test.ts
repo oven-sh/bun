@@ -245,7 +245,7 @@ describe.concurrent.each([
         /* js */ `
         ${blackholeHelper}
 
-        using server = Bun.serve({ port: 0, hostname: "127.0.0.6", fetch: () => new Response("ok via 127.0.0.6") });
+        using server = Bun.serve({ port: reservePort(), hostname: "127.0.0.6", fetch: () => new Response("ok via 127.0.0.6") });
         const port = server.port;
         blackhole("127.0.0.2", port);
         blackhole("127.0.0.3", port);
@@ -304,7 +304,7 @@ describe.concurrent.each([
         ${blackholeHelper}
         const { sweepSocketTimers } = require("bun:internal-for-testing");
 
-        const port = ${await reservedPort()};
+        const port = reservePort();
         blackhole("127.0.0.2", port);
         blackhole("127.0.0.3", port);
         const host = "he-timeout-" + port + ".test";

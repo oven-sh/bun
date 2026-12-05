@@ -471,7 +471,7 @@ test("doesn't deadlock with more files in a bundle, or more concurrent builds, t
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     // Doesn't match a "TS6" in the directory's random name.
-    return { codes: (stdout + stderr).match(/\bTS\d{4,5}\b/g) ?? [], stdout, exitCode };
+    return { codes: (stdout + stderr).match(/\bTS\d{4,5}(?=:)/g) ?? [], stdout, exitCode };
   };
   const [right, wrong, builds] = await Promise.all([
     run(["build", "--check", "index.ts", "--outdir", "out"]),

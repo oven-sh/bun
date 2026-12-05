@@ -61,9 +61,10 @@ describe("glob.match", async () => {
   const timeout = 30 * 1000;
 
   // Real trees behind links. All of test/ has far more than 100,000 entries.
-  const root = tempDir("glob-real-trees", { node_modules: {} });
+  let root: ReturnType<typeof tempDir>;
   let previousCwd: string;
   beforeAll(() => {
+    root = tempDir("glob-real-trees", { node_modules: {} });
     previousCwd = process.cwd();
     for (const tree of ["js", "node_modules/fast-glob", "node_modules/express", "node_modules/@types"])
       fs.symlinkSync(path.join(previousCwd, tree), path.join(String(root), tree), "junction");

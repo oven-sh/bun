@@ -502,8 +502,8 @@ unsafe extern "C" {
         owner: JSValue,
     ) -> bool;
 
-    safe fn Process__dispatchOnBeforeExit(global: &JSGlobalObject, code: u8);
-    safe fn Process__dispatchOnExit(global: &JSGlobalObject, code: u8);
+    safe fn Process__dispatchOnBeforeExit(global: &JSGlobalObject, code: i32);
+    safe fn Process__dispatchOnExit(global: &JSGlobalObject, code: i32);
     safe fn Bun__closeAllSQLiteDatabasesForTermination(global: &JSGlobalObject);
     safe fn Bun__closeAllNodeSqliteDatabasesForTermination(global: &JSGlobalObject);
     safe fn Bun__WebView__closeAllForTermination();
@@ -765,7 +765,8 @@ pub fn is_smol_mode() -> bool {
 
 #[derive(Default)]
 pub struct ExitHandler {
-    pub exit_code: Cell<u8>,
+    /// Whole, as `process.exitCode` reads it. Only the OS narrows it: `exit(2)` keeps the low byte, `ExitProcess` all 32 bits.
+    pub exit_code: Cell<i32>,
     /// `bun test` sets this at the end of a run unless `node:test` APIs were used: jest and vitest never fire a test file's `process.on('exit')` listeners.
     pub skip_exit_listeners: Cell<bool>,
     /// `process.exit()`, a fatal error or the end of a `bun test` run, as opposed to the event loop running dry.
@@ -775,7 +776,7 @@ pub struct ExitHandler {
 
 impl ExitHandler {
     #[unsafe(no_mangle)]
-    pub(crate) extern "C" fn Bun__getExitCode(vm: &VirtualMachine) -> u8 {
+    pub(crate) extern "C" fn Bun__getExitCode(vm: &VirtualMachine) -> i32 {
         vm.exit_handler.exit_code.get()
     }
 
@@ -826,7 +827,7 @@ impl ExitHandler {
     }
 
     #[unsafe(no_mangle)]
-    pub(crate) extern "C" fn Bun__setExitCode(vm: &VirtualMachine, code: u8) {
+    pub(crate) extern "C" fn Bun__setExitCode(vm: &VirtualMachine, code: i32) {
         vm.exit_handler.exit_code.set(code);
     }
 
@@ -2107,7 +2108,7 @@ impl VirtualMachine {
 
         if !self.should_destruct_main_thread_on_exit() {
             self.close_sqlite_databases_for_exit();
-            bun_core::Global::exit(u32::from(self.exit_handler.exit_code.get()))
+            bun_core::Global::exit(self.exit_handler.exit_code.get() as u32)
         }
         let this = Self::get_mut_ptr();
         // SAFETY: main-thread VM on the main thread; exit handlers have run.
@@ -2117,7 +2118,7 @@ impl VirtualMachine {
             // SAFETY: no frame of this thread resumes. The allocation stays for signal handlers.
             unsafe { core::ptr::drop_in_place(this) };
         }
-        bun_core::Global::exit(u32::from(exit_code))
+        bun_core::Global::exit(exit_code as u32)
     }
 
     /// Ends this thread's VM, which is not the main thread's: its exit handlers,
@@ -2126,7 +2127,7 @@ impl VirtualMachine {
     ///
     /// # Safety
     /// `this` is this thread's VM, which nothing else can reach; this thread abandons its API lock.
-    pub unsafe fn exit_and_free(this: *mut Self) -> u8 {
+    pub unsafe fn exit_and_free(this: *mut Self) -> i32 {
         // SAFETY: fn contract.
         let vm = unsafe { &*this };
         vm.is_shutting_down.set(true);
@@ -2599,7 +2600,7 @@ pub struct RuntimeHooks {
     /// it returns and the caller `panic!`s. Lives in `bun_runtime::node`
     /// (forward-dep cycle), so [`uncaught_exception`] reaches it through this
     /// slot instead of the linker.
-    pub process_exit: fn(global: &JSGlobalObject, code: u8),
+    pub process_exit: fn(global: &JSGlobalObject, code: i32),
     /// `onBeforePrint()` for the `bun:test` runner, which lives in `bun_runtime`;
     /// `console.log` calls this so the test reporter can flush its line state
     /// before user output interleaves with it. No-op when `bun test` isn't

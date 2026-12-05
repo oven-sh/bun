@@ -99,6 +99,8 @@ public:
     bool hasPendingActivity() const { return m_state.load() != State::Closed; }
     bool isOnline() const { return m_state.load() == State::Running; }
     bool isClosingOrClosed() const { return m_state.load() >= State::Closing; }
+    // Parent thread. The exit code of the thread, whole; 0 until it has exited.
+    int32_t exitCode() const { return m_exitCode; }
 
     uint64_t registerCrossVMRequest(JSC::VM&, JSC::JSPromise*);
     JSC::Strong<JSC::JSPromise> takeCrossVMRequest(uint64_t id);
@@ -152,6 +154,8 @@ private:
     std::unique_ptr<WebWorker> m_workerThread;
     RefPtr<WorkerMessagingProxy> m_refForWorkerThread;
 
+    // Parent thread only.
+    int32_t m_exitCode { 0 };
     std::atomic<State> m_state { State::Pending };
 
     // Pending -> Running happens under this lock so a task posted while Pending is either queued here

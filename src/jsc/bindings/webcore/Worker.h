@@ -63,6 +63,7 @@ public:
     // The thread has exited (or never started). threadId reads -1 from here on, as in Node.
     bool hasExited() const { return m_contextProxy->isClosingOrClosed(); }
     bool isOnline() const { return m_contextProxy->isOnline(); }
+    int32_t exitCode() const { return m_contextProxy->exitCode(); }
     void setKeepAlive(bool);
 
     // Node worker_threads: 'message'/'error'/'messageerror' are not delivered once terminate() was

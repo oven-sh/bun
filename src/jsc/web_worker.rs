@@ -1249,7 +1249,7 @@ impl WebWorker {
         if !vm_ptr.is_null() {
             // SAFETY: this thread's VM, whose API lock `run` took; no other
             // thread holds a pointer to it (they only ever held its handle).
-            exit_code = i32::from(unsafe { VirtualMachine::exit_and_free(vm_ptr) });
+            exit_code = unsafe { VirtualMachine::exit_and_free(vm_ptr) };
         }
         log!(
             "[{}] shutdown: VirtualMachine destroyed",

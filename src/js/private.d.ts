@@ -2706,6 +2706,8 @@ interface Worker extends EventTarget {
   startCpuProfileInternal(): Promise<void>;
   stopCpuProfileInternal(): Promise<string>;
   cpuUsageInternal(): Promise<{ user: number; system: number }>;
+  /** The exit code of the thread, whole. `CloseEvent.code` has 16 bits of it. */
+  readonly exitCodeInternal: number;
 }
 
 // node:crypto. src/jsc/bindings/node/crypto/*.cpp (JSSign, JSVerify, JSHash, JSHmac, JSCipher ..)

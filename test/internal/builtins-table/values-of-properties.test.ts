@@ -1,8 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunExe, isASAN, tempDir } from "harness";
-import { basename, join, resolve } from "node:path";
-import { crateOf } from "../../../scripts/build/codegen.ts";
-import { globAllSources } from "../../../scripts/glob-sources.ts";
+import { resolve } from "node:path";
 import type { Schema } from "../../../src/codegen/aot-schema/load.ts";
 import { buildEntries, ModelBuilder } from "../../../src/codegen/builtins/build-entries.ts";
 import { undescribedProperties } from "../../../src/codegen/builtins/check-dependencies.ts";
@@ -15,7 +12,6 @@ import {
 } from "../../../src/codegen/builtins/declarations.ts";
 import * as b from "../../../src/codegen/builtins/lib.ts";
 import type { ModelBuiltin, ModelModule } from "../../../src/codegen/builtins/model.ts";
-import { engineDirectory, engineFiles as generated, generatorEnv } from "./engine-files.ts";
 
 const bunRoot = resolve(import.meta.dir, "..", "..", "..");
 const path = "process.member";
@@ -70,12 +66,18 @@ test("a property that says what it holds may stand over such a function", () => 
   expect(builder.find(path)?.kind).toBe("DataProperty");
 });
 
+// One collection serves the three cases that ask for the exports of a module.
+let collected: { declarations: SourcedDeclaration[]; problems: readonly string[] } | undefined;
+
 function exportsOf(specifier: string): Map<string, MemberDeclaration> {
-  const problems = new Problems();
-  const members = collectModules(bunRoot, [], problems).flatMap(({ declaration }) =>
+  if (collected === undefined) {
+    const problems = new Problems();
+    collected = { declarations: collectModules(bunRoot, [], problems), problems: problems.lines };
+  }
+  expect(collected.problems).toEqual([]);
+  const members = collected.declarations.flatMap(({ declaration }) =>
     declaration.declares === "Member" && declaration.path.startsWith(`${specifier}.`) ? [declaration] : [],
   );
-  expect(problems.lines).toEqual([]);
   return new Map(members.map(member => [member.path.slice(specifier.length + 1), member]));
 }
 
@@ -120,36 +122,4 @@ test("the count takes the properties of native code of which nothing is written,
   expect(undescribedProperties({ builtins, modules })).toEqual([counted]);
 });
 
-// It goes down with each property that somebody describes, and then so does this number. One that goes up is a property that a program reads as a value nobody knows.
-const mostUndescribedProperties = 140;
-
-test.skipIf(generated === undefined)(
-  "no property that native code fills has been added without its value",
-  async () => {
-    const schemas = globAllSources().bindgen;
-    const testSchemas = schemas.filter(schema => schema.endsWith("_test.bind.ts")).map(schema => basename(schema));
-    using directory = tempDir("builtins-table", {});
-    await using generator = Bun.spawn({
-      cmd: [
-        bunExe(),
-        join(bunRoot, "src", "codegen", "builtins", "index.ts"),
-        `--codegen-path=${directory}`,
-        "--target=Linux",
-        `--sources=${schemas.map(schema => `${crateOf(schema)}=${schema}`).join(",")}`,
-        `--prebuilt-generated=${generated}`,
-        `--engine-directory=${engineDirectory}`,
-        `--types-only=${testSchemas.join(",")}`,
-      ],
-      cwd: bunRoot,
-      env: generatorEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stderr, exitCode] = await Promise.all([generator.stderr.text(), generator.exited]);
-    const errors = stderr.split("\n").filter(line => line !== "" && !line.startsWith("builtins table:"));
-    expect({ errors, exitCode }).toEqual({ errors: [], exitCode: 0 });
-    const count = /(\d+) properties that native code fills hold a value that is not described/.exec(stderr)?.[1];
-    expect(Number(count)).toBeLessThanOrEqual(mostUndescribedProperties);
-  },
-  isASAN ? 300_000 : 120_000,
-);
+// The count of the real table has its limit in every-build-configuration.test.ts, which runs the generator.

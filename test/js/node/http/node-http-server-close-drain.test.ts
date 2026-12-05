@@ -1783,7 +1783,7 @@ describe("bun --hot reuses the native server for the next http.Server", () => {
       import { connect } from "node:net";
       ${connections}
 
-      const first = serve("first", { connectionsCheckingInterval: 5, headersTimeout: 50 });
+      const first = serve("first", { connectionsCheckingInterval: 5 });
       await once(first.listen(0, "127.0.0.1"), "listening");
       const client = open(first.address().port);
       client.socket.write(get("/slow"));
@@ -1797,6 +1797,7 @@ describe("bun --hot reuses the native server for the next http.Server", () => {
       client.socket.write(get("/"));
       result.nextRequest = (await received(client, "second")) && "second";
       // The first server still sweeps its connection, so an unfinished request head times out.
+      first.headersTimeout = 50;
       client.socket.write("GET /partial HTTP/1.1\\r\\nHost: localhost\\r\\n");
       result.timeout = (await received(client, "HTTP/1.1 408")) && "408";
       if (!client.closed) await once(client.socket, "close");

@@ -234,6 +234,7 @@ export default b.declarations(
 
   extendAll(["Color"], "Bun.color"),
   extendAll(["Markdown", "StringHTML"], ...withMembers("Bun.markdown", "ansi", "html", "react", "render")),
+  extendAll(["Markdown"], ...withMembers("Bun.mdx", "compile")),
   extendAll(["Xml"], "Bun.XML"),
   extendAll(["Json5"], "Bun.JSON5"),
   extendAll(["Jsonc"], "Bun.JSONC"),

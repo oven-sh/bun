@@ -68,6 +68,23 @@ pub(crate) fn parser_err_to_js(
     }
 }
 
+pub(crate) fn apply_autolinks(options: &mut md::Options, autolinks: &Autolinks) {
+    match autolinks {
+        Autolinks::All(all) => options.permissive_autolinks |= *all,
+        Autolinks::Each(each) => {
+            if let Some(url) = each.url {
+                options.permissive_url_autolinks = url;
+            }
+            if let Some(www) = each.www {
+                options.permissive_www_autolinks = www;
+            }
+            if let Some(email) = each.email {
+                options.permissive_email_autolinks = email;
+            }
+        }
+    }
+}
+
 /// `md::Options` of an `Option<&MarkdownOptions>` or an `Option<&ReactOptions>`, which have these members in common.
 macro_rules! parser_options {
     ($given:expr) => {
@@ -91,20 +108,8 @@ macro_rules! parser_options {
     ($given:expr; $($flag:ident),*) => {{
         let mut options = md::Options::default();
         if let Some(given) = $given {
-            match &given.autolinks {
-                Some(Autolinks::All(all)) => options.permissive_autolinks |= *all,
-                Some(Autolinks::Each(each)) => {
-                    if let Some(url) = each.url {
-                        options.permissive_url_autolinks = url;
-                    }
-                    if let Some(www) = each.www {
-                        options.permissive_www_autolinks = www;
-                    }
-                    if let Some(email) = each.email {
-                        options.permissive_email_autolinks = email;
-                    }
-                }
-                None => {}
+            if let Some(autolinks) = &given.autolinks {
+                apply_autolinks(&mut options, autolinks);
             }
             match &given.headings {
                 Some(Headings::All(all)) => {
@@ -132,10 +137,7 @@ macro_rules! parser_options {
 }
 
 /// Pins a buffer input for the render, which can re-enter JS; `None` for a string.
-pub(crate) fn pin(
-    global: &JSGlobalObject,
-    input: &StringOrBuffer,
-) -> JsResult<Option<PinnedArrayBuffer>> {
+fn pin(global: &JSGlobalObject, input: &StringOrBuffer) -> JsResult<Option<PinnedArrayBuffer>> {
     let StringOrBuffer::Buffer(buffer) = input else {
         return Ok(None);
     };

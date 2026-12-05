@@ -2077,7 +2077,7 @@ declare module "bun" {
    * MDX related APIs.
    */
   namespace mdx {
-    interface Options extends Omit<markdown.Options, "headings" | "autolinks"> {
+    interface Options extends Omit<markdown.Options, "headings" | "tagFilter"> {
       /**
        * Sets the `@jsxImportSource` pragma in the generated JSX.
        * Default: `"react"`.

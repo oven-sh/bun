@@ -64,6 +64,7 @@
 #include "GeneratedJsBunSpawnBindings.h"
 #include "GeneratedListener.h"
 #include "GeneratedMarkdownObject.h"
+#include "GeneratedMdxObject.h"
 #include "GeneratedParsedShellScript.h"
 #include "GeneratedPasswordObject.h"
 #include "GeneratedS3Client.h"

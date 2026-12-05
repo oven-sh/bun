@@ -81,7 +81,7 @@ describe("Bun.mdx.compile", () => {
     ["www.example.com", "http://www.example.com"],
     ["https://example.com", "https://example.com"],
   ])("autolink destinations retain their protocol: %s", (source, href) => {
-    expect(Mdx.compile(source, { permissiveAutolinks: true })).toContain(`href="${href}"`);
+    expect(Mdx.compile(source, { autolinks: true })).toContain(`href="${href}"`);
   });
 
   test.each([

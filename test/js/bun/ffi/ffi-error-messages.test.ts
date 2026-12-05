@@ -100,6 +100,9 @@ describe("FFI error messages", () => {
       // Error message should include the library name
       expect(err.message).toContain("libnonexistent12345.so");
       expect(err.message).toMatch(/Failed to open library/i);
+      expect(err.constructor).toBe(Error);
+      expect(err.code).toBe("ERR_DLOPEN_FAILED");
+      expect(err.syscall).toBe("dlopen");
     }
   });
 
@@ -156,7 +159,11 @@ describe("FFI error messages", () => {
       // Error message should include the symbol name
       expect(err.message).toMatch(/this_symbol_definitely_does_not_exist_in_the_system_library/);
       // Error message should include some reference to the library or symbol not found
+      expect(err.message).toContain(libName);
       expect(err.message).toMatch(/Symbol.*not found|symbol.*not found/i);
+      expect(err.constructor).toBe(Error);
+      expect(err.code).toBe("ERR_DLOPEN_FAILED");
+      expect(err.syscall).toBe("dlsym");
     }
   });
 

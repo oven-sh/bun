@@ -4,42 +4,28 @@
 #include <JavaScriptCore/JSDestructibleObject.h>
 #include <JavaScriptCore/JSObject.h>
 #include "BunClientData.h"
+#include "GeneratedNodeHTTPResponse.h"
+#include <wtf/Deque.h>
 #include <wtf/Lock.h>
 #include <wtf/Vector.h>
-#include <wtf/text/StringView.h>
 
 extern "C" {
-struct us_socket_stream_buffer_t {
-    char* list_ptr = nullptr;
-    size_t list_cap = 0;
-    size_t listLen = 0;
-    size_t total_bytes_written = 0;
-    size_t cursor = 0;
-
-    size_t bufferedSize() const
-    {
-        return listLen - cursor;
-    }
-    size_t totalBytesWritten() const
-    {
-        return total_bytes_written;
-    }
-};
-
 struct us_socket_t;
+struct us_bun_verify_error_t;
+
+void Bun__NodeHTTPResponse_takeBackConnection(void* zigResponse, JSC::EncodedJSValue jsValue);
+size_t Bun__NodeHTTPResponse_bytesWritten(void* zigResponse);
+void Bun__NodeHTTPSocket__addBytesWritten(void* handle, bool ssl, uint64_t bytes);
 }
 
 namespace uWS {
 template<bool SSL, bool IsNodeHttp>
 struct HttpResponseData;
-struct WebSocketData;
-}
-
-namespace WebCore {
-class JSNodeHTTPResponse;
 }
 
 namespace Bun {
+
+using Bindgen::Generated::JSNodeHTTPResponse;
 
 class JSNodeHTTPServerSocketPrototype;
 
@@ -48,99 +34,108 @@ public:
     using Base = JSC::JSDestructibleObject;
     static constexpr unsigned StructureFlags = Base::StructureFlags;
 
-    us_socket_stream_buffer_t streamBuffer = {};
     us_socket_t* socket = nullptr;
     unsigned is_ssl : 1 = 0;
+    /* socket.end() was called. Later writes are dropped. */
     unsigned ended : 1 = 0;
-    unsigned upgraded : 1 = 0;
-    unsigned peer_cert_verified : 1 = 0;
-    const char* peerCertVerifyErrorCode = nullptr;
+    unsigned detachesParserAfterRead : 1 = 0;
+    /* Set by onClose() for the peerEnded / closeError getters: the peer's FIN, the error of a failed read. */
+    unsigned peer_ended : 1 = 0;
+    int closeReadError = 0;
+    /* req.socket._handle, a NewSocket<SSL> in src/runtime/socket/node_http_socket.rs. This holds the connection's ref on it. */
+    void* m_socketHandle = nullptr;
     JSC::Strong<JSNodeHTTPServerSocket> strongThis = {};
 
-    static JSNodeHTTPServerSocket* create(JSC::VM& vm, JSC::Structure* structure, us_socket_t* socket, bool is_ssl, WebCore::JSNodeHTTPResponse* response);
-    static JSNodeHTTPServerSocket* create(JSC::VM& vm, Zig::GlobalObject* globalObject, us_socket_t* socket, bool is_ssl, WebCore::JSNodeHTTPResponse* response);
+    static JSNodeHTTPServerSocket* create(JSC::VM& vm, JSC::Structure* structure, us_socket_t* socket, bool is_ssl, JSNodeHTTPResponse* response);
+    static JSNodeHTTPServerSocket* create(JSC::VM& vm, Zig::GlobalObject* globalObject, us_socket_t* socket, bool is_ssl, JSNodeHTTPResponse* response);
 
     static void destroy(JSC::JSCell* cell)
     {
         static_cast<JSNodeHTTPServerSocket*>(cell)->JSNodeHTTPServerSocket::~JSNodeHTTPServerSocket();
     }
 
-    template<bool SSL>
-    static void clearSocketData(bool upgraded, us_socket_t* socket);
-
     void close();
     bool isClosed() const;
-    bool isAuthorized() const;
-
-    /* SNI hostname the client sent in its ClientHello; null when the socket is
-     * not TLS or the client sent no SNI. The pointer is owned by the SSL
-     * object — consume it before returning to the event loop. */
-    const char* sniServername() const;
-
-    /* X.509 verification error code for the peer certificate (e.g.
-     * "DEPTH_ZERO_SELF_SIGNED_CERT"), latched from the TLS handshake; null when
-     * verification succeeded or the socket is not TLS. */
-    const char* peerCertificateVerificationError();
-    bool isPeerCertificateVerified();
 
     /* node:http server compat: whether the request currently being received on
      * this connection has exceeded server.headersTimeout / server.requestTimeout
-     * (both in milliseconds; 0 disables the respective check). */
-    bool isRequestTimedOut(uint64_t headersTimeoutMs, uint64_t requestTimeoutMs) const;
+     * (ms; 0 disables a check). Reports a given message at most once. */
+    bool isRequestTimedOut(uint64_t headersTimeoutMs, uint64_t requestTimeoutMs);
 
-    /* node:http server compat - HTTP/1.1 pipelining. Responses for requests
-     * that were parsed while an earlier response on this connection was still
-     * in flight are queued here (in arrival order) and become the connection's
-     * current response one at a time via startPipelinedResponse(). On socket
-     * close every queued response is notified just like the current one. */
-    void appendPipelinedResponse(JSC::VM& vm, WebCore::JSNodeHTTPResponse* response);
-    /* Make a previously queued pipelined response the connection's current
-     * response: reset the per-response uWS state (the part the request handler
-     * normally resets per parsed request) and, when the queue drained, resume
-     * socket reads. Returns false when the connection is already gone. */
-    bool startPipelinedResponse(JSC::VM& vm, WebCore::JSNodeHTTPResponse* response, bool isAncient, bool connectionClose);
+    /* HTTP/1.1 pipelining: the response of a request that was parsed while an earlier response was owed waits here, in arrival order. `requestState` is for HttpResponseData::beginResponse(). */
+    void appendPipelinedResponse(JSC::VM& vm, JSNodeHTTPResponse* response, uint32_t requestState);
+    /* Makes the response that has waited longest the current one. Returns false if that isn't `response`. */
+    bool startResponse(JSC::VM& vm, JSNodeHTTPResponse* response);
+    /* The response that answers on this connection now. A close reaches it and the queued ones. */
+    JSNodeHTTPResponse* currentResponse() const { return m_currentResponse.get(); }
+    /* A close does not reach the response that leaves the slot, so the connection is taken back from it first. */
+    void setCurrentResponse(JSC::VM& vm, JSNodeHTTPResponse* response)
+    {
+        if (auto* replaced = m_currentResponse.get(); replaced != nullptr && replaced != response) {
+            Bun__NodeHTTPResponse_takeBackConnection(replaced->wrapped(), JSC::JSValue::encode(replaced));
+            if (m_socketHandle) {
+                Bun__NodeHTTPSocket__addBytesWritten(m_socketHandle, is_ssl, Bun__NodeHTTPResponse_bytesWritten(replaced->wrapped()));
+            }
+        }
+        m_currentResponse.set(vm, this, response);
+    }
     /* Stop parsing further HTTP requests on this connection (Node frees the
      * parser when 'close' is emitted on the socket). */
     void stopHTTPParsing();
+    /* 'connect' or 'upgrade' has the socket, and responses ahead of that request are still owed: every read goes to the socket's handle, and only its own pause holds the reads. */
+    void detachParser(bool restOfReadTaken);
+    /* The program took the reads from the parser, which finishes the read it is in, like llhttp. */
+    void detachParserAfterRead();
+    void detachParserIfDue();
 
-    /* node:http socket.end(): when the in-flight response still has bytes in
-     * uWS's send buffer, a shutdown now would put the FIN ahead of them and
-     * truncate the response. Returns true after handing the close to uWS. */
+    /* socket.end(): true when uWS will shut down later, after the buffered response. */
     bool shutdownAfterResponseDrains();
+    /* socket.end() with nothing left to send: the FIN goes out now and the reads stay armed, so that the peer's FIN closes the socket. */
+    void halfClose();
+    /* The FIN of socket.end() has left. It waits for bytes that are still queued. */
+    bool finSent() const;
+    bool mayCloseLate() const;
 
-    /* Switch the connection into CONNECT-style tunnel mode after an accepted
-     * Upgrade: subsequent bytes bypass the HTTP parser and stream to the
-     * ondata callback as opaque data. With afterBody, the switch is deferred
-     * until the request body has been fully parsed (Upgrade requests with a
-     * body deliver it through the request first, like Node 26). */
-    void upgradeToTunnelMode(bool afterBody = false);
+    /* Closes the connection if uWS counts it as idle (HttpResponse::closeIfIdle). Returns whether it closed it. */
+    bool closeIfIdle();
 
-    /* Trailer fields received after the current request's chunked body, as a
-     * flat [name, value, ...] JS array preserving wire casing; jsUndefined()
-     * when there are none. Clears the captured section. */
+    /* An accepted Upgrade request has a body. It's parsed and delivered through the request, and the connection leaves HTTP behind its last chunk. */
+    void leaveHttpAfterBody();
 
-    /* Set the trailer fields (pre-rendered "name: value\r\n" lines) to write
-     * between the terminating 0 chunk and the final CRLF of the current
-     * response's chunked body. */
-    void setResponseTrailers(WTF::StringView trailers);
+    /* The socket's handle gets the bytes of every read before the HTTP parser does (Node's parser.unconsume()). */
+    void setRawReads(bool enabled);
+    void onRawRead(const char* data, int length);
+    void onReadParsed();
+    void onUnheardRead();
+    bool onPeerEnded();
+    /* Node's parser.finish(), for the socket's 'end' listener. Returns whether the stream ended inside a message. */
+    bool finishParsing();
+    void onUpgradeBodyEnded();
+    void onHandshake(int success, us_bun_verify_error_t verifyError);
+    /* Hands the connection to the socket handle for good, for the request of the current response. Returns false if it's closed. */
+    bool leaveHttp(bool restOfReadTaken);
+    /* The handle's 'close', after the HTTP side has heard of it. */
+    void closeSocketHandle(bool runScript);
+    void halfCloseAfterDrain();
+    /* The reads or the unsent bytes changed: tells the response in flight, whose request can be parked (NodeHTTPResponse::update_parked). */
+    void updateParked();
+    /* Sends the response bytes that are not in the uWS buffer (the zero-copy tail of a res.write(), the cork buffer) to the kernel or into it. A raw write or a FIN then goes out behind them. */
+    void flushResponseBytesAhead();
 
     ~JSNodeHTTPServerSocket();
 
-    JSNodeHTTPServerSocket(JSC::VM& vm, JSC::Structure* structure, us_socket_t* socket, bool is_ssl, WebCore::JSNodeHTTPResponse* response);
+    JSNodeHTTPServerSocket(JSC::VM& vm, JSC::Structure* structure, us_socket_t* socket, bool is_ssl, JSNodeHTTPResponse* response);
 
     mutable JSC::WriteBarrier<JSC::JSObject> functionToCallOnClose;
-    mutable JSC::WriteBarrier<JSC::JSObject> functionToCallOnDrain;
-    mutable JSC::WriteBarrier<JSC::JSObject> functionToCallOnData;
-    mutable JSC::WriteBarrier<WebCore::JSNodeHTTPResponse> currentResponseObject;
-    mutable JSC::WriteBarrier<JSC::JSObject> m_remoteAddress;
-    mutable JSC::WriteBarrier<JSC::JSObject> m_localAddress;
     mutable JSC::WriteBarrier<JSC::JSObject> m_duplex;
 
-    /* Queued pipelined responses (see appendPipelinedResponse). The lock keeps
-     * mutation on the JS thread coherent with the concurrent GC marker walking
-     * the vector in visitChildren. */
+    struct PipelinedResponse {
+        JSC::WriteBarrier<JSNodeHTTPResponse> response;
+        uint32_t requestState;
+    };
+    /* The lock is for the concurrent marker, which walks the queue in visitChildren. */
     mutable WTF::Lock m_pipelinedResponsesLock;
-    mutable WTF::Vector<JSC::WriteBarrier<WebCore::JSNodeHTTPResponse>, 2> m_pipelinedResponses;
+    WTF::Deque<PipelinedResponse> m_pipelinedResponses;
 
     DECLARE_INFO;
     DECLARE_VISIT_CHILDREN;
@@ -155,13 +150,14 @@ public:
     }
 
     void detach();
-    void syncPeerCertificateVerification();
-    void onClose();
+    void onClose(int readError, bool peerEnded);
     void onDrain();
-    void onData(const char* data, int length, bool last);
 
     static JSC::Structure* createStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject);
     void finishCreation(JSC::VM& vm);
+
+private:
+    mutable JSC::WriteBarrier<JSNodeHTTPResponse> m_currentResponse;
 };
 
 } // namespace Bun

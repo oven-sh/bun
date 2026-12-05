@@ -7,17 +7,29 @@ import {
   bunExe,
   getMaxFD,
   isAndroid,
-  isBroken,
   isDebug,
   isLinux,
   isPosix,
+  isRoot,
   isWindows,
   shellExe,
   tempDir,
   tmpdirSync,
   withoutAggressiveGC,
 } from "harness";
-import { closeSync, fstatSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  openSync,
+  readFileSync,
+  readlinkSync,
+  readSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import path, { join } from "path";
 
 let tmp: string;
@@ -450,23 +462,24 @@ for (let [gcTick, label] of [
       });
 
       it("stdin.end() rejects with EPIPE when the child exits before consuming the write", async () => {
-        // Child reads a single byte and exits; the parent queues 16MB on stdin
-        // (comfortably larger than kern.ipc.maxsockbuf on macOS and the 64KB
-        // named-pipe buffer on Windows) so end() is still draining when the
-        // read end closes. On Windows libuv previously surfaced that as code
-        // "EOF" because uv__process_pipe_write_req used the read-side error
-        // translator.
+        // The parent queues 16MB on stdin (comfortably larger than
+        // kern.ipc.maxsockbuf on macOS and the 64KB named-pipe buffer on
+        // Windows) so end() is still draining when the read end closes. A child
+        // that exits while write() runs would reject write() instead.
         await using proc = spawn({
-          cmd: [bunExe(), "-e", `const b = Buffer.alloc(1); require("fs").readSync(0, b); process.exit(0);`],
+          cmd: [bunExe(), "-e", `process.on("message", () => process.exit(0));`],
           env: bunEnv,
           stdin: "pipe",
           stdout: "ignore",
           stderr: "ignore",
+          ipc() {},
         });
         proc.stdin!.write(Buffer.alloc(16 * 1024 * 1024, 0x41));
+        const ended = proc.stdin!.end();
+        proc.send("exit");
         let caught: any;
         try {
-          await proc.stdin!.end();
+          await ended;
         } catch (e) {
           caught = e;
         }
@@ -545,7 +558,7 @@ for (let [gcTick, label] of [
                 expect(output).toBe(expected);
               });
 
-              it.todoIf(isWindows && isBroken)("after exit", async () => {
+              it("after exit", async () => {
                 const process = callback();
                 await process.exited;
                 const output = await process.stdout.text();
@@ -703,10 +716,13 @@ describe("spawn unref and kill should not hang", () => {
   it("should not hang after unref", async () => {
     const proc = spawn({
       cmd: [bunExe(), path.join(import.meta.dir, "does-not-hang.js")],
+      env: bunEnv,
+      stdin: "pipe",
     });
 
-    await proc.exited;
-    expect().pass();
+    const exitCode = await proc.exited;
+    await proc.stdin.end();
+    expect(exitCode).toBe(0);
   });
 });
 
@@ -807,10 +823,135 @@ describe("should not hang", () => {
   }
 });
 
+// What keeps a process alive whose only handle is a child's stdout reader (the
+// child itself is unref'd): a read that can still deliver something does, a
+// reader stopped at its highwater mark does not. Stopped, the pipe reader's
+// poll is unregistered until the next pull, so it could not even observe the
+// child going away. Node: readStop() at the highWaterMark leaves the handle
+// inactive, and a pending read keeps it active.
+describe("stdout reader of an unref'd child and process lifetime", () => {
+  async function run(script: string) {
+    await using proc = spawn({
+      cmd: [bunExe(), "-e", script],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+    return stdout;
+  }
+
+  // "saturating" fills the pipe faster than the parent reads it; "trickling"
+  // lets most parent reads end in EAGAIN, the path that used to re-arm the
+  // poll regardless of the highwater stop.
+  const producers = {
+    saturating: `const chunk = Buffer.alloc(8192, 120); for (;;) require("fs").writeSync(1, chunk);`,
+    trickling: `const chunk = Buffer.alloc(2048, 120); setInterval(() => require("fs").writeSync(1, chunk), 1);`,
+  };
+  for (const [kind, producer] of Object.entries(producers)) {
+    it.concurrent(
+      `an idle reader stopped at the highwater mark does not keep the process alive (${kind} writer)`,
+      async () => {
+        const stdout = await run(`
+        const producer = Bun.spawn({
+          cmd: [process.execPath, "-e", ${JSON.stringify(producer)}],
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "inherit",
+        });
+        const reader = producer.stdout.getReader();
+        // The running child no longer counts; only its stdout reader can keep this process alive now.
+        producer.unref();
+        let firstLength = -1;
+        process.on("exit", () => {
+          console.log(JSON.stringify({ gotFirstChunk: firstLength > 0, producerExitCode: producer.exitCode }));
+          producer.kill("SIGKILL");
+        });
+        firstLength = (await reader.read()).value.length;
+        // The reader stays locked and idle while the child keeps writing: the pipe
+        // reader fills to its highwater mark and stops, and then nothing is pending.
+      `);
+        expect(JSON.parse(stdout)).toEqual({ gotFirstChunk: true, producerExitCode: null });
+      },
+    );
+  }
+
+  it.concurrent("a pending read keeps the process alive until the child writes", async () => {
+    const child = `const fs = require("fs"); fs.readSync(0, Buffer.alloc(4)); fs.writeSync(1, "pong");`;
+    // Not top-level await: an unsettled entry-module promise keeps the process
+    // running on its own and would hide a read that does not.
+    const stdout = await run(`
+      const child = Bun.spawn({
+        cmd: [process.execPath, "-e", ${JSON.stringify(child)}],
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const reader = child.stdout.getReader();
+      child.unref();
+      (async () => {
+        const pending = reader.read();
+        child.stdin.write("ping");
+        child.stdin.end();
+        // Only this read is left to wait for. It must hold the process until "pong" arrives.
+        const { value } = await pending;
+        console.log(new TextDecoder().decode(value));
+      })();
+    `);
+    expect(stdout).toBe("pong\n");
+  });
+
+  // node:child_process pause() stops the pipe reader (the poll is unregistered)
+  // and resume() arms it again; the re-armed poll must hold the loop like the
+  // first one did. The writer starts only once the parent is reading ("s"),
+  // overfills the paused Readable, and sends "END" after a pause the parent has
+  // to sit through idle on the pipe with nothing else pending.
+  it.concurrent("a child_process stdout resumed after pause() keeps the process alive again", async () => {
+    const writer = `
+      const fs = require("fs");
+      const chunk = Buffer.alloc(65536, "x");
+      const waitForParent = () => fs.readSync(0, Buffer.alloc(1), 0, 1, null);
+      waitForParent();
+      for (let i = 0; i < 16; i++) fs.writeSync(1, chunk);
+      waitForParent();
+      setTimeout(() => fs.writeSync(1, "END"), 100);
+    `;
+    const stdout = await run(`
+      const { spawn } = require("node:child_process");
+      const child = spawn(process.execPath, ["-e", ${JSON.stringify(writer)}], { stdio: ["pipe", "pipe", "inherit"] });
+      child.unref();
+      let received = 0;
+      let paused = false;
+      let drained = false;
+      child.stdout.on("data", chunk => {
+        received += chunk.length;
+        if (!paused) {
+          paused = true;
+          child.stdout.pause();
+          const resumeWhenFull = () => {
+            if (child.stdout.readableLength >= child.stdout.readableHighWaterMark) {
+              console.log("resume");
+              child.stdout.resume();
+            } else {
+              setImmediate(resumeWhenFull);
+            }
+          };
+          setImmediate(resumeWhenFull);
+        } else if (!drained && received >= 16 * 65536) {
+          drained = true;
+          child.stdin.end("g");
+        }
+      });
+      child.stdout.on("end", () => console.log("end " + received));
+      setImmediate(() => child.stdin.write("s"));
+    `);
+    expect(stdout).toBe("resume\nend " + (16 * 65536 + 3) + "\n");
+  });
+});
+
 describe("unref() + .exited with nothing else ref'd (Windows)", () => {
-  // Windows: with only an unref'd uv_process_t left, uv_run() used to skip its
-  // body and never dequeue the IOCP exit packet, so these children busy-spun
-  // forever. us_loop_pump now forces one non-blocking iteration (POSIX parity).
   for (const [name, body] of [
     ["unref() then await .exited", `const p = Bun.spawn(opts); p.unref(); await p.exited;`],
     [".exited then unref() then await", `const p = Bun.spawn(opts); const done = p.exited; p.unref(); await done;`],
@@ -1014,7 +1155,7 @@ describe("close handling", () => {
   describe("stdio[N>=3] blob-like inputs", () => {
     const readFd3 = `const fs = require("fs"); const b = Buffer.alloc(64); const n = fs.readSync(3, b); process.stdout.write(b.subarray(0, n));`;
 
-    it.skipIf(isWindows)("Bun.file(path) at index >= 3 is readable in the child", async () => {
+    it("Bun.file(path) at index >= 3 is readable in the child", async () => {
       const file = join(tmp, "stdio-extra-bunfile.txt");
       writeFileSync(file, "from-bun-file");
       await using proc = spawn({
@@ -1026,7 +1167,7 @@ describe("close handling", () => {
       expect({ stdout, stderr, exitCode }).toEqual({ stdout: "from-bun-file", stderr: "", exitCode: 0 });
     });
 
-    it.skipIf(isWindows)("Bun.file(fd) at index >= 3 is readable in the child", async () => {
+    it("Bun.file(fd) at index >= 3 is readable in the child", async () => {
       const file = join(tmp, "stdio-extra-bunfile-fd.txt");
       writeFileSync(file, "from-bun-file-fd");
       const fd = openSync(file, "r");
@@ -1043,11 +1184,11 @@ describe("close handling", () => {
       }
     });
 
-    it.skipIf(isWindows)("empty Blob at index >= 3 is treated as ignore", async () => {
+    it("empty Blob at index >= 3 is treated as ignore", async () => {
       await using proc = spawn({
         cmd: [bunExe(), "-e", "process.stdout.write('ok')"],
         env: bunEnv,
-        stdio: ["ignore", "pipe", "pipe", new Blob([])],
+        stdio: ["ignore", "pipe", "pipe", new Blob([]) as any],
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ok", stderr: "", exitCode: 0 });
@@ -1081,7 +1222,7 @@ describe("close handling", () => {
           spawn({
             cmd: [bunExe(), "-e", ""],
             env: bunEnv,
-            stdio: ["ignore", "pipe", "pipe", make()],
+            stdio: ["ignore", "pipe", "pipe", make() as any],
           }),
         ).toThrow(msg);
       });
@@ -1092,8 +1233,8 @@ describe("close handling", () => {
         spawn({
           cmd: [bunExe(), "-e", ""],
           env: bunEnv,
-          // @ts-expect-error — intentionally invalid at index 0
-          stdio: ["socket-fd", "pipe", "pipe"],
+          // intentionally invalid at index 0
+          stdio: ["socket-fd" as any, "pipe", "pipe"],
         }),
       ).toThrow("'socket-fd' is only supported at indices >= 3");
     });
@@ -1178,7 +1319,7 @@ describe("close handling", () => {
     it.if(isWindows)("'pipe' at index >= 3: the handle .stdio exposes is not closed again at GC", async () => {
       // On Windows .stdio[3] is a HANDLE value. net.connect({fd}) adopts it
       // and closes it with the socket. The getter used to expose the handle
-      // of its own uv_pipe_t and close that handle again when the Subprocess
+      // of its own pipe and close that handle again when the Subprocess
       // was GC'd. Windows reuses a closed handle value at once, so the second
       // close destroyed whatever owned the value by then (a worker thread's
       // handle, in the crash reports). Here the new owner is an event we put
@@ -1255,6 +1396,19 @@ describe("close handling", () => {
   });
 });
 
+it("resourceUsage has records with no prototype", () => {
+  const usage = spawnSync({ cmd: [bunExe(), "-e", "1"], env: bunEnv }).resourceUsage;
+  const shape = (record: object) => [
+    Object.getPrototypeOf(record),
+    Object.entries(record).map(([name, value]) => `${name}: ${typeof value}`),
+  ];
+  expect(shape(usage.contextSwitches)).toEqual([null, ["voluntary: number", "involuntary: number"]]);
+  expect(shape(usage.cpuTime)).toEqual([null, ["user: bigint", "system: bigint", "total: bigint"]]);
+  expect(shape(usage.messages)).toEqual([null, ["sent: number", "received: number"]]);
+  expect(shape(usage.ops)).toEqual([null, ["in: number", "out: number"]]);
+  expect(usage.cpuTime.total).toBe(usage.cpuTime.user + usage.cpuTime.system);
+});
+
 it("dispose keyword works", async () => {
   let captured;
   {
@@ -1311,21 +1465,18 @@ it("throws when an ArrayBufferView is used for stdout or stderr", async () => {
   expect(exitCode).toBe(0);
 });
 
-it.skipIf(isWindows)("leaves a caller-supplied stdout fd open when stdin stream setup fails", async () => {
+it("leaves a caller-supplied stdout fd open when stdin stream setup fails", async () => {
   const file = join(tmp, "stdin-setup-failure.txt");
   const fixture = `
     const { openSync, fstatSync, writeSync, closeSync } = require("node:fs");
     const fd = openSync(process.env.OUT_FILE, "w");
-    let armed = false;
-    const source = {
+    // The stdin sink invokes pull() synchronously while Bun.spawn wires up stdin.
+    const stream = new ReadableStream({
       type: "direct",
-      get pull() {
-        if (armed) throw new Error("pull unavailable");
-        return () => {};
+      pull() {
+        throw new Error("pull unavailable");
       },
-    };
-    const stream = new ReadableStream(source);
-    armed = true;
+    });
     let message = "did not throw";
     try {
       Bun.spawn({ cmd: [process.execPath, "-e", "0"], stdio: [stream, fd, "ignore"] });
@@ -1351,7 +1502,7 @@ it.skipIf(isWindows)("leaves a caller-supplied stdout fd open when stdin stream 
   expect(exitCode).toBe(0);
 });
 
-it.skipIf(isWindows)("leaves a Bun.file(fd) stdout open when stdin stream setup fails", async () => {
+it("leaves a Bun.file(fd) stdout open when stdin stream setup fails", async () => {
   // Bun.file(fd) as stdout is an fd-backed Blob; extract_blob lowers it to
   // Stdio::Fd before spawn, so the error-path cleanup must recognise it as
   // caller-owned via the Fd variant and leave it open.
@@ -1359,16 +1510,13 @@ it.skipIf(isWindows)("leaves a Bun.file(fd) stdout open when stdin stream setup 
   const fixture = `
     const { openSync, fstatSync, writeSync, closeSync } = require("node:fs");
     const fd = openSync(process.env.OUT_FILE, "w");
-    let armed = false;
-    const source = {
+    // The stdin sink invokes pull() synchronously while Bun.spawn wires up stdin.
+    const stream = new ReadableStream({
       type: "direct",
-      get pull() {
-        if (armed) throw new Error("pull unavailable");
-        return () => {};
+      pull() {
+        throw new Error("pull unavailable");
       },
-    };
-    const stream = new ReadableStream(source);
-    armed = true;
+    });
     let message = "did not throw";
     try {
       Bun.spawn({ cmd: [process.execPath, "-e", "0"], stdio: [stream, Bun.file(fd), "ignore"] });
@@ -1394,11 +1542,66 @@ it.skipIf(isWindows)("leaves a Bun.file(fd) stdout open when stdin stream setup 
   expect(exitCode).toBe(0);
 });
 
+// The child opens a path at the slot for "ignore", for "inherit" of a slot that
+// is closed in the parent (both /dev/null), and for Bun.file(path). open() returns
+// the lowest free fd, so with the slot free it returns the slot itself, and the
+// open + dup2 + close sequence closed it again.
+describe.if(isLinux)("a stdio slot that is closed in the parent", () => {
+  // In a fresh bun: closes `fd`, spawns a child with `stdio`, and reports what the
+  // child has at `fd`. The child is not bun, because bun reopens closed stdio as
+  // /dev/null at startup.
+  async function childTarget(fd: number, stdio: string) {
+    const fixture = `
+      import { closeSync, readlinkSync } from "node:fs";
+      closeSync(${fd});
+      const child = Bun.spawn({ cmd: ["sleep", "1000"], stdio: ${stdio} });
+      let target;
+      try {
+        target = readlinkSync("/proc/" + child.pid + "/fd/${fd}");
+      } catch (e) {
+        target = e.code;
+      }
+      child.kill();
+      await child.exited;
+      // Print to a slot that is still open.
+      (${fd} === 1 ? console.error : console.log)("target: " + target);
+    `;
+    await using proc = spawn({
+      cmd: [bunExe(), "-e", fixture],
+      env: bunEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    // Match the line: a sanitizer build can add its own warnings to stderr.
+    const target = (fd === 1 ? stderr : stdout).match(/^target: (.*)$/m)?.[1];
+    return { target: target ?? stdout + stderr, exitCode };
+  }
+
+  describe.each([0, 1, 2])("fd %d", fd => {
+    it.concurrent.each(["ignore", "inherit", "Bun.file"])("with %s is open in the child", async mode => {
+      // No "pipe": its socketpair would take the free slot before the spawn.
+      const stdio = [`"inherit"`, `"inherit"`, `"inherit"`];
+      let expected = "/dev/null";
+      if (mode === "Bun.file") {
+        expected = join(realpathSync(tmp), `closed-slot-${fd}.txt`);
+        writeFileSync(expected, "");
+        stdio[fd] = `Bun.file(${JSON.stringify(expected)})`;
+      } else {
+        stdio[fd] = JSON.stringify(mode);
+      }
+      expect(await childTarget(fd, `[${stdio.join(", ")}]`)).toEqual({ target: expected, exitCode: 0 });
+    });
+  });
+
+  // The child's end of the stdin socketpair takes the free fd 1 in the parent. The
+  // child closes it after the dup2 onto fd 0, so fd 1 is free when it opens /dev/null.
+  it.concurrent("fd 1 with ignore next to a pipe is open in the child", async () => {
+    expect(await childTarget(1, `["pipe", "ignore", "inherit"]`)).toEqual({ target: "/dev/null", exitCode: 0 });
+  });
+});
+
 // Bun.file(fd).stream() (like the shell's stdio and cwd handles) works on a
-// dup() of the descriptor. On Windows that duplicate used to be created
-// inheritable, and libuv spawns with bInheritHandles=TRUE, so every child
-// started while one was open got a copy and kept the file open after the
-// parent closed it. POSIX dup() uses F_DUPFD_CLOEXEC; the Windows side must match.
+// dup() of the descriptor. POSIX dup() uses F_DUPFD_CLOEXEC; the Windows side must match.
 it.if(isWindows)("handles duplicated for Bun.file(fd).stream() are not inherited by children", async () => {
   const N = 64;
   // Bigger than the stream's high-water mark, so each reader parks on its
@@ -1453,7 +1656,7 @@ it.if(isWindows)("handles duplicated for Bun.file(fd).stream() are not inherited
     await using control = spawnHandleCounter();
 
     const before = ownHandleCount();
-    for (const fd of fds) readers.push(Bun.file(fd).stream().getReader());
+    for (const fd of fds) readers.push(Bun.file(fd).stream().getReader() as ReadableStreamDefaultReader<Uint8Array>);
     // getReader() starts the stream, which dup()s the descriptor: the
     // duplicates exist in this process while the next child is created.
     expect(ownHandleCount() - before).toBeGreaterThanOrEqual(N);
@@ -1492,7 +1695,7 @@ it.if(isWindows)("throws a spawn error for a cwd longer than the maximum path le
 });
 
 describe("onDisconnect", () => {
-  it.todoIf(isWindows)("ipc delivers message", async () => {
+  it("ipc delivers message", async () => {
     const msg = Promise.withResolvers<void>();
 
     let ipcMessage: unknown;
@@ -1519,7 +1722,7 @@ describe("onDisconnect", () => {
     expect(await proc.exited).toBe(0);
   });
 
-  it.todoIf(isWindows)("onDisconnect callback is called when IPC disconnects", async () => {
+  it("onDisconnect callback is called when IPC disconnects", async () => {
     const disc = Promise.withResolvers<void>();
 
     let disconnectCalled = false;
@@ -1630,7 +1833,7 @@ describe("option combinations", () => {
     await proc.exited;
   });
 
-  it.todoIf(isWindows)("onDisconnect + ipc + serialization works together", async () => {
+  it("onDisconnect + ipc + serialization works together", async () => {
     let messageReceived = false;
     let disconnectCalled = false;
 
@@ -1671,8 +1874,6 @@ describe("option combinations", () => {
 });
 
 describe("uid/gid", () => {
-  const isRoot = process.getuid?.() === 0;
-
   it.if(isPosix && isRoot)("applies uid and gid to the child", async () => {
     await using proc = spawn({ cmd: ["id", "-u"], uid: 65534, gid: 65534, stdout: "pipe" });
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
@@ -1718,4 +1919,995 @@ it.if(parentThp() === "1")("spawned children keep the system THP policy", async 
   expect(thpEnabled(stdout)).toBe("1");
   expect(thpEnabled(readFileSync("/proc/self/status", "utf8"))).toBe("1");
   expect(exitCode).toBe(0);
+});
+
+// Runs a script in a fresh bun process, so its fd numbers are low and known and a blocked spawnSync cannot block this runner.
+async function runInFreshProcess(script: string) {
+  await using proc = spawn({
+    cmd: [bunExe(), "-e", script],
+    env: bunEnv,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+
+// A socketpair end that bun hands to a child keeps the file status flags bun gave it. A child that
+// is not bun or node does a plain write(2) on the IPC fd, which is short or fails with EAGAIN when the fd is O_NONBLOCK.
+describe.skipIf(!isPosix)("file status flags handed to the child", () => {
+  const probe = join(import.meta.dir, "fixtures", "fd-nonblock-probe.js");
+
+  it.concurrent("the ipc fd is blocking", async () => {
+    await using proc = spawn({
+      cmd: [bunExe(), probe, "3"],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+      ipc() {},
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout).toBe("3:blocking\n");
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+  });
+});
+
+describe.skipIf(!isPosix)("stdio source fds that are also slot numbers", () => {
+  // File actions run in slot order in the child. The source fd of a later
+  // slot must survive the actions of the slots before it (the close of an
+  // "ignore" slot, the dup2 onto another slot) even when its fd number is one
+  // of those slots. Each case runs in a fresh process so the source fds are
+  // low, known numbers.
+  it.concurrent("a pipe after many ignore slots", async () => {
+    const slots = 60;
+    const result = await runInFreshProcess(`
+      const fs = require("fs");
+      const proc = Bun.spawn({
+        cmd: [process.execPath, "-e", "require('fs').writeSync(${slots}, 'hi')"],
+        stdio: ["ignore", "inherit", "inherit", ...Array(${slots - 3}).fill("ignore"), "pipe"],
+      });
+      const fd = proc.stdio[${slots}];
+      const exitCode = await proc.exited;
+      const buf = Buffer.alloc(16);
+      const n = fs.readSync(fd, buf);
+      console.log(JSON.stringify({ sourceBelowSlot: fd < ${slots}, exitCode, data: buf.toString("utf8", 0, n) }));
+    `);
+    expect(result.stderr).toBe("");
+    expect(JSON.parse(result.stdout)).toEqual({ sourceBelowSlot: true, exitCode: 0, data: "hi" });
+    expect(result.exitCode).toBe(0);
+  });
+
+  it.concurrent("a caller fd after many ignore slots", async () => {
+    using dir = tempDir("spawn-high-slot", {});
+    const slots = 60;
+    const file = join(String(dir), "out.txt");
+    const result = await runInFreshProcess(`
+      const fs = require("fs");
+      const fd = fs.openSync(${JSON.stringify(file)}, "w");
+      const proc = Bun.spawn({
+        cmd: [process.execPath, "-e", "require('fs').writeSync(${slots}, 'hi')"],
+        stdio: ["ignore", "inherit", "inherit", ...Array(${slots - 3}).fill("ignore"), fd],
+      });
+      console.log(JSON.stringify({ sourceBelowSlot: fd < ${slots}, exitCode: await proc.exited }));
+    `);
+    expect(result.stderr).toBe("");
+    expect(JSON.parse(result.stdout)).toEqual({ sourceBelowSlot: true, exitCode: 0 });
+    expect(readFileSync(file, "utf8")).toBe("hi");
+    expect(result.exitCode).toBe(0);
+  });
+
+  it.concurrent("fd 2 at stdout and fd 1 at stderr swap them", async () => {
+    const result = await runInFreshProcess(`
+      const proc = Bun.spawn({
+        cmd: [process.execPath, "-e", "require('fs').writeSync(1, 'to-fd-1,'); require('fs').writeSync(2, 'to-fd-2,')"],
+        stdio: ["ignore", 2, 1],
+      });
+      await proc.exited;
+    `);
+    expect({ stdout: result.stdout, stderr: result.stderr }).toEqual({ stdout: "to-fd-2,", stderr: "to-fd-1," });
+    expect(result.exitCode).toBe(0);
+  });
+
+  // The child reports which of its fds 1 and 2 is /dev/null. It writes the report to the other one.
+  const reportDevNull = (reportFd: 1 | 2) => `
+    const fs = require("fs");
+    const devNull = fs.statSync("/dev/null").rdev;
+    const isDevNull = fd => { const s = fs.fstatSync(fd); return s.isCharacterDevice() && s.rdev === devNull; };
+    fs.writeSync(${reportFd}, JSON.stringify({ stdoutIsDevNull: isDevNull(1), stderrIsDevNull: isDevNull(2) }));
+  `;
+
+  it.concurrent(
+    "a closed stdout slot that is inherited gets /dev/null, not the stdin pipe end that took fd 1",
+    async () => {
+      const result = await runInFreshProcess(`
+      require("fs").closeSync(1);
+      // stdin "pipe" makes a socketpair, and its child end lands on the free fd 1.
+      const proc = Bun.spawn({
+        cmd: [process.execPath, "-e", ${JSON.stringify(reportDevNull(2))}],
+        stdio: ["pipe", "inherit", "inherit"],
+      });
+      process.exitCode = await proc.exited;
+    `);
+      expect(JSON.parse(result.stderr)).toEqual({ stdoutIsDevNull: true, stderrIsDevNull: false });
+      expect(result.exitCode).toBe(0);
+    },
+  );
+
+  it.concurrent(
+    "a closed stderr slot that is inherited gets /dev/null, not the stdout pipe end that took fd 2",
+    async () => {
+      const result = await runInFreshProcess(`
+      require("fs").closeSync(2);
+      // stdout "pipe" makes a socketpair, and the parent's end lands on the free fd 2.
+      const proc = Bun.spawn({
+        cmd: [process.execPath, "-e", ${JSON.stringify(reportDevNull(1))}],
+        stdio: ["ignore", "pipe", "inherit"],
+      });
+      const [report, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      console.log(report);
+      process.exitCode = exitCode;
+    `);
+      expect(JSON.parse(result.stdout)).toEqual({ stdoutIsDevNull: false, stderrIsDevNull: true });
+      expect(result.exitCode).toBe(0);
+    },
+  );
+
+  it.concurrent(
+    "an extra inherit slot that is closed in the parent fails with EBADF, not with the pipe end that took its number",
+    async () => {
+      const result = await runInFreshProcess(`
+      const fs = require("fs");
+      const free = fs.openSync("/dev/null", "r"); // the lowest free fd number
+      fs.closeSync(free);
+      let outcome;
+      try {
+        // stdin "pipe" makes a socketpair, and its child end lands on that free number.
+        const proc = Bun.spawn({
+          cmd: ["true"],
+          stdio: ["pipe", "inherit", "inherit", ...Array(free - 3).fill("ignore"), "inherit"],
+        });
+        await proc.exited;
+        outcome = "spawned";
+      } catch (e) {
+        outcome = e.code;
+      }
+      console.log(JSON.stringify({ freeIsExtraSlot: free >= 3, outcome }));
+    `);
+      expect(result.stderr).toBe("");
+      expect(JSON.parse(result.stdout)).toEqual({ freeIsExtraSlot: true, outcome: "EBADF" });
+      expect(result.exitCode).toBe(0);
+    },
+  );
+});
+
+// A descriptor gets the lowest free number, which is 0, 1 or 2 once user code has closed one of
+// them. bun never closes its own descriptor at such a number, and a child that inherits the slot
+// gets that descriptor as its stdio. So a socketpair, memfd, pidfd or eventfd that bun creates
+// (a "pipe" slot, a Blob stdin, the exit watcher) must not take one.
+describe.skipIf(!isPosix)("a spawn while fd 0, 1 or 2 is closed", () => {
+  const prelude = `
+    const fs = require("node:fs");
+    // What this process has at the number.
+    const at = fd => {
+      try {
+        fs.fstatSync(fd);
+      } catch (e) {
+        return e.code === "EBADF" ? "closed" : e.code;
+      }
+      try {
+        return fs.readlinkSync("/proc/self/fd/" + fd);
+      } catch {
+        return "open";
+      }
+    };
+    const report = (fd, value) => fs.writeSync(fd, "REPORT " + JSON.stringify(value) + "\\n");
+    // A stdio slot given as a number makes the child dup2 it: no descriptor is created for it.
+    const nul = fs.openSync("/dev/null", "r+");
+  `;
+
+  // The script closes some of its own fds 0-2, so it passes its result to `report(fd, value)`
+  // with a `fd` that is still open.
+  async function run(script: string) {
+    const { stdout, stderr, exitCode } = await runInFreshProcess(prelude + script);
+    // Match the line: a sanitizer build can add its own warnings to stderr.
+    const line = (stdout + "\n" + stderr).match(/^REPORT (.*)$/m)?.[1];
+    return { report: line ? JSON.parse(line) : { stdout, stderr }, exitCode };
+  }
+
+  it.concurrent.each([0, 1, 2])('"pipe" at every slot leaves the closed fd %d closed', async fd => {
+    // The first socketpair is for stdin, and the child's end of it is the lower number.
+    const result = await run(`
+      fs.closeSync(${fd});
+      const proc = Bun.spawn({ cmd: ["cat"], stdio: ["pipe", "pipe", "pipe"] });
+      const during = at(${fd});
+      proc.stdin.write("hi");
+      await proc.stdin.end();
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      report(${fd === 2 ? 1 : 2}, { during, stdout, stderr, exitCode, after: at(${fd}) });
+    `);
+    expect(result).toEqual({
+      report: { during: "closed", stdout: "hi", stderr: "", exitCode: 0, after: "closed" },
+      exitCode: 0,
+    });
+  });
+
+  it.concurrent("the parent's end of a stdout pipe does not take the closed fd 2", async () => {
+    // Without a stdin pipe, the first socketpair is for stdout, and the parent's end of it is the lower number.
+    const result = await run(`
+      fs.closeSync(2);
+      const proc = Bun.spawn({ cmd: ["sh", "-c", "echo out; echo err >&2"], stdio: [nul, "pipe", "pipe"] });
+      const during = at(2);
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      report(1, { during, stdout, stderr, exitCode, after: at(2) });
+    `);
+    expect(result).toEqual({
+      report: { during: "closed", stdout: "out\n", stderr: "err\n", exitCode: 0, after: "closed" },
+      exitCode: 0,
+    });
+  });
+
+  it.concurrent('"pipe" at an extra slot does not take the closed fd 1', async () => {
+    const result = await run(`
+      fs.closeSync(1);
+      const proc = Bun.spawn({ cmd: ["sh", "-c", "echo hi >&3"], stdio: [nul, nul, nul, "pipe"] });
+      const extra = proc.stdio[3];
+      const during = at(1);
+      const exitCode = await proc.exited;
+      const buf = Buffer.alloc(16);
+      const data = buf.toString("utf8", 0, fs.readSync(extra, buf));
+      fs.closeSync(extra);
+      report(2, { extraIsAboveStdio: extra > 2, during, data, exitCode, after: at(1) });
+    `);
+    expect(result).toEqual({
+      report: { extraIsAboveStdio: true, during: "closed", data: "hi\n", exitCode: 0, after: "closed" },
+      exitCode: 0,
+    });
+  });
+
+  it.concurrent("the ipc channel does not take the closed fd 1", async () => {
+    const result = await run(`
+      fs.closeSync(1);
+      const { promise, resolve } = Promise.withResolvers();
+      const proc = Bun.spawn({
+        // The child stays alive until the parent has its message.
+        cmd: [process.execPath, "-e", "process.send('hello'); process.on('message', () => process.exit(0));"],
+        stdio: [nul, nul, "inherit"],
+        ipc: resolve,
+      });
+      const during = at(1);
+      const message = await promise;
+      proc.send("bye");
+      const exitCode = await proc.exited;
+      report(2, { during, message, exitCode, after: at(1) });
+    `);
+    expect(result).toEqual({
+      report: { during: "closed", message: "hello", exitCode: 0, after: "closed" },
+      exitCode: 0,
+    });
+  });
+
+  it.concurrent("the descriptor that watches for the child's exit does not take the closed fd 1", async () => {
+    // No slot creates a descriptor. On Linux the first one is the pidfd, or the eventfd of the
+    // waiter thread when BUN_FEATURE_FLAG_FORCE_WAITER_THREAD runs this file again.
+    const result = await run(`
+      fs.closeSync(1);
+      const proc = Bun.spawn({ cmd: ["true"], stdio: [nul, nul, nul] });
+      const during = at(1);
+      const exitCode = await proc.exited;
+      report(2, { during, exitCode, after: at(1) });
+    `);
+    expect(result).toEqual({ report: { during: "closed", exitCode: 0, after: "closed" }, exitCode: 0 });
+  });
+
+  it.concurrent("a stdout pipe reaches EOF when fds 0 and 1 are closed", async () => {
+    // Both ends of the stdout socketpair took the closed numbers. The child's end stayed open in
+    // the parent, so the parent's end never saw EOF.
+    const result = await run(`
+      fs.closeSync(0);
+      fs.closeSync(1);
+      const proc = Bun.spawn({ cmd: ["sh", "-c", "echo out"], stdio: [nul, "pipe", nul] });
+      const during = [at(0), at(1)];
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      report(2, { during, stdout, exitCode, after: [at(0), at(1)] });
+    `);
+    expect(result).toEqual({
+      report: { during: ["closed", "closed"], stdout: "out\n", exitCode: 0, after: ["closed", "closed"] },
+      exitCode: 0,
+    });
+  });
+
+  it.concurrent("a failed exec is still reported when fds 0 and 1 are closed", async () => {
+    // With uid, macOS spawns through fork() and a pipe reports a failed exec. The write end took
+    // fd 1, and the child's file action for slot 1 replaced it: the spawn looked like a success.
+    const result = await run(`
+      fs.closeSync(0);
+      fs.closeSync(1);
+      const outcomes = [];
+      for (const stdout of [nul, "pipe"]) {
+        try {
+          const proc = Bun.spawn({ cmd: ["/nonexistent/program"], uid: process.getuid(), stdio: [nul, stdout, nul] });
+          outcomes.push("spawned, exit " + (await proc.exited));
+        } catch (e) {
+          outcomes.push("threw " + e.code);
+        }
+      }
+      report(2, { outcomes });
+    `);
+    expect(result).toEqual({ report: { outcomes: ["threw ENOENT", "threw ENOENT"] }, exitCode: 0 });
+  });
+
+  it.concurrent("a child's stdout does not overwrite a large Blob made while fd 1 was closed", async () => {
+    // On Linux a Blob of 8 MiB or more lives in a memfd, and the Blob maps it.
+    const result = await run(`
+      fs.closeSync(1);
+      const blob = new Blob([Buffer.alloc(9 * 1024 * 1024, "a")]);
+      const afterBlob = at(1);
+      const proc = Bun.spawn({ cmd: ["sh", "-c", "echo OVERWRITE"], stdio: [nul, "inherit", "inherit"] });
+      const exitCode = await proc.exited;
+      report(2, { afterBlob, exitCode, blob: await blob.slice(0, 9).text() });
+    `);
+    expect(result).toEqual({ report: { afterBlob: "closed", exitCode: 0, blob: "aaaaaaaaa" }, exitCode: 0 });
+  });
+
+  // The closed number now stays free, so the child opens /dev/null on the slot itself at every spawn.
+  it.concurrent.skipIf(!isLinux)("each child that ignores or inherits the closed fd 1 gets /dev/null", async () => {
+    const result = await run(`
+      fs.closeSync(1);
+      const targets = [];
+      for (const stdout of ["ignore", "ignore", "inherit", "inherit"]) {
+        // Not bun: bun reopens a closed stdio fd as /dev/null when it starts.
+        const child = Bun.spawn({ cmd: ["sleep", "1000"], stdio: [nul, stdout, nul] });
+        try {
+          targets.push(fs.readlinkSync("/proc/" + child.pid + "/fd/1"));
+        } catch (e) {
+          targets.push(e.code);
+        }
+        child.kill();
+        await child.exited;
+      }
+      report(2, { targets, after: at(1) });
+    `);
+    expect(result).toEqual({
+      report: { targets: ["/dev/null", "/dev/null", "/dev/null", "/dev/null"], after: "closed" },
+      exitCode: 0,
+    });
+  });
+
+  it.concurrent.skipIf(!isLinux)("a stdin memfd that is moved off fd 1 keeps its close-on-exec state", async () => {
+    // /proc/self/fdinfo shows FD_CLOEXEC of the parent's memfd as O_CLOEXEC in "flags".
+    const stdinMemfd = (closeFirst: boolean) =>
+      run(`
+        ${closeFirst ? "fs.closeSync(1);" : ""}
+        const proc = Bun.spawn({ cmd: ["cat"], stdin: new Blob(["hi"]), stdout: "pipe", stderr: "pipe" });
+        const memfd = { aboveStdio: "no memfd", cloexec: "no memfd" };
+        for (let fd = 0; fd < 64; fd++) {
+          let link = "";
+          try {
+            link = fs.readlinkSync("/proc/self/fd/" + fd);
+          } catch {}
+          if (!link.startsWith("/memfd:spawn_stdio_stdin")) continue;
+          const flags = fs.readFileSync("/proc/self/fdinfo/" + fd, "utf8").match(/^flags:\\s*([0-7]+)/m)[1];
+          memfd.aboveStdio = fd > 2;
+          memfd.cloexec = (parseInt(flags, 8) & 0o2000000) !== 0;
+        }
+        await proc.exited;
+        report(2, memfd);
+      `);
+    const [moved, inPlace] = await Promise.all([stdinMemfd(true), stdinMemfd(false)]);
+    expect(inPlace).toEqual({ report: { aboveStdio: true, cloexec: expect.any(Boolean) }, exitCode: 0 });
+    expect(moved).toEqual(inPlace);
+  });
+
+  it.concurrent.skipIf(!isLinux)(
+    "at the descriptor limit a spawn still works when only the closed fd 1 is free",
+    async () => {
+      // No number at 3 or above is free, so the pidfd (or the waiter thread's eventfd) cannot move.
+      // It stays at fd 1. A move that fails instead would kill the child or stop the process.
+      const fixture = `
+        ${prelude}
+        const held = [];
+        for (;;) {
+          try {
+            held.push(fs.openSync("/dev/null", "r"));
+          } catch {
+            break;
+          }
+        }
+        fs.closeSync(1);
+        let outcome;
+        try {
+          const proc = Bun.spawn({ cmd: ["true"], stdio: [nul, nul, nul] });
+          outcome = "exit " + (await proc.exited);
+        } catch (e) {
+          outcome = "threw " + e.code;
+        }
+        // LeakSanitizer opens /proc files when the process exits, and aborts when it cannot.
+        for (const fd of held) fs.closeSync(fd);
+        report(2, { atTheLimit: held.length > 0, outcome });
+      `;
+      await using proc = spawn({
+        cmd: ["sh", "-c", 'ulimit -n 64 && exec "$@"', "sh", bunExe(), "-e", fixture],
+        env: bunEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const line = (stdout + "\n" + stderr).match(/^REPORT (.*)$/m)?.[1];
+      expect({ report: line ? JSON.parse(line) : { stdout, stderr }, exitCode }).toEqual({
+        report: { atTheLimit: true, outcome: "exit 0" },
+        exitCode: 0,
+      });
+    },
+  );
+
+  // On Linux a Blob, string or buffer stdin travels in a memfd. It is created before the socketpairs.
+  describe.each(["spawn", "spawnSync"])("a Blob stdin with Bun.%s", method => {
+    // The first spawnSync of a process creates its event loop in usockets, and those descriptors
+    // still take the lowest free number (#43844). Create the loop before the fd is closed.
+    const setup = method === "spawnSync" ? `Bun.spawnSync({ cmd: ["true"], stdio: [nul, nul, nul] });` : "";
+    // spawnSync returns buffers and the exit code. Bun.spawn returns streams and a promise.
+    const collect =
+      method === "spawnSync"
+        ? `[proc.stdout?.toString(), proc.stderr?.toString(), proc.exitCode]`
+        : `await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])`;
+
+    it.concurrent("leaves the closed fd 1 closed", async () => {
+      const result = await run(`
+        ${setup}
+        fs.closeSync(1);
+        const proc = Bun.${method}({ cmd: ["cat"], stdin: new Blob(["hi"]), stdout: "pipe", stderr: "pipe" });
+        const during = at(1);
+        const [stdout, stderr, exitCode] = ${collect};
+        report(2, { during, stdout, stderr, exitCode, after: at(1) });
+      `);
+      expect(result).toEqual({
+        report: { during: "closed", stdout: "hi", stderr: "", exitCode: 0, after: "closed" },
+        exitCode: 0,
+      });
+    });
+
+    it.concurrent("a bun child that inherits the closed fd 1 sees /dev/null, not the stdin memfd", async () => {
+      // The child reports its own stdio to fd 2.
+      const child = `
+        const fs = require("node:fs");
+        const devNull = fs.statSync("/dev/null").rdev;
+        const stdout = fs.fstatSync(1);
+        const stdoutIsDevNull = stdout.isCharacterDevice() && stdout.rdev === devNull;
+        fs.writeSync(2, "REPORT " + JSON.stringify({ stdin: fs.readFileSync(0, "utf8"), stdoutIsDevNull }) + "\\n");
+      `;
+      const result = await run(`
+        ${setup}
+        fs.closeSync(1);
+        const proc = Bun.${method}({
+          cmd: [process.execPath, "-e", ${JSON.stringify(child)}],
+          stdin: new Blob(["hi"]),
+          stdout: "inherit",
+          stderr: "inherit",
+        });
+        process.exitCode = ${method === "spawnSync" ? "proc.exitCode" : "await proc.exited"};
+      `);
+      expect(result).toEqual({ report: { stdin: "hi", stdoutIsDevNull: true }, exitCode: 0 });
+    });
+  });
+});
+
+// At startup, bun opens /dev/null on fd 0, 1 or 2 if it's closed. Like node, it doesn't replace an O_PATH descriptor.
+describe.skipIf(!isPosix)("startup with a closed or an O_PATH stdio fd", () => {
+  const O_PATH = 0o10000000;
+  // Writes a report to fd 3: what fds 0-2 point to after startup, and the result of writing to fds 1 and 2.
+  const script = `
+    const fs = require("node:fs");
+    const devNull = fs.statSync("/dev/null").rdev;
+    const at = fd => {
+      const stat = fs.fstatSync(fd);
+      if (stat.isCharacterDevice() && stat.rdev === devNull) return "/dev/null";
+      if (stat.isDirectory()) return "directory";
+      return stat.isFIFO() || stat.isSocket() ? "pipe" : "other";
+    };
+    const write = fd => {
+      try {
+        return fs.writeSync(fd, "x");
+      } catch (e) {
+        return e.code;
+      }
+    };
+    console.log("out");
+    console.error("err");
+    fs.writeSync(3, JSON.stringify({ fds: [at(0), at(1), at(2)], writes: [write(1), write(2)] }));
+  `;
+  const after = { opath: "directory", closed: "/dev/null", pipe: "pipe" };
+  type Slot = keyof typeof after;
+  const closed: Slot[][] = [["closed", "closed", "closed"]];
+  const opath: Slot[][] = [
+    ["pipe", "opath", "pipe"],
+    ["opath", "closed", "closed"],
+  ];
+
+  it.concurrent.each<Slot[]>([...closed, ...(isLinux ? opath : [])])("fd 0 %s, fd 1 %s, fd 2 %s", async (...slots) => {
+    const directory = slots.includes("opath") ? openSync("/", O_PATH) : undefined;
+    let reportFd: number | undefined;
+    try {
+      // Bun.spawn can't leave a stdio fd closed, so sh closes it and then execs bun.
+      const closes = slots.flatMap((slot, fd) => (slot === "closed" ? [`${fd}>&-`] : [])).join(" ");
+      await using proc = spawn({
+        cmd: closes ? ["sh", "-c", `exec "$0" "$@" ${closes}`, bunExe(), "-e", script] : [bunExe(), "-e", script],
+        env: bunEnv,
+        stdio: [...slots.map(slot => (slot === "opath" ? directory! : "pipe")), "pipe"],
+      });
+      reportFd = proc.stdio[3] as number;
+      const exitCode = await proc.exited;
+      const buf = Buffer.alloc(256);
+      const report = buf.toString("utf8", 0, readSync(reportFd, buf));
+      expect({ report: report ? JSON.parse(report) : null, exitCode, signalCode: proc.signalCode }).toEqual({
+        report: {
+          fds: slots.map(slot => after[slot]),
+          writes: slots.slice(1).map(slot => (slot === "opath" ? "EBADF" : 1)),
+        },
+        exitCode: 0,
+        signalCode: null,
+      });
+    } finally {
+      if (directory !== undefined) closeSync(directory);
+      if (reportFd !== undefined) closeSync(reportFd);
+    }
+  });
+});
+
+async function collectOutput(proc: Bun.Subprocess<any, "pipe", "pipe">) {
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+
+describe.concurrent("file descriptors shared between parent and child", () => {
+  it("stdout, stderr and the parent share one file position", async () => {
+    using dir = tempDir("spawn-shared-position", {});
+    const file = join(String(dir), "out.txt");
+    const fd = openSync(file, "w");
+    try {
+      writeSync(fd, "<");
+      await using proc = spawn({
+        cmd: [bunExe(), "-e", `for (let i = 0; i < 6; i++) require("fs").writeSync(1 + (i % 2), String(i))`],
+        env: bunEnv,
+        stdio: ["ignore", fd, fd],
+      });
+      expect(await proc.exited).toBe(0);
+      writeSync(fd, ">");
+      expect(readFileSync(file, "utf8")).toBe("<012345>");
+    } finally {
+      closeSync(fd);
+    }
+  });
+
+  it("stdin shares its file position with the parent", async () => {
+    using dir = tempDir("spawn-shared-position", { "in.txt": "0123456789" });
+    const fd = openSync(join(String(dir), "in.txt"), "r");
+    try {
+      const buffer = Buffer.alloc(3);
+      readSync(fd, buffer);
+      await using proc = spawn({
+        cmd: [bunExe(), "-e", `const b = Buffer.alloc(4); require("fs").readSync(0, b); console.log(b.toString())`],
+        env: bunEnv,
+        stdio: [fd, "pipe", "pipe"],
+      });
+      expect(await collectOutput(proc)).toEqual({ stdout: "3456\n", stderr: "", exitCode: 0 });
+      readSync(fd, buffer);
+      expect(buffer.toString()).toBe("789");
+    } finally {
+      closeSync(fd);
+    }
+  });
+
+  it.skipIf(!isWindows)("children do not share the file behind ignored stdio", async () => {
+    const script = `
+      const { GetStdHandle, SetFilePointerEx } = require("bun:ffi").dlopen("kernel32.dll", {
+        GetStdHandle: { args: ["i32"], returns: "i64" },
+        SetFilePointerEx: { args: ["i64", "i64", "ptr", "u32"], returns: "i32" },
+      }).symbols;
+      const position = new BigInt64Array(1);
+      SetFilePointerEx(GetStdHandle(-11 /* STD_OUTPUT_HANDLE */), 5n, position, 1 /* FILE_CURRENT */);
+      console.error(String(position[0]));`;
+    for (let i = 0; i < 2; i++) {
+      await using proc = spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdio: ["ignore", "ignore", "pipe"] });
+      expect(await proc.stderr.text()).toBe("5\n");
+      expect(await proc.exited).toBe(0);
+    }
+  });
+
+  it("extra fds keep their index when the slots in between are ignored", async () => {
+    using dir = tempDir("spawn-sparse", { "4.txt": "four", "9.txt": "nine" });
+    const fd4 = openSync(join(String(dir), "4.txt"), "r");
+    const fd9 = openSync(join(String(dir), "9.txt"), "r");
+    try {
+      await using proc = spawn({
+        cmd: [bunExe(), "-e", `console.log([4, 9].map(fd => require("fs").readFileSync(fd, "utf8")).join())`],
+        env: bunEnv,
+        stdio: ["ignore", "pipe", "pipe", "ignore", fd4, "ignore", "ignore", "ignore", "ignore", fd9] as any,
+      });
+      expect(await collectOutput(proc as any)).toEqual({ stdout: "four,nine\n", stderr: "", exitCode: 0 });
+    } finally {
+      closeSync(fd4);
+      closeSync(fd9);
+    }
+  });
+});
+
+it("stdin.end() resolves when the child reads everything and exits before the next event loop iteration", async () => {
+  await using proc = spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `console.log(); for await (const line of console) { require("fs").writeFileSync(line, ""); process.exit(0); }`,
+    ],
+    env: bunEnv,
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  using dir = tempDir("spawn-end-order", {});
+  const marker = join(String(dir), "read");
+  await proc.stdout.getReader().read();
+  proc.stdin.write(marker + "\n");
+  proc.stdin.flush();
+  const endResult = proc.stdin.end();
+  for (const deadline = Date.now() + 10_000; !existsSync(marker) && Date.now() < deadline;) Bun.sleepSync(1);
+  // Gives the child time to exit, which cannot be observed without running the event loop.
+  Bun.sleepSync(100);
+  expect(await endResult).toBeNumber();
+  expect(await proc.exited).toBe(0);
+});
+
+describe.concurrent("a child's stdio pipes reach EOF", () => {
+  const idleCmd = [bunExe(), "-e", "setInterval(() => {}, 1e6)"];
+
+  it.each(["ignore", "inherit", "pipe"] as const)("while a sibling with stdio %s is running", async stdio => {
+    await using proc = spawn({
+      cmd: [bunExe(), "-e", "console.log((await Bun.stdin.text()).length)"],
+      env: bunEnv,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    await using sibling = spawn({ cmd: idleCmd, env: bunEnv, stdio: ["ignore", stdio, stdio] });
+    proc.stdin.write("12345");
+    await proc.stdin.end();
+    expect(await collectOutput(proc)).toEqual({ stdout: "5\n", stderr: "", exitCode: 0 });
+    expect(sibling.exitCode).toBeNull();
+  });
+
+  it("after failed spawns", async () => {
+    using dir = tempDir("spawn-failures", {});
+    await using proc = spawn({
+      cmd: [bunExe(), "-e", "console.log((await Bun.stdin.text()).length)"],
+      env: bunEnv,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const codes = new Set<string>();
+    for (let i = 0; i < 100; i++) {
+      for (const options of [{ cmd: [`${dir}/missing`] }, { cmd: idleCmd, cwd: `${dir}/missing` }]) {
+        try {
+          spawn({ ...options, env: bunEnv, stdio: ["pipe", "pipe", "pipe"] }).kill();
+          codes.add("started");
+        } catch (error: any) {
+          codes.add(error.code);
+        }
+      }
+    }
+    expect([...codes]).toEqual(["ENOENT"]);
+    proc.stdin.write("123");
+    await proc.stdin.end();
+    expect(await collectOutput(proc)).toEqual({ stdout: "3\n", stderr: "", exitCode: 0 });
+  });
+});
+
+// Comes with winget and runs until it is killed. The processes of a package share a job.
+const packagedAlias = join(process.env.LOCALAPPDATA ?? "", "Microsoft/WindowsApps/WindowsPackageManagerServer.exe");
+describe.skipIf(!isWindows || !existsSync(packagedAlias))("a packaged app that is spawned by its full path", () => {
+  const spawnUnrelated = () =>
+    spawn({ cmd: [packagedAlias], detached: true, stdio: ["ignore", "ignore", "ignore"], windowsHide: true });
+
+  it("starts while another process of its package is running", async () => {
+    await using _ = spawnUnrelated();
+    await using child = spawn({ cmd: [readlinkSync(packagedAlias)], stdio: ["ignore", "ignore", "ignore"] });
+    child.kill();
+    expect(await child.exited).toBe(143);
+  });
+
+  it("does not make later processes of its package end with the parent", async () => {
+    await using parent = spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `console.write(String(Bun.spawn([process.argv[1]], { stderr: "ignore" }).pid))`,
+        readlinkSync(packagedAlias),
+      ],
+      env: bunEnv,
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    const childPid = Number(new TextDecoder().decode((await parent.stdout.getReader().read()).value));
+    expect(childPid).toBeGreaterThan(0);
+    try {
+      await using unrelated = spawnUnrelated();
+      parent.kill();
+      await parent.exited;
+      unrelated.kill();
+      expect(await unrelated.exited).toBe(143);
+    } finally {
+      try {
+        process.kill(childPid);
+      } catch {}
+    }
+  });
+});
+
+describe.concurrent.skipIf(!isWindows)("Windows child processes", () => {
+  const handleCountSource = `
+    const k32 = require("bun:ffi").dlopen("kernel32.dll", {
+      GetCurrentProcess: { args: [], returns: "ptr" },
+      GetProcessHandleCount: { args: ["ptr", "ptr"], returns: "i32" },
+    }).symbols;
+    function handleCount() {
+      const out = new Uint32Array(1);
+      if (!k32.GetProcessHandleCount(k32.GetCurrentProcess(), out)) throw new Error("GetProcessHandleCount failed");
+      return out[0];
+    }
+  `;
+  async function run(files: Record<string, string>, ...args: string[]) {
+    using dir = tempDir("spawn-windows", files);
+    await using proc = spawn({
+      cmd: [bunExe(), "main.js", ...args],
+      env: bunEnv,
+      cwd: String(dir),
+      stdio: ["ignore", "pipe", "pipe"],
+      // With no inherited stdio this gives the child its own console, whether or not the test runner has one.
+      windowsHide: true,
+    });
+    const { stdout, stderr, exitCode } = await collectOutput(proc);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return JSON.parse(stdout);
+  }
+
+  it.each([
+    ["files", `for (let i = 0; i < N; i++) fs.openSync("main.js", i % 2 ? "r" : "r+")`],
+    ["FileHandles", `for (let i = 0; i < N; i++) keepAlive.push(await fs.promises.open("main.js"))`],
+    ["directories", `for (let i = 0; i < N; i++) keepAlive.push(fs.opendirSync("."), fs.openSync(".", "r"))`],
+    ["FileSinks", `for (let i = 0; i < N; i++) keepAlive.push(Bun.file("out" + i).writer())`],
+    ["watchers", `for (let i = 0; i < N; i++) { fs.mkdirSync("d" + i); keepAlive.push(fs.watch("d" + i, () => {})); }`],
+    [
+      "listeners",
+      `for (let i = 0; i < N; i++) keepAlive.push(Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } }))`,
+    ],
+    ["servers", `for (let i = 0; i < N; i++) keepAlive.push(Bun.serve({ port: 0, fetch() {} }))`],
+    ["UDP sockets", `for (let i = 0; i < N; i++) keepAlive.push(await Bun.udpSocket({ hostname: "127.0.0.1" }))`],
+    ["connected and accepted sockets", `await openConnections({ hostname: "127.0.0.1", port: 0 })`],
+    ["named pipes", `await openConnections({ unix: "\\\\\\\\.\\\\pipe\\\\" + crypto.randomUUID() })`],
+    [
+      "other children",
+      `for (let i = 0; i < N / 4; i++)
+         keepAlive.push(Bun.spawn([process.env.ComSpec, "/d", "/c", "set /p line="], { stdio: ["pipe", "pipe", "pipe", "pipe"] }))`,
+    ],
+    [
+      "Workers",
+      `for (let i = 0; i < N / 8; i++) {
+         const worker = new Worker("data:text/javascript,setInterval(() => {}, 1e6); postMessage(0)");
+         await new Promise(resolve => (worker.onmessage = resolve));
+         keepAlive.push(worker);
+       }`,
+    ],
+  ])("do not inherit the handles of %s", async (_, setup) => {
+    const { openedCount, inheritedCount } = await run({
+      "handle-count.js": handleCountSource + "console.log(handleCount());",
+      "main.js": `
+        ${handleCountSource}
+        const fs = require("fs");
+        const N = 64, keepAlive = [];
+        async function openConnections(address) {
+          let acceptedCount = 0, allAccepted = Promise.withResolvers();
+          const server = Bun.listen({ ...address, socket: { data() {}, open() { if (++acceptedCount === N) allAccepted.resolve(); } } });
+          for (let i = 0; i < N; i++)
+            keepAlive.push(await Bun.connect({ ...address, ...(server.port && { port: server.port }), socket: { data() {} } }));
+          await allAccepted.promise;
+        }
+        const countChildHandles = async () =>
+          Number(await Bun.spawn([process.execPath, "handle-count.js"], { stdio: ["ignore", "pipe", "inherit"] }).stdout.text());
+        (async () => {
+          const childBaseline = await countChildHandles();
+          const parentBaseline = handleCount();
+          ${setup};
+          const openedCount = handleCount() - parentBaseline;
+          console.log(JSON.stringify({ openedCount, inheritedCount: (await countChildHandles()) - childBaseline }));
+          process.exit(0);
+        })();
+      `,
+    });
+    expect(openedCount).toBeGreaterThanOrEqual(32);
+    // The handle count of a starting process varies by a few.
+    expect(inheritedCount).toBeLessThan(16);
+  });
+
+  it.each([
+    ["a missing executable", `{ cmd: ["./missing.exe"] }`],
+    ["a missing cwd", `{ cmd: [process.execPath], cwd: "./missing" }`],
+    ["an invalid executable", `{ cmd: ["./empty.exe"] }`],
+    ["an invalid file descriptor", `{ cmd: [process.execPath], stdio: ["pipe", "pipe", "pipe", "pipe", 999] }`],
+    ["an overlong command line", `{ cmd: [process.execPath, Buffer.alloc(40000, "a").toString()] }`],
+  ])("a spawn that fails on %s closes its handles", async (_, options) => {
+    const { failureCount, handleGrowth } = await run({
+      "empty.exe": "",
+      "main.js": `
+        ${handleCountSource}
+        let failureCount = 0;
+        async function runRound() {
+          for (let i = 0; i < 50; i++) {
+            try { Bun.spawn({ stdio: ["pipe", "pipe", "pipe", "pipe"], ...${options} }); } catch { failureCount++; }
+          }
+          await new Promise(setImmediate);
+          return handleCount();
+        }
+        (async () => {
+          const baseline = await runRound();
+          console.log(JSON.stringify({ handleGrowth: (await runRound()) - baseline, failureCount }));
+        })();
+      `,
+    });
+    expect(failureCount).toBe(100);
+    expect(handleGrowth).toBeLessThan(10);
+  });
+
+  it("accept a command line of at most 32766 characters", async () => {
+    // The command line is `x -e 0 <filler>`.
+    const spawnWithLength = (length: number) =>
+      spawn({ cmd: [bunExe(), "-e", "0", Buffer.alloc(length - 7, "a").toString()], argv0: "x", env: bunEnv });
+    await using proc = spawnWithLength(32766);
+    expect(await proc.exited).toBe(0);
+    expect(() => spawnWithLength(32767)).toThrow(expect.objectContaining({ code: "ENAMETOOLONG" }));
+  });
+
+  it("accept 255 file descriptors", async () => {
+    using dir = tempDir("spawn-many-fds", { "last.txt": "last" });
+    const fd = openSync(join(String(dir), "last.txt"), "r");
+    try {
+      await using proc = spawn({
+        cmd: [bunExe(), "-e", `console.log(require("fs").readFileSync(254, "utf8"))`],
+        env: bunEnv,
+        stdio: ["ignore", "pipe", "pipe", ...Array(251).fill("ignore"), fd] as any,
+      });
+      expect(await collectOutput(proc as any)).toEqual({ stdout: "last\n", stderr: "", exitCode: 0 });
+    } finally {
+      closeSync(fd);
+    }
+  });
+
+  it.each([
+    ["default options", {}, "pipe", { showWindow: 10, console: "inherited" }],
+    ["windowsHide", { windowsHide: true }, "pipe", { showWindow: 0, console: "own" }],
+    ["windowsHide with inherited stderr", { windowsHide: true }, "inherit", { showWindow: 0, console: "inherited" }],
+    ["detached", { detached: true }, "pipe", { showWindow: 10, console: "none" }],
+    ["detached and windowsHide", { detached: true, windowsHide: true }, "pipe", { showWindow: 0, console: "none" }],
+  ])("get the expected show state and console: %s", async (_, options, stderr, expected) => {
+    const result = await run(
+      {
+        "child.js": `
+          const k32 = require("bun:ffi").dlopen("kernel32.dll", {
+            GetStartupInfoW: { args: ["ptr"], returns: "void" },
+            GetConsoleProcessList: { args: ["ptr", "u32"], returns: "u32" },
+          }).symbols;
+          const startupInfo = new DataView(new ArrayBuffer(104));
+          k32.GetStartupInfoW(startupInfo);
+          const pids = new Uint32Array(64);
+          const attachedPids = pids.subarray(0, k32.GetConsoleProcessList(pids, pids.length));
+          console.log(JSON.stringify({
+            showWindow: startupInfo.getUint16(64, true),
+            console: attachedPids.length === 0 ? "none" : attachedPids.includes(process.ppid) ? "inherited" : "own",
+          }));
+        `,
+        "main.js": `
+          const [options, stderr] = JSON.parse(process.argv[2]);
+          const child = Bun.spawn([process.execPath, "child.js"], { ...options, stdio: ["ignore", "pipe", stderr] });
+          console.log(await child.stdout.text());
+        `,
+      },
+      JSON.stringify([options, stderr]),
+    );
+    expect(result).toEqual(expected);
+  });
+
+  describe.each([
+    ["is killed", "setInterval(() => {}, 1e6)"],
+    ["calls process.exit()", "process.stdin.once('data', () => process.exit(0))"],
+    ["exits normally", "process.stdin.once('data', () => process.stdin.destroy())"],
+  ])("when the parent %s", (scenario, tail) => {
+    const isAlive = (pid: number) => {
+      try {
+        return process.kill(pid, 0);
+      } catch {
+        return false;
+      }
+    };
+    it("are terminated unless detached", async () => {
+      await using parent = spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const pids = [false, true].map(detached => {
+             const child = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 60_000)"], {
+               detached,
+               stdio: ["ignore", "ignore", "ignore"],
+             });
+             child.unref();
+             return child.pid;
+           });
+           console.log(JSON.stringify(pids));
+           ${tail}`,
+        ],
+        env: { ...bunEnv, BUN_FEATURE_FLAG_NO_ORPHANS: undefined },
+        stdio: ["pipe", "pipe", "inherit"],
+      });
+      let line = "";
+      for await (const chunk of parent.stdout) {
+        line += Buffer.from(chunk);
+        if (line.includes("\n")) break;
+      }
+      const [attachedPid, detachedPid] = JSON.parse(line);
+      try {
+        expect([isAlive(attachedPid), isAlive(detachedPid)]).toEqual([true, true]);
+        if (scenario === "is killed") {
+          parent.kill("SIGKILL");
+        } else {
+          parent.stdin.write("go");
+          parent.stdin.flush();
+        }
+        await parent.exited;
+        for (const deadline = Date.now() + 3000; isAlive(attachedPid) && Date.now() < deadline;) await Bun.sleep(5);
+        expect([isAlive(attachedPid), isAlive(detachedPid)]).toEqual([false, true]);
+      } finally {
+        for (const pid of [attachedPid, detachedPid]) if (isAlive(pid)) process.kill(pid);
+      }
+    });
+  });
+
+  // A GUI subsystem program launched from Explorer has no standard handles.
+  it("can inherit stdio from a parent that has no standard handles", async () => {
+    const result = await run({
+      "child.js": `console.log("discarded"); console.error("discarded"); require("fs").writeFileSync("child.txt", "ran");`,
+      "no-stdio.js": `
+        const fs = require("fs");
+        const options = { stdio: ["inherit", "inherit", "inherit"] };
+        const syncExitCode = Bun.spawnSync([process.execPath, "child.js"], options).exitCode;
+        const asyncExitCode = await Bun.spawn([process.execPath, "child.js"], options).exited;
+        const pipedStdout = await Bun.spawn([process.execPath, "-p", "1 + 1"], { stdio: ["inherit", "pipe", "inherit"] }).stdout.text();
+        fs.writeFileSync("result.json", JSON.stringify({ syncExitCode, asyncExitCode, pipedStdout, childFile: fs.readFileSync("child.txt", "utf8") }));
+      `,
+      "main.js": `
+        const k32 = require("bun:ffi").dlopen("kernel32.dll", {
+          CreateProcessW: { args: ["ptr", "ptr", "ptr", "ptr", "i32", "u32", "ptr", "ptr", "ptr", "ptr"], returns: "i32" },
+          WaitForSingleObject: { args: ["u64", "u32"], returns: "u32" },
+        }).symbols;
+        const toWide = text => Buffer.from(text + "\\0", "utf16le");
+        const startupInfo = new DataView(new ArrayBuffer(104));
+        startupInfo.setUint32(0, 104, true);
+        startupInfo.setUint32(60, 0x100 /* STARTF_USESTDHANDLES, all three NULL */, true);
+        const processInfo = new BigUint64Array(3);
+        const DETACHED_PROCESS = 8;
+        if (!k32.CreateProcessW(toWide(process.execPath), toWide("bun no-stdio.js"), null, null, 0, DETACHED_PROCESS, null, null, startupInfo, processInfo))
+          throw new Error("CreateProcessW failed");
+        k32.WaitForSingleObject(processInfo[0], 20_000);
+        console.log(require("fs").readFileSync("result.json", "utf8"));
+      `,
+    });
+    expect(result).toEqual({ syncExitCode: 0, asyncExitCode: 0, pipedStdout: "2\n", childFile: "ran" });
+  });
+});
+
+it.skipIf(!isWindows)("resourceUsage() works while the process is running", async () => {
+  await using proc = spawn({ cmd: [bunExe(), "-e", "console.log(); setInterval(() => {}, 1000)"], env: bunEnv });
+  await proc.stdout.getReader().read();
+  expect(proc.resourceUsage()!.maxRSS).toBeGreaterThan(0);
+});
+
+it.concurrent.skipIf(!isWindows)("large output is read in 128 KiB chunks", async () => {
+  const createSequence = () => Uint32Array.from({ length: 1 << 18 }, (_, i) => i);
+  await using proc = spawn({
+    cmd: [bunExe(), "-e", `require("fs").writeSync(1, (${createSequence})())`],
+    env: bunEnv,
+    stdout: "pipe",
+  });
+  const chunks = await Array.fromAsync(proc.stdout);
+  expect(Buffer.concat(chunks).equals(new Uint8Array(createSequence().buffer))).toBe(true);
+  expect(chunks.map(chunk => chunk.length)).toContain(128 * 1024);
+  expect(await proc.exited).toBe(0);
 });

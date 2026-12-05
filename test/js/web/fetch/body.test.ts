@@ -2,13 +2,17 @@ import { file, spawn, version, type Socket } from "bun";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, exampleSite, tempDir } from "harness";
 import net from "net";
+import { join } from "node:path";
+// @ts-expect-error missing in @types/node
+import { isDisturbed, isErrored, isReadable, Readable } from "node:stream";
+import { finished } from "node:stream/promises";
 
 const exampleServer = exampleSite("http");
 
 const bodyTypes = [
   {
     body: Request,
-    fn: (body?: BodyInit | null, headers?: HeadersInit) =>
+    fn: (body?: Bun.BodyInit | null, headers?: Bun.HeadersInit) =>
       new Request("http://example.com/", {
         method: "POST",
         body,
@@ -17,7 +21,7 @@ const bodyTypes = [
   },
   {
     body: Response,
-    fn: (body?: BodyInit | null, headers?: HeadersInit) => new Response(body, { headers }),
+    fn: (body?: Bun.BodyInit | null, headers?: Bun.HeadersInit) => new Response(body, { headers } as ResponseInit),
   },
 ];
 
@@ -189,7 +193,7 @@ for (const { body, fn } of bodyTypes) {
             const actual = new FormData();
             formData(actual);
             expect(() => fn(actual)).not.toThrow();
-            expect(await fn(actual).formData()).toStrictEqual(actual);
+            expect((await fn(actual).formData()) as FormData).toStrictEqual(actual);
           });
         }
       });
@@ -212,11 +216,9 @@ for (const { body, fn } of bodyTypes) {
             label: "Bun.file() stream",
             stream: () => {
               const url = new URL("resources/index.html", import.meta.url);
-              const { readable } = file(url);
-              return readable;
+              return file(url).stream();
             },
             content: /Example Domain/,
-            skip: true, // fails, text is empty
           },
           {
             label: "Bun.spawn() stream",
@@ -283,11 +285,67 @@ for (const { body, fn } of bodyTypes) {
         expect([blob.type, await blob.text()]).toEqual(["text/x-bun", "bye"]);
       });
 
+      test("Content-Type is the type of the Blob behind the stream", () => {
+        const subject = () => fn(new Blob(["bye"], { type: "text/x-bun" }).stream());
+        expect({
+          own: subject().headers.get("content-type"),
+          "clone()": subject().clone().headers.get("content-type"),
+        }).toEqual({
+          own: body === Request ? "text/x-bun" : null,
+          "clone()": "text/x-bun",
+        });
+      });
+
       test("blob() after the body getter returns the original Blob's type and bytes", async () => {
         const subject = fn(new Blob(["bye"], { type: "text/x-bun" }));
         expect(subject.body).toBeInstanceOf(ReadableStream);
         const blob = await subject.blob();
         expect([blob.type, await blob.text(), subject.bodyUsed]).toEqual(["text/x-bun", "bye", true]);
+      });
+
+      test("blob() of a stream the program made has the type in Content-Type, or none", async () => {
+        const stream = () =>
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("bye"));
+              controller.close();
+            },
+          });
+        const png = { "Content-Type": "image/png" };
+        expect({
+          "no header": (await fn(stream()).blob()).type,
+          header: (await fn(stream(), png).blob()).type,
+          "header, clone()": (await fn(stream(), png).clone().blob()).type,
+          "tee() of another body": (await fn(fn(new Uint8Array(3)).body!.tee()[0]).blob()).type,
+        }).toEqual({
+          "no header": "",
+          header: "image/png",
+          "header, clone()": "image/png",
+          "tee() of another body": "",
+        });
+      });
+
+      test("a read or a cancel sets bodyUsed, and a lock doesn't", async () => {
+        const locked = fn("bye");
+        const reader = locked.body!.getReader();
+        expect([locked.bodyUsed, locked.body!.locked]).toEqual([false, true]);
+        expect(await locked.text().catch(error => error)).toBeInstanceOf(TypeError);
+        expect(locked.bodyUsed).toBe(false);
+        reader.releaseLock();
+        expect(await locked.text()).toBe("bye");
+        expect(locked.bodyUsed).toBe(true);
+
+        const read = fn("bye");
+        const secondReader = read.body!.getReader();
+        await secondReader.read();
+        secondReader.releaseLock();
+        expect(read.bodyUsed).toBe(true);
+        expect(await read.text().catch(error => error)).toBeInstanceOf(TypeError);
+
+        const cancelled = fn("bye");
+        await cancelled.body!.cancel();
+        expect(cancelled.bodyUsed).toBe(true);
+        expect(await cancelled.text().catch(error => error)).toBeInstanceOf(TypeError);
       });
 
       test("text() after the body getter returns a string body's bytes", async () => {
@@ -842,7 +900,7 @@ for (const { body, fn } of bodyTypes) {
             },
           });
           const connected = Promise.withResolvers<void>();
-          const sock = net.connect(server.port, "127.0.0.1", () => connected.resolve());
+          const sock = net.connect(server.port!, "127.0.0.1", () => connected.resolve());
           sock.on("error", () => {});
           await connected.promise;
           try {
@@ -874,7 +932,7 @@ for (const { body, fn } of bodyTypes) {
             },
           });
           const connected = Promise.withResolvers<void>();
-          const sock = net.connect(server.port, "127.0.0.1", () => connected.resolve());
+          const sock = net.connect(server.port!, "127.0.0.1", () => connected.resolve());
           sock.on("error", () => {});
           await connected.promise;
           sock.write("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nhello");
@@ -931,7 +989,7 @@ for (const { body, fn } of bodyTypes) {
           expect(async () => await fn(actual).json()).toThrow(SyntaxError);
           // An empty body is rejected before the parser runs, with its own message.
           if (actual !== "") {
-            const error = await fn(actual)
+            const error: any = await fn(actual)
               .json()
               .catch(error => error);
             expect(error.message).toBe(jsonParseError(actual).message);
@@ -1059,7 +1117,7 @@ for (const { body, fn } of bodyTypes) {
         test(label, async () => {
           const expected = new FormData();
           formData(expected);
-          expect(await fn(body.join("\r\n"), headers).formData()).toStrictEqual(expected);
+          expect((await fn(body.join("\r\n"), headers).formData()) as FormData).toStrictEqual(expected);
         });
       }
       const invalidTests = [
@@ -1147,7 +1205,7 @@ for (const { body, fn } of bodyTypes) {
       }
     });
     describe("bodyUsed", () => {
-      const tests: Record<string, { label?: string; body?: BodyInit | null; bodyUsed: boolean }[]> = {
+      const tests: Record<string, { label?: string; body?: Bun.BodyInit | null; bodyUsed: boolean }[]> = {
         "text": [
           {
             body: undefined,
@@ -1230,7 +1288,6 @@ for (const { body, fn } of bodyTypes) {
             test(label || `${body}`, () => {
               const result = fn(body);
               expect(result).toHaveProperty("bodyUsed", false);
-              // @ts-expect-error
               expect(() => result[property]()).not.toThrow();
               expect(result).toHaveProperty("bodyUsed", bodyUsed);
             });
@@ -1245,7 +1302,6 @@ for (const { body, fn } of bodyTypes) {
           const result = new Response();
           expect(result).toHaveProperty("bodyUsed", false);
 
-          // @ts-expect-error
           await result[method]();
           expect(result).toHaveProperty("bodyUsed", false);
         });
@@ -1258,7 +1314,6 @@ for (const { body, fn } of bodyTypes) {
           const result = new Request("https://example.com", { method: "POST" });
           expect(result).toHaveProperty("bodyUsed", false);
 
-          // @ts-expect-error
           await result[method]();
           expect(result).toHaveProperty("bodyUsed", false);
         });
@@ -1271,7 +1326,6 @@ for (const { body, fn } of bodyTypes) {
           const result = new Request("https://example.com");
           expect(result).toHaveProperty("bodyUsed", false);
 
-          // @ts-expect-error
           await result[method]();
           expect(result).toHaveProperty("bodyUsed", false);
         });
@@ -1280,14 +1334,14 @@ for (const { body, fn } of bodyTypes) {
   });
 }
 
-function arrayBuffer(buffer: BufferSource) {
+function arrayBuffer(buffer: Bun.BufferSource) {
   if (buffer instanceof ArrayBuffer) {
     return buffer;
   }
   if (buffer instanceof SharedArrayBuffer) {
     return new Uint8Array(new Uint8Array(buffer)).buffer;
   }
-  return buffer.buffer;
+  return buffer.buffer as ArrayBuffer;
 }
 
 // Consuming a string body via .text()/.json()/.arrayBuffer()/.bytes() used to
@@ -1327,7 +1381,7 @@ describe.concurrent("string body consumption does not leak", () => {
           : `b => new Response(b)`;
       const src = `
         const SZ = 2_000_000, WARM = 50, BLOCK = 40;
-        const rss = process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function" ? Bun.unsafe.memoryFootprint : process.memoryUsage.rss;
+        const rss = process.memoryUsage.rss;
         const mb = () => (rss() / 1048576) | 0;
         const body = ${makeBody};
         const make = ${make};
@@ -1354,6 +1408,29 @@ describe.concurrent("string body consumption does not leak", () => {
       expect(exitCode).toBe(0);
     });
   }
+});
+
+// Same measurement as above. The body of such a Response stays locked until the Response is collected.
+test("blob() of a stream body frees its copy of the Content-Type with the Response", async () => {
+  const src = `
+    const SZ = 2_000_000, WARM = 50, BLOCK = 40;
+    const mb = () => (process.memoryUsage.rss() / 1048576) | 0;
+    const headers = { "content-type": "text/x-test; a=" + "z".repeat(SZ) };
+    const stream = () => new ReadableStream({ pull(c) { c.enqueue(new Uint8Array(1)); c.close(); } });
+    const run = async n => { for (let i = 0; i < n; i++) await new Response(stream(), { headers }).blob(); };
+    await run(WARM); Bun.gc(true); const a = mb();
+    await run(BLOCK); Bun.gc(true); const b = mb();
+    await run(BLOCK); Bun.gc(true); const c = mb();
+    console.log("BLOCK1:" + (b - a) + " BLOCK2:" + (c - b));
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", src], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  const m = stdout.match(/BLOCK1:(-?\d+) BLOCK2:(-?\d+)/);
+  expect(m).not.toBeNull();
+  // A leak adds 40 x 2 MB per block.
+  expect(Number(m![2])).toBeLessThan(40);
+  expect(exitCode).toBe(0);
 });
 
 // https://github.com/oven-sh/bun/issues/6860
@@ -1386,15 +1463,18 @@ describe("constructing a body from an unusable ReadableStream", () => {
 test("a fetch() Response still reports the Content-Length after .body created the stream", async () => {
   const payload = "0123456789";
   const { promise: upstream, resolve: gotUpstream } = Promise.withResolvers<Socket>();
+  let request = "";
   using listener = Bun.listen({
     hostname: "127.0.0.1",
     port: 0,
     socket: {
-      open(socket) {
+      // Not on open: a socket that is closed with an unread request sends a reset.
+      data(socket, data) {
+        request += data.toString("latin1");
+        if (!request.endsWith("\r\n\r\n")) return;
         socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${payload.length}\r\nConnection: close\r\n\r\n`);
         gotUpstream(socket);
       },
-      data() {},
     },
   });
 
@@ -1532,5 +1612,731 @@ describe.concurrent("a fetch() Response that cannot have a body", () => {
     expect(stderr).toBe("");
     expect(JSON.parse(stdout)).toEqual({ status: 205, body: null, text: "" });
     expect(exitCode).toBe(0);
+  });
+});
+
+// A body's ReadableStream is one object no matter whether the body started out
+// as a string, a Blob, a typed array, a JS ReadableStream, or zero bytes, so the
+// disturbed/locked bookkeeping on it must not depend on what backs the body or
+// on which mixin method reads it. Every expectation below is what undici does.
+describe("body stream bookkeeping does not depend on the body's source", () => {
+  const jsStream = (chunk: string) =>
+    new ReadableStream({
+      start(c) {
+        c.enqueue(new TextEncoder().encode(chunk));
+        c.close();
+      },
+    });
+  const sources: [string, () => Bun.BodyInit, string][] = [
+    ["string", () => "payload", "payload"],
+    ["Blob", () => new Blob(["payload"]), "payload"],
+    ["Uint8Array", () => new TextEncoder().encode("payload"), "payload"],
+    ["URLSearchParams", () => new URLSearchParams("a=1"), "a=1"],
+    ["ReadableStream", () => jsStream("payload"), "payload"],
+    ['""', () => "", ""],
+    ["Uint8Array(0)", () => new Uint8Array(0), ""],
+    ["Blob([])", () => new Blob([]), ""],
+  ];
+  const owners: [string, (body: Bun.BodyInit, headers?: Bun.HeadersInit) => Request | Response][] = [
+    // `duplex` is what undici wants for a stream body; Bun accepts and ignores it.
+    [
+      "Request",
+      (body, headers) => new Request("http://a/", { method: "POST", body, headers, duplex: "half" } as RequestInit),
+    ],
+    ["Response", (body, headers) => new Response(body, { headers } as ResponseInit)],
+  ];
+  const errorName = (fn: () => unknown) => {
+    try {
+      fn();
+      return "ok";
+    } catch (e) {
+      return (e as Error).constructor.name;
+    }
+  };
+  const settled = (p: Promise<unknown>) => p.then(String, e => (e as Error).constructor.name);
+  const streamState = (stream: ReadableStream) => ({
+    readable: isReadable(stream),
+    errored: isErrored(stream),
+    disturbed: isDisturbed(stream),
+    locked: stream.locked,
+  });
+  const consumedState = { readable: false, errored: false, disturbed: true, locked: true };
+
+  for (const [ownerName, make] of owners) {
+    describe(ownerName, () => {
+      // https://fetch.spec.whatwg.org/#concept-bodyinit-extract: a ReadableStream
+      // init is adopted as the new body's stream. Nothing reads it until the new
+      // body is read, and reading the new body is what uses up the old one.
+      describe("new (stream) adopts another body's stream without reading it", () => {
+        for (const [name, init, content] of sources) {
+          test(name, async () => {
+            const from = make(init());
+            const stream = from.body!;
+            const to = make(stream);
+            expect({
+              same: to.body === stream,
+              locked: stream.locked,
+              fromUsed: from.bodyUsed,
+              toUsed: to.bodyUsed,
+              fromClone: errorName(() => from.clone()),
+            }).toEqual({ same: true, locked: false, fromUsed: false, toUsed: false, fromClone: "ok" });
+            // from.clone() teed the stream: `from` now reads one branch and the
+            // tee's reader holds the original, which is still `to`'s body.
+            expect(stream.locked).toBe(true);
+            expect(await settled(to.text())).toBe("TypeError");
+
+            const from2 = make(init());
+            const stream2 = from2.body!;
+            const to2 = make(stream2);
+            expect(await to2.text()).toBe(content);
+            expect({ locked: stream2.locked, fromUsed: from2.bodyUsed, toUsed: to2.bodyUsed }).toEqual({
+              locked: true,
+              fromUsed: true,
+              toUsed: true,
+            });
+            expect(await settled(from2.text())).toBe("TypeError");
+            expect(errorName(() => from2.clone())).toBe("TypeError");
+          });
+        }
+      });
+
+      // Consuming a body acquires a reader on its stream and never releases it.
+      describe("a consumed body's stream stays locked", () => {
+        for (const [name, init] of sources) {
+          const methods = ["text", "json", "arrayBuffer", "bytes", "blob"] as const;
+          for (const method of name === "URLSearchParams" ? ([...methods, "formData"] as const) : methods) {
+            test(`${name} .body then ${method}()`, async () => {
+              const owner = make(init());
+              const stream = owner.body!;
+              // json() rejects on most of these payloads; the body is read either way.
+              await owner[method]().catch(() => {});
+              expect({
+                same: owner.body === stream,
+                locked: stream.locked,
+                bodyUsed: owner.bodyUsed,
+                getReader: errorName(() => stream.getReader()),
+                rewrap: errorName(() => make(stream)),
+                again: await settled(owner[method]()),
+                clone: errorName(() => owner.clone()),
+              }).toEqual({
+                same: true,
+                locked: true,
+                bodyUsed: true,
+                getReader: "TypeError",
+                rewrap: "TypeError",
+                again: "TypeError",
+                clone: "TypeError",
+              });
+            });
+          }
+        }
+        for (const method of ["text", "json", "arrayBuffer", "bytes", "blob"] as const) {
+          test(`${method}() then .body`, async () => {
+            const owner = make("[1]");
+            await owner[method]();
+            const stream = owner.body!;
+            expect({
+              locked: stream.locked,
+              bodyUsed: owner.bodyUsed,
+              getReader: errorName(() => stream.getReader()),
+            }).toEqual({ locked: true, bodyUsed: true, getReader: "TypeError" });
+          });
+        }
+        test("when the stream errors instead of closing", async () => {
+          const stream = new ReadableStream({
+            pull(c) {
+              c.error(new Error("boom"));
+            },
+          });
+          const owner = make(stream);
+          expect(await settled(owner.text())).toBe("Error");
+          expect({
+            locked: stream.locked,
+            bodyUsed: owner.bodyUsed,
+            getReader: errorName(() => stream.getReader()),
+          }).toEqual({ locked: true, bodyUsed: true, getReader: "TypeError" });
+        });
+      });
+
+      // That reader ran the stream to its end, so the stream is closed. node:stream's
+      // helpers read the stream's own state, and finished() waits for it to close.
+      describe("a consumed body's stream is closed", () => {
+        for (const [name, init] of sources) {
+          const methods = ["text", "json", "arrayBuffer", "bytes", "blob"] as const;
+          for (const method of name === "URLSearchParams" ? ([...methods, "formData"] as const) : methods) {
+            test(`${name} .body then ${method}()`, async () => {
+              const owner = make(init());
+              const stream = owner.body!;
+              await owner[method]().catch(() => {});
+              expect(streamState(stream)).toEqual(consumedState);
+              await finished(stream);
+            });
+          }
+        }
+        for (const method of ["text", "json", "arrayBuffer", "bytes", "blob"] as const) {
+          test(`${method}() then .body`, async () => {
+            const owner = make("[1]");
+            await owner[method]();
+            const stream = owner.body!;
+            expect(streamState(stream)).toEqual(consumedState);
+            await finished(stream);
+          });
+        }
+        test("clone() takes an unread native stream's content", async () => {
+          const owner = make("payload");
+          const stream = owner.body!;
+          const clone = owner.clone();
+          expect(owner.body).not.toBe(stream);
+          expect(streamState(stream)).toEqual(consumedState);
+          await finished(stream);
+          expect([await owner.text(), await clone.text()]).toEqual(["payload", "payload"]);
+        });
+      });
+
+      // Bun.serve(), fetch() and Bun.write() read a body in native code. They consume it like a
+      // mixin method does: the stream ends up used, closed and locked, whatever backs the body.
+      describe("a native consumer leaves a body's stream consumed and locked", () => {
+        const consumers: [string, (owner: Request | Response) => Promise<string>][] = [
+          ownerName === "Response"
+            ? [
+                "Bun.serve() sends it",
+                async owner => {
+                  await using server = Bun.serve({ port: 0, fetch: () => owner as Response });
+                  return await (await fetch(server.url)).text();
+                },
+              ]
+            : [
+                "fetch(url, request) uploads it",
+                async owner => {
+                  await using echo = Bun.serve({ port: 0, fetch: async req => new Response(await req.text()) });
+                  return await (await fetch(echo.url, owner as RequestInit)).text();
+                },
+              ],
+          [
+            "Bun.write() writes it",
+            async owner => {
+              using dir = tempDir("body-native-consumer", {});
+              await Bun.write(join(String(dir), "out"), owner);
+              return await file(join(String(dir), "out")).text();
+            },
+          ],
+        ];
+        // An async iterable body is a type: "direct" stream underneath, which the consumer's sink pumps itself.
+        const iterables: typeof sources = [
+          [
+            "async generator",
+            () =>
+              (async function* () {
+                yield new TextEncoder().encode("payload");
+              })() as unknown as Bun.BodyInit,
+            "payload",
+          ],
+          ["node:stream Readable", () => Readable.from([Buffer.from("payload")]) as unknown as Bun.BodyInit, "payload"],
+        ];
+        for (const [name, init, content] of [...sources, ...iterables]) {
+          for (const [consumer, consume] of consumers) {
+            test(`${name} .body then ${consumer}`, async () => {
+              const owner = make(init());
+              const stream = owner.body!;
+              expect(await consume(owner)).toBe(content);
+              expect({
+                same: owner.body === stream,
+                ...streamState(stream),
+                bodyUsed: owner.bodyUsed,
+                getReader: errorName(() => stream.getReader()),
+                rewrap: errorName(() => make(stream)),
+                again: await settled(owner.text()),
+                clone: errorName(() => owner.clone()),
+              }).toEqual({
+                same: true,
+                ...consumedState,
+                bodyUsed: true,
+                getReader: "TypeError",
+                rewrap: "TypeError",
+                again: "TypeError",
+                clone: "TypeError",
+              });
+              await finished(stream);
+            });
+          }
+        }
+      });
+
+      // A zero-length body is a body: reading it, through a mixin method or
+      // through its stream, uses it up.
+      describe("a zero-length body is used up like any other", () => {
+        for (const [name, init] of sources.filter(([, , content]) => content === "")) {
+          test(`${name}: blob()`, async () => {
+            const owner = make(init());
+            expect((await owner.blob()).size).toBe(0);
+            expect({
+              bodyUsed: owner.bodyUsed,
+              text: await settled(owner.text()),
+              clone: errorName(() => owner.clone()),
+            }).toEqual({ bodyUsed: true, text: "TypeError", clone: "TypeError" });
+          });
+          test(`${name}: draining .body with a reader`, async () => {
+            const owner = make(init());
+            const reader = owner.body!.getReader();
+            expect(await reader.read()).toEqual({ done: true, value: undefined });
+            reader.releaseLock();
+            expect({ text: await settled(owner.text()), bodyUsed: owner.bodyUsed }).toEqual({
+              text: "TypeError",
+              bodyUsed: true,
+            });
+          });
+          test(`${name}: piping .body through a TransformStream`, async () => {
+            const owner = make(init());
+            const piped = owner.body!.pipeThrough(new TransformStream());
+            expect({ text: await settled(owner.text()), bodyUsed: owner.bodyUsed }).toEqual({
+              text: "TypeError",
+              bodyUsed: true,
+            });
+            expect(await new Response(piped).text()).toBe("");
+          });
+          test(`${name}: .body then text()`, async () => {
+            const owner = make(init());
+            const stream = owner.body!;
+            expect(await owner.text()).toBe("");
+            expect({ locked: stream.locked, bodyUsed: owner.bodyUsed }).toEqual({ locked: true, bodyUsed: true });
+          });
+          test(`${name}: .body then blob() keeps the Content-Type`, async () => {
+            const owner = make(init(), { "content-type": "text/x-custom" });
+            owner.body;
+            const blob = await owner.blob();
+            expect({ size: blob.size, type: blob.type, bodyUsed: owner.bodyUsed }).toEqual({
+              size: 0,
+              type: "text/x-custom",
+              bodyUsed: true,
+            });
+          });
+        }
+      });
+
+      // A consumed body's stream is locked for every other consumer too,
+      // including the node:stream adapter's native fast path.
+      describe("Readable.fromWeb() refuses a consumed body's stream", () => {
+        for (const [name, init] of sources) {
+          test(name, async () => {
+            const owner = make(init());
+            const stream = owner.body!;
+            await owner.text();
+            expect(() => Readable.fromWeb(stream)).toThrow(
+              expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_STATE" }),
+            );
+          });
+        }
+      });
+    });
+  }
+
+  // A null body is not a zero-length body: nothing can use it up.
+  test("Response.redirect() and Response.error() have a null body", async () => {
+    for (const response of [Response.redirect("http://a/"), Response.error()]) {
+      expect(await response.text()).toBe("");
+      expect({
+        body: response.body,
+        bodyUsed: response.bodyUsed,
+        again: await response.text(),
+        clone: errorName(() => response.clone()),
+      }).toEqual({ body: null, bodyUsed: false, again: "", clone: "ok" });
+    }
+  });
+
+  // fetch() lifts a payload that is already in memory back out of an unread
+  // body stream and uploads it with a Content-Length; a JS stream still streams.
+  test("fetch() uploads an in-memory body behind a stream with a Content-Length", async () => {
+    const { promise: listening, resolve: onListening } = Promise.withResolvers<void>();
+    const server = net.createServer(socket => {
+      let head = "";
+      socket.setEncoding("latin1");
+      socket.on("error", () => socket.destroy());
+      socket.on("data", chunk => {
+        if (head.includes("\r\n\r\n")) return;
+        head += chunk;
+        if (!head.includes("\r\n\r\n")) return;
+        const lower = head.slice(0, head.indexOf("\r\n\r\n")).toLowerCase();
+        const framing = lower.includes("transfer-encoding: chunked")
+          ? "chunked"
+          : (lower.match(/content-length: \d+/)?.[0] ?? "none");
+        socket.end(`HTTP/1.1 200 OK\r\nContent-Length: ${framing.length}\r\nConnection: close\r\n\r\n${framing}`);
+      });
+    });
+    server.listen(0, "127.0.0.1", onListening);
+    await listening;
+    try {
+      const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/`;
+      const post = (body: Bun.BodyInit) => ({ method: "POST", body, duplex: "half" }) as RequestInit;
+      const touched = (body: Bun.BodyInit) => {
+        const request = new Request(url, post(body));
+        request.body;
+        return request;
+      };
+      const framing = async (input: Request | RequestInit) =>
+        (await fetch(...((input instanceof Request ? [input] : [url, input]) as [any]))).text();
+      expect({
+        responseStream: await framing(post(new Response("x").body!)),
+        requestAroundStream: await framing(new Request(url, post(new Response("xy").body!))),
+        blobStream: await framing(post(new Blob(["abcd"]).stream())),
+        touchedString: await framing(touched("xyz")),
+        touchedEmpty: await framing(touched("")),
+        jsStream: await framing(post(jsStream("q"))),
+      }).toEqual({
+        responseStream: "content-length: 1",
+        requestAroundStream: "content-length: 2",
+        blobStream: "content-length: 4",
+        touchedString: "content-length: 3",
+        touchedEmpty: "content-length: 0",
+        jsStream: "chunked",
+      });
+    } finally {
+      server.close();
+    }
+  });
+
+  // The re-wrap idiom keeps the blob fast path on the wire: the server lifts
+  // the payload back out of the adopted stream and frames it with a
+  // Content-Length instead of chunking it.
+  test("Bun.serve sends a re-wrapped blob-backed body with a Content-Length", async () => {
+    await using server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        const inner =
+          path === "/blob"
+            ? new Response(new Blob(["payload"]))
+            : path === "/empty"
+              ? new Response("")
+              : new Response("payload", { headers: { "x-inner": "1" } });
+        return new Response(inner.body, inner);
+      },
+    });
+    for (const path of ["/string", "/blob", "/empty"]) {
+      const { promise, resolve, reject } = Promise.withResolvers<string>();
+      let raw = "";
+      const socket = net.connect(server.port!, "127.0.0.1", () =>
+        socket.write(`GET ${path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n`),
+      );
+      socket.setEncoding("latin1");
+      socket.on("data", chunk => (raw += chunk));
+      socket.on("error", reject);
+      socket.on("close", () => resolve(raw));
+      const response = await promise;
+      const expected = path === "/empty" ? "" : "payload";
+      expect(response.toLowerCase()).toContain(`content-length: ${expected.length}\r\n`);
+      expect(response.toLowerCase()).not.toContain("transfer-encoding");
+      expect(response.endsWith(`\r\n\r\n${expected}`)).toBe(true);
+    }
+  });
+
+  // Lifting the payload back out of an unread native stream is not a read through
+  // a reader, so the stream has nothing left to close it: whoever lifts it does.
+  describe("lifting the payload out of an unread native stream closes it", () => {
+    const expectClosed = async (stream: ReadableStream) => {
+      expect(streamState(stream)).toEqual(consumedState);
+      await finished(stream);
+    };
+
+    test("Blob.stream() behind a new Response", async () => {
+      const stream = new Blob(["payload"]).stream();
+      // Registered first, so the lift has a pending promise to settle.
+      const closed = finished(stream);
+      expect(await new Response(stream).bytes()).toEqual(new TextEncoder().encode("payload"));
+      expect(streamState(stream)).toEqual(consumedState);
+      await closed;
+    });
+
+    test("a Bun.file() stream", async () => {
+      using dir = tempDir("body-stream-closed", { "payload.txt": "payload" });
+      const path = join(String(dir), "payload.txt");
+
+      const stream = file(path).stream();
+      expect((await new Response(stream).arrayBuffer()).byteLength).toBe(7);
+      await expectClosed(stream);
+
+      const response = new Response(file(path));
+      const body = response.body!;
+      expect((await response.blob()).size).toBe(7);
+      await expectClosed(body);
+    });
+
+    test("Bun.serve sending a Response whose .body was accessed", async () => {
+      let body!: ReadableStream;
+      await using server = Bun.serve({
+        port: 0,
+        fetch() {
+          const response = new Response("payload");
+          body = response.body!;
+          return response;
+        },
+      });
+      expect(await (await fetch(server.url)).text()).toBe("payload");
+      await expectClosed(body);
+    });
+
+    test("fetch() uploading it and Bun.write() writing it", async () => {
+      using dir = tempDir("body-stream-closed", {});
+      await using server = Bun.serve({ port: 0, fetch: async req => new Response(await req.text()) });
+
+      const uploaded = new Blob(["payload"]).stream();
+      expect(await (await fetch(server.url, { method: "POST", body: uploaded })).text()).toBe("payload");
+      await expectClosed(uploaded);
+
+      const response = new Response("payload");
+      const written = response.body!;
+      expect(await Bun.write(join(String(dir), "out.txt"), response)).toBe(7);
+      await expectClosed(written);
+    });
+  });
+
+  // While a consumer still reads a body that never had a stream, .body is a locked
+  // stand-in that nothing updates. It must not report the end of a read that can still fail.
+  test(".body of a body that is still being read is not closed", async () => {
+    const { promise: released, resolve: release } = Promise.withResolvers<void>();
+    await using server = Bun.serve({
+      port: 0,
+      fetch: () =>
+        new Response(
+          new ReadableStream({
+            async pull(controller) {
+              controller.enqueue(new TextEncoder().encode("pay"));
+              await released;
+              controller.enqueue(new TextEncoder().encode("load"));
+              controller.close();
+            },
+          }),
+        ),
+    });
+    const response = await fetch(server.url);
+    const text = response.text();
+    const body = response.body!;
+    expect({ readable: isReadable(body), locked: body.locked, bodyUsed: response.bodyUsed }).toEqual({
+      readable: true,
+      locked: true,
+      bodyUsed: true,
+    });
+    release();
+    expect(await text).toBe("payload");
+  });
+});
+
+// Acquiring a reader reads nothing: https://streams.spec.whatwg.org/#acquire-readable-stream-reader
+describe("a body whose stream had a reader that read nothing", () => {
+  const whole = "the first part, the second part";
+  const collect = async (chunks: AsyncIterable<Uint8Array>) => Buffer.concat(await Array.fromAsync(chunks)).toString();
+
+  type Source = { owner: Response; sendRest?: () => void } & Disposable;
+  const inMemory = (body: Bun.BodyInit): Source => ({ owner: new Response(body), [Symbol.dispose]() {} });
+  const sources: Record<string, () => Source | Promise<Source>> = {
+    string: () => inMemory(whole),
+    Blob: () => inMemory(new Blob([whole])),
+    Uint8Array: () => inMemory(new TextEncoder().encode(whole)),
+    "Bun.file()": () => {
+      const dir = tempDir("body-released-reader", { "whole.txt": whole });
+      return {
+        owner: new Response(file(join(String(dir), "whole.txt"))),
+        [Symbol.dispose]: () => dir[Symbol.dispose](),
+      };
+    },
+    // The first part comes with the head, and the second once the reader was released.
+    "fetch()": async () => {
+      const accepted = Promise.withResolvers<net.Socket>();
+      const server = net.createServer(socket => {
+        socket.once("data", () => {
+          socket.write(
+            `HTTP/1.1 200 OK\r\nContent-Length: ${whole.length}\r\nConnection: close\r\n\r\nthe first part, `,
+          );
+          accepted.resolve(socket);
+        });
+      });
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const owner = await fetch(`http://127.0.0.1:${(server.address() as net.AddressInfo).port}/`);
+      const socket = await accepted.promise;
+      return { owner, sendRest: () => socket.end("the second part"), [Symbol.dispose]: () => void server.close() };
+    },
+  };
+
+  async function served(response: () => Response) {
+    using server = Bun.serve({ port: 0, fetch: response });
+    return await (await fetch(server.url)).text();
+  }
+  const consumers: Record<string, (owner: Response) => Promise<string | string[]>> = {
+    "Bun.serve() sending it": owner => served(() => owner),
+    "Bun.serve() sending new Response(body)": owner => served(() => new Response(owner.body)),
+    "text()": owner => owner.text(),
+    "arrayBuffer()": async owner => Buffer.from(await owner.arrayBuffer()).toString(),
+    "blob()": async owner => (await owner.blob()).text(),
+    "clone()": owner => Promise.all([owner.clone().text(), owner.text()]),
+    "body.tee()": owner => Promise.all(owner.body!.tee().map(collect)),
+    "new Response(body)": owner => new Response(owner.body).text(),
+    "new Request(url, { body })": owner =>
+      new Request("http://example.com/", { method: "POST", body: owner.body }).text(),
+    "fetch() uploading it": async owner => {
+      using server = Bun.serve({ port: 0, fetch: async req => new Response(await req.text()) });
+      return await (await fetch(server.url, { method: "POST", body: owner.body })).text();
+    },
+    "Bun.write()": async owner => {
+      using dir = tempDir("body-released-reader-out", {});
+      await Bun.write(join(String(dir), "out.txt"), owner);
+      return await file(join(String(dir), "out.txt")).text();
+    },
+    "S3Client.write()": async owner => {
+      let uploaded = "";
+      using server = Bun.serve({
+        port: 0,
+        async fetch(req) {
+          uploaded += await req.text();
+          return new Response("", { headers: { ETag: '"etag"' } });
+        },
+      });
+      const endpoint = `http://127.0.0.1:${server.port}`;
+      await new Bun.S3Client({ accessKeyId: "key", secretAccessKey: "secret", bucket: "bucket", endpoint }).write(
+        "key",
+        owner,
+      );
+      return uploaded;
+    },
+    "Bun.readableStreamToText()": owner => Bun.readableStreamToText(owner.body!),
+    "body.bytes()": async owner => Buffer.from(await owner.body!.bytes()).toString(),
+    "HTMLRewriter": owner => new HTMLRewriter().transform(owner).text(),
+    "Bun.spawn() reading it as stdin": async owner => {
+      await using proc = spawn({
+        cmd: [bunExe(), "-e", "process.stdin.pipe(process.stdout)"],
+        env: bunEnv,
+        stdin: owner,
+      });
+      return await proc.stdout.text();
+    },
+    "Readable.fromWeb()": owner => collect(Readable.fromWeb(owner.body as any)),
+    "for await": owner => collect(owner.body!),
+  };
+
+  describe.each(Object.keys(sources))("%s", source => {
+    test.concurrent.each(Object.keys(consumers))("is whole for %s", async consumer => {
+      using made = await sources[source]();
+      made.owner.body!.getReader().releaseLock();
+      expect(made.owner.bodyUsed).toBe(false);
+      made.sendRest?.();
+      expect([await consumers[consumer](made.owner)].flat()).toEqual(
+        consumer === "clone()" || consumer === "body.tee()" ? [whole, whole] : [whole],
+      );
+    });
+
+    test("Bun.serve() sends what a reader left", async () => {
+      using made = await sources[source]();
+      const reader = made.owner.body!.getReader();
+      const { value } = await reader.read();
+      reader.releaseLock();
+      made.sendRest?.();
+      expect(Buffer.from(value!).toString() + (await served(() => made.owner))).toBe(whole);
+    });
+  });
+});
+
+// https://github.com/oven-sh/bun/issues/45245
+describe("the body's Content-Type stays in the headers after the body is read", () => {
+  // formData() accepts this type, so it reads every body below.
+  const urlencoded = "application/x-www-form-urlencoded;custom=1";
+  const formData = () => {
+    const form = new FormData();
+    form.append("a", "1");
+    return form;
+  };
+  const bodies: [string, () => Bun.BodyInit, unknown][] = [
+    ["Blob", () => new Blob(["a=1"], { type: urlencoded }), urlencoded],
+    ["Bun.file", () => file(import.meta.path, { type: urlencoded }), urlencoded],
+    ["URLSearchParams", () => new URLSearchParams("a=1"), "application/x-www-form-urlencoded;charset=UTF-8"],
+    ["FormData", formData, expect.stringMatching(/^multipart\/form-data; boundary=./)],
+  ];
+  const response = (body: Bun.BodyInit) => new Response(body);
+  const request = (body: Bun.BodyInit) => new Request("http://example.com/", { method: "POST", body });
+  const all = (names: object, type: unknown) => Object.fromEntries(Object.keys(names).map(name => [name, type]));
+
+  const reads: Record<string, (owner: Response | Request) => unknown> = {
+    body: owner => owner.body,
+    textStream: owner => owner.textStream(),
+    text: owner => owner.text(),
+    arrayBuffer: owner => owner.arrayBuffer(),
+    bytes: owner => owner.bytes(),
+    blob: owner => owner.blob(),
+    formData: owner => owner.formData(),
+    // None of the bodies is JSON.
+    json: owner => owner.json().catch(() => {}),
+  };
+  for (const [name, read] of Object.entries(reads).slice(1)) {
+    reads[`body, then ${name}`] = owner => (owner.body, read(owner));
+  }
+  describe.each([
+    ["Response", response],
+    ["Request", request],
+  ] as const)("%s", (_, make) => {
+    test.each(bodies)("%s", async (_, body, type) => {
+      const seen: Record<string, unknown> = {};
+      for (const [name, read] of Object.entries(reads)) {
+        const owner = make(body());
+        await read(owner);
+        seen[name] = owner.headers.get("content-type");
+      }
+      expect(seen).toEqual(all(reads, type));
+    });
+
+    test.each(bodies)("blob() of a %s body has it after .body", async (_, body, type) => {
+      const owner = make(body());
+      owner.body;
+      expect<unknown>((await owner.blob()).type).toEqual(type);
+    });
+
+    test("the FormData boundary matches the body", async () => {
+      const owner = make(formData());
+      const text = await owner.text();
+      expect(owner.headers.get("content-type")).toBe(
+        "multipart/form-data; boundary=" + text.slice(2, text.indexOf("\r\n")),
+      );
+    });
+  });
+
+  const copies: Record<string, (body: Bun.BodyInit) => Response> = {
+    "new Response(p.body, p)": body => {
+      const p = response(body);
+      return new Response(p.body, p);
+    },
+    "new Response(p.body, { headers: p.headers })": body => {
+      const p = response(body);
+      return new Response(p.body, { headers: p.headers });
+    },
+    "new Response(request.body, request)": body => {
+      const p = request(body);
+      return new Response(p.body, p);
+    },
+    "new Response('x', p)": body => new Response("x", response(body)),
+    "new Response(null, p)": body => new Response(null, response(body)),
+  };
+  test.each(bodies)("a Response copied from one with a %s body has it", async (name, body, type) => {
+    using server = Bun.serve({
+      port: 0,
+      fetch: req => copies[decodeURIComponent(new URL(req.url).pathname.slice(1))](body()),
+    });
+    const headers: Record<string, unknown> = {};
+    const wire: Record<string, unknown> = {};
+    for (const [name, copy] of Object.entries(copies)) {
+      headers[name] = copy(body()).headers.get("content-type");
+      wire[name] = (await fetch(new URL(encodeURIComponent(name), server.url))).headers.get("content-type");
+    }
+    expect({ headers, wire }).toEqual({ headers: all(copies, type), wire: all(copies, type) });
+    // A stream has no type: https://fetch.spec.whatwg.org/#concept-bodyinit-extract
+    expect(new Response(response(body()).body).headers.get("content-type")).toBeNull();
+    // A Request takes the type of the in-memory body that an unread stream came from.
+    expect<unknown>(request(response(body()).body!).headers.get("content-type")).toEqual(
+      name === "Bun.file" ? null : type,
+    );
+  });
+
+  test.each(bodies)("fetch(request) leaves it in request.headers (%s)", async (_, body, type) => {
+    using server = Bun.serve({ port: 0, fetch: req => new Response(req.headers.get("content-type")) });
+    const sent = new Request(server.url.href, { method: "POST", body: body() });
+    expect<Record<string, unknown>>({
+      wire: await (await fetch(sent)).text(),
+      headers: sent.headers.get("content-type"),
+    }).toEqual({ wire: type, headers: type });
   });
 });

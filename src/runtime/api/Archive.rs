@@ -1,68 +1,209 @@
-//! `Bun.Archive` — tar/tgz pack + extract over libarchive.
+//! `Bun.Archive` — tar, tar.gz and zip: pack + extract.
 
-use std::ffi::CString;
+use core::cell::LazyCell;
+use core::ops::Range;
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::borrow::Cow;
+use std::sync::Arc;
 
-use crate::webcore::Blob;
-use crate::webcore::BlobExt as _;
-use crate::webcore::blob::Store;
-use bun_core::{self, EncodedSlice, Output, Utf8Bytes, ZBox, strings};
-use bun_glob as glob;
-use bun_jsc::{
-    self as jsc, CallFrame, JSGlobalObject, JSMap, JSPromise, JSPromiseStrong, JSValue, JsResult,
+use crate::node::types::{PathLike, PathOrFileDescriptor, Valid};
+use crate::webcore::blob::store::StoreExt as _;
+use crate::webcore::blob::{
+    MAX_SIZE, ReadBytesHandler, ReadBytesResult, Store, WriteFileOptions, creating_parents, store,
+    write_file_with_source_destination,
 };
-use bun_jsc::{EncodedSliceJsc as _, StringJsc as _, SysErrorJsc as _};
-use bun_libarchive as libarchive;
-use bun_ptr::RefPtr;
-use bun_sys::{self, Fd, FdDirExt as _, FdExt as _, Mode};
+use crate::webcore::s3::credentials_jsc::copy_options;
+use crate::webcore::{Blob, BlobExt as _};
+use bun_archive::input::{FilePath, FileRange, Input, Location, SharedBytes, View};
+use bun_archive::pack::{self, NewFile, Origin, Recipe};
+use bun_archive::{Failure, extract, tar, zip};
+use bun_collections::index_sort::try_sort_slice_unstable_by;
+use bun_core::{self, Output, Utf8Bytes, ZStr, strings};
+use bun_glob as glob;
+use bun_jsc::bindgen::{JsLocal, JsScope};
+use bun_jsc::{
+    self as jsc, ErrorCode, JSGlobalObject, JSMap, JSPromiseStrong, JSType, JSValue, JsResult,
+    JsThread, Strong,
+};
+use bun_jsc::{StringJsc as _, SysErrorJsc};
+use bun_paths::fs::FileSystem;
+use bun_paths::{Path, portable};
+#[cfg(unix)]
+use bun_sys::beneath::{self, Symlinks};
+use bun_sys::{Dir, E, Fd, File, MaybeOwnedFile, Mode, O, S, Tmpfile};
+use bun_zip::{Compression, DosTime, Source as _};
+use bun_zlib::deflate::Container;
+use bun_zlib::one_shot::{self, Level};
 
-/// libarchive `AE_IFREG` (== `S_IFREG`). The Rust `bun_libarchive::lib` port
-/// does not yet expose `FileType`, so mirror the constant locally.
-const FILETYPE_REGULAR: u32 = 0o100000;
+type Fallible<T> = Result<T, Failure>;
 
-/// Compression options for the archive
-#[derive(Clone, Copy, Default)]
-pub(crate) enum Compression {
-    #[default]
-    None,
-    Gzip(GzipOptions),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Tar,
+    Zip,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct GzipOptions {
-    /// Compression level: 1 (fastest) to 12 (maximum compression). Default is 6.
-    pub level: u8,
+enum Known {
+    Nothing,
+    /// The `format` option, which the bytes have yet to live up to.
+    Claimed(Format),
+    Certain(Format),
 }
 
-// Hand-written JS class glue (not the `#[bun_jsc::JsClass]` derive): Archive
-// has no constructor, which the proc-macro does not expose.
-#[repr(C)]
-pub struct Archive {
-    /// The underlying data for the archive - uses Blob.Store for thread-safe ref counting
-    store: RefPtr<Store>,
-    /// Compression settings for this archive
-    compress: Compression,
-}
-
-impl Archive {
-    /// Borrow the backing `RefPtr<Store>`.
-    #[inline]
-    pub(crate) fn store_ref(&self) -> &RefPtr<Store> {
-        &self.store
+impl Known {
+    fn format(self) -> Option<Format> {
+        match self {
+            Self::Nothing => None,
+            Self::Claimed(format) | Self::Certain(format) => Some(format),
+        }
     }
 }
 
-// `jsc.Codegen.JSArchive` — codegen already emits `js_Archive`
-// (`generate-classes.ts:generateRust()`); route through it so the
-// `Archive__{fromJS,create,getConstructor}` externs are declared exactly once.
-bun_jsc::impl_js_class_via_generated!(Archive => crate::generated_classes::js_Archive);
+#[expect(clippy::large_enum_variant, reason = "there is one for each archive")]
+enum Contents {
+    Packed {
+        /// See [`contents_of`].
+        data: Located,
+        known: Known,
+        /// Applied on the way out.
+        gzip: Option<Level>,
+        /// There is nothing left in a pipe for the next one.
+        is_drained: Arc<AtomicBool>,
+    },
+    /// Packed each time they are asked for, on other threads.
+    Loose {
+        files: Arc<[NewFile]>,
+        recipe: Recipe,
+    },
+}
+
+impl Clone for Contents {
+    #[optimize(size)]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Packed {
+                data,
+                known,
+                gzip,
+                is_drained,
+            } => Self::Packed {
+                data: Located {
+                    blob: data.dupe(),
+                    on_disk: data.on_disk.clone(),
+                },
+                known: *known,
+                gzip: *gzip,
+                is_drained: Arc::clone(is_drained),
+            },
+            Self::Loose { files, recipe } => Self::Loose {
+                files: Arc::clone(files),
+                recipe: *recipe,
+            },
+        }
+    }
+}
+
+pub(crate) struct Archive {
+    contents: Contents,
+    estimated_size: usize,
+}
+
+/// The range of its store that `blob` covers, without its name and type. Free to cross threads.
+fn contents_of(blob: &Blob, global: &JSGlobalObject) -> Option<Blob> {
+    let contents = Blob::init_with_store(blob.store()?.clone(), global);
+    contents.offset.set(blob.offset.get());
+    contents.size.set(blob.size.get());
+    Some(contents)
+}
+
+struct BlobBytes(Blob);
+
+impl AsRef<[u8]> for BlobBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.shared_view()
+    }
+}
+
+fn file_range(blob: &Blob) -> Option<FileRange> {
+    let store::Data::File(file) = &blob.store()?.data else {
+        return None;
+    };
+    Some(FileRange {
+        location: match &file.pathlike {
+            PathOrFileDescriptor::Path(path) => Location::Path(FilePath::new(path.slice())),
+            PathOrFileDescriptor::Fd(fd) => Location::Fd(*fd),
+        },
+        offset: blob.offset.get(),
+        max_len: blob.size.get(),
+    })
+}
+
+struct Located {
+    blob: Blob,
+    on_disk: Option<FileRange>,
+}
+
+impl core::ops::Deref for Located {
+    type Target = Blob;
+
+    fn deref(&self) -> &Blob {
+        &self.blob
+    }
+}
+
+impl Located {
+    fn new(blob: Blob) -> Self {
+        Self {
+            on_disk: file_range(&blob),
+            blob,
+        }
+    }
+
+    fn pin(&mut self) {
+        self.on_disk.iter_mut().for_each(FileRange::pin);
+    }
+
+    fn path(&self) -> Option<&FilePath> {
+        self.on_disk.as_ref()?.path()
+    }
+
+    /// For what resolves the path anew.
+    #[optimize(size)]
+    fn to_blob(&self) -> Blob {
+        let blob = self.dupe();
+        if let Some(path) = self.path().and_then(FilePath::left_behind) {
+            let path = PathLike::owned(bun_paths::without_nt_prefix(path).to_vec());
+            let store = Store::init_file(PathOrFileDescriptor::Path(path), None);
+            blob.store.set(Some(bun_core::handle_oom(store)));
+        }
+        blob
+    }
+}
+
+fn try_to_vec(bytes: &[u8]) -> Result<Vec<u8>, bun_alloc::AllocError> {
+    let mut copy = Vec::new();
+    (copy.try_reserve_exact(bytes.len())).map_err(|_| bun_alloc::AllocError)?;
+    copy.extend_from_slice(bytes);
+    Ok(copy)
+}
 
 impl Archive {
-    /// `Archive.write(path, data, options?)` static class fn — codegen
-    /// (`ArchiveClass__write`) resolves it as an associated item on the struct,
-    /// so forward to the module-level [`write`] body below.
-    #[inline]
-    pub fn write(global: &JSGlobalObject, callframe: &CallFrame) -> JsResult<JSValue> {
-        self::write(global, callframe)
+    pub(crate) fn estimated_size(&self) -> usize {
+        self.estimated_size
+    }
+
+    /// The archive, unless something has to be done or found out first.
+    pub(crate) fn as_ready_blob(&self) -> Option<&Blob> {
+        match &self.contents {
+            Contents::Packed {
+                data,
+                known: Known::Nothing | Known::Certain(_),
+                gzip: None,
+                ..
+            } if !data.needs_to_read_file() => Some(&data.blob),
+            _ => None,
+        }
     }
 
     /// Pretty-print for console.log
@@ -75,14 +216,21 @@ impl Archive {
         F: bun_jsc::ConsoleFormatter,
         W: core::fmt::Write,
     {
-        let data = self.store.shared_view();
         let fmt_err = |_: core::fmt::Error| crate::Error::FormatError;
 
-        writeln!(
-            writer,
-            "Archive ({}) {{",
-            bun_core::fmt::size(data.len(), bun_core::fmt::SizeFormatterOptions::default()),
-        )
+        let (size, files) =
+            bun_removable_features::call_removable!(Archive, Abort, measure, &self.contents);
+        let Some(files) = files else {
+            return writer.write_str("Archive {}").map_err(fmt_err);
+        };
+        match size {
+            Some(size) => writeln!(
+                writer,
+                "Archive ({}) {{",
+                bun_core::fmt::size(size, bun_core::fmt::SizeFormatterOptions::default()),
+            ),
+            None => writer.write_str("Archive {\n"),
+        }
         .map_err(fmt_err)?;
 
         {
@@ -98,7 +246,7 @@ impl Archive {
                 .print_as::<W, ENABLE_ANSI_COLORS>(
                     jsc::FormatTag::Double,
                     writer,
-                    JSValue::js_number(f64::from(count_files_in_archive(data))),
+                    JSValue::js_number(files as f64),
                     jsc::JSType::NumberObject,
                 )
                 .map_err(|_| crate::Error::JSError)?;
@@ -111,278 +259,593 @@ impl Archive {
     }
 }
 
-/// Configure archive for reading tar/tar.gz
-fn configure_archive_reader(archive: &libarchive::lib::Archive) {
-    let _ = archive.read_support_format_tar();
-    let _ = archive.read_support_format_gnutar();
-    let _ = archive.read_support_filter_gzip();
-    let _ = archive.read_set_options(c"read_concatenated_archives");
+/// The size of the archive and the number of files in it, as far as they can be told without I/O.
+#[inline(never)]
+#[optimize(size)]
+fn measure(contents: &Contents) -> (Option<usize>, Option<usize>) {
+    let (data, known) = match contents {
+        Contents::Loose { files, .. } => {
+            let files = files.iter().filter(|file| !pack::is_directory(&file.name));
+            return (None, Some(files.count()));
+        }
+        Contents::Packed { data, known, .. } => (data, known),
+    };
+    let Some(data) = data.in_memory_view() else {
+        return (None, None);
+    };
+    let input = View::Memory(data);
+    let count = match known.format().map_or_else(|| detect(input), Ok) {
+        Ok(Format::Tar) => count_files_in_tar(data),
+        Ok(Format::Zip) => zip::count_files(input).unwrap_or(0),
+        Err(_) => 0,
+    };
+    (Some(data.len()), Some(count))
 }
 
-/// Entry pathname as owned UTF-8 bytes. libarchive on Windows keeps a
-/// charset-converted name (every pax `path=`) only in the wide-string slot;
-/// `archive_entry_pathname` lossily narrows that through the "C" locale.
-#[cfg(windows)]
-fn entry_pathname_utf8(entry: &libarchive::lib::Entry) -> Result<Vec<u8>, bun_alloc::AllocError> {
-    bun_core::strings::to_utf8_list_with_type(Vec::new(), entry.pathname_w().as_slice())
-}
-
-/// Count the number of files in an archive
-fn count_files_in_archive(data: &[u8]) -> u32 {
-    use libarchive::lib;
-    let archive = lib::ReadArchive::new();
-    configure_archive_reader(&archive);
-
-    if archive.read_open_memory(data) != lib::Result::Ok {
+fn count_files_in_tar(data: &[u8]) -> usize {
+    let Ok(mut reader) = bun_archive::open_memory(data, tar::Dialect::General) else {
         return 0;
-    }
-
-    let mut count: u32 = 0;
-    let mut entry: *mut lib::Entry = core::ptr::null_mut();
-    while archive.read_next_header(&mut entry).succeeded() {
-        if lib::Entry::opaque_ref(entry).filetype() == FILETYPE_REGULAR {
+    };
+    let mut count = 0;
+    while let Ok(Some(entry)) = reader.next_entry() {
+        if entry.kind() == bun_sys::FileKind::File {
             count += 1;
         }
     }
-
     count
 }
 
-impl Archive {
-    /// Constructor: new Archive(data, options?)
-    /// Creates an Archive from either:
-    /// - An object { [path: string]: Blob | string | ArrayBufferView | ArrayBufferLike }
-    /// - A Blob, ArrayBufferView, or ArrayBufferLike (assumes it's already a valid archive)
-    /// Options:
-    /// - compress: "gzip" - Enable gzip compression
-    /// - level: number (1-12) - Compression level (default 6)
-    /// When no options are provided, no compression is applied
-    // NOTE: `#[bun_jsc::host_fn]` has no `constructor` kind yet; the
-    // `JsClass` derive emits a `constructor` shim that calls this directly.
-    pub(crate) fn constructor(
-        global: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<Box<Archive>> {
-        let [data_arg, options_arg] = callframe.arguments_as_array::<2>();
-        if data_arg.is_empty() {
+/// A zip archive can start with anything, so it is what remains.
+#[optimize(size)]
+fn detect(input: View<'_>) -> Fallible<Format> {
+    const TAR_BLOCK_LEN: usize = 512;
+    let (mut buffer, mut skipped) = (Vec::new(), 0);
+    // The reader of tarballs passes over blocks of zeros.
+    let mut len = TAR_BLOCK_LEN as u64;
+    loop {
+        // A file with holes is as long as it likes.
+        if skipped >= 1 << 30 && input.in_memory().is_none() {
+            return Err(tar::Error::UnrecognizedFormat.into());
+        }
+        let blocks = input.read_up_to(skipped, len, &mut buffer)?;
+        let blocks = blocks.chunks(TAR_BLOCK_LEN);
+        let zeros = blocks.take_while(|block| *block == [0; TAR_BLOCK_LEN]);
+        match (zeros.count() * TAR_BLOCK_LEN) as u64 {
+            0 => break,
+            zeros => skipped += zeros,
+        }
+        len = 128 * TAR_BLOCK_LEN as u64;
+    }
+    let first = input.read_up_to(skipped, TAR_BLOCK_LEN as u64, &mut buffer)?;
+    let starts_like_zip = first.starts_with(b"PK\x03\x04");
+    let unrecognized = match bun_archive::open_memory(first, tar::Dialect::General) {
+        Err(error @ tar::Error::UnrecognizedFormat) if !tar::gzip::starts_like_header(first) => {
+            error
+        }
+        _ if starts_like_zip => return Err(Failure::TarOrZip),
+        _ => return Ok(Format::Tar),
+    };
+    let is_embedded = match starts_like_zip {
+        true => Ok(false),
+        false => zip::is_embedded(input),
+    };
+    // One that is embedded can be the last file of a damaged tarball.
+    match is_embedded {
+        // Zeros end a tarball.
+        Ok(false) if skipped != 0 => Err(Failure::TarOrZip),
+        Ok(false) => Ok(Format::Zip),
+        Ok(true) | Err(Failure::Zip(_)) if skipped != 0 => Ok(Format::Tar),
+        Ok(true) => Err(unrecognized.into()),
+        Err(Failure::Zip(error)) if error.problem == bun_zip::Problem::NoEnd => {
+            Err(unrecognized.into())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Method {
+    Gzip,
+    Deflate,
+    Store,
+    Zstd,
+    Other,
+}
+
+#[derive(Default)]
+struct Options {
+    format: Option<Format>,
+    compress: Option<Method>,
+    level: Option<JSValue>,
+}
+
+impl Options {
+    #[optimize(size)]
+    fn from_js(global: &JSGlobalObject, options: JSValue) -> JsResult<Self> {
+        if options.is_undefined_or_null() {
+            return Ok(Self::default());
+        }
+        if !options.is_object() {
             return Err(
-                global.throw_invalid_arguments(format_args!("new Archive() requires an argument"))
+                global.throw_invalid_arguments(format_args!("Archive: options must be an object"))
             );
         }
-
-        // Parse compression options
-        let compress = parse_compression_options(global, options_arg)?;
-
-        // For Blob/Archive, ref the existing store (zero-copy)
-        if let Some(blob) = blob_from_js(data_arg) {
-            if let Some(store) = blob.store.get().as_ref() {
-                return Ok(Box::new(Archive {
-                    store: store.clone(),
-                    compress,
-                }));
+        let string = |name: &str| match options.get_truthy(global, name)? {
+            Some(value) if value.is_string() => value.to_utf8(global).map(Some),
+            Some(_) => Err(global
+                .throw_invalid_arguments(format_args!("Archive: {name} option must be a string"))),
+            None => Ok(None),
+        };
+        let format = match string("format")?.as_deref() {
+            None => None,
+            Some(b"tar") => Some(Format::Tar),
+            Some(b"zip") => Some(Format::Zip),
+            Some(_) => {
+                return Err(global.throw_invalid_arguments(format_args!(
+                    "Archive: format option must be \"tar\" or \"zip\""
+                )));
             }
+        };
+        let compress = string("compress")?.map(|name| match name.slice() {
+            b"gzip" => Method::Gzip,
+            b"deflate" => Method::Deflate,
+            b"store" => Method::Store,
+            b"zstd" => Method::Zstd,
+            _ => Method::Other,
+        });
+        Ok(Self {
+            format,
+            compress,
+            level: options.get_truthy(global, "level")?,
+        })
+    }
+
+    fn level(&self, global: &JSGlobalObject, max: i32) -> JsResult<Option<i32>> {
+        let Some(level) = self.level else {
+            return Ok(None);
+        };
+        if !level.is_number() {
+            return Err(
+                global.throw_invalid_arguments(format_args!("Archive: level must be a number"))
+            );
+        }
+        match i32::try_from(level.to_int64()) {
+            Ok(level) if (1..=max).contains(&level) => Ok(Some(level)),
+            _ => Err(global.throw_invalid_arguments(format_args!(
+                "Archive: level must be between 1 and {max}"
+            ))),
+        }
+    }
+
+    fn deflate_level(&self, global: &JSGlobalObject) -> JsResult<Level> {
+        let level = self.level(global, Level::MAX.into())?;
+        Ok(level.and_then(Level::new).unwrap_or(Level::DEFAULT))
+    }
+
+    fn gzip(&self, global: &JSGlobalObject) -> JsResult<Option<Level>> {
+        match self.compress {
+            None => Ok(None),
+            Some(Method::Gzip) => self.deflate_level(global).map(Some),
+            Some(_) => Err(global.throw_invalid_arguments(format_args!(
+                "Archive: compress option must be \"gzip\", unless format is \"zip\""
+            ))),
+        }
+    }
+
+    /// Without `compress`, the method stays as in `before`.
+    #[optimize(size)]
+    fn zip(&self, global: &JSGlobalObject, before: Compression) -> JsResult<Compression> {
+        const MAX_ZSTD_LEVEL: i32 = 22;
+        match (self.compress, before) {
+            (None, _) if self.level.is_none() => Ok(before),
+            (Some(Method::Store), _) | (None, Compression::Store) => Ok(Compression::Store),
+            (Some(Method::Deflate), _) | (None, Compression::Deflate(_)) => {
+                self.deflate_level(global).map(Compression::Deflate)
+            }
+            (Some(Method::Zstd), _) | (None, Compression::Zstd(_)) => {
+                let level = self.level(global, MAX_ZSTD_LEVEL)?;
+                Ok(Compression::Zstd(level.unwrap_or(bun_zstd::DEFAULT_LEVEL)))
+            }
+            (Some(Method::Gzip | Method::Other), _) => {
+                Err(global.throw_invalid_arguments(format_args!(
+                    "Archive: compress option must be \"deflate\", \"store\" or \"zstd\" when format is \"zip\""
+                )))
+            }
+        }
+    }
+
+    /// For bytes that are an archive already.
+    #[optimize(size)]
+    fn gzip_around(
+        &self,
+        global: &JSGlobalObject,
+        known: Known,
+        before: Option<Level>,
+    ) -> JsResult<Option<Level>> {
+        if known.format() == Some(Format::Zip) && (self.compress.is_some() || before.is_some()) {
+            return Err(global.throw_invalid_arguments(format_args!(
+                "Archive: compress option does not apply to an existing zip archive"
+            )));
+        }
+        Ok(self.gzip(global)?.or(before))
+    }
+}
+
+/// On any thread.
+pub(crate) fn ms_to_dos_time(ms: i64, time_zone: u32) -> DosTime {
+    /// From 1979 to 2109, beyond which the time zone makes no difference.
+    const AROUND_DOS_TIMES: [i64; 2] = [283_996_800_000, 4_386_441_600_000];
+    let ms = ms.clamp(AROUND_DOS_TIMES[0], AROUND_DOS_TIMES[1]);
+    let utc_offset = JSGlobalObject::utc_offset_seconds_in_zone(ms, time_zone);
+    DosTime::from_local_seconds(ms / 1000 + utc_offset)
+}
+
+pub(crate) fn dos_time_to_ms(global: &JSGlobalObject, time: DosTime) -> JsResult<f64> {
+    let [year, month, day, hour, minute, second] = time.fields().map(i32::from);
+    global.gregorian_date_time_to_ms(year, month, day, hour, minute, second, 0)
+}
+
+/// The same on any thread. Like `Date`, it goes by the offset from before for what clocks show twice or never.
+fn dos_time_to_ms_in(time_zone: u32, time: DosTime) -> i64 {
+    const DAY: i64 = 24 * 60 * 60;
+    let offset_at = |utc: i64| JSGlobalObject::utc_offset_seconds_in_zone(utc * 1000, time_zone);
+    let local = time.local_seconds();
+    let [before, after] = [local - DAY, local + DAY].map(offset_at);
+    let fits = |offset| offset_at(local - offset) == offset;
+    let is_after = before != after && !fits(before) && fits(after);
+    (local - if is_after { after } else { before }) * 1000
+}
+
+impl Contents {
+    fn packed(data: Blob, known: Known, gzip: Option<Level>) -> Self {
+        Self::Packed {
+            data: Located::new(data),
+            known,
+            gzip,
+            is_drained: Arc::default(),
+        }
+    }
+
+    fn pin(&mut self) {
+        let needs_pin = |it: &NewFile| matches!(&it.origin, Origin::File(it) if it.needs_pin());
+        match self {
+            Self::Packed { data, .. } => data.pin(),
+            Self::Loose { files, .. } if files.iter().any(needs_pin) => {
+                for file in Arc::make_mut(files) {
+                    if let Origin::File(range) = &mut file.origin {
+                        range.pin();
+                    }
+                }
+            }
+            Self::Loose { .. } => {}
+        }
+    }
+
+    #[optimize(size)]
+    fn from_js(
+        global: &JSGlobalObject,
+        data: JSValue,
+        options: &Options,
+        expected: &str,
+    ) -> JsResult<Self> {
+        let known = options.format.map_or(Known::Nothing, Known::Claimed);
+
+        // For Blob, ref the existing store (zero-copy)
+        if let Some(blob) = data.as_class_ref::<Blob>()
+            && let Some(data) = contents_of(&blob, global)
+                // An empty Blob has no store. Unless a format is expected of it, it counts as an object without entries.
+                .or_else(|| options.format.map(|_| blob_of(Vec::new(), global)))
+        {
+            let gzip = options.gzip_around(global, known, None)?;
+            return Ok(Self::packed(data, known, gzip));
         }
 
         // For ArrayBuffer/TypedArray, copy the data
-        if let Some(array_buffer) = data_arg.as_array_buffer(global) {
-            let data: Vec<u8> = array_buffer.slice().to_vec();
-            return Ok(create_archive(data, compress));
+        if let Some(array_buffer) = data.as_array_buffer(global) {
+            let gzip = options.gzip_around(global, known, None)?;
+            let data = blob_of(try_to_vec(array_buffer.slice())?, global);
+            return Ok(Self::packed(data, known, gzip));
         }
 
-        // For plain objects, build a tarball
-        if data_arg.is_object() {
-            let data = build_tarball_from_object(global, data_arg)?;
-            return Ok(create_archive(data, compress));
+        let recipe = match options.format {
+            Some(Format::Zip) => Recipe::Zip(zip::Settings {
+                compression: options.zip(global, Compression::Deflate(Level::DEFAULT))?,
+                time_zone: global.local_time_zone_id(),
+                dos_time: ms_to_dos_time,
+            }),
+            Some(Format::Tar) | None => Recipe::Tar {
+                gzip: options.gzip(global)?,
+            },
+        };
+        // What is in a `Map`, a `Response` or a `Promise` is not in its properties.
+        let mut target = data;
+        while target.js_type() == JSType::ProxyObject {
+            target = target.get_proxy_target();
         }
-
-        Err(global.throw_invalid_arguments(format_args!(
-            "Expected an object, Blob, TypedArray, or ArrayBuffer"
-        )))
+        let has_properties = matches!(recipe, Recipe::Tar { .. })
+            || matches!(
+                target.js_type(),
+                JSType::CompiledObject | JSType::ModuleNamespaceObject
+            )
+            || target.get_class_info_name() == Some(b"Object");
+        let contents = (data.get_object()).map(|object| Self::from_object(global, object, recipe));
+        match contents.transpose()? {
+            Some(Self::Loose { files, .. }) if files.is_empty() && !has_properties => None,
+            contents => contents,
+        }
+        .ok_or_else(|| global.throw_invalid_arguments(format_args!("Expected {expected}")))
     }
-}
 
-/// Parse compression options from JS value
-/// Returns .none if no compression specified, caller must handle defaults
-fn parse_compression_options(
-    global: &JSGlobalObject,
-    options_arg: JSValue,
-) -> JsResult<Compression> {
-    // No options provided means no compression (caller handles defaults)
-    if options_arg.is_undefined_or_null() {
-        return Ok(Compression::None);
-    }
+    #[optimize(size)]
+    fn from_object(
+        global: &JSGlobalObject,
+        object: &jsc::JSObject,
+        recipe: Recipe,
+    ) -> JsResult<Self> {
+        let now = bun_core::time::milli_timestamp();
+        let is_zip = matches!(recipe, Recipe::Zip(_));
+        let iter = jsc::JSPropertyIterator::init(
+            global,
+            object,
+            jsc::PropertyIteratorOptions {
+                skip_empty_name: !is_zip,
+                include_value: true,
+            },
+        )?;
 
-    if !options_arg.is_object() {
-        return Err(
-            global.throw_invalid_arguments(format_args!("Archive: options must be an object"))
-        );
-    }
-
-    // Check for compress option
-    if let Some(compress_val) = options_arg.get_truthy(global, "compress")? {
-        // compress must be "gzip"
-        if !compress_val.is_string() {
-            return Err(global.throw_invalid_arguments(format_args!(
-                "Archive: compress option must be a string"
-            )));
-        }
-
-        let compress_str = compress_val.to_utf8(global)?;
-
-        if compress_str.slice() != b"gzip" {
-            return Err(global.throw_invalid_arguments(format_args!(
-                "Archive: compress option must be \"gzip\""
-            )));
-        }
-
-        // Parse level option (1-12, default 6)
-        let mut level: u8 = 6;
-        if let Some(level_val) = options_arg.get_truthy(global, "level")? {
-            if !level_val.is_number() {
-                return Err(
-                    global.throw_invalid_arguments(format_args!("Archive: level must be a number"))
-                );
+        let mut tarball = (!is_zip).then(Tarball::new);
+        let mut files = Vec::new();
+        // Writing to a `Vec` fails for want of memory only.
+        let fail = |_: tar::Error| {
+            global.throw_invalid_arguments(format_args!("Failed to create tarball: OutOfMemory"))
+        };
+        while let Some((key, mut value)) = iter.next()? {
+            if value == JSValue::ZERO {
+                continue;
             }
-            let level_num = level_val.to_int64();
-            if level_num < 1 || level_num > 12 {
+            let key = key.to_utf8();
+            let name = match is_zip {
+                true => Cow::Owned(zip_name(global, &key)?),
+                false => Cow::Borrowed(key.slice()),
+            };
+            let refuse = |why: &str| {
+                global.throw_invalid_arguments(format_args!(
+                    "Failed to create {}: {} {why}",
+                    if is_zip { "zip archive" } else { "tarball" },
+                    bun_core::fmt::quote(&key)
+                ))
+            };
+
+            let mut permissions = None;
+            let is_contents = |value: JSValue| {
+                value.is_string() || value.is::<Blob>() || value.as_array_buffer(global).is_some()
+            };
+            let mut may_lack_data = false;
+            if value.is_object() && !is_contents(value) {
+                let (data, mode) = (value.get(global, "data")?, value.get(global, "mode")?);
+                if let Some(data) = data.filter(|&data| is_contents(data)) {
+                    value = data;
+                    permissions = (mode.map(|it| permissions_from_js(global, it))).transpose()?;
+                } else {
+                    let key = bun_core::String::static_("data").to_js(global)?;
+                    may_lack_data = mode.is_some() || value.has_own_property_value(global, key)?;
+                }
+            }
+
+            let blob = value.as_class_ref::<Blob>();
+            if blob.as_ref().is_some_and(|blob| blob.is_s3()) {
+                return Err(refuse("is an S3 file, which has to be downloaded first"));
+            }
+            let on_disk = blob.as_ref().and_then(|blob| file_range(blob));
+            let mut array_buffer = None;
+            let data = match &blob {
+                Some(blob) => Utf8Bytes::Borrowed(blob.shared_view()),
+                None => get_entry_data(global, value, &mut array_buffer)?,
+            };
+            let is_stringified = value.is_object() && !is_contents(value);
+            if (may_lack_data && &*data == b"[object Object]")
+                || (is_zip && is_stringified && data.starts_with(b"[object "))
+            {
+                return Err(refuse("needs a string, a Blob or a buffer for its data"));
+            }
+            let has_contents = || refuse("is a directory and cannot have contents");
+            let is_directory = name.is_empty() || pack::is_directory(&name);
+            if is_directory && (on_disk.is_some() || !data.is_empty()) {
+                return Err(has_contents());
+            }
+            if name.is_empty() {
+                continue;
+            }
+
+            if on_disk.is_some()
+                && let Some(tarball) = tarball.take()
+            {
+                files = tarball.into_files(now).map_err(fail)?;
+            }
+            let refused = |err| match err {
+                tar::Error::DirectoryWithContents => has_contents(),
+                err => fail(err),
+            };
+            if let Some(tarball) = &mut tarball {
+                (tarball.add(&name, &data, permissions, now)).map_err(refused)?;
+                continue;
+            }
+            if !is_zip && (on_disk.is_some() || !data.is_empty()) {
+                // What it has against the name should come up before anything is overwritten.
+                (Tarball::new().add(&name, b"-", None, now)).map_err(refused)?;
+            }
+            let shared = blob.as_ref().and_then(|blob| contents_of(blob, global));
+            files.push(NewFile {
+                name: name.into(),
+                origin: match (on_disk, shared, data) {
+                    (Some(range), ..) => Origin::File(range),
+                    (None, Some(shared), _) => Origin::Memory(Arc::new(BlobBytes(shared))),
+                    (None, None, Utf8Bytes::Owned(text)) => Origin::Memory(Arc::new(text)),
+                    (None, None, data) => Origin::Memory(Arc::new(try_to_vec(&data)?)),
+                },
+                permissions: permissions.or_else(|| (is_zip && is_directory).then_some(0o755)),
+                modified: match &blob {
+                    Some(blob) if is_zip && blob.is_jsdom_file.get() => {
+                        blob.last_modified.get() as i64
+                    }
+                    _ => now,
+                },
+            });
+        }
+
+        if is_zip {
+            // What a directory has in it comes right behind a file of that name.
+            let order = |&it: &u8| (it != b'/', it);
+            let mut names = Vec::from_iter(files.iter().map(|file| &*file.name));
+            try_sort_slice_unstable_by(&mut names, |a, b| {
+                let same = bun_highway::common_prefix_length(a, b);
+                a.get(same).map(order).cmp(&b.get(same).map(order))
+            })?;
+            let clash = |&&[name, next]: &&[&[u8]; 2]| match next.strip_prefix(name) {
+                Some(rest) => rest.is_empty() || (rest[0] == b'/' && !pack::is_directory(name)),
+                None => false,
+            };
+            if let Some([name, _]) = names.array_windows().find(clash) {
                 return Err(global.throw_invalid_arguments(format_args!(
-                    "Archive: level must be between 1 and 12"
+                    "Failed to create zip archive: more than one key stands for {}",
+                    bun_core::fmt::quote(name)
                 )));
             }
-            level = u8::try_from(level_num).expect("int cast");
         }
 
-        return Ok(Compression::Gzip(GzipOptions { level }));
+        Ok(match (tarball, recipe) {
+            (Some(tarball), Recipe::Tar { gzip }) => Self::packed(
+                blob_of(tarball.writer.finish(true).map_err(fail)?, global),
+                Known::Certain(Format::Tar),
+                gzip,
+            ),
+            _ => Self::Loose {
+                files: files.into(),
+                recipe,
+            },
+        })
     }
 
-    // No compress option specified in options object means no compression
-    Ok(Compression::None)
-}
-
-fn create_archive(data: Vec<u8>, compress: Compression) -> Box<Archive> {
-    let store = Store::init(data);
-    Box::new(Archive { store, compress })
-}
-
-/// `JSValue::as_::<Blob>()` shim — kept as a free fn. Returns a shared
-/// borrow (BACKREF: m_ctx payload kept live by the JSC cell rooted by `value`
-/// on the caller's stack) so callers don't open-code `unsafe { &*ptr }`.
-#[inline]
-fn blob_from_js(value: JSValue) -> Option<&'static Blob> {
-    value.as_class_ref::<Blob>()
-}
-
-/// Shared helper that builds tarball bytes from a JS object
-fn build_tarball_from_object(global: &JSGlobalObject, obj: JSValue) -> JsResult<Vec<u8>> {
-    use libarchive::lib;
-
-    let Some(js_obj) = obj.get_object() else {
-        return Err(global.throw_invalid_arguments(format_args!("Expected an object")));
-    };
-
-    // Set up archive first
-    let mut growing_buffer = lib::GrowingBuffer::init();
-    // errdefer growing_buffer.deinit() — handled by Drop on Vec<u8>
-
-    let archive = lib::WriteArchive::new();
-    let archive_ref: &lib::Archive = &archive;
-
-    if archive_ref.write_set_format_pax_restricted() != lib::Result::Ok {
-        return Err(global.throw_invalid_arguments(format_args!(
-            "Failed to create tarball: ArchiveFormatError"
-        )));
-    }
-
-    // `archive` is a live `archive_write_new()` handle (see `Archive::write_new`
-    // above); `growing_buffer` is stack-local and outlives all callback invocations
-    // (the archive is closed before this fn returns).
-    let open_rc = lib::archive_write_open2(
-        &archive,
-        (&raw mut growing_buffer).cast(),
-        Some(lib::GrowingBuffer::open_callback),
-        Some(lib::GrowingBuffer::write_callback),
-        Some(lib::GrowingBuffer::close_callback),
-        None,
-    );
-    if open_rc != 0 {
-        return Err(global
-            .throw_invalid_arguments(format_args!("Failed to create tarball: ArchiveOpenError")));
-    }
-
-    let entry = lib::OwnedEntry::new();
-    let entry_ref: &lib::Entry = &entry;
-
-    let now_secs: isize = isize::try_from(bun_core::time::milli_timestamp() / 1000).unwrap_or(0);
-
-    // Iterate over object properties and write directly to archive
-    let iter = jsc::JSPropertyIterator::init(
-        global,
-        js_obj,
-        jsc::PropertyIteratorOptions {
-            skip_empty_name: true,
-            include_value: true,
-        },
-    )?;
-
-    while let Some((key, value)) = iter.next()? {
-        if value == JSValue::ZERO {
-            continue;
+    fn format(&self) -> Option<Format> {
+        match self {
+            Self::Packed { known, .. } => known.format(),
+            Self::Loose { recipe, .. } => Some(match recipe {
+                Recipe::Tar { .. } => Format::Tar,
+                Recipe::Zip(_) => Format::Zip,
+            }),
         }
+    }
 
-        // Get the key as a null-terminated string
-        let key_slice = key.to_utf8();
-        let key_str = ZBox::from_vec_with_nul(key_slice.slice().to_vec());
-
-        // Get data - use view for Blob/ArrayBuffer, convert for strings
-        let mut array_buffer = None;
-        let data_slice = get_entry_data(global, value, &mut array_buffer)?;
-
-        // Write entry to archive
-        let data = data_slice.slice();
-        let _ = entry_ref.clear();
-        // Same platform split as `pack_command::add_archive_entry`: the process
-        // locale is always "C", so libarchive's locale-keyed pax writer is only
-        // lossless with raw bytes on POSIX and with the UTF-8 form on Windows.
-        #[cfg(windows)]
-        entry_ref.set_pathname_utf8(key_str.as_zstr());
-        #[cfg(not(windows))]
-        entry_ref.set_pathname(key_str.as_zstr());
-        entry_ref.set_size(i64::try_from(data.len()).expect("int cast"));
-        entry_ref.set_filetype(FILETYPE_REGULAR);
-        entry_ref.set_perm(0o644);
-        entry_ref.set_mtime(now_secs, 0);
-
-        // `Warn` means the header was still written (libarchive fell back to a
-        // per-entry binary hdrcharset for a name its locale machinery could not
-        // convert); only `Failed`/`Fatal` mean no header was produced.
-        if !archive_ref.write_header(entry_ref).succeeded() {
+    #[inline(never)]
+    #[optimize(size)]
+    fn with_options(&self, global: &JSGlobalObject, options: &Options) -> JsResult<Self> {
+        if let (Some(wanted), Some(format)) = (options.format, self.format())
+            && wanted != format
+        {
             return Err(global.throw_invalid_arguments(format_args!(
-                "Failed to create tarball: ArchiveHeaderError"
+                "Archive: format option differs from the format of the archive"
             )));
         }
-        if archive_ref.write_data(data) < 0 {
-            return Err(global.throw_invalid_arguments(format_args!(
-                "Failed to create tarball: ArchiveWriteError"
-            )));
+        let mut contents = self.clone();
+        match &mut contents {
+            Self::Packed { known, gzip, .. } => {
+                if let (Known::Nothing, Some(format)) = (*known, options.format) {
+                    *known = Known::Claimed(format);
+                }
+                *gzip = options.gzip_around(global, *known, *gzip)?;
+            }
+            Self::Loose { recipe, .. } => match recipe {
+                Recipe::Tar { gzip } => *gzip = options.gzip(global)?.or(*gzip),
+                Recipe::Zip(zip) => zip.compression = options.zip(global, zip.compression)?,
+            },
         }
-        if archive_ref.write_finish_entry() != lib::Result::Ok {
-            return Err(global.throw_invalid_arguments(format_args!(
-                "Failed to create tarball: ArchiveFinishEntryError"
-            )));
+        Ok(contents)
+    }
+
+    fn estimated_size(&self) -> usize {
+        match self {
+            Self::Packed { data, .. } => data.shared_view().len(),
+            Self::Loose { files, .. } => (files.iter())
+                .map(|file| match &file.origin {
+                    Origin::Memory(bytes) => (**bytes).as_ref().len(),
+                    Origin::File(_) => 0,
+                } + file.name.len() + size_of::<NewFile>())
+                .sum(),
+        }
+    }
+}
+
+/// `Blob::init` makes no store for no bytes.
+fn blob_of(data: Vec<u8>, global: &JSGlobalObject) -> Blob {
+    Blob::init_with_store(Store::init(data), global)
+}
+
+struct Span {
+    all: Arc<Vec<u8>>,
+    range: Range<usize>,
+}
+
+impl AsRef<[u8]> for Span {
+    fn as_ref(&self) -> &[u8] {
+        &self.all[self.range.start..self.range.end]
+    }
+}
+
+struct Written {
+    name: Box<[u8]>,
+    permissions: Option<Mode>,
+    contents: Range<usize>,
+}
+
+/// Written right away, for as long as nothing has to be read from the disk.
+struct Tarball {
+    writer: tar::writer::Writer<Vec<u8>>,
+    entries: Vec<Written>,
+}
+
+impl Tarball {
+    fn new() -> Self {
+        Self {
+            writer: tar::writer::Writer::new(Vec::new(), tar::writer::Names::for_host()),
+            entries: Vec::new(),
         }
     }
 
-    if archive_ref.write_close() != lib::Result::Ok {
-        return Err(global
-            .throw_invalid_arguments(format_args!("Failed to create tarball: ArchiveCloseError")));
+    fn add(
+        &mut self,
+        name: &[u8],
+        data: &[u8],
+        permissions: Option<Mode>,
+        now: i64,
+    ) -> tar::Result<()> {
+        self.writer.header(&tar::writer::File {
+            path: name,
+            size: data.len() as u64,
+            perm: permissions.unwrap_or(pack::USUAL_PERMISSIONS),
+            mtime: now / 1000,
+        })?;
+        let start = self.writer.written() as usize;
+        self.writer.data(data)?;
+        self.entries.push(Written {
+            name: name.into(),
+            permissions,
+            contents: start..start + data.len(),
+        });
+        Ok(())
     }
 
-    match growing_buffer.to_owned_slice() {
-        Ok(v) => Ok(v),
-        Err(_) => {
-            Err(global
-                .throw_invalid_arguments(format_args!("Failed to create tarball: OutOfMemory")))
-        }
+    fn into_files(self, now: i64) -> tar::Result<Vec<NewFile>> {
+        let all = Arc::new(self.writer.finish(false)?);
+        let files = self.entries.into_iter().map(|entry| NewFile {
+            name: entry.name,
+            origin: Origin::Memory(Arc::new(Span {
+                all: Arc::clone(&all),
+                range: entry.contents,
+            })),
+            permissions: entry.permissions,
+            modified: now,
+        });
+        Ok(files.collect())
     }
 }
 
@@ -391,12 +854,6 @@ fn get_entry_data<'a>(
     value: JSValue,
     array_buffer: &'a mut Option<bun_jsc::ArrayBuffer>,
 ) -> JsResult<Utf8Bytes<'a>> {
-    // For Blob, use sharedView (no copy needed). The backing store outlives
-    // the returned slice for the duration of the caller's tarball build.
-    if let Some(blob) = blob_from_js(value) {
-        return Ok(Utf8Bytes::Borrowed(blob.shared_view()));
-    }
-
     // For ArrayBuffer/TypedArray, use view (no copy needed)
     if let Some(buffer) = value.as_array_buffer(global) {
         return Ok(Utf8Bytes::Borrowed(array_buffer.insert(buffer).slice()));
@@ -406,111 +863,149 @@ fn get_entry_data<'a>(
     value.to_utf8(global)
 }
 
-/// Static method: Archive.write(path, data, options?)
-/// Creates and writes an archive to disk in one operation.
-/// For Archive instances, uses the archive's compression settings unless overridden by options.
-/// Options:
-///   - gzip: { level?: number } - Override compression settings
-#[bun_jsc::host_fn]
-pub fn write(global: &JSGlobalObject, callframe: &CallFrame) -> JsResult<JSValue> {
-    let [path_arg, data_arg, options_arg] = callframe.arguments_as_array::<3>();
-    if data_arg.is_empty() {
+/// APPNOTE.TXT 4.4.17: no drive, no root, and `/` only. Empty if that leaves nothing.
+fn zip_name(global: &JSGlobalObject, key: &[u8]) -> JsResult<Vec<u8>> {
+    let mut name = extract::resolved(&key[bun_paths::root(key).len()..])?;
+    if let [drive, colon @ b':', ..] = name.as_mut_slice()
+        && drive.is_ascii_alphabetic()
+    {
+        *colon = b'_';
+    }
+    if !name.is_empty() && key.last().is_some_and(|&last| portable::is_sep(last)) {
+        name.push(b'/');
+    }
+    if strings::contains_char(key, 0) {
         return Err(global.throw_invalid_arguments(format_args!(
-            "Archive.write requires 2 arguments (path, data)"
+            "Failed to create zip archive: {} has a null byte in it",
+            bun_core::fmt::quote(key)
         )));
     }
-
-    // Get the path
-    if !path_arg.is_string() {
-        return Err(global.throw_invalid_arguments(format_args!(
-            "Archive.write: first argument must be a string path"
-        )));
+    if name.len() > usize::from(u16::MAX) {
+        let error = bun_zip::Problem::NameTooLong.into();
+        return Err(global.throw_value(error_to_js(global, &error)));
     }
+    Ok(name)
+}
 
-    let path_slice = path_arg.to_utf8(global)?;
+#[optimize(size)]
+fn path_from_js(global: &JSGlobalObject, path: JSValue) -> JsResult<Box<[u8]>> {
+    let path = path.to_utf8(global)?;
+    Valid::no_null_bytes(&path, "path", "a string", global)?;
+    Ok(path.slice().into())
+}
 
-    // Parse options for compression override
-    let options_compress = parse_compression_options(global, options_arg)?;
-
-    // For Archive instances, use options override or archive's compression settings
-    if let Some(archive) = data_arg.as_class_ref::<Archive>() {
-        let compress = if !matches!(options_compress, Compression::None) {
-            options_compress
-        } else {
-            archive.compress
-        };
-        return start_write_task(
-            global,
-            WriteData::Store(archive.store.clone()),
-            path_slice.slice(),
-            compress,
-        );
-    }
-
-    // For Blobs, use store reference with options compression
-    if let Some(blob) = blob_from_js(data_arg) {
-        if let Some(store) = blob.store.get().as_ref() {
-            return start_write_task(
-                global,
-                WriteData::Store(store.clone()),
-                path_slice.slice(),
-                options_compress,
-            );
+/// As `fs.stat()` has it, or only the permissions.
+fn permissions_from_js(global: &JSGlobalObject, mode: JSValue) -> JsResult<Mode> {
+    match mode.get_number() {
+        Some(mode) if mode.fract() == 0.0 && (0.0..=f64::from(u16::MAX)).contains(&mode) => {
+            Ok(mode as Mode & 0o777)
         }
+        _ => Err(global.throw_invalid_arguments(format_args!(
+            "Archive: mode must be an integer between 0 and 0o177777"
+        ))),
     }
-
-    // For ArrayBuffer/TypedArray, copy the data with options compression
-    if let Some(array_buffer) = data_arg.as_array_buffer(global) {
-        let data = array_buffer.slice().to_vec();
-        return start_write_task(
-            global,
-            WriteData::Owned(data),
-            path_slice.slice(),
-            options_compress,
-        );
-    }
-
-    // For plain objects, build a tarball with options compression
-    if data_arg.is_object() {
-        let data = build_tarball_from_object(global, data_arg)?;
-        return start_write_task(
-            global,
-            WriteData::Owned(data),
-            path_slice.slice(),
-            options_compress,
-        );
-    }
-
-    Err(global.throw_invalid_arguments(format_args!(
-        "Expected an object, Blob, TypedArray, ArrayBuffer, or Archive"
-    )))
 }
 
 impl Archive {
+    /// `new Archive(data, options?)`. `data` is an archive, or an object with what goes into one.
+    pub(crate) fn constructor(
+        cx: &mut JsScope<'_>,
+        data: JsLocal<'_>,
+        options: JsLocal<'_>,
+    ) -> JsResult<Self> {
+        let global = cx.global();
+        let options = Options::from_js(global, options.to_js())?;
+        let expected = "an object, Blob, TypedArray, or ArrayBuffer";
+        let contents = Contents::from_js(global, data.to_js(), &options, expected)?;
+        Ok(Self {
+            estimated_size: contents.estimated_size(),
+            contents,
+        })
+    }
+
+    /// `Archive.write(path, data, options?)`. `options` override the compression of an `Archive` given as `data`.
+    pub(crate) fn write(
+        cx: &mut JsScope<'_>,
+        path: JsLocal<'_>,
+        data: JsLocal<'_>,
+        options: JsLocal<'_>,
+    ) -> JsResult<JSValue> {
+        let cx = cx.js_thread();
+        let global = cx.global();
+        let (path_arg, data_arg) = (path.to_js(), data.to_js());
+
+        if !path_arg.is_string() {
+            return Err(global.throw_invalid_arguments(format_args!(
+                "Archive.write: first argument must be a string path"
+            )));
+        }
+        let path = path_from_js(global, path_arg)?;
+
+        let mut options = Options::from_js(global, options.to_js())?;
+        let contents = match data_arg.as_class_ref::<Archive>() {
+            Some(archive) => archive.contents.with_options(global, &options)?,
+            None => {
+                if (path.last_chunk::<4>()).is_some_and(|end| end.eq_ignore_ascii_case(b".zip"))
+                    && options.compress != Some(Method::Gzip)
+                    && !data_arg.is::<Blob>()
+                    && data_arg.as_array_buffer(global).is_none()
+                {
+                    options.format.get_or_insert(Format::Zip);
+                }
+                let expected = "an object, Blob, TypedArray, ArrayBuffer, or Archive";
+                Contents::from_js(global, data_arg, &options, expected)?
+            }
+        };
+        Ok(Task::start(&cx, contents, Operation::Write { path }, None))
+    }
+
+    /// `Bun.write(destination, archive, options?)`
+    #[inline(never)]
+    #[optimize(size)]
+    pub(crate) fn write_to_blob(
+        &self,
+        cx: &JsThread<'_>,
+        destination: Blob,
+        options: &WriteFileOptions,
+    ) -> JsResult<JSValue> {
+        bun_removable_features::removable_definition!(Archive, Self::write_to_blob);
+        let of_s3 = options.extra_options.filter(|_| destination.is_s3());
+        let of_s3 = of_s3.map(|it| copy_options(it, cx.global())).transpose()?;
+        let mut destination = Located::new(destination);
+        destination.pin();
+        let operation = Operation::WriteToBlob {
+            destination,
+            mkdirp: options.mkdirp_if_not_exists,
+            mode: options.mode,
+        };
+        let of_s3 = of_s3.map(|it| Strong::create(it, cx.global()));
+        Ok(Task::start(cx, self.contents.clone(), operation, of_s3))
+    }
+
     /// Instance method: archive.extract(path, options?)
     /// Extracts the archive to the given path
     /// Options:
     ///   - glob: string | string[] - Only extract files matching the glob pattern(s). Supports negative patterns with "!".
+    ///   - mtime: boolean - Whether to restore modification times. The default is true.
     /// Returns Promise<number> with count of extracted files
-    #[bun_jsc::host_fn(method)]
     pub(crate) fn extract(
         &self,
-        global: &JSGlobalObject,
-        callframe: &CallFrame,
+        cx: &mut JsScope<'_>,
+        path: JsLocal<'_>,
+        options: JsLocal<'_>,
     ) -> JsResult<JSValue> {
-        let [path_arg, options_arg] = callframe.arguments_as_array::<2>();
-        if path_arg.is_empty() || !path_arg.is_string() {
+        let cx = cx.js_thread();
+        let global = cx.global();
+        let (path_arg, options_arg) = (path.to_js(), options.to_js());
+        if !path_arg.is_string() {
             return Err(global.throw_invalid_arguments(format_args!(
                 "Archive.extract requires a path argument"
             )));
         }
 
-        let path_slice = path_arg.to_utf8(global)?;
+        let path = path_from_js(global, path_arg)?;
 
-        // Parse options
-        let mut glob_patterns: Option<Vec<Box<[u8]>>> = None;
-        // errdefer freePatterns — handled by Drop on Vec<Box<[u8]>>
-
+        let (mut globs, mut restores_times) = (None, true);
         if !options_arg.is_undefined_or_null() {
             if !options_arg.is_object() {
                 return Err(global.throw_invalid_arguments(format_args!(
@@ -518,24 +1013,30 @@ impl Archive {
                 )));
             }
 
-            // Parse glob option
             if let Some(glob_val) = options_arg.get_truthy(global, "glob")? {
-                glob_patterns = parse_pattern_arg(global, glob_val, b"Archive.extract", b"glob")?;
+                globs = parse_pattern_arg(global, glob_val, b"Archive.extract", b"glob")?;
             }
+            restores_times = (options_arg.get_boolean_strict(global, "mtime")?).unwrap_or(true);
         }
 
-        start_extract_task(global, &self.store, path_slice.slice(), glob_patterns)
+        let operation = Operation::Extract {
+            path,
+            globs,
+            restores_times,
+        };
+        Ok(self.start(&cx, operation))
     }
 }
 
 /// Parse a string or array of strings into a pattern list.
 /// Returns null for empty strings or empty arrays (treated as "no filter").
+#[optimize(size)]
 fn parse_pattern_arg(
     global: &JSGlobalObject,
     arg: JSValue,
     api_name: &[u8],
     name: &[u8],
-) -> JsResult<Option<Vec<Box<[u8]>>>> {
+) -> JsResult<Option<Vec<GlobPattern>>> {
     // Single string
     if arg.is_string() {
         let str_slice = arg.to_utf8(global)?;
@@ -543,8 +1044,7 @@ fn parse_pattern_arg(
         if str_slice.slice().is_empty() {
             return Ok(None);
         }
-        let pattern: Box<[u8]> = Box::from(str_slice.slice());
-        let patterns = vec![pattern];
+        let patterns = vec![GlobPattern::new(str_slice.slice())];
         return Ok(Some(patterns));
     }
 
@@ -556,9 +1056,8 @@ fn parse_pattern_arg(
             return Ok(None);
         }
 
-        let mut patterns: Vec<Box<[u8]>> =
+        let mut patterns: Vec<GlobPattern> =
             Vec::with_capacity(usize::try_from(len).expect("int cast"));
-        // errdefer { for p free; deinit } — handled by Drop on Vec<Box<[u8]>>
 
         // Use index-based iteration for safety (avoids issues if array mutates)
         let mut i: u32 = 0;
@@ -577,8 +1076,7 @@ fn parse_pattern_arg(
                 i += 1;
                 continue;
             }
-            let pattern: Box<[u8]> = Box::from(str_slice.slice());
-            patterns.push(pattern);
+            patterns.push(GlobPattern::new(str_slice.slice()));
             i += 1;
         }
 
@@ -597,41 +1095,37 @@ fn parse_pattern_arg(
     )))
 }
 
-// freePatterns deleted — Vec<Box<[u8]>> drops elements then itself.
-
 impl Archive {
     /// Instance method: archive.blob()
     /// Returns Promise<Blob> with the archive data (compressed if gzip was set in options)
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn blob(&self, global: &JSGlobalObject, _frame: &CallFrame) -> JsResult<JSValue> {
-        start_blob_task(global, &self.store, self.compress, BlobOutputType::Blob)
+    pub(crate) fn blob(&self, cx: &mut JsScope<'_>) -> JSValue {
+        self.start(&cx.js_thread(), Operation::Blob)
     }
 
     /// Instance method: archive.bytes()
     /// Returns Promise<Uint8Array> with the archive data (compressed if gzip was set in options)
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn bytes(&self, global: &JSGlobalObject, _frame: &CallFrame) -> JsResult<JSValue> {
-        start_blob_task(global, &self.store, self.compress, BlobOutputType::Bytes)
+    pub(crate) fn bytes(&self, cx: &mut JsScope<'_>) -> JSValue {
+        self.start(&cx.js_thread(), Operation::Bytes)
     }
 
     /// Instance method: archive.files(glob?)
     /// Returns Promise<Map<string, File>> with archive file contents
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn files(
-        &self,
-        global: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let glob_arg = callframe.argument(0);
+    pub(crate) fn files(&self, cx: &mut JsScope<'_>, glob: JsLocal<'_>) -> JsResult<JSValue> {
+        let cx = cx.js_thread();
+        let glob = glob.to_js();
 
-        let mut glob_patterns: Option<Vec<Box<[u8]>>> = None;
-        // errdefer freePatterns — handled by Drop
-
-        if !glob_arg.is_undefined_or_null() {
-            glob_patterns = parse_pattern_arg(global, glob_arg, b"Archive.files", b"glob")?;
+        let mut globs = None;
+        if !glob.is_undefined_or_null() {
+            globs = parse_pattern_arg(cx.global(), glob, b"Archive.files", b"glob")?;
         }
 
-        start_files_task(global, &self.store, glob_patterns)
+        Ok(self.start(&cx, Operation::Files { globs }))
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn start(&self, cx: &JsThread<'_>, operation: Operation) -> JSValue {
+        Task::start(cx, self.contents.clone(), operation, None)
     }
 }
 
@@ -639,637 +1133,941 @@ impl Archive {
 // Generic Async Task Infrastructure
 // ============================================================================
 
-pub enum PromiseResult {
-    Resolve(JSValue),
-    Reject(JSValue),
-}
-
-impl PromiseResult {
-    fn fulfill(self, global: &JSGlobalObject, promise: &mut JSPromise) -> JsResult<()> {
-        match self {
-            PromiseResult::Resolve(v) => promise.resolve(global, v),
-            PromiseResult::Reject(v) => promise.reject_with_async_stack(global, Ok(v)),
-        }
-    }
-}
-
-/// One `Bun.Archive` operation's pool-side work: `run` on the thread pool
-/// stores its result on `self`; `run_from_js` turns it into the promise's
-/// value. It is the off-thread part of an `AsyncTask<C>` job.
-pub trait TaskContext: Send + 'static {
-    /// Runs on thread pool. Stores its result on `self`.
-    fn run(&mut self);
-    fn run_from_js(&mut self, global: &JSGlobalObject) -> JsResult<PromiseResult>;
-}
-
-/// The job for a `TaskContext`: the context off-thread, its promise on the JS side.
-pub struct AsyncTask<C: TaskContext>(core::marker::PhantomData<C>);
-
-impl<C: TaskContext> bun_jsc::JobContext for AsyncTask<C> {
-    type OffThread = C;
-    type Js = JSPromiseStrong;
-    fn run(ctx: &mut C, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
-        ctx.run();
-        Some(done)
-    }
-    fn then(mut ctx: C, mut promise: JSPromiseStrong, cx: &bun_jsc::JsThread<'_>) -> JsResult<()> {
-        let global = cx.global();
-        let promise = promise.swap();
-        let result = match ctx.run_from_js(global) {
-            Ok(r) => r,
-            Err(e) => {
-                // JSError means exception is already pending
-                return promise.reject(global, Err(e));
-            }
-        };
-        result.fulfill(global, promise)
-    }
-}
-
-impl<C: TaskContext> AsyncTask<C> {
-    /// Schedule `ctx` on the work pool; returns the promise it settles.
-    fn start(global: &JSGlobalObject, ctx: C) -> JSValue {
-        let promise = JSPromiseStrong::init(global);
-        let value = promise.value();
-        bun_jsc::Job::<Self>::schedule(&global.js_thread(), ctx, promise);
-        value
-    }
-}
-
-// ============================================================================
-// Task Contexts
-// ============================================================================
-
-#[derive(thiserror::Error, strum::IntoStaticStr, Debug)]
-pub enum ExtractError {
-    #[error("ReadError")]
-    ReadError,
-}
-
-pub enum ExtractResult {
-    Success(u32),
-    Err(ExtractError),
-}
-
-pub struct ExtractContext {
-    store: RefPtr<Store>,
-    path: Box<[u8]>,
-    glob_patterns: Option<Vec<Box<[u8]>>>,
-    result: ExtractResult,
-}
-
-impl TaskContext for ExtractContext {
-    fn run(&mut self) {
-        self.result = self.do_run();
-    }
-
-    fn run_from_js(&mut self, global: &JSGlobalObject) -> JsResult<PromiseResult> {
-        Ok(match &self.result {
-            ExtractResult::Success(count) => {
-                PromiseResult::Resolve(JSValue::js_number(*count as f64))
-            }
-            ExtractResult::Err(e) => PromiseResult::Reject(
-                global.create_error_instance(format_args!("{}", <&'static str>::from(e))),
-            ),
-        })
-    }
-}
-
-impl ExtractContext {
-    fn do_run(&mut self) -> ExtractResult {
-        // If we have glob patterns, use filtered extraction
-        if self.glob_patterns.is_some() {
-            let count = match extract_to_disk_filtered(
-                self.store.shared_view(),
-                &self.path,
-                self.glob_patterns.as_deref(),
-            ) {
-                Ok(c) => c,
-                Err(_) => return ExtractResult::Err(ExtractError::ReadError),
-            };
-            return ExtractResult::Success(count);
-        }
-
-        // Otherwise use the fast path without filtering
-        let count = match libarchive::Archiver::extract_to_disk(
-            self.store.shared_view(),
-            &self.path,
-            None,
-            &mut (),
-            libarchive::ExtractOptions {
-                depth_to_skip: 0,
-                close_handles: true,
-                log: false,
-                npm: false,
-            },
-        ) {
-            Ok(c) => c,
-            Err(_) => return ExtractResult::Err(ExtractError::ReadError),
-        };
-        ExtractResult::Success(count)
-    }
-}
-
-pub(crate) type ExtractTask = AsyncTask<ExtractContext>;
-
-fn start_extract_task(
-    global: &JSGlobalObject,
-    store: &RefPtr<Store>,
-    path: &[u8],
-    glob_patterns: Option<Vec<Box<[u8]>>>,
-) -> JsResult<JSValue> {
-    let path_copy: Box<[u8]> = Box::from(path);
-    // errdefer free(path_copy) — Drop handles it
-
-    let store = store.clone();
-    // errdefer store.deref() — Drop handles it
-
-    Ok(ExtractTask::start(
-        global,
-        ExtractContext {
-            store,
-            path: path_copy,
-            glob_patterns,
-            result: ExtractResult::Err(ExtractError::ReadError),
-        },
-    ))
-}
-
-#[derive(Clone, Copy)]
-enum BlobOutputType {
+#[expect(clippy::large_enum_variant, reason = "there is one for each task")]
+enum Operation {
+    Extract {
+        path: Box<[u8]>,
+        globs: Option<Vec<GlobPattern>>,
+        restores_times: bool,
+    },
+    Files {
+        globs: Option<Vec<GlobPattern>>,
+    },
     Blob,
     Bytes,
+    Write {
+        path: Box<[u8]>,
+    },
+    WriteToBlob {
+        destination: Located,
+        mkdirp: Option<bool>,
+        mode: Option<Mode>,
+    },
 }
 
-enum BlobResult {
-    Compressed(Vec<u8>),
-    Uncompressed,
-    Err(CompressError),
-}
-
-pub struct BlobContext {
-    store: RefPtr<Store>,
-    compress: Compression,
-    output_type: BlobOutputType,
-    result: BlobResult,
-}
-
-impl TaskContext for BlobContext {
-    fn run(&mut self) {
-        self.result = match &self.compress {
-            Compression::Gzip(opts) => match compress_gzip(self.store.shared_view(), opts.level) {
-                Ok(data) => BlobResult::Compressed(data),
-                Err(e) => BlobResult::Err(e),
-            },
-            Compression::None => BlobResult::Uncompressed,
-        };
-    }
-
-    fn run_from_js(&mut self, global: &JSGlobalObject) -> JsResult<PromiseResult> {
-        match core::mem::replace(&mut self.result, BlobResult::Uncompressed) {
-            BlobResult::Err(e) => Ok(PromiseResult::Reject(e.to_js(global))),
-            BlobResult::Compressed(data) => {
-                // self.result already replaced with Uncompressed above — ownership transferred
-                Ok(PromiseResult::Resolve(match self.output_type {
-                    BlobOutputType::Blob => {
-                        let blob_ptr =
-                            Blob::new(Blob::create_with_bytes_and_allocator(data, global, false));
-                        // SAFETY: blob_ptr is the heap allocation just produced by Blob::new.
-                        unsafe { (*blob_ptr).to_js(global) }
-                    }
-                    BlobOutputType::Bytes => {
-                        // Ownership transfers to JSC's `MarkedArrayBuffer_deallocator`.
-                        JSValue::create_buffer_from_box(global, data.into_boxed_slice())?
-                    }
-                }))
-            }
-            BlobResult::Uncompressed => Ok(match self.output_type {
-                BlobOutputType::Blob => {
-                    // The clone bumps the refcount; ownership of
-                    // the new ref transfers into the Blob via init_with_store.
-                    let store = self.store.clone();
-                    let blob_ptr = Blob::new(Blob::init_with_store(store, global));
-                    // SAFETY: blob_ptr is the heap allocation just produced by Blob::new.
-                    PromiseResult::Resolve(unsafe { (*blob_ptr).to_js(global) })
-                }
-                BlobOutputType::Bytes => {
-                    // On allocation failure, reject the promise instead of aborting.
-                    let view = self.store.shared_view();
-                    let mut dup: Vec<u8> = Vec::new();
-                    if dup.try_reserve_exact(view.len()).is_err() {
-                        return Ok(PromiseResult::Reject(global.create_out_of_memory_error()));
-                    }
-                    dup.extend_from_slice(view);
-                    PromiseResult::Resolve(JSValue::create_buffer_from_box(
-                        global,
-                        dup.into_boxed_slice(),
-                    )?)
-                }
-            }),
-        }
-    }
-}
-
-pub(crate) type BlobTask = AsyncTask<BlobContext>;
-
-fn start_blob_task(
-    global: &JSGlobalObject,
-    store: &RefPtr<Store>,
-    compress: Compression,
-    output_type: BlobOutputType,
-) -> JsResult<JSValue> {
-    let store = store.clone();
-    // errdefer store.deref() — Drop handles it
-
-    Ok(BlobTask::start(
-        global,
-        BlobContext {
-            store,
-            compress,
-            output_type,
-            result: BlobResult::Uncompressed,
-        },
-    ))
-}
-
-enum WriteResult {
-    Success,
-    Err(CompressError),
-    SysErr(bun_sys::Error),
-}
-
-enum WriteData {
-    Owned(Vec<u8>),
-    Store(RefPtr<Store>),
-}
-
-pub struct WriteContext {
-    data: WriteData,
-    path: ZBox,
-    compress: Compression,
-    result: WriteResult,
-}
-
-impl TaskContext for WriteContext {
-    fn run(&mut self) {
-        self.result = self.do_run();
-    }
-
-    fn run_from_js(&mut self, global: &JSGlobalObject) -> JsResult<PromiseResult> {
-        Ok(match &self.result {
-            WriteResult::Success => PromiseResult::Resolve(JSValue::UNDEFINED),
-            WriteResult::Err(e) => PromiseResult::Reject(e.to_js(global)),
-            WriteResult::SysErr(sys_err) => PromiseResult::Reject(sys_err.to_js(global)),
-        })
-    }
-}
-
-impl WriteContext {
-    fn do_run(&mut self) -> WriteResult {
-        let source_data: &[u8] = match &self.data {
-            WriteData::Owned(d) => d,
-            WriteData::Store(s) => s.shared_view(),
-        };
-        let compressed_buf;
-        let data_to_write: &[u8] = match &self.compress {
-            Compression::Gzip(opts) => {
-                compressed_buf = match compress_gzip(source_data, opts.level) {
-                    Ok(v) => v,
-                    Err(e) => return WriteResult::Err(e),
-                };
-                &compressed_buf
-            }
-            Compression::None => source_data,
-        };
-        // `defer if (compress != .none) free(data_to_write)` — handled by `compressed_buf: Vec<u8>` Drop.
-
-        let file = match bun_sys::File::openat(
-            Fd::cwd(),
-            self.path.as_bytes(),
-            bun_sys::O::CREAT | bun_sys::O::WRONLY | bun_sys::O::TRUNC,
-            0o644,
-        ) {
-            Err(err) => return WriteResult::SysErr(err),
-            Ok(f) => f,
-        };
-
-        match file.write_all(data_to_write) {
-            Err(err) => WriteResult::SysErr(err),
-            Ok(_) => WriteResult::Success,
-        }
-    }
-}
-
-pub(crate) type WriteTask = AsyncTask<WriteContext>;
-
-fn start_write_task(
-    global: &JSGlobalObject,
-    data: WriteData,
-    path: &[u8],
-    compress: Compression,
-) -> JsResult<JSValue> {
-    let path_z = ZBox::from_vec_with_nul(path.to_vec());
-
-    // Ref store if using store reference — already done by caller via Arc::clone into WriteData::Store.
-    // errdefer store.deref / free(data.owned) — handled by WriteData Drop on early return.
-
-    Ok(WriteTask::start(
-        global,
-        WriteContext {
-            data,
-            path: path_z,
-            compress,
-            result: WriteResult::Success,
-        },
-    ))
+enum Outcome {
+    /// It takes the event loop to read the archive.
+    NotReadYet,
+    Extracted(u32),
+    /// What is wrong with a tarball is not told.
+    NotExtracted,
+    Files(Vec<FileEntry>),
+    /// The archive, which had to be made or read.
+    Bytes(Vec<u8>),
+    /// The archive is fine the way it was given.
+    Ready,
+    Written(u64),
 }
 
 struct FileEntry {
     path: Box<[u8]>,
     data: Vec<u8>,
-    mtime: i64,
+    modified: Modified,
 }
 
-type FileEntryList = Vec<FileEntry>;
-
-#[derive(thiserror::Error, strum::IntoStaticStr, Debug)]
-enum FilesError {
-    #[error("OutOfMemory")]
-    OutOfMemory,
-    #[error("ReadError")]
-    ReadError,
+enum Modified {
+    Ms(f64),
+    Local(DosTime),
 }
 
-enum FilesResult {
-    Success(FileEntryList),
-    LibarchiveErr(CString),
-    Err(FilesError),
+/// An archive that can be read on this thread.
+struct Opened {
+    input: Input,
+    known: Known,
 }
 
-// freeEntries deleted — Vec<FileEntry> drops each entry; FileEntry fields drop their boxes.
-
-pub struct FilesContext {
-    store: RefPtr<Store>,
-    glob_patterns: Option<Vec<Box<[u8]>>>,
-    result: FilesResult,
-}
-
-impl FilesContext {
-    fn clone_error_string(archive: &libarchive::lib::Archive) -> Option<CString> {
-        let err_str = archive.error_string();
-        if err_str.is_empty() {
-            return None;
-        }
-        CString::new(err_str).ok()
+impl Opened {
+    #[optimize(size)]
+    fn new(data: &Located, known: Known) -> Fallible<Option<Self>> {
+        let input = match &data.on_disk {
+            Some(range) if !range.is_stream().map_err(Failure::Read)? => range.open()?.0,
+            None if !data.is_s3() => Input::Memory(Arc::new(BlobBytes(data.dupe()))),
+            _ => return Ok(None),
+        };
+        Ok(Some(Self { input, known }))
     }
 
-    fn do_run(&mut self) -> Result<FilesResult, bun_alloc::AllocError> {
-        use libarchive::lib;
-        let archive = lib::ReadArchive::new();
-        configure_archive_reader(&archive);
+    fn format(&self) -> Fallible<Format> {
+        (self.known.format()).map_or_else(|| detect(self.input.view()), Ok)
+    }
 
-        if archive.read_open_memory(self.store.shared_view()) != lib::Result::Ok {
-            // SAFETY: `archive` is the live `read_new()` handle opened above.
-            return Ok(if let Some(err) = Self::clone_error_string(&archive) {
-                FilesResult::LibarchiveErr(err)
-            } else {
-                FilesResult::Err(FilesError::ReadError)
-            });
+    fn all<'a>(&'a self, buffer: &'a mut Vec<u8>) -> Fallible<&'a [u8]> {
+        let all = self.input.view().read_up_to(0, u64::MAX, buffer)?;
+        match all.len() as u64 == self.input.view().size() {
+            true => Ok(all),
+            false => Err(Failure::ArchiveShrank),
         }
+    }
 
-        let mut entries: FileEntryList = Vec::new();
-        // errdefer freeEntries(&entries) — handled by Drop on `entries`
+    #[optimize(size)]
+    fn into_vec(self) -> Fallible<Vec<u8>> {
+        let mut buffer = Vec::new();
+        match self.input {
+            Input::Memory(bytes) => return Ok(try_to_vec((*bytes).as_ref())?),
+            Input::File { .. } => self.all(&mut buffer)?,
+        };
+        Ok(buffer)
+    }
 
-        let mut entry: *mut lib::Entry = core::ptr::null_mut();
-        while archive.read_next_header(&mut entry).succeeded() {
-            let entry_ref = lib::Entry::opaque_ref(entry);
-            if entry_ref.filetype() != FILETYPE_REGULAR {
+    #[optimize(size)]
+    fn check_claim(&self) -> Fallible<()> {
+        /// Enough to look inside gzip, whose header can have 64 KiB of extra fields.
+        const START_LEN: u64 = 256 * 1024;
+        let input = self.input.view();
+        match self.known {
+            Known::Claimed(Format::Zip) => zip::count_files(input).map(drop),
+            Known::Claimed(Format::Tar) => {
+                let mut buffer = Vec::new();
+                let start = input.read_up_to(0, START_LEN, &mut buffer)?;
+                match bun_archive::open_memory(start, tar::Dialect::General) {
+                    Err(error) if start.len() as u64 == input.size() => Err(error.into()),
+                    Err(error @ tar::Error::UnrecognizedFormat) => Err(error.into()),
+                    _ => Ok(()),
+                }
+            }
+            Known::Nothing | Known::Certain(_) => Ok(()),
+        }
+    }
+
+    fn extract(
+        self,
+        path: &[u8],
+        globs: Option<&[GlobPattern]>,
+        restores_times: bool,
+    ) -> Fallible<Outcome> {
+        let extracted = with_filter(globs, |filter| match self.format()? {
+            Format::Tar => {
+                let mut buffer = Vec::new();
+                extract::tarball(self.all(&mut buffer)?, path, filter, restores_times)
+            }
+            Format::Zip => {
+                // The first look takes milliseconds.
+                let time_zone = LazyCell::new(JSGlobalObject::process_time_zone_id);
+                let to_ms = |modified| match modified {
+                    bun_zip::Modified::Utc(ms) => ms,
+                    bun_zip::Modified::Local(time) => dos_time_to_ms_in(*time_zone, time),
+                };
+                zip::extract(self.input, path, filter, restores_times.then_some(&to_ms))
+            }
+        });
+        match extracted {
+            Err(Failure::Tar(_)) => Ok(Outcome::NotExtracted),
+            extracted => extracted.map(Outcome::Extracted),
+        }
+    }
+
+    #[inline(never)]
+    fn files(self, globs: Option<&[GlobPattern]>) -> Fallible<Vec<FileEntry>> {
+        if self.format()? == Format::Tar {
+            return read_files_of_tar(self.all(&mut Vec::new())?, globs);
+        }
+        let files = with_filter(globs, |filter| zip::read_files(self.input, filter))?;
+        let files = files.into_iter().map(|file| FileEntry {
+            path: file.name.into(),
+            data: file.data,
+            modified: match file.modified {
+                bun_zip::Modified::Utc(ms) => Modified::Ms(ms as f64),
+                bun_zip::Modified::Local(time) => Modified::Local(time),
+            },
+        });
+        Ok(files.collect())
+    }
+}
+
+fn with_filter<T>(
+    globs: Option<&[GlobPattern]>,
+    run: impl FnOnce(Option<extract::Filter<'_>>) -> T,
+) -> T {
+    match globs {
+        Some(globs) => run(Some(&|path| judge(globs, path))),
+        None => run(None),
+    }
+}
+
+fn read_files_of_tar(data: &[u8], globs: Option<&[GlobPattern]>) -> Fallible<Vec<FileEntry>> {
+    let mut reader = bun_archive::open_memory(data, tar::Dialect::General)?;
+    let mut entries = Vec::new();
+    while let Some(entry) = reader.next_entry()? {
+        if entry.kind() != bun_sys::FileKind::File {
+            continue;
+        }
+        let path = bun_archive::display_path(entry)?;
+        if let Some(globs) = globs {
+            // All that `extract()` selects, and what is asked for by its key.
+            let destination = extract::destination_of(&path, false)?;
+            let verdict = match destination.map(|it| judge(globs, &it)) {
+                None | Some(extract::Verdict::NotSelected) => judge(globs, &path),
+                Some(verdict) => verdict,
+            };
+            if verdict != extract::Verdict::Selected {
                 continue;
             }
-
-            // POSIX: the raw header/pax bytes; the locale-converting
-            // `archive_entry_pathname_utf8` returns NULL for every non-ASCII
-            // name in the "C" locale, which would key the Map by "".
-            #[cfg(not(windows))]
-            let pathname = entry_ref.pathname().as_bytes();
-            #[cfg(windows)]
-            let pathname_owned = entry_pathname_utf8(entry_ref)?;
-            #[cfg(windows)]
-            let pathname: &[u8] = &pathname_owned;
-            // Apply glob pattern filtering (supports both positive and negative patterns)
-            if let Some(patterns) = &self.glob_patterns {
-                if !match_glob_patterns(patterns, pathname) {
-                    continue;
-                }
-            }
-
-            let size: usize = usize::try_from(entry_ref.size().max(0)).expect("int cast");
-            let mtime: i64 = entry_ref.mtime();
-
-            // Read data incrementally so untrusted entry sizes don't drive allocation.
-            let mut data: Vec<u8> = Vec::new();
-            while data.len() < size {
-                let to_read = (size - data.len()).min(64 * 1024);
-                data.try_reserve(to_read)
-                    .map_err(|_| bun_alloc::AllocError)?;
-                // SAFETY: `archive_read_data` only stores into the slice; the written prefix is committed below.
-                let dest = unsafe { &mut bun_core::vec::spare_bytes_mut(&mut data)[..to_read] };
-                let read = archive.read_data(dest);
-                if read < 0 {
-                    // Read error.
-                    // NOTE: both `data` and `entries` drop automatically here.
-                    // SAFETY: `archive` is the live `read_new()` handle opened above.
-                    return Ok(if let Some(err) = Self::clone_error_string(&archive) {
-                        FilesResult::LibarchiveErr(err)
-                    } else {
-                        FilesResult::Err(FilesError::ReadError)
-                    });
-                }
-                if read == 0 {
-                    break;
-                }
-                let bytes_read = usize::try_from(read).expect("int cast");
-                // SAFETY: `archive_read_data` returns exactly the byte count it wrote (`<= to_read`).
-                unsafe { bun_core::vec::commit_spare(&mut data, bytes_read) };
-            }
-            // errdefer free(data) — handled by Drop
-
-            let path_copy: Box<[u8]> = Box::from(pathname);
-            // errdefer free(path_copy) — handled by Drop
-
-            entries.push(FileEntry {
-                path: path_copy,
-                data,
-                mtime,
-            });
         }
+        let path = Box::from(path);
+        let size = usize::try_from(entry.size().max(0)).expect("int cast");
+        let modified = Modified::Ms(entry.mtime() as f64 * 1000.0);
 
-        Ok(FilesResult::Success(entries))
+        let mut data = Vec::new();
+        reader.read_data(size, &mut data)?;
+        entries.push(FileEntry {
+            path,
+            data,
+            modified,
+        });
     }
+    Ok(entries)
 }
 
-impl TaskContext for FilesContext {
-    fn run(&mut self) {
-        self.result = match self.do_run() {
-            Ok(r) => r,
-            Err(_) => FilesResult::Err(FilesError::OutOfMemory),
+fn gzip(data: &[u8], level: Level) -> Fallible<Vec<u8>> {
+    one_shot::compress_to_vec(data, Container::Gzip, level).map_err(|err| match err {
+        one_shot::Error::Alloc(err) => err.into(),
+        one_shot::Error::InsufficientSpace => tar::Error::GzipCompressionFailed.into(),
+    })
+}
+
+const DRAFT_FLAGS: i32 = O::CREAT | O::EXCL | O::RDWR | O::CLOEXEC;
+
+fn is_unsupported(err: &bun_sys::Error) -> bool {
+    matches!(
+        err.get_errno(),
+        E::EPERM | E::EINVAL | E::ESPIPE | E::EBADF | E::ENOSYS | E::ENOTSUP
+    ) || err.get_errno() == E::EOPNOTSUPP
+}
+
+/// An object store that is mounted takes a file from front to back, under its final name.
+fn try_out_drafts(dir: &Dir) -> bun_sys::Result<()> {
+    let mut buffers = [[0; 64]; 2];
+    let [first, second] = (buffers.each_mut())
+        .map(|it| FileSystem::tmpname(b"tmp", it, bun_core::fast_random()).expect("it is shorter"));
+    let draft = Tmpfile::open(dir, first, DRAFT_FLAGS, 0o600)?;
+    draft.file.pwrite_all(b"-", 1)?;
+    draft.file.pwrite_all(b"-", 0)?;
+    draft.file.pread_all(&mut [0], 0)?;
+    draft.close().rename_to(dir, second)?;
+    bun_sys::unlinkat(dir, second)
+}
+
+struct NewArchiveFile<'a> {
+    path: &'a [u8],
+    resolved: Path,
+    usual_mode: Mode,
+    exact_mode: Option<Mode>,
+    mkdirp: bool,
+}
+
+impl NewArchiveFile<'_> {
+    /// What is embedded in an executable is looked up without the prefix.
+    fn path_to_open(&self) -> &[u8] {
+        match self.resolved.strip_prefix(br"\\?\") {
+            Some(path @ [_, b':', b'\\', ..]) if cfg!(windows) => path,
+            _ => &self.resolved,
+        }
+    }
+
+    /// On Windows, `openat` has rules of its own.
+    fn is_same_to_openat(&self) -> bool {
+        let mut normal = Path::from(self.resolved.as_bytes());
+        normal.make_nt_path();
+        let both = (normal.get(4..)).zip(self.resolved.strip_prefix(br"\\?\"));
+        cfg!(unix)
+            || (both.is_some_and(|(normal, resolved)| normal.eq_ignore_ascii_case(resolved))
+                && !bun_paths::basename(&normal).eq_ignore_ascii_case(b"nul"))
+    }
+
+    fn mode(&self) -> Mode {
+        self.exact_mode.unwrap_or(self.usual_mode)
+    }
+
+    fn create(&self) -> bun_sys::Result<File> {
+        let path = self.path_to_open();
+        creating_parents(&mut { self.mkdirp }, path, || {
+            self.create_at(Fd::cwd(), path, 0)
+        })
+    }
+
+    #[optimize(size)]
+    fn create_at(&self, dir: Fd, path: &[u8], flags: i32) -> bun_sys::Result<File> {
+        let flags = flags | O::CREAT | O::WRONLY;
+        let Some(mode) = self.exact_mode.filter(|_| cfg!(unix)) else {
+            return File::openat(dir, path, flags | O::TRUNC, self.mode());
         };
+        // Only the owner can change it, which has to come up while there is something to keep.
+        let file = File::openat(dir, path, flags, mode)?;
+        bun_sys::fchmod(file.fd(), mode & file.stat()?.st_mode as Mode)?;
+        bun_sys::ftruncate(file.fd(), 0)?;
+        bun_sys::fchmod(file.fd(), mode)?;
+        Ok(file)
     }
 
-    fn run_from_js(&mut self, global: &JSGlobalObject) -> JsResult<PromiseResult> {
-        match &mut self.result {
-            FilesResult::Success(entries) => {
-                let map = JSMap::create(global);
-                let Some(mut map_ptr) = JSMap::from_js(map) else {
-                    return Ok(PromiseResult::Reject(
-                        global.create_error_instance(format_args!("Failed to create Map")),
-                    ));
+    /// `None` if there is nothing yet.
+    fn is_regular(&self) -> Option<bool> {
+        #[cfg(unix)]
+        let stat = bun_sys::stat(&self.resolved);
+        #[cfg(windows)]
+        if bun_archive::input::is_device(&self.resolved) {
+            return Some(false);
+        }
+        // To follow a symlink to a pipe is to connect to it.
+        #[cfg(windows)]
+        let stat = bun_sys::lstat(&self.resolved);
+        Some(S::ISREG(stat.ok()?.st_mode as _))
+    }
+
+    fn open_parent(&self) -> bun_sys::Result<Dir> {
+        let path = self.path_to_open();
+        let parent = Path::from(bun_paths::dirname(path).unwrap_or(b"."));
+        creating_parents(&mut { self.mkdirp }, path, || {
+            #[cfg(unix)]
+            return beneath::open_dir(Fd::cwd(), &parent, Symlinks::Follow);
+            #[cfg(windows)]
+            return Dir::cwd().open_at_with(&parent, O::PATH);
+        })
+    }
+
+    /// Without holding the archive in memory, and without touching the path before it is complete. `None` if that cannot be done.
+    #[optimize(size)]
+    fn stream(&self, write: &dyn Fn(&File) -> Fallible<u64>) -> Fallible<Option<u64>> {
+        let name = Path::from(bun_paths::basename(&self.resolved));
+        // A share and `c:name` are not in the working directory, and nothing is renamed to a stream.
+        let is_below_root = bun_paths::dirname(&self.resolved).is_some();
+        if (!is_below_root && !bun_paths::root(&self.resolved).is_empty())
+            || (cfg!(windows) && strings::contains_char(&name, b':'))
+        {
+            return Ok(None);
+        }
+        if name.is_empty() || !self.resolved.ends_with(&name) || self.is_regular() == Some(false) {
+            return Ok(None);
+        }
+        // Windows does not open it once more to rename it.
+        if cfg!(windows) && self.mode() & 0o200 == 0 {
+            return Ok(None);
+        }
+        // The working directory can change in the meantime.
+        let dir = match self.open_parent() {
+            Ok(dir) => dir,
+            Err(err) if err.get_errno() == E::ENOENT => return Err(Failure::Write(err)),
+            Err(_) => return Ok(None),
+        };
+        let is_taken = match bun_sys::lstatat(&dir, &name) {
+            // Root can create files next to /dev/stdout, where there is little room.
+            #[cfg(unix)]
+            Ok(stat)
+                if S::ISLNK(stat.st_mode as _)
+                    && let Ok(dev) = bun_sys::stat(bun_core::zstr!("/dev"))
+                    && bun_sys::fstat(dir.fd())
+                        .is_ok_and(|it| (it.st_dev, it.st_ino) == (dev.st_dev, dev.st_ino)) =>
+            {
+                return Ok(None);
+            }
+            Ok(_) => true,
+            Err(err) if err.get_errno() == E::ENOENT => false,
+            Err(_) => return Ok(None),
+        };
+
+        let mut buffer = [0; 64];
+        let draft_name = FileSystem::tmpname(b"tmp", &mut buffer, bun_core::fast_random());
+        let draft_name = draft_name.expect("it is shorter");
+        let mode = if is_taken { 0o600 } else { self.mode() };
+        let draft = match Tmpfile::open(&dir, draft_name, DRAFT_FLAGS, mode) {
+            Ok(draft) => draft,
+            Err(_) if is_taken => return Ok(None),
+            Err(err) if is_unsupported(&err) && err.get_errno() != E::EPERM => return Ok(None),
+            Err(err) => return Err(Failure::Write(err)),
+        };
+        let failure = match write(&draft.file) {
+            Ok(len) => {
+                let placed = match (is_taken, self.exact_mode) {
+                    // There is no way back once it has been emptied, as it can be one of the sources.
+                    (true, _) => match draft.file.pread_all(&mut [0], 0) {
+                        Ok(0) if len != 0 => {
+                            Err(bun_sys::Error::from_code(E::ENOTSUP, bun_sys::Tag::read))
+                        }
+                        Ok(_) => return self.copy(&draft.file, len, &dir, &name).map(Some),
+                        Err(err) => Err(err),
+                    },
+                    (false, Some(mode)) if cfg!(unix) => bun_sys::fchmod(draft.file.fd(), mode)
+                        .and_then(|()| draft.close().rename_to(&dir, &name)),
+                    (false, _) => draft.close().rename_to(&dir, &name),
                 };
-
-                for entry in entries.iter_mut() {
-                    let data = core::mem::take(&mut entry.data); // Ownership transferred
-                    let blob_ptr =
-                        Blob::new(Blob::create_with_bytes_and_allocator(data, global, false));
-                    // SAFETY: blob_ptr is the heap allocation just produced by Blob::new.
-                    let blob = unsafe { &mut *blob_ptr };
-                    blob.is_jsdom_file.set(true);
-                    blob.name.set(bun_core::String::clone_utf8(&entry.path));
-                    blob.last_modified.set((entry.mtime * 1000) as f64);
-
-                    let name_js = blob.name.get().to_js(global)?;
-                    let blob_js = blob.to_js(global);
-                    // SAFETY: map_ptr came from JSMap::from_js on a live value.
-                    unsafe { map_ptr.as_mut() }.set(global, name_js, blob_js)?;
+                match placed {
+                    Ok(()) => return Ok(Some(len)),
+                    Err(err) => Failure::Write(err),
                 }
-
-                Ok(PromiseResult::Resolve(map))
             }
-            FilesResult::LibarchiveErr(err_msg) => Ok(PromiseResult::Reject(
-                EncodedSlice::utf8(err_msg.to_bytes()).to_error_instance(global),
-            )),
-            FilesResult::Err(e) => Ok(PromiseResult::Reject(
-                global.create_error_instance(format_args!("{}", <&'static str>::from(&*e))),
-            )),
+            Err(failure) => failure,
+        };
+        match failure {
+            Failure::Read(ref err) | Failure::Write(ref err)
+                if is_unsupported(err)
+                    && try_out_drafts(&dir).is_err_and(|err| is_unsupported(&err)) =>
+            {
+                Ok(None)
+            }
+            failure => Err(failure),
+        }
+    }
+
+    /// To what is there, which keeps its owner, its permissions and its other names as with anything else that is written to it.
+    #[optimize(size)]
+    fn copy(&self, draft: &File, len: u64, dir: &Dir, name: &ZStr) -> Fallible<u64> {
+        draft.seek_to(0).map_err(Failure::Write)?;
+        // It can have become something else in the meantime.
+        #[cfg(unix)]
+        const FLAGS: i32 = O::NONBLOCK | O::NOCTTY;
+        #[cfg(windows)]
+        const FLAGS: i32 = 0;
+        let file = (self.create_at(dir.fd(), name, FLAGS)).map_err(Failure::Write)?;
+        if cfg!(unix) && !file.stat().is_ok_and(|it| S::ISREG(it.st_mode as _)) {
+            let err = bun_sys::Error::from_code(E::EINVAL, bun_sys::Tag::write);
+            return Err(Failure::Write(err));
+        }
+        let is_short = || cfg!(unix) && file.stat().is_ok_and(|it| it.st_size as u64 != len);
+        match bun_sys::copy_file(draft.fd(), file.fd()) {
+            // `copy_file_range()` can take what it cannot do for the end of the file.
+            Ok(()) if is_short() => {
+                let all = Input::File {
+                    file: MaybeOwnedFile::Borrowed(draft.fd()),
+                    start: 0,
+                    size: len,
+                };
+                (file.seek_to(0).map_err(Failure::Write)).and_then(|()| all.copy_to(&file))
+            }
+            copied => copied.map(|()| len).map_err(Failure::Write),
+        }
+    }
+
+    fn name_in(&self, error: Failure) -> Failure {
+        match error {
+            Failure::Write(err) => Failure::Write(err.with_path(self.path)),
+            error => error,
         }
     }
 }
 
-pub(crate) type FilesTask = AsyncTask<FilesContext>;
-
-fn start_files_task(
-    global: &JSGlobalObject,
-    store: &RefPtr<Store>,
-    glob_patterns: Option<Vec<Box<[u8]>>>,
-) -> JsResult<JSValue> {
-    let store = store.clone();
-    // errdefer store.deref() — Drop handles it
-    // Ownership: On error, caller's errdefer frees glob_patterns.
-    // On success, ownership transfers to FilesContext, which frees them in deinit().
-
-    Ok(FilesTask::start(
-        global,
-        FilesContext {
-            store,
-            glob_patterns,
-            result: FilesResult::Err(FilesError::ReadError),
-        },
-    ))
+struct Task {
+    contents: Contents,
+    operation: Operation,
+    outcome: Fallible<Outcome>,
 }
 
-// ============================================================================
-// Helpers
-// ============================================================================
-
-#[derive(thiserror::Error, strum::IntoStaticStr, Debug)]
-enum CompressError {
-    #[error("GzipInitFailed")]
-    GzipInitFailed,
-    #[error("GzipCompressFailed")]
-    GzipCompressFailed,
-    /// The output buffer (sized by the data being compressed) could not be allocated.
-    #[error("OutOfMemory")]
-    OutOfMemory,
+#[derive(bun_jsc::JsAffine)]
+struct TaskJs {
+    promise: JSPromiseStrong,
+    /// Of a write to S3.
+    options: Option<Strong>,
 }
 
-impl CompressError {
-    fn to_js(&self, global: &JSGlobalObject) -> JSValue {
-        match self {
-            CompressError::OutOfMemory => global.create_out_of_memory_error(),
-            other => global.create_error_instance(format_args!("{}", <&'static str>::from(other))),
+impl Task {
+    #[inline(never)]
+    #[optimize(size)]
+    fn start(
+        cx: &JsThread<'_>,
+        mut contents: Contents,
+        operation: Operation,
+        options: Option<Strong>,
+    ) -> JSValue {
+        match &operation {
+            // It is resolved later on, and what is read has to go by the same directory.
+            Operation::Extract { path, .. } | Operation::Write { path }
+                if !bun_paths::is_fully_qualified(path) => {}
+            _ => contents.pin(),
+        }
+        let promise = JSPromiseStrong::init(cx.global());
+        let value = promise.value();
+        let task = Self {
+            contents,
+            operation,
+            outcome: Ok(Outcome::NotReadYet),
+        };
+        bun_jsc::Job::<Self>::schedule(cx, task, TaskJs { promise, options });
+        value
+    }
+
+    #[optimize(size)]
+    fn open(&self, globs: Option<&[GlobPattern]>) -> Fallible<Option<Opened>> {
+        let (files, recipe) = match &self.contents {
+            Contents::Packed { data, known, .. } => return Opened::new(data, *known),
+            Contents::Loose { files, recipe } => (files, *recipe),
+        };
+        let (recipe, format) = match recipe {
+            Recipe::Tar { .. } => (Recipe::Tar { gzip: None }, Format::Tar),
+            Recipe::Zip(settings) => {
+                let compression = Compression::Store;
+                let settings = zip::Settings {
+                    compression,
+                    ..settings
+                };
+                (Recipe::Zip(settings), Format::Zip)
+            }
+        };
+        let may_match = |globs: &[GlobPattern], name: &[u8]| match format {
+            Format::Zip => match extract::destination_of(name, pack::is_directory(name)) {
+                Ok(Some(file)) if !file.ends_with(b"/") => match_glob_patterns(globs, &file),
+                _ => true,
+            },
+            Format::Tar => {
+                // Any other name can read back in another form.
+                let is_plain = name.is_ascii()
+                    && !strings::contains_char(name, 0)
+                    && extract::destination_of(name, false)
+                        .is_ok_and(|it| it.as_deref() == Some(name));
+                !is_plain || match_glob_patterns(globs, name)
+            }
+        };
+        let files = match globs {
+            Some(globs) => (files.iter())
+                .filter(|file| may_match(globs, &file.name))
+                .cloned()
+                .collect(),
+            None => Arc::clone(files),
+        };
+        let packed: SharedBytes = Arc::new(pack::to_vec(files, recipe)?);
+        Ok(Some(Opened {
+            input: Input::Memory(packed),
+            known: Known::Certain(format),
+        }))
+    }
+
+    fn read(
+        &self,
+        globs: Option<&[GlobPattern]>,
+        read: impl FnOnce(Opened) -> Fallible<Outcome>,
+    ) -> Fallible<Outcome> {
+        self.open(globs)?.map_or(Ok(Outcome::NotReadYet), read)
+    }
+
+    fn make(&self) -> Fallible<Outcome> {
+        let (data, known, level) = match &self.contents {
+            Contents::Loose { files, recipe } => {
+                return pack::to_vec(Arc::clone(files), *recipe).map(Outcome::Bytes);
+            }
+            Contents::Packed {
+                data, known, gzip, ..
+            } => (data, *known, *gzip),
+        };
+        let Some(opened) = Opened::new(data, known)? else {
+            return Ok(Outcome::NotReadYet);
+        };
+        opened.check_claim()?;
+        match level {
+            Some(level) => gzip(opened.all(&mut Vec::new())?, level).map(Outcome::Bytes),
+            None if data.needs_to_read_file() => opened.into_vec().map(Outcome::Bytes),
+            None => Ok(Outcome::Ready),
         }
     }
-}
 
-fn compress_gzip(data: &[u8], level: u8) -> Result<Vec<u8>, CompressError> {
-    use bun_libdeflate_sys::libdeflate;
-    libdeflate::load();
-
-    let mut compressor =
-        libdeflate::OwnedCompressor::new(i32::from(level)).ok_or(CompressError::GzipInitFailed)?;
-
-    let mut output = Vec::new();
-    let result = compressor
-        .compress_to_vec(data, &mut output, libdeflate::Encoding::Gzip)
-        .map_err(|_| CompressError::OutOfMemory)?;
-    if result.status != libdeflate::Status::Success {
-        return Err(CompressError::GzipCompressFailed);
-    }
-    Ok(output)
-}
-
-/// Check if a path is safe (no absolute paths or path traversal)
-pub(crate) fn is_safe_path(pathname: &[u8]) -> bool {
-    // Reject empty paths
-    if pathname.is_empty() {
-        return false;
-    }
-
-    // Reject absolute paths
-    if pathname[0] == b'/' || pathname[0] == b'\\' {
-        return false;
-    }
-
-    // Check for Windows drive letters (e.g., "C:")
-    if pathname.len() >= 2 && pathname[1] == b':' {
-        return false;
-    }
-
-    // Reject paths with ".." components
-    for component in strings::split(pathname, b"/") {
-        if component == b".." {
-            return false;
+    /// Returns what it was.
+    fn set_drained(&self, to: bool) -> bool {
+        match &self.contents {
+            Contents::Packed {
+                data, is_drained, ..
+            } if !data.is_s3() => is_drained.swap(to, Ordering::Relaxed),
+            _ => false,
         }
-        // Also check Windows-style separators
-        for win_component in strings::split(component, b"\\") {
-            if win_component == b".." {
-                return false;
+    }
+
+    fn ready_blob(&self) -> &Located {
+        match &self.contents {
+            Contents::Packed { data, .. } => data,
+            Contents::Loose { .. } => unreachable!("they are always packed first"),
+        }
+    }
+
+    #[optimize(size)]
+    fn write(&self, file: &NewArchiveFile<'_>) -> Fallible<Outcome> {
+        let streamed = match &self.contents {
+            Contents::Loose { files, recipe } => {
+                file.stream(&|draft| pack::to_file(Arc::clone(files), *recipe, draft))?
+            }
+            Contents::Packed {
+                data,
+                known,
+                gzip: None,
+                ..
+            } if data.needs_to_read_file()
+                && let Some(opened) = Opened::new(data, *known)? =>
+            {
+                opened.check_claim()?;
+                file.stream(&|draft| opened.input.copy_to(draft))?
+            }
+            Contents::Packed { .. } => None,
+        };
+        if let Some(written) = streamed {
+            return Ok(Outcome::Written(written));
+        }
+        let made = self.make()?;
+        let bytes = match &made {
+            Outcome::Bytes(bytes) => bytes,
+            Outcome::Ready => self.ready_blob().shared_view(),
+            _ => return Ok(made),
+        };
+        let written = file.create().and_then(|file| file.write_all(bytes));
+        written.map_err(Failure::Write)?;
+        Ok(Outcome::Written(bytes.len() as u64))
+    }
+
+    /// By `Bun.write()`, which copies all of a file, and empties the destination first.
+    fn can_be_copied_to(&self, destination: &Located) -> Fallible<bool> {
+        // On Windows, it spares the source, and to follow a symlink to a pipe is to connect to it.
+        let destination = destination.on_disk.as_ref().filter(|_| cfg!(unix));
+        if let Contents::Packed {
+            data,
+            known,
+            gzip: None,
+            ..
+        } = &self.contents
+            && let Some(source) = &data.on_disk
+            && source.is_whole_file_besides(destination)
+            && let Some(opened) = Opened::new(data, *known)?
+        {
+            return opened.check_claim().map(|()| true);
+        }
+        Ok(false)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn work(&self) -> Fallible<Outcome> {
+        match &self.operation {
+            Operation::Extract {
+                path,
+                globs,
+                restores_times,
+            } => {
+                let globs = globs.as_deref();
+                self.read(globs, |opened| opened.extract(path, globs, *restores_times))
+            }
+            Operation::Files { globs } => {
+                let globs = globs.as_deref();
+                self.read(globs, |opened| opened.files(globs).map(Outcome::Files))
+            }
+            Operation::Blob => self.make(),
+            Operation::Bytes => match self.make()? {
+                Outcome::Ready => Ok(Outcome::Bytes(try_to_vec(self.ready_blob().shared_view())?)),
+                outcome => Ok(outcome),
+            },
+            Operation::Write { path } => {
+                let mut resolved = Path::from(&**path);
+                resolved.add_current_drive();
+                let file = NewArchiveFile {
+                    path,
+                    resolved,
+                    usual_mode: 0o644,
+                    exact_mode: None,
+                    mkdirp: false,
+                };
+                self.write(&file).map_err(|error| file.name_in(error))
+            }
+            Operation::WriteToBlob {
+                destination,
+                mkdirp,
+                mode,
+            } => {
+                let path = destination.path();
+                let resolved = path.map(FilePath::resolved).transpose();
+                let resolved = resolved.map_err(Failure::Write)?;
+                if self.can_be_copied_to(destination)? {
+                    return Ok(Outcome::Ready);
+                }
+                let file = path.zip(resolved).map(|(path, resolved)| NewArchiveFile {
+                    path: path.given(),
+                    resolved,
+                    usual_mode: crate::node::fs::DEFAULT_PERMISSION,
+                    exact_mode: *mode,
+                    mkdirp: mkdirp.unwrap_or(true),
+                });
+                match file.filter(|it| it.is_same_to_openat() && it.is_regular() != Some(false)) {
+                    Some(file) => self.write(&file).map_err(|error| file.name_in(error)),
+                    None => self.make(),
+                }
             }
         }
     }
 
-    true
+    fn name_in(&self, error: Failure) -> Failure {
+        match &self.contents {
+            Contents::Packed { data, .. } if let Some(range) = &data.on_disk => {
+                range.name_in(error)
+            }
+            _ => error,
+        }
+    }
+
+    fn error_to_js(&self, global: &JSGlobalObject, error: &Failure) -> JSValue {
+        let (Operation::Extract { .. }, Failure::Write(err)) = (&self.operation, error) else {
+            return error_to_js(global, error);
+        };
+        let mut shown = SysErrorJsc::to_system_error(err);
+        // The path is that of an entry, and the message is to have no bytes of the archive in it.
+        shown.message = match err.get_errno() {
+            E::EXDEV => bun_core::String::static_(
+                "A symlink in the destination is absolute or leads outside of it",
+            ),
+            _ => SysErrorJsc::to_system_error(&err.without_path()).message,
+        };
+        shown.to_error_instance(global)
+    }
+
+    #[optimize(size)]
+    fn value(
+        self,
+        cx: &JsThread<'_>,
+        made: Outcome,
+        extra_options: Option<JSValue>,
+    ) -> JsResult<JSValue> {
+        let global = cx.global();
+        let mut blob = match made {
+            Outcome::NotReadYet | Outcome::NotExtracted => unreachable!("they have no value"),
+            Outcome::Extracted(count) => return Ok(JSValue::js_number(count.into())),
+            Outcome::Files(files) => return files_to_js(global, files),
+            Outcome::Written(len) => {
+                let Operation::WriteToBlob { destination, .. } = &self.operation else {
+                    return Ok(JSValue::UNDEFINED);
+                };
+                let destination = destination.to_blob();
+                let path = destination.store_path().unwrap_or_default();
+                crate::node::fs::note_opened_for_write(path, true);
+                return Ok(JSValue::js_number(len as f64));
+            }
+            Outcome::Bytes(bytes) if matches!(self.operation, Operation::Bytes) => {
+                return JSValue::create_buffer(global, bytes);
+            }
+            Outcome::Bytes(bytes) => blob_of(bytes, global),
+            Outcome::Ready => self.ready_blob().to_blob(),
+        };
+        let Operation::WriteToBlob {
+            destination,
+            mkdirp,
+            mode,
+        } = self.operation
+        else {
+            return Ok(blob.into_js(global));
+        };
+        let options = WriteFileOptions {
+            mkdirp_if_not_exists: mkdirp,
+            extra_options,
+            mode,
+        };
+        let mut destination = destination.to_blob();
+        // No more of a file is copied than the destination is known to hold.
+        destination.offset.set(0);
+        destination.size.set(MAX_SIZE);
+        write_file_with_source_destination(cx, &mut blob, &mut destination, &options)
+    }
+}
+
+impl bun_jsc::JobContext for Task {
+    type OffThread = Self;
+    type Js = TaskJs;
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn run(task: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
+        task.outcome = task.work().map_err(|error| task.name_in(error));
+        if let Ok(Outcome::Bytes(bytes)) = &mut task.outcome {
+            let _ = bytes.try_shrink_to_fit();
+        }
+        Some(done)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn then(mut task: Self, mut js: TaskJs, cx: &JsThread<'_>) -> JsResult<()> {
+        let global = cx.global();
+        match core::mem::replace(&mut task.outcome, Ok(Outcome::NotReadYet)) {
+            Ok(Outcome::NotReadYet) if task.set_drained(true) => {
+                let error = global.err(
+                    ErrorCode::INVALID_STATE,
+                    format_args!(
+                        "Archive: what is not a regular file can be read only once. Pass its bytes() to use it more often"
+                    ),
+                );
+                js.promise
+                    .reject_with_async_stack(global, Ok(error.to_js()))
+            }
+            Ok(Outcome::NotReadYet) => {
+                let blob = task.ready_blob().to_blob();
+                let waiting = Box::new(WaitingForBytes {
+                    task,
+                    js,
+                    global: bun_ptr::BackRef::new(global),
+                    context: cx.context().id(),
+                });
+                blob.read_bytes_to_handler(waiting, cx)
+            }
+            Ok(Outcome::NotExtracted) => {
+                let error = global.create_error_instance(format_args!("ReadError"));
+                js.promise.reject_with_async_stack(global, Ok(error))
+            }
+            Ok(outcome) => {
+                let value = task.value(cx, outcome, js.options.as_ref().map(Strong::get));
+                js.promise.settle(global, value)
+            }
+            Err(error) => {
+                let error = task.error_to_js(global, &error);
+                js.promise.reject_with_async_stack(global, Ok(error))
+            }
+        }
+    }
+}
+
+struct WaitingForBytes {
+    task: Task,
+    js: TaskJs,
+    global: bun_ptr::BackRef<JSGlobalObject>,
+    context: jsc::ContextId,
+}
+
+impl ReadBytesHandler for WaitingForBytes {
+    #[optimize(size)]
+    fn on_read_bytes(mut self: Box<Self>, result: ReadBytesResult) -> JsResult<()> {
+        let global = self.global.get();
+        match result {
+            ReadBytesResult::Ok(bytes) => {
+                if let Contents::Packed { data, .. } = &mut self.task.contents {
+                    *data = Located::new(blob_of(bytes, global));
+                }
+                let cx = global.js_thread(global.bun_vm().context_of(self.context));
+                bun_jsc::Job::<Task>::schedule(&cx, self.task, self.js);
+                Ok(())
+            }
+            ReadBytesResult::Err(error) => {
+                self.task.set_drained(false);
+                let error = error.to_error_instance(global);
+                self.js.promise.reject_with_async_stack(global, Ok(error))
+            }
+        }
+    }
+}
+
+fn files_to_js(global: &JSGlobalObject, files: Vec<FileEntry>) -> JsResult<JSValue> {
+    let map = JSMap::create(global);
+    let map_ref = JSMap::from_js(&map).expect("a Map was just made");
+    for entry in files {
+        let blob = Blob::create_with_bytes_and_allocator(entry.data, global, false);
+        blob.is_jsdom_file.set(true);
+        blob.name.set(bun_core::String::clone_utf8(&entry.path));
+        blob.last_modified.set(match entry.modified {
+            Modified::Ms(ms) => ms,
+            Modified::Local(time) => dos_time_to_ms(global, time)?,
+        });
+
+        let name_js = blob.name.get().to_js(global)?;
+        let blob_js = blob.into_js(global);
+        map_ref.set(global, name_js, blob_js)?;
+    }
+    Ok(map)
+}
+
+pub(crate) fn error_to_js(global: &JSGlobalObject, error: &Failure) -> JSValue {
+    use bun_zip::Kind;
+    let error = match error {
+        Failure::Zip(error) => error,
+        Failure::Read(err) | Failure::Write(err) => return err.to_js(global),
+        Failure::Alloc(_) => return global.create_out_of_memory_error(),
+        error => return global.create_error_instance(format_args!("{error}")),
+    };
+    let (code, what) = match error.problem.kind() {
+        Kind::InvalidArchive => (ErrorCode::ZIP_INVALID_ARCHIVE, "invalid ZIP archive"),
+        Kind::UnsupportedFeature => (
+            ErrorCode::ZIP_UNSUPPORTED_FEATURE,
+            "unsupported ZIP feature",
+        ),
+        Kind::CorruptEntry => (ErrorCode::ZIP_ENTRY_CORRUPT, "ZIP entry is corrupt"),
+        Kind::EntryTooLarge => (
+            ErrorCode::ZIP_ENTRY_TOO_LARGE,
+            "ZIP entry exceeds the allowed size",
+        ),
+        Kind::ArchiveTooLarge => (
+            ErrorCode::ZIP_ARCHIVE_TOO_LARGE,
+            "ZIP archive structure exceeds the allowed size",
+        ),
+        Kind::OutOfMemory => return global.create_out_of_memory_error(),
+    };
+    global.err(code, format_args!("{what}: {error}")).to_js()
+}
+
+/// One pattern of the `glob` option.
+pub(crate) struct GlobPattern {
+    /// It started with `!`, which isn't part of `glob`.
+    is_negative: bool,
+    glob: glob::Prepared<Box<[u8]>>,
+    /// For what is [`extract::folded`]. Only of a negative one, where file systems usually ignore case.
+    folded: Option<glob::Prepared<Box<[u8]>>>,
+}
+
+const USUALLY_IGNORES_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
+impl GlobPattern {
+    fn new(pattern: &[u8]) -> GlobPattern {
+        let positive = pattern.strip_prefix(b"!");
+        let (is_negative, mut pattern) = (positive.is_some(), positive.unwrap_or(pattern));
+        while let Some(rest @ [_, ..]) = pattern.strip_prefix(b"./") {
+            pattern = rest;
+        }
+        GlobPattern {
+            is_negative,
+            glob: glob::Prepared::new(pattern.into()),
+            // `[A-Z]` is there to tell case apart.
+            folded: Some(pattern)
+                .filter(|it| USUALLY_IGNORES_CASE && is_negative && !it.is_empty())
+                .filter(|it| !strings::contains_char(it, b'['))
+                .map(|it| glob::Prepared::new(extract::folded(it).as_bytes().into())),
+        }
+    }
+
+    fn excludes(&self, pathname: &[u8]) -> bool {
+        self.is_negative && !self.glob.pattern().is_empty() && self.glob.r#match(pathname).matches()
+    }
+}
+
+fn judge(patterns: &[GlobPattern], pathname: &[u8]) -> extract::Verdict {
+    let mut folded = None;
+    let mut folded_patterns = patterns.iter().filter_map(|it| it.folded.as_ref());
+    if USUALLY_IGNORES_CASE
+        && folded_patterns.any(|pattern| {
+            let folded = folded.get_or_insert_with(|| extract::folded(pathname));
+            pattern.r#match(folded).matches()
+        })
+    {
+        extract::Verdict::Excluded
+    } else if match_glob_patterns(patterns, pathname) {
+        extract::Verdict::Selected
+    } else if patterns.iter().any(|it| it.excludes(pathname)) {
+        extract::Verdict::Excluded
+    } else {
+        extract::Verdict::NotSelected
+    }
 }
 
 /// Match a path against multiple glob patterns with support for negative patterns.
 /// Positive patterns: at least one must match for the path to be included.
 /// Negative patterns (starting with "!"): if any matches, the path is excluded.
 /// Returns true if the path should be included, false if excluded.
-pub(crate) fn match_glob_patterns(patterns: &[Box<[u8]>], pathname: &[u8]) -> bool {
+pub(crate) fn match_glob_patterns(patterns: &[GlobPattern], pathname: &[u8]) -> bool {
     let mut has_positive_patterns = false;
     let mut matches_positive = false;
 
     for pattern in patterns {
-        // Check if it's a negative pattern
-        if !pattern.is_empty() && pattern[0] == b'!' {
+        if pattern.is_negative {
             // Negative pattern - if it matches, exclude the file
-            let neg_pattern = &pattern[1..];
-            if !neg_pattern.is_empty() && glob::r#match(neg_pattern, pathname).matches() {
+            if pattern.excludes(pathname) {
                 return false;
             }
         } else {
             // Positive pattern - at least one must match
             has_positive_patterns = true;
-            if glob::r#match(pattern, pathname).matches() {
+            if pattern.glob.r#match(pathname).matches() {
                 matches_positive = true;
             }
         }
@@ -1280,208 +2078,244 @@ pub(crate) fn match_glob_patterns(patterns: &[Box<[u8]>], pathname: &[u8]) -> bo
     !has_positive_patterns || matches_positive
 }
 
-/// Extract archive to disk with glob pattern filtering.
-/// Supports negative patterns with "!" prefix (e.g., "!node_modules/**").
-fn extract_to_disk_filtered(
-    file_buffer: &[u8],
-    root: &[u8],
-    glob_patterns: Option<&[Box<[u8]>]>,
-) -> crate::Result<u32> {
-    use libarchive::lib;
-    let archive = lib::ReadArchive::new();
-    configure_archive_reader(&archive);
-
-    if archive.read_open_memory(file_buffer) != lib::Result::Ok {
-        return Err(crate::Error::ReadError);
-    }
-
-    // Open/create target directory using bun.sys
-    let cwd = Fd::cwd();
-    let _ = cwd.make_path(root);
-    let dir_fd: Fd = 'brk: {
-        if bun_paths::is_absolute(root) {
-            break 'brk match bun_sys::open_a(root, bun_sys::O::RDONLY | bun_sys::O::DIRECTORY, 0) {
-                Ok(fd) => fd,
-                Err(_) => return Err(crate::Error::OpenError),
-            };
-        } else {
-            break 'brk match bun_sys::openat_a(
-                cwd,
-                root,
-                bun_sys::O::RDONLY | bun_sys::O::DIRECTORY,
-                0,
-            ) {
-                Ok(fd) => fd,
-                Err(_) => return Err(crate::Error::OpenError),
-            };
-        }
+/// `bun:internal-for-testing`
+pub(crate) mod testing {
+    use crate::generated_bindgen::archive_internals::{
+        ReadTarOptions, ReadTarSkip as Skip, WriteTarFile, WriteTarOptions,
     };
-    let _dir_close = bun_sys::CloseOnDrop::new(dir_fd);
+    use bun_archive::tar::output::Output;
+    use bun_archive::tar::writer::{File, Names, Writer};
+    use bun_archive::tar::{self, Event};
+    use bun_core::{S, strings};
+    use bun_jsc::bindgen::{self, BufferSource, JsHeap, JsLocal};
+    use core::fmt::Write as _;
 
-    let mut count: u32 = 0;
-    let mut entry: *mut lib::Entry = core::ptr::null_mut();
-    let mut stack_buf = bun_core::vec::UninitBuf::<{ 64 * 1024 }>::uninit();
-    // SAFETY: `archive_read_data` is the only writer of `buf`; each chunk reads back only `buf[..bytes_read]`.
-    let buf = unsafe { stack_buf.as_bytes_mut() };
+    enum Source<'a> {
+        Whole(tar::MemoryDecoder<'a>),
+        Pieces(tar::Decoder),
+    }
 
-    while archive.read_next_header(&mut entry).succeeded() {
-        let entry_ref = lib::Entry::opaque_ref(entry);
-        // Same platform split as `FilesContext::do_run`; see `entry_pathname_utf8`.
-        #[cfg(not(windows))]
-        let raw_pathname_z = entry_ref.pathname();
-        #[cfg(windows)]
-        let raw_pathname_zbox = ZBox::from_vec_with_nul(
-            entry_pathname_utf8(entry_ref)
-                .map_err(|_| crate::Error::Alloc(bun_alloc::AllocError))?,
-        );
-        #[cfg(windows)]
-        let raw_pathname_z = raw_pathname_zbox.as_zstr();
-        let raw_pathname = raw_pathname_z.as_bytes();
+    fn type_name(filetype: u32) -> Option<&'static str> {
+        Some(match filetype {
+            S::IFREG => "file",
+            S::IFDIR => "directory",
+            S::IFLNK => "symlink",
+            S::IFCHR => "character-device",
+            S::IFBLK => "block-device",
+            S::IFIFO => "fifo",
+            _ => return None,
+        })
+    }
 
-        let mut normalized_buf = bun_paths::path_buffer_pool::get();
-        if raw_pathname.len() >= normalized_buf.len() {
-            continue;
-        }
-        let pathname_z: &bun_core::ZStr = bun_paths::resolve_path::normalize_buf_z::<
-            bun_paths::platform::Posix,
-        >(raw_pathname, &mut normalized_buf[..]);
-        let pathname = pathname_z.as_bytes();
-
-        // Validate path safety (reject absolute paths, path traversal)
-        if pathname == b"." || !is_safe_path(pathname) {
-            continue;
-        }
-
-        // Apply glob pattern filtering. Supports negative patterns with "!" prefix.
-        // Positive patterns: at least one must match
-        // Negative patterns: if any matches, the file is excluded
-        if let Some(patterns) = glob_patterns {
-            if !match_glob_patterns(patterns, pathname) {
-                continue;
-            }
-        }
-
-        let filetype = entry_ref.filetype();
-        let kind = bun_sys::kind_from_mode(filetype);
-
-        match kind {
-            bun_sys::FileKind::Directory => {
-                match dir_fd.make_path(pathname) {
-                    // Directory already exists - don't count as extracted
-                    Err(e) if e.get_errno() == bun_sys::E::EEXIST => continue,
-                    Err(_) => continue,
-                    Ok(()) => {}
-                }
-                count += 1;
-            }
-            bun_sys::FileKind::File => {
-                let size: usize = usize::try_from(entry_ref.size().max(0)).expect("int cast");
-                // Sanitize permissions: use entry perms masked to 0o777, or default 0o644
-                let entry_perm = entry_ref.perm();
-                let mode: Mode = if entry_perm != 0 {
-                    Mode::try_from(entry_perm & 0o777).expect("int cast")
-                } else {
-                    0o644
-                };
-
-                // Create parent directories if needed (ignore expected errors)
-                if let Some(parent_dir) = bun_core::dirname(pathname) {
-                    match dir_fd.make_path(parent_dir) {
-                        // Expected: directory already exists
-                        Err(e) if e.get_errno() == bun_sys::E::EEXIST => {}
-                        // Permission errors: skip this file, will fail at openat
-                        Err(e) if e.get_errno() == bun_sys::E::EACCES => {}
-                        // Other errors: skip, will fail at openat
-                        Err(_) => {}
-                        Ok(()) => {}
-                    }
-                }
-
-                // Create and write the file using bun.sys
-                let file_fd: Fd = match bun_sys::openat(
-                    dir_fd,
-                    pathname_z,
-                    bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC,
-                    mode,
-                ) {
-                    Ok(fd) => fd,
-                    Err(_) => continue,
-                };
-
-                let mut write_success = true;
-                if size > 0 {
-                    // Read archive data and write to file
-                    let mut remaining = size;
-                    while remaining > 0 {
-                        let to_read = remaining.min(buf.len());
-                        let read = archive.read_data(&mut buf[..to_read]);
-                        if read <= 0 {
-                            write_success = false;
-                            break;
-                        }
-                        let bytes_read: usize = usize::try_from(read).expect("int cast");
-                        // Write all bytes, handling partial writes
-                        let mut written: usize = 0;
-                        while written < bytes_read {
-                            let w = match bun_sys::write(file_fd, &buf[written..bytes_read]) {
-                                Ok(w) => w,
-                                Err(_) => {
-                                    write_success = false;
-                                    break;
-                                }
-                            };
-                            if w == 0 {
-                                write_success = false;
-                                break;
-                            }
-                            written += w;
-                        }
-                        if !write_success {
-                            break;
-                        }
-                        remaining -= bytes_read;
-                    }
-                }
-                let _ = file_fd.close();
-
-                if write_success {
-                    count += 1;
-                } else {
-                    // Remove partial file on failure
-                    let _ = bun_sys::unlinkat(dir_fd, pathname_z);
-                }
-            }
-            bun_sys::FileKind::SymLink => {
-                let link_target_z = entry_ref.symlink();
-                // Validate symlink target is also safe
-                if !is_safe_path(link_target_z.as_bytes()) {
-                    continue;
-                }
-                // Symlinks are only extracted on POSIX systems (Linux/macOS).
-                // On Windows, symlinks are skipped since they require elevated privileges.
-                #[cfg(unix)]
-                {
-                    match bun_sys::symlinkat(link_target_z, dir_fd, pathname_z) {
-                        Err(err) => {
-                            if matches!(err.get_errno(), bun_sys::E::EPERM | bun_sys::E::ENOENT) {
-                                if let Some(parent) = bun_core::dirname(pathname) {
-                                    let _ = dir_fd.make_path(parent);
-                                }
-                                if bun_sys::symlinkat(link_target_z, dir_fd, pathname_z).is_err() {
-                                    continue;
-                                }
-                            } else {
-                                continue;
-                            }
-                        }
-                        Ok(()) => {}
-                    }
-                    count += 1;
-                }
-            }
-            _ => {}
+    /// A long name is cut short, with what tells it from another.
+    fn write_name(log: &mut String, name: &[u8]) {
+        const LONGEST: usize = 300;
+        const SHOWN: usize = 32;
+        if name.len() <= LONGEST {
+            _ = write!(log, "\"{}\"", name.escape_ascii());
+        } else {
+            _ = write!(
+                log,
+                "\"{}\"... {} bytes crc32={:08x}",
+                name[..SHOWN].escape_ascii(),
+                name.len(),
+                bun_highway::crc32(0, name),
+            );
         }
     }
 
-    Ok(count)
+    /// Contents that follow each other, however many pieces they came in.
+    #[derive(Default)]
+    struct Run {
+        offset: i64,
+        len: i64,
+    }
+
+    impl Run {
+        fn flush(&mut self, log: &mut String) {
+            if self.len != 0 {
+                _ = writeln!(log, "  data {}+{}", self.offset, self.len);
+            }
+            *self = Self::default();
+        }
+    }
+
+    pub(crate) fn read_tar(data: &[u8], options: &ReadTarOptions) -> String {
+        let reader_options = tar::Options {
+            dialect: if options.npm {
+                tar::Dialect::Npm
+            } else {
+                tar::Dialect::General
+            },
+            charset: if options.windows {
+                tar::Charset::Utf8
+            } else {
+                tar::Charset::Ascii
+            },
+            mac_metadata: options.macos,
+        };
+        let opened = if options.stream {
+            tar::Decoder::new(reader_options, data.starts_with(&[0x1f, 0x8b])).map(Source::Pieces)
+        } else {
+            tar::MemoryDecoder::new(data, reader_options).map(Source::Whole)
+        };
+        let mut source = match opened {
+            Ok(source) => source,
+            Err(err) => return format!("refused: {err}\n"),
+        };
+
+        let mut log = String::new();
+        // `data[pos..end]` has arrived and was not taken yet.
+        let (mut pos, mut end) = (0usize, 0usize);
+        let mut index = 0usize;
+        let mut crc = 0u32;
+        let mut run = Run::default();
+        loop {
+            let mut skip = false;
+            let ended = end == data.len() && (!options.late_end || pos == end);
+            let next = match &mut source {
+                Source::Whole(reader) => reader.next().map(|event| (0, event)),
+                Source::Pieces(decoder) => decoder.next(&data[pos..end], ended),
+            };
+            let (used, event) = match next {
+                Ok(next) => next,
+                Err(err) => {
+                    run.flush(&mut log);
+                    _ = writeln!(log, "error: {err}");
+                    return log;
+                }
+            };
+            match event {
+                Event::NeedInput if ended => {
+                    log.push_str("error: the reader wants more input than there is\n");
+                    return log;
+                }
+                Event::NeedInput => {
+                    end = match options.piece_size {
+                        0 => data.len(),
+                        size => end.saturating_add(size).min(data.len()),
+                    };
+                }
+                Event::Entry(entry) => {
+                    match type_name(entry.filetype()) {
+                        Some(name) => log.push_str(name),
+                        None => _ = write!(log, "type-{:o}", entry.filetype()),
+                    }
+                    _ = write!(
+                        log,
+                        " perm={:o} size={} mtime={} path=",
+                        entry.perm(),
+                        entry.size(),
+                        entry.mtime(),
+                    );
+                    let mut wide = Vec::new();
+                    if options.windows && tar::compose::to_utf16(entry, &mut wide).is_ok() {
+                        // A name that is not UTF-8 has one unit for each byte.
+                        let name = if entry.path_is_utf8() {
+                            String::from_utf16_lossy(&wide).into_bytes()
+                        } else {
+                            wide.into_iter().map(|unit| unit as u8).collect()
+                        };
+                        write_name(&mut log, &name);
+                    } else {
+                        write_name(&mut log, entry.path());
+                    }
+                    // Nothing reads a link's target on Windows.
+                    if let Some(target) = entry.symlink().filter(|_| !options.windows) {
+                        log.push_str(" -> ");
+                        write_name(&mut log, target);
+                    }
+                    log.push('\n');
+                    skip = match options.skip {
+                        Skip::None => false,
+                        Skip::All => true,
+                        Skip::Odd => index % 2 == 1,
+                        Skip::OtherThanFiles => entry.filetype() != S::IFREG,
+                    };
+                    index += 1;
+                    crc = 0;
+                    run = Run::default();
+                }
+                Event::Data { offset, bytes } => {
+                    crc = bun_highway::crc32(crc, bytes);
+                    if offset != run.offset + run.len {
+                        run.flush(&mut log);
+                        run.offset = offset;
+                    }
+                    run.len += bytes.len() as i64;
+                }
+                Event::EndOfEntry { size } => {
+                    run.flush(&mut log);
+                    _ = writeln!(log, "  end {size} crc32={crc:08x}");
+                }
+                Event::EndOfArchive => {
+                    log.push_str("end\n");
+                    return log;
+                }
+            }
+            pos += used;
+            if skip {
+                log.push_str("  skipped\n");
+                match &mut source {
+                    Source::Whole(reader) => reader.skip_entry(),
+                    Source::Pieces(decoder) => decoder.skip_entry(),
+                }
+            }
+        }
+    }
+
+    fn write_files<O: Output>(
+        out: O,
+        files: Vec<WriteTarFile>,
+        names: &[u8],
+        mut contents: &[u8],
+        options: &WriteTarOptions,
+    ) -> tar::Result<Writer<O>> {
+        let mut writer = Writer::new(
+            out,
+            if options.windows {
+                Names::Utf8
+            } else {
+                Names::Binary
+            },
+        );
+        for (file, path) in files.into_iter().zip(strings::split(names, b"\0")) {
+            writer.header(&File {
+                path,
+                size: file.size as u64,
+                perm: file.perm,
+                mtime: file.mtime as i64,
+            })?;
+            let (given, rest) = contents.split_at(file.given.min(contents.len()));
+            contents = rest;
+            for piece in given.chunks(options.write_size.max(1)) {
+                writer.data(piece)?;
+            }
+        }
+        Ok(writer)
+    }
+
+    pub(crate) fn write_tar<'a>(
+        heap: &JsHeap<'a>,
+        files: Vec<WriteTarFile>,
+        names: &[u8],
+        contents: &[u8],
+        options: &WriteTarOptions,
+    ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
+        let written = match options.gzip_level {
+            _ if !options.finish => {
+                let mut written = Vec::new();
+                let sink = |bytes: &[u8]| written.extend_from_slice(bytes);
+                let result = write_files(sink, files, names, contents, options).map(drop);
+                result.map(|()| written)
+            }
+            None => write_files(Vec::new(), files, names, contents, options)
+                .and_then(|writer| writer.finish(true)),
+            Some(level) => tar::gzip::Encoder::new(Vec::new(), level)
+                .and_then(|encoder| write_files(encoder, files, names, contents, options))
+                .and_then(|writer| writer.finish(false))
+                .and_then(|encoder| encoder.finish()),
+        };
+        heap.create_buffer(&written.map_err(|err| heap.error(format_args!("{err}")))?)
+    }
 }

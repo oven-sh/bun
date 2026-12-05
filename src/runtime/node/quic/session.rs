@@ -2,19 +2,20 @@
 
 use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_uint, c_void};
-use core::ptr::{null, null_mut};
+use core::ptr::null_mut;
 use std::collections::VecDeque;
+use std::rc::Rc;
 
+use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{
-    ArrayBuffer, CallFrame, JSGlobalObject, JSValue, JsCell, JsRef, JsResult, StringJsc, Strong,
+    ArrayBuffer, JSGlobalObject, JSValue, JsCell, JsClass as _, JsRef, JsResult, StringJsc, Strong,
 };
 
-use bun_lsquic_sys as lsquic;
+use bun_lsquic_sys::{self as lsquic, PathAddr};
 
 use super::callbacks;
-use super::endpoint::{MS_PER_SEC, QuicEndpoint, alloc_exposed_array_buffer};
-use super::ffi::lsquic_callback;
+use super::endpoint::{Engine, MS_PER_SEC, QuicEndpoint, alloc_exposed_array_buffer};
 use super::now_ns;
 use super::tls;
 
@@ -50,14 +51,20 @@ const STREAM_ID_UNI_BIT: u64 = 0x2;
 
 /// HTTP/3 application error codes (RFC 9114 §8.1).
 const H3_NO_ERROR: u64 = 0x100;
-const H3_INTERNAL_ERROR: u64 = 0x102;
+pub(super) const H3_INTERNAL_ERROR: u64 = 0x102;
+
+/// Node's `Session::Application::Type` (node/src/quic/application.h). 0 means no application.
+const APPLICATION_DEFAULT: u8 = 1;
+const APPLICATION_HTTP3: u8 = 2;
+
+/// Mirrors node's `HeadersSupportState`. 0 means no application.
+const HEADERS_SUPPORTED: u8 = 1;
+const HEADERS_UNSUPPORTED: u8 = 2;
 
 /// Node's DefaultApplication normalized option defaults
 /// (node/src/quic/session.cc).
 const DEFAULT_MAX_HEADER_PAIRS: u64 = 128;
 const DEFAULT_MAX_HEADER_LENGTH: u64 = 16384;
-
-const CONN_STATUS_ERRBUF_LEN: usize = 256;
 
 const TICKET_DELIVERY_DELAY_NS: u64 = 500_000_000;
 
@@ -90,93 +97,30 @@ const IDX_STATS_SESSION_PKT_LOST: usize = 30;
 const IDX_STATS_SESSION_BYTES_RECV: usize = 31;
 const IDX_STATS_SESSION_PING_RECV: usize = 33;
 
-/// `sizeof(struct sockaddr_in)` / `sizeof(struct sockaddr_in6)` — the
-/// StoredAddr backing size and the family-dependent valid prefix.
-pub(super) const SOCKADDR_IN_LEN: usize = 16;
-pub(super) const SOCKADDR_IN6_LEN: usize = 28;
-
-/// A copied sockaddr — the bytes are an in-place `sockaddr_in[6]` so the same
-/// pointer works for both lsquic (`struct sockaddr*`) and the uSockets UDP
-/// send. Both read `sockaddr_in6`'s 2- and 4-byte fields through that pointer,
-/// so the buffer must carry sockaddr alignment, not `[u8; N]`'s align-1.
-#[repr(C, align(8))]
-#[derive(Copy, Clone)]
-pub struct StoredAddr {
-    bytes: [u8; SOCKADDR_IN6_LEN],
-    len: u8,
-}
-
-impl Default for StoredAddr {
-    fn default() -> Self {
-        Self {
-            bytes: [0; SOCKADDR_IN6_LEN],
-            len: 0,
+impl From<&crate::socket::socket_address::sockaddr> for PathAddr {
+    fn from(addr: &crate::socket::socket_address::sockaddr) -> Self {
+        match (addr.as_sin(), addr.as_sin6()) {
+            (Some(&sin), _) => sin.into(),
+            (_, Some(&sin6)) => sin6.into(),
+            _ => Self::default(),
         }
     }
 }
 
-impl StoredAddr {
-    pub(super) fn from_raw(ptr: *const u8, len: usize) -> Self {
-        let mut out = Self::default();
-        let n = len.min(out.bytes.len());
-        if !ptr.is_null() && n > 0 {
-            // SAFETY: caller guarantees `ptr[..len]` is a live sockaddr.
-            unsafe { core::ptr::copy_nonoverlapping(ptr, out.bytes.as_mut_ptr(), n) };
-            out.len = n as u8;
-        }
-        out
-    }
-    pub(super) fn from_socket_address(addr: &crate::socket::SocketAddress) -> Self {
-        Self::from_raw(
-            core::ptr::from_ref(&addr._addr).cast::<u8>(),
-            addr.socklen() as usize,
-        )
-    }
-    pub(super) fn as_ptr(&self) -> *const u8 {
-        self.bytes.as_ptr()
-    }
-    pub(super) fn is_set(&self) -> bool {
-        self.len > 0
-    }
-    pub(super) fn decode(&self) -> Option<(u16, u16, &[u8])> {
-        use crate::socket::socket_address::inet;
-        if self.len == 0 {
-            return None;
-        }
-        // Platform-aware family read: BSD-style sockaddr stores `sa_len` in
-        // byte 0 and `sa_family` (u8) in byte 1; Linux/Windows store
-        // `sa_family` as a u16 at byte 0.
-        #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "ios"))]
-        let family = self.bytes[1] as u16;
-        #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "ios")))]
-        let family = u16::from_ne_bytes([self.bytes[0], self.bytes[1]]);
-        let port = u16::from_be_bytes([self.bytes[2], self.bytes[3]]);
-        if family == inet::AF_INET as u16 && self.len as usize >= SOCKADDR_IN_LEN {
-            Some((family, port, &self.bytes[4..8]))
-        } else if family == inet::AF_INET6 as u16 && self.len as usize >= SOCKADDR_IN6_LEN {
-            Some((family, port, &self.bytes[8..24]))
-        } else {
-            None
-        }
-    }
-    pub(super) fn to_js_socket_address(&self, global: &JSGlobalObject) -> JSValue {
-        use crate::socket::SocketAddress;
-        use crate::socket::socket_address::inet;
-        let Some((family, port, addr)) = self.decode() else {
-            return JSValue::UNDEFINED;
-        };
-        let socket_address = if family == inet::AF_INET as u16 {
-            SocketAddress::init_ipv4([addr[0], addr[1], addr[2], addr[3]], port)
-        } else {
-            let mut ip = [0u8; 16];
-            ip.copy_from_slice(addr);
-            SocketAddress::init_ipv6(ip, port, 0, 0)
-        };
-        crate::generated_classes::js_SocketAddress::to_js(
-            bun_core::heap::into_raw(Box::new(socket_address)),
-            global,
-        )
-    }
+pub(super) fn to_js_socket_address(addr: &PathAddr, global: &JSGlobalObject) -> JSValue {
+    use crate::socket::SocketAddress;
+    use crate::socket::socket_address::inet;
+    let Some((family, port, addr)) = addr.decode() else {
+        return JSValue::UNDEFINED;
+    };
+    let socket_address = if family == inet::AF_INET as u16 {
+        SocketAddress::init_ipv4([addr[0], addr[1], addr[2], addr[3]], port)
+    } else {
+        let mut ip = [0u8; 16];
+        ip.copy_from_slice(addr);
+        SocketAddress::init_ipv6(ip, port, 0, 0)
+    };
+    socket_address.to_js(global)
 }
 
 /// Mirrors Node's `Session::State` (`SESSION_STATE` in session.cc). The
@@ -184,7 +128,7 @@ impl StoredAddr {
 /// into this struct, so the layout must stay in sync with what the JS layer
 /// reads (`src/js/internal/quic/state.ts`).
 #[repr(C)]
-pub struct SessionState {
+pub(crate) struct SessionState {
     pub(crate) listener_flags: u32,
     pub(crate) closing: u8,
     pub(crate) graceful_close: u8,
@@ -243,6 +187,7 @@ pub(crate) const SESSION_STATS_FIELDS: &[&str] = &[
     "PKT_DISCARDED",
 ];
 
+/// Copied in the lsquic callback because the conn can be freed before the handshake event is dispatched.
 pub(super) struct HskSnapshot {
     sni: Option<Vec<u8>>,
     cipher: Option<Vec<u8>>,
@@ -254,16 +199,25 @@ pub(super) struct HskSnapshot {
     ephemeral: Option<(&'static str, Option<&'static str>, u32)>,
     /// `(early_data_attempted, early_data_accepted)` (RFC 8446 §2.3).
     early_data: (bool, bool),
+    /// Backs `session.remoteTransportParams` and `state.max_datagram_size`.
+    peer_transport_params: Option<lsquic::NqTransportParams>,
 }
 
 pub(super) struct DeferredAbort {
     /// The raw lsquic stream — alive until the conn dies (entries are
-    /// cleared first) and only ever passed back to lsquic, never
-    /// dereferenced here.
+    /// cleared first) and only ever passed back to lsquic.
     ls: *mut lsquic::lsquic_stream,
     reset: Option<u64>,
     stop: Option<u64>,
     marker: u64,
+}
+
+/// `ondatagramstatus`'s second argument (Node's `quic::DatagramStatus`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DatagramStatus {
+    Acknowledged,
+    Lost,
+    Abandoned,
 }
 
 pub(super) enum SessionEvent {
@@ -277,31 +231,31 @@ pub(super) enum SessionEvent {
     },
     Closed,
     StreamReady {
-        stream: *mut super::stream::QuicStream,
+        stream: super::stream::Key,
         remote: bool,
     },
     StreamWake {
-        stream: *mut super::stream::QuicStream,
+        stream: super::stream::Key,
     },
     StreamDrain {
-        stream: *mut super::stream::QuicStream,
+        stream: super::stream::Key,
     },
     StreamBlocked {
-        stream: *mut super::stream::QuicStream,
+        stream: super::stream::Key,
     },
     StreamReset {
-        stream: *mut super::stream::QuicStream,
+        stream: super::stream::Key,
         code: u64,
     },
     StreamStopSending {
-        stream: *mut super::stream::QuicStream,
+        stream: super::stream::Key,
         code: u64,
     },
     StreamWantsTrailers {
-        stream: *mut super::stream::QuicStream,
+        stream: super::stream::Key,
     },
     StreamHeaders {
-        stream: *mut super::stream::QuicStream,
+        stream: super::stream::Key,
         pairs: Vec<Vec<u8>>,
         kind: u32,
     },
@@ -309,7 +263,7 @@ pub(super) enum SessionEvent {
     Keylog(Vec<u8>),
     SessionResume(Vec<u8>),
     StreamClosed {
-        stream: *mut super::stream::QuicStream,
+        stream: super::stream::Key,
     },
     HandshakeConfirmed,
     GoawayReceived,
@@ -317,13 +271,11 @@ pub(super) enum SessionEvent {
         payload: Vec<u8>,
         early: bool,
     },
+    /// `count` datagrams with consecutive ids, starting at `first_id`, got `status`.
     DatagramStatus {
-        id: u64,
-        sent: bool,
-    },
-    DatagramAckStatus {
-        count: u32,
-        acked: bool,
+        first_id: u64,
+        count: u64,
+        status: DatagramStatus,
     },
     EarlyDataFailed,
     /// HTTP/3 ORIGIN frame payload (RFC 9412).
@@ -335,27 +287,30 @@ pub(super) enum SessionEvent {
     PathValidation {
         validated: bool,
         preferred: bool,
-        new_local: StoredAddr,
-        new_remote: StoredAddr,
-        old_local: StoredAddr,
-        old_remote: StoredAddr,
+        new_local: PathAddr,
+        new_remote: PathAddr,
+        old_local: PathAddr,
+        old_remote: PathAddr,
     },
 }
 
 /// `#[repr(C)]` so `vtable` is at offset 0 — the C shim reads it via
 /// `*(us_nq_vtable**)conn_ctx`. Without it Rust may reorder fields.
 #[repr(C)]
-pub struct QuicSession {
+pub(crate) struct QuicSession {
     /// MUST stay the first field — the C shim's thunks recover the vtable via
     /// `*(us_nq_vtable**)conn_ctx`.
     vtable: *const lsquic::NqVtable,
-    pub(super) conn: Cell<*mut lsquic::lsquic_conn>,
+    pub(super) conn: Cell<Option<lsquic::Conn>>,
+    /// A server session's handshake conn, until lsquic promotes or destroys it.
+    mini_conn: Cell<Option<lsquic::MiniConn>>,
     /// The owning endpoint (raw pointer; the JS-side Strong keeps it alive).
     endpoint: Cell<*mut QuicEndpoint>,
     endpoint_js: JsCell<Option<Strong>>,
-    is_server: Cell<bool>,
-    local_addr: Cell<StoredAddr>,
-    pub(super) remote_addr: Cell<StoredAddr>,
+    /// `None` for a version negotiation probe, which never handshakes.
+    engine: Option<Rc<Engine>>,
+    local_addr: Cell<PathAddr>,
+    pub(super) remote_addr: Cell<PathAddr>,
     /// Borrowed views into JSC-owned ArrayBuffers (see endpoint.rs `state`).
     state: Cell<*mut SessionState>,
     stats: Cell<*mut u64>,
@@ -377,17 +332,19 @@ pub struct QuicSession {
     datagram_queue: JsCell<VecDeque<(u64, Vec<u8>)>>,
     /// Monotonic id assigned by `sendDatagram` (Node returns it as a BigInt).
     next_datagram_id: Cell<u64>,
-    inflight_datagrams: JsCell<VecDeque<u64>>,
     ticket_delivered: Cell<bool>,
     pending_tickets: JsCell<VecDeque<(u64, Vec<u8>)>>,
     close_after_streams: Cell<bool>,
-    final_conn_status: JsCell<Option<(c_int, Vec<u8>)>>,
-    pending_local_bidi: JsCell<VecDeque<*mut super::stream::QuicStream>>,
-    pending_local_uni: JsCell<VecDeque<*mut super::stream::QuicStream>>,
-    streams: JsCell<Vec<*mut super::stream::QuicStream>>,
+    final_conn_status: JsCell<Option<(c_int, Vec<u8>, Option<u64>)>>,
+    pending_local_bidi: JsCell<VecDeque<super::stream::Key>>,
+    pending_local_uni: JsCell<VecDeque<super::stream::Key>>,
+    streams: JsCell<Vec<(super::stream::Key, *mut super::stream::QuicStream)>>,
+    next_stream_key: Cell<u64>,
     handshake_reported: Cell<bool>,
     new_token_reported: Cell<bool>,
     close_when_bound: Cell<bool>,
+    /// Set once TLS has parsed a server session's ClientHello, which queues the listen callback.
+    announced: Cell<bool>,
     deferred_close: JsCell<Option<(bool, u64, Vec<u8>)>>,
     handshake_pending_ok: Cell<bool>,
     reject_unverified_peer: Cell<bool>,
@@ -396,20 +353,25 @@ pub struct QuicSession {
     close_reported: Cell<bool>,
     destroyed: Cell<bool>,
     application_options_js: JsCell<Option<Strong>>,
-    this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsCell<JsRef>,
     global: Cell<*const JSGlobalObject>,
 }
 
 impl QuicSession {
-    fn new(global: &JSGlobalObject, vtable: *const lsquic::NqVtable) -> Self {
+    fn new(
+        global: &JSGlobalObject,
+        vtable: *const lsquic::NqVtable,
+        engine: Option<Rc<Engine>>,
+    ) -> Self {
         Self {
             vtable,
-            conn: Cell::new(null_mut()),
+            conn: Cell::new(None),
+            mini_conn: Cell::new(None),
             endpoint: Cell::new(null_mut()),
             endpoint_js: JsCell::new(None),
-            is_server: Cell::new(false),
-            local_addr: Cell::new(StoredAddr::default()),
-            remote_addr: Cell::new(StoredAddr::default()),
+            engine,
+            local_addr: Cell::new(PathAddr::default()),
+            remote_addr: Cell::new(PathAddr::default()),
             state: Cell::new(null_mut()),
             stats: Cell::new(null_mut()),
             events: JsCell::new(Vec::new()),
@@ -425,7 +387,6 @@ impl QuicSession {
             qlog_fin_sent: Cell::new(false),
             datagram_queue: JsCell::new(VecDeque::new()),
             next_datagram_id: Cell::new(1),
-            inflight_datagrams: JsCell::new(VecDeque::new()),
             ticket_delivered: Cell::new(false),
             pending_tickets: JsCell::new(VecDeque::new()),
             close_after_streams: Cell::new(false),
@@ -433,9 +394,11 @@ impl QuicSession {
             pending_local_bidi: JsCell::new(VecDeque::new()),
             pending_local_uni: JsCell::new(VecDeque::new()),
             streams: JsCell::new(Vec::new()),
+            next_stream_key: Cell::new(0),
             handshake_reported: Cell::new(false),
             new_token_reported: Cell::new(false),
             close_when_bound: Cell::new(false),
+            announced: Cell::new(false),
             deferred_close: JsCell::new(None),
             handshake_pending_ok: Cell::new(false),
             reject_unverified_peer: Cell::new(true),
@@ -449,16 +412,16 @@ impl QuicSession {
         }
     }
 
-    pub(super) fn create(
+    pub(super) fn create<'a>(
         global: &JSGlobalObject,
         vtable: *const lsquic::NqVtable,
-        endpoint: *mut QuicEndpoint,
+        endpoint: &'a QuicEndpoint,
         endpoint_handle: JSValue,
-        conn: *mut lsquic::lsquic_conn,
-        is_server: bool,
-    ) -> JsResult<(*mut QuicSession, JSValue)> {
-        let raw = bun_core::heap::into_raw(Box::new(Self::new(global, vtable)));
-        let handle = crate::generated_classes::js_QuicSession::to_js(raw, global);
+        engine: Option<Rc<Engine>>,
+    ) -> JsResult<(&'a QuicSession, JSValue)> {
+        let this_value = Self::new(global, vtable, engine).into_js_wrapper(global);
+        let handle = this_value.to_js();
+        let raw = this_value.payload_ptr().as_ptr();
 
         let state_ptr = alloc_exposed_array_buffer(
             global,
@@ -475,51 +438,80 @@ impl QuicSession {
         handle.put(global, b"stateByteOffset", JSValue::js_number(0.0));
         handle.put(global, b"statsByteOffset", JSValue::js_number(0.0));
 
-        // SAFETY: `raw` was just created and is uniquely owned by the wrapper.
+        // SAFETY: the payload of `handle`, which this frame holds. The strong ref set below roots
+        // it until `teardown`; after that the frame that has the reference holds it. Only `&` is
+        // formed to the payload before the sweeper drops it.
         let this = unsafe { &*raw };
         #[expect(
             clippy::cast_ptr_alignment,
             reason = "`state_ptr` is the base of a fresh JSC ArrayBuffer (byteOffset 0); JSC allocates its backing store through Gigacage/fastMalloc, which is at least 16-byte aligned"
         )]
         this.state.set(state_ptr.cast::<SessionState>());
+        // This is the only write to the application fields, like node's `Session::SetApplication`.
         this.with_state(|s| {
             s.no_error_code = 0;
             s.internal_error_code = 1;
             s.stream_open_allowed = 1;
-            s.headers_supported = 0;
+            match this.engine.as_deref() {
+                None => {}
+                Some(Engine { is_http: false, .. }) => {
+                    s.application_type = APPLICATION_DEFAULT;
+                    s.headers_supported = HEADERS_UNSUPPORTED;
+                }
+                Some(Engine { is_http: true, .. }) => {
+                    s.application_type = APPLICATION_HTTP3;
+                    s.headers_supported = HEADERS_SUPPORTED;
+                    s.priority_supported = 1;
+                    s.no_error_code = H3_NO_ERROR;
+                    s.internal_error_code = H3_INTERNAL_ERROR;
+                }
+            }
         });
         #[expect(
             clippy::cast_ptr_alignment,
             reason = "`stats_ptr` is the base of a fresh JSC ArrayBuffer (byteOffset 0), 16-byte aligned as above"
         )]
         this.stats.set(stats_ptr.cast::<u64>());
-        this.conn.set(conn);
-        this.endpoint.set(endpoint);
+        this.endpoint.set(core::ptr::from_ref(endpoint).cast_mut());
         this.endpoint_js
             .set(Some(Strong::create(endpoint_handle, global)));
-        this.is_server.set(is_server);
-        this.this_value.with_mut(|r| r.set_strong(handle, global));
+        this_value.set_js_ref_strong(global);
         this.write_stat(IDX_STATS_SESSION_CREATED_AT, now_ns());
         let _ = this.vtable;
-        if !conn.is_null() {
-            this.cache_sockaddrs(conn);
-        }
-        Ok((raw, handle))
+        Ok((this, handle))
     }
 
-    pub(super) fn bind_conn(&self, conn: *mut lsquic::lsquic_conn) {
-        self.conn.set(conn);
-        // SAFETY: `conn` is the live conn lsquic just promoted; `self` is
-        // the heap-allocated session (conn-ctx contract).
-        unsafe { lsquic::lsquic_conn_set_ctx(conn, core::ptr::from_ref(self).cast_mut().cast()) };
-        // SAFETY: `conn` is the live conn lsquic just promoted.
-        let promoted = unsafe { lsquic::Conn::from_raw(conn) };
-        if let (Some(ep), Some(c)) = (self.endpoint_ref(), promoted) {
-            for line in ep.take_early_keylog(c.ssl()) {
-                self.push_event(SessionEvent::Keylog(line));
-            }
+    /// `conn` is the mini conn whose ctx this session becomes.
+    pub(super) fn bind_mini_conn(&self, conn: lsquic::MiniConn) {
+        debug_assert!(self.conn.get().is_none() && self.mini_conn.get().is_none());
+        self.mini_conn.set(Some(conn));
+        self.cache_sockaddrs(conn.sockaddrs());
+    }
+
+    /// Node announces a session at its first Initial, after a Retry validated the address. Bun sends no Retry.
+    pub(super) fn on_client_hello(&self) {
+        if self.announced.replace(true) {
+            return;
         }
-        self.cache_sockaddrs(conn);
+        if let Some(endpoint) = self.endpoint_ref() {
+            endpoint.announce(core::ptr::from_ref(self).cast_mut());
+        }
+    }
+
+    /// Frees a server session that was never announced.
+    fn discard(&self) {
+        // SAFETY: sessions only exist on the JS thread of this realm, which the global outlives.
+        if let Some(global) = unsafe { self.global.get().as_ref() } {
+            self.teardown(global);
+        }
+    }
+
+    /// lsquic promoted the mini conn to `conn` and moved the ctx to it.
+    pub(super) fn bind_conn(&self, conn: lsquic::Conn) {
+        debug_assert!(self.conn.get().is_none() && self.mini_conn.get().is_some());
+        self.mini_conn.set(None);
+        self.conn.set(Some(conn));
+        self.cache_sockaddrs(conn.sockaddrs());
         if self.close_when_bound.get() {
             // Carry the user's {type, code, reason} through rather than
             // sending a bare close.
@@ -529,23 +521,9 @@ impl QuicSession {
         }
     }
 
-    pub(super) fn cache_sockaddrs(&self, conn: *mut lsquic::lsquic_conn) {
-        let mut local: *const c_void = null();
-        let mut peer: *const c_void = null();
-        // SAFETY: `conn` is live; out-params point at stack slots.
-        if unsafe {
-            lsquic::lsquic_conn_get_sockaddr(
-                conn,
-                core::ptr::from_mut(&mut local),
-                core::ptr::from_mut(&mut peer),
-            )
-        } == 0
-        {
-            self.local_addr
-                .set(StoredAddr::from_raw(local.cast(), SOCKADDR_IN6_LEN));
-            self.remote_addr
-                .set(StoredAddr::from_raw(peer.cast(), SOCKADDR_IN6_LEN));
-        }
+    pub(super) fn cache_sockaddrs(&self, (local, peer): (PathAddr, PathAddr)) {
+        self.local_addr.set(local);
+        self.remote_addr.set(peer);
     }
 
     fn state_mut(&self) -> *mut SessionState {
@@ -588,17 +566,14 @@ impl QuicSession {
         if !options.is_object() {
             return Ok(());
         }
-        if let Some(v) = options
-            .get(global, "datagramDropPolicy")?
-            .filter(|v| v.is_string())
-        {
+        if let Some(v) = options.get(global, "datagramDropPolicy")? {
             self.datagram_drop_newest
                 .set(bun_core::String::from_js(v, global)?.to_owned_slice() == b"drop-newest");
         }
         if let Some(v) = options.get(global, "qlog")? {
             self.qlog_enabled.set(v.to_boolean());
         }
-        if let Some(v) = options.get(global, "verifyPeer")?.filter(|v| v.is_string()) {
+        if let Some(v) = options.get(global, "verifyPeer")? {
             self.reject_unverified_peer
                 .set(bun_core::String::from_js(v, global)?.to_owned_slice() != b"manual");
         }
@@ -612,10 +587,19 @@ impl QuicSession {
         Ok(())
     }
     pub(super) fn is_server(&self) -> bool {
-        self.is_server.get()
+        self.engine.as_ref().is_some_and(|engine| engine.is_server)
+    }
+    /// Returns true if lsquic frames this session's streams as HTTP/3.
+    pub(super) fn is_http(&self) -> bool {
+        self.engine.as_ref().is_some_and(|engine| engine.is_http)
     }
     pub(super) fn push_event(&self, event: SessionEvent) {
         self.events.with_mut(|e| e.push(event));
+    }
+    /// Called from the lsquic callback that completes the handshake, while `conn` is still alive.
+    pub(super) fn note_handshake_ok(&self, conn: lsquic::Conn) {
+        self.capture_hsk_snapshot(conn);
+        self.push_event(SessionEvent::HandshakeDone { ok: true });
     }
     /// The `endpoint_js` Strong keeps it alive while this session holds the
     /// back-pointer; teardown nulls the pointer before that Strong is
@@ -637,18 +621,18 @@ impl QuicSession {
     }
     pub(super) fn defer_stream_abort(
         &self,
-        ls: *mut lsquic::lsquic_stream,
+        ls: lsquic::Stream,
         reset: Option<u64>,
         stop: Option<u64>,
     ) {
         let marker = self.write_marker.get();
         self.deferred_aborts.with_mut(|v| {
-            if let Some(e) = v.iter_mut().find(|e| e.ls == ls) {
+            if let Some(e) = v.iter_mut().find(|e| e.ls == ls.raw()) {
                 e.reset = e.reset.or(reset);
                 e.stop = e.stop.or(stop);
             } else {
                 v.push(DeferredAbort {
-                    ls,
+                    ls: ls.raw(),
                     reset,
                     stop,
                     marker,
@@ -664,16 +648,14 @@ impl QuicSession {
             return;
         }
         let entries = self.deferred_aborts.with_mut(core::mem::take);
-        if self.conn.get().is_null() {
+        if self.conn.get().is_none() {
             return;
         }
         let marker = self.write_marker.get();
         for e in entries {
             // SAFETY: entries are cleared before the conn (and thus its
             // streams) is freed, so `ls` is a live lsquic stream.
-            let Some(s) = (unsafe { lsquic::Stream::from_raw(e.ls) }) else {
-                continue;
-            };
+            let s = unsafe { lsquic::Stream::from_ref(&*e.ls) };
             if e.marker != marker {
                 // Node parity — the queued frames are dropped.
                 s.shutdown_internal();
@@ -693,34 +675,43 @@ impl QuicSession {
         &self,
         uni: bool,
     ) -> Option<*mut super::stream::QuicStream> {
-        let queue = if uni {
+        let key = self.pending_local(uni).with_mut(VecDeque::pop_front)?;
+        self.stream_ptr(key)
+    }
+    /// One key per stream request that lsquic still counts as delayed, oldest first.
+    fn pending_local(&self, uni: bool) -> &JsCell<VecDeque<super::stream::Key>> {
+        if uni {
             &self.pending_local_uni
         } else {
             &self.pending_local_bidi
-        };
-        // Skip the tombstones `remove_stream` leaves: stopping at the first
-        // one would strand the live request behind it until the next
-        // MAX_STREAMS grant.
-        while let Some(p) = queue.with_mut(VecDeque::pop_front) {
-            if !p.is_null() && self.streams.get().contains(&p) {
-                return Some(p);
-            }
         }
-        None
     }
-    pub(super) fn remove_stream(&self, stream: *mut super::stream::QuicStream) {
-        self.streams.with_mut(|v| v.retain(|&s| s != stream));
-        // Null the slot rather than drop it: these are positional FIFOs
-        // lsquic fulfils in order, and a recycled allocation at the same
-        // address would otherwise bind to the wrong wrapper.
-        for queue in [&self.pending_local_bidi, &self.pending_local_uni] {
-            queue.with_mut(|v| {
-                for slot in v.iter_mut() {
-                    if *slot == stream {
-                        *slot = null_mut();
-                    }
-                }
-            });
+    /// Creates a stream for this session and registers it.
+    fn create_stream(
+        &self,
+        global: &JSGlobalObject,
+        session_handle: JSValue,
+        raw: Option<lsquic::Stream>,
+    ) -> JsResult<(super::stream::Key, &super::stream::QuicStream, JSValue)> {
+        let key = super::stream::Key(self.next_stream_key.replace(self.next_stream_key.get() + 1));
+        let (qs, handle) =
+            super::stream::QuicStream::create(global, self.vtable, self, key, session_handle, raw)?;
+        self.streams
+            .with_mut(|v| v.push((key, core::ptr::from_ref(qs).cast_mut())));
+        Ok((key, qs, handle))
+    }
+    pub(super) fn remove_stream(&self, key: super::stream::Key) {
+        self.streams.with_mut(|v| v.retain(|&(k, _)| k != key));
+        for uni in [false, true] {
+            let queue = self.pending_local(uni);
+            let Some(at) = queue.get().iter().position(|&k| k == key) else {
+                continue;
+            };
+            queue.with_mut(|q| q.remove(at));
+            // Otherwise lsquic later opens a stream that nothing waits for, and it uses up the peer's stream credit.
+            if let Some(c) = self.conn() {
+                c.cancel_pending_stream(uni);
+            }
         }
     }
     fn bump_stream_stat(&self, id: u64, local: bool) {
@@ -730,52 +721,32 @@ impl QuicSession {
             (true, false) => IDX_STATS_SESSION_UNI_IN_STREAM_COUNT,
             (true, true) => IDX_STATS_SESSION_UNI_OUT_STREAM_COUNT,
         };
-        let stats = self.stats.get();
-        if !stats.is_null() {
-            // SAFETY: stats is a live `[u64; N]` view; ArrayBuffer storage
-            // only guarantees byte alignment.
-            unsafe {
-                stats
-                    .add(idx)
-                    .write_unaligned(stats.add(idx).read_unaligned().wrapping_add(1))
-            };
-        }
+        self.add_stat(idx, 1);
     }
 
-    pub(super) fn on_remote_stream(
-        &self,
-        raw: *mut lsquic::lsquic_stream,
-    ) -> *mut super::stream::QuicStream {
+    pub(super) fn on_remote_stream(&self, raw: lsquic::Stream) -> *mut super::stream::QuicStream {
         let global_ptr = self.global.get();
         if global_ptr.is_null() {
             return null_mut();
         }
         // SAFETY: sessions only exist on the JS thread of this realm.
         let global = unsafe { &*global_ptr };
-        match super::stream::QuicStream::create(
-            global,
-            self.vtable,
-            core::ptr::from_ref(self).cast_mut(),
-            self.handle(),
-            raw,
-        ) {
-            Ok((qs, _handle)) => {
-                self.streams.with_mut(|v| v.push(qs));
-                // SAFETY: `qs` was just created.
-                unsafe { (*qs).mark_wrote_to_lsquic() };
-                // SAFETY: `raw` is the live stream lsquic just created.
-                if let Some(s) = unsafe { lsquic::Stream::from_raw(raw) } {
-                    self.bump_stream_stat(s.id(), false);
-                }
+        match self.create_stream(global, self.handle(), Some(raw)) {
+            Ok((key, qs, _handle)) => {
+                qs.mark_wrote_to_lsquic();
+                self.bump_stream_stat(raw.id(), false);
                 self.push_event(SessionEvent::StreamReady {
-                    stream: qs,
+                    stream: key,
                     remote: true,
                 });
-                // SAFETY: `qs` was just created.
-                if let Some(code) = unsafe { (*qs).pre_reset_code() } {
-                    self.push_event(SessionEvent::StreamReset { stream: qs, code });
+                if let Some(code) = qs.pre_reset_code() {
+                    self.push_event(SessionEvent::StreamReset { stream: key, code });
                 }
-                qs
+                if let Some(code) = qs.peer_stop_sending_code() {
+                    // A STOP_SENDING can open the stream. lsquic's on_reset ran before on_new_stream then, with no ctx.
+                    self.push_event(SessionEvent::StreamStopSending { stream: key, code });
+                }
+                core::ptr::from_ref(qs).cast_mut()
             }
             Err(e) => {
                 crate::dispatch::fold(Err(e));
@@ -785,12 +756,7 @@ impl QuicSession {
     }
 
     fn refresh_conn_stats(&self) {
-        let conn = self.conn.get();
-        if conn.is_null() {
-            return;
-        }
-        // SAFETY: `conn` is live until on_conn_closed clears it.
-        let Some(info) = (unsafe { lsquic::Conn::from_raw(conn) }).and_then(|c| c.info()) else {
+        let Some(info) = self.conn().and_then(|c| c.info()) else {
             return;
         };
         // lsquic reports RTT in microseconds; Node's session.stats are
@@ -813,25 +779,21 @@ impl QuicSession {
         }
     }
 
-    fn stream_is_live(&self, stream: *mut super::stream::QuicStream) -> bool {
-        self.streams.get().contains(&stream)
+    fn stream_ptr(&self, key: super::stream::Key) -> Option<*mut super::stream::QuicStream> {
+        let streams = self.streams.get();
+        streams.iter().find_map(|&(k, s)| (k == key).then_some(s))
     }
-    /// Teardown removes a stream from the registry before its allocation is
-    /// freed, so a registered pointer is live on the JS thread.
-    fn live_stream(&self, p: *mut super::stream::QuicStream) -> Option<&super::stream::QuicStream> {
-        // SAFETY: see doc comment.
-        self.stream_is_live(p).then(|| unsafe { &*p })
+    fn live_stream(&self, key: super::stream::Key) -> Option<&super::stream::QuicStream> {
+        // SAFETY: teardown unregisters a stream before freeing it, so a
+        // registered pointer is live on the JS thread.
+        self.stream_ptr(key).map(|stream| unsafe { &*stream })
     }
 
     pub(super) fn apply_peer_datagram_budget(&self) {
         let Some(tp) = self.conn().and_then(|c| c.peer_transport_params()) else {
             return;
         };
-        let sz = tp
-            .max_datagram_frame_size
-            .saturating_sub(DATAGRAM_FRAME_OVERHEAD)
-            .min(DATAGRAM_PAYLOAD_BUDGET) as u16;
-        self.with_state(|s| s.max_datagram_size = sz);
+        self.with_state(|s| s.max_datagram_size = datagram_budget(&tp));
     }
 
     fn deliver_pending_tickets(&self, global: &JSGlobalObject) {
@@ -863,18 +825,16 @@ impl QuicSession {
                 continue;
             }
             let buf = ArrayBuffer::create_buffer(global, &blob).or_report();
-            if let Some(cb) = callbacks::get(global, "onSessionTicket") {
-                let vm = global.bun_vm().as_mut();
-                vm.event_loop_ref()
-                    .run_callback(cb, global, self.handle(), &[buf]);
-            }
+            callbacks::call(global, "onSessionTicket", self.handle(), &[buf]);
         }
-        if !self.pending_tickets.get().is_empty() {
-            self.schedule_process();
+        if let (Some(&(at, _)), Some(endpoint)) =
+            (self.pending_tickets.get().front(), self.endpoint_ref())
+        {
+            endpoint.request_pass_at(at);
         }
     }
 
-    pub(super) fn process_events(&self, global: &JSGlobalObject) {
+    pub(super) fn process_events(&self, global: &JSGlobalObject, mut defer_closes: bool) {
         self.refresh_conn_stats();
         // Every callback below can run user JS that destroys this session
         // (dropping the wrapper Strong) and can trigger GC, so hold a Strong
@@ -884,7 +844,6 @@ impl QuicSession {
         // node leaves a microtask window between a session's lifecycle events
         // and its close; the loop driver can batch a whole exchange into one
         // pass, so a Closed behind other dispatch is deferred one turn.
-        let mut dispatched_js = false;
         loop {
             let Some(event) = self.events.with_mut(|e| {
                 if e.is_empty() {
@@ -895,18 +854,14 @@ impl QuicSession {
             }) else {
                 break;
             };
-            let endpoint = self.endpoint.get();
-            // SAFETY: teardown clears `endpoint` before the endpoint can die.
-            let defer_closes = !endpoint.is_null() && unsafe { (*endpoint).defer_closes.get() };
-            if (dispatched_js || defer_closes)
-                && matches!(event, SessionEvent::Closed | SessionEvent::GoawayReceived)
+            if defer_closes && matches!(event, SessionEvent::Closed | SessionEvent::GoawayReceived)
             {
                 self.events.with_mut(|e| e.insert(0, event));
                 self.schedule_process();
                 break;
             }
             if !matches!(event, SessionEvent::PeerClose { .. } | SessionEvent::Closed) {
-                dispatched_js = true;
+                defer_closes = true;
             }
             if self.destroyed.get() {
                 break;
@@ -929,8 +884,7 @@ impl QuicSession {
         match event {
             SessionEvent::HandshakeDone { ok } => {
                 if ok {
-                    self.capture_hsk_snapshot();
-                    if self.is_server.get() || self.peer_verification_refused() {
+                    if self.is_server() || self.peer_verification_refused() {
                         // Node's server reports at handshake COMPLETION
                         // (session.cc: server completion == confirmation
                         // per RFC 9001 §4.1.2).
@@ -990,7 +944,7 @@ impl QuicSession {
                 // A remote stream that arrives already-reset while this
                 // session's close is in the same batch must never be
                 // surfaced (Node's onstream count excludes it).
-                if remote && self.conn.get().is_null() && stream.pre_reset_code().is_some() {
+                if remote && self.conn.get().is_none() && stream.pre_reset_code().is_some() {
                     stream.suppress_announce();
                     return Ok(());
                 }
@@ -1001,13 +955,7 @@ impl QuicSession {
                 // Already closing: the CONNECTION_CLOSE precedes this
                 // stream's packet and a closing endpoint discards new
                 // streams (RFC 9000 s10.2.1). Raw QUIC only.
-                if remote
-                    && self.with_state(|st| st.graceful_close == 1)
-                    && !self
-                        .endpoint_ref()
-                        .map(|ep| ep.is_http(self.is_server.get()))
-                        .unwrap_or(false)
-                {
+                if remote && self.with_state(|st| st.graceful_close == 1) && !self.is_http() {
                     stream.suppress_announce();
                     stream.close_raw_silently();
                     return Ok(());
@@ -1025,15 +973,15 @@ impl QuicSession {
                     } else {
                         0.0
                     });
-                    if let Some(cb) = callbacks::get(global, "onStreamCreated") {
-                        let vm = global.bun_vm().as_mut();
-                        vm.event_loop_ref().run_callback(
-                            cb,
-                            global,
-                            self.handle(),
-                            &[handle, direction],
-                        );
-                    }
+                    callbacks::call(
+                        global,
+                        "onStreamCreated",
+                        self.handle(),
+                        &[handle, direction],
+                    );
+                } else if stream.was_pending() {
+                    let handle = stream.handle();
+                    callbacks::call(global, "onStreamAvailable", handle, &[]);
                 }
             }
             SessionEvent::NewToken(token) => {
@@ -1045,19 +993,16 @@ impl QuicSession {
                     return Ok(());
                 }
                 let buf = ArrayBuffer::create_buffer(global, &token)?;
-                if let Some(cb) = callbacks::get(global, "onSessionNewToken") {
-                    let vm = global.bun_vm().as_mut();
-                    vm.event_loop_ref()
-                        .run_callback(cb, global, self.handle(), &[buf]);
-                }
+                callbacks::call(
+                    global,
+                    "onSessionNewToken",
+                    self.handle(),
+                    &[buf, to_js_socket_address(&self.remote_addr.get(), global)],
+                );
             }
             SessionEvent::Keylog(line) => {
                 let s = bun_string_jsc::create_utf8_for_js(global, &line)?;
-                if let Some(cb) = callbacks::get(global, "onSessionKeyLog") {
-                    let vm = global.bun_vm().as_mut();
-                    vm.event_loop_ref()
-                        .run_callback(cb, global, self.handle(), &[s]);
-                }
+                callbacks::call(global, "onSessionKeyLog", self.handle(), &[s]);
             }
             SessionEvent::SessionResume(blob) => {
                 if !self.has_listener(LISTENER_FLAG_SESSION_TICKET) {
@@ -1070,11 +1015,7 @@ impl QuicSession {
                     return Ok(());
                 }
                 let buf = ArrayBuffer::create_buffer(global, &blob)?;
-                if let Some(cb) = callbacks::get(global, "onSessionTicket") {
-                    let vm = global.bun_vm().as_mut();
-                    vm.event_loop_ref()
-                        .run_callback(cb, global, self.handle(), &[buf]);
-                }
+                callbacks::call(global, "onSessionTicket", self.handle(), &[buf]);
             }
             SessionEvent::StreamReset { stream, code } => {
                 let Some(stream) = self
@@ -1086,31 +1027,21 @@ impl QuicSession {
                 let handle = stream.handle();
                 let err = make_application_error(global, code)?;
                 {
-                    if let Some(cb) = callbacks::get(global, "onStreamReset") {
-                        let vm = global.bun_vm().as_mut();
-                        vm.event_loop_ref().run_callback(cb, global, handle, &[err]);
-                    }
+                    callbacks::call(global, "onStreamReset", handle, &[err]);
                 }
             }
             SessionEvent::GoawayReceived => {
                 // lsquic doesn't surface the GOAWAY stream-id; Node
                 // reports -1n when the id is unavailable.
                 let last_stream_id = JSValue::from_int64_no_truncate(global, -1)?;
-                if let Some(cb) = callbacks::get(global, "onSessionGoaway") {
-                    let vm = global.bun_vm().as_mut();
-                    vm.event_loop_ref()
-                        .run_callback(cb, global, self.handle(), &[last_stream_id]);
-                }
+                callbacks::call(global, "onSessionGoaway", self.handle(), &[last_stream_id]);
             }
             SessionEvent::StreamWantsTrailers { stream } => {
                 let Some(stream) = self.live_stream(stream) else {
                     return Ok(());
                 };
                 let handle = stream.handle();
-                if let Some(cb) = callbacks::get(global, "onStreamTrailers") {
-                    let vm = global.bun_vm().as_mut();
-                    vm.event_loop_ref().run_callback(cb, global, handle, &[]);
-                }
+                callbacks::call(global, "onStreamTrailers", handle, &[]);
             }
             SessionEvent::StreamHeaders {
                 stream,
@@ -1129,15 +1060,12 @@ impl QuicSession {
                 });
                 let js_arr = js_arr?;
                 {
-                    if let Some(cb) = callbacks::get(global, "onStreamHeaders") {
-                        let vm = global.bun_vm().as_mut();
-                        vm.event_loop_ref().run_callback(
-                            cb,
-                            global,
-                            handle,
-                            &[js_arr, JSValue::js_number(kind as f64)],
-                        );
-                    }
+                    callbacks::call(
+                        global,
+                        "onStreamHeaders",
+                        handle,
+                        &[js_arr, JSValue::js_number(kind as f64)],
+                    );
                 }
             }
             SessionEvent::StreamDrain { stream } => {
@@ -1145,20 +1073,14 @@ impl QuicSession {
                     return Ok(());
                 };
                 let handle = stream.handle();
-                if let Some(cb) = callbacks::get(global, "onStreamDrain") {
-                    let vm = global.bun_vm().as_mut();
-                    vm.event_loop_ref().run_callback(cb, global, handle, &[]);
-                }
+                callbacks::call(global, "onStreamDrain", handle, &[]);
             }
             SessionEvent::StreamBlocked { stream } => {
                 let Some(stream) = self.live_stream(stream).filter(|s| s.wants_block()) else {
                     return Ok(());
                 };
                 let handle = stream.handle();
-                if let Some(cb) = callbacks::get(global, "onStreamBlocked") {
-                    let vm = global.bun_vm().as_mut();
-                    vm.event_loop_ref().run_callback(cb, global, handle, &[]);
-                }
+                callbacks::call(global, "onStreamBlocked", handle, &[]);
             }
             SessionEvent::StreamWake { stream } => {
                 let Some(stream) = self
@@ -1168,9 +1090,14 @@ impl QuicSession {
                     return Ok(());
                 };
                 if let Some(wakeup) = stream.take_wakeup() {
-                    let vm = global.bun_vm().as_mut();
-                    vm.event_loop_ref()
-                        .run_callback(wakeup.get(), global, JSValue::UNDEFINED, &[]);
+                    let vm = global.bun_vm();
+                    vm.event_loop().run_callback(
+                        bun_event_loop::ContextId::NONE,
+                        wakeup.get(),
+                        global,
+                        JSValue::UNDEFINED,
+                        &[],
+                    );
                 }
             }
             SessionEvent::Datagram { payload, early } => {
@@ -1179,36 +1106,38 @@ impl QuicSession {
                     return Ok(());
                 }
                 let buf = ArrayBuffer::create_buffer(global, &payload)?;
-                if let Some(cb) = callbacks::get(global, "onSessionDatagram") {
-                    let vm = global.bun_vm().as_mut();
-                    vm.event_loop_ref().run_callback(
-                        cb,
-                        global,
-                        self.handle(),
-                        &[buf, JSValue::js_boolean(early)],
-                    );
-                }
+                callbacks::call(
+                    global,
+                    "onSessionDatagram",
+                    self.handle(),
+                    &[buf, JSValue::js_boolean(early)],
+                );
             }
-            SessionEvent::DatagramStatus { id, sent } => {
-                if sent {
-                    self.add_stat(IDX_STATS_SESSION_DATAGRAMS_SENT, 1);
-                    self.inflight_datagrams.with_mut(|q| q.push_back(id));
-                    return Ok(());
+            SessionEvent::DatagramStatus {
+                first_id,
+                count,
+                status,
+            } => {
+                let stat = match status {
+                    DatagramStatus::Acknowledged => Some(IDX_STATS_SESSION_DATAGRAMS_ACKNOWLEDGED),
+                    DatagramStatus::Lost => Some(IDX_STATS_SESSION_DATAGRAMS_LOST),
+                    DatagramStatus::Abandoned => None,
+                };
+                // Count each datagram even if its status can't be delivered.
+                let mut undelivered = Ok(());
+                for id in first_id..first_id + count {
+                    if let Some(stat) = stat {
+                        self.add_stat(stat, 1);
+                    }
+                    if undelivered.is_ok() {
+                        undelivered = self.emit_datagram_status(global, id, status);
+                    }
+                    // `ondatagramstatus` can destroy this session.
+                    if self.destroyed.get() {
+                        break;
+                    }
                 }
-                if !self.has_listener(LISTENER_FLAG_DATAGRAM_STATUS) {
-                    return Ok(());
-                }
-                let id_js = JSValue::from_uint64_no_truncate(global, id)?;
-                let status_js = global.common_strings().quic_datagram_abandoned();
-                if let Some(cb) = callbacks::get(global, "onSessionDatagramStatus") {
-                    let vm = global.bun_vm().as_mut();
-                    vm.event_loop_ref().run_callback(
-                        cb,
-                        global,
-                        self.handle(),
-                        &[id_js, status_js],
-                    );
-                }
+                undelivered?;
             }
             SessionEvent::EarlyDataFailed => {
                 // Node parity: their `closed` promises reject with an
@@ -1220,52 +1149,13 @@ impl QuicSession {
                         1
                     }
                 });
-                let streams: Vec<*mut super::stream::QuicStream> = self.streams.get().clone();
-                for sp in streams {
-                    if let Some(stream) = self.live_stream(sp) {
+                let keys: Vec<super::stream::Key> =
+                    self.streams.get().iter().map(|&(key, _)| key).collect();
+                for key in keys {
+                    if let Some(stream) = self.live_stream(key) {
                         stream.cancel_early_rejected(code);
                     }
                 }
-            }
-            SessionEvent::DatagramAckStatus { count, acked } => {
-                let status_js = if acked {
-                    global.common_strings().quic_datagram_acknowledged()
-                } else {
-                    global.common_strings().quic_datagram_lost()
-                };
-                // Every acknowledged/lost datagram is popped and counted even
-                // when its status cannot be delivered.
-                let mut undelivered = Ok(());
-                for _ in 0..count {
-                    let Some(id) = self.inflight_datagrams.with_mut(VecDeque::pop_front) else {
-                        break;
-                    };
-                    if acked {
-                        self.add_stat(IDX_STATS_SESSION_DATAGRAMS_ACKNOWLEDGED, 1);
-                    } else {
-                        self.add_stat(IDX_STATS_SESSION_DATAGRAMS_LOST, 1);
-                    }
-                    if !self.has_listener(LISTENER_FLAG_DATAGRAM_STATUS) || undelivered.is_err() {
-                        continue;
-                    }
-                    let id_js = match JSValue::from_uint64_no_truncate(global, id) {
-                        Ok(id_js) => id_js,
-                        Err(err) => {
-                            undelivered = Err(err);
-                            continue;
-                        }
-                    };
-                    if let Some(cb) = callbacks::get(global, "onSessionDatagramStatus") {
-                        let vm = global.bun_vm().as_mut();
-                        vm.event_loop_ref().run_callback(
-                            cb,
-                            global,
-                            self.handle(),
-                            &[id_js, status_js],
-                        );
-                    }
-                }
-                undelivered?;
             }
             SessionEvent::VersionNegotiation { server_versions } => {
                 let Some((requested, min)) = self.verneg.get() else {
@@ -1282,19 +1172,16 @@ impl QuicSession {
                     JSValue::create_array_from_iter(global, [min, requested].into_iter(), |v| {
                         Ok(JSValue::js_number(v as f64))
                     })?;
-                if let Some(cb) = callbacks::get(global, "onSessionVersionNegotiation") {
-                    let vm = global.bun_vm().as_mut();
-                    vm.event_loop_ref().run_callback(
-                        cb,
-                        global,
-                        self.handle(),
-                        &[
-                            JSValue::js_number(requested as f64),
-                            requested_arr,
-                            supported_arr,
-                        ],
-                    );
-                }
+                callbacks::call(
+                    global,
+                    "onSessionVersionNegotiation",
+                    self.handle(),
+                    &[
+                        JSValue::js_number(requested as f64),
+                        requested_arr,
+                        supported_arr,
+                    ],
+                );
             }
             SessionEvent::Origin(payload) => {
                 if !self.has_listener(LISTENER_FLAG_ORIGIN) {
@@ -1318,11 +1205,7 @@ impl QuicSession {
                     JSValue::create_array_from_iter(global, ranges.into_iter(), |(o, n)| {
                         bun_string_jsc::create_utf8_for_js(global, &payload[o..o + n])
                     })?;
-                if let Some(cb) = callbacks::get(global, "onSessionOrigin") {
-                    let vm = global.bun_vm().as_mut();
-                    vm.event_loop_ref()
-                        .run_callback(cb, global, self.handle(), &[array]);
-                }
+                callbacks::call(global, "onSessionOrigin", self.handle(), &[array]);
             }
             SessionEvent::PathValidation {
                 validated,
@@ -1347,10 +1230,10 @@ impl QuicSession {
                 // Node passes each fact only from the side that owns it:
                 // the server knows the previous path, the client knows it
                 // migrated to the preferred address.
-                let (old_local_js, old_remote_js, preferred_js) = if self.is_server.get() {
+                let (old_local_js, old_remote_js, preferred_js) = if self.is_server() {
                     (
-                        old_local.to_js_socket_address(global),
-                        old_remote.to_js_socket_address(global),
+                        to_js_socket_address(&old_local, global),
+                        to_js_socket_address(&old_remote, global),
                         JSValue::UNDEFINED,
                     )
                 } else {
@@ -1360,31 +1243,34 @@ impl QuicSession {
                         JSValue::js_boolean(preferred),
                     )
                 };
-                if let Some(cb) = callbacks::get(global, "onSessionPathValidation") {
-                    let vm = global.bun_vm().as_mut();
-                    vm.event_loop_ref().run_callback(
-                        cb,
-                        global,
-                        self.handle(),
-                        &[
-                            result_js,
-                            new_local.to_js_socket_address(global),
-                            new_remote.to_js_socket_address(global),
-                            old_local_js,
-                            old_remote_js,
-                            preferred_js,
-                        ],
-                    );
-                }
+                callbacks::call(
+                    global,
+                    "onSessionPathValidation",
+                    self.handle(),
+                    &[
+                        result_js,
+                        to_js_socket_address(&new_local, global),
+                        to_js_socket_address(&new_remote, global),
+                        old_local_js,
+                        old_remote_js,
+                        preferred_js,
+                    ],
+                );
             }
             SessionEvent::StreamStopSending { stream, code } => {
                 let Some(stream) = self.live_stream(stream) else {
                     return Ok(());
                 };
                 stream.apply_peer_stop_sending(code);
+                if !stream.wants_stop_sending() || stream.is_announce_suppressed() {
+                    return Ok(());
+                }
+                let handle = stream.handle();
+                let err = make_application_error(global, code)?;
+                callbacks::call(global, "onStreamStopSending", handle, &[err]);
             }
-            SessionEvent::StreamClosed { stream: stream_ptr } => {
-                let Some(stream) = self.live_stream(stream_ptr) else {
+            SessionEvent::StreamClosed { stream: key } => {
+                let Some(stream) = self.live_stream(key) else {
                     return Ok(());
                 };
                 if stream.mark_close_reported() {
@@ -1394,29 +1280,29 @@ impl QuicSession {
                 // no onStreamClose -- but it still has to leave `streams`
                 // and drop its self-root, or it lives until teardown.
                 if stream.is_announce_suppressed() {
-                    self.streams.with_mut(|v| v.retain(|&s| s != stream_ptr));
+                    self.remove_stream(key);
                     stream.release_close_root();
+                    return Ok(());
+                }
+                // lsquic tore it down with its connection. Leave it registered so session.destroy(error) gives it the connection's error, as in Node.
+                if self.conn.get().is_none() && stream.unfinished_at_close() {
                     return Ok(());
                 }
                 // Runs the parked reader wakeup — user JS, which may destroy
                 // this stream and let GC free it. Re-acquire before any
                 // further use; `mark_close_reported` above already fired.
                 stream.end_read_side(global);
-                let Some(stream) = self.live_stream(stream_ptr) else {
+                let Some(stream) = self.live_stream(key) else {
                     return Ok(());
                 };
                 let handle = stream.handle();
-                if let Some(cb) = callbacks::get(global, "onStreamClose") {
-                    let vm = global.bun_vm().as_mut();
-                    vm.event_loop_ref()
-                        .run_callback(cb, global, handle, &[JSValue::UNDEFINED]);
-                }
+                callbacks::call(global, "onStreamClose", handle, &[JSValue::UNDEFINED]);
                 // onStreamClose is user JS too: re-acquire before the
                 // `release_close_root` below, as above.
-                let Some(stream) = self.live_stream(stream_ptr) else {
+                let Some(stream) = self.live_stream(key) else {
                     return Ok(());
                 };
-                self.streams.with_mut(|v| v.retain(|&s| s != stream_ptr));
+                self.remove_stream(key);
                 // Nothing else reaches this stream now, so drop the
                 // self-root; `stream` stays valid because the retain above
                 // only dropped a pointer.
@@ -1430,11 +1316,8 @@ impl QuicSession {
         if self.handshake_reported.replace(true) || self.destroyed.get() {
             return;
         }
-        if ok {
-            self.capture_hsk_snapshot();
-        }
         let cert_ok = {
-            if let Some(endpoint) = self.endpoint_ref().filter(|_| ok && self.is_server.get()) {
+            if let Some(endpoint) = self.endpoint_ref().filter(|_| ok && self.is_server()) {
                 let verify_client = endpoint.server_verify_client.get();
                 !verify_client
                     || self
@@ -1450,22 +1333,18 @@ impl QuicSession {
             self.peer_cert_rejected.set(true);
         }
         let open_allowed = ok && !self.peer_cert_rejected.get();
-        let peer_frame_size = if !ok || self.conn.get().is_null() {
-            0
-        } else {
-            // SAFETY: `conn` is live (handshake just reported on it).
-            unsafe { lsquic::Conn::from_raw(self.conn.get()) }
-                .and_then(|c| c.peer_transport_params())
-                .map(|tp| tp.max_datagram_frame_size)
-                .unwrap_or(0)
-        };
+        let max_datagram_size = self
+            .hsk_snapshot
+            .get()
+            .as_ref()
+            .filter(|_| ok)
+            .and_then(|s| s.peer_transport_params.as_ref())
+            .map_or(0, datagram_budget);
         self.with_state(|s| {
             s.handshake_completed = ok as u8;
             s.handshake_confirmed = ok as u8;
             s.stream_open_allowed = open_allowed as u8;
-            s.max_datagram_size = peer_frame_size
-                .saturating_sub(DATAGRAM_FRAME_OVERHEAD)
-                .min(DATAGRAM_PAYLOAD_BUDGET) as u16;
+            s.max_datagram_size = max_datagram_size;
         });
         if !ok {
             return;
@@ -1491,28 +1370,6 @@ impl QuicSession {
         };
         let sni = opt_bytes_to_js(global, snap_sni.as_deref());
         let cipher = opt_bytes_to_js(global, snap_cipher.as_deref());
-        // HTTP/3 application bits: when the engine runs in `LSENG_HTTP` mode
-        // (and ALPN confirms it), enable headers/priority and switch the
-        // close-error codes to RFC 9114's H3_NO_ERROR / H3_INTERNAL_ERROR.
-        let is_http = self
-            .endpoint_ref()
-            .map(|ep| ep.is_http(self.is_server.get()))
-            .unwrap_or(false)
-            && alpn_bytes
-                .as_deref()
-                .map(|a| a == b"h3" || a.starts_with(b"h3-"))
-                .unwrap_or(false);
-        if is_http {
-            self.with_state(|s| {
-                s.headers_supported = 1;
-                s.application_type = 1;
-                s.priority_supported = 1;
-                s.no_error_code = H3_NO_ERROR;
-                s.internal_error_code = H3_INTERNAL_ERROR;
-            });
-        } else {
-            self.with_state(|s| s.headers_supported = 2);
-        }
         let alpn = alpn_bytes
             .map(|b| bun_string_jsc::create_utf8_for_js(global, &b).or_report())
             .unwrap_or(JSValue::UNDEFINED);
@@ -1524,7 +1381,7 @@ impl QuicSession {
         // no client certificate reports X509_V_ERR_UNSPECIFIED.
         let pair = match snap_validation {
             Some(pair) => Some(pair),
-            None if self.is_server.get() && !have_peer_cert => {
+            None if self.is_server() && !have_peer_cert => {
                 Some(tls::validation_error_strings(tls::X509_V_ERR_UNSPECIFIED))
             }
             None => None,
@@ -1540,24 +1397,21 @@ impl QuicSession {
             ),
             None => (JSValue::UNDEFINED, JSValue::UNDEFINED),
         };
-        if let Some(callback) = callbacks::get(global, "onSessionHandshake") {
-            let vm = global.bun_vm().as_mut();
-            vm.event_loop_ref().run_callback(
-                callback,
-                global,
-                self.handle(),
-                &[
-                    sni,
-                    alpn,
-                    cipher,
-                    cipher_version,
-                    verify_reason,
-                    verify_code,
-                    JSValue::js_boolean(early_data.0),
-                    JSValue::js_boolean(early_data.1),
-                ],
-            );
-        }
+        callbacks::call(
+            global,
+            "onSessionHandshake",
+            self.handle(),
+            &[
+                sni,
+                alpn,
+                cipher,
+                cipher_version,
+                verify_reason,
+                verify_code,
+                JSValue::js_boolean(early_data.0),
+                JSValue::js_boolean(early_data.1),
+            ],
+        );
 
         if self.qlog_enabled.get() {
             let t = now_ns() / 1_000_000;
@@ -1569,17 +1423,13 @@ impl QuicSession {
 
         // Node destroys the early streams and fires `onearlyrejected` — on
         // the CLIENT only.
-        if early_data.0 && !early_data.1 && !self.is_server.get() {
-            if let Some(callback) = callbacks::get(global, "onSessionEarlyDataRejected") {
-                let vm = global.bun_vm().as_mut();
-                vm.event_loop_ref()
-                    .run_callback(callback, global, self.handle(), &[]);
-            }
+        if early_data.0 && !early_data.1 && !self.is_server() {
+            callbacks::call(global, "onSessionEarlyDataRejected", self.handle(), &[]);
         }
 
         // Matching Node: the server session exists and then closes with a
         // certificate_required transport error.
-        if !cert_ok && !self.destroyed.get() && !self.conn.get().is_null() {
+        if !cert_ok && !self.destroyed.get() && self.conn.get().is_some() {
             self.self_close.with_mut(|s| {
                 *s = Some((
                     false,
@@ -1599,7 +1449,7 @@ impl QuicSession {
     }
 
     fn peer_verification_refused(&self) -> bool {
-        !self.is_server.get()
+        !self.is_server()
             && self.reject_unverified_peer.get()
             && self
                 .hsk_snapshot
@@ -1608,25 +1458,19 @@ impl QuicSession {
                 .is_some_and(|s| s.validation.is_some())
     }
 
-    fn capture_hsk_snapshot(&self) {
-        if self.hsk_snapshot.get().is_some() {
-            return;
-        }
-        let Some(conn) = self.conn() else {
-            return;
-        };
+    fn capture_hsk_snapshot(&self, conn: lsquic::Conn) {
         let sni = conn.sni().map(|s| s.to_bytes().to_vec());
         let cipher = conn.cipher().map(|s| s.to_bytes().to_vec());
-        let ssl = conn.ssl().cast();
-        let alpn = tls::negotiated_alpn(ssl).or_else(|| {
-            self.endpoint_ref()
-                .and_then(|ep| ep.configured_alpn(self.is_server.get()))
-        });
-        let validation = tls::validation_error(ssl);
-        let peer_cert_der = tls::peer_certificate_der(ssl);
-        let local_cert_der = tls::local_certificate_der(ssl);
-        let ephemeral = tls::ephemeral_key_info(ssl);
-        let early_data = tls::early_data_info(ssl);
+        // SAFETY: only lsquic drives or frees the `SSL`, and it is not called while `ssl` is in use.
+        let mut ssl = unsafe { conn.ssl().cast::<bun_boringssl_sys::SSL>().as_mut() };
+        let alpn = ssl.as_deref_mut().and_then(tls::negotiated_alpn);
+        let ssl = ssl.as_deref();
+        let validation = ssl.and_then(tls::validation_error);
+        let peer_cert_der = ssl.and_then(tls::peer_certificate_der);
+        let local_cert_der = ssl.and_then(tls::local_certificate_der);
+        let ephemeral = ssl.and_then(tls::ephemeral_key_info);
+        let early_data = ssl.map_or((false, false), tls::early_data_info);
+        let peer_transport_params = conn.peer_transport_params();
         self.hsk_snapshot.with_mut(|s| {
             *s = Some(HskSnapshot {
                 sni,
@@ -1637,6 +1481,7 @@ impl QuicSession {
                 local_cert_der,
                 ephemeral,
                 early_data,
+                peer_transport_params,
             });
         });
     }
@@ -1654,15 +1499,12 @@ impl QuicSession {
         // so bailing here would silently end the whole qlog stream, not just
         // drop this record.
         let data_js = bun_string_jsc::create_utf8_for_js(global, data.as_bytes()).or_report();
-        if let Some(cb) = callbacks::get(global, "onSessionQlog") {
-            let vm = global.bun_vm().as_mut();
-            vm.event_loop_ref().run_callback(
-                cb,
-                global,
-                self.handle(),
-                &[data_js, JSValue::js_boolean(fin)],
-            );
-        }
+        callbacks::call(
+            global,
+            "onSessionQlog",
+            self.handle(),
+            &[data_js, JSValue::js_boolean(fin)],
+        );
     }
 
     fn report_close(&self, global: &JSGlobalObject) {
@@ -1687,28 +1529,14 @@ impl QuicSession {
         }
         let (error_type, code, reason): (i32, u64, Option<Vec<u8>>) = match taken {
             Some((app, code, reason)) => (if app { 1 } else { 0 }, code, Some(reason)),
-            None if self.conn.get().is_null() => {
-                match self.final_conn_status.with_mut(Option::take) {
-                    Some((status, msg)) => {
-                        map_conn_status(status, msg, self.handshake_reported.get())
-                    }
-                    None => (0, 0, None),
-                }
-            }
-            None => {
-                // Map the lsquic conn status to Node's QuicError shape.
-                let mut buf = [0 as c_char; CONN_STATUS_ERRBUF_LEN];
-                // SAFETY: `conn` is non-null (checked above) and live
-                // until lsquic frees it after `on_conn_closed` returns.
-                let status = unsafe {
-                    lsquic::lsquic_conn_status(self.conn.get(), buf.as_mut_ptr(), buf.len())
-                };
-                // SAFETY: `buf` is NUL-terminated by lsquic.
-                let msg = unsafe { core::ffi::CStr::from_ptr(buf.as_ptr()) }
-                    .to_bytes()
-                    .to_vec();
-                map_conn_status(status, msg, self.handshake_reported.get())
-            }
+            None => match self
+                .final_conn_status
+                .with_mut(Option::take)
+                .or_else(|| self.conn().map(|c| c.status()))
+            {
+                Some(status) => map_conn_status(status, self.handshake_reported.get()),
+                None => (0, 0, None),
+            },
         };
         // `close_reported` is already latched above, so returning here would
         // mark the close delivered without ever delivering it and `closed`
@@ -1723,20 +1551,17 @@ impl QuicSession {
             // SAFETY: endpoint is alive (endpoint_js Strong still held).
             unsafe { (*endpoint).unregister_session(core::ptr::from_ref(self).cast_mut()) };
         }
-        if let Some(callback) = callbacks::get(global, "onSessionClose") {
-            let vm = global.bun_vm().as_mut();
-            vm.event_loop_ref().run_callback(
-                callback,
-                global,
-                self.handle(),
-                &[
-                    JSValue::js_number(error_type as f64),
-                    code_js,
-                    reason_js,
-                    JSValue::UNDEFINED,
-                ],
-            );
-        }
+        callbacks::call(
+            global,
+            "onSessionClose",
+            self.handle(),
+            &[
+                JSValue::js_number(error_type as f64),
+                code_js,
+                reason_js,
+                JSValue::UNDEFINED,
+            ],
+        );
     }
 
     pub(super) fn teardown(&self, _global: &JSGlobalObject) {
@@ -1745,28 +1570,32 @@ impl QuicSession {
         }
         let streams = self.streams.with_mut(core::mem::take);
         // Each `teardown` can run user JS that destroys a later entry and
-        // lets GC free its Box mid-loop; the taken Vec is not a GC root, so
+        // lets GC free it mid-loop; the taken Vec is not a GC root, so
         // root every wrapper up front.
-        let _roots: Vec<Strong> = streams
-            .iter()
-            .map(|&qs| {
+        let rooted: Vec<_> = streams
+            .into_iter()
+            .map(|(_, qs)| {
                 // SAFETY: entries are live here -- a stream is only downgraded
                 // after `remove_stream` drops it from `self.streams`.
-                Strong::create(unsafe { (*qs).handle() }, _global)
+                // The reference is kept next to the root that holds the stream from here on.
+                let qs = unsafe { &*qs };
+                (Strong::create(qs.handle(), _global), qs)
             })
             .collect();
-        for qs in streams {
-            // SAFETY: rooted by `_roots` above; teardown is idempotent.
-            unsafe { (*qs).teardown(_global) };
+        for (_, qs) in &rooted {
+            qs.teardown(_global);
         }
         self.pending_local_bidi.with_mut(VecDeque::clear);
         self.pending_local_uni.with_mut(VecDeque::clear);
-        let conn = self.conn.replace(null_mut());
-        if !conn.is_null() {
+        if let Some(conn) = self.conn.take() {
             // SAFETY: `conn` is live until lsquic frees it inside
             // `on_conn_closed`; clearing the ctx breaks the back-pointer so
             // late callbacks no-op.
-            unsafe { lsquic::lsquic_conn_set_ctx(conn, null_mut()) };
+            unsafe { lsquic::lsquic_conn_set_ctx(conn.raw(), null_mut()) };
+        }
+        // Without a ctx, the handshake logs no keys and `on_new_conn` drops the promoted conn.
+        if let Some(mini) = self.mini_conn.take() {
+            mini.clear_ctx();
         }
         self.events.with_mut(Vec::clear);
         let ep = self.endpoint.replace(null_mut());
@@ -1781,19 +1610,11 @@ impl QuicSession {
         self.this_value.with_mut(|r| r.downgrade());
     }
 
-    pub(crate) fn get_remote_address(
-        &self,
-        global: &JSGlobalObject,
-        _f: &CallFrame,
-    ) -> JsResult<JSValue> {
-        Ok(self.remote_addr.get().to_js_socket_address(global))
+    pub(crate) fn get_remote_address(&self, cx: &mut JsScope<'_>) -> JSValue {
+        to_js_socket_address(&self.remote_addr.get(), cx.global())
     }
-    pub(crate) fn get_local_address(
-        &self,
-        global: &JSGlobalObject,
-        _f: &CallFrame,
-    ) -> JsResult<JSValue> {
-        Ok(self.local_addr.get().to_js_socket_address(global))
+    pub(crate) fn get_local_address(&self, cx: &mut JsScope<'_>) -> JSValue {
+        to_js_socket_address(&self.local_addr.get(), cx.global())
     }
     fn parse_close_options(
         &self,
@@ -1815,7 +1636,6 @@ impl QuicSession {
             code = super::endpoint::read_u64_option(global, options, "code")?.unwrap_or(0);
             reason = options
                 .get(global, "reason")?
-                .filter(|v| v.is_string())
                 .map(|v| bun_core::String::from_js(v, global).map(|s| s.to_owned_slice()))
                 .transpose()?
                 .unwrap_or_default();
@@ -1828,12 +1648,9 @@ impl QuicSession {
     }
 
     fn apply_graceful_close(&self, app: bool, code: u64, reason: Vec<u8>) {
-        let is_http = self
-            .endpoint_ref()
-            .map(|ep| ep.is_http(self.is_server.get()))
-            .unwrap_or(false);
-        if is_http && !app && code == 0 && !self.streams.get().is_empty() {
-            // RFC 9114 §5.2.
+        if self.is_http() && !app && code == 0 && self.has_opened_stream() {
+            // RFC 9114 §5.2. lsquic can't send a GOAWAY until the handshake creates the
+            // control stream. An opened stream proves the handshake finished.
             if let Some(c) = self.conn() {
                 c.going_away();
             }
@@ -1851,10 +1668,10 @@ impl QuicSession {
     /// Applies a graceful close stashed while a dispatch was on the stack.
     /// Returns whether one was applied.
     pub(super) fn flush_pending_graceful(&self) -> bool {
-        // A provisional session stashes its close here too, and `apply_close`
+        // A session without a conn stashes its close here too, and `apply_close`
         // silently no-ops without a conn — draining it here would consume the
         // close that `bind_conn` is waiting to apply.
-        if self.conn.get().is_null() {
+        if self.conn.get().is_none() {
             return false;
         }
         if let Some((app, code, reason)) = self.pending_graceful.with_mut(Option::take) {
@@ -1880,11 +1697,19 @@ impl QuicSession {
         Ok(())
     }
 
-    fn any_stream_undelivered(&self) -> bool {
-        self.streams.get().iter().any(|&s| {
+    /// True if lsquic has opened a stream. Like Node, pending streams don't delay a graceful close.
+    fn has_opened_stream(&self) -> bool {
+        self.streams.get().iter().any(|&(_, s)| {
             // SAFETY: pointers in `streams` are unregistered before their
             // owner is destroyed (registry invariant).
-            unsafe { (*s).has_undelivered_outbound() }
+            unsafe { !(*s).is_pending() }
+        })
+    }
+
+    fn any_stream_undelivered(&self) -> bool {
+        self.streams.get().iter().any(|&(_, s)| {
+            // SAFETY: as in `has_opened_stream`.
+            unsafe { !(*s).is_pending() && (*s).has_undelivered_outbound() }
         })
     }
 
@@ -1895,7 +1720,7 @@ impl QuicSession {
         if self.any_stream_undelivered() {
             return;
         }
-        if self.close_after_streams.get() && !self.streams.get().is_empty() {
+        if self.close_after_streams.get() && self.has_opened_stream() {
             return;
         }
         if let Some((app, code, reason)) = self.deferred_close.with_mut(Option::take) {
@@ -1906,18 +1731,18 @@ impl QuicSession {
 
     pub(crate) fn graceful_close(
         &self,
-        global: &JSGlobalObject,
-        frame: &CallFrame,
-    ) -> JsResult<JSValue> {
+        cx: &mut JsScope<'_>,
+        options: JsLocal<'_>,
+    ) -> JsResult<()> {
+        let global = cx.global();
         if !self.destroyed.get() {
             // Parse before the latch: a throw here must leave the session
             // untouched, not marked gracefully-closing with no close sent.
             // All three branches below want the same values.
-            let (app, code, reason) =
-                self.parse_close_options(global, frame.arguments_as_array::<1>()[0])?;
+            let (app, code, reason) = self.parse_close_options(global, options.to_js())?;
             self.with_state(|s| s.graceful_close = 1);
-            if self.conn.get().is_null() {
-                if self.is_server.get() && !self.close_reported.get() {
+            if self.conn.get().is_none() {
+                if self.is_server() && !self.close_reported.get() {
                     self.pending_graceful
                         .with_mut(|p| *p = Some((app, code, reason)));
                     self.close_when_bound.set(true);
@@ -1935,15 +1760,16 @@ impl QuicSession {
                 self.schedule_process();
             }
         }
-        Ok(JSValue::UNDEFINED)
+        Ok(())
     }
-    pub(crate) fn destroy(&self, global: &JSGlobalObject, frame: &CallFrame) -> JsResult<JSValue> {
+    pub(crate) fn destroy(&self, cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<()> {
+        let global = cx.global();
         if self.destroyed.get() {
-            return Ok(JSValue::UNDEFINED);
+            return Ok(());
         }
         let mut parse_error = None;
-        if !self.close_reported.get() && !self.conn.get().is_null() {
-            let options = frame.arguments_as_array::<1>()[0];
+        if !self.close_reported.get() && self.conn.get().is_some() {
+            let options = options.to_js();
             if options.is_object() {
                 // Node's Destroy with close options. JS has already latched
                 // `inner.destroying` and finished its half before reaching
@@ -1976,75 +1802,67 @@ impl QuicSession {
         if let Some(err) = parse_error {
             return Err(global.throw_value(err));
         }
-        Ok(JSValue::UNDEFINED)
+        Ok(())
     }
     pub(crate) fn open_stream(
         &self,
-        global: &JSGlobalObject,
-        frame: &CallFrame,
+        this_value: JsWrapper<'_, Self>,
+        cx: &mut JsScope<'_>,
+        direction: JsLocal<'_>,
+        body: JsLocal<'_>,
     ) -> JsResult<JSValue> {
-        if self.destroyed.get() || self.conn.get().is_null() {
+        let global = cx.global();
+        if self.destroyed.get() || self.conn.get().is_none() {
             return Ok(JSValue::UNDEFINED);
         }
-        let [direction, body] = frame.arguments_as_array::<2>();
+        let direction = direction.to_js();
+        let body = body.to_js();
         let unidirectional = direction.is_number() && direction.as_number() == 1.0;
-        let (qs, handle) = super::stream::QuicStream::create(
-            global,
-            self.vtable,
-            core::ptr::from_ref(self).cast_mut(),
-            frame.this(),
-            null_mut(),
-        )?;
+        let (key, qs, handle) = self.create_stream(global, this_value.to_js(), None)?;
         if unidirectional {
-            self.pending_local_uni.with_mut(|q| q.push_back(qs));
+            self.pending_local_uni.with_mut(|q| q.push_back(key));
         } else {
-            self.pending_local_bidi.with_mut(|q| q.push_back(qs));
+            self.pending_local_bidi.with_mut(|q| q.push_back(key));
         }
-        self.streams.with_mut(|v| v.push(qs));
         self.bump_stream_stat(if unidirectional { STREAM_ID_UNI_BIT } else { 0 }, true);
         if let Some(buf) = body.as_array_buffer(global) {
-            // SAFETY: `qs` was just created.
-            unsafe {
-                (*qs).outbound.with_mut(|o| {
-                    o.started = true;
-                    o.data.extend(buf.byte_slice().iter().copied());
-                    o.end = super::stream::PendingEnd::Fin;
-                });
-                // As attach_source/init_streaming_source/send_headers do: this
-                // is what makes a later setOutbound() throw instead of
-                // appending a second body.
-                (*qs).with_state(|s| s.has_outbound = 1);
-            }
+            qs.outbound.with_mut(|o| {
+                o.started = true;
+                o.data.extend(buf.byte_slice());
+                o.end = super::stream::PendingEnd::Fin;
+            });
+            // As in attach_source: a later setOutbound() throws instead of adding a second body.
+            qs.with_state(|s| s.has_outbound = 1);
         }
-        // SAFETY: `conn` is non-null (checked above) and live.
-        if let Some(conn) = unsafe { lsquic::Conn::from_raw(self.conn.get()) } {
+        if let Some(conn) = self.conn() {
             if unidirectional {
                 conn.make_uni_stream();
             } else {
                 conn.make_stream();
             }
         }
+        if let Some(stream) = self.live_stream(key) {
+            stream.mark_pending_if_unbound();
+        }
         self.schedule_process();
         Ok(handle)
     }
     pub(crate) fn send_datagram(
         &self,
-        global: &JSGlobalObject,
-        frame: &CallFrame,
+        cx: &mut JsScope<'_>,
+        data: JsLocal<'_>,
     ) -> JsResult<JSValue> {
-        if self.destroyed.get() || self.conn.get().is_null() {
+        let global = cx.global();
+        if self.destroyed.get() || self.conn.get().is_none() {
             return JSValue::from_uint64_no_truncate(global, 0);
         }
-        let [data] = frame.arguments_as_array::<1>();
+        let data = data.to_js();
         let Some(buf) = data.as_array_buffer(global) else {
             return JSValue::from_uint64_no_truncate(global, 0);
         };
         // HTTP/3: the peer must have advertised SETTINGS_H3_DATAGRAM
         // (RFC 9297 §2.1.1); otherwise not sent (0n).
-        let is_http = self
-            .endpoint_ref()
-            .is_some_and(|ep| ep.is_http(self.is_server.get()));
-        if is_http && self.conn().and_then(|c| c.peer_h3_datagram()) == Some(false) {
+        if self.is_http() && self.conn().and_then(|c| c.peer_h3_datagram()) == Some(false) {
             return JSValue::from_uint64_no_truncate(global, 0);
         }
         // Oversized for the negotiated budget: not sent (Node returns 0n).
@@ -2066,7 +1884,7 @@ impl QuicSession {
             // Node reports the abandonment synchronously from within
             // sendDatagram.
             if self.datagram_drop_newest.get() {
-                self.report_datagram_abandoned(global, id)?;
+                self.emit_datagram_status(global, id, DatagramStatus::Abandoned)?;
                 // SAFETY: as above.
                 unsafe { (&raw mut (*self.state_mut()).last_datagram_id).write_unaligned(id) };
                 return JSValue::from_uint64_no_truncate(global, id);
@@ -2074,8 +1892,8 @@ impl QuicSession {
             if let Some((dropped_id, _)) = self.datagram_queue.with_mut(VecDeque::pop_front) {
                 // Runs the user's `ondatagramstatus`, which can destroy this
                 // session or close the conn before we get back here.
-                self.report_datagram_abandoned(global, dropped_id)?;
-                if self.destroyed.get() || self.conn.get().is_null() {
+                self.emit_datagram_status(global, dropped_id, DatagramStatus::Abandoned)?;
+                if self.destroyed.get() || self.conn.get().is_none() {
                     return JSValue::from_uint64_no_truncate(global, 0);
                 }
             }
@@ -2083,39 +1901,47 @@ impl QuicSession {
         self.datagram_queue.with_mut(|q| q.push_back((id, payload)));
         // SAFETY: state buffer is live; ArrayBuffer storage is byte-aligned.
         unsafe { (&raw mut (*self.state_mut()).last_datagram_id).write_unaligned(id) };
-        // SAFETY: `conn` is non-null (checked above) and live.
-        if let Some(c) = unsafe { lsquic::Conn::from_raw(self.conn.get()) } {
+        if let Some(c) = self.conn() {
             c.want_datagram_write(true);
         }
         self.schedule_process();
         JSValue::from_uint64_no_truncate(global, id)
     }
-    /// Runs inside `sendDatagram`: what building the status left pending is
-    /// thrown from there.
-    fn report_datagram_abandoned(&self, global: &JSGlobalObject, id: u64) -> JsResult<()> {
+    /// Calls `ondatagramstatus(id, status)`. `sendDatagram` throws the `Err`.
+    fn emit_datagram_status(
+        &self,
+        global: &JSGlobalObject,
+        id: u64,
+        status: DatagramStatus,
+    ) -> JsResult<()> {
         if !self.has_listener(LISTENER_FLAG_DATAGRAM_STATUS) {
             return Ok(());
         }
         let id_js = JSValue::from_uint64_no_truncate(global, id)?;
-        let status_js = global.common_strings().quic_datagram_abandoned();
-        if let Some(cb) = callbacks::get(global, "onSessionDatagramStatus") {
-            let vm = global.bun_vm().as_mut();
-            vm.event_loop_ref()
-                .run_callback(cb, global, self.handle(), &[id_js, status_js]);
-        }
+        let strings = global.common_strings();
+        let status_js = match status {
+            DatagramStatus::Acknowledged => strings.quic_datagram_acknowledged(),
+            DatagramStatus::Lost => strings.quic_datagram_lost(),
+            DatagramStatus::Abandoned => strings.quic_datagram_abandoned(),
+        };
+        callbacks::call(
+            global,
+            "onSessionDatagramStatus",
+            self.handle(),
+            &[id_js, status_js],
+        );
         Ok(())
     }
 
     /// Node's JS layer discards this return value, matching upstream.
-    pub(crate) fn update_key(&self, _g: &JSGlobalObject, _f: &CallFrame) -> JsResult<JSValue> {
-        Ok(JSValue::js_boolean(false))
+    pub(crate) fn update_key(&self) -> bool {
+        false
     }
-    pub(crate) fn get_certificate(
-        &self,
-        global: &JSGlobalObject,
-        _f: &CallFrame,
-    ) -> JsResult<JSValue> {
-        if let Some(der) = self.conn_ssl().and_then(tls::local_certificate_der) {
+    pub(crate) fn get_certificate(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        let global = cx.global();
+        // SAFETY: only lsquic frees the `SSL`, and the one call that uses `ssl` does not call lsquic.
+        let ssl = unsafe { self.conn_ssl().as_ref() };
+        if let Some(der) = ssl.and_then(tls::local_certificate_der) {
             return ArrayBuffer::create_buffer(global, der.as_slice());
         }
         if let Some(der) = self
@@ -2128,22 +1954,12 @@ impl QuicSession {
         }
         Ok(JSValue::UNDEFINED)
     }
-    pub(crate) fn get_peer_certificate(
-        &self,
-        global: &JSGlobalObject,
-        _f: &CallFrame,
-    ) -> JsResult<JSValue> {
-        if let Some(conn) = self.conn() {
-            // lsquic returns a STACK_OF(X509)* the callee frees
-            // (sk_X509_pop_free inside leaf_certificate_der).
-            if let Some(der) = tls::leaf_certificate_der(conn.server_cert_chain()) {
-                return ArrayBuffer::create_buffer(global, &der);
-            }
-            if let Some(ssl) = self.conn_ssl() {
-                if let Some(der) = tls::peer_certificate_der(ssl) {
-                    return ArrayBuffer::create_buffer(global, &der);
-                }
-            }
+    pub(crate) fn get_peer_certificate(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        let global = cx.global();
+        // SAFETY: only lsquic frees the `SSL`, and the one call that uses `ssl` does not call lsquic.
+        let ssl = unsafe { self.conn_ssl().as_ref() };
+        if let Some(der) = ssl.and_then(tls::peer_certificate_der) {
+            return ArrayBuffer::create_buffer(global, &der);
         }
         if let Some(der) = self
             .hsk_snapshot
@@ -2155,13 +1971,11 @@ impl QuicSession {
         }
         Ok(JSValue::UNDEFINED)
     }
-    pub(crate) fn get_ephemeral_key(
-        &self,
-        global: &JSGlobalObject,
-        _f: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let Some((kind, name, bits)) = self
-            .conn_ssl()
+    pub(crate) fn get_ephemeral_key(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        let global = cx.global();
+        // SAFETY: only lsquic frees the `SSL`, and the one call that uses `ssl` does not call lsquic.
+        let ssl = unsafe { self.conn_ssl().as_ref() };
+        let Some((kind, name, bits)) = ssl
             .and_then(tls::ephemeral_key_info)
             .or_else(|| self.hsk_snapshot.get().as_ref().and_then(|s| s.ephemeral))
         else {
@@ -2183,22 +1997,18 @@ impl QuicSession {
         obj.put(global, b"size", JSValue::js_number(f64::from(bits)));
         Ok(obj)
     }
-    /// The lsquic conn while it is attached. Non-null between binding
+    /// The lsquic conn while it is attached. Set between binding
     /// (create/connect) and `on_conn_closed` clearing it, so it is live for
     /// the duration of any JS-thread call that observes `Some`.
-    fn conn(&self) -> Option<lsquic::Conn> {
+    pub(super) fn conn(&self) -> Option<lsquic::Conn> {
         // SAFETY: see doc comment.
-        unsafe { lsquic::Conn::from_raw(self.conn.get()) }
+        self.conn.get()
     }
-    fn conn_ssl(&self) -> Option<*mut bun_boringssl_sys::SSL> {
-        let ssl = self.conn()?.ssl().cast::<bun_boringssl_sys::SSL>();
-        (!ssl.is_null()).then_some(ssl)
+    fn conn_ssl(&self) -> *mut bun_boringssl_sys::SSL {
+        self.conn().map_or(null_mut(), |conn| conn.ssl().cast())
     }
-    pub(crate) fn application_options(
-        &self,
-        global: &JSGlobalObject,
-        _f: &CallFrame,
-    ) -> JsResult<JSValue> {
+    pub(crate) fn application_options(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        let global = cx.global();
         if let Some(stored) = self.application_options_js.get().as_ref().map(Strong::get) {
             if !stored.is_empty_or_undefined_or_null() {
                 return Ok(stored);
@@ -2271,6 +2081,13 @@ impl QuicSession {
     }
 }
 
+/// Returns the largest DATAGRAM payload the peer's transport parameters allow.
+fn datagram_budget(tp: &lsquic::NqTransportParams) -> u16 {
+    tp.max_datagram_frame_size
+        .saturating_sub(DATAGRAM_FRAME_OVERHEAD)
+        .min(DATAGRAM_PAYLOAD_BUDGET) as u16
+}
+
 fn opt_bytes_to_js(global: &JSGlobalObject, bytes: Option<&[u8]>) -> JSValue {
     match bytes {
         Some(b) => bun_string_jsc::create_utf8_for_js(global, b).or_report(),
@@ -2288,82 +2105,146 @@ fn make_application_error(global: &JSGlobalObject, code: u64) -> JsResult<JSValu
 }
 
 impl QuicSession {
-    pub(crate) fn local_transport_params(
-        &self,
-        global: &JSGlobalObject,
-        _f: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let Some(ep) = self.endpoint_ref() else {
-            return Ok(JSValue::UNDEFINED);
-        };
-        let tp = if self.is_server.get() {
-            ep.server_local_tp.get()
-        } else {
-            ep.client_local_tp.get()
-        };
-        Self::transport_params_to_js(global, tp)
+    pub(crate) fn local_transport_params(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        let global = cx.global();
+        let params = self.engine.as_ref().map(|e| e.local_transport_params());
+        Self::transport_params_to_js(global, &params.unwrap_or_default())
     }
-    pub(crate) fn remote_transport_params(
-        &self,
-        global: &JSGlobalObject,
-        _f: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let conn = self.conn.get();
-        if conn.is_null() {
-            return Ok(JSValue::UNDEFINED);
+    pub(crate) fn remote_transport_params(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        let global = cx.global();
+        if let Some(tp) = self.conn().and_then(|c| c.peer_transport_params()) {
+            return Self::transport_params_to_js(global, &tp);
         }
-        // SAFETY: `conn` is live until on_conn_closed clears it.
-        let Some(tp) =
-            (unsafe { lsquic::Conn::from_raw(conn) }).and_then(|c| c.peer_transport_params())
-        else {
-            return Ok(JSValue::UNDEFINED);
-        };
-        Self::transport_params_to_js(global, &tp)
+        match self
+            .hsk_snapshot
+            .get()
+            .as_ref()
+            .and_then(|s| s.peer_transport_params.as_ref())
+        {
+            Some(tp) => Self::transport_params_to_js(global, tp),
+            None => Ok(JSValue::UNDEFINED),
+        }
+    }
+
+    /// Replaces `on_conn_closed` after `QuicEndpoint::detach_for_finalize`.
+    /// SAFETY: as `on_conn_closed`.
+    pub(super) unsafe extern "C" fn on_closed_detached(&self) {
+        // `endpoint` and `streams` may be freed, so only touch `conn`.
+        self.conn.set(None);
+    }
+
+    /// Replaces `on_mini_conn_failed` after `QuicEndpoint::detach_for_finalize`.
+    /// SAFETY: as `on_mini_conn_failed`.
+    pub(super) unsafe extern "C" fn on_mini_conn_failed_detached(&self, _code: u64) {
+        self.mini_conn.set(None);
     }
 }
 
-lsquic_callback! {
-    pub(super) fn on_new_conn(
-        endpoint: &QuicEndpoint,
-        c: *mut lsquic::lsquic_conn,
-    ) -> *mut c_void = null_mut(); {
-        if c.is_null() {
-            return null_mut();
+impl Drop for QuicSession {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.get() {
+            // SAFETY: `on_conn_closed` and `teardown` clear `conn`, so one that is set is live.
+            unsafe { lsquic::lsquic_conn_set_ctx(conn.raw(), null_mut()) };
         }
-        endpoint.on_new_conn(c).cast()
+        if let Some(mini) = self.mini_conn.get() {
+            mini.clear_ctx();
+        }
+    }
+}
+
+/// SAFETY: `c` is a mini conn. lsquic makes the result its ctx, and promotes `c` or calls `on_mini_conn_failed` before it frees it.
+pub(super) unsafe extern "C" fn on_new_mini_conn(
+    endpoint: Option<&QuicEndpoint>,
+    c: &lsquic::lsquic_conn,
+) -> *mut QuicSession {
+    let Some(endpoint) = endpoint else {
+        return null_mut();
+    };
+    // SAFETY: the copy a session keeps is cleared before lsquic frees the conn
+    // (`bind_conn`, `on_mini_conn_failed`, `on_mini_conn_failed_detached`, `teardown`).
+    endpoint.on_new_mini_conn(unsafe { lsquic::MiniConn::from_ref(c) })
+}
+
+/// SAFETY: `c` is a full conn. lsquic makes the result its ctx, and calls `on_conn_closed` before it frees `c`.
+pub(super) unsafe extern "C" fn on_new_conn(
+    endpoint: Option<&QuicEndpoint>,
+    c: &lsquic::lsquic_conn,
+) -> *mut QuicSession {
+    let Some(endpoint) = endpoint else {
+        return null_mut();
+    };
+    // SAFETY: `c` is the full conn lsquic just created. The copy a session keeps is cleared
+    // before lsquic frees the conn (`on_conn_closed`, `on_closed_detached`, `teardown`).
+    let conn = unsafe { lsquic::Conn::from_ref(c) };
+    let ctx = lsquic::lsquic_conn_get_ctx(c).cast::<QuicSession>();
+    // SAFETY: the ctx of a conn is null or its session.
+    endpoint.on_new_conn(conn, unsafe { ctx.as_ref() });
+    ctx
+}
+
+impl QuicSession {
+    /// SAFETY: lsquic has taken the ctx off the mini conn, which it frees after this returns.
+    pub(super) unsafe extern "C" fn on_mini_conn_failed(&self, error_code: u64) {
+        /// CRYPTO_ERROR base (RFC 9001 §4.8) + TLS no_application_protocol(120).
+        const CRYPTO_ERROR_NO_APPLICATION_PROTOCOL: u64 = 0x0100 + 120;
+        /// Set if the peer sent CONNECTION_CLOSE. The low bits are its code (connection-close-pns.patch).
+        const PEER_CLOSE_BIT: u64 = 1 << 63;
+        debug_assert!(self.mini_conn.get().is_some());
+        self.mini_conn.set(None);
+        if !self.announced.get() {
+            self.discard();
+            return;
+        }
+        let (code, reason): (u64, &[u8]) = if error_code & PEER_CLOSE_BIT != 0 {
+            // The client closed mid-handshake. Its code settles `closed`, as in Node.
+            (error_code & !PEER_CLOSE_BIT, b"")
+        } else if error_code == 0 {
+            // The peer went away without a frame. Node reports a clean close, not an error.
+            (0, b"")
+        } else if error_code == CRYPTO_ERROR_NO_APPLICATION_PROTOCOL {
+            (error_code, b"no application protocol")
+        } else {
+            (error_code, b"handshake failed")
+        };
+        self.push_event(SessionEvent::PeerClose {
+            app_error: false,
+            code,
+            reason: reason.to_vec(),
+        });
+        self.push_event(SessionEvent::Closed);
+        self.schedule_process();
     }
 
-    pub(super) fn on_goaway_received(session: &QuicSession) {
-        session.push_event(SessionEvent::GoawayReceived);
+    pub(super) extern "C" fn on_goaway_received(&self) {
+        self.push_event(SessionEvent::GoawayReceived);
     }
 
-    pub(super) fn on_hsk_confirmed(session: &QuicSession) {
-        session.push_event(SessionEvent::HandshakeConfirmed);
+    pub(super) extern "C" fn on_hsk_confirmed(&self) {
+        self.push_event(SessionEvent::HandshakeConfirmed);
     }
 
-    pub(super) fn on_hsk_done(session: &QuicSession, status: c_int) {
+    pub(super) extern "C" fn on_hsk_done(&self, status: c_int) {
         let ok = status == lsquic::LSQ_HSK_OK || status == lsquic::LSQ_HSK_RESUMED_OK;
-        if ok && !session.is_server.get() && session.reject_unverified_peer.get() {
-            session.capture_hsk_snapshot();
-            if session.peer_verification_refused() {
-                session.peer_cert_rejected.set(true);
-                session.self_close.with_mut(|s| {
-                    *s = Some((
-                        false,
-                        CRYPTO_ERROR_BAD_CERTIFICATE,
-                        b"peer certificate verification failed".to_vec(),
-                    ));
-                });
-                if let Some(c) = session.conn() {
-                    c.abort_error(
-                        false,
-                        CRYPTO_ERROR_BAD_CERTIFICATE as c_uint,
-                        c"peer certificate verification failed",
-                    );
-                }
-            }
+        let Some(conn) = self.conn().filter(|_| ok) else {
+            self.push_event(SessionEvent::HandshakeDone { ok: false });
+            return;
+        };
+        self.note_handshake_ok(conn);
+        if self.peer_verification_refused() {
+            self.peer_cert_rejected.set(true);
+            self.self_close.with_mut(|s| {
+                *s = Some((
+                    false,
+                    CRYPTO_ERROR_BAD_CERTIFICATE,
+                    b"peer certificate verification failed".to_vec(),
+                ));
+            });
+            conn.abort_error(
+                false,
+                CRYPTO_ERROR_BAD_CERTIFICATE as c_uint,
+                c"peer certificate verification failed",
+            );
         }
-        session.push_event(SessionEvent::HandshakeDone { ok });
     }
 }
 
@@ -2371,51 +2252,46 @@ lsquic_callback! {
 /// reason)` shape (`type`: 0=transport, 1=application, 2=version-neg,
 /// 3=idle).
 fn map_conn_status(
-    status: c_int,
-    msg: Vec<u8>,
+    (status, msg, local_error): (c_int, Vec<u8>, Option<u64>),
     handshake_reported: bool,
 ) -> (i32, u64, Option<Vec<u8>>) {
-    match status {
+    match (status, local_error) {
+        // lsquic reports an error that fails the handshake, such as a TLS alert, as a version negotiation failure.
+        (lsquic::LSCONN_ST_ERROR | lsquic::LSCONN_ST_VERNEG_FAILURE, Some(code)) => {
+            (0, code, Some(msg))
+        }
         // Node rejects `opened` with a transport error.
-        lsquic::LSCONN_ST_TIMED_OUT if !handshake_reported => (
+        (lsquic::LSCONN_ST_TIMED_OUT, _) if !handshake_reported => (
             0,
             CRYPTO_ERROR_HANDSHAKE_FAILURE,
             Some(b"handshake timed out".to_vec()),
         ),
-        lsquic::LSCONN_ST_TIMED_OUT => (3, 0, None),
-        lsquic::LSCONN_ST_VERNEG_FAILURE => (2, 0, None),
-        lsquic::LSCONN_ST_RESET | lsquic::LSCONN_ST_HSK_FAILURE | lsquic::LSCONN_ST_ERROR => {
+        (lsquic::LSCONN_ST_TIMED_OUT, _) => (3, 0, None),
+        (lsquic::LSCONN_ST_VERNEG_FAILURE, _) => (2, 0, None),
+        (lsquic::LSCONN_ST_RESET | lsquic::LSCONN_ST_HSK_FAILURE | lsquic::LSCONN_ST_ERROR, _) => {
             (0, 1, Some(msg))
         }
         _ => (0, 0, None),
     }
 }
 
-lsquic_callback! {
-    pub(super) fn on_conn_closed(session: &QuicSession) {
+impl QuicSession {
+    /// SAFETY: lsquic is closing the conn, and does not use its ctx afterwards.
+    pub(super) unsafe extern "C" fn on_conn_closed(&self) {
         // The conn's streams die with it — pending deferred aborts hold raw
         // lsquic stream pointers that are about to be freed.
-        session.deferred_aborts.with_mut(Vec::clear);
-        let conn = session.conn.get();
-        if !conn.is_null() {
-            let mut buf = [0 as c_char; CONN_STATUS_ERRBUF_LEN];
-            // SAFETY: `conn` is live for the duration of this callback.
-            let status = unsafe { lsquic::lsquic_conn_status(conn, buf.as_mut_ptr(), buf.len()) };
-            // SAFETY: `buf` is NUL-terminated by lsquic.
-            let msg = unsafe { core::ffi::CStr::from_ptr(buf.as_ptr()) }
-                .to_bytes()
-                .to_vec();
-            session
-                .final_conn_status
-                .with_mut(|f| *f = Some((status, msg)));
+        self.deferred_aborts.with_mut(Vec::clear);
+        if let Some(conn) = self.conn() {
+            self.final_conn_status.set(Some(conn.status()));
         }
-        session.push_event(SessionEvent::Closed);
+        self.push_event(SessionEvent::Closed);
         // The lsquic_conn is freed immediately after this callback returns.
-        session.conn.set(null_mut());
+        self.conn.set(None);
     }
 
-    pub(super) fn on_conncloseframe(
-        session: &QuicSession,
+    /// SAFETY: `reason` is null or points to `reason_len` bytes.
+    pub(super) unsafe extern "C" fn on_conncloseframe(
+        &self,
         app_error: c_int,
         code: u64,
         reason: *const c_char,
@@ -2430,145 +2306,163 @@ lsquic_callback! {
                 core::slice::from_raw_parts(reason.cast::<u8>(), reason_len as usize).to_vec()
             }
         };
-        session.push_event(SessionEvent::PeerClose {
+        self.push_event(SessionEvent::PeerClose {
             app_error: app_error == 1,
             code,
             reason,
         });
     }
-}
 
-lsquic_callback! {
-    pub(super) fn on_new_token(session: &QuicSession, t: *const u8, n: usize) {
+    /// SAFETY: `t` is null or points to `n` bytes.
+    pub(super) unsafe extern "C" fn on_new_token(&self, t: *const u8, n: usize) {
         if t.is_null() || n == 0 {
             return;
         }
         // SAFETY: lsquic guarantees `t[..n]` is valid for this callback.
         let token = unsafe { core::slice::from_raw_parts(t, n).to_vec() };
-        session.push_event(SessionEvent::NewToken(token));
+        self.push_event(SessionEvent::NewToken(token));
     }
 
-    pub(super) fn on_sess_resume(session: &QuicSession, b: *const u8, n: usize) {
+    /// SAFETY: `b` is null or points to `n` bytes.
+    pub(super) unsafe extern "C" fn on_sess_resume(&self, b: *const u8, n: usize) {
         if b.is_null() || n == 0 {
             return;
         }
         // SAFETY: lsquic guarantees `b[..n]` is valid for this callback.
         let blob = unsafe { core::slice::from_raw_parts(b, n).to_vec() };
-        session.push_event(SessionEvent::SessionResume(blob));
+        self.push_event(SessionEvent::SessionResume(blob));
     }
-}
 
-lsquic_callback! {
-    pub(super) fn on_dg_write(session: &QuicSession, buf: *mut c_void, sz: usize) -> isize = -1; {
+    /// SAFETY: `buf` is null or has room for `sz` bytes.
+    pub(super) unsafe extern "C" fn on_dg_write(&self, buf: *mut c_void, sz: usize) -> isize {
         // -1 means "nothing written"; lsquic treats any value >= 0 as a
         // datagram it should frame, so 0 emits an empty DATAGRAM frame.
         if buf.is_null() {
             return -1;
         }
-        let Some((id, len)) = session
+        let Some((id, len)) = self
             .datagram_queue
             .get()
             .front()
             .map(|(id, p)| (*id, p.len()))
         else {
-            // SAFETY: the conn is live for this callback.
-            if let Some(c) = unsafe { lsquic::Conn::from_raw(session.conn.get()) } {
+            if let Some(c) = self.conn() {
                 c.want_datagram_write(false);
             }
             return -1;
         };
         if len > sz {
-            let max = session.with_state(|s| s.max_datagram_size) as usize;
+            let max = self.with_state(|s| s.max_datagram_size) as usize;
             if max == 0 || len > max {
-                session.datagram_queue.with_mut(VecDeque::pop_front);
-                session.push_event(SessionEvent::DatagramStatus { id, sent: false });
-                // SAFETY: the conn is live for this callback.
-                if let Some(c) = unsafe { lsquic::Conn::from_raw(session.conn.get()) } {
-                    c.want_datagram_write(!session.datagram_queue.get().is_empty());
+                self.datagram_queue.with_mut(VecDeque::pop_front);
+                self.push_event(SessionEvent::DatagramStatus {
+                    first_id: id,
+                    count: 1,
+                    status: DatagramStatus::Abandoned,
+                });
+                if let Some(c) = self.conn() {
+                    c.want_datagram_write(!self.datagram_queue.get().is_empty());
                 }
             }
             return -1;
         }
-        let Some((id, payload)) = session.datagram_queue.with_mut(VecDeque::pop_front) else {
+        let Some((id, payload)) = self.datagram_queue.with_mut(VecDeque::pop_front) else {
             return -1;
         };
         // SAFETY: lsquic guarantees `buf[..sz]` is writable for this callback.
         unsafe {
             core::ptr::copy_nonoverlapping(payload.as_ptr(), buf.cast::<u8>(), payload.len())
         };
-        session.push_event(SessionEvent::DatagramStatus { id, sent: true });
-        if !session.datagram_queue.get().is_empty() {
-            // SAFETY: the conn is live for this callback.
-            if let Some(c) = unsafe { lsquic::Conn::from_raw(session.conn.get()) } {
+        self.add_stat(IDX_STATS_SESSION_DATAGRAMS_SENT, 1);
+        if let Some(c) = self.conn() {
+            c.set_datagram_id(id);
+            if !self.datagram_queue.get().is_empty() {
                 c.want_datagram_write(true);
             }
         }
         payload.len() as isize
     }
 
-    pub(super) fn on_datagram_status(session: &QuicSession, count: c_uint, acked: c_int) {
-        if count == 0 {
-            return;
-        }
-        session.push_event(SessionEvent::DatagramAckStatus {
-            count,
-            acked: acked != 0,
+    pub(super) extern "C" fn on_datagram_status(&self, id: u64, status: c_int) {
+        let status = match status {
+            lsquic::LSQ_DG_ACKED => DatagramStatus::Acknowledged,
+            lsquic::LSQ_DG_LOST => DatagramStatus::Lost,
+            // lsquic dropped the frame before the send and won't retry it. Node keeps such a datagram queued.
+            lsquic::LSQ_DG_UNSENT => DatagramStatus::Lost,
+            _ => {
+                debug_assert!(false, "unknown lsquic_dg_status");
+                DatagramStatus::Lost
+            }
+        };
+        // Fold a run of consecutive ids with the same status into one event.
+        self.events.with_mut(|events| match events.last_mut() {
+            Some(SessionEvent::DatagramStatus {
+                first_id,
+                count,
+                status: last,
+            }) if *last == status && *first_id + *count == id => *count += 1,
+            _ => events.push(SessionEvent::DatagramStatus {
+                first_id: id,
+                count: 1,
+                status,
+            }),
         });
     }
 
-    pub(super) fn on_early_data_failed(session: &QuicSession) {
+    pub(super) extern "C" fn on_early_data_failed(&self) {
         // Front of the queue: lsquic resets the early streams before this
         // callback, so their clean closes are already queued and would settle
         // `closed` before the rejection node delivers could land.
-        session.events.with_mut(|e| e.insert(0, SessionEvent::EarlyDataFailed));
-        session.schedule_process();
+        self.events
+            .with_mut(|e| e.insert(0, SessionEvent::EarlyDataFailed));
+        self.schedule_process();
     }
 
-    pub(super) fn on_origin(session: &QuicSession, chunk: *const u8, len: usize, fin: c_int) {
+    /// SAFETY: `chunk` is null or points to `len` bytes.
+    pub(super) unsafe extern "C" fn on_origin(&self, chunk: *const u8, len: usize, fin: c_int) {
         if !chunk.is_null() && len > 0 {
             // SAFETY: `chunk[..len]` is live for the duration of this callback.
             let bytes = unsafe { core::slice::from_raw_parts(chunk, len) };
-            session.origin_buf.with_mut(|b| {
+            self.origin_buf.with_mut(|b| {
                 let room = MAX_ORIGIN_BYTES.saturating_sub(b.len());
                 b.extend_from_slice(&bytes[..bytes.len().min(room)]);
             });
         }
         if fin != 0 {
-            let payload = session.origin_buf.with_mut(core::mem::take);
-            session.push_event(SessionEvent::Origin(payload));
+            let payload = self.origin_buf.with_mut(core::mem::take);
+            self.push_event(SessionEvent::Origin(payload));
         }
     }
 
-    pub(super) fn on_path_switch(
-        session: &QuicSession,
+    pub(super) extern "C" fn on_path_switch(
+        &self,
         validated: c_int,
         is_preferred: c_int,
-        new_local: *const lsquic::sockaddr,
-        new_peer: *const lsquic::sockaddr,
-        old_local: *const lsquic::sockaddr,
-        old_peer: *const lsquic::sockaddr,
+        new_local: &PathAddr,
+        new_peer: &PathAddr,
+        old_local: &PathAddr,
+        old_peer: &PathAddr,
     ) {
-        session.push_event(SessionEvent::PathValidation {
+        self.push_event(SessionEvent::PathValidation {
             validated: validated != 0,
             preferred: is_preferred != 0,
-            new_local: super::endpoint::stored_addr_from_sockaddr(new_local),
-            new_remote: super::endpoint::stored_addr_from_sockaddr(new_peer),
-            old_local: super::endpoint::stored_addr_from_sockaddr(old_local),
-            old_remote: super::endpoint::stored_addr_from_sockaddr(old_peer),
+            new_local: *new_local,
+            new_remote: *new_peer,
+            old_local: *old_local,
+            old_remote: *old_peer,
         });
     }
 
-    pub(super) fn on_datagram(session: &QuicSession, buf: *const c_void, sz: usize) {
+    /// SAFETY: `buf` is null or points to `sz` bytes.
+    pub(super) unsafe extern "C" fn on_datagram(&self, buf: *const c_void, sz: usize) {
         if buf.is_null() {
             return;
         }
         // SAFETY: `buf[..sz]` is valid for this callback (lsquic owns the
         // packet buffer).
         let payload = unsafe { core::slice::from_raw_parts(buf.cast::<u8>(), sz).to_vec() };
-        // SAFETY: `session.conn` is the live conn while this callback runs.
-        let early = unsafe { lsquic::Conn::from_raw(session.conn.get()) }
-            .is_some_and(|c| c.datagram_early());
-        session.push_event(SessionEvent::Datagram { payload, early });
+        let early = self.conn().is_some_and(|c| c.datagram_early());
+        self.push_event(SessionEvent::Datagram { payload, early });
     }
 }
 

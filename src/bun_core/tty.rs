@@ -1,4 +1,4 @@
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 
 /// Terminal size as reported by the tty (`struct winsize` on POSIX).
 #[repr(C)]
@@ -9,8 +9,7 @@ pub struct Winsize {
     pub xpixel: u16,
     pub ypixel: u16,
 }
-// SAFETY: four `u16` fields; all-zero is a valid `Winsize`.
-unsafe impl crate::ffi::Zeroable for Winsize {}
+crate::impl_zeroable!(Winsize);
 
 #[repr(C)]
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -42,9 +41,7 @@ pub struct State {
     #[cfg(unix)]
     orig_termios: libc::termios,
 }
-// SAFETY: `c_int` + `libc::termios` (C POD). All-zero is mode Normal, and the
-// termios is only read after the first non-Normal transition has written it.
-unsafe impl crate::ffi::Zeroable for State {}
+crate::impl_zeroable!(State);
 
 impl State {
     #[inline]
@@ -54,15 +51,7 @@ impl State {
 
     #[inline]
     pub fn set_mode(&mut self, fd: c_int, mode: Mode, when: SetAttrWhen) -> c_int {
-        // SAFETY: layout matches C++'s `BunTTYState`; `self` outlives the call.
-        unsafe {
-            Bun__ttySetMode(
-                fd,
-                mode as c_int,
-                core::ptr::from_mut(self).cast(),
-                (when == SetAttrWhen::Drain) as c_int,
-            )
-        }
+        Bun__ttySetMode(fd, mode, self, (when == SetAttrWhen::Drain) as c_int)
     }
 }
 
@@ -92,5 +81,5 @@ impl Drop for RawModeGuard {
 }
 
 unsafe extern "C" {
-    unsafe fn Bun__ttySetMode(fd: c_int, mode: c_int, state: *mut c_void, drain: c_int) -> c_int;
+    safe fn Bun__ttySetMode(fd: c_int, mode: Mode, state: &mut State, drain: c_int) -> c_int;
 }

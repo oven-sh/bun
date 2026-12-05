@@ -4,6 +4,10 @@ import { bunEnv, bunExe, forEachLine, isASAN, isCI, isLinux, tempDir } from "har
 import { mkdirSync, readdirSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+// One write. A truncate and a write can be two reloads, and the next edit is lost if it lands while the second one reads the file.
+const saveDep = (dir: string, value: number) =>
+  writeFileSync(join(dir, "lib", "dep.js"), `export const value = ${value};`, { flag: "r+" });
+
 describe("--hot with many directories", () => {
   // TODO: fix watcher thread exit handling so the main thread waits for the
   // watcher thread to exit. This causes a crash inside the libc exit() function
@@ -67,7 +71,7 @@ if (globalThis.reloaded++ >= ${maxCount}) process.exit(0);
       for (let cycle = 0; cycle < maxCount; cycle++) {
         // Update all files simultaneously
         const timestamp = Date.now() + cycle;
-        const updatePromises = [];
+        const updatePromises: Promise<number>[] = [];
 
         for (let i = 0; i < dirCount; i++) {
           const dirName = `dir-${i.toString().padStart(4, "0")}`;
@@ -150,7 +154,7 @@ if (globalThis.reloaded++ >= ${maxCount}) process.exit(0);
       // entrypoint is added fd-less before its first transpile; dep's stored
       // fd settles on its first edited reload).
       for (let i = 1; i <= 2; i++) {
-        writeFileSync(join(dir, "lib", "dep.js"), `export const value = ${i};`);
+        saveDep(String(dir), i);
         await waitForReload(i);
       }
       const before = countFileFds();
@@ -161,7 +165,7 @@ if (globalThis.reloaded++ >= ${maxCount}) process.exit(0);
 
       const reloads = 15;
       for (let i = 3; i <= reloads + 2; i++) {
-        writeFileSync(join(dir, "lib", "dep.js"), `export const value = ${i};`);
+        saveDep(String(dir), i);
         await waitForReload(i);
       }
       const after = countFileFds();
@@ -230,7 +234,7 @@ if (globalThis.reloaded++ >= ${maxCount}) process.exit(0);
 
     await waitForLine("RELOAD 0");
     for (let i = 1; i <= edits; i++) {
-      writeFileSync(join(dir, "lib", "dep.js"), `export const value = ${i};`);
+      saveDep(String(dir), i);
       await waitForLine(`RELOAD ${i}`);
     }
     const [stderr, exitCode] = await Promise.all([stderrText, proc.exited]);

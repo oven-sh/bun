@@ -6,9 +6,13 @@
 
 const agent = require("internal/trace_events");
 
-const newRawSocketFd = $newRustFunction("udp_socket.rs", "jsDgramNewSocketFd", 2);
-const listenRawFd = $newRustFunction("udp_socket.rs", "jsDgramListenFd", 1);
-const closeRawFd = $newRustFunction("udp_socket.rs", "jsDgramCloseFd", 1);
+interface ErrnoError {
+  errno: number;
+}
+
+const newRawSocketFd: (ipv6: boolean, stream: boolean) => number = $bindgen("udp_socket.bind.ts", "dgramNewSocketFd");
+const listenRawFd: (fd: number) => void = $bindgen("udp_socket.bind.ts", "dgramListenFd");
+const closeRawFd: (fd: number) => void = $bindgen("udp_socket.bind.ts", "dgramCloseFd");
 
 // Just enough of internalBinding('tcp_wrap').TCP for vendored dgram tests to
 // produce a listening stream descriptor and assert it gets rejected.
@@ -28,7 +32,9 @@ class TestTCPWrap {
       listenRawFd(this.#fd);
       return 0;
     } catch (err) {
-      return typeof err?.errno === "number" && err.errno < 0 ? err.errno : -1;
+      return typeof (err as ErrnoError | null | undefined)?.errno === "number" && (err as ErrnoError).errno < 0
+        ? (err as ErrnoError).errno
+        : -1;
     }
   }
 
@@ -47,6 +53,15 @@ function safeGetenv(name: string) {
 }
 
 let cachedUvBinding: Record<string, unknown> | undefined;
+
+function nghttp2ErrorString(code: number) {
+  const { NghttpError } = require("node:http2")[Symbol.for("::bunhttp2internals::")].util;
+  return new NghttpError(code).message;
+}
+
+// Bun has no native handle classes. Tests only stub methods on these prototypes, which has no effect here.
+class Http2Session {}
+class Http2Stream {}
 
 function internalBinding(name: string) {
   switch (name) {
@@ -86,6 +101,13 @@ function internalBinding(name: string) {
       const { kMaxLength, kStringMaxLength } = require("node:buffer");
       return { kMaxLength, kStringMaxLength };
     }
+    case "http2":
+      return {
+        Http2Session,
+        Http2Stream,
+        constants: require("node:http2").constants,
+        nghttp2ErrorString,
+      };
     case "udp_wrap":
       return { UDP: require("internal/dgram").UDP };
     case "tcp_wrap":
@@ -93,9 +115,7 @@ function internalBinding(name: string) {
     case "util":
       return { isInsideNodeModules };
     case "cares_wrap":
-      // Only the pure IP-normalizer the vendored tls/dns tests reach for; the
-      // resolver surface lives in node:dns.
-      return { canonicalizeIP: require("bun:internal-for-testing").canonicalizeIP };
+      return require("internal/dns").cares;
     // The icu-era binding node exposed until nodejs/node#55156; vendored
     // tests like test-icu-punycode still consume it.
     case "icu": {

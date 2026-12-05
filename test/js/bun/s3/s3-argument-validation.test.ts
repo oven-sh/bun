@@ -9,13 +9,13 @@ import { describe, expect, test } from "bun:test";
 // which S3 also rejects.
 describe("S3Client static method argument validation", () => {
   const staticCases = [
-    ["presign", "Expected a S3 or path to presign", []],
-    ["unlink", "Expected a S3 or path to delete", []],
-    ["write", "Expected a S3 or path to upload", ["data"]],
-    ["size", "Expected a S3 or path to get size", []],
-    ["exists", "Expected a S3 or path to check if it exists", []],
+    ["presign", "Expected an S3 file or a path to presign", []],
+    ["unlink", "Expected an S3 file or a path to delete", []],
+    ["write", "Expected an S3 file or a path to upload to", ["data"]],
+    ["size", "Expected an S3 file or a path to get the size of", []],
+    ["exists", "Expected an S3 file or a path to check if it exists", []],
     // stat reuses the size wording
-    ["stat", "Expected a S3 or path to get size", []],
+    ["stat", "Expected an S3 file or a path to get the size of", []],
   ] as const;
 
   test.each(staticCases)("S3Client.%s rejects non-S3 arguments", (method, message, extra) => {
@@ -30,9 +30,29 @@ describe("S3Client static method argument validation", () => {
   });
 
   test("S3Client.write requires data", () => {
+    // @ts-expect-error
     expect(() => Bun.S3Client.write("some-key")).toThrow(
-      expect.objectContaining({ code: "ERR_MISSING_ARGS", message: "Expected a Blob-y thing to upload" }),
+      expect.objectContaining({
+        code: "ERR_MISSING_ARGS",
+        message: "Expected data to upload: a string, ArrayBuffer, TypedArray, Blob, Response or Request",
+      }),
     );
+  });
+});
+
+test("S3File.prototype inherits from Blob.prototype", () => {
+  const prototype = Object.getPrototypeOf(Bun.s3.file("key"));
+  expect(Object.getPrototypeOf(prototype)).toBe(Blob.prototype);
+  expect(Object.getOwnPropertyNames(prototype).sort()).toEqual(["bucket", "presign", "stat"]);
+});
+
+test("S3File.prototype[Symbol.toStringTag] is read-only and not enumerable", () => {
+  const prototype = Object.getPrototypeOf(Bun.s3.file("key"));
+  expect(Object.getOwnPropertyDescriptor(prototype, Symbol.toStringTag)).toEqual({
+    value: "S3File",
+    writable: false,
+    enumerable: false,
+    configurable: true,
   });
 });
 

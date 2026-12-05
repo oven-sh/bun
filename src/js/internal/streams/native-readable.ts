@@ -6,11 +6,12 @@
 // Bun, `fromWeb` is able to check if the stream is backed by a native handle,
 // to which it will take this path.
 const Readable = require("internal/streams/readable");
-const transferToNativeReadable = $newCppFunction(
+const transferToNativeReadable: (stream: ReadableStream) => NativePtr | undefined = $newCppFunction(
   "streams/BunStreamConsumers.cpp",
   "jsFunctionTransferToNativeReadableStream",
   1,
 );
+const { addAbortSignal } = require("internal/streams/add-abort-signal");
 const { errorOrDestroy } = require("internal/streams/destroy");
 
 const kRefCount = Symbol("refCount");
@@ -27,18 +28,19 @@ let dynamicallyAdjustChunkSize = (_?) => (
   (dynamicallyAdjustChunkSize = () => _)
 );
 
-type NativeReadable = typeof import("node:stream").Readable &
-  typeof import("node:stream").Stream & {
-    push: (chunk: any) => boolean;
-    $bunNativePtr?: NativePtr;
-    [kRefCount]: number;
-    [kCloseState]: [boolean];
-    [kPendingRead]: boolean;
-    [kHighWaterMark]: number;
-    [kHasResized]: boolean;
-    [kRemainingChunk]: Buffer;
-    debugId: number;
-  };
+interface NativeReadable extends $Node.Readable {
+  $bunNativePtr: NativePtr | undefined;
+  ref: typeof ref;
+  unref: typeof unref;
+  [kRefCount]: number;
+  [kCloseState]: [boolean];
+  [kConstructed]: boolean;
+  [kPendingRead]: boolean;
+  [kHighWaterMark]: number;
+  [kHasResized]: boolean;
+  [kRemainingChunk]: Buffer | undefined;
+  debugId: number;
+}
 
 interface NativePtr {
   onClose: () => void;
@@ -53,12 +55,27 @@ interface NativePtr {
 
 let debugId = 0;
 
-function constructNativeReadable(readableStream: ReadableStream, options): NativeReadable {
+function constructNativeReadable(readableStream: ReadableStream, options: $Node.ReadableOptions): NativeReadable {
   $assert(typeof readableStream === "object" && readableStream instanceof ReadableStream, "Invalid readable stream");
-  const bunNativePtr = (readableStream as any).$bunNativePtr;
-  $assert(typeof bunNativePtr === "object", "Invalid native ptr");
+  // A closed stream with nothing left to read has no native handle, so read() ends it immediately.
+  return fromNativeHandle(transferToNativeReadable(readableStream), options, undefined);
+}
 
-  const stream = new Readable(options);
+// Readable.fromWeb(): returns undefined for a stream that something has started, whose queue only a reader can empty.
+function tryConstructNativeReadable(readableStream: ReadableStream, options, signal): NativeReadable | undefined {
+  const bunNativePtr = transferToNativeReadable(readableStream);
+  if (bunNativePtr === undefined) return undefined;
+  try {
+    return fromNativeHandle(bunNativePtr, options, signal);
+  } catch (error) {
+    bunNativePtr.cancel(error);
+    throw error;
+  }
+}
+
+// The caller took the handle first, because a getter in `options` could start the stream.
+function fromNativeHandle(bunNativePtr: NativePtr | undefined, options, signal): NativeReadable {
+  const stream = new Readable(options) as NativeReadable;
   stream._read = read;
   stream._destroy = destroy;
 
@@ -80,32 +97,13 @@ function constructNativeReadable(readableStream: ReadableStream, options): Nativ
 
   stream.ref = ref;
   stream.unref = unref;
-  if (process.platform === "win32") {
-    // Only used by node:tty on Windows
-    stream.$start = ensureConstructed;
-  }
 
-  // https://github.com/oven-sh/bun/pull/12801
-  // https://github.com/oven-sh/bun/issues/9555
-  // There may be a ReadableStream.Strong handle to the ReadableStream.
-  // We can't update those handles to point to the NativeReadable from JS
-  // So we instead mark it as no longer usable, and create a new NativeReadable
-  transferToNativeReadable(readableStream);
+  // Not through `options`: an aborted signal destroys the stream at once, and only `destroy` above cancels the handle.
+  if (signal) addAbortSignal(signal, stream);
 
   $debug(`[${stream.debugId}] constructed!`);
 
   return stream;
-}
-
-function ensureConstructed(this: NativeReadable, cb: null | (() => void)) {
-  $debug(`[${this.debugId}] ensureConstructed`);
-  if (this[kConstructed]) return;
-  this[kConstructed] = true;
-  const ptr = this.$bunNativePtr;
-  if (!ptr) return;
-  $assert(typeof ptr.start === "function", "NativeReadable.start is not a function");
-  ptr.start(this[kHighWaterMark]);
-  if (cb) cb();
 }
 
 // maxToRead can be the highWaterMark (by default) or the remaining amount of the stream to read
@@ -180,7 +178,7 @@ function read(this: NativeReadable, maxToRead: number) {
   }
 }
 
-function handleResult(stream: NativeReadable, result: any, chunk: Buffer, isClosed: boolean) {
+function handleResult(stream: NativeReadable, result: any, chunk: Buffer | undefined, isClosed: boolean) {
   if (typeof result === "number") {
     $debug(`[${stream.debugId}] handleResult(${result})`);
     if (result >= stream[kHighWaterMark] && !stream[kHasResized] && !isClosed) {
@@ -189,9 +187,7 @@ function handleResult(stream: NativeReadable, result: any, chunk: Buffer, isClos
     return handleNumberResult(stream, result, chunk, isClosed);
   } else if (typeof result === "boolean") {
     $debug(`[${stream.debugId}] handleResult(${result})`, chunk, isClosed);
-    process.nextTick(() => {
-      stream.push(null);
-    });
+    process.nextTick(pushEof, stream);
     return (chunk?.byteLength ?? 0) > 0 ? chunk : undefined;
   } else if ($isTypedArrayView(result)) {
     if (result.byteLength >= stream[kHighWaterMark] && !stream[kHasResized] && !isClosed) {
@@ -203,43 +199,49 @@ function handleResult(stream: NativeReadable, result: any, chunk: Buffer, isClos
   }
 }
 
+// EOF is pushed a tick after the last chunk. After a destroy() in between, Node emits 'close' without 'end'.
+function pushEof(stream: NativeReadable) {
+  if (!stream.destroyed) stream.push(null);
+}
+
 // `push()` returning false means the Readable's buffer is at/above hwm (or
 // the consumer paused); stop the native reader so kernel backpressure reaches
 // the writer (readStop, like net.Socket). The next `_read()` re-enables it.
-function pushAndCheck(stream: NativeReadable, chunk: any) {
+function pushAndCheck(stream: NativeReadable, chunk: Buffer | ArrayBufferView) {
   if (!stream.push(chunk)) {
     const ptr = stream.$bunNativePtr;
     if (ptr) ptr.setFlowing?.(false);
   }
 }
 
-function handleNumberResult(stream: NativeReadable, result: number, chunk: any, isClosed: boolean) {
+function handleNumberResult(stream: NativeReadable, result: number, chunk: Buffer | undefined, isClosed: boolean) {
   if (result > 0) {
-    const slice = chunk.subarray(0, result);
-    chunk = slice.byteLength < chunk.byteLength ? chunk.subarray(result) : undefined;
+    const slice = chunk!.subarray(0, result);
+    chunk = slice.byteLength < chunk!.byteLength ? chunk!.subarray(result) : undefined;
     if (slice.byteLength > 0) {
       pushAndCheck(stream, slice);
     }
   }
 
   if (isClosed) {
-    process.nextTick(() => {
-      stream.push(null);
-    });
+    process.nextTick(pushEof, stream);
   }
 
   return chunk;
 }
 
-function handleArrayBufferViewResult(stream: NativeReadable, result: any, chunk: any, isClosed: boolean) {
+function handleArrayBufferViewResult(
+  stream: NativeReadable,
+  result: ArrayBufferView,
+  chunk: Buffer | undefined,
+  isClosed: boolean,
+) {
   if (result.byteLength > 0) {
     pushAndCheck(stream, result);
   }
 
   if (isClosed) {
-    process.nextTick(() => {
-      stream.push(null);
-    });
+    process.nextTick(pushEof, stream);
   }
 
   return chunk;
@@ -255,10 +257,25 @@ function destroy(this: NativeReadable, error: any, cb: () => void) {
   if (ptr) {
     ptr.cancel(error);
   }
+  dropReadAhead(this);
   if (cb) {
     // `_destroy` reports its error through the callback.
     process.nextTick(cb, error);
   }
+}
+
+// `_read()` pushes synchronously, so flow() stays one chunk ahead of the 'data' listener. Node's async sources do not.
+function dropReadAhead(stream: NativeReadable) {
+  const state = stream._readableState;
+  // Paused: Node has this buffered too, and a later read() returns it.
+  if (!state.flowing) return;
+  // Ended: the buffer is all that is left, and 'end' must not follow dropped data.
+  if (state.ended) return;
+  // Inside `_read()` the source failed: the bytes it read before the error are still delivered.
+  if (state.sync) return;
+  state.buffer.length = 0;
+  state.bufferIndex = 0;
+  state.length = 0;
 }
 
 function ref(this: NativeReadable) {
@@ -277,4 +294,4 @@ function unref(this: NativeReadable) {
   }
 }
 
-export default { constructNativeReadable };
+export default { constructNativeReadable, tryConstructNativeReadable };

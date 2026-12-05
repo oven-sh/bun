@@ -1,6 +1,7 @@
 import type { Server, Subprocess } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isDebug, tempDir, tempDirWithFiles } from "harness";
+import { writeFileSync } from "fs";
+import { bunEnv, bunExe, bunRun, forEachLine, isDebug, isLinux, isWindows, tempDir, tempDirWithFiles } from "harness";
 import { join } from "path";
 
 function replaceHash(html: string) {
@@ -196,7 +197,7 @@ console.log("How...dashing?");
     if (!sourceMapURL) {
       throw new Error("No source map URL found");
     }
-    const sourceMap = await (await fetch(new URL(sourceMapURL, "http://" + hostname + ":" + port))).json();
+    const sourceMap: any = await (await fetch(new URL(sourceMapURL, "http://" + hostname + ":" + port))).json();
     sourceMap.sourcesContent = sourceMap.sourcesContent.map(a => a.trim());
     expect(sourceMap.debugId).toMatch(/^[0-9A-F]{32}$/);
     sourceMap.debugId = "<debug-id>";
@@ -645,11 +646,12 @@ test("serve html error handling", async () => {
     const path = join(dir, "index.html");
 
     const { default: html } = await import(path);
-    let servers: Server[] = [];
+    let servers: Server<undefined>[] = [];
     for (let i = 0; i < 10; i++) {
       servers.push(
         Bun.serve({
           port: 0,
+          // @ts-expect-error legacy option name
           static: {
             "/": html,
           },
@@ -1013,7 +1015,7 @@ describe("html route whose file a plugin resolves to a different file", () => {
       stdout: JSON.stringify({ devServer: [failurePage, failurePage], ...builtWithout[target] }),
       exitCode: 0,
     });
-    // Printed by the dev server (and by the development build when it fails too). Production says nothing.
+    // Printed by the dev server, and by the other two builds when they fail too.
     expect(stderr).toMatch(
       /error: Bundling "[^"]*index\.html" did not produce an html page for it\. A plugin may have resolved it to another file or loaded it as something other than html\./,
     );
@@ -1097,6 +1099,678 @@ test.concurrent("server.reload() while an html route's first bundle is still in 
   });
 });
 
+// "/index.html" is also the bundler's output path for the page.
+test.concurrent.each([
+  { development: false, route: "/" },
+  { development: false, route: "/index.html" },
+  { development: { hmr: false }, route: "/" },
+  { development: { hmr: false }, route: "/index.html" },
+])("server.reload() keeps serving the chunks of a built html route (%j)", async ({ development, route }) => {
+  using dir = tempDir("bun-serve-html-reload-chunks", {
+    "index.html": `<!DOCTYPE html><html><head><link rel="stylesheet" href="./style.css"></head><body><script type="module" src="./app.ts"></script></body></html>`,
+    "style.css": `body { color: red; }`,
+    "app.ts": `console.log("app v1");`,
+    "serve.ts": /*ts*/ `
+      import html from "./index.html";
+      import { writeFileSync } from "node:fs";
+
+      const route = ${JSON.stringify(route)};
+      const options = {
+        port: 0,
+        hostname: "127.0.0.1",
+        development: ${JSON.stringify(development)},
+        routes: { [route]: html },
+        fetch: () => new Response("fallback", { status: 404 }),
+      };
+      using server = Bun.serve(options);
+      const get = async path => {
+        const res = await fetch(new URL(path, server.url));
+        return { status: res.status, body: await res.text() };
+      };
+      const chunks = async () => {
+        const page = (await get(route)).body;
+        return [/src="([^"]+\\.js)"/.exec(page)[1], /href="([^"]+\\.css)"/.exec(page)[1]];
+      };
+
+      const [js, css] = await chunks();
+      server.reload(options);
+      const afterReload = [(await get(js)).status, (await get(css)).status];
+
+      // The page still builds again after a reload, and the chunks of the previous build stay.
+      writeFileSync("app.ts", 'console.log("app v2");');
+      server.reload(options);
+      const [rebuilt] = await chunks();
+      console.log(JSON.stringify({
+        afterReload,
+        rebuilt: (await get(rebuilt)).body.includes("app v2"),
+        afterRebuild: (await get(js)).status,
+      }));
+    `,
+  });
+  const { stdout, stderr, exitCode } = await runServeFixture(dir);
+  expect({ stdout, exitCode }, stderr).toEqual({
+    stdout: JSON.stringify({ afterReload: [200, 200], rebuilt: true, afterRebuild: 200 }),
+    exitCode: 0,
+  });
+});
+
+describe("server.reload() that adds the first html route", () => {
+  const page = {
+    "index.html": `<!DOCTYPE html><html><head><title>t</title></head><body><script type="module" src="./app.ts"></script></body></html>`,
+    "app.ts": `console.log("app");`,
+  };
+
+  // `body` runs with `html`, the `api` routes and `probe(server)` in scope, and prints its result as JSON.
+  async function run(body: string) {
+    using dir = tempDir("bun-serve-html-reload-first-html-route", {
+      ...page,
+      "serve.ts": /*ts*/ `
+        import html from "./index.html";
+
+        const api = { "/api": () => new Response("api") };
+
+        async function probe(server) {
+          const page = await (await fetch(server.url)).text();
+          const script = page.match(/src="([^"]+\\.js)"/)?.[1] ?? "";
+          const url = new URL("/_bun/hmr", server.url);
+          url.protocol = "ws:";
+          const ws = new WebSocket(url);
+          const { promise: hmrSocket, resolve } = Promise.withResolvers();
+          ws.onopen = () => resolve(true);
+          ws.onerror = ws.onclose = () => resolve(false);
+          const result = {
+            script: script.replace(/[0-9a-z]{8,}/, "HASH"),
+            hmrSocket: await hmrSocket,
+            api: await (await fetch(new URL("/api", server.url))).text(),
+          };
+          ws.onclose = null;
+          ws.close();
+          return result;
+        }
+
+        ${body}
+      `,
+    });
+    const { stdout, stderr, exitCode } = await runServeFixture(dir);
+    return { result: stdout === "" ? null : JSON.parse(stdout), exitCode, stderr };
+  }
+  const devServer = { script: "/_bun/client/index-HASH.js", hmrSocket: true, api: "api" };
+  const bundled = { script: "/chunk-HASH.js", hmrSocket: false, api: "api" };
+
+  test.concurrent("starts the dev server", async () => {
+    const { stderr, ...rest } = await run(`
+      using server = Bun.serve({ port: 0, development: true, routes: api });
+      server.reload({ routes: { ...api, "/": html } });
+      const reloaded = await probe(server);
+      server.reload({ routes: { ...api, "/": html } });
+      console.log(JSON.stringify({ reloaded, reloadedAgain: await probe(server) }));
+    `);
+    expect(rest, stderr).toEqual({ result: { reloaded: devServer, reloadedAgain: devServer }, exitCode: 0 });
+  });
+
+  // reload() can't change the mode the server was started in.
+  test.concurrent.each([
+    ["true", "false", devServer],
+    ["{ hmr: false }", "true", bundled],
+  ])("follows Bun.serve's development: %s, not the reload's development: %s", async (started, reloaded, expected) => {
+    const { stderr, ...rest } = await run(`
+      using server = Bun.serve({ port: 0, development: ${started}, routes: api });
+      server.reload({ development: ${reloaded}, routes: { ...api, "/": html } });
+      console.log(JSON.stringify(await probe(server)));
+    `);
+    expect(rest, stderr).toEqual({ result: expected, exitCode: 0 });
+  });
+
+  // The dev server only speaks HTTP/1.1, and by the time of the reload the HTTP/2 app already serves connections.
+  test.concurrent("doesn't start the dev server on a server with http2: true", async () => {
+    const { stderr, ...rest } = await run(`
+      using server = Bun.serve({ port: 0, development: true, http2: true, routes: api });
+      server.reload({ routes: { ...api, "/": html } });
+      console.log(JSON.stringify(await probe(server)));
+    `);
+    expect(rest, stderr).toEqual({ result: bundled, exitCode: 0 });
+  });
+
+  test.concurrent("doesn't start the dev server for the route of a framework router", async () => {
+    const { stderr, ...rest } = await run(`
+      using server = Bun.serve({ port: 0, development: true, routes: api, fetch: () => new Response("old") });
+      const pages = { dir: import.meta.dir, style: "nextjs-pages" };
+      server.reload({ routes: { ...api, "/pages/*": pages }, fetch: () => new Response("new") });
+      console.log(JSON.stringify(await (await fetch(new URL("/other", server.url))).text()));
+    `);
+    expect(rest, stderr).toEqual({ result: "new", exitCode: 0 });
+  });
+
+  test.concurrent.skipIf(!isLinux)("throws and keeps the old routes when the dev server can't start", async () => {
+    using dir = tempDir("bun-serve-html-reload-dev-server-fails", {
+      ...page,
+      "serve.ts": /*ts*/ `
+        import { closeSync, openSync } from "node:fs";
+        import html from "./index.html";
+
+        using server = Bun.serve({
+          port: 0,
+          development: true,
+          routes: { "/api": () => new Response("api") },
+          fetch: () => new Response("old fallback"),
+        });
+        const text = async path => await (await fetch(new URL(path, server.url))).text();
+        const options = { routes: { "/": html }, fetch: () => new Response("new fallback") };
+
+        // Without a free file descriptor the dev server can't create its file watcher.
+        const held = [];
+        for (;;) {
+          try {
+            held.push(openSync("/dev/null", "r"));
+          } catch {
+            break;
+          }
+        }
+        let threw = null;
+        try {
+          server.reload(options);
+        } catch (e) {
+          threw = e.message;
+        } finally {
+          held.forEach(closeSync);
+        }
+        const failed = { threw, api: await text("/api"), page: await text("/") };
+
+        server.reload(options);
+        const script = (await text("/")).match(/src="([^"]+\\.js)"/)?.[1] ?? "";
+        const reloaded = { api: await text("/api"), script: script.replace(/[0-9a-z]{8,}/, "HASH") };
+        console.log(JSON.stringify({ failed, reloaded }));
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: ["/bin/sh", "-c", 'ulimit -n 256 && exec "$@"', "sh", bunExe(), "serve.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ result: stdout === "" ? null : JSON.parse(stdout), exitCode }, stderr).toEqual({
+      result: {
+        failed: {
+          threw: "Failed to start the file watcher of the development server: EMFILE",
+          api: "api",
+          page: "old fallback",
+        },
+        reloaded: { api: "new fallback", script: "/_bun/client/index-HASH.js" },
+      },
+      exitCode: 0,
+    });
+  });
+
+  test.concurrent("starts the dev server when bun --hot runs Bun.serve() again", async () => {
+    const serveSource = (withHtml: boolean) => /*ts*/ `
+      import html from "./index.html";
+
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        development: true,
+        routes: ${withHtml} ? { "/": html } : {},
+        fetch: () => new Response("fallback"),
+      });
+      console.log(JSON.stringify({ withHtml: ${withHtml}, port: server.port }));
+    `;
+    using dir = tempDir("bun-serve-html-hot-first-html-route", { ...page, "serve.ts": serveSource(false) });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--hot", "--no-clear-screen", "serve.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+    const lines = forEachLine(proc.stdout);
+    async function portOfEvaluation(withHtml: boolean): Promise<number> {
+      for (;;) {
+        const { value, done } = await lines.next();
+        if (done) throw new Error("serve.ts exited");
+        const start = value.indexOf("{");
+        if (start === -1) continue;
+        const evaluation = JSON.parse(value.slice(start));
+        if (evaluation.withHtml === withHtml) return evaluation.port;
+      }
+    }
+
+    const port = await portOfEvaluation(false);
+    const before = await (await fetch(`http://127.0.0.1:${port}/`)).text();
+
+    writeFileSync(join(String(dir), "serve.ts"), serveSource(true));
+    const portAfter = await portOfEvaluation(true);
+
+    const html = await (await fetch(`http://127.0.0.1:${port}/`)).text();
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/_bun/hmr`);
+    const { promise: hmrSocket, resolve } = Promise.withResolvers<boolean>();
+    ws.onopen = () => resolve(true);
+    ws.onerror = ws.onclose = () => resolve(false);
+    expect({
+      before,
+      samePort: portAfter === port,
+      script: html.match(/src="([^"]+\.js)"/)?.[1].replace(/[0-9a-z]{8,}/, "HASH"),
+      hmrSocket: await hmrSocket,
+    }).toEqual({ before: "fallback", samePort: true, script: "/_bun/client/index-HASH.js", hmrSocket: true });
+    ws.onclose = null;
+    ws.close();
+  });
+});
+
+// The dev server's HMR socket and the user's `websocket` handlers are separate
+// uWS websocket behaviors on the same app, each with its own context.
+test.concurrent("HMR clients never reach the user's websocket handlers, before or after server.reload()", async () => {
+  using dir = tempDir("bun-serve-html-hmr-and-user-websocket", {
+    "index.html": `<!DOCTYPE html><html><head><title>t</title></head><body><script type="module" src="./app.ts"></script></body></html>`,
+    "app.ts": `console.log("app");`,
+    "serve.ts": /*ts*/ `
+      import html from "./index.html";
+
+      const options = version => ({
+        port: 0,
+        development: true,
+        routes: { "/": html },
+        fetch(req, server) {
+          if (server.upgrade(req)) return;
+          return new Response("not a websocket", { status: 400 });
+        },
+        websocket: {
+          message(ws, message) {
+            ws.send("user v" + version + " got " + message);
+          },
+        },
+      });
+      const server = Bun.serve(options(1));
+
+      // The dev server replies to the HMR client's "set url" message ('n' + route
+      // pattern) with 'n' + the route bundle index as a u32.
+      async function hmrRouteBundleIndex() {
+        const url = new URL("/_bun/hmr", server.url);
+        url.protocol = "ws:";
+        const ws = new WebSocket(url);
+        ws.binaryType = "arraybuffer";
+        const { promise, resolve, reject } = Promise.withResolvers();
+        ws.onerror = reject;
+        ws.onclose = () => reject(new Error("hmr socket closed before replying"));
+        ws.onmessage = ({ data }) => {
+          if (typeof data === "string") return reject(new Error("hmr socket replied with text: " + data));
+          const view = new DataView(data);
+          if (view.getUint8(0) === "n".charCodeAt(0)) resolve(view.getUint32(1, true));
+        };
+        ws.onopen = () => ws.send(new TextEncoder().encode("n/"));
+        try {
+          return await promise;
+        } finally {
+          ws.onclose = null;
+          ws.close();
+        }
+      }
+
+      async function userEcho(message) {
+        const url = new URL("/ws", server.url);
+        url.protocol = "ws:";
+        const ws = new WebSocket(url);
+        const { promise, resolve, reject } = Promise.withResolvers();
+        ws.onerror = reject;
+        ws.onclose = () => reject(new Error("user socket closed before replying"));
+        ws.onmessage = ({ data }) => resolve(data);
+        ws.onopen = () => ws.send(message);
+        try {
+          return await promise;
+        } finally {
+          ws.onclose = null;
+          ws.close();
+        }
+      }
+
+      await fetch(server.url);
+      const before = { hmr: await hmrRouteBundleIndex(), user: await userEcho("hello") };
+      server.reload(options(2));
+      const after = { hmr: await hmrRouteBundleIndex(), user: await userEcho("hello") };
+      console.log(JSON.stringify({ before, after }));
+      server.stop(true);
+    `,
+  });
+  const { stdout, stderr, exitCode } = await runServeFixture(dir);
+  expect({ stdout, exitCode }, stderr).toEqual({
+    stdout: JSON.stringify({
+      before: { hmr: 0, user: "user v1 got hello" },
+      after: { hmr: 0, user: "user v2 got hello" },
+    }),
+    exitCode: 0,
+  });
+});
+
+// An in-flight bundle frees a file's code as soon as that file fails, but the route's state and
+// script generation don't change until the bundle ends.
+// The plugin pauses the bundle in onResolve. Imports resolve in order, so the import before
+// "./parked.ts" has already resolved or failed.
+describe("requests while a dev server bundle is in flight", () => {
+  const htmlPage = (...scripts: string[]) =>
+    `<!DOCTYPE html><html><head><title>t</title></head><body>${scripts
+      .map(src => `<script type="module" src="${src}"></script>`)
+      .join("")}</body></html>`;
+  const fixture = {
+    "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]\n`,
+    "index.html": htmlPage("./app.ts"),
+    "app.ts": `console.log("app");`,
+    "bare.html": htmlPage(),
+    "other.html": htmlPage("./other.ts"),
+    "other.ts": `import "./parked.ts";`,
+    "broken.html": htmlPage("./broken.ts"),
+    "broken.ts": `const = ;`,
+    "bad.ts": `let = ;`,
+    "parked.ts": `export {};`,
+    "plugin.ts": /*ts*/ `
+      import { join } from "node:path";
+      export default {
+        name: "park-bundle",
+        setup(build) {
+          build.onResolve({ filter: /parked\\.ts$/ }, async () => {
+            globalThis.bundleParked.resolve();
+            await globalThis.releaseBundle.promise;
+            return { path: join(import.meta.dir, "parked.ts") };
+          });
+        },
+      };
+    `,
+    "serve.ts": /*ts*/ `
+      import { writeFileSync } from "node:fs";
+      import index from "./index.html";
+      import bare from "./bare.html";
+      import other from "./other.html";
+      import broken from "./broken.html";
+
+      globalThis.bundleParked = Promise.withResolvers();
+      globalThis.releaseBundle = Promise.withResolvers();
+
+      using server = Bun.serve({
+        port: 0,
+        development: true,
+        routes: { "/": index, "/bare": bare, "/other": other, "/broken": broken },
+        fetch: () => new Response("barrier"),
+      });
+      const get = path => fetch(new URL(path, server.url));
+      const status = path => get(path).then(response => response.status);
+
+      // "route" is the page the tab loaded. "start" starts a bundle.
+      const scenarios = {
+        "rebuild that fails the script": {
+          route: "/",
+          start: () => writeFileSync("app.ts", 'import "./missing.ts";\\nimport "./parked.ts";\\n'),
+        },
+        "rebuild that fails the only module": {
+          route: "/bare",
+          start: () => writeFileSync("bare.html", ${JSON.stringify(htmlPage("./missing.ts", "./parked.ts"))}),
+        },
+        "first bundle of another route": {
+          route: "/",
+          start: () => status("/other"),
+        },
+        // "/broken" already failed. A request for it collects every failure reachable from it, but it must
+        // skip bad.ts's parse failure, which belongs to the in-flight bundle that fails "/".
+        "rebuild that fails to parse an import, and a request for a failed route": {
+          route: "/",
+          before: () => status("/broken"),
+          start: () => writeFileSync("app.ts", 'import "./bad.ts";\\nimport "./parked.ts";\\n'),
+          whileParked: () => status("/broken"),
+        },
+      };
+      const { route, before, start, whileParked } = scenarios[process.env.BUNDLE_IN_FLIGHT];
+
+      await before?.();
+      // The tab loaded the page but hasn't requested the script yet.
+      const page = await (await get(route)).text();
+      const scriptUrl = new URL(page.match(/src="(\\/_bun\\/client\\/[^"]+)"/)[1], server.url);
+
+      const started = start();
+      await globalThis.bundleParked.promise;
+      // Parse results arrive from another thread. The server has received them by the time it responds to this.
+      await get("/barrier");
+      const otherPage = whileParked?.();
+
+      const script = fetch(scriptUrl).then(response => response.text());
+      // The server has read both requests by the time it responds to this one.
+      await get("/barrier");
+      globalThis.releaseBundle.resolve();
+
+      const text = await script;
+      console.log(
+        JSON.stringify({
+          script: text.startsWith("try{location.reload()}")
+            ? "reloads the page"
+            : Array.from(text.matchAll(/^  "([^"]+)": \\[/gm), match => match[1]),
+          pageAfterwards: await status(route),
+          otherPage: (await started) ?? (await otherPage),
+        }),
+      );
+    `,
+  };
+
+  test.concurrent.each([
+    // The script reloads the page, which then shows the error page.
+    ["rebuild that fails the script", { script: "reloads the page", pageAfterwards: 500 }],
+    ["rebuild that fails the only module", { script: "reloads the page", pageAfterwards: 500 }],
+    // The bundle doesn't affect this route.
+    ["first bundle of another route", { script: ["index.html", "app.ts"], pageAfterwards: 200, otherPage: 200 }],
+    [
+      "rebuild that fails to parse an import, and a request for a failed route",
+      { script: "reloads the page", pageAfterwards: 500, otherPage: 500 },
+    ],
+  ])("%s", async (scenario, expected) => {
+    using dir = tempDir("bun-serve-html-script-during-bundle", fixture);
+    const { stdout, stderr, exitCode } = await runServeFixture(dir, { BUNDLE_IN_FLIGHT: scenario });
+    expect({ stdout, exitCode }, stderr).toEqual({ stdout: JSON.stringify(expected), exitCode: 0 });
+  });
+});
+
+// The rejection ends the bundle, and the next bundle reuses the memory that the first one freed.
+test.concurrent("starts the queued bundle after an onLoad plugin's rejection ends a dev server bundle", async () => {
+  const rounds = [0, 1, 2, 3, 4, 5];
+  const page = (script: string) =>
+    `<!DOCTYPE html><html><head><title>t</title></head><body><script type="module" src="./${script}"></script></body></html>`;
+  using dir = tempDir("bun-serve-html-onload-rejects-last", {
+    "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]\n`,
+    ...Object.fromEntries(
+      rounds.flatMap(i => [
+        [`rejected${i}.html`, page(`rejected${i}.ts`)],
+        [`rejected${i}.ts`, `console.log(${i});`],
+        [`queued${i}.html`, page(`queued${i}.ts`)],
+        [`queued${i}.ts`, `console.log(${i});`],
+      ]),
+    ),
+    "plugin.ts": /*ts*/ `
+      export default {
+        name: "reject-load",
+        setup(build) {
+          build.onLoad({ filter: /rejected\\d\\.ts$/ }, async () => {
+            globalThis.loadParked.resolve();
+            await globalThis.releaseLoad.promise;
+            throw new Error("onLoad rejects");
+          });
+        },
+      };
+    `,
+    "serve.ts": /*ts*/ `
+      const routes = {};
+      for (const i of ${JSON.stringify(rounds)}) {
+        routes["/rejected" + i] = (await import("./rejected" + i + ".html")).default;
+        routes["/queued" + i] = (await import("./queued" + i + ".html")).default;
+      }
+      using server = Bun.serve({ port: 0, development: true, routes, fetch: () => new Response("barrier") });
+      const status = path => fetch(new URL(path, server.url)).then(response => response.status);
+
+      const statuses = [];
+      for (const i of ${JSON.stringify(rounds)}) {
+        globalThis.loadParked = Promise.withResolvers();
+        globalThis.releaseLoad = Promise.withResolvers();
+        const rejected = status("/rejected" + i);
+        await globalThis.loadParked.promise;
+        const queued = status("/queued" + i);
+        // The server has read the request for the queued route by the time it responds to this one.
+        await status("/barrier");
+        globalThis.releaseLoad.resolve();
+        statuses.push(await rejected, await queued);
+      }
+      console.log(statuses.join(" "));
+    `,
+  });
+  const { stdout, stderr, exitCode } = await runServeFixture(dir);
+  expect({ stdout, exitCode }, stderr).toEqual({ stdout: rounds.map(() => "500 200").join(" "), exitCode: 0 });
+});
+
+test.concurrent("a route keeps failing when its broken module was imported through an onResolve plugin", async () => {
+  const page = (script: string) =>
+    `<!DOCTYPE html><html><head><title>t</title></head><body><script type="module" src="./${script}"></script></body></html>`;
+  using dir = tempDir("bun-serve-html-onresolve-failed-import", {
+    "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]\n`,
+    "broken.html": page("broken.ts"),
+    "broken.ts": `import "./missing.ts";`,
+    "fine.html": page("fine.ts"),
+    "fine.ts": `console.log("fine");`,
+    "plugin.ts": /*ts*/ `
+      export default {
+        name: "resolve-nothing",
+        setup(build) {
+          build.onResolve({ filter: /\\.ts$/ }, () => undefined);
+        },
+      };
+    `,
+    "serve.ts": /*ts*/ `
+      import broken from "./broken.html";
+      import fine from "./fine.html";
+
+      using server = Bun.serve({ port: 0, development: true, routes: { "/broken": broken, "/fine": fine } });
+      const status = path => fetch(new URL(path, server.url)).then(response => response.status);
+      console.log(await status("/broken"), await status("/fine"), await status("/broken"));
+    `,
+  });
+  const { stdout, stderr, exitCode } = await runServeFixture(dir);
+  expect({ stdout, exitCode }, stderr).toEqual({ stdout: "500 200 500", exitCode: 0 });
+});
+
+// The bundle of the second route finds "shared.ts" in the graph, so it doesn't parse "broken.ts" again.
+test.concurrent("a route fails when a module that another route bundled imports a broken module", async () => {
+  const page = (script: string) =>
+    `<!DOCTYPE html><html><head><title>t</title></head><body><script type="module" src="./${script}"></script></body></html>`;
+  using dir = tempDir("bun-serve-html-shared-import-of-broken-module", {
+    "first.html": page("first.ts"),
+    "first.ts": `import "./shared.ts";`,
+    "second.html": page("second.ts"),
+    "second.ts": `import "./shared.ts";`,
+    "other.html": page("other.ts"),
+    "other.ts": `console.log("other");`,
+    "shared.ts": `import "./broken.ts";`,
+    "broken.ts": `const = ;`,
+    "serve.ts": /*ts*/ `
+      import { writeFileSync } from "node:fs";
+      import first from "./first.html";
+      import second from "./second.html";
+      import other from "./other.html";
+
+      using server = Bun.serve({
+        port: 0,
+        development: true,
+        routes: { "/first": first, "/second": second, "/other": other },
+      });
+      const status = path => fetch(new URL(path, server.url)).then(response => response.status);
+      console.log(await status("/first"), await status("/second"), await status("/second"), await status("/other"));
+      writeFileSync("broken.ts", "export {};");
+      // With BUN_ASSUME_PERFECT_INCREMENTAL, the default of debug builds, a failed route waits for the watcher.
+      const deadline = Date.now() + 30_000;
+      async function rebuiltStatus(path) {
+        let rebuilt = await status(path);
+        while (rebuilt !== 200 && Date.now() < deadline) {
+          await Bun.sleep(10);
+          rebuilt = await status(path);
+        }
+        return rebuilt;
+      }
+      console.log(await rebuiltStatus("/second"), await rebuiltStatus("/first"));
+    `,
+  });
+  const { stdout, stderr, exitCode } = await runServeFixture(dir);
+  expect({ stdout, exitCode }, stderr).toEqual({ stdout: "500 500 500 200\n200 200", exitCode: 0 });
+});
+
+test.concurrent(
+  "a production route whose build failed answers every request with 500 and prints the error once",
+  async () => {
+    using dir = tempDir("bun-serve-html-build-failed", {
+      "index.html": `<!DOCTYPE html><html><head><script type="module" src="./missing.js"></script></head><body></body></html>`,
+      "serve.ts": /*ts*/ `
+      import net from "node:net";
+      import html from "./index.html";
+
+      using server = Bun.serve({ port: 0, development: false, idleTimeout: 0, routes: { "/": html } });
+      // This request waits for the build. The response has "Connection: close", so the server must close the socket.
+      const first = await new Promise((resolve, reject) => {
+        let response = "";
+        const socket = net.connect(server.port, "127.0.0.1", () => socket.write("GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"));
+        socket.on("data", chunk => (response += chunk));
+        socket.on("error", reject);
+        socket.on("close", () => resolve(response.split("\\r\\n")[0]));
+      });
+      const later = [];
+      for (const method of ["GET", "HEAD"]) {
+        const response = await fetch(server.url, { method });
+        later.push([response.status, response.headers.get("content-length"), await response.text()]);
+      }
+      console.log(JSON.stringify({ first, later }));
+    `,
+    });
+    const { stdout, stderr, exitCode } = await runServeFixture(dir);
+    expect(stderr.split(`Could not resolve: "./missing.js"`)).toHaveLength(2);
+    expect({ stdout, exitCode }, stderr).toEqual({
+      stdout: JSON.stringify({
+        first: "HTTP/1.1 500 Build Failed",
+        later: [
+          [500, "0", ""],
+          [500, "0", ""],
+        ],
+      }),
+      exitCode: 0,
+    });
+  },
+);
+
+test.concurrent("the dev server answers 500 after a plugin's setup() threw", async () => {
+  using dir = tempDir("bun-serve-html-plugin-setup-threw", {
+    "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]\n`,
+    "index.html": `<!DOCTYPE html><html><head><title>t</title></head><body></body></html>`,
+    "plugin.ts": /*ts*/ `
+      export default {
+        name: "throws-in-setup",
+        setup() {
+          throw new Error("setup failed on purpose");
+        },
+      };
+    `,
+    "serve.ts": /*ts*/ `
+      import html from "./index.html";
+
+      using server = Bun.serve({ port: 0, development: true, routes: { "/": html } });
+      const page = async () => {
+        const response = await fetch(server.url);
+        return [response.status, await response.text()];
+      };
+      // The first request waits for the plugin to load. The second one arrives after it failed.
+      console.log(JSON.stringify([await page(), await page()]));
+    `,
+  });
+  const { stdout, stderr, exitCode } = await runServeFixture(dir);
+  expect(stderr).toContain("setup failed on purpose");
+  expect({ stdout, exitCode }, stderr).toEqual({
+    stdout: JSON.stringify([
+      [500, ""],
+      [500, "Plugin Error"],
+    ]),
+    exitCode: 0,
+  });
+});
+
 // process.chdir() leaves the cached top-level directory with a trailing slash,
 // which the dev server then used as its root. Reporting a bundle failure
 // relativizes the failing file against that root and hit a debug assertion
@@ -1121,6 +1795,114 @@ test.concurrent("dev server started after process.chdir() reports bundle failure
   expect(exitCode).toBe(0);
 });
 
+// A file is marked stale as soon as one of its imports fails to resolve, before the rebuild ends.
+// The plugin pauses the rebuild in onResolve. Imports resolve in order, so "./missing.css" has already failed.
+test.concurrent("serves a page request during a rebuild that fails a linked stylesheet", async () => {
+  const page = (title: string) =>
+    `<!DOCTYPE html><html><head><title>${title}</title><link rel="stylesheet" href="./index.css"></head><body><script type="module" src="./app.ts"></script></body></html>`;
+  using dir = tempDir("bun-serve-html-page-during-css-rebuild", {
+    "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]\n`,
+    "index.html": page("one"),
+    "index.css": `@import "./child.css";\n.a { color: red; }\n`,
+    "child.css": `.c { color: blue; }\n`,
+    "parked.css": `.p { color: green; }\n`,
+    "app.ts": `console.log("app");`,
+    "plugin.ts": /*ts*/ `
+      import { join } from "node:path";
+      export default {
+        name: "park-bundle",
+        setup(build) {
+          build.onResolve({ filter: /parked\\.css$/ }, async () => {
+            globalThis.bundleParked.resolve();
+            await globalThis.releaseBundle.promise;
+            return { path: join(import.meta.dir, "parked.css") };
+          });
+        },
+      };
+    `,
+    "serve.ts": /*ts*/ `
+      import { writeFileSync } from "node:fs";
+      import index from "./index.html";
+
+      globalThis.bundleParked = Promise.withResolvers();
+      globalThis.releaseBundle = Promise.withResolvers();
+
+      using server = Bun.serve({ port: 0, development: true, routes: { "/": index } });
+      async function fetchPage() {
+        const response = await fetch(server.url);
+        const text = await response.text();
+        const links = text.match(/<link rel="stylesheet"[^>]*>/g) ?? [];
+        const stylesheets = [];
+        for (const link of links) {
+          const href = link.match(/href="([^"]*)"/)[1];
+          const css = await fetch(new URL(href, server.url));
+          stylesheets.push({ status: css.status, rules: (await css.text()).match(/\\.[a-z] \\{/g) });
+        }
+        return {
+          status: response.status,
+          title: text.match(/<title>(.*?)<\\/title>/)?.[1] ?? null,
+          stylesheets,
+        };
+      }
+
+      const first = await fetchPage();
+
+      // The HMR socket reports when a rebuild ends. 'u' is a hot update and 'e' is a list of errors.
+      const url = new URL("/_bun/hmr", server.url);
+      url.protocol = "ws:";
+      const ws = new WebSocket(url);
+      ws.binaryType = "arraybuffer";
+      let awaited = null;
+      ws.onmessage = ({ data }) => {
+        if (awaited?.kind === String.fromCharCode(new Uint8Array(data)[0])) awaited.resolve();
+      };
+      function nextMessage(kind) {
+        const { promise, resolve } = Promise.withResolvers();
+        awaited = { kind, resolve };
+        return promise;
+      }
+
+      // The server replies to "set url" ('n' + route) with 'n' after it has read the subscription ('s' + topics).
+      const subscribed = nextMessage("n");
+      ws.onopen = () => {
+        ws.send("she");
+        ws.send("n/");
+      };
+      await subscribed;
+
+      // One system call. A write that also truncates can start two rebuilds.
+      const save = (path, text) => writeFileSync(path, text, { flag: "r+" });
+
+      // This rebuild drops the rendered page, so the next request renders it again.
+      const htmlRebuilt = nextMessage("u");
+      save("index.html", ${JSON.stringify(page("two"))});
+      await htmlRebuilt;
+
+      save("index.css", '@import "./child.css";\\n@import "./missing.css";\\n@import "./parked.css";\\n.a { color: red; }\\n');
+      await globalThis.bundleParked.promise;
+      const duringRebuild = await fetchPage();
+
+      const cssRebuildFailed = nextMessage("e");
+      globalThis.releaseBundle.resolve();
+      await cssRebuildFailed;
+      const afterRebuild = await fetchPage();
+
+      ws.close();
+      console.log(JSON.stringify({ first, duringRebuild, afterRebuild }));
+    `,
+  });
+  const { stdout, stderr, exitCode } = await runServeFixture(dir);
+  expect({ stdout, exitCode }, stderr).toEqual({
+    stdout: JSON.stringify({
+      first: { status: 200, title: "one", stylesheets: [{ status: 200, rules: [".c {", ".a {"] }] },
+      duringRebuild: { status: 200, title: "two", stylesheets: [{ status: 200, rules: [".c {", ".a {"] }] },
+      afterRebuild: { status: 500, title: "Bun - Build Failed", stylesheets: [] },
+    }),
+    exitCode: 0,
+  });
+  expect(stderr).toContain(`Could not resolve: "./missing.css"`);
+});
+
 test("wildcard static routes", async () => {
   await using dir = tempDir("bun-serve-html-error-handling", {
     "index.html": /*html*/ `
@@ -1143,6 +1925,7 @@ test("wildcard static routes", async () => {
   for (let development of [true, false]) {
     using server = Bun.serve({
       port: 0,
+      // @ts-expect-error legacy option name
       static: {
         "/*": html,
       },
@@ -1169,6 +1952,7 @@ test("serve html with JSX runtime in development mode", async () => {
   using server = Bun.serve({
     port: 0,
     development: true,
+    // @ts-expect-error legacy option name
     static: {
       "/": html,
     },
@@ -1195,6 +1979,7 @@ test("serve html with JSX runtime in production mode", async () => {
   using server = Bun.serve({
     port: 0,
     development: false,
+    // @ts-expect-error legacy option name
     static: {
       "/": html,
     },
@@ -1222,6 +2007,7 @@ test("you can have HTML imports apply to only specific methods outside of the de
   using server = Bun.serve({
     port: 0,
     development: false,
+    // @ts-expect-error legacy option name
     static: {
       "/boop": html,
 
@@ -1276,6 +2062,7 @@ for (let development of [true, false, { hmr: false }]) {
     using server = Bun.serve({
       port: 0,
       development,
+      // @ts-expect-error legacy option name
       static: {
         "/*": html,
         "/api": false,
@@ -1319,6 +2106,7 @@ for (let development of [true, false, { hmr: false }]) {
     using server = Bun.serve({
       port: 0,
       development,
+      // @ts-expect-error legacy option name
       static: {
         "/*": html,
         "/api/*": false,
@@ -1605,4 +2393,77 @@ describe("production headers and import.meta.env", () => {
     );
     expect(results).toEqual(cases.map(([, , expected]) => expected));
   });
+});
+
+// The top-level table is for the code that runs on the server, and can hold what a browser must not get.
+test.concurrent.each(["true", "false"])(
+  "only [serve.static] define applies to an html route's scripts with development: %s",
+  async development => {
+    using dir = tempDir("bun-serve-html-define", {
+      "bunfig.toml": `[define]\nTOP_LEVEL = '"top"'\nBOTH = '"top"'\n\n[serve.static.define]\nBOTH = '"serve"'\n`,
+      "index.html": `<!DOCTYPE html><html><head><script type="module" src="./app.ts"></script></head><body></body></html>`,
+      "app.ts": `console.log("values:", TOP_LEVEL, BOTH);`,
+      "serve.ts": /*ts*/ `
+        import html from "./index.html";
+
+        using server = Bun.serve({ port: 0, development: ${development}, routes: { "/": html } });
+        const page = await fetch(server.url).then(res => res.text());
+        const script = await fetch(new URL(page.match(/<script[^>]*src="([^"]+)"/)[1], server.url)).then(res => res.text());
+        console.log(script.match(/"values:".*?\\)/)[0].replaceAll(" ", ""));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await runServeFixture(dir);
+    expect({ stdout, exitCode }, stderr).toEqual({ stdout: `"values:",TOP_LEVEL,"serve")`, exitCode: 0 });
+  },
+);
+
+test.concurrent.skipIf(isWindows).each([
+  ["../web", "../web/index.html"],
+  ["./a\\b", "a\\\\b/index.html"],
+])("dev server entry module id matches when the cwd contains a backslash (page in %s)", async (pages, id) => {
+  const cwd = "a\\b";
+  using dir = tempDir("html-backslash", {
+    [join(cwd, pages, "index.html")]: `<script type="module" src="./main.js"></script>`,
+    [join(cwd, pages, "main.js")]: `console.log("main");`,
+    [join(cwd, "serve.ts")]: `
+      import { join } from "node:path";
+      const { default: page } = await import(join(import.meta.dir, ${JSON.stringify(pages)}, "index.html"));
+      using server = Bun.serve({ port: 0, development: true, routes: { "/": page } });
+      const [, src] = (await (await fetch(server.url)).text()).match(/src="([^"]+)"/);
+      const bundle = await (await fetch(new URL(src, server.url))).text();
+      console.log(bundle.match(/main: "(.+)"/)[1], bundle.match(/"(.+\\.html)": \\[/)[1]);
+    `,
+  });
+  const { stdout, stderr, exitCode } = await runServeFixture(join(String(dir), cwd));
+  expect({ stdout, exitCode }, stderr).toEqual({ stdout: `${id} ${id}`, exitCode: 0 });
+});
+
+test.concurrent.skipIf(isWindows).each([
+  ["c\\", "script"],
+  [".\\c\\", "script"],
+  ["\\c\\", "script"],
+  ["c\\..\\", "asset"],
+  ["..\\", "asset"],
+  ["c\\d/", "asset"],
+])("a bundled server with chunks whose names start with %s serves the %s", async (prefix, file) => {
+  using dir = tempDir("html-naming-backslash", {
+    "index.html": `<script type="module" src="./main.js"></script>`,
+    "main.js": `import asset from "./asset.bin"; console.log(asset);`,
+    "asset.bin": "",
+    "server.ts": `
+        import page from "./index.html";
+        using server = Bun.serve({ port: 0, routes: { "/": page } });
+        const [, src] = (await (await fetch(server.url)).text()).match(/src="([^"]+)"/);
+        const script = new URL(src, server.url);
+        const [, asset] = (await (await fetch(script)).text()).match(/"([^"]+\\.bin)"/);
+        console.log((await fetch(new URL(${file === "asset" ? "asset" : "script"}, script))).status);
+      `,
+  });
+  await Bun.build({
+    entrypoints: [join(String(dir), "server.ts")],
+    outdir: join(String(dir), "out"),
+    target: "bun",
+    naming: { entry: "serve.[ext]", chunk: prefix + "[name]-[hash].[ext]" },
+  });
+  expect(await bunRun(join(String(dir), "out", "serve.js"))).toSpawn("200");
 });

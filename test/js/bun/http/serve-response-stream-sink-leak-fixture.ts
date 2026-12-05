@@ -4,10 +4,7 @@
 // heap HTTPServerWritable/JSSink plus the promise plumbing used to wait for
 // the close, and all of it must be released when end() completes the
 // response; otherwise each request leaks the struct plus its buffer.
-const rss =
-  process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function"
-    ? Bun.unsafe.memoryFootprint
-    : process.memoryUsage.rss;
+const rss = process.memoryUsage.rss;
 
 let controller: any;
 let pulled: { promise: Promise<void>; resolve: () => void };
@@ -30,6 +27,7 @@ const server = Bun.serve({
 });
 
 const url = server.url.href;
+let ok = 0;
 
 async function once() {
   pulled = Promise.withResolvers();
@@ -37,8 +35,22 @@ async function once() {
   await pulled.promise;
   controller.end();
   const res = await resPromise;
-  await res.arrayBuffer();
+  if ((await res.text()) === "x") ok++;
 }
+
+// Run N requests and exit, so LeakSanitizer reports the unfreed sinks.
+if (process.env.SINK_LEAK_MODE === "lsan") {
+  const iterations = Number(process.env.SINK_LEAK_ITERATIONS);
+  for (let i = 0; i < iterations; i++) await once();
+  server.stop(true);
+  Bun.gc(true);
+  await Bun.sleep(0);
+  Bun.gc(true);
+  process.stdout.write(JSON.stringify({ ok, iterations }));
+  process.exit(0);
+}
+
+const iterations = 10000;
 
 // RSS, not currentCommit (which ratchets under hole purging, a discarded hole
 // stays "committed"); a leaked sink keeps its page resident, so RSS sees it.
@@ -52,8 +64,6 @@ async function settledRss() {
   }
   return min;
 }
-
-const iterations = 10000;
 
 async function round() {
   for (let i = 0; i < iterations; i++) {
@@ -83,4 +93,4 @@ for (let r = 0; r < 3; r++) {
 server.stop(true);
 
 const delta = [...deltas].sort((a, b) => a - b)[Math.floor(deltas.length / 2)];
-process.stdout.write(JSON.stringify({ delta, deltas, iterations }));
+process.stdout.write(JSON.stringify({ delta, deltas, iterations, ok }));

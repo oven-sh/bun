@@ -1,61 +1,46 @@
 const { isIPv4 } = require("internal/net/isIP");
 
-const { setServerCustomOptions, setServerAppFlags, drainMicrotasks } = $cpp(
-  "NodeHTTP.cpp",
-  "createNodeHTTPInternalBinding",
-) as {
-  setServerCustomOptions: (
-    server: any,
-    requireHostHeader: boolean,
-    useStrictMethodValidation: boolean,
-    lenientHttpFlags: number,
-    maxHeaderSize: number,
-    onClientError: (ssl: boolean, socket: any, errorCode: number, rawPacket: ArrayBuffer) => undefined,
-    onConnection?: (socketHandle: any) => undefined,
-  ) => void;
-  setServerAppFlags: (
-    server: any,
-    requireHostHeader: boolean,
-    useStrictMethodValidation: boolean,
-    lenientHttpFlags: number,
-    httpAllowHalfOpen: boolean,
-  ) => void;
-  drainMicrotasks: () => void;
-};
+const { drainMicrotasks } = $cpp("NodeHTTP.cpp", "createNodeHTTPInternalBinding") as { drainMicrotasks: () => void };
 
 const abortedSymbol = Symbol("aborted");
-const headerStateSymbol = Symbol("headerState");
 const eofInProgress = Symbol("eofInProgress");
 const fakeSocketSymbol = Symbol("fakeSocket");
 const isTlsSymbol = Symbol("is_tls");
 const kHandle = Symbol("handle");
+// http.Server.prototype method for the `ws` package: takes a connection out of HTTP.
+const kLeaveHttp = Symbol("kLeaveHttp");
+// On a server socket: the stream that 'upgrade' got in its place, while the body of the request is incomplete.
+const kUpgradeStream = Symbol("kUpgradeStream");
 const kRealListen = Symbol("kRealListen");
 const noBodySymbol = Symbol("noBody");
-const optionsSymbol = Symbol("options");
 const tlsSymbol = Symbol("tls");
-const typeSymbol = Symbol("type");
 const kAbortController = Symbol.for("kAbortController");
 const kInternalSocketData = Symbol.for("::bunternal::");
 const serverSymbol = Symbol.for("::bunternal::");
 const kPendingCallbacks = Symbol("pendingCallbacks");
-const kRequest = Symbol("request");
+// IncomingMessage slot for the request's native response. null if the request was parsed in JS.
+const kHeaderSource = Symbol("kHeaderSource");
 const kCloseCallback = Symbol("closeCallback");
+
+// Filled by node:_http_server at module initialization. node:https builds https.Server from these.
+const httpServerParts: {
+  initHttpServer?: (this: unknown, options: unknown, callback: unknown) => unknown;
+  serverPrototypeDescriptors?: PropertyDescriptorMap;
+} = {};
 
 export const enum NodeHTTPResponseAbortEvent {
   none = 0,
   abort = 1,
   timeout = 2,
-}
-export const enum NodeHTTPIncomingRequestType {
-  FetchRequest,
-  FetchResponse,
-  NodeHTTPResponse,
+  readParsed = 3,
 }
 export const enum NodeHTTPBodyReadState {
   none,
   pending = 1 << 1,
+  /** The last chunk arrived, or the reader let go of the body. */
   done = 1 << 2,
-  hasBufferedDataDuringPause = 1 << 3,
+  /** The connection closed before the last chunk. */
+  aborted = 1 << 3,
 }
 
 // Must be kept in sync with NodeHTTPResponse.Flags
@@ -63,15 +48,10 @@ export const enum NodeHTTPResponseFlags {
   socket_closed = 1 << 0,
   request_has_completed = 1 << 1,
   ended = 1 << 2,
-  upgraded = 1 << 3,
+  /** The response waits behind an earlier one on its connection, and the handle holds what it's given. */
+  holds = 1 << 6,
 
   closed_or_completed = socket_closed | request_has_completed,
-}
-
-export const enum NodeHTTPHeaderState {
-  none,
-  assigned,
-  sent,
 }
 
 function emitErrorNextTickIfErrorListenerNT(self, err, cb) {
@@ -116,17 +96,15 @@ function emitEOFIncomingMessageOuter(self) {
   // none, so skip the native call (and the socket/server option walk) for the
   // common GET/HEAD case.
   if (self[kHandle] !== undefined && !self[noBodySymbol]) {
-    // The lenient (insecureHTTPParser) value bytes must match what the parser
-    // accepted on the wire, or a CTL byte in a trailer value would vanish here.
-    let rawTrailers = self[kHandle].takeRequestTrailers(self.socket?.server?.insecureHTTPParser === true);
+    // The lenient value bytes must match what the parser accepted on the wire,
+    // or a CTL byte in a trailer value would make the trailers vanish here.
+    const server = self.socket?.server;
+    const { calculateLenientFlags, HTTPParser } = require("node:_http_common");
+    const rawTrailers = self[kHandle].takeRequestTrailers(
+      server != null &&
+        calculateLenientFlags(server.httpValidation, server.insecureHTTPParser) !== HTTPParser.kLenientNone,
+    );
     if (rawTrailers !== undefined) {
-      // Apply server.maxHeadersCount to trailers like Node's parserOnHeaders
-      // does (the same maxHeaderPairs limit covers both). The parser hard-caps
-      // at 199 fields; Node's C++ imposes no count limit, only this JS clamp.
-      const maxHeadersCount = self.socket?.server?.maxHeadersCount;
-      if (typeof maxHeadersCount === "number" && maxHeadersCount > 0 && rawTrailers.length > maxHeadersCount * 2) {
-        rawTrailers.length = maxHeadersCount * 2;
-      }
       self._addHeaderLines(rawTrailers, rawTrailers.length);
     }
   }
@@ -165,32 +143,35 @@ function onDataIncomingMessage(this: any, chunk, isLast, aborted: NodeHTTPRespon
   // inactivity timeout (socket.setTimeout / server.timeout) further out, like
   // Node.js does for reads on the socket.
   const socket = this.socket;
-  socket?._unrefTimer?.();
+  if (socket?.timeout) socket._unrefTimer?.();
 
   if (chunk && !this._dumped) {
     if (!this.push(chunk)) {
       // Like Node's parserOnBody: pause the connection once the buffer fills.
       // Upgrade-with-body routes through its own handle so the socket's flow
       // state stays with the upgrade listener; _read() balances it.
+      const finSent = socket?.[kHandle]?.finSent === true;
       if (this.upgrade) this[kHandle]?.pause();
-      else if (socket && !socket.writableEnded) socket.pause();
+      // Nothing reads this body and a pause would hide the peer's FIN: uWS drops the later reads, so that FIN closes the connection.
+      else if (finSent && !this._consuming) socket[kHandle].stopParsing();
+      else if (socket && (finSent || !socket.writableEnded)) {
+        socket.pause();
+      }
     }
   }
 
   if (isLast) {
-    emitEOFIncomingMessage(this);
-    // Like Node's parserOnMessageComplete: any readStop above left the shared
-    // socket's flowing=false, which would swallow the next request's 'pause'.
-    if (!this.upgrade && socket && !socket._paused && socket.readable) socket.resume();
+    try {
+      emitEOFIncomingMessage(this);
+    } catch (err) {
+      // No read is left to end this request.
+      this.destroy(err);
+      throw err;
+    } finally {
+      // Like Node's parserOnMessageComplete: a readStop above left the socket not flowing, which would swallow the next request's 'pause'.
+      if (!this.upgrade && socket && !socket._paused && socket.readable) socket.resume();
+    }
   }
-}
-
-function validateMsecs(numberlike: any, field: string) {
-  if (typeof numberlike !== "number" || numberlike < 0) {
-    throw $ERR_INVALID_ARG_TYPE(field, "number", numberlike);
-  }
-
-  return numberlike;
 }
 
 const METHODS = [
@@ -297,73 +278,31 @@ const STATUS_CODES = {
   511: "Network Authentication Required",
 };
 
-function hasServerResponseFinished(self, chunk, callback) {
-  const finished = self.finished;
-
-  if (chunk) {
-    const destroyed = self.destroyed;
-
-    if (finished || destroyed) {
-      let err;
-      if (finished) {
-        err = $ERR_STREAM_WRITE_AFTER_END();
-      } else if (destroyed) {
-        err = $ERR_STREAM_DESTROYED("Stream is destroyed");
-      }
-
-      if (!destroyed) {
-        process.nextTick(emitErrorNt, self, err, callback);
-      } else if ($isCallable(callback)) {
-        process.nextTick(callback, err);
-      }
-
-      return true;
-    }
-  } else if (finished) {
-    if ($isCallable(callback)) {
-      if (!self.writableFinished) {
-        self.on("finish", callback);
-      } else {
-        callback($ERR_STREAM_ALREADY_FINISHED("end"));
-      }
-    }
-
-    return true;
-  }
-
-  return false;
-}
-
-function emitErrorNt(msg, err, callback) {
-  if ($isCallable(callback)) {
-    callback(err);
-  }
-  if ($isCallable(msg.emit) && !msg.destroyed) {
-    msg.emit("error", err);
-  }
-}
-const setMaxHTTPHeaderSize = $newRustFunction("node_http_binding.rs", "setMaxHTTPHeaderSize", 1);
-const getMaxHTTPHeaderSize = $newRustFunction("node_http_binding.rs", "getMaxHTTPHeaderSize", 0);
+const setMaxHTTPHeaderSize = $bindgen("node_http_binding.bind.ts", "setMaxHTTPHeaderSize");
+const getMaxHTTPHeaderSize = $bindgen("node_http_binding.bind.ts", "getMaxHTTPHeaderSize");
+const RE_CONN_CLOSE = /(?:^|\W)close(?:$|\W)/i;
 const kOutHeaders = Symbol("kOutHeaders");
 const kNeedDrain = Symbol("kNeedDrain");
+const kFinishesWithoutLastWrite = Symbol("kFinishesWithoutLastWrite");
+const kFailHeldWrites = Symbol("kFailHeldWrites");
 const kProxyConfig = Symbol("kProxyConfig");
 const kWaitForProxyTunnel = Symbol("kWaitForProxyTunnel");
+const kPerRequestCheckServerIdentity = Symbol("kPerRequestCheckServerIdentity");
 
-// Cached HTTP Date header value, refreshed once a second like Node.js does.
-// https://github.com/nodejs/node/blob/v26.3.0/lib/internal/http.js
+// The `date` header, formatted once per second like Node.js does
+// (https://github.com/nodejs/node/blob/v26.3.0/lib/internal/http.js). Keyed by the second rather than reset by a timer:
+// a timer belongs to whoever happened to be running when it was set, and if that was a
+// Bun.ModuleGraph disposed within the second, nothing would ever clear the cache again.
 let utcCache;
+let utcCacheSecond = -1;
 function utcDate() {
-  if (!utcCache) cacheUTCDate();
+  const now = Date.now();
+  const second = Math.floor(now / 1000);
+  if (second !== utcCacheSecond) {
+    utcCacheSecond = second;
+    utcCache = new Date(now).toUTCString();
+  }
   return utcCache;
-}
-function cacheUTCDate() {
-  const d = new Date();
-  utcCache = d.toUTCString();
-  const timer = setTimeout(resetUTCCache, 1000 - d.getMilliseconds());
-  if (typeof timer.unref === "function") timer.unref();
-}
-function resetUTCCache() {
-  utcCache = undefined;
 }
 
 function ipToInt(ip) {
@@ -373,6 +312,15 @@ function ipToInt(ip) {
   return result >>> 0;
 }
 
+// Node prints these raw (nodejs/node@3e9954a88b lib/internal/http.js#L114). An unescaped "/" in a password ends the authority early, so cut at the last "@".
+function redactInvalidProxyUrl(proxyUrl) {
+  proxyUrl = `${proxyUrl}`;
+  const userinfoEnd = proxyUrl.lastIndexOf("@");
+  if (userinfoEnd === -1) return proxyUrl;
+  const scheme = /^[a-z][a-z0-9+.-]*:\/\//i.exec(proxyUrl);
+  return (scheme === null ? "" : scheme[0]) + proxyUrl.slice(userinfoEnd + 1);
+}
+
 class ProxyConfig {
   href;
   protocol;
@@ -380,16 +328,23 @@ class ProxyConfig {
   bypassList;
   proxyConnectionOptions;
 
-  constructor(proxyUrl, keepAlive, noProxyList) {
+  constructor(proxyUrl, noProxyList) {
     let parsedURL;
     try {
       parsedURL = new URL(proxyUrl);
     } catch {
-      throw $ERR_PROXY_INVALID_CONFIG(`Invalid proxy URL: ${proxyUrl}`);
+      throw $ERR_PROXY_INVALID_CONFIG(`Invalid proxy URL: ${redactInvalidProxyUrl(proxyUrl)}`);
     }
     const { hostname, port, protocol, username, password } = parsedURL;
 
-    this.href = proxyUrl;
+    // `href` ends up in ERR_PROXY_TUNNEL messages, so it must not carry the credentials.
+    if (username || password) {
+      parsedURL.username = "";
+      parsedURL.password = "";
+      this.href = parsedURL.href;
+    } else {
+      this.href = proxyUrl;
+    }
     this.protocol = protocol;
 
     if (username || password) {
@@ -465,13 +420,13 @@ function parseProxyUrl(env, protocol) {
   }
 
   if (proxyUrl.includes("\r") || proxyUrl.includes("\n")) {
-    throw $ERR_PROXY_INVALID_CONFIG(`Invalid proxy URL: ${proxyUrl}`);
+    throw $ERR_PROXY_INVALID_CONFIG(`Invalid proxy URL: ${redactInvalidProxyUrl(proxyUrl)}`);
   }
 
   return proxyUrl;
 }
 
-function parseProxyConfigFromEnv(env, protocol, keepAlive) {
+function parseProxyConfigFromEnv(env, protocol) {
   // We only support proxying for HTTP and HTTPS requests.
   if (protocol !== "http:" && protocol !== "https:") return null;
   const proxyUrl = parseProxyUrl(env, protocol);
@@ -479,7 +434,7 @@ function parseProxyConfigFromEnv(env, protocol, keepAlive) {
 
   // Only http:// and https:// proxies are supported. Ignore instead of throw, in case other protocols are supposed to be handled by the user land.
   if (!proxyUrl.startsWith("http://") && !proxyUrl.startsWith("https://")) return null;
-  return new ProxyConfig(proxyUrl, keepAlive, env.no_proxy || env.NO_PROXY);
+  return new ProxyConfig(proxyUrl, env.no_proxy || env.NO_PROXY);
 }
 
 function checkShouldUseProxy(proxyConfig: ProxyConfig, reqOptions: any) {
@@ -490,6 +445,7 @@ function checkShouldUseProxy(proxyConfig: ProxyConfig, reqOptions: any) {
 
 export {
   METHODS,
+  RE_CONN_CLOSE,
   STATUS_CODES,
   abortedSymbol,
   callCloseCallback,
@@ -501,31 +457,31 @@ export {
   eofInProgress,
   fakeSocketSymbol,
   getMaxHTTPHeaderSize,
-  hasServerResponseFinished,
-  headerStateSymbol,
+  httpServerParts,
   isTlsSymbol,
   kAbortController,
   kCloseCallback,
+  kFailHeldWrites,
+  kFinishesWithoutLastWrite,
   kHandle,
+  kHeaderSource,
   kInternalSocketData,
+  kLeaveHttp,
   kNeedDrain,
   kOutHeaders,
   kPendingCallbacks,
+  kPerRequestCheckServerIdentity,
   kProxyConfig,
   kRealListen,
-  kRequest,
+  kUpgradeStream,
   kWaitForProxyTunnel,
   noBodySymbol,
   onDataIncomingMessage,
-  optionsSymbol,
   parseProxyConfigFromEnv,
   parseProxyUrl,
+  redactInvalidProxyUrl,
   serverSymbol,
   setMaxHTTPHeaderSize,
-  setServerAppFlags,
-  setServerCustomOptions,
   tlsSymbol,
-  typeSymbol,
   utcDate,
-  validateMsecs,
 };

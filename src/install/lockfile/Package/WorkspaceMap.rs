@@ -283,7 +283,7 @@ fn add_glob_error(
         log,
         Some(source),
         loc,
-        "Failed to run workspace pattern <b>{}<r> due to error <b>{}<r> ({} \"{}\")",
+        "Failed to run workspace pattern <b>{}<r>: <b>{}<r> ({} \"{}\")",
         bun_core::fmt::escape_control_chars(user_pattern),
         BStr::new(err.name()),
         <&'static str>::from(err.syscall),

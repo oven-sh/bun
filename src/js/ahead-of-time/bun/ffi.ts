@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/bun/ffi.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 61729387d07bbc1d660ef35053b022fb0ad6e6f309a018b8a549df55104f8888.
+// Written against that file with the SHA-256 4aacef79e7dd2406545b4cc3d38d89a588b135cff3d0a0fcd9bf344d9ce54b26.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 const FFIType = {
   "0": 0,
@@ -209,12 +209,12 @@ function dlopen(path: string | URL | Bun.BunFile | undefined, options: object) {
 
 function cc(options) {
   if (!$isObject(options)) {
-    throw new Error("Expected options to be an object");
+    throw new Error("cc() expects an options object");
   }
 
   let path = options?.source;
   if (!path) {
-    throw new Error("Expected source to be a string to a file path");
+    throw new Error("cc() expects options.source to be the path of a C file, or an array of paths");
   }
   if ($isJSArray(path)) {
     for (let i = 0; i < path.length; i++) {

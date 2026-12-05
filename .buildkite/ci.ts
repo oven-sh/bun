@@ -172,6 +172,8 @@ type Platform = Target & {
   tests?: string[];
   /** What a test platform leaves out of every test. The rest fits in half the shards. */
   excludeTests?: string[];
+  /** Debian and Ubuntu each run a part of test/aot (distroOfAotTest() in scripts/runner.node.ts), in as many shards as evens the two. */
+  shardsForPartOfAot?: number;
 };
 
 type AzureVmTier = "build" | "test";
@@ -256,8 +258,8 @@ const testPlatforms: Platform[] = [
   { os: "darwin", arch: "aarch64", release: "26", tier: "latest" },
   { os: "darwin", arch: "aarch64", release: "14", tier: "previous" },
   { os: "darwin", arch: "x64", release: "14", tier: "latest" },
-  { os: "linux", arch: "aarch64", distro: "debian", release: "13", tier: "latest" },
-  { os: "linux", arch: "x64", distro: "debian", release: "13", tier: "latest" },
+  { os: "linux", arch: "aarch64", distro: "debian", release: "13", tier: "latest", shardsForPartOfAot: 14 },
+  { os: "linux", arch: "x64", distro: "debian", release: "13", tier: "latest", shardsForPartOfAot: 14 },
   { os: "linux", arch: "x64", profile: "asan", distro: "debian", release: "13", tier: "latest" },
   // A Bun built with --hardened=on never reads the environment variables that tests steer Bun with, so it runs the tests
   // that are written for it. On any other build they skip themselves. The last never does.
@@ -278,8 +280,8 @@ const testPlatforms: Platform[] = [
       "aot/the-build-under-test",
     ],
   },
-  { os: "linux", arch: "aarch64", distro: "ubuntu", release: "25.04", tier: "latest" },
-  { os: "linux", arch: "x64", distro: "ubuntu", release: "25.04", tier: "latest" },
+  { os: "linux", arch: "aarch64", distro: "ubuntu", release: "25.04", tier: "latest", shardsForPartOfAot: 26 },
+  { os: "linux", arch: "x64", distro: "ubuntu", release: "25.04", tier: "latest", shardsForPartOfAot: 26 },
   { os: "linux", arch: "aarch64", abi: "musl", distro: "alpine", release: "3.23", tier: "latest" },
   { os: "linux", arch: "x64", abi: "musl", distro: "alpine", release: "3.23", tier: "latest" },
   { os: "windows", arch: "x64", release: "2019", tier: "oldest" },
@@ -532,8 +534,9 @@ function getTestAgent(platform: Platform): Agent {
       instanceType: "r8a.2xlarge",
     });
   }
+  // c8a is to c7i what r8a is to r7i. Alpine counts instructions, and trace-order orders the SIMD code that its processor picks.
   return getEc2Agent(platform, {
-    instanceType: musl ? "m7i.xlarge" : "c7i.xlarge",
+    instanceType: musl ? "m7i.xlarge" : platform.shardsForPartOfAot ? "c8a.xlarge" : "c7i.xlarge",
   });
 }
 
@@ -917,7 +920,7 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
             : 4
           : os === "windows"
             ? 8
-            : 20,
+            : (profile !== "asan" && platform.shardsForPartOfAot) || 20,
     ...(platform.tier === "beta" ? { soft_fail: true } : {}),
     // The beta lane runs the whole suite as one shard on one box (~35 min).
     // The runner ends a batch 5 minutes before the limit.
@@ -1139,6 +1142,7 @@ function getReleaseStep(releasePlatforms: Platform[], kind: "canary" | "draft"):
     label: getBuildkiteEmoji("rocket"),
     agents: getEc2Agent(buildHostPlatform, { instanceType: "c8g.large" }),
     depends_on: releasePlatforms.map(platform => `${getTargetKey(platform)}-build-bun`),
+    timeout_in_minutes: 30,
     command: `node .buildkite/scripts/upload-release.ts ${kind}`,
   };
 }

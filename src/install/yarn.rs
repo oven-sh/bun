@@ -461,7 +461,11 @@ fn append_package_json(
             log.add_error_fmt(
                 None,
                 loc,
-                format_args!("{} reading \"{}\"", err.name(), path),
+                format_args!(
+                    "Could not read \"{}\": {}",
+                    path,
+                    bun_core::coreutils_error_map::Described(err.name()),
+                ),
             );
             return Err(err);
         }

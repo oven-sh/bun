@@ -169,6 +169,44 @@ enum State {
     Inflate(Box<Inflater>),
 }
 
+/// Input for a deflater, until it is worth the way to another thread.
+#[derive(Default)]
+struct PutAside {
+    bytes: Vec<u8>,
+    read: usize,
+    takes_next: bool,
+}
+
+impl PutAside {
+    fn deflate(
+        &mut self,
+        deflater: &mut Deflater,
+        input: &mut &[u8],
+        mut out: BorrowedCursor<'_, u8>,
+        flush: Flush,
+    ) -> bun_zlib::Result<()> {
+        if self.takes_next && self.bytes.try_reserve(input.len()).is_ok() {
+            if deflater.deflate(&mut &[][..], out, flush)? == deflate::Status::NeedsInput {
+                self.bytes.extend_from_slice(core::mem::take(input));
+            }
+            return Ok(());
+        }
+        if let Some(mut left @ [_, ..]) = self.bytes.get(self.read..) {
+            let flush = if input.is_empty() { flush } else { Flush::None };
+            deflater.deflate(&mut left, out.reborrow(), flush)?;
+            self.read = self.bytes.len() - left.len();
+            if !left.is_empty() {
+                return Ok(());
+            }
+            *self = Self::default();
+            if input.is_empty() {
+                return Ok(());
+            }
+        }
+        deflater.deflate(input, out, flush).map(drop)
+    }
+}
+
 pub(crate) struct Context {
     mode: NodeMode,
     /// `None` until `init()`: what needs it fails with `Z_STREAM_ERROR`.
@@ -178,6 +216,8 @@ pub(crate) struct Context {
     /// With a smaller one, it depends on the room that a call has how far back a match may reach.
     has_largest_window: bool,
     dictionary: Vec<u8>,
+    put_aside: PutAside,
+    max_put_aside: usize,
     gzip_id_bytes_read: u8,
     write_result: Result<[usize; 2], Error>,
 }
@@ -215,6 +255,8 @@ impl Context {
             level: 0,
             has_largest_window: false,
             dictionary: Vec::new(),
+            put_aside: PutAside::default(),
+            max_put_aside: 0,
             gzip_id_bytes_read: 0,
             write_result: Ok([0, 0]),
         }
@@ -232,6 +274,7 @@ impl Context {
         self.flush = Flush::None;
         self.level = level;
         self.has_largest_window = matches!(window_bits, 0 | 15);
+        self.max_put_aside = 1 << window_bits.min(mem_level.saturating_add(7)).clamp(0, 15);
         self.dictionary = dictionary.to_vec();
 
         let window_bits = match self.mode {
@@ -242,7 +285,7 @@ impl Context {
         };
 
         // `init` is JS-reachable twice on one handle: free the previous state first.
-        self.state = None;
+        (self.state, self.put_aside) = (None, PutAside::default());
         self.state = Some(match self.mode {
             DEFLATE | GZIP | DEFLATERAW => {
                 let (container, window_bits) = match window_bits {
@@ -298,15 +341,21 @@ impl Context {
         if !matches!(self.mode, NodeMode::DEFLATE | NodeMode::DEFLATERAW) {
             return Ok(());
         }
-        self.level = level;
         let mut set = || match &mut self.state {
             // Like Node, it keeps quiet about parameters that cannot change in the middle of a block.
-            Some(State::Deflate(deflater)) => deflater
-                .set_params(level.try_into()?, strategy.try_into()?)
-                .map(drop),
+            Some(State::Deflate(deflater)) => {
+                let (level, strategy) = (level.try_into()?, strategy.try_into()?);
+                if !self.put_aside.bytes.is_empty() && deflater.changes_method(level, strategy) {
+                    return Ok(false);
+                }
+                deflater.set_params(level, strategy)
+            }
             _ => Err(bun_zlib::Error::Internal),
         };
-        set().map_err(|error| zlib_error(error, "Failed to set parameters"))
+        if set().map_err(|error| zlib_error(error, "Failed to set parameters"))? {
+            self.level = level;
+        }
+        Ok(())
     }
 
     /// Resolves `UNZIP` to `GUNZIP` or `INFLATE` once the first bytes tell which it is.
@@ -335,8 +384,8 @@ impl Context {
         let inflater = match &mut self.state {
             None => return Err(failed(bun_zlib::Error::Internal)),
             Some(State::Deflate(deflater)) => {
-                let status = deflater.deflate(input, out, self.flush);
-                return status.map(drop).map_err(failed);
+                let result = self.put_aside.deflate(deflater, input, out, self.flush);
+                return result.map_err(failed);
             }
             Some(State::Inflate(inflater)) => inflater,
         };
@@ -393,6 +442,8 @@ fn inflate_all(
     mut dictionary: &[u8],
 ) -> Option<usize> {
     inflate::reserve_for(input, is_gzip, out, max).ok()?;
+    // Beyond it, the chunks may matter.
+    inflater.keep_to_window();
     loop {
         match inflater
             .inflate_to_vec(&mut input, out, max - out.len())
@@ -403,6 +454,7 @@ fn inflate_all(
             }
             inflate::Status::StreamEnd if is_gzip && input.first().is_some_and(|&it| it != 0) => {
                 inflater.reset();
+                inflater.keep_to_window();
                 dictionary = &[];
             }
             inflate::Status::StreamEnd => return Some(input.len()),
@@ -452,9 +504,20 @@ impl CompressionContext for Context {
 
     fn quick_input_len(&self) -> Option<usize> {
         match self.level {
-            7.. if self.is_encoder() => Some(2048),
+            _ if !self.is_encoder() => Some(6144),
+            7.. => Some(2048),
             _ => Some(4096),
         }
+    }
+
+    fn can_just_copy(&mut self, in_len: usize, _: usize) -> bool {
+        self.put_aside.takes_next = self.is_encoder()
+            && self.can_do_all_work(in_len)
+            && (self.flush, self.put_aside.read) == (Flush::None, 0)
+            && !matches!(self.write_result, Ok([0, left]) if left != 0)
+            && in_len != 0
+            && self.put_aside.bytes.len() + in_len <= self.max_put_aside;
+        self.put_aside.takes_next
     }
 
     fn is_encoder(&self) -> bool {
@@ -465,9 +528,11 @@ impl CompressionContext for Context {
 
     fn free_state(&mut self) {
         (self.state, self.dictionary) = (None, Vec::new());
+        self.put_aside = PutAside::default();
     }
 
     fn reset(&mut self, _: Unseen) -> Result<(), Error> {
+        self.put_aside = PutAside::default();
         match (self.mode, &mut self.state) {
             (NodeMode::UNZIP, _) => {}
             (_, Some(State::Deflate(deflater))) => deflater.reset(),
@@ -487,6 +552,7 @@ impl CompressionContext for Context {
     }
 
     fn set_flush(&mut self, flush: c_int) {
+        self.put_aside.takes_next = false;
         self.flush = match flush {
             0 => Flush::None,
             1 => Flush::Partial,

@@ -36,7 +36,7 @@ async function buildWithUnreadable(main: string, configuration = {}) {
 }
 
 // Root reads every file, and Windows has no such permission: there src/sema/driver/compile/tests/load.rs is the test.
-test.skipIf(!!without("an unprivileged user") || isWindows).each([
+test.skipIf(!!without("non-root user") || isWindows).each([
   ["no include", {}],
   ["an include", { include: ["./*.ts"] }],
 ])("nothing in the program refers to the file, found by %s", async (_, configuration) => {
@@ -49,7 +49,7 @@ test.skipIf(!!without("an unprivileged user") || isWindows).each([
   expect(stderr).not.toContain("error:");
 });
 
-test.skipIf(!!without("an unprivileged user") || isWindows).each([
+test.skipIf(!!without("non-root user") || isWindows).each([
   ["an import for its effects", `import "./beside";\n`, {}],
   ["an import of a type", `import type { Beside } from "./beside";\nexport const all: Beside[] = [];\n`, {}],
   ["a reference", `/// <reference path="./beside.ts" />\nexport {};\n`, {}],

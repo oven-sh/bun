@@ -100,6 +100,8 @@ pub(crate) fn crc32(data: &[u8], value: u32) -> u32 {
 /// `Context` types).
 pub(crate) trait CompressionContext: Send + 'static {
     const SWAPS_MEMORY: bool = true;
+    /// An encoder that has a `quick_input_len` puts about so much aside before it gets to work.
+    const FIRST_BLOCK_LEN: usize = 16 * 1024;
     fn set_flush(&mut self, flush: i32);
     fn flush_value_is_valid(flush: u32) -> bool;
     fn do_work(&mut self, input: &[u8], out: BorrowedCursor<'_, u8>);
@@ -122,6 +124,12 @@ pub(crate) trait CompressionContext: Send + 'static {
     ) -> Option<Result<usize, Error>>;
     /// About how much input it works through in the time that it takes to get to another thread and back.
     fn quick_input_len(&self) -> Option<usize>;
+    /// If so, the next `do_work` does nothing else.
+    fn can_just_copy(&mut self, in_len: usize, out_len: usize) -> bool;
+    /// It compresses all it is given, as if each write were flushed.
+    fn is_eager(&self) -> bool {
+        false
+    }
     /// More is too much for one job.
     fn long_input_len(&self) -> usize {
         2048 * self.quick_input_len().unwrap_or(256)
@@ -208,7 +216,7 @@ struct WorkAhead {
 }
 
 impl WorkAhead {
-    const MAX_LEN: usize = 64 * 1024;
+    const MAX_LEN: usize = 128 * 1024;
 
     /// Twice as far each time, so that it is for streams whose reader keeps up.
     fn fill(&mut self, context: &mut impl CompressionContext, input: &[u8], out_len: usize) {
@@ -388,7 +396,7 @@ impl<C: CompressionContext> Stream<C> {
         [out_len, in_len]: [usize; 2],
         [avail_out, avail_in]: [usize; 2],
     ) {
-        let is_full = avail_out == 0;
+        let (is_full, flushes) = (avail_out == 0, flushes || self.context.is_eager());
         self.is_set_up |= flushes;
         self.unbroken = if is_full { self.unbroken + out_len } else { 0 };
         self.unflushed = match self.context.is_encoder() && (is_full || !flushes) {
@@ -412,10 +420,8 @@ impl<C: CompressionContext> Stream<C> {
         ahead.flush = flush;
         context.do_work(input, BorrowedBuf::from(out).unfilled());
         let result = context.write_result();
-        match (result, next_out_len) {
-            (Ok([0, _]), 1..) => ahead.fill(context, input, next_out_len),
-            (_, 0) => ahead.last_count = 0,
-            _ => {}
+        if let (Ok([0, _]), 1..) = (result, next_out_len) {
+            ahead.fill(context, input, next_out_len);
         }
         result
     }
@@ -598,6 +604,9 @@ impl<T: CompressionStreamImpl> JobContext for PendingWrite<T> {
                     } else {
                         write.next_out_len
                     };
+                    if write.next_out_len == 0 {
+                        ahead.last_count = 0;
+                    }
                     let result =
                         Stream::work(context, ahead, write.flush, input, out, next_out_len);
                     (None, result)
@@ -957,6 +966,14 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
                 stream.try_whole_stream(flush, input.byte_slice(), out_len);
             }
         }
+        is_short |= out_len <= WorkAhead::MAX_LEN && stream.context.can_just_copy(in_len, out_len);
+        is_short |= is_first
+            && stream.is_set_up
+            && flush == 0
+            && in_len <= Self::Context::FIRST_BLOCK_LEN
+            && stream.context.is_encoder()
+            && !stream.context.is_eager()
+            && stream.context.quick_input_len().is_some();
         let is_done = !stream.ahead.writes.is_empty();
         let thread = global_this.js_thread(global_this.bun_vm().root_context());
         let write = PendingWrite {

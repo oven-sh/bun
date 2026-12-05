@@ -108,7 +108,7 @@ class Instruction:
 
 
 TOKEN = re.compile(r'\s*([%@$!#]?c?"[^"]*"|[%@$!#]?[-\w.$]+(?:\+\d+)?|<\{|\}>|\S)')
-BINARY = "add sub mul udiv sdiv urem srem shl lshr ashr and or xor fsub fmul fdiv".split()
+BINARY = "add sub mul udiv sdiv urem srem shl lshr ashr and or xor fadd fsub fmul fdiv".split()
 CASTS = "trunc zext sext bitcast ptrtoint ptrtoaddr inttoptr sitofp uitofp fptosi fptoui".split()
 FLAGS = {"nuw", "nsw", "exact", "disjoint", "nneg", "inbounds", "nusw", "samesign", "volatile", "atomic", "nsz"}
 CONSTANTS = {"null": "zero", "zeroinitializer": "zero", "undef": "undef", "poison": "poison"}

@@ -15,33 +15,17 @@ use crate::options::Options;
 use crate::report::{ReportEntry, ReportInput, ReportMessage, SourceChanged, SourceTexts};
 use crate::statistics::{StatisticId, Statistics};
 
-macro_rules! linked_functions {
-    ($($visibility:vis fn $name:ident $(<$($lifetime:lifetime),*>)? ($($argument:ident: $type:ty),* $(,)?) $(-> $result:ty)?;)*) => {
-        unsafe extern "Rust" {
-            $($visibility safe fn $name $(<$($lifetime),*>)? ($($argument: $type),*) $(-> $result)?;)*
-        }
-
-        #[allow(non_camel_case_types)]
-        pub mod signatures {
-            use super::*;
-
-            $(pub type $name = $(for<$($lifetime),*>)? fn($($type),*) $(-> $result)?;)*
-        }
-    };
-}
-
 #[macro_export]
 macro_rules! define_linked_functions {
     ($(fn $name:ident $(<$($lifetime:lifetime),*>)? ($($argument:ident: $type:ty),* $(,)?) $(-> $result:ty)? $body:block)*) => {$(
-        #[unsafe(no_mangle)]
-        #[inline(never)]
-        fn $name $(<$($lifetime),*>)? ($($argument: $type),*) $(-> $result)? $body
-
-        const _: $crate::signatures::$name = $name;
+        $crate::$name! {{
+            #[inline(never)]
+            fn $name $(<$($lifetime),*>)? ($($argument: $type),*) $(-> $result)? $body
+        }}
     )*};
 }
 
-linked_functions! {
+bun_core::declare_linked! {
     pub fn bun_aot_compile(options: &Options<'_>, provider: &dyn SourceProvider, log: &mut Log) -> Result<Compilation, BuildFailed>;
     pub fn bun_aot_log_diagnostic(log: &mut Log, code: Code, arguments: &[&[u8]]);
     pub(crate) fn bun_aot_parse_json<'s>(text: &[u8], arena: &'s Arena, atoms: &Interner<'s>) -> Option<&'s DataValue<'s>>;

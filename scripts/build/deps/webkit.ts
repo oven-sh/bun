@@ -6,7 +6,7 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "21a350edab3cbc4a789d6515e14213a408af6868";
+export const WEBKIT_VERSION = "2a55c6971f2840c02bf3b2f1e113869832cae705";
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.
@@ -22,14 +22,14 @@ export const WEBKIT_VERSION = "21a350edab3cbc4a789d6515e14213a408af6868";
  * **local**: Source at `vendor/WebKit/`, or `$BUN_WEBKIT_PATH` if set. User
  *   clones manually (clone takes 10+ min — too slow for the build system
  *   to do). Set `BUN_WEBKIT_PATH` to share one clone across worktrees. It is
- *   compiled in our own ninja graph like every other dep, no cmake ("Local
+ *   compiled in our own graph like every other dep, no cmake ("Local
  *   mode: direct build" below). Generated headers land in the BUILD dir.
  */
 
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { aotDirectories, findAotSourceListProblems, handwrittenAotFiles } from "../aot-source-lists.ts";
+import { findAotSourceListProblems, handwrittenAotFiles } from "../aot-source-lists.ts";
 import type { EngineSources } from "../aot.ts";
 import { evaluateCMake, type CMakeEvaluation } from "../cmake.ts";
 import type { Config } from "../config.ts";
@@ -73,15 +73,6 @@ function prebuiltSuffix(cfg: Config): string {
     if (cfg.fuzzilli) s += "-coverage";
   }
   if (cfg.hardened) s += "-hardened";
-  // A build with the ahead-of-time compiler and the run time of its programs is called "-aot". What ships (release, lto,
-  // lto-hardened) is also built without them, under the name it always had. No other variant is (`variants` in lanes.mjs).
-  const hasTwin = !cfg.debug && !cfg.asan && !/-assertions|-coverage/.test(s) && (!cfg.hardened || cfg.lto);
-  if (cfg.aot) s += "-aot";
-  else if (!hasTwin) {
-    throw new BuildError(`There is no prebuilt WebKit${s} without the ahead-of-time compiler`, {
-      hint: "Build with --aot=on, or with a local WebKit checkout (--webkit=local)",
-    });
-  }
   // config.ts refuses every other combination.
   if (!cfg.webAssembly) s += "-no-webassembly";
   return s;
@@ -582,7 +573,7 @@ function inspectorFeatureDefines(cfg: Config): string {
 // Local mode: direct build
 //
 // WebKit (bmalloc + WTF + JavaScriptCore, JSCOnly port) built directly in our
-// ninja graph — no cmake.
+// graph — no cmake.
 //
 // What WebKit's cmake does, and where it lives here:
 //
@@ -631,8 +622,6 @@ interface WebKitBuild {
   python: string;
   /** The spec's generator and executable steps, accumulated by the functions below. */
   steps: DirectStep[];
-  /** Directories filesIn() listed. */
-  listedDirs: string[];
 }
 
 /** WebKit-wide compile flags, derived once (WebKitCompilerFlags / Options*.cmake equivalents), on top of the dep globals the emitter puts underneath every group. */
@@ -680,7 +669,6 @@ function webkitLayout(cfg: Config): WebKitBuild {
     bmallocHeaders: join(B, "bmalloc", "Headers"),
     python: hostWin ? "python" : "python3",
     steps: [],
-    listedDirs: [],
   };
 }
 
@@ -689,8 +677,7 @@ function webkitLayout(cfg: Config): WebKitBuild {
  * modules and data, inputs of its step. (cmake names them in a flattened copy
  * of the scripts it makes; the steps here run them in place.)
  */
-function filesIn(wk: WebKitBuild, dir: string, ...exts: string[]): string[] {
-  wk.listedDirs.push(dir);
+function filesIn(dir: string, ...exts: string[]): string[] {
   return readdirSync(dir)
     .filter(f => exts.length === 0 || exts.some(e => f.endsWith(e)))
     .sort()
@@ -704,7 +691,6 @@ interface LibraryLists {
   paths(variable: string): string[];
   /** The list as written, nothing resolved. */
   values(variable: string): string[];
-  files: string[];
 }
 
 interface WebKitLists {
@@ -758,7 +744,6 @@ function webkitLists(wk: WebKitBuild): WebKitLists {
     return {
       paths: variable => [...new Set(evaluated.list(variable).map(p => resolve(dir, p)))],
       values: variable => evaluated.list(variable),
-      files: evaluated.files,
     };
   };
   return { bmalloc: library(wk.BM), wtf: library(join(wk.WTF, "wtf")), jsc: library(wk.JSC) };
@@ -824,15 +809,6 @@ function webkitBuildSpec(cfg: Config): DirectBuild {
       ...aotGenerated.filter(file => !file.endsWith(".cpp")),
       ...wtf.migHeaders,
       ...icuOutputs,
-    ],
-    // A directory's mtime moves when a file is added to or removed from it.
-    configureInputs: [
-      ...lists.bmalloc.files,
-      ...lists.wtf.files,
-      ...lists.jsc.files,
-      ...jscSources.listFiles,
-      ...wk.listedDirs,
-      testb3Dir(wk),
     ],
   };
 }
@@ -1353,7 +1329,7 @@ function jscCodegenSteps(wk: WebKitBuild, lists: LibraryLists): { headers: strin
     gen(wk, {
       outputs: [out],
       cmd: [python, script, ucd, out],
-      inputs: [script, join(JSC, "yarr", "hasher.py"), ...filesIn(wk, ucd)],
+      inputs: [script, join(JSC, "yarr", "hasher.py"), ...filesIn(ucd)],
       desc: "UnicodePatternTables.h",
     });
     headers.push(out);
@@ -1402,7 +1378,7 @@ function jscCodegenSteps(wk: WebKitBuild, lists: LibraryLists): { headers: strin
         "--combined",
         ...builtins,
       ],
-      inputs: [...builtins, ...filesIn(wk, scriptsDir, ".py"), ...filesIn(wk, join(scriptsDir, "wkbuiltins"), ".py")],
+      inputs: [...builtins, ...filesIn(scriptsDir, ".py"), ...filesIn(join(scriptsDir, "wkbuiltins"), ".py")],
       desc: "JSCBuiltins",
     });
     headers.push(join(DS, "JSCBuiltins.h"));
@@ -1532,7 +1508,7 @@ function aotLateStoresStep(wk: WebKitBuild): string[] {
       join(wk.JSC, "aot", "runtime", "AOTLateStores.txt"),
       ...handwrittenAotFiles(wk.JSC),
       ...readdirSync(bindings)
-        .filter(name => /^Bun(?:AOT|Compiled|WithoutAOT)\w*\.(?:cpp|h)$/.test(name))
+        .filter(name => /^Bun(?:AOT|Compiled)\w*\.(?:cpp|h)$/.test(name))
         .sort()
         .map(name => join(bindings, name)),
     ],
@@ -1564,7 +1540,6 @@ function aotForcedJumpsStep(wk: WebKitBuild): string[] {
 
 /** AOT_CHECK_SOURCE_LISTS and AOT_CHECK_EXPORTED_HEADERS of aot/AOT.cmake. */
 function checkAotSourceLists(wk: WebKitBuild): void {
-  wk.listedDirs.push(...aotDirectories(wk.JSC));
   const problems = findAotSourceListProblems(wk.JSC);
   if (problems.length > 0) {
     throw new BuildError(problems.sort().join("\n"), {
@@ -1820,7 +1795,6 @@ interface JSCSources {
   compiledForSize: Map<string, string>;
   /** A bundle of aot/ and the sources that it includes. */
   bundledAotSources: Map<string, string[]>;
-  listFiles: string[];
 }
 
 /**
@@ -1828,16 +1802,13 @@ interface JSCSources {
  * JavaScriptCore_SOURCES. aot/ has three lists of its own (AOT_COMPUTE_SOURCES in
  * aot/AOT.cmake), because a bundle is compiled with one set of flags.
  * `--unified-sources=off` compiles each source of aot/ by itself.
- * `--aot=off` compiles of the three lists only what aot/AOT.cmake names for a build without AoT.
  */
 function jscSourceList(wk: WebKitBuild, lists: LibraryLists): JSCSources {
   const listsOf = (framework: string): string[] => lists.paths(`${framework}_UNIFIED_SOURCE_LIST_FILES`);
   const aotOptions = wk.cfg.unifiedSources ? ["--max-bundle-size", `${aotBundleSize}`] : ["--print-all-sources"];
-  const aot = wk.cfg.aot
-    ? unifiedSources(wk, listsOf("JavaScriptCoreAOT"), aotOptions)
-    : lists.paths("JavaScriptCore_AOT_SOURCES_WITHOUT_AOT");
+  const aot = unifiedSources(wk, listsOf("JavaScriptCoreAOT"), aotOptions);
   const compiledForSize = new Map<string, string>();
-  for (const { framework, attribute } of wk.cfg.aot ? aotListsCompiledForSize : []) {
+  for (const { framework, attribute } of aotListsCompiledForSize) {
     const options = ["--bundle-filename-prefix", ...lists.values(`${framework}_UNIFIED_SOURCE_BUNDLE_PREFIX`)];
     for (const path of unifiedSources(wk, listsOf(framework), [...aotOptions, ...options])) {
       compiledForSize.set(path, attribute);
@@ -1864,12 +1835,6 @@ function jscSourceList(wk: WebKitBuild, lists: LibraryLists): JSCSources {
           [...readFileSync(bundle, "utf8").matchAll(/^#include "(.*)"$/gm)].map(match => join(wk.JSC, match[1]!)),
         ]),
     ),
-    listFiles: [
-      ...listsOf("JavaScriptCore"),
-      ...listsOf("JavaScriptCoreAOT"),
-      ...aotListsCompiledForSize.flatMap(({ framework }) => listsOf(framework)),
-      unifiedSourceBundler(wk),
-    ],
   };
 }
 
@@ -1989,7 +1954,7 @@ function jscGroup(
 // ─── Standalone programs ───
 
 export interface JSCProgram {
-  /** The executable's name, and its ninja target. */
+  /** The executable's name, and its target. */
   name: string;
   sources: string[];
   cxxflags: string[];
@@ -2003,9 +1968,6 @@ export interface JSCProgram {
    */
   pch?: Array<{ header: string; files?: RegExp }>;
 }
-
-/** jscPrograms() lists it for testb3's sources, so it is a configure input. */
-const testb3Dir = (wk: WebKitBuild): string => join(wk.JSC, "b3");
 
 /**
  * `source` (relative to JavaScriptCore) as a TU of `program` alone: a
@@ -2130,7 +2092,7 @@ export function jscPrograms(cfg: Config): JSCProgram[] {
     ldflags: [...standaloneExeLinkFlags(cfg), ...ldflags],
     libs: [...icuLibs(wk).code, ...icuLibs(wk).data],
   });
-  const testb3 = readdirSync(testb3Dir(wk))
+  const testb3 = readdirSync(join(wk.JSC, "b3"))
     .filter(f => f.startsWith("testb3_") && f.endsWith(".cpp"))
     .sort()
     .map(f => `b3/${f}`);
@@ -2189,6 +2151,7 @@ export const webkit: Dependency = {
         // same version stamp would skip, leaving the wrong ABI on disk.
         identity: `${cfg.webkitVersion}${prebuiltSuffix(cfg)}`,
         destDir: prebuiltDestDir(cfg),
+        contentsDecideGraph: true,
       };
       // Nothing pins what `--webkit-version` asks for.
       if (webkitReleaseTag(cfg.webkitVersion) === webkitReleaseTag(WEBKIT_VERSION)) {
@@ -2214,7 +2177,7 @@ export const webkit: Dependency = {
       //
       // bmalloc: some historical prebuilts rolled it into JSC. Current
       // versions ship it separately on all platforms. Listed here so
-      // emitPrebuilt declares it as an output — ninja knows fetch creates
+      // emitPrebuilt declares it as an output — the graph knows fetch creates
       // it. If a future version drops libbmalloc.a, you'll get a clear
       // "file not found" at link time (not silent omission + cryptic
       // undefined symbols).
@@ -2232,11 +2195,11 @@ export const webkit: Dependency = {
       }
       // `HARDENING` in lanes.mjs has grown, and the name of a tarball does not say which list it was compiled with.
       const symbols = [
-        ...(cfg.aot && cfg.guardedPages ? ["JSC__AOT__mapsGuardedPages"] : []),
-        ...(cfg.aot && !cfg.executeOnlyStart ? ["JSC__AOT__startsOnlyWhereItsFileCanBeRead"] : []),
+        ...(cfg.guardedPages ? ["JSC__AOT__mapsGuardedPages"] : []),
+        ...(!cfg.executeOnlyStart ? ["JSC__AOT__startsOnlyWhereItsFileCanBeRead"] : []),
       ];
       const requireDefined = symbols.length > 0 ? { lib: wkLib(cfg, "JavaScriptCore"), symbols } : undefined;
-      return { libs, includes, files, contentsDecideGraph: true, ...(requireDefined && { requireDefined }) };
+      return { libs, includes, files, ...(requireDefined && { requireDefined }) };
     }
 
     // The objects go straight on the link line; consumers see the framework

@@ -1375,37 +1375,21 @@ pub mod bv2_impl {
     pub mod dispatch {
         use core::sync::atomic::{AtomicBool, Ordering};
 
-        pub use crate::{DevServerHandle, DevServerHandleKind};
+        pub use crate::DevServerHandle;
 
-        impl DevServerHandle {
-            #[inline]
-            pub(crate) fn put_or_overwrite_asset_erased<P>(
-                &self,
-                path: &P,
-                contents: &[u8],
-                content_hash: u64,
-            ) -> crate::Result<()> {
-                self.put_or_overwrite_asset(
-                    core::ptr::from_ref::<P>(path).cast::<()>(),
-                    contents,
-                    content_hash,
-                )
-            }
+        bun_opaque::opaque_handle! {
+            /// Opaque `JSC::EncoderStringTable` — one instance shared by every chunk's `encodeCodeBlock` in a `--compile --bytecode` build.
+            pub struct EncoderStringTable;
+            /// Opaque `JSC::BytecodeLinkEncoder` — every chunk of a `--compile --bytecode` link encoded into one payload (`bytecode_order`).
+            pub struct BytecodeLinkEncoder;
         }
 
-        /// Opaque `JSC::EncoderStringTable` — one instance shared by every chunk's `encodeCodeBlock` in a `--compile --bytecode` build.
-        pub(crate) enum EncoderStringTable {}
-        /// Opaque `JSC::BytecodeLinkEncoder` — every chunk of a `--compile --bytecode` link encoded into one payload (`bytecode_order`).
-        pub(crate) enum BytecodeLinkEncoder {}
-
-        unsafe extern "Rust" {
-            /// Defined `#[no_mangle]` in `bun_jsc::cached_bytecode`. Generic
+        bun_core::declare_linked! {
+            /// Defined in `bun_jsc::cached_bytecode`. Generic
             /// "generate JSC bytecode off the main JS thread" helper — marks the
             /// calling thread as bytecode-only, initializes JSC, generates, and
             /// returns an owned copy of the bytes. Definer-prefixed (`__bun_jsc_*`).
-            /// All arguments are safe Rust types (no raw-pointer preconditions),
-            /// so the link-time-resolved body upholds Rust's invariants on its own.
-            safe fn __bun_jsc_generate_cached_bytecode(
+            fn __bun_jsc_generate_cached_bytecode(
                 format: crate::options_impl::Format,
                 source: &[u8],
                 source_provider_url: &bun_core::String,
@@ -1414,17 +1398,17 @@ pub mod bv2_impl {
                 external_strings: Option<core::ptr::NonNull<EncoderStringTable>>,
             ) -> Option<Box<[u8]>>;
 
-            /// Defined `#[no_mangle]` in `bun_jsc::cached_bytecode`: this executable's builtins section
+            /// Defined in `bun_jsc::cached_bytecode`: this executable's builtins section
             /// (`bun_exe_format::builtins`).
-            safe fn __bun_jsc_host_builtins() -> &'static [u8];
+            fn __bun_jsc_host_builtins() -> &'static [u8];
             /// Bytecode for this executable's internal module `id`, as InternalModuleRegistry consumes it.
-            safe fn __bun_jsc_generate_internal_module_bytecode(
+            fn __bun_jsc_generate_internal_module_bytecode(
                 id: u32,
                 depth: u32,
                 external_strings: Option<core::ptr::NonNull<EncoderStringTable>>,
             ) -> Option<Box<[u8]>>;
             /// Same, for another executable's internal module given its source, registry name, url and source stamp.
-            safe fn __bun_jsc_generate_internal_module_bytecode_from_source(
+            fn __bun_jsc_generate_internal_module_bytecode_from_source(
                 source: &[u8],
                 name: &[u8],
                 url: &[u8],
@@ -1433,22 +1417,22 @@ pub mod bv2_impl {
                 external_strings: Option<core::ptr::NonNull<EncoderStringTable>>,
             ) -> Option<Box<[u8]>>;
 
-            safe fn __bun_jsc_encoder_string_table_new() -> core::ptr::NonNull<EncoderStringTable>;
-            safe fn __bun_jsc_encoder_string_table_take(
+            fn __bun_jsc_encoder_string_table_new() -> core::ptr::NonNull<EncoderStringTable>;
+            fn __bun_jsc_encoder_string_table_take(
                 table: core::ptr::NonNull<EncoderStringTable>,
                 hot_strings: &[u64],
             ) -> Box<[u8]>;
-            safe fn __bun_jsc_bytecode_link_encoder_new(
+            fn __bun_jsc_bytecode_link_encoder_new(
                 external_strings: core::ptr::NonNull<EncoderStringTable>,
                 hot_functions: &[u64],
                 known_functions: &[u64],
                 evaluated_modules: &[u64],
                 not_evaluated_modules: &[u64],
             ) -> core::ptr::NonNull<BytecodeLinkEncoder>;
-            safe fn __bun_jsc_bytecode_link_encoder_destroy(
+            fn __bun_jsc_bytecode_link_encoder_destroy(
                 encoder: core::ptr::NonNull<BytecodeLinkEncoder>,
             );
-            safe fn __bun_jsc_bytecode_link_encoder_add_module(
+            fn __bun_jsc_bytecode_link_encoder_add_module(
                 encoder: core::ptr::NonNull<BytecodeLinkEncoder>,
                 format: crate::options_impl::Format,
                 source: &[u8],
@@ -1457,13 +1441,13 @@ pub mod bv2_impl {
                 optimize: bool,
                 names: &crate::bytecode_order::CodeNamesRef<'_>,
             ) -> bool;
-            safe fn __bun_jsc_bytecode_link_encoder_add_internal_module(
+            fn __bun_jsc_bytecode_link_encoder_add_internal_module(
                 encoder: core::ptr::NonNull<BytecodeLinkEncoder>,
                 id: u32,
                 depth: u32,
                 names: &crate::bytecode_order::CodeNamesRef<'_>,
             ) -> bool;
-            safe fn __bun_jsc_bytecode_link_encoder_add_internal_module_from_source(
+            fn __bun_jsc_bytecode_link_encoder_add_internal_module_from_source(
                 encoder: core::ptr::NonNull<BytecodeLinkEncoder>,
                 source: &[u8],
                 name: &[u8],
@@ -1472,17 +1456,17 @@ pub mod bv2_impl {
                 depth: u32,
                 names: &crate::bytecode_order::CodeNamesRef<'_>,
             ) -> bool;
-            safe fn __bun_jsc_bytecode_link_encoder_finish(
+            fn __bun_jsc_bytecode_link_encoder_finish(
                 encoder: core::ptr::NonNull<BytecodeLinkEncoder>,
                 module_count: usize,
             ) -> Option<crate::bytecode_order::LinkedPayload>;
-            /// The runtime-resolvable slot for one module-info string (`EncoderStringTable::slot_for_wtf8`).
-            safe fn __bun_jsc_encoder_string_table_slot(
+            /// The runtime-resolvable slot for one module-info string (`EncoderStringTable::slotFor`).
+            fn __bun_jsc_encoder_string_table_slot(
                 table: core::ptr::NonNull<EncoderStringTable>,
                 wtf8: &[u8],
             ) -> u32;
             /// `WTF::StringImpl::hash()` of the string with these WTF-8 contents.
-            safe fn __bun_jsc_wtf_string_hash(wtf8: &[u8]) -> u32;
+            fn __bun_jsc_wtf_string_hash(wtf8: &[u8]) -> u32;
         }
 
         /// `WTF::StringImpl::hash()` of a WTF-8 string, as JSC hashes the atom it becomes at runtime.
@@ -1678,11 +1662,29 @@ pub mod bv2_impl {
             /// That VM is shutting down: stop waiting for the plugins' answers and fail the build.
             pub cancelled: &'a AtomicBool,
             pub poster: &'a dyn bun_event_loop::PostToJs,
+            pub turn: &'a dyn Turn,
         }
         impl CompletionHandle<'_> {
             pub(crate) fn is_cancelled(&self) -> bool {
                 self.cancelled.load(Ordering::SeqCst)
             }
+
+            pub(crate) fn wait_for_plugins<R>(&self, wait: impl FnOnce() -> R) -> R {
+                self.turn.wait_begins();
+                let result = wait();
+                self.turn.wait_ends();
+                result
+            }
+        }
+
+        /// One `Bun.build()` works at a time. Another one may while this one waits for its plugins.
+        pub trait Turn: Sync {
+            fn wait_begins(&self);
+            /// Blocks until the build may work again.
+            fn wait_ends(&self);
+            /// On the plugins' thread, before the build is woken.
+            fn answer_sent(&self);
+            fn answer_taken(&self);
         }
     }
 
@@ -2223,6 +2225,15 @@ pub mod bv2_impl {
             // SAFETY: the loop outlives the bundle pass, and it is not part of `*self`.
             let any_loop = unsafe { any_loop.as_ref() };
             while !self.is_done() {
+                let graph = &self.graph;
+                if graph.plugin_requests == graph.pending_items + graph.deferred_pending
+                    && let (Some(completion), bun_event_loop::AnyEventLoop::Mini(mini)) =
+                        (self.completion, any_loop)
+                    && !mini.has_tasks()
+                {
+                    completion.wait_for_plugins(|| mini.wait_for_tasks());
+                    continue;
+                }
                 any_loop.tick(core::ptr::from_mut(self).cast());
             }
             bun_core::scoped_log!(
@@ -4109,6 +4120,19 @@ pub mod bv2_impl {
             Ok(additional_output_files)
         }
 
+        /// See [`dispatch::Turn::answer_sent`].
+        pub fn answer_sent(&self) {
+            if let Some(completion) = self.completion {
+                completion.turn.answer_sent();
+            }
+        }
+
+        fn answer_taken(&self) {
+            if let Some(completion) = self.completion {
+                completion.turn.answer_taken();
+            }
+        }
+
         pub fn on_load_async(&self, load: Box<jsc_api::JSBundler::Load>) {
             if let jsc_api::JSBundler::LoadOwner::Waiter { waiter, .. } = load.owner {
                 // SAFETY: `aot::plugins` frees no waiter before the build shuts down, and that waits
@@ -4116,6 +4140,7 @@ pub mod bv2_impl {
                 unsafe { waiter.as_ref() }.answer_load(load.value);
                 return;
             }
+            self.answer_sent();
             let load = bun_core::heap::into_raw(load);
             // Dispatch to the loop that *owns* `BundleV2`.
             // For `Bun.build` this is a Mini loop running on the bundler thread, so
@@ -4150,6 +4175,7 @@ pub mod bv2_impl {
                 unsafe { waiter.as_ref() }.answer_resolve(resolve.value);
                 return;
             }
+            self.answer_sent();
             let resolve = bun_core::heap::into_raw(resolve);
             // See `on_load_async` — must dispatch on the bundler's own loop.
             match self.any_loop() {
@@ -4199,6 +4225,8 @@ pub mod bv2_impl {
                 unreachable!("`on_load_async` answers a waiter");
             };
             let (source_index, path) = (parse_task.source_index, parse_task.path);
+            this.graph.plugin_requests -= 1;
+            this.answer_taken();
             if load.called_defer && load.defer_epoch == this.graph.defer_epoch {
                 // Answered while `.defer()`red and before that batch was drained (cancelled, or a plugin
                 // that did not wait): its unit is still parked in `deferred_pending`; move it back so this
@@ -4427,6 +4455,8 @@ pub mod bv2_impl {
         #[inline(never)]
         pub(crate) fn on_resolve(resolve: jsc_api::JSBundler::Resolve, this: &mut BundleV2) {
             bun_removable_features::removable_definition!(Bundler, Self::on_resolve);
+            this.graph.plugin_requests -= 1;
+            this.answer_taken();
             debug_assert!(matches!(
                 resolve.owner,
                 jsc_api::JSBundler::ResolveOwner::Bundle
@@ -4890,14 +4920,10 @@ pub mod bv2_impl {
             dev_server: &dispatch::DevServerHandle,
         ) -> Result<(), AllocError> {
             // SAFETY: DevServer guarantees `current_bundle` is Some during finish.
-            // The vtable slot returns `*mut ()` derived from the current bundle's `start_data`;
+            // The pointer is derived from the current bundle's `start_data`;
             // DevServer holds it exclusively for the duration of finalize, so the `&mut DevServerInput`
             // here is mut-valid and unaliased until this fn returns.
-            let start = unsafe {
-                &mut *dev_server
-                    .current_bundle_start_data()
-                    .cast::<DevServerInput>()
-            };
+            let start = unsafe { &mut *dev_server.current_bundle_start_data() };
 
             /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
 
@@ -5301,6 +5327,7 @@ pub mod bv2_impl {
         }
 
         fn dispatch_resolve(&mut self, record: jsc_api::JSBundler::MiniImportRecord<'a>) {
+            self.graph.plugin_requests += 1;
             Box::new(jsc_api::JSBundler::Resolve::init(self, record)).dispatch(self);
         }
 
@@ -5321,6 +5348,7 @@ pub mod bv2_impl {
                     bstr::BStr::new(&parse.path.text)
                 );
                 let owner = jsc_api::JSBundler::LoadOwner::Bundle(parse);
+                self.graph.plugin_requests += 1;
                 Box::new(jsc_api::JSBundler::Load::init(self, owner)).dispatch(self);
                 return None;
             }
@@ -6864,6 +6892,7 @@ pub mod bv2_impl {
         /// `deferred_pending` until the deferred batch runs or its answer arrives. Bundle thread.
         pub fn on_notify_defer(&mut self) {
             self.thread_lock.assert_locked();
+            self.answer_taken();
             self.graph.deferred_pending += 1;
             self.decrement_scan_counter();
         }
@@ -7016,7 +7045,7 @@ pub mod bv2_impl {
                         if let Some(dev) = this.dev_server {
                             let source =
                                 &this.graph.input_files.items_source()[result_source_index];
-                            dev.put_or_overwrite_asset_erased(
+                            dev.put_or_overwrite_asset(
                                 &source.path,
                                 // SAFETY: when shouldCopyForBundling is true, the
                                 // contents are allocated by bun.default_allocator

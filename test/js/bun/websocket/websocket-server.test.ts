@@ -2,7 +2,17 @@ import type { Server, ServerWebSocket, Subprocess, WebSocketHandler } from "bun"
 import { serve, spawn } from "bun";
 import { estimateShallowMemoryUsageOf } from "bun:jsc";
 import { afterEach, describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, forceGuardMalloc, isASAN, isDebug, isWindows, tempDir, tls as tlsCert } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  forceGuardMalloc,
+  isASAN,
+  isDebug,
+  isLinux,
+  isWindows,
+  tempDir,
+  tls as tlsCert,
+} from "harness";
 import { once } from "node:events";
 import net, { isIP } from "node:net";
 import path from "node:path";
@@ -3905,6 +3915,90 @@ describe.concurrent.each([
     client.socket.end(client.frame(OP.close, closePayload(4001)));
     await client.closed;
   });
+});
+
+it.skipIf(!isLinux)("a paused socket gets the messages ahead of a hangup that fails its send()", async () => {
+  using dir = tempDir("ws-paused-hangup", {});
+  const unix = path.join(String(dir), "ws.sock");
+  const events: string[] = [];
+  const opened = Promise.withResolvers<ServerWebSocket>();
+  const closed = Promise.withResolvers<void>();
+  using _server = serve({
+    unix,
+    fetch: (request, server) => (server.upgrade(request) ? undefined : new Response("fence")),
+    websocket: {
+      open(ws) {
+        ws.pause();
+        opened.resolve(ws);
+      },
+      message: (_, message) => void events.push(String(message)),
+      close(_, code) {
+        events.push("close " + code);
+        closed.resolve();
+      },
+    },
+  });
+  const client = net.connect(unix);
+  client.write(
+    "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+  );
+  await once(client, "data");
+  await new Promise(resolve => client.write("\x81\x81\0\0\0\0a\x88\x82\0\0\0\0\x03\xe8", "latin1", resolve));
+  const ws = await opened.promise;
+  client.destroy();
+  ws.send("lost");
+  // The server polls its sockets.
+  await (await fetch("http://a/", { unix })).text();
+  events.push("resume");
+  ws.resume();
+  await closed.promise;
+  expect(events).toEqual(["resume", "a", "close 1000"]);
+});
+
+// A sweep is 4 seconds, and the upgrade comes a moment after one.
+it.concurrent.each([
+  [8, "ping 2, close 3"],
+  [10, "ping 2, close 3"],
+  [16, "ping 3, close 5"],
+  [120, "ping 27, close 31"],
+])("idleTimeout %d closes a silent client within 4 seconds of it: %s", async (idleTimeout, expected) => {
+  await using proc = spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      import { sweepSocketTimers } from "bun:internal-for-testing";
+      import { once } from "node:events";
+      import net from "node:net";
+      let sweeps = 0, ping, close;
+      using server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: (request, server) => void server.upgrade(request),
+        websocket: { idleTimeout: ${idleTimeout}, message() {}, close: () => void (close = sweeps) },
+      });
+      const client = net.connect(server.port, "127.0.0.1").on("error", () => {});
+      await once(client, "connect");
+      sweepSocketTimers(1);
+      client.write("GET / HTTP/1.1\\r\\nHost: a\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n");
+      await once(client, "data");
+      const pinged = once(client, "data");
+      while (close === undefined) {
+        sweeps++;
+        sweepSocketTimers(1);
+        if (sweeps === ${Number.parseInt(expected.slice(5))}) ping = (await pinged)[0][0] === 0x89 && sweeps;
+      }
+      console.log("ping " + ping + ", close " + close);
+      client.destroy();
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout.trim()).toBe(expected);
+  expect(exitCode).toBe(0);
 });
 
 it("a subscriber does not get what was published to a socket that was reset before it was sent", async () => {

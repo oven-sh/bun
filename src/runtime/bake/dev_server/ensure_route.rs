@@ -43,6 +43,7 @@ impl RequestEnsureRouteBundledCtx<'_> {
     }
 
     fn on_plugin_error(&mut self) -> JsResult<()> {
+        self.resp.write_status(b"500 Internal Server Error");
         self.resp.end(b"Plugin Error", false);
         Ok(())
     }
@@ -276,6 +277,7 @@ impl DevServer {
                     },
                     deferred.as_ptr(),
                 );
+                resp.suspend_timeout();
             }
             deferred_request::HandlerKind::ServerHandler => {
                 let global = self.vm().global();
@@ -471,8 +473,8 @@ impl DevServer {
         &mut self,
         pattern: &[u8],
     ) -> Option<route_bundle::Index> {
-        let mut params: router::MatchedParams = Default::default();
-        if let Some(route_index) = self.router.match_slow(pattern, &mut params) {
+        let matched = self.router.match_slow(pattern, &mut Default::default());
+        if let Some(route_index) = matched {
             return Some(
                 self.get_or_put_route_bundle(route_bundle::UnresolvedIndex::Framework(route_index))
                     .expect("oom"),

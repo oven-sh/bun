@@ -965,11 +965,13 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             TypeNodeKind::Keyword(Keyword::Void)
         ) && let Some(least) = self.c.written_origin(vocabulary, (file_of, returned))
         {
-            summary.decisions = vec![Decision {
+            // Before those of the body: of the errors at one call, the first is reported.
+            let own = Decision {
                 function: self.c.files().atoms.bytes(func.name).into(),
                 least,
                 sources: Sources::new(),
-            }];
+            };
+            summary.decisions.insert(0, own);
         }
         let is_promise = self.c.promised_place(place).is_some();
         for it in qualifiers_of(hir, ret) {

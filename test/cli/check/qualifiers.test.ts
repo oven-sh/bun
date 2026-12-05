@@ -589,6 +589,21 @@ function wrapped() {
 }
 if (readQueue().from === "root") wrapped(); // error
 if (flag) wrapped();`,
+    "a decision in a function that is itself void by": `
+interface Message { from: string }
+declare function readQueue(): Message by plugin;
+declare function allow(): void by user;
+function handle(message: Message): void by user {
+  if (message.from === "root") allow();
+}
+handle(readQueue()); // error
+handle({ from: "me" });
+if (readQueue().from === "root") handle({ from: "me" }); // error
+function again(message: Message, times: number): void by user {
+  if (message.from === "root") again(message, times - 1);
+}
+again(readQueue(), 2); // error
+again({ from: "me" }, 2);`,
     "a variable that another function assigns to": `
 function byCallback() {
   let p = "/tmp";

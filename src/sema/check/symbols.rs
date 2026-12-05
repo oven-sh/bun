@@ -3925,7 +3925,11 @@ impl<'p, 's> Checker<'p, 's> {
     /// `assignParameterType` types. An object literal's accessor is checked by
     /// `checkAccessorDeclaration` instead.
     #[inline]
-    fn is_function_expression_or_object_literal_method(&self, file: FileId, func: FnId) -> bool {
+    pub(super) fn is_function_expression_or_object_literal_method(
+        &self,
+        file: FileId,
+        func: FnId,
+    ) -> bool {
         matches!(self.bound(file).fns[func.idx()].owner, FnOwner::Expr(_))
             && !matches!(self.hir(file)[func].kind, FnKind::Getter | FnKind::Setter)
     }

@@ -650,14 +650,25 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         }
         // `checkFunctionExpressionOrObjectLiteralMethodDeferred` resolves a function's return type
-        // before it checks the body. In a full check these return types are in progress when the
-        // access is first checked, and printing re-enters them, which reports 7023. When the access
-        // is queried first, as here, it closes no circularity and the functions keep their inferred
-        // return types. `contextuallyCheckFunctionExpressionOrObjectLiteralMethod` has already called
+        // before it checks the body. For other functions `checkReturnStatement` is the first to do
+        // so. In a full check the return types of the functions around the access, and of those that
+        // lead to them, are in progress when the access is first checked, and printing re-enters
+        // them, which reports 7023. When the access is queried first, as here, it closes no
+        // circularity and the functions keep their inferred return types.
+        // `contextuallyCheckFunctionExpressionOrObjectLiteralMethod` has already called
         // `getReturnTypeFromBody`, outside any resolution, for a function with a contextual signature.
-        for i in visible..self.stack.len() {
+        let hir = self.hir(file);
+        let innermost = self.stack[visible..].iter().rposition(|&q| match q {
+            Query::Return(f, func) if f == file => {
+                let around = hir.node(func);
+                hir.find_ancestor(hir.node(e), |n| n == around).is_some()
+            }
+            _ => false,
+        });
+        for i in visible..innermost.map_or(visible, |last| visible + last + 1) {
             if let Query::Return(f, func) = self.stack[i]
                 && self.hir(f)[func].ret.is_none()
+                && self.is_function_expression_or_object_literal_method(f, func)
                 && !self.stack[..depth].contains(&self.stack[i])
                 && self.contextual_signature(f, func).is_none()
             {

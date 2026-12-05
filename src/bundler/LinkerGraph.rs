@@ -254,10 +254,46 @@ pub struct LinkerGraph<'a> {
     pub(crate) ts_enums: bun_ast::ast_result::TsEnumsMap,
     pub(crate) import_member_bindings: bun_ast::ast_result::ImportMemberBindings,
 
+    /// `(file, export symbol)` -> the `export *` statement that initializes
+    /// the module the symbol is declared in. Only for an export that `file`
+    /// has through an `export *` path that enters a lazily initialized ES
+    /// module: that statement prints the `init_*()` call, so whatever binds to
+    /// the export depends on it, like on a named re-export statement.
+    /// Step 3 of `scan_imports_and_exports` writes it. It is read-only after.
+    pub(crate) export_star_statements: ExportStarStatements,
+
     /// The files to copy to the output directory, which `AdditionalFile::OutputFile` refers to.
     pub(crate) additional_output_files: Vec<crate::options::OutputFile>,
     /// Source index of the HTML file that each of `Graph::html_imports` stands for.
     pub(crate) html_source_indices: Vec<u32>,
+}
+
+/// See `LinkerGraph::export_star_statements`.
+#[derive(Default)]
+pub(crate) struct ExportStarStatements(bun_collections::HashMap<(u32, Ref), Dependency>);
+
+impl ExportStarStatements {
+    /// `symbol` is the export's `import_ref` in `file`'s resolved exports.
+    #[inline]
+    pub(crate) fn get(&self, file: u32, symbol: Ref) -> Option<Dependency> {
+        if self.0.is_empty() {
+            return None;
+        }
+        self.0.get(&(file, symbol)).copied()
+    }
+
+    pub(crate) fn insert(&mut self, file: u32, symbol: Ref, statement: Dependency) {
+        self.0.insert((file, symbol), statement);
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn statements(&self) -> impl Iterator<Item = &Dependency> {
+        self.0.values()
+    }
 }
 
 impl Drop for LinkerGraph<'_> {
@@ -307,6 +343,7 @@ impl<'a> LinkerGraph<'a> {
             import_member_bindings: bun_ast::ast_result::ImportMemberBindings::default(),
             additional_output_files: Vec::new(),
             html_source_indices: Vec::new(),
+            export_star_statements: ExportStarStatements::default(),
         }
     }
 }

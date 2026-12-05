@@ -8,7 +8,6 @@ use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
-use std::collections::VecDeque;
 use std::rc::Rc;
 
 use bun_collections::{BoundedArray, IntegerBitSet};
@@ -282,7 +281,7 @@ impl bun_jsc::JobContext for ServiceLookup {
             name: Box::default(),
             outcome: Outcome::Service(this.result),
         };
-        ReadyLookups::new(core::iter::once((answered, lookup, Vec::new()))).complete();
+        complete_together(&mut core::iter::once((answered, lookup, Vec::new())));
         Ok(())
     }
 }
@@ -489,7 +488,6 @@ pub(crate) struct Waiters {
     joined: Vec<DNSLookup>,
     /// Of the event loop, in which it was asked.
     turn: u64,
-    /// Until the answer is there: script that turns the loop would sleep in it with nothing to come.
     _keep_alive: JsKeepAlive,
 }
 
@@ -682,11 +680,12 @@ impl PendingQuery {
 
     /// Runs script. The caller's loop scope or task drains the microtasks.
     fn complete_all(answers: impl ExactSizeIterator<Item = (Self, Outcome)>) {
-        let is_single = answers.len() == 1 && !is_timing_out(VirtualMachine::get());
+        let is_single = answers.len() == 1;
         let mut answers = answers.filter_map(|it| it.0.answer(it.1)).peekable();
         match answers.next_if(|(_, _, joined)| is_single && joined.is_empty()) {
             Some((answered, first, _)) => first.complete(&answered),
-            None if answers.peek().is_some() => ReadyLookups::new(answers).complete(),
+            None if answers.peek().is_some() => complete_together(&mut answers),
+            // `dns_sd` gets here from threads that have no VM.
             None => {}
         }
     }
@@ -701,68 +700,29 @@ impl PendingQuery {
     }
 }
 
-/// The timeout of a `node:vm` run that turns the loop ends whatever script is called next. The
-/// program goes on after that run.
-fn is_timing_out(vm: &VirtualMachine) -> bool {
-    vm.jsc_vm().is_terminating_script() && vm.script_allowed()
-}
-
-/// Lookups that were answered together. Whoever comes first completes them.
-pub(crate) struct ReadyLookups(JsCell<VecDeque<(DNSLookup, Rc<Answered>)>>);
-
-impl ReadyLookups {
-    fn new(answers: impl Iterator<Item = (Answered, DNSLookup, Vec<DNSLookup>)>) -> Rc<Self> {
-        let mut ready = VecDeque::new();
-        for (answered, first, joined) in answers {
-            let answered = Rc::new(answered);
-            let lookups = core::iter::once(first).chain(joined);
-            ready.extend(lookups.map(|it| (it, Rc::clone(&answered))));
-        }
-        // A callback finds the promises settled.
-        (ready.make_contiguous()).sort_by_key(|it| matches!(it.0.caller, Caller::Node(..)));
-        Rc::new(Self(JsCell::new(ready)))
+/// Lookups that were answered together.
+fn complete_together(answers: &mut dyn Iterator<Item = (Answered, DNSLookup, Vec<DNSLookup>)>) {
+    let mut ready = Vec::new();
+    for (answered, first, joined) in answers {
+        let answered = Rc::new(answered);
+        let lookups = core::iter::once(first).chain(joined);
+        ready.extend(lookups.map(|it| (it, Rc::clone(&answered))));
     }
-
-    fn task(self: &Rc<Self>) -> Box<DeferredAnswers> {
-        Box::new(DeferredAnswers::Shared(Rc::clone(self)))
-    }
-
-    fn complete(self: Rc<Self>) {
-        let vm = VirtualMachine::get();
-        let mut has_task = false;
-        while !vm.is_shutting_down() && !self.0.get().is_empty() {
-            if is_timing_out(vm) {
-                return self.post(vm);
-            }
-            let (lookup, answered) = self.0.with_mut(VecDeque::pop_front).expect("not empty");
-            if !has_task && !self.0.get().is_empty() {
-                // The callback can turn the loop, and wait there for the others.
-                vm.enqueue_task(jsc::Task::from_boxed(self.task()));
-                has_task = true;
-            }
-            lookup.complete(&answered);
-        }
-    }
-
-    /// The loop checks for exceptions before it runs what was posted.
-    fn post(self: &Rc<Self>, vm: &VirtualMachine) {
-        drop((vm.handle()).post_without_waking::<DeferredAnswers>(self.task()));
+    // A callback finds the promises settled.
+    ready.sort_by_key(|it| matches!(it.0.caller, Caller::Node(..)));
+    let vm = VirtualMachine::get();
+    for (lookup, answered) in ready.into_iter().take_while(|_| !vm.is_shutting_down()) {
+        lookup.complete(&answered);
     }
 }
 
-pub(crate) enum DeferredAnswers {
-    /// They were ready before the call from script returned. The queries are detached.
-    Early(Answers<PendingQuery>),
-    Shared(Rc<ReadyLookups>),
-}
+/// They were ready before the call from script returned. The queries are detached.
+pub(crate) struct DeferredAnswers(Answers<PendingQuery>);
 
 impl DeferredAnswers {
     #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
     pub(crate) fn run(self: Box<Self>) {
-        match *self {
-            Self::Early(answers) => PendingQuery::complete_all(PendingQuery::of_client(answers)),
-            Self::Shared(ready) => ready.complete(),
-        }
+        PendingQuery::complete_all(PendingQuery::of_client(self.0));
     }
 }
 
@@ -2000,12 +1960,12 @@ impl Resolver {
         if matches!(&answers[..], [(query, Ok(_))] if query.settles_only_a_promise()) {
             return PendingQuery::complete_all(PendingQuery::of_client(answers));
         }
-        let task = Box::new(DeferredAnswers::Early(answers));
+        let task = Box::new(DeferredAnswers(answers));
         self.vm().enqueue_task(jsc::Task::from_boxed(task));
     }
 
     fn complete_now(self: &RefPtr<Self>, answers: Answers<PendingQuery>) {
-        // First: script can turn the loop or close the client.
+        // First: script can close the client.
         self.update_timer();
         PendingQuery::complete_all(PendingQuery::of_client(answers));
     }

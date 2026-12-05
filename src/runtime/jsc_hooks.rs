@@ -769,6 +769,7 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
 /// PERF: the one fn-ptr indirection is dwarfed by the kqueue/epoll syscall it
 /// gates.
 fn auto_tick(vm: &VirtualMachine) {
+    debug_assert!(!vm.jsc_vm().is_entered());
     let el = vm.event_loop();
     let loop_ = el.usockets_loop();
 
@@ -777,7 +778,7 @@ fn auto_tick(vm: &VirtualMachine) {
     // the `has_pending_immediate` read below is correct.
     let did_run_immediates = el.immediate_task_count() > 0;
     el.tick_immediate_tasks();
-    let has_yielded_tasks = el.promote_yield_tasks(loop_.internal_loop_data.is_ticking());
+    let has_yielded_tasks = el.promote_yield_tasks();
 
     // ── pending unref ───────────────────────────────────────────────────
     let pending_unref = vm.take_pending_unref();
@@ -867,11 +868,12 @@ fn run_pending_test_step(global: &JSGlobalObject) {
 /// `on_before_exit` drain loops where blocking when the loop is idle would
 /// hang shutdown.
 fn auto_tick_active(vm: &VirtualMachine) {
+    debug_assert!(!vm.jsc_vm().is_entered());
     let el = vm.event_loop();
     let loop_ = el.usockets_loop();
 
     el.tick_immediate_tasks();
-    let has_yielded_tasks = el.promote_yield_tasks(loop_.internal_loop_data.is_ticking());
+    let has_yielded_tasks = el.promote_yield_tasks();
 
     let pending_unref = vm.take_pending_unref();
     if pending_unref > 0 {
@@ -1519,7 +1521,7 @@ fn console_print_runtime_object_inner<const C: bool>(
         let result = archive.write_format::<_, _, C>(formatter, &mut w);
         return rethrow_pending(global, result.is_err());
     }
-    if bun_jsc::FetchHeaders::cast_(value, formatter.global_this.vm()).is_some() {
+    if bun_jsc::FetchHeaders::cast(&value).is_some() {
         if let Some(to_json_function) = value.get(formatter.global_this, "toJSON")? {
             formatter.add_for_new_line("Headers ".len());
             let _ = bun_io::Write::write_all(writer_, pf!("<r>Headers ").as_bytes());

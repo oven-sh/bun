@@ -1022,9 +1022,6 @@ export const getEventLoopStats: () => {
   sweepDeadline: number;
 } = $bindgen("event_loop.bind.ts", "getActiveTasks");
 
-/** Runs the event loop under the caller until `promise` settles. Throws what it rejects with. */
-export const runEventLoopUntil: (promise: Promise<unknown>) => void = $bindgen("event_loop.bind.ts", "runUntilSettled");
-
 export const slowPoolCounts: () => { threads: number; idle: number; blocked: number; parked: number } = $bindgen(
   "event_loop.bind.ts",
   "slowPoolCounts",

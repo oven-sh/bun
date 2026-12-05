@@ -842,16 +842,13 @@ impl UpgradeOptions {
         else {
             return Ok(this);
         };
-        if let Some(headers) = FetchHeaders::cast_as_init(headers_value) {
-            this.headers = Some(headers);
+        if let Some(headers) = FetchHeaders::cast_as_init(&headers_value) {
+            this.headers = NonNull::new(headers.as_ptr());
             this._headers_object = jsc::EnsureStillAlive(headers_value);
         } else if headers_value.is_object() {
             // `None` for an empty HeadersInit.
             this._headers_converted = HeadersRef::create_from_js(global, headers_value)?;
-            this.headers = this
-                ._headers_converted
-                .as_ref()
-                .and_then(|headers| NonNull::new(headers.as_ptr()));
+            this.headers = this._headers_converted.as_deref().map(NonNull::from);
         } else {
             return Err(global.throw_invalid_arguments(format_args!(
                 "upgrade options.headers must be a Headers or an object"
@@ -871,10 +868,9 @@ impl UpgradeOptions {
         Ok(this)
     }
 
-    fn headers<'a>(&self) -> Option<&'a mut FetchHeaders> {
-        // S008: `FetchHeaders` is an `opaque_ffi!` ZST — safe deref.
-        self.headers
-            .map(|headers| bun_opaque::opaque_deref_mut(headers.as_ptr()))
+    fn headers(&self) -> Option<&FetchHeaders> {
+        // SAFETY: `_headers_object` or `_headers_converted` keeps the headers alive.
+        self.headers.map(|headers| unsafe { headers.as_ref() })
     }
 }
 
@@ -1352,7 +1348,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         let Some(head) = request.get_fetch_headers_unless_empty() else {
             return Ok(false);
         };
-        let mut header = |name: HTTPHeaderName| {
+        let header = |name: HTTPHeaderName| {
             head.fast_get(name)
                 .map_or(Utf8Bytes::EMPTY, |value| value.to_utf8().into_owned())
         };
@@ -1394,7 +1390,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         }
 
         // `CookieMapRef` releases the moved-out ref once `cookies_to_write` drops.
-        let mut cookies_to_write = upgrader.cookies.replace(None);
+        let cookies_to_write = upgrader.cookies.replace(None);
 
         let mut upgraded: JsResult<bool> = Ok(false);
         // Cork once for the whole 101 response. `upgrade()` releases the cork.
@@ -1405,7 +1401,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                     headers
                         .to_uws_response_for_websocket_upgrade(SSL, resp.socket().cast::<c_void>());
                 }
-                if let Some(c) = cookies_to_write.as_mut()
+                if let Some(c) = &cookies_to_write
                     && let Err(err) = c.write(
                         global,
                         if SSL {

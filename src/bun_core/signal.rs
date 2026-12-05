@@ -54,6 +54,11 @@ pub fn unblock(sig: c_int) {
     let mut set: sigset_t = crate::ffi::zeroed();
     sigemptyset(&mut set);
     sigaddset(&mut set, sig);
+    #[cfg(target_os = "linux")]
+    bun_platform::linux::sys_rt_sigprocmask(libc::SIG_UNBLOCK, &set);
+    #[cfg(not(target_os = "linux"))]
     // SAFETY: it reads `set`, and takes null for the old mask.
-    unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, core::ptr::null_mut()) };
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, core::ptr::null_mut())
+    };
 }

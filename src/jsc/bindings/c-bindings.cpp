@@ -391,6 +391,9 @@ extern "C" void bun_remember_inherited_file_descriptors()
 #endif
 
 extern "C" void Bun__willRestartProcess();
+#if OS(LINUX) && !OS(ANDROID)
+extern "C" ssize_t sys_rt_sigprocmask(int how, const sigset_t& set);
+#endif
 
 extern "C" void on_before_reload_process_posix([[maybe_unused]] bool closeInheritedFileDescriptors)
 {
@@ -449,7 +452,11 @@ extern "C" void on_before_reload_process_posix([[maybe_unused]] bool closeInheri
 
     sigset_t signal_set;
     sigemptyset(&signal_set);
+#if OS(LINUX) && !OS(ANDROID)
+    sys_rt_sigprocmask(SIG_SETMASK, signal_set);
+#else
     sigprocmask(SIG_SETMASK, &signal_set, nullptr);
+#endif
 
     Bun__willRestartProcess();
 }
@@ -761,6 +768,15 @@ static termios termios_to_restore_later[3];
 // guarantees can be accessed atomically across that boundary.
 extern "C" volatile sig_atomic_t bun_stdio_modified[3] = { 0, 0, 0 };
 
+static void changeSignalMaskOfThread(int how, const sigset_t& set)
+{
+#if OS(LINUX) && !OS(ANDROID)
+    sys_rt_sigprocmask(how, set);
+#else
+    pthread_sigmask(how, &set, nullptr);
+#endif
+}
+
 extern "C" void bun_restore_stdio()
 {
     // Only suppress the restore when Bun is a pipeline producer (stdout is a
@@ -792,11 +808,11 @@ extern "C" void bun_restore_stdio()
         sigemptyset(&sa);
         sigaddset(&sa, SIGTTOU);
 
-        pthread_sigmask(SIG_BLOCK, &sa, nullptr);
+        changeSignalMaskOfThread(SIG_BLOCK, sa);
         do
             err = tcsetattr(fd, TCSANOW, &termios_to_restore_later[fd]);
         while (err == -1 && errno == EINTR);
-        pthread_sigmask(SIG_UNBLOCK, &sa, nullptr);
+        changeSignalMaskOfThread(SIG_UNBLOCK, sa);
     }
 }
 

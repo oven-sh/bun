@@ -70,10 +70,11 @@ static Function* findNextDefinition(LibcFunction function)
     return reinterpret_cast<Function*>(found);
 }
 
-// A signal handler cannot call dlsym().
-static void findDefinitionsForSignalHandler()
+void findDefinitionsForSignalHandler()
 {
-    for (auto function : { LibcFunction::Sigaction, LibcFunction::Signal, LibcFunction::PthreadSigmask })
+    using enum LibcFunction;
+    // Not Sigblock and Sigsetmask: musl lacks them, and keeps the message of a failed lookup for the next dlerror().
+    for (auto function : { Sigaction, Signal, UnderscoredSysvSignal, Sigset, Sigignore, PthreadSigmask, Sigprocmask, Sighold })
         findNextDefinition<void>(function);
 }
 
@@ -98,7 +99,7 @@ static ALWAYS_INLINE bool isInExecutable(void* address)
 
 #else // !DEFINES_SIGNAL_FUNCTIONS_OF_LIBC
 
-static void findDefinitionsForSignalHandler() {}
+void findDefinitionsForSignalHandler() {}
 
 static int callLibcSigaction(int signalNumber, const struct sigaction* action, struct sigaction* previousAction)
 {
@@ -285,7 +286,6 @@ static void installHandlerOnce(int signalNumber, AccessFaultSignal& signal)
             sched_yield();
         return;
     }
-    findDefinitionsForSignalHandler();
     struct sigaction actionOfEngine;
     callLibcSigaction(signalNumber, nullptr, &actionOfEngine);
     signal.maskOfEngine = actionOfEngine.sa_mask;
@@ -407,7 +407,6 @@ void setDefaultSignalAction(int signalNumber)
     memset(&action, 0, sizeof(action));
     action.sa_sigaction = endProcessUnlessOwnCrash;
     action.sa_flags = SA_RESTART | SA_SIGINFO | SA_ONSTACK;
-    findDefinitionsForSignalHandler();
     callLibcSigaction(signalNumber, &action, nullptr);
 }
 

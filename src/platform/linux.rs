@@ -95,3 +95,22 @@ extern "C" fn sys_epoll_pwait2(
         )
     }
 }
+
+/// For signal handlers. The first call of `pthread_sigmask` or `sigprocmask` reaches `dlsym` (BunSignalActions.cpp).
+#[unsafe(no_mangle)]
+pub extern "C" fn sys_rt_sigprocmask(how: i32, set: &libc::sigset_t) -> isize {
+    const SIZE_IN_KERNEL: usize = size_of::<u64>();
+    const { assert!(size_of::<libc::sigset_t>() >= SIZE_IN_KERNEL) };
+    // SAFETY: the kernel reads that many bytes of `set`, and takes null for the old mask.
+    unsafe {
+        raw_syscall6(
+            libc::SYS_rt_sigprocmask as usize,
+            how as isize as usize,
+            core::ptr::from_ref(set) as usize,
+            0,
+            SIZE_IN_KERNEL,
+            0,
+            0,
+        )
+    }
+}

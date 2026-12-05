@@ -1,6 +1,6 @@
 import { $ } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, isWindows } from "harness";
 
 $.throws(false);
 
@@ -60,8 +60,8 @@ describe("yes", async () => {
 
   test("bun exec: the rest of a pipeline goes on while `yes` writes to memory", async () => {
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "exec", `echo $( ($BUN -e 0 && $BUN -e 'console.error("second")') | yes )`],
-      env: { ...bunEnv, BUN: bunExe() },
+      cmd: [bunExe(), "exec", `echo $( (${isWindows ? "cmd /c exit" : "sh -c exit"} && echo second 1>&2) | yes )`],
+      env: bunEnv,
       stdout: "ignore",
       stderr: "pipe",
     });

@@ -1109,7 +1109,8 @@ test("process.exit() from the code of a parameter sends the queries that are ahe
        const select = toString => sql\`select \${{ toString }}::text as v\`.execute();
        await Promise.all([select(() => "first"), select(() => process.exit(0))]);`,
     ],
-    env: { ...bunEnv, URL: server.url },
+    // Closes the socket. Windows resets the ones that a process leaves open, which drops what the server hasn't read.
+    env: { ...bunEnv, URL: server.url, BUN_DESTRUCT_VM_ON_EXIT: "1" },
     stdio: ["ignore", "inherit", "inherit"],
   });
   await server.batch(1);

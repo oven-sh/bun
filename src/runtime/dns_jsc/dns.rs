@@ -327,7 +327,7 @@ impl bun_jsc::JobContext for ServiceLookup {
             name: Box::default(),
             outcome: Outcome::Service(this.result),
         };
-        complete_together(core::iter::once((answered, lookup, Vec::new())));
+        complete_together(&mut core::iter::once((answered, lookup, Vec::new())));
         Ok(())
     }
 }
@@ -730,7 +730,9 @@ impl PendingQuery {
         let mut answers = answers.filter_map(|it| it.0.answer(it.1)).peekable();
         match answers.next_if(|(_, _, joined)| is_single && joined.is_empty()) {
             Some((answered, first, _)) => first.complete(&answered),
-            None => complete_together(answers),
+            None if answers.peek().is_some() => complete_together(&mut answers),
+            // `dns_sd` gets here from threads that have no VM.
+            None => {}
         }
     }
 
@@ -745,7 +747,7 @@ impl PendingQuery {
 }
 
 /// Lookups that were answered together.
-fn complete_together(answers: impl Iterator<Item = (Answered, DNSLookup, Vec<DNSLookup>)>) {
+fn complete_together(answers: &mut dyn Iterator<Item = (Answered, DNSLookup, Vec<DNSLookup>)>) {
     let mut ready = Vec::new();
     for (answered, first, joined) in answers {
         let answered = Rc::new(answered);

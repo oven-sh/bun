@@ -2294,6 +2294,70 @@ console.log(load());
     expect(await proc.exited).toBe(42);
   });
 
+  // https://github.com/oven-sh/bun/issues/49862
+  describe("a fatal unhandled rejection", () => {
+    it.concurrent.each([
+      {
+        name: "with an Error reason runs uncaughtExceptionMonitor and exits with code 1",
+        script: `process.on("uncaughtExceptionMonitor", (e, origin) => console.log("monitor", origin, e.message));
+                 process.on("exit", code => console.log("exit", code, process.exitCode));
+                 Promise.reject(new Error("boom"));`,
+        stdout: "monitor unhandledRejection boom\nexit 1 1\n",
+        exitCode: 1,
+      },
+      {
+        name: "with a non-Error reason passes ERR_UNHANDLED_REJECTION to uncaughtExceptionMonitor",
+        script: `process.on("uncaughtExceptionMonitor", (e, origin) => console.log("monitor", origin, e.code));
+                 process.on("exit", code => console.log("exit", code, process.exitCode));
+                 Promise.reject(42);`,
+        stdout: "monitor unhandledRejection ERR_UNHANDLED_REJECTION\nexit 1 1\n",
+        exitCode: 1,
+      },
+      {
+        name: "handled by an unhandledRejection listener is not fatal",
+        script: `process.on("uncaughtExceptionMonitor", (e, origin) => console.log("monitor", origin));
+                 process.on("unhandledRejection", reason => console.log("unhandledRejection", reason.message));
+                 process.on("exit", code => console.log("exit", code, process.exitCode));
+                 Promise.reject(new Error("boom"));`,
+        stdout: "unhandledRejection boom\nexit 0 undefined\n",
+        exitCode: 0,
+      },
+    ])("$name", async ({ script, stdout: expectedStdout, exitCode: expectedExitCode }) => {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", script],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, exitCode }).toEqual({ stdout: expectedStdout, exitCode: expectedExitCode });
+    });
+
+    it.concurrent("in a worker runs the worker's uncaughtExceptionMonitor and exit listeners", async () => {
+      using dir = tempDir("unhandled-rejection-worker", {
+        "main.mjs": `import { Worker } from "node:worker_threads";
+                     new Worker(new URL("./worker.mjs", import.meta.url))
+                       .on("error", () => {})
+                       .on("exit", code => console.log("worker", code));`,
+        "worker.mjs": `process.on("uncaughtExceptionMonitor", (e, origin) => console.log("monitor", origin, e.message));
+                       process.on("exit", code => console.log("exit", code));
+                       Promise.reject(new Error("boom"));`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "main.mjs"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, exitCode }).toEqual({
+        stdout: "monitor unhandledRejection boom\nexit 1\nworker 1\n",
+        exitCode: 0,
+      });
+    });
+  });
+
   it("delivers many unhandledRejections in order, including ones queued from the handler", async () => {
     // Pins the observable behaviour: order is preserved, late .catch()
     // suppresses delivery, and a rejection raised from inside the handler is

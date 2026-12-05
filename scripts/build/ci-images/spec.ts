@@ -428,7 +428,14 @@ export const pins = {
     version: "2.24-103-gdee49fc",
     sha256: "dd65d65d805ce646148d7ba18a9fcd1a1e8402f9e3822981252a6544136aad22",
   },
-  windowsSystem: { disabledServices: ["WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain"] },
+  windowsSystem: {
+    disabledServices: ["WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain"],
+    /**
+     * Disabled on Windows 11, where the Edge that it installs turns Windows Update back on. Its scheduled tasks run it
+     * whatever its two services are set to. Windows Server 2019 runs it too, and its image is left as it is.
+     */
+    edgeUpdater: { services: ["edgeupdate", "edgeupdatem"], tasks: "MicrosoftEdgeUpdateTask*" },
+  },
 } as const;
 
 const debianOwner = "136693071363";
@@ -1779,7 +1786,8 @@ function noSshServer(image: LinuxImage): Tool {
 
 // ---- Windows only
 
-function windowsSystem(): Tool {
+function windowsSystem(image: WindowsImage): Tool {
+  const windows11 = image.release === "11";
   return {
     name: "windows-system",
     identity: configuration,
@@ -1801,10 +1809,27 @@ function windowsSystem(): Tool {
         { onlyIfKeyExists: true },
       ),
       comment(
-        "Search indexing, Windows Update, telemetry, WAP push, the compatibility assistant and Superfetch,\n" +
-          "off from the image's first boot. A Windows edition that lacks one has nothing to disable.",
+        windows11
+          ? "Search indexing, Windows Update, telemetry, WAP push, the compatibility assistant, Superfetch and the Edge\n" +
+              "updater: disabled, not stopped. The image is restarted before anything runs on it. A Windows edition that\n" +
+              "lacks one has nothing to disable.\n" +
+              "Windows 11 sets two of them back. Sysprep sets Superfetch to automatic start, and the bake's last step\n" +
+              "disables it again. A machine's first boot sets WAP push to demand start."
+          : "Search indexing, Windows Update, telemetry, WAP push, the compatibility assistant and Superfetch,\n" +
+              "off from the image's first boot. A Windows edition that lacks one has nothing to disable.",
       ),
-      ...pins.windowsSystem.disabledServices.map(name => serviceStartup(name, "Disabled", { onlyIfExists: true })),
+      ...[...pins.windowsSystem.disabledServices, ...(windows11 ? pins.windowsSystem.edgeUpdater.services : [])].map(
+        name => serviceStartup(name, "Disabled", { onlyIfExists: true }),
+      ),
+      ...(windows11
+        ? [
+            comment("The updater's scheduled tasks run it whatever its services are set to."),
+            ifSucceeds(
+              cmdlet("Get-Service", { ErrorAction: "SilentlyContinue" }, "edgeupdate"),
+              scheduledTasksDisabled(pins.windowsSystem.edgeUpdater.tasks),
+            ),
+          ]
+        : []),
       comment(`The "High performance" power plan, and nothing ever sleeps.`),
       run("powercfg", "/setactive", "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"),
       ...["monitor", "standby", "hibernate"].flatMap(what =>
@@ -2058,7 +2083,10 @@ function intelSde(): Tool {
   };
 }
 
-/** Windows Server can remove Defender altogether; it takes effect at the restart that ends the bake. Windows 11 cannot, and keeps it disabled. */
+/**
+ * Windows Server can remove Defender altogether; it takes effect at the restart that ends the bake. Windows 11 cannot,
+ * and its real-time protection stays on: tamper protection refuses the write of the `windows-system` tool.
+ */
 function uninstallDefender(): Tool {
   return {
     name: "uninstall-defender",
@@ -2086,7 +2114,7 @@ export function tools(image: Image): readonly Tool[] {
   }
   if (image.os === "windows") {
     return [
-      windowsSystem(),
+      windowsSystem(image),
       disallowedRoots(),
       scoop(image),
       nodejs(image),
@@ -3035,6 +3063,12 @@ const disallowRoots =
     ];
   };
 
+/** The scheduled tasks of that name, disabled. A bake that finds none fails: nothing would be disabled. */
+const scheduledTasksDisabled = (name: string): Step[] => [
+  failUnlessNotEmpty(output(cmdlet("Get-ScheduledTask", { TaskName: name })), `no scheduled task is named ${name}`),
+  discardOutput(pipe(cmdlet("Get-ScheduledTask", { TaskName: name }), cmdlet("Disable-ScheduledTask"))),
+];
+
 /** A task that runs as SYSTEM each time the machine starts. */
 const scheduledTaskAtStartup = (options: { name: string; program: string; arguments: string }): Step[] => [
   set("action", output(cmdlet("New-ScheduledTaskAction", { Execute: options.program, Argument: options.arguments }))),
@@ -3159,8 +3193,13 @@ export const packerVariables = [
   ...["image_name", "bake_directory", "repo_commit"],
 ] as const;
 
-/** Sysprep generalizes the disk so every VM created from it gets its own identity. It must be the last thing that runs. */
-const sysprep = String.raw`
+/**
+ * Sysprep generalizes the disk so every VM created from it gets its own identity. It must be the last thing that runs,
+ * but for what it undoes: on Windows 11 it sets SysMain back to automatic start. `&` does not wait for Sysprep.exe.
+ * The loop after it does, so what Sysprep undoes is written after that loop.
+ */
+const sysprep = (image: WindowsImage): string =>
+  String.raw`
 Remove-Item -Recurse -Force C:\Windows\Panther -ErrorAction SilentlyContinue
 # A pending restart makes Sysprep refuse to run.
 Remove-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending' -Recurse -Force -ErrorAction SilentlyContinue
@@ -3182,6 +3221,7 @@ while ($true) {
   Start-Sleep -s 10
   $elapsed += 10
 }
+${image.release === "11" ? "# Sysprep sets SysMain back to automatic start.\nSet-Service -Name SysMain -StartupType Disabled -ErrorAction Stop" : ""}
 `.trim();
 
 /** An HCL heredoc; Packer reads `${` as its own interpolation, and `$${` as a literal `${`. */
@@ -3276,7 +3316,7 @@ build {
   }
 
   provisioner "powershell" {
-    inline = [${heredoc(["Remove-Item -Recurse -Force C:\\bake", sysprep].join("\n"))}
+    inline = [${heredoc(["Remove-Item -Recurse -Force C:\\bake", sysprep(image)].join("\n"))}
     ]
   }
 }

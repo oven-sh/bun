@@ -152,6 +152,13 @@ function isTooLong(text: string) {
 
 let unclosedFiles: FinalizationRegistry<number> | undefined;
 
+/** The error that the caller already has is the one to report, not that of this close. */
+async function closeAfterError(fd: number) {
+  try {
+    await binding.close(fd);
+  } catch {}
+}
+
 function closeWhenCollected(owner: object, fd: number) {
   unclosedFiles ??= new FinalizationRegistry(fd => $pokePromiseAsHandled(binding.close(fd)));
   unclosedFiles.register(owner, fd, owner);
@@ -908,6 +915,7 @@ function concatArchiveSync(entries: Iterable<ZipEntry>, options: ArchiveOptions)
 /** No more than `size` bytes: the file can be the archive itself. */
 function fileSource(fd: number, size: number) {
   async function* read() {
+    let isRead = false;
     try {
       yield kEmpty;
       const buffer = BufferAllocUnsafe(kReadLength);
@@ -916,9 +924,11 @@ function fileSource(fd: number, size: number) {
         if (read === 0) break;
         yield view(buffer, 0, read);
       }
+      isRead = true;
     } finally {
       unclosedFiles!.unregister(source);
-      await binding.close(fd);
+      if (isRead) await binding.close(fd);
+      else await closeAfterError(fd);
     }
   }
   const source = read();
@@ -981,7 +991,7 @@ async function entryOfFile(pair: [string, string], followSymlinks: boolean) {
       if (data.length > kReadLength) streamed = (await binding.fstat(fd)).size || Infinity;
     }
   } catch (error) {
-    await binding.close(fd);
+    await closeAfterError(fd);
     throw error;
   }
   if (streamed !== 0) return stream(entry, fileSource(fd, streamed), kDeflate, MathMin(size, Number.MAX_SAFE_INTEGER));
@@ -1500,7 +1510,7 @@ class ZipFile {
       const archive = new ZipFile(kToken, fd, await openIndex(fd), writable);
       return archive.#opened(writable ? await readInFront(archive.#handle, archive.#directoryOffset) : kEmpty);
     } catch (error) {
-      await binding.close(fd);
+      await closeAfterError(fd);
       throw error;
     }
   }
@@ -1512,7 +1522,9 @@ class ZipFile {
       const archive = new ZipFile(kToken, fd, openIndexSync(fd), writable);
       return archive.#opened(writable ? readInFrontSync(archive.#handle, archive.#directoryOffset) : kEmpty);
     } catch (error) {
-      binding.closeSync(fd);
+      try {
+        binding.closeSync(fd);
+      } catch {}
       throw error;
     }
   }

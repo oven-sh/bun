@@ -309,10 +309,19 @@ async function* glob(pattern, options) {
   yield* new (require("internal/fs/glob").Glob)(pattern, options).glob();
 }
 
+// Node validates `flush` and then does not sync a FileHandle: its writeFile returns before handleFdSync.
+function withoutFlush(options) {
+  return options?.flush === true ? { ...options, flush: false } : options;
+}
+
 const exports = {
   access: asyncWrap(fs.access, "access"),
   appendFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _appendFile>) {
-    fileHandleOrFdOrPath = fileHandleOrFdOrPath?.[kFd] ?? fileHandleOrFdOrPath;
+    const fd = fileHandleOrFdOrPath?.[kFd];
+    if (fd !== undefined) {
+      fileHandleOrFdOrPath = fd;
+      if (args.length > 1) args[1] = withoutFlush(args[1]);
+    }
     return _appendFile(fileHandleOrFdOrPath, ...args);
   },
   close: asyncWrap(fs.close, "close"),
@@ -372,7 +381,11 @@ const exports = {
     return _readFile(fileHandleOrFdOrPath, ...args);
   },
   writeFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _writeFile>) {
-    fileHandleOrFdOrPath = fileHandleOrFdOrPath?.[kFd] ?? fileHandleOrFdOrPath;
+    const fd = fileHandleOrFdOrPath?.[kFd];
+    if (fd !== undefined) {
+      fileHandleOrFdOrPath = fd;
+      if (args.length > 1) args[1] = withoutFlush(args[1]);
+    }
     if (
       !$isTypedArrayView(args[0]) &&
       typeof args[0] !== "string" &&
@@ -530,7 +543,8 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
       try {
         this[kRef]();
-        return await writeFile(fd, data, { encoding, flush, flag: this[kFlag] });
+        // As node, `flush` is validated and then not used: a FileHandle is not synced.
+        return await writeFile(fd, data, { encoding, flush: flush === true ? false : flush, flag: this[kFlag] });
       } finally {
         this[kUnref]();
       }
@@ -1716,8 +1730,15 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
   }
 
   if (signal?.aborted) {
-    if (mustClose) await fs.close(fdOrPath);
-    throw $makeAbortError(undefined, { cause: signal.reason });
+    const abortError = $makeAbortError(undefined, { cause: signal.reason });
+    if (mustClose) {
+      try {
+        await fs.close(fdOrPath);
+      } catch (closeError) {
+        throw require("internal/errors").aggregateTwoErrors(closeError as Error, abortError);
+      }
+    }
+    throw abortError;
   }
 
   let totalBytesWritten = 0;
@@ -1731,6 +1752,7 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
   }
 
   // Handle cleanup outside of try-catch
+  let closeError: Error | undefined;
   if (mustClose) {
     if (flagTruncates(flag)) {
       try {
@@ -1738,12 +1760,21 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
       } catch {}
     }
 
-    await fs.close(fdOrPath);
+    try {
+      await fs.close(fdOrPath);
+    } catch (err) {
+      closeError = err as Error;
+    }
   }
 
   // Abort signal shadows other errors
   if (signal?.aborted) {
     error = $makeAbortError(undefined, { cause: signal.reason });
+  }
+
+  // As node's handleFdClose, the error of the write or the abort keeps its place.
+  if (closeError) {
+    error = error ? require("internal/errors").aggregateTwoErrors(closeError, error) : closeError;
   }
 
   if (error) {

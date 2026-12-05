@@ -1863,29 +1863,25 @@ mod posix_impl {
             result => Some(result),
         }
     }
+    /// Calls `close(2)` once and reports every errno except EINTR and EINPROGRESS,
+    /// as libuv's `uv__fs_close`: NFS, SMB and FUSE report a failed write-back here.
+    /// Never retried: the kernel releases the descriptor even when the call fails,
+    /// so a retry can close a descriptor that another thread opened since.
     pub fn close(fd: Fd) -> Maybe<()> {
-        // Call close ONCE; never retry on EINTR (Linux may have already
-        // released the fd, retrying would close someone else's). Only EBADF surfaces.
-        // Darwin uses `close$NOCANCEL` (avoid pthread cancellation point).
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            return match super::linux_syscall::close(fd.native()) {
-                Err(e) if e == libc::EBADF => {
-                    Err(Error::from_code_int(libc::EBADF, Tag::close).with_fd(fd))
-                }
-                _ => Ok(()),
-            };
-        }
+        let result = super::linux_syscall::close(fd.native());
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        {
+        let result = {
+            // `close$NOCANCEL` is not a pthread cancellation point.
             #[cfg(target_os = "macos")]
             let rc = super::nocancel::close(fd.native());
             #[cfg(not(target_os = "macos"))]
             let rc = safe_libc::close(fd.native());
-            if rc < 0 && last_errno() == libc::EBADF {
-                return Err(Error::from_code_int(libc::EBADF, Tag::close).with_fd(fd));
-            }
-            Ok(())
+            if rc < 0 { Err(last_errno()) } else { Ok(()) }
+        };
+        match result {
+            Ok(()) | Err(libc::EINTR | libc::EINPROGRESS) => Ok(()),
+            Err(errno) => Err(Error::from_code_int(errno, Tag::close).with_fd(fd)),
         }
     }
     pub(crate) fn read_uninit(fd: Fd, buf: &mut [MaybeUninit<u8>]) -> Maybe<usize> {

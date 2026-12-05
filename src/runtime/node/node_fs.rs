@@ -4527,7 +4527,7 @@ impl NodeFS {
     pub(crate) fn append_file(
         &mut self,
         args: &args::AppendFile,
-        _: Flavor,
+        flavor: Flavor,
     ) -> Maybe<ret::AppendFile> {
         let args = &args.0;
         let mut data = args.data.slice();
@@ -4536,6 +4536,9 @@ impl NodeFS {
                 while !data.is_empty() {
                     let written = sys::write(*fd, data)?;
                     data = &data[written..];
+                }
+                if args.flush {
+                    sys::fsync(*fd)?;
                 }
                 Ok(())
             }
@@ -4546,25 +4549,57 @@ impl NodeFS {
                 let opened = path.slice_z(&mut self.sync_error_buf);
                 let file = sys::File::from_fd(sys::open(opened, args.flag.as_int(), args.mode)?);
                 note_opened_for_write(path.slice(), args.flag.as_int() & sys::O::TRUNC != 0);
+                let mut result = Ok(());
                 while !data.is_empty() {
-                    let written = sys::write(file.fd(), data)?;
-                    data = &data[written..];
+                    match sys::write(file.fd(), data) {
+                        Ok(written) => data = &data[written..],
+                        Err(err) => {
+                            result = Err(err);
+                            break;
+                        }
+                    }
                 }
-                Ok(())
+                if args.flush && result.is_ok() {
+                    result = sys::fsync(file.fd());
+                }
+                Self::close_written(file, result, flavor)
             }
+        }
+    }
+
+    /// Closes the file that a call opened by path and wrote, and picks the
+    /// result of the call. NFS, SMB and FUSE report a failed write-back at the close.
+    /// Unlike the Drop of `file`, this also closes a descriptor that `open` put at 0, 1 or 2.
+    fn close_written(file: sys::File, written: Maybe<()>, flavor: Flavor) -> Maybe<()> {
+        let closed = match file.into_raw().close_allowing_standard_io(None) {
+            Some(err) => Err(Self::close_error(&err)),
+            None => Ok(()),
+        };
+        match flavor {
+            // Node closes in a `finally`, so the error of the close is the one thrown.
+            Flavor::Sync => closed.and(written),
+            Flavor::Async => written.and(closed),
+        }
+    }
+
+    /// As in Node, the error of a close names the syscall and nothing else.
+    fn close_error(err: &sys::Error) -> sys::Error {
+        sys::Error {
+            errno: err.errno,
+            syscall: err.syscall,
+            ..Default::default()
         }
     }
 
     pub(crate) fn close(&mut self, args: &args::Close, _: Flavor) -> Maybe<ret::Close> {
         // Explicit `fs.close`/`fs.closeSync` must close the descriptor the user
-        // asked for, including stdio (0/1/2), and surface EBADF like Node does.
+        // asked for, including stdio (0/1/2), and report the error like Node does.
         // The stdio guard only applies to Bun's own internal closes.
         #[cfg(not(windows))]
         bun_standalone_graph::forget_descriptor(args.fd);
-        if let Some(err) = args.fd.close_allowing_standard_io(None) {
-            Err(err)
-        } else {
-            Ok(())
+        match args.fd.close_allowing_standard_io(None) {
+            Some(err) => Err(Self::close_error(&err)),
+            None => Ok(()),
         }
     }
 
@@ -6610,9 +6645,9 @@ impl NodeFS {
     pub(crate) fn write_file_with_path_buffer(
         pathbuf: &mut Path,
         args: &args::WriteFile,
+        flavor: Flavor,
     ) -> Maybe<ret::WriteFile> {
-        let opened;
-        let file: &sys::File = match &args.file {
+        let opened = match &args.file {
             PathOrFileDescriptor::Path(p) => {
                 if let Some(error) = refuse_open_for_write(p.slice(), args.flag.as_int()) {
                     return Err(error);
@@ -6628,15 +6663,20 @@ impl NodeFS {
                 match sys::openat(args.dirfd, path, flags, args.mode) {
                     Err(err) => return Err(err.with_path(p.slice())),
                     Ok(fd) => {
-                        opened = sys::File::from_fd(fd);
                         note_opened_for_write(p.slice(), flags & sys::O::APPEND == 0);
-                        &opened
+                        sys::File::from_fd(fd)
                     }
                 }
             }
-            PathOrFileDescriptor::Fd(fd) => sys::File::borrow(fd),
+            PathOrFileDescriptor::Fd(fd) => {
+                return Self::write_file_to(sys::File::borrow(fd), args);
+            }
         };
+        let written = Self::write_file_to(&opened, args);
+        Self::close_written(opened, written, flavor)
+    }
 
+    fn write_file_to(file: &sys::File, args: &args::WriteFile) -> Maybe<ret::WriteFile> {
         if args.aborted() {
             return Err(abort_err());
         }
@@ -6718,7 +6758,8 @@ impl NodeFS {
         }
 
         if args.flush {
-            let _ = sys::fsync(file.fd());
+            // The fsync takes the write-back error of the file, so the close after it can succeed.
+            sys::fsync(file.fd())?;
         }
 
         Ok(())
@@ -6727,9 +6768,9 @@ impl NodeFS {
     pub(crate) fn write_file(
         &mut self,
         args: &args::WriteFile,
-        _: Flavor,
+        flavor: Flavor,
     ) -> Maybe<ret::WriteFile> {
-        Self::write_file_with_path_buffer(&mut self.sync_error_buf, args)
+        Self::write_file_with_path_buffer(&mut self.sync_error_buf, args, flavor)
     }
 
     pub(crate) fn readlink(&mut self, args: &args::Readlink, _: Flavor) -> Maybe<ret::Readlink> {

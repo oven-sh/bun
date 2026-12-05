@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 34497e3ef3cb4c492c761905263891ef9004cfacbd4c70ef335bd2ba44fa6971.
+// Written against that file with the SHA-256 7b52ff4f0e015ee9e64606cce4b8451fc468bdf9a5cf5d93767364a574bdf94a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -3217,10 +3217,16 @@ function withStreamFrame<A = undefined, B = undefined, C = undefined>(
     return runInFrame(frame, handler, undefined, self, stream, a, b, c);
   };
 }
+// As node's tryClose, which passes `assert.ifError`: "an error really should not happen at this point".
+function assertClosed(err: Error | null) {
+  if (err == null) return;
+  const ifError: (value: unknown) => void = require("node:assert").ifError;
+  ifError(err);
+}
 // Only for a descriptor that the stream opened itself, which is a number.
 function tryClose(fd: number | InstanceType<typeof FileHandle>) {
   try {
-    fs.close(fd as number);
+    fs.close(fd as number, assertClosed);
   } catch {}
 }
 
@@ -3398,7 +3404,7 @@ function doSendFileFD(
   // stream itself goes away (peer reset, session destroy), stop reading the file. Like node's
   // onFileUnpipe, only an fd the stream opened itself (respondWithFile) is closed here; an fd
   // handed to respondWithFD stays the caller's to close.
-  fileStream.on("error", onFileStreamError.bind(this));
+  fileStream.on("error", onFileStreamError.bind(this, fileStream));
   this.once("close", () => {
     fileStream.unpipe(sink);
     if (ownsFd) fileStream.destroy();
@@ -3406,8 +3412,10 @@ function doSendFileFD(
   });
   fileStream.pipe(sink);
 }
-function onFileStreamError(this: Http2Stream) {
-  if (!this.destroyed && !this.closed) this.close(NGHTTP2_INTERNAL_ERROR);
+function onFileStreamError(this: Http2Stream, fileStream: { readableEnded: boolean }, err: Error) {
+  // After "end" only the close of the descriptor can fail. As node's onFileUnpipe, its error destroys the stream.
+  if (fileStream.readableEnded) this.destroy(err);
+  else if (!this.destroyed && !this.closed) this.close(NGHTTP2_INTERNAL_ERROR);
 }
 const kFileResponseFinal = Symbol("fileResponseFinal");
 // node processRespondWithFD: a file response closes the user-facing writable side

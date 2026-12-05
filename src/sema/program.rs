@@ -8788,7 +8788,10 @@ impl<'s> Files<'s> {
                     for (name, addition) in self.exports_in_table(sym) {
                         if self.export(main_module, name).is_none()
                             && let Some(&found) = resolved_exports.get(name)
-                            && let Some(resolved) = self.resolve_alias_if_needed(found)
+                            && let Some(resolved) = match self.is_non_local_alias(found) {
+                                true => self.resolve_alias_if_needed(found),
+                                false => Some(found),
+                            }
                         {
                             // `mergeSymbol`: symbols that can't merge stay separate, and the
                             // module has the augmentation's symbol under the name.

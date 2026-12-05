@@ -14,7 +14,9 @@
 //     `[N/M] <path>` per concurrent dispatch (no recoverable wall clock)
 //   - compiled-programs phase: `--- Running N programs compiled ahead of time`,
 //     then `[N/M] <path> (compile X ms, run Y ms)` per program once its build
-//     and both its runs are through (not a path, so no span opens)
+//     and both its runs are through (not a path, so no span opens). A program
+//     that is judged of how it grows has one more line below it, which says
+//     what was read and is no header
 //   - phase of the long files that build many executables: `--- Running N files that
 //     build many executables`, then `[N/M] <path> (X.XXs)` per file once it has passed,
 //     `[N/M] <path> - <error>` where a try fails and `[N/M] <path> [attempt #K]` where the

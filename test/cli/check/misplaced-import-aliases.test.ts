@@ -694,6 +694,359 @@ function f() {
       "main.ts(9,16): error TS2503: Cannot find namespace 'b'.",
     ],
   ],
+  [
+    "a misplaced export of a name beside a missing name",
+    `export {};
+function f() {
+  import a = b.c;
+  export default a;
+  missing;
+}
+`,
+    [
+      `main.ts(3,3): ${misplaced}`,
+      "main.ts(3,14): error TS2503: Cannot find namespace 'b'.",
+      "main.ts(4,3): error TS1258: A default export must be at the top level of a file or module declaration.",
+      "main.ts(5,3): error TS2304: Cannot find name 'missing'.",
+    ],
+  ],
+  [
+    "a misplaced export of an expression beside a missing name",
+    `export {};
+function f() {
+  import a = b.c;
+  {
+    namespace N.M {}
+    export default (a?.x);
+  }
+  missing;
+}
+`,
+    [
+      `main.ts(3,3): ${misplaced}`,
+      "main.ts(3,14): error TS2503: Cannot find namespace 'b'.",
+      "main.ts(5,5): error TS1235: A namespace declaration is only allowed at the top level of a namespace or module.",
+      "main.ts(6,5): error TS1258: A default export must be at the top level of a file or module declaration.",
+      "main.ts(8,3): error TS2304: Cannot find name 'missing'.",
+    ],
+  ],
+  [
+    "a misplaced export of a member in a function whose type is printed",
+    `export {};
+function f() {
+  import a = b.c;
+  export default a.x;
+}
+const s: string = f;
+`,
+    [
+      `main.ts(3,3): ${misplaced}`,
+      "main.ts(3,14): error TS2503: Cannot find namespace 'b'.",
+      "main.ts(4,3): error TS1258: A default export must be at the top level of a file or module declaration.",
+      "main.ts(6,7): error TS2322: Type '{ (): void; default: any; }' is not assignable to type 'string'.",
+    ],
+  ],
+  [
+    "a misplaced export of an expression in a function whose type is printed",
+    `export {};
+function f() {
+  import a = b.c;
+  export default (a);
+}
+const s: string = f;
+`,
+    [
+      `main.ts(3,3): ${misplaced}`,
+      "main.ts(3,14): error TS2304: Cannot find name 'b'.",
+      "main.ts(3,14): error TS2503: Cannot find namespace 'b'.",
+      "main.ts(4,3): error TS1258: A default export must be at the top level of a file or module declaration.",
+      "main.ts(6,7): error TS2322: Type '{ (): void; default: any; }' is not assignable to type 'string'.",
+    ],
+  ],
+  [
+    "a misplaced export = of the alias",
+    `export {};
+{
+  import a = b.c;
+  export = a;
+}
+`,
+    [
+      `main.ts(3,3): ${misplaced}`,
+      "main.ts(3,14): error TS2503: Cannot find namespace 'b'.",
+      "main.ts(4,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+    ],
+  ],
+  [
+    "a misplaced export = of an alias of a member",
+    `export {};
+namespace N {
+  export const x = 1;
+}
+{
+  import a = N.b;
+  export = a;
+}
+`,
+    [
+      `main.ts(6,3): ${misplaced}`,
+      "main.ts(6,16): error TS2694: Namespace 'N' has no exported member 'b'.",
+      "main.ts(7,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+    ],
+  ],
+  [
+    "an assigned name in a misplaced export in a function that captures a variable",
+    `export {};
+function f() {
+  let v;
+  import a = b.c;
+  export default () => {
+    a = 1;
+  };
+  return () => v;
+}
+`,
+    [
+      `main.ts(4,3): ${misplaced}`,
+      "main.ts(4,14): error TS2503: Cannot find namespace 'b'.",
+      "main.ts(5,3): error TS1258: A default export must be at the top level of a file or module declaration.",
+    ],
+  ],
+  [
+    "a misplaced export = in a method whose type is printed",
+    `export {};
+{
+  import a = b.c;
+  let b = 1;
+}
+const o = {
+  m() {
+    export = a;
+  },
+};
+const s: string = o;
+`,
+    [
+      `main.ts(3,3): ${misplaced}`,
+      "main.ts(3,14): error TS2448: Block-scoped variable 'b' used before its declaration.",
+      "main.ts(3,14): error TS2503: Cannot find namespace 'b'.",
+      "main.ts(8,5): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      `main.ts(11,7): error TS2322: Type '{ m: { (): void; "export=": any; }; }' is not assignable to type 'string'.`,
+    ],
+  ],
+  [
+    "a misplaced export = in a method that a missing member is asked of",
+    `export {};
+{
+  import a = b.c;
+  let b = 1;
+}
+const o = {
+  m() {
+    export = a;
+  },
+};
+o.missing;
+`,
+    [
+      `main.ts(3,3): ${misplaced}`,
+      "main.ts(3,14): error TS2503: Cannot find namespace 'b'.",
+      "main.ts(8,5): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      `main.ts(11,3): error TS2339: Property 'missing' does not exist on type '{ m: { (): void; "export=": any; }; }'.`,
+    ],
+  ],
+  [
+    "a misplaced export = in an arrow function that a switch compares",
+    `export {};
+{
+  import a = b.c;
+  let b = 1;
+}
+const o = {
+  m: () => {
+    export = a;
+  },
+};
+switch (o) {
+  case 1:
+}
+`,
+    [
+      `main.ts(3,3): ${misplaced}`,
+      "main.ts(3,14): error TS2448: Block-scoped variable 'b' used before its declaration.",
+      "main.ts(3,14): error TS2503: Cannot find namespace 'b'.",
+      "main.ts(8,5): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      `main.ts(12,8): error TS2678: Type 'number' is not comparable to type '{ m: { (): void; "export=": any; }; }'.`,
+    ],
+  ],
+  [
+    "a misplaced export = in a function whose type is printed",
+    `export {};
+{
+  import a = b.c;
+  let b = 1;
+}
+function f() {
+  export = a;
+}
+const s: string = f;
+`,
+    [
+      `main.ts(3,3): ${misplaced}`,
+      "main.ts(3,14): error TS2503: Cannot find namespace 'b'.",
+      "main.ts(7,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      `main.ts(9,7): error TS2322: Type '{ (): void; "export=": any; }' is not assignable to type 'string'.`,
+    ],
+  ],
+  [
+    "a misplaced default export in a function whose type is printed",
+    `export {};
+{
+  import a = b.c;
+  let b = 1;
+}
+function f() {
+  export default a;
+}
+const s: string = f;
+`,
+    [
+      `main.ts(3,3): ${misplaced}`,
+      "main.ts(3,14): error TS2503: Cannot find namespace 'b'.",
+      "main.ts(7,3): error TS1258: A default export must be at the top level of a file or module declaration.",
+      "main.ts(9,7): error TS2322: Type '{ (): void; default: any; }' is not assignable to type 'string'.",
+    ],
+  ],
+  [
+    "a misplaced export = of a class in a method",
+    `export {};
+{
+  import a = b.c;
+  let b = 1;
+}
+const o = {
+  m() {
+    export = class {
+      p = a;
+    };
+  },
+};
+`,
+    [
+      `main.ts(3,3): ${misplaced}`,
+      "main.ts(3,14): error TS2448: Block-scoped variable 'b' used before its declaration.",
+      "main.ts(3,14): error TS2503: Cannot find namespace 'b'.",
+      "main.ts(8,5): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+    ],
+  ],
+  [
+    "a misplaced export = of a class in a function that isn't used",
+    `export {};
+{
+  import a = b.c;
+  let b = 1;
+}
+function f() {
+  export = class {
+    p = a;
+  };
+}
+`,
+    [
+      `main.ts(3,3): ${misplaced}`,
+      "main.ts(7,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+    ],
+  ],
+  [
+    "a misplaced export = of a class in a function that a missing member is asked of",
+    `export {};
+{
+  import a = b.c;
+  let b = 1;
+}
+function f() {
+  export = class {
+    p = a;
+  };
+}
+f.missing;
+`,
+    [
+      `main.ts(3,3): ${misplaced}`,
+      "main.ts(3,14): error TS2448: Block-scoped variable 'b' used before its declaration.",
+      "main.ts(3,14): error TS2503: Cannot find namespace 'b'.",
+      "main.ts(7,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      `main.ts(11,3): error TS2339: Property 'missing' does not exist on type '{ (): void; "export=": typeof (Anonymous class); }'.`,
+    ],
+  ],
+  [
+    "a misplaced export = of a class with a missing name in a method",
+    `export {};
+const o = {
+  m() {
+    export = class {
+      p = missing;
+    };
+  },
+};
+`,
+    [
+      "main.ts(4,5): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "main.ts(5,11): error TS2304: Cannot find name 'missing'.",
+    ],
+  ],
+  [
+    "a misplaced export = of a class in parentheses in a method",
+    `export {};
+{
+  import a = b.c;
+  let b = 1;
+}
+const o = {
+  m() {
+    export = (class {
+      p = a;
+    });
+  },
+};
+`,
+    [
+      `main.ts(3,3): ${misplaced}`,
+      "main.ts(8,5): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+    ],
+  ],
+  [
+    "an export list before the block with the import alias that it names",
+    `export { a };
+{
+  import a = b.c;
+}
+`,
+    [
+      `main.ts(3,3): ${misplaced}`,
+      "main.ts(3,14): error TS2304: Cannot find name 'b'.",
+      "main.ts(3,14): error TS2503: Cannot find namespace 'b'.",
+    ],
+  ],
+  [
+    "an export list and a misplaced export = in a method before the block with the import alias that they name",
+    `export { a };
+class C {
+  m() {
+    export = a;
+  }
+}
+{
+  import a = b.c;
+}
+`,
+    [
+      "main.ts(4,5): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      `main.ts(8,3): ${misplaced}`,
+      "main.ts(8,14): error TS2304: Cannot find name 'b'.",
+      "main.ts(8,14): error TS2503: Cannot find namespace 'b'.",
+    ],
+  ],
 ])("%s", async (_, text, errors) => {
   using dir = tempDir("check-misplaced-import-aliases", {
     "main.ts": text,

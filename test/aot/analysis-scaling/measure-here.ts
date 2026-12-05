@@ -34,7 +34,7 @@ export function openInstructionCounter(pid: number) {
   const counter = Number(syscall(SYS_perf_event_open, ptr(attr), pid, -1, -1, 0));
   if (counter < 0) {
     sayOnce(
-      `${notCounted}: perf_event_open fails with errno ${readMemory.i32(__errno_location()!, 0)}, kernel.perf_event_paranoid is ${readFileSync("/proc/sys/kernel/perf_event_paranoid", "utf8").trim()}`,
+      `${notCounted}: perf_event_open() failed with errno ${readMemory.i32(__errno_location()!, 0)}, and kernel.perf_event_paranoid is ${readFileSync("/proc/sys/kernel/perf_event_paranoid", "utf8").trim()}`,
     );
     return undefined;
   }
@@ -50,7 +50,7 @@ export function openInstructionCounter(pid: number) {
   return Object.assign(readAndClose, { readNow });
 }
 
-export const notCounted = "instructions are not counted here";
+export const notCounted = "instruction counts are unavailable on this machine";
 const said = new Set<string>();
 /** Once a process. */
 export function sayOnce(line: string) {

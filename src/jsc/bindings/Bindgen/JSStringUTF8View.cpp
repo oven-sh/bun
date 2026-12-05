@@ -30,10 +30,11 @@ bool JSStringUTF8View::convert()
     auto buffer = tryAllocate(span.size() * 3);
     if (!buffer.data())
         return false;
-    size_t length = StringImpl::tryConvertUTF16ToUTF8(span, buffer);
+    auto result = simdutf::convert_utf16le_to_utf8_with_errors(span, buffer);
+    size_t length = result.count;
     // simdutf refuses unpaired surrogates; each becomes U+FFFD.
-    if (length == notFound) [[unlikely]]
-        length = WTF::Unicode::convertReplacingInvalidSequences(span, buffer).buffer.size();
+    if (result.error != simdutf::error_code::SUCCESS) [[unlikely]]
+        length = WTF::Unicode::convertReplacingUnpairedSurrogates(span, buffer).buffer.size();
     m_converted = buffer.first(length);
     return true;
 }

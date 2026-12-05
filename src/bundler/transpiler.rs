@@ -23,12 +23,6 @@ pub(crate) type ResolveResults = HashMap<u64, ()>;
 pub(crate) type ResolveQueue = std::collections::VecDeque<resolver::Result<'static>>;
 
 use js_ast::Macro::MacroContext;
-pub use js_ast::Macro::{MacroJSCtx, MacroLoadStates};
-/// The default (zero) macro JS context value.
-#[inline]
-pub const fn default_macro_js_value() -> MacroJSCtx {
-    MacroJSCtx::ZERO
-}
 
 /// This structure was the JavaScript transpiler before bundle_v2 was written. It
 /// now acts mostly as a configuration object, but it also contains stateful
@@ -185,11 +179,10 @@ impl<'a> Transpiler<'a> {
     /// The contract of [`MacroContext::new`].
     pub unsafe fn macro_context<'p>(
         this: *mut Self,
-        macro_load_states: &'p MacroLoadStates,
-        macro_js_ctx: MacroJSCtx,
+        last_argument: Option<&'p [u8]>,
     ) -> MacroContext<'p> {
         // SAFETY: the caller's contract.
-        unsafe { MacroContext::new(this.cast(), macro_load_states, macro_js_ctx) }
+        unsafe { MacroContext::new(this.cast(), last_argument) }
     }
 
     /// Returns the resolver's auto-install package-manager handle. Errs when
@@ -210,9 +203,8 @@ impl<'a> Transpiler<'a> {
         // `E::Object`) — same lifetime as the block-store. Only the bundler
         // resets it; install/`--define` (which also use the block-store) hold
         // `StoreRef`s across reset, see `store_ast_alloc_heap` doc. Must mirror
-        // the block-store's FULL early-return gate (`DISABLE_RESET ||
-        // memory_allocator() != null`, Stmt.rs `Store::reset`): macro
-        // evaluation pins the store via `DisableStoreReset`, and
+        // the block-store's early-return gate (`memory_allocator() != null`,
+        // Stmt.rs `Store::reset`):
         // `ParseTask`/`RuntimeTranspilerStore` call this from inside an
         // `ASTMemoryAllocator::Scope` (where the block-store reset is a no-op
         // and the active `AstAlloc` state belongs to that scope, NOT the
@@ -221,9 +213,7 @@ impl<'a> Transpiler<'a> {
         // transpiles left while `--define`/install still hold `StoreRef`s
         // into them (and the side module's debug assert that *its* state is
         // the installed one would fire).
-        if !bun_ast::stmt::data::Store::disable_reset()
-            && bun_ast::stmt::data::Store::memory_allocator().is_null()
-        {
+        if bun_ast::stmt::data::Store::memory_allocator().is_null() {
             bun_ast::store_ast_alloc_heap::reset();
         }
     }
@@ -306,11 +296,7 @@ impl<'a> Transpiler<'a> {
                 self.log_mut().add_error_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
-                    format_args!(
-                        "{} resolving \"{}\" (entry point)",
-                        err,
-                        bstr::BStr::new(entry_point)
-                    ),
+                    format_args!("{}", EntryPointFailure { err, entry_point }),
                 );
                 Err(err)
             }
@@ -347,7 +333,7 @@ impl<'a> Transpiler<'a> {
                 None,
                 bun_ast::Loc::EMPTY,
                 format_args!(
-                    "\"{}\" is disabled due to \"browser\" field in package.json (entry point)",
+                    "Cannot use \"{}\" as an entry point: the \"browser\" field in package.json disables it",
                     bstr::BStr::new(entry_point)
                 ),
             );
@@ -442,6 +428,29 @@ impl<'a> Transpiler<'a> {
 // ══════════════════════════════════════════════════════════════════════════
 
 use bun_resolver::tsconfig_json::TSConfigJSON;
+
+/// What a failed [`Transpiler::resolve_entry_point`] logs: `Could not find the entry point "x"`,
+/// or for another error, `Could not resolve the entry point "x": <error>`.
+pub struct EntryPointFailure<'a> {
+    pub err: crate::Error,
+    pub entry_point: &'a [u8],
+}
+
+impl core::fmt::Display for EntryPointFailure<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let entry_point = bstr::BStr::new(self.entry_point);
+        let name = self.err.name();
+        if name == "ModuleNotFound" {
+            write!(f, "Could not find the entry point \"{entry_point}\"")
+        } else {
+            let why = bun_core::coreutils_error_map::Described(name);
+            write!(
+                f,
+                "Could not resolve the entry point \"{entry_point}\": {why}"
+            )
+        }
+    }
+}
 
 /// D042: resolver-side and bundler-side `jsx::Pragma` are now the SAME
 /// nominal type (`bun_options_types::jsx::Pragma`). Identity clone; kept so
@@ -706,8 +715,7 @@ pub struct ParseOptions<'a, 'b> {
     /// the lib.rs shim. Callers pass `transpiler.options.jsx.clone()`.
     pub jsx: crate::options_impl::jsx::Pragma,
     pub macro_remappings: MacroRemap,
-    pub macro_js_ctx: MacroJSCtx,
-    pub macro_load_states: &'a MacroLoadStates,
+    pub macro_last_argument: Option<&'a [u8]>,
     pub virtual_source: Option<&'b bun_ast::Source<'a>>,
     pub replace_exports: bun_collections::StringArrayHashMap<bun_ast::runtime::ReplaceableExport>,
     pub inject_jest_globals: bool,
@@ -1125,9 +1133,9 @@ impl<'a> Transpiler<'a> {
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!(
-                                "{} parsing data url \"{}\"",
-                                bstr::BStr::new(err.name()),
+                                "Could not parse the data URL \"{}\": {}",
                                 bstr::BStr::new(path.text),
+                                bstr::BStr::new(err.name()),
                             ),
                         );
                         return None;
@@ -1140,9 +1148,9 @@ impl<'a> Transpiler<'a> {
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!(
-                                "{} decoding data \"{}\"",
-                                bstr::BStr::new(err.name()),
+                                "Could not decode the data URL \"{}\": {}",
                                 bstr::BStr::new(path.text),
+                                bstr::BStr::new(err.name()),
                             ),
                         );
                         return None;
@@ -1177,9 +1185,9 @@ impl<'a> Transpiler<'a> {
                         None,
                         bun_ast::Loc::EMPTY,
                         format_args!(
-                            "{} reading \"{}\"",
-                            bstr::BStr::new(err.name()),
+                            "Could not read \"{}\": {}",
                             bstr::BStr::new(path.text),
+                            bun_core::coreutils_error_map::Described(err.name()),
                         ),
                     );
                     return None;
@@ -1381,8 +1389,7 @@ impl<'a> Transpiler<'a> {
                     opts.macro_remap = Some(&(*transpiler).options.macro_remap);
                     opts.macro_context = Some(Self::macro_context(
                         transpiler,
-                        this_parse.macro_load_states,
-                        this_parse.macro_js_ctx,
+                        this_parse.macro_last_argument,
                     ));
                 }
                 // Only the runtime's module loader sets `allow_commonjs`. Other callers just transform text.
@@ -2348,9 +2355,11 @@ impl<'a> Transpiler<'a> {
                 Ok(r) => r,
                 Err(err) => {
                     bun_core::pretty_error!(
-                        "Error resolving \"{}\": {}\n",
-                        bstr::BStr::new(entry),
-                        err.name(),
+                        "{}\n",
+                        EntryPointFailure {
+                            err: err.into(),
+                            entry_point: entry,
+                        },
                     );
                     continue;
                 }
@@ -2358,7 +2367,7 @@ impl<'a> Transpiler<'a> {
 
             if result.path_const().is_none() {
                 bun_core::pretty_error!(
-                    "\"{}\" is disabled due to \"browser\" field in package.json.\n",
+                    "Cannot use \"{}\" as an entry point: the \"browser\" field in package.json disables it\n",
                     bstr::BStr::new(entry),
                 );
                 continue;
@@ -2393,18 +2402,7 @@ impl<'a> Transpiler<'a> {
         }
         self.options.transform_only = true;
 
-        // Only the main-thread transpiler reaches here; worker option clones
-        // carry `output_dir_handle: None` and would route output to stdout.
-        let outstream = match self
-            .options
-            .output_dir_handle
-            .as_ref()
-            .map(bun_sys::Dir::fd)
-        {
-            None => TransformOutstream::Stdout,
-            Some(output_dir) => TransformOutstream::Dir(output_dir),
-        };
-        self.process_resolve_queue(self.options.import_path_format, outstream)?;
+        self.process_resolve_queue(self.options.import_path_format)?;
 
         if bun_core::FeatureFlags::TRACING
             && self.options.log().level.at_least(bun_ast::Level::Info)
@@ -2432,21 +2430,15 @@ impl<'a> Transpiler<'a> {
     fn process_resolve_queue(
         &mut self,
         import_path_format: options::ImportPathFormat,
-        outstream: TransformOutstream,
     ) -> crate::Result<()> {
-        let macro_load_states = MacroLoadStates::default();
         while let Some(item) = self.resolve_queue.pop_front() {
             bun_ast::Expr::data_store_reset();
             bun_ast::Stmt::data_store_reset();
             bun_ast::store_ast_alloc_heap::reset();
 
             let errors_before = self.log().errors;
-            let output_file = match self.build_with_resolve_result_eager(
-                &item,
-                import_path_format,
-                outstream,
-                &macro_load_states,
-            ) {
+            let output_file = match self.build_with_resolve_result_eager(&item, import_path_format)
+            {
                 Ok(Some(f)) => f,
                 Ok(None) => continue,
                 Err(err) => {
@@ -2530,8 +2522,6 @@ impl<'a> Transpiler<'a> {
         &mut self,
         resolve_result: &resolver::Result,
         import_path_format: options::ImportPathFormat,
-        _outstream: TransformOutstream,
-        macro_load_states: &MacroLoadStates,
     ) -> crate::Result<Option<options::OutputFile>> {
         if resolve_result.flags.is_external() {
             return Ok(None);
@@ -2604,8 +2594,7 @@ impl<'a> Transpiler<'a> {
                     file_descriptor: None,
                     opened_file: None,
                     macro_remappings,
-                    macro_js_ctx: default_macro_js_value(),
-                    macro_load_states,
+                    macro_last_argument: None,
                     jsx,
                     emit_decorator_metadata,
                     experimental_decorators,
@@ -2793,9 +2782,9 @@ impl<'a> Transpiler<'a> {
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!(
-                        "{} reading \"{}\"",
-                        err.name(),
+                        "Could not read \"{}\": {}",
                         bstr::BStr::new(file_path_pretty),
+                        bun_core::coreutils_error_map::Described(err.name()),
                     ),
                 );
                 return None;
@@ -2828,7 +2817,11 @@ impl<'a> Transpiler<'a> {
                 let _ = self.log_mut().add_error_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
-                    format_args!("{} parsing", e),
+                    format_args!(
+                        "Could not parse \"{}\": {}",
+                        bstr::BStr::new(file_path_pretty),
+                        e
+                    ),
                 );
                 return None;
             }
@@ -2837,7 +2830,11 @@ impl<'a> Transpiler<'a> {
             self.log_mut().add_error_fmt(
                 None,
                 bun_ast::Loc::EMPTY,
-                format_args!("{} while minifying", e.kind),
+                format_args!(
+                    "Could not minify \"{}\": {}",
+                    bstr::BStr::new(file_path_pretty),
+                    e.kind
+                ),
             );
             return None;
         }
@@ -2858,7 +2855,11 @@ impl<'a> Transpiler<'a> {
                 self.log_mut().add_error_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
-                    format_args!("{} while printing", e),
+                    format_args!(
+                        "Could not generate CSS for \"{}\": {}",
+                        bstr::BStr::new(file_path_pretty),
+                        e
+                    ),
                 );
                 return None;
             }
@@ -2890,13 +2891,4 @@ impl<'a> Transpiler<'a> {
             },
         ))
     }
-}
-
-/// Outstream selector for `process_resolve_queue` /
-/// `build_with_resolve_result_eager` — a runtime enum since the only
-/// behavioural difference is unused (`_ = outstream`).
-#[derive(Clone, Copy)]
-enum TransformOutstream {
-    Stdout,
-    Dir(#[expect(dead_code)] bun_sys::Fd),
 }

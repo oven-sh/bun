@@ -19,14 +19,13 @@ use crate::package_manager::{self, INBOX};
 use crate::resolution::{Resolution, Tag as ResolutionTag};
 use crate::{DependencyID, PackageID, PackageManager, lockfile::Package};
 
-// The directory handles on `PatchTask`/`ApplyPatch` are *borrowed views* of the
-// process-wide cache/temp directory descriptors. Store the raw `Fd`
+// The directory handle on `ApplyPatch` is a *borrowed view* of the
+// process-wide cache directory descriptor. Store the raw `Fd`
 // so the task's drop never closes a descriptor it doesn't own. Use
 // `Dir::borrow(&fd)` where a `&Dir` is needed.
 
 pub struct PatchTask {
-    /// Borrowed view of the process-wide temp directory fd (see comment at top of file).
-    pub(crate) tempdir: Fd,
+    pub(crate) tempdir: &'static TemporaryDirectory,
     pub(crate) project_dir: &'static [u8],
     pub(crate) callback: Callback,
     pub(crate) task: ThreadPoolTask,
@@ -129,7 +128,7 @@ pub(crate) fn parse_patch_source<'a>(
             log.add_range_error_fmt(
                 Some(source),
                 at(e.offset),
-                format_args!("failed to parse patchfile: {}", <&'static str>::from(e.err)),
+                format_args!("failed to parse patchfile: {}", e.err),
             );
             return None;
         }
@@ -343,7 +342,10 @@ impl PatchTask {
                         task_id,
                         None,
                         is_required,
-                        dep_id,
+                        crate::package_manager_task::Subject::Package {
+                            id: pkg_id,
+                            reached_by: dep_id,
+                        },
                         &pkg,
                     ) {
                         // --offline and not cached: already reported / skipped; nothing to patch
@@ -414,14 +416,17 @@ impl PatchTask {
                 Err(_no_space_left) => unreachable!(),
             };
 
-        let system_tmpdir = self.tempdir;
+        let system_tmpdir = self.tempdir.handle.fd();
         let staging = StagedEntry::new(system_tmpdir, tempdir_name);
 
         // 3. copy the unpatched files into temp dir
         let unpatched: &ZStr = patch.cache_dir_subpath_without_patch_hash.as_zstr();
         let mut files = PackageFiles {
             cache_dir: patch.cache_dir,
+            cache_dir_path: &self.tempdir.cache.path,
             cache_dir_subpath: unpatched,
+            #[cfg(windows)]
+            destination_dir_path: &self.tempdir.path,
             destination_dir_subpath: tempdir_name,
         };
         let copied = files.install(
@@ -460,7 +465,7 @@ impl PatchTask {
                     log.add_sys_error(
                         &e,
                         format_args!(
-                            "failed trying to open temporary dir to apply patch to package: {}",
+                            "failed to open the temporary folder to apply the patch to {}",
                             bun_core::fmt::for_terminal(BStr::new(unpatched.as_bytes()))
                         ),
                     );
@@ -471,7 +476,7 @@ impl PatchTask {
             // 4. apply patch
             if let Err(e) = patchfile.apply(patch_pkg_dir.fd()) {
                 log.add_error_fmt_opts(
-                    format_args!("failed applying patch file: {}", e),
+                    format_args!("failed to apply the patch file: {}", e),
                     Default::default(),
                 );
                 return Ok(());
@@ -484,7 +489,7 @@ impl PatchTask {
             if let Err(e) = sys::File::write_file(&patch_pkg_dir, buntag_zstr, b"") {
                 log.add_error_fmt_opts(
                     format_args!(
-                        "failed adding bun tag: {}",
+                        "failed to write the patch marker file: {}",
                         e.with_path(buntag_zstr.as_bytes())
                     ),
                     Default::default(),
@@ -499,7 +504,10 @@ impl PatchTask {
         if let Err(mut e) = staging.publish(patch.cache_dir, cache_dir_subpath_z, &|_| true) {
             e.err = e.err.with_path(cache_dir_subpath_z.as_bytes());
             log.add_error_fmt_opts(
-                format_args!("renaming changes to cache dir: {}", e),
+                format_args!(
+                    "failed to move the patched package into the cache directory: {}",
+                    e
+                ),
                 Default::default(),
             );
         }
@@ -591,7 +599,7 @@ impl PatchTask {
             Box::from(patchdep.path.slice(&manager.lockfile.buffers.string_bytes));
 
         let result = (manager.pending_patch_commit).patch_hash(name_and_version_hash);
-        let tempdir = manager.get_temporary_directory().handle.fd();
+        let tempdir = manager.get_temporary_directory();
         Box::new(PatchTask {
             tempdir,
             callback: Callback::CalcHash(CalcPatchHash {
@@ -658,7 +666,7 @@ impl PatchTask {
             ZBox::from_bytes(&cache_dir_subpath_bytes[..patch_hash_idx]);
         let cache_dir = stuff.cache_dir;
 
-        let tempdir = pkg_manager.get_temporary_directory().handle.fd();
+        let tempdir = pkg_manager.get_temporary_directory();
         Box::new(PatchTask {
             tempdir,
             callback: Callback::Apply(ApplyPatch {
@@ -685,4 +693,5 @@ impl PatchTask {
 use crate::PreinstallState;
 use crate::package_install::{InstallResult, Method as InstallMethod, PackageFiles};
 use crate::package_manager::Options::LogLevel;
+use crate::package_manager::directories::TemporaryDirectory;
 use crate::package_manager_task::Id as TaskId;

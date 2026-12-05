@@ -18,7 +18,7 @@ namespace Bun {
 using namespace JSC;
 
 extern "C" void Bun__eventLoop__refKeepAlive(void* bunVM);
-extern "C" void Bun__queueJSCDeferredWorkTaskConcurrently(const ::BunVmHandleRef*, void* task, BunLoopKind);
+extern "C" void Bun__queueJSCDeferredWorkTaskConcurrently(const ::BunVmHandleRef*, void* task);
 
 class JSCDeferredWorkTask {
 public:
@@ -54,14 +54,14 @@ std::optional<JSCTaskScheduler::PendingWork> JSCTaskScheduler::takePendingWork(W
     if (!pending)
         return takeFrom(scheduler.m_pendingTicketsOther);
     holder.unlockEarly();
-    Bun__VmHandle__refKeepAlive(clientData->vmHandle.get(), BunLoopKind::Regular, -1);
+    Bun__VmHandle__refKeepAlive(clientData->vmHandle.get(), -1);
     return pending;
 }
 
 void JSCTaskScheduler::onAddPendingWork(WebCore::JSVMClientData* clientData, Ref<Ticket>&& ticket, JSC::DeferredWorkTimer::WorkType kind)
 {
     auto& scheduler = clientData->deferredWorkTimer;
-    JSCTaskScheduler::PendingWork pending { Bun__VM__currentLoopKind(clientData->bunVM), 0 };
+    JSCTaskScheduler::PendingWork pending;
     // Script asked for this work (WebAssembly.compile, Atomics.waitAsync): it is the asking
     // graph's, and is dropped with it. A FinalizationRegistry's cleanup is the collector's doing,
     // for a registry that may be anybody's: it always runs.
@@ -83,7 +83,6 @@ void JSCTaskScheduler::onAddPendingWork(WebCore::JSVMClientData* clientData, Ref
 void JSCTaskScheduler::onScheduleWorkSoon(WebCore::JSVMClientData* clientData, Ref<Ticket>&& ticket, Task&& task)
 {
     auto& scheduler = clientData->deferredWorkTimer;
-    BunLoopKind loopKind = BunLoopKind::Regular;
     {
         Locker<Lock> holder { scheduler.m_lock };
         // The event loop is past its last tick: don't bother posting. Reached from
@@ -96,13 +95,11 @@ void JSCTaskScheduler::onScheduleWorkSoon(WebCore::JSVMClientData* clientData, R
             takePendingWork(clientData, ticket.ptr());
             return;
         }
-        auto it = scheduler.m_pendingTicketsKeepingEventLoopAlive.find(ticket.ptr());
-        loopKind = (it != scheduler.m_pendingTicketsKeepingEventLoopAlive.end() ? it->value : scheduler.m_pendingTicketsOther.get(ticket.ptr())).loopKind;
     }
     // Outside m_lock (markShuttingDown, on the VM's thread, needs it): a post that
     // still races the shutdown lands on the VM handle, which either queues it for
     // the teardown to release unrun or refuses it.
-    Bun__queueJSCDeferredWorkTaskConcurrently(clientData->vmHandle.get(), new JSCDeferredWorkTask(clientData, WTF::move(ticket), WTF::move(task)), loopKind);
+    Bun__queueJSCDeferredWorkTaskConcurrently(clientData->vmHandle.get(), new JSCDeferredWorkTask(clientData, WTF::move(ticket), WTF::move(task)));
 }
 
 void JSCTaskScheduler::onCancelPendingWork(WebCore::JSVMClientData* clientData, Ticket& ticket)
@@ -113,7 +110,7 @@ void JSCTaskScheduler::onCancelPendingWork(WebCore::JSVMClientData* clientData, 
 void JSCTaskScheduler::cancelWorkOfDeadRealms(WebCore::JSVMClientData* clientData, JSC::VM& vm)
 {
     auto& scheduler = clientData->deferredWorkTimer;
-    UncheckedKeyHashSet<JSGlobalObject*> deadRealms;
+    HashSet<JSGlobalObject*> deadRealms;
     {
         Locker<Lock> holder { scheduler.m_lock };
         auto collect = [&](auto& pendingTickets) {

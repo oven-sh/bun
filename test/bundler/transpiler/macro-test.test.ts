@@ -490,135 +490,363 @@ test("a Response or Blob returned from a macro is classified by its MIME essence
   expect(exitCode).toBe(0);
 });
 
-// A macro's `await` is serviced by the VM's macro event loop, so completions have to be routed by which
-// loop was current when their work started: what the macro started goes to the macro loop (or the wait
-// hangs), what the program started stays on the regular loop (or program callbacks run mid-transpile),
-// and whatever a macro started but did not await is adopted by the regular loop once the macro returns
-// (or it is stranded and its keep-alive holds the process open). These run the macro in the main VM:
-// the entry file's macros, or a module require()d so it transpiles on the main thread.
-describe("event loop routing around macros", () => {
-  const unawaited: [name: string, macroSource: string][] = [
-    [
-      "an fs.promises call inside the macro",
-      [
-        `import { promises as fs } from "node:fs";`,
-        `export function m() {`,
-        `  fs.stat(import.meta.dir).then(() => console.log("settled"));`,
-        `  return 1;`,
-        `}`,
-      ].join("\n"),
-    ],
-    [
-      "an fs.promises call at the macro module's top level",
-      [
-        `import { promises as fs } from "node:fs";`,
-        `fs.stat(import.meta.dir).then(() => console.log("settled"));`,
-        `export function m() {`,
-        `  return 1;`,
-        `}`,
-      ].join("\n"),
-    ],
-    [
-      "a fetch() inside the macro",
-      [
-        `export function m() {`,
-        `  fetch(process.env.MACRO_TEST_URL!).then(res => res.text()).then(body => console.log(body));`,
-        `  return 1;`,
-        `}`,
-      ].join("\n"),
-    ],
-    [
-      // 64 bytes or more are hashed on the WebCrypto work queue; its reply and keep-alive release come
-      // back through the pool task's ticket rather than a thread-pool job like the cases above.
-      "a crypto.subtle.digest() inside the macro",
-      [
-        `export function m() {`,
-        `  crypto.subtle.digest("SHA-256", new Uint8Array(4096)).then(() => console.log("settled"));`,
-        `  return 1;`,
-        `}`,
-      ].join("\n"),
-    ],
-    [
-      // JSC's DeferredWorkTimer: the keep-alive and the completion are registered against the loop
-      // current at WebAssembly.compile() and delivered from a JSC helper thread.
-      "a WebAssembly.compile() inside the macro",
-      [
-        `export function m() {`,
-        `  WebAssembly.compile(new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0])).then(() => console.log("settled"));`,
-        `  return 1;`,
-        `}`,
-      ].join("\n"),
-    ],
-  ];
+describe.concurrent("the thread that runs macros", () => {
+  const callers = {
+    "the entry point": `
+      import { m } from "./m.ts" with { type: "macro" };
+      console.log(m());`,
+    "import()": `console.log((await import("./page.ts")).result);`,
+    "import() with a plugin": `
+      Bun.plugin({ name: "unused", setup(build) { build.onLoad({ filter: /unused/ }, () => {}); } });
+      console.log((await import("./page.ts")).result);`,
+    "require()": `console.log(require("./page.ts").result);`,
+    "require() in a Worker": `
+      if (Bun.isMainThread) new Worker(import.meta.path);
+      else console.log(require("./page.ts").result);`,
+    "transformSync()": `console.log(new Bun.Transpiler().transformSync(page).split('"')[1]);`,
+    "transform()": `console.log((await new Bun.Transpiler().transform(page)).split('"')[1]);`,
+    "Bun.build()": `
+      const { outputs } = await Bun.build({ entrypoints: ["./page.ts"] });
+      console.log((await outputs[0].text()).split('"')[1]);`,
+  };
+  const page = `import { m } from './m.ts' with { type: 'macro' };\nexport const result = m();\n`;
 
-  test.concurrent.each(unawaited)(
-    "%s that it does not await still lets the process exit",
-    async (_name, macroSource) => {
-      await using server = Bun.serve({ port: 0, fetch: () => new Response("settled") });
-      const { lines, stderr, exitCode } = await run(
-        {
-          "m.ts": macroSource,
-          "index.ts": `import { m } from "./m.ts" with { type: "macro" };\nconsole.log("value", m());\n`,
-        },
-        { MACRO_TEST_URL: server.url.href },
-      );
-      // The continuation runs on the macro loop if the work finishes while the macro is still being waited
-      // on and on the regular loop otherwise, so its position relative to the entry module's output varies.
-      expect({ lines: lines.sort(), stderr }).toEqual({ lines: ["settled", "value 1"], stderr: "" });
-      expect(exitCode).toBe(0);
+  test.each(Object.entries(callers))("has its own globals for %s", async (_, caller) => {
+    const { lines, stderr, exitCode } = await run({
+      "bunfig.toml": `preload = ["./preload.ts"]`,
+      "preload.ts": `globalThis.fromProgram = 1;`,
+      "m.ts": `export async function m() {\n  await Bun.sleep(1);\n  return typeof globalThis.fromProgram;\n}\n`,
+      "page.ts": page,
+      "index.ts": `const page = ${JSON.stringify(page)};\nglobalThis.fromProgram = 1;\n${caller}`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["undefined"], stderr: "", exitCode: 0 });
+  });
+
+  test("is the same for every caller", async () => {
+    const { "the entry point": _, "require() in a Worker": __, ...inOrder } = callers;
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `let calls = 0;\nexport const m = () => String(++calls);\n`,
+      "page.ts": page,
+      "index.ts": [
+        `const page = ${JSON.stringify(page)};`,
+        ...Object.values(inOrder).map(caller => `{ ${caller} }\ndelete require.cache[require.resolve("./page.ts")];`),
+      ].join("\n"),
+    });
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["1", "2", "3", "4", "5", "6"], stderr: "", exitCode: 0 });
+  });
+
+  test("blocks require() until an async macro is done", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `export const m = () => Bun.sleep(50).then(() => "macro");`,
+      "page.ts": page,
+      "index.ts": `setTimeout(() => console.log("timer"));\nconsole.log(require("./page.ts").result);`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["macro", "timer"], stderr: "", exitCode: 0 });
+  });
+
+  test("leaves the program running during import()", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `export const m = async url => (await fetch(url)).status;`,
+      "index.ts": `
+        Bun.plugin({ name: "unused", setup(build) { build.onLoad({ filter: /unused/ }, () => {}); } });
+        using server = Bun.serve({ port: 0, fetch: () => new Response(null, { status: 204 }) });
+        await Bun.write("page.ts", \`import { m } from "./m.ts" with { type: "macro" }; export default m("\${server.url}");\`);
+        console.log((await import("./page.ts")).default);`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["204"], stderr: "", exitCode: 0 });
+  });
+
+  test("runs a macro while another one awaits", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `
+        const { promise, resolve } = Promise.withResolvers();
+        let calls = 0;
+        export function m() {
+          if (++calls === 2) resolve("both");
+          return promise;
+        }`,
+      "a.ts": page,
+      "b.ts": page,
+      "index.ts": `const a = import("./a.ts");\nconsole.log(require("./b.ts").result, (await a).result);`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["both both"], stderr: "", exitCode: 0 });
+  });
+
+  test("does not keep the process alive", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `export function m() {\n  setInterval(() => {}, 1);\n  return "macro";\n}\n`,
+      "index.ts": callers["the entry point"],
+    });
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["macro"], stderr: "", exitCode: 0 });
+  });
+
+  test("goes on after an uncaught error", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `
+        export function m() {
+          setTimeout(() => { throw new Error("uncaught in the macro"); });
+          return Bun.sleep(5).then(() => Bun.file(import.meta.path).exists());
+        }`,
+      "index.ts": callers["the entry point"],
+    });
+    expect(stderr).toContain("error: uncaught in the macro");
+    expect({ lines, exitCode }).toEqual({ lines: ["true"], exitCode: 0 });
+  });
+
+  test("awaits the promises inside of a value in order", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `
+        export function m() {
+          const later = value => Bun.sleep(1).then(() => (Bun.gc(true), value));
+          const shared = later({ a: later([1, later(2), 3]) });
+          return { first: shared, get second() { return later(new Response("text", { headers: { "content-type": "text/plain" } })); }, third: [shared] };
+        }`,
+      "index.ts": `import { m } from "./m.ts" with { type: "macro" };\nconsole.log(JSON.stringify(m()));`,
+    });
+    const shared = { a: [1, 2, 3] };
+    expect({ lines, stderr, exitCode }).toEqual({
+      lines: [JSON.stringify({ first: shared, second: "text", third: [shared] })],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.each(["function", "async function"])("runs what a %s has queued before the caller goes on", async kind => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `
+        process.nextTick(() => {});
+        export ${kind} m() {
+          // A caller that goes on too early prints first.
+          queueMicrotask(() => (Bun.sleepSync(100), console.log("microtask")));
+          process.nextTick(() => console.log("tick"));
+          return typeof globalThis.fromProgram;
+        }`,
+      "a.ts": page,
+      "b.ts": page,
+      "index.ts": `globalThis.fromProgram = 1;\nconsole.log(require("./a.ts").result);\nconsole.log(require("./b.ts").result);`,
+    });
+    const call = ["tick", "microtask", "undefined"];
+    expect({ lines, stderr, exitCode }).toEqual({ lines: [...call, ...call], stderr: "", exitCode: 0 });
+  });
+
+  test("answers a call before it runs the next one", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `
+        import { existsSync } from "node:fs";
+        let calls = 0;
+        export function m() {
+          // Nothing tells that the other calls are queued.
+          if (++calls === 2) Bun.sleepSync(200);
+          if (calls === 4) for (let i = 0; i < 300 && !existsSync("answered-3"); i++) Bun.sleepSync(10);
+          return calls + (existsSync("answered-3") ? " after 3" : "");
+        }`,
+      "index.ts": `
+        const call = async () => {
+          const result = (await new Bun.Transpiler().transform(${JSON.stringify(page)})).split('"')[1];
+          require("node:fs").writeFileSync("answered-" + result, "");
+          return result;
+        };
+        await call();
+        console.log((await Promise.all([call(), call(), call()])).sort().join());`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["2,3,4 after 3"], stderr: "", exitCode: 0 });
+  });
+
+  test("exits while other calls are queued", async () => {
+    const names = Array.from({ length: 8 }, (_, i) => `page${i}.ts`);
+    const { lines, stderr, exitCode } = await run(
+      {
+        "m.ts": `
+          let calls = 0;
+          export function m() {
+            console.log(++calls);
+            // Nothing tells that the other calls are queued.
+            if (calls === 2) Bun.sleepSync(100), process.exit(3);
+          }`,
+        ...Object.fromEntries(names.map(name => [name, page])),
+        "index.ts": `require("./page0.ts");\nawait Bun.build({ entrypoints: ${JSON.stringify(names)} });`,
+      },
+      { BUN_DESTRUCT_VM_ON_EXIT: "1" },
+    );
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["1", "2"], stderr: "", exitCode: 3 });
+  });
+
+  test("has its own plugins", async () => {
+    const plugin = (text: string) =>
+      `Bun.plugin({ name: "foo", setup(build) { build.onLoad({ filter: /\\.foo$/ }, () => ({ exports: { default: "${text}" }, loader: "object" })); } });`;
+    const { lines, stderr, exitCode } = await run({
+      "a.foo": "",
+      "m.ts": `${plugin("of the macro")}\nexport const m = async () => (await import("./a.foo")).default;`,
+      "page.ts": page,
+      "index.ts": `${plugin("of the program")}\nconsole.log(require("./page.ts").result, require("./a.foo").default);`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["of the macro of the program"], stderr: "", exitCode: 0 });
+  });
+
+  test.each(["transformSync()", "transform()", "Bun.build()"] as const)(
+    "has the options of the process when %s starts it",
+    async caller => {
+      const { lines, stderr, exitCode } = await run({
+        "bunfig.toml": `env = false\n[define]\nDEFINED = '"defined"'`,
+        ".env": "FROM_FILE=loaded",
+        "m.ts": `export const m = () => DEFINED + " " + process.env.FROM_FILE;`,
+        "page.ts": page,
+        "index.ts": `const page = ${JSON.stringify(page)};\n${callers[caller]}`,
+      });
+      expect({ lines, stderr, exitCode }).toEqual({ lines: ["defined undefined"], stderr: "", exitCode: 0 });
     },
   );
 
-  // The program's digest finishes (microseconds, on the work queue) while the macro is parked in its
-  // 200 ms wait. Its callback belongs to the program: it must run after require() returns, not inside
-  // the macro's wait underneath the transpiler, so the macro never sees "program" in the log.
-  test.concurrent("a program completion that arrives during a macro waits for the macro to return", async () => {
+  test("does not have the options of Bun.build()", async () => {
     const { lines, stderr, exitCode } = await run({
-      "m.ts": [
-        `export async function probe() {`,
-        `  await Bun.sleep(200);`,
-        `  return JSON.stringify(globalThis.log);`,
-        `}`,
-      ].join("\n"),
-      "with-macro.ts": `import { probe } from "./m.ts" with { type: "macro" };\nexport const seen = probe();\n`,
-      "index.ts": [
-        `globalThis.log = [];`,
-        `const digest = crypto.subtle.digest("SHA-256", new Uint8Array(4096)).then(() => globalThis.log.push("program"));`,
-        `const { seen } = require("./with-macro.ts");`,
-        `globalThis.log.push("required");`,
-        `await digest;`,
-        `console.log(seen, JSON.stringify(globalThis.log));`,
-      ].join("\n"),
+      "m.ts": `export const m = () => typeof DEFINED;`,
+      "page.ts": page,
+      "index.ts": `
+        const { outputs } = await Bun.build({ entrypoints: ["./page.ts"], define: { DEFINED: "1" } });
+        console.log((await outputs[0].text()).split('"')[1]);`,
     });
-    expect({ lines, stderr }).toEqual({ lines: [`[] ["required","program"]`], stderr: "" });
-    expect(exitCode).toBe(0);
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["undefined"], stderr: "", exitCode: 0 });
   });
 
-  // If a program callback did run mid-macro, work it started there would be routed to the macro loop and,
-  // finishing after the macro returned, would need the regular loop to adopt it. Either way the chain
-  // must complete and the process must exit.
-  test.concurrent("work chained off a program completion across a macro completes", async () => {
-    const { lines, stderr, exitCode } = await run({
-      "m.ts": `export async function probe() {\n  await Bun.sleep(200);\n  return 1;\n}\n`,
-      "with-macro.ts": `import { probe } from "./m.ts" with { type: "macro" };\nexport const value = probe();\n`,
-      "index.ts": [
-        `import { promises as fs } from "node:fs";`,
-        `const chained = crypto.subtle`,
-        `  .digest("SHA-256", new Uint8Array(4096))`,
-        `  .then(() => fs.stat(import.meta.dir))`,
-        `  .then(() => "chained");`,
-        `const { value } = require("./with-macro.ts");`,
-        `console.log(value, await chained);`,
-      ].join("\n"),
+  test("resolves and loads files like the program", async () => {
+    const { lines, stderr, exitCode } = await run(
+      {
+        "vendor/dep/index.ts": `export default "from NODE_PATH";`,
+        "file.unknown": "not a script",
+        "m.ts": `import dep from "dep";\nimport file from "./file.unknown";\nexport const m = () => dep + " " + typeof file;`,
+        "index.ts": callers["the entry point"],
+      },
+      { NODE_PATH: "vendor" },
+    );
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["from NODE_PATH string"], stderr: "", exitCode: 0 });
+  });
+
+  test("rejects promises that are fulfilled with each other", async () => {
+    const { stderr, exitCode } = await run({
+      "m.ts": `
+        export function m() {
+          const [a, b] = [Promise.withResolvers(), Promise.withResolvers()];
+          a.promise.then = b.promise.then = undefined;
+          a.resolve(b.promise);
+          b.resolve(a.promise);
+          return a.promise;
+        }`,
+      "index.ts": callers["the entry point"],
     });
-    expect({ lines, stderr }).toEqual({ lines: ["1 chained"], stderr: "" });
-    expect(exitCode).toBe(0);
+    expect(stderr).toContain("error: The value returned by this macro is nested too deeply");
+    expect(exitCode).toBe(1);
+  });
+
+  test("gets a copy of the context of transformSync()", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `export const m = context => context.name + ++context.calls;`,
+      "index.ts": `
+        const transpiler = new Bun.Transpiler();
+        const code = 'import { m } from "./m.ts" with { type: "macro" }; f(m(), m());';
+        const context = { name: "call", calls: 0 };
+        console.log(transpiler.transformSync(code, context).trim(), context.calls);
+        try {
+          transpiler.transformSync(code, { greet() {} });
+        } catch (error) {
+          console.log(error.name);
+        }`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({
+      lines: [`f("call1", "call1"); 0`, "DataCloneError"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("gets the Blobs in the context of transformSync()", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "file.txt": "file",
+      "m.ts": `export const m = async context => (await context.blob.text()) + " " + (await context.file.text());`,
+      "index.ts": `
+        const code = 'import { m } from "./m.ts" with { type: "macro" }; f(m());';
+        console.log(new Bun.Transpiler().transformSync(code, { blob: new Blob(["blob"]), file: Bun.file("file.txt") }).trim());`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({ lines: [`f("blob file");`], stderr: "", exitCode: 0 });
+  });
+
+  test.each([`new Error("returned")`, `[new Error("returned")]`])("fails a macro that returns %s", async value => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `export const m = () => ${value};`,
+      "index.ts": `import { m } from "./m.ts" with { type: "macro" };\nexport const unused = () => m();\nconsole.log("ran");`,
+    });
+    expect(stderr.match(/error: returned/g)).toEqual(["error: returned"]);
+    expect({ stdout: lines.join(""), exitCode }).toEqual({ stdout: "", exitCode: 1 });
+  });
+
+  test.each([
+    `throw new Error("thrown");`,
+    `return Bun.sleep(1).then(() => ({ get a() { throw new Error("thrown"); } }));`,
+  ])("prints what a macro throws: %s", async body => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `export function m() {\n  ${body}\n}\n`,
+      "index.ts": `import { m } from "./m.ts" with { type: "macro" };\nconsole.log(m());`,
+    });
+    expect(stderr.match(/^error: .*/gm)).toEqual(["error: thrown", "error: This macro threw an exception"]);
+    expect({ stdout: lines.join(""), exitCode }).toEqual({ stdout: "", exitCode: 1 });
+  });
+
+  test("leaves the IPC channel to the program", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `export function m() {\n  process.disconnect?.();\n  return process.connected;\n}\n`,
+      "child.ts": `
+        import { m } from "./m.ts" with { type: "macro" };
+        process.send([m(), process.connected]);`,
+      "index.ts": `
+        const child = Bun.spawn({ cmd: [process.execPath, "child.ts"], stdout: "ignore", ipc: message => console.log(JSON.stringify(message)) });
+        process.exitCode = await child.exited;`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["[false,true]"], stderr: "", exitCode: 0 });
+  });
+
+  test("runs the macros of code that a macro passes to transform(), but not to transformSync()", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "inner.ts": `export const inner = () => "inner";`,
+      "m.ts": `
+        export async function m() {
+          const transpiler = new Bun.Transpiler();
+          const code = 'import { inner } from "./inner.ts" with { type: "macro" }; f(inner());';
+          try {
+            transpiler.transformSync(code);
+          } catch (error) {
+            console.log(error.message);
+          }
+          return (await transpiler.transform(code)).trim();
+        }`,
+      "index.ts": callers["the entry point"],
+    });
+    expect({ lines, stderr, exitCode }).toEqual({
+      lines: [
+        `A macro cannot synchronously transpile code that calls a macro: use "await transpiler.transform()"`,
+        `f("inner");`,
+      ],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("reports a macro that fails to load every time it is called", async () => {
+    const { lines, exitCode } = await run({
+      "m.ts": `throw new Error("thrown at load");\nexport const m = () => 1;`,
+      "a.ts": page,
+      "b.ts": page,
+      "index.ts": `
+        for (const file of ["./a.ts", "./b.ts"]) {
+          try {
+            require(file);
+          } catch (error) {
+            console.log(error.message);
+          }
+        }`,
+    });
+    expect({ lines, exitCode }).toEqual({ lines: Array(2).fill("The macro failed: MacroLoadError"), exitCode: 0 });
   });
 });
 
-// A module that is not the entry point is transpiled on a worker thread, where no VM exists yet. The
-// macro VM created there has to take the CLI's transform options, or the macro module never sees
-// `--define`.
 test("a macro in a module transpiled off the main thread sees --define", async () => {
   using dir = tempDir("macro-off-thread-define", {
     "m.ts": `export function mode() {\n  return process.env.MODE ?? "none";\n}\n`,
@@ -634,44 +862,6 @@ test("a macro in a module transpiled off the main thread sees --define", async (
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ lastLine: stdout.trim().split("\n").pop(), stderr }).toEqual({ lastLine: "prod", stderr: "" });
-  expect(exitCode).toBe(0);
-});
-
-// `Bun.build()` parses on the process-wide worker pool. The macro VM a worker creates takes the
-// options of the build that creates it and lives on after that build, so this runs in its own
-// process: an earlier build in the same process would otherwise decide what the macro sees.
-test("Bun.build() passes define and loader to the macro VM", async () => {
-  using dir = tempDir("macro-build-api-options", {
-    "entry.ts": `import { mode, banner } from "./macro.ts" with { type: "macro" };\nconsole.log(mode(), banner());\n`,
-    "macro.ts": [
-      `import banner_ from "./banner.dat";`,
-      `export function mode() {\n  return process.env.MODE ?? "none";\n}`,
-      `export function banner() {\n  return banner_;\n}`,
-      ``,
-    ].join("\n"),
-    "banner.dat": "hello from a text loader",
-    "build.ts": `
-      const result = await Bun.build({
-        entrypoints: ["./entry.ts"],
-        target: "bun",
-        define: { "process.env.MODE": '"prod"' },
-        loader: { ".dat": "text" },
-      });
-      console.log(await result.outputs[0].text());
-    `,
-  });
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "run", "build.ts"],
-    env: bunEnv,
-    cwd: String(dir),
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ lastLine: stdout.trim().split("\n").pop(), stderr }).toEqual({
-    lastLine: `console.log("prod", "hello from a text loader");`,
-    stderr: "",
-  });
   expect(exitCode).toBe(0);
 });
 
@@ -740,6 +930,23 @@ describe("--no-macros", () => {
       },
       exitCode: 0,
     });
+    expect(existsSync(path.join(String(dir), "MACRO_RAN"))).toBe(false);
+  });
+
+  test.concurrent("bun --no-macros rejects the import() of a file that calls a macro", async () => {
+    using dir = tempDir("runtime-no-macros", {
+      ...files,
+      "index.ts": `await import("./entry.ts").catch(error => console.log(error.message));`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--no-macros", "index.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "Macros are disabled\n", stderr: "", exitCode: 0 });
     expect(existsSync(path.join(String(dir), "MACRO_RAN"))).toBe(false);
   });
 
@@ -903,7 +1110,7 @@ test("bun build reports a macro result that is nested too deeply", async () => {
   expect(exitCode).toBe(1);
 });
 
-// Each parse thread creates a macro VM on its first macro call, and that VM loads the cwd's `.env` files.
+// The first macro call creates the macro VM, which loads the cwd's `.env` files.
 describe("macro VM env loader", () => {
   const macroModules = 8;
   const files: Record<string, string> = {

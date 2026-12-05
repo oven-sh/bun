@@ -157,11 +157,14 @@ describe("heapStats() mimalloc integration", () => {
           "-e",
           `
           import { heapStats } from "bun:jsc";
+          import { readdirSync, readFileSync } from "node:fs";
           const rss = () => process.memoryUsage.rss() / 1048576;
           // the bytes the allocator handed back to the OS so far
           const purged = () => heapStats().mimalloc.purged / 1048576;
-          // The allocator starts its purge thread the first time a thread blocks.
-          await Bun.sleep(1);
+          // The allocator starts its purge thread the first time a thread blocks, which a timer that is due doesn't make it do.
+          const threads = () => readdirSync("/proc/self/task").map(id => readFileSync("/proc/self/task/" + id + "/comm", "utf8"));
+          for (const end = performance.now() + 30_000; !threads().includes("mi-scavenger\\n"); await Bun.sleep(1))
+            if (performance.now() > end) throw new Error("the purge thread did not start");
           const first = [], second = [];
           for (let i = 0; i < 32; i++) first.push(new Uint8Array(8 * 1024 * 1024).fill(1));
           for (let i = 0; i < 16; i++) second.push(new Uint8Array(8 * 1024 * 1024).fill(1));
@@ -307,6 +310,50 @@ describe("heapStats() mimalloc integration", () => {
       // The two 256 KiB buffers of a request are 128 pages of 4 KiB: about a hundred faults for every request when the
       // sweeps in between give the buffers back, one or two when they leave them.
       expect(perRequest).toBeLessThan(20);
+    },
+  );
+
+  // Linux only: reads /proc/self/smaps_rollup, as RssAnon is inexact on some kernels. Not ASAN: malloc is not mimalloc there.
+  test.concurrent.skipIf(!isLinux || isASAN)(
+    "the scratch of fs.readFileSync is resident only where it was written",
+    async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+        const fs = require("fs");
+        const page = Buffer.alloc(4096);
+        const anonymous = () => {
+          const fd = fs.openSync("/proc/self/smaps_rollup", "r");
+          const status = page.latin1Slice(0, fs.readSync(fd, page));
+          fs.closeSync(fd);
+          return Number(/^Anonymous:\\s+(\\d+) kB/m.exec(status)[1]);
+        };
+        // Leaves free blocks of the scratch's size that were used and given back: a zeroed allocation writes all of one.
+        let buffers = Array.from({ length: 48 }, () => new Uint8Array(256 * 1024).fill(1));
+        globalThis.kept = buffers.filter((_, index) => index % 6 === 0);
+        const full = anonymous();
+        buffers = null;
+        Bun.gc(true);
+        const deadline = performance.now() + 3000;
+        let before;
+        while (full - (before = anonymous()) < 256 * 20 && performance.now() < deadline) await Bun.sleep(20);
+        fs.readFileSync("/proc/self/status");
+        console.log(JSON.stringify({ purged: full - before, added: anonymous() - before }));
+        `,
+        ],
+        env: { ...bunEnv, BUN_GC_TIMER_DISABLE: "1", MIMALLOC_PURGE_HOLES_LARGE_FLOOR: "0" },
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toMatch(/^\{.*\}\n$/);
+      const { purged, added } = JSON.parse(stdout);
+      // Half of the freed blocks: not every build gives all of them back.
+      expect(purged).toBeGreaterThanOrEqual(256 * 20);
+      expect(added).toBeLessThan(128);
+      expect(exitCode).toBe(0);
     },
   );
 });

@@ -1,5 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isCI, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -9,7 +9,8 @@ import { Guards, textOfStaticTableEntry } from "../../../src/codegen/builtins/gu
 import { removableFeatures } from "../../../src/codegen/removable-entry-points.ts";
 import { builtinUsesPath, builtinUsesSkipReason, skipNotice } from "./toy-program.ts";
 
-setDefaultTimeout(60_000);
+// CI has a limit of its own.
+if (!isCI) setDefaultTimeout(60_000);
 
 const [feature, otherFeature] = removableFeatures()
   .features.filter(each => !each.isEngine)

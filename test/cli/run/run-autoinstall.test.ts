@@ -1924,11 +1924,8 @@ describe.concurrent("a failed registry lookup is retried by the next resolve", (
 });
 
 // Resolving a package that is not installed waits for the registry inside a
-// synchronous call. That wait must block the thread. It used to run the JS
-// event loop, so timers, immediates and other sockets' callbacks ran inside
-// `require()`, and a `Bun.serve` handler that made the call read another
-// request's url out of the shared receive buffer.
-describe.concurrent("auto-install does not run the event loop inside", () => {
+// synchronous call. That wait blocks the thread.
+describe.concurrent("auto-install blocks the thread in", () => {
   // Answers 404, and holds the first request for `packageName` until `release()`.
   function gatedRegistry(packageName: string) {
     const requested = Promise.withResolvers<void>();
@@ -2104,10 +2101,7 @@ describe.concurrent("auto-install does not run the event loop inside", () => {
   });
 
   // https://github.com/oven-sh/bun/issues/43842. A handler memoises the import()
-  // of an optional peer that is not installed. While the first import() waited
-  // for the registry, the event loop ran the other requests' handlers inside it,
-  // before `p` was assigned. Each of them called import() again, inside the one
-  // before, and with enough requests the stack overflowed.
+  // of an optional peer that is not installed.
   test("a memoised import(), which runs once for concurrent requests", async () => {
     using registry = gatedRegistry("not-installed");
     using dir = tempDir("autoinstall-no-reentry-memoised", {

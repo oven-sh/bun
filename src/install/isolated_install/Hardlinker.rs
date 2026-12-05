@@ -46,15 +46,10 @@ impl Hardlinker {
 
         #[cfg(windows)]
         {
-            let mut cwd_buf = bun_paths::w_path_buffer_pool::get();
-            let dest_cwd: &[u16] = match sys::get_fd_path_w(Fd::cwd(), &mut cwd_buf[..]) {
-                Ok(s) => &*s,
-                Err(_) => return Err(sys::Error::from_code(sys::E::ACCES, sys::Tag::link)),
-            };
             // `dest` is absolute for an entry of the global virtual store.
-            let mut nt_dest = OSPath::resolve(&[dest_cwd, &self.dest]);
+            let mut nt_dest = OSPath::from_top_level_dir();
+            nt_dest.resolve_in_place(&[&self.dest]);
             nt_dest.make_nt_path();
-            drop(cwd_buf);
 
             while let Some(entry) = self.walker.next()? {
                 let dest = self.dest.push_scoped(entry.path);
@@ -84,11 +79,11 @@ impl Hardlinker {
                             }
                         };
                         match link_err1.get_errno() {
-                            sys::E::UV_EEXIST | sys::E::EEXIST => {
+                            sys::E::EEXIST => {
                                 print_retry("already exists");
                                 let _ = Fd::cwd().delete_tree(&bun_paths::Path::from(&dest));
                             }
-                            sys::E::UV_ENOENT | sys::E::ENOENT => {
+                            sys::E::ENOENT => {
                                 print_retry("doesn't exist");
                                 let Some(dest_parent) = dest.dirname() else {
                                     return Err(link_err1);

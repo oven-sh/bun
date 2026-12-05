@@ -1099,6 +1099,28 @@ describe.concurrent("cancel()", () => {
   });
 });
 
+test("process.exit() from the code of a parameter sends the queries that are ahead of it", async () => {
+  await using server = await cancelServer();
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const sql = new Bun.SQL(process.env.URL, { max: 1 });
+       const select = toString => sql\`select \${{ toString }}::text as v\`.execute();
+       await Promise.all([select(() => "first"), select(() => process.exit(0))]);`,
+    ],
+    // Closes the socket. Windows resets the ones that a process leaves open, which drops what the server hasn't read.
+    env: { ...bunEnv, URL: server.url, BUN_DESTRUCT_VM_ON_EXIT: "1" },
+    stdio: ["ignore", "inherit", "inherit"],
+  });
+  await server.batch(1);
+  const closed = once(server.sockets[0], "close");
+  server.reply(...described(1), pgReadyForQuery());
+  await closed;
+  expect(server.messages).toBe("PDSBES");
+  expect(await proc.exited).toBe(0);
+});
+
 test("the native query handle refuses a second run()", async () => {
   await using server = await cancelServer();
   await using sql = new SQL(server.url, { max: 1 });

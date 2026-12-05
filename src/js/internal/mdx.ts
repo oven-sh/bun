@@ -1,12 +1,18 @@
 // Loaded when the CLI receives an MDX entry point.
 
-import type { HTMLBundle, Server } from "bun";
+import type { HTMLBundle } from "bun";
 const initial = performance.now();
 const argv = process.argv;
 
 const path = require("node:path");
 const fs = require("node:fs");
 const os = require("node:os");
+const {
+  defaultServeFlags,
+  parseServeFlag,
+  serveOnFreePort,
+  printBannerAndHandleShortcuts,
+} = require("internal/serve_cli");
 
 const env = Bun.env;
 
@@ -75,44 +81,7 @@ function emitMdxHtmlShell(wrapperScriptName: string, title: string) {
 async function start() {
   let args: string[] = [];
   const cwd = process.cwd();
-  let hostname = "localhost";
-  let port: number | undefined = undefined;
-  let enableConsoleLog = false;
-
-  const parseHostnameAndPort = (value: string) => {
-    let parsedHostname = value;
-    let parsedPort: number | undefined = undefined;
-
-    if (parsedHostname.includes(":")) {
-      // Bracketed IPv6 host, optionally followed by :port.
-      if (parsedHostname.startsWith("[") && parsedHostname.includes("]")) {
-        const closingBracketIndex = parsedHostname.indexOf("]");
-        const host = parsedHostname.slice(1, closingBracketIndex);
-        const trailing = parsedHostname.slice(closingBracketIndex + 1);
-        parsedHostname = host;
-
-        if (trailing.startsWith(":")) {
-          const portString = trailing.slice(1);
-          if (portString.length > 0) {
-            parsedPort = parseInt(portString, 10);
-          }
-        }
-      } else {
-        // Non-bracketed host: split on the final colon so IPv6 colons are preserved.
-        const lastColonIndex = parsedHostname.lastIndexOf(":");
-        if (lastColonIndex !== -1) {
-          const host = parsedHostname.slice(0, lastColonIndex);
-          const portString = parsedHostname.slice(lastColonIndex + 1);
-          if (host.length > 0 && !host.endsWith(":") && portString.length > 0) {
-            parsedHostname = host;
-            parsedPort = parseInt(portString, 10);
-          }
-        }
-      }
-    }
-
-    return { hostname: parsedHostname, port: parsedPort };
-  };
+  const flags = defaultServeFlags();
 
   for (let i = 1, argvLength = argv.length; i < argvLength; i++) {
     const arg = argv[i];
@@ -120,25 +89,8 @@ async function start() {
       arg.includes("*") || arg.includes("**") || arg.includes("{") || arg.includes("/") || arg.includes("\\");
 
     if (!arg.endsWith(".mdx") && !isFileLikeArg) {
-      if (arg.startsWith("--hostname=")) {
-        const parsed = parseHostnameAndPort(arg.slice("--hostname=".length));
-        hostname = parsed.hostname;
-        if (parsed.port !== undefined) {
-          port = parsed.port;
-        }
-      } else if (arg.startsWith("--port=")) {
-        port = parseInt(arg.slice("--port=".length), 10);
-      } else if (arg.startsWith("--host=")) {
-        const parsed = parseHostnameAndPort(arg.slice("--host=".length));
-        hostname = parsed.hostname;
-        if (parsed.port !== undefined) {
-          port = parsed.port;
-        }
-      } else if (arg === "--console") {
-        enableConsoleLog = true;
-      } else if (arg === "--no-console") {
-        enableConsoleLog = false;
-      }
+      const used = parseServeFlag(argv, i, flags);
+      if (used > 1) i += used - 1;
 
       if (arg === "--help") {
         console.log(`
@@ -149,8 +101,8 @@ Usage:
 
 Options:
 
-  --port=<NUM>
-  --host=<STR>, --hostname=<STR>
+  --port <NUM>
+  --host <STR>, --hostname <STR>
   --console # print console logs from browser
   --no-console # don't print console logs from browser
 Examples:
@@ -311,119 +263,45 @@ Examples:
     {} as Record<string, HTMLBundle>,
   );
 
-  let server: Server;
-  getServer: {
-    try {
-      server = Bun.serve({
-        static: staticRoutes,
-        development:
-          env.NODE_ENV !== "production"
-            ? {
-                console: enableConsoleLog,
-                hmr: undefined,
-              }
-            : false,
-        hostname,
-        port,
-        fetch() {
-          return new Response("Not found", { status: 404 });
-        },
-      });
-      break getServer;
-    } catch (error: any) {
-      if (error?.code === "EADDRINUSE") {
-        let defaultPort = port || parseInt(env.PORT || env.BUN_PORT || env.NODE_PORT || "3000", 10);
-        for (let remainingTries = 5; remainingTries > 0; remainingTries--) {
-          try {
-            server = Bun.serve({
-              static: staticRoutes,
-              development:
-                env.NODE_ENV !== "production"
-                  ? {
-                      console: enableConsoleLog,
-                      hmr: undefined,
-                    }
-                  : false,
-              hostname,
-              port: ++defaultPort,
-              fetch() {
-                return new Response("Not found", { status: 404 });
-              },
-            });
-            break getServer;
-          } catch (retryError: any) {
-            if (retryError?.code === "EADDRINUSE") {
-              continue;
+  const server = serveOnFreePort(
+    "bun mdx",
+    port => ({
+      routes: staticRoutes,
+      development:
+        env.NODE_ENV !== "production"
+          ? {
+              console: flags.console,
+              hmr: undefined,
             }
-            throw retryError;
-          }
-        }
-      }
-      throw error;
-    }
-  }
-
+          : false,
+      hostname: flags.hostname ?? "localhost",
+      port,
+      fetch() {
+        return new Response("Not found", { status: 404 });
+      },
+    }),
+    flags.port,
+  );
   const elapsed = (performance.now() - initial).toFixed(2);
-  const enableANSIColors = Bun.enableANSIColors;
 
-  function printInitialMessage(isFirst: boolean) {
-    let pathnameToPrint;
-    if (servePaths.length === 1) {
-      pathnameToPrint = servePaths[0];
-    } else {
-      const indexRoute = servePaths.find(a => a === "index" || a === "" || a === "/");
-      pathnameToPrint = indexRoute !== undefined ? indexRoute : servePaths[0];
-    }
-
-    pathnameToPrint ||= "/";
-    if (pathnameToPrint === "*") {
-      pathnameToPrint = "/";
-    }
-
-    if (enableANSIColors) {
-      let topLine = `${server.development ? "\x1b[34;7m DEV \x1b[0m " : ""}\x1b[1;34m\x1b[5mBun\x1b[0m \x1b[1;34mv${Bun.version}\x1b[0m`;
-      if (isFirst) {
-        topLine += ` \x1b[2mready in\x1b[0m \x1b[1m${elapsed}\x1b[0m ms`;
-      }
-      console.log(topLine + "\n");
-      console.log(`\x1b[1;34m➜\x1b[0m \x1b[36m${new URL(pathnameToPrint, server!.url)}\x1b[0m`);
-    } else {
-      let topLine = `Bun v${Bun.version}`;
-      if (isFirst) {
-        if (server.development) {
-          topLine += " dev server";
-        }
-        topLine += ` ready in ${elapsed} ms`;
-      }
-      console.log(topLine + "\n");
-      console.log(`url: ${new URL(pathnameToPrint, server!.url)}`);
-    }
-
-    if (htmlImports.length > 1 || (servePaths[0] !== "" && servePaths[0] !== "*")) {
-      console.log("\nRoutes:");
-      const pairs: { route: string; importPath: string }[] = [];
-      for (let i = 0, length = servePaths.length; i < length; i++) {
-        pairs.push({ route: servePaths[i], importPath: args[i] });
-      }
-      pairs.sort((a, b) => {
-        if (b.route === "") return 1;
-        if (a.route === "") return -1;
-        return a.route.localeCompare(b.route);
-      });
-      for (let i = 0, length = pairs.length; i < length; i++) {
-        const { route, importPath } = pairs[i];
-        const isLast = i === length - 1;
-        const prefix = isLast ? "  └── " : "  ├── ";
-        if (enableANSIColors) {
-          console.log(`${prefix}\x1b[36m/${route}\x1b[0m \x1b[2m→ ${path.relative(process.cwd(), importPath)}\x1b[0m`);
-        } else {
-          console.log(`${prefix}/${route} → ${path.relative(process.cwd(), importPath)}`);
-        }
-      }
-    }
+  let pathnameToPrint;
+  if (servePaths.length === 1) {
+    pathnameToPrint = servePaths[0];
+  } else {
+    const indexRoute = servePaths.find(a => a === "index" || a === "" || a === "/");
+    pathnameToPrint = indexRoute !== undefined ? indexRoute : servePaths[0];
+  }
+  pathnameToPrint ||= "/";
+  if (pathnameToPrint === "*") {
+    pathnameToPrint = "/";
   }
 
-  printInitialMessage(true);
+  const routes =
+    htmlImports.length > 1 || (servePaths[0] !== "" && servePaths[0] !== "*")
+      ? servePaths.map((route, i) => ({ route, file: args[i] }))
+      : [];
+
+  printBannerAndHandleShortcuts({ server, elapsed, pathname: pathnameToPrint, routes });
 }
 
 export default { start };

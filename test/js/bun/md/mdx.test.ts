@@ -1290,6 +1290,46 @@ describe("MDX direct serve mode", () => {
     expect(res.status).toBe(200);
   });
 
+  // The flags are parsed by internal/serve_cli, as for `bun index.html`.
+  test("--port and --hostname take a separate value", async () => {
+    using dir = tempDir("mdx-flag-values", {
+      "index.mdx": `# Hello`,
+    });
+    linkNodeModules(String(dir));
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "index.mdx", "--port", "0", "--hostname", "127.0.0.1"],
+      cwd: String(dir),
+      env: { ...bunEnv, NO_COLOR: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const output = await readUntil(proc, text => URL_REGEX.test(text));
+    const url = new URL(output.match(URL_REGEX)![1]);
+    expect(url.hostname).toBe("127.0.0.1");
+    expect(url.port).not.toBe("3000");
+    expect((await fetch(url)).status).toBe(200);
+  });
+
+  test("--port rejects a value that is not a port", async () => {
+    using dir = tempDir("mdx-bad-port", {
+      "index.mdx": `# Hello`,
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "index.mdx", "--port=abc"],
+      cwd: String(dir),
+      env: { ...bunEnv, NO_COLOR: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr }).toMatchObject({ stdout: "", stderr: expect.stringContaining('"--port" needs a port') });
+    expect(exitCode).not.toBe(0);
+  });
+
   test("complex fixture direct serve bundle has no unresolved placeholders", async () => {
     const fixture = fs.readFileSync(path.join(fixtureDir, "complex-frontmatter.mdx"), "utf8");
     using dir = tempDir("mdx-complex-serve", {

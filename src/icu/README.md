@@ -45,22 +45,32 @@ Run it after each change of `format/` or `src/icu_pack`. The input is `icudt79l.
 output depends on nothing else, which CI checks, and the packer reads back what it has written.
 
 No call may take longer than with ICU4C's package, neither the first one nor those that follow
-(`bench/snippets/intl-hot-paths.mjs`, with and without `FIRST=1`). So nothing is expanded that the call does not read,
+(`bench/snippets/intl-hot-paths.mjs`, with and without `FIRST=1`). So little is expanded that the call does not read,
 and nothing twice.
 
-| What                                | Form                                                                    | Expanded                |
-| ----------------------------------- | ----------------------------------------------------------------------- | ----------------------- |
-| Text of locales                     | Pieces from a table of the language, and copies from a similar language | In chunks of about 1 KB |
-| Collation                           | Runs of weights, and for each tailoring what it changes                 | 32 code points          |
-| Han in Chinese and Japanese order   | A weight for each character, and above U+FFFF a bitmap to find it       | No                      |
-| The rest of the Japanese order      | A trie, as in ICU4C                                                     | No                      |
-| Dictionaries for breaking text      | A trie with bitmaps in the place of pointers                            | No                      |
-| Break rules, `rbnf/`, `CurrencyMap` | Literal bytes and copies                                                | A file                  |
-| Other bundles                       | As in `.res` files, with shared keys and strings                        | No                      |
-| Normalization, emoji                | As in ICU4C                                                             | No                      |
+| What                                | Form                                                              | Expanded                 |
+| ----------------------------------- | ----------------------------------------------------------------- | ------------------------ |
+| Long lists of names, date skeletons | Pieces from a table of the language, copies from a similar one    | In chunks of about 1 KB  |
+| Other text of locales               | Literal bytes and copies                                          | In chunks of about 1 KB  |
+| The root order                      | A trie, as in ICU4C                                               | Only Han, 32 code points |
+| Other collation data                | Runs of weights, and for each tailoring what it changes           | 32 code points           |
+| Han in Chinese and Japanese order   | A weight for each character, and above U+FFFF a bitmap to find it | No                       |
+| The rest of the Japanese order      | A trie, as in ICU4C                                               | No                       |
+| Dictionaries for breaking text      | A trie with bitmaps in the place of pointers                      | No                       |
+| Break rules, `rbnf/`, `CurrencyMap` | Literal bytes and copies                                          | A file                   |
+| Other bundles                       | As in `.res` files, with shared keys and strings                  | No                       |
+| Normalization, emoji                | As in ICU4C                                                       | No                       |
 
-What has been expanded stays. `--trim` removes items (`src/trim/icu_data.rs`, `scripts/build/trim/icu-data.ts`), so files
-share an item only if they are removed together.
+`is_squeezed` in `src/icu_pack/schema.rs` chooses between the first two forms. A chunk takes about 5 µs in the first and
+1 µs in the second, which is four times as large. A collator expands its indexes when it is opened. What has been expanded
+stays.
+
+One kind of call does take longer: the name of a time zone, a currency, a language, a script or a region from a chunk that
+has not been read, after another call has read from the same list. ICU4C has paid for the whole list by then. To put these
+lists in the second form takes about 4 MB.
+
+`--trim` removes items (`src/trim/icu_data.rs`, `scripts/build/trim/icu-data.ts`), so files share an item only if they are
+removed together. It keeps the items of each language from which a kept one copies, up to 43 KB each.
 
 ## Data from files
 

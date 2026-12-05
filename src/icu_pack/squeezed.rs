@@ -1,19 +1,23 @@
-//! Replaces what repeats in an item by copies.
+//! Replaces what repeats by copies.
 
 use crate::codes::push_number;
+use bun_icu_format::package::PADDING;
+use bun_icu_format::squeezed::Squeezed;
 use bun_icu_format::squeezed::command::*;
-use bun_icu_format::squeezed::{MAX_ITEMS, Squeezed};
 use std::collections::BTreeMap;
 
 const MAX_LITERALS: usize = NARROW as usize;
 const SHORT_COPIES: usize = (LONG_COPY - COPY) as usize;
 
+/// The number of bytes that it is worth to have one command less to run.
+const PRICE: usize = 2;
+
 fn command(bytes: &[u8], at: usize, length: usize, kind: Kind) -> Vec<u8> {
     let covered = &bytes[at..at + length];
     match kind {
         Kind::Literal => [&[length as u8 - 1], covered].concat(),
-        Kind::Narrow => {
-            let head = NARROW + (length / 2 - 1) as u8;
+        Kind::Narrow { command } => {
+            let head = command + (length / 2 - 1) as u8;
             [head]
                 .into_iter()
                 .chain(covered.iter().copied().step_by(2))
@@ -34,7 +38,7 @@ fn command(bytes: &[u8], at: usize, length: usize, kind: Kind) -> Vec<u8> {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     Literal,
-    Narrow,
+    Narrow { command: u8 },
     Copy { distance: usize },
 }
 
@@ -65,21 +69,27 @@ fn copies(bytes: &[u8]) -> Vec<Vec<(usize, usize)>> {
     all
 }
 
-pub(crate) fn squeeze(number: usize, bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn squeeze(bytes: &[u8]) -> Vec<u8> {
     let copies = copies(bytes);
+    let highs = bytes.iter().skip(1).step_by(2);
+    let usual = (1..=u8::MAX).max_by_key(|high| highs.clone().filter(|&it| it == high).count());
+    let usual = usual.expect("a byte");
     let mut best = vec![(0, 0, Kind::Literal); bytes.len() + 1];
     for at in (0..bytes.len()).rev() {
         let literals = (1..=MAX_LITERALS.min(bytes.len() - at)).map(|it| (it, Kind::Literal));
         let units = bytes[at..].as_chunks::<2>().0.iter().take(MAX_LITERALS);
-        let narrow =
-            (1..=units.take_while(|it| it[1] == 0).count()).map(|it| (2 * it, Kind::Narrow));
+        let narrow = [(NARROW, 0), (USUAL, usual)].map(|(command, high)| {
+            let count = units.clone().take_while(|it| it[1] == high).count();
+            (1..=count).map(move |it| (2 * it, Kind::Narrow { command }))
+        });
+        let narrow = narrow.into_iter().flatten();
         let copies = copies[at].iter().flat_map(|&(longest, distance)| {
             let lengths = (MIN_COPY..longest.min(64)).chain([longest]);
             lengths.map(move |it| (it, Kind::Copy { distance }))
         });
         let ways = literals.chain(narrow).chain(copies).map(|(length, kind)| {
             (
-                best[at + length].0 + command(bytes, at, length, kind).len(),
+                best[at + length].0 + command(bytes, at, length, kind).len() + PRICE,
                 length,
                 kind,
             )
@@ -87,16 +97,16 @@ pub(crate) fn squeeze(number: usize, bytes: &[u8]) -> Vec<u8> {
         best[at] = ways.min().expect("a way");
     }
     let mut squeezed = Vec::new();
-    assert!(number < MAX_ITEMS && bytes.len().is_multiple_of(2));
-    push_number(&mut squeezed, number);
+    assert!(bytes.len().is_multiple_of(2));
     push_number(&mut squeezed, bytes.len());
+    squeezed.push(usual);
     let mut at = 0;
     while at < bytes.len() {
         squeezed.extend(command(bytes, at, best[at].1, best[at].2));
         at += best[at].1;
     }
-    let mut expanded = vec![0; bytes.len()];
-    Squeezed::new(&squeezed).expand(&mut expanded);
-    assert!(expanded == bytes);
+    let mut expanded = vec![0; bytes.len() + Squeezed::SLACK];
+    Squeezed::new(&[&squeezed, &[0; PADDING][..]].concat()).expand(&mut expanded);
+    assert!(expanded.starts_with(bytes));
     squeezed
 }

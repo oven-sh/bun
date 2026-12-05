@@ -90,11 +90,16 @@ impl<'a> Schema<'a> {
         }
     }
 
+    #[inline]
+    pub(crate) fn has_only_strings(self, Node(container): Node) -> bool {
+        self.0.at(container.into()) & Node::HAS_ONLY_STRINGS != 0
+    }
+
     /// Returns the kind and the children, each with its key, which only a table has.
     #[inline]
     pub(crate) fn container(self, Node(offset): Node) -> (u16, impl Iterator<Item = (u16, Node)>) {
         let (offset, head) = (usize::from(offset), self.0.at(offset.into()));
-        let count = usize::from(head % (1 << Node::KIND_SHIFT));
+        let count = usize::from(head % Node::HAS_ONLY_STRINGS);
         let words = self.0.part(offset + 1, 2 * count);
         let (children, keys) = (words.part(0, count), words.from(count));
         (
@@ -151,6 +156,15 @@ impl<'a> Host<'a> {
 }
 
 impl<'a> Chunk<'a> {
+    /// In the number of leaves.
+    pub const IS_SQUEEZED: u16 = 1 << 15;
+
+    /// Whether records have the image, as `Squeezed`.
+    #[inline]
+    pub fn is_squeezed(self) -> bool {
+        self.words.at(0) >= Self::IS_SQUEEZED
+    }
+
     #[inline]
     pub(crate) fn slots(self) -> impl ExactSizeIterator<Item = Node> {
         (self.words.part(3, self.words.index_at(1)).iter()).map(Node)
@@ -160,7 +174,7 @@ impl<'a> Chunk<'a> {
     pub fn leaves(self) -> &'a [u8] {
         let [leaves, slots, keys] = [0, 1, 2].map(|i| self.words.index_at(i));
         let bytes = self.words.from(3 + slots + keys).as_bytes();
-        bytes.get(..leaves).unwrap_or_default()
+        (bytes.get(..leaves % usize::from(Self::IS_SQUEEZED))).unwrap_or_default()
     }
 
     /// Yields the index of a leaf and the offset of the part of a key that predicts its text.
@@ -180,6 +194,8 @@ impl Node {
     pub const SWITCHES: u16 = 1;
 
     pub const KIND_SHIFT: u32 = 12;
+    /// Between the kind and the number.
+    pub const HAS_ONLY_STRINGS: u16 = 1 << 11;
     /// A kind beside those of items: one of the children.
     pub const EITHER: u16 = 0;
 

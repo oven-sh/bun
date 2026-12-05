@@ -7,6 +7,7 @@ use crate::package::{
 };
 use crate::record::{Record, record_in};
 use crate::schema::Schema;
+use crate::squeezed::Squeezed;
 use crate::text::Levels;
 
 /// The number of locales that are read for a chunk: the locale, the one that it refers to, and so on.
@@ -19,7 +20,6 @@ pub struct Bundles<'a>(pub Package<'a>);
 pub struct Source<'a> {
     model: Model<'a>,
     record: Record<'a>,
-    coded: &'a [u8],
 }
 
 impl<'a> Bundles<'a> {
@@ -73,14 +73,16 @@ impl<'a> Bundles<'a> {
 
     /// Returns what the chunks of a bundle are read from. `locale` is an index.
     pub fn sources(self, locale: usize, tree: usize) -> impl Iterator<Item = Source<'a>> {
-        self.levels(locale).map(move |locale| {
-            let record = self.record(locale, tree);
-            Source {
-                model: Model::new(self.0.from_item(self.0.cell(locale.unit, MODEL_COLUMN))),
-                coded: record.coded(),
-                record,
-            }
+        self.levels(locale).map(move |locale| Source {
+            model: Model::new(self.0.from_item(self.0.cell(locale.unit, MODEL_COLUMN))),
+            record: self.record(locale, tree),
         })
+    }
+
+    /// Returns the image of the chunk `part`, which `record` has, unless it takes `read_chunk`.
+    pub fn squeezed(self, record: &Record<'a>, tree: usize, part: usize) -> Option<Squeezed<'a>> {
+        self.schema(tree).chunk(part).is_squeezed().then_some(())?;
+        Some(Squeezed::new(record.coded(part).unwrap_or_default()))
     }
 
     /// Passes the image of the chunk `part` of a bundle to `take`.
@@ -99,8 +101,7 @@ impl<'a> Bundles<'a> {
             let (model, record) = (&source.model, &source.record);
             if record.has(part) {
                 let map = if level > 0 { model.map } else { Map::default() };
-                let coded = source.coded.get(record.offset(record.rank(part))..)?;
-                levels.read_level(model, map, numbers, coded)?;
+                levels.read_level(model, map, numbers, record.coded(part)?)?;
             }
         }
         take(levels.image(&sources.first()?.model));

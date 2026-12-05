@@ -5,7 +5,7 @@ use crate::keys::Keys;
 use crate::pieces::Texts;
 use crate::resb::{Bundle, Res, split_once};
 use bun_icu_format::key::Key;
-use bun_icu_format::schema::{Host, Leaf, MAX_PARTS, Node, Target};
+use bun_icu_format::schema::{Chunk, Host, Leaf, MAX_PARTS, Node, Target};
 use bun_icu_format::text::{MAX_LEAVES, item};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -178,6 +178,19 @@ fn without_width(key: &str) -> &str {
     split_once(key, b'-').map_or(key, |it| it.0)
 }
 
+/// To squeeze the names of all currencies takes 1.3 MB more.
+const MAJOR: [&str; 8] = ["AUD", "CAD", "CHF", "CNY", "EUR", "GBP", "JPY", "USD"];
+
+/// The code that reads these does little else, so it has no time to win back.
+fn is_squeezed(tree: &str, path: &[&str]) -> bool {
+    match (tree, path) {
+        ("", ["calendar", _, "availableFormats" | "intervalFormats", ..] | [.., "dn"]) => false,
+        ("curr", ["Currencies" | "CurrencyPlurals", code]) => MAJOR.contains(code),
+        ("lang", [_]) => true,
+        _ => matches!(tree, "" | "curr" | "unit"),
+    }
+}
+
 fn place_of(tree: &str, path: &[&str]) -> Place {
     let place = |section: &[&str], row: &[&str]| Place {
         section: section.join("/"),
@@ -185,17 +198,18 @@ fn place_of(tree: &str, path: &[&str]) -> Place {
     };
     match (tree, path) {
         ("", &["calendar", calendar, table, ..]) => {
+            // Date symbols are read with all children of the calendar that are not hosts.
             let section = match table {
                 "monthNames" | "monthPatterns" => "months",
-                "DateTimePatterns" | "DateTimePatterns%atTime" => "styles",
-                "appendItems" | "availableFormats" => "skeletons",
+                "DateTimePatterns" | "DateTimePatterns%atTime" | "appendItems" => "styles",
+                "availableFormats" => "skeletons",
                 "cyclicNameSets" | "intervalFormats" => table,
                 _ => "days",
             };
             place(&[calendar, section], &path[2..])
         }
         ("", &["fields", field, "dn"]) => place(&["dn"], &[without_width(field)]),
-        ("", &["fields", field, _]) => place(&[without_width(field)], &[]),
+        ("", &["fields", field, _]) => place(&["relative"], &[without_width(field)]),
         ("", &["listPattern", style]) => place(&["lists"], &[without_width(style)]),
         (
             "",
@@ -208,8 +222,12 @@ fn place_of(tree: &str, path: &[&str]) -> Place {
         ("", &["NumberElements", "default" | "minimumGroupingDigits"]) => place(&["numbers"], path),
         ("", ["NumberElements", _]) => place(&["systems"], path),
         ("", &["NumberElements", system, _]) => place(&["system", system], path),
+        ("curr", &[table @ ("Currencies" | "CurrencyPlurals"), code]) if MAJOR.contains(&code) => {
+            place(&["major", table], &[code])
+        }
         ("curr", &["CurrencyPlurals", code]) => place(&["plurals"], &[code]),
-        ("curr", &[_, code]) => place(&["names"], &[code]),
+        ("curr", &["Currencies", code]) => place(&["names"], &[code]),
+        ("curr", &[_, code]) => place(&["symbols"], &[code]),
         ("curr", [_]) => place(&["patterns"], path),
         ("lang", &["Languages" | "Languages%short", code]) => place(&["languages"], &[code]),
         ("lang", &["Scripts" | "Scripts%short", code]) => place(&["scripts"], &[code]),
@@ -316,14 +334,28 @@ struct Writer<'k> {
 
 /// About so many bundles of a tree have most of what there is.
 const LARGE_BUNDLES: usize = 125;
-/// The number of characters of such a bundle after which a chunk ends.
-const CHUNK_CHARACTERS: usize = 400;
-/// The most that any bundle has in a chunk, which decides for what few bundles have.
-const MOST_CHARACTERS: usize = 1800;
+
+/// The number of characters of such a bundle after which a chunk ends, and the most that any bundle has in a chunk, which
+/// decides for what few bundles have.
+fn chunk_characters(tree: &str, section: &str) -> [usize; 2] {
+    match (tree, section) {
+        // Most calls read one currency.
+        ("curr", "major/Currencies" | "major/CurrencyPlurals") => [40, 900],
+        ("curr", "names") => [300, 900],
+        ("curr", _) => [200, 900],
+        // It is read as a whole.
+        ("", "relative") => [800, 3400],
+        _ => [400, 1800],
+    }
+}
 
 impl Writer<'_> {
     fn container(&mut self, kind: u16, children: &[u16], keys: &[u16]) -> u16 {
-        let head = kind << Node::KIND_SHIFT | children.len() as u16;
+        assert!(children.len() < Node::HAS_ONLY_STRINGS.into());
+        let mut head = kind << Node::KIND_SHIFT | children.len() as u16;
+        if children.iter().all(|&it| it == Node::STRING) {
+            head |= Node::HAS_ONLY_STRINGS;
+        }
         let node = [&[head], children, keys].concat();
         *self.nodes.entry(node).or_insert_with_key(|node| {
             self.words.extend(node);
@@ -404,8 +436,8 @@ fn cut_chunks<'s, 'a>(tree: &str, slots: Found<'s, 'a>) -> Vec<Found<'s, 'a>> {
         rows.entry(row).or_default().push(slot);
     }
     let mut chunks = Vec::new();
-    for rows in sections.into_values() {
-        let is_sorted = tree.is_empty();
+    for (section, rows) in sections {
+        let (is_sorted, [usual, most]) = (tree.is_empty(), chunk_characters(tree, &section));
         let rows = rows.into_values().map(|row| {
             let mut pieces = BTreeSet::new();
             row.iter().for_each(|it| it.1.all_pieces(&mut pieces));
@@ -430,10 +462,10 @@ fn cut_chunks<'s, 'a>(tree: &str, slots: Found<'s, 'a>) -> Vec<Found<'s, 'a>> {
             let with_row = |of: fn(&Shape) -> usize| -> usize {
                 chunk.iter().chain(row).map(|it| of(it.1)).sum()
             };
-            let is_full = characters >= CHUNK_CHARACTERS * LARGE_BUNDLES
+            let is_full = characters >= usual * LARGE_BUNDLES
                 || chunk.len() + row.len() > Target::MAX_SLOTS
                 || with_row(|it| it.leaves()) > MAX_LEAVES
-                || with_row(|it| it.most_characters) > MOST_CHARACTERS;
+                || with_row(|it| it.most_characters) > most;
             if is_full && !chunk.is_empty() {
                 chunks.push(std::mem::take(&mut chunk));
                 pieces.clear();
@@ -445,8 +477,11 @@ fn cut_chunks<'s, 'a>(tree: &str, slots: Found<'s, 'a>) -> Vec<Found<'s, 'a>> {
         }
         chunks.push(chunk);
     }
-    // What many bundles have comes first, so that it makes long runs.
-    chunks.sort_by_key(|chunk| Reverse(chunk.iter().map(|it| it.1.bundles).max()));
+    // The first chunks are found fastest. What many bundles have makes long runs.
+    chunks.sort_by_key(|chunk| {
+        let bundles = chunk.iter().map(|it| it.1.bundles).max();
+        (!is_squeezed(tree, &chunk[0].0), Reverse(bundles))
+    });
     chunks
 }
 
@@ -517,7 +552,12 @@ impl<'s, 'a> Schema<'s, 'a> {
             }
             let (mut flags, names): (Vec<_>, Vec<_>) = writer.leaves.drain(..).unzip();
             assert!(names.len() <= MAX_LEAVES);
-            let counts = [names.len(), slots.len(), texts_of_keys.len()].map(|it| it as u16);
+            let mut counts = [names.len(), slots.len(), texts_of_keys.len()].map(|it| it as u16);
+            let squeezed = chunk.iter().filter(|it| is_squeezed(tree, &it.0)).count();
+            if squeezed != 0 {
+                assert!(squeezed == chunk.len());
+                counts[0] |= Chunk::IS_SQUEEZED;
+            }
             flags.resize(names.len().next_multiple_of(2), 0);
             let flags = flags.as_chunks().0.iter().map(|&it| u16::from_le_bytes(it));
             let before_leaves = [&counts[..], &slots, &texts_of_keys].concat();

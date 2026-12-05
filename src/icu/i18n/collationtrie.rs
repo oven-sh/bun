@@ -47,7 +47,7 @@ impl Values {
     fn set_aside(&self, count: usize, root: &Root) -> usize {
         let mut used = self.used.lock();
         if *used == 0 {
-            for (value, &shared) in self.all.iter().zip(root.shared_values.as_chunks().0) {
+            for (value, &shared) in self.all.iter().zip(root.shared_values().as_chunks().0) {
                 value.store(u32::from_le_bytes(shared), Relaxed);
             }
             *used = SHARED_VALUES;
@@ -68,6 +68,8 @@ pub(crate) struct CollationTrie {
     bias: u32,
     /// Their indexes start after those of `values`.
     primaries: U16s<'static>,
+    /// So do these, in the root.
+    han: &'static [LoadOnly<AtomicU32>],
     ascii: &'static [LoadOnly<AtomicU32>; ASCII.end],
     /// From U+10000 on.
     index_1: U16s<'static>,
@@ -90,6 +92,8 @@ pub(crate) enum Mapping {
 struct Packed {
     index: &'static [AtomicU16],
     values: &'static Values,
+    /// The index of the first of them.
+    first_value: usize,
     null_entry: u16,
     runs: Runs<'static>,
 }
@@ -100,6 +104,10 @@ pub(crate) fn expand(mappings: &Mappings, root: &Root, index: &mut BmpIndex) {
         // A page that is read first takes a second, slow fault when it is written. The other tries need this one.
         let pages = PACKED_INDEX_2.iter().step_by(4096 / size_of::<u16>());
         (pages.chain(PACKED_INDEX_2.last())).for_each(|it| it.store(0, Relaxed));
+        let (own, own_2) = (U16s::of(root.index).iter(), U16s::of(root.index_2).iter());
+        (index.iter_mut().zip(own)).for_each(|(entry, it)| *entry.get_mut() = it);
+        (PACKED_INDEX_2.iter().zip(own_2)).for_each(|(entry, it)| entry.store(it, Relaxed));
+        return;
     }
     let values = Values::of(mappings);
     let first_block = values.set_aside(mappings.values, root);
@@ -146,6 +154,7 @@ impl CollationTrie {
             values,
             bias: 0,
             primaries: U16s::EMPTY,
+            han: &[],
             ascii: values.first_chunk()?,
             index_1: trie.index_1(),
             index_2: index,
@@ -159,17 +168,20 @@ impl CollationTrie {
     /// `expanded` is the index, or empty if the trie is read in place.
     pub(crate) fn open_packed(
         mappings: &Mappings<'static>,
+        root: &Root<'static>,
         expanded: &'static [AtomicU16],
     ) -> Option<Self> {
+        let filled = LoadOnly::slice_of(&Values::of(mappings).all);
+        let (values, han) = match mappings.number {
+            0 => (LoadOnly::<AtomicU32>::slice_in(root.values)?, filled),
+            _ => (filled, &[][..]),
+        };
         let (index, values) = match mappings.trie_in_place() {
             Some((index, values)) => (
                 LoadOnly::<AtomicU16>::slice_in(index)?,
                 LoadOnly::<AtomicU32>::slice_in(values)?,
             ),
-            None => (
-                LoadOnly::slice_of(expanded),
-                LoadOnly::slice_of(&Values::of(mappings).all),
-            ),
+            None => (LoadOnly::slice_of(expanded), values),
         };
         let index_1 = U16s::of(mappings.index_1);
         let ascii = usize::from(index.first()?.load()) * GRANULARITY;
@@ -178,6 +190,7 @@ impl CollationTrie {
             values,
             bias: LAZY_CE32,
             primaries: U16s::of(mappings.primaries),
+            han,
             ascii: values.get(ascii..)?.first_chunk()?,
             index_1,
             index_2: LoadOnly::slice_of(&PACKED_INDEX_2),
@@ -187,6 +200,7 @@ impl CollationTrie {
             packed: Some(Packed {
                 index: expanded,
                 values: Values::of(mappings),
+                first_value: if han.is_empty() { 0 } else { values.len() },
                 null_entry: (mappings.null_block() / GRANULARITY) as u16,
                 runs: mappings.runs,
             }),
@@ -203,10 +217,14 @@ impl CollationTrie {
         if let Some(value) = self.values.get(index) {
             return Mapping::Ce32(value.load().wrapping_add(self.bias));
         }
-        match self.primaries.get(index - self.values.len()).soft_some() {
+        let index = index - self.values.len();
+        match self.primaries.get(index) {
             Some(0) => Mapping::Ce32(FALLBACK_CE32),
             Some(primary) => Mapping::Primary(primary.into()),
-            None => Mapping::Ce32(0),
+            None => {
+                let ce32 = (self.han.get(index)).map(|it| it.load().wrapping_add(LAZY_CE32));
+                Mapping::Ce32(ce32.soft_unwrap())
+            }
         }
     }
 
@@ -309,7 +327,7 @@ impl CollationTrie {
                     slot.store(value, Relaxed);
                 }
             });
-            let new = (*used / GRANULARITY) as u16;
+            let new = ((packed.first_value + *used) / GRANULARITY) as u16;
             *used += BLOCK_LENGTH;
             entry.store(new, Release);
             if block.is_uniform() && c >= 0x10000 {

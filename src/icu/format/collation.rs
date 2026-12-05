@@ -36,15 +36,18 @@ pub struct Root<'a> {
     pub options: u32,
     pub scripts: &'a [u8],
     pub fast_latin: &'a [u8],
-    /// The start of both arrays of values.
-    pub shared_values: &'a [u8],
+    /// What the index for the BMP and the supplementary indexes start with, 16 bits each.
+    pub index: &'a [u8],
+    pub index_2: &'a [u8],
+    /// Those of all but Han. The arrays of the tailorings start like them.
+    pub values: &'a [u8],
     /// It is read as CEs, as CE32s and as contexts.
     pub pool: &'a [u8],
     mappings: &'a [u8],
 }
 
 impl<'a> Root<'a> {
-    pub const PARTS: usize = 5;
+    pub const PARTS: usize = 7;
 
     pub fn new(bytes: &'a [u8]) -> Self {
         let fields = bytes.as_chunks().0;
@@ -54,15 +57,21 @@ impl<'a> Root<'a> {
             let end = field(1 + i) as usize;
             (bytes.get(core::mem::replace(&mut start, end)..end)).unwrap_or_default()
         });
-        let [scripts, fast_latin, shared_values, mappings, pool] = parts;
+        let [scripts, fast_latin, index, index_2, values, mappings, pool] = parts;
         Self {
             options: field(0),
             scripts,
             fast_latin,
-            shared_values,
+            index,
+            index_2,
+            values,
             pool,
             mappings,
         }
+    }
+
+    pub fn shared_values(&self) -> &'a [u8] {
+        (self.values.get(..4 * trie::SHARED_VALUES)).unwrap_or_default()
     }
 
     pub fn mappings(&self) -> Mappings<'a> {
@@ -70,8 +79,8 @@ impl<'a> Root<'a> {
     }
 }
 
-/// The tries are like `UTrie2`. The root has an array of values, the tailorings share one unless they are read in place, and all
-/// share the supplementary indexes.
+/// The tries are like `UTrie2`. The root has an array of values for Han, the tailorings share one unless they are read in place, and
+/// all share the supplementary indexes.
 pub mod trie {
     use core::ops::Range;
 
@@ -86,13 +95,12 @@ pub mod trie {
 
     /// The entries of the first index from here on lead to `Mappings::sparse`.
     pub const INDEX_2_LENGTH: usize = 0x1480;
-    /// The lengths of the arrays of values, which have room for all blocks.
-    pub const ROOT_VALUES: usize = 0x2_3000;
+    /// The lengths of the arrays of values, which have room for all blocks. The entries beyond `Root::values` lead to this one.
+    pub const ROOT_VALUES: usize = 0x1_a000;
     /// The entries from here on lead to `Mappings::primaries`.
     pub const TAILORED_VALUES: usize = 0x1_c000;
 
-    const MAX_VALUES: usize = GRANULARITY << u16::BITS;
-    const _: () = assert!(ROOT_VALUES <= MAX_VALUES);
+    pub const MAX_VALUES: usize = GRANULARITY << u16::BITS;
     const _: () = assert!(TAILORED_VALUES + UNIFIED_HAN.end - UNIFIED_HAN.start <= MAX_VALUES);
 
     /// An entry that is still 0 leads to it.
@@ -305,7 +313,7 @@ impl<'a> Mappings<'a> {
         self.in_place.split_at_checked(2 * trie::BMP_INDEX_LENGTH)
     }
 
-    /// Writes the index for the BMP, and `self.values` values from `first_block` on.
+    /// Writes the index for the BMP of a tailoring, and `self.values` values from `first_block` on.
     pub fn expand_trie(
         &self,
         root: &Root,
@@ -319,7 +327,7 @@ impl<'a> Mappings<'a> {
             values,
             next_block: first_block,
         };
-        trie.point(0..BMP_INDEX_LENGTH << BLOCK_SHIFT, self.null_block(), 0);
+        trie.point(0..BMP_INDEX_LENGTH << BLOCK_SHIFT, FALLBACK_BLOCK, 0);
         trie.point(LEADS, LEAD_BLOCK, 0);
         let last_syllables = HANGUL.end % BLOCK_LENGTH;
         let last_block = self.hangul_block + BLOCK_LENGTH - last_syllables;

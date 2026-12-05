@@ -2358,6 +2358,17 @@ wa{
         }
     }
 }
+-- relative-time-quotes/eo.txt --
+eo{
+    fields{
+        day{ relativeTime{ future{ one{"d'ici {0} l''an"} other{"'{'{0}'}' '{0}'"} } past{ one{"''"} other{"{0} {0}!"} } } }
+        hour{ relativeTime{ future{ one{""} other{"}{0}}"} } past{ one{"{0}"} other{"{0}'"} } } }
+    }
+}
+-- relative-time-quotes/fy.txt --
+fy{ fields{ day{ relativeTime{ future{ other{"{1}"} } } } } }
+-- relative-time-quotes/rm.txt --
+rm{ fields{ day{ relativeTime{ future{ other{"{0}{"} } } } } }
 -- second-package/make.sh --
 mkdir -p icudt79l/lang work/lang away
 genrb -q -e UTF-8 -s . -d icudt79l res_index.txt

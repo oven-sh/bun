@@ -6,7 +6,7 @@
 // links ICU4C (src/icu/README.md).
 
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMacOS, isWindows, libcPathForDlopen } from "harness";
+import { bunEnv, bunExe, isDebug, isLinux, isMacOS, isWindows, libcPathForDlopen } from "harness";
 
 // Snapshots are CLDR-version-specific. Only check them where Bun bundles the
 // ICU they were generated against; macOS uses Apple's libicucore, so snapshot
@@ -423,6 +423,23 @@ describe("exhaustive locale sweep (every compressed item)", () => {
       expect(seen.size).toBeGreaterThan(50);
     });
   }
+
+  // They read the symbols from different tables.
+  snapshotIf("NumberFormat and DisplayNames agree on currency symbols", () => {
+    const codes = isDebug
+      ? ["AUD", "NOK"]
+      : "AUD BRL CAD CNY CVE EUR GBP INR JPY NOK SEK TRY USD XAF XXX ZAR".split(" ");
+    const different: string[] = [];
+    for (const loc of locales) {
+      const names = new Intl.DisplayNames(loc, { type: "currency", style: "short" });
+      for (const currency of codes) {
+        const parts = new Intl.NumberFormat(loc, { style: "currency", currency }).formatToParts(1);
+        const symbol = parts.find(p => p.type === "currency")?.value;
+        if (symbol !== names.of(currency)?.replaceAll("\u200e", "")) different.push(`${loc} ${currency}`);
+      }
+    }
+    expect(different).toEqual([]);
+  });
 
   test("repeat calls return identical results (cache consistency)", () => {
     for (const loc of ["ko", "ru", "zh-Hant", "yo", "ar-EG"]) {

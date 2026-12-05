@@ -34,6 +34,9 @@ pub const FIXED_ITEMS: usize = keys_of(TREES.len());
 /// The trees whose bundles are packed text, in the order of their columns.
 pub const TREES: [&[u8]; 6] = [b"", b"zone", b"curr", b"unit", b"lang", b"region"];
 
+/// A table like `Currencies` without the names, and without what is the same as in the root or as the code.
+pub const CURRENCY_SYMBOLS: &str = "Symbols";
+
 /// The item with the keys of the bundles in the tree with this index. Trees that are not in `TREES` go with the first.
 pub const fn keys_of(tree: usize) -> usize {
     match tree.checked_sub(FIRST_TREE_WITH_KEYS) {

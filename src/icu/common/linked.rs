@@ -67,17 +67,18 @@ pub(crate) fn find(
     })
 }
 
+fn units_of(squeezed: Squeezed) -> Result<Vec<u16>, UErrorCode> {
+    let mut units = try_zeroed((squeezed.length + Squeezed::SLACK) / 2)?;
+    squeezed.expand(slice_as_bytes_mut(&mut units));
+    units.truncate(squeezed.length / 2);
+    Ok(units)
+}
+
 fn expand(package: Package<'static>, item: usize) -> Result<&'static [u8], UErrorCode> {
     static EXPANDED: [OnceBox<Vec<u16>>; MAX_ITEMS] = [const { OnceBox::new() }; _];
-    let squeezed = Squeezed::new(package.item(item));
-    let cell = EXPANDED
-        .get(squeezed.number)
-        .ok_or(U_INVALID_FORMAT_ERROR)?;
-    let units = cell.get_or_try_init(|| {
-        let mut units = try_zeroed(squeezed.length / 2)?;
-        squeezed.expand(slice_as_bytes_mut(&mut units));
-        Ok(units)
-    })?;
+    let (number, squeezed) = Squeezed::numbered(package.from_item(item));
+    let cell = EXPANDED.get(number).ok_or(U_INVALID_FORMAT_ERROR)?;
+    let units = cell.get_or_try_init(|| units_of(squeezed))?;
     Ok(slice_as_bytes(units))
 }
 
@@ -192,6 +193,10 @@ impl Text {
     #[inline(never)]
     fn expand(&self, chunk: usize, cached: &OnceUnits) -> Option<&'static [[u8; 2]]> {
         let (bundles, tree) = (Bundles(linked()), self.tree.into());
+        if let Some(squeezed) = bundles.squeezed(&self.record, tree, chunk) {
+            cached.set(defer_oom(units_of(squeezed))?);
+            return cached.get();
+        }
         let sources = get_or_try_init(&self.sources, || {
             let mut sources = try_with_capacity(bundles.levels(self.locale.into()).count())?;
             sources.extend(bundles.sources(self.locale.into(), tree));

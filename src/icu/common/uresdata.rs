@@ -93,7 +93,9 @@ pub(crate) struct DataKey(&'static [u8]);
 impl DataKey {
     #[inline]
     pub(crate) fn as_bytes(self) -> &'static [u8] {
-        self.0.slice(..find_byte(self.0, 0).soft_unwrap())
+        // Perf: most keys are short, and a search in 16 bytes can use AVX-512, after which some CPUs run slower for a while.
+        let short = self.0.get(..15).and_then(|start| find_byte(start, 0));
+        (self.0).slice(..short.or_else(|| find_byte(self.0, 0)).soft_unwrap())
     }
 
     /// Returns 0 for the empty key.

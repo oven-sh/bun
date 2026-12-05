@@ -2,7 +2,7 @@
 
 use crate::common::bytes::{U_IS_BIG_ENDIAN, U16s, U32s};
 use crate::common::charstr::SmallChars;
-use crate::common::cstring::{find_last_byte, split_once};
+use crate::common::cstring::{find_byte, find_last_byte, split_once};
 use crate::common::linked::{self, Text};
 use crate::common::memory::{self, Appendable, oom_checked, try_box, try_to_vec};
 use crate::common::slice_ext::SliceExt;
@@ -498,11 +498,13 @@ fn do_open_choice(
         return Ok(Data::Item(data));
     }
     if path.is_icu_data {
-        // `%%ALIAS` and `%%Parent` in a file can name "coll/de".
-        let bundle = (type_ == b"res").then(|| match split_once(name, b'/') {
-            (tree, Some(name)) if path.tree.is_empty() => (tree, name),
-            _ => (path.tree, name),
-        });
+        // `%%ALIAS` and `%%Parent` in a file can name "coll/de". The longest name of a tree is "region".
+        // Perf: a search in 16 bytes can use AVX-512, after which some CPUs run slower for a while.
+        let bundle =
+            (type_ == b"res").then(|| match find_byte(name.get(..8).unwrap_or(name), b'/') {
+                Some(at) if path.tree.is_empty() => (name.slice(..at), name.slice(at + 1..)),
+                _ => (path.tree, name),
+            });
         let accept = &mut |item| search.accept(item).map(Data::Item);
         if let Some(data) = linked::find(suffix, bundle, accept)? {
             return Ok(data);

@@ -9,6 +9,7 @@ use bun_icu_format::locales::Link;
 use bun_icu_format::package::{Package, TREES};
 use bun_icu_format::record::Record;
 use bun_icu_format::schema::{MAX_PARTS, ROOT, Schema};
+use bun_icu_format::squeezed::Squeezed;
 use bun_icu_format::text::item;
 use std::collections::BTreeMap;
 
@@ -87,7 +88,13 @@ pub(crate) fn verify(package: &[u8], expected: &[&Bundle]) {
         let sources: Vec<_> = bundles.sources(index, tree).collect();
         for part in (schema.hosts()..MAX_PARTS).filter(|&part| record.has(part)) {
             let mut image = Vec::new();
-            bundles.read_chunk(&sources, tree, part, &mut |it| image = it.to_vec());
+            if let Some(squeezed) = bundles.squeezed(&record, tree, part) {
+                let mut bytes = vec![0; squeezed.length + Squeezed::SLACK];
+                squeezed.expand(&mut bytes);
+                image.extend(Words::of(&bytes[..squeezed.length]).iter());
+            } else {
+                bundles.read_chunk(&sources, tree, part, &mut |it| image = it.to_vec());
+            }
             assert!(
                 !image.is_empty(),
                 "{path}: part {part} is broken or too long"

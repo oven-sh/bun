@@ -295,10 +295,10 @@ for (const [locale, text] of [
     return i => compare(at(all, i), at(all, i + 1));
   });
 }
-for (const text of ["emoji", "rare Han", "many scripts"]) {
+for (const text of ["ru", "ar", "ja", "Han", "emoji", "rare Han", "many scripts"]) {
   add("Collator", `compare ${text} in en, after other text`, () => {
     const [{ compare }, all] = [new Intl.Collator("en"), words[text]];
-    words.ru.toSorted(compare);
+    words.el.toSorted(compare);
     startClock();
     return i => compare(at(all, i), at(all, i + 1));
   });
@@ -509,6 +509,52 @@ for (const [name, call, some] of [
   for (const locale of some) {
     add("new, and one call", `${name} ${locale}, after other locales`, () => {
       for (const other of popular) if (!other.startsWith(locale + "-")) call(other, 0);
+      startClock();
+      return i => call(locale, i);
+    });
+  }
+}
+// With FIRST: what a service costs when others have opened the bundles of the locale.
+const number = options => (locale, i) => new Intl.NumberFormat(locale, options).format(at(numbers, i));
+const rareCurrencyName = number({ ...numberStyles["currency name"], currency: "THB" });
+for (const locale of ["en-US", "en-AU", "de-DE", "ar-EG", "ko-KR", "vi-VN", "zh-HK"]) {
+  const chinese = { calendar: "chinese", dateStyle: "long" };
+  for (const [name, call] of [
+    ...["DurationFormat", "ListFormat", "RelativeTimeFormat"].map(service => [service, once[service]]),
+    ...["currency", "currency name", "compact"].map(style => [style, number(numberStyles[style])]),
+    ["rare currency", number({ ...numberStyles.currency, currency: "ZAR" })],
+    ["rare currency name", rareCurrencyName],
+    ["Chinese date", (locale, i) => at(dates, i).toLocaleDateString(locale, chinese)],
+  ]) {
+    add("new, and one call", `${name} ${locale}, after other services`, () => {
+      new Intl.NumberFormat(locale, { style: "currency", currency: "SEK" }).format(1);
+      for (const service of ["DateTimeFormat", "DisplayNames", "PluralRules"]) once[service](locale, 0);
+      startClock();
+      return i => call(locale, i);
+    });
+  }
+}
+// With FIRST: the worst case for data that are expanded piece by piece. Another locale has made the same calls, and a
+// call in this locale has read from the same file of ICU4C's package.
+const date = options => (locale, i) => new Intl.DateTimeFormat(locale, options).format(at(times, i));
+const nameOf = (type, code) => locale => new Intl.DisplayNames(locale, { type }).of(code);
+const zoneName = timeZone => date({ hour: "numeric", timeZoneName: "long", timeZone });
+for (const [name, before, call] of [
+  ["date, after a number", number({}), date(dateStyles.medium)],
+  ["Islamic date, after a date", date(dateStyles.medium), date({ calendar: "islamic-umalqura", dateStyle: "long" })],
+  ["DurationFormat, after a unit", number(numberStyles.unit), once.DurationFormat],
+  ["unit, after DurationFormat", once.DurationFormat, number(numberStyles.unit)],
+  ["calendar name, after a language", nameOf("language", "pt"), nameOf("calendar", "hebrew")],
+  ["script name, after a language", nameOf("language", "pt"), nameOf("script", "Cyrl")],
+  ["second language name", nameOf("language", "pt"), nameOf("language", "nso")],
+  ["second region name", nameOf("region", "JP"), nameOf("region", "TV")],
+  ["second zone name", zoneName("Europe/Paris"), zoneName("Asia/Dubai")],
+  ["rare currency name, after a symbol", number(numberStyles.currency), rareCurrencyName],
+]) {
+  for (const locale of ["en", "ko", "pl", "sv"]) {
+    add("new, and one call", `${name} ${locale}`, () => {
+      for (const it of [before, call]) it("it", 0);
+      before(locale, 0);
       startClock();
       return i => call(locale, i);
     });

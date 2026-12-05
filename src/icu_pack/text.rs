@@ -6,6 +6,7 @@ use crate::pieces::{self, Level, NUMBERS, NumberCodes, NumberCounts, Texts};
 use crate::reach::language_of;
 use crate::resb::{Bundle, Res};
 use crate::schema::Schema;
+use crate::squeezed::squeeze;
 use crate::{maps, parallel};
 use bun_icu_format::code::code_of;
 use bun_icu_format::locales::{Link, Locale};
@@ -46,36 +47,30 @@ const POPULAR: [&str; 32] = [
 ];
 
 /// Locales, each with those that copy text from it. Its text is read before theirs, which takes too long for locales with
-/// little text, and does not pay where little can be copied.
-const REFERENCES: [(&str, &str); 25] = [
-    ("az", "az_Cyrl kgp tr ug uz uz_Cyrl"),
+/// little text, or if it copies in turn, and does not pay where little can be copied.
+const REFERENCES: [(&str, &str); 18] = [
     ("bn", "as brx ccp or"),
-    ("ceb", "fil so"),
-    ("da", "fo hu is nn no sv"),
+    ("cs", "sk"),
     ("de", "gsw lb"),
     (
         "en",
-        "ak blo ceb da de ee fi fy gd hi_Latn hsb id ig it jv kea kk kok_Latn ksh kxv nl pcm scn sk sr wo xh",
+        "af ak blo ceb cy ee el et fa ff_Adlm fi fil fy ga gd ha he hi_Latn id ig jv kea kok_Latn ksh kxv mi ms mt nl om pcm \
+         scn so vi wo xh zu",
     ),
     ("es", "ast ca eu fr gl ia ku pt qu syr yrl"),
-    ("fi", "et"),
-    ("gd", "ga"),
     ("hi", "gu kok kxv_Deva kxv_Orya mai mr ne pa xnr"),
     ("hsb", "dsb"),
-    ("id", "cy el fa ff_Adlm ha he mi ms mt tg vi"),
-    ("ig", "om"),
     ("it", "ar br pl rm ro sc sq sw vec"),
-    ("kk", "ba cv kk_Arab ky mn tk tt"),
-    ("nl", "af"),
-    ("ru", "be bg ce hy ka uk"),
-    ("sk", "cs"),
+    ("no", "da fo hu is nn sv"),
+    ("ru", "ba be bg ce cv hy ka kk kk_Arab ky mn tg tt uk"),
     ("sr", "bs bs_Cyrl eo hr lt lv mk sl sr_Latn"),
     ("te", "kn kxv_Telu ml si ta"),
     ("th", "lo"),
     ("ti", "am chr"),
+    ("tr", "az az_Cyrl kgp tk ug uz uz_Cyrl"),
     ("ur", "ks ps sd"),
-    ("xh", "zu"),
-    ("yue", "ja yue_Hans zh zh_Hant"),
+    ("zh", "yue_Hans"),
+    ("zh_Hant", "yue"),
 ];
 
 pub(crate) struct Text<'a> {
@@ -83,6 +78,8 @@ pub(crate) struct Text<'a> {
     schemas: Vec<Schema<'a, 'a>>,
     stems: Vec<Stem<'a>>,
     units: Vec<Unit>,
+    /// By stem and chunk. They are known after a pass that has coded them.
+    squeezed: BTreeMap<(usize, ChunkId), Vec<u8>>,
 }
 
 pub(crate) struct Packed {
@@ -115,9 +112,15 @@ fn parent_of<'a>(name: &'a str, links: &BTreeMap<&'a str, Option<String>>) -> Op
     (language_of(parent) == language_of(name)).then_some(parent)
 }
 
+fn tables_of(numbers: &NumberCodes) -> text::NumberCodes {
+    std::array::from_fn(|i| numbers[i].each_ref().map(|it| code_of(&it.slots, 0)))
+}
+
 fn reference_of(name: &str) -> &str {
     let has_it = |names: &str| names.split_ascii_whitespace().any(|it| it == name);
-    (REFERENCES.iter().find(|it| has_it(it.1))).map_or(name, |it| it.0)
+    let reference = REFERENCES.iter().find(|it| has_it(it.1));
+    assert!(reference.is_none() || REFERENCES.iter().all(|it| it.0 != name));
+    reference.map_or(name, |it| it.0)
 }
 
 impl<'a> Text<'a> {
@@ -217,6 +220,7 @@ impl<'a> Text<'a> {
             schemas,
             stems,
             units,
+            squeezed: BTreeMap::new(),
         }
     }
 
@@ -238,7 +242,8 @@ impl<'a> Text<'a> {
         let mut lacking = BTreeMap::new();
         for unit in &self.units {
             let mut found = BTreeMap::new();
-            for (_, (tree, chunk), texts) in self.chunks_of(unit) {
+            let chunks = self.chunks_of(unit);
+            for (_, (tree, chunk), texts) in chunks.filter(|it| !self.chunk(it.1).is_squeezed()) {
                 for (class, text) in self.schemas[tree].classes[chunk].0.iter().zip(texts) {
                     let (leaves, has_any) = found.entry(class).or_insert((0, false));
                     (*leaves, *has_any) = (*leaves + 1, *has_any || text.is_some());
@@ -267,8 +272,13 @@ impl<'a> Text<'a> {
         Some(self.stems[stem].reference).filter(|&it| it != stem)
     }
 
-    fn map_for<'m>(&self, stem: usize, model: &Model<'m>) -> Map<'m> {
-        (self.reference_of(stem)).map_or_default(|_| model.map)
+    /// What is copied from another language is in an image as often as it repeats.
+    fn reference_in(&self, stem: usize, chunk: ChunkId) -> Option<usize> {
+        (self.reference_of(stem)).filter(|_| !self.chunk(chunk).is_squeezed())
+    }
+
+    fn map_for<'m>(&self, stem: usize, chunk: ChunkId, model: &Model<'m>) -> Map<'m> {
+        (self.reference_in(stem, chunk)).map_or_default(|_| model.map)
     }
 
     /// Returns the levels before that of `stem`.
@@ -279,22 +289,44 @@ impl<'a> Text<'a> {
         written: &BTreeMap<usize, Written>,
         numbers: &text::NumberCodes,
     ) -> Levels<'_> {
-        let Some(reference) = self.reference_of(stem) else {
+        let Some(reference) = self.reference_in(stem, chunk) else {
             let mut levels = Levels::new(self.chunk(chunk));
             levels.read_keys(&self.keys.0[&keys_of(chunk.0)].bytes);
             return levels;
         };
-        let mut levels = self.levels_before(reference, chunk, written, numbers);
-        let unit = &written[&self.stems[reference].unit];
+        self.levels_up_to(reference, chunk, written, numbers)
+    }
+
+    fn levels_up_to(
+        &self,
+        stem: usize,
+        chunk: ChunkId,
+        written: &BTreeMap<usize, Written>,
+        numbers: &text::NumberCodes,
+    ) -> Levels<'_> {
+        let mut levels = self.levels_before(stem, chunk, written, numbers);
+        let unit = &written[&self.stems[stem].unit];
         let model = Model::new(&unit.model);
-        if let Some(coded) = unit.levels.get(&(reference, chunk)) {
+        if let Some(coded) = unit.levels.get(&(stem, chunk)) {
             let (map, coded) = (
-                self.map_for(reference, &model),
+                self.map_for(stem, chunk, &model),
                 [coded, &[0; 8][..]].concat(),
             );
             (levels.read_level(&model, map, numbers, &coded)).expect("a level");
         }
         levels
+    }
+
+    fn squeeze(&mut self, written: &BTreeMap<usize, Written>, numbers: &NumberCodes) {
+        let chunks = written.values().flat_map(|it| it.levels.keys().copied());
+        let chunks: Vec<_> = (chunks.filter(|it| self.chunk(it.1).is_squeezed())).collect();
+        let tables = tables_of(numbers);
+        let images = parallel::map(&chunks, |&(stem, chunk)| {
+            let model = Model::new(&written[&self.stems[stem].unit].model);
+            let mut levels = self.levels_up_to(stem, chunk, written, &tables);
+            squeeze(&to_bytes(levels.image(&model)))
+        });
+        self.squeezed.extend(chunks.into_iter().zip(images));
     }
 
     fn write(
@@ -304,7 +336,9 @@ impl<'a> Text<'a> {
         numbers: &NumberCodes,
         tables: &text::NumberCodes,
     ) -> Written {
-        let chunks = self.chunks_of(unit).map(|(stem, chunk, texts)| {
+        let chunks = self.chunks_of(unit);
+        let chunks = chunks.filter(|it| !self.squeezed.contains_key(&(it.0, it.1)));
+        let chunks = chunks.map(|(stem, chunk, texts)| {
             let levels = self.levels_before(stem, chunk, written, tables);
             (stem, chunk, texts, levels)
         });
@@ -313,7 +347,8 @@ impl<'a> Text<'a> {
         for (stem, chunk, texts, levels) in &chunks {
             for (i, (&leaf, text)) in self.chunk(*chunk).leaves().iter().zip(*texts).enumerate() {
                 has |= u64::from(text.is_some()) << Leaf::class(leaf);
-                let has_pair = self.reference_of(*stem).is_some() && leaf & Leaf::IS_VERBATIM == 0;
+                let has_pair =
+                    self.reference_in(*stem, *chunk).is_some() && leaf & Leaf::IS_VERBATIM == 0;
                 let text = text.as_deref().filter(|_| has_pair);
                 pairs.extend(text.map(|text| (&levels.cells()[levels.reference(i).0], text)));
             }
@@ -322,7 +357,7 @@ impl<'a> Text<'a> {
         push_number(&mut model, unit.lead.into());
         model.extend(maps::learn(&pairs));
         let levels = chunks.iter().map(|(stem, chunk, texts, levels)| {
-            let map = self.map_for(*stem, &Model::new(&model));
+            let map = self.map_for(*stem, *chunk, &Model::new(&model));
             Level::new(levels, map, self.chunk(*chunk).leaves(), !has, texts)
         });
         let pieces = pieces::write(&levels.collect::<Vec<_>>(), numbers);
@@ -337,7 +372,7 @@ impl<'a> Text<'a> {
 
     /// Writes each unit after the one that it refers to.
     fn write_all(&self, numbers: &NumberCodes) -> BTreeMap<usize, Written> {
-        let tables = std::array::from_fn(|i| numbers[i].each_ref().map(|it| code_of(&it.slots, 0)));
+        let tables = tables_of(numbers);
         let mut written = BTreeMap::new();
         while written.len() < self.units.len() {
             let is_next = |unit: &usize| {
@@ -355,7 +390,9 @@ impl<'a> Text<'a> {
 
     fn record(&self, stem: usize, tree: usize, unit: &Written) -> Vec<u8> {
         let chunks = self.stems[stem].chunks.range((tree, 0)..(tree + 1, 0));
-        let coded = chunks.clone().map(|it| &unit.levels[&(stem, *it.0)][..]);
+        let coded = chunks.clone().map(|it| (stem, *it.0));
+        let coded =
+            coded.map(|it| &self.squeezed.get(&it).unwrap_or_else(|| &unit.levels[&it])[..]);
         let coded: Vec<_> = coded.collect();
         let hosts = self.stems[stem].hosts[tree].iter().flatten().copied();
         let first_chunk = self.schemas[tree].hosts.len();
@@ -375,8 +412,10 @@ impl<'a> Text<'a> {
             }
             next = run[0] + run.len();
         }
-        let all_but_last = &coded[..coded.len().saturating_sub(1)];
-        (all_but_last.iter()).for_each(|it| push_length(&mut record, it.len()));
+        let (all_but_last, mut lengths) = (&coded[..coded.len().saturating_sub(1)], Vec::new());
+        (all_but_last.iter()).for_each(|it| push_length(&mut lengths, it.len()));
+        push_length(&mut record, lengths.len());
+        record.extend(lengths);
         record.extend(coded.concat());
         record
     }
@@ -455,6 +494,7 @@ impl<'a> Text<'a> {
             let written = self.write_all(&numbers);
             passes_left -= 1;
             if passes_left > 0 {
+                self.squeeze(&written, &numbers);
                 counts.iter_mut().flatten().for_each(|it| it.fill(1));
                 for unit in written.values() {
                     let sums = counts.iter_mut().flatten().flatten();

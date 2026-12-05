@@ -2,6 +2,7 @@
 
 mod codes;
 mod collation;
+mod currencies;
 mod dictionary;
 mod fast_latin;
 mod files;
@@ -26,6 +27,7 @@ use bun_icu_format::locales::File;
 use bun_icu_format::package::{
     FIRST_SCHEMA, FIRST_TREE_WITH_KEYS, FIXED_ITEMS, PADDING, TREES, keys_of,
 };
+use bun_icu_format::squeezed::MAX_ITEMS;
 use keys::{Keys, Pools};
 use package::{Entry, Named};
 use resb::{Bundle, Res, split_once};
@@ -39,6 +41,7 @@ fn main() -> std::io::Result<()> {
     let items = resb::read_package(&input);
     let mut bundles = reach::reachable(resb::read_bundles(&items));
     let root_collation = pack_collations(items[ROOT_COLLATION], &mut bundles);
+    currencies::add_symbols(&mut bundles);
     for bundle in &mut bundles {
         zones::pack(bundle.root.items_mut("Zones"));
         if let [_, Res::Ints(entries), .., Res::Binary(trie)] =
@@ -142,10 +145,11 @@ fn squeeze(named: &mut [Named]) {
             _ => path.strip_suffix(".res").is_some_and(reach::is_cold),
         };
         if is_rare {
-            item.bytes = squeezed::squeeze(number, &item.bytes);
+            item.bytes = [vec![number], squeezed::squeeze(&item.bytes)].concat();
             (number, item.is_squeezed) = (number + 1, true);
         }
     }
+    assert!(usize::from(number) <= MAX_ITEMS);
 }
 
 fn image_of(keys: &Keys, bundles: &[&Bundle]) -> Named {

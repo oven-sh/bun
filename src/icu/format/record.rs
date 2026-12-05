@@ -1,7 +1,7 @@
 //! A cell has the records of the bundles of a unit in a tree. A record says which parts the bundle has, and has its chunks.
 
 use crate::schema::MAX_PARTS;
-use crate::words::{Slots, take_length, take_number};
+use crate::words::{Slots, take_bytes, take_length, take_number};
 
 /// A cell is the number of records, their lengths, and the records. Returns the offset of a record unless it is empty.
 pub fn record_in(cell: &[u8], index: usize) -> Option<usize> {
@@ -17,7 +17,7 @@ pub fn record_in(cell: &[u8], index: usize) -> Option<usize> {
     (length != 0).then_some(cell.len() - rest.len() + start)
 }
 
-/// The number of runs of parts, the runs, the lengths of all chunks but the last, the chunks.
+/// The number of runs of parts, the runs, the lengths of all chunks but the last after their own length, the chunks.
 #[derive(Clone, Copy)]
 pub struct Record<'a> {
     parts: [u64; MAX_PARTS / 64],
@@ -25,6 +25,7 @@ pub struct Record<'a> {
     ranks: [u8; MAX_PARTS / 64],
     chunks: usize,
     lengths: &'a [u8],
+    coded: &'a [u8],
 }
 
 impl<'a> Record<'a> {
@@ -49,7 +50,7 @@ impl<'a> Record<'a> {
                 part += count;
             }
         }
-        let mut count = 0u8;
+        let (mut count, lengths) = (0u8, take_length(&mut bytes));
         let mut record = Self {
             parts,
             ranks: parts.map(|it| {
@@ -58,7 +59,8 @@ impl<'a> Record<'a> {
                 before
             }),
             chunks: 0,
-            lengths: bytes,
+            lengths: take_bytes(&mut bytes, lengths),
+            coded: bytes,
         };
         let hosts = record.rank(hosts) as u8;
         record.ranks = record.ranks.map(|it| it.wrapping_sub(hosts));
@@ -87,16 +89,17 @@ impl<'a> Record<'a> {
         .into()
     }
 
-    /// The first chunk and what follows it.
-    pub(crate) fn coded(&self) -> &'a [u8] {
-        let mut rest = self.lengths;
-        (1..self.chunks).for_each(|_| _ = take_length(&mut rest));
-        rest
-    }
-
-    /// The offset of a chunk in `coded`.
-    pub(crate) fn offset(&self, rank: usize) -> usize {
-        let mut rest = self.lengths;
-        (0..rank).map(|_| take_length(&mut rest)).sum()
+    /// A chunk that the bundle has, and what follows it.
+    pub(crate) fn coded(&self, part: usize) -> Option<&'a [u8]> {
+        let (mut before, mut start) = (self.rank(part), 0);
+        for &byte in self.lengths {
+            if before == 0 {
+                break;
+            }
+            // As `take_length`, without a loop for each length.
+            before -= usize::from(byte != 255);
+            start += usize::from(byte);
+        }
+        self.coded.get(start..)
     }
 }

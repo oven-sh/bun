@@ -4,7 +4,8 @@ use std::cell::UnsafeCell;
 use std::sync::Once;
 
 use bun_icu_format::locales::File;
-use bun_icu_format::package::{ALIGNMENT, FILES, MAGIC};
+use bun_icu_format::package::{ALIGNMENT, FILES, MAGIC, PADDING};
+use bun_icu_format::squeezed::command;
 
 use Resource::{Alias, Array, Int, Ints, Str, Table};
 
@@ -257,8 +258,8 @@ pub(crate) fn german_of(package: &str) -> Vec<u8> {
 
 /// Has literal bytes only.
 fn squeezed(file: &[u8]) -> Vec<u8> {
-    let mut item = vec![0, file.len() as u8 | 0x80, (file.len() >> 7) as u8];
-    for literal in file.chunks(32) {
+    let mut item = vec![0, file.len() as u8 | 0x80, (file.len() >> 7) as u8, 0];
+    for literal in file.chunks(command::NARROW.into()) {
         item.push(literal.len() as u8 - 1);
         item.extend(literal);
     }
@@ -276,11 +277,11 @@ fn linked(files: &[(&str, u16, Vec<u8>)]) -> Vec<u8> {
     let directory = directory.iter().flat_map(|word| word.to_le_bytes());
     let directory: Vec<u8> = directory.chain(paths.bytes()).collect();
     let items = [&[][..], &[], &directory].into_iter();
-    let (mut words, mut rest) = (vec![0, (FILES + 1 + files.len()) as u32], Vec::<u8>::new());
-    let first = MAGIC.len() + 4 * (words.len() + FILES + 2 + files.len());
+    let (mut words, mut rest) = (vec![0, (FILES + 2 + files.len()) as u32], Vec::<u8>::new());
+    let first = MAGIC.len() + 4 * (words.len() + FILES + 3 + files.len());
     for item in items
         .chain(files.iter().map(|file| &file.2[..]))
-        .chain([&[][..]])
+        .chain([&[0; PADDING][..], &[]])
     {
         words.push((first + rest.len()) as u32);
         rest.extend(item);

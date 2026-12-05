@@ -212,6 +212,19 @@ fn locale_ids() {
 }
 
 #[test]
+fn all_commands_of_squeezed_data() {
+    use bun_icu_format::squeezed::{Squeezed, command::*};
+    let literals = [1, 7, 8, NARROW + 1, b'a', b'b', USUAL, 0x16];
+    let copies = [COPY + 1, 5, COPY + 4, 0, LONG_COPY, 1, 1];
+    let bytes = [&[0xe6, 1, 4][..], &literals, &copies, &[0; 16]].concat();
+    let (squeezed, mut out) = (Squeezed::new(&bytes), [0xaa; 230 + Squeezed::SLACK]);
+    squeezed.expand(&mut out);
+    assert_eq!(squeezed.length, 230);
+    assert_eq!(out[..12], *b"\x07\x08a\0b\0\x16\x04a\0b\0");
+    assert_eq!(out[12..230], [0; 218]);
+}
+
+#[test]
 fn names_that_are_nearly_canonical() {
     for (id, expected) in [
         (c"de", ["de", "de"]),
@@ -226,6 +239,9 @@ fn names_that_are_nearly_canonical() {
         (c"de_", ["de", "de"]),
         (c"de_ch", ["de_CH", "de_CH"]),
         (c"de-CH", ["de_CH", "de_CH"]),
+        (c"kok-Latn-419", ["kok_Latn_419", "kok_Latn_419"]),
+        (c"de-CH-x-foo", ["de_CH", "de_CH@x=foo"]),
+        (c"de-CH@numbers=arab", ["de_CH", "de_CH@numbers=arab"]),
         (c"sr_LATN", ["sr_Latn", "sr_Latn"]),
         (c"sr_Latnx", ["sr__LATNX", "sr__LATNX"]),
         (c"zh_GAN", ["zh_GAN", "gan"]),

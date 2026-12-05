@@ -772,7 +772,7 @@ pub(crate) fn check_not_default(locale_id: &[u8]) -> Result<(), UErrorCode> {
     }
 }
 
-/// Returns what follows a start like `de`, `es_419` or `sr_Latn_RS`, which has the form that `append_subtags` gives.
+/// Returns what follows a start like `de`, `es_419` or `sr-Latn-RS`, of which `append_subtags` changes only the hyphens.
 #[inline(always)]
 fn after_canonical_subtags(id: &[u8]) -> Option<&[u8]> {
     let rest = match id {
@@ -785,7 +785,7 @@ fn after_canonical_subtags(id: &[u8]) -> Option<&[u8]> {
     }?;
     let rest = match rest {
         [
-            b'_',
+            b'_' | b'-',
             b'A'..=b'Z',
             b'a'..=b'z',
             b'a'..=b'z',
@@ -795,8 +795,14 @@ fn after_canonical_subtags(id: &[u8]) -> Option<&[u8]> {
         | rest => rest,
     };
     Some(match rest {
-        [b'_', b'A'..=b'Z', b'A'..=b'Z', rest @ ..]
-        | [b'_', b'0'..=b'9', b'0'..=b'9', b'0'..=b'9', rest @ ..]
+        [b'_' | b'-', b'A'..=b'Z', b'A'..=b'Z', rest @ ..]
+        | [
+            b'_' | b'-',
+            b'0'..=b'9',
+            b'0'..=b'9',
+            b'0'..=b'9',
+            rest @ ..,
+        ]
         | rest => rest,
     })
 }
@@ -808,8 +814,12 @@ fn canonicalize(locale_id: &[u8], form: Form, sink: &mut ByteSink) -> Result<(),
         _ => rest.is_empty(),
     };
     if let Some(rest) = after_canonical_subtags(locale_id).filter(|rest| is_dropped(rest)) {
-        debug_assert!(CANONICALIZE_MAP.iter().all(|it| it.0 != locale_id));
-        sink.add_all(locale_id.slice(..locale_id.len() - rest.len()));
+        let mut name = [b'_'; 12];
+        let name = name.slice_mut(..locale_id.len() - rest.len());
+        let letters = name.iter_mut().zip(locale_id).filter(|it| *it.1 != b'-');
+        letters.for_each(|(to, &c)| *to = c);
+        debug_assert!(CANONICALIZE_MAP.iter().all(|it| it.0 != name));
+        sink.add_all(name);
         return Ok(());
     }
     let locale_id = to_locale_id_leniently(locale_id)?;

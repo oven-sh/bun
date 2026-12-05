@@ -406,11 +406,23 @@ impl Image<'_> {
     fn write_container(&mut self, node: Node, first: usize) -> u16 {
         let (kind, children) = self.schema.container(node);
         let mut free = first;
-        for (key, child) in children {
-            let item = self.write(child, free);
-            self.keys.put(free, key);
-            self.items.put(free, item);
-            free += usize::from(item != 0);
+        if self.schema.has_only_strings(node) {
+            let mut leaf = self.next_leaf;
+            for (key, _) in children {
+                let item = self.strings.at(leaf.into());
+                leaf = leaf.wrapping_add(1);
+                self.keys.put(free, key);
+                self.items.put(free, item);
+                free += usize::from(item != 0);
+            }
+            self.next_leaf = leaf;
+        } else {
+            for (key, child) in children {
+                let item = self.write(child, free);
+                self.keys.put(free, key);
+                self.items.put(free, item);
+                free += usize::from(item != 0);
+            }
         }
         let (count, offset) = (free - first, self.end - self.start);
         if count == 0 {

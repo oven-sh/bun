@@ -1,7 +1,7 @@
 //! The affixes of a number pattern with the symbols of the locale. ICU4C: number_patternmodifier.cpp
 
 use crate::common::memory::{try_box, try_collect_results, try_to_vec};
-use crate::common::ucurr::{CurrencyName, ucurr_get_name, ucurr_get_plural_name};
+use crate::common::ucurr::{PluralNames, symbol_of};
 use crate::common::unicode::ucurr::*;
 use crate::common::utypes::UErrorCode;
 use crate::i18n::dcfmtsym::DecimalFormatSymbols;
@@ -196,8 +196,7 @@ impl PatternModifier {
             UnitWidth::Formal => UCURR_FORMAL_SYMBOL_NAME,
             UnitWidth::Short | UnitWidth::FullName => UCURR_SYMBOL_NAME,
         };
-        let locale = self.symbols.get_locale().get_name();
-        ucurr_get_name(&self.currency, locale, style).and_then(CurrencyName::try_to_vec)
+        symbol_of(&self.currency, self.symbols.get_locale().get_name(), style)
     }
 
     /// Returns what stands for `count` currency signs.
@@ -206,7 +205,7 @@ impl PatternModifier {
         let (locale, keyword) = (self.symbols.get_locale().get_name(), plural.keyword());
         match count {
             2 => try_to_vec(&self.currency),
-            3 => ucurr_get_plural_name(&self.currency, locale, keyword.to_bytes())?.try_to_vec(),
+            3 => PluralNames::new(&self.currency, locale)?.get(keyword.to_bytes()),
             _ => try_to_vec(&[0xfffd]),
         }
     }

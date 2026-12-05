@@ -454,21 +454,55 @@ fn untailored(unit: u32, root: &BTreeMap<u32, u32>) -> u32 {
     }
 }
 
+/// Returns the entry that leads to the block from `first` on.
+fn add_block(values: &mut Vec<u32>, first: u32, value: impl Fn(u32) -> u32) -> u16 {
+    use trie::{BLOCK_LENGTH, GRANULARITY};
+    let block: [_; BLOCK_LENGTH] = std::array::from_fn(|i| value(first + i as u32));
+    let known = (values.array_windows().step_by(GRANULARITY)).position(|it| *it == block);
+    let entry = known.unwrap_or(values.len() / GRANULARITY) as u16;
+    values.extend(block.iter().filter(|_| known.is_none()));
+    entry
+}
+
+fn is_han(c: u32) -> bool {
+    matches!(c, 0x3400..0x4dc0 | 0x4e00..0xa000 | 0x20000..0x40000)
+}
+
+/// Returns `Root::index`, `Root::index_2` and `Root::values`.
+fn write_root_trie(root: &BTreeMap<u32, u32>) -> [Vec<u8>; 3] {
+    use trie::*;
+    let mut values = write_shared_values(root);
+    let value = |c| match root.get(&c) {
+        _ if is_han(c) => 0,
+        ce32 => ce32.unwrap_or(&UNASSIGNED).wrapping_sub(LAZY_CE32),
+    };
+    let mut add = |first| add_block(&mut values, first, value);
+    let [fallback, unassigned] =
+        [FALLBACK_BLOCK, UNASSIGNED_BLOCK].map(|it| (it / GRANULARITY) as u16);
+    let mut index: Vec<_> = (0..0x10000).step_by(BLOCK_LENGTH).map(&mut add).collect();
+    assert!(usize::from(index[0]) * GRANULARITY == ASCII_BLOCKS);
+    index.resize(BMP_INDEX_LENGTH, unassigned);
+    let mut index_2 = [fallback, unassigned]
+        .map(|it| [it; INDEX_2_BLOCK_LENGTH])
+        .concat();
+    let parts = supplementary_parts(root).filter(|it| !is_han(it.start));
+    index_2.extend(parts.flat_map(|it| it.step_by(BLOCK_LENGTH)).map(add));
+    assert!(values.len() + ROOT_VALUES <= MAX_VALUES);
+    let values = values.into_iter().flat_map(u32::to_le_bytes).collect();
+    [to_bytes(&index), to_bytes(&index_2), values]
+}
+
 /// Returns what `Mappings::trie_in_place` reads. `own` has the CE32s of code units other than `Mappings::primaries`.
 fn write_trie(own: &BTreeMap<u32, u32>, hangul: usize, root: &BTreeMap<u32, u32>) -> Vec<u8> {
     use trie::{BLOCK_LENGTH, BLOCK_SHIFT, BMP_INDEX_LENGTH, GRANULARITY, UNIFIED_HAN};
-    let (mut index, mut values) = (Vec::new(), write_shared_values(root));
+    let mut values = write_shared_values(root);
     let hangul = values[hangul];
     let value = |unit: u32| match own.get(&unit) {
         None if HANGUL.contains(&unit) => hangul,
         own => (own.copied().unwrap_or_else(|| untailored(unit, root))).wrapping_sub(LAZY_CE32),
     };
-    for first in (0..BMP_INDEX_LENGTH << BLOCK_SHIFT).step_by(BLOCK_LENGTH) {
-        let block: [_; BLOCK_LENGTH] = std::array::from_fn(|i| value((first + i) as u32));
-        let known = (values.array_windows().step_by(GRANULARITY)).position(|it| *it == block);
-        index.push(known.unwrap_or(values.len() / GRANULARITY) as u16);
-        values.extend(block.iter().filter(|_| known.is_none()));
-    }
+    let blocks = (0..(BMP_INDEX_LENGTH as u32) << BLOCK_SHIFT).step_by(BLOCK_LENGTH);
+    let mut index: Vec<_> = (blocks.map(|it| add_block(&mut values, it, value))).collect();
     for first in UNIFIED_HAN.step_by(BLOCK_LENGTH) {
         if (own
             .range(first as u32..(first + BLOCK_LENGTH) as u32)
@@ -485,9 +519,9 @@ fn write_trie(own: &BTreeMap<u32, u32>, hangul: usize, root: &BTreeMap<u32, u32>
 }
 
 /// Removes the syllables from `ce32s`, and returns their block.
-fn take_hangul(ce32s: &mut BTreeMap<u32, u32>, range: Range<u32>) -> usize {
+fn take_hangul(ce32s: &mut BTreeMap<u32, u32>) -> usize {
     let hangul = ce32s[&HANGUL.start];
-    assert!(range.into_iter().all(|c| ce32s.remove(&c) == Some(hangul)));
+    assert!(HANGUL.into_iter().all(|c| ce32s.remove(&c) == Some(hangul)));
     trie::HANGUL_BLOCKS[HANGUL_CE32S
         .iter()
         .position(|&it| it == hangul)
@@ -596,16 +630,12 @@ fn share_offsets(in_runs: &mut BTreeMap<u32, u32>, source: &Source, pool: &mut P
 
 fn push_runs(
     packed: &mut Vec<u8>,
-    in_runs: &BTreeMap<u32, u32>,
+    index_1: &[u16],
     primaries: &[u16],
     sparse: &BTreeMap<u32, u32>,
-    empty: usize,
-    next: &mut usize,
+    in_runs: &BTreeMap<u32, u32>,
 ) {
-    let mut index_1 = Vec::new();
-    point_index_1(&mut index_1, in_runs, empty, next);
-    point_index_1(&mut index_1, sparse, empty, &mut { trie::INDEX_2_LENGTH });
-    for numbers in [&index_1, primaries] {
+    for numbers in [index_1, primaries] {
         push_number(packed, numbers.len());
         packed.extend(to_bytes(numbers));
     }
@@ -660,9 +690,21 @@ pub(crate) fn pack<'a>(root_file: &[u8], files: &[&'a [u8]]) -> Packed<'a> {
         .collect();
     sources.sort_by_key(|it| it.1.values.len());
     let mut pool = Pool::new(&root, &sources.iter().map(|it| &it.1).collect::<Vec<_>>());
-    let (root_ce32s, root_jamo) = pool.add_values(&root);
-    let [empty_of_tailorings, empty_of_root, mut next_index_2] =
+    let (mut root_ce32s, root_jamo) = pool.add_values(&root);
+    share_offsets(&mut root_ce32s, &root, &mut pool);
+    let [empty, empty_of_root, mut next_index_2] =
         [0, 1, 2].map(|it| it * trie::INDEX_2_BLOCK_LENGTH);
+
+    let mut mappings = Vec::new();
+    for number in [0, 0, root_jamo, 0, 0, 0, 0, 0, 0, 0, 0] {
+        push_number(&mut mappings, number);
+    }
+    let (han, others) = root_ce32s.iter().partition(|it| is_han(*it.0));
+    let mut index_1 = Vec::new();
+    for values in [&others, &han] {
+        point_index_1(&mut index_1, values, empty_of_root, &mut next_index_2);
+    }
+    push_runs(&mut mappings, &index_1, &[], &BTreeMap::new(), &han);
 
     let (mut all_changes, mut all_layers) = (Vec::new(), Vec::<Vec<Vec<u8>>>::new());
     let mut tailorings = BTreeMap::new();
@@ -673,7 +715,7 @@ pub(crate) fn pack<'a>(root_file: &[u8], files: &[&'a [u8]]) -> Packed<'a> {
         pool.push_part(&mut packed, source.reorder_table);
         if !source.values.is_empty() {
             let (mut ce32s, jamo) = pool.add_values(source);
-            let hangul = take_hangul(&mut ce32s, HANGUL);
+            let hangul = take_hangul(&mut ce32s);
             let is_large = ce32s.len() > MAX_EAGER;
             let mut in_runs = ce32s.split_off(if is_large { &FIRST_CJK } else { &0x10000 });
             let sparse = take_sparse(&mut in_runs);
@@ -720,37 +762,27 @@ pub(crate) fn pack<'a>(root_file: &[u8], files: &[&'a [u8]]) -> Packed<'a> {
                 .for_each(|it| pool.push_part(&mut numbers, it));
             push_number(&mut packed, numbers.len());
             packed.extend(numbers);
-            let (empty, next) = (empty_of_tailorings, &mut next_index_2);
-            push_runs(&mut packed, &in_runs, &primaries, &sparse, empty, next);
+            let mut index_1 = Vec::new();
+            point_index_1(&mut index_1, &in_runs, empty, &mut next_index_2);
+            point_index_1(&mut index_1, &sparse, empty, &mut { trie::INDEX_2_LENGTH });
+            push_runs(&mut packed, &index_1, &primaries, &sparse, &in_runs);
             all_changes.push(ce32s);
             all_layers.push(layers);
         }
         tailorings.insert(*file, packed);
     }
     assert!(all_changes.len() < MAX_TRIES);
-
-    let shared = write_shared_values(&root_ce32s)
-        .into_iter()
-        .flat_map(u32::to_le_bytes);
-    let shared: Vec<_> = shared.collect();
-    let mut in_runs = root_ce32s;
-    let hangul = take_hangul(&mut in_runs, HANGUL.start..HANGUL.end & !31);
-    in_runs.retain(|c, _| !matches!(c, 0..0x80 | 0xc0..0x100));
-    share_offsets(&mut in_runs, &root, &mut pool);
-    let mut mappings = Vec::new();
-    for number in [0, 0, root_jamo, hangul, 0, 0, 0, 0, 0, 0, 0] {
-        push_number(&mut mappings, number);
-    }
-    let (sparse, next) = (BTreeMap::new(), &mut next_index_2);
-    push_runs(&mut mappings, &in_runs, &[], &sparse, empty_of_root, next);
     assert!(next_index_2 <= trie::INDEX_2_LENGTH);
 
+    let [index, index_2, values] = write_root_trie(&root_ce32s);
     let mut header = split_header(root_file).0;
     header[12..16].copy_from_slice(&DATA_FORMAT);
     let parts = [
         root.scripts,
         root.fast_latin,
-        &shared,
+        &index,
+        &index_2,
+        &values,
         &mappings,
         &pool.bytes,
     ];
@@ -800,8 +832,11 @@ fn verify(
     };
     // Returns the number of values that the trie adds to its array.
     let check = |mappings: &Mappings, source: &Source| {
-        let in_place = mappings.trie_in_place();
-        let (index, values) = in_place.unwrap_or((&[], packed.shared_values));
+        let in_place = match mappings.number {
+            0 => Some((packed.index, packed.values)),
+            _ => mappings.trie_in_place(),
+        };
+        let (index, values) = in_place.unwrap_or_else(|| (&[], packed.shared_values()));
         let mut index: Vec<_> = Words::of(index).iter().map(AtomicU16::new).collect();
         let values = values.as_chunks().0.iter();
         let values = values.map(|&it| AtomicU32::new(u32::from_le_bytes(it)));
@@ -829,7 +864,7 @@ fn verify(
                 _ if c >= high_start => return initial,
                 _ => match index_2_of(c).checked_sub(trie::INDEX_2_LENGTH) {
                     Some(entry) => return ce32_of_primary(mappings.sparse.get(entry, c)),
-                    None => trie::LAZY_BLOCK,
+                    None => Words::of(packed.index_2).index_at(index_2_of(c)),
                 },
             };
             value(block * trie::GRANULARITY + c as usize % trie::BLOCK_LENGTH)
@@ -855,7 +890,7 @@ fn verify(
         let blocks = (0..high_start).step_by(trie::BLOCK_LENGTH);
         mappings.values + trie::BLOCK_LENGTH * blocks.filter(is_added).count()
     };
-    assert!(trie::SHARED_VALUES + check(&packed.mappings(), root) <= trie::ROOT_VALUES);
+    assert!(check(&packed.mappings(), root) <= trie::ROOT_VALUES);
     let unsafe_backward: Vec<_> = Words::of(root.unsafe_backward).iter().collect();
     let known = code_points(&collunsafe::UNSAFE_SERIALIZED_DATA);
     assert!(code_points(&unsafe_backward).is_subset(&known));

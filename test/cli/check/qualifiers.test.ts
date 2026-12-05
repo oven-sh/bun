@@ -667,10 +667,12 @@ function register() {
 if (readQueue().from === "root") register();`,
     "a spread of properties that can be missing": `
 interface Options { cwd: string by user }
-export function f(some: Partial<Options>, all: Options) {
+export function f(some: Partial<Options>, all: Options, plain: { cwd: string }) {
   git({ cwd: getCwd(), ...some }.cwd); // error
   git({ ...readOptions(), ...all }.cwd);
   git({ cwd: "/tmp", ...some }.cwd);
+  git({ ...{ cwd: getCwd() }, ...plain }.cwd);
+  git({ ...{ cwd: getCwd() }, ...(flag ? plain : undefined) }.cwd); // error
   git({ cwd: getCwd(), ...(flag && { cwd: "/tmp" }) }.cwd); // error
   git({ ...readOptions(), ...some, ...all }.cwd);
 }

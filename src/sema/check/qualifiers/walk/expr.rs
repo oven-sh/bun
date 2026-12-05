@@ -110,20 +110,22 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                     match key.name() {
                         _ if kind == PropKind::Spread => {
                             self.touch_expr(&part, value, "a spread");
-                            // What is written before it can be replaced by what it holds.
+                            // It replaces what is written before it, unless it can lack the property.
                             for (name, before) in &mut named {
                                 let before: &mut Value = before;
-                                before.join(&part.property(Some(*name)));
+                                let given = part.property(Some(*name));
+                                match self.always_has(value, *name) {
+                                    true => *before = given,
+                                    false => before.join(&given),
+                                }
                             }
                             for (name, mut given) in part.known_properties() {
+                                if named.iter().any(|it| it.0 == name) {
+                                    continue;
+                                }
                                 if !self.always_has(value, name) {
-                                    let before = named.iter().rfind(|it| it.0 == name);
-                                    let before = before.map(|it| it.1.clone());
-                                    given.join(&before.unwrap_or_else(|| {
-                                        let mut before = spread.property(Some(name));
-                                        before.join(&rest);
-                                        before
-                                    }));
+                                    given.join(&spread.property(Some(name)));
+                                    given.join(&rest);
                                 }
                                 named.push((name, given));
                             }

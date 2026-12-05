@@ -27,6 +27,7 @@ pub(super) enum LibraryError {
     OutdirHoldsProject { outdir: Vec<u8> },
     EntryPointInsideOutdir { entry_point: Vec<u8> },
     BackslashInEntryPoint { entry_point: Vec<u8> },
+    UrlSyntaxInExport { path: Vec<u8> },
     UnparsablePackageJson { path: Vec<u8> },
     NoEntryPoint { directory: Vec<u8> },
 }
@@ -50,6 +51,11 @@ impl LibraryError {
                 entry_point,
                 b" has a backslash in its name, which is a separator in package.json",
             ]),
+            Self::UrlSyntaxInExport { path } => write(&[
+                b"could not add ",
+                bun_core::fmt::quote(path).to_string().as_bytes(),
+                b" to \"exports\" in package.json: #, ?, % and * have a special meaning there",
+            ]),
             Self::UnparsablePackageJson { path } => write(&[path, b" could not be parsed"]),
             Self::NoEntryPoint { directory } => write(&[
                 b"No entry point. There is no \"exports\", \"module\" or \"main\" in package.json that is a source file, and no index.ts, index.tsx, index.mts or index.js in ",
@@ -67,6 +73,9 @@ impl LibraryError {
             exit_without_entry_point("bun build", " --library", &message);
         }
         Output::err_generic("{}", (BStr::new(&message),));
+        if let Self::UrlSyntaxInExport { .. } = self {
+            bun_core::note!("Rename the entry point or its folder");
+        }
         Global::exit(1);
     }
 }

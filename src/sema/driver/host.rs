@@ -13,6 +13,7 @@ use bun_paths::{Path, path_buffer_pool};
 use bun_sema::atom::Interner;
 use bun_sema::hir;
 use bun_sema::json::Json;
+use bun_sema::program::BuildFiles;
 use bun_sema::resolve::{
     CachedConfig, FileStamp, Host, ModuleDetection, ParseOptions, Paths, ScriptKind, ancestors,
     basename, case_insensitive_hash, inside, is_declaration_file_name, is_plainly_normalized,
@@ -148,6 +149,48 @@ pub fn check_entry_point_dirs(
         }
     }
     true
+}
+
+/// `package_around` for a native path. The directory is native too.
+pub fn package_around(path: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let path = from_native(path);
+    let (directory, name) = bun_sema::program::package_around(&UncachedDisk::new(&path), &path)?;
+    Some((to_native(directory).to_vec(), name))
+}
+
+/// The declaration file that the nearest `package.json` names for the file at `path`. Both paths are native.
+pub fn types_named_for(path: &[u8]) -> Option<Vec<u8>> {
+    /// `types`: of the conditions around `exports`.
+    fn find<'j>(
+        exports: &'j Json,
+        types: Option<&'j [u8]>,
+        is_meant: &dyn Fn(&[u8]) -> bool,
+    ) -> Option<&'j [u8]> {
+        match exports {
+            Json::String(file) => types.filter(|_| is_meant(file)),
+            Json::Array(items) => items.iter().find_map(|it| find(it, types, is_meant)),
+            Json::Object(members) => members.iter().find_map(|(name, value)| {
+                let is_other_subpath = name.starts_with(b".") && name != b".";
+                let own = exports.get(b"types").and_then(Json::as_str);
+                find(
+                    value,
+                    own.or_else(|| types.filter(|_| !is_other_subpath)),
+                    is_meant,
+                )
+            }),
+            _ => None,
+        }
+    }
+    let path = from_native(path);
+    let (session, disk) = (Session::new(), UncachedDisk::new(&path));
+    let (directory, _) = bun_sema::program::package_around(&disk, &path)?;
+    let text = disk.read(&inside(directory, b"package.json"))?;
+    let json = disk.parse_package_json(session.arena(), &text)?;
+    let types = (json.get(b"types").or_else(|| json.get(b"typings"))).and_then(Json::as_str);
+    let fields = [&b"exports"[..], b"module", b"main"].into_iter();
+    let found = (fields.filter_map(|it| json.get(it)))
+        .find_map(|it| find(it, types, &|file| join(directory, file) == path))?;
+    Some(to_native(&join(directory, found)).to_vec())
 }
 
 /// Converts a command-line path, which is relative to `cwd`. Where `/` is the file system root, a path that begins with
@@ -343,6 +386,8 @@ pub struct Disk {
     pub(crate) keeps_byte_order_marks: bool,
     /// `Provided::ends_the_process`
     pub(crate) ends_the_process: bool,
+    /// `Provided::build_files`
+    pub(crate) build_files: BuildFiles,
     /// `Host::drop_before_the_process_ends`
     pub(crate) to_drop_before_the_process_ends: bun_threading::Guarded<Vec<Session>>,
     /// The contents of `BUNDLED_LIBS`.
@@ -384,6 +429,8 @@ pub struct Provided {
     /// that continues, like one that calls `Bun.build`, watches files, or runs a program or tests after the check. See
     /// `Session::drop_before_the_process_ends`.
     pub ends_the_process: bool,
+    /// `Options::build_files`
+    pub build_files: BuildFiles,
 }
 
 /// For one directory, the names of the `AlreadyRead` files in it and of its subdirectories that lead to such files.
@@ -600,6 +647,7 @@ impl Disk {
             },
             keeps_byte_order_marks: false,
             ends_the_process: false,
+            build_files: BuildFiles::default(),
             to_drop_before_the_process_ends: Default::default(),
             extended_configs: Default::default(),
             paths: Default::default(),

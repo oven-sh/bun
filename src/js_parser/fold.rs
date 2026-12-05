@@ -581,6 +581,34 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         });
                     }
 
+                    if p.options.features.is_library
+                        && p.options.bundle
+                        && p.options.output_format == js_parser::options::Format::Cjs
+                        && !p.is_control_flow_dead
+                        && !p.is_source_runtime()
+                        && js_ast::Kind::Warn.should_print(p.log().level)
+                    {
+                        let value = match name {
+                            b"dir" | b"dirname" | b"file" | b"path" | b"url" => {
+                                "its value on this machine"
+                            }
+                            _ => "undefined",
+                        };
+                        let note = b"Use --format=esm to keep \"import.meta\"";
+                        p.log().add_range_warning_fmt_with_notes(
+                            Some(p.source),
+                            js_ast::Range {
+                                loc: target.loc,
+                                len: 0,
+                            },
+                            Box::new([js_ast::range_data(None, js_ast::Range::NONE, note)]),
+                            format_args!(
+                                "--format=cjs replaces \"import.meta.{}\" with {value}",
+                                bstr::BStr::new(name)
+                            ),
+                        );
+                    }
+
                     // Inline import.meta properties for Bake
                     if p.options.framework.is_some()
                         || (p.options.bundle

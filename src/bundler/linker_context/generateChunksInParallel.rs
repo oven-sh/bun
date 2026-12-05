@@ -25,6 +25,7 @@ use crate::linker_context::generate_compile_result_for_css_chunk::{
 use crate::linker_context::generate_compile_result_for_html_chunk::generate_compile_result_for_html_chunk;
 use crate::linker_context::generate_compile_result_for_js_chunk::generate_compile_result_for_js_chunk;
 use crate::linker_context::output_file_list_builder::OutputFileList as OutputFileListBuilder;
+use crate::linker_context::post_process_js_chunk::exports_of_bundle;
 use crate::linker_context::static_route_visitor::StaticRouteVisitor;
 use crate::linker_context::write_output_files_to_disk::write_output_files_to_disk;
 use crate::linker_context_mod::GenerateChunkCtx;
@@ -1212,6 +1213,15 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
 
         if !is_standalone {
             output_files.insert_additional_output_files(&mut c.graph.additional_output_files);
+        }
+    }
+
+    if c.options.is_library {
+        let files = chunks.iter().zip(&mut output_files.output_files);
+        for (chunk, file) in
+            files.filter(|it| it.0.is_entry_point() && it.0.content.is_javascript())
+        {
+            file.exports = exports_of_bundle(c, chunk.entry_point.source_index());
         }
     }
 

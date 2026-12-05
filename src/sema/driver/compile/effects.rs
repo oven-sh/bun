@@ -2,7 +2,7 @@ use super::{BuildDiagnostic, BunTypes, WithoutBunTypes};
 use crate::host::{UncachedDisk, from_native};
 use crate::{Category, Diagnostic, MessageChain};
 use bun_core::strings;
-use bun_sema::atom::{Atom, known};
+use bun_sema::atom::Atom;
 use bun_sema::bind::SymFlags;
 use bun_sema::check::Requested;
 use bun_sema::check::aot::{DiagnosticClass, DiagnosticSubject, Effect, FileOrigin, effect_of};
@@ -255,16 +255,10 @@ impl ProgramOrigins<'_, '_> {
             2339 => diagnostic.args.first(),
             _ => None,
         };
-        let Some(name) = name.and_then(|name| files.atoms.lookup(name)) else {
-            return false;
-        };
-        if !files.hir(container.file).is_js || !files.module(container.file).is_module() {
-            return false;
-        }
-        let module = files.file_symbol(container.file);
-        name != known::export_equals
-            && files.export(module, known::export_equals).is_some()
-            && files.export(module, name).is_some()
+        let name = name.and_then(|name| files.atoms.lookup(name));
+        name.is_some_and(|name| {
+            (files.module_exports_with_name_beside(container.file, name)).is_some()
+        })
     }
 
     fn is_in_known_evaluation(&self, diagnostic: &Diagnostic) -> bool {

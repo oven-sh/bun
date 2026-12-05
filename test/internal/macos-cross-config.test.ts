@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../scripts/build/config.ts";
 import { webkit } from "../../scripts/build/deps/webkit.ts";
 import { parsePackedFeaturesList } from "../../scripts/build/features-json.ts";
-import { computeDepFlags, computeFlags, DARWIN_STACK_SIZE } from "../../scripts/build/flags.ts";
+import { computeFlags, DARWIN_STACK_SIZE } from "../../scripts/build/flags.ts";
 import { MACOS_SDK_VERSION, macosSdkCachePath, resolveMacosSdkPath } from "../../scripts/build/macos-sdk.ts";
 import { rustTarget } from "../../scripts/build/rust.ts";
 import { machoEntitlementsPlist, machoPostlinkCommand } from "../../scripts/build/shims.ts";
@@ -113,15 +113,6 @@ describe.skipIf(isMacOS)("macOS cross-compile config (non-darwin host)", () => {
     expect(flags.ldflags).toContain("-mlinker-version=705");
     // Apple-ld-only flag; ld64.lld parses it as -l d_new.
     expect(flags.ldflags).not.toContain("-Wl,-ld_new");
-  });
-
-  test("bitcode names no SDK version, for ThinLTO to find at odds with the prebuilt WebKit's", () => {
-    for (const lto of [true, false]) {
-      const cfg = resolveDarwin({ lto });
-      const { cflags, cxxflags, ldflags } = computeFlags(cfg);
-      const has = (flags: string[]) => flags.join(" ").includes("-Xclang -target-sdk-version=0");
-      expect([cflags, cxxflags, computeDepFlags(cfg).cflags, ldflags].map(has)).toEqual([lto, lto, lto, false]);
-    }
   });
 
   test("arm64 cross links reserve an ad-hoc code signature; x64 ships unsigned", () => {

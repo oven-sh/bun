@@ -613,12 +613,6 @@ export const globalFlags: Flag[] = [
     desc: "Thin link-time optimization",
   },
   {
-    // 0 is none. The version in the executable is the one the link is told.
-    flag: ["-Xclang", "-target-sdk-version=0"],
-    when: c => c.darwin && c.lto,
-    desc: "No SDK version in the bitcode: ThinLTO warns at every import between two, and the prebuilt WebKit has its own",
-  },
-  {
     // Windows (cross) uses ThinLTO like darwin: clang-cl accepts -flto=thin
     // directly (core option), the WebKit windows -lto prebuilts are
     // ThinLTO-summaried bitcode, and rustc's -Clinker-plugin-lto bitcode is

@@ -167,10 +167,7 @@ pub(crate) enum CompileFailure {
         path: Vec<u8>,
         difference: Vec<u8>,
     },
-    /// `files_checked`: 0 where the build ended before it had counted them.
-    Build {
-        files_checked: u32,
-    },
+    Build,
     Assets(AssetError),
     Trim(TrimError),
     Executable(CompileError),

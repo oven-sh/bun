@@ -188,6 +188,7 @@ macro_rules! buffered_fields {
             type_predicates_from_body initializer_is_undefined circular_initializers circular_returns deferred_nodes
             resolved_parameter_symbols
             calls_before_signatures untyped_signatures_in_js jsx_fragment_types
+            members_bound_in_several_calls
             blocks_too_large_for_flow_analysis
         )
     };
@@ -354,6 +355,12 @@ pub struct Program<'s> {
     /// `getWriteTypeOfAccessors` found a cycle (2502).
     circular_write_types:
         ByKey<(FileId, TypeNodeId), (), buffered!(circular_write_types), &'s Session>,
+    /// The containers whose late-bound members were bound by more than one call, because a computed name led back to
+    /// them, and the index of their table in `late_bound_tables`. Once the types of those names are known, a single call
+    /// binds all members.
+    members_bound_in_several_calls:
+        ByKey<Sym, u32, buffered!(members_bound_in_several_calls), &'s Session>,
+    late_bound_tables: Guarded<Vec<late_bound::LateBoundSymbols>>,
     /// The functions for which 7023 was reported and whose entry in `fn_return_types` isn't the result of the cycle.
     /// Either the entry is in flight and keeps its inferred type, or the cycle belongs to a composite signature.
     circular_returns: ByNode<(FileId, FnId), (), buffered!(circular_returns), &'s Session>,
@@ -740,6 +747,8 @@ impl<'s> Program<'s> {
             circular_alias_targets: ByNode::new_in(&symbols, session),
             circular_mapped_constraints: ByKey::new_in(session),
             circular_write_types: ByKey::new_in(session),
+            members_bound_in_several_calls: ByKey::new_in(session),
+            late_bound_tables: Default::default(),
             circular_returns: ByNode::new_in(&fns, session),
             calls_before_signatures: ByNode::new_in(&exprs, session),
             flows_too_deep: ByNode::new_in(&exprs, session),
@@ -830,6 +839,7 @@ impl<'s> Program<'s> {
         *self.imports_referenced_before.get_mut() = Default::default();
         *self.errors_met_by_earlier_files.get_mut() = FxHashMap::default();
         *self.unions_awaited.get_mut() = FxHashMap::default();
+        *self.late_bound_tables.get_mut() = Vec::new();
         *self.global_errors.get_mut() = Default::default();
         self.exporting_modules = Default::default();
         self.call_diagnostics = ByNodeIndirect::new_in(&no_nodes, session);

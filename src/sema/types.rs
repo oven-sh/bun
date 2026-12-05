@@ -2996,6 +2996,7 @@ macro_rules! windowed_by {
 }
 windowed_by! {
     FileId: |it| Window::of_file_index(it.0, 0);
+    Sym: |it| Window::of_file_index(it.file.0, it.id.idx() as u32);
     (FileId, TypeNodeId): |it| Window::of_file_index(it.0.0, it.1.0);
     (FileId, crate::node::Node): |it| Window::of_file_index(it.0.0, 0);
     (FileId, TypeNodeId, MapperId): |it| window_of_mapper(it.2, || Window::of_file_index(it.0.0, it.1.0));

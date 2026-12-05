@@ -465,45 +465,22 @@ pub mod fmt;
 #[path = "output.rs"]
 pub mod output;
 
-// `bun_core` (T0) cannot name `bun_sys` I/O primitives. Single-variant
-// link-interface (owner is unused / null); `bun_sys` provides the `Sys` arm.
-bun_dispatch::link_interface! {
-    pub OutputSink[Sys] {
-        fn stderr() -> output::File;
-        fn create_file(cwd: Fd, path: &[u8]) -> core::result::Result<Fd, Error>;
-        fn write_all_quiet(fd: Fd, bytes: &[u8]) -> bool;
-        fn tty_winsize(fd: Fd) -> Option<Winsize>;
-        fn is_terminal(fd: Fd) -> bool;
-        fn read(fd: Fd, buf: &mut [u8]) -> core::result::Result<usize, Error>;
-    }
-}
-
-impl OutputSink {
-    pub(crate) const SYS: Self = Self {
-        kind: OutputSinkKind::Sys,
-        owner: core::ptr::null_mut(),
-    };
-}
-
-// `bun_core` (T0) cannot name `bun_errno` (cycle). Single-variant link-interface
-// (owner is unused / null); `bun_errno` provides the `Sys` arm. Gives `result.rs`
-// access to the per-OS `SystemErrno` strum table without duplicating it here.
-bun_dispatch::link_interface! {
-    pub ErrnoNames[Sys] {
-        fn name(errno: i32) -> Option<&'static str>;
-    }
-}
-
-impl ErrnoNames {
-    pub(crate) const SYS: Self = Self {
-        kind: ErrnoNamesKind::Sys,
-        owner: core::ptr::null_mut(),
-    };
+// Defined in `bun_sys` and `bun_errno`, which depend on this crate.
+bun_dispatch::declare_linked! {
+    fn __bun_sys_create_file(cwd: Fd, path: &[u8]) -> CrateResult<Fd>;
+    fn __bun_sys_write_all_to_stdio(fd: Fd, bytes: &[u8]) -> CrateResult<()>;
+    fn __bun_sys_tty_winsize(fd: Fd) -> Option<Winsize>;
+    fn __bun_sys_isatty(fd: Fd) -> bool;
+    fn __bun_sys_read(fd: Fd, buf: &mut [u8]) -> CrateResult<usize>;
+    fn system_errno_name(errno: i32) -> Option<&'static str>;
 }
 
 /// Compile-time `<tag>` → ANSI rewrite (proc-macro). Re-exported at crate root
 /// so `$crate::pretty_fmt!` resolves from the wrapper macros in `output.rs`.
 pub use bun_core_macros::{EnumTag, pretty_fmt};
+pub use bun_dispatch::{declare_linked, define_linked};
+
+pub enum LinkedSignatures {}
 
 /// Build-time configuration values. Written at
 /// configure time by `scripts/build/buildOptionsRs.ts` from the resolved

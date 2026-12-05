@@ -847,6 +847,265 @@ describe.concurrent("the thread that runs macros", () => {
   });
 });
 
+describe.concurrent('the "macro" export condition', () => {
+  const who = (file: string) => `export const who = () => ${JSON.stringify(file)};`;
+  const pkg = (packageJson: object) => ({
+    "node_modules/pkg/package.json": JSON.stringify({ name: "pkg", ...packageJson }),
+    "node_modules/pkg/index.js": who("index.js"),
+    "node_modules/pkg/index.macro.js": who("index.macro.js"),
+    "node_modules/pkg/index.browser.js": who("index.browser.js"),
+  });
+  // The map that docs/bundler/macros.mdx shows.
+  const macroFirst = { macro: "./index.macro.js", import: "./index.js", require: "./index.js", default: "./index.js" };
+  const page = `import { who } from "pkg" with { type: "macro" };\nexport const result = who();\n`;
+
+  async function build(files: Record<string, string>, ...args: string[]) {
+    using dir = tempDir("macro-condition-build", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "./index.ts", ...args],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return {
+      logged: stdout.match(/^console\.log\((.*)\);$/m)?.[1],
+      bundled: stdout.match(/(?<=^\/\/ node_modules\/pkg\/).*$/gm) ?? [],
+      stderr,
+      exitCode,
+    };
+  }
+
+  test("is taken by a macro import and by what the macro imports, not by the program", async () => {
+    const { lines, stderr, exitCode } = await run({
+      ...pkg({ exports: macroFirst }),
+      "inner.ts": `import { who } from "pkg";\nexport const inner = () => who();`,
+      "index.ts": `
+        import { who as plain } from "pkg";
+        import { who } from "pkg" with { type: "macro" };
+        import { inner } from "./inner.ts" with { type: "macro" };
+        import { inner as plainInner } from "./inner.ts";
+        console.log(who(), inner(), plain(), plainInner(), Bun.resolveSync("pkg", import.meta.dir).split(/[\\\\/]/).pop());`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({
+      lines: ["index.macro.js index.macro.js index.js index.js index.js"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.each(["browser", "bun", "node"])("is taken in bun build --target=%s", async target => {
+    const files = {
+      ...pkg({ exports: macroFirst }),
+      "inner.ts": `import { who } from "pkg";\nexport const inner = () => who();`,
+      "index.ts": `
+        import { who as plain } from "pkg";
+        import { who } from "pkg" with { type: "macro" };
+        import { inner } from "./inner.ts" with { type: "macro" };
+        console.log(who(), inner(), plain());`,
+    };
+    expect(await build(files, "--target=" + target)).toEqual({
+      logged: `"index.macro.js", "index.macro.js", who()`,
+      bundled: ["index.js"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.each([
+    ["the entry point", `import { who } from "pkg" with { type: "macro" };\nconsole.log(who());`],
+    ["import()", `console.log((await import("./page.ts")).result);`],
+    ["require()", `console.log(require("./page.ts").result);`],
+    ["transformSync()", `console.log(new Bun.Transpiler().transformSync(page).split('"')[1]);`],
+    ["transform()", `console.log((await new Bun.Transpiler().transform(page)).split('"')[1]);`],
+    [
+      "Bun.build()",
+      `const { outputs } = await Bun.build({ entrypoints: ["./page.ts"] });
+       console.log((await outputs[0].text()).split('"')[1]);`,
+    ],
+    [
+      "a `macro` remap of Bun.Transpiler",
+      `const remapped = new Bun.Transpiler({ macro: { front: { who: "pkg" } } });
+       console.log(remapped.transformSync('import { who } from "front";\\nexport const result = who();').split('"')[1]);`,
+    ],
+    ["a `macros` remap of bunfig.toml", `import { who } from "front";\nconsole.log(who());`],
+  ])("is taken by a macro import in %s", async (_, caller) => {
+    const { lines, stderr, exitCode } = await run({
+      ...pkg({ exports: macroFirst }),
+      "bunfig.toml": `[macros.front]\nwho = "pkg"`,
+      "page.ts": page,
+      "index.ts": `const page = ${JSON.stringify(page)};\n${caller}`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["index.macro.js"], stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    ["bun build --packages=external", ["--packages=external"], ""],
+    ["bun build --external", ["--external", "pkg"], ""],
+    ["Bun.build({ packages })", [], `packages: "external"`],
+    ["Bun.build({ external })", [], `external: ["pkg"]`],
+  ] as const)("is taken by a macro import of an external package in %s", async (_, args, option) => {
+    const files = {
+      ...pkg({ exports: macroFirst }),
+      "page.ts": page,
+      "index.ts": option
+        ? `const { outputs } = await Bun.build({ entrypoints: ["./page.ts"], ${option} });
+           console.log((await outputs[0].text()).split('"')[1]);`
+        : `import { who } from "pkg" with { type: "macro" };\nconsole.log(who());`,
+    };
+    if (option) {
+      const { lines, stderr, exitCode } = await run(files);
+      expect({ lines, stderr, exitCode }).toEqual({ lines: ["index.macro.js"], stderr: "", exitCode: 0 });
+    } else {
+      const { logged, stderr, exitCode } = await build(files, ...args);
+      expect({ logged, stderr, exitCode }).toEqual({ logged: `"index.macro.js"`, stderr: "", exitCode: 0 });
+    }
+  });
+
+  test("is taken by every way that a macro resolves a package", async () => {
+    const { lines, stderr, exitCode } = await run({
+      ...pkg({ exports: macroFirst }),
+      // Only `require()` reaches this "macro" key.
+      "node_modules/required/package.json": JSON.stringify({
+        name: "required",
+        exports: { require: { macro: "./index.macro.cjs", default: "./index.cjs" }, default: "./index.mjs" },
+      }),
+      "node_modules/required/index.macro.cjs": `exports.who = () => "index.macro.cjs";`,
+      "node_modules/required/index.cjs": `exports.who = () => "index.cjs";`,
+      "node_modules/required/index.mjs": who("index.mjs"),
+      "worker.ts": `postMessage(require("node:path").basename(Bun.resolveSync("pkg", import.meta.dir)));`,
+      "inner.cjs": `
+        const { basename } = require("node:path");
+        exports.required = () => [require("required").who(), basename(require.resolve("required"))];`,
+      "m.ts": `
+        import { basename } from "node:path";
+        import { required } from "./inner.cjs";
+        export async function resolved() {
+          const worker = new Worker(new URL("./worker.ts", import.meta.url).href);
+          const { promise, resolve, reject } = Promise.withResolvers();
+          worker.onmessage = event => resolve(event.data);
+          worker.onerror = event => reject(new Error(event.message));
+          return [
+            (await import("pkg")).who(),
+            basename(Bun.resolveSync("pkg", import.meta.dir)),
+            basename(Bun.fileURLToPath(import.meta.resolve("pkg"))),
+            ...required(),
+            await promise,
+          ].join(" ");
+        }`,
+      "index.ts": `
+        import { resolved } from "./m.ts" with { type: "macro" };
+        console.log(resolved());
+        console.log(require("required").who(), require("pkg").who());`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({
+      lines: [
+        "index.macro.js index.macro.js index.macro.js index.macro.cjs index.macro.cjs index.macro.js",
+        "index.cjs index.js",
+      ],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("loads a package that has only this condition, as a macro", async () => {
+    const { lines, stderr, exitCode } = await run({
+      ...pkg({ exports: { macro: "./index.macro.js" } }),
+      "index.ts": `
+        import { who } from "pkg" with { type: "macro" };
+        let plain = "not found";
+        try { plain = Bun.resolveSync("pkg", import.meta.dir); } catch {}
+        console.log(who(), plain);`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["index.macro.js not found"], stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    ["a subpath", { exports: { "./sub": { macro: "./index.macro.js", default: "./index.js" } } }, "pkg/sub"],
+    ["a nested condition", { exports: { import: { macro: "./index.macro.js", default: "./index.js" } } }, "pkg"],
+    ["a pattern", { exports: { "./*": { macro: "./*.macro.js", default: "./*.js" } } }, "pkg/index"],
+    [
+      "a subpath that is imported with .js",
+      { exports: { "./sub": { macro: "./index.macro.js", default: "./index.js" } } },
+      "pkg/sub.js",
+    ],
+    ["the macro: prefix", { exports: macroFirst }, "macro:pkg"],
+  ] as const)("is taken for %s", async (_, packageJson, specifier) => {
+    const { lines, stderr, exitCode } = await run({
+      ...pkg(packageJson),
+      "index.ts": `import { who } from "${specifier}" with { type: "macro" };\nconsole.log(who());`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({ lines: ["index.macro.js"], stderr: "", exitCode: 0 });
+  });
+
+  test('is taken in the "imports" of the importing package', async () => {
+    const { lines, stderr, exitCode } = await run({
+      ...pkg({ exports: macroFirst }),
+      "package.json": JSON.stringify({
+        imports: { "#who": { macro: "./who.macro.ts", default: "./who.ts" }, "#pkg": "pkg" },
+      }),
+      "who.ts": who("who.ts"),
+      "who.macro.ts": who("who.macro.ts"),
+      "index.ts": `
+        import { who } from "#who" with { type: "macro" };
+        import { who as whoInPackage } from "#pkg" with { type: "macro" };
+        import { who as plain } from "#who";
+        console.log(who(), whoInPackage(), plain());`,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({
+      lines: ["who.macro.ts index.macro.js who.ts"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("is not taken after a key that is listed before it and matches", async () => {
+    const files = (exports: object) => ({
+      ...pkg({ exports }),
+      "index.ts": `import { who } from "pkg" with { type: "macro" };\nconsole.log(who());`,
+    });
+    const macroLast = { import: "./index.js", require: "./index.js", default: "./index.js", macro: "./index.macro.js" };
+    const browserFirst = { browser: "./index.browser.js", macro: "./index.macro.js", default: "./index.js" };
+    expect({
+      macroLast: (await run(files(macroLast))).lines,
+      browserFirstInBun: (await build(files(browserFirst), "--target=bun")).logged,
+    }).toEqual({ macroLast: ["index.js"], browserFirstInBun: `"index.macro.js"` });
+  });
+
+  test.each(["run", "build"])("bun %s tells a macro that failed that it was not taken", async command => {
+    const files = (exports: object) => ({
+      "node_modules/pkg/package.json": JSON.stringify({ name: "pkg", exports }),
+      "node_modules/pkg/index.js": `export const notTheMacro = 1;`,
+      "node_modules/pkg/index.macro.js": `export const who = () => { throw new Error("thrown by the macro"); };`,
+      "index.ts": `import { who } from "pkg" with { type: "macro" };\nconsole.log(who());`,
+    });
+    const hint = `The "macro" condition of "pkg" was not used: package.json lists it after a condition that matched first. List "macro" first`;
+    const macroLast = { import: "./index.js", default: "./index.js", macro: "./index.macro.js" };
+    const failure = async (exports: object) => {
+      const { stderr, exitCode } = command === "run" ? await run(files(exports)) : await build(files(exports));
+      return { stderr: stderr.includes(hint) ? "has the hint" : stderr, exitCode };
+    };
+    expect(await failure(macroLast)).toEqual({ stderr: "has the hint", exitCode: 1 });
+    const macroFirst = await failure({ macro: "./index.macro.js", default: "./index.js" });
+    expect(macroFirst.stderr).toContain("thrown by the macro");
+    expect(macroFirst.exitCode).toBe(1);
+  });
+
+  test("keeps the conditions of the build for a macro import", async () => {
+    const files = {
+      ...pkg({
+        exports: { custom: { macro: "./index.macro.js", default: "./index.browser.js" }, default: "./index.js" },
+      }),
+      "index.ts": `import { who } from "pkg" with { type: "macro" };\nconsole.log(who());`,
+    };
+    expect({
+      withCustom: (await build(files, "--conditions=custom")).logged,
+      without: (await build(files)).logged,
+    }).toEqual({ withCustom: `"index.macro.js"`, without: `"index.js"` });
+  });
+});
+
 test("a macro in a module transpiled off the main thread sees --define", async () => {
   using dir = tempDir("macro-off-thread-define", {
     "m.ts": `export function mode() {\n  return process.env.MODE ?? "none";\n}\n`,

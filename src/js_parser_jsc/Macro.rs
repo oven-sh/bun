@@ -86,22 +86,20 @@ fn call_macro(
 
     let transpiler = ctx.transpiler().cast::<Transpiler<'_>>();
 
-    let input_specifier: &[u8] = 'brk: {
+    let (input_specifier, is_builtin): (&[u8], bool) = 'brk: {
         if let Some(replacement) = ModuleLoader::HardcodedModule::Alias::get(
             import_record_path,
             bun_ast::Target::Bun,
             Default::default(),
         ) {
-            break 'brk replacement.path.as_bytes();
+            break 'brk (replacement.path.as_bytes(), true);
         }
 
         // SAFETY: the contract of `MacroContext::new`. Resolving runs no script.
         let resolver = unsafe { &mut (*transpiler).resolver };
-        let resolve_result = match resolver.resolve(
-            source_dir,
-            import_record_path_without_macro_prefix,
-            bun_ast::ImportKind::Stmt,
-        ) {
+        let resolve_result = match resolver
+            .resolve_macro_import(source_dir, import_record_path_without_macro_prefix)
+        {
             Ok(r) => r,
             Err(bun_resolver::Error::ModuleNotFound) => {
                 log.add_resolve_error(
@@ -130,7 +128,7 @@ fn call_macro(
                 return Err(e.into());
             }
         };
-        break 'brk resolve_result.path_pair.primary.text;
+        break 'brk (resolve_result.path_pair.primary.text, false);
     };
 
     let args: &[Expr] = match &caller.data {
@@ -157,20 +155,39 @@ fn call_macro(
     });
     let thread = thread.as_ref().map_err(|err| *err)?;
 
-    match Invocation::post_and_wait(
+    let err = match Invocation::post_and_wait(
         thread,
         input_specifier,
         function_name,
         args,
         ctx.last_argument,
     ) {
-        Ok(nodes) => expr_from_nodes(&nodes, bump, log, caller),
-        Err(Failure::Error(err)) => Err(err),
+        Ok(nodes) => return expr_from_nodes(&nodes, bump, log, caller),
+        Err(Failure::Error(err)) => err,
         Err(Failure::Message(text)) => {
             log.add_error(Some(source), caller.loc, text.into_bytes());
-            Err(crate::Error::MacroFailed)
+            crate::Error::MacroFailed
         }
+    };
+    // SAFETY: the contract of `MacroContext::new`. Resolving runs no script.
+    let resolver = unsafe { &mut (*transpiler).resolver };
+    if !is_builtin
+        && resolver.macro_import_skips_macro_key(
+            source_dir,
+            import_record_path_without_macro_prefix,
+            input_specifier,
+        )
+    {
+        log.add_range_warning_fmt(
+            Some(source),
+            import_range,
+            format_args!(
+                "The \"macro\" condition of \"{}\" was not used: package.json lists it after a condition that matched first. List \"macro\" first",
+                bstr::BStr::new(import_record_path_without_macro_prefix)
+            ),
+        );
     }
+    Err(err)
 }
 
 // `bun_js_parser` cannot name `Transpiler` or JSC types, so it calls this, which is resolved at link time.
@@ -277,6 +294,8 @@ fn init_vm(log: &mut Log, env: &mut DotEnvLoader) -> crate::Result<&'static Virt
     // imports must still resolve.
     transform_options.external = Vec::new();
     transform_options.packages = None;
+    // What a macro imports takes the "macro" key of an "exports" object, like the import of the macro itself.
+    transform_options.conditions.push(Box::from(&b"macro"[..]));
     // A program has loaded the ones that it may load into `env`.
     transform_options.disable_default_env_files |= VirtualMachine::get_main_thread_vm().is_some();
 

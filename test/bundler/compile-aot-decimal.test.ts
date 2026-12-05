@@ -304,6 +304,60 @@ test.skipIf(!!unsupported || isHardened).concurrent.each([
   expect(exitCode).toBe(0);
 });
 
+test.concurrent.each([
+  ["StructuredClone", "Operators", "1.5 TypeError 3"],
+  ["ToJSON", "Operators", 'DataCloneError "1.5" 3'],
+])("an executable keeps BUN_JSC_useDecimal%s and %s, and no other option", async (first, second, expected) => {
+  const source = `
+    const x = new Decimal("1.5");
+    const outcome = f => { try { return String(f()); } catch (error) { return error.name; } };
+    console.write([() => structuredClone(x), () => JSON.stringify(x), () => x + x].map(outcome).join(" "));
+  `;
+  const variables = { ...env, ["BUN_JSC_useDecimal" + first]: "1", ["BUN_JSC_useDecimal" + second]: "1" };
+  const result = await compileAndRun(["--bytecode", "--format=esm"], { "main.js": source }, variables);
+  expect(result).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
+});
+
+// Compiled code has no operators, so == would compare identity where bun run compares values.
+test.skipIf(!!unsupported).concurrent.each([
+  ["--aot", ["build", "--compile", "--aot", "main.js"]],
+  ["bun compile", ["compile", "main.js"]],
+  ["compile.aot", ["build.js"]],
+])("%s refuses BUN_JSC_useDecimalOperators", async (subject, command) => {
+  using dir = tempDir("decimal-executable", {
+    "main.js": "console.log(new Decimal(1) == new Decimal(1));",
+    "build.js": `await Bun.build({ entrypoints: ["main.js"], compile: { aot: true, outfile: "program" } });`,
+  });
+  const variables = { ...env, BUN_JSC_useDecimalOperators: "1" };
+  const { stderr, exitCode } = await spawn([bunExe(), ...command], String(dir), variables);
+  expect(stderr).toContain(`${subject} doesn't support BUN_JSC_useDecimalOperators`);
+  expect(exitCode).toBe(1);
+});
+
+test.skipIf(!!unsupported || locksEnvironment).concurrent.each([
+  ["ToJSON", "StructuredClone", 'DataCloneError "1.5" false false'],
+  ["StructuredClone", "ToJSON", "1.5 TypeError false false"],
+])("an --aot executable keeps %s, and takes neither %s nor Operators from the run", async (built, offered, stdout) => {
+  const source = `
+    const x = new Decimal("1.5");
+    const outcome = f => { try { return String(f()); } catch (error) { return error.name; } };
+    const equal = [() => x == new Decimal("1.5"), () => eval("new Decimal(1) == new Decimal(1)")];
+    console.write([() => structuredClone(x), () => JSON.stringify(x), ...equal].map(outcome).join(" "));
+  `;
+  const result = await compileAndRun(
+    ["--aot"],
+    { "main.js": source },
+    { ...env, ["BUN_JSC_useDecimal" + built]: "1" },
+    {
+      ...off,
+      ["BUN_JSC_useDecimal" + built]: "0",
+      ["BUN_JSC_useDecimal" + offered]: "1",
+      BUN_JSC_useDecimalOperators: "1",
+    },
+  );
+  expect(result).toEqual({ stdout, stderr: "", exitCode: 0 });
+});
+
 const literals = { ...env, BUN_JSC_useDecimalLiterals: "1" };
 
 // With "bun run" and "bun build", which share the program.

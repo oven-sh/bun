@@ -2170,7 +2170,24 @@ declare module "bun" {
     input: Blob | NodeJS.TypedArray | ArrayBufferLike | string | BlobPart[] | Archive | ReadableStream,
     options?: {
       /**
-       * If writing to a PathLike, set the permissions of the file.
+       * The permissions of the file when this call creates it, for example
+       * `0o755`. The process umask applies, as it does to the `mode` of
+       * `fs.writeFile()`.
+       *
+       * A file that exists keeps its permissions. A file descriptor or an S3
+       * file as `destination` does not use `mode`. If `input` is a
+       * `Bun.file()`, the rule is different: a destination path gets exactly
+       * this mode, also when the file exists.
+       *
+       * On Windows, `mode` only decides whether a new file is read-only,
+       * which it is when the owner's write bit is not set.
+       *
+       * @throws {RangeError} If `mode` is not an integer from 0 to 0o777.
+       *
+       * @example
+       * ```ts
+       * await Bun.write("hello.sh", "#!/bin/sh\necho hello\n", { mode: 0o755 });
+       * ```
        */
       mode?: number;
       /**
@@ -2201,6 +2218,27 @@ declare module "bun" {
     input: Response | Request,
     options?: {
       /**
+       * The permissions of the file when this call creates it, for example
+       * `0o755`. The process umask applies, as it does to the `mode` of
+       * `fs.writeFile()`.
+       *
+       * A file that exists keeps its permissions. A file descriptor or an S3
+       * file as `destination` does not use `mode`. If the body is a
+       * `Bun.file()`, the rule is different: a destination path gets exactly
+       * this mode, also when the file exists.
+       *
+       * On Windows, `mode` only decides whether a new file is read-only,
+       * which it is when the owner's write bit is not set.
+       *
+       * @throws {RangeError} If `mode` is not an integer from 0 to 0o777.
+       *
+       * @example
+       * ```ts
+       * await Bun.write(Bun.file("tool"), await fetch("https://example.com/tool"), { mode: 0o755 });
+       * ```
+       */
+      mode?: number;
+      /**
        * If `true`, create the parent directory if it doesn't exist.
        *
        * If `false`, the write throws an error when the directory doesn't exist.
@@ -2225,6 +2263,27 @@ declare module "bun" {
     destinationPath: PathLike,
     input: Response | Request,
     options?: {
+      /**
+       * The permissions of the file when this call creates it, for example
+       * `0o755`. The process umask applies, as it does to the `mode` of
+       * `fs.writeFile()`.
+       *
+       * A file that exists keeps its permissions. A file descriptor or an S3
+       * file as `destination` does not use `mode`. If the body is a
+       * `Bun.file()`, the rule is different: a destination path gets exactly
+       * this mode, also when the file exists.
+       *
+       * On Windows, `mode` only decides whether a new file is read-only,
+       * which it is when the owner's write bit is not set.
+       *
+       * @throws {RangeError} If `mode` is not an integer from 0 to 0o777.
+       *
+       * @example
+       * ```ts
+       * await Bun.write("tool", await fetch("https://example.com/tool"), { mode: 0o755 });
+       * ```
+       */
+      mode?: number;
       /**
        * If `true`, create the parent directory if it doesn't exist.
        *
@@ -2260,6 +2319,7 @@ declare module "bun" {
     options?: {
       /**
        * Set the file permissions of the destination when it is created or overwritten.
+       * A file descriptor or an S3 file as `destination` does not use `mode`.
        *
        * Must be a valid Unix permission mode (0 to 0o777 / 511 in decimal).
        * If omitted, defaults to the system default based on umask (typically 0o644).
@@ -2306,6 +2366,7 @@ declare module "bun" {
     options?: {
       /**
        * Set the file permissions of the destination when it is created or overwritten.
+       * A file descriptor or an S3 file as `destination` does not use `mode`.
        *
        * Must be a valid Unix permission mode (0 to 0o777 / 511 in decimal).
        * If omitted, defaults to the system default based on umask (typically 0o644).

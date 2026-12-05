@@ -200,7 +200,7 @@ impl FdOp for ReadFile {
     type Js = PendingReadFileCompletion;
 
     fn open(&mut self) -> Result<(JobFd, Step), Box<SystemError>> {
-        let fd = fd_job::open(&self.file.get(), bun_sys::O::RDONLY, false)?;
+        let fd = fd_job::open(&self.file.get(), bun_sys::O::RDONLY, false, 0)?;
         let stat = bun_sys::fstat(fd.get())?;
 
         if let Data::File(file) = Store::data_mut(&self.store) {

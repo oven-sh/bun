@@ -140,8 +140,3 @@ describe.skipIf(isWindows)("Bun.write() mode option", () => {
     expect(destStat.mode & 0o777).toBe(0o000);
   });
 }); // end describe.skipIf(isWindows)
-
-// Note: The mode option is fully respected for Bun.file() copy operations (the fix for #25903).
-// For direct string/buffer writes, mode support depends on the write path used internally.
-// The empty file creation path respects mode, but other direct write paths may use
-// the default permission (0o664). The tests above validate the Bun.file() copy path.

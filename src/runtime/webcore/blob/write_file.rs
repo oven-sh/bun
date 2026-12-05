@@ -30,6 +30,8 @@ pub(crate) struct WriteFile {
     written: usize,
     could_block: bool,
     mkdirp: bool,
+    /// The permissions of the destination, if the open creates it.
+    mode: sys::Mode,
 }
 
 #[cfg(not(windows))]
@@ -40,6 +42,7 @@ impl WriteFile {
         source: RefPtr<Store>,
         source_blob: &Blob,
         mkdirp: bool,
+        mode: sys::Mode,
         cx: &bun_jsc::JsThread<'_>,
     ) -> JSValue {
         let start = (source_blob.offset.get() as usize).min(source.shared_view().len());
@@ -48,6 +51,7 @@ impl WriteFile {
             written: 0,
             could_block: false,
             mkdirp,
+            mode,
             destination,
             source,
         };
@@ -71,6 +75,7 @@ impl FdOp for WriteFile {
             pathlike,
             sys::O::WRONLY | sys::O::CREAT | sys::O::TRUNC,
             self.mkdirp,
+            self.mode,
         )?;
 
         // Only what the store knows by now: fstat() is expensive, and a path is opened with O_NONBLOCK.
@@ -176,6 +181,7 @@ pub(crate) struct WriteFileWaitFromLockedValueTask {
     pub global_this: bun_ptr::BackRef<JSGlobalObject>,
     pub(crate) promise: jsc::JSPromiseStrong,
     pub(crate) mkdirp_if_not_exists: bool,
+    pub(crate) mode: Option<bun_sys::Mode>,
 }
 
 impl WriteFileWaitFromLockedValueTask {
@@ -226,6 +232,7 @@ impl WriteFileWaitFromLockedValueTask {
                     &mut this.file_blob,
                     &blob::WriteFileOptions {
                         mkdirp_if_not_exists: Some(this.mkdirp_if_not_exists),
+                        mode: this.mode,
                         ..Default::default()
                     },
                 ) {

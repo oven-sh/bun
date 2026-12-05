@@ -2577,6 +2577,8 @@ pub(crate) mod args {
         pub path: PathOrFileDescriptor<'a>,
         pub(crate) len: u64, // u63
         pub(crate) flags: i32,
+        /// The permissions of a file that the truncation creates.
+        pub(crate) mode: Mode,
     }
     impl Truncate<'static> {
         pub(crate) fn from_js(
@@ -2597,6 +2599,7 @@ pub(crate) mod args {
                 path,
                 len,
                 flags: 0,
+                mode: 0,
             })
         }
     }
@@ -7139,7 +7142,13 @@ impl NodeFS {
         }
     }
 
-    fn truncate_inner(&mut self, path: &PathLike, len: u64, flags: i32) -> Maybe<ret::Truncate> {
+    fn truncate_inner(
+        &mut self,
+        path: &PathLike,
+        len: u64,
+        flags: i32,
+        mode: Mode,
+    ) -> Maybe<ret::Truncate> {
         if let Some(error) = change_in_executable(path.slice(), sys::Tag::truncate) {
             return Err(error);
         }
@@ -7152,7 +7161,7 @@ impl NodeFS {
             let file = sys::open(
                 path.slice_z(&mut self.sync_error_buf),
                 sys::O::WRONLY | flags,
-                0o644,
+                mode,
             );
             let Ok(fd) = file else {
                 let Err(e) = file else { unreachable!() };
@@ -7171,7 +7180,7 @@ impl NodeFS {
         }
         #[cfg(not(windows))]
         {
-            let _ = flags;
+            let _ = (flags, mode);
             sys::truncate(path.slice_z(&mut self.sync_error_buf), len_i64)
                 .map_err(|err| err.with_path(path.slice()))
         }
@@ -7187,7 +7196,7 @@ impl NodeFS {
                 if let Some(error) = change_in_executable(p.slice(), sys::Tag::truncate) {
                     return Err(error);
                 }
-                let truncated = self.truncate_inner(p, args.len, args.flags);
+                let truncated = self.truncate_inner(p, args.len, args.flags, args.mode);
                 truncated.inspect(|()| note_written_file(p.slice()))
             }
         }

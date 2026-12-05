@@ -4,9 +4,8 @@ use bun_io::fd_wait::{FdWait, Interest, JobFd, LazyPoller, Parking, Waiter};
 use bun_jsc::job::{JsAffine, OwnedJob, Running, Suspended};
 use bun_jsc::node_path::{JoinedPath, PathLike};
 use bun_jsc::{Job, JsResult, JsThread, SystemError};
-use bun_sys::{E, Fd, File, O};
+use bun_sys::{E, Fd, File, Mode, O};
 
-use crate::node::fs as node_fs;
 use crate::node::types::PathLikeExt as _;
 use crate::webcore::blob::{Store, creating_parents, sys_error_with_path_like};
 use crate::webcore::node_types::PathOrFileDescriptor;
@@ -139,10 +138,12 @@ impl Target {
     }
 }
 
+/// `mode`: the permissions of a file that the open creates.
 pub(super) fn open(
     file: &PathOrFileDescriptor<'_>,
     flags: i32,
     mut mkdirp: bool,
+    mode: Mode,
 ) -> Result<JobFd, Box<SystemError>> {
     let path = match file {
         PathOrFileDescriptor::Fd(fd) => return Ok(JobFd::Borrowed(*fd)),
@@ -152,7 +153,7 @@ pub(super) fn open(
     let path_z = path.slice_z(&mut buf);
     let flags = flags | O::NONBLOCK | O::CLOEXEC;
     let opened = creating_parents(&mut mkdirp, path_z.as_bytes(), || {
-        File::open(path_z, flags, node_fs::DEFAULT_PERMISSION)
+        File::open(path_z, flags, mode)
     });
     opened.map(JobFd::opened).map_err(|err| {
         // mkdir failed: a compiled program reports the resolved path, not the one in the script.

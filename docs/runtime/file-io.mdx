@@ -152,6 +152,14 @@ const response = await fetch("https://bun.com");
 await Bun.write("index.html", response);
 ```
 
+To set the permissions of a file that `Bun.write` creates, pass `mode`:
+
+```ts
+await Bun.write("hello.sh", "#!/bin/sh\necho hello\n", { mode: 0o755 });
+```
+
+`mode` works like the `mode` of `fs.writeFile()`: the process umask applies, and a file that exists keeps its permissions. To restrict a file that can exist already, remove it before the write, or call `fs.chmod()` on it first. A `BunFile` as the data is different: the destination gets exactly this mode, also when the file exists.
+
 ---
 
 ## Incremental writing with `FileSink`
@@ -280,6 +288,10 @@ interface Bun {
   write(
     destination: string | number | BunFile | URL,
     input: string | Blob | ArrayBuffer | SharedArrayBuffer | TypedArray | Response,
+    options?: {
+      createPath?: boolean; // default true
+      mode?: number; // permissions of the file, if the write creates it
+    },
   ): Promise<number>;
 }
 

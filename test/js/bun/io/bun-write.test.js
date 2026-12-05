@@ -2085,3 +2085,138 @@ it
   expect(requests).toEqual([["PUT", "/bucket/key", "data"]]);
   expect(exitCode).toBe(0);
 });
+
+// The mode goes to the open() that creates the file, as in fs.writeFile().
+describe.skipIf(isWindows).concurrent("Bun.write(destination, input, { mode })", () => {
+  const permissions = path => (fs.statSync(path).mode & 0o777).toString(8);
+  // A file gets no execute bit by default, so this is not the default under any umask.
+  const mode = 0o700;
+  const large = Buffer.alloc(300 * 1024, "x");
+  // Cannot be collected into a Blob, so it is piped.
+  const stream = () =>
+    new ReadableStream({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(1));
+        controller.close();
+      },
+    });
+  const inputs = {
+    "a string": () => "x",
+    "an empty string": () => "",
+    "a Uint8Array": () => new Uint8Array(1),
+    "an ArrayBuffer": () => new ArrayBuffer(1),
+    "a 300 KiB string": () => large.toString(),
+    "a 300 KiB Uint8Array": () => new Uint8Array(large),
+    "a Blob": () => new Blob(["x"]),
+    "an empty Blob": () => new Blob([]),
+    "an array of Blob parts": () => ["x", new Uint8Array(1)],
+    "a Response": () => new Response("x"),
+    "a Request": () => new Request("http://localhost/", { method: "POST", body: "x" }),
+    "a Response of a stream": () => new Response(stream()),
+    "a Request of a stream": () => new Request("http://localhost/", { method: "POST", body: stream() }),
+    "a ReadableStream": stream,
+  };
+
+  it.each(Object.entries(inputs))("%s: a new file gets the mode, an existing file keeps its own", async (_, input) => {
+    using dir = tempDir("bun-write-mode", { existing: "old" });
+    const at = name => join(String(dir), name);
+    fs.chmodSync(at("existing"), 0o644);
+
+    await Bun.write(at("path"), input(), { mode });
+    await Bun.write(Bun.file(at("file")), input(), { mode });
+    await Bun.write(at("new/directory/path"), input(), { mode });
+    await Bun.write(at("existing"), input(), { mode });
+
+    expect({
+      path: permissions(at("path")),
+      file: permissions(at("file")),
+      pathInNewDirectory: permissions(at("new/directory/path")),
+      existing: permissions(at("existing")),
+    }).toEqual({ path: "700", file: "700", pathInNewDirectory: "700", existing: "644" });
+  });
+
+  it("a fetch() Response gets the mode, whether or not its body has arrived", async () => {
+    using dir = tempDir("bun-write-mode", {});
+    await using server = Bun.serve({ port: 0, fetch: () => new Response("x") });
+    const path = join(String(dir), "out");
+    await Bun.write(path, await fetch(server.url), { mode });
+    expect(permissions(path)).toBe("700");
+  });
+
+  it("0 is a mode", async () => {
+    using dir = tempDir("bun-write-mode", {});
+    const at = name => join(String(dir), name);
+    await Bun.write(at("string"), "x", { mode: 0 });
+    await Bun.write(at("blob"), new Blob(["x"]), { mode: 0 });
+    expect({ string: permissions(at("string")), blob: permissions(at("blob")) }).toEqual({ string: "0", blob: "0" });
+  });
+
+  it("a file descriptor keeps the mode of its file", async () => {
+    using dir = tempDir("bun-write-mode", { source: "x", string: "", blob: "", stream: "", file: "", fileBody: "" });
+    const at = name => join(String(dir), name);
+    const inputs = {
+      string: "x",
+      blob: new Blob(["x"]),
+      stream: stream(),
+      file: Bun.file(at("source")),
+      fileBody: new Response(Bun.file(at("source"))),
+    };
+    const result = {};
+    for (const [name, input] of Object.entries(inputs)) {
+      fs.chmodSync(at(name), 0o644);
+      const fd = fs.openSync(at(name), "w");
+      try {
+        await Bun.write(fd, input, { mode });
+      } finally {
+        fs.closeSync(fd);
+      }
+      result[name] = permissions(at(name));
+    }
+    expect(result).toEqual({ string: "644", blob: "644", stream: "644", file: "644", fileBody: "644" });
+  });
+
+  // The umask is a property of the process.
+  it("the umask applies to the mode, except for a Bun.file(), which gets the exact mode", async () => {
+    using dir = tempDir("bun-write-mode", { source: "x" });
+    const script = `
+      const fs = require("fs");
+      process.umask(0o027);
+      await Bun.write("string", "x", { mode: 0o777 });
+      await Bun.write("blob", new Blob(["x"]), { mode: 0o777 });
+      await Bun.write("file", Bun.file("source"), { mode: 0o777 });
+      await Bun.write("fileBody", new Response(Bun.file("source")), { mode: 0o777 });
+      const names = ["string", "blob", "file", "fileBody"];
+      console.log(names.map(name => (fs.statSync(name).mode & 0o777).toString(8)).join(" "));
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr }).toEqual({ stdout: "750 750 777 777\n", stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
+  it.each([
+    [NaN, "It must be an integer. Received NaN"],
+    [1.5, "It must be an integer. Received 1.5"],
+    [-0.5, "It must be an integer. Received -0.5"],
+    [Infinity, "It must be an integer. Received Infinity"],
+    [-1, "It must be >= 0 and <= 511. Received -1"],
+    [0o1000, "It must be >= 0 and <= 511. Received 512"],
+  ])("mode %p throws a RangeError and writes nothing", (mode, expected) => {
+    using dir = tempDir("bun-write-mode", { source: "x" });
+    const at = name => join(String(dir), name);
+    const error = {
+      name: "RangeError",
+      code: "ERR_OUT_OF_RANGE",
+      message: `The value of "mode" is out of range. ${expected}`,
+    };
+    expect(() => Bun.write(at("string"), "x", { mode })).toThrow(expect.objectContaining(error));
+    expect(() => Bun.write(at("copy"), Bun.file(at("source")), { mode })).toThrow(expect.objectContaining(error));
+    expect(fs.readdirSync(String(dir))).toEqual(["source"]);
+  });
+});

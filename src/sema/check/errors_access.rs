@@ -606,8 +606,13 @@ impl<'p> Checker<'p, '_> {
             };
             for prop in &members.shape().props {
                 let candidate = written_name(self.atoms().bytes(prop.name));
-                if candidate.starts_with(crate::atom::SYMBOL_NAME_PREFIX)
-                    || !is_close(text, candidate)
+                let is_candidate = !candidate.starts_with(crate::atom::SYMBOL_NAME_PREFIX)
+                    && is_close(text, candidate);
+                // `isValidPropertyAccessForCompletions` comes before the names are compared. For a protected property it
+                // requests the base types of the classes around the access.
+                let requests_base_types =
+                    access.is_some() && prop.flags.contains(PropFlags::PROTECTED);
+                if !is_candidate && !requests_base_types
                     || self.is_union(object)
                         && !self.get_property_of_type(object, prop.name).is_some()
                 {
@@ -644,7 +649,7 @@ impl<'p> Checker<'p, '_> {
                         }
                     }
                 };
-                if !is_within_reach {
+                if !is_candidate || !is_within_reach {
                     continue;
                 }
                 // `compareSymbols` breaks ties between equally close candidates.

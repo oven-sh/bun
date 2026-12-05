@@ -52600,6 +52600,10 @@
     "default": 1000,
     "asan": 5000
   },
+  "cli/check/classes-that-extend-a-missing-member.test.ts": {
+    "default": 800,
+    "asan": 3500
+  },
   "cli/check/comparisons-while-a-loop-is-analyzed.test.ts": {
     "default": 50,
     "asan": 410,

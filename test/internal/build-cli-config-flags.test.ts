@@ -3,7 +3,7 @@
  * gives it. Driven through the script itself; each case ends in argument parsing, before anything is configured.
  */
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
 
 const buildScript = join(import.meta.dirname, "..", "..", "scripts", "build.ts");
@@ -49,4 +49,26 @@ test.concurrent("every spelling of a field is accepted", async () => {
   );
   expect(stderr).toStartWith("Usage: bun scripts/build.ts");
   expect(exitCode).toBe(0);
+});
+
+// mode=codegen has no binary to run: it would refuse what is left for one.
+test.concurrent.each(["-n", "-nv", "-vn", "-nj4", "-vk0"])("%s is the build's", async flag => {
+  const { stderr, exitCode } = await build("--mode=codegen", flag, "--help");
+  expect(stderr).toStartWith("Usage: bun scripts/build.ts");
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent.each(["-", "-e", "-nope"])("%s is the binary's", async flag => {
+  const { stderr, exitCode } = await build("--mode=codegen", flag, "--help");
+  expect(stderr).toContain("mode=codegen builds no binary to run");
+  expect(exitCode).toBe(1);
+});
+
+test.concurrent("-t refuses a tool it does not have, and options other than the directory's", async () => {
+  using dir = tempDir("build-cli", { ".options": "--asan=false" });
+  const ask = (tool: string) => build("--mode=codegen", `--build-dir=${dir}`, "-t", tool);
+  const [unknown, other] = await Promise.all([ask("browse"), ask("targets")]);
+  expect(unknown.stderr).toStartWith("error: Unknown tool: -t browse");
+  expect(other.stderr).toStartWith(`error: ${dir} was configured with other options: --asan=false`);
+  expect([unknown.exitCode, other.exitCode]).toEqual([1, 1]);
 });

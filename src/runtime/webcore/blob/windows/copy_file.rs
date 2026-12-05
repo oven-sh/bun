@@ -119,8 +119,8 @@ impl CopyFile {
         };
         let stat = (source.stat().ok()).filter(|stat| sys::S::ISREG(stat.st_mode as _))?;
         let is_source = |path| sys::stat(path).is_ok_and(|other| other.is_same_file(&stat));
-        let mut path = sys::get_fd_path_owned(source.fd()).ok()?;
-        path.make_long_path();
+        let path = w::device_path(source.fd().native())?;
+        let path = bun_core::ZBox::from_vec([b"\\\\?\\GLOBALROOT", &path[..]].concat());
         let has_path =
             || w::is_delete_pending(source.fd().native()) == Some(false) && is_source(&path);
         // `CopyFileW` refuses streams, and needs two different files.

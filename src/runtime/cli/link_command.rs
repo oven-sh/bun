@@ -2,7 +2,7 @@ use bstr::BStr;
 
 use bun_core::strings;
 use bun_core::{Global, Output};
-use bun_sys::{Dir, Fd, FdDirExt};
+use bun_sys::Dir;
 
 use bun_install::Features;
 use bun_install::bin_real as bin;
@@ -126,7 +126,7 @@ pub(crate) fn exit_if_dry_run(manager: &PackageManager, verb: &str, name: &[u8])
     Global::exit(0);
 }
 
-/// Opens the global directory (kept in `manager.global_dir`) and its `node_modules`, which it creates.
+/// Opens the `node_modules` of the global directory, which it creates.
 pub(crate) fn open_global_node_modules(
     manager: &mut PackageManager,
     ctx: &mut command::ContextData,
@@ -135,18 +135,26 @@ pub(crate) fn open_global_node_modules(
         Some(install_) => install_.global_dir.as_deref().unwrap_or(b""),
         None => b"",
     };
-    manager.global_dir = Some(Dir::from_fd(package_manager_options::open_global_dir(
-        explicit_global_dir,
-    )?));
+    let global_dir = package_manager_options::global_dir_path(explicit_global_dir)?;
+    #[cfg(windows)]
+    let node_modules = (Dir::cwd().make_open_path(&global_dir, Default::default())?)
+        .make_open_path(b"node_modules", Default::default());
+    #[cfg(not(windows))]
+    let node_modules = Dir::cwd().make_open_path(
+        &bun_paths::Path::from_parts(&[&global_dir, b"node_modules"]),
+        Default::default(),
+    );
+    #[cfg(not(windows))]
+    if let Err(err) = &node_modules
+        && let Err(global_err) = Dir::open(&global_dir)
+    {
+        let is_missing = global_err.get_errno() == bun_sys::E::ENOENT;
+        return Err(if is_missing { err.clone() } else { global_err }.into());
+    }
 
     setup_global_dir(manager, &&mut *ctx)?;
 
-    match manager
-        .global_dir
-        .as_ref()
-        .unwrap()
-        .make_open_path(b"node_modules", Default::default())
-    {
+    match node_modules {
         Ok(d) => Ok(d),
         Err(e) => {
             if manager.options.log_level != LogLevel::Silent {
@@ -162,8 +170,7 @@ pub(crate) fn open_global_node_modules(
 
 /// Links the package's bins into the global bin dir, or (`unlink`) removes them from it.
 pub(crate) fn link_global_bins(
-    manager: &PackageManager,
-    node_modules: &Dir,
+    manager: &mut PackageManager,
     lockfile: &Lockfile,
     package: &Package,
     unlink: bool,
@@ -173,19 +180,9 @@ pub(crate) fn link_global_bins(
     }
     let name = lockfile.str(&package.name);
 
-    let node_modules_path = match bun_sys::get_fd_path_owned(Fd::from_std_dir(node_modules)) {
-        Ok(p) => p,
-        Err(e) => {
-            if manager.options.log_level != LogLevel::Silent {
-                Output::err(e, "failed to link binary", ());
-            }
-            Global::crash();
-        }
-    };
-
     let mut bin_linker = bin::Linker {
         bin: package.bin,
-        node_modules_path: &node_modules_path,
+        node_modules_path: &bun_paths::Path::from(pm::global_link_dir_path(manager)),
         global_bin_path: manager.options.bin_path,
         target_node_modules_path: None,
         target_package_name: name,
@@ -266,7 +263,7 @@ fn link(ctx: command::Context) -> crate::Result<()> {
             }
         }
 
-        if let Some(e) = link_global_bins(manager, &node_modules, &lockfile, &package, false) {
+        if let Some(e) = link_global_bins(manager, &lockfile, &package, false) {
             if manager.options.log_level != LogLevel::Silent {
                 bun_core::pretty_errorln!(
                     "<r><red>error:<r> failed to link the package's bin: {}",

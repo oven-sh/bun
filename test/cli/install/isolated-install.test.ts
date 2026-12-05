@@ -1558,6 +1558,24 @@ test.concurrent.skipIf(!isWindows).each(["isolated", "hoisted"] as const)(
   },
 );
 
+test.concurrent.skipIf(!isWindows).each(["isolated", "hoisted"] as const)(
+  "a folder beside a junction to the project is copied once (%s)",
+  async linker => {
+    using dir = tempDir("folder-beside-junction", {
+      "real/project/package.json": JSON.stringify({ name: "project", dependencies: { lib: "file:../lib" } }),
+      "real/project/bunfig.toml": `[install]\nlinker = "${linker}"`,
+      "real/lib/package.json": JSON.stringify({ name: "lib", version: "1.0.0" }),
+      "typed/lib/package.json": JSON.stringify({ name: "lib", version: "1.0.0" }),
+    });
+    const project = join(String(dir), "typed", "project");
+    symlinkSync(join(String(dir), "real", "project"), project, "junction");
+
+    await runBunInstall(installEnv(String(dir)), project);
+    const { out } = await runBunInstall(installEnv(String(dir)), project, { savesLockfile: false });
+    expect(out).toContain("(no changes)");
+  },
+);
+
 // It reserves its name there, so that no registry package with that name is found first, but it has no link of its own.
 test.concurrent(
   "a folder dependency gets no link in node_modules/.bun/node_modules, whichever way it is linked",

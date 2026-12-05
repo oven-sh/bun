@@ -24,7 +24,7 @@ use crate::lockfile::reachable;
 use crate::lockfile_real as Lockfile;
 use crate::network_task::{ForTarballError, add_error_or_warning, stored_string};
 use crate::package_manager_real::directories::{
-    try_get_cache_directory, try_get_temporary_directory, try_global_link_dir,
+    try_get_cache_directory, try_get_temporary_directory, try_global_link_dir_path,
 };
 use crate::package_manager_real::options::{Do, OfflineMode};
 use crate::package_manager_real::process_dependency_list::ListedDependencies;
@@ -3807,11 +3807,13 @@ fn get_or_put_resolved_package(
             let base = if dependency::is_link_path(this.lockfile.str(symlink)) {
                 GlobalOrRelative::Relative(dependency::version::Tag::Symlink)
             } else {
-                if let Err(why) = try_global_link_dir(this) {
-                    this.exit_or_log(&why);
-                    return Err(crate::Error::MissingPackageJSON);
+                match try_global_link_dir_path(this) {
+                    Ok(dir) => GlobalOrRelative::Global(dir),
+                    Err(why) => {
+                        this.exit_or_log(&why);
+                        return Err(crate::Error::MissingPackageJSON);
+                    }
                 }
-                GlobalOrRelative::Global(package_manager_real::global_link_dir_path(this))
             };
             let res = FolderResolution::get_or_put(base, version, &path, this);
 

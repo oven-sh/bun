@@ -64,12 +64,6 @@ impl Dir {
     pub fn open_file(&self, sub_path: &[u8], flags: i32, mode: Mode) -> Maybe<File> {
         File::openat(self.fd, sub_path, flags, mode)
     }
-    /// Resolve this dir's absolute path via `/proc/self/fd` (Linux),
-    /// `F_GETPATH` (macOS), or `GetFinalPathNameByHandle` (Windows).
-    #[inline]
-    pub fn get_fd_path<'b>(&self, buf: &'b mut bun_paths::PathBuffer) -> Maybe<&'b mut [u8]> {
-        get_fd_path(self.fd, buf)
-    }
     /// Disarm the drop guard and return the raw [`Fd`]. The caller takes over
     /// the descriptor's lifecycle.
     #[inline]
@@ -326,6 +320,7 @@ impl Dir {
     /// `symlinkat(target, self.fd, link)`. The
     /// `is_directory` flag is a no-op on POSIX;
     /// on Windows callers use `windows::create_junction` instead.
+    #[cfg(unix)]
     pub fn sym_link(&self, target: &[u8], link_name: &[u8], _is_directory: bool) -> Maybe<()> {
         let target = Path::from(target);
         let link_name = Path::from(link_name);

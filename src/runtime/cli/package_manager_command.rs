@@ -202,13 +202,9 @@ impl PackageManagerCommand {
             let Some(path) = path else { continue };
             // Compare real paths on both sides, so that a symlink to `$HOME` compares equal to
             // `$HOME`.
-            let real: &[u8] = match Dir::open(path) {
-                Ok(opened) => match opened.get_fd_path(&mut buf) {
-                    Ok(real) => &real[..],
-                    Err(_) => path,
-                },
-                Err(_) => path,
-            };
+            let real: &[u8] =
+                bun_sys::get_full_path(&Path::from(path), Some(bun_sys::O::DIRECTORY), &mut buf)
+                    .map_or(path, |real| real.as_bytes());
             // Older versions read `\` as `/`, and installed there.
             let [dir, real] = [dir, real].map(|path| strings::replace_char(path, b'\\', b'/'));
             if bun_paths::is_parent_or_equal(&dir, &real) != bun_paths::ParentEqual::Unrelated {
@@ -425,32 +421,27 @@ impl PackageManagerCommand {
                     Err(err) => Self::crash_getting_cache_directory(err),
                 };
                 let mut rm_buf = bun_paths::path_buffer_pool::get();
-                let rm_dir: Option<Dir> = match Dir::open(&cache_dir.path) {
-                    Ok(rm_dir) => Some(rm_dir),
+                // The real path, and the directory. `None` if it doesn't exist.
+                let found: Option<(&[u8], Dir)> = match bun_sys::open_with_full_path(
+                    &Path::from(&*cache_dir.path),
+                    Some(bun_sys::O::DIRECTORY | bun_sys::O::CLOEXEC),
+                    &mut rm_buf,
+                ) {
+                    Ok((dir, Ok(real))) => Some((real, Dir::from_fd(dir.into_raw()))),
+                    Ok((_, Err(err))) => Self::crash_getting_cache_directory(err),
                     Err(err) if err.get_errno() == bun_sys::E::ENOENT => None,
                     Err(err) => Self::crash_getting_cache_directory(err),
                 };
-                // The real path, and whether it contains the global store. `None` if the directory
-                // doesn't exist.
-                let found: Option<(&[u8], bool)> = match &rm_dir {
-                    Some(rm_dir) => {
-                        let has_global_store =
-                            bun_sys::directory_exists_at(rm_dir.fd(), bun_core::zstr!("links"))
-                                .unwrap_or(false);
-                        match rm_dir.get_fd_path(&mut rm_buf) {
-                            Ok(p) => Some((&p[..], has_global_store)),
-                            Err(err) => Self::crash_getting_cache_directory(err),
-                        }
-                    }
-                    None => None,
-                };
-                let (rm_path, has_global_store) =
-                    found.unwrap_or((cache_dir.path.as_slice(), false));
+                let has_global_store = found.as_ref().is_some_and(|(_, rm_dir)| {
+                    bun_sys::directory_exists_at(rm_dir.fd(), bun_core::zstr!("links"))
+                        .unwrap_or(false)
+                });
+                let rm_path = found.as_ref().map_or(&*cache_dir.path, |&(real, _)| real);
                 let bun_install = process_env.get(b"BUN_INSTALL").map(|path| {
                     let path = bun_paths::portable::from_portable_rooted(path);
                     bun_options_types::schema::api::BunInstall::resolve_path(b"", &path)
                 });
-                let protected = found
+                let protected = (found.as_ref())
                     .and_then(|(real, _)| Self::protected_in(real, bun_install.as_deref(), &cwd));
                 // The packages that bunx installed are inside the install cache, so count them
                 // before it's deleted.
@@ -482,7 +473,7 @@ impl PackageManagerCommand {
                             "<r><d>dry run:<r> would delete 'bun install' cache at {}",
                             bstr::BStr::new(rm_path),
                         );
-                    } else if let Some(rm_dir) = &rm_dir
+                    } else if let Some((_, rm_dir)) = &found
                         && let Err(err) = rm_dir.delete_children()
                     {
                         Output::err(err, "Could not delete {s}", (bstr::BStr::new(rm_path),));
@@ -597,11 +588,11 @@ impl PackageManagerCommand {
             }
 
             let mut dir = bun_paths::path_buffer_pool::get();
-            let fd = get_cache_directory(pm).handle.fd();
-            let outpath = match bun_sys::get_fd_path(fd, &mut dir) {
-                Ok(p) => &p[..],
-                Err(err) => Self::crash_getting_cache_directory(err),
-            };
+            let outpath =
+                match bun_sys::get_full_path(&get_cache_directory(pm).path, None, &mut dir) {
+                    Ok(p) => p,
+                    Err(err) => Self::crash_getting_cache_directory(err),
+                };
             let _ = Output::writer().write_all(outpath);
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"default-trusted") {

@@ -300,7 +300,7 @@ impl<'a> Scanner<'a> {
     fn next<R: EntryKindResolver>(&mut self, rfs: &R, entry: &fs::Entry) {
         let name = entry.base_lowercase();
         self.has_iterated = true;
-        match entry.kind(rfs, false) {
+        match entry.kind(rfs) {
             fs::EntryKind::Dir => {
                 if (!name.is_empty() && name[0] == b'.') || name == b"node_modules" {
                     return;

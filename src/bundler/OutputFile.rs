@@ -232,7 +232,6 @@ impl OutputFile {
         #[cfg(windows)]
         {
             let _ = (fd_out, fd_in);
-            // use paths instead of bun.getFdPathW()
             panic!("TODO windows");
         }
         #[cfg(not(windows))]

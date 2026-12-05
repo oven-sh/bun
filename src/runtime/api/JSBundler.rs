@@ -1373,9 +1373,14 @@ pub(crate) mod js_bundler {
                     });
                 };
 
-                let dir = match bun_sys::open_dir_at(bun_sys::Fd::cwd(), path.slice()) {
-                    Ok(d) => bun_sys::File::from_fd(d),
-                    Err(err) => {
+                let mut rootdir_buf = bun_paths::path_buffer_pool::get();
+                let rootdir = match bun_sys::get_full_path(
+                    &bun_paths::Path::from(path.slice()),
+                    Some(bun_sys::O::DIRECTORY),
+                    &mut rootdir_buf,
+                ) {
+                    Ok(p) => p,
+                    Err(err) if err.syscall == bun_sys::Tag::open => {
                         let message = format!(
                             "{}: failed to open root directory: {}",
                             bstr::BStr::new(err.name()),
@@ -1387,11 +1392,6 @@ pub(crate) mod js_bundler {
                         derived_root_error = Some(message);
                         break 'root;
                     }
-                };
-
-                let mut rootdir_buf = bun_paths::path_buffer_pool::get();
-                let rootdir = match bun_sys::get_fd_path(dir.fd(), &mut rootdir_buf) {
-                    Ok(p) => p,
                     Err(err) => {
                         return Err(global_this.throw(format_args!(
                             "{}: failed to get full root directory path: {}",

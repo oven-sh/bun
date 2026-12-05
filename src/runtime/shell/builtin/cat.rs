@@ -74,7 +74,19 @@ impl Cat {
                 let reader = IOReader::init_exclusive(file, interp.event_loop);
                 Self::read(interp, cmd, &reader, idx + 1)
             }
-            Err(e) => Builtin::finish(interp, cmd, IoKind::Stderr, &Kind::Cat.task_error(&e), 1),
+            Err(e) => {
+                #[cfg(windows)]
+                let e = if e.path.starts_with(b"\\\\?\\GLOBALROOT") {
+                    let cwd = Builtin::cwd(interp, cmd);
+                    match bun_sys::path_at(cwd, &[b"/", &**path].concat()) {
+                        Ok(shown) if !bun_paths::is_absolute(path) => e.with_path(&shown),
+                        _ => e.with_path(path),
+                    }
+                } else {
+                    e
+                };
+                Builtin::finish(interp, cmd, IoKind::Stderr, &Kind::Cat.task_error(&e), 1)
+            }
         }
     }
 

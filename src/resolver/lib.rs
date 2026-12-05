@@ -1060,20 +1060,13 @@ pub mod fs {
             self.entries.remove(file_path)
         }
 
-        /// lstat + (if symlink) open + fstat +
-        /// readlink to populate an `EntryCache`. Windows: `GetFileAttributesW` +
-        /// (if reparse point) `CreateFileW`-follow + `GetFinalPathNameByHandle`
-        /// realpath.
+        /// Tells a file from a directory, and finds the real path of a link.
         pub(crate) fn kind(
             &self,
             dir_: &[u8],
             base: &[u8],
             existing_fd: Fd,
-            store_fd: bool,
         ) -> crate::CrateResult<EntryCache> {
-            #[cfg(not(windows))]
-            use bun_sys::{FileKind, kind_from_mode};
-
             let mut cache = EntryCache {
                 kind: EntryKind::File,
                 symlink: Interned::EMPTY,
@@ -1087,9 +1080,8 @@ pub mod fs {
 
             #[cfg(windows)]
             {
-                use bun_sys::windows::{self as w, Win32ErrorExt as _};
-                use std::os::windows::io::AsRawHandle as _;
-                let _ = (existing_fd, store_fd);
+                use bun_sys::windows as w;
+                let _ = existing_fd;
                 let file = bun_sys::get_file_attributes(absolute_path_c)
                     .ok_or(crate::Error::Sys(bun_errno::SystemErrno::ENOENT))?;
                 // A Windows reparse point carries FILE_ATTRIBUTE_DIRECTORY iff
@@ -1106,9 +1098,7 @@ pub mod fs {
                     return Ok(cache);
                 }
 
-                // For the realpath, open the path and let the kernel follow
-                // every hop, then `GetFinalPathNameByHandle` (same as libuv's
-                // `uv_fs_realpath`). The previous manual readlink+join loop
+                // Let the kernel follow every hop. The previous manual readlink+join loop
                 // resolved relative targets against `dirname(absolute_path_c)`,
                 // but that path may itself contain unresolved intermediate
                 // symlinks (e.g. with the isolated linker's global virtual
@@ -1121,40 +1111,26 @@ pub mod fs {
                 // error was swallowed at `Entry.kind`, and a directory symlink
                 // was permanently misclassified as `.file` — surfacing as
                 // EISDIR at module load time.
-                let Ok(wpath) = bun_sys::long_path(absolute_path_c, bun_sys::Tag::open) else {
-                    return Ok(cache);
-                };
-                let owned = match w::CreateFileW(
-                    &wpath,
-                    0,
-                    w::FILE_SHARE_READ | w::FILE_SHARE_WRITE | w::FILE_SHARE_DELETE,
-                    w::OPEN_EXISTING,
-                    // FILE_FLAG_BACKUP_SEMANTICS lets us open directories;
-                    // omitting FILE_FLAG_OPEN_REPARSE_POINT makes Windows
-                    // follow the full reparse chain to the final target.
-                    w::FILE_FLAG_BACKUP_SEMANTICS,
-                ) {
-                    Ok(owned) => owned,
-                    Err(err) => {
-                        if is_dangling_link_error(err.to_e()) {
-                            cache.kind = EntryKind::Dangling;
+                let mut buf = bun_paths::path_buffer_pool::get();
+                let (target, real) =
+                    match bun_sys::open_with_full_path(absolute_path_c, None, &mut buf) {
+                        Ok(opened) => opened,
+                        Err(err) => {
+                            if is_dangling_link_error(err.get_errno()) {
+                                cache.kind = EntryKind::Dangling;
+                            }
+                            // anything else keeps the kind from the link's own directory bit
+                            return Ok(cache);
                         }
-                        // anything else keeps the kind from the link's own directory bit
-                        return Ok(cache);
-                    }
-                };
-                let handle = owned.as_raw_handle();
-
-                if let Ok(info) = w::GetFileInformationByHandle(handle) {
+                    };
+                if let Ok(info) = w::GetFileInformationByHandle(target.fd().native()) {
                     cache.kind = if info.dwFileAttributes & w::FILE_ATTRIBUTE_DIRECTORY != 0 {
                         EntryKind::Dir
                     } else {
                         EntryKind::File
                     };
                 }
-
-                let mut buf2 = bun_paths::path_buffer_pool::get();
-                if let Ok(real) = bun_sys::get_fd_path(Fd::from_system(handle), &mut buf2) {
+                if let Ok(real) = real {
                     cache.symlink =
                         Interned::from_static(FilenameStore::instance().append_slice(real)?);
                 }
@@ -1163,64 +1139,29 @@ pub mod fs {
 
             #[cfg(not(windows))]
             {
-                let stat_ = bun_sys::lstat(absolute_path_c)?;
-                let is_symlink =
-                    kind_from_mode(stat_.st_mode as bun_sys::Mode) == FileKind::SymLink;
-                let mut file_kind = kind_from_mode(stat_.st_mode as bun_sys::Mode);
+                use bun_sys::{O, S};
 
-                let mut symlink_buf;
-                let mut symlink: &[u8] = b"";
-
-                if is_symlink {
-                    let mut opened = None;
-                    let file: &bun_sys::File = if existing_fd.is_valid() {
-                        bun_sys::File::borrow(&existing_fd)
-                    } else {
-                        let result = if store_fd {
-                            bun_sys::open_file_absolute_z(
-                                absolute_path_c,
-                                bun_sys::OpenFlags::READ_ONLY,
-                            )
-                            .map(bun_sys::File::into_raw)
-                        } else {
-                            #[cfg(any(target_os = "linux", target_os = "android"))]
-                            let access = bun_sys::O::PATH;
-                            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                            let access = bun_sys::O::RDONLY;
-                            bun_sys::open(absolute_path_c, access | bun_sys::O::NOCTTY, 0)
-                        };
-                        match result {
-                            Ok(fd) => opened.insert(bun_sys::CloseOnDrop::new(fd)),
+                let mut mode = bun_sys::lstat(absolute_path_c)?.st_mode;
+                if S::ISLNK(mode as _) {
+                    let mut buf = bun_paths::path_buffer_pool::get();
+                    let flags = Some(O::PATH | O::NOCTTY);
+                    let (target, real) =
+                        match bun_sys::open_with_full_path(absolute_path_c, flags, &mut buf) {
+                            Ok(opened) => opened,
                             Err(err) if is_dangling_link_error(err.get_errno()) => {
                                 cache.kind = EntryKind::Dangling;
                                 return Ok(cache);
                             }
                             Err(err) => return Err(err.into()),
-                        }
-                    };
-                    FileSystem::set_max_fd(file.fd().native());
-
-                    let file_stat = file.stat()?;
-                    symlink_buf = bun_paths::path_buffer_pool::get();
-                    symlink = bun_sys::get_fd_path(file.fd(), &mut symlink_buf)?;
-                    cache.fd = opened
-                        .filter(|_| store_fd && !self.need_to_close_files())
-                        .map_or(existing_fd, bun_sys::CloseOnDrop::into_raw);
-                    file_kind = kind_from_mode(file_stat.st_mode as bun_sys::Mode);
-                }
-
-                debug_assert!(file_kind != FileKind::SymLink);
-
-                cache.kind = if file_kind == FileKind::Directory {
-                    EntryKind::Dir
-                } else {
-                    EntryKind::File
-                };
-                if !symlink.is_empty() {
+                        };
+                    mode = target.stat()?.st_mode;
+                    cache.fd = existing_fd;
                     cache.symlink =
-                        Interned::from_static(FilenameStore::instance().append_slice(symlink)?);
+                        Interned::from_static(FilenameStore::instance().append_slice(real?)?);
                 }
-
+                if S::ISDIR(mode as _) {
+                    cache.kind = EntryKind::Dir;
+                }
                 Ok(cache)
             }
         }
@@ -1242,9 +1183,8 @@ pub mod fs {
             dir: &[u8],
             base: &[u8],
             existing_fd: bun_sys::Fd,
-            store_fd: bool,
         ) -> crate::CrateResult<EntryCache> {
-            self.kind(dir, base, existing_fd, store_fd)
+            self.kind(dir, base, existing_fd)
         }
     }
 
@@ -1509,7 +1449,7 @@ pub mod dir_entry_accessor {
                 // cannot cover; it is only sound on the single-threaded CLI
                 // glob walk (`bun run --filter`), before any concurrent
                 // resolver exists to rewrite the map.
-                let kind = entry.kind(&FS::get().fs, true);
+                let kind = entry.kind(&FS::get().fs);
                 let fskind = match kind {
                     EntryKind::File => bun_sys::FileKind::File,
                     EntryKind::Dir => bun_sys::FileKind::Directory,

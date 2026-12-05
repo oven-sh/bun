@@ -26,6 +26,29 @@ pub(crate) fn has_only_html_entry_points(entry_points: &[Box<[u8]>]) -> bool {
     !entry_points.is_empty() && entry_points.iter().all(|path| path.ends_with(b".html"))
 }
 
+/// Exits if `path` is not a directory.
+pub(crate) fn real_root_directory(path: &[u8]) -> Box<[u8]> {
+    match bun_sys::get_full_path(
+        &bun_paths::Path::from(path),
+        Some(bun_sys::O::DIRECTORY),
+        &mut bun_paths::path_buffer_pool::get(),
+    ) {
+        Ok(real) => real.as_bytes().into(),
+        Err(err) => {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r><d>:<r> could not {} the root directory {}: {}",
+                match err.syscall {
+                    bun_sys::Tag::open => "open",
+                    _ => "resolve",
+                },
+                bun_fmt::quote(path),
+                bstr::BStr::new(err.name()),
+            );
+            Global::exit(1);
+        }
+    }
+}
+
 pub(crate) struct BuildCommand;
 
 impl BuildCommand {
@@ -466,44 +489,10 @@ impl BuildCommand {
             }
         }
 
-        let mut src_root_dir_buf = bun_paths::path_buffer_pool::get();
-        let src_root_dir: &[u8] = 'brk1: {
-            let path: &[u8] = 'brk2: {
-                if !ctx.bundler_options.root_dir.is_empty() {
-                    break 'brk2 &ctx.bundler_options.root_dir;
-                }
-
-                options::default_root_dir(&this_transpiler.options.entry_points)
-            };
-
-            // `bun_sys::Dir` is the owning RAII
-            // handle; its Drop closes the fd when this block ends.
-            let dir = match bun_sys::open_dir_at(Fd::cwd(), path) {
-                Ok(d) => bun_sys::Dir { fd: d },
-                Err(err) => {
-                    bun_core::pretty_errorln!(
-                        "<r><red>error<r><d>:<r> could not open the root directory {}: {}",
-                        bun_fmt::quote(path),
-                        bstr::BStr::new(err.name()),
-                    );
-                    Global::exit(1);
-                }
-            };
-
-            let result = match bun_sys::get_fd_path(dir.fd, &mut src_root_dir_buf) {
-                Ok(p) => p,
-                Err(err) => {
-                    bun_core::pretty_errorln!(
-                        "<r><red>error<r><d>:<r> could not resolve the root directory {}: {}",
-                        bun_fmt::quote(path),
-                        bstr::BStr::new(err.name()),
-                    );
-                    Global::exit(1);
-                }
-            };
-            break 'brk1 &*result;
-        };
-
+        let src_root_dir: &[u8] = &real_root_directory(match &*ctx.bundler_options.root_dir {
+            b"" => options::default_root_dir(&this_transpiler.options.entry_points),
+            root_dir => root_dir,
+        });
         this_transpiler.options.root_dir = src_root_dir.into();
         this_transpiler.options.code_splitting = ctx.bundler_options.code_splitting;
         this_transpiler.options.transform_only = ctx.bundler_options.transform_only;

@@ -159,11 +159,7 @@ fn names_path_inside_dir(name: &[u8]) -> bool {
 }
 
 /// Such a copy would truncate its source or walk into its own output.
-fn destination_is_inside_template(
-    template_dir: &bun_sys::Dir,
-    abs_template_path: &[u8],
-    destination: &[u8],
-) -> bool {
+fn destination_is_inside_template(abs_template_path: &[u8], destination: &[u8]) -> bool {
     use bun_paths::{ParentEqual, is_parent_or_equal};
     if is_parent_or_equal(abs_template_path, destination) != ParentEqual::Unrelated {
         return true;
@@ -171,16 +167,19 @@ fn destination_is_inside_template(
 
     let mut template_buf = bun_paths::path_buffer_pool::get();
     let mut existing_buf = bun_paths::path_buffer_pool::get();
-    let Ok(template_real) = template_dir.get_fd_path(&mut template_buf) else {
+    let Ok(template_real) =
+        bun_sys::get_full_path(&Path::from(abs_template_path), None, &mut template_buf)
+    else {
         return false;
     };
     // The destination may not exist yet: its deepest existing directory decides.
     let mut path = destination;
     loop {
-        if let Ok(existing) = bun_sys::Dir::open(path) {
-            return existing.get_fd_path(&mut existing_buf).is_ok_and(|real| {
-                is_parent_or_equal(template_real, real) != ParentEqual::Unrelated
-            });
+        let flags = Some(bun_sys::O::DIRECTORY);
+        match bun_sys::get_full_path(&Path::from(path), flags, &mut existing_buf) {
+            Ok(real) => return is_parent_or_equal(template_real, real) != ParentEqual::Unrelated,
+            Err(err) if err.syscall != bun_sys::Tag::open => return false,
+            Err(_) => {}
         }
         match bun_paths::dirname(path) {
             Some(parent) if parent.len() < path.len() => path = parent,
@@ -555,7 +554,7 @@ impl CreateCommand {
                     }
                 };
 
-                if destination_is_inside_template(&template_dir, abs_template_path, destination) {
+                if destination_is_inside_template(abs_template_path, destination) {
                     progress.end();
                     progress.refresh();
 

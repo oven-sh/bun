@@ -1895,7 +1895,7 @@ impl<'a> Resolver<'a> {
             // map in place under that lock. The entry stays valid after
             // unlock (EntryStore-owned).
             if let Some(query) = dir.get_entry(self.generation, name.filename) {
-                let symlink_path = query.entry().symlink(self.rfs_ref(), self.store_fd);
+                let symlink_path = query.entry().symlink(self.rfs_ref());
                 if !symlink_path.is_empty() {
                     path.set_realpath(symlink_path);
                     if !result.file_fd.is_valid() {
@@ -1910,7 +1910,6 @@ impl<'a> Resolver<'a> {
                         ));
                     }
                 } else if !dir.abs_real_path.is_empty()
-                    // When the directory is a symlink, we don't need to call getFdPath.
                     && let Some(real_path) =
                         Fs::join_dir_entry(dir.abs_real_path, query.entry().base())
                     // `open` needs room for the NUL.
@@ -3898,7 +3897,7 @@ impl<'a> Resolver<'a> {
                 };
                 let entry_kind = entry_lookup
                     .as_ref()
-                    .map(|q| q.entry().kind(self.rfs_ref(), self.store_fd));
+                    .map(|q| q.entry().kind(self.rfs_ref()));
                 let entry_query = match entry_lookup {
                     Some(q) if entry_kind != Some(Fs::file_system::EntryKind::Dangling) => q,
                     _ => {
@@ -3949,7 +3948,7 @@ impl<'a> Resolver<'a> {
                                 let index_query =
                                     dir_info_ref.get_entry(self.generation, file_name);
                                 if let Some(iq) = index_query {
-                                    if iq.entry().kind(self.rfs_ref(), self.store_fd)
+                                    if iq.entry().kind(self.rfs_ref())
                                         == Fs::file_system::EntryKind::File
                                     {
                                         if let Some(debug) = self.debug_logs.as_mut() {
@@ -4050,9 +4049,7 @@ impl<'a> Resolver<'a> {
                     continue;
                 };
                 if let Some(ext_query) = resolved_dir_info.get_entry(self.generation, file_name) {
-                    if ext_query.entry().kind(self.rfs_ref(), self.store_fd)
-                        == Fs::file_system::EntryKind::File
-                    {
+                    if ext_query.entry().kind(self.rfs_ref()) == Fs::file_system::EntryKind::File {
                         if let Some(debug) = self.debug_logs.as_mut() {
                             debug.add_note_fmt(format_args!(
                                 "Resolved to \"{}\" by adding extension \"{}\"",
@@ -4089,8 +4086,7 @@ impl<'a> Resolver<'a> {
                     };
                     if let Some(ts_query) = resolved_dir_info.get_entry(self.generation, file_name)
                     {
-                        if ts_query.entry().kind(self.rfs_ref(), self.store_fd)
-                            == Fs::file_system::EntryKind::File
+                        if ts_query.entry().kind(self.rfs_ref()) == Fs::file_system::EntryKind::File
                         {
                             if let Some(debug) = self.debug_logs.as_mut() {
                                 debug.add_note_fmt(format_args!(
@@ -5366,9 +5362,7 @@ impl<'a> Resolver<'a> {
                 })
         };
         if let Some((Some(lookup), dirname_fd)) = looked_up {
-            if lookup.entry().kind(self.rfs_ref(), self.store_fd)
-                == Fs::file_system::EntryKind::File
-            {
+            if lookup.entry().kind(self.rfs_ref()) == Fs::file_system::EntryKind::File {
                 let Ok(out_buf) = lookup.entry().abs_path_or_try_fill(|| {
                     let parts = [dir_info.abs_path, base];
                     let out_buf_ = abs_path_in(bufs!(index), &parts).ok_or(())?;
@@ -5835,8 +5829,7 @@ impl<'a> Resolver<'a> {
         // in-place rewrite this guards against).
         let (plain_query, plain_dirname_fd) = dir_entry.get().lookup(base);
         if let Some(query) = plain_query {
-            if query.entry().kind(this.rfs_ref(), this.store_fd) == Fs::file_system::EntryKind::File
-            {
+            if query.entry().kind(this.rfs_ref()) == Fs::file_system::EntryKind::File {
                 if let Some(debug) = this.debug_logs.as_mut() {
                     debug.add_note_fmt(format_args!("Found file \"{}\" ", bstr::BStr::new(base)));
                 }
@@ -5919,9 +5912,7 @@ impl<'a> Resolver<'a> {
 
                     let (ts_query, ts_dirname_fd) = dir_entry.get().lookup(file_name);
                     if let Some(query) = ts_query {
-                        if query.entry().kind(this.rfs_ref(), this.store_fd)
-                            == Fs::file_system::EntryKind::File
-                        {
+                        if query.entry().kind(this.rfs_ref()) == Fs::file_system::EntryKind::File {
                             if let Some(debug) = this.debug_logs.as_mut() {
                                 debug.add_note_fmt(format_args!(
                                     "Rewrote to \"{}\" ",
@@ -5997,8 +5988,7 @@ impl<'a> Resolver<'a> {
 
         let (ext_query, dirname_fd) = dir_entry.get().lookup(file_name);
         if let Some(query) = ext_query {
-            if query.entry().kind(self.rfs_ref(), self.store_fd) == Fs::file_system::EntryKind::File
-            {
+            if query.entry().kind(self.rfs_ref()) == Fs::file_system::EntryKind::File {
                 if let Some(debug) = self.debug_logs.as_mut() {
                     debug.add_note_fmt(format_args!(
                         "Found file \"{}\" ",
@@ -6074,8 +6064,7 @@ impl<'a> Resolver<'a> {
             if let Some(entry) = entries!().get_comptime_query(b"node_modules") {
                 info.flags.set_present(
                     DirInfo::Flag::HasNodeModules,
-                    entry.entry().kind(self.rfs_ref(), self.store_fd)
-                        == Fs::file_system::EntryKind::Dir,
+                    entry.entry().kind(self.rfs_ref()) == Fs::file_system::EntryKind::Dir,
                 );
             }
         }
@@ -6130,7 +6119,7 @@ impl<'a> Resolver<'a> {
                             lookup.entry().set_cache_fd(entries_fd);
                         }
 
-                        let mut symlink = lookup.entry().symlink(self.rfs_ref(), self.store_fd);
+                        let mut symlink = lookup.entry().symlink(self.rfs_ref());
                         if !symlink.is_empty() {
                             if let Some(logs) = self.debug_logs.as_mut() {
                                 let mut buf = Vec::new();
@@ -6185,9 +6174,7 @@ impl<'a> Resolver<'a> {
         // Record if this directory has a package.json file
         if self.opts.load_package_json {
             if let Some(lookup) = entries!().get_comptime_query(b"package.json") {
-                if lookup.entry().kind(self.rfs_ref(), self.store_fd)
-                    == Fs::file_system::EntryKind::File
-                {
+                if lookup.entry().kind(self.rfs_ref()) == Fs::file_system::EntryKind::File {
                     // A package in the global cache has a `package_id`, and keeps it even if its
                     // tarball shipped a `node_modules` folder.
                     info.package_json = if self.use_package_manager()
@@ -6252,18 +6239,14 @@ impl<'a> Resolver<'a> {
         if self.opts.load_tsconfig_json {
             let mut tsconfig_path = None;
             if let Some(lookup) = entries!().get_comptime_query(b"tsconfig.json") {
-                if lookup.entry().kind(self.rfs_ref(), self.store_fd)
-                    == Fs::file_system::EntryKind::File
-                {
+                if lookup.entry().kind(self.rfs_ref()) == Fs::file_system::EntryKind::File {
                     let parts = [path, b"tsconfig.json".as_slice()];
                     tsconfig_path = abs_path_in(bufs!(dir_info_uncached_filename), &parts);
                 }
             }
             if tsconfig_path.is_none() {
                 if let Some(lookup) = entries!().get_comptime_query(b"jsconfig.json") {
-                    if lookup.entry().kind(self.rfs_ref(), self.store_fd)
-                        == Fs::file_system::EntryKind::File
-                    {
+                    if lookup.entry().kind(self.rfs_ref()) == Fs::file_system::EntryKind::File {
                         let parts = [path, b"jsconfig.json".as_slice()];
                         tsconfig_path = abs_path_in(bufs!(dir_info_uncached_filename), &parts);
                     }

@@ -504,7 +504,7 @@ pub fn do_patch_commit(
     );
     let cache_dir = cache_result.cache_dir;
     let cache_dir_subpath = cache_result.cache_dir_subpath.as_bytes();
-    let cache_path = cache_dir_path(cache_dir);
+    let cache_path = real_cache_path(manager);
     let old_folder = Path::join(&[&cache_path, cache_dir_subpath])
         .into_portable()
         .to_vec();
@@ -989,7 +989,7 @@ pub fn prepare_patch(manager: &mut PackageManager) -> Result<(), crate::Error> {
         &mut folder_path_buf,
         existing_patchfile_hash,
     );
-    let cache_path = cache_dir_path(cache_result.cache_dir);
+    let cache_path = real_cache_path(manager);
     let folder = real_folder(&manager.lockfile, &cache_path, &target.folder, true);
     // The folder is only missing for a package in the global store that no package.json in the
     // project depends on directly.
@@ -1159,9 +1159,9 @@ fn apply_patch_if_not_cached(
     Ok(())
 }
 
-fn cache_dir_path(cache_dir: Fd) -> Vec<u8> {
+fn real_cache_path(manager: &mut PackageManager) -> Vec<u8> {
     let mut buf = bun_paths::path_buffer_pool::get();
-    match sys::get_fd_path(cache_dir, &mut buf) {
+    match sys::get_full_path(&manager.get_cache_directory().path, None, &mut buf) {
         Ok(path) => path.to_vec(),
         Err(e) => {
             Output::err(e, "failed to read from cache", ());

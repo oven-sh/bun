@@ -52420,6 +52420,10 @@
     "default": 6000,
     "asan": 24000
   },
+  "cli/check/a-ring-of-functions-with-patterns-as-parameters.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/a-ring-through-the-type-of-an-assertion.test.ts": {
     "default": 180,
     "asan": 617,

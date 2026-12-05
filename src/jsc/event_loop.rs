@@ -78,6 +78,10 @@ pub struct EventLoop {
     /// until the queue is empty (a task that re-posts itself there never lets
     /// the loop poll). Promoted into `tasks` by `auto_tick`, like immediates.
     yield_tasks: Cell<Vec<Task>>,
+    /// Like `yield_tasks`, for an iteration that no handler of the uws loop has on its stack.
+    outermost_tasks: Cell<Vec<Task>>,
+    /// The last checkpoint may have left `deferred_tasks` unrun. Counts as a yielded task, as `tick()` always runs a checkpoint.
+    owes_checkpoint: Cell<bool>,
 
     pub(crate) concurrent_tasks: ConcurrentQueue,
     /// See `TaskTag::is_plugin_request`: as other threads post them, and as this thread has taken them.
@@ -86,7 +90,7 @@ pub struct EventLoop {
     /// How many more times this `tick()` takes what other threads posted to `concurrent_plugin_requests`.
     plugin_request_refills_left: Cell<u32>,
     /// Set only on Bun.spawnSync's isolated loop: how other threads reach *this*
-    /// loop's queue (the VM's handle names only the VM's own two loops).
+    /// loop's queue (the VM's handle names only the VM's own loop).
     pub(crate) isolated_poster: OnceCell<std::sync::Arc<crate::vm_handle::IsolatedPoster>>,
     // BACKREF — see `global_ref`.
     global: Cell<Option<NonNull<JSGlobalObject>>>,
@@ -96,7 +100,7 @@ pub struct EventLoop {
     holds_forever_poll: Cell<bool>,
     pub deferred_tasks: DeferredTaskQueue::DeferredTaskQueue,
     /// The uws loop this `EventLoop` runs on: the process loop for the VM's
-    /// embedded loops, a private one for a spawnSync loop. Set by
+    /// embedded loop, a private one for a spawnSync loop. Set by
     /// `ensure_waker` / `with_uws_loop`.
     uws_loop: Cell<Option<&'static uws::Loop>>,
 
@@ -131,6 +135,8 @@ impl EventLoop {
             immediate_tasks: Cell::default(),
             next_immediate_tasks: Cell::default(),
             yield_tasks: Cell::default(),
+            outermost_tasks: Cell::default(),
+            owes_checkpoint: Cell::new(false),
             concurrent_tasks: ConcurrentQueue::default(),
             concurrent_plugin_requests: ConcurrentQueue::default(),
             plugin_requests: UnsafeCell::new(Queue::init()),
@@ -462,6 +468,14 @@ impl EventLoop {
             self.deferred_tasks.run();
         }
 
+        // Drain again, or the microtasks that JS queued wait for the next event and are lost if the loop exits first.
+        if vm.deferred_task_called_js.take() {
+            let _scope = self.enter_scope_without_checkpoint();
+            global_object.drain_microtasks_and_next_ticks()?;
+        }
+        self.owes_checkpoint
+            .set(self.deferred_tasks.may_have_unrun_tasks());
+
         if vm.event_loop_handle.get().is_some() {
             vm.uws_loop().drain_quic_if_necessary();
         }
@@ -487,6 +501,10 @@ impl EventLoop {
             let Some(hooks) = crate::virtual_machine::runtime_hooks() else {
                 return Ok(());
             };
+            // The last test may have ended in a callback of a `Bun.ModuleGraph`. What follows is not that graph's.
+            let _left = vm.leave_entered_contexts();
+            let file = vm.test_isolation_state.file_context.get();
+            let _file = (file != crate::ContextId::NONE).then(|| vm.enter_context(file));
             // `exit()` drains before it decrements the count. Reset it so each test callback still drains its microtasks.
             {
                 let _entered = self.entered_event_loop_count.set_for_scope(0);
@@ -598,6 +616,11 @@ impl EventLoop {
         Ok(counter)
     }
 
+    /// See [`EventLoop::task_drains`].
+    pub fn task_drains(&self) -> u64 {
+        self.task_drains.load(Ordering::Relaxed)
+    }
+
     fn tick_concurrent(&self) {
         let _ = self.tick_concurrent_with_count();
     }
@@ -606,18 +629,11 @@ impl EventLoop {
     /// `VmHandle`) has been queued but not yet applied to the loop's `active` count.
     pub fn has_pending_refs(&self) -> bool {
         self.concurrent_ref.load(Ordering::SeqCst) > 0
-            || self
-                .macro_loop_if_not_running()
-                .is_some_and(|m| m.concurrent_ref.load(Ordering::SeqCst) > 0)
     }
 
     /// Other threads have posted work that this loop's next drain will pick up.
     pub(crate) fn has_concurrent_tasks(&self) -> bool {
-        !self.concurrent_tasks.is_empty()
-            || !self.concurrent_plugin_requests.is_empty()
-            || self
-                .macro_loop_if_not_running()
-                .is_some_and(|m| !m.concurrent_tasks.is_empty())
+        !self.concurrent_tasks.is_empty() || !self.concurrent_plugin_requests.is_empty()
     }
 
     pub fn run_imminent_gc_timer(&self) {
@@ -642,38 +658,18 @@ impl EventLoop {
 
         self.run_imminent_gc_timer();
 
-        // SAFETY: from here on tasks are only moved between queues.
-        let tasks = unsafe { &mut *self.tasks.get() };
-        let start_count = tasks.readable_length();
-        if let Some(macro_loop) = self.macro_loop_if_not_running() {
-            macro_loop.apply_concurrent_ref_delta();
-            let batch = macro_loop.concurrent_tasks.pop_batch();
-            Self::take_concurrent_tasks(tasks, batch);
-        }
-
         let concurrent = self.concurrent_tasks.pop_batch();
         let count = concurrent.len();
         if count == 0 {
-            return tasks.readable_length() - start_count;
+            return 0;
         }
 
+        // SAFETY: from here on tasks are only moved between queues.
+        let tasks = unsafe { &mut *self.tasks.get() };
+        let start_count = tasks.readable_length();
         let _ = tasks.ensure_unused_capacity(count);
         Self::take_concurrent_tasks(tasks, concurrent);
         tasks.readable_length() - start_count
-    }
-
-    /// The macro loop, when this is the regular loop and no macro is running.
-    /// Work a macro started (a ticket or weak post of `LoopKind::Macro`) posts
-    /// its completion and keep-alive release there, but that loop only ticks
-    /// while a macro is being waited on; whatever finishes after the macro
-    /// returned is this loop's to run, and the platform loop both share stays
-    /// alive for it until then.
-    fn macro_loop_if_not_running(&self) -> Option<&EventLoop> {
-        let vm = self.vm_ref();
-        (vm.has_enabled_macro_mode.get()
-            && !vm.macro_mode.get()
-            && core::ptr::eq(self, &raw const vm.regular_event_loop))
-        .then_some(&vm.macro_event_loop)
     }
 
     /// Fold refs/unrefs queued through `ref_keep_alive`/`unref_keep_alive`
@@ -918,7 +914,7 @@ impl EventLoop {
                 plugin_requests,
                 self.concurrent_plugin_requests.pop_batch(),
             );
-            let _ = self.promote_yield_tasks();
+            let _ = self.promote_yield_tasks(false);
             while let Some(task) = self.next_task() {
                 // SAFETY: JS thread, heap alive; `task` just left the queue.
                 unsafe { self.release_task_unrun(task) };
@@ -969,12 +965,22 @@ impl EventLoop {
     }
 
     pub(crate) fn has_yield_tasks(&self) -> bool {
-        self.yield_tasks.len() > 0
+        self.yield_tasks.len() > 0 || self.owes_checkpoint.get()
+    }
+
+    /// See [`EventLoop::outermost_tasks`]. For a task that is running, so the queue is open.
+    pub fn enqueue_task_for_outermost_tick(&self, task: Task) {
+        // SAFETY: `push` only allocates.
+        unsafe { &mut *self.outermost_tasks.as_ptr() }.push(task);
     }
 
     /// `auto_tick`, before it polls: last iteration's yielded tasks become
     /// runnable. Returns whether there are any, so the poll does not block.
-    pub fn promote_yield_tasks(&self) -> bool {
+    pub fn promote_yield_tasks(&self, is_nested: bool) -> bool {
+        if !is_nested && self.outermost_tasks.len() > 0 {
+            // SAFETY: `extend` only allocates.
+            unsafe { &mut *self.yield_tasks.as_ptr() }.extend(self.outermost_tasks.take());
+        }
         if !self.has_yield_tasks() {
             return false;
         }
@@ -1027,7 +1033,7 @@ impl EventLoop {
     pub fn ensure_waker(&self) {
         jsc::mark_binding();
         if self.uws_loop.get().is_none() {
-            // The VM's embedded loops run on the thread's loop, the one
+            // The VM's embedded loop runs on the thread's loop, the one
             // `vm.event_loop_handle` names below.
             self.uws_loop.set(Some(uws::Loop::get()));
         }
@@ -1065,11 +1071,7 @@ impl EventLoop {
     /// Ticks until `promise` settles. `Err` when it returns with the promise
     /// still pending because the VM can no longer run the script that would
     /// settle it (execution forbidden, or a stop was requested: a worker being
-    /// terminated mid-wait), or because a termination is pending beneath this wait
-    /// (a nested wait under a `node:vm` run whose deadline fired: it must unwind to
-    /// that run, not tick on over it). Nothing is thrown for it; a caller inside a
-    /// `JsResult` function crosses explicitly with [`jsc::Stopped::throw`] (which, with
-    /// the termination already pending, is just `Thrown`).
+    /// terminated mid-wait). Nothing is thrown for it.
     pub fn wait_for_promise(&self, promise: jsc::AnyPromise) -> Result<(), jsc::Stopped> {
         let jsc_vm = self.vm_ref().jsc_vm();
         if promise.status() != PromiseStatus::Pending {
@@ -1147,7 +1149,7 @@ impl EventLoop {
     }
 
     /// JS thread: the weak poster other threads use to reach the loop this
-    /// `EventLoop` is — the VM's handle for its embedded loops, or the isolated
+    /// `EventLoop` is — the VM's handle for its embedded loop, or the isolated
     /// loop's own poster for a spawnSync loop.
     pub fn js_poster(&self) -> bun_event_loop::JsPoster {
         match self.isolated_poster.get() {
@@ -1182,7 +1184,7 @@ impl EventLoop {
     pub fn global_ref(&self) -> &'static JSGlobalObject {
         // A copy of `vm.global`, which saves the vm→global dependent-load chain.
         // SAFETY: set before the loop is handed out or given a task (`VirtualMachine::init`,
-        // `enable_macro_mode`, `EventLoop::with_uws_loop`); live until teardown or an isolation swap.
+        // `EventLoop::with_uws_loop`); live until teardown or an isolation swap.
         unsafe { self.global.get().unwrap_unchecked().as_ref() }
     }
 }
@@ -1299,6 +1301,27 @@ impl EventLoop {
     }
 }
 
+/// Testing API: runs the event loop under script.
+pub(crate) fn run_until_settled(
+    cx: &mut crate::bindgen::JsScope<'_>,
+    promise: crate::bindgen::JsLocal<'_>,
+) -> JsResult<()> {
+    let global = cx.global();
+    let promise = promise.to_js();
+    let Some(promise) = promise.as_any_promise() else {
+        return Err(global.throw_invalid_arguments(format_args!("Expected a promise")));
+    };
+    promise.set_handled(global.vm());
+    global
+        .bun_vm()
+        .wait_for_promise(promise)
+        .map_err(|stopped| stopped.throw(global))?;
+    match promise.status() {
+        PromiseStatus::Rejected => Err(global.throw_value(promise.result(global.vm()))),
+        _ => Ok(()),
+    }
+}
+
 /// Testing API to expose event loop state
 pub(crate) fn get_active_tasks(
     heap: &crate::bindgen::JsHeap<'_>,
@@ -1319,6 +1342,14 @@ pub(crate) fn get_active_tasks(
         concurrent_ref: event_loop.concurrent_ref.load(Ordering::SeqCst),
         num_polls: uws::Loop::get().poll_count(),
         iteration: event_loop.usockets_loop().iteration_number(),
+        sweep_timer_count: event_loop
+            .usockets_loop()
+            .internal_loop_data
+            .sweep_timer_count(),
+        sweep_deadline: event_loop
+            .usockets_loop()
+            .internal_loop_data
+            .sweep_next_tick_ns() as f64,
     }
 }
 

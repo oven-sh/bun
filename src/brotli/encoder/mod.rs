@@ -6,7 +6,6 @@ mod bit_writer;
 mod block_splitter;
 mod cluster;
 mod command;
-mod fragment;
 mod histogram;
 mod huffman;
 mod input_block;
@@ -29,9 +28,8 @@ pub use params::{MAX_QUALITY, MIN_QUALITY};
 
 use bit_stream::write_metadata_header;
 use bit_writer::BitWriter;
-use fragment::Fragments;
 use histogram::DISTANCE_SYMBOLS;
-use huffman::{TreeBuilder, max_description_size};
+use huffman::max_description_size;
 use optimal::Optimal;
 use params::{Params, Requested};
 use quick::Quick;
@@ -126,11 +124,8 @@ impl Encoder {
         let stream = match &mut self.stream {
             Some(stream) => stream,
             none => {
-                if operation == Operation::Finish {
-                    self.requested.adapt_to(input);
-                }
-                let stream =
-                    Stream::new(&self.requested, &self.dictionary, input, &mut self.spare)?;
+                let params = Params::new(&self.requested);
+                let stream = Stream::new(params, &self.dictionary, input, &mut self.spare)?;
                 self.round_trip = round_trip(&stream.params, &self.dictionary);
                 self.dictionary = Vec::new();
                 none.insert(stream)
@@ -159,6 +154,12 @@ impl Encoder {
         result
     }
 
+    /// Less input is only put aside, unless it is flushed.
+    pub fn room_in_block(&self) -> usize {
+        let stream = self.stream.as_ref();
+        (stream.filter(|it| !it.params.is_eager())).map_or(0, Stream::room_in_block)
+    }
+
     /// Forgets the stream if it has begun.
     #[inline(never)]
     pub fn swap_memory(&mut self, spare: &mut SpareMemory) {
@@ -168,7 +169,6 @@ impl Encoder {
             spare.writer = stream.writer;
             spare.writer.clear();
             match stream.method {
-                Method::Fragments(..) => {}
                 Method::Quick(quick) => spare.quick = quick.into_spare(),
                 Method::Windowed(windowed) => spare.optimal = windowed.into_spare(),
             }
@@ -247,7 +247,6 @@ enum State {
 
 #[allow(clippy::large_enum_variant)] // There is one for each stream.
 enum Method {
-    Fragments(Fragments, TreeBuilder),
     Quick(Quick),
     Windowed(Windowed),
 }
@@ -265,12 +264,11 @@ struct Stream {
 
 impl Stream {
     fn new(
-        requested: &Requested,
+        params: Params,
         dictionary: &[u8],
         first_input: &[u8],
         spare: &mut SpareMemory,
     ) -> memory::Result<Self> {
-        let params = Params::new(requested);
         let mut writer = core::mem::take(&mut spare.writer);
         try_reserve_for(first_input.len().min(params.block_size()), &mut writer)?;
         writer.write_bits(params.stream_header());
@@ -278,10 +276,9 @@ impl Stream {
             params,
             state: State::Processing,
             method: match params.quality {
-                0 | 1 => Method::Fragments(Fragments::new(params.quality), TreeBuilder::new()?),
-                2..=9 => Method::Quick(Quick::new(
+                0..=9 => Method::Quick(Quick::new(
                     &params,
-                    dictionary,
+                    if params.quality < 2 { &[] } else { dictionary },
                     first_input,
                     core::mem::take(&mut spare.quick),
                 )?),
@@ -331,19 +328,11 @@ impl Stream {
             _ => return Err(EncodeError::InvalidOperation),
         }
 
-        if let Method::Quick(quick) = &mut self.method
-            && operation == Operation::Finish
-            && quick.compress_whole(&self.params, input, &mut self.writer)?
-        {
-            *input = &[];
-            self.state = State::Finished;
-        }
         loop {
-            if !is_metadata && !input.is_empty() {
-                let room = self.room_in_block().unwrap_or(0);
+            if !is_metadata && !input.is_empty() && self.borrowed(operation, input) == 0 {
+                let room = self.room_in_block();
                 let (fits, rest) = input.split_at(room.min(input.len()));
                 match &mut self.method {
-                    Method::Fragments(..) => {}
                     Method::Quick(quick) => quick.add_input(&self.params, fits)?,
                     Method::Windowed(windowed) => windowed.add_input(fits)?,
                 }
@@ -388,36 +377,50 @@ impl Stream {
         }
     }
 
-    fn room_in_block(&self) -> Option<usize> {
+    fn room_in_block(&self) -> usize {
         match &self.method {
-            Method::Fragments(..) => None,
-            Method::Quick(quick) => Some(quick.room_in_block(&self.params)),
-            Method::Windowed(windowed) => Some(windowed.room_in_block(&self.params)),
+            Method::Quick(quick) => quick.room_in_block(&self.params),
+            Method::Windowed(windowed) => windowed.room_in_block(&self.params),
+        }
+    }
+
+    fn borrowed(&self, operation: Operation, input: &[u8]) -> usize {
+        match &self.method {
+            Method::Quick(quick) => quick.borrowed(&self.params, operation, input.len()),
+            Method::Windowed(_) => 0,
         }
     }
 
     /// Returns false if it waits for input.
     fn process(&mut self, operation: Operation, input: &mut &[u8]) -> memory::Result<bool> {
-        let (is_ready, fragment_size) = match self.room_in_block() {
-            Some(room) => (room == 0, 0),
-            None => (!input.is_empty(), self.params.block_size()),
+        let (borrowed, rest) = input.split_at(self.borrowed(operation, input));
+        let waits = match &self.method {
+            Method::Quick(quick) => borrowed.is_empty() && quick.waits(&self.params),
+            Method::Windowed(_) => self.room_in_block() != 0,
         };
-        if !is_ready && operation == Operation::Process {
+        if waits && operation == Operation::Process {
             return Ok(false);
         }
-        let (fragment, rest) = input.split_at(input.len().min(fragment_size));
-        let operation = if rest.is_empty() {
+        let (is_eager, is_final) = (self.params.is_eager(), operation == Operation::Finish);
+        // The same bytes as if the end came in a call of its own.
+        let operation = if rest.is_empty() && !(is_eager && is_final && !waits) {
             operation
         } else {
             Operation::Process
         };
-        let is_last = operation == Operation::Finish;
-        let writer = &mut self.writer;
         match &mut self.method {
-            Method::Fragments(method, trees) => {
-                method.compress(fragment, is_last, trees, writer)?
+            Method::Quick(quick) if !borrowed.is_empty() => {
+                let is_last = operation == Operation::Finish;
+                quick.compress_borrowed(&self.params, borrowed, is_last, &mut self.writer)?;
             }
             _ => self.end_block(rest.len(), operation)?,
+        }
+        if let Method::Quick(quick) = &mut self.method
+            && is_eager
+            && !is_final
+            && rest.is_empty()
+        {
+            quick.shrink();
         }
         *input = rest;
         match operation {
@@ -436,7 +439,6 @@ impl Stream {
             }
         };
         match &mut self.method {
-            Method::Fragments(..) => Ok(()),
             Method::Quick(quick) => {
                 hint_at(quick.unprocessed());
                 quick.end_block(params, operation, writer)

@@ -110,7 +110,6 @@ static constexpr us_socket_vtable_t s_hostVTable = {
     .on_writable = hostOnWritable,
     .on_close = hostOnClose,
     .on_timeout = nullptr,
-    .on_long_timeout = nullptr,
     .on_end = hostOnEnd,
     .on_connect_error = nullptr,
     .on_connecting_error = nullptr,
@@ -126,7 +125,7 @@ void HostClient::updateKeepAlive()
     if (want == sockRefd || !global) return;
     sockRefd = want;
     Bun__VmHandle__refKeepAlive(
-        WebCore::clientData(global->vm())->vmHandle.get(), BunLoopKind::Regular, want ? 1 : -1);
+        WebCore::clientData(global->vm())->vmHandle.get(), want ? 1 : -1);
 }
 
 bool HostClient::ensureSpawned(Zig::GlobalObject* zig, bool stdoutInherit, bool stderrInherit)

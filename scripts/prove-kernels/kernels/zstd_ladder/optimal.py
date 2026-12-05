@@ -889,7 +889,7 @@ class Parse(Linger):
                 lambda s: self.window(s, a, walk(s), True),
                 forget={"walk": [range(0, 64, 4)]},
             ),
-            Cut("if (HWY_UNLIKELY(SignsOf(hits)))", forget={"hits": 4}, defined=["hits"]),
+            Cut("Walk saved = walk;", forget={"hits": 4}, defined=["hits"]),
             *map(Cut, ["walk = saved;", "to = saved.at;", "walk.Step(w, before[1]);", "state[0] = to - from;"]),
             Loop("while (walk.at < to)", walking, lambda s: ~walk(s).at, forget=all_),
             Loop("i < to; i++)", lambda s: {"i": ULE(a.first, s["i"])}, up("i"), defined=["sum"]),

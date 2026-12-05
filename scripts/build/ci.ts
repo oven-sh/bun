@@ -7,7 +7,7 @@
  * whichever of them wrote them.
  */
 
-import { spawn as nodeSpawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   cpSync,
@@ -26,124 +26,20 @@ import { formatAnnotationToHtml, parseAnnotations } from "./annotations.ts";
 import { bunExeName, shouldStrip, type BunOutput } from "./bun.ts";
 import type { Config } from "./config.ts";
 import { webkitAotFile, webkitJSCPath, webkitTestAotPath, webkitTestFFIPath } from "./deps/webkit.ts";
-import { BuildError } from "./error.ts";
+import { assert, BuildError } from "./error.ts";
 import { crossFeaturesJson } from "./features-json.ts";
 import { linkerMapOutputs, orderFilePath, usesOrderFile } from "./flags.ts";
 
-interface SpawnAnnotatedOptions {
-  /** Working directory for the subprocess. */
-  cwd?: string;
-  /** Label for duration printing (defaults to basename of command). */
-  label?: string;
-  /** Environment variables for the subprocess. */
-  env?: NodeJS.ProcessEnv;
-}
-
 /**
- * Spawn a subprocess with CI output handling. Only call this in CI —
- * locally use plain spawnSync for zero-overhead no-ops.
- *
- * Tees stdout/stderr to the terminal AND a buffer. On non-zero exit,
- * parses the buffer for compiler errors (rustc/clang/cmake) and posts each
- * as a Buildkite annotation. If nothing parseable is found, posts a generic
- * "build failed" annotation with the full output. Prints duration at end.
- *
- * Exits the process with the subprocess's exit code on failure.
- * Returns only on success.
+ * Parses what a failed build printed for compiler errors (rustc/clang) and
+ * posts each as a Buildkite annotation. If nothing parseable is found, posts
+ * a generic "build failed" annotation with the full output.
  */
-export async function spawnWithAnnotations(
-  command: string,
-  args: string[],
-  opts: SpawnAnnotatedOptions = {},
-): Promise<void> {
-  const label = opts.label ?? command;
-
-  const child = nodeSpawn(command, args, {
-    stdio: "pipe",
-    cwd: opts.cwd,
-    env: opts.env,
-  });
-
-  // Kill child on parent signals so ninja doesn't linger.
-  let killedManually = false;
-  const onKill = () => {
-    if (!child.killed) {
-      killedManually = true;
-      child.kill();
-    }
-  };
-  if (process.platform !== "win32") {
-    process.once("beforeExit", onKill);
-    process.once("SIGINT", onKill);
-    process.once("SIGTERM", onKill);
-  }
-  const clearOnKill = () => {
-    process.off("beforeExit", onKill);
-    process.off("SIGINT", onKill);
-    process.off("SIGTERM", onKill);
-  };
-
-  const start = Date.now();
-  let buffer = "";
-
-  // Tee: write to terminal live AND buffer for later annotation parsing.
-  const stdout = new Promise<void>(resolve => {
-    child.stdout!.on("end", resolve);
-    child.stdout!.on("data", (chunk: Buffer) => {
-      buffer += chunk.toString();
-      process.stdout.write(chunk);
-    });
-  });
-  const stderr = new Promise<void>(resolve => {
-    child.stderr!.on("end", resolve);
-    child.stderr!.on("data", (chunk: Buffer) => {
-      buffer += chunk.toString();
-      process.stderr.write(chunk);
-    });
-  });
-
-  const { exitCode, signalCode, error } = await new Promise<{
-    exitCode: number | null;
-    signalCode: NodeJS.Signals | null;
-    error?: Error;
-  }>(resolve => {
-    child.on("error", error => {
-      clearOnKill();
-      resolve({ exitCode: null, signalCode: null, error });
-    });
-    child.on("exit", (exitCode, signalCode) => {
-      clearOnKill();
-      resolve({ exitCode, signalCode });
-    });
-  });
-
-  await Promise.all([stdout, stderr]);
-
-  const elapsed = Date.now() - start;
-  const elapsedStr =
-    elapsed > 60000 ? `${(elapsed / 60000).toFixed(2)} minutes` : `${(elapsed / 1000).toFixed(2)} seconds`;
-  console.log(`${label} took ${elapsedStr}`);
-
-  if (error) {
-    console.error(`Failed to spawn ${command}: ${error.message}`);
-    process.exit(127);
-  }
-
-  if (exitCode === 0) return;
-
-  // ─── Failure: report annotations to Buildkite ───
+export function reportBuildFailure(output: string): void {
   if (isBuildkite) {
     let annotated = false;
     try {
-      // In piped mode, ninja prints ALL command output including successful
-      // jobs — so the buffer contains dep cmake deprecation warnings from
-      // vendored CMakeLists.txt we don't control. Keep dep errors (broken
-      // compiler, bad flags) since those are actionable; drop dep warnings.
-      const annotatable = buffer
-        .split("\n")
-        .filter(line => !/^\[[\w-]+\]\s+CMake (Deprecation )?Warning/i.test(line.replace(/\x1b\[[0-9;]*m/g, "")))
-        .join("\n");
-      const { annotations } = parseAnnotations(annotatable);
+      const { annotations } = parseAnnotations(output);
       for (const ann of annotations) {
         reportAnnotationToBuildkite({
           priority: 10,
@@ -157,12 +53,12 @@ export async function spawnWithAnnotations(
     }
 
     // Nothing matched the compiler-error regexes → post a generic annotation
-    // with the full buffered output so there's still a PR-visible signal.
+    // with the full output so there's still a PR-visible signal.
     if (!annotated) {
       const content = formatAnnotationToHtml({
         filename: relative(process.cwd(), fileURLToPath(import.meta.url)),
         title: "build failed",
-        content: buffer,
+        content: output,
         source: "build",
         level: "error",
       });
@@ -174,14 +70,7 @@ export async function spawnWithAnnotations(
     }
   }
 
-  if (signalCode) {
-    if (!killedManually) console.error(`Command killed: ${signalCode}`);
-  } else {
-    console.error(`Command exited: code ${exitCode}`);
-  }
-
   markBuildkiteStepReported();
-  process.exit(exitCode ?? 1);
 }
 
 /**
@@ -307,7 +196,7 @@ export function computeBunTriplet(cfg: Config): string {
 
 /**
  * Post-link packaging and upload for the modes that link in CI. Runs
- * AFTER ninja succeeds — at that point bun-profile (and stripped bun) exist.
+ * AFTER the build succeeds — at that point bun-profile (and stripped bun) exist.
  *
  * Generates features.json, packages into zips,
  * uploads. Contract with test steps: see block comment above.
@@ -433,6 +322,7 @@ export function packageAndUpload(cfg: Config, output: BunOutput): void {
  * Returns the zip path relative to buildDir (for the upload call).
  */
 function makeZip(cfg: Config, name: string, files: string[], zip = `${name}.zip`): string {
+  assert(cfg.cmake !== undefined, "cmake, which writes the zips, is not in PATH");
   const buildDir = cfg.buildDir;
   const stageDir = resolve(buildDir, name);
 

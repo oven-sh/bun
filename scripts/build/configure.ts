@@ -1,20 +1,15 @@
 /**
- * Configure: resolve config → emit build.ninja.
- *
- * Separated from build.ts so configure can be called standalone (just
- * regenerate ninja without running the build) and so CI orchestration
- * can configure once then run specific targets.
+ * Configure: resolve config → make the build graph.
  */
 
-import { spawnSync } from "node:child_process";
-import { existsSync, globSync, mkdirSync, utimesSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { isBuildkite } from "../buildkite.ts";
-import { globAllSources } from "../glob-sources.ts";
-import { type BunOutput, bunExeName, emitBun, shouldStrip, validateBunConfig } from "./bun.ts";
+import { type Sources, globAllSources } from "../glob-sources.ts";
+import { type BunOutput, bunExeName, emitBun, shouldStrip } from "./bun.ts";
 import { generateCargoConfig } from "./cargo-config.ts";
 import { emitCodegen, registerCodegenRules } from "./codegen.ts";
-import { registerDirStamps } from "./compile.ts";
 import {
   type CodegenConfig,
   type Config,
@@ -26,18 +21,17 @@ import {
   type Toolchain,
   detectHost,
   findRepoRoot,
+  formatConfig,
   resolveCodegenConfig,
   resolveConfig,
 } from "./config.ts";
 import { BuildError } from "./error.ts";
 import { orderFilePath, usesOrderFile } from "./flags.ts";
 import { mkdirAll, writeIfChanged } from "./fs.ts";
+import { Graph } from "./graph.ts";
 import { ensureMacosSdk } from "./macos-sdk.ts";
-import { ensureNinja } from "./ninja-release.ts";
-import { Ninja } from "./ninja.ts";
 import { getProfile } from "./profiles.ts";
 import { registerAllRules } from "./rules.ts";
-import { rustPlanFiles } from "./rust.ts";
 import { quote } from "./shell.ts";
 import {
   checkImageTools,
@@ -55,8 +49,6 @@ import { checkWorkarounds } from "./workarounds.ts";
 /** The JavaScript tools: what the code generators run with, and all that `mode: "codegen"` looks for. */
 export function resolveJsToolchain(packageManager: PackageManager = "bun"): JsToolchain {
   const host = detectHost();
-  // esbuild path is relative to REPO ROOT, not process.cwd() — when
-  // ninja's generator rule invokes reconfigure, cwd is the build dir.
   const repoRoot = findRepoRoot();
 
   // esbuild — comes from the root install. Path is deterministic.
@@ -108,15 +100,11 @@ export function resolveJsToolchain(packageManager: PackageManager = "bun"): JsTo
  * lld-link, llvm-rc) even from a linux/macOS host.
  *
  * Throws BuildError with a hint if a required tool is missing. Optional
- * tools (ccache, cargo if no rust deps needed) become `undefined`.
+ * tools (ccache, cmake, cargo if no rust deps needed) become `undefined`.
  */
 export function resolveToolchain(targetOs?: OS, packageManager: PackageManager = "bun"): Toolchain {
   const host = detectHost();
   const llvm = resolveLlvmToolchain(host.os, host.arch, targetOs ?? host.os);
-
-  // cmake — CI packages the zips with `cmake -E tar`.
-  const cmake = findSystemTool("cmake", { required: true, hint: "Install cmake (>= 3.24)" });
-  if (cmake === undefined) throw new BuildError("unreachable: findSystemTool required=true returned undefined");
 
   // cargo — required for lolhtml. Not found → build will fail at that dep
   // with a clear "install rust" hint. We don't hard-fail here because
@@ -130,7 +118,7 @@ export function resolveToolchain(targetOs?: OS, packageManager: PackageManager =
   return {
     ...llvm,
     ...resolveJsToolchain(packageManager),
-    cmake,
+    cmake: findSystemTool("cmake"),
     cargo: rust?.cargo,
     cargoHome: rust?.cargoHome,
     rustupHome: rust?.rustupHome,
@@ -139,136 +127,26 @@ export function resolveToolchain(targetOs?: OS, packageManager: PackageManager =
 }
 
 export interface ConfigureResult {
-  cfg: Config;
+  graph: Graph;
   output: BunOutput;
-  /** Build.ninja absolute path. */
-  ninjaFile: string;
-  /** The ninja to run the build with (ninja-release.ts): a path, or `ninja` for the one on PATH. */
-  ninja: string;
-  /** Env vars the caller should set before spawning ninja. */
+  /** The graph again, for what the files it follows from now hold (`Graph.followsFrom`). */
+  again(): Graph;
+  /** Env vars to run the graph's commands with. */
   env: Record<string, string>;
-  /** Wall-clock ms for the configure pass. */
+  /** Wall-clock ms from the start of this process to the end of configure. */
   elapsed: number;
-  /** True if build.ninja actually changed (vs an idempotent re-run). */
+  /** True if the options, or what is compiled and how, changed (vs an idempotent re-run). */
   changed: boolean;
   /** Final executable name (e.g. "bun-debug"). For status messages. */
   exe: string;
 }
 
-/**
- * Files that, when changed, should trigger a reconfigure. Globbed at
- * configure time — if you add a new build script, it'll be picked up
- * on the next reconfigure (since adding a .ts usually means editing
- * an existing one to import it).
- *
- * Excludes scripts that only run as ninja subprocesses (ci.ts, stream.ts,
- * npm-ci.ts) or only print paths (aot-paths.ts) — changes to those don't
- * affect the build graph. fetch-cli.ts and download.ts count: configure
- * computes fetch URLs and checks source staleness through them.
- */
-function configureInputs(cwd: string): string[] {
-  const buildDir = resolve(cwd, "scripts", "build");
-  const excluded = new Set(["ci.ts", "stream.ts", "npm-ci.ts", "aot-paths.ts"]);
-
-  const scripts = globSync("*.ts", { cwd: buildDir })
-    .filter(f => !excluded.has(f))
-    .map(f => resolve(buildDir, f));
-  const deps = globSync("deps/*.ts", { cwd: buildDir }).map(f => resolve(buildDir, f));
-  // rust/: units.ts/emit.ts/plan.ts shape the per-crate edges and manifests at configure time (run.ts is build-time
-  // only, but one glob keeps the rule simple).
-  const rust = globSync("rust/*.ts", { cwd: buildDir }).map(f => resolve(buildDir, f));
-
-  // Versions the build uses (LLVM, Node.js, the sysroots) are written here.
-  const pins = resolve(buildDir, "ci-images", "spec.ts");
-
-  return [
-    ...scripts,
-    ...deps,
-    ...rust,
-    pins,
-    resolve(cwd, "scripts", "glob-sources.ts"),
-    resolve(cwd, "package.json"),
-    // The ELF link's export list is written from these (bun.ts linkImplicitInputs).
-    resolve(cwd, "src", "linker.lds"),
-    resolve(cwd, "src", "linker-freebsd.lds"),
-    resolve(cwd, "src", "libc-functions.lds"),
-  ].sort();
-}
-
-/**
- * What the user asked for, *before* profile expansion. This is what gets
- * persisted to configure.json and replayed by ninja's generator rule.
- *
- * We persist the profile NAME (not its expanded values) so that editing
- * profiles.ts propagates to existing build dirs on the next regen. The old
- * scheme persisted the post-merge PartialConfig, which froze whatever the
- * profile said at first-configure time — a build dir would keep replaying
- * a value forever even after the profile changed it.
- */
+/** What the user asked for, *before* profile expansion. */
 export interface ConfigureInput {
   /** Profile name to resolve via getProfile(). Omitted = no profile base. */
   profile?: string;
   /** Explicit CLI overrides layered on top of the profile. */
   overrides?: PartialConfig;
-}
-
-/**
- * Emit the generator rule — makes build.ninja self-rebuilding. When you
- * run `ninja` directly and a build script has changed, ninja runs
- * reconfigure first, then restarts with the fresh graph.
- *
- * The *unresolved* ConfigureInput (profile name + CLI overrides) is
- * persisted to configure.json; the regen command reads it back via
- * --config-file and re-expands the profile against the current
- * profiles.ts. Edits to a profile therefore take effect on the next
- * `ninja` in an existing build dir without `rm -rf`.
- *
- * `depInputs`: what the deps read from their source trees to describe their
- * part of the graph (ResolvedDep.configureInputs).
- */
-function emitGeneratorRule(
-  n: Ninja,
-  cfg: Config | CodegenConfig,
-  input: ConfigureInput,
-  depInputs: string[] = [],
-): void {
-  const configFile = resolve(cfg.buildDir, "configure.json");
-  const buildScript = resolve(cfg.cwd, "scripts", "build.ts");
-
-  // Persist the unresolved input. writeIfChanged — same input → no mtime
-  // bump → no unnecessary regen on identical reconfigures.
-  // This runs before n.write() (which mkdir's), so ensure dir exists.
-  mkdirSync(cfg.buildDir, { recursive: true });
-  writeIfChanged(configFile, JSON.stringify(input, null, 2) + "\n");
-
-  const hostWin = cfg.host.os === "windows";
-  n.rule("regen", {
-    command: `${cfg.jsRuntime} ${quote(buildScript, hostWin)} --config-file=$in`,
-    description: "reconfigure",
-    // generator = 1: exempt from `ninja -t clean`, triggers manifest restart
-    // when the output (build.ninja) is rebuilt.
-    generator: true,
-    // restat: configure uses writeIfChanged on build.ninja. If nothing
-    // actually changed (unlikely when inputs changed, but possible for
-    // cosmetic edits), no restart happens.
-    restat: true,
-    pool: "console",
-  });
-
-  n.build({
-    outputs: [resolve(cfg.buildDir, "build.ninja")],
-    rule: "regen",
-    inputs: [configFile],
-    // The Rust plans: the per-crate edges are generated from them (rust.ts), so a changed plan — new lockfile,
-    // manifest, toolchain — must reconfigure. They are build outputs; when one is dirty ninja builds it first,
-    // reruns this edge, and restarts with the new manifest.
-    implicitInputs: [...configureInputs(cfg.cwd), ...(buildsRust(cfg) ? rustPlanFiles(cfg) : []), ...depInputs],
-  });
-}
-
-/** Whether this graph compiles bun's Rust crates (and therefore has the plan edges emitRust registers): every build but `codegen`. */
-function buildsRust(cfg: Config | CodegenConfig): cfg is Config {
-  return cfg.mode !== "codegen";
 }
 
 /**
@@ -299,16 +177,6 @@ function ccacheEnv(cfg: Config): Record<string, string> {
   return env;
 }
 
-/**
- * Configure: resolve config → emit build.ninja. Returns the resolved config
- * and emitted build info.
- *
- * `input` is the profile name + explicit CLI overrides. The profile is
- * expanded here (not by the caller) so the generator rule can persist the
- * unresolved input and re-expand it on regen — see emitGeneratorRule. If
- * no buildDir is set, one is computed from the build type (build/debug,
- * build/release, etc).
- */
 /** Expand profile → PartialConfig. Overrides win. */
 function partialOf(input: ConfigureInput): PartialConfig {
   return {
@@ -339,43 +207,10 @@ export function codegenConfigOf(input: ConfigureInput): CodegenConfig {
   return resolveCodegenConfig(partial, resolveJsToolchain(partial.packageManager));
 }
 
-/** Write build.ninja (only if changed) and tell ninja's log that it is current. */
-async function writeManifest(
-  n: Ninja,
-  cfg: Pick<Config, "buildDir">,
-  ninja: string | undefined,
-  mark: (label: string) => void,
-): Promise<{ changed: boolean; ninjaPath: string }> {
-  const changed = await n.write();
-  const ninjaPath = resolve(cfg.buildDir, "build.ninja");
-  mark("n.write");
-
-  // build.ninja is also the output of the `regen` edge, whose inputs are the
-  // build scripts and configure.json. ninja compares those against the mtime
-  // it *recorded* for build.ninja when it last ran that edge itself, so after
-  // a script edit a manifest brought up to date here (outside ninja) still
-  // looks stale and ninja would run configure a second time on startup.
-  // Having just configured, the manifest is current as of now: stamp it and
-  // let `-t restat` record that. (Not when ninja is the one running us — it
-  // records its own edge — and nothing to record into in a fresh dir.)
-  if (ninja !== undefined) {
-    const now = new Date();
-    utimesSync(ninjaPath, now, now);
-    if (existsSync(resolve(cfg.buildDir, ".ninja_log"))) {
-      spawnSync(ninja, ["-C", cfg.buildDir, "-t", "restat", "build.ninja"], { stdio: "ignore" });
-    }
-  }
-  mark("restat");
-  return { changed, ninjaPath };
-}
-
-/** What configureCodegen() returns: configure()'s result without the native half. */
-export interface CodegenConfigureResult<N extends string | undefined = string> {
-  cfg: CodegenConfig;
-  /** The ninja to run the build with (ninja-release.ts): a path, or `ninja` for the one on PATH. */
-  ninja: N;
-  /** Wall-clock ms for the configure pass. */
-  elapsed: number;
+/** BUN_BUILD_TRACE=1 prints how far into configure each step ended. */
+function tracer(): (label: string) => void {
+  if (process.env.BUN_BUILD_TRACE !== "1") return () => {};
+  return label => process.stderr.write(`  ${label}: ${Math.round(performance.now())}ms\n`);
 }
 
 /**
@@ -385,47 +220,20 @@ export interface CodegenConfigureResult<N extends string | undefined = string> {
  * the type declarations go to `cfg.typesDir`, which every build directory shares. The steps that read the engine's
  * files (aot.ts: the IR schema, the table of built-ins, the archive of Bun's own sources) are not in this graph.
  */
-export function configureCodegen(input: ConfigureInput): Promise<CodegenConfigureResult> {
-  return generateCodegen(input, ensureNinja);
-}
-
-/** reconfigure() for `mode: "codegen"`: the `regen` replay, which resolves no ninja. */
-export async function reconfigureCodegen(input: ConfigureInput): Promise<void> {
-  await generateCodegen(input, async () => undefined);
-}
-
-async function generateCodegen<N extends string | undefined>(
-  input: ConfigureInput,
-  resolveNinja: (cfg: CodegenConfig) => Promise<N>,
-): Promise<CodegenConfigureResult<N>> {
-  const start = performance.now();
-  const trace = process.env.BUN_BUILD_TRACE === "1";
-  const mark = (label: string) => {
-    if (trace) process.stderr.write(`  ${label}: ${Math.round(performance.now() - start)}ms\n`);
-  };
-
-  const cfg = codegenConfigOf(input);
-  mark("resolveCodegenConfig");
-
-  const ninja = await resolveNinja(cfg);
-  mark("ensureNinja");
-
+export function configureCodegen(cfg: CodegenConfig): Graph {
+  const mark = tracer();
   requirePerl();
 
   const sources = globAllSources();
   mark("globAllSources");
 
-  const n = new Ninja({ buildDir: cfg.buildDir });
-  registerDirStamps(n, cfg);
+  const n = new Graph({ buildDir: cfg.buildDir });
   registerCodegenRules(n, cfg);
   mkdirSync(cfg.buildDir, { recursive: true });
   emitCodegen(n, cfg, sources);
   mark("emitCodegen");
-  emitGeneratorRule(n, cfg, input);
   n.default(["codegen"]);
-
-  await writeManifest(n, cfg, ninja, mark);
-  return { cfg, ninja, elapsed: Math.round(performance.now() - start) };
+  return n;
 }
 
 /** LUT codegen (create-hash-table.ts) shells out to a perl script; without perl it fails cryptically. */
@@ -437,53 +245,24 @@ function requirePerl(): void {
   }
 }
 
-/** build.ts configuring before it spawns ninja: resolves the ninja to spawn (ninja-release.ts). */
-export function configure(input: ConfigureInput): Promise<ConfigureResult> {
-  return generate(input, ensureNinja);
-}
-
-/**
- * ninja's own `regen` edge replaying configure.json (build.ts --config-file): rewrites build.ninja and what is
- * written beside it. It runs inside the ninja that was chosen and starts none, so it does not look for one: asking
- * whether the pinned ninja can run is a process spawned for an answer nobody reads, and on a machine that refuses
- * to run it, a second refusal in the middle of the build.
- */
-export async function reconfigure(input: ConfigureInput): Promise<void> {
-  await generate(input, async () => undefined);
-}
-
-async function generate<N extends string | undefined>(
-  input: ConfigureInput,
-  resolveNinja: (cfg: Config) => Promise<N>,
-): Promise<Omit<ConfigureResult, "ninja"> & { ninja: N }> {
-  const start = performance.now();
-  const trace = process.env.BUN_BUILD_TRACE === "1";
-  const mark = (label: string) => {
-    if (trace) process.stderr.write(`  ${label}: ${Math.round(performance.now() - start)}ms\n`);
-  };
-
-  const { cfg, toolchain } = configOf(input);
+/** Everything that comes before the first command: what `configOf()` resolved, checked and turned into the graph. */
+export async function configure(cfg: Config, toolchain: Toolchain): Promise<ConfigureResult> {
+  const mark = tracer();
   mark("resolveConfig");
 
-  validateBunConfig(cfg);
   // Not cfg.ci or cfg.buildkite: those are what a ci-* profile asks for, and a
   // developer can build one (`bun run build:ci`) on a machine that is no image.
   if (isBuildkite) {
     checkImageTools(toolchain);
   }
 
-  // Darwin cross-compile: the SDK must exist before ninja runs (every compile
+  // Darwin cross-compile: the SDK must exist before the build runs (every compile
   // edge passes -isysroot) and before checkWorkarounds() (the darwin-cross
   // workaround predicates inspect the SDK). resolveConfig picked the path;
   // this downloads the pinned SDK into the cache dir when nothing was found.
   // No-op otherwise.
   await ensureMacosSdk(cfg);
   mark("ensureMacosSdk");
-
-  // The ninja itself, before anything here runs one (the restat below) so every
-  // ninja that touches this build directory is the same one.
-  const ninja = await resolveNinja(cfg);
-  mark("ensureNinja");
 
   checkWorkarounds(cfg);
 
@@ -497,10 +276,10 @@ async function generate<N extends string | undefined>(
     mark("ensureWindowsSysroot");
   }
 
-  // Generated `.cargo/config.toml` — written at configure time (not a ninja
-  // rule), like `bun_dependency_versions.h`. Holds the per-target `linker = `
+  // Generated `.cargo/config.toml` — written at configure time (not by an
+  // edge), like `bun_dependency_versions.h`. Holds the per-target `linker = `
   // (the discovered clang++ from `tools.ts`) so a contributor running `cargo`
-  // directly / rust-analyzer use the same toolchain the ninja build does.
+  // directly / rust-analyzer use the same toolchain our build does.
   generateCargoConfig(cfg);
   writeToolIdentities(cfg);
   mark("generateCargoConfig");
@@ -515,47 +294,11 @@ async function generate<N extends string | undefined>(
   const sources = globAllSources();
   mark("globAllSources");
 
-  // Emit ninja.
-  const n = new Ninja({ buildDir: cfg.buildDir });
-  registerAllRules(n, cfg);
-  // emitBun writes configure-time files into the build dir (dep `headers`,
-  // the Windows .rc); it exists before anything is emitted.
-  mkdirSync(cfg.buildDir, { recursive: true });
-  const output = emitBun(n, cfg, sources);
-  mark("emitBun");
-  emitGeneratorRule(
-    n,
-    cfg,
-    input,
-    output.deps.flatMap(d => d.configureInputs),
-  );
-
-  // Default targets: the `bun` phony (or stripped file); the smoke test
-  // rides along as a validation of the link.
-  // Release builds produce both bun-profile and stripped bun; `bun` is the
-  // stripped one. Debug produces bun-debug; `bun` is a phony pointing at it.
-  // dsym: darwin release only — pulled into defaults so ninja actually builds
-  // it (no other node depends on it, and unlike cmake's POST_BUILD it doesn't
-  // auto-trigger).
-  const targets = [output.strippedExe !== undefined ? n.rel(output.strippedExe) : "bun"];
-  if (output.dsym !== undefined) targets.push(n.rel(output.dsym));
-  if (cfg.ci) targets.push("engine-test-programs");
-  n.default(targets);
-
-  const { changed, ninjaPath } = await writeManifest(n, cfg, ninja, mark);
-
-  // Pre-create all object file parent directories (ninja would create them
-  // edge by edge; having the tree up front serves tools that read
-  // compile_commands.json before any edge ran). CMake pre-creates
-  // CMakeFiles/<target>.dir/* at generate time, we do the same. Derived
-  // from output.objects so there's no hidden state — the orchestrator
-  // already knows every .o path.
-  mkdirAll(output.objects.map(dirname));
-  mark("mkdirAll");
+  const { graph, output, changed } = emitGraph(cfg, sources, mark);
 
   // Seed an empty symbol ordering file so the link flag always points at
   // something. Every linker treats an empty file as a no-op, which is the
-  // unordered link; `bun run orderfile` overwrites it and ninja relinks
+  // unordered link; `bun run orderfile` overwrites it and the build relinks
   // (linkDepends lists it). Never clobber an existing one — that would throw
   // away the file CI just inherited.
   if (usesOrderFile(cfg) && !existsSync(orderFilePath(cfg))) {
@@ -563,10 +306,53 @@ async function generate<N extends string | undefined>(
   }
   mark("orderFile");
 
-  const ninjaFile = ninjaPath;
-
-  const elapsed = Math.round(performance.now() - start);
   const exe = bunExeName(cfg) + (shouldStrip(cfg) ? " → bun (stripped)" : "");
+  const summary = stripVTControlCharacters(formatConfig(cfg, exe));
+  const optionsChanged = writeIfChanged(resolve(cfg.buildDir, ".configured"), summary);
 
-  return { cfg, output, ninjaFile, ninja, env: ccacheEnv(cfg), elapsed, changed, exe };
+  return {
+    graph,
+    output,
+    again: () => emitGraph(cfg, sources, mark).graph,
+    env: ccacheEnv(cfg),
+    elapsed: Math.round(performance.now()),
+    changed: changed || optionsChanged,
+    exe,
+  };
+}
+
+function emitGraph(
+  cfg: Config,
+  sources: Sources,
+  mark: (label: string) => void,
+): Pick<ConfigureResult, "graph" | "output" | "changed"> {
+  const n = new Graph({ buildDir: cfg.buildDir });
+  registerAllRules(n, cfg);
+  // emitBun writes configure-time files into the build dir (dep `headers`,
+  // the Windows .rc); it exists before anything is emitted.
+  mkdirSync(cfg.buildDir, { recursive: true });
+  const output = emitBun(n, cfg, sources);
+  mark("emitBun");
+
+  // Default targets: the `bun` phony (or stripped file); the smoke test
+  // rides along as a validation of the link.
+  // Release builds produce both bun-profile and stripped bun; `bun` is the
+  // stripped one. Debug produces bun-debug; `bun` is a phony pointing at it.
+  // dsym: darwin release only — pulled into defaults since nothing else
+  // builds it (no other node depends on it, and unlike cmake's POST_BUILD it doesn't
+  // auto-trigger).
+  const targets = [output.strippedExe !== undefined ? n.rel(output.strippedExe) : "bun"];
+  if (output.dsym !== undefined) targets.push(n.rel(output.dsym));
+  if (cfg.ci) targets.push("engine-test-programs");
+  n.default(targets);
+
+  const changed = n.writeCompileCommands();
+  mark("writeCompileCommands");
+
+  // The build creates an output's directory as it runs the edge. Having the
+  // tree up front serves tools that read compile_commands.json before that.
+  mkdirAll(output.objects.map(dirname));
+  mark("mkdirAll");
+
+  return { graph: n, output, changed };
 }

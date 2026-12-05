@@ -104,7 +104,8 @@ bitflags::bitflags! {
         /// import), and those records must never be resolved.
         const IS_BARREL_DEFERRED = 1 << 18;
 
-        /// The bundler's onResolve plugins have this record and have not answered. Only their answer gives it a module.
+        /// The bundler's onResolve plugins have this record and have not answered, or the record waits for their
+        /// answer to an earlier record of its file. Only the answer gives it a module.
         const AT_ON_RESOLVE_PLUGINS = 1 << 19;
 
         /// The bundler keyed this record's module by (path, loader), not by path alone.
@@ -112,6 +113,18 @@ bitflags::bitflags! {
 
         /// The resolver made the import external. A module of the bundle can have the same path: it is not that module.
         const IS_EXTERNAL = 1 << 21;
+
+        /// Dev server: `loader` is not the loader of the resolved path. `with { type }` asks for it, or an html link to a url asset does.
+        const ASKS_FOR_LOADER = 1 << 22;
+    }
+}
+
+impl ImportRecord<'_> {
+    /// See `Flags::ASKS_FOR_LOADER`.
+    #[inline]
+    pub fn requested_loader(&self) -> Option<Loader> {
+        self.loader
+            .filter(|_| self.flags.contains(Flags::ASKS_FOR_LOADER))
     }
 }
 

@@ -1,4 +1,4 @@
-// Ported from Node.js v26.3.0 lib/repl.js for Bun's node:repl.
+// Ported from Node.js v26.12.1 lib/repl.js for Bun's node:repl.
 // Attribution: derived from Node.js, MIT licensed (Node.js contributors).
 // prettier-ignore
 const primordials = require("internal/repl/node-primordials");
@@ -236,13 +236,15 @@ function loadImpl(): Loaded {
   // run only after loadImpl completes.
   _loaded = { REPL_MODE_SLOPPY, REPL_MODE_STRICT, Recoverable } as Loaded;
 
-  const { makeRequireFunction, addBuiltinLibsToObject } = require("internal/repl/node-shims");
+  const { makeRequireFunction, addBuiltinLibsToObject, isBuiltinLibOfEval, markAsSideEffectFree } = require("internal/repl/node-shims");
   // Lazy: acorn's ~122 KB source parses on first property access, not on
   // require('node:repl'); don't destructure at module scope.
   const acorn = require("internal/repl/acorn");
   const acornWalk = require("internal/repl/acorn-walk");
   const {
     decorateErrorStack,
+    prepareStackWithoutReplFrames,
+    rewordSyntaxError,
     isError,
     deprecate,
     SideEffectFreeRegExpPrototypeSymbolReplace,
@@ -278,7 +280,6 @@ function loadImpl(): Loaded {
     },
     isErrorStackTraceLimitWritable,
   } = require("internal/repl/node-errors");
-  const { sendInspectorCommand } = require("internal/repl/node-shims");
   const { getOptionValue } = require("internal/repl/node-shims");
   const { validateFunction, validateObject } = require("internal/validators");
   const experimentalREPLAwait = getOptionValue("--experimental-repl-await");
@@ -292,7 +293,7 @@ function loadImpl(): Loaded {
     isValidSyntax,
     kContextId,
     getREPLResourceName,
-    globalBuiltins,
+    getGlobalBuiltins,
     getReplBuiltinLibs,
     setReplBuiltinLibs,
     fixReplRequire,
@@ -321,20 +322,13 @@ function loadImpl(): Loaded {
       return result !== "unhandled"; // We handled it
     }
     // No active REPL context - let other handlers try
+    return false;
   }
 
-  // One-shot install per process. Node's `addUncaughtExceptionCaptureCallback`
-  // keeps a separate aux list that never counts against
-  // `hasUncaughtExceptionCaptureCallback()`; Bun lacks that native API, so the
-  // shim occupies the exclusive slot for the process lifetime once the first
-  // REPL starts (uninstalling on 'exit' would drop async errors that fire after
-  // input close — see test-repl-uncaught-exception-after-input-ended). The
-  // shim's fallthrough re-emits `uncaughtException` with the origin arg so user
-  // listeners still see it.
   function setupExceptionCapture() {
     if (exceptionCaptureInstalled) return;
     exceptionCaptureInstalled = true;
-    require("internal/repl/node-shims").addUncaughtExceptionCaptureCallback(replExceptionCaptureCallback);
+    process.addUncaughtExceptionCaptureCallback(replExceptionCaptureCallback);
   }
 
   const kBufferedCommandSymbol = Symbol("bufferedCommand");
@@ -469,6 +463,7 @@ function loadImpl(): Loaded {
         terminal: options.terminal,
         historySize: options.historySize,
         prompt,
+        colorize: options.useColors ? require("internal/repl/highlight").highlight : undefined,
       });
 
       ObjectDefineProperty(this, "inputStream", {
@@ -1121,7 +1116,7 @@ function loadImpl(): Loaded {
       self.displayPrompt();
     }
     setupHistory(
-      historyConfig: string | $Node.ReadlineHistoryOptions = {},
+      historyConfig: string | $Node.ReadlineHistoryOptions = { __proto__: null } as {},
       cb?: (err: Error | null, repl: $Node.REPLServer) => void,
     ) {
       // upstream-todo(puskin94): necessary because historyConfig can be a string for backwards compatibility
@@ -1156,8 +1151,7 @@ function loadImpl(): Loaded {
       let errStack = "";
 
       if (typeof e === "object" && e !== null) {
-        // Node's overrideStackTrace formatter can't fire under JSC (stack is
-        // already materialized); decorateErrorStack does the REPL-frame trimming.
+        prepareStackWithoutReplFrames(e);
         decorateErrorStack(e);
 
         if (isError(e)) {
@@ -1166,6 +1160,7 @@ function loadImpl(): Loaded {
           try {
             if (e.stack) {
               if (e.name === "SyntaxError") {
+                rewordSyntaxError(e);
                 // Remove stack trace.
                 e.stack = SideEffectFreeRegExpPrototypeSymbolReplace(
                   /^\s+at\s.*\n?/gm,
@@ -1265,22 +1260,10 @@ function loadImpl(): Loaded {
       if (this.useGlobal) {
         context = globalThis;
       } else {
-        sendInspectorCommand(
-          session => {
-            session.post("Runtime.enable");
-            session.once("Runtime.executionContextCreated", ({ params }) => {
-              this[kContextId] = params.context.id;
-            });
-            context = vm.createContext();
-            session.post("Runtime.disable");
-          },
-          () => {
-            context = vm.createContext();
-          },
-        );
+        this[kContextId] = context = vm.createContext(vm.constants.DONT_CONTEXTIFY);
         ArrayPrototypeForEach(ObjectGetOwnPropertyNames(globalThis), name => {
           // Only set properties that do not already exist as a global builtin.
-          if (!globalBuiltins.has(name)) {
+          if (!getGlobalBuiltins().has(name) && !isBuiltinLibOfEval(name)) {
             ObjectDefineProperty(context, name, {
               __proto__: null,
               ...ObjectGetOwnPropertyDescriptor(globalThis, name),
@@ -1328,7 +1311,7 @@ function loadImpl(): Loaded {
       ObjectDefineProperty(this.context, "_", {
         __proto__: null,
         configurable: true,
-        get: () => this.last,
+        get: markAsSideEffectFree(() => this.last),
         set: value => {
           this.last = value;
           if (!this.underscoreAssigned) {
@@ -1341,7 +1324,7 @@ function loadImpl(): Loaded {
       ObjectDefineProperty(this.context, "_error", {
         __proto__: null,
         configurable: true,
-        get: () => this.lastError,
+        get: markAsSideEffectFree(() => this.lastError),
         set: value => {
           this.lastError = value;
           if (!this.underscoreErrAssigned) {
@@ -1666,7 +1649,7 @@ ObjectAssign(__node_module__.exports, {
 for (const name of ["REPLServer", "writer", "repl"]) {
   ObjectDefineProperty(__node_module__.exports, name, {
     __proto__: null,
-    get: () => loadImpl()[name],
+    get: () => (_loaded ?? loadImpl())[name],
     set: v => {
       loadImpl()[name] = v;
     },
@@ -1677,7 +1660,7 @@ for (const name of ["REPLServer", "writer", "repl"]) {
 for (const name of ["builtinModules", "_builtinLibs"]) {
   ObjectDefineProperty(__node_module__.exports, name, {
     __proto__: null,
-    get: () => loadImpl()[name],
+    get: () => (_loaded ?? loadImpl())[name],
     set: v => {
       loadImpl()[name] = v;
     },

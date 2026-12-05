@@ -1,4 +1,4 @@
-// Ported from Node.js v26.3.0 lib/internal/readline/interface.js for Bun's node:repl.
+// Ported from Node.js v26.12.1 lib/internal/readline/interface.js for Bun's node:repl.
 // Attribution: derived from Node.js, MIT licensed (Node.js contributors).
 // prettier-ignore
 const primordials = require("internal/repl/node-primordials");
@@ -20,8 +20,10 @@ const {
   MathMax,
   MathMaxApply,
   NumberIsFinite,
+  ObjectDefineProperties,
   ObjectDefineProperty,
   RegExpPrototypeExec,
+  RegExpPrototypeSymbolSplit,
   SafeStringIterator,
   StringPrototypeCodePointAt,
   StringPrototypeEndsWith,
@@ -43,7 +45,7 @@ const {
 const { validateAbortSignal, validateString, validateUint32 } = require("internal/validators");
 // node-shims eagerly loads node:{util,module,path,vm}; readline only needs
 // kEmptyObject/addAbortListener, so import them from their tiny sources.
-const { kEmptyObject } = require("internal/shared");
+const { kEmptyObject, optionOf } = require("internal/shared");
 // Don't destructure `inspect` — reading it loads internal/util/inspect (99 KB).
 // Readline only touches it on the tab-completion error path.
 const nodeInspect = require("internal/repl/node-inspect");
@@ -71,6 +73,10 @@ const kMincrlfDelay = 100;
  *  - \u2029 (Unicode 'PARAGRAPH SEPARATOR')
  */
 const lineEnding = /\r?\n|\r(?!\n)|\u2028|\u2029/g;
+function refreshIfOwed(self: Interface) {
+  if (self[kOwesRefresh] && !self.closed) self[kRefreshLine]();
+}
+const insertedText = /^[^\0-\x1f\x7f\u2028\u2029]+$/;
 
 const kLineObjectStream = Symbol("line object stream");
 const kQuestionCancel = Symbol("kQuestionCancel");
@@ -138,6 +144,8 @@ const kRestorePreviousState = Symbol("_restorePreviousState");
 const kPreviousLine = Symbol("_previousLine");
 const kPreviousCursor = Symbol("_previousCursor");
 const kPreviousCursorCols = Symbol("_previousCursorCols");
+const kColorize = Symbol("_colorize");
+const kOwesRefresh = Symbol("_owesRefresh");
 const kMultilineMove = Symbol("_multilineMove");
 const kPreviousPrevRows = Symbol("_previousPrevRows");
 const kAddNewLineOnTTY = Symbol("_addNewLineOnTTY");
@@ -184,6 +192,7 @@ declare global {
       history?: string[];
       removeHistoryDuplicates?: boolean;
       tabSize?: number;
+      colorize?: (code: string) => string;
       prompt?: string;
       escapeCodeTimeout?: number;
       crlfDelay?: number;
@@ -224,12 +233,15 @@ function InterfaceConstructor(
   this[kPreviousKey] = null;
   this.escapeCodeTimeout = ESCAPE_CODE_TIMEOUT;
   this.tabSize = 8;
+  this[kColorize] = undefined;
+  this[kOwesRefresh] = false;
 
   FunctionPrototypeCall(EventEmitter, this);
 
   let crlfDelay: number | undefined;
   let prompt = "> ";
   let signal: AbortSignal | undefined;
+  let historyOptions: HistoryOptions | undefined;
 
   if (input?.input) {
     // An options object was given
@@ -237,6 +249,7 @@ function InterfaceConstructor(
     completer = input.completer;
     terminal = input.terminal;
     signal = input.signal;
+    this[kColorize] = optionOf(input, "colorize");
 
     // It is possible to configure the history through the input object
     const historySize = input.historySize;
@@ -265,12 +278,15 @@ function InterfaceConstructor(
     crlfDelay = input.crlfDelay;
     input = input.input;
 
-    input.size = historySize;
-    input.history = history;
-    input.removeHistoryDuplicates = removeHistoryDuplicates;
+    historyOptions = {
+      __proto__: null,
+      size: historySize,
+      history,
+      removeHistoryDuplicates,
+    } as HistoryOptions;
   }
 
-  this.setupHistoryManager(input);
+  this.setupHistoryManager(historyOptions ?? input);
 
   if (completer !== undefined && typeof completer !== "function") {
     throw new ERR_INVALID_ARG_VALUE("completer", completer);
@@ -406,6 +422,50 @@ function InterfaceConstructor(
 
 $toClass(InterfaceConstructor, "InterfaceConstructor", EventEmitter);
 
+// Shared descriptors for the history accessors defined on each instance.
+// Hoisted to avoid allocating fresh closures on every construction.
+const kHistoryAccessorDescriptors = {
+  __proto__: null,
+  history: {
+    __proto__: null,
+    configurable: true,
+    enumerable: true,
+    get(this: Interface) {
+      return this.historyManager.history;
+    },
+    set(this: Interface, newHistory: string[]) {
+      return (this.historyManager.history = newHistory);
+    },
+  },
+  historyIndex: {
+    __proto__: null,
+    configurable: true,
+    enumerable: true,
+    get(this: Interface) {
+      return this.historyManager.index;
+    },
+    set(this: Interface, historyIndex: number) {
+      return (this.historyManager.index = historyIndex);
+    },
+  },
+  historySize: {
+    __proto__: null,
+    configurable: true,
+    enumerable: true,
+    get(this: Interface) {
+      return this.historyManager.size;
+    },
+  },
+  isFlushing: {
+    __proto__: null,
+    configurable: true,
+    enumerable: true,
+    get(this: Interface) {
+      return this.historyManager.isFlushing;
+    },
+  },
+};
+
 class Interface extends (InterfaceConstructor as unknown as new (
   input: InputStream | InterfaceOptions,
   output?: OutputStream | null,
@@ -438,6 +498,8 @@ class Interface extends (InterfaceConstructor as unknown as new (
   declare [kUndoStack]: Edit[];
   declare [kRedoStack]: Edit[];
   declare [kPreviousCursorCols]: number;
+  declare [kColorize]: ((code: string) => string) | undefined;
+  declare [kOwesRefresh]: boolean;
   declare [kKillRing]: string[];
   declare [kKillRingCursor]: number;
   declare [kYanking]: boolean | undefined;
@@ -483,47 +545,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
       this.historyManager.initialize(options.onHistoryFileLoaded);
     }
 
-    ObjectDefineProperty(this, "history", {
-      __proto__: null,
-      configurable: true,
-      enumerable: true,
-      get(this: Interface) {
-        return this.historyManager.history;
-      },
-      set(this: Interface, newHistory: string[]) {
-        return (this.historyManager.history = newHistory);
-      },
-    });
-
-    ObjectDefineProperty(this, "historyIndex", {
-      __proto__: null,
-      configurable: true,
-      enumerable: true,
-      get(this: Interface) {
-        return this.historyManager.index;
-      },
-      set(this: Interface, historyIndex: number) {
-        return (this.historyManager.index = historyIndex);
-      },
-    });
-
-    ObjectDefineProperty(this, "historySize", {
-      __proto__: null,
-      configurable: true,
-      enumerable: true,
-      get(this: Interface) {
-        return this.historyManager.size;
-      },
-    });
-
-    ObjectDefineProperty(this, "isFlushing", {
-      __proto__: null,
-      configurable: true,
-      enumerable: true,
-      get(this: Interface) {
-        return this.historyManager.isFlushing;
-      },
-    });
+    ObjectDefineProperties(this, kHistoryAccessorDescriptors as unknown as PropertyDescriptorMap);
   }
 
   [kSetRawMode](mode: boolean) {
@@ -606,6 +628,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
   }
 
   [kRefreshLine]() {
+    if (this[kOwesRefresh]) this[kOwesRefresh] = false;
     // line length
     const line = this[kPrompt] + this.line;
     const dispPos = this[kGetDisplayPos](line);
@@ -629,15 +652,15 @@ class Interface extends (InterfaceConstructor as unknown as new (
     if (this[kIsMultiline]) {
       const lines = StringPrototypeSplit(this.line, "\n");
       // Write first line with normal prompt
-      this[kWriteToOutput](this[kPrompt] + lines[0]);
+      this[kWriteToOutput](this[kPrompt] + (this[kColorize]?.(lines[0]) ?? lines[0]));
 
       // For continuation lines, add the "|" prefix
       for (let i = 1; i < lines.length; i++) {
-        this[kWriteToOutput](`\n${kMultilinePrompt.description!}` + lines[i]);
+        this[kWriteToOutput](`\n${kMultilinePrompt.description!}` + (this[kColorize]?.(lines[i]) ?? lines[i]));
       }
     } else {
       // Write the prompt and the current buffer content.
-      this[kWriteToOutput](line);
+      this[kWriteToOutput](this[kPrompt] + (this[kColorize]?.(this.line) ?? this.line));
     }
 
     // Force terminal to allocate a new line
@@ -734,35 +757,42 @@ class Interface extends (InterfaceConstructor as unknown as new (
       this[kSawReturnAt] = 0;
     }
 
-    // Run test() on the new string chunk, not on the entire line buffer.
-    let newPartContainsEnding = RegExpPrototypeExec(lineEnding, string);
-    if (newPartContainsEnding !== null) {
-      if (this[kLine_buffer]) {
-        string = this[kLine_buffer] + string;
-        this[kLine_buffer] = null;
-        lineEnding.lastIndex = 0; // Start the search from the beginning of the string.
-        newPartContainsEnding = RegExpPrototypeExec(lineEnding, string);
-      }
-      this[kSawReturnAt] = StringPrototypeEndsWith(string, "\r") ? DateNow() : 0;
+    if (!string) {
+      return;
+    }
 
-      const indexes = [0, newPartContainsEnding!.index, lineEnding.lastIndex];
-      let nextMatch: RegExpExecArray | null;
-      while ((nextMatch = RegExpPrototypeExec(lineEnding, string)) !== null) {
-        ArrayPrototypePush(indexes, nextMatch.index, lineEnding.lastIndex);
-      }
-      const lastIndex = indexes.length - 1;
-      // Either '' or (conceivably) the unfinished portion of the next line
-      this[kLine_buffer] = StringPrototypeSlice(string, indexes[lastIndex]);
-      for (let i = 1; i < lastIndex; i += 2) {
-        this[kOnLine](StringPrototypeSlice(string, indexes[i - 1], indexes[i]));
-      }
-    } else if (string) {
-      // No newlines this time, save what we have for next time
+    // Split the new string chunk, not the entire line buffer: a single
+    // split pass avoids allocating a match object per line ending.
+    // When the chunk contains none of the rare line endings, a plain
+    // string split is much cheaper than the regular expression.
+    const lines: string[] =
+      StringPrototypeIncludes(string, "\r") ||
+      StringPrototypeIncludes(string, "\u2028") ||
+      StringPrototypeIncludes(string, "\u2029")
+        ? RegExpPrototypeSymbolSplit(lineEnding, string)
+        : StringPrototypeSplit(string, "\n");
+    const lastIndex = lines.length - 1;
+    if (lastIndex === 0) {
+      // No line endings this time, save what we have for next time.
       if (this[kLine_buffer]) {
         this[kLine_buffer] += string;
       } else {
         this[kLine_buffer] = string;
       }
+      return;
+    }
+
+    this[kSawReturnAt] = StringPrototypeEndsWith(string, "\r") ? DateNow() : 0;
+
+    let first = lines[0];
+    if (this[kLine_buffer]) {
+      first = this[kLine_buffer] + first;
+    }
+    // Either '' or (conceivably) the unfinished portion of the next line
+    this[kLine_buffer] = lines[lastIndex];
+    this[kOnLine](first);
+    for (let i = 1; i < lastIndex; i++) {
+      this[kOnLine](lines[i]);
     }
   }
 
@@ -777,7 +807,13 @@ class Interface extends (InterfaceConstructor as unknown as new (
         this.line += c;
       }
       this.cursor += c.length;
-      this[kWriteToOutput](c);
+      if (this[kColorize] === undefined) {
+        this[kWriteToOutput](c);
+      } else {
+        // More of the chunk follows.
+        if (!this[kOwesRefresh]) process.nextTick(refreshIfOwed, this);
+        this[kOwesRefresh] = true;
+      }
       return;
     }
     if (this.cursor < this.line.length) {
@@ -792,7 +828,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
       this.cursor += c.length;
       const newPos = this.getCursorPos();
 
-      if (oldPos.rows < newPos.rows) {
+      if (oldPos.rows < newPos.rows || this[kColorize] !== undefined) {
         this[kRefreshLine]();
       } else {
         this[kWriteToOutput](c);
@@ -1011,6 +1047,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
   }
 
   clearLine() {
+    if (this[kOwesRefresh]) this[kRefreshLine]();
     this[kMoveCursor](+Infinity);
     this[kWriteToOutput]("\r\n");
     this[kSetLine]("");
@@ -1323,6 +1360,10 @@ class Interface extends (InterfaceConstructor as unknown as new (
     key ||= kEmptyObject as KeyLike;
     this[kPreviousKey] = key;
     let shouldResetPreviousCursorCols = true;
+
+    if (this[kOwesRefresh] && (key.ctrl || key.meta || !s || RegExpPrototypeExec(insertedText, s) === null)) {
+      this[kRefreshLine]();
+    }
 
     if (!key.meta || key.name !== "y") {
       // Reset yanking state unless we are doing yank pop.

@@ -19,10 +19,15 @@ function ERR_INVALID_CURSOR_POS(...args: []) {
   return $ERR_INVALID_CURSOR_POS(...args);
 }
 function ERR_SCRIPT_EXECUTION_INTERRUPTED() {
-  return $ERR_SCRIPT_EXECUTION_INTERRUPTED();
+  const err = $ERR_SCRIPT_EXECUTION_INTERRUPTED();
+  // JSC makes no stack when there are no frames to list.
+  if (err.stack === undefined) {
+    Object.defineProperty(err, "stack", { value: err.toString(), writable: true, configurable: true });
+  }
+  return err;
 }
 function ERR_INVALID_STATE(...args: [message: string]) {
-  return $ERR_INVALID_STATE(...args);
+  return decorateNodeErrorStack($ERR_INVALID_STATE(...args));
 }
 // Bun's native $ERR_* gives Node-compatible `.name` and `.toString()`, but
 // JSC materializes `.stack` from `.name + ": " + msg` at construction, so the
@@ -37,9 +42,6 @@ function decorateNodeErrorStack<E extends Error>(e: E) {
 }
 function ERR_CANNOT_WATCH_SIGINT() {
   return decorateNodeErrorStack($ERR_CANNOT_WATCH_SIGINT("Cannot watch for interruptions when running asynchronously"));
-}
-function ERR_INSPECTOR_NOT_AVAILABLE() {
-  return decorateNodeErrorStack($ERR_INSPECTOR_NOT_AVAILABLE("Inspector is not available"));
 }
 function ERR_INVALID_REPL_EVAL_CONFIG() {
   return decorateNodeErrorStack(
@@ -64,7 +66,6 @@ for (const fn of [
   ERR_SCRIPT_EXECUTION_INTERRUPTED,
   ERR_INVALID_STATE,
   ERR_CANNOT_WATCH_SIGINT,
-  ERR_INSPECTOR_NOT_AVAILABLE,
   ERR_INVALID_REPL_EVAL_CONFIG,
   ERR_INVALID_REPL_INPUT,
 ]) {
@@ -95,7 +96,6 @@ interface Exports {
     ERR_SCRIPT_EXECUTION_INTERRUPTED: Constructs<typeof ERR_SCRIPT_EXECUTION_INTERRUPTED>;
     ERR_INVALID_STATE: Constructs<typeof ERR_INVALID_STATE>;
     ERR_CANNOT_WATCH_SIGINT: Constructs<typeof ERR_CANNOT_WATCH_SIGINT>;
-    ERR_INSPECTOR_NOT_AVAILABLE: Constructs<typeof ERR_INSPECTOR_NOT_AVAILABLE>;
     ERR_INVALID_REPL_EVAL_CONFIG: Constructs<typeof ERR_INVALID_REPL_EVAL_CONFIG>;
     ERR_INVALID_REPL_INPUT: Constructs<typeof ERR_INVALID_REPL_INPUT>;
   };
@@ -113,7 +113,6 @@ export default {
     ERR_SCRIPT_EXECUTION_INTERRUPTED,
     ERR_INVALID_STATE,
     ERR_CANNOT_WATCH_SIGINT,
-    ERR_INSPECTOR_NOT_AVAILABLE,
     ERR_INVALID_REPL_EVAL_CONFIG,
     ERR_INVALID_REPL_INPUT,
   },

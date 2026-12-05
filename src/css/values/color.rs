@@ -2383,19 +2383,38 @@ pub enum HueInterpolationMethod {
     Specified,
 }
 
+/// Constrains a hue to [0, 360) and bounds the rounding error: as an f32, 370.1 gives 10.100006.
+fn constrain_hue(hue: &mut f32) -> f32 {
+    if (0.0..360.0).contains(hue) {
+        return 0.0;
+    }
+    const MAX_ERROR: f32 = 0.001;
+    let error = (hue.abs().max(360.0) * 2.0 * f32::EPSILON).min(MAX_ERROR);
+    // `rem_euclid` rounds a hue just below 0 up to 360.
+    *hue = hue.rem_euclid(360.0) % 360.0;
+    error
+}
+
 impl HueInterpolationMethod {
     fn interpolate(self, a: &mut f32, b: &mut f32) {
         // https://drafts.csswg.org/css-color/#hue-interpolation
-        if self != HueInterpolationMethod::Specified {
-            // A hue just below 0 rounds to 360, which keeps it above every other hue.
-            *a = a.rem_euclid(360.0);
-            *b = b.rem_euclid(360.0);
+        let error = if self == HueInterpolationMethod::Specified {
+            0.0
+        } else {
+            constrain_hue(a).max(constrain_hue(b))
+        };
+
+        let mut delta = *b - *a;
+        // Each fixup changes direction at a multiple of 180, and 10.1 and 370.1 are one hue.
+        let nearest_half_turn = (delta / 180.0).round() * 180.0;
+        if (delta - nearest_half_turn).abs() < error {
+            delta = nearest_half_turn % 360.0;
+            *b = *a + delta;
         }
 
         match self {
             HueInterpolationMethod::Shorter => {
                 // https://www.w3.org/TR/css-color-4/#hue-shorter
-                let delta = *b - *a;
                 if delta > 180.0 {
                     *a += 360.0;
                 } else if delta < -180.0 {
@@ -2404,7 +2423,6 @@ impl HueInterpolationMethod {
             }
             HueInterpolationMethod::Longer => {
                 // https://www.w3.org/TR/css-color-4/#hue-longer
-                let delta = *b - *a;
                 if 0.0 < delta && delta < 180.0 {
                     *a += 360.0;
                 } else if -180.0 < delta && delta <= 0.0 {
@@ -2413,13 +2431,13 @@ impl HueInterpolationMethod {
             }
             HueInterpolationMethod::Increasing => {
                 // https://www.w3.org/TR/css-color-4/#hue-increasing
-                if *b < *a {
+                if delta < 0.0 {
                     *b += 360.0;
                 }
             }
             HueInterpolationMethod::Decreasing => {
                 // https://www.w3.org/TR/css-color-4/#hue-decreasing
-                if *a < *b {
+                if delta > 0.0 {
                     *a += 360.0;
                 }
             }

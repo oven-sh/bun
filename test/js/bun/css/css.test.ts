@@ -8778,12 +8778,44 @@ describe("color-mix()", () => {
       mix_test("decreasing hue", "0", "-360", "0");
     });
 
-    // 359.999999 is 360 as a 32-bit float.
-    describe("just below 0 is not 0", () => {
-      mix_test("", "-.000001", "180", "270");
-      mix_test("longer hue", "-.000001", "0", "90", "25%");
-      mix_test("increasing hue", "0", "-.000001", "180");
-      mix_test("decreasing hue", "-.000001", "0", "180");
+    // 359.999999 is 360 as a 32-bit float. WebKit and Gecko mix it as 0, Blink as 360.
+    describe.each(["-.000001", "359.999999"])("%s is 0", hue => {
+      mix_test("", hue, "180", "90");
+      mix_test("longer hue", "180", hue, "135", "75%");
+      mix_test("longer hue", hue, "0", "270", "25%");
+      mix_test("increasing hue", "0", hue, "0");
+      mix_test("decreasing hue", hue, "0", "0");
+    });
+
+    describe("a whole number of half turns apart", () => {
+      mix_test("longer hue", "29.23", "389.23", "299.23", "25%");
+      mix_test("longer hue", "389.23", "29.23", "299.23", "25%");
+      mix_test("longer hue", "10.1", "-349.9", "280.1", "25%");
+      mix_test("increasing hue", "370.1", "10.1", "10.1");
+      mix_test("increasing hue", "10.1", "730.1", "10.1");
+      mix_test("decreasing hue", "10.1", "370.1", "10.1");
+      mix_test("decreasing hue", "730.1", "370.1", "10.1");
+      mix_test("decreasing hue", "-110.26", "249.74", "249.74");
+      mix_test("longer hue", "283.58", "-76.42", "193.58", "25%");
+      mix_test("", "10.2", "550.2", "100.2");
+      mix_test("", "200.3", "380.3", "110.3");
+      mix_test("longer hue", "200.2", "380.2", "110.2");
+      mix_test("longer hue", "76.17", "-463.83", "166.17");
+      mix_test("", "128.02", "-51.98", "218.02");
+      mix_test("", ".49turn", "-.01turn", "266.4");
+      mix_test("increasing hue", ".6turn", "-.4turn", "216");
+      mix_test("decreasing hue", "1.6turn", ".6turn", "216");
+      mix_test("increasing hue", "328.73grad", "728.73grad", "295.857");
+      mix_test("decreasing hue", "328.73grad", "728.73grad", "295.857");
+      // On either side of 0.
+      mix_test("increasing hue", "0", "calc(2.1turn - .1turn)", "0");
+      mix_test("longer hue", "calc(2.1turn - .1turn)", "0", "270", "25%");
+      // These are two hues.
+      mix_test("increasing hue", "-10", "-10.0001", "170");
+      mix_test("increasing hue", "370.101", "10.1", "190.101");
+      mix_test("decreasing hue", "10.1", "370.101", "190.101");
+      mix_test("", "30", "1e9", "335");
+      mix_test("decreasing hue", "0", "10000081", "180.5");
     });
 
     describe("in range keep their digits", () => {
@@ -8815,6 +8847,16 @@ describe("color-mix()", () => {
     ".a{color:color-mix(in oklch,oklch(from oklch(50% .1 160) l c calc(h - 360)),oklch(50% .1 350))}",
     ".a{color:oklch(50% .1 75)}",
   );
+  test.each(["orange", "teal", "indigo", "crimson"])("%s and calc(h + 360) are one hue", name => {
+    const mix = (hue: string) =>
+      cssInternals.minifyTest(
+        `.a{color:color-mix(in oklch longer hue,oklch(from ${name} l c h) 25%,oklch(from ${name} l c ${hue}))}`,
+        "",
+      );
+    expect(mix("h")).toStartWith(".a{color:oklch(");
+    expect(mix("calc(h + 360)")).toBe(mix("h"));
+    expect(mix("calc(h - 360)")).toBe(mix("h"));
+  });
   minify_test(
     ".a{color:color-mix(in oklch,light-dark(oklch(50% .1 -200),oklch(50% .1 -210)),oklch(50% .1 350))}",
     ".a{color:light-dark(oklch(50% .1 75),oklch(50% .1 70))}",

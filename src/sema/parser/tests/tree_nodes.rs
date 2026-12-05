@@ -440,6 +440,10 @@ fn deepest_nesting_counts_wrapped_expressions() {
         ("a.ts", "const f = (x: string) => `a${x}b${`${x}`}`;"),
         ("a.ts", "class A<T> extends b.c<T> {}"),
         ("a.tsx", "const e = <a b={x}>{x}</a>;"),
+        ("a.ts", "const p = `a${(1)}b${((`${((1))}`))}`;"),
+        ("a.ts", "const p = tag`a${((1))}`;"),
+        ("a.ts", "type P = `a${((A.B))}`;"),
+        ("a.tsx", "const p = <a b={(x)}>{((x))}</a>;"),
     ] {
         parsed(path, text, |_, hir| {
             assert!((1..20).contains(&hir.deepest_nesting()), "{text}");

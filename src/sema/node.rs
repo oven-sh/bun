@@ -1447,13 +1447,13 @@ impl<'s> File<'s> {
                 }
                 below.push(at);
                 let mut parent = rows[at];
-                // The node around an expression (`Part::Span`) is in the row of the expression.
-                while parent != Node::NONE && parent.row().idx() == at {
+                // A part may be around its own HIR node (`Part::Span`).
+                while parent.is_some() && parent.part().is_some() {
                     parent = self.parent_of_part(parent);
                 }
                 match parent {
                     Node::NONE => break None,
-                    parent => at = parent.row().idx(),
+                    parent => at = parent.idx(),
                 }
             };
             while let Some(node) = below.pop() {

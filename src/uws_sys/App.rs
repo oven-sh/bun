@@ -163,6 +163,7 @@ pub struct OwnedApp<const SSL: bool>(Rc<Context>);
 
 impl<const SSL: bool> OwnedApp<SSL> {
     /// `ctx` is what every accepted socket starts from, verify mode included. `Some` exactly when `SSL`.
+    #[inline(never)] // test/leaksan.supp matches this frame by its full name, which an inlined one lacks.
     pub fn new(ctx: Option<&OwnedSslCtx>) -> Self {
         debug_assert_eq!(SSL, ctx.is_some());
         let context = Rc::new(Context {

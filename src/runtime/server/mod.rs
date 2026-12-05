@@ -696,9 +696,6 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         req: &mut uws_sys::Request,
         resp: &mut uws_sys::NewAppResponse<SSL>,
     ) {
-        use bun_http_jsc::method_jsc::MethodJsc as _;
-        use node_http_response::Flags as NhrFlags;
-
         jsc::mark_binding!();
 
         if self.js_value_for_dispatch().is_none() {
@@ -715,25 +712,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
         // Compute the JS method-name string up front so the FFI closure
         // doesn't need to reborrow `req` (it's already `&mut`-borrowed below).
-        // Memoised per-method on the server: `Method::to_js` returns the global
-        // object's GC-rooted common string, which is the same JSValue for every
-        // request, so only the first request for a given method pays the FFI hop
-        // into `Bun__HTTPMethod__toJS`. (`get(..)` falls back to a fresh intern
-        // if a future method variant ever indexes past the cache.)
-        let method = req.method();
-        let method_string = match self.method_name_cache.get(method as usize) {
-            Some(slot) => {
-                let cached = slot.get();
-                if cached == JSValue::ZERO {
-                    let v = method.to_js(global);
-                    slot.set(v);
-                    v
-                } else {
-                    cached
-                }
-            }
-            None => method.to_js(global),
-        };
+        let method_string = method_name(&self.method_name_cache, req.method(), global);
         let callback = self.config.get().on_node_http_request;
         // C++ forwards `any_server` to `NodeHTTPResponse::create`, which
         // unpacks it via `any_server_from_packed` (bits 49..64 = variant tag);
@@ -769,6 +748,35 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             server_body::respond_stopped_503(any_response_from::<SSL>(resp));
             return;
         };
+        NodeHTTPResponse::on_listener_returned(&nhr, vm, global, result);
+    }
+}
+
+fn method_name(
+    cache: &[core::cell::Cell<JSValue>],
+    method: bun_http::Method,
+    global: &JSGlobalObject,
+) -> JSValue {
+    use bun_http_jsc::method_jsc::MethodJsc as _;
+    let Some(slot) = cache.get(method as usize) else {
+        return method.to_js(global);
+    };
+    if slot.get() == JSValue::ZERO {
+        slot.set(method.to_js(global));
+    }
+    slot.get()
+}
+
+impl NodeHTTPResponse {
+    #[inline(never)] // Once, not once for each kind of server.
+    fn on_listener_returned(
+        nhr: &bun_ptr::RefPtr<Self>,
+        vm: &jsc::VirtualMachine,
+        global: &JSGlobalObject,
+        result: JSValue,
+    ) {
+        use node_http_response::Flags as NhrFlags;
+
         nhr.flags
             .set(nhr.flags.get().difference(NhrFlags::IN_LISTENER));
 
@@ -845,7 +853,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
         match &http_result {
             HttpResult::Exception(err) | HttpResult::Rejection(err) => {
-                let _ = self.vm().uncaught_exception(
+                let _ = vm.uncaught_exception(
                     global,
                     *err,
                     matches!(http_result, HttpResult::Rejection(_)),
@@ -875,7 +883,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             vm.drain_microtasks();
         }
     }
+}
 
+impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     fn js_route_list_get_cached(server_js: JSValue) -> Option<JSValue> {
         server_js_cached!(SSL, DEBUG, route_list_get_cached(server_js))
     }

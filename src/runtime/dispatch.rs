@@ -122,6 +122,7 @@ use crate::api::native_promise_context::DeferredDerefTask as NativePromiseContex
 
 use crate::napi::{FinishedAsyncWork, NapiFinalizerTask, ThreadSafeFunction, TsfnRefRequest};
 
+use bun_js_parser_jsc::Macro::Invocation as MacroInvocation;
 use bun_jsc::PosixSignalTask;
 use bun_jsc::RuntimeTranspilerStore;
 use bun_jsc::cpp_task::CppTask;
@@ -533,6 +534,11 @@ pub(crate) fn run_task(
                 vm.transpiler_store.run_from_js_thread(el, global, vm);
             }
         ),
+        task_tag::MacroInvocation => task_arm!(
+            task,
+            [RuntimeTranspiler, Bundler],
+            |invocation: MacroInvocation| { invocation.run(VirtualMachine::get()) }
+        ),
 
         // ── hot-reload (early-returns from the drain loop) ───────────────
         task_tag::HotReloadTask => {
@@ -673,7 +679,7 @@ fn run_task_cold(task: Task) {
 /// `release_task_unrun` track `bun_event_loop::task_tag::COUNT`. Bump when
 /// adding a variant — and give it an arm in both.
 const _: () = assert!(
-    task_tag::COUNT == 77,
+    task_tag::COUNT == 78,
     "dispatch::run_task / release_task_unrun arm count out of sync with bun_event_loop::task_tag",
 );
 
@@ -1414,6 +1420,7 @@ fn __bun_release_task_unrun(task: bun_event_loop::Task) {
         task_tag::JSBundleCompletionTask => release_in!([Bundler], JSBundleCompletionTask),
         task_tag::StuckBuildsProbe => release_in!([Bundler], StuckBuildsProbe),
         task_tag::JSCDeferredWorkTask => release!(JSCDeferredWorkTask),
+        task_tag::MacroInvocation => release_in!([RuntimeTranspiler, Bundler], MacroInvocation),
         task_tag::BundleV2PluginResolveAnswered => {
             release_in!(
                 [Bundler],

@@ -721,13 +721,12 @@ describe.concurrent("--cpu-prof", () => {
       const profile = await runWithBothFormats(
         [],
         `const start = performance.now();
-         // This runs the event loop until the promise of the macro has settled.
-         new Bun.Transpiler().transformSync('import { sleep } from "bun" with { type: "macro" }; sleep(400);');
+         const { runEventLoopUntil } = require("bun:internal-for-testing");
+         runEventLoopUntil(Bun.sleep(400));
          console.log(performance.now() - start);
          wait(500);`,
       );
-      // Debug builds print "[macro] call sleep" first.
-      const blocked = Number(profile.stdout.trimEnd().split("\n").at(-1));
+      const blocked = Number(profile.stdout);
 
       expect(blocked).toBeGreaterThan(390);
       expect(profile.idle).toBeWithin(250, profile.duration - blocked);
@@ -754,24 +753,22 @@ describe.concurrent("--cpu-prof", () => {
       expect(program).toBeGreaterThan(Math.max(250, 10 * timeIn("")));
     });
 
-    test("a wait beneath that code is (idle)", async () => {
+    test("a wait beneath that code is (idle) if the stack cannot be read", async () => {
       const { idle } = await againIfNotSampled(
         [500, 1500],
-        ms =>
-          runWithBothFormats(
-            [],
-            `Bun.plugin({
-               name: "slow",
-               setup(build) {
-                 build.onResolve({ filter: /^/, namespace: "slow" }, ({ path }) => ({ path, namespace: "slow" }));
-                 build.onLoad({ filter: /^/, namespace: "slow" }, async () => {
-                   await new Promise(setImmediate);
-                   return { loader: "js", contents: 'import { sleep } from "bun" with { type: "macro" }; sleep(${ms});' };
-                 });
-               },
-             });
-             await import("slow:module");`,
-          ),
+        async ms => {
+          const { json } = await run(
+            ["--cpu-prof"],
+            `const { runEventLoopUntil } = require("bun:internal-for-testing");
+             new HTMLRewriter()
+               .on("a", { element: () => new Promise(setImmediate) })
+               .on("b", { element() { runEventLoopUntil(Bun.sleep(${ms})); } })
+               .transform(new Response("<a></a><b></b>"))
+               .text();`,
+            { ...bunEnv, BUN_JSC_forceSamplingProfilerToMissStacks: "1" },
+          );
+          return readJSON(json);
+        },
         ({ idle }) => idle > 250,
       );
 

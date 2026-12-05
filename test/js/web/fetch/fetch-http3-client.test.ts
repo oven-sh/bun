@@ -2129,19 +2129,22 @@ describe("per-request tls options over http3", () => {
   });
 });
 
-// https://github.com/oven-sh/bun/issues/32234
-test("connects to a server with an Ed25519 certificate", async () => {
-  const fixtures = join(import.meta.dir, "..", "..", "node", "tls", "fixtures");
+test.each([
+  // https://github.com/oven-sh/bun/issues/32234
+  ["Ed25519", "tls/fixtures/ed25519-cert.pem", "tls/fixtures/ed25519-key.pem"],
+  ["ML-DSA-87", "tls/fixtures/ml-dsa-87-cert.pem", "test/fixtures/keys/ml_dsa_87_private_seed_only.pem"],
+])("connects to a server with an %s certificate", async (name, certFile, keyFile) => {
+  const node = join(import.meta.dir, "..", "..", "node");
   const server = Bun.serve({
     port: 0,
-    tls: { key: Bun.file(join(fixtures, "ed25519-key.pem")), cert: Bun.file(join(fixtures, "ed25519-cert.pem")) },
+    tls: { key: Bun.file(join(node, keyFile)), cert: Bun.file(join(node, certFile)) },
     http3: true,
     http1: false,
-    fetch: () => new Response("ed25519 over h3"),
+    fetch: () => new Response(`${name} over h3`),
   });
   try {
     const res = await fetch(`https://127.0.0.1:${server.port}/`, h3);
-    expect(await res.text()).toBe("ed25519 over h3");
+    expect(await res.text()).toBe(`${name} over h3`);
   } finally {
     // As in afterAll: the pooled session drains on lsquic's idle timeout, so stop(true) is not awaited.
     server.stop(true);

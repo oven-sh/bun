@@ -605,11 +605,13 @@ test("a server that verifies clients trusts the default CA list and doesn't anno
   });
 });
 
-// https://github.com/oven-sh/bun/issues/32234
-test("a client verifies an Ed25519 server certificate", async () => {
-  const fixtures = join(import.meta.dir, "..", "tls", "fixtures");
-  const cert = readFileSync(join(fixtures, "ed25519-cert.pem"));
-  const key = createPrivateKey(readFileSync(join(fixtures, "ed25519-key.pem")));
+test.each([
+  // https://github.com/oven-sh/bun/issues/32234
+  ["Ed25519", "tls/fixtures/ed25519-cert.pem", "tls/fixtures/ed25519-key.pem"],
+  ["ML-DSA-87", "tls/fixtures/ml-dsa-87-cert.pem", "test/fixtures/keys/ml_dsa_87_private_seed_only.pem"],
+])("a client verifies an %s server certificate", async (_name, certFile, keyFile) => {
+  const cert = readFileSync(join(import.meta.dir, "..", certFile));
+  const key = createPrivateKey(readFileSync(join(import.meta.dir, "..", keyFile)));
   await using server = await listen(ignoreErrors, {
     sni: { "*": { keys: [key], certs: [cert] } },
     alpn: ["quic-test"],

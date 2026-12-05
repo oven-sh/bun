@@ -1050,17 +1050,23 @@ static us_ssl_credential_ptr us_ssl_ctx_copy_legacy_identity(SSL_CTX *ctx) {
 /* One identity per key type, as in OpenSSL: the last certificate of a type wins, with whichever key fits it. */
 static int us_ssl_ctx_use_identities(SSL_CTX *ctx, const char *const *cert, size_t cert_count,
                                      const char *const *key, size_t key_count) {
-  /* In OpenSSL's order of preference: BoringSSL serves the first usable credential. */
-  enum { TYPE_ECDSA, TYPE_EDDSA, TYPE_RSA, KEY_TYPES };
+  enum { TYPE_ECDSA, TYPE_EDDSA, TYPE_RSA, TYPE_ML_DSA_65, TYPE_ML_DSA_87, TYPE_ML_DSA_44, KEY_TYPES };
   const char *leaf[KEY_TYPES] = {NULL};
   us_ssl_credential_ptr identity[KEY_TYPES];
   int ok = 1;
   for (size_t i = 0; i < cert_count; i++) {
     if (us_ssl_ctx_use_certificate_chain(ctx, cert[i]) != 1) return 0;
     int id = EVP_PKEY_id(X509_get0_pubkey(SSL_CTX_get0_certificate(ctx)));
-    leaf[id == EVP_PKEY_EC ? TYPE_ECDSA : id == EVP_PKEY_ED25519 ? TYPE_EDDSA : TYPE_RSA] = cert[i];
+    leaf[id == EVP_PKEY_EC          ? TYPE_ECDSA
+         : id == EVP_PKEY_ED25519   ? TYPE_EDDSA
+         : id == EVP_PKEY_ML_DSA_65 ? TYPE_ML_DSA_65
+         : id == EVP_PKEY_ML_DSA_87 ? TYPE_ML_DSA_87
+         : id == EVP_PKEY_ML_DSA_44 ? TYPE_ML_DSA_44
+                                    : TYPE_RSA] = cert[i];
   }
-  /* Least preferred first: the legacy slot, which getCertificate() reads, is left holding the most preferred. */
+  /* The legacy slot keeps the last one loaded. getCertificate() reads it and setKeyCert() serves nothing else,
+   * so ML-DSA, which fewer clients can verify, is loaded first. */
+  int loaded = -1;
   for (int type = KEY_TYPES; ok && type-- > 0;) {
     if (leaf[type] == NULL) continue;
     ok = us_ssl_ctx_use_certificate_chain(ctx, leaf[type]) == 1;
@@ -1078,13 +1084,21 @@ static int us_ssl_ctx_use_identities(SSL_CTX *ctx, const char *const *cert, size
     }
     if (ok && has_key) {
       ok = us_ssl_ctx_auto_chain(ctx) && (identity[type] = us_ssl_ctx_copy_legacy_identity(ctx)) != NULL;
+      loaded = type;
     } else if (ok && mismatched) {
       OPENSSL_PUT_ERROR(X509, X509_R_KEY_VALUES_MISMATCH);
       ok = 0;
+    } else if (ok && loaded >= 0) {
+      /* It has no key: load again the identity it replaced in the legacy slot. */
+      leaf[type] = NULL;
+      type = loaded + 1;
     }
   }
-  for (int type = 0; ok && type < KEY_TYPES; type++) {
-    if (identity[type] != NULL) ok = SSL_CTX_add1_credential(ctx, identity[type].get());
+  /* In OpenSSL's order of preference: BoringSSL serves the first usable credential. */
+  static constexpr int preferred[] = {TYPE_ML_DSA_65, TYPE_ML_DSA_87, TYPE_ML_DSA_44, TYPE_ECDSA, TYPE_EDDSA, TYPE_RSA};
+  static_assert(sizeof(preferred) / sizeof(preferred[0]) == KEY_TYPES);
+  for (int type : preferred) {
+    if (ok && identity[type] != NULL) ok = SSL_CTX_add1_credential(ctx, identity[type].get());
   }
   return ok;
 }
@@ -1322,9 +1336,11 @@ void us_socket_set_first_flight_before_fin(struct us_socket_t *s) {
   s->ssl_first_flight_before_fin = 1;
 }
 
-/* BoringSSL's kVerifySignatureAlgorithms (ssl/extensions.cc) plus the two it leaves out and Node.js accepts. */
+/* BoringSSL's kVerifySignatureAlgorithms (ssl/extensions.cc) plus those it leaves out and Node.js accepts.
+ * An OpenSSL server follows the client's order by default, so ML-DSA leads as it does in Node.js. */
 int us_ssl_ctx_set_verify_signature_algorithms(SSL_CTX *ctx) {
   static const uint16_t algorithms[] = {
+      SSL_SIGN_ML_DSA_65,              SSL_SIGN_ML_DSA_87,           SSL_SIGN_ML_DSA_44,
       SSL_SIGN_ECDSA_SECP256R1_SHA256, SSL_SIGN_RSA_PSS_RSAE_SHA256, SSL_SIGN_RSA_PKCS1_SHA256,
       SSL_SIGN_ECDSA_SECP384R1_SHA384, SSL_SIGN_RSA_PSS_RSAE_SHA384, SSL_SIGN_RSA_PKCS1_SHA384,
       SSL_SIGN_RSA_PSS_RSAE_SHA512,    SSL_SIGN_RSA_PKCS1_SHA512,    SSL_SIGN_ED25519,

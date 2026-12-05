@@ -2410,12 +2410,15 @@ impl Checker<'_, '_> {
             let Some(first) = hir.ids(args).next().filter(|_| !spec.is_none()) else {
                 continue;
             };
-            let symbol = (self.resolve_import_type(file, inner, false))
-                .and_then(|target| self.resolve_symbol(target).symbol());
-            let are_resolved = symbol.is_some_and(|symbol| {
+            let target = self.resolve_import_type(file, inner, false);
+            let are_resolved = target.is_some_and(|target| {
+                // It may be a property of an export.
                 if is_typeof {
                     return true;
                 }
+                let Some(symbol) = self.resolve_symbol(target).symbol() else {
+                    return false;
+                };
                 let params = self.type_params_of_symbol(symbol);
                 let count = hir.ids(args).count();
                 !params.is_empty()

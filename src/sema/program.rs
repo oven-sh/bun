@@ -9752,7 +9752,10 @@ impl<'s> Files<'s> {
     }
 
     /// `symbol.Exports`
-    fn each_export_in_table(&self, sym: Sym) -> impl ExactSizeIterator<Item = (Atom, Sym)> + '_ {
+    pub(crate) fn each_export_in_table(
+        &self,
+        sym: Sym,
+    ) -> impl ExactSizeIterator<Item = (Atom, Sym)> + '_ {
         self.each_export_as(sym, true)
     }
 

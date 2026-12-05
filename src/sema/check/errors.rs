@@ -2224,8 +2224,11 @@ impl Checker<'_, '_> {
                 let runs = lookups.iter().map(|it| it.aliases_in_progress);
                 for in_progress in runs.chain(lookups.is_empty().then_some(&[][..])) {
                     let outer = self.alias_targets_in_progress.len();
-                    self.alias_targets_in_progress
-                        .extend_from_slice(in_progress);
+                    for &alias in in_progress {
+                        if !self.is_misplaced_import_alias_unresolved(file, alias) {
+                            self.alias_targets_in_progress.push(alias);
+                        }
+                    }
                     self.on_failed_to_resolve_symbol(file, location, scope, name, meaning, message);
                     self.alias_targets_in_progress.truncate(outer);
                 }
@@ -2710,7 +2713,7 @@ impl Checker<'_, '_> {
     }
 
     /// `note_look_for_suggestion` for the identifier `e`, which doesn't resolve to a value.
-    fn note_look_for_identifier(&mut self, file: FileId, e: ExprId, name: Atom) {
+    pub(super) fn note_look_for_identifier(&mut self, file: FileId, e: ExprId, name: Atom) {
         let (files, bound) = (self.files(), self.bound(file));
         if self.task.file != Some(file)
             || self.discards_errors_of_export_equals.is_some()
@@ -2734,7 +2737,8 @@ impl Checker<'_, '_> {
             && (files.resolve_name(file, scope, name, SymFlags::all())).is_none()
         {
             let meaning = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
-            self.note_look_for_suggestion(file, scope, name, meaning);
+            let pos = self.hir(file)[e].pos;
+            self.note_look_for_suggestion(file, pos, scope, name, meaning);
         }
     }
 
@@ -2743,6 +2747,7 @@ impl Checker<'_, '_> {
     fn note_look_for_suggestion(
         &mut self,
         file: FileId,
+        pos: u32,
         scope: ScopeId,
         name: Atom,
         meaning: SymFlags,
@@ -2754,6 +2759,9 @@ impl Checker<'_, '_> {
         let Some(alias) = files.export(files.file_symbol(file), known::export_equals) else {
             return;
         };
+        if self.is_in_class_of_misplaced_export_equals(file, pos) {
+            return;
+        }
         let text = self.atoms().bytes(name);
         let mut lookup = AliasInReach {
             checker: self,
@@ -3097,7 +3105,8 @@ impl Checker<'_, '_> {
         }
         // `getSuggestedSymbolForNonexistentSymbol`
         if let Some((file, scope)) = location {
-            self.note_look_for_suggestion(file, scope, name, meaning);
+            let pos = at.1;
+            self.note_look_for_suggestion(file, pos, scope, name, meaning);
         }
         let Some((suggestion, leads_to_export)) =
             spelling_suggestion_in_scope(self, location, name, meaning)
@@ -3532,7 +3541,7 @@ impl crate::program::EntityNameLookup for AliasInReach<'_, '_, '_> {
 impl SuggestionLookup for AliasInReach<'_, '_, '_> {
     fn try_resolve_alias(&mut self, candidate: Sym) -> Option<SymFlags> {
         let files = self.checker.files();
-        self.is_reached |= candidate == self.alias;
+        self.is_reached |= files.canonical(candidate) == self.alias;
         let target = files.resolve_alias(candidate);
         Some(files.flags(target.unwrap_or(files.unknown_symbol)))
     }
@@ -3667,7 +3676,10 @@ impl Files<'_> {
                 SymbolTable::Exports(container) => get_spelling_suggestion_for_name(
                     files,
                     text,
-                    files.each_export(container).filter(is_candidate).map(named),
+                    files
+                        .each_export_in_table(container)
+                        .filter(is_candidate)
+                        .map(named),
                 ),
                 SymbolTable::Globals if let SuggestionGlobals::Skipped(_) = in_globals => None,
                 SymbolTable::Globals

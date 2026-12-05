@@ -8,8 +8,8 @@ use bun_core::strings::ByteSet;
 use bun_hpack::Decoder;
 use bun_http2::server::{self, Close, Connection, Server, State};
 
-#[unsafe(no_mangle)]
-extern "Rust" fn __bun_crash_handler_out_of_memory() -> ! {
+#[bun_core::define_linked(bun_alloc)]
+fn __bun_crash_handler_out_of_memory() -> ! {
     panic!("out of memory");
 }
 

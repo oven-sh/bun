@@ -195,7 +195,7 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const CStrRef<'static>)
     // 2/3. Allocator is static above; argv was captured at step 0; start_time
     //      is lazy in `bun_core::start_time()`.
 
-    // 4. Stdio + Output sink. `bun_core::OutputSink[Sys]` is link-time provided
+    // 4. Stdio. `bun_core::__bun_sys_*` is link-time provided
     //    by `bun_sys`; `stdio::init()` calls C's `bun_initialize_process()` and
     //    wires stdout/stderr `Source`s.
     output::stdio::init();

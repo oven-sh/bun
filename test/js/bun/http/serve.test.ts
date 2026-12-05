@@ -40,6 +40,7 @@ import { Duplex } from "node:stream";
 import nodeTls from "node:tls";
 import { Worker } from "node:worker_threads";
 import { tmpdir } from "os";
+import { reservedPort } from "../../../_util/reserved-port";
 
 let renderToReadableStream: any = null;
 let app_jsx: any = null;
@@ -3689,7 +3690,8 @@ it.concurrent("should work with dispose keyword", async () => {
   let url: URL;
   {
     using server = Bun.serve({
-      port: 0,
+      port: await reservedPort(),
+      hostname: "127.0.0.1",
       fetch() {
         return new Response("OK");
       },

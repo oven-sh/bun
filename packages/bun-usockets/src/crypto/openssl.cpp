@@ -2260,11 +2260,10 @@ static void ssl_update_handshake(struct us_socket_t *s, int fin_ends_handshake) 
     return;
   }
 
-  unsigned char ssl_was_in_use = s->ssl_in_use;
   s->ssl_in_use = 1;
   int result = SSL_do_handshake(s_ssl(s));
-  s->ssl_in_use = ssl_was_in_use;
-  if (!ssl_was_in_use && s->ssl_pending_detach) {
+  s->ssl_in_use = 0;
+  if (s->ssl_pending_detach) {
     /* A callback run from inside the handshake destroyed this socket; perform
      * the deferred close now and do not touch the SSL again. */
     s->ssl_pending_detach = 0;
@@ -2625,12 +2624,11 @@ restart:
     int hs_batching = s->ssl_handshake_state == HANDSHAKE_PENDING &&
                       !loop_ssl_data->ssl_write_batching;
     if (hs_batching) loop_ssl_data->ssl_write_batching = 1;
-    unsigned char ssl_was_in_use = s->ssl_in_use;
     s->ssl_in_use = 1;
     int just_read = SSL_read(s_ssl(s),
                              output + read,
                              LIBUS_RECV_BUFFER_LENGTH - read);
-    s->ssl_in_use = ssl_was_in_use;
+    s->ssl_in_use = 0;
     if (hs_batching) {
       loop_ssl_data->ssl_write_batching = 0;
       if (s->ssl_pending_detach) {
@@ -2647,7 +2645,7 @@ restart:
       /* else: handshake just completed - hold the flight for the
        * on_handshake dispatch below. */
     }
-    if (!ssl_was_in_use && s->ssl_pending_detach) {
+    if (s->ssl_pending_detach) {
       /* A callback run from inside this read destroyed the socket; perform
        * the deferred close now and stop processing. */
       s->ssl_pending_detach = 0;

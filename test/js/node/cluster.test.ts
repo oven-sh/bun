@@ -13,6 +13,7 @@ import {
   tls as tlsCerts,
 } from "harness";
 import net from "node:net";
+import { reservedPort } from "../../_util/reserved-port";
 
 test.concurrent("cloneable and transferable equals", async () => {
   const dir = tempDirWithFiles("bun-test", {
@@ -2144,21 +2145,16 @@ const net = require("node:net");
 if (cluster.isPrimary) {
   // One shared round-robin handle on a pre-picked port. "die" registers first, so the first connection
   // is handed to it; it exits on that newconn and the primary must hand the unacked connection to "live".
-  const pick = net.createServer();
-  pick.listen(0, "127.0.0.1", () => {
-    const port = pick.address().port;
-    pick.close(() => {
-      const die = cluster.fork({ ROLE: "die", PORT: port });
-      die.once("listening", () => {
-        const live = cluster.fork({ ROLE: "live", PORT: port });
-        let served = false;
-        live.on("message", m => { served = true; console.log(m); live.send("close"); });
-        live.once("listening", () => {
-          const client = net.connect(port, "127.0.0.1", () => client.write("hi"));
-          client.on("error", () => {});
-          client.on("close", () => { if (!served) { console.log("connection dropped"); live.send("close"); } });
-        });
-      });
+  const port = ${await reservedPort()};
+  const die = cluster.fork({ ROLE: "die", PORT: port });
+  die.once("listening", () => {
+    const live = cluster.fork({ ROLE: "live", PORT: port });
+    let served = false;
+    live.on("message", m => { served = true; console.log(m); live.send("close"); });
+    live.once("listening", () => {
+      const client = net.connect(port, "127.0.0.1", () => client.write("hi"));
+      client.on("error", () => {});
+      client.on("close", () => { if (!served) { console.log("connection dropped"); live.send("close"); } });
     });
   });
 } else if (process.env.ROLE === "die") {
@@ -2510,6 +2506,14 @@ test
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "listening false\nexit 0\n", stderr: "", exitCode: 0 });
   });
 
+// What reservedPort() does, for the port that a server got.
+const keepPort = `
+  function keepPort(server, then) {
+    server.once("connection", socket => socket.destroy());
+    require("node:net").connect(server.address().port, "127.0.0.1").on("error", () => {}).resume().once("close", then);
+  }
+`;
+
 test.concurrent.each(["http", "net"])(
   "an http worker listens on the port that its %s server got for port 0 and closed",
   async first => {
@@ -2526,7 +2530,10 @@ test.concurrent.each(["http", "net"])(
             worker.once("message", message => (console.log(message), worker.disconnect()));
           });
         } else {
-          const probe = require("node:${first}").createServer().listen(0, "127.0.0.1", () => process.send("ready"));
+          ${keepPort}
+          const probe = require("node:${first}").createServer().listen(0, "127.0.0.1", () => {
+            keepPort(probe, () => process.send("ready"));
+          });
           process.once("message", () => {
             const { port } = probe.address();
             probe.close(() => {
@@ -2567,8 +2574,9 @@ test.concurrent.each(["port", "0"])(
           else console.log("listening", told), worker.disconnect();
         });
       } else {
+        ${keepPort}
         const probe = require("node:net").createServer().listen(0, "127.0.0.1", () => {
-          setImmediate(() => {
+          keepPort(probe, () => {
             process.send("begin");
             const { port } = probe.address();
             probe.close();

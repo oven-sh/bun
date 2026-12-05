@@ -338,9 +338,9 @@ fn on_src_request(_dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
 }
 
 fn on_request(dev: &mut DevServer, req: &mut Request, mut resp: AnyResponse) -> JsResult<()> {
-    let mut params: router::MatchedParams = Default::default();
     let pathname = extract_pathname_from_url(req.url());
-    if let Some(route_index) = dev.router.match_slow(pathname, &mut params) {
+    let matched = dev.router.match_slow(pathname, &mut Default::default());
+    if let Some(route_index) = matched {
         let route_bundle_index = dev
             .get_or_put_route_bundle(route_bundle::UnresolvedIndex::Framework(route_index))
             .expect("oom");

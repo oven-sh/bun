@@ -123,6 +123,23 @@ impl StandaloneModuleGraph {
     }
 }
 
+pub fn apply_standalone_runtime_flags(
+    b: &mut bun_bundler::Transpiler,
+    graph: &StandaloneModuleGraph,
+) {
+    use bun_options_types::schema::api::DotEnvBehavior;
+    let disable_env = graph.flags.contains(Flags::DISABLE_DEFAULT_ENV_FILES);
+    b.options.env.disable_default_env_files = disable_env;
+    b.options.env.behavior = if disable_env {
+        DotEnvBehavior::disable
+    } else {
+        DotEnvBehavior::LoadAllWithoutInlining
+    };
+
+    b.resolver.opts.load_tsconfig_json = !graph.flags.contains(Flags::DISABLE_AUTOLOAD_TSCONFIG);
+    b.resolver.opts.load_package_json = !graph.flags.contains(Flags::DISABLE_AUTOLOAD_PACKAGE_JSON);
+}
+
 // A runtime `suffix: &[u8]` parameter cannot be
 // const-concatenated. All callers pass either `""` or `"root/"`, so the runtime
 // variant special-cases those two literals (`unreachable!` guards anything new).
@@ -150,7 +167,7 @@ impl StandaloneModuleGraph {
         if !is_bun_standalone_file_path(name) {
             return None;
         }
-        self.find_assume_standalone_path(name)
+        self.find_file_assume_standalone_path(name)
     }
 
     pub(crate) fn lookup_file(&self, name: &[u8]) -> Option<&File> {
@@ -388,7 +405,7 @@ impl StandaloneModuleGraph {
         out
     }
 
-    fn find_assume_standalone_path(&self, name: &[u8]) -> Option<&File> {
+    fn find_file_assume_standalone_path(&self, name: &[u8]) -> Option<&File> {
         #[cfg(windows)]
         let mut buf = path::Path::new();
         #[cfg(windows)]
@@ -446,52 +463,48 @@ unsafe impl Send for StandaloneModuleGraph {}
 // SAFETY: see `Send` impl.
 unsafe impl Sync for StandaloneModuleGraph {}
 
-/// Resolver-facing trait object impl. The resolver and VM hold the graph as
-/// `&'static dyn bun_resolver::StandaloneModuleGraph` so they stay below
-/// `bun_standalone_graph` in the dep graph; this is the sole implementor.
-impl bun_resolver::StandaloneModuleGraph for StandaloneModuleGraph {
-    fn has_module_info(&self, name: &[u8]) -> bool {
+/// A module of the executable together with its ahead-of-time bytecode.
+pub struct BytecodeModule {
+    pub source: BunString,
+    /// The path the bytecode is keyed on.
+    pub origin_path: &'static [u8],
+    pub is_esm: bool,
+    /// The payload the module's cache entry is in, and where in it.
+    pub bytecode: *mut [u8],
+    pub bytecode_entry_offset: u32,
+}
+
+impl StandaloneModuleGraph {
+    /// Whether the file at `name` is an ES module whose record needs no parsing: it has a `module_info` body or is in the pre-resolved graph.
+    pub fn has_module_info(&self, name: &[u8]) -> bool {
         self.find_ref(name)
             .is_some_and(|file| !file.module_info.is_empty() || file.prelinked_index != u32::MAX)
     }
-    fn prelinked_module_graph(&self) -> (&'static [u8], &'static [u8]) {
+    /// The pre-resolved ES module graph and the slot table its names index; both empty when the executable has no graph.
+    pub fn prelinked_module_graph(&self) -> (&'static [u8], &'static [u8]) {
         (self.prelinked_module_graph, self.module_info_string_table)
     }
-    fn prelinked_module_index(&self, name: &[u8]) -> u32 {
+    /// The graph module index of the embedded file at `name`, or `u32::MAX`.
+    pub fn prelinked_module_index(&self, name: &[u8]) -> u32 {
         if self.prelinked_module_graph.is_empty() {
             return u32::MAX;
         }
         self.find_ref(name)
             .map_or(u32::MAX, |file| file.prelinked_index)
     }
-    fn prelinked_module_name(&self, index: u32) -> Option<&'static [u8]> {
+    /// The canonical embedded name (module key) of graph module `index`.
+    pub fn prelinked_module_name(&self, index: u32) -> Option<&'static [u8]> {
         let &file = self.prelinked_module_files.get(index as usize)?;
         self.files.values().get(file as usize).map(|file| file.name)
     }
-    fn find_assume_standalone_path(&self, name: &[u8]) -> Option<&'static [u8]> {
-        let file = self.lookup_file(name)?;
-        (!self.has_no_file_contents(file)).then_some(file.name)
-    }
-
-    fn base_public_path_with_default_suffix(&self) -> &'static [u8] {
-        BASE_PUBLIC_PATH_WITH_DEFAULT_SUFFIX.as_bytes()
-    }
-
-    fn compile_exec_argv(&self) -> &[u8] {
-        self.compile_exec_argv
-    }
-    fn builtin_module_bytecode(&self, id: u32) -> Option<(*mut [u8], u32)> {
-        StandaloneModuleGraph::builtin_module_bytecode(self, id)
-    }
-    fn for_each_builtin_bytecode(&self, each: &mut dyn FnMut(u32, *mut [u8], u32)) {
+    /// Every internal module that has bytecode: `(id, payload, entry offset)`.
+    pub fn for_each_builtin_bytecode(&self, each: &mut dyn FnMut(u32, *mut [u8], u32)) {
         for &(id, bytes, entry_offset) in &self.builtin_bytecode {
             each(id, bytes, entry_offset);
         }
     }
-    fn bytecode_string_table(&self) -> &'static [u8] {
-        self.bytecode_string_table
-    }
-    fn module_graph_load_bytes(&self) -> usize {
+    /// Bytes the VM reads to load the module graph: bytecode (or source), module records and the string table, not source maps or assets.
+    pub fn module_graph_load_bytes(&self) -> usize {
         let modules: usize = self
             .files
             .values()
@@ -519,7 +532,8 @@ impl bun_resolver::StandaloneModuleGraph for StandaloneModuleGraph {
             .sum();
         modules + linked_payload + builtins + self.bytecode_string_table.len()
     }
-    fn for_each_path(&self, each: &mut dyn FnMut(&'static [u8])) {
+    /// The path of every file, and the path every module's bytecode is keyed on.
+    pub fn for_each_path(&self, each: &mut dyn FnMut(&'static [u8])) {
         for file in self.files.values() {
             each(file.name);
             if !file.bytecode_origin_path.is_empty() {
@@ -527,14 +541,15 @@ impl bun_resolver::StandaloneModuleGraph for StandaloneModuleGraph {
             }
         }
     }
-    fn for_each_bytecode_module(&self, each: &mut dyn FnMut(bun_resolver::BytecodeModule)) {
+    /// Every module that has bytecode (`BUN_BYTECODE_ORDER_OUT`, `BUN_BYTECODE_DIGEST_OUT`).
+    pub fn for_each_bytecode_module(&self, each: &mut dyn FnMut(BytecodeModule)) {
         for file in self
             .files
             .values()
             .iter()
             .filter(|f| !f.bytecode.is_empty())
         {
-            each(bun_resolver::BytecodeModule {
+            each(BytecodeModule {
                 source: file.to_wtf_string(),
                 origin_path: file.bytecode_origin_path,
                 is_esm: file.module_format != ModuleFormat::Cjs,
@@ -543,12 +558,19 @@ impl bun_resolver::StandaloneModuleGraph for StandaloneModuleGraph {
             });
         }
     }
-    fn linked_bytecode_payload(
-        &self,
-    ) -> Option<(*const [u8], [u32; LINKED_BYTECODE_REGION_COUNT])> {
-        self.linked_bytecode_payload
-            .map(|(payload, region_ends)| (payload.cast_const(), region_ends))
+}
+
+/// This crate depends on `bun_resolver`, so the resolver stores the graph as a `&'static` trait object.
+impl bun_resolver::StandaloneModuleGraph for StandaloneModuleGraph {
+    fn find_assume_standalone_path(&self, name: &[u8]) -> Option<&'static [u8]> {
+        let file = self.lookup_file(name)?;
+        (!self.has_no_file_contents(file)).then_some(file.name)
     }
+
+    fn base_public_path_with_default_suffix(&self) -> &'static [u8] {
+        BASE_PUBLIC_PATH_WITH_DEFAULT_SUFFIX.as_bytes()
+    }
+
     fn compiled_program(&self) -> Option<&CompiledProgram> {
         self.compiled_program.as_ref()
     }

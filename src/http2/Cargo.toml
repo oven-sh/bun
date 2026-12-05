@@ -16,6 +16,9 @@ bun_hpack.workspace = true
 bun_http1.workspace = true
 bun_http_types.workspace = true
 
+[dev-dependencies]
+bun_alloc.workspace = true
+
 [[test]]
 name = "server"
 path = "tests/server.rs"

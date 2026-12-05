@@ -49,6 +49,9 @@ test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use i
 # --aot refuses --watch and --hot, as docs/compiler/debugging.mdx says.
 test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use import.meta.glob() or macros > --isolate --hot
 test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use import.meta.glob() or macros > --isolate --watch
+# A compiled run has no JIT, so WebAssembly has no compiled code there that `bun test --isolate` could hand from one file to the next: each file compiles its module.
+test/cli/test/isolation.test.ts: bun test --isolate > with --isolate, WebAssembly that a file before compiled is not compiled again
+test/cli/test/isolation.test.ts: bun test --isolate > with --isolate=modules, WebAssembly that a file before compiled is not compiled again
 # A compiled program has no ShadowRealm, as docs/compiler/compatibility.mdx says.
 test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes a BroadcastChannel in a ShadowRealm > 12 files
 test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes a BroadcastChannel in a ShadowRealm > 3 files

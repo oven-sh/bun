@@ -127,6 +127,64 @@ test("a buffer that changed since it was compiled is compiled again", () => {
   });
 });
 
+// JavaScriptCore finds a native module by a key that hashes no more than the first 4 KB of what stands before the
+// code, and then compares every byte.
+test("large modules that differ only behind the first 4 KB give native modules that differ", () => {
+  const count = 64;
+  // 64 exports with names of 80 bytes: the sections before the code are over 5 KB, and the last name is behind 4 KB.
+  const exportName = (i: number, end: string) => "f" + String(i).padStart(2, "0") + Buffer.alloc(76, "x") + end;
+  // (func (result i32) (drop (i32.const 0)) ... 100 times (i32.const `result`))
+  const body = (result: number) => [0, ...Array(100).fill([0x41, 0, 0x1a]).flat(), 0x41, result, 0x0b];
+  const large = ({ lastExport = "a", lastResult = 7, trailer = "a" }) =>
+    new Uint8Array([
+      ...[0, 0x61, 0x73, 0x6d, 1, 0, 0, 0],
+      ...section(1, [1, 0x60, 0, 1, 0x7f]),
+      ...section(3, [count, ...Array(count).fill(0)]),
+      ...section(
+        7,
+        [
+          count,
+          ...Array.from({ length: count }, (_, i) => [
+            ...name(exportName(i, i === count - 1 ? lastExport : "a")),
+            0,
+            i,
+          ]),
+        ].flat(),
+      ),
+      ...section(
+        10,
+        [
+          count,
+          ...Array.from({ length: count }, (_, i) => body(i === count - 1 ? lastResult : 7)).map(b => [
+            ...leb(b.length),
+            ...b,
+          ]),
+        ].flat(),
+      ),
+      ...section(0, [...name("trailer"), ...Buffer.from(trailer)]),
+    ]);
+  // The last of the sections before the code, the last function body, and what stands behind the code.
+  const variants = [large({}), large({ lastExport: "b" }), large({ lastResult: 9 }), large({ trailer: "b" })];
+  expect(variants.map(bytes => bytes.length)).toEqual(Array(4).fill(variants[0].length));
+  expect(variants.slice(1).map(bytes => bytes.findIndex((byte, i) => byte !== variants[0][i]) > 4096)).toEqual([
+    true,
+    true,
+    true,
+  ]);
+
+  const last = (module: WebAssembly.Module) => {
+    const [name, f] = Object.entries(new WebAssembly.Instance(module).exports).at(-1)!;
+    return name.at(-1) + (f as () => number)();
+  };
+  const modules = variants.map(bytes => [new WebAssembly.Module(bytes), new WebAssembly.Module(bytes)][1]);
+  expect(modules.map(last)).toEqual(["a7", "b7", "a9", "a7"]);
+  for (let i = 0; i < variants.length; i++) {
+    const again = new WebAssembly.Module(variants[i]);
+    expect(modules.map(module => isSame(again, module))).toEqual(variants.map((_, j) => enabled && i === j));
+    expect(last(again)).toBe(last(modules[i]));
+  }
+});
+
 // A module that is compiled with options is changed after it is made, so it is never one that another caller gets.
 test("a module that is compiled with options is not shared", async () => {
   // (import "wasm:js-string" "length" (func (param externref) (result i32)))

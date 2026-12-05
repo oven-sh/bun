@@ -409,6 +409,8 @@ describe.concurrent("bun test --isolate", () => {
   // JavaScriptCore gives the same bytes the native module that is already compiled, with the code of its JIT tiers,
   // while that native module is alive. Each file loads its modules again, so the runner has JavaScriptCore keep the
   // native modules that were used last alive, and share a native module from its first compile.
+  // Held to fail with its child runs under `--aot` (test/aot/runner-suites.known.txt): a compiled run has no JIT, so
+  // WebAssembly has no compiled code there that a later file could get.
   test.each(isolateFlags)("with %s, WebAssembly that a file before compiled is not compiled again", async isolate => {
     const compiles = (name: string) => `
       import { wasmModuleSharing } from "bun:internal-for-testing";
@@ -452,20 +454,11 @@ describe.concurrent("bun test --isolate", () => {
 
     const line = (name: string, isShared: boolean) =>
       `${name} ${JSON.stringify({ enabled: isShared, shared: isShared, recentModules: +isShared })}`;
-    // Each of the three files compiles the module. A run under `--aot` validates it once more, when it compiles the
-    // files ahead of time.
+    // Without sharing, each of the three files compiles the module.
     const unshared = await run({ BUN_JSC_useWasmModuleSharing: "0" });
-    expect(unshared.files).toEqual(["a", "d", "f"].map(name => line(name, false)));
-    expect(unshared.compiles).toBeGreaterThanOrEqual(3);
-
-    const shared = await run({});
-    // Where nothing is shared, the run is as the one above: without a JIT tier for WebAssembly there is no compiled
-    // code to share, and a run under `--aot` looks for the module's code in what it compiled ahead of time.
-    const enabled = shared.files[0] === line("a", true);
-    expect(shared).toEqual({
-      files: ["a", "d", "f"].map(name => line(name, enabled)),
-      compiles: enabled ? unshared.compiles - 2 : unshared.compiles,
-    });
+    expect(unshared).toEqual({ files: ["a", "d", "f"].map(name => line(name, false)), compiles: 3 });
+    // With it, the first file does, and the runner keeps that native module alive for the others.
+    expect(await run({})).toEqual({ files: ["a", "d", "f"].map(name => line(name, true)), compiles: 1 });
   });
 
   test("without --isolate, WebAssembly modules are not kept alive for later files", async () => {
@@ -475,13 +468,13 @@ describe.concurrent("bun test --isolate", () => {
         test("a", () => {
           const bytes = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
           const modules = [new WebAssembly.Module(bytes), new WebAssembly.Module(bytes)];
-          const { enabled, sharedSourceSize, recentModules } = wasmModuleSharing(modules[1]);
-          console.log(JSON.stringify({ first: wasmModuleSharing(modules[0]).sharedSourceSize, second: sharedSourceSize === (enabled ? 8 : 0), recentModules }));
+          const { sharedSourceSize, recentModules } = wasmModuleSharing(modules[0]);
+          console.log(JSON.stringify({ first: sharedSourceSize, recentModules }));
         });
       `,
     });
     const { stdout, exitCode } = await runTests(String(dir), [], ["./a.test.js"]);
-    expect(stdout).toContain('{"first":0,"second":true,"recentModules":0}\n');
+    expect(stdout).toContain('{"first":0,"recentModules":0}\n');
     expect(exitCode).toBe(0);
   });
 

@@ -431,7 +431,7 @@ mod tests {
         );
         schedule_on(pool, move || {
             for _ in 0..3 {
-                pool.schedule_inside_thread_pool(task_that_calls(move || meet(8)));
+                pool.schedule(task_that_calls(move || meet(8)));
             }
             meet(8);
         });

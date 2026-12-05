@@ -25,11 +25,7 @@
 //!          → IStream::Seek(0,CUR) for the logical length
 //!          → GetHGlobalFromStream → GlobalLock → dupe to default_allocator
 //!
-//! Thread-safety: WIC requires COM to be initialised on the calling thread.
-//! Bun's image work runs on `WorkPool` threads with no prior COM init, so we
-//! call `CoInitializeEx(COINIT_MULTITHREADED)` once per thread via a
-//! threadlocal flag; MTA is fine for WIC and means the factory pointer can be
-//! shared across pool threads.
+//! Thread-safety: the process keeps an MTA, and a thread that has entered no apartment is in it implicitly.
 
 #![cfg(windows)]
 #![allow(non_snake_case, non_upper_case_globals)]
@@ -664,7 +660,8 @@ fn container_guid(f: codecs::Format) -> Option<&'static GUID> {
 
 #[link(name = "ole32")]
 unsafe extern "system" {
-    safe fn CoInitializeEx(reserved: Null, flags: u32) -> HRESULT;
+    safe fn CoIncrementMTAUsage(cookie: &mut usize) -> HRESULT;
+    safe fn CoGetApartmentType(kind: &mut c_int, qualifier: &mut c_int) -> HRESULT;
     fn CoCreateInstance(
         clsid: *const GUID,
         outer: *mut c_void,
@@ -722,30 +719,24 @@ type WICConvertBitmapSourceFn = for<'a> extern "system" fn(
 static wicConvertBitmapSource: std::sync::OnceLock<WICConvertBitmapSourceFn> =
     std::sync::OnceLock::new();
 
-const COINIT_MULTITHREADED: u32 = 0;
+const APTTYPE_MTA: c_int = 1;
 const CLSCTX_INPROC_SERVER: u32 = 1;
 
 fn factory() -> Result<&'static IWICImagingFactory, BackendError> {
-    thread_local! {
-        static COM_INITIALISED: Cell<bool> = const { Cell::new(false) };
-    }
+    static MTA_ONCE: Once = Once::new();
     static FACTORY_PTR: AtomicPtr<IWICImagingFactory> = AtomicPtr::new(ptr::null_mut());
     static FACTORY_ONCE: Once = Once::new();
 
-    // COM apartment must be entered on the *calling* thread; the factory
-    // itself is created once and shared (valid in the MTA).
-    if !COM_INITIALISED.get() {
-        // S_OK or S_FALSE (already initialised) are both fine.
-        if CoInitializeEx(None, COINIT_MULTITHREADED) < 0 {
-            return Err(BackendUnavailable);
-        }
-        COM_INITIALISED.set(true);
+    MTA_ONCE.call_once(|| _ = CoIncrementMTAUsage(&mut 0));
+    let mut apartment = 0;
+    if CoGetApartmentType(&mut apartment, &mut 0) < 0 || apartment != APTTYPE_MTA {
+        return Err(BackendUnavailable);
     }
     FACTORY_ONCE.call_once(|| load_factory(&FACTORY_PTR));
     // FACTORY_PTR is only written inside FACTORY_ONCE; happens-before via call_once.
     let factory = FACTORY_PTR.load(core::sync::atomic::Ordering::Relaxed);
     // SAFETY: null, or the process's factory: never released, its library stays loaded, and it is
-    // free-threaded in the MTA, which this thread has entered.
+    // free-threaded in the MTA, which this thread is in.
     unsafe { factory.as_ref() }.ok_or(BackendUnavailable)
 }
 

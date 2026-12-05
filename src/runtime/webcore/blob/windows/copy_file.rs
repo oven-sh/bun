@@ -9,6 +9,7 @@ use bun_ptr::RefPtr;
 use bun_sys::windows::{self as w, Win32Error, named_pipe};
 use bun_sys::windows_format::wtf16;
 use bun_sys::{self as sys, E, Mode, O, Tag, Win32ErrorExt as _};
+use bun_threading::Work;
 
 use super::blocking::{BlockingIo, run_and_finish};
 use super::job_file::{JobFile, Target, create_parent_dirs, strip_error_context};
@@ -31,6 +32,10 @@ impl OwnedJob for CopyFile {
     const OUTLIVES_SCRIPT: bool = false;
     /// See `WriteFile`.
     const SHOULD_RUN_DURING_TEARDOWN: bool = true;
+
+    fn work(this: &Self) -> Work<'_> {
+        Work::Files(this.source.for_pool(), this.destination.for_pool())
+    }
 
     fn run(mut job: Running<Self>) {
         let this = job.off();

@@ -1,5 +1,6 @@
 use bun_boringssl_sys as boringssl;
 use bun_jsc::{JSGlobalObject, JSValue, Job, JobContext, JsResult, JsThread, Strong};
+use bun_threading::work_pool::{Kind, Work};
 
 use crate::node::{StringOrBuffer, ThreadIsolated};
 
@@ -81,6 +82,10 @@ pub(crate) struct Pbkdf2Js {
 impl JobContext for Pbkdf2Job {
     type OffThread = Self;
     type Js = Pbkdf2Js;
+
+    fn work(_: &Self::OffThread) -> Work<'_> {
+        Work::Slow(Kind::KeyDerivation)
+    }
 
     fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         let len = this.pbkdf2.length;

@@ -10,6 +10,7 @@ use bun_jsc::{
     self as jsc, ArrayBuffer, ErrorCode, JSGlobalObject, JSType, JSValue, Job, JobContext, JsPtr,
     JsResult, JsThread, ProtectedJSValue, Strong, UUID, UUID7,
 };
+use bun_threading::work_pool::{Kind, Work};
 
 use crate::crypto::pbkdf2::{self, PBKDF2};
 use crate::generated_bindgen::node_crypto_binding::{RandomUUIDOptions, ScryptOptions};
@@ -85,11 +86,19 @@ unsafe impl Send for OwnedCtx {}
 struct ExternJob {
     ctx: OwnedCtx,
     global: JsPtr<JSGlobalObject>,
+    tests_primes: bool,
 }
 
 impl JobContext for ExternJob {
     type OffThread = Self;
     type Js = Strong;
+
+    fn work(this: &Self) -> Work<'_> {
+        match this.tests_primes {
+            true => Work::Slow(Kind::KeyGeneration),
+            false => Work::Fast,
+        }
+    }
 
     fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         // Jobs report what they find on the error queue of a thread they share.
@@ -130,6 +139,7 @@ extern "C" fn Bun__NodeCryptoJob__schedule(
     global: &JSGlobalObject,
     ctx: OwnedCtx,
     callback: JSValue,
+    tests_primes: bool,
 ) {
     let cx = global.js_thread_of_caller();
     let callback = callback.with_async_context_if_needed(global);
@@ -137,6 +147,7 @@ extern "C" fn Bun__NodeCryptoJob__schedule(
         &cx,
         ExternJob {
             ctx,
+            tests_primes,
             // SAFETY: the creating global outlives every borrow of its VM.
             global: unsafe { JsPtr::new(core::ptr::NonNull::from(global)) },
         },
@@ -185,6 +196,10 @@ const MAX_RANGE: i64 = 0xffff_ffff_ffff;
 impl JobContext for RandomFillJob {
     type OffThread = Self;
     type Js = RandomFillJs;
+
+    fn work(_: &Self::OffThread) -> Work<'_> {
+        Work::Fast
+    }
 
     fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         match this {
@@ -772,6 +787,10 @@ impl JobContext for ScryptJob {
     type OffThread = Self;
     type Js = ScryptJs;
 
+    fn work(_: &Self::OffThread) -> Work<'_> {
+        Work::Slow(Kind::KeyDerivation)
+    }
+
     fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         // SAFETY: `result` is `buf`'s backing store (kept by the Js side); VM alive under the ticket.
         let key = unsafe { this.result.under_ticket(done.ticket()) };
@@ -1102,6 +1121,10 @@ pub(crate) struct Argon2Js {
 impl JobContext for Argon2<Vec<u8>> {
     type OffThread = Self;
     type Js = Argon2Js;
+
+    fn work(_: &Self::OffThread) -> Work<'_> {
+        Work::Slow(Kind::KeyDerivation)
+    }
 
     fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         this.run();

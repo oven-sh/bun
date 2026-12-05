@@ -4,6 +4,7 @@ use bstr::BStr;
 use bun_core::{ZBox, ZStr};
 use bun_paths::Path;
 use bun_ptr::BackRef;
+use bun_threading::work_pool::{Target, Work};
 
 use crate::node::fs::{is_on_disk_at, note_moved_shell_operand, refuse_move};
 use crate::shell::ExitCode;
@@ -66,6 +67,10 @@ pub(crate) struct ShellMvCheckTargetTask {
 
 impl ShellWork for ShellMvCheckTargetTask {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ShellMvCheckTargetTask;
+    fn work(&self) -> Work<'_> {
+        Work::File(Target::PathAt(self.cwd, self.target.as_bytes()))
+    }
+
     fn run_from_thread_pool(&mut self, _: &ShellTask) {
         let flags = bun_sys::O::RDONLY | bun_sys::O::DIRECTORY;
         self.result = match shell_openat(self.cwd, &self.target, flags, 0) {
@@ -144,6 +149,13 @@ pub(crate) struct ShellMvBatchedTask {
 
 impl ShellWork for ShellMvBatchedTask {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ShellMvBatchedTask;
+
+    fn work(&self) -> Work<'_> {
+        Work::Files(
+            Target::PathAt(self.cwd, self.sources[0].as_bytes()),
+            Target::PathAt(self.cwd, self.target.as_bytes()),
+        )
+    }
 
     fn run_from_thread_pool(&mut self, _: &ShellTask) {
         // Moving multiple entries into a directory.

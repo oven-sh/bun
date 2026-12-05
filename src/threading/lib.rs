@@ -18,7 +18,10 @@ pub mod work_pool;
 
 pub mod guarded;
 pub mod io_thread_pool;
+#[cfg(test)]
+mod native_test_shims;
 pub mod signal_ring;
+mod slow_pool;
 pub mod unbounded_queue;
 #[path = "WaitGroup.rs"]
 pub mod wait_group;
@@ -38,7 +41,7 @@ pub use signal_ring::SignalRing;
 pub use thread_pool::ThreadPool;
 pub use unbounded_queue::{Link, UnboundedQueue};
 pub use wait_group::WaitGroup;
-pub use work_pool::{OwnedTask, WorkPool};
+pub use work_pool::{OwnedTask, Work, WorkPool};
 
 /// Returns a non-zero OS thread id.
 /// Used by `Mutex` debug deadlock detection and `Condition` (Windows).

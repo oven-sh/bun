@@ -7,6 +7,7 @@ use bun_jsc::{
 };
 use bun_paths::MAX_PATH_BYTES;
 use bun_sys as syscall;
+use bun_threading::work_pool::{Target, Work};
 
 use crate::generated_bindgen::glob::{GlobScanArgument, GlobScanOptions};
 
@@ -287,6 +288,13 @@ impl WalkTaskErr {
 impl JobContext for WalkTask {
     type OffThread = Self;
     type Js = WalkJs;
+
+    fn work(this: &Self) -> Work<'_> {
+        match &this.walker {
+            AnyGlobWalker::Fs(walker) => Work::File(Target::PathIn(&walker.cwd, &walker.pattern)),
+            AnyGlobWalker::Standalone(_) => Work::Fast,
+        }
+    }
 
     fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         let result = match this.walker.walk() {

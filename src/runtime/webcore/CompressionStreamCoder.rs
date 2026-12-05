@@ -25,6 +25,7 @@ use bun_jsc::{
     ErrorCode, JSGlobalObject, JSUint8Array, JSValue, PinnedArrayBuffer, Strong, ThreadIsolated,
     ThreadIsolatedArg,
 };
+use bun_threading::Work;
 
 use crate::node::node_zlib_binding::{Loan, OutputScratch, SpareCodecMemory};
 use bun_zlib::{Deflater, Inflater, deflate, inflate};
@@ -750,6 +751,10 @@ impl bun_jsc::JobContext for CompressionAsyncCtx {
     type OffThread = Self;
     /// The `JSTransformStream` cell, whose `m_codecPromise` keeps the pending promise alive.
     type Js = Strong;
+
+    fn work(_: &Self::OffThread) -> Work<'_> {
+        Work::Fast
+    }
 
     fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         match this

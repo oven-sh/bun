@@ -6,6 +6,7 @@ use bun_jsc::{JSTimeType, Job, JsResult, JsThread};
 use bun_ptr::RefPtr;
 use bun_sys::windows::named_pipe;
 use bun_sys::{self as sys, E, Stat, Tag};
+use bun_threading::Work;
 
 use super::blocking::{BlockingIo, run_and_finish};
 use super::job_file::{JobFile, Target, strip_error_context};
@@ -37,6 +38,10 @@ impl OwnedJob for ReadFile {
     type Shared = CancelTokens;
     type Resume = Infallible;
     const OUTLIVES_SCRIPT: bool = false;
+
+    fn work(this: &Self) -> Work<'_> {
+        Work::File(this.target.for_pool())
+    }
 
     fn run(mut job: Running<Self>) {
         let opened = job.off().open();

@@ -53,18 +53,24 @@ pub struct PhysicalMemory {
     pub available: u64,
 }
 
-pub fn physical_memory() -> Option<PhysicalMemory> {
+fn memory_status() -> Option<MEMORYSTATUSEX> {
     let mut status = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as DWORD,
         ..bun_core::ffi::zeroed()
     };
-    if GlobalMemoryStatusEx(&mut status) == FALSE {
-        return None;
-    }
-    Some(PhysicalMemory {
+    (GlobalMemoryStatusEx(&mut status) != FALSE).then_some(status)
+}
+
+pub fn physical_memory() -> Option<PhysicalMemory> {
+    memory_status().map(|status| PhysicalMemory {
         total: status.ullTotalPhys,
         available: status.ullAvailPhys,
     })
+}
+
+/// How many more bytes this process can commit.
+pub(crate) fn available_commit() -> Option<u64> {
+    memory_status().map(|status| status.ullAvailPageFile)
 }
 
 pub fn version() -> OSVERSIONINFOW {

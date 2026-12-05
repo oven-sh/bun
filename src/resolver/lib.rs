@@ -1662,7 +1662,7 @@ pub mod cache {
     impl Fs {
         /// For a caller with no use for the descriptor.
         pub fn read_file_and_close(path: &[u8], dirname_fd: Fd) -> crate::CrateResult<Vec<u8>> {
-            Ok(Self::read_file(path, dirname_fd, None, read_file_contents)?.contents)
+            Ok(Self::read_file_to_vec(path, dirname_fd, None, ByteOrderMark::Converted)?.contents)
         }
 
         pub fn read_file_into_arena<'a>(
@@ -1670,10 +1670,20 @@ pub mod cache {
             dirname_fd: Fd,
             file_handle: Option<Fd>,
             arena: &'a bun_alloc::Arena,
-            byte_order_mark: ByteOrderMark,
         ) -> crate::CrateResult<Entry<&'a [u8]>> {
             Self::read_file(path, dirname_fd, file_handle, |file| {
-                read_file_contents_in_arena(file, arena, byte_order_mark)
+                read_file_contents_in_arena(file, arena)
+            })
+        }
+
+        pub fn read_file_to_vec(
+            path: &[u8],
+            dirname_fd: Fd,
+            file_handle: Option<Fd>,
+            byte_order_mark: ByteOrderMark,
+        ) -> crate::CrateResult<Entry<Vec<u8>>> {
+            Self::read_file(path, dirname_fd, file_handle, |file| {
+                read_file_contents(file, byte_order_mark)
             })
         }
 

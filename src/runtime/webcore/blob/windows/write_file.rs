@@ -9,6 +9,7 @@ use bun_jsc::{
 use bun_ptr::{BackRef, RefPtr};
 use bun_sys::windows_format::open_flags::SEQUENTIAL;
 use bun_sys::{self as sys, E, O};
+use bun_threading::Work;
 
 use super::blocking::run_and_finish;
 use super::job_file::{JobFile, Target};
@@ -37,6 +38,10 @@ impl OwnedJob for WriteFile {
     const OUTLIVES_SCRIPT: bool = false;
     /// A Worker completes its writes before it exits.
     const SHOULD_RUN_DURING_TEARDOWN: bool = true;
+
+    fn work(this: &Self) -> Work<'_> {
+        Work::File(this.target.for_pool())
+    }
 
     fn run(mut job: Running<Self>) {
         let this = job.off();

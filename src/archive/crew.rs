@@ -4,6 +4,7 @@ use core::time::Duration;
 use std::sync::Arc;
 use std::time::Instant;
 
+use bun_threading::work_pool::{self, Kind};
 use bun_threading::{Condition, Guarded, WorkPool};
 
 pub(crate) trait Work: Send + Sync + 'static {
@@ -41,7 +42,7 @@ impl Shift<'_> {
     /// There is something to begin for `count` more threads.
     #[inline(never)]
     pub(crate) fn invite(&self, count: usize) {
-        let room = WorkPool::get().allowed_threads().saturating_sub(1);
+        let room = usize::from(bun_core::get_thread_count()).saturating_sub(1);
         let mut state = self.crew.state.lock();
         let count = count.min(room.saturating_sub(state.invited));
         state.invited += count;
@@ -49,8 +50,11 @@ impl Shift<'_> {
         drop(state);
         self.crew.changed.notify_one();
         for _ in 0..count {
-            // Those who are there do without.
-            let _ = WorkPool::go(Arc::clone(self.crew), help);
+            WorkPool::go(
+                Arc::clone(self.crew),
+                |_| work_pool::Work::Slow(Kind::Archive),
+                help,
+            );
         }
     }
 }

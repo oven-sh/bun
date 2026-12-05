@@ -2236,6 +2236,7 @@ pub use network_interfaces::network_interfaces;
 pub mod process_info;
 mod registry;
 pub mod system;
+pub mod thread;
 mod user;
 pub use user::home_directory;
 

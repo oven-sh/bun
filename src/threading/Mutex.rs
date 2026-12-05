@@ -18,14 +18,10 @@
 //! }
 //! ```
 
-#[cfg(not(any(windows, target_vendor = "apple")))]
-use core::sync::atomic::AtomicU32;
 #[cfg(debug_assertions)]
 use core::sync::atomic::AtomicU64;
-#[cfg(any(debug_assertions, not(any(windows, target_vendor = "apple"))))]
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering};
 
-#[cfg(not(any(windows, target_vendor = "apple")))]
 use crate::Futex;
 
 #[derive(Default)]
@@ -287,23 +283,41 @@ impl DarwinImpl {
     }
 }
 
+const MAX_SPINS: u32 = 100;
+
 #[cfg(not(any(windows, target_vendor = "apple")))]
 static SPINS: AtomicU32 = AtomicU32::new(0);
 
 /// For a process whose threads are all busy, and hold their locks for less time than a sleep and a wake-up take.
 pub fn spin_before_sleeping() {
     #[cfg(not(any(windows, target_vendor = "apple")))]
-    SPINS.store(100, Ordering::Relaxed);
+    SPINS.store(MAX_SPINS, Ordering::Relaxed);
 }
 
-#[cfg(not(any(windows, target_vendor = "apple")))]
+/// As after [`spin_before_sleeping`], in every process.
+#[derive(Default)]
+pub(crate) struct SpinningMutex(FutexImpl);
+
+impl crate::guarded::RawMutex for SpinningMutex {
+    fn lock(&self) {
+        if !self.0.try_lock() {
+            self.0.lock_slow(MAX_SPINS);
+        }
+    }
+
+    fn unlock(&self) {
+        // SAFETY: held by this thread, as only a `GuardedLock` calls this, and live for the whole call.
+        unsafe { FutexImpl::unlock_raw(&raw const self.0) }
+    }
+}
+
 #[derive(Default)]
 pub struct FutexImpl {
     state: AtomicU32,
 }
 
-#[cfg(not(any(windows, target_vendor = "apple")))]
 impl FutexImpl {
+    #[cfg(not(any(windows, target_vendor = "apple")))]
     const fn new() -> Self {
         Self {
             state: AtomicU32::new(0),
@@ -315,9 +329,10 @@ impl FutexImpl {
     /// must contain the `LOCKED` bit for x86 optimization below
     const CONTENDED: u32 = 0b11;
 
+    #[cfg(not(any(windows, target_vendor = "apple")))]
     fn lock(&self) {
         if !self.try_lock() {
-            self.lock_slow();
+            self.lock_slow(SPINS.load(Ordering::Relaxed));
         }
     }
 
@@ -350,8 +365,8 @@ impl FutexImpl {
     }
 
     #[cold]
-    fn lock_slow(&self) {
-        for _ in 0..SPINS.load(Ordering::Relaxed) {
+    fn lock_slow(&self, spins: u32) {
+        for _ in 0..spins {
             if self.state.load(Ordering::Relaxed) == Self::UNLOCKED && self.try_lock() {
                 return;
             }

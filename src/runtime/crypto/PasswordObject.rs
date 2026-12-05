@@ -14,6 +14,7 @@ use crate::generated_bindgen::password_object::{PasswordHashAlgorithm, PasswordH
 // the implementation is wired there, not here.
 use super::pwhash;
 use bun_sha_hmac::SHA512;
+use bun_threading::work_pool::{Kind, Work};
 
 // ───────────────────────────────────────────────────────────────────────────
 // PasswordObject
@@ -479,6 +480,10 @@ struct PasswordJob<Op: PasswordOp> {
 impl<Op: PasswordOp> bun_jsc::JobContext for PasswordJob<Op> {
     type OffThread = Self;
     type Js = JSPromiseStrong;
+    fn work(_: &Self::OffThread) -> Work<'_> {
+        Work::Slow(Kind::KeyDerivation)
+    }
+
     fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         this.value = Some(this.op.compute(&this.password));
         Some(done)

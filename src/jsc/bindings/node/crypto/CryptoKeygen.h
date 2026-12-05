@@ -7,6 +7,8 @@
 namespace Bun {
 
 struct SecretKeyJobCtx {
+    static constexpr bool testsPrimes = false;
+
     SecretKeyJobCtx(size_t length);
     SecretKeyJobCtx(SecretKeyJobCtx&&);
     ~SecretKeyJobCtx() = default;

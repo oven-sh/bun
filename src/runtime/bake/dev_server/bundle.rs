@@ -397,7 +397,7 @@ impl DevServer {
             heap_ref,
             event_loop,
             Some(::core::ptr::NonNull::from(
-                bun_threading::work_pool::WorkPool::get(),
+                bun_threading::work_pool::WorkPool::fast(),
             )),
             heap_ref,
         );

@@ -187,6 +187,7 @@ fn __bun_macro_context_call(
     function_name: &[u8],
 ) -> Result<Expr, bun_js_parser::Error> {
     let caller_loc = caller.loc;
+    let _blocking = bun_core::blocking::allow();
     call_macro(
         ctx,
         bump,

@@ -260,15 +260,14 @@ test.skipIf(!isLinux || !cc)("read() is called again after EAGAIN from a regular
   expect(exitCode).toBe(0);
 });
 
-test.skipIf(!isLinux)("a write that has waited ends while other jobs hold every pool thread", async () => {
+test.skipIf(!isLinux)("a write that has waited ends while the pool starts no other job", async () => {
   using dir = tempDir("bun-file-fd-read", {});
   const script = `
     import { fill, openFifo, untilWatched } from ${JSON.stringify(join(import.meta.dir, "..", "io", "fifo-helpers.ts"))};
-    import { mkdirSync, openSync, read, readSync, writeSync } from "node:fs";
-    const open = dir => (mkdirSync(dir), openFifo(dir));
-    using full = open("full");
-    using silent = open("silent");
-    const [writer, reader] = [openSync(full.path, "w"), openSync(silent.path, "r")]; // They block.
+    import { holdWorkPool } from "bun:internal-for-testing";
+    import { openSync, readSync } from "node:fs";
+    using full = openFifo(".");
+    const writer = openSync(full.path, "w"); // It blocks.
     const buffer = Buffer.alloc(fill(full.writer));
     function take(length) {
       for (;;) {
@@ -287,15 +286,15 @@ test.skipIf(!isLinux)("a write that has waited ends while other jobs hold every 
     take(buffer.length);
     // The job is in write(), with one byte that does not fit.
     take(1);
-    for (let i = 0; i < 8; i++) read(reader, Buffer.alloc(1), () => {});
+    holdWorkPool(true);
     take(buffer.length);
     console.log((await written) - buffer.length);
-    writeSync(silent.writer, "12345678");
+    holdWorkPool(false);
   `;
   await using proc = Bun.spawn({
     cmd: [bunExe(), "-e", script],
     cwd: String(dir),
-    env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
+    env: bunEnv,
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);

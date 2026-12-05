@@ -16,6 +16,7 @@ use bun_jsc::{
 use bun_ptr::{BackRef, CellExt as _, RefPtr, ThreadSafeRefCount};
 use bun_resolver::fs;
 use bun_sys::{self, PosixStat};
+use bun_threading::work_pool::{PoolTask, Target, Work};
 use bun_threading::{Guarded, UnboundedQueue};
 
 use crate::generated_bindgen::node_fs_stat_watcher::js_StatWatcher as js;
@@ -214,7 +215,11 @@ impl StatWatcherScheduler {
         self.appended_interval.set(None);
         self.ticket.set(Some(self.vm().ticket()));
         // SAFETY: not in flight, and `work_pool_callback` adopts the ref.
-        unsafe { WorkPool::schedule(&raw mut (*self.into_raw()).task) };
+        unsafe {
+            WorkPool::schedule(&raw mut (*self.into_raw()).task, |_| {
+                Work::File(Target::Many)
+            });
+        }
     }
 
     /// Thread-pool callback (safe fn — coerces to the `WorkPoolTask.callback`
@@ -767,6 +772,12 @@ pub(crate) struct InitialStatTask {
 }
 
 bun_threading::owned_task!(InitialStatTask, task);
+
+impl PoolTask for InitialStatTask {
+    fn work(&self) -> Work<'_> {
+        Work::File(Target::Path(self.watcher.path.as_bytes()))
+    }
+}
 
 impl InitialStatTask {
     // `owned_task!` requires `fn run_owned(self: Box<Self>)`; clippy::boxed_local

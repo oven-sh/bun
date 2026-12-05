@@ -64,6 +64,10 @@ impl FdOp for WriteFile {
     /// With the global that the promise was made in.
     type Js = (jsc::JSPromiseStrong, bun_ptr::BackRef<JSGlobalObject>);
 
+    fn target(&self) -> bun_threading::work_pool::Target<'_> {
+        self.destination.data.as_file().pathlike.target()
+    }
+
     fn open(&mut self) -> Result<(JobFd, Step), Box<SystemError>> {
         let file = self.destination.data.as_file();
         let pathlike = &file.pathlike;

@@ -5,6 +5,7 @@ use bun_event_loop::AnyTaskWithExtraContext::MiniTask;
 use bun_paths::Path;
 use bun_ptr::BackRef;
 use bun_sys::{E, File, Maybe, dir_iterator};
+use bun_threading::work_pool::{Target, Work, WorkPool};
 
 use crate::node::fs::{
     find_embedded_shell_folder, forget_shell_operand, is_on_disk_at, note_found_on_disk,
@@ -499,8 +500,15 @@ impl DirTask {
                 callback: DirTask::work_pool_callback,
             },
         });
-        // SAFETY: freshly allocated.
-        unsafe { bun_threading::work_pool::WorkPool::schedule(&raw mut (*this).work_task) };
+        // SAFETY: freshly allocated. `task_manager` is live until the root finishes.
+        unsafe {
+            WorkPool::schedule(&raw mut (*this).work_task, |task| {
+                let this = bun_core::from_field_ptr!(DirTask, work_task, task);
+                let manager = &*(*this).task_manager;
+                let path = (*this).path.as_ref().unwrap_or(&manager.operand);
+                Work::File(Target::PathAt(manager.cwd, path.as_bytes()))
+            });
+        }
     }
 
     /// Recover `*mut DirTask` from the intrusive `*WorkPoolTask`.

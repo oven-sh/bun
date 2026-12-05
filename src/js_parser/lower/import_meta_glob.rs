@@ -1072,6 +1072,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
             source: self.source,
             arena: self.arena,
         };
+        let _blocking = bun_core::blocking::allow();
         let expansion = match arguments {
             Ok(literals) => finder.expand(literals, loc, host, is_bundling),
             Err(invalid) => Err(*invalid),

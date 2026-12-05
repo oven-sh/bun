@@ -5,6 +5,7 @@ use bun_core::ZBox;
 use bun_paths::Path;
 use bun_ptr::BackRef;
 use bun_sys::{E, O, S, dir_iterator};
+use bun_threading::work_pool::{Target, Work};
 
 use crate::shell::builtin::{BadFlag, Builtin, Kind};
 use crate::shell::builtins::batch::Batch;
@@ -343,6 +344,10 @@ fn civil_from_days(z: i64) -> (i32, u8, u8) {
 
 impl ShellWork for ShellLsTask {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ShellLsTask;
+    fn work(&self) -> Work<'_> {
+        Work::File(Target::PathAt(self.cwd, self.path.as_bytes()))
+    }
+
     fn run_from_thread_pool(&mut self, task: &ShellTask) {
         Self::list(self, task)
     }

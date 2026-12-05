@@ -7,6 +7,8 @@
 namespace Bun {
 
 struct NidKeyPairJobCtx : KeyPairJobCtx {
+    static constexpr bool testsPrimes = false;
+
     NidKeyPairJobCtx(int id, const KeyEncodingConfig& config)
         : KeyPairJobCtx(config.publicKeyEncoding, config.privateKeyEncoding)
         , m_id(id)

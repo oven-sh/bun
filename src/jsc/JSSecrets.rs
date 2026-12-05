@@ -1,3 +1,5 @@
+use bun_threading::work_pool::{Kind, Work};
+
 use core::ptr::NonNull;
 
 use crate::{JSGlobalObject, JSValue, JsResult, Strong};
@@ -47,6 +49,10 @@ pub(crate) struct SecretsJob {
 impl crate::JobContext for SecretsJob {
     type OffThread = Self;
     type Js = Strong;
+
+    fn work(_: &Self::OffThread) -> Work<'_> {
+        Work::Slow(Kind::Secrets)
+    }
 
     fn run(this: &mut Self, done: crate::Completion<Self>) -> Option<crate::Completion<Self>> {
         Bun__SecretsJobOptions__runTask(&this.options);

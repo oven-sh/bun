@@ -1405,7 +1405,10 @@ impl<'s> Checker<'_, 's> {
                 if spec.is_none() {
                     self.check_type_nodes(file, args);
                 }
-                self.check_type_reference_or_import(file, node)
+                self.check_type_reference_or_import(file, node);
+                if !spec.is_none() && !args.is_empty() {
+                    self.never_check_unresolved_arguments_of_import_types(file, node);
+                }
             }
             // `checkThisType`
             TypeNodeKind::Keyword(Keyword::This) => {

@@ -52824,6 +52824,10 @@
     "windows": 80,
     "windows-aarch64": 100
   },
+  "cli/check/names-in-arguments-of-import-types.test.ts": {
+    "default": 1300,
+    "asan": 5500
+  },
   "cli/check/names-in-loops-read-by-generic-calls.test.ts": {
     "default": 70,
     "asan": 316,

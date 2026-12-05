@@ -2385,6 +2385,49 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// For the import type `node` and those in its type arguments. `checkImportType` doesn't check the arguments, and
+    /// `getTypeFromImportTypeNode` gets their types unless the name isn't found or takes another number of them.
+    pub(super) fn never_check_unresolved_arguments_of_import_types(
+        &mut self,
+        file: FileId,
+        node: TypeNodeId,
+    ) {
+        let hir = self.hir(file);
+        // The nodes in a type node come right before it.
+        for inner in (0..=node.idx() as u32).rev().map(TypeNodeId) {
+            if hir[inner].pos < hir[node].pos {
+                break;
+            }
+            let TypeNodeKind::Import {
+                spec,
+                args,
+                is_typeof,
+                ..
+            } = hir[inner].kind
+            else {
+                continue;
+            };
+            let Some(first) = hir.ids(args).next().filter(|_| !spec.is_none()) else {
+                continue;
+            };
+            let symbol = (self.resolve_import_type(file, inner, false))
+                .and_then(|target| self.resolve_symbol(target).symbol());
+            let are_resolved = symbol.is_some_and(|symbol| {
+                if is_typeof {
+                    return true;
+                }
+                let params = self.type_params_of_symbol(symbol);
+                let count = hir.ids(args).count();
+                !params.is_empty()
+                    && (hir.is_js
+                        || (self.min_type_argument_count(&params)..=params.len()).contains(&count))
+            });
+            if !are_resolved {
+                self.never_check(hir[first].pos, hir[inner].end);
+            }
+        }
+    }
+
     /// `checkImportType`: `getResolutionModeOverride`
     fn modules_import_calls_and_types(&mut self, cx: &Cx<'_>) {
         let (hir, bound) = (self.hir(cx.file), self.bound(cx.file));

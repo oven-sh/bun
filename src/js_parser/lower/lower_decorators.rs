@@ -840,16 +840,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     /// Both run once per call or instance, and the nearest statement list is
     /// outside the function or class they belong to.
     fn is_param_default_or_field_initializer(&self) -> bool {
-        for scope in self.open_scopes() {
-            match scope.kind {
-                js_ast::scope::Kind::FunctionArgs => return true,
-                // Set for a field's initializer, not for its key or decorators.
-                js_ast::scope::Kind::ClassBody => return scope.forbid_arguments,
-                _ if scope.kind_stops_hoisting() => break,
-                _ => {}
-            }
+        let scope = self
+            .open_scopes()
+            .find(|s| s.kind == js_ast::scope::Kind::ClassBody || s.kind_stops_hoisting())
+            .unwrap();
+        match scope.kind {
+            js_ast::scope::Kind::FunctionArgs => true,
+            // Set for a field's initializer, not for its key or decorators.
+            js_ast::scope::Kind::ClassBody => scope.forbid_arguments,
+            _ => false,
         }
-        false
     }
 
     // ── Core lowering ────────────────────────────────────

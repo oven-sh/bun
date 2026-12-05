@@ -600,6 +600,7 @@ export const familiesNotCalled: { rows: RegExp; why: string }[] = [
 ];
 
 export const notCalled: Record<string, string> = {
+  "Bun.FFI.loadEmbedded": "it takes a C file that has been built into the executable",
   "%Expect%": alwaysThrows,
   "%ExpectTypeOf%": alwaysThrows,
   "%ServerWebSocket%": alwaysThrows,

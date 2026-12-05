@@ -4,8 +4,10 @@ import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { canTrim } from "../bundler/compile-trim-features";
 import { isHardened } from "./hardened";
+import { without } from "./harness/capabilities";
 import { built, slot, spawned, unsupported } from "./harness/commands";
 import { test } from "./harness/default-timeout";
+import "./harness/real-executables";
 import { withoutDebugInformation } from "./harness/without-debug-information";
 
 const files = {
@@ -66,9 +68,25 @@ const files = {
     #ifdef __linux__
     #include <sys/prctl.h>
     #else
-    #define prctl(...) 0
+    #define prctl(...) -1
     #endif
-    int main(int argc, char **argv) { printf("%d %s %d\\n", argc, argv[1], prctl(66, 0, 0, 0, 0)); return 5; }`,
+    int main(int argc, char **argv) {
+      // If nothing has been refused, the kernel must not know how.
+      printf("%d %s %d\\n", argc, argv[1], prctl(66, 0, 0, 0, 0) ?: prctl(65, 3, 0, 0, 0));
+      return 5;
+    }`,
+  "number.c": `
+    #include <node_api.h>
+    NAPI_MODULE_INIT() {
+      napi_value number;
+      napi_create_int32(env, 7, &number);
+      napi_set_named_property(env, exports, "number", number);
+      return exports;
+    }`,
+  "addon-as-functions.ts": `
+    import "./number.c";
+    const name = require("fs").readdirSync(import.meta.dir).find(name => name.startsWith("number-") && name.endsWith(".c"));
+    try { console.log((Bun as any).FFI.loadEmbedded(import.meta.dir + "/" + name)[0]); } catch (error: any) { console.log(error.message); }`,
   "main-with-env.c": `
     #include <node_api.h>
     #include <stdio.h>
@@ -146,7 +164,7 @@ describe.skipIf(!!unsupported || !(isLinux || isMacOS || isWindows)).concurrent(
   test("main() runs where memory cannot be written and then run", () =>
     slot(async () => {
       const { stdout, stderr, exitCode } = await compileAndRun("main.c", trims);
-      expect([isHardened ? 1 : 3, 0, -1].map(bits => `2 arg ${bits}\n`)).toContain(stdout);
+      expect([isHardened ? 1 : 3, -1].map(bits => `2 arg ${bits}\n`)).toContain(stdout);
       expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 5 });
     }));
 
@@ -159,7 +177,7 @@ describe.skipIf(!!unsupported || !(isLinux || isMacOS || isWindows)).concurrent(
       });
     }));
 
-  test.skipIf(!canTrim).each([
+  test.skipIf(!!without("--trim support")).each([
     ["plain.ts", false, 0],
     ["main.c", false, 5],
     ["main-with-env.c", true, 6],
@@ -171,13 +189,24 @@ describe.skipIf(!!unsupported || !(isLinux || isMacOS || isWindows)).concurrent(
     }),
   );
 
+  test("the list of functions holds nothing else", () =>
+    slot(async () => {
+      expect(await compileAndRun("addon-as-functions.ts", [])).toMatchObject({
+        stdout: "the exports are not all functions\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    }));
+
   test.skipIf(isWindows)("--aot-symbols names the functions", () =>
     slot(async () => {
       const count = async (...flags: string[]) => {
         let found = 0;
-        await compileAndRun("protection.ts", flags, (_, executable) => {
-          found = readFileSync(executable, "latin1").split("show_all\0").length;
+        const ran = await compileAndRun("protection.ts", flags, (_, executable) => {
+          const bytes = readFileSync(executable);
+          for (let at = 0; (at = bytes.indexOf("show_all\0", at) + 1);) found++;
         });
+        expect(ran).toMatchObject({ stderr: "", exitCode: 0 });
         return found;
       };
       expect(await count("--aot-symbols")).toBeGreaterThan(await count());
@@ -193,7 +222,7 @@ describe.skipIf(!!unsupported || !(isLinux || isMacOS || isWindows)).concurrent(
       expect(exitCode).toBe(1);
     }));
 
-  test.skipIf(isHardened)("bun test --aot", () =>
+  test.skipIf(!without("hardened build"))("bun test --aot", () =>
     slot(async () => {
       using dir = tempDir("aot-c", files);
       const { stderr, exitCode } = await spawned([bunExe(), "test", "--aot", "./c.test.ts"], String(dir), bunEnv);

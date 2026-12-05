@@ -138,7 +138,7 @@ impl MachoFile {
         })
     }
 
-    /// Call before `write_section`, which sizes the signature from the offsets this moves.
+    /// Call before `write_sections`, which sizes the signature from the offsets this moves.
     /// What lies at `native_code_address` or above is in the second section behind the payload's.
     pub fn add_symbols(
         &mut self,

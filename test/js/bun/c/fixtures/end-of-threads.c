@@ -17,9 +17,12 @@ static void leave(void) { pthread_exit((void *)7); }
 static void *first(void *unused) { own = 6; pthread_setspecific(key, &key); leave(); return 0; }
 static void *last(void *unused) { pthread_mutex_lock(&gate); printf("last %ld\n", hot(1)); return 0; }
 static void *nothing(void *unused) { own++; return 0; }
+// Ahead of LeakSanitizer, which misses the stack of the main thread.
+static void end_child(void) { _exit(0); }
 static void *forks(void *unused) {
   pthread_t thread; int status, child = fork();
   if (child) { waitpid(child, &status, 0); return (void *)(long)status; }
+  if (getenv("LSAN_OPTIONS")) atexit(end_child);
   pthread_create(&thread, 0, nothing, 0);
   pthread_join(thread, 0);
   return 0;

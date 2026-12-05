@@ -56,7 +56,7 @@ impl<'a> NativePrograms<'a> {
 impl<'a> NativePrograms<'a> {
     /// Returns what stands for the file, if it is one of them.
     pub(crate) fn take(&mut self, file: &'a OutputFile) -> Option<Vec<u8>> {
-        let bytes = Some(file.value.as_slice()).filter(|_| file.loader == bun_ast::Loader::C)?;
+        let bytes = (file.loader == bun_ast::Loader::C).then(|| file.value.as_slice())?;
         let stand_in = bun_cc::relocatable::stand_in_for(bytes, self.0.len() as u32)?;
         self.0.push(bytes);
         Some(stand_in)

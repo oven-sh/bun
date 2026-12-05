@@ -77,11 +77,6 @@ impl Segments {
         let room = unsafe { Room::with_pages_from(loaded, layout, hint) }?;
         Some(Segments::within(room, layout))
     }
-
-    pub fn code(&self) -> Range<usize> {
-        let base = self.base.addr();
-        base + self.layout.code as usize..base + self.layout.data as usize
-    }
 }
 
 impl Loaded for Segments {

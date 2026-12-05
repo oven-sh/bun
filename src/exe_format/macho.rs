@@ -150,7 +150,8 @@ impl MachoFile {
         Some(payload.vmaddr + offset_behind_payload(payload_length, CUT_ALIGNMENT))
     }
 
-    pub fn write_section(&mut self, data: &[u8], has_code: bool) -> Result<(), MachoError> {
+    #[cfg(test)]
+    pub(crate) fn write_section(&mut self, data: &[u8], has_code: bool) -> Result<(), MachoError> {
         self.write_sections(data, has_code, None)
     }
 
@@ -565,7 +566,7 @@ impl MachoFile {
         Ok(())
     }
 
-    /// What `write_section` and `add_symbols` leave as the template has it.
+    /// What `write_sections` and `add_symbols` leave as the template has it.
     fn bytes_of_template(&self) -> core::ops::Range<usize> {
         size_of::<macho::mach_header_64>() + self.header.sizeofcmds as usize
             ..self.section.offset as usize

@@ -52,7 +52,19 @@ fn parts_of(file: &'static File) -> (&'static [u8], &'static [u8]) {
 }
 
 pub(crate) fn load_embedded(cx: &mut JsScope<'_>, path: &[u8]) -> JsResult<JSValue> {
-    load_embedded_addon(cx, path)?.values(cx.global())
+    let (exports, global) = (load_embedded_addon(cx, path)?, cx.global());
+    let refuse = || global.throw_type_error(format_args!("the exports are not all functions"));
+    if !exports.is_object() {
+        return Err(refuse());
+    }
+    let list = exports.values(global)?;
+    let mut all = list.array_iterator(global)?;
+    while let Some(export) = all.next()? {
+        if !export.is_callable() {
+            return Err(refuse());
+        }
+    }
+    Ok(list)
 }
 
 pub(crate) fn load_embedded_addon(cx: &mut JsScope<'_>, path: &[u8]) -> JsResult<JSValue> {

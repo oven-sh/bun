@@ -27,7 +27,7 @@ async function check(size: number, parameter: (next: string) => string, result: 
 
 const sizes = [32, 64].flatMap(size => [1, 8].map(threads => [size, threads] as const));
 
-test.each(sizes)(
+test.concurrent.each(sizes)(
   "a ring of %d functions, every other one with a pattern as a parameter, at %d threads",
   async (size, threads) => {
     const expected = Array.from({ length: size }, (_, i) =>
@@ -41,17 +41,14 @@ test.each(sizes)(
   },
 );
 
-test.each(sizes)(
+test.concurrent.each(sizes)(
   "a ring of %d functions whose patterns have a default that reads another name, at %d threads",
   async (size, threads) => {
-    const { errors, ranOutOfStack, exitCode } = await check(
-      size,
-      next => `q = ${next}(1), r = q`,
-      "a ? q : r",
-      threads,
-    );
-    expect({ errors: errors.filter(error => error.endsWith("TS7023")), ranOutOfStack, exitCode }).toEqual({
-      errors: Array.from({ length: size }, (_, i) => `${i + 1} TS7023`),
+    const expected = Array.from({ length: size }, (_, i) =>
+      i % 2 === 0 ? [`${i + 1} TS7023`, `${i + 1} TS7022`, `${i + 1} TS7022`] : [`${i + 1} TS7023`],
+    ).flat();
+    expect(await check(size, next => `q = ${next}(1), r = q`, "r", threads)).toEqual({
+      errors: expected,
       ranOutOfStack: false,
       exitCode: 1,
     });

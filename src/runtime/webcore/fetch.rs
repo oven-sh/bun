@@ -1365,7 +1365,7 @@ fn fetch_impl(
                 promise,
                 global: jsc::GlobalRef::from(global_this),
             };
-            let _ = s3::upload_stream(
+            s3::upload_stream(
                 credentials_with_options.credentials.dupe(),
                 url.s3_path(),
                 readable_stream.get().unwrap(),
@@ -1378,9 +1378,7 @@ fn fetch_impl(
                 headers.as_ref().and_then(|h| h.get_content_encoding()),
                 proxy_url,
                 credentials_with_options.request_payer,
-                Some(Box::new(move |result| {
-                    let _ = s3_stream.resolve(result);
-                })),
+                Some(Box::new(move |result| s3_stream.resolve(result))),
             )?;
             return Ok(promise_value);
         }

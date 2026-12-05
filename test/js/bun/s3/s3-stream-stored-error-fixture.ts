@@ -19,6 +19,17 @@ function outcome<T>(promise: Promise<T>, resolved: (value: T) => string): Promis
   return promise.then(resolved, (error: { code?: string; name?: string }) => `rejected ${error.code ?? error.name}`);
 }
 
+// For a call that settles without I/O: a few turns of the event loop are enough for it. A promise
+// that is still pending after them never settles.
+async function outcomeWithoutIO<T>(promise: Promise<T>, resolved: (value: T) => string): Promise<string> {
+  let result = "pending";
+  void outcome(promise, resolved).then(value => (result = value));
+  for (let turn = 0; turn < 10 && result === "pending"; turn++) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  return result;
+}
+
 async function count(stream: Body) {
   let bytes = 0;
   for await (const chunk of stream) bytes += chunk.length;
@@ -65,12 +76,13 @@ async function stored() {
       return new Response("", { headers: { ETag: '"etag"' } });
     },
   });
-  const client = new Bun.S3Client({
+  const destination = {
     endpoint: `http://127.0.0.1:${bucket.port}`,
     accessKeyId: "id",
     secretAccessKey: "secret",
     bucket: "bucket",
-  });
+  };
+  const client = new Bun.S3Client(destination);
   results["client.write(key, new Response(stream))"] = await outcome(
     client.write("copy", new Response(failed())),
     bytes => `resolved ${bytes} bytes`,
@@ -78,6 +90,57 @@ async function stored() {
   results["Bun.write(s3file, new Response(stream))"] = await outcome(
     Bun.write(client.file("copy"), new Response(failed())),
     bytes => `resolved ${bytes} bytes`,
+  );
+  // Each way to copy the stream itself into S3. fetch() resolves a 500 response for an upload
+  // that failed. It used to stay pending for a stream that had failed already.
+  const sinks: Record<string, (stream: Body, options: object) => Promise<unknown>> = {
+    "client.write(key, stream)": (stream, options) => client.write("copy", stream, options),
+    "client.file(key).write(stream)": (stream, options) => client.file("copy").write(stream, options),
+    "Bun.write(s3file, stream)": (stream, options) => Bun.write(client.file("copy"), stream, options),
+    "fetch('s3://', { method: 'PUT', body: stream })": (stream, options) =>
+      fetch("s3://copy", { method: "PUT", body: stream, s3: options }),
+  };
+  const copied = (value: unknown) =>
+    value instanceof Response ? `resolved ${value.status} ${value.statusText}` : `resolved ${value} bytes`;
+  for (const [name, sink] of Object.entries(sinks)) {
+    // A sink throws for a stream that it cannot take.
+    const copy = (stream: Body, options: object = destination) =>
+      outcomeWithoutIO((async () => sink(stream, options))(), copied);
+
+    // The first copy ends the stream with its failure, so nothing takes the stream again. It
+    // used to leave the stream as a complete, empty one, and the second copy stored an empty object.
+    const twice = failed();
+    results[`${name}, twice`] = [await copy(twice), await copy(twice)];
+
+    // Something took a reader and gave it back. The upload has a native path only for a stream
+    // that nothing has started, so the pump reports the failure of this one.
+    const started = failed();
+    started.getReader().releaseLock();
+    results[`${name}, after getReader().releaseLock()`] = [
+      await copy(started),
+      started.locked ? "locked" : "not locked",
+    ];
+
+    // An option getter takes a reader after the sink checked the stream. The failure stays with
+    // that reader.
+    const taken = failed();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    const options = {
+      ...destination,
+      get accessKeyId() {
+        reader ??= taken.getReader();
+        return destination.accessKeyId;
+      },
+    };
+    results[`${name}, an option getter takes a reader`] = [
+      await copy(taken, options),
+      await outcome(reader!.read(), () => "read resolved"),
+    ];
+  }
+  // An S3 file is sent as its stream.
+  results["fetch('s3://', { method: 'PUT', body: s3file })"] = await outcomeWithoutIO(
+    fetch("s3://copy", { method: "PUT", body: new Bun.S3Client({}).file("source"), s3: destination }),
+    copied,
   );
   // Waits for requests in flight, so a PUT that went out is counted.
   await bucket.stop();

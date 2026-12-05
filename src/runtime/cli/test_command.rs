@@ -2701,11 +2701,7 @@ impl TestCommand {
                 environment: ctx.test_options.environment,
                 coverage_skips_test_files: ctx.test_options.coverage.skip_test_files,
                 reports_to_junit: ctx.test_options.reporters.junit,
-                // SAFETY: only `Arguments` stores it, from `RegularExpression::init`, and nothing frees it.
-                filter_regex: ctx
-                    .test_options
-                    .test_filter_regex()
-                    .map(|p| unsafe { p.cast::<jsc::RegularExpression>().as_ref() }),
+                filter_regex: ctx.test_options.test_filter_regex.take(),
                 snapshots: RefCell::new(Snapshots::init(ctx.test_options.update_snapshots)),
                 bun_test_root: bun_test::BunTestRoot::init(),
                 current_file: jest::CurrentFile::default(),

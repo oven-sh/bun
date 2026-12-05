@@ -3,7 +3,7 @@ use bun_js_parser::ImportMetaGlobHost;
 use bun_paths::Path;
 
 use crate::dir_info::DirInfo;
-use crate::package_json::{ESModule, Status};
+use crate::package_json::{ESModule, MacroKey, Status};
 use crate::resolver::Resolver;
 use crate::tsconfig_json::TSConfigJSON;
 
@@ -101,6 +101,7 @@ impl Resolver<'_> {
         let specifier = swap(glob, b'\\', ESCAPE);
         let resolution = ESModule {
             conditions: &self.opts.conditions.import,
+            macro_key: MacroKey::Condition,
             debug_logs: None,
             stack_check: bun_core::StackCheck::init(),
         }

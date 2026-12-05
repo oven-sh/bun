@@ -1340,9 +1340,22 @@ impl Entry {
 
 pub type ConditionsMap = StringArrayHashMap<()>;
 
+/// How a resolve takes the "macro" key of an "exports" or "imports" object.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum MacroKey {
+    /// It matches if it is in the `ConditionsMap`, which is so only for `Target::BunMacro`.
+    Condition,
+    /// It matches: the resolve is for a macro import.
+    Matches,
+    /// It matches, and before the keys that are listed before it. This finds a "macro" key that a macro import
+    /// does not reach.
+    MatchesFirst,
+}
+
 pub(crate) struct ESModule<'a> {
     pub(crate) debug_logs: Option<&'a mut resolver::DebugLogs>,
     pub(crate) conditions: &'a ConditionsMap,
+    pub(crate) macro_key: MacroKey,
     /// `resolve_target` uses bigger stack frames than the JSON parser, so it can overflow on a target that parsed.
     pub(crate) stack_check: StackCheck,
 }
@@ -2104,9 +2117,24 @@ impl<'a> ESModule<'a> {
                 }
             }
             EntryData::Map(object) => {
+                if self.macro_key == MacroKey::MatchesFirst
+                    && let Some(entry) = object.list.iter().find(|entry| &*entry.key == b"macro")
+                {
+                    let result = self.resolve_target::<PATTERN>(
+                        package_url,
+                        &entry.value,
+                        subpath,
+                        internal,
+                    );
+                    if !result.status.is_undefined() {
+                        return result;
+                    }
+                }
                 for entry in object.list.iter() {
                     let key: &[u8] = &entry.key;
-                    if self.conditions.contains_key(key) {
+                    if self.conditions.contains_key(key)
+                        || (self.macro_key != MacroKey::Condition && key == b"macro")
+                    {
                         if let Some(log) = self.debug_logs.as_deref_mut() {
                             log.add_note_fmt(format_args!(
                                 "The key \"{}\" matched",

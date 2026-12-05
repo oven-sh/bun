@@ -134,7 +134,7 @@ use std::borrow::Cow;
 use crate::fs as Fs;
 use crate::fs::FilenameStoreAppender;
 use crate::node_fallbacks as NodeFallbackModules;
-use crate::package_json::{BrowserMap, ESModule, PackageJSON};
+use crate::package_json::{BrowserMap, ESModule, MacroKey, PackageJSON};
 use crate::tsconfig_json::TSConfigJSON;
 
 pub use crate::data_url::DataURL;
@@ -460,6 +460,9 @@ pub struct Resolver<'a> {
     /// over "module" in package.json
     pub prefer_module_field: bool,
 
+    /// Not `MacroKey::Condition` only while a macro import is resolved.
+    pub(crate) macro_key: MacroKey,
+
     /// This is an array of paths to resolve against. Used for passing an
     /// object '{ paths: string[] }' to `require` and `resolve`; This field
     /// is overwritten while the resolution happens.
@@ -540,6 +543,7 @@ impl<'a> Resolver<'a> {
             mutex: from.mutex,
             dir_cache: from.dir_cache,
             prefer_module_field: from.prefer_module_field,
+            macro_key: MacroKey::Condition,
             // Transient per-resolve scratch (only set for `require(..., {paths})`);
             // never carried across worker init.
             custom_dir_paths: None,
@@ -892,6 +896,7 @@ impl<'a> Resolver<'a> {
             standalone_module_graph: None,
             outfile_of_build: None,
             prefer_module_field: true,
+            macro_key: MacroKey::Condition,
             custom_dir_paths: None,
             resolves_for_code_from_disk: false,
             packages_of_code_from_disk: Vec::new(),
@@ -1766,6 +1771,30 @@ impl<'a> Resolver<'a> {
             ResultUnion::NotFound => Err(crate::Error::ModuleNotFound),
             ResultUnion::Failure(e) => Err(e),
         }
+    }
+
+    /// The file of a macro import. The "macro" key of an "exports" or "imports" object matches, and every key
+    /// that matches for an `import` statement.
+    pub fn resolve_macro_import<'r>(
+        &mut self,
+        source_dir: &[u8],
+        import_path: &'r [u8],
+    ) -> crate::CrateResult<Result<'r>> {
+        let mut this = SetForScope::new(self, |this| &mut this.macro_key, MacroKey::Matches);
+        this.resolve(source_dir, import_path, ast::ImportKind::Stmt)
+    }
+
+    /// Whether a macro import that resolved to `resolved` has a "macro" key that it did not reach, because a key
+    /// that is listed before it matched.
+    pub fn macro_import_skips_macro_key(
+        &mut self,
+        source_dir: &[u8],
+        import_path: &[u8],
+        resolved: &[u8],
+    ) -> bool {
+        let mut this = SetForScope::new(self, |this| &mut this.macro_key, MacroKey::MatchesFirst);
+        this.resolve(source_dir, import_path, ast::ImportKind::Stmt)
+            .is_ok_and(|result| result.path_pair.primary.text != resolved)
     }
 
     /// Runs a resolution but also checking if a Bun Bake framework has an
@@ -2942,6 +2971,7 @@ impl<'a> Resolver<'a> {
                                                 }
                                                 _ => &this.opts.conditions.import,
                                             },
+                                            macro_key: this.macro_key,
                                             debug_logs: this.debug_logs.as_mut(),
                                             stack_check: StackCheck::init(),
                                         }
@@ -2994,6 +3024,7 @@ impl<'a> Resolver<'a> {
                                                 }
                                                 _ => &this.opts.conditions.import,
                                             },
+                                            macro_key: this.macro_key,
                                             debug_logs: this.debug_logs.as_mut(),
                                             stack_check: StackCheck::init(),
                                         }
@@ -3435,6 +3466,7 @@ impl<'a> Resolver<'a> {
                                                 }
                                                 _ => &this.opts.conditions.import,
                                             },
+                                            macro_key: this.macro_key,
                                             debug_logs: this.debug_logs.as_mut(),
                                             stack_check: StackCheck::init(),
                                         }
@@ -3471,6 +3503,7 @@ impl<'a> Resolver<'a> {
                                                 }
                                                 _ => &this.opts.conditions.import,
                                             },
+                                            macro_key: this.macro_key,
                                             debug_logs: this.debug_logs.as_mut(),
                                             stack_check: StackCheck::init(),
                                         }
@@ -5033,6 +5066,7 @@ impl<'a> Resolver<'a> {
                 }
                 _ => &this.opts.conditions.import,
             },
+            macro_key: this.macro_key,
             debug_logs: this.debug_logs.as_mut(),
             stack_check: StackCheck::init(),
         }

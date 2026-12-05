@@ -91,13 +91,15 @@ When shipping a library containing a macro to npm or another package registry, u
 {
   "name": "my-package",
   "exports": {
+    "macro": "./index.macro.js",
     "import": "./index.js",
     "require": "./index.js",
-    "default": "./index.js",
-    "macro": "./index.macro.js"
+    "default": "./index.js"
   }
 }
 ```
+
+List `"macro"` first. The first condition that matches decides the file, and a macro import also matches `"import"` and `"default"`.
 
 With this configuration, users can consume your package at runtime or at bundle-time using the same import specifier:
 
@@ -106,7 +108,30 @@ import pkg from "my-package"; // runtime import
 import { macro } from "my-package" with { type: "macro" }; // macro import
 ```
 
-The first import resolves to `./node_modules/my-package/index.js`; Bun's bundler resolves the second to `./node_modules/my-package/index.macro.js`.
+The first import resolves to `./node_modules/my-package/index.js`; Bun resolves the second to `./node_modules/my-package/index.macro.js`.
+
+Files that the macro imports also resolve with `"macro"`. If a macro fails and its package lists `"macro"` after a condition that matched, Bun prints a warning that says so.
+
+<Note>
+  The `"macro"` condition requires Bun v1.4.6 or newer. Older versions resolve a macro import like any other import.
+</Note>
+
+To support older versions too, export the macro file under a subpath of its own and import it as `my-package/macro`:
+
+```json title="package.json" icon="file-json"
+{
+  "name": "my-package",
+  "exports": {
+    ".": {
+      "macro": "./index.macro.js",
+      "import": "./index.js",
+      "require": "./index.js",
+      "default": "./index.js"
+    },
+    "./macro": "./index.macro.js"
+  }
+}
+```
 
 ## Execution
 
@@ -118,7 +143,7 @@ All macros run on one separate thread, which lasts until the process exits.
 
 - Macros share nothing with the code that imports them: not globals, modules, `Bun.plugin()` registrations, changes to `process.env`, the IPC channel, or the debugger.
 - Macros share all of that with each other. Each file that a macro imports is loaded once per process.
-- Files that a macro imports use the command line flags and `bunfig.toml`, not the options passed to `Bun.build()` or `Bun.Transpiler`. Their packages are not [auto-installed](/runtime/auto-install).
+- Files that a macro imports use the command line flags and `bunfig.toml`, not the options passed to `Bun.build()` or `Bun.Transpiler`. They resolve packages for Bun, with the `"macro"` [export condition](#export-condition-macro). Their packages are not [auto-installed](/runtime/auto-install).
 - The thread that loads the entry point, a test file or a module from an `onLoad` plugin, or calls `require()`, `transformSync()` or `scan()`, is blocked until the macro finishes. A macro that waits for that thread never finishes.
 
 ## Dead code elimination

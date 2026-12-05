@@ -11,9 +11,10 @@ const lastingCopyOfThisModule: () => typeof setup = $newCppFunction(
   "jsFunctionTestEnvironmentModuleOfLastingRealm",
   0,
 );
+const hasReadOnlyBuiltins: () => boolean = $newCppFunction("TestEnvironment.cpp", "jsFunctionHasReadOnlyBuiltins", 0);
 
 const { captureStackTrace } = Error;
-const { isExtensible } = Object;
+const { getPrototypeOf, isExtensible, prototype: ObjectPrototype } = Object;
 const ordinaryHasInstance = Function.prototype[Symbol.hasInstance];
 const NativeBlob = Blob;
 const NativeFormData = FormData;
@@ -262,6 +263,37 @@ function acceptBinaryDataOfOtherRealms(win: any) {
   }
 }
 
+// The other classes that happy-dom tests what it's given against, with `instanceof`.
+// prettier-ignore
+const CLASSES_OF_ARGUMENTS = [
+  "Buffer", "Date", "Error", "Promise", "ReadableStream", "RegExp", "URL", "URLSearchParams",
+] as const;
+
+function classesOfArguments() {
+  const classes: Function[] = [];
+  for (let i = 0; i < CLASSES_OF_ARGUMENTS.length; i++) $arrayPush(classes, globalThis[CLASSES_OF_ARGUMENTS[i]]);
+  return classes;
+}
+
+let classesOfTestFile: Function[];
+
+function acceptInstancesOfTestFiles() {
+  const classes = classesOfArguments();
+  for (let i = 0; i < classes.length; i++) {
+    const constructor = classes[i];
+    $Object.$defineProperty(constructor, Symbol.hasInstance, {
+      __proto__: null,
+      value(this: unknown, value: unknown) {
+        return (
+          ordinaryHasInstance.$call(this, value) ||
+          (this === constructor && ordinaryHasInstance.$call(classesOfTestFile[i], value))
+        );
+      },
+      configurable: true,
+    } as PropertyDescriptor);
+  }
+}
+
 function createJSDOM(requireFromTest: NodeJS.Require, exports: any, options: any): Environment | string {
   const { CookieJar, JSDOM, ResourceLoader, VirtualConsole } = exports;
   if (typeof JSDOM !== "function") return "the package does not export JSDOM";
@@ -349,8 +381,18 @@ function createJSDOM(requireFromTest: NodeJS.Require, exports: any, options: any
   return { ...globals, forgetLastFile, close: () => win.close() };
 }
 
+// prettier-ignore
+const HAPPY_DOM_KEYS = [
+  "Request", "Response", "MessagePort", "fetch", "Headers", "AbortController", "AbortSignal", "URL", "URLSearchParams",
+  "FormData",
+];
+
+function windowClassOfHappyDOM(exports: any) {
+  return exports.GlobalWindow || exports.Window;
+}
+
 function createHappyDOM(_: NodeJS.Require, exports: any, options: any): Environment | string {
-  const Window = exports.GlobalWindow || exports.Window;
+  const Window = windowClassOfHappyDOM(exports);
   if (typeof Window !== "function") return "the package does not export Window";
   const win = new Window({
     ...options,
@@ -358,16 +400,15 @@ function createHappyDOM(_: NodeJS.Require, exports: any, options: any): Environm
     url: options.url || "http://localhost:3000",
     settings: { ...options.settings, disableErrorCapturing: true },
   });
-  // prettier-ignore
-  const globals = windowProperties(win, [
-    "Request", "Response", "MessagePort", "fetch", "Headers", "AbortController", "AbortSignal", "URL",
-    "URLSearchParams", "FormData",
-  ]);
+  const globals = windowProperties(win, HAPPY_DOM_KEYS);
   addReportError(win, globals);
   return {
     ...globals,
     async close() {
-      if (win.close && win.happyDOM.abort) {
+      // Since happy-dom 18, `win.close()` only closes a window that a script has opened.
+      if (!win.closed && win.happyDOM.close) {
+        await win.happyDOM.close();
+      } else if (win.close && win.happyDOM.abort) {
         await win.happyDOM.abort();
         win.close();
       } else {
@@ -395,6 +436,30 @@ function openWindowForJSDOMToKeep({ JSDOM }: any) {
   } catch {}
 }
 
+// jsdom makes its classes for each window. The windows of happy-dom share most of theirs, and the package doesn't export
+// them all. They're taken from a window that is no test file's, because the snapshot keeps it alive.
+function saveClassesOfHappyDOM(exports: any): (() => void) | undefined {
+  const shared: object[] = [];
+  try {
+    const win = new (windowClassOfHappyDOM(exports))();
+    // The window also has classes of node:stream, which --isolate=modules leaves as a file left them.
+    const { keys } = windowProperties(win, HAPPY_DOM_KEYS);
+    for (let i = 0; i < keys.length; i++) {
+      const value = win[keys[i]];
+      if (!$isObject(value)) continue;
+      const prototype = getPrototypeOf(value);
+      // Such as NodeFilter. An instance of a class, such as `document`, is this window's alone.
+      if (typeof value === "function" || prototype === ObjectPrototype) $arrayPush(shared, value);
+      else if (prototype) $arrayPush(shared, prototype);
+    }
+  } catch {
+    return;
+  }
+  return require("internal/test/saved_properties")(shared);
+}
+
+const restorersOfClasses = new $Map<string, (() => void) | undefined>();
+
 function find(name: string, file: string, outlivesTestFiles: boolean) {
   const requireFromTest = createRequire(file);
   let packagePath: string;
@@ -408,6 +473,8 @@ function find(name: string, file: string, outlivesTestFiles: boolean) {
     requireFromTest,
     load() {
       if (failedToLoad.$has(packagePath)) throw failedToLoad.$get(packagePath);
+      // All of them, because the packages share the builtins of this global.
+      restorersOfClasses.$forEach(restore => restore?.());
       const isLoaded = packagePath in requireFromTest.cache;
       let exports;
       try {
@@ -417,6 +484,8 @@ function find(name: string, file: string, outlivesTestFiles: boolean) {
         throw error;
       }
       if (outlivesTestFiles && !isLoaded && name === "jsdom") openWindowForJSDOMToKeep(exports);
+      if (outlivesTestFiles && name === "happy-dom" && !(isLoaded && restorersOfClasses.$has(packagePath)))
+        restorersOfClasses.$set(packagePath, saveClassesOfHappyDOM(exports));
       return exports;
     },
   };
@@ -435,7 +504,7 @@ function open(
   const found = (lasting ? lasting.find : find)(name, file, !keep);
   if (typeof found === "string") return found;
   // happy-dom's window has the classes of the global that the package is loaded into.
-  if (name === "happy-dom") lasting?.acceptBinaryDataOfTestFiles();
+  if (name === "happy-dom") lasting?.acceptValuesOfTestFile(classesOfArguments());
   const { packagePath, requireFromTest } = found;
 
   const id = `${packagePath}\n${optionsText ?? ""}`;
@@ -666,11 +735,14 @@ function setup(
 }
 
 setup.find = find;
-let acceptsBinaryDataOfTestFiles = false;
-setup.acceptBinaryDataOfTestFiles = () => {
-  if (acceptsBinaryDataOfTestFiles) return;
-  acceptsBinaryDataOfTestFiles = true;
+let acceptsValuesOfTestFiles = false;
+setup.acceptValuesOfTestFile = (classes: Function[]) => {
+  classesOfTestFile = classes;
+  if (acceptsValuesOfTestFiles) return;
+  acceptsValuesOfTestFiles = true;
   acceptBinaryDataOfOtherRealms(globalThis);
+  // With --aot the engine only lets BINARY_CLASSES have another `Symbol.hasInstance`.
+  if (!hasReadOnlyBuiltins()) acceptInstancesOfTestFiles();
 };
 // For internal/test/globals.ts.
 setup.isEnvironmentGlobal = (key: PropertyKey) => originalDescriptors.$has(key as string);

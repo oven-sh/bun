@@ -51,6 +51,11 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionTestEnvironmentModuleOfLastingRealm, (JSC::JS
     return Bun__TestEnvironment__setupFunction(lastingRealm(JSC::getVM(globalObject)));
 }
 
+JSC_DEFINE_HOST_FUNCTION(jsFunctionHasReadOnlyBuiltins, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
+{
+    return JSC::JSValue::encode(JSC::jsBoolean(JSC::getVM(globalObject).hasCompiledCode()));
+}
+
 // Whether every change to an own property of `object` changes its structure or one of its property slots.
 static bool showsChangesInSlots(JSC::VM& vm, JSC::JSObject* object, JSC::Structure* structure)
 {

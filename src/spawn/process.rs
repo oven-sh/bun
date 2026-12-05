@@ -10,7 +10,7 @@ use core::sync::atomic::Ordering;
 #[cfg(windows)]
 use std::os::windows::io::{AsHandle as _, AsRawHandle as _, OwnedHandle};
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(unix)]
 use bun_core::Global;
 #[cfg(unix)]
 use bun_core::Output;
@@ -1620,7 +1620,6 @@ mod spawn_process_body {
             safe fn tcgetpgrp(fd: c_int) -> libc::pid_t;
             safe fn tcsetpgrp(fd: c_int, pgrp: libc::pid_t) -> c_int;
             safe fn getpgrp() -> libc::pid_t;
-            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
             safe fn getppid() -> libc::pid_t;
             safe fn isatty(fd: c_int) -> c_int;
             /// No args; returns -1/errno on failure. macOS-only caller below.
@@ -1960,8 +1959,20 @@ mod spawn_process_body {
                     // plain poll() loop so `.buffer` stdio still drains instead
                     // of being dropped (or deadlocking) in a blind `wait4()`.
                 }
+                // With `--no-orphans`, Linux ends this process when its parent ends. Elsewhere that's an event of a
+                // kqueue, and the one that waits for it belongs to the foreground child. So look from time to time.
+                let is_linux = cfg!(any(target_os = "linux", target_os = "android"));
+                let parent = match options.foreground || is_linux {
+                    true => None,
+                    false => ParentDeathWatchdog::ppid_to_watch(),
+                };
                 while out_fds_to_wait_for[0] != Fd::INVALID || out_fds_to_wait_for[1] != Fd::INVALID
                 {
+                    if parent.is_some_and(|parent| getppid() != parent) {
+                        // Several threads can get here, and `exit` is for one.
+                        static EXIT: std::sync::Once = std::sync::Once::new();
+                        EXIT.call_once(|| Global::exit(ParentDeathWatchdog::EXIT_CODE as u32));
+                    }
                     for i in 0..2 {
                         if let Some(err) =
                             drain_fd(&mut out_fds_to_wait_for[i], &mut out_files[i], &mut out[i])
@@ -1987,7 +1998,8 @@ mod spawn_process_body {
                         break;
                     }
 
-                    let rc = bun_core::poll_once(&mut poll_fds_buf[..poll_len], -1);
+                    let timeout = if parent.is_some() { 100 } else { -1 };
+                    let rc = bun_core::poll_once(&mut poll_fds_buf[..poll_len], timeout);
                     match bun_sys::get_errno(rc as isize) {
                         bun_sys::E::SUCCESS => {}
                         bun_sys::E::EAGAIN | bun_sys::E::EINTR => continue,

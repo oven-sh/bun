@@ -220,11 +220,17 @@ fn run_to_end(
     foreground: bool,
 ) -> Result<crate::api::bun::process::sync::Result, Vec<u8>> {
     use crate::api::bun::process::sync::{Options as SpawnOptions, SyncStdio, spawn};
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    static BACKGROUND_CHILDREN: AtomicUsize = AtomicUsize::new(0);
-    debug_assert!(!foreground || BACKGROUND_CHILDREN.load(Ordering::Relaxed) == 0);
-    BACKGROUND_CHILDREN.fetch_add(usize::from(!foreground), Ordering::Relaxed);
-    scopeguard::defer! { BACKGROUND_CHILDREN.fetch_sub(usize::from(!foreground), Ordering::Relaxed); }
+    #[cfg(debug_assertions)]
+    let _counted = {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static BACKGROUND_CHILDREN: AtomicUsize = AtomicUsize::new(0);
+        let count = usize::from(!foreground);
+        assert!(!foreground || BACKGROUND_CHILDREN.load(Ordering::SeqCst) == 0);
+        BACKGROUND_CHILDREN.fetch_add(count, Ordering::SeqCst);
+        scopeguard::guard((), move |()| {
+            BACKGROUND_CHILDREN.fetch_sub(count, Ordering::SeqCst);
+        })
+    };
     let mut variables = bun_dotenv::Loader::init();
     let is_ready = variables.load_process().is_ok() && adapt(&mut variables.map);
     if !is_ready {
@@ -316,6 +322,16 @@ pub(crate) fn run_and_exit(
     if let Some(cwd) = cwd {
         change_directory(cwd);
     }
+    let memory = super::lint_js::memory();
+    // Each script is a process that loads the plugins of a configuration: 270 MB with typescript-eslint and 20 more.
+    // Those that run at the same time get half of the memory, like the VMs of `lint_js`.
+    const MEMORY_OF_SCRIPT: usize = 512 << 20;
+    let scripts = bun_threading::Semaphore::with_permits((memory / 2 / MEMORY_OF_SCRIPT).max(1));
+    let run_script = |script: &Script| {
+        scripts.wait();
+        scopeguard::defer! { scripts.post(); }
+        run_script(script)
+    };
     let command_line: Vec<&[u8]> = bun_core::argv().iter().skip(1).collect();
     let js_engine = super::lint_js::Engines::default();
     // `path.win32.resolve` needs it when a path is on a different drive than its base.
@@ -339,7 +355,7 @@ pub(crate) fn run_and_exit(
         command_line: &command_line,
         js_engine: &js_engine,
         version: Global::package_json_version.as_bytes(),
-        memory: super::lint_js::memory(),
+        memory,
     };
     let outcome = run(&environment);
     // The report is the output. Everything else is printed separately.

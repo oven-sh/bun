@@ -288,9 +288,10 @@ extern "C" ssize_t posix_spawn_bun(
     const pid_t parent = request->linux_pdeathsig != 0 ? getpid() : 0;
     // A signal that ends this process also ends the thread that waits in vfork. A child that asks for
     // PR_SET_PDEATHSIG after that never gets the signal. In another PID namespace, the parent is 0.
+    // A sandbox can refuse the call, which says nothing about the parent.
     const auto exitIfParentIsGone = [&]() {
         pid_t now = (pid_t)syscall(SYS_getppid);
-        if (now != parent && now != 0)
+        if (now > 0 && now != parent)
             rawExit(127);
     };
 #endif

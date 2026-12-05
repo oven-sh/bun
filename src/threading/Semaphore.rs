@@ -27,6 +27,13 @@ impl Semaphore {
         }
     }
 
+    pub const fn with_permits(permits: usize) -> Self {
+        Self {
+            cond: Condition::new(),
+            permits: Guarded::new(permits),
+        }
+    }
+
     /// Blocks until a permit is available, then consumes one.
     pub fn wait(&self) {
         let mut permits = self.permits.lock();

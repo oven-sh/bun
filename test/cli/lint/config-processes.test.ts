@@ -18,13 +18,17 @@ const env = {
 };
 
 const slow = isDebug || isASAN;
-const timeout = slow ? 240_000 : 60_000;
+// Each test starts three or more processes. On one core, those of a debug build with ASAN take 4.9 s.
+const timeout = slow ? 30_000 : undefined;
 // More directories than the walk visits before it starts threads.
 const names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+// As many config files are loaded at the same time as fit in half of the memory, at 512 MB each.
+const memoryForOne = String(1 << 30);
+const memoryForMany = String(16 * (1 << 30));
 
 /** Polls until `condition` holds. False if it doesn't in time. */
 async function until(condition: () => boolean) {
-  const deadline = Date.now() + (slow ? 60_000 : 15_000);
+  const deadline = Date.now() + (slow ? 20_000 : 4_000);
   while (!condition() && Date.now() < deadline) await new Promise(resolve => setImmediate(resolve));
   return condition();
 }
@@ -74,10 +78,18 @@ function end(pids: number[]) {
 const seesOther = (other: string, config: string) => `import { existsSync, writeFileSync } from "node:fs";
   writeFileSync(new URL("./started", import.meta.url), "");
   const other = new URL("../${other}/started", import.meta.url);
-  const deadline = Date.now() + ${slow ? 60_000 : 20_000};
+  const deadline = Date.now() + ${slow ? 15_000 : 3_000};
   while (!existsSync(other) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
   const seen = existsSync(other);
   export default ${config};`;
+
+/** The rules that report something in each directory, from the output of `-f json-with-metadata`. */
+function rulesByDirectory(stdout: string) {
+  type Result = { filePath: string; messages: { ruleId: string | null }[] };
+  const results: Result[] = JSON.parse(stdout).results;
+  const rules = results.map(it => [basename(dirname(it.filePath)), it.messages.map(it => it.ruleId)] as const);
+  return rules.filter(([, rules]) => rules.length > 0).sort();
+}
 
 describe.concurrent("config files in sibling directories", () => {
   test.each([
@@ -96,17 +108,14 @@ describe.concurrent("config files in sibling directories", () => {
       });
       await using proc = spawn({
         cmd: [bunExe(), "lint", "--threads", "2", "-f", "json-with-metadata"],
-        env: { ...env, ...more },
+        env: { ...env, BUN_LINT_MEMORY: memoryForMany, ...more },
         cwd: String(dir),
         stdout: "pipe",
         stderr: "pipe",
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       if (exitCode !== 1) console.error(stderr);
-      type Result = { filePath: string; messages: { ruleId: string | null }[] };
-      const results: Result[] = JSON.parse(stdout).results;
-      const rules = results.map(it => [basename(dirname(it.filePath)), it.messages.map(it => it.ruleId)] as const);
-      expect(rules.filter(([, rules]) => rules.length > 0).sort()).toEqual([
+      expect(rulesByDirectory(stdout)).toEqual([
         ["a", ["no-var"]],
         ["b", ["no-var"]],
       ]);
@@ -127,7 +136,7 @@ describe.concurrent("config files in sibling directories", () => {
       });
       await using proc = spawn({
         cmd: [bunExe(), "fmt", "--check", "--threads", "2"],
-        env,
+        env: { ...env, BUN_LINT_MEMORY: memoryForMany },
         cwd: String(dir),
         stdout: "pipe",
         stderr: "pipe",
@@ -136,6 +145,41 @@ describe.concurrent("config files in sibling directories", () => {
       // The files that need formatting are listed on stdout.
       expect({ stdout, stderr }).toEqual({ stdout: "", stderr: expect.stringContaining("All 9 files are formatted.") });
       expect(exitCode).toBe(0);
+    },
+    timeout,
+  );
+
+  test(
+    "bun lint loads only as many at the same time as fit in memory",
+    async () => {
+      // Each holds a lock for as long as a config that loads plugins takes, and sees whether the other one has it.
+      const config = `import { mkdirSync, rmdirSync } from "node:fs";
+        const lock = new URL("../lock", import.meta.url);
+        let alone = true;
+        try { mkdirSync(lock); } catch { alone = false; }
+        await new Promise(resolve => setTimeout(resolve, 300));
+        if (alone) rmdirSync(lock);
+        export default [{ rules: { [alone ? "no-var" : "no-debugger"]: "error" } }];`;
+      using dir = tempDir("bun-lint-config-processes", {
+        "eslint.config.mjs": "export default [{}];",
+        ...Object.fromEntries(names.map(name => [`packages/${name}/index.js`, "var x;\ndebugger;\n"])),
+        "packages/a/eslint.config.mjs": config,
+        "packages/b/eslint.config.mjs": config,
+      });
+      await using proc = spawn({
+        cmd: [bunExe(), "lint", "--threads", "2", "-f", "json-with-metadata"],
+        env: { ...env, BUN_LINT_MEMORY: memoryForOne },
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      if (exitCode !== 1) console.error(stderr);
+      expect(rulesByDirectory(stdout)).toEqual([
+        ["a", ["no-var"]],
+        ["b", ["no-var"]],
+      ]);
+      expect(exitCode).toBe(1);
     },
     timeout,
   );
@@ -161,7 +205,7 @@ describe.concurrent("config files in sibling directories", () => {
       const pids = () => pidsIn(["a", "b"].map(name => join(String(dir), "packages", name, "pid.txt")));
       await using proc = spawn({
         cmd: [bunExe(), "lint", "--threads", "2"],
-        env,
+        env: { ...env, BUN_LINT_MEMORY: memoryForMany },
         cwd: String(dir),
         stdout: "ignore",
         stderr: "ignore",
@@ -206,6 +250,46 @@ describe.concurrent("config files in sibling directories", () => {
         proc.kill("SIGTERM");
         await proc.exited;
         expect(proc.signalCode).toBe("SIGTERM");
+        expect(await until(() => !pids().some(isRunning))).toBe(true);
+      } finally {
+        end(pids());
+      }
+    },
+    timeout,
+  );
+
+  // For example a supervisor that is killed when its own time is up.
+  test.skipIf(isWindows)(
+    "with --no-orphans, bun lint and a process that loads one end when the parent of bun lint is killed",
+    async () => {
+      using dir = tempDir("bun-lint-config-processes", {
+        "eslint.config.mjs": `import { writeFileSync } from "node:fs";
+          writeFileSync(new URL("./pid.txt", import.meta.url), String(process.pid));
+          for (;;);
+          export default [];`,
+        "a.js": "a;\n",
+        "parent.mjs": `import { writeFileSync } from "node:fs";
+          const lint = Bun.spawn({
+            cmd: [process.execPath, "lint"],
+            env: { ...process.env, BUN_FEATURE_FLAG_NO_ORPHANS: "1" },
+            stdio: ["ignore", "ignore", "ignore"],
+          });
+          writeFileSync("lint-pid.txt", String(lint.pid));
+          await lint.exited;`,
+      });
+      const pids = () => pidsIn(["lint-pid.txt", "pid.txt"].map(name => join(String(dir), name)));
+      await using parent = spawn({
+        cmd: [bunExe(), "parent.mjs"],
+        env,
+        cwd: String(dir),
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      try {
+        expect(await until(() => pids().every(pid => pid !== 0))).toBe(true);
+        expect(pids().map(isRunning)).toEqual([true, true]);
+        parent.kill("SIGKILL");
+        await parent.exited;
         expect(await until(() => !pids().some(isRunning))).toBe(true);
       } finally {
         end(pids());

@@ -736,7 +736,9 @@ impl Subprocess<'_> {
 
         // What the child wrote comes before its exit. Its stdin is closed by now, so a listener that answers cannot fail.
         #[cfg(unix)]
-        if !this_jsvalue.is_empty() && !jsc_vm.jsc_vm().is_entered() {
+        let mut did_read = false;
+        #[cfg(unix)]
+        if !this_jsvalue.is_empty() {
             for get_cached in [js::stdout_get_cached, js::stderr_get_cached] {
                 let _entered = event_loop.enter_scope_without_checkpoint();
                 if let Some(reader) = get_cached(this_jsvalue)
@@ -744,6 +746,7 @@ impl Subprocess<'_> {
                     .and_then(|stream| stream.ptr.file())
                     && reader.read_before_exit()
                 {
+                    did_read = true;
                     // The stream pulls again from a microtask. No test step may run before the exit is reported.
                     let _ = jsc_vm.global().drain_microtasks_and_next_ticks();
                 }
@@ -837,6 +840,12 @@ impl Subprocess<'_> {
         }
         if let Some(ipc_data) = self.ipc() {
             ipc_data.close_after_exit();
+        }
+
+        // The test step that a read above made due runs now, before any timer.
+        #[cfg(unix)]
+        if did_read {
+            let _ = event_loop.maybe_drain_microtasks();
         }
     }
 

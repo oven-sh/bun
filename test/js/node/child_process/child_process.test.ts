@@ -2511,4 +2511,28 @@ console.log(short);`;
     const [stdout, exitCode] = await Promise.all([parent.stdout.text(), parent.exited]);
     expect({ stdout, exitCode }).toEqual({ stdout: "0\n", exitCode: 0 });
   });
+
+  it("runs afterEach() before a timer when the last of a child's output ends the test", async () => {
+    using dir = tempDir("stdio-test-step", {
+      "order.test.ts": `import { afterAll, afterEach, test } from "bun:test";
+let late = 0, hasEnded = false;
+const timer = setInterval(() => { if (hasEnded) late++; }, 1);
+afterEach(() => { hasEnded = false; });
+afterAll(() => { clearInterval(timer); console.log("late: " + late); });
+for (let i = 0; i < 40; i++) test("test " + i, async () => {
+  const child = Bun.spawn(["head", "-c", "3000000", "/dev/zero"], { stdio: ["ignore", "pipe", "ignore"] });
+  for await (const chunk of child.stdout) Bun.sleepSync(5);
+  hasEnded = true;
+});
+`,
+    });
+    await using parent = Bun.spawn([bunExe(), "test", "order.test.ts"], {
+      cwd: String(dir),
+      env: bunEnv,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const [stdout, exitCode] = await Promise.all([parent.stdout.text(), parent.exited]);
+    expect(stdout).toContain("late: 0\n");
+    expect(exitCode).toBe(0);
+  }, 30_000);
 });

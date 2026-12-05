@@ -1,11 +1,14 @@
 # Web Platform Test Fixtures
 
-The files in this folder are a subset of the [Web Platform Tests][] fixtures
-vendored by Node.js in `test/fixtures/wpt`, copied verbatim for the vendored
-Node.js test suite in `test/js/node/test`.
+The files in this folder are maintained by [`git node wpt`][].
 
-Last update:
+This folder contains a subset of the [Web Platform Tests][] for the
+implementation of Web APIs in Node.js.
 
-- url/resources: https://github.com/web-platform-tests/wpt/tree/9504a83e01/url/resources
+See [test/wpt](../../wpt/README.md) for information on how these tests are run.
+
+Pinned upstream WPT revisions for each imported subset are recorded in
+[`versions.json`](./versions.json).
 
 [Web Platform Tests]: https://github.com/web-platform-tests/wpt
+[`git node wpt`]: https://github.com/nodejs/node-core-utils/blob/main/docs/git-node.md#git-node-wpt

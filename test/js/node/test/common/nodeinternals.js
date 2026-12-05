@@ -9,7 +9,6 @@ const util = require('util');
 
 const VENDORED = new Set([
   'internal/webidl',
-  'internal/socket_list',
   'internal/fs/utils',
   'internal/crypto/util',
   'internal/crypto/webidl',
@@ -311,7 +310,6 @@ function makeSystemErrorClass(code, prefix) {
 }
 
 const errDefs = {
-  ERR_CHILD_CLOSED_BEFORE_REPLY: [Error, () => 'Child closed before reply received'],
   ERR_INVALID_ARG_TYPE: [TypeError, invalidArgTypeMsg],
   ERR_INVALID_ARG_VALUE: [TypeError, (name, value, reason = 'is invalid') => {
     let inspected = util.inspect(value);

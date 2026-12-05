@@ -17,7 +17,7 @@ class Isolate;
 
 namespace api_internal {
 // Forward declaration - defined in v8_api_internal.cpp
-Local<Value> GetFunctionTemplateData(Isolate* isolate, Local<Data> target);
+BUN_EXPORT Local<Value> GetFunctionTemplateData(Isolate* isolate, Local<Data> target);
 }
 
 namespace shim {

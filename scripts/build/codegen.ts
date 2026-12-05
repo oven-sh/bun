@@ -126,7 +126,7 @@ export function registerCodegenRules(n: Graph, cfg: CodegenFields): void {
   // CMake only tracked package.json as input; we add bun.lock so lockfile
   // version bumps actually reinstall.
   n.rule("bun_install", {
-    command: `${bun} install --frozen-lockfile`,
+    command: `${bun} install --frozen-lockfile --no-summary`,
     description: "install $dir",
     cwd: "$dir",
     stamp: true,
@@ -381,6 +381,7 @@ function emitBunError({ n, cfg, sources, o }: Ctx): void {
         "--bundle",
         "--platform=browser",
         "--format=esm",
+        "--log-level=warning",
       ]),
     },
   });
@@ -502,6 +503,7 @@ function emitRuntimeJs({ n, cfg, o }: Ctx): void {
         "--platform=node",
         "--minify",
         "--external:/bun:*",
+        "--log-level=warning",
       ]),
     },
   });
@@ -519,7 +521,7 @@ function emitNodeFallbacks({ n, cfg, sources, o }: Ctx): void {
   // builds) and its zstd-compressed `.js.zst` twin (embedded by release
   // builds — see src/resolver/node_fallbacks.rs).
   const jsOutputs = sources.nodeFallbacks.map(s => resolve(outDir, basename(s)));
-  const outputs = [...jsOutputs, ...jsOutputs.map(o => `${o}.zst`)];
+  const outputs = [...jsOutputs, ...jsOutputs.map(o => `${o}.zst`), resolve(outDir, "react-refresh.js")];
 
   // The script (build-fallbacks.ts) reads its args as [outdir, ...sources]
   // but actually ignores the sources — it does readdirSync(".") to discover
@@ -540,32 +542,6 @@ function emitNodeFallbacks({ n, cfg, sources, o }: Ctx): void {
 
   o.all.push(...outputs);
   o.rustInputs.push(...outputs);
-
-  // ─── react-refresh (separate bundle, uses node-fallbacks' node_modules) ───
-  const rrSrc = resolve(sourceDir, "node_modules", "react-refresh", "cjs", "react-refresh-runtime.development.js");
-  const rrOut = resolve(outDir, "react-refresh.js");
-  n.build({
-    outputs: [rrOut],
-    rule: "codegen_bun",
-    inputs: [resolve(sourceDir, "package.json"), resolve(sourceDir, "bun.lock")],
-    implicitInputs: [installStamp],
-    vars: {
-      cwd: sourceDir,
-      desc: "node-fallbacks/react-refresh.js",
-      args: shJoin(cfg, [
-        "build",
-        rrSrc,
-        `--outfile=${rrOut}`,
-        "--target=browser",
-        "--format=cjs",
-        "--minify",
-        `--define:process.env.NODE_ENV="development"`,
-      ]),
-    },
-  });
-
-  o.all.push(rrOut);
-  o.rustInputs.push(rrOut);
 }
 
 /**

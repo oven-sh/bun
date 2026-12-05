@@ -1941,7 +1941,9 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
     const links = Array.from({ length: 100 }, (_, i) => `let a${i + 1}=a${i}(${argument})${link};`);
     return `function f(){let a0=x;${links.join("\n")}return a100}`;
   };
-  const tooDeep = async (code: string, ...through: string[]) => {
+  const tooDeep = async (code: string) => {
+    // Elsewhere the size of the stack is set when Bun is linked.
+    const through = isLinux ? ["sh", "-c", 'ulimit -S -s 8192; exec "$@"', "sh"] : [];
     // A changed file is walked for its symbols first, a new one only for its layout.
     const changed = await pretty({ "a/x.js": code + "\nf(1);\n", "b/x.js": code + "\nf(2);\n" }, [], {}, through);
     const added = await pretty({ "a/same": "", "b/same": "", "b/x.js": code }, ["--name-only"], {}, through);
@@ -1951,13 +1953,11 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
   };
   test("a file that folds into a tree too deep to walk is not parsed", () => tooDeep(folded(times("()"))));
 
-  // With stack to spare these are printed, which takes gigabytes. Only Linux lets a parent set the size.
+  // With stack to spare these are printed, which takes gigabytes.
   test.skipIf(!isLinux).each([
     ["loops", () => `function(){${times("do ", levels * 3)}g();${times("while(y)", levels * 3)}}`],
     ["patterns", () => `function(${times("[", levels * 5)}p${times("]", levels * 5)}){}`],
-  ])("a tree too deep to walk can end in %s", (_, argument) =>
-    tooDeep(folded(times("()"), argument()), "sh", "-c", 'ulimit -S -s 8192; exec "$@"', "sh"),
-  );
+  ])("a tree too deep to walk can end in %s", (_, argument) => tooDeep(folded(times("()"), argument())));
 
   test("a comment-only change is not 'formatting only', and neither is a TypeScript type change", async () => {
     const { text, exitCode } = await pretty({

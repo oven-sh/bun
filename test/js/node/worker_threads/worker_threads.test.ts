@@ -347,6 +347,7 @@ describe("execArgv option", async () => {
   // this needs to be a subprocess to ensure that the parent's execArgv is not empty
   // otherwise we could not distinguish between the worker inheriting the parent's execArgv
   // vs. the worker getting a fresh empty execArgv
+  // `execArgv` is a JS expression the fixture evaluates for the option.
   async function run(execArgv: string, expected: string) {
     const proc = Bun.spawn({
       // pass --smol so that the parent thread has some known, non-empty execArgv
@@ -370,7 +371,72 @@ describe("execArgv option", async () => {
   it("can specify an array of strings", async () => {
     await run('["--no-warnings"]', '["--no-warnings"]\n');
   });
-  // TODO(@190n) get our handling of non-string array elements in line with Node's
+  it("inherits the parent's execArgv when passed a Proxy, like Node", async () => {
+    // Array.isArray() accepts a Proxy of an array. Node's native check does not,
+    // so Node never reads the Proxy and the worker inherits the parent's flags.
+    await run('new Proxy(["--no-warnings"], {})', '["--smol"]\n');
+  });
+  // Node reads the array by index, so Symbol.iterator and the prototype do not matter.
+  it.concurrent.each([
+    [
+      "an array with a custom Symbol.iterator",
+      'Object.assign(["--no-warnings"], { [Symbol.iterator]: function* () { yield "--from-iterator"; } })',
+    ],
+    ["an array with a null prototype", 'Object.setPrototypeOf(["--no-warnings"], null)'],
+    ["an Array subclass", 'new (class extends Array {})("--no-warnings")'],
+  ])("reads %s by index, like Node", async (_, execArgv) => {
+    await run(execArgv, '["--no-warnings"]\n');
+  });
+  it("throws for a Symbol element, like Node", () => {
+    // Node converts each execArgv element with ToString, which throws on a Symbol.
+    // @ts-expect-error invalid type
+    expect(() => new Worker("", { eval: true, execArgv: [Symbol("flag")] })).toThrow(
+      expect.objectContaining({ name: "TypeError", message: "Cannot convert a symbol to a string" }),
+    );
+  });
+});
+
+// Node maps options.argv with Array.prototype.map: an index walk over `length`
+// that follows a Proxy and does not consult Symbol.iterator or the prototype.
+test.concurrent.each([
+  ["a Proxy", new Proxy(["a", "b"], {})],
+  [
+    "an array with a custom Symbol.iterator",
+    Object.assign(["a", "b"], {
+      [Symbol.iterator]: function* () {
+        yield "from-iterator";
+      },
+    }),
+  ],
+  ["an array with a null prototype", Object.setPrototypeOf(["a", "b"], null)],
+])("argv option reads %s by index, like Node", async (_, argv) => {
+  const src = `require("node:worker_threads").parentPort.postMessage(process.argv.slice(2))`;
+  const worker = new Worker(src, { eval: true, argv });
+  // events.once rejects when the worker emits "error" instead
+  const [got] = await once(worker, "message");
+  expect(got).toEqual(["a", "b"]);
+  await worker.terminate();
+});
+
+// Only a Proxy can report a length that no array has. Node's map throws a
+// RangeError for it before it reads an element.
+test("argv option rejects a length above 2**32 - 1, like Node", () => {
+  const reads: string[] = [];
+  const argv = new Proxy([] as string[], {
+    get(target, key, receiver) {
+      if (key === "length") return 2 ** 32;
+      if (typeof key === "string" && /^\d+$/.test(key)) {
+        // Throw, so a walk that starts anyway fails this test and cannot hang it.
+        reads.push(key);
+        throw new Error(`read index ${key}`);
+      }
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  expect(() => new Worker("", { eval: true, argv })).toThrow(
+    expect.objectContaining({ name: "RangeError", code: "ERR_OUT_OF_RANGE" }),
+  );
+  expect(reads).toEqual([]);
 });
 
 test("node:net autoSelectFamily defaults are per thread", async () => {

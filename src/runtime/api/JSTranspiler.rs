@@ -1332,7 +1332,7 @@ impl JSTranspiler {
             loader = l;
         }
 
-        if !loader.is_java_script_like() && loader != Loader::Mdx {
+        if !loader.is_java_script_like() {
             return Err(global.throw_invalid_arguments(format_args!(
                 "Only JavaScript-like files support this fast path",
             )));
@@ -1360,10 +1360,6 @@ impl JSTranspiler {
         };
 
         let mut opts = bun_js_parser::ParserOptions::init(jsx, loader);
-        if loader == Loader::Mdx {
-            opts.ts = true;
-            opts.jsx.parse = true;
-        }
         opts.macro_remap = Some(&options.macro_remap);
 
         // NOTE: spec calls `transpiler.resolver.caches.js.scan`. The

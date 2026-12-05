@@ -196,14 +196,16 @@ impl Loader {
         })
     }
 
+    /// `.mdx` counts: it compiles to TSX.
     #[inline]
     pub fn is_jsx(self) -> bool {
-        self == Loader::Jsx || self == Loader::Tsx
+        matches!(self, Loader::Jsx | Loader::Tsx | Loader::Mdx)
     }
 
+    /// `.mdx` counts: it compiles to TSX.
     #[inline]
     pub fn is_typescript(self) -> bool {
-        self == Loader::Tsx || self == Loader::Ts
+        matches!(self, Loader::Ts | Loader::Tsx | Loader::Mdx)
     }
 
     #[inline]

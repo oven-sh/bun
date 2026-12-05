@@ -120,14 +120,9 @@ pub fn with_fragment_parser<T, E: From<Error>>(
         .map_err(Error::from)?;
     let define = Define::default();
     let lexer = js_lexer::Lexer::init_without_reading(log, source, arena);
-    let mut options = Options {
-        ts: true,
-        ..Options::default()
-    };
-    options.jsx.parse = true;
-    let mut storage = init_p!(TSXParser<'_>; arena, lexer.log, source, &define, lexer, options);
-    // SAFETY: `init_p!` only yields after initialization and owns the drop guard.
-    let parser = unsafe { storage.assume_init_mut() };
+    let log = lexer.log;
+    let options = Options::init(Default::default(), options::Loader::Tsx);
+    let parser = &mut TSXParser::init(arena, log, source, &define, lexer, options);
     run(&mut FragmentParser { parser })
 }
 

@@ -3495,6 +3495,7 @@ fn what_loading_gives(loader: Loader) -> Loaded {
         | Loader::Js
         | Loader::Ts
         | Loader::Tsx
+        | Loader::Mdx
         | Loader::Wasm
         | Loader::Napi
         | Loader::Bunsh

@@ -71,6 +71,7 @@ define_host_numbers! {
     Json5 = 20,
     Md = 21,
     Xml = 22,
+    Mdx = 23,
 }
 
 pub(crate) fn to_host_loader(loader: Loader, path: &[u8]) -> HostLoader {
@@ -103,7 +104,13 @@ pub(crate) fn script_kind_of(loader: Loader) -> Option<ScriptKind> {
 
 pub(crate) fn gives_data(loader: Loader) -> bool {
     match loader {
-        Loader::Jsx | Loader::Js | Loader::Ts | Loader::Tsx | Loader::Wasm | Loader::Napi => false,
+        Loader::Jsx
+        | Loader::Js
+        | Loader::Ts
+        | Loader::Tsx
+        | Loader::Mdx
+        | Loader::Wasm
+        | Loader::Napi => false,
         Loader::Bunsh
         | Loader::Md
         | Loader::Html

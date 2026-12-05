@@ -800,8 +800,14 @@ pub mod parse_worker {
         let topts = unsafe { &mut (*transpiler).options };
 
         match loader {
-            Loader::Jsx | Loader::Tsx | Loader::Js | Loader::Ts => {
+            Loader::Jsx | Loader::Tsx | Loader::Js | Loader::Ts | Loader::Mdx => {
                 let _trace = perf::trace("Bundler.ParseJS");
+                // The parser reads what an `.mdx` file compiles to; the AST keeps the file's path.
+                let parsed_source = match loader {
+                    Loader::Mdx => crate::transpiler::compile_mdx(bump, source, log)
+                        .ok_or(crate::Error::ParserError)?,
+                    _ => source,
+                };
                 // The empty-AST fallback needs the same options; since `opts`
                 // moves into `.parse()`,
                 // snapshot a faithful field-by-field copy via
@@ -816,68 +822,11 @@ pub mod parse_worker {
                     opts,
                     &topts.define,
                     log,
-                    source,
+                    parsed_source,
                     None,
                 )? {
                     // `Cached`/`AlreadyBundled` are runtime-loader
                     // states that never reach the bundler's `getAST`, so unwrap.
-                    match res {
-                        bun_js_parser::Result::Ast(ast) => Ok(JSAst::init(*ast)),
-                        bun_js_parser::Result::Cached
-                        | bun_js_parser::Result::AlreadyBundled(_) => {
-                            unreachable!("bundler parse never yields Cached/AlreadyBundled")
-                        }
-                    }
-                } else if module_type == options::ModuleType::Esm {
-                    get_empty_ast::<E::Undefined>(log, transpiler, fallback_opts, bump, source)
-                } else {
-                    get_empty_ast::<E::Object>(log, transpiler, fallback_opts, bump, source)
-                };
-            }
-            Loader::Mdx => {
-                let _trace = perf::trace("Bundler.ParseMDX");
-                let compiled = match bun_md::mdx::compile(
-                    &source.contents,
-                    &bun_md::mdx::MdxOptions::default(),
-                ) {
-                    Ok(jsx) => jsx,
-                    Err(err) => {
-                        let _ = log.add_error_fmt(
-                            Some(source),
-                            Loc::EMPTY,
-                            format_args!("Failed to compile MDX: {err}"),
-                        );
-                        return Err(crate::Error::ParserError);
-                    }
-                };
-
-                // Parse the generated JSX in place of the original source, but
-                // keep the .mdx path so diagnostics point at the real file.
-                // SAFETY: ARENA — `bump` is the parse arena and outlives the
-                // returned AST, which borrows the generated JSX text.
-                let jsx_text: &'static [u8] =
-                    unsafe { bun_ptr::detach_lifetime(bump.alloc_slice_copy(&compiled)) };
-                let jsx_source: &'static Source = bump.alloc(Source {
-                    contents: jsx_text.into(),
-                    contents_is_recycled: false,
-                    ..source.clone()
-                });
-
-                let mut opts = opts;
-                opts.ts = true;
-                opts.jsx.parse = true;
-                opts.features.react_fast_refresh =
-                    topts.react_fast_refresh && !source.path.is_node_module();
-
-                let fallback_opts = opts.clone_for_lazy_export();
-                let module_type = opts.module_type;
-                return if let Some(res) = (crate::cache::JavaScript {}).parse(
-                    bump,
-                    opts,
-                    &topts.define,
-                    log,
-                    jsx_source,
-                )? {
                     match res {
                         bun_js_parser::Result::Ast(ast) => Ok(JSAst::init(*ast)),
                         bun_js_parser::Result::Cached
@@ -2269,7 +2218,7 @@ pub mod parse_worker {
         // (both re-export `bun_options_types::jsx::Pragma`). `to_parser_jsx_pragma`
         // applies the `_None → Automatic` runtime fold the old `From` bridge did so
         // parser-side `== Automatic` checks keep their semantics.
-        task.jsx.parse = loader.is_jsx() || loader == Loader::Mdx;
+        task.jsx.parse = loader.is_jsx();
         let mut opts = ParserOptions::init(
             crate::transpiler::to_parser_jsx_pragma(task.jsx.clone()),
             loader,
@@ -2478,7 +2427,7 @@ pub mod parse_worker {
         opts.module_type = task.module_type;
         opts.is_entry_point = task.is_entry_point;
 
-        task.jsx.parse = loader.is_jsx() || loader == Loader::Mdx;
+        task.jsx.parse = loader.is_jsx();
 
         let mut unique_key_for_additional_file = FileLoaderHash {
             key: ast::StoreStr::EMPTY,

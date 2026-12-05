@@ -757,6 +757,37 @@ pub(crate) fn to_parser_jsx_pragma(
     p
 }
 
+/// The TSX module that the `.mdx` file `source` compiles to, under the file's own
+/// path so diagnostics name it. `None` once the reason it does not compile is logged.
+pub(crate) fn compile_mdx<'s>(
+    arena: &'s Arena,
+    source: &bun_ast::Source<'s>,
+    log: &mut bun_ast::Log,
+) -> Option<&'s bun_ast::Source<'s>> {
+    use std::borrow::Cow;
+    let tsx = match bun_md::mdx::compile(&source.contents, &bun_md::mdx::MdxOptions::default()) {
+        Ok(tsx) => tsx,
+        Err(err) => {
+            let _ = log.add_error_fmt(
+                Some(source),
+                bun_ast::Loc::EMPTY,
+                format_args!("Failed to compile MDX: {err}"),
+            );
+            return None;
+        }
+    };
+    let identifier_name: Cow<'s, [u8]> = match &source.identifier_name {
+        Cow::Borrowed(name) => Cow::Borrowed(name),
+        Cow::Owned(name) => Cow::Borrowed(arena.alloc_slice_copy(name)),
+    };
+    Some(arena.alloc(bun_ast::Source {
+        path: source.path,
+        contents: Cow::Borrowed(arena.alloc_slice_copy(&tsx)),
+        identifier_name,
+        index: source.index,
+    }))
+}
+
 // `crate::options_impl::ModuleType` IS `js_ast::parser::options::ModuleType`
 // (both re-export `bun_options_types::bundle_enums::ModuleType`). Identity shim
 // kept so existing call sites compile unchanged; inlines to a move.
@@ -1186,35 +1217,9 @@ impl<'a> Transpiler<'a> {
                     ));
                 }
 
-                let is_mdx = loader == options::Loader::Mdx;
-                // MDX compiles to a JSX module first. The parser sees the
-                // generated source; the returned `ParseResult` keeps the
-                // original `.mdx` source so diagnostics point at the real file.
-                let parse_source: &bun_ast::Source = if is_mdx {
-                    let compiled = match bun_md::mdx::compile(
-                        &source.contents,
-                        &bun_md::mdx::MdxOptions::default(),
-                    ) {
-                        Ok(jsx) => jsx,
-                        Err(err) => {
-                            let _ = log.add_error_fmt(
-                                None,
-                                bun_ast::Loc::EMPTY,
-                                format_args!("Failed to compile MDX: {err}"),
-                            );
-                            return None;
-                        }
-                    };
-                    // SAFETY: ARENA — `arena` is the per-parse arena and
-                    // outlives the returned `ParseResult.ast`, which borrows
-                    // the generated JSX text.
-                    let jsx_text: &'static [u8] =
-                        unsafe { bun_ptr::detach_lifetime(arena.alloc_slice_copy(&compiled)) };
-                    arena.alloc(bun_ast::Source {
-                        contents: jsx_text.into(),
-                        contents_is_recycled: false,
-                        ..source.clone()
-                    })
+                // The parser reads what an `.mdx` file compiles to; the `ParseResult` keeps the file.
+                let parse_source = if loader == options::Loader::Mdx {
+                    compile_mdx(arena, source, log)?
                 } else {
                     source
                 };
@@ -1222,12 +1227,12 @@ impl<'a> Transpiler<'a> {
                 let target = self.options.target;
 
                 let mut jsx = this_parse.jsx;
-                jsx.parse = loader.is_jsx() || is_mdx;
+                jsx.parse = loader.is_jsx();
                 let _ = &this_parse.macro_remappings;
 
                 use js_ast::parser::options as p_opts;
                 let mut opts = js_ast::ParserOptions::<'_> {
-                    ts: loader.is_typescript() || is_mdx,
+                    ts: loader.is_typescript(),
                     jsx: to_parser_jsx_pragma(jsx),
                     keep_names: true,
                     ignore_dce_annotations: self.options.ignore_dce_annotations,
@@ -1261,7 +1266,7 @@ impl<'a> Transpiler<'a> {
                 // emitDecoratorMetadata implies legacy/experimental decorators, as it only
                 // makes sense with TypeScript's legacy decorator system (reflect-metadata).
                 // TC39 standard decorators have their own metadata mechanism.
-                opts.features.standard_decorators = !(loader.is_typescript() || is_mdx)
+                opts.features.standard_decorators = !loader.is_typescript()
                     || !(this_parse.experimental_decorators || this_parse.emit_decorator_metadata);
                 opts.features.allow_runtime = self.options.allow_runtime;
                 opts.features.set_breakpoint_on_first_line =
@@ -1269,7 +1274,7 @@ impl<'a> Transpiler<'a> {
                 opts.features.trim_unused_imports = self
                     .options
                     .trim_unused_imports
-                    .unwrap_or_else(|| loader.is_typescript() || is_mdx);
+                    .unwrap_or_else(|| loader.is_typescript());
                 opts.features.no_macros = self.options.no_macros;
 
                 // @bun annotation

@@ -1344,6 +1344,42 @@ describe("dangling symlinks in node_modules", () => {
   });
 });
 
+// https://github.com/oven-sh/bun/issues/50042
+test.concurrent("a symlink added to node_modules after the resolver read it loads from its real path", async () => {
+  using dir = tempDir("resolver-late-node-modules-link", {
+    "store/pkg@1/node_modules/pkg/index.js": `module.exports = { file: __filename, dep: require("dep") };`,
+    "store/pkg@1/node_modules/dep/index.js": `module.exports = "dep";`,
+    "node_modules/known/index.js": `module.exports = "known";`,
+    "out/node_modules/.keep": "",
+    "out/chunk.js": `require("known"); module.exports = id => require(id);`,
+    "index.js": `
+      const fs = require("fs");
+      const path = require("path");
+      const load = require("./out/chunk.js");
+      fs.symlinkSync(
+        path.join(__dirname, "store", "pkg@1", "node_modules", "pkg"),
+        path.join(__dirname, "out", "node_modules", "linked"),
+        "junction",
+      );
+      const { file, dep } = load("linked");
+      console.log(dep, path.relative(__dirname, file).split(path.sep).join("/"));
+    `,
+  });
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "index.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+  expect(stderr).toBe("");
+  expect(stdout).toBe("dep store/pkg@1/node_modules/pkg/index.js\n");
+  expect(exitCode).toBe(0);
+});
+
 // dirInfoCachedMaybeLog reads the rfs.entries cache without checking the union
 // tag. If readDirectory() previously failed with a non-ENOENT error (e.g.
 // EACCES), a `.err` variant is stored there; re-resolving the directory after

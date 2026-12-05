@@ -406,7 +406,7 @@ Environment variables take priority over `bunfig.toml`.
 | `BUN_CONFIG_HTTP_RETRY_COUNT`      | How often a failed request is retried (default: 5)        |
 | `BUN_CONFIG_HTTP_RETRY_BACKOFF`    | Wait before the first retry, in ms (default: 50)          |
 
-Bun retries a request after a connection failure or a 408, 429 or 5xx response. The wait doubles each time, up to 40 times the first wait, and a longer `Retry-After` is honored up to 60 seconds. `bun publish` never retries an upload.
+Bun retries a request after a connection failure or a 408, 429 or 5xx response. The wait doubles each time, up to 40 times the first wait, and a longer `Retry-After` is honored up to 60 seconds. `bun info`, `bun pm whoami`, `bun pm diff`, `bun audit` and [auto-install](/runtime/auto-install) don't retry a timeout or a 501. `bun publish` never retries an upload.
 
 Bun uses the fastest installation method available on the target platform: `clonefile` on macOS and `hardlink` on Linux and Windows. You can change the installation method with the `--backend` flag. When unavailable or on error, `clonefile` and `hardlink` fall back to a platform-specific implementation of copying files.
 
@@ -470,7 +470,9 @@ jobs:
 
 Bun stores normalized `cpu`, `os` and `libc` values from npm in the lockfile, along with the resolved packages. It skips downloading, extracting, and installing packages disabled for the current target at runtime. This means the lockfile doesn't change between platforms/architectures even if the packages ultimately installed do change.
 
-Native packages such as `@rollup/rollup-linux-x64-gnu` and `@rollup/rollup-linux-x64-musl` use the `libc` field (`"glibc"` or `"musl"`) to tell the two Linux variants apart. Bun checks it only in `optionalDependencies`, where these variants are listed. On Linux, Bun installs the variant for the libc it was built for: glibc for the regular build, musl for the `-musl` build. On other operating systems it doesn't check `libc`. The `--libc` flag below picks another target, for example to install for Alpine from macOS.
+Native packages such as `@rollup/rollup-linux-x64-gnu` and `@rollup/rollup-linux-x64-musl` use the `libc` field (`"glibc"` or `"musl"`) to tell the two Linux variants apart. Bun checks it only in `optionalDependencies`, where these variants are listed. npm only sends `libc` in a package's full metadata, which Bun requests for names that contain `linux`, `musl` or `glibc`.
+
+On Linux, Bun installs the variant for the libc it was built for: glibc for the regular build, musl for the `-musl` build. On other operating systems it doesn't check `libc`. The `--libc` flag below picks another target, for example to install for Alpine from macOS.
 
 ### `--cpu`, `--os` and `--libc` flags
 

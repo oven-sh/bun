@@ -53,8 +53,9 @@ static String headerValueString(NodeHTTPRequestHeaderValues& remembered, HTTPHea
 }
 
 // The next [u32 nameLen][u32 valueLen][name][value] of what capture_headers (NodeHTTPResponse.rs) captured.
-static bool nextCapturedHeader(const uint8_t* data, size_t length, size_t& offset, std::span<const Latin1Character>& name, std::span<const Latin1Character>& value)
+static bool nextCapturedHeader(FfiSlice<uint8_t> section, size_t& offset, std::span<const Latin1Character>& name, std::span<const Latin1Character>& value)
 {
+    auto [data, length] = section;
     if (offset + 8 > length)
         return false;
     const uint32_t nameLen = static_cast<uint32_t>(data[offset]) | (static_cast<uint32_t>(data[offset + 1]) << 8)
@@ -74,7 +75,7 @@ static bool nextCapturedHeader(const uint8_t* data, size_t length, size_t& offse
 // order of the request. Answers undefined for the requests where it makes something else, which the caller
 // (NodeHTTPResponse.headersObject, for the `headers` getter) then builds from rawHeaders: a repeated name, a
 // Set-Cookie (an array), a name that Object.prototype has too (it reads through), a name that is an index.
-extern "C" EncodedJSValue Bun__NodeHTTP__buildHeadersObject(JSC::JSGlobalObject* globalObject, const uint8_t* data, size_t length)
+extern "C" EncodedJSValue Bun__NodeHTTP__buildHeadersObject(JSC::JSGlobalObject* globalObject, FfiSlice<uint8_t> section)
 {
     auto& vm = JSC::getVM(globalObject);
     std::span<const Latin1Character> nameBytes, valueBytes;
@@ -88,7 +89,7 @@ extern "C" EncodedJSValue Bun__NodeHTTP__buildHeadersObject(JSC::JSGlobalObject*
     // Past these, the object being built tells that an unknown name is repeated.
     std::array<std::span<const Latin1Character>, 8> otherNames;
     size_t otherNameCount = 0;
-    for (size_t offset = 0; nextCapturedHeader(data, length, offset, nameBytes, valueBytes);) {
+    for (size_t offset = 0; nextCapturedHeader(section, offset, nameBytes, valueBytes);) {
         HTTPHeaderName name;
         if (!WebCore::findHTTPHeaderName(StringView(nameBytes), name)) {
             // The parser lets nothing but a token through as a field name (src/http1/request), so lowercasing
@@ -117,7 +118,7 @@ extern "C" EncodedJSValue Bun__NodeHTTP__buildHeadersObject(JSC::JSGlobalObject*
     JSObject* headers = constructEmptyObject(globalObject, objectPrototype, inlineCapacity);
 
     size_t index = 0;
-    for (size_t offset = 0; nextCapturedHeader(data, length, offset, nameBytes, valueBytes); index++) {
+    for (size_t offset = 0; nextCapturedHeader(section, offset, nameBytes, valueBytes); index++) {
         Identifier identifier;
         JSValue value;
         if (names[index] == otherName) {
@@ -156,7 +157,7 @@ static JSString* sameHeaderValue(VM& vm, JSObject* headers, const Identifier& na
 // touches req.rawHeaders, or req.headers of a request that Bun__NodeHTTP__buildHeadersObject
 // leaves to JS (via NodeHTTPResponse.takeRawHeaders). `encodedHeaders` is req.headers when
 // that was read first: built from these bytes, it has the value strings already.
-extern "C" EncodedJSValue Bun__NodeHTTP__buildRawHeadersArray(JSC::JSGlobalObject* globalObject, const uint8_t* data, size_t length, EncodedJSValue encodedHeaders)
+extern "C" EncodedJSValue Bun__NodeHTTP__buildRawHeadersArray(JSC::JSGlobalObject* globalObject, FfiSlice<uint8_t> section, EncodedJSValue encodedHeaders)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -171,7 +172,7 @@ extern "C" EncodedJSValue Bun__NodeHTTP__buildRawHeadersArray(JSC::JSGlobalObjec
         headers = nullptr;
 
     std::span<const Latin1Character> nameBytes, valueBytes;
-    for (size_t offset = 0; nextCapturedHeader(data, length, offset, nameBytes, valueBytes);) {
+    for (size_t offset = 0; nextCapturedHeader(section, offset, nameBytes, valueBytes);) {
         HTTPHeaderName name;
         JSString* jsValue = nullptr;
         JSString* nameString = nullptr;

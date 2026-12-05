@@ -199,7 +199,7 @@ pub struct FetchTasklet {
     url_len: usize,
 
     /// The context whose script called `fetch()`, and its `signal` option.
-    pub(crate) abort_handle: jsc::AbortHandle,
+    pub(crate) abort_handle: jsc::AbortHandleOf<Self>,
     /// That context's id: the handle forgets its context once that stops.
     pub(crate) context: jsc::ContextId,
     pub(crate) signals: Signals,
@@ -1654,7 +1654,7 @@ impl FetchTasklet {
             b"statusText".as_slice(),
             bun_string_jsc::create_utf8_for_js(global_this, response.status_text())?,
         );
-        let mut headers = HeadersRef::create_from_headers(response.headers());
+        let headers = HeadersRef::create_from_headers(response.headers());
         error.put(
             global_this,
             b"headers".as_slice(),

@@ -57,7 +57,7 @@ pub(crate) struct WindowsNamedPipe {
     global_this: GlobalRef,
     is_open: Cell<bool>,
     /// In no uSockets group, so the context that opened it closes it through this when it stops.
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// Set before the pipe opens and freed with `self`: a `handle_traffic` frame can be on the stack when the pipe closes.
     wrapper: OnceCell<SSLWrapper>,
     pub(crate) root: Cell<*mut WindowsNamedPipe>,

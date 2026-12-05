@@ -2777,13 +2777,6 @@ inline bool deepEqualsWrapperImpl(JSC::EncodedJSValue a, JSC::EncodedJSValue b, 
 }
 }
 
-// `bun_core::ffi::FfiSlice`
-template<typename T>
-struct FfiSlice {
-    const T* ptr;
-    size_t len;
-};
-
 extern "C" {
 
 bool WebCore__FetchHeaders__isEmpty(WebCore::FetchHeaders* arg0)
@@ -2795,7 +2788,7 @@ WebCore::FetchHeaders* WebCore__FetchHeaders__createEmpty()
 {
     return &WebCore::FetchHeaders::create().leakRef();
 }
-WebCore::FetchHeaders* WebCore__FetchHeaders__cast_(JSC::EncodedJSValue JSValue0, JSC::VM* vm)
+WebCore::FetchHeaders* WebCore__FetchHeaders__cast_(JSC::EncodedJSValue JSValue0)
 {
     return WebCoreCast<WebCore::JSFetchHeaders, WebCore::FetchHeaders>(JSValue0);
 }

@@ -13,6 +13,7 @@ use std::time::Instant;
 use bun_core::ffi::slice;
 use bun_http_types::Method::Method;
 use bun_http2::server::{self, Close, Socket as _};
+use bun_opaque::opaque_deref_mut;
 use bun_ptr::{AnyRefCounted, BackRef, RefPtr};
 
 use crate::app::{self, BUN_DEFAULT_MAX_HTTP_HEADER_SIZE, ConnectionChange, Http2, Http2App};
@@ -42,7 +43,7 @@ bun_opaque::opaque_ffi! { pub struct Response; }
 
 impl Response {
     fn of<'a>(stream: &Rc<Stream>) -> &'a mut Self {
-        Self::opaque_mut(Rc::as_ptr(stream).cast_mut().cast())
+        opaque_deref_mut(Rc::as_ptr(stream).cast_mut().cast())
     }
     fn stream(&self) -> ManuallyDrop<Rc<Stream>> {
         // SAFETY: from `of`. Its connection holds it for as long as a handler may.
@@ -532,7 +533,7 @@ impl App {
             let Some(ud) = (unsafe { p.cast::<UD>().as_ref() }) else {
                 return;
             };
-            thunk::zst::<H>()(ud, Request::opaque_mut(req), Response::opaque_mut(res));
+            thunk::zst::<H>()(ud, opaque_deref_mut(req), opaque_deref_mut(res));
         }
         self.routes().add(method, pattern, cb::<UD, H>, ud.cast());
     }

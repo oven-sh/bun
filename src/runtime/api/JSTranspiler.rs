@@ -11,12 +11,13 @@ use crate::generated_bindgen::transpiler::{
 };
 use crate::node::types::Buffer;
 use crate::node::{Encoding, StringOrBuffer, ThreadIsolated};
+use crate::removed_feature::throw_for_removed_feature;
 use bun_alloc::{Arena, ArenaVec}; // bumpalo::Bump / bumpalo::collections::Vec re-exports
 use bun_ast::Expr;
 use bun_ast::Loader;
 use bun_ast::{ImportRecord, ImportRecordFlags};
 use bun_bundler::options::{self, PackagesOption, SourceMapOption};
-use bun_bundler::transpiler::{MacroJSCtx, MacroLoadStates, ParseOptions, ParseResult};
+use bun_bundler::transpiler::{ParseOptions, ParseResult};
 use bun_bundler::{self as Transpiler};
 use bun_js_parser::lexer as JSLexer;
 use bun_js_parser::parser::Runtime;
@@ -29,6 +30,7 @@ use bun_jsc::{
     self as jsc, JSArrayIterator, JSGlobalObject, JSPromise, JSPropertyIterator,
     JSPropertyIteratorOptions, JSValue, JsCell, JsResult, LogJsc, StringJsc,
 };
+use bun_removable_features::{Feature, call_removable_or};
 use bun_resolver::package_json::{MacroMap, PackageJSON};
 use bun_resolver::tsconfig_json::TSConfigJSON;
 // `bun_schema::api` → schema lives in `bun_options_types::schema::api`.
@@ -41,7 +43,6 @@ use bun_options_types::schema::api;
 pub(crate) struct JSTranspiler {
     pub(crate) transpiler: JsCell<Transpiler::Transpiler<'static>>,
     pub(crate) config: Config,
-    pub(crate) macro_load_states: MacroLoadStates,
     /// Empty between calls: kept for its capacity.
     pub(crate) scan_pass_result: Cell<ScanPassResult<'static>>,
     pub(crate) buffer_writer: Cell<Option<JSPrinter::BufferWriter>>,
@@ -109,7 +110,7 @@ impl Default for Config {
 use bun_bundler_jsc::options_jsc::loader_from_js;
 use bun_collections::index_sort;
 
-/// Reads the `code` argument. Copies a buffer because the loader's `toString()` and macros run JS that can
+/// Reads the `code` argument. Copies a buffer because the loader's `toString()` and the getters of the context run JS that can
 /// write to, shrink or detach it. Skips the copy when the parser will reject the buffer for its length anyway.
 fn code_from_js(
     global: &JSGlobalObject,
@@ -678,7 +679,6 @@ impl TransformTask {
         let arena = Arena::new();
 
         let transpiler = &mut *self.transpiler;
-        let macro_load_states = MacroLoadStates::default();
 
         let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
         let _ast_scope = ast_memory_allocator.enter();
@@ -710,8 +710,7 @@ impl TransformTask {
             use_define_for_class_fields: tsconfig
                 .and_then(|ts| ts.use_define_for_class_fields)
                 .unwrap_or(true),
-            macro_js_ctx: MacroJSCtx::ZERO,
-            macro_load_states: &macro_load_states,
+            macro_last_argument: None,
             opened_file: None,
             inject_jest_globals: false,
             is_test_entry_point: false,
@@ -923,7 +922,6 @@ impl JSTranspiler {
             config,
             _arena: arena,
             transpiler: JsCell::new(transpiler),
-            macro_load_states: MacroLoadStates::default(),
             scan_pass_result: Cell::new(ScanPassResult::init()),
             buffer_writer: Cell::new(None),
             ref_count: bun_ptr::RefCount::init(),
@@ -991,7 +989,7 @@ impl JSTranspiler {
         arena: &'p Arena,
         code: &'p [u8],
         loader: Option<Loader>,
-        macro_js_ctx: MacroJSCtx,
+        macro_last_argument: Option<&'p [u8]>,
         log: &mut bun_ast::Log,
     ) -> JsResult<Option<ParseResult<'p>>> {
         let config = &self.config;
@@ -1033,8 +1031,7 @@ impl JSTranspiler {
             path: source.path,
             virtual_source: Some(source),
             replace_exports: config.runtime.replace_exports.entries.clone().expect("OOM"),
-            macro_js_ctx,
-            macro_load_states: &self.macro_load_states,
+            macro_last_argument,
             experimental_decorators: config
                 .tsconfig
                 .as_deref()
@@ -1061,8 +1058,7 @@ impl JSTranspiler {
             allow_bytecode_cache: false,
         };
 
-        // SAFETY: JS thread. Does not hold for a macro that calls this object while this parse
-        // still borrows the transpiler.
+        // SAFETY: JS thread, and a parse runs no script on it.
         let transpiler = unsafe { self.transpiler.get_mut() };
         let old_log = transpiler.log;
         transpiler.set_log(log);
@@ -1094,7 +1090,7 @@ impl JSTranspiler {
         let _ast_scope = ast_memory_allocator.enter();
 
         let Some(mut parse_result) =
-            self.get_parse_result(global, &arena, code, loader, MacroJSCtx::ZERO, &mut log)?
+            self.get_parse_result(global, &arena, code, loader, None, &mut log)?
         else {
             return Err(global.throw(format_args!("Failed to parse")));
         };
@@ -1189,14 +1185,17 @@ impl JSTranspiler {
                 ));
             }
         }
-        if !js_ctx_value.is_empty() {
-            js_ctx_value.ensure_still_alive();
-        }
-
-        let _keep_ctx = if !js_ctx_value.is_empty() {
-            Some(bun_jsc::EnsureStillAlive(js_ctx_value))
-        } else {
+        let macro_context = if js_ctx_value.is_empty() {
             None
+        } else {
+            Some(call_removable_or!(
+                StructuredClone,
+                Throw,
+                { Err(throw_for_removed_feature(global, Feature::StructuredClone)) },
+                clone_for_macros,
+                global,
+                js_ctx_value
+            )?)
         };
 
         let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
@@ -1205,14 +1204,10 @@ impl JSTranspiler {
         let mut log = bun_ast::Log::init();
         log.level = self.config.log.level;
 
-        // `MacroJSCtx` carries the encoded `JSValue` bits (`#[repr(transparent)] i64`).
-        let macro_js_ctx: MacroJSCtx = MacroJSCtx(js_ctx_value.0 as i64);
-        // `transformSync` does not reuse what an earlier call loaded, and a nested `scan` has to see what this call is still loading.
-        let old_states = self.macro_load_states.replace(MacroLoadStates::default());
-        let parse_result =
-            self.get_parse_result(global, &arena, code, loader, macro_js_ctx, &mut log);
-        self.macro_load_states.replace(old_states);
-        let Some(parse_result) = parse_result? else {
+        let last_argument = macro_context.as_ref().map(jsc::SerializedScriptValue::data);
+        let Some(parse_result) =
+            self.get_parse_result(global, &arena, code, loader, last_argument, &mut log)?
+        else {
             return Err(global.throw(format_args!("Failed to parse code")));
         };
 
@@ -1241,6 +1236,19 @@ impl JSTranspiler {
         self.buffer_writer.set(Some(buffer_writer));
         result
     }
+}
+
+#[inline(never)]
+fn clone_for_macros(
+    global: &JSGlobalObject,
+    value: JSValue,
+) -> JsResult<jsc::SerializedScriptValue> {
+    // All of the value is in the bytes, Blobs included.
+    let flags = jsc::SerializedFlags {
+        for_cross_process_transfer: false,
+        for_storage: true,
+    };
+    value.serialize(global, flags)
 }
 
 fn named_exports_to_js(

@@ -851,22 +851,19 @@ pub struct NewSource<C: SourceContext> {
     /// reads from (a file, a child's pipe nobody is reading) is closed with that graph. The same
     /// for a test file under `bun test --isolate`: a read that never ends would keep its buffer,
     /// and with it the file's whole realm, for the rest of the run.
-    pub abort_handle: jsc::AbortHandle,
+    pub abort_handle: jsc::AbortHandleOf<Self>,
 }
 
 jsc::impl_abort_handle_owner!(
     [C: SourceContext] NewSource<C>,
     abort_handle,
-    // A stopping context's stack does not reach the wrapper, which owns this and roots its peers.
-    keep_alive = |this| -> Option<jsc::EnsureStillAlive> {
-        // SAFETY: trait contract — `this` is live.
-        unsafe { (*this).this_jsvalue.try_get() }.map(jsc::EnsureStillAlive)
-    },
     |this, _cause| {
         // SAFETY: trait contract — `this` is live.
         let wrapper = unsafe { (*this).this_jsvalue.get() };
+        // The wrapper owns `this` and roots its peers, and nothing on the stack roots it when a context stops.
+        let keep_alive = wrapper.try_get().map(jsc::EnsureStillAlive);
         // Collected and not swept yet: so are those peers, and the finalizer releases this.
-        if wrapper.try_get().is_none() && !wrapper.is_finalized() {
+        if keep_alive.is_none() && !wrapper.is_finalized() {
             return;
         }
         // SAFETY: as above; `wrapper` is not used again.

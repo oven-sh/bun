@@ -76,7 +76,6 @@ pub(super) struct Output {
     pub(super) queue: Queue,
     /// It is the one of the server.
     pub(super) is_queue_shared: bool,
-    pub(super) written: u64,
     /// Bytes that the frames of the peer made us queue.
     pub(super) queued_control: usize,
     /// In `queue`, of the last of them.
@@ -96,7 +95,6 @@ impl Output {
         Self {
             queue: Queue::default(),
             is_queue_shared: false,
-            written: 0,
             queued_control: 0,
             control_end: 0,
             has_stream_bytes: false,
@@ -224,7 +222,6 @@ impl Output {
         } else {
             self.queue.erase(len);
         }
-        self.written += len as u64;
         self.control_end = self.control_end.saturating_sub(len);
         if self.control_end == 0 {
             self.queued_control = 0;

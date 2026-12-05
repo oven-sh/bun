@@ -61,11 +61,8 @@ pub struct MiniEventLoop {
     file_polls: OnceCell<Box<FilePollStore>>,
     /// `NonNull` so that [`EventLoopHandle::env`] can hand out a `*mut` with mutable provenance.
     env: Option<NonNull<DotEnvLoader>>,
-    // Opaque ctx assigned externally; only read/cleared here.
     #[cfg(not(windows))]
-    after_event_loop_callback_ctx: Cell<Option<NonNull<c_void>>>,
-    #[cfg(not(windows))]
-    after_event_loop_callback: Cell<Option<unsafe extern "C" fn(*mut c_void)>>,
+    has_file_polls_to_free: Cell<bool>,
     #[cfg(not(windows))]
     pipe_read_scratch: Box<bun_io::PipeReadScratch>,
 }
@@ -119,12 +116,12 @@ impl MiniEventLoop {
 
     pub fn on_after_event_loop(&self) {
         #[cfg(not(windows))]
-        if let Some(cb) = self.after_event_loop_callback.get() {
-            self.after_event_loop_callback.set(None);
-            let ctx = self.after_event_loop_callback_ctx.take();
-            // SAFETY: `cb` is a C-ABI callback registered by the owner of `ctx`; the owner
-            // guarantees `ctx` is valid until the callback fires.
-            unsafe { cb(ctx.map_or(core::ptr::null_mut(), |p| p.as_ptr())) };
+        if self.has_file_polls_to_free.get()
+            && let Some(polls) = self.file_polls.get()
+        {
+            self.has_file_polls_to_free.set(false);
+            // SAFETY: called after the tick has dispatched its events.
+            unsafe { polls.process_deferred_frees() };
         }
     }
 
@@ -147,9 +144,7 @@ impl MiniEventLoop {
             file_polls: OnceCell::new(),
             env: None,
             #[cfg(not(windows))]
-            after_event_loop_callback_ctx: Cell::new(None),
-            #[cfg(not(windows))]
-            after_event_loop_callback: Cell::new(None),
+            has_file_polls_to_free: Cell::new(false),
             #[cfg(not(windows))]
             pipe_read_scratch: Box::new(bun_io::PipeReadScratch::new()),
         }
@@ -311,11 +306,7 @@ bun_io::link_impl_EventLoopCtx! {
         file_polls_ptr() => (*this).file_polls(),
         // Mini has no pending_unref_counter; the upstream deliberately panics.
         increment_pending_unref_counter() => panic!("FIXME TODO"),
-        after_event_loop_callback() => (*this).after_event_loop_callback.get(),
-        set_after_event_loop_callback(cb, ctx) => {
-            (*this).after_event_loop_callback.set(cb);
-            (*this).after_event_loop_callback_ctx.set(ctx);
-        },
+        free_file_polls_after_tick() => (*this).has_file_polls_to_free.set(true),
         pipe_read_scratch() => &raw const *(*this).pipe_read_scratch,
     }
 }

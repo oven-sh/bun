@@ -10,6 +10,7 @@ use bun_http_types::Method::Method;
 use bun_http_types::router::Parameters;
 use bun_http1::byte_sets::NOT_QUESTION_MARK;
 use bun_http2::server::is_valid_trailer;
+use bun_opaque::opaque_deref_mut;
 
 use crate::SocketAddress;
 use crate::http1::Out;
@@ -506,7 +507,7 @@ impl App {
             let Some(ud) = (unsafe { p.cast::<UD>().as_ref() }) else {
                 return;
             };
-            thunk::zst::<H>()(ud, Request::opaque_mut(req), Response::opaque_mut(res));
+            thunk::zst::<H>()(ud, opaque_deref_mut(req), opaque_deref_mut(res));
         }
         self.routes().add(method, pattern, cb::<UD, H>, ud.cast());
     }

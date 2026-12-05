@@ -489,7 +489,7 @@ impl Routes {
             && let Some(upgrade) = self.find_upgrade(path, &mut request)
         {
             write_continue();
-            let handle = crate::Request::opaque_mut(ptr::from_mut(&mut request).cast());
+            let handle = bun_opaque::opaque_deref_mut(ptr::from_mut(&mut request).cast());
             upgrade.run(response.as_mut_ptr(), handle);
             debug_assert!(!request.has_yielded.get());
             return true;

@@ -126,10 +126,10 @@ impl<H: Host> Pin<H> {
     fn end_event(&self) {
         self.flush();
         while self.output().queue.is_empty() && self.can_serve_waiting() {
-            let written = self.output().written;
+            let had_sent_goaway = self.has_sent_goaway.get();
             self.serve_waiting();
             // A handler that stops the server flushes the queue.
-            if self.output().queue.is_empty() && self.output().written == written {
+            if self.output().queue.is_empty() && self.has_sent_goaway.get() == had_sent_goaway {
                 break;
             }
             self.flush();

@@ -889,6 +889,21 @@ fn a_writable_handler_may_stop_the_server() {
 }
 
 #[test]
+fn a_writable_handler_that_sends_nothing_has_one_turn() {
+    let handler: server::OnWritable<Host> = |_, _, _| {
+        log("writable");
+        send(&frame(PING, 0, 0, &[0; 8]));
+        EVENTS.with_borrow(Vec::len) > 3
+    };
+    let peer = Peer::new(|_| {});
+    send(&get(1));
+    peer.stream(0).set_on_writable(Some(handler), null_mut());
+    EVENTS.take();
+    send(&window_update(1, 1));
+    assert_eq!(EVENTS.take(), ["writable"]);
+}
+
+#[test]
 fn nothing_is_read_or_timed_after_the_shutdown() {
     let peer = Peer::new(|stream| {
         server::Socket::shutdown(Socket);

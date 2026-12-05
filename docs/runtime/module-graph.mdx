@@ -79,6 +79,8 @@ A thread-safe function keeps the process running only while the graph that creat
 
 If an addon keeps one thread-safe function for everybody and calls your callbacks from it, load the addon in the host first, so that the function is the host's.
 
+The garbage collector frees the graph's modules and objects once nothing references them. `dispose()` tells it that there is something to collect, and the collector decides when that is worth a collection. Drop your own references to the graph's exports when you dispose it.
+
 ## Calling into a graph
 
 A function runs in its caller's context, whichever graph defined it. Code the host calls directly runs in the host's context. Use `run()` to run it in the graph's:

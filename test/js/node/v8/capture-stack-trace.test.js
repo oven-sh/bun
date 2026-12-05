@@ -3,7 +3,7 @@ import { noInline } from "bun:jsc";
 import { afterEach, expect, mock, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { totalmem } from "node:os";
-import { createContext, runInContext } from "node:vm";
+import { constants, createContext, runInContext } from "node:vm";
 import storesThatEndInADefinition from "../../bun/jsc/stores-that-end-in-a-definition-fixture.js";
 
 const storesFixture = join(import.meta.dir, "..", "..", "bun", "jsc", "stores-that-end-in-a-definition-fixture.js");
@@ -2244,17 +2244,257 @@ test("Error.captureStackTrace accepts objects that aren't themselves a Proxy", (
   function fn() {}
   Error.captureStackTrace(fn);
   expect({
-    // Like Node, neither call throws and neither leaves a `stack` property behind.
+    // Like Node, neither call throws and `stack` reads as undefined. Node puts an accessor on the sandbox object, Bun stores nothing.
     globalOfContextFromInside: runInContext("Error.captureStackTrace(globalThis); typeof globalThis.stack", context),
     globalOfContextFromOutside: Error.captureStackTrace(runInContext("this", context)),
+    // Nothing is stored, so nothing is formatted.
+    formatterCallsInContext: runInContext(
+      "var calls = 0; Error.prepareStackTrace = () => { calls++; }; Error.captureStackTrace(globalThis); calls",
+      context,
+    ),
     inherits: typeof inherits.stack,
     fn: typeof fn.stack,
   }).toEqual({
     globalOfContextFromInside: "undefined",
     globalOfContextFromOutside: undefined,
+    formatterCallsInContext: 0,
     inherits: "string",
     fn: "string",
   });
+});
+
+// `globalThis` is a proxy cell in front of the global object. A property that is put on the cell is not visible to
+// any read, so the store has to be a definition, which the proxy passes on to the global object.
+const stackOfGlobalThis = `(() => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "stack");
+  return {
+    type: typeof globalThis.stack,
+    enumerable: descriptor?.enumerable,
+    configurable: descriptor?.configurable,
+    isInObjectKeys: Object.keys(globalThis).includes("stack"),
+  };
+})()`;
+const installedOnGlobalThis = { type: "string", enumerable: false, configurable: true, isInObjectKeys: false };
+
+test("Error.captureStackTrace on globalThis installs .stack on the global object", () => {
+  const observe = () => (0, eval)(stackOfGlobalThis);
+  expect(Object.getOwnPropertyDescriptor(globalThis, "stack")).toBeUndefined();
+  try {
+    Error.captureStackTrace(globalThis);
+    expect(observe()).toEqual(installedOnGlobalThis);
+    expect(globalThis.stack.split("\n")[1]).toContain("capture-stack-trace.test.js");
+
+    // A value that is there already is replaced.
+    globalThis.stack = 5;
+    Error.captureStackTrace(globalThis);
+    expect(observe()).toEqual(installedOnGlobalThis);
+
+    // So is an accessor, and its setter is not called.
+    let setterCalls = 0;
+    Object.defineProperty(globalThis, "stack", {
+      get: () => 1,
+      set() {
+        setterCalls++;
+      },
+      enumerable: true,
+      configurable: true,
+    });
+    Error.captureStackTrace(globalThis);
+    expect({ ...observe(), setterCalls }).toEqual({ ...installedOnGlobalThis, setterCalls: 0 });
+    delete globalThis.stack;
+
+    // Error.prepareStackTrace reads the default stack from its first argument, and what it returns is stored.
+    let seen;
+    Error.prepareStackTrace = (target, callSites) => {
+      seen = { stack: typeof target.stack, callSites: Array.isArray(callSites) };
+      return "from prepareStackTrace";
+    };
+    Error.captureStackTrace(globalThis);
+    expect({ seen, stack: globalThis.stack }).toEqual({
+      seen: { stack: "string", callSites: true },
+      stack: "from prepareStackTrace",
+    });
+  } finally {
+    delete globalThis.stack;
+  }
+});
+
+test("Error.captureStackTrace on globalThis installs .stack in a ShadowRealm", () => {
+  expect(new ShadowRealm().evaluate("Error.captureStackTrace(globalThis); typeof globalThis.stack")).toBe("string");
+});
+
+// A node:vm context made with vm.constants.DONT_CONTEXTIFY has no sandbox object: its globalThis is an ordinary global.
+test.each([
+  ["a capture", `Error.captureStackTrace(globalThis); ({ ...${stackOfGlobalThis}, bare: typeof stack })`],
+  [
+    "a value first",
+    `globalThis.stack = 5; Error.captureStackTrace(globalThis); ({ ...${stackOfGlobalThis}, bare: typeof stack })`,
+  ],
+])("Error.captureStackTrace on the globalThis of a node:vm context installs .stack: %s", (_, code) => {
+  expect(runInContext(code, createContext(constants.DONT_CONTEXTIFY))).toEqual({
+    ...installedOnGlobalThis,
+    bare: "string",
+  });
+});
+
+// V8 refuses a global that is not extensible and a `stack` that is not configurable, as `var stack` makes it.
+const refusalsForGlobalThis = [
+  ["var stack", "var stack = 1;", "TypeError: Cannot redefine property: stack, stack is 1"],
+  [
+    "Object.preventExtensions(globalThis)",
+    "Object.preventExtensions(globalThis);",
+    "TypeError: Cannot define property stack, object is not extensible, stack is undefined",
+  ],
+];
+const captureOnGlobalThisAndReport = `
+  try {
+    Error.captureStackTrace(globalThis);
+    "no throw";
+  } catch (error) {
+    (error instanceof TypeError ? "TypeError" : "another error") + ": " + error.message + ", stack is " + globalThis.stack;
+  }`;
+
+test.each(refusalsForGlobalThis)(
+  "Error.captureStackTrace on the globalThis of a node:vm context throws after %s",
+  (_, before, expected) => {
+    const context = createContext(constants.DONT_CONTEXTIFY);
+    expect(runInContext(before + captureOnGlobalThisAndReport, context)).toBe(expected);
+  },
+);
+
+test.concurrent.each(refusalsForGlobalThis)(
+  "Error.captureStackTrace on globalThis throws after %s",
+  async (_, before, expected) => {
+    const src = `console.log(require("node:vm").runInThisContext(${JSON.stringify(before + captureOnGlobalThisAndReport)}));`;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", src], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
+  },
+);
+
+test("Error.captureStackTrace on the globalThis of a node:vm context refuses before it formats, not after", () => {
+  const run = code => runInContext(code, createContext(constants.DONT_CONTEXTIFY));
+  const countCalls = `var calls = 0; Error.prepareStackTrace = () => { calls++; Object.preventExtensions(globalThis); return "formatted"; };`;
+  expect({
+    refused: run(
+      `${countCalls} Object.preventExtensions(globalThis); try { Error.captureStackTrace(globalThis); } catch {} calls`,
+    ),
+    // The default stack is there before Error.prepareStackTrace runs, so its result replaces a property that exists.
+    madeNotExtensibleByTheFormatter: run(
+      `${countCalls} Error.captureStackTrace(globalThis); [globalThis.stack, calls]`,
+    ),
+  }).toEqual({ refused: 0, madeNotExtensibleByTheFormatter: ["formatted", 1] });
+});
+
+test("Error.captureStackTrace on the globalThis of a node:vm context leaves a lexical `stack` alone", () => {
+  const context = createContext(constants.DONT_CONTEXTIFY);
+  const code = "let stack = 1; Error.captureStackTrace(globalThis); [typeof globalThis.stack, typeof stack]";
+  expect(runInContext(code, context)).toEqual(["string", "number"]);
+});
+
+// A node:vm context has the same Error.captureStackTrace as the main context, not JavaScriptCore's own function.
+test.each([
+  ["takes two arguments", "Error.captureStackTrace.length", 2],
+  [
+    "throws for a Proxy",
+    `try { Error.captureStackTrace(new Proxy({}, {})); } catch (error) { [error instanceof TypeError, error.message] }`,
+    [true, "invalid_argument"],
+  ],
+  [
+    "heads the stack of a plain object and formats the frames as V8 does",
+    `function here() { const target = {}; Error.captureStackTrace(target); return target.stack; } here().split("\\n")[1]`,
+    expect.stringMatching(/^    at here \(evalmachine\.<anonymous>:1:\d+\)$/),
+  ],
+  [
+    "heads the stack of an error with its name and message",
+    `const error = new RangeError("m"); Error.captureStackTrace(error); error.stack.split("\\n")[0]`,
+    "RangeError: m",
+  ],
+  [
+    "records no frame with Error.stackTraceLimit at 0",
+    `Error.stackTraceLimit = 0; const target = {}; Error.captureStackTrace(target); target.stack`,
+    "Error",
+  ],
+  [
+    "records no frame with Error.stackTraceLimit at NaN",
+    `Error.stackTraceLimit = NaN; const target = {}; Error.captureStackTrace(target); target.stack`,
+    "Error",
+  ],
+  [
+    // depd reads the call sites this way. Node calls the function at the first read of `stack`, Bun at the capture.
+    "calls the Error.prepareStackTrace of the context with call sites",
+    `var calls = 0; Error.prepareStackTrace = (target, callSites) => { calls++; return callSites; };
+     function here() { const target = {}; Error.captureStackTrace(target); return target; }
+     const target = here(), atCapture = calls, callSite = target.stack[0];
+     [atCapture, calls, typeof callSite.getFileName, callSite.getFunctionName()]`,
+    [1, 1, "function", "here"],
+  ],
+])("Error.captureStackTrace in a node:vm context %s", (_, code, expected) => {
+  for (const context of [createContext({}), createContext(constants.DONT_CONTEXTIFY)])
+    expect(runInContext(code, context)).toEqual(expected);
+});
+
+// V8 records no stack when Error.stackTraceLimit is no number: `stack` is there and reads as undefined, and
+// Error.prepareStackTrace is not called. The main context takes the default limit there.
+test.each([
+  ["undefined", "Error.stackTraceLimit = undefined;"],
+  ["a string", `Error.stackTraceLimit = "5";`],
+  ["deleted", "delete Error.stackTraceLimit;"],
+])("Error.captureStackTrace in a node:vm context records no stack with Error.stackTraceLimit %s", (_, setLimit) => {
+  const code = `
+    var formatterCalls = 0;
+    Error.prepareStackTrace = () => { formatterCalls++; return "formatted"; };
+    const capturedBefore = new Error("m");
+    Error.captureStackTrace(capturedBefore);
+    const readBefore = new Error("m");
+    readBefore.stack;
+    formatterCalls = 0;
+    ${setLimit}
+    const targets = { plain: {}, error: new Error("m"), capturedBefore, readBefore, globalThis };
+    const result = {};
+    for (const [name, target] of Object.entries(targets)) {
+      Error.captureStackTrace(target);
+      result[name] = ["stack" in target, target.stack, Object.keys(target).includes("stack")];
+    }
+    // The frames the error was made with format no stack when \`line\` is read.
+    targets.error.line;
+    result.afterLineIsRead = targets.error.stack;
+    result.formatterCalls = formatterCalls;
+    result`;
+  const notRecorded = [true, undefined, false];
+  expect(runInContext(code, createContext(constants.DONT_CONTEXTIFY))).toEqual({
+    plain: notRecorded,
+    error: notRecorded,
+    capturedBefore: notRecorded,
+    readBefore: notRecorded,
+    globalThis: notRecorded,
+    afterLineIsRead: undefined,
+    formatterCalls: 0,
+  });
+});
+
+// V8 looks for the caller argument on the stack only when it is a function that is not bound. kafka-node passes
+// `this` from the constructor of an error, and undici 5 passes the `this` of a method.
+test("Error.captureStackTrace keeps every frame for a caller argument that V8 does not look for", () => {
+  function here(caller) {
+    const target = {};
+    Error.captureStackTrace(target, caller);
+    return target.stack.split("\n")[1];
+  }
+  const notLookedFor = [{}, [], { name: "here" }, 1, "here", here.bind(null), new Proxy(here, {}), new Proxy({}, {})];
+  for (const caller of notLookedFor) expect(here(caller)).toStartWith("    at here (");
+
+  class ErrorThatPassesItself extends Error {
+    constructor(readsStackFirst) {
+      super("m");
+      if (readsStackFirst) this.stack;
+      Error.captureStackTrace(this, this);
+    }
+  }
+  for (const readsStackFirst of [false, true])
+    expect(new ErrorThatPassesItself(readsStackFirst).stack.split("\n")[1]).toStartWith(
+      "    at new ErrorThatPassesItself (",
+    );
 });
 
 test("Error.captureStackTrace rejects a WebAssembly GC object", () => {

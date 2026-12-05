@@ -414,22 +414,14 @@ impl Checker<'_, '_> {
         // `getTypeOfAccessors` for a property that shares its symbol with accessors.
         if self.bound(file).member_symbol[m.idx()].is_some() {
             let symbol = self.symbol_of_member(file, m);
-            let is_computed = matches!(member.key, PropKey::Computed(_));
-            let (flags, value_declaration) = if is_computed {
-                let (flags, value_declaration, _) = self.merged_symbol_of_property(symbol);
-                (flags, value_declaration)
-            } else {
-                let files = self.files();
-                (files.flags(symbol), files.value_declaration(symbol))
-            };
-            if flags.contains(SymFlags::PROPERTY)
-                && flags.intersects(SymFlags::ACCESSOR)
-                && value_declaration == Some((file, crate::bind::Decl::Member(m)))
-                && let Some(target) = match is_computed {
-                    true => self.type_of_member_by_name(file, m),
-                    false => Some(self.type_of_symbol(symbol)),
+            let target = match member.key {
+                PropKey::Computed(_) => self.type_shared_with_late_accessors(file, m, symbol),
+                _ if self.is_shared_with_accessors(file, m, symbol) => {
+                    Some(self.type_of_symbol(symbol))
                 }
-            {
+                _ => None,
+            };
+            if let Some(target) = target {
                 let at = (file, member.name_pos, self.end_of_member_name(file, m));
                 self.check_initializer(file, member.init, target, at);
                 return;
@@ -453,9 +445,30 @@ impl Checker<'_, '_> {
         self.check_initializer(file, member.init, target, at);
     }
 
-    /// `getTypeOfSymbol` of the symbol that `m`, a member of a class, shares with the members of the same late-bound
-    /// name.
-    fn type_of_member_by_name(&mut self, file: FileId, m: MemberId) -> Option<TypeId> {
+    /// True if `symbol` is the symbol of accessors too, and `m` is its value declaration.
+    fn is_shared_with_accessors(&self, file: FileId, m: MemberId, symbol: Sym) -> bool {
+        let flags = self.files().flags(symbol);
+        flags.contains(SymFlags::PROPERTY)
+            && flags.intersects(SymFlags::ACCESSOR)
+            && self.files().value_declaration(symbol) == Some((file, crate::bind::Decl::Member(m)))
+    }
+
+    /// `getTypeOfSymbol` of the symbol that `m`, a member of a class, shares with accessors of the same late-bound name.
+    /// `None` if there are none, or if `m` isn't its value declaration.
+    #[inline(never)]
+    fn type_shared_with_late_accessors(
+        &mut self,
+        file: FileId,
+        m: MemberId,
+        symbol: Sym,
+    ) -> Option<TypeId> {
+        let (flags, value_declaration, _) = self.merged_symbol_of_property(symbol);
+        if !flags.contains(SymFlags::PROPERTY)
+            || !flags.intersects(SymFlags::ACCESSOR)
+            || value_declaration != Some((file, crate::bind::Decl::Member(m)))
+        {
+            return None;
+        }
         let crate::bind::MemberOwner::Class(c) = self.bound(file).member_owner[m.idx()] else {
             return None;
         };

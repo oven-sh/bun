@@ -2012,7 +2012,6 @@ dependencies = [
  "bun_sys",
  "enumset",
  "libc",
- "strum",
  "thiserror",
 ]
 

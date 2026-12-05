@@ -4670,7 +4670,6 @@ impl<'p, 's> Checker<'p, 's> {
                 || self.ends_at_resolved_call(q, i)
                 || self.ends_at_predicate_in_progress(i)
                 || self.is_below_stale_resolution(i)
-                || self.ends_behind_result(i)
                 || self.ends_at_reported_name(i))
         {
             return false;
@@ -4776,13 +4775,6 @@ impl<'p, 's> Checker<'p, 's> {
     fn ends_at_reported_name(&self, i: usize) -> bool {
         (self.resolving_aliases_in_reach.iter())
             .any(|&depth| depth > i && !self.stack[i..depth].iter().any(|&q| self.is_resolution(q)))
-    }
-
-    /// True if a resolution that has its result is above the first one on the path from `stack[i]`.
-    /// `findResolutionCycleStartIndex` doesn't search below it, so that one is restarted as well.
-    fn ends_behind_result(&self, i: usize) -> bool {
-        self.highest_frame_with_result()
-            .is_some_and(|at| at >= i && at > self.first_resolution_from(i))
     }
 
     /// True if the first resolution on the path from `stack[i]` is a return type that

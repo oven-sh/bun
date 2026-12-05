@@ -1645,6 +1645,8 @@ mod _async_tasks {
     // (cp.rs), called directly below — no trait indirection.
     pub(crate) type ShellCpTask = crate::shell::builtins::cp::ShellCpTask;
 
+    #[derive(bun_ptr::ThreadSafeRefCounted)]
+    #[ref_count(destroy_box = Self::post_completion)]
     pub(crate) struct NewAsyncCpTask<const IS_SHELL: bool> {
         pub(crate) promise: JSPromiseStrong,
         pub args: ThreadIsolated<args::Cp<'static>>,
@@ -1652,13 +1654,13 @@ mod _async_tasks {
         /// by it: the loop may free `self` once the completion is queued). For
         /// a JS loop this is the ticket its VM waits for — the arguments may
         /// point into JS buffers and the promise lives on the JS heap.
-        pub(crate) poster: core::cell::Cell<Option<bun_jsc::ConcurrentPoster>>,
+        poster: Option<bun_jsc::ConcurrentPoster>,
         pub task: WorkPoolTask,
         /// Written from any workpool thread (first `finish_concurrently` caller wins via
         /// `has_result` CAS); read in `run_from_js_thread` or `report_to_shell`. Wrapped in
         /// `Cell` so concurrent subtasks can hold `&Self` and `.set()` without aliased
         /// `&mut`. Cross-thread soundness is provided by the `has_result` CAS (single
-        /// writer) + `subtask_count` AcqRel fence (happens-before for the JS-thread
+        /// writer) + the `ref_count` decrement (happens-before for the JS-thread
         /// read), not by `Cell` itself — `Cell` is `repr(transparent)` over
         /// `UnsafeCell` and `set()` is exactly the prior `*ptr = val` open-coded.
         pub(crate) result: core::cell::Cell<Maybe<ret::Cp>>,
@@ -1671,13 +1673,8 @@ mod _async_tasks {
         /// What this has written where the executable holds something, for the
         /// completion to note. A copy that fails has written some of it.
         written: bun_threading::Guarded<Vec<Box<[u8]>>>,
-        /// Number of in-flight references to `this`. Starts at 1 for the main
-        /// directory-scan task; incremented for each `SingleTask` spawned. Every
-        /// holder calls `onSubtaskDone` exactly once when finished (regardless of
-        /// success or error). The completion — which destroys `this` — is only
-        /// enqueued once the count reaches zero, so subtasks still running on the
-        /// thread pool never dereference a freed parent.
-        pub(crate) subtask_count: AtomicUsize,
+        /// One ref for the directory scan and one per `CpSingleTask`. Dropping the last ref posts the completion.
+        ref_count: bun_ptr::ThreadSafeRefCount<Self>,
         /// `Some` iff `IS_SHELL`, until the copy is reported to it.
         pub(crate) shelltask: Option<Box<ShellCpTask>>,
     }
@@ -1687,18 +1684,14 @@ mod _async_tasks {
     /// This task is used by `AsyncCpTask/fs.promises.cp` to copy a single file.
     /// When clonefile cannot be used, this task is started once per file.
     pub(crate) struct CpSingleTask<const IS_SHELL: bool> {
-        /// BACKREF — the parent `NewAsyncCpTask` is `Box::leak`'d and outlives every
-        /// subtask via the `subtask_count` refcount (see `on_subtask_done`). Stored
-        /// as `ParentRef` (constructed from the `*mut` with `Box::leak` provenance)
-        /// so shared reads are safe-projected and `as_mut_ptr()` round-trips the
-        /// original write provenance for the `Box` that `on_subtask_done` reclaims.
-        pub(crate) cp_task: bun_ptr::ParentRef<NewAsyncCpTask<IS_SHELL>, bun_ptr::Mut>,
         /// Single owned allocation laid out as `<src>\0<dest>\0`. Ownership is
         /// encoded directly as `Box<[OSPathChar]>` and
         /// the two NUL-terminated views are reconstructed via `src()` / `dest()`.
         path_buf: Box<[OSPathChar]>,
         src_len: usize,
         dest_len: usize,
+        /// Declared after `path_buf`, so the paths are freed before the refcount is decremented.
+        cp_task: bun_ptr::RefPtr<NewAsyncCpTask<IS_SHELL>>,
         pub task: WorkPoolTask,
     }
 
@@ -1713,18 +1706,14 @@ mod _async_tasks {
     impl<const IS_SHELL: bool> CpSingleTask<IS_SHELL> {
         /// `path_buf` layout: `[src @ ..src_len][0][dest @ ..dest_len][0]`.
         pub(crate) fn create(
-            parent: *mut NewAsyncCpTask<IS_SHELL>,
+            cp_task: bun_ptr::RefPtr<NewAsyncCpTask<IS_SHELL>>,
             path_buf: Box<[OSPathChar]>,
             src_len: usize,
             dest_len: usize,
         ) {
             debug_assert!(are_paths_of_copy(&path_buf, src_len, dest_len));
             WorkPool::schedule_new(CpSingleTask {
-                // `parent` is the `Box::leak`'d task — never null; `NonNull → ParentRef`
-                // preserves the mutable provenance for `on_subtask_done`.
-                // SAFETY: `parent` is the live `Box::leak`'d task (write provenance), never null.
-                cp_task: unsafe { bun_ptr::ParentRef::from_nullable_mut(parent) }
-                    .expect("cp parent"),
+                cp_task,
                 path_buf,
                 src_len,
                 dest_len,
@@ -1744,14 +1733,7 @@ mod _async_tasks {
         }
 
         fn run_owned(self: Box<Self>) {
-            // `ParentRef` preserves the `Box::leak` mutable provenance so
-            // `on_subtask_done` can reclaim the `Box` from `as_mut_ptr()`
-            // once the refcount reaches zero.
-            let cp_task = self.cp_task;
-            // Shared borrow only — other workpool threads (and the directory-scan
-            // thread) may hold `&Self` to the same parent concurrently; `ParentRef`
-            // invariant: the parent outlives all subtasks (subtask_count refcount).
-            let parent = cp_task.get();
+            let parent = &self.cp_task;
 
             // TODO: error strings on node_fs will die
             let mut node_fs = NodeFS::default();
@@ -1783,12 +1765,7 @@ mod _async_tasks {
                     }
                 }
             }
-
-            // `self: Box<Self>` drops here (frees the owned `path_buf`).
             drop(self);
-            // Must be the very last use of the parent: when the count reaches
-            // zero, the completion is enqueued and may destroy the parent.
-            NewAsyncCpTask::on_subtask_done(cp_task.as_mut_ptr());
         }
     }
 
@@ -1896,7 +1873,7 @@ mod _async_tasks {
             context: bun_event_loop::ContextId,
             shelltask: Option<Box<ShellCpTask>>,
         ) {
-            let task = Box::new(Self {
+            let task = bun_ptr::RefPtr::new(Self {
                 promise,
                 context,
                 args: cp_args,
@@ -1905,7 +1882,7 @@ mod _async_tasks {
                 // Sentinel — overwritten by `finish_concurrently` (gated by the
                 // `has_result` CAS) before any read on the JS thread.
                 result: core::cell::Cell::new(Ok(())),
-                poster: core::cell::Cell::new(Some(poster)),
+                poster: Some(poster),
                 task: work_pool_task(Self::work_pool_callback),
                 _keep_alive: if IS_SHELL {
                     JsKeepAlive::default()
@@ -1913,28 +1890,22 @@ mod _async_tasks {
                     JsKeepAlive::active()
                 },
                 tracker,
-                subtask_count: AtomicUsize::new(1),
+                ref_count: bun_ptr::ThreadSafeRefCount::init(),
                 shelltask,
             });
 
-            // SAFETY: a field of the box, which `on_subtask_done` takes back.
-            unsafe { WorkPool::schedule(&raw mut (*bun_core::heap::into_raw(task)).task) };
+            // SAFETY: the ref leaked by `into_raw` keeps `task` alive until `work_pool_callback` adopts that ref.
+            unsafe { WorkPool::schedule(&raw mut (*task.into_raw()).task) };
         }
 
-        fn work_pool_callback(task: *mut WorkPoolTask) {
-            // SAFETY: task points to Self.task. Kept as a raw pointer — `cp_async`
-            // may spawn subtasks that hold `&Self` to the same allocation while
-            // this call is still on the stack, so we must not form `&mut Self` here.
-            let this = unsafe { Self::from_task_ptr(task) };
-            let mut node_fs = NodeFS::default();
-            Self::cp_async(&mut node_fs, this);
+        unsafe fn work_pool_callback(task: *mut WorkPoolTask) {
+            // SAFETY: `schedule_new` scheduled this `task` field and leaked a ref, which is adopted here.
+            let this = unsafe { bun_ptr::RefPtr::from_raw(Self::from_task_ptr(task)) };
+            Self::cp_async(&mut NodeFS::default(), &this);
         }
 
         /// May be called from any thread (the subtasks).
-        /// Records the result (first caller wins). Does NOT schedule destruction —
-        /// the completion is only enqueued from `onSubtaskDone` once every
-        /// in-flight subtask has dropped its reference, so that subtasks still
-        /// running on the thread pool don't dereference a freed parent.
+        /// Records the result (first caller wins).
         fn finish_concurrently(&self, result: Maybe<ret::Cp>) {
             if self
                 .has_result
@@ -1944,32 +1915,14 @@ mod _async_tasks {
                 return;
             }
             // The CAS above guarantees exactly one thread reaches this write; the
-            // `subtask_count` AcqRel fence in `on_subtask_done` publishes it to the
+            // `ref_count` decrement publishes it to the
             // JS-thread reader. (`sys::Error::path` is already `Box<[u8]>`, so
             // move-assign suffices.)
             self.result.set(result);
         }
 
-        /// Called exactly once by the main directory-scan task and once by each
-        /// `SingleTask` when it is done touching `this`. The last caller (count
-        /// drops to zero) enqueues the completion, which reports the result
-        /// and destroys `this`.
-        ///
-        /// Takes the pointer that `schedule_new` leaked, because the last caller reclaims the `Box`.
-        fn on_subtask_done(this: *mut Self) {
-            // SAFETY: `this` is a live Box-leaked task; shared access only here —
-            // other workpool threads may concurrently hold `&Self` until the
-            // refcount reaches zero below.
-            let this_ref = unsafe { &*this };
-            let old_count = this_ref.subtask_count.fetch_sub(1, Ordering::AcqRel);
-            debug_assert!(old_count > 0);
-            if old_count != 1 {
-                return;
-            }
-
-            // SAFETY: the count reached zero, so nothing else uses the box that `schedule_new` leaked.
-            let this = unsafe { bun_core::heap::take(this) };
-
+        fn post_completion(this: bun_ptr::AliasableBox<Self>) {
+            let mut this = this.into_box();
             // All subtasks have finished. If none reported an error, the copy succeeded.
             if !this.has_result.load(Ordering::Relaxed) {
                 this.has_result.store(true, Ordering::Relaxed);
@@ -2040,19 +1993,7 @@ mod _async_tasks {
 
         /// Directory scanning + clonefile will block this thread, then each individual file copy (what the sync version
         /// calls "copy_single_file_sync") will be dispatched as a separate task.
-        pub(crate) fn cp_async(nodefs: &mut NodeFS, this: *mut Self) {
-            // The directory-scan task holds one reference in `subtask_count`
-            // (initialized to 1 in create*). Drop it on return. The completion
-            // (which destroys `this`) is only enqueued once this reference and
-            // every spawned SingleTask's reference have been dropped.
-            // `this` is the live Box-leaked task; on_subtask_done only enqueues destruction
-            // once every reference (including this one) has been dropped.
-            let _done = scopeguard::guard(this, Self::on_subtask_done);
-            // SAFETY: same pointer as above; valid for the duration of this fn.
-            // Shared borrow only — once `cp_async_directory` spawns `CpSingleTask`s,
-            // other workpool threads concurrently hold `&Self` to this same allocation.
-            let this = unsafe { &**_done };
-
+        fn cp_async(nodefs: &mut NodeFS, this: &bun_ptr::RefPtr<Self>) {
             let args = &this.args;
             if let Some(error) =
                 creation_in_executable(args.dest.slice(), sys::Tag::copyfile, E::EROFS)
@@ -2168,14 +2109,8 @@ mod _async_tasks {
                 return;
             }
 
-            if let Err(err) = Self::cp_async_directory(
-                nodefs,
-                // Pass the raw `*mut Self` (Box::leak provenance) so spawned
-                // `CpSingleTask`s store a pointer that `on_subtask_done` can reclaim the `Box` from.
-                *_done,
-                &mut src_path,
-                &mut dest_path,
-            ) {
+            if let Err(err) = Self::cp_async_directory(nodefs, this, &mut src_path, &mut dest_path)
+            {
                 this.finish_concurrently(Err(err));
             }
         }
@@ -2184,7 +2119,7 @@ mod _async_tasks {
         /// overflows the pool thread's stack on a deep tree.
         fn cp_async_directory(
             nodefs: &mut NodeFS,
-            this: *mut Self,
+            this: &bun_ptr::RefPtr<Self>,
             src: &mut OSPath,
             dest: &mut OSPath,
         ) -> Maybe<()> {
@@ -2201,17 +2136,11 @@ mod _async_tasks {
         /// in `src`, and queues its subdirectories on `pending`.
         fn cp_async_one_directory(
             nodefs: &mut NodeFS,
-            this: *mut Self,
+            this: &bun_ptr::RefPtr<Self>,
             src_path: &mut OSPath,
             dest_path: &mut OSPath,
             pending: &mut CpPendingDirs,
         ) -> Maybe<()> {
-            // SAFETY: `this` is the live Box-leaked task. Shared borrow only — spawned
-            // `CpSingleTask`s on other workpool threads may concurrently hold `&Self`.
-            // The raw `*mut` is threaded through (instead of `&Self`) so that the
-            // `cp_task` pointers stored in subtasks retain mutable provenance for
-            // the `Box` that `on_subtask_done` reclaims.
-            let this_ref = unsafe { &*this };
             let (src, dest): (&OSPathSliceZ, &OSPathSliceZ) = (src_path, dest_path);
 
             #[cfg(target_os = "macos")]
@@ -2234,7 +2163,7 @@ mod _async_tasks {
                         _ => {}
                     }
                 } else {
-                    this_ref.record_written_folder(dest);
+                    this.record_written_folder(dest);
                     return Ok(());
                 }
             }
@@ -2260,7 +2189,7 @@ mod _async_tasks {
             let normdest: &OSPathSliceZ = dest;
 
             nodefs.mkdir_recursive_os_path(normdest, args::Mkdir::DEFAULT_MODE, false)?;
-            this_ref.on_copy(src, normdest);
+            this.on_copy(src, normdest);
 
             let mut iterator = DirIterator::iterate(fd);
             loop {
@@ -2276,8 +2205,7 @@ mod _async_tasks {
                 }
                 let (src, dest) = (src_path.push_scoped(cname), dest_path.push_scoped(cname));
                 let paths = [&src[..], &[0], &dest[..], &[0]].concat();
-                this_ref.subtask_count.fetch_add(1, Ordering::Relaxed);
-                CpSingleTask::<IS_SHELL>::create(this, paths.into(), src.len(), dest.len());
+                CpSingleTask::create(this.clone(), paths.into(), src.len(), dest.len());
             }
 
             Ok(())
@@ -6572,7 +6500,11 @@ impl NodeFS {
         // For certain files, the size might be 0 but the file might still have contents.
         // https://github.com/oven-sh/bun/issues/1220
         let max_size: u64 = args.max_size.map(|v| v as u64).unwrap_or(BLOB_SIZE_MAX);
-        let has_max_size = args.max_size.is_some();
+        // `st_size` says nothing about a pipe, a device or a procfs file. Read those to EOF or to the end of the caller's slice.
+        let size_unknown = !sys::S::ISREG(stat_.st_mode as u32) || stat_.st_size == 0;
+        let has_max_size = max_size != BLOB_SIZE_MAX && !size_unknown;
+        let limit_size_for_javascript =
+            args.limit_size_for_javascript || (args.max_size.is_some() && size_unknown);
 
         let size: u64 = (stat_.st_size as i64)
             .min(max_size as i64) // Only used in DOMFormData
@@ -6629,7 +6561,7 @@ impl NodeFS {
             let amt = append_with(&mut buf, max, |spare| read_descriptor(file.fd(), spare))?;
             let total = buf.len();
 
-            if args.limit_size_for_javascript {
+            if limit_size_for_javascript {
                 if let Some(err) = Self::should_throw_out_of_memory_early_for_javascript(
                     args.encoding,
                     total,

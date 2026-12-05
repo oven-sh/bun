@@ -252,6 +252,7 @@ const generatedFilesReadBy: Record<string, string[] | "all"> = {
   bun_http_jsc: ["generated_bindgen_bun_http_jsc.rs"],
   bun_install: ["bun-shim-impl.exe"],
   bun_install_jsc: ["generated_bindgen_bun_install_jsc.rs"],
+  bun_js_parser_jsc: ["generated_bindgen_bun_js_parser_jsc.rs"],
   bun_jsc: [
     "ErrorCode.generated.rs",
     "cpp.rs",

@@ -122,6 +122,17 @@ pub fn decode_alloc(input: &[u8]) -> Result<Vec<u8>, DecodeAllocError> {
     Ok(dest)
 }
 
+/// https://infra.spec.whatwg.org/#forgiving-base64-decode, without [`decode`]'s lenient fallback.
+pub fn decode_forgiving_alloc(input: &[u8]) -> Result<Vec<u8>, DecodeAllocError> {
+    let mut dest = vec![0u8; decode_lenient_len(input.len())];
+    let result = simdutf::base64::decode(input, &mut dest, false);
+    if !result.is_successful() {
+        return Err(DecodeAllocError::DecodingFailed);
+    }
+    dest.truncate(result.count);
+    Ok(dest)
+}
+
 pub use bun_core::base64::encode;
 
 /// [`encode`] appended to `out` (reserving the room itself); returns the number of bytes appended.
@@ -215,6 +226,12 @@ pub mod vlq {
         #[inline]
         pub fn slice(&self) -> &[u8] {
             &self.bytes[0..self.len as usize]
+        }
+
+        /// [`Self::slice`] and zeros. A copy of a fixed length needs no call.
+        #[inline]
+        pub fn padded(&self) -> &[u8; VLQ_MAX_IN_BYTES] {
+            &self.bytes
         }
 
         pub const ZERO: VLQ = VLQ_LOOKUP_TABLE[0];

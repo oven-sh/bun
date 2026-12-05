@@ -16,12 +16,14 @@ from prover.values import Value, formula
 
 from .. import highway
 from . import commands, output, paths, search
-from .world import LONG, MAX_ROOM, MAX_WORD_ADDRESS, NAMESPACES, PATH_END, SCRATCH, SYMBOLS, TABLES
+from .world import FIRST_COMMAND, LONG, MAX_ROOM, MAX_WORD_ADDRESS, NAMESPACES, SCRATCH, SYMBOLS, TABLES
 from .world import USUAL, WORD, Memory, Output, least, most, number, order, proofs, provided, steps, up
 from .world import weight, wide
 
+MARKS, HELD = {"*state": [range(0, 40, 4), range(40, 48), range(48, 56, 4)], "at": 8}, {"*state": [range(24, 36, 4)]}
 
-class BrotliQuickParse(search.LookBack):
+
+class ParseHastily(search.LookBack):
     members, writes = [], [*SCRATCH, *SYMBOLS, *TABLES, "counts"]
     options = {"is_tidy": True}
 
@@ -35,10 +37,13 @@ class BrotliQuickParse(search.LookBack):
         return facts | {"begun": self.w.begun(state)}
 
     def pre(self, s, a):
+        return self.start(s, a) | {"hasty": And(self.w.shortcuts == 2, a.settings.grams1 == self.w.grams1)}
+
+    def start(self, s, a):
         w, covered = self.w, a.state.now_covered
         facts = {"range": And(ULE(w.origin, a.at), order(80, w.size), ULE(a.end, least(w.size - 80, w.limit)))}
         facts["start"] = And(ULE(most(w.origin, w.dictionary_end), covered), ULE(a.end - covered, 1 << 24))
-        facts["open"] = a.state.is_ready == 0
+        facts["open"] = And(a.state.is_ready == 0, Or(w.radius == 0, w.dictionary_end == 0))
         return facts | self.within(a, a.state, a.at) | w.resting(s, a, a.state, a.at) | w.far_enough()
 
     def post(self, s, a, new, result):
@@ -47,162 +52,202 @@ class BrotliQuickParse(search.LookBack):
         facts = {"progress": And(is_on, is_settled)} | self.within(a, new.state, result)
         return facts | self.w.resting(s, new, new.state, result)
 
+    def adapted(self, s):
+        facts = {"state": self.w.facts(SimpleNamespace(state=self.state(s)))["always: state"]}
+        return facts | {"defined": self.struct(s.copy(is_frozen=True), "state", self.w.state.region.anchor)[1]}
+
+    def parsing(self, a, s, state=None):
+        state, at = state or self.state(s), resized(s["at"])
+        facts = {"open": And(self.small(s, "at"), state.is_ready == 0)} | self.adapted(s) | self.within(a, state, at)
+        return facts | self.w.resting(s, self.ghosts(s), state, at)
+
+    def weighed(self, s):
+        state = self.state(s)
+        return {"some": Or(s["pending"] == 0, state.held_distance != 0, ULT(wide(state.now_covered), s["at"]))}
+
+    def going(self, a, s, extra=128):
+        state, at = self.state(s), resized(s["at"])
+        holds, covered = state.held_distance != 0, state.now_covered
+        pending = at - least(at, If(holds, state.held_end, covered)) + If(holds, state.held_start - covered, 0)
+        facts = {"light": And(ULT(pending, 48000 + extra), ULT(weight(state) + pending, 48000 + extra))}
+        return self.parsing(a, s) | {"on": order(s["began"], at, a.end - 1)} | facts
+
+    def holding(self, a, s):
+        state, facts = self.state(s), self.going(a, s)
+        is_near = Or(state.held_distance == 0, UGT(wide(state.held_end) + 256, s["at"]))
+        return facts | {
+            "held": And(self.w.is_held(state), is_near),
+            "room": Or(self.w.room == MAX_ROOM, facts["room"].arg(0)),
+        }
+
+    def moved(self, a, s):
+        state = self.state(s)
+        return self.going(a, s) | {"near": Or(state.held_distance == 0, ULE(wide(state.held_end), s["at"] + 32))}
+
+    def framing(self, s):
+        at, length, limit = (resized(s[it]) for it in ("at", "length", "limit"))
+        return {"chunk_start": at, "chunk_size": length, "covered": self.state(s).now_covered, "top": at + limit}
+
+    def marking(self, s, stays=True):
+        state = self.state(s)
+        length = state.held_end - state.held_start
+        is_long = And(state.held_distance != 0, stays, UGT(length, LONG))
+        return {"mark": If(is_long, state.held_end, 0), "span": If(is_long, length, 0), "sides": state.flags & 17}
+
+    def framed(self, a, s, spare=0):
+        g, state = self.ghosts(s), self.state(s)
+        facts = {"small": self.small(s, "from", "to")} | self.adapted(s) | self.w.frame(g) | self.w.tables(g, state)
+        facts["top"] = order(g.chunk_start + g.chunk_size, g.top, least(a.end, g.chunk_start + g.chunk_size + 48))
+        facts["budget"] = ULE(weight(state) + g.chunk_start + spare, g.covered + g.span + 48129 + LONG)
+        return facts | {"credit": And(Or(state.word_credit == 0, self.w.tries_words), state.flags & 17 == s["sides"])}
+
+    def is_kept(self, s, name):
+        state, last = self.state(s), self.w.end_before(s, self.ghosts(s), name, resized(s["from"]), resized(s["to"]))
+        start, end, distance = state.held_start, state.held_end, state.held_distance
+        first = most(start, last)
+        is_long = Or(UGE(last, s["mark"]), ULE(first + s["span"], end))
+        is_in = And(order(first, first + 2, end, s["top"]), UGT(wide(end) + 256, s["at"]), is_long)
+        return If(distance == 0, UGE(last, s["mark"]), And(is_in, self.w.is_copy(start, end, distance)))
+
     def cuts(self, a):
-        w, settings = self.w, lambda s: self.struct(s.copy(is_frozen=True), "settings", s.address_of("settings"))[0]
+        w, tables = self.w, lambda s: self.w.tables(self.ghosts(s), self.state(s))
 
-        def adapted(s):
-            state, it = self.state(s), settings(s)
-            facts = w.facts(SimpleNamespace(state=state, settings=it))
-            facts = {name: facts[f"always: {name}"] for name in ("state", "adapted grams", "adapted sparsity")}
-            facts["defined"] = self.struct(s.copy(is_frozen=True), "state", w.state.region.anchor)[1]
-            is_fine = And(it.sparsity == 0, it.grams0 == least(w.grams0, 4))
-            return facts | {"fine": If(state.flags & 4 != 0, is_fine, it.grams0 == w.grams0)}
+        def found(s):
+            to, length, covered = (resized(s[it]) for it in ("to", "length", "ParseHastily.covered"))
+            top = least(s["top"], s["chunk_start"] + length + 32)
+            facts = {"length": And(order(1, s["length"], s["limit"]), ULE(covered, top))} | self.framed(a, s)
+            return facts | search.appended(w, s, number(3), to, covered, s["chunk_start"] - 256, top)
 
-        def parsing(s):
-            state, at = self.state(s), resized(s["at"])
-            facts = {"open": And(self.small(s, "at"), state.is_ready == 0)} | adapted(s) | self.within(a, state, at)
-            return facts | w.resting(s, self.ghosts(s), state, at)
+        def nearer(s):
+            return {"top": least(s["top"], resized(s["at"] + s["length"]) + 32), "chunk_size": resized(s["length"])}
 
-        def weighed(s):
-            state = self.state(s)
-            is_pending = Or(state.held_distance != 0, ULT(wide(state.now_covered), s["at"]))
-            return {"full": Or(s["is_full"] == 0, state.now_commands != 0), "some": Or(s["pending"] == 0, is_pending)}
+        def path(s):
+            return self.framed(a, s) | w.path(s, self.ghosts(s), "path", resized(s["from"]), resized(s["to"]), 0, True)
 
-        may_retry = lambda s: If(Or(self.state(s).is_barren != 0, UGT(settings(s).grams0, 4)), number(1), 0)
+        return [
+            Loop("while (at < end)", partial(self.parsing, a), up("at"), note=lambda s: {"began": resized(s["at"])}),
+            Cut("if (!state.table_bits)", partial(self.going, a, extra=0), forget=MARKS),
+            Cut("&& held.end >= at)", lambda s: self.holding(a, s) | tables(s), forget=MARKS),
+            Cut("const bool is_probe", lambda s: self.moved(a, s) | tables(s), forget=MARKS),
+            Note("const uint32_t gram", note=lambda s: self.framing(s) | self.marking(s)),
+            Cut("state.is_dense = state", found, forget={"to": 8, "length": 8}, note=nearer),
+            Cut("if (to != from && found", path, forget={"from": 8, "mark": 4, "span": 4}),
+            Cut("if (to != from && path", path, forget={"to": 8}),
+            Cut("if (to != from)", lambda s: path(s) | {"last": self.is_kept(s, "path")}, forget=HELD | {"to": 8}),
+            Cut("const size_t open", lambda s: self.parsing(a, s) | {"on": UGT(s["at"], wide(s["began"]))}),
+        ]
 
-        def going(s, extra=16):
-            state, at = self.state(s), resized(s["at"])
-            holds, covered = state.held_distance != 0, state.now_covered
-            pending = at - least(at, If(holds, state.held_end, covered)) + If(holds, state.held_start - covered, 0)
-            facts = {"on": And(order(s["began"], at, a.end - 1), ULE(may_retry(s), s["could retry"]))}
-            return facts | {"light": And(ULT(pending, 48000 + extra), ULT(weight(state) + pending, 48000 + extra))}
 
-        def holding(s):
-            state, facts = self.state(s), parsing(s) | going(s)
-            facts["held"] = And(
-                w.is_held(state), Or(state.held_distance == 0, UGT(wide(state.held_end) + 256, s["at"]))
-            )
-            facts["room"] = Or(w.room == MAX_ROOM, facts["room"].arg(0))
-            return facts
+class BrotliQuickParse(ParseHastily):
+    def pre(self, s, a):
+        return self.start(s, a)
+
+    def settings(self, s):
+        return self.struct(s.copy(is_frozen=True), "settings", s.address_of("settings"))[0]
+
+    def adapted(self, s):
+        it, w = self.settings(s), self.w
+        facts = {"fine": it.grams0 == If(self.state(s).flags & 4 != 0, least(w.grams0, 4), w.grams0)}
+        facts["grams"] = w.facts(SimpleNamespace(settings=it))["always: adapted grams"]
+        return super().adapted(s) | facts
+
+    def may_retry(self, s):
+        return If(Or(self.state(s).is_barren != 0, UGT(self.settings(s).grams0, 4)), number(1), 0)
+
+    def going(self, a, s, extra=128):
+        return super().going(a, s, extra) | {"retry": ULE(self.may_retry(s), s["could retry"])}
+
+    def cuts(self, a):
+        w, may_retry, holding, going = self.w, self.may_retry, partial(self.holding, a), partial(self.going, a, extra=0)
+        weighed = lambda s: {"full": Or(s["is_full"] == 0, self.state(s).now_commands != 0)} | self.weighed(s)
 
         def periodic(s):
-            is_free = And(self.state(s).held_distance == 0, ULE(wide(self.state(s).now_covered), s["at"]))
-            is_long = And(is_free, ULE(s["period"], 128), ULE(s["at"] + 512, s["end"]))
-            return {"period": Or(ULE(s["period"], 16), is_long)}
+            is_long = And(ULE(s["period"], 128), ULE(s["at"] + 512, s["end"]))
+            is_free = And(is_long, ULE(wide(self.state(s).now_covered), s["at"]))
+            return {"period": Or(ULE(s["period"], 16), self.state(s).held_distance != 0, is_free)}
 
-        def moved(s):
-            state = self.state(s)
-            is_near = Or(state.held_distance == 0, ULE(wide(state.held_end), s["at"] + 32))
-            return parsing(s) | going(s) | periodic(s) | {"first": And(ULE(s["first"], 80), is_near)}
-
-        def framing(s):
-            at, length, limit = (resized(s[it]) for it in ("at", "length", "limit"))
-            return {"chunk_start": at, "chunk_size": length, "covered": self.state(s).now_covered, "top": at + limit}
-
-        is_listed = lambda s: Or(self.state(s).is_barren != 0, settings(s).sparsity != 0)
+        moved = lambda s: self.moved(a, s) | periodic(s) | {"first": ULE(s["first"], 80)}
+        is_listed = lambda s: Or(self.state(s).is_barren != 0, w.is_sparse(self.state(s)))
         tables = lambda s: w.tables(self.ghosts(s), self.state(s))
 
         def indexed(s):
-            at, length = s["chunk_start"], s["chunk_size"]
-            facts = provided(is_listed(s), self.listed(s, at, length))
-            return facts | provided(Not(is_listed(s)), self.indexed(s, at, length)) | moved(s) | tables(s)
+            state, facts = self.state(s), {"length": wide(s["chunk_size"]) == s["length"]}
+            facts["sparse"] = (s["is_sparse"] != 0) == w.is_sparse(state)
+            facts |= self.looked_up(s, state, state.is_barren != 0, s["chunk_start"], s["chunk_size"])
+            return facts | moved(s) | tables(s)
 
-        def walked(s):
-            at, length, rounds = s["chunk_start"], s["chunk_size"], s.lanes("rounds", 8)
-            facts = {"small": And([ULT(it, 1 << 16) for it in rounds])}
-            facts |= self.walked(s, at, length, SimpleNamespace(**dict(zip("abcdef", map(resized, rounds)))))
-            return facts | provided(Not(is_listed(s)), self.padded(s, at, length))
+        def ordered(s):
+            first, chunk = If(s["is_sparse"] != 0, number(16), 0), SimpleNamespace(at=s["chunk_start"])
+            facts = {"count": order(16, s["count"], 17 + 6 * 684)} | self.nodes(s, chunk, s["count"], first=first)
+            return facts | provided(Not(is_listed(s)), w.stopped(s, s["chunk_size"]))
 
-        def marking(s):
-            state = self.state(s)
-            length = state.held_end - state.held_start
-            is_long = And(state.held_distance != 0, s["competes"] == 0, UGT(length, LONG))
-            notes = {"mark": If(is_long, state.held_end, 0), "span": If(is_long, length, 0)}
-            return notes | {"was listed": If(is_listed(s), number(1), 0), "swapped": state.flags & 1}
-
+        marking = lambda s: self.marking(s, s["competes"] == 0) | {"was listed": If(is_listed(s), number(1), 0)}
         places = [SCRATCH[it][0] for it in ("path.starts", "out.starts")]
         is_at = lambda s, name, it: s.offset(name, w.parts["valid"]) == places[it]
         either = lambda s: [And(is_at(s, "path", it), is_at(s, "spare", 1 - it)) for it in range(2)]
 
         def path(s, *kind, spare=0):
-            g, state, from_, to = self.ghosts(s), self.state(s), resized(s["from"]), resized(s["to"])
-            facts = {"small": self.small(s, "from", "to")} | adapted(s) | w.frame(g) | tables(s)
-            facts["top"] = order(g.chunk_start + g.chunk_size, g.top, least(a.end, g.chunk_start + g.chunk_size + 48))
-            facts["budget"] = ULE(state.now_literals + g.chunk_start + spare, g.covered + g.span + 48017 + LONG)
-            facts["credit"] = And(Or(state.word_credit == 0, w.tries_words), state.flags & 1 == s["swapped"])
+            g, from_, to, facts = self.ghosts(s), resized(s["from"]), resized(s["to"]), self.framed(a, s, spare)
             for name, case in zip(["path", "out"], either(s)):
                 facts |= {f"{name} {a}": b for a, b in provided(case, w.path(s, g, name, from_, to, *kind)).items()}
             return facts
 
         def chosen(s):
-            facts = {
-                "from": And(UGE(s["from"], 8), s["to"] == PATH_END),
-                "long": Or(s["mark"] == 0, UGT(s["span"], LONG)),
-            }
+            facts = {"from": UGE(s["from"], 8), "long": Or(s["mark"] == 0, UGT(s["span"], LONG))}
             return facts | path(s, 0, spare=1)
 
         def checked(s):
-            facts = {"walked": Or(is_listed(s), s["was listed"] == 0), "side": self.state(s).flags & 1 == s["swapped"]}
-            return adapted(s) | tables(s) | facts
+            facts = {"walked": Or(is_listed(s), s["was listed"] == 0), "side": self.state(s).flags & 17 == s["sides"]}
+            return self.adapted(s) | tables(s) | facts
 
         def kept(s):
-            state, facts = self.state(s), path(s, None, True, w.tries_words)
-            start, end, distance = state.held_start, state.held_end, state.held_distance
-            for name, case in zip(["path", "out"], either(s)):
-                last = w.end_before(s, self.ghosts(s), name, resized(s["from"]), resized(s["to"]))
-                first = most(start, last)
-                is_long = Or(UGE(last, s["mark"]), ULE(first + s["span"], end))
-                is_in = And(order(first, first + 2, end, s["top"]), UGT(wide(end) + 256, s["at"]), is_long)
-                is_fine = If(distance == 0, UGE(last, s["mark"]), And(is_in, w.is_copy(start, end, distance)))
-                facts[f"{name} last"] = Implies(case, is_fine)
-            return facts
+            last = {f"{a} last": Implies(b, self.is_kept(s, a)) for a, b in zip(["path", "out"], either(s))}
+            return path(s, None, True, w.tries_words) | last
 
         def emitted(s):
-            state, at = self.state(s), resized(s["at"])
+            state = self.state(s)
             state.held_start = most(state.held_start, state.now_covered)
-            facts = {"more": ULE(s["before"], wide(state.now_literals))} | adapted(s) | self.within(a, state, at)
-            return facts | w.resting(s, self.ghosts(s), state, at)
+            return {"more": ULE(s["before"], wide(state.now_literals))} | self.parsing(a, s, state)
 
-        marks = {"*state": [range(0, 40, 4), range(40, 48), range(48, 56, 4)], "at": 8}
         ghosts = {"from": 8, "to": 8, "mark": 4, "span": 4}
         paths = dict(cases=either, forget=ghosts | {"path": 8, "spare": 8, "top": 4})
         return [
             Loop(
                 "while (at < end)",
-                parsing,
+                partial(self.parsing, a),
                 lambda s: 2 * (s["end"] - s["at"]) + wide(may_retry(s)),
                 note=lambda s: {"began": resized(s["at"]), "could retry": may_retry(s)},
             ),
             Cut("const size_t odd = now.literals", weighed),
-            Cut("if (!now.commands && !state.is_barren)", lambda s: parsing(s) | going(s, 0), forget=marks),
-            Cut("const uint32_t last = state.last[0]", lambda s: parsing(s) | going(s, 0), forget=marks),
-            Cut("const uint32_t period =", lambda s: parsing(s) | going(s, 0), forget=marks),
-            Cut("size_t first = 0;", lambda s: holding(s) | periodic(s), forget=marks | {"period": 4}),
+            Cut("if (!now.commands && !state.is_barren)", going, forget=MARKS),
+            Cut("const uint32_t last = state.last[0]", going, forget=MARKS),
+            Cut("const uint32_t period =", going, forget=MARKS),
+            Cut("size_t first = 0;", lambda s: holding(s) | periodic(s), forget=MARKS | {"period": 4}),
             Loop("i += kChunk)", lambda s: holding(s) | {"i": order(s["at"], s["i"], 1 << 32)}, up("i")),
-            Cut("const size_t length = period", moved, forget=marks | {"first": 8}),
-            Note("at, length, state.is_barren, state", note=framing),
+            Cut("const size_t length = period", moved, forget=MARKS | {"first": 8}),
+            Note("at, length, state.is_barren, state", note=self.framing),
             Cut("const bool is_apart", indexed),
-            Cut("size_t count = kFirstNode;", walked, forget={"rounds": 8}, defined=["rounds"]),
             Note("const ptrdiff_t lowest", note=marking),
+            Cut("Path *path =", ordered, forget={"count": 8}),
+            Cut("if (is_sparse && from < to", chosen, forget=ghosts),
             Cut("const size_t matched", chosen, forget=ghosts),
             Cut("settings.grams[0] > 4) &&"),
-            Loop("i = from; i < to; ++i)", lambda s: {"i": UGE(s["i"], s["from"])}, up("i")),
             Cut("held.distance = 0;", checked),
             Cut("bool repeats =", lambda s: path(s, 0), **paths, keeps_cases=True),
             Cut("if (repeats &&"),
             Cut("if (input.dictionary_end) {", lambda s: path(s, 16), **paths, joins_cases=True),
             Cut("if (state.word_credit &&", lambda s: path(s, 33, True), **paths),
             Cut("at += length;", lambda s: path(s, None, True, w.tries_words), **paths),
-            Cut("const size_t before =", kept, cases=either, forget=paths["forget"] | {"*state": [range(24, 36, 4)]}),
+            Cut("const size_t before =", kept, cases=either, forget=paths["forget"] | HELD),
             Cut("before < kSome &&", emitted),
         ]
 
 
-STEPS = [*search.STEPS, *paths.STEPS, *commands.STEPS, BrotliQuickParse, *output.STEPS]
+STEPS = [*search.STEPS, *paths.STEPS, *commands.STEPS, ParseHastily, BrotliQuickParse, *output.STEPS]
 ENTRIES = [search.BrotliQuickIndex, BrotliQuickParse, commands.BrotliQuickClose]
 ENTRIES += [output.BrotliQuickWrite]
-# Where the symbols start in `work`, and each array in multiples of the room.
-SYMBOLS_AT, ARRAYS = 64 * (170 + 3210), {"commands": 0, "distances": 4, "literal_ends": 8, "literals": 9, "packed": 13}
+# Where the symbols start in `work`.
+SYMBOLS_AT = 64 * (170 + 3210)
 NEW = "format: &'static Format, last: &[u32; 4], words: bool) -> Compressor { Compressor::new(format, *last, words"
 MAKERS = {"first": f"({NEW}, Spare::default()) }}", "next": f"(old: Compressor, {NEW}, old.into_spare()) }}"}
 modules = lru_cache(None)(partial(highway.modules, name="brotli_quick", functions=MAKERS))
@@ -269,8 +314,8 @@ class Compressor:
         s.require("it is an allocation", And(values[0].term == start, values[1].term == old, old != 0))
 
     def table_sizes(self, w):
-        used = [If(ULT(a, w.table_count), wide((4 << b) + 64), 0) for a, b in enumerate(w.array("table_bits"))]
-        return [wide((4 << w.landmark_bits) + 64), wide((4 << w.seam_bits) + 64), *used]
+        used = [If(ULT(a, w.table_count), wide((4 << b) + 128), 0) for a, b in enumerate(w.array("table_bits"))]
+        return [wide((4 << w.landmark_bits) + 128), wide((4 << w.seam_bits) + 128), *used]
 
     def call(self, step, s, it, values):
         """With pointers to the arrays of the world."""
@@ -285,13 +330,10 @@ class Compressor:
             for name, start, size in zip(TABLES, starts, self.table_sizes(w)):
                 s.require(f"{name} is there", Or(size == 0, is_at(real[name], self.allocations["tables"][0], start)))
                 s.require(f"{name} has the size", size == w.parts[name].stop)
-            s.require("the arrays fit", ULE(SYMBOLS_AT + 15 * wide(w.room), s["work size"]))
-            for (name, start), stop in zip(ARRAYS.items(), [*ARRAYS.values(), 15][1:]):
-                part = w.targets[f"memory.{name}"]
-                s.require(
-                    f"{name} is there", is_at(real[name], w.state, SYMBOLS_AT + start * wide(w.room) + w.zero(part))
-                )
-                s.require(f"{name} has the size", (stop - start) * wide(w.room) == part.region.high)
+            *starts, end = accumulate((w.parts[it].region.high for it in SYMBOLS), initial=SYMBOLS_AT)
+            s.require("the arrays fit", ULE(end, s["work size"]))
+            for name, start in zip(SYMBOLS, starts):
+                s.require(f"{name} is there", is_at(real[name], w.state, start + w.zero(w.parts[name])))
             scratch = "both" if "both" in named else "scratch"
             s.require("the scratch is there", is_at(named[scratch], w.state, SYMBOLS_AT - w.scratch.high))
             s.require("words", is_at(real["words"], w.parts["words.first_four"], 0))
@@ -345,7 +387,7 @@ class Compressor:
         facts |= provided(is_paused, paused | {"kept": always(kept)["always: state"]})
         active = {"live": And(is_defined(w.state, w.state.fields), always(live)["always: state"], w.table_count != 0)}
         active["space"] = And(ULT(get("room"), WORD), always(live)["always: room"], ULT(get("parsed"), WORD))
-        active["lines"] = ULE(SYMBOLS_AT + 15 * get("room"), s["work size"])
+        active["lines"] = ULE(SYMBOLS_AT + 8 * FIRST_COMMAND + 15 * get("room"), s["work size"])
         active["block"] = And(
             ULE(get("block_start"), wide(live.settled_covered)), Or(live.is_ready != 0, w.begun(live))
         )
@@ -385,7 +427,7 @@ class Compressor:
             "tries_words is": w.tries_words == (s.field(w.state, "word_credit") != 0),
             "farthest is": w.farthest == w.max_backward + most(w.dictionary_end, words),
             "space is": w.space
-            == 14 * s.field(w.state, "settled_commands") + 2 * s.field(w.state, "settled_literals") + 4096,
+            == 14 * s.field(w.state, "settled_commands") + 2 * s.field(w.state, "settled_literals") + 4224,
             "vec": ULE(self.len, s.field(self.vec, "capacity")),
         } | self.filled(self.len)
 

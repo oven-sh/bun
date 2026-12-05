@@ -114,6 +114,8 @@ public:
     void postOutOfMemoryErrorToWorkerObject();
     // Parent thread: the thread was to start after the constructor had returned, and could not. What the constructor throws otherwise.
     void postFailedToStartErrorToWorkerObject();
+    // The thread runs and has no event loop, so it gets no VM. `reason` is the name of the errno.
+    void postInitFailedErrorToWorkerObject(String&& reason);
     // The thread's global scope, VM and per-thread state are gone; only the OS thread remains.
     // stoppedByParent: it stopped because it was asked to and never called process.exit() itself.
     void workerGlobalScopeDestroyed(int32_t exitCode, bool stoppedByParent);
@@ -145,9 +147,6 @@ private:
     bool m_askedToTerminate { false };
 
     const ScriptExecutionContextIdentifier m_loaderContextIdentifier;
-    // The parent loop that was current at `new Worker()`: a macro that creates a worker and awaits
-    // it is the one that hears from it.
-    const BunLoopKind m_loaderLoopKind;
     const ScriptExecutionContextIdentifier m_workerContextIdentifier;
     WorkerOptions m_options;
 

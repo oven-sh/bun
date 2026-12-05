@@ -152,13 +152,10 @@ impl Buckets {
         if log == TABLE_LOG_MAX && description.max_symbol > 11 {
             return Err(Error::CorruptionDetected);
         }
-        spread.fill(
-            ranks
-                .get(..=description.max_symbol)
-                .ok_or(Error::Internal)?,
-            log,
-        );
-        ranks.iter_mut().for_each(|it| *it = it.wrapping_abs());
+        let used = ranks.get_mut(..=description.max_symbol);
+        let used = used.ok_or(Error::Internal)?;
+        spread.fill(used, log);
+        used.iter_mut().for_each(|it| *it = it.wrapping_abs());
         let (mut table, rows_by_rank) = ([Row::EMPTY; STATES_MAX], ROWS.at(log as usize % 2));
         for (index, row) in table.iter_mut().enumerate().take(1 << log) {
             let weight = *(spread.symbols).at(index.wrapping_mul(spread.stride) & ((1 << log) - 1));

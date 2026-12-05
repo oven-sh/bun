@@ -32,7 +32,7 @@ impl<const SSL: bool> VHandler for BunListener<SSL> {
         let ns = api::Listener::on_create::<SSL>(unsafe { &*listener });
         // SAFETY: the first event of an accepted socket, and `on_create` closes nothing.
         unsafe { s.set_owner(ns.clone()) };
-        NewSocketHandler::<SSL>::from(s).set_timeout(120);
+        NewSocketHandler::<SSL>::from(s).set_timeout(ns.timeout_seconds.get());
         fold(ns.on_open());
     }
 }

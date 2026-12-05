@@ -14,6 +14,7 @@ from prover.ir.memory import Cells, ForAll, Hostile, Mixed, Part, Partial, Point
 from prover.ir.memory import is_within
 from prover.ir.semantics import undefined
 from prover.ir.staged import resized
+from prover.proved import serial
 from prover.values import Value, formula
 
 BITS, SPAN, BEHIND, RUNG = 17, 2688, 320, "len spacing log room_log used is_open".split()
@@ -65,7 +66,7 @@ class Constant(Hostile):
     """ASSUMED: unlike the input, it does not change."""
 
     def load(self, state, pointer, size, lane_size):
-        return Value.of(BitVec(f"{self.name}[{size} at #{number(pointer.offset).get_id()}]", 8 * size))
+        return Value.of(BitVec(f"{self.name}[{size} at {serial(number(pointer.offset))}]", 8 * size))
 
 
 class Ladder(Struct):

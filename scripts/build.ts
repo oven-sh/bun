@@ -37,7 +37,7 @@ import {
   reportNothingToInherit,
   timingsChartName,
 } from "./build/ci.ts";
-import { bunExeName, formatConfig, formatConfigUnchanged, type Config, type PartialConfig } from "./build/config.ts";
+import { formatConfig, formatConfigUnchanged, type Config, type PartialConfig } from "./build/config.ts";
 import {
   codegenConfigOf,
   configOf,
@@ -51,8 +51,7 @@ import { build } from "./build/execute.ts";
 import type { Graph } from "./build/graph.ts";
 import { inspect } from "./build/inspect.ts";
 import { lockBuildDir } from "./build/lock.ts";
-import { Oven } from "./build/oven.ts";
-import { Progress, type ProgressOptions } from "./build/progress.ts";
+import { Progress } from "./build/progress.ts";
 import { chartHtml, formatReport, loadBuild } from "./build/timings.ts";
 import { bold, dim, formatElapsed, nameColor, status, useColor } from "./build/tty.ts";
 import { isBuildkite, isCI, printEnvironment, startGroup } from "./buildkite.ts";
@@ -105,18 +104,12 @@ async function main(): Promise<void> {
   const quiet = (args.quiet || args.execArgs.length > 0) && !(args.dryRun || args.explain || args.verbose);
 
   /** Returns the exit code, the graph as it ended up and, off a terminal, what the build printed. */
-  const run = async (
-    first: Graph,
-    again: () => Graph,
-    env: NodeJS.ProcessEnv,
-    quiet: boolean,
-    [title, subtitle]: [string, string],
-  ) => {
+  const run = async (first: Graph, again: () => Graph, env: NodeJS.ProcessEnv, quiet: boolean) => {
     // Buildkite gives a step a terminal, and keeps what is written to it as the log.
     const terminal = !quiet && !isCI && process.stdout.isTTY && process.env.TERM !== "dumb";
     let graph = first;
     let output = "";
-    const plain: ProgressOptions = {
+    const progress = new Progress({
       write: text => {
         if (!terminal) output += text;
         // In quiet mode stdout is the built binary's.
@@ -127,19 +120,7 @@ async function main(): Promise<void> {
       quiet,
       verbose: args.verbose,
       failedCommandLines: isCI,
-    };
-    const progress =
-      terminal && useColor && !args.verbose && !args.dryRun
-        ? new Oven({
-            ...plain,
-            terminal: { columns: () => process.stdout.columns || 80, rows: () => process.stdout.rows || 24 },
-            title: args.targets.join(", ") || title,
-            subtitle,
-            jobs: Number.isFinite(args.jobs) ? args.jobs : availableParallelism(),
-            logPath: join(first.buildDir, "build-output.log"),
-            env: process.env,
-          })
-        : new Progress(plain);
+    });
     try {
       const exitCode = await build(first, () => (graph = again()), args.targets, { ...args, env, progress });
       return { exitCode, output, graph };
@@ -164,7 +145,7 @@ async function main(): Promise<void> {
       process.stderr.write(`codegen only → ${cfg.codegenDir} (configured in ${Math.round(performance.now())}ms)\n`);
     }
     if (configureOnly) return;
-    const built = await run(graph, () => configureCodegen(cfg), commandEnv({}, false), quiet, ["codegen", ""]);
+    const built = await run(graph, () => configureCodegen(cfg), commandEnv({}, false), quiet);
     return leave(built.exitCode, unlock);
   }
 
@@ -200,7 +181,7 @@ async function main(): Promise<void> {
 
     const built = await startGroup("Build", async () => {
       const start = performance.now();
-      const built = await run(result.graph, result.again, result.env, false, titleOf(result.cfg));
+      const built = await run(result.graph, result.again, result.env, false);
       console.log(`build took ${formatElapsed(performance.now() - start)}`);
       return built;
     });
@@ -256,7 +237,7 @@ async function main(): Promise<void> {
       return;
     }
 
-    const built = await run(result.graph, result.again, result.env, quiet, titleOf(result.cfg));
+    const built = await run(result.graph, result.again, result.env, quiet);
     if (built.exitCode !== 0) return leave(built.exitCode, result.unlock);
 
     if (args.timings) reportTimings(result.cfg, built.graph, t => process.stderr.write(t));
@@ -285,10 +266,6 @@ async function main(): Promise<void> {
     }
     process.exit(child.status ?? 0);
   }
-}
-
-function titleOf(cfg: Config): [string, string] {
-  return [bunExeName(cfg), `${cfg.os}-${cfg.arch} · ${cfg.buildType}`];
 }
 
 /** A shell goes on with its loop or script after ^C, unless what it was waiting for died of the signal. */

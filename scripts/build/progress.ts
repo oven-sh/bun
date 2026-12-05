@@ -4,7 +4,6 @@
  */
 
 import { stripVTControlCharacters } from "node:util";
-import type { RuleName } from "./graph.ts";
 import { nameColor } from "./tty.ts";
 
 export interface ProgressOptions {
@@ -21,15 +20,7 @@ export interface ProgressOptions {
   failedCommandLines: boolean;
 }
 
-export interface Work {
-  rule: RuleName;
-  /** Milliseconds it took the last time. */
-  lasted: number | undefined;
-}
-
-export interface Command extends Work {
-  /** Milliseconds from its start to the end of the longest chain that waits for it, if that is in the graph yet. */
-  chain: number | undefined;
+export interface Command {
   description: string;
   commandLine: string;
 }
@@ -41,7 +32,7 @@ export class Progress {
   total = 0;
   done = 0;
 
-  protected readonly options: ProgressOptions;
+  private readonly options: ProgressOptions;
   /** The command that last started or ended, unless it has been given a line to keep. */
   private latest: Command | undefined;
   private statusShown = false;
@@ -59,20 +50,6 @@ export class Progress {
     return this.options.terminal !== undefined;
   }
 
-  get lendsTerminal(): boolean {
-    return this.isTerminal;
-  }
-
-  /** One more command to run, or one fewer. */
-  expect(_work: Work, by: 1 | -1): void {
-    this.total += by;
-  }
-
-  /** The graph is another one: of what has not ended, only what is running still counts. */
-  replan(running: number): void {
-    this.total = this.done + running;
-  }
-
   streamPrefix(name: string, label: string | undefined): string {
     return `${nameColor(name, `[${name}]`)} ${label === undefined ? "" : `${label} `}`;
   }
@@ -88,15 +65,6 @@ export class Progress {
       this.showStatus();
     }
   }
-
-  streamed(_command: Command, line: string): void {
-    this.print(line);
-  }
-
-  /** A line of what `finished()` is going to be given. */
-  overheard(_command: Command, _line: string): void {}
-
-  announced(_command: Command): void {}
 
   started(command: Command, takesTerminal: boolean): void {
     if (takesTerminal) {
@@ -146,7 +114,7 @@ export class Progress {
   }
 
   /** Nothing more is coming from the commands, even those that were not waited for. */
-  end(_complete: boolean): void {
+  end(): void {
     this.latest = undefined;
     this.giveTerminalBack();
     this.hideStatus();

@@ -57,6 +57,28 @@ test("scripts/agent.ts, which runs on the machines alone, puts the spec's Rust d
   expect(readFileSync(join(root, "scripts/agent.ts"), "utf8")).toContain(`<string>${locations.rust.darwin}/bin:`);
 });
 
+// Not a pin. The nightly wipes the machine it runs on and reboots it, so no test runs it: its text is read.
+test("scripts/agent.ts: a Mac's nightly empties the symbol cache of coresymbolicationd before it reboots", () => {
+  // `|| true` is a part of it: a removal that fails must not stop the reboot.
+  const removal = "{ rm -rf /System/Volumes/Data/System/Library/Caches/com.apple.coresymbolicationd/* || true; }";
+  const lines = readFileSync(join(root, "scripts/agent.ts"), "utf8")
+    .split("\n")
+    .map(line => line.trim());
+  // scripts/agent.ts writes the script as string literals, each on a line of its own, with comments between them
+  // at most. So the literals from the removal to the first line that is neither are the rest of the script. The
+  // same words in a comment, or in a string that is not in the script, do not count.
+  const isShell = (line: string) => /^[`'"]/.test(line);
+  const rest: string[] = [];
+  for (let i = lines.findIndex(line => isShell(line) && line.includes(removal)); i >= 0 && i < lines.length; i++) {
+    if (isShell(lines[i])) rest.push(lines[i]);
+    else if (!lines[i].startsWith("//")) break;
+  }
+  expect({
+    removal: rest.length > 0,
+    rebootAfterIt: rest.some(line => line.includes("shutdown -r now")),
+  }).toEqual({ removal: true, rebootAfterIt: true });
+});
+
 test("the Node-API tests build against the headers of the Node.js the CI images install, with their clang", () => {
   const harness = readFileSync(join(root, "test/napi/node-napi-tests/harness.ts"), "utf8");
   expect(harness).toContain(`const NODE_HEADERS_VERSION = "${pins.nodejs.version}";`);

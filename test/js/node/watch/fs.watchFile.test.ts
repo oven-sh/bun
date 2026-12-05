@@ -220,6 +220,29 @@ describe("fs.watchFile", () => {
     expect(entries[0][0].mtimeMs).toBeGreaterThan(entries[0][1].mtimeMs);
   });
 
+  test("a slightly longer interval does not skip every other check", async () => {
+    using dir = tempDir("watch-intervals", { a: "", b: "" });
+    const [a, b] = ["a", "b"].map(name => path.join(String(dir), name));
+    const calls = { a: 0, b: 0 };
+    const done = Promise.withResolvers<void>();
+    // Each check finds a change, so the calls count the checks.
+    let time = 1;
+    const toucher = setInterval(() => {
+      time++;
+      for (const file of [a, b]) fs.utimesSync(file, time, time);
+    }, 5);
+    fs.watchFile(a, { interval: 60 }, () => void (++calls.a === 12 && done.resolve()));
+    fs.watchFile(b, { interval: 62 }, () => void calls.b++);
+    try {
+      await done.promise;
+      expect(calls.b).toBeGreaterThan(8);
+    } finally {
+      clearInterval(toucher);
+      fs.unwatchFile(a);
+      fs.unwatchFile(b);
+    }
+  });
+
   test("watchFile returns a shared StatWatcher and unwatchFile stops it", async () => {
     const file = path.join(testDir, "watch.txt");
     const listener1 = () => {};

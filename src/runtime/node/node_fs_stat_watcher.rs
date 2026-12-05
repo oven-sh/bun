@@ -246,8 +246,7 @@ impl StatWatcherScheduler {
         // Instant.now will not fail on our target platforms.
         let now = Instant::now();
 
-        let mut min_interval: i32 = i32::MAX;
-        let mut closest_next_check: u64 = u64::try_from(min_interval).expect("int cast");
+        let mut next_check_ns = u64::MAX;
         // Before the queue is taken and `closed` is read: what is closed later raises the flag again.
         let any_closed = this.any_closed.swap(false, Ordering::Acquire);
         let mut scheduled = this.scheduled.lock();
@@ -262,7 +261,8 @@ impl StatWatcherScheduler {
             let time_since =
                 u64::try_from(now.duration_since(it.last_check).as_nanos()).expect("int cast");
             let interval = u64::try_from(it.interval).expect("int cast") * 1_000_000;
-            let is_due = time_since >= interval.saturating_sub(500);
+            // A little early is fine, so that watchers started one after another end up in one pass.
+            let is_due = time_since >= interval - (interval / 16).min(250_000_000);
 
             if (any_closed || is_due) && it.watcher.closed.load(Ordering::Relaxed) {
                 return false;
@@ -270,10 +270,12 @@ impl StatWatcherScheduler {
             if is_due {
                 it.last_check = now;
                 it.watcher.restat(&pass.ticket);
-            } else {
-                closest_next_check = (interval - time_since).min(closest_next_check);
             }
-            min_interval = min_interval.min(it.interval);
+            next_check_ns = next_check_ns.min(if is_due {
+                interval
+            } else {
+                interval - time_since
+            });
             true
         });
         if scheduled.len() < scheduled.capacity() / 4 {
@@ -283,8 +285,7 @@ impl StatWatcherScheduler {
         drop(scheduled);
 
         let interval = if contain_watchers {
-            // choose the smallest interval or the closest time to the next check
-            min_interval.min(i32::try_from(closest_next_check).expect("int cast"))
+            i32::try_from(next_check_ns.div_ceil(1_000_000)).expect("int cast")
         } else {
             0
         };

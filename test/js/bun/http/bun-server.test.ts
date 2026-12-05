@@ -1744,6 +1744,10 @@ describe.concurrent("a response without a body closes a connection that is marke
         end() {
           resolve(received);
         },
+        // A close with no FIN before it, such as a reset.
+        close(_socket, error) {
+          reject(error ?? new Error("the connection closed with no FIN from the server"));
+        },
         error(_socket, error) {
           reject(error);
         },

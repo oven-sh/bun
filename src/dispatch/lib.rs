@@ -34,6 +34,7 @@
 //! `(*this)` derefs are bare. The validity invariant ("`owner` is a live
 //! `*mut T` matching `kind`") is established once at `unsafe fn
 //! <Iface>::new()` — that's the only `unsafe` the caller writes.
+//! In a `Name &[..]` interface, `this` is `&T`, bodies are safe code, and a return value can borrow from the owner.
 //!
 //! Every interface method must appear exactly once in each `link_impl_*!`
 //! call (an unknown name is a compile error from the generated macro; a
@@ -42,18 +43,19 @@
 //! A `#[cfg]` on a method of the interface also covers its body in each `link_impl_*!`.
 
 use proc_macro::TokenStream;
-use quote::{format_ident, quote};
+use quote::{ToTokens, format_ident, quote};
 use syn::fold::Fold;
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{
-    Attribute, Ident, Lifetime, ReturnType, Token, Type, TypeReference, Visibility, braced,
-    bracketed, parenthesized,
+    Attribute, ForeignItem, Ident, ItemForeignMod, Lifetime, ReturnType, Token, Type,
+    TypeReference, Visibility, braced, bracketed, parenthesized,
 };
 
 struct Interface {
     vis: Visibility,
     name: Ident,
+    shared: Option<Token![&]>,
     variants: Vec<Ident>,
     methods: Vec<Method>,
 }
@@ -69,6 +71,7 @@ impl Parse for Interface {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let vis = input.parse()?;
         let name = input.parse()?;
+        let shared = input.parse()?;
         let inner;
         bracketed!(inner in input);
         let variants = Punctuated::<Ident, Token![,]>::parse_terminated(&inner)?
@@ -105,6 +108,7 @@ impl Parse for Interface {
         Ok(Interface {
             vis,
             name,
+            shared,
             variants,
             methods,
         })
@@ -142,6 +146,7 @@ pub fn link_interface(input: TokenStream) -> TokenStream {
     let Interface {
         vis,
         name,
+        shared,
         variants,
         methods,
     } = syn::parse_macro_input!(input as Interface);
@@ -165,7 +170,7 @@ pub fn link_interface(input: TokenStream) -> TokenStream {
         let ret_alias = format_ident!("__{}__{}__ret", name, mn);
         let ret_ty = match &m.ret {
             ReturnType::Default => quote! { () },
-            ReturnType::Type(_, t) => quote! { #t },
+            ReturnType::Type(_, t) => aliasable(t).into_token_stream(),
         };
         let arg_aliases = m.args.iter().map(|(an, at)| {
             let a = format_ident!("__{}__{}__arg_{}", name, mn, an);
@@ -173,7 +178,7 @@ pub fn link_interface(input: TokenStream) -> TokenStream {
             quote! { #(#attrs)* #[doc(hidden)] #[allow(non_camel_case_types, unused_lifetimes, clippy::extra_unused_lifetimes)] pub type #a<'__a> = #at; }
         });
         quote! {
-            #(#attrs)* #[doc(hidden)] #[allow(non_camel_case_types)] pub type #ret_alias = #ret_ty;
+            #(#attrs)* #[doc(hidden)] #[allow(non_camel_case_types, unused_lifetimes, clippy::extra_unused_lifetimes)] pub type #ret_alias<'__a> = #ret_ty;
             #(#arg_aliases)*
         }
     });
@@ -188,9 +193,9 @@ pub fn link_interface(input: TokenStream) -> TokenStream {
             let s = sym(name, v, &m.name);
             let an = m.args.iter().map(|(n, _)| n);
             let at = m.args.iter().map(|(_, t)| t);
-            let ret = &m.ret;
+            let ret = format_ident!("__{}__{}__ret", name, m.name);
             let attrs = &m.attrs;
-            quote! { #(#attrs)* pub(super) fn #s(owner: *mut () #(, #an: #at)*) #ret; }
+            quote! { #(#attrs)* pub(super) fn #s<'__a>(owner: *mut () #(, #an: #at)*) -> #ret<'__a>; }
         })
     });
 
@@ -205,7 +210,7 @@ pub fn link_interface(input: TokenStream) -> TokenStream {
             let s = sym(name, v, mn);
             quote! {
                 #kind::#v => {
-                    // SAFETY: established by `unsafe fn new()`.
+                    // SAFETY: established by `new`, `of` or `from_static`.
                     unsafe { #externs_mod::#s(self.owner #(, #an)*) }
                 }
             }
@@ -277,37 +282,12 @@ pub fn link_interface(input: TokenStream) -> TokenStream {
             })
             .collect();
 
-        let body = quote! {
-                const _: () = {
-                    #(
-                        #(#attrs)*
-                        #[unsafe(no_mangle)]
-                        #[doc(hidden)]
-                        #[allow(non_snake_case)]
-                        unsafe fn #s(
-                            __owner: *mut () #(, #an_mv: $crate::#at_alias<'_>)*
-                        ) -> $crate::#ret_alias {
-                            let $th: *mut $T = __owner.cast();
-                            let _ = $th;
-                            #[allow(
-                                unused_unsafe,
-                                clippy::macro_metavars_in_unsafe,
-                                unreachable_code,
-                            )]
-                            unsafe { #e_mv }
-                        }
-                    )*
-                };
+        // `$T` is `Sized`, so both are thin pointers, ABI-compatible with the `*mut ()` in the extern declaration.
+        let (unsafety, owner) = match shared {
+            Some(_) => (quote!(), quote!(&'__a $T)),
+            None => (quote!(unsafe), quote!(*mut $T)),
         };
         quote! {
-            // `for extern T`: `T` is foreign to the impl crate, so the
-            // `Owner` impl (orphan rule) is skipped; such owners construct the
-            // handle with `new(kind, ptr)`.
-            ( #v for extern $T:ty => | $th:ident | {
-                #( #mn ( #( #an_mv:ident ),* ) => #e_mv:expr , )*
-            } ) => {
-                #body
-            };
             ( #v for $T:ty => | $th:ident | {
                 #( #mn ( #( #an_mv:ident ),* ) => #e_mv:expr , )*
             } ) => {
@@ -315,8 +295,36 @@ pub fn link_interface(input: TokenStream) -> TokenStream {
                 unsafe impl $crate::#owner_trait for $T {
                     const KIND: $crate::#kind = $crate::#kind::#v;
                 }
-                #body
+                const _: () = {
+                    #(
+                        #(#attrs)*
+                        #[unsafe(no_mangle)]
+                        #[doc(hidden)]
+                        #[allow(non_snake_case)]
+                        #unsafety fn #s<'__a>(
+                            $th: #owner #(, #an_mv: $crate::#at_alias<'_>)*
+                        ) -> $crate::#ret_alias<'__a> {
+                            let _ = $th;
+                            #[allow(
+                                unused_unsafe,
+                                clippy::macro_metavars_in_unsafe,
+                                unreachable_code,
+                            )]
+                            #unsafety { #e_mv }
+                        }
+                    )*
+                };
             };
+        }
+    });
+
+    let from_static = shared.map(|_| {
+        quote! {
+            /// Safe because `owner` is `'static` and the bodies only receive `&T`.
+            #[inline]
+            pub fn from_static<T: #owner_trait>(owner: &'static T) -> Self {
+                Self { kind: T::KIND, owner: ::core::ptr::from_ref(owner).cast_mut().cast() }
+            }
         }
     });
 
@@ -337,7 +345,7 @@ pub fn link_interface(input: TokenStream) -> TokenStream {
         /// # Safety
         /// `KIND`'s `link_impl_*!` must name `Self` (the dispatch casts the
         /// owner pointer back to that type). Only the macro implements this.
-        #vis unsafe trait #owner_trait {
+        #vis unsafe trait #owner_trait: Sized {
             const KIND: #kind;
         }
 
@@ -345,22 +353,22 @@ pub fn link_interface(input: TokenStream) -> TokenStream {
             /// [`new`](Self::new) with the variant taken from `T`'s
             /// `link_impl_*!` registration.
             ///
-            /// SAFETY: `owner` must be live for every dispatch through the
-            /// returned handle.
+            /// SAFETY: `owner` must be live during every dispatch through the returned handle, and while the handle
+            /// is borrowed. While a body holds `&T`, `owner` must not be mutably borrowed and, unless `T: Sync`,
+            /// must belong to the calling thread.
             #[inline]
             pub unsafe fn of<T: #owner_trait>(owner: *mut T) -> Self {
                 Self { kind: T::KIND, owner: owner as *mut () }
             }
             /// SAFETY: `owner` must be a live `*mut T` where `T` is the
             /// concrete type the `kind` variant's `link_impl_*!` was written
-            /// for, and must remain live for every dispatch through the
-            /// returned handle. This is the only place the caller writes
-            /// `unsafe` for this interface — the dispatch methods are safe
+            /// for, and must meet the contract of [`of`](Self::of). The dispatch methods are safe
             /// given this precondition.
             #[inline]
             pub unsafe fn new<T: ?Sized>(kind: #kind, owner: *mut T) -> Self {
                 Self { kind, owner: owner as *mut () }
             }
+            #from_static
             #[inline]
             pub fn is(&self, kind: #kind) -> bool { self.kind == kind }
             #[inline]
@@ -389,4 +397,89 @@ pub fn link_interface(input: TokenStream) -> TokenStream {
         }
     }
     .into()
+}
+
+/// Declares items defined downstream with [`macro@define_linked`]. The crate root needs `pub enum LinkedSignatures {}`.
+#[proc_macro]
+pub fn declare_linked(input: TokenStream) -> TokenStream {
+    let input = proc_macro2::TokenStream::from(input);
+    let block: ItemForeignMod = syn::parse_quote!(extern { #input });
+    block.items.iter().map(declare_linked_item).collect()
+}
+
+fn declare_linked_item(item: &ForeignItem) -> TokenStream {
+    let (attrs, name, declaration, expected_type, matcher, value);
+    match item {
+        ForeignItem::Fn(it) => {
+            let (vis, sig, unsafety) = (&it.vis, &it.sig, it.sig.unsafety);
+            let (lifetimes, inputs, output) = (&sig.generics.params, &sig.inputs, &sig.output);
+            let safe = unsafety.is_none().then(|| quote!(safe));
+            (attrs, name) = (&it.attrs, &sig.ident);
+            declaration = quote!(#vis #safe #sig);
+            expected_type = quote!(for<#lifetimes> #unsafety fn(#inputs) #output);
+            matcher = quote! {
+                #unsafety fn $name:ident $(<$($lifetime:lifetime),*>)? ($($argument:tt)*) $(-> $result:ty)? $body:block
+            };
+            value = quote!($name);
+        }
+        ForeignItem::Static(it) if matches!(it.mutability, syn::StaticMutability::None) => {
+            let (vis, ty) = (&it.vis, &it.ty);
+            (attrs, name) = (&it.attrs, &it.ident);
+            declaration = quote!(#vis safe static #name: #ty);
+            expected_type = quote!(*const #ty);
+            matcher = quote!(static $name:ident: $type:ty = $value:expr;);
+            value = quote!(&raw const $name);
+        }
+        _ => panic!("expected `fn` or `static`"),
+    }
+    assert!(
+        attrs.iter().all(|it| it.path().is_ident("doc")),
+        "`link_name` would name another symbol, and `cfg` goes on the macro call"
+    );
+    #[allow(clippy::disallowed_methods)] // Cannot use `bun_core`, which depends on this crate.
+    let krate = std::env::var("CARGO_CRATE_NAME").expect("set by the build");
+    // Identifiers have no dot, so `symbol` cannot collide with a C function, `no_mangle` item or other crate's symbol.
+    let symbol = format!("{krate}.{name}");
+    quote! {
+        unsafe extern "Rust" {
+            #(#attrs)*
+            #[link_name = #symbol]
+            #declaration;
+        }
+
+        impl crate::LinkedSignatures {
+            #[inline]
+            #[allow(non_snake_case)]
+            pub const fn #name(_: #expected_type) {}
+        }
+
+        #[doc(hidden)]
+        #[macro_export]
+        macro_rules! #name {
+            ({ $($item:tt)* }) => {
+                $crate::#name! { $($item)* }
+                #[unsafe(export_name = #symbol)]
+                $($item)*
+            };
+            // Only `doc` and `inline` are accepted: other attributes can change the ABI or rewrite the function.
+            ($(#[doc $(= $doc:literal)? $(($($hidden:tt)*))?])* $(#[inline($inline:ident)])? $vis:vis #matcher) => {
+                use {}; // Does not compile in an `impl` block, where the name below would resolve to another item.
+                const _: () = <$crate::LinkedSignatures>::#name(#value);
+            };
+            () => { impl $crate::LinkedSignatures {} };
+        }
+        // Does not compile if a macro of another crate invoked `declare_linked!`: `$crate` then names that crate.
+        #name! {}
+    }
+    .into()
+}
+
+/// `#[define_linked(bun_io)]` defines the item of the same name that `bun_io` declares with [`declare_linked!`].
+#[proc_macro_attribute]
+pub fn define_linked(krate: TokenStream, item: TokenStream) -> TokenStream {
+    let [krate, item] = [krate, item].map(proc_macro2::TokenStream::from);
+    let mut tokens = item.clone().into_iter();
+    tokens.find(|it| matches!(&*it.to_string(), "fn" | "static"));
+    let name = tokens.next();
+    quote!(#krate::#name! {{ #item }}).into()
 }

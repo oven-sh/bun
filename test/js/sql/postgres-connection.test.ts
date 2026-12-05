@@ -562,7 +562,8 @@ test("a connection that is kept back for a cancelled text is given out again whe
   await using _ = await sql.reserve();
   const cancelled: any = sql.unsafe("select pg_sleep(60)").simple().execute();
   const adapter = cancelled[Object.getOwnPropertySymbols(cancelled).find(symbol => symbol.description === "adapter")!];
-  const inTransaction = () => adapter.connections.map((pooled: any) => pooled.connection.inTransaction);
+  // Whichever connection came up first is the reserved one.
+  const inTransaction = () => adapter.connections.map((pooled: any) => pooled.connection.inTransaction).sort();
   await server.asleep;
   const behind = settled(sql.unsafe("select 2").simple().execute());
   const seen = [inTransaction()];

@@ -9,9 +9,7 @@
 //!   1. [`run_task`] — `bun_event_loop::Task` (~96 variants).
 //!   2. [`__bun_run_io`] — `bun_io::Owner`.
 //!
-//! Low-tier crates declare these as `extern "Rust"`; this crate defines them
-//! `#[no_mangle]` so the linker resolves the call directly — no runtime
-//! registration, no `AtomicPtr`, no init-order hazard.
+//! Low-tier crates declare these with `declare_linked!`; this crate defines them.
 //!
 //! **Adding a variant** (do all four):
 //!   1. tag constant in `bun_event_loop::task_tag` (or a `bun_io::PollTag`);
@@ -716,7 +714,9 @@ pub(crate) fn tick_queue_with_count(
                 let vm = global.bun_vm();
                 let entered = vm.enter_context(context);
                 if !(vm.script_allowed() && vm.is_context_live(context)) {
-                    __bun_release_task_unrun(task);
+                    // SAFETY: this runs on the JS thread, and `task` was just dequeued. Teardown drains the VM's queues
+                    // before it destroys the JSC heap, and a spawnSync loop only ticks during a call from script.
+                    unsafe { __bun_release_task_unrun(task) };
                     if global.has_exception() {
                         report_error_or_terminate(global, bun_jsc::JsError::Thrown)?;
                     }
@@ -747,13 +747,13 @@ pub(crate) fn tick_queue_with_count(
 // Poll and pipe dispatch
 // ════════════════════════════════════════════════════════════════════════════
 
-/// Hot-path dispatcher for polls and completions. `bun_io` declares it `extern "Rust"` and
+/// Hot-path dispatcher for polls and completions. `bun_io` declares it with `declare_linked!` and
 /// calls this directly (link-time resolved) so it never names `Subprocess` /
 /// `FileSink` / `DNSResolver` / etc.
 ///
 /// # Safety
 /// `owner.ptr()` is the live value that the arm of `owner.tag()` casts it to.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_io)]
 unsafe fn __bun_run_io(owner: Owner, event: IoEvent) {
     /// Runs `$body` through [`in_features!`] with `$this = $cast(owner.ptr().cast::<$Ty>())`.
     macro_rules! io_arm {
@@ -997,12 +997,12 @@ unsafe fn clone_rc<T>(ptr: *mut T) -> Rc<T> {
 // `bun_jsc::event_loop` extern impls (link-time)
 // ════════════════════════════════════════════════════════════════════════════
 
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_jsc)]
 fn __bun_run_immediate_task(task: QueuedImmediate, vm: &VirtualMachine) -> bool {
     ImmediateObject::run(ImmediateObject::from_queue(task), vm)
 }
 
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_jsc)]
 fn __bun_cancel_pending_immediate(task: QueuedImmediate) {
     ImmediateObject::from_queue(task).release_unrun();
 }
@@ -1013,7 +1013,7 @@ fn __bun_cancel_pending_immediate(task: QueuedImmediate) {
 /// # Safety
 /// `timer` was published by `WTFTimer::update` into `imminent_gc_timer` and
 /// remains live until consumed; `vm` owns it.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_jsc)]
 unsafe fn __bun_run_wtf_timer(timer: *mut (), vm: &VirtualMachine) {
     // SAFETY: per fn contract — the only producer (`WTFTimer::update`) stores a
     // `*mut crate::timer::WTFTimer`, so the cast is the identity.
@@ -1339,11 +1339,11 @@ pub(crate) fn fold(result: JsResult<()>) {
     }
 }
 
-/// `__bun_tick_queue_with_count` body — declared `extern "Rust"` in
+/// `__bun_tick_queue_with_count` body — declared with `declare_linked!` in
 /// `bun_jsc::event_loop`. `el` is the queue to drain; for
 /// `SpawnSyncEventLoop.tickTasksOnly`
 /// this is the isolated loop, **not** `vm.event_loop()`.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_jsc)]
 fn __bun_tick_queue_with_count(
     el: &EventLoop,
     vm: &VirtualMachine,
@@ -1355,14 +1355,16 @@ fn __bun_tick_queue_with_count(
 // (former duplicate `__bun_run_tasks` removed r6 — `bun_jsc::task::run_tasks`
 // had no callers; `__bun_tick_queue_with_count` above is the sole entry point.)
 
-/// `__bun_release_task_unrun` — declared `extern "Rust"` in
+/// `__bun_release_task_unrun` — declared with `declare_linked!` in
 /// `bun_jsc::event_loop`. A queued task that will never be dispatched (its VM
 /// is tearing down: script is forbidden and the loop no longer ticks) is freed
 /// through its type's `release_unrun`.
 /// One arm per tag, no fallthrough: a tag cannot exist without its type
-/// having decided how it is released. JS thread, JSC heap alive.
-#[unsafe(no_mangle)]
-fn __bun_release_task_unrun(task: bun_event_loop::Task) {
+/// having decided how it is released.
+///
+/// SAFETY: called on the JS thread while the JSC heap is live. `task` was just dequeued, or the queue rejected it.
+#[bun_core::define_linked(bun_jsc)]
+unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
     macro_rules! release {
         ($ty:ty) => {
             <$ty as Taskable>::release_unrun(payload!(task, $ty))

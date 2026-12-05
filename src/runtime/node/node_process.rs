@@ -307,10 +307,7 @@ mod _impl {
             .standalone_module_graph
             .filter(|_| !crate::cli::run_compiled::runs_compiled_code())
         {
-            // `standalone_module_graph` is the lower-crate trait object
-            // (`&'static dyn bun_resolver::StandaloneModuleGraph`); the field we
-            // need is exposed via the trait so no downcast is required.
-            let compile_exec_argv = graph.compile_exec_argv();
+            let compile_exec_argv = graph.compile_exec_argv;
             let bun_options_argc = bun_core::bun_options_argc();
             if !compile_exec_argv.is_empty() || bun_options_argc > 0 {
                 let mut args = Vec::<BunString>::new();

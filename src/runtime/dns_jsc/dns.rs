@@ -1,7 +1,7 @@
 //! DNS resolver — JSC bindings.
 
 use core::cell::Cell;
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::ptr;
@@ -1356,7 +1356,7 @@ pub(crate) mod internal {
     }
 
     #[cfg(target_os = "macos")]
-    fn lookup_dns_sd(req: Arc<Request>, loop_: *const Loop) -> Result<(), Arc<Request>> {
+    fn lookup_dns_sd(req: Arc<Request>, loop_: &Loop) -> Result<(), Arc<Request>> {
         use bun_uws::InternalLoopDataExt as _;
 
         if env_var::feature_flag::BUN_FEATURE_FLAG_DISABLE_DNS_CACHE_LIBINFO
@@ -1369,11 +1369,10 @@ pub(crate) mod internal {
             // Null host: fall through to getaddrinfo(NULL, service) on the work pool.
             return Err(req);
         };
-        // SAFETY: `loop_` is the live uSockets loop; `EventLoopHandle::set_as_parent_of` set its parent.
-        let handle = unsafe {
-            let (tag, ptr) = (*loop_).internal_loop_data.get_parent();
-            jsc::EventLoopHandle::from_tag_ptr(tag, ptr)
-        };
+        let (tag, ptr) = loop_.internal_loop_data.get_parent();
+        // SAFETY: `EventLoopHandle::set_as_parent_of` stored `tag` and `ptr`, and that parent event loop is live
+        // for as long as this thread opens connections.
+        let handle = unsafe { jsc::EventLoopHandle::from_tag_ptr(tag, ptr) };
         let Some(mut shared) = dns_sd::SharedConnection::get(
             crate::api::bun::process::event_loop_handle_to_ctx(handle),
         ) else {
@@ -1534,7 +1533,7 @@ pub(crate) mod internal {
 
     /// A prefetch passes `None` for `is_cache_hit` and gets no ref.
     fn getaddrinfo(
-        loop_: *const Loop,
+        loop_: &Loop,
         host: Option<&[u8]>,
         port: u16,
         is_cache_hit: Option<&mut bool>,
@@ -1655,17 +1654,14 @@ pub(crate) mod internal {
         prefetch(loop_, Some(hostname), port);
     }
 
-    pub(crate) fn prefetch(loop_: *const Loop, hostname: Option<&[u8]>, port: u16) {
+    pub(crate) fn prefetch(loop_: &Loop, hostname: Option<&[u8]>, port: u16) {
         let _ = getaddrinfo(loop_, hostname, port, None);
     }
 
-    /// `bun_dns::__bun_dns_prefetch` body — declared `extern "Rust"` in the
-    /// lower-tier `bun_dns` crate so `bun_install` can prefetch registry
-    /// hostnames without a crate cycle. Link-time resolved.
-    #[unsafe(no_mangle)]
-    fn __bun_dns_prefetch(loop_: *const c_void, hostname: &[u8], port: u16) {
+    #[bun_core::define_linked(bun_install)]
+    fn __bun_dns_prefetch(loop_: &Loop, hostname: &[u8], port: u16) {
         let host = (!hostname.is_empty()).then_some(hostname);
-        prefetch(loop_.cast::<Loop>(), host, port);
+        prefetch(loop_, host, port);
     }
 
     /// Invalidates every cache entry too: `process_results` packed them, or is about to, in the old order.
@@ -1688,10 +1684,10 @@ pub(crate) mod internal {
         }
     }
 
-    /// Writes a ref to `request`, for `Bun__addrinfo_freeRequest`. SAFETY: `loop_` is live.
+    /// Writes an owned ref into `request`, which `Bun__addrinfo_freeRequest` releases.
     #[unsafe(no_mangle)]
-    unsafe extern "C" fn Bun__addrinfo_get(
-        loop_: *mut Loop,
+    extern "C" fn Bun__addrinfo_get(
+        loop_: &Loop,
         host: Option<bun_core::CStrRef<'_>>,
         port: u16,
         request: &mut MaybeUninit<*const Request>,
@@ -1796,7 +1792,7 @@ pub(crate) mod internal {
     }
 
     /// QUIC analogue of `Bun__addrinfo_set`, declared in `bun_http`.
-    #[unsafe(no_mangle)]
+    #[bun_core::define_linked(bun_http)]
     fn __bun_dns_register_quic(pc: PendingConnect) {
         // SAFETY: `pc` holds this ref from `Bun__addrinfo_get` until `on_dns_resolved`.
         let request = unsafe { &*pc.addrinfo().cast::<Request>() };

@@ -275,21 +275,19 @@ impl Inbox {
 
 bun_io::link_impl_EventLoopCtx! {
     Mini for MiniEventLoop => |this| {
-        loop_() => (*this).loop_,
-        file_polls_ptr() => (*this).file_polls(),
+        loop_() => this.loop_,
+        file_polls() => this.file_polls(),
         // Mini has no pending_unref_counter; the upstream deliberately panics.
         increment_pending_unref_counter() => panic!("FIXME TODO"),
-        free_file_polls_after_tick() => (*this).has_file_polls_to_free.set(true),
-        pipe_read_scratch() => &raw const *(*this).pipe_read_scratch,
+        free_file_polls_after_tick() => this.has_file_polls_to_free.set(true),
+        pipe_read_scratch() => &this.pipe_read_scratch,
     }
 }
 
 impl MiniEventLoop {
     #[inline]
     pub fn as_event_loop_ctx(&'static self) -> bun_io::EventLoopCtx {
-        let this = core::ptr::from_ref(self).cast_mut();
-        // SAFETY: `self` is `'static`. Dispatch takes shared borrows only.
-        unsafe { bun_io::EventLoopCtx::new(bun_io::EventLoopCtxKind::Mini, this) }
+        bun_io::EventLoopCtx::from_static(self)
     }
 }
 

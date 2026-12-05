@@ -1214,7 +1214,6 @@ pub mod io {
     use core::cell::Cell;
 
     use crate::Fd;
-    use crate::output::output_sink;
 
     /// Best-effort writer. Takes `&self` because a `Display` impl can print re-entrantly.
     pub struct Writer<Buf: ?Sized = [Cell<u8>]> {
@@ -1253,7 +1252,7 @@ pub mod io {
                 self.flush()?;
                 // Large writes bypass the buffer so the next small write still coalesces.
                 if bytes.len() >= self.buf.len() {
-                    let _ = output_sink().write_all_quiet(self.fd.get(), bytes);
+                    let _ = crate::__bun_sys_write_all_to_stdio(self.fd.get(), bytes);
                     return Ok(());
                 }
                 spare = &self.buf;
@@ -1267,11 +1266,11 @@ pub mod io {
         pub fn flush(&self) -> crate::CrateResult<()> {
             let pos = self.pos.get();
             if pos > 0 {
-                // SAFETY: `write_all` keeps `pos` within `buf`. `Self` is not `Sync` and the sink
+                // SAFETY: `write_all` keeps `pos` within `buf`. `Self` is not `Sync` and the callee
                 // does not print, so nothing writes to `buf` while this is live.
                 let buffered =
                     unsafe { core::slice::from_raw_parts(self.buf.as_ptr().cast(), pos) };
-                let _ = output_sink().write_all_quiet(self.fd.get(), buffered);
+                let _ = crate::__bun_sys_write_all_to_stdio(self.fd.get(), buffered);
                 self.pos.set(0);
             }
             Ok(())
@@ -3877,9 +3876,7 @@ pub fn reload_process(clear_terminal: bool, may_return: bool) {
         crate::err_generic!(
             "Failed to reload \"<b>{}<r>\": {} <d>(execve)<r>",
             bstr::BStr::new(exec_path.as_bytes()),
-            crate::ErrnoNames::SYS
-                .name(errno)
-                .unwrap_or("unknown error"),
+            crate::system_errno_name(errno).unwrap_or("unknown error"),
         );
         if may_return {
             return;

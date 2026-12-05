@@ -5,9 +5,9 @@ use bun_io::heap::{HeapNode, IntrusiveField};
 
 const NS_PER_MS: i64 = bun_core::time::NS_PER_MS as i64;
 
-unsafe extern "Rust" {
+bun_core::declare_linked! {
     /// Defined in `bun_runtime::jsc_hooks`.
-    safe fn __bun_remove_timer(timer: &EventLoopTimer);
+    fn __bun_remove_timer(timer: &EventLoopTimer);
 }
 
 // `repr(C)` keeps `next` at offset 0: its address is the node's.

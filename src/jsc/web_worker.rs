@@ -56,6 +56,7 @@ use std::thread::JoinHandle;
 use bun_core::{EncodedSlice, String as BunString, Timespec, TimespecMockMode, WTFStringImpl};
 use bun_event_loop::EventLoopTimer::{EventLoopTimer, Tag as TimerTag};
 use bun_io::KeepAlive;
+use bun_resolver::StandaloneModuleGraph as _;
 
 use crate::virtual_machine::{self, VirtualMachine, runtime_hooks};
 use crate::{self as jsc, EncodedSliceJsc as _, JSGlobalObject, JSValue, JsError, LogJsc};
@@ -489,19 +490,11 @@ impl WebWorker {
         let mut transform_options = (*parent.transpiler.get().options.transform_options).clone();
         if !inherit_exec_argv {
             let hooks = runtime_hooks().expect("RuntimeHooks not installed");
-            // SAFETY: caller passed valid (ptr,len) borrowed from C++ WorkerOptions;
-            // the hook only reads the slice.
-            let parsed = unsafe {
-                (hooks.parse_worker_exec_argv_flags)(bun_core::ffi::slice(
-                    exec_argv_ptr,
-                    exec_argv_len,
-                ))
-            };
-            if let Some(flags) = parsed {
-                if let Some(invalid) = flags.invalid {
-                    use bun_core::WTFStringImplExt as _;
-                    // SAFETY: an index into the same slice, whose strings the caller keeps alive.
-                    let arg = unsafe { &**exec_argv_ptr.add(invalid) }.to_owned_slice_z();
+            // SAFETY: the array is borrowed from the C++ `WorkerOptions`. Each entry is null or a string on which
+            // `WorkerOptions` owns a ref.
+            let exec_argv = unsafe { bun_core::ffi::slice(exec_argv_ptr.cast(), exec_argv_len) };
+            if let Some(flags) = (hooks.parse_worker_exec_argv_flags)(exec_argv) {
+                if let Some(arg) = flags.invalid {
                     let mut message = b"Initiated Worker with invalid execArgv flags: ".to_vec();
                     message.extend_from_slice(arg.as_bytes());
                     *error_message = BunString::clone_utf8(&message);
@@ -974,8 +967,6 @@ impl WebWorker {
         debug_assert!(self.status.get() == Status::Start);
         debug_assert!(self.vm_ptr().is_null());
 
-        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
-
         if self.runs_apart_from_compiled_program {
             crate::compiled_program::use_no_image_on_this_thread(&self.unresolved_specifier);
         }
@@ -994,15 +985,13 @@ impl WebWorker {
         *self.vm_handle.lock() = Some(vm.handle());
 
         // SAFETY: no script has run: nothing else borrows the transpiler.
-        unsafe {
-            let b = vm.transpiler.get_mut();
-            b.resolver.env_loader = NonNull::new(b.env);
-            b.options.env.behavior =
-                bun_options_types::schema::api::DotEnvBehavior::LoadAllWithoutInlining;
+        let b = unsafe { vm.transpiler.get_mut() };
+        b.resolver.env_loader = NonNull::new(b.env);
+        b.options.env.behavior =
+            bun_options_types::schema::api::DotEnvBehavior::LoadAllWithoutInlining;
 
-            if let Some(graph) = crate::virtual_machine::standalone_module_graph() {
-                (hooks.apply_standalone_runtime_flags)(b, graph);
-            }
+        if let Some(graph) = crate::virtual_machine::standalone_module_graph() {
+            bun_standalone_graph::StandaloneModuleGraph::apply_standalone_runtime_flags(b, graph);
         }
 
         // `init_worker` just spent the bulk of startup time;

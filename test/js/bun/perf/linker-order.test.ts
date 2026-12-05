@@ -2,9 +2,12 @@ import { afterAll, afterEach, describe, expect, it, jest } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isMusl, isWindows, nodeExe, tempDir } from "harness";
 import { appendFileSync, chmodSync, copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   candidateBuilds,
+  gitAncestors,
   orderFileEligible,
+  orderFileShare,
   type BuildLookups,
   type OrderFileContext,
 } from "../../../../scripts/build/ci.ts";
@@ -110,6 +113,8 @@ const ctx = (overrides: Partial<OrderFileContext> = {}): OrderFileContext => ({
   buildkite: true,
   buildUrl: "https://buildkite.com/bun/bun/builds/68425",
   mainBranch: "main",
+  releaseBranch: undefined,
+  commit: "c0ffee",
   buildNumber: 68425,
   ...overrides,
 });
@@ -305,27 +310,57 @@ describe("finding an earlier build to inherit from", () => {
     from = {},
     // Buildkite repeats the request's query on the Location it answers with.
     location = (build: number) => `${pipeline}/builds/${build}?branch=main&state=passed`,
+    history,
+    built = {},
   }: {
     main: number[];
     newestPassed?: number;
     from?: Partial<OrderFileContext>;
     location?: (build: number) => string;
+    /** The commit being built and the ones before it, nearest first. Left out: git cannot read them. */
+    history?: string[];
+    /** The newest finished build of a commit, for each branch that has built it. */
+    built?: Record<string, Record<string, number>>;
   }) {
     const requested: string[] = [];
+    /** Everything else that was asked, in order: each redirect, and `git` for the history. */
+    const asked: string[] = [];
     const lookups: BuildLookups = {
       async build(url) {
         requested.push(url);
         const number = Number(/\/builds\/(\d+)\.json$/.exec(url)?.[1]);
         // Anything else is not a build's JSON: Buildkite answers with the HTML page.
         if (Number.isNaN(number)) return undefined;
+        for (const [commit, branches] of Object.entries(built)) {
+          const branch = Object.keys(branches).find(branch => branches[branch] === number);
+          if (branch) return { id: `id-${number}`, number, branch_name: branch, commit_id: commit };
+        }
         return { id: `id-${number}`, number, branch_name: main.includes(number) ? "main" : "some-pr" };
       },
-      redirect: async () => (newestPassed === undefined ? null : location(newestPassed)),
+      async redirect(url) {
+        asked.push(url.slice(pipeline.length));
+        const query = new URL(url).searchParams;
+        const commit = query.get("commit");
+        const branch = query.get("branch");
+        if (commit === null) return newestPassed === undefined ? null : location(newestPassed);
+        // The build of the commit on the branch that is asked for, and with no branch, the newest on any.
+        const builds = built[commit] ?? {};
+        const build = branch === null ? Math.max(...Object.values(builds)) : builds[branch];
+        return build === undefined || build < 0 ? null : location(build);
+      },
+      async *ancestors(commit) {
+        asked.push(`git ${commit}`);
+        yield* history ?? [];
+      },
     };
     const found: (number | undefined)[] = [];
+    const sources: string[] = [];
     const start = ctx({ buildUrl: `${pipeline}/builds/1000`, buildNumber: 1000, ...from });
-    for await (const build of candidateBuilds(start, lookups)) found.push(build.number);
-    return { found, requested };
+    for await (const build of candidateBuilds(start, lookups)) {
+      found.push(build.number);
+      sources.push(`#${build.number} ${build.branch}, by ${build.inHistory ? "commit" : "number"}`);
+    }
+    return { found, requested, asked, sources };
   }
 
   it("tries the nearest builds first, whose file matches this link best", async () => {
@@ -360,6 +395,293 @@ describe("finding an earlier build to inherit from", () => {
 
   it("finds nothing when the branch has no passed build either", async () => {
     expect((await walk({ main: [] })).found).toEqual([]);
+  });
+
+  it("asks nothing about its commit or its history when it is not a build of a release branch", async () => {
+    const built = { c0ffee: { main: 994, "release/bun-v1.4.5": 995 } };
+    const { asked } = await walk({ main: [999], newestPassed: 999, built, history: ["c0ffee"] });
+    expect(asked).toEqual(["/builds/latest?branch=main&state=passed"]);
+  });
+
+  // #49829: 1.4.5 was built from release/bun-v1.4.5, the 1.4.4 commit and 24 picked ones, on the toolchain of 1.4.4.
+  // It linked with the file of the nearest build of main, four weeks and a Rust nightly later, and defined 0 of
+  // that file's 14018 Rust names.
+  describe("for a build of a release branch", () => {
+    const release = "release/bun-v1.4.5";
+    const from = { releaseBranch: release, commit: "pick-2" };
+    const history = ["pick-2", "pick-1", "v1.4.4", "before-v1.4.4"];
+    // Main built the commit the branch was cut from long ago: further back than the probe by number reaches.
+    const onMain = { "v1.4.4": { main: 300 }, "before-v1.4.4": { main: 299 } };
+
+    it("takes the file of the commit of main it was cut from when the branch has no build yet", async () => {
+      const { sources, asked } = await walk({ main: [990], newestPassed: 990, from, history, built: onMain });
+      expect(sources).toEqual(["#300 main, by commit", "#299 main, by commit", "#990 main, by number"]);
+      // One request for each commit, before the probe by number starts. No build has finished of a picked commit.
+      expect(asked).toEqual([
+        "/builds/latest?commit=pick-2&state=finished",
+        "git pick-2",
+        "/builds/latest?commit=pick-1&state=finished",
+        "/builds/latest?commit=v1.4.4&state=finished",
+        "/builds/latest?commit=before-v1.4.4&state=finished",
+        "/builds/latest?branch=main&state=passed",
+      ]);
+    });
+
+    it("takes a build of its own branch first: of this commit, then of the commits before it", async () => {
+      const built = { "pick-2": { [release]: 996 }, "pick-1": { [release]: 995 }, ...onMain };
+      const { sources } = await walk({ main: [990], newestPassed: 990, from, history, built });
+      expect(sources).toEqual([
+        `#996 ${release}, by commit`,
+        `#995 ${release}, by commit`,
+        "#300 main, by commit",
+        "#299 main, by commit",
+        "#990 main, by number",
+      ]);
+    });
+
+    it("takes a build of the release branch it was cut from", async () => {
+      // 1.4.6 as the 1.4.5 tag plus picked commits: the commits of 1.4.5 have builds on its branch alone.
+      const next = { releaseBranch: "release/bun-v1.4.6", commit: "pick-3" };
+      const built = { "v1.4.5": { [release]: 996 }, ...onMain };
+      const history = ["pick-3", "v1.4.5", "pick-1", "v1.4.4"];
+      const { sources } = await walk({ main: [990], newestPassed: 990, from: next, history, built });
+      expect(sources).toEqual([`#996 ${release}, by commit`, "#300 main, by commit", "#990 main, by number"]);
+    });
+
+    it("does not take a build of its branch that is of a commit outside its history", async () => {
+      // The branch of 1.4.5 was made at a commit of main, deleted, and made again at the 1.4.4 commit.
+      const built = { "first-cut": { [release]: 997 }, ...onMain };
+      const { sources } = await walk({ main: [990], newestPassed: 990, from, history, built });
+      expect(sources).toEqual(["#300 main, by commit", "#299 main, by commit", "#990 main, by number"]);
+    });
+
+    it("asks main for its build of a commit whose newest build is of a branch that does not publish", async () => {
+      const built = { "v1.4.4": { main: 300, "someone/experiment": 700 } };
+      const { sources, asked } = await walk({ main: [990], newestPassed: 990, from, history, built });
+      expect(sources).toEqual(["#300 main, by commit", "#990 main, by number"]);
+      expect(asked).toContain("/builds/latest?branch=main&commit=v1.4.4");
+    });
+
+    it("offers main's build of a commit after a later build of it on a release branch, and asks only then", async () => {
+      // The branch was made at a commit of main and built there: that build is the newest of the commit.
+      const built = { "v1.4.4": { main: 300, [release]: 996 } };
+      const { sources } = await walk({ main: [990], newestPassed: 990, from, history, built });
+      expect(sources).toEqual([`#996 ${release}, by commit`, "#300 main, by commit", "#990 main, by number"]);
+
+      const asked: string[] = [];
+      const lookups: BuildLookups = {
+        build: async url => ({ id: url, number: 996, branch_name: release }),
+        async redirect(url) {
+          asked.push(new URL(url).search);
+          return url.includes("commit=pick-2&") ? `${pipeline}/builds/996` : null;
+        },
+        async *ancestors() {},
+      };
+      const walked = candidateBuilds(ctx({ buildUrl: `${pipeline}/builds/1000`, buildNumber: 1000, ...from }), lookups);
+      expect((await walked.next()).value).toMatchObject({ number: 996, branch: release });
+      // #996 has the file: the caller stops, and main was not asked about the commit.
+      await walked.return(undefined);
+      expect(asked).toEqual(["?commit=pick-2&state=finished"]);
+    });
+
+    it("reads no more of its history than the caller needs builds", async () => {
+      const lookups: BuildLookups = {
+        build: async url => ({ id: url, number: Number(/(\d+)\.json$/.exec(url)?.[1]), branch_name: "main" }),
+        redirect: async url => (url.includes("commit=v1.4.4&") ? `${pipeline}/builds/300` : null),
+        async *ancestors() {
+          yield* history.slice(0, 3);
+          throw new Error("read further back than the commit whose build was taken");
+        },
+      };
+      const walked = candidateBuilds(ctx({ buildUrl: `${pipeline}/builds/1000`, buildNumber: 1000, ...from }), lookups);
+      expect((await walked.next()).value).toMatchObject({ number: 300, branch: "main", inHistory: true });
+      // The caller found the file in #300 and stops.
+      expect(await walked.return(undefined)).toEqual({ done: true, value: undefined });
+    });
+
+    it("asks for as many builds of its history as of main's for any build, and no more", async () => {
+      const long = Array.from({ length: 70 }, (_, i) => `main-${i}`);
+      const all = Object.fromEntries(long.map((commit, i) => [commit, { main: 500 - i }]));
+      const { sources } = await walk({
+        main: [990],
+        newestPassed: 990,
+        from,
+        history: ["pick-2", ...long],
+        built: all,
+      });
+      expect(sources).toEqual([
+        ...Array.from({ length: 50 }, (_, i) => `#${500 - i} main, by commit`),
+        "#990 main, by number",
+      ]);
+    });
+
+    it("does not offer a build of main twice when the branch was cut from a recent commit", async () => {
+      const recent = { "v1.4.4": { main: 990 } };
+      const { sources } = await walk({ main: [990, 980], newestPassed: 990, from, history, built: recent });
+      expect(sources).toEqual(["#990 main, by commit", "#980 main, by number"]);
+    });
+
+    it("still finds an earlier build of its own commit when its history cannot be read", async () => {
+      const built = { "pick-2": { [release]: 996 }, ...onMain };
+      const { sources } = await walk({ main: [990], newestPassed: 990, from, built });
+      expect(sources).toEqual([`#996 ${release}, by commit`, "#990 main, by number"]);
+    });
+
+    it("falls back to the nearest builds of main when its history cannot be read", async () => {
+      const { sources } = await walk({ main: [990], newestPassed: 990, from, built: onMain });
+      expect(sources).toEqual(["#990 main, by number"]);
+    });
+  });
+});
+
+const git = Bun.which("git");
+describe.skipIf(!git)("reading the history of the commit being built", () => {
+  /**
+   * Make `dir` a repository with `count` commits on `main`, and with `merged` given, a merge of a side branch of
+   * that many on top.
+   */
+  async function repository(dir: string, count: number, merged = 0) {
+    const commit = (mark: number, parents: string) =>
+      `commit refs/heads/main\nmark :${mark}\ncommitter T <t@example.com> ${1700000000 + mark} +0000\ndata 0\n${parents}\n`;
+    let stream = "";
+    for (let i = 1; i <= count; i++) stream += commit(i, i > 1 ? `from :${i - 1}\n` : "");
+    for (let i = 1; i <= merged; i++) stream += commit(count + i, `from :${i === 1 ? 1 : count + i - 1}\n`);
+    if (merged) stream += commit(count + merged + 1, `from :${count}\nmerge :${count + merged}\n`);
+    const run = async (args: string[], stdin?: string) => {
+      await using proc = Bun.spawn({
+        cmd: [git!, "-C", dir, ...args],
+        env: bunEnv,
+        stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      if (exitCode !== 0) throw new Error(`git ${args.join(" ")} exited ${exitCode}:\n${stderr}`);
+      return stdout;
+    };
+    await run(["init", "--quiet", "--bare", "--initial-branch=main"]);
+    // As on github.com: a fetch may leave the trees out.
+    await run(["config", "uploadpack.allowFilter", "true"]);
+    await run(["fast-import", "--quiet"], stream);
+    const log = (await run(["rev-list", "main"])).split("\n").filter(Boolean);
+    return { url: pathToFileURL(dir).href, head: log[0]!, log };
+  }
+
+  async function read(url: string, commit: string, take = Infinity) {
+    using scratch = tempDir("order-file-history-scratch", {});
+    const historyDir = join(String(scratch), "history.git");
+    const commits: string[] = [];
+    let failure = "";
+    try {
+      for await (const hash of gitAncestors(url, commit, historyDir)) {
+        commits.push(hash);
+        if (commits.length >= take) break;
+      }
+    } catch (error) {
+      failure = (error as { stderr: string }).stderr;
+    }
+    return { commits, failure, left: existsSync(historyDir) };
+  }
+
+  it.concurrent("lists the commit and the commits before it, nearest first, and leaves nothing behind", async () => {
+    using dir = tempDir("order-file-history", {});
+    const { url, head, log } = await repository(String(dir), 10);
+    expect(await read(url, head)).toEqual({ commits: log, failure: "", left: false });
+  });
+
+  it.concurrent("fetches further back when the caller asks for more than the first 64 commits", async () => {
+    using dir = tempDir("order-file-history", {});
+    const { url, head, log } = await repository(String(dir), 70);
+    const { commits } = await read(url, head);
+    // Each commit once, though the second fetch lists the first 64 again.
+    expect(commits).toEqual(log);
+    expect(commits).toHaveLength(70);
+  });
+
+  it.concurrent("lists both sides of a merge: the branch was cut from a commit of either", async () => {
+    using dir = tempDir("order-file-history", {});
+    const { url, head, log } = await repository(String(dir), 3, 2);
+    const { commits } = await read(url, head);
+    expect(commits).toHaveLength(6);
+    expect(commits.toSorted()).toEqual(log.toSorted());
+  });
+
+  it.concurrent("leaves nothing behind when the caller stops early", async () => {
+    using dir = tempDir("order-file-history", {});
+    const { url, head, log } = await repository(String(dir), 10);
+    expect(await read(url, head, 2)).toEqual({ commits: log.slice(0, 2), failure: "", left: false });
+  });
+
+  it.concurrent("fails with what git said when the commit cannot be fetched, and leaves nothing behind", async () => {
+    using dir = tempDir("order-file-history", {});
+    const { url } = await repository(String(dir), 2);
+    const noCommit = await read(url, "0123456789012345678901234567890123456789");
+    expect(noCommit).toEqual({ commits: [], failure: expect.stringContaining("0123456789"), left: false });
+    const noRepository = await read(`${url}-is-not-a-repository`, "main");
+    expect(noRepository).toEqual({ commits: [], failure: expect.stringContaining("is-not-a-repository"), left: false });
+  });
+});
+
+describe("how many of the inherited order file's names the binary defines", () => {
+  const binary = ["main", "JSC__VM__create", "_RNvCs2ma9oXRBwyq_8bun_core4init"];
+
+  it("finds the crates that have another hash: all of their names miss together", () => {
+    // 1.4.5 on linux-x64 defined 13994 of its file's 35671 names, and 0 of the 14018 Rust names: the file was of
+    // another toolchain, and 111 of its 131 crates had another hash in the binary.
+    const otherToolchain = ["main", "JSC__VM__create", "_RNvCsjZsWSsG1nxk_8bun_core4init"];
+    expect(orderFileShare(otherToolchain, binary, false)).toEqual({
+      listed: 3,
+      defined: 2,
+      rustListed: 1,
+      rustDefined: 0,
+      crates: 1,
+      renamedCrates: ["bun_core"],
+    });
+  });
+
+  it("tells a function that is gone from a crate that was renamed", () => {
+    const file = [...binary, "removed_since", "_RNvCs2ma9oXRBwyq_8bun_core4exit"];
+    expect(orderFileShare(file, binary, false)).toEqual({
+      listed: 5,
+      defined: 3,
+      rustListed: 2,
+      rustDefined: 1,
+      crates: 1,
+      renamedCrates: [],
+    });
+  });
+
+  it("does not call a crate renamed that the binary no longer has, or has two versions of", () => {
+    const twoVersions = ["_RNvCs1aaaaaaaaaa_9hashbrown3new", "_RNvCs2bbbbbbbbbb_9hashbrown3new"];
+    const file = [...twoVersions, "_RNvCs9AVGGBIpLQq_8bun_webp6decode"];
+    expect(orderFileShare(file, twoVersions, false)).toMatchObject({ rustDefined: 2, crates: 2, renamedCrates: [] });
+  });
+
+  it("reads the crate a name starts in, past the letters and the impl number in front of it", () => {
+    // <bun_core::fmt::Foo as core::fmt::Display>::fmt
+    const impl = "_RNvXs0_NtCs2ma9oXRBwyq_8bun_core3fmtNtB5_3FooNtNtCsjZsWSsG1nxk_4core3fmt7Display3fmt";
+    expect(orderFileShare([impl], [impl.replace("2ma9oXRBwyq", "9AVGGBIpLQq")], false)).toMatchObject({
+      crates: 1,
+      renamedCrates: ["bun_core"],
+    });
+    // A name that starts with `_` has one more `_` in front of it, after its length.
+    const allocator = "_RNvCs691rhTbG0Ee_7___rustc12___rust_alloc";
+    expect(orderFileShare([allocator], [allocator.replace("691rhTbG0Ee", "aaaaaaaaaaa")], false)).toMatchObject({
+      renamedCrates: ["__rustc"],
+    });
+  });
+
+  it("does not read a crate out of an identifier that has the letters of one in it", () => {
+    // bun_css::rules::CssParser::<bun_core::Foo>: `CssParserNtCs33Lf6KgQ3Ts_8bun_core` is not bun_core under
+    // the hash `sParserNtCs33Lf6KgQ3Ts`.
+    const generic = "_RINvNtCs3KnYJOV7Y7T_7bun_css5rules9CssParserNtCs33Lf6KgQ3Ts_8bun_core3FooEB4_";
+    const binary = ["_RNvCs33Lf6KgQ3Ts_8bun_core4init", "_RNvNtCs3KnYJOV7Y7T_7bun_css5rules5other"];
+    expect(orderFileShare([generic], binary, false)).toMatchObject({ rustDefined: 0, crates: 1, renamedCrates: [] });
+  });
+
+  it("does not take a C name that starts with R for a Rust name on macOS, where every name has a `_` in front", () => {
+    const machO = ["_main", "_RC4_set_key", "_RSA_new", "__RNvCs2ma9oXRBwyq_8bun_core4init"];
+    expect(orderFileShare(machO, machO, true)).toMatchObject({ listed: 4, defined: 4, rustListed: 1, rustDefined: 1 });
   });
 });
 
@@ -420,6 +742,61 @@ async function readTraceHeader(path: string) {
   const [magic, version, , , entries] = new BigUint64Array(await Bun.file(path).slice(0, 40).arrayBuffer());
   return { magic, version, entries: Number(entries) };
 }
+
+// Through nm, as after a real link. Not on windows: there the names come from the link's maps, which
+// "windows symbol maps" below reads.
+describe.skipIf(isWindows || !compiler)("the report on the inherited order file after the link", () => {
+  const ci = join(import.meta.dir, "../../../../scripts/build/ci.ts");
+  const underscore = darwin ? "_" : "";
+
+  /** Link a binary that defines `bun_core::init` under one crate hash, and report on an order file that lists `listed`. */
+  async function report(listed: string[], releaseBranch?: string) {
+    using dir = tempDir("order-file-report", {
+      "fixture.c": `
+        int _RNvCs2ma9oXRBwyq_8bun_core4init(void) { return 1; }
+        int JSC__VM__create(void) { return 2; }
+        int main(void) { return _RNvCs2ma9oXRBwyq_8bun_core4init() + JSC__VM__create(); }
+      `,
+      "linker.order": listed.map(name => `${underscore}${name}\n`).join(""),
+      "report.ts": `
+        import { reportOrderFileShare } from ${JSON.stringify(ci)};
+        const [buildDir, releaseBranch] = process.argv.slice(2);
+        const cfg = { buildDir, nm: undefined, darwin: process.platform === "darwin" };
+        const ctx = { buildkite: false, buildUrl: undefined, mainBranch: "main", releaseBranch, commit: undefined, buildNumber: 1 };
+        await reportOrderFileShare(cfg, buildDir + "/bun-profile", ctx, "#143039 (main at 0123456789)");
+      `,
+    });
+    const root = String(dir);
+    await compile([join(root, "fixture.c"), "-o", join(root, "bun-profile")]);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), join(root, "report.ts"), root, ...(releaseBranch ? [releaseBranch] : [])],
+      // Not as a step of a build: that would post the annotation to it.
+      env: { ...bunEnv, BUILDKITE: "false" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+    return stdout.trim();
+  }
+
+  it.concurrent("counts the names of a file from this build's source", async () => {
+    expect(await report(["main", "JSC__VM__create", "_RNvCs2ma9oXRBwyq_8bun_core4init", "removed_since"])).toBe(
+      "+ symbol order: bun-profile defines 3 of the 4 names in its order file (75.0%), and 1 of the 1 Rust names " +
+        "(100.0%). Each of the file's 1 Rust crates has the hash it has here.",
+    );
+  });
+
+  it.concurrent("says which build a file with other crate hashes is from", async () => {
+    expect(await report(["main", "JSC__VM__create", "_RNvCsjZsWSsG1nxk_8bun_core4init"], "release/bun-v1.4.5")).toBe(
+      "~ symbol order: bun-profile defines 2 of the 3 names in its order file (66.7%), and 0 of the 1 Rust names " +
+        "(0.0%). 1 of the file's 1 Rust crates have another hash in this binary (bun_core): the file is from " +
+        "#143039 (main at 0123456789), a build with another crate graph. The binary is correct. Its Rust code is " +
+        "not in start-up order.",
+    );
+  });
+});
 
 describe("order file generator", () => {
   it.skipIf(!supported)("refuses a build directory with no binary to trace", async () => {

@@ -32,6 +32,7 @@ import {
   packageAndUpload,
   publishTimings,
   reportNothingToInherit,
+  reportOrderFileShare,
   spawnWithAnnotations,
   timingsChartName,
 } from "./build/ci.ts";
@@ -168,7 +169,7 @@ async function main(): Promise<void> {
     const runInherit = () =>
       inheritOrderFile(result.cfg, orderCtx).catch(e => {
         console.log(`~ symbol order: inherit failed (${(e as Error)?.message ?? e}); linking unordered`);
-        return false;
+        return undefined;
       });
     const ninja = result.ninja;
     const runNinja = (targets: string[] = args.ninjaTargets) =>
@@ -177,14 +178,20 @@ async function main(): Promise<void> {
         env: ninjaEnv(result.cfg, result.env),
       });
 
-    const inherited = (await startGroup("Inherit symbol order file", runInherit)) as boolean;
+    const inheritedFrom = await startGroup("Inherit symbol order file", runInherit);
 
     await startGroup("Build", () => runNinja());
 
-    // No build traces its own binary: the order file is the one a main build's trace-order step published
-    // (see "Symbol ordering file" in ci.ts).
-    if (orderFileEligible(result.cfg, orderCtx) && result.output.exe && !inherited) {
-      reportNothingToInherit(result.cfg);
+    // No build traces its own binary: the order file is the one an earlier build's trace-order step published
+    // (see "Symbol ordering file" in ci.ts). Its names are that build's, and the linker skips the ones this binary
+    // does not define without a word, so count them.
+    const linked = result.output.exe;
+    if (orderFileEligible(result.cfg, orderCtx) && linked) {
+      if (inheritedFrom) {
+        await startGroup("Symbol order file", () => reportOrderFileShare(result.cfg, linked, orderCtx, inheritedFrom));
+      } else {
+        reportNothingToInherit(result.cfg);
+      }
     }
 
     // Every CI build says where its time went: nobody can come back to this build directory to ask.

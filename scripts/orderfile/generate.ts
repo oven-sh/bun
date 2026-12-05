@@ -394,13 +394,13 @@ export interface GenerateOptions {
  * binary. A PE does not, so a Windows binary is read through the maps the link
  * wrote next to it (windows-symbols.ts).
  */
-export function readTextSymbols(exe: string): Map<number, string[]> {
+export function readTextSymbols(exe: string, nm: string | undefined = process.env.NM): Map<number, string[]> {
   if (exe.toLowerCase().endsWith(".exe")) return readWindowsTextSymbols(exe);
 
   const symbols = new Map<number, string[]>();
-  // $NM, else whichever nm is installed. Bare, with no GNU-only long options:
+  // `nm` ($NM unless the caller has one), else whichever nm is installed. Bare, with no GNU-only long options:
   // the regex is the defined-text-symbol filter, and nothing depends on order.
-  const tools = [process.env.NM, "llvm-nm", "nm"].filter((tool): tool is string => !!tool);
+  const tools = [nm, "llvm-nm", "nm"].filter((tool): tool is string => !!tool);
   const failures: string[] = [];
   let listing: string | undefined;
   for (const nm of tools) {

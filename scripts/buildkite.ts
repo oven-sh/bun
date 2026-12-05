@@ -216,12 +216,17 @@ export function isMainBranch(): boolean {
   return !isFork() && getBranch() === getMainBranch();
 }
 
+/** `X.Y.Z` when `branch` is named `release/bun-vX.Y.Z`. */
+export function releaseBranchVersion(branch: string | undefined): string | undefined {
+  return /^release\/bun-v(\d+\.\d+\.\d+)$/.exec(branch ?? "")?.[1];
+}
+
 /** `X.Y.Z` when this is a build of `release/bun-vX.Y.Z`. */
 export function getReleaseVersion(): string | undefined {
   if (isFork() || isPullRequest()) {
     return undefined;
   }
-  return /^release\/bun-v(\d+\.\d+\.\d+)$/.exec(getBranch() ?? "")?.[1];
+  return releaseBranchVersion(getBranch());
 }
 
 /** The fields of the GitHub Actions event payload (`GITHUB_EVENT_PATH`) that are read here. */

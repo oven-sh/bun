@@ -51,6 +51,9 @@ const tags = Array.from({ length: 1500 }, (_, i) => {
   return { text, line: 2 * i + 1, column: [12, 19][i % 3], name: `missing${i}` };
 });
 
+// A file that begins with them is checked after the files that come later.
+const statements = Array.from({ length: 400 }, (_, i) => `[${i}].map(a => [a].map(b => ({ a, b })));`).join(" ");
+
 const programs: Record<string, { files: Record<string, string>; options?: object; errors: string[] }> = {
   "a circular constraint before an enum that reads its own member": {
     files: {
@@ -647,6 +650,25 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "g.ts(1,14): error TS7022: 'v' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
       "g.ts(1,18): error TS2448: Block-scoped variable 'f4' used before its declaration.",
       "g.ts(6,14): error TS7022: 'f4' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+    ],
+  },
+  "a union with a member that can't be awaited, which an earlier file awaits without reporting it": {
+    files: {
+      "a.ts": "export async function run(): Partial<Promise<void>> | null {\n  return null;\n}\n",
+      "main.ts": 'import { run } from "./a";\nexport const g = async () => run();\n',
+    },
+    errors: [
+      "a.ts(1,30): error TS1064: The return type of an async function or method must be the global Promise<T> type. Did you mean to write 'Promise<null>'?",
+    ],
+  },
+  "a union with a member that can't be awaited, which a later file awaits too": {
+    files: {
+      "a.ts": "export declare function run(): Partial<Promise<void>> | null;\n",
+      "m.ts": `${statements}\nimport { run } from "./a";\nexport const g = async () => run();\n`,
+      "z.ts": 'import { run } from "./a";\nexport async function h() { const x = await run(); return x; }\n',
+    },
+    errors: [
+      "m.ts(3,18): error TS1058: The return type of an async function must either be a valid promise or must not contain a callable 'then' member.",
     ],
   },
   "a misplaced export that an earlier file reads through an import that adds no file": {

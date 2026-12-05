@@ -2,7 +2,7 @@ use crate::abi::*;
 use crate::float::{Literal, LongDouble};
 use crate::ir::{self, *};
 use crate::lex::{self, *};
-use crate::link::G_CONSTANT;
+use crate::link::{G_CONSTANT, area_near};
 use crate::pp::At;
 use crate::target::{Arch, Convention};
 use crate::types::*;
@@ -342,6 +342,10 @@ impl Tu {
         match d.op {
             LADDR if off.wrapping_add(d.b as i32 as i64).unsigned_abs() < 1 << 30 => {
                 self.mk(LADDR, I64, 0, 0, d.a, d.b.wrapping_add(off as u32), 0)
+            }
+            GADDR if d.a == 0 && area_near(d.imm().wrapping_add(off)) != area_near(d.imm()) => {
+                let g = self.g.link.symbol_at(d.imm() as u32);
+                self.gaddr(g, off)
             }
             GADDR => self.gaddr(d.a, d.imm().wrapping_add(off)),
             CONST => self.iconst(d.ty, d.imm().wrapping_add(off)),

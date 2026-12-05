@@ -16,6 +16,14 @@ static void at_exit(void) { printf("exit %d\n", own); }
 static void leave(void) { pthread_exit((void *)7); }
 static void *first(void *unused) { own = 6; pthread_setspecific(key, &key); leave(); return 0; }
 static void *last(void *unused) { pthread_mutex_lock(&gate); printf("last %ld\n", hot(1)); return 0; }
+static void *nothing(void *unused) { own++; return 0; }
+static void *forks(void *unused) {
+  pthread_t thread; int status, child = fork();
+  if (child) { waitpid(child, &status, 0); return (void *)(long)status; }
+  pthread_create(&thread, 0, nothing, 0);
+  pthread_join(thread, 0);
+  return 0;
+}
 
 int main(void) {
   pthread_t thread; void *result; int status;
@@ -32,6 +40,11 @@ int main(void) {
   if (!child) _exit(hot_in_child(0) % 251);
   waitpid(child, &status, 0);
   printf("%d\n", WEXITSTATUS(status));
+
+  fflush(stdout);
+  pthread_create(&thread, 0, forks, 0);
+  pthread_join(thread, &result);
+  printf("%ld\n", (long)result);
 
   atexit(at_exit);
   pthread_mutex_lock(&gate);

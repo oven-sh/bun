@@ -1,21 +1,26 @@
 use bun_aot::diagnostic_codes::Code;
 use bun_aot::diagnostics::log_diagnostic;
 use bun_aot::load::source_provider::{Failed, SourceFile};
-use bun_ast::{Loader, Log, Target};
-use bun_sema::util::SharedSort;
+use bun_ast::{Loader, Log, Msg, Target};
+use bun_sema::util::{FxHashMap, SharedSort};
+use bun_sema_driver::host::from_native;
 use bun_threading::Guarded;
+use std::sync::Arc;
 
 use super::database_log::read_database_with_log;
 use super::paths::{relative_path, report_long_path};
 use super::services::BuildContext;
 use crate::ContentHasher;
 use crate::bun_fs as Fs;
+use crate::c;
 use crate::options::{OutputFile, OutputKind, PathTemplate, PlaceholderField, Side};
 use crate::output_file::{Options, OptionsData};
 
 #[derive(Default)]
 pub(crate) struct EmbeddedFiles {
     files: Guarded<Vec<OutputFile>>,
+    /// By the path and the hash of the text. A build may parse a file several times.
+    compiled_c: Guarded<FxHashMap<(Vec<u8>, u64), Arc<[u8]>>>,
 }
 
 impl EmbeddedFiles {
@@ -28,6 +33,59 @@ impl EmbeddedFiles {
         let (output, path) = create_embedded_file(context, file, log)?;
         self.files.lock().push(output);
         Ok(path)
+    }
+
+    fn compile_c(
+        &self,
+        context: &BuildContext,
+        file: &SourceFile<'_>,
+    ) -> Result<Arc<[u8]>, Box<Msg>> {
+        let key = (file.path.to_vec(), ContentHasher::run(file.contents));
+        if let Some(compiled) = self.compiled_c.lock().get(&key) {
+            return Ok(Arc::clone(compiled));
+        }
+        let place = match &context.first_entry_point {
+            Some((path, place)) if c::compiler::is_same_file(path, file.path) => *place,
+            _ => c::Place::Imported,
+        };
+        let mut watch = |header: Vec<u8>| {
+            if let Some(listener) = &context.before_read {
+                (listener.0)(&from_native(&header));
+            }
+        };
+        let options = context.options();
+        let compiled = c::compile_for_bundle(options, file.path, file.contents, place, &mut watch)?;
+        let mut all = self.compiled_c.lock();
+        Ok(Arc::clone(
+            all.entry(key).or_insert_with(|| compiled.into()),
+        ))
+    }
+
+    pub(crate) fn embed_compiled_c(
+        &self,
+        context: &BuildContext,
+        file: &SourceFile<'_>,
+        log: &mut Log,
+    ) -> Result<(Vec<u8>, Option<Vec<Vec<u8>>>), Failed> {
+        let contents = &self.compile_c(context, file).map_err(|error| {
+            log.errors += 1;
+            log.add_msg(*error);
+            Failed
+        })?;
+        // In place, the program finds the text where it has always been.
+        let path = &match context.module_prefix.is_empty() {
+            true => [file.path, b".o"].concat(),
+            false => file.path.to_vec(),
+        };
+        let compiled = SourceFile {
+            path,
+            contents,
+            ..*file
+        };
+        let (mut output, path) = create_embedded_file(context, &compiled, log)?;
+        output.src_path = file.path.to_vec().into();
+        self.files.lock().push(output);
+        Ok((path, c::compiler::functions_kept_from_engine(contents)))
     }
 
     pub(crate) fn set_contents(
@@ -226,7 +284,7 @@ fn same_name_order(file: &OutputFile) -> (bool, u8, &[u8]) {
 fn is_runtime_require_loader(loader: Loader) -> bool {
     matches!(
         loader,
-        Loader::Napi | Loader::Sqlite | Loader::SqliteEmbedded
+        Loader::Napi | Loader::C | Loader::Sqlite | Loader::SqliteEmbedded
     )
 }
 

@@ -45,9 +45,9 @@ mod platform {
     use crate::removed_feature::throw_for_removed_feature;
     use bstr::BStr;
     use bun_bundler::c::compiler::{self, Process};
-    use bun_cc::image::Role;
+    use bun_cc::relocatable::Role;
     use bun_cc::{Diagnostic, Library, Options, Sink, Source, Target};
-    use bun_cc_runtime::{Image, Program, Purpose, System};
+    use bun_cc_runtime::{Bound, Program, Purpose, System};
     use bun_jsc::{JSGlobalObject, JSType, JsError, JsResult};
     use bun_removable_features::Feature;
     use core::ffi::{CStr, c_void};
@@ -70,7 +70,7 @@ mod platform {
 
     struct Code {
         program: Program,
-        wrappers: Image,
+        wrappers: Bound,
     }
 
     pub(in super::super) struct Compiled {
@@ -133,14 +133,14 @@ mod platform {
             false
         }
         fn fail(&self, _: &Diagnostic) -> ! {
-            unreachable!("an image is complete")
+            unreachable!("nothing is left for later")
         }
     }
 
     fn compile_wrappers(
         global: &JSGlobalObject,
         functions: &[Function],
-    ) -> Result<Image, Diagnostic> {
+    ) -> Result<Bound, Diagnostic> {
         macro_rules! helpers { ($($name:literal $symbol:ident,)*) => {{
             unsafe extern "C" { $(fn $symbol();)* }
             vec![$(($name.to_vec(), $symbol as *const () as usize)),*]
@@ -200,11 +200,11 @@ mod platform {
         let program = Program::compile(
             Arc::clone(&symbols) as _,
             options,
-            Purpose::Image,
+            Purpose::Relocate,
             None,
             &sources,
         )?;
-        Image::load(&*symbols, &program.into_image(Role::Library), b"")
+        Bound::from_relocatable(&*symbols, &program.into_relocatable(Role::Library), b"")
     }
 
     /// Notes the address of each function.

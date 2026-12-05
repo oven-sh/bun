@@ -5,18 +5,20 @@ use bun_core::AnyBitPattern;
 
 use crate::cut_model::{CutCapacity, CutModel, NoCutReason};
 use crate::image::{
-    AddressRange, Architecture, ExecutableFormat, ImageBytes, ImageError, MappedSpan,
+    AddressRange, Architecture, ExecutableFormat, ImageBytes, ImageError, KnownSection, MappedSpan,
     RemovedFileRanges, merge_ranges, subtract_cuts,
 };
 use crate::macho::{MachoSigner, SEG_LINKEDIT};
 use crate::macho_fixups::{SegmentPiece, rebuild_chained_fixups};
 use crate::macho_types::{
     CPU_TYPE_ARM64, CPU_TYPE_X86_64, CommandKind, LC, LoadCommandIterator, MH_EXECUTE, MH_MAGIC_64,
-    N_SECT, N_STAB, N_TYPE, S_4BYTE_LITERALS, S_8BYTE_LITERALS, S_16BYTE_LITERALS,
-    S_CSTRING_LITERALS, S_GB_ZEROFILL, S_REGULAR, S_THREAD_LOCAL_ZEROFILL, S_ZEROFILL,
-    SECTION_TYPE, SG_READ_ONLY, command_kind, dysymtab_command, linkedit_data_command,
-    load_command, mach_header_64, nlist_64, section_64, segment_command_64, symtab_command,
+    N_SECT, N_STAB, N_TYPE, PROT, S_4BYTE_LITERALS, S_8BYTE_LITERALS, S_16BYTE_LITERALS,
+    S_ATTR_PURE_INSTRUCTIONS, S_ATTR_SOME_INSTRUCTIONS, S_CSTRING_LITERALS, S_GB_ZEROFILL,
+    S_REGULAR, S_THREAD_LOCAL_ZEROFILL, S_ZEROFILL, SECTION_TYPE, SG_READ_ONLY, command_kind,
+    dysymtab_command, linkedit_data_command, load_command, mach_header_64, nlist_64, section_64,
+    segment_command_64, symtab_command, vm_prot_t,
 };
+use crate::native_code::NativeCode;
 use crate::{align_up, read_struct, write_struct};
 
 pub(crate) const CUT_ALIGNMENT: u64 = 0x4000;
@@ -50,6 +52,8 @@ struct Parsed {
 struct NewSegment {
     command: segment_command_64,
     sections: Vec<(usize, section_64)>,
+    /// Of the segment with which it is listed. Otherwise it is new.
+    is_piece: bool,
 }
 
 struct FileOffsetMap {
@@ -116,6 +120,137 @@ pub(crate) fn remove_ranges(
     let plan = plan_removal(macho, &parsed, cuts)?;
     apply_plan(macho, parsed.header_room_end, &plan);
     Ok(())
+}
+
+struct NativeSegment {
+    name: &'static [u8],
+    protection: vm_prot_t,
+    sections: &'static [(&'static [u8], u32)],
+}
+
+const NATIVE_SEGMENTS: [NativeSegment; 3] = [
+    NativeSegment {
+        name: b"__C_CONST",
+        protection: PROT::READ,
+        sections: &[(b"__const", S_REGULAR)],
+    },
+    NativeSegment {
+        name: b"__C_TEXT",
+        protection: PROT::READ | PROT::EXECUTE,
+        sections: &[(
+            b"__text",
+            S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS,
+        )],
+    },
+    NativeSegment {
+        name: b"__C_DATA",
+        protection: PROT::READ | PROT::WRITE,
+        sections: &[(b"__data", S_REGULAR), (b"__bss", S_ZEROFILL)],
+    },
+];
+
+fn padded(name: &[u8]) -> [u8; SEGMENT_NAME_SIZE] {
+    create_piece_name(name, 0)
+}
+
+fn has_native_segments(parsed: &Parsed) -> bool {
+    let names = parsed.segments[..parsed.linkedit].iter().rev();
+    let names = names.map(|segment| segment.command.seg_name());
+    (names.take(NATIVE_SEGMENTS.len())).eq(NATIVE_SEGMENTS.iter().rev().map(|it| it.name))
+}
+
+fn create_native_segment(
+    kind: &NativeSegment,
+    addresses: AddressRange,
+    file_offset: u64,
+    file_size: u64,
+) -> Result<NewSegment> {
+    let mut command: segment_command_64 = bun_core::ffi::zeroed();
+    command.cmd = LC::SEGMENT_64;
+    command.cmdsize = (SEGMENT_COMMAND_SIZE + SECTION_SIZE * kind.sections.len()) as u32;
+    bun_core::bytes_of_mut(&mut command)[SEGMENT_NAME_OFFSET..][..SEGMENT_NAME_SIZE]
+        .copy_from_slice(&padded(kind.name));
+    (command.vmaddr, command.vmsize) = (addresses.start, addresses.len());
+    (command.fileoff, command.filesize) = (file_offset, file_size);
+    (command.maxprot, command.initprot) = (kind.protection, kind.protection);
+    command.nsects = kind.sections.len() as u32;
+    let mut sections = Vec::new();
+    for &(name, flags) in kind.sections {
+        let mut section: section_64 = bun_core::ffi::zeroed();
+        (section.sectname, section.segname) = (padded(name), padded(kind.name));
+        (section.align, section.flags) = (CUT_ALIGNMENT.ilog2(), flags);
+        (section.addr, section.size, section.offset) = match is_zero_fill(&section) {
+            true => (addresses.start + file_size, addresses.len() - file_size, 0),
+            false => (addresses.start, file_size, to_u32(file_offset)?),
+        };
+        sections.push((0, section));
+    }
+    Ok(NewSegment {
+        command,
+        sections,
+        is_piece: false,
+    })
+}
+
+/// Leaves empty segments for `NativeCode` behind that of the payload, or none. The payload's takes in what those of an earlier build hold.
+pub fn prepare_for_native_code(
+    macho: &mut dyn ImageBytes,
+    is_wanted: bool,
+) -> Result<(), ImageError> {
+    let had_them = parse(macho).is_ok_and(|parsed| has_native_segments(&parsed));
+    if !had_them && !is_wanted {
+        return Ok(());
+    }
+    let parsed = parse(macho)?;
+    let old_count = if had_them { NATIVE_SEGMENTS.len() } else { 0 };
+    let payload = (parsed.linkedit.checked_sub(old_count + 1))
+        .filter(|&index| {
+            parsed.segments[index].command.seg_name() == KnownSection::Payload.names().macho_segment
+        })
+        .ok_or(ImageError::MalformedHeaders)?;
+    let plan = plan(macho, &parsed, &[], &|pieces| {
+        let file_end = pieces[parsed.linkedit][0].command.fileoff;
+        pieces[payload + 1..parsed.linkedit]
+            .iter_mut()
+            .for_each(Vec::clear);
+        let command = &mut pieces[payload][0].command;
+        command.filesize = (file_end.checked_sub(command.fileoff))
+            .filter(|size| *size >= command.vmsize)
+            .ok_or(ImageError::MalformedHeaders)?;
+        command.vmsize = command.filesize;
+        let start = command.vmaddr + command.vmsize;
+        pieces[parsed.linkedit][0].command.vmaddr = start;
+        for kind in NATIVE_SEGMENTS.iter().filter(|_| is_wanted) {
+            let addresses = AddressRange { start, end: start };
+            pieces[payload].push(create_native_segment(kind, addresses, file_end, 0)?);
+        }
+        Ok(())
+    })?;
+    apply_plan(macho, parsed.header_room_end, &plan);
+    Ok(())
+}
+
+/// The commands of the segments that `prepare_for_native_code` has left, for bytes that lie in `file` and are loaded at `address`.
+pub(crate) fn native_segment_commands(
+    native: &NativeCode<'_>,
+    address: u64,
+    file: Range<u64>,
+) -> Result<Vec<u8>> {
+    let file_size = file.end - file.start;
+    let ends = [native.code, native.data, native.end.max(file_size)];
+    let (mut commands, mut start) = (Vec::new(), 0);
+    for (kind, end) in NATIVE_SEGMENTS.iter().zip(ends) {
+        let addresses = AddressRange::from_size(address + start, end - start)?;
+        let in_file = end.min(file_size) - start;
+        let segment = create_native_segment(kind, addresses, file.start + start, in_file)?;
+        append_segment(&mut commands, &segment, 0);
+        start = end;
+    }
+    Ok(commands)
+}
+
+pub(crate) fn begins_native_segments(command: &segment_command_64) -> bool {
+    command.seg_name() == NATIVE_SEGMENTS[0].name
 }
 
 fn compute_capacity(macho: &[u8], parsed: &Parsed) -> Result<CutCapacity> {
@@ -315,6 +450,15 @@ fn find_command<T: AnyBitPattern>(macho: &[u8], parsed: &Parsed, cmd: u32) -> Re
 }
 
 fn plan_removal(macho: &[u8], parsed: &Parsed, cuts: &[AddressRange]) -> Result<Plan> {
+    plan(macho, parsed, cuts, &|_| Ok(()))
+}
+
+fn plan(
+    macho: &[u8],
+    parsed: &Parsed,
+    cuts: &[AddressRange],
+    edit: &dyn Fn(&mut [Vec<NewSegment>]) -> Result<()>,
+) -> Result<Plan> {
     let linkedit_segment = &parsed.segments[parsed.linkedit];
     let old_linkedit = linkedit_segment.command.fileoff..macho.len() as u64;
     if old_linkedit.start + linkedit_segment.command.filesize != old_linkedit.end {
@@ -325,6 +469,10 @@ fn plan_removal(macho: &[u8], parsed: &Parsed, cuts: &[AddressRange]) -> Result<
     for segment in &parsed.segments {
         pieces.push(split_segment(segment, cuts, &removed)?);
     }
+    let cut_pieces: Vec<Vec<AddressRange>> = (pieces.iter())
+        .map(|of_one| of_one.iter().map(|it| vm_addresses(&it.command)).collect())
+        .collect();
+    edit(&mut pieces)?;
     let new_ordinals = number_sections(linkedit_segment.first_ordinal, &pieces)?;
     let find_blob = |cmd: u32| -> Result<Option<Range<usize>>> {
         let Some(command) = find_command::<linkedit_data_command>(macho, parsed, cmd)? else {
@@ -343,7 +491,9 @@ fn plan_removal(macho: &[u8], parsed: &Parsed, cuts: &[AddressRange]) -> Result<
         _ => 0..0,
     };
     let fixups = match &old_fixups {
-        Some(old_fixups) => rebuild_fixups(&macho[old_fixups.clone()], parsed, &pieces)?,
+        Some(old_fixups) => {
+            rebuild_fixups(&macho[old_fixups.clone()], parsed, &pieces, &cut_pieces)?
+        }
         None => Vec::new(),
     };
     let old_fixups = old_fixups.unwrap_or(macho.len()..macho.len());
@@ -438,7 +588,11 @@ fn split_segment(
             command.filesize = remaining_file_size.min(piece.len());
         }
         command.fileoff = removed.moved_floor(old.fileoff + offset_in_segment.min(old.filesize));
-        new_segments.push(NewSegment { command, sections });
+        new_segments.push(NewSegment {
+            command,
+            sections,
+            is_piece: true,
+        });
     }
     Ok(new_segments)
 }
@@ -494,7 +648,13 @@ fn number_sections(ordinal_end: usize, pieces: &[Vec<NewSegment>]) -> Result<Vec
     Ok(new_ordinals)
 }
 
-fn rebuild_fixups(old: &[u8], parsed: &Parsed, pieces: &[Vec<NewSegment>]) -> Result<Vec<u8>> {
+/// `cut_pieces`: what the pieces have of the addresses of their old segments.
+fn rebuild_fixups(
+    old: &[u8],
+    parsed: &Parsed,
+    pieces: &[Vec<NewSegment>],
+    cut_pieces: &[Vec<AddressRange>],
+) -> Result<Vec<u8>> {
     let old_segments: Vec<AddressRange> = parsed
         .segments
         .iter()
@@ -502,9 +662,13 @@ fn rebuild_fixups(old: &[u8], parsed: &Parsed, pieces: &[Vec<NewSegment>]) -> Re
         .collect();
     let mut new_segments = Vec::new();
     for (old_index, pieces) in pieces.iter().enumerate() {
-        new_segments.extend(pieces.iter().map(|piece| SegmentPiece {
-            old_index,
-            addresses: vm_addresses(&piece.command),
+        let end = old_segments[old_index].end;
+        new_segments.extend((0..pieces.len()).map(|index| {
+            SegmentPiece {
+                old_index,
+                addresses: (cut_pieces[old_index].get(index).copied())
+                    .unwrap_or(AddressRange { start: end, end }),
+            }
         }));
     }
     let mut new = rebuild_chained_fixups(old, parsed.image_base, &old_segments, &new_segments)?;
@@ -546,6 +710,7 @@ fn write_headers(
         if let CommandKind::Segment = kind {
             let pieces = remaining_segments.next().into_iter().flatten();
             for (piece_number, piece) in pieces.enumerate() {
+                let piece_number = if piece.is_piece { piece_number } else { 0 };
                 append_segment(&mut headers, piece, piece_number);
                 header.ncmds += 1;
             }

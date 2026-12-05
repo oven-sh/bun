@@ -35,6 +35,22 @@ impl Kind {
             _ => 4,
         }
     }
+
+    /// The others do not get as far as another area, or as another page.
+    fn depends(self) -> Option<Depends> {
+        Some(match self {
+            Kind::Distance32 | Kind::Near32 | Kind::Operand32 | Kind::Branch32 => {
+                Depends::Distance32
+            }
+            Kind::Distance64 => Depends::Distance64,
+            Kind::Page21 => Depends::Page21,
+            Kind::Offset32 | Kind::Add32 => Depends::Add32,
+            Kind::Add64 => Depends::Add64,
+            Kind::Subtract32 => Depends::Subtract32,
+            Kind::Subtract64 => Depends::Subtract64,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -117,6 +133,10 @@ impl Link {
         let offset = address.wrapping_sub(self.base);
         let is_near = offset < BYTES_OF_PROGRAM as u64;
         let mut target = (offset as i64).wrapping_add(it.addend);
+        let mut area = match is_near {
+            true => self.area_meant(it.symbol, offset, it.addend),
+            false => ORIGIN,
+        };
         let names_handler = kind == Kind::Offset32 && !is_near;
         let mut is_branch = names_handler || matches!(kind, Kind::Branch32 | Kind::Branch26);
         if kind == Kind::Operand32 && !is_near {
@@ -133,6 +153,7 @@ impl Link {
         };
         if is_branch && !(is_near && fits(target - at as i64, reach)) {
             target = self.way_to_function(it.symbol) as i64 + it.addend;
+            area = CODE;
         } else if !is_near {
             let address = address.wrapping_add(it.addend as u64);
             match kind {
@@ -141,6 +162,9 @@ impl Link {
                 Kind::OffsetInPage => {}
                 _ => return false,
             }
+        }
+        if let Some(how) = kind.depends() {
+            self.note(at, how, area);
         }
         let distance = target.wrapping_sub(at as i64);
         let (old32, old64) = (

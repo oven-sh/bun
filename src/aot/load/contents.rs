@@ -612,6 +612,7 @@ pub(crate) fn collect_program_contents(input: ContentsInput<'_, '_>) -> ProgramC
             loader_by_name(files.module(file).file_name()) == Loader::Napi
                 || asked_for.and_then(host_loader_kind)
                     == Some(HostLoaderKind::Loader(Loader::Napi))
+                || parsed_source(files, file).is_some_and(|it| it.is_c_that_may_reach_engine)
         });
     if all.can_come_by_hook_of_instanceof || unseen_code_may_run || !is_every_text_asked {
         for &file in &all.hand_builtins_to_hooks_of_instanceof {

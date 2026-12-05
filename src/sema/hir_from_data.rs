@@ -32,6 +32,11 @@ pub enum DataModule<'a> {
     NativeAddon {
         path: Atom,
     },
+    CompiledC {
+        path: Atom,
+        /// None if the code may reach the engine, with Node-API or by way of a library.
+        functions: Option<&'a [Atom]>,
+    },
     EmbeddedFile {
         path: Atom,
     },

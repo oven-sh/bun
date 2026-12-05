@@ -99,7 +99,8 @@ impl InjectionAdditions<'_> {
     pub(crate) fn name_executable(&mut self, payload: &PayloadParts<'_>) {
         self.build_id = self
             .has_code
-            .then(|| bun_exe_format::build_id::compute_of_parts(&payload.slices()));
+            .then(|| [&payload.slices(), payload.native.slices()].concat())
+            .map(|parts| bun_exe_format::build_id::compute_of_parts(&parts));
     }
 
     /// A line of the stage log, which a build without compiled code does not have.
@@ -138,10 +139,14 @@ impl InjectionAdditions<'_> {
         }
     }
 
-    pub(crate) fn add_macho_symbols(&mut self, file: &mut MachoFile) {
+    /// `native`: the table with the symbols of native code as well, and the address of that.
+    pub(crate) fn add_macho_symbols(&mut self, file: &mut MachoFile, native: Option<(&[u8], u64)>) {
         self.has_symbols = self.symbols.is_some_and(|symbols| {
-            file.add_symbols(symbols.table, symbols.image_offset)
-                .is_some()
+            match native {
+                Some((table, address)) => file.add_symbols(table, 0, Some(address)),
+                None => file.add_symbols(symbols.table, symbols.image_offset, None),
+            }
+            .is_some()
         });
     }
 
@@ -206,6 +211,7 @@ fn graph_bytes_with_image(
         request.runtime_options,
         request.compiled_program.as_ref(),
         place,
+        None,
     )
 }
 

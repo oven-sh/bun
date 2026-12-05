@@ -725,6 +725,67 @@ mod files {
 }
 
 #[test]
+fn native_code_gets_segments_behind_the_payload() {
+    let bytes = [9; 4 * PAGE as usize];
+    let native = NativeCode {
+        bytes: &bytes,
+        code: PAGE,
+        data: 3 * PAGE,
+        end: 9 * PAGE,
+    };
+    let write = |template: &[u8], cuts: &[AddressRange], native: Option<NativeCode<'_>>| {
+        let (mut template, mut signed) = (template.to_vec(), Vec::new());
+        prepare_for_native_code(&mut template, native.is_some()).unwrap();
+        remove_ranges(&mut template, cuts).unwrap();
+        let mut file = MachoFile::init(&template, PAYLOAD.len()).unwrap();
+        let address = file.native_code_address(PAYLOAD.len() as u64).unwrap();
+        file.write_sections(&PAYLOAD, false, native).unwrap();
+        file.build_and_sign(&mut signed).unwrap();
+        assert_removal_can_be_planned(&signed);
+        let fixups = find_blob(&signed, LC::DYLD_CHAINED_FIXUPS).unwrap();
+        let segments = parse(&signed).unwrap().segments;
+        assert_eq!(
+            read_struct::<u32>(&fixups[32..]) as usize,
+            segments.len(),
+            "the loader compares the two"
+        );
+        let payload = (segments.iter()).position(|it| it.command.seg_name() == b"__BUN");
+        let found: Vec<_> = (segments[payload.unwrap() + 1..].iter())
+            .map(|it| {
+                let it = &it.command;
+                let sizes = (it.filesize / PAGE, it.vmsize / PAGE);
+                let at = it.vmaddr.wrapping_sub(address) / PAGE;
+                (it.seg_name().to_vec(), at, sizes, it.initprot, it.maxprot)
+            })
+            .collect();
+        (signed, address, found)
+    };
+    for architecture in [Architecture::X86_64, Architecture::Aarch64] {
+        let template = toy_macho(architecture);
+        let (signed, address, found) = write(&template, &[cut(3, 5)], Some(native));
+        let expected = [
+            (b"__C_CONST".to_vec(), 0, (1, 1), 1, 1),
+            (b"__C_TEXT".to_vec(), 1, (2, 2), 5, 5),
+            (b"__C_DATA".to_vec(), 3, (1, 6), 3, 3),
+        ];
+        assert_eq!(found[..3], expected);
+        assert_eq!((&found[3].0[..], found[3].1), (SEG_LINKEDIT, 9));
+        let loaded = AddressRange::from_size(address, 4 * PAGE).unwrap();
+        for page in (loaded.start..loaded.end).step_by(PAGE as usize) {
+            let page = AddressRange::from_size(page, PAGE).unwrap();
+            assert!(read_addresses(&signed, page) == Some(&bytes[..PAGE as usize]));
+        }
+        assert_eq!(unchanged_contents(&signed), unchanged_contents(&template));
+
+        assert_eq!(write(&signed, &[], Some(native)).2, found);
+        let (plain, _, found) = write(&signed, &[], None);
+        assert_eq!((found.len(), found[0].1), (1, 4));
+        let (_, _, found) = write(&plain, &[], Some(native));
+        assert_eq!(found[..3], expected);
+    }
+}
+
+#[test]
 fn payload_writer_rejects_unknown_command() {
     let mut template = toy();
     assert!(PAYLOAD.len() as u64 > find_section(&template, KnownSection::Payload).size);

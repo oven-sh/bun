@@ -82,6 +82,7 @@ pub(crate) fn describe_frame(link: &mut Link, frame: &Frame<'_>, bytes_of_home: 
         record.resize(4 + words * 4, END);
         record.extend(&frame.handler);
         let record = link.literal(&record, 4);
+        link.note_handler(record + 4 + words as u32 * 4, &frame.handler);
         link.functions.extend([piece, record]);
     }
 }
@@ -303,11 +304,13 @@ pub(crate) fn write_jump_through(l: &mut Link, area: usize, slot: u32) -> u32 {
     let at = l.bump(area, 12, 4);
     let [page, load] = word_in(X16, at, slot);
     write_code(l, at, &[page, load, rrr(BR, 0, X16, 0)]);
+    l.note_distance(at, Depends::Page21, slot);
     at
 }
 pub(crate) fn write_jump_with_argument(l: &mut Link, argument: u32, slot: u32) -> u32 {
     let at = l.bump(CODE, 8, 4);
     write_code(l, at, &address_in(0, at, argument));
+    l.note_distance(at, Depends::Page21, argument);
     write_jump_through(l, CODE, slot);
     at
 }
@@ -327,6 +330,7 @@ pub(crate) fn patch(l: &mut Link, mut at: u32, target: u32) {
         if link & WANTS_ADDRESS != 0 {
             let [d] = l.read_array(at + 4);
             write_code(l, at, &address_in(d, at, target));
+            l.note_distance(at, Depends::Page21, target);
         } else {
             write_code(l, at, &[aimed(BL, at, target).unwrap_or(0)]);
         }
@@ -392,6 +396,8 @@ struct Gen<'a> {
     code: Vec<u8>,
     /// Where `code` lies.
     origin: u32,
+    /// The instructions that lead to a page, and to where.
+    distances: Vec<[u32; 2]>,
     nodes: &'a [Node],
     vars: &'a mut UVec<Var>,
     scopes: &'a mut UVec<Scope>,
@@ -433,6 +439,7 @@ impl Generator {
             pc: 0,
             code: take(&mut link.pieces[CODE].bytes),
             origin: link.pieces[CODE].at,
+            distances: Vec::new(),
             nodes: ir.nodes.all(),
             vars: &mut ir.vars,
             scopes: &mut ir.scopes,
@@ -649,6 +656,9 @@ impl<'a> Gen<'a> {
     }
     /// What lies in the memory of the program.
     fn page_of(&mut self, d: u8, target: i64) -> Mem {
+        if !self.link.runs_here() {
+            self.distances.push([self.here(), target as u32]);
+        }
         self.ins(adrp(d, self.here(), target));
         mem(d, target as i32 & 0xfff)
     }
@@ -940,8 +950,11 @@ impl<'a> Gen<'a> {
         let (s, off, base) = (self.link.syms[d.a], d.imm(), self.link.base);
         let inside = s.addr != 0 && s.fl & G_IMPORT == 0;
         let t = self.dst(I64, hint);
-        if s.fl & G_FUNC == 0 && inside && off.unsigned_abs() < 1 << 28 {
-            return self.page_of(t, (s.addr - base) as i64 + off);
+        if s.fl & G_FUNC == 0
+            && inside
+            && let Some(place) = self.link.place_beside(d.a, off)
+        {
+            return self.page_of(t, place as i64);
         }
         let l = &mut *self.link;
         let (mut slot, mut address) = (0, s.addr);
@@ -2697,10 +2710,14 @@ impl<'a> Gen<'a> {
         self.failed = l.error.is_none();
         while take(&mut self.failed) {
             self.pc = (start - self.origin) as usize;
+            self.distances.clear();
             self.emit(stmts, back, f, bytes as i32);
         }
         if self.link.error.is_some() {
             return;
+        }
+        for &[at, to] in &self.distances {
+            self.link.note_distance(at, Depends::Page21, to);
         }
         for &[at, g] in self.s.awaited.all() {
             let next = core::mem::replace(&mut self.link.syms[g].fix, at & !WANTS_ADDRESS);

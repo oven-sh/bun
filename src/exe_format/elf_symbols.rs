@@ -81,6 +81,42 @@ impl<'a> SymbolTable<'a> {
     }
 }
 
+/// A table for an image at the start of the payload, with the symbols of `ahead`, whose image lies at the offset that goes with it, and those of `code` behind it.
+pub fn append_symbols(
+    ahead: Option<(&[u8], u64)>,
+    code: core::ops::Range<u64>,
+    symbols: impl Iterator<Item = [u32; 3]>,
+    names: &[u8],
+) -> Option<Vec<u8>> {
+    let (start, entries, names_ahead) = match ahead {
+        Some((table, image_offset)) => {
+            let table = SymbolTable::parse(table)?;
+            let start = image_offset + u64::from(table.code_offset);
+            (start, table.entries, table.names)
+        }
+        None => (code.start, &[][..], &[][..]),
+    };
+    let distance = u32::try_from(code.start.checked_sub(start)?).ok()?;
+    let mut table = vec![0; TABLE_HEADER_SIZE];
+    table.extend_from_slice(entries);
+    for [offset, size, name] in symbols {
+        let entry = [distance + offset, size, names_ahead.len() as u32 + name];
+        table.extend(entry.into_iter().flat_map(u32::to_le_bytes));
+    }
+    let header = [
+        ((table.len() - TABLE_HEADER_SIZE) / TABLE_ENTRY_SIZE) as u64,
+        (names_ahead.len() + names.len()) as u64,
+        start,
+        code.end - start,
+    ];
+    for (place, word) in table.as_chunks_mut().0.iter_mut().zip(header) {
+        *place = u32::try_from(word).ok()?.to_le_bytes();
+    }
+    table.extend_from_slice(names_ahead);
+    table.extend_from_slice(names);
+    Some(table)
+}
+
 pub struct SymbolsTail {
     pub bytes: Vec<u8>,
     pub offset: u64,

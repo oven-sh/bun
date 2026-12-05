@@ -374,7 +374,11 @@ impl Link {
             },
         };
         if !self.defines(g) {
-            let (of, word) = (self.global(&name, false), self.bump(SLOTS, 8, 8));
+            let of = self.global(&name, false);
+            let word = match may_be_zero {
+                0 => self.bump(SLOTS, 8, 8),
+                _ => self.words_to_write(8),
+            };
             self.syms[of].fl |= may_be_zero;
             self.pending.push([word, of]);
             self.want(of);
@@ -398,9 +402,17 @@ impl Link {
         if !align.is_power_of_two() || align > LARGEST_ALIGNMENT {
             return Err(Unreadable::Damaged);
         }
+        let has_addresses = || {
+            section
+                .relocations
+                .iter()
+                .any(|it| it.kind == Kind::Address64)
+        };
         let area = match section.contents {
             Contents::Code => CODE,
+            Contents::Constants | Contents::Frames if !self.runs_here() && has_addresses() => FIXED,
             Contents::Constants | Contents::Functions | Contents::Frames => LITERALS,
+            _ if !self.runs_here() && section.name.starts_with(b".data.rel.ro") => FIXED,
             _ if section.bytes.is_empty() && section.relocations.is_empty() => BSS,
             _ => DATA,
         };
@@ -428,7 +440,7 @@ impl Link {
         if section.contents == Contents::Functions {
             self.objects.functions.push([at, section.size as u32]);
         } else if section.contents == Contents::Frames {
-            self.literal(&[0; 4], 1);
+            self.bump(area, 4, 1);
             self.objects.frames.push(at);
         }
         Ok(at)
@@ -449,7 +461,7 @@ impl Link {
             Place::Absolute(number) => return Ok(Resolved::Number(number)),
             Place::Undefined if is_local => return Ok(Resolved::Dropped),
             Place::Undefined if matches!(symbol.name, b"__ImageBase" | b"__dso_handle") => {
-                return Ok(Resolved::At(0, 0));
+                return Ok(Resolved::At(self.symbol_at(0), 0));
             }
             Place::InProgram(g, offset) => return Ok(Resolved::At(g, offset as i64)),
             Place::SameAs(other) => {
@@ -630,6 +642,11 @@ impl Link {
                 }
                 if kind == Kind::Distance32 && section.contents == Contents::Code {
                     kind = Kind::Operand32;
+                }
+                if let Resolved::At(0, place) = to
+                    && area_near(place) != area_near(place.wrapping_add(it.addend))
+                {
+                    to = Resolved::At(self.symbol_at(place as u32), 0);
                 }
                 match to {
                     Resolved::At(g, more) if kind == Kind::Address64 => {

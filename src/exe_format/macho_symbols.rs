@@ -139,7 +139,13 @@ impl MachoFile {
     }
 
     /// Call before `write_section`, which sizes the signature from the offsets this moves.
-    pub fn add_symbols(&mut self, table: &[u8], image_offset: u64) -> Option<()> {
+    /// What lies at `native_code_address` or above is in the second section behind the payload's.
+    pub fn add_symbols(
+        &mut self,
+        table: &[u8],
+        image_offset: u64,
+        native_code_address: Option<u64>,
+    ) -> Option<()> {
         let commands = self.find_symbol_commands()?;
         let length = self.data.len();
         let LinkeditLayout {
@@ -173,7 +179,9 @@ impl MachoFile {
             let n_strx = symtab.strsize.checked_add(symbol.name_offset)?;
             let n_value = code.checked_add(symbol.offset as u64)?;
             tail.extend_from_slice(&n_strx.to_le_bytes());
-            tail.extend_from_slice(&[N_SECT, bun_ordinal, 0, 0]);
+            let is_native = native_code_address.is_some_and(|address| n_value >= address);
+            let ordinal = bun_ordinal.checked_add(if is_native { 2 } else { 0 })?;
+            tail.extend_from_slice(&[N_SECT, ordinal, 0, 0]);
             tail.extend_from_slice(&n_value.to_le_bytes());
         }
         tail.extend_from_slice(&self.data[locals_end..indirect_at]);
@@ -475,7 +483,7 @@ mod tests {
             segment: read_struct(&[0; SEGMENT_COMMAND_SIZE]),
             section: read_struct(&[0; SECTION_SIZE]),
         };
-        let result = macho.add_symbols(table, IMAGE_OFFSET);
+        let result = macho.add_symbols(table, IMAGE_OFFSET, None);
         (result, macho.data.to_vec())
     }
 
@@ -600,7 +608,10 @@ mod tests {
     #[test]
     fn payload_writer_moves_and_signs_symbols() {
         let mut macho = MachoFile::init(&toy_macho(), PAYLOAD.len()).unwrap();
-        assert_eq!(macho.add_symbols(&toy_table(), IMAGE_OFFSET), Some(()));
+        assert_eq!(
+            macho.add_symbols(&toy_table(), IMAGE_OFFSET, None),
+            Some(())
+        );
         let with_symbols = macho.data.to_vec();
         macho.write_section(&PAYLOAD, true).unwrap();
         let mut signed = Vec::new();
@@ -638,7 +649,7 @@ mod tests {
         let mut macho = MachoFile::init(&toy_macho(), PAYLOAD.len()).unwrap();
         macho.write_section(&PAYLOAD, true).unwrap();
         let with_payload = macho.data.to_vec();
-        assert_eq!(macho.add_symbols(&toy_table(), IMAGE_OFFSET), None);
+        assert_eq!(macho.add_symbols(&toy_table(), IMAGE_OFFSET, None), None);
         assert!(*macho.data == *with_payload);
     }
 

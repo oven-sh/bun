@@ -37,15 +37,20 @@ pub(crate) struct GSym {
     pub(crate) hash: u32,
 }
 const MB: u32 = 1 << 20;
-pub(crate) const AREAS: [u32; 8] = [
-    64,
-    128 * MB,
-    384 * MB,
-    448 * MB,
+/// An address that is this close to an area belongs to it.
+const MARGIN: u32 = MB;
+pub(crate) const AREAS: [u32; 11] = [
+    MARGIN + 64,
+    64 * MB,
+    256 * MB,
+    288 * MB,
+    480 * MB,
+    496 * MB,
     512 * MB,
-    576 * MB,
-    1000 * MB,
-    1024 * MB,
+    536 * MB,
+    1256 * MB,
+    1272 * MB,
+    1280 * MB,
 ];
 pub const BYTES_OF_PROGRAM: usize = 1536 << 20;
 /// The parts of a program's memory that hold code.
@@ -53,11 +58,13 @@ pub const EXECUTABLE: [core::ops::Range<usize>; 2] = [
     AREAS[STUBS] as usize..AREAS[STUBS + 1] as usize,
     AREAS[CODE] as usize..BYTES_OF_PROGRAM,
 ];
+/// In place of a place that is not to be written to after all.
+pub(crate) const UNUSED: u32 = MARGIN + 8;
 pub(crate) const DOES_NOT_FIT: &str =
     "an earlier definition is smaller or less aligned, which takes -fcommon";
 const NO_MEMORY: &str = "there is not enough memory for the program";
 /// Of a program that is not going to run where it is compiled. No symbol of the host lies near.
-const BASE_OF_IMAGE: u64 = 1 << 62;
+const BASE_ELSEWHERE: u64 = 1 << 62;
 static AREA_OF_8_MB: [u8; BYTES_OF_PROGRAM >> 23] = {
     let (mut t, mut i, mut area) = ([0; BYTES_OF_PROGRAM >> 23], 0, 0);
     while i < t.len() {
@@ -70,11 +77,41 @@ static AREA_OF_8_MB: [u8; BYTES_OF_PROGRAM >> 23] = {
     t
 };
 pub(crate) const LITERALS: usize = 0;
-pub(crate) const DATA: usize = 1;
-pub(crate) const STUBS: usize = 4;
-pub(crate) const BSS: usize = 5;
-pub(crate) const SLOTS: usize = 6;
-pub(crate) const CODE: usize = 7;
+pub(crate) const CONSTANTS: usize = 1;
+/// Constants with addresses in them.
+pub(crate) const FIXED: usize = 2;
+pub(crate) const DATA: usize = 3;
+pub(crate) const STUBS: usize = 6;
+pub(crate) const BSS: usize = 7;
+pub(crate) const SLOTS: usize = 8;
+/// As `SLOTS`, but written while the program runs.
+pub(crate) const WORDS: usize = 9;
+pub(crate) const CODE: usize = 10;
+/// No area, but the place from which offsets count.
+pub(crate) const ORIGIN: usize = AREAS.len();
+
+/// What an object holds.
+#[derive(Copy, Clone, PartialEq)]
+pub(crate) enum Holds {
+    Zeros,
+    /// An initializer may follow.
+    ZerosSoFar,
+    Variables,
+    Constants,
+    ConstantAddresses,
+}
+
+/// How what has been written depends on the place of an area.
+#[derive(Copy, Clone)]
+pub(crate) enum Depends {
+    Distance32,
+    Distance64,
+    Page21,
+    Add32,
+    Add64,
+    Subtract32,
+    Subtract64,
+}
 
 /// Stays in the cache.
 const BYTES_OF_CODE_HELD_BACK: usize = 1 << 16;
@@ -152,9 +189,10 @@ pub struct Link {
     pub(crate) target: Target,
     memory: Option<Box<dyn Memory>>,
     pub(crate) base: u64,
-    pub(crate) top: [u32; 8],
+    pub(crate) top: [u32; AREAS.len()],
+    pub(crate) alignments: [u32; AREAS.len()],
     /// By area. All that lies ahead of them may be in use.
-    pub(crate) pieces: [Piece; 8],
+    pub(crate) pieces: [Piece; AREAS.len()],
     /// The objects in `BSS` that have an initializer, and their ends.
     pub(crate) large: Vec<(Piece, u32)>,
     /// The first that has happened. From then on what is linked is of no use.
@@ -165,6 +203,10 @@ pub struct Link {
     pub(crate) syms: UVec<GSym>,
     table: UVec<u32>,
     pub(crate) absolute: UVec<u32>,
+    /// As `absolute`, with the area to which they belong, for they lie far from it.
+    pub(crate) astray: Vec<[u32; 2]>,
+    /// How and on which area, and the place.
+    pub(crate) dependent: Vec<[u32; 2]>,
     pub(crate) pending: UVec<[u32; 2]>,
     pub(crate) labels: UVec<[u32; 3]>,
     pub(crate) wanted: UVec<u32>,
@@ -221,8 +263,12 @@ pub(crate) fn hash(s: &[u8]) -> u32 {
     (h ^ h >> 32) as u32
 }
 #[inline(always)]
-fn area_of(at: u32) -> usize {
-    AREA_OF_8_MB[at as usize >> 23] as usize & 7
+pub(crate) fn area_of(at: u32) -> usize {
+    (AREA_OF_8_MB[at as usize >> 23] as usize).min(CODE)
+}
+pub(crate) fn area_near(at: i64) -> Option<usize> {
+    let is_inside = (1..(BYTES_OF_PROGRAM - MARGIN as usize) as i64).contains(&at);
+    is_inside.then(|| area_of(at as u32 + MARGIN))
 }
 impl Link {
     pub(crate) fn new(
@@ -233,9 +279,10 @@ impl Link {
         let mut l = Link {
             host,
             target,
-            base: memory.as_ref().map_or(BASE_OF_IMAGE, |it| it.base()),
+            base: memory.as_ref().map_or(BASE_ELSEWHERE, |it| it.base()),
             memory,
             top: AREAS,
+            alignments: AREAS.map(|_| 64),
             pieces: AREAS.map(|at| Piece {
                 at,
                 bytes: Vec::new(),
@@ -406,6 +453,53 @@ impl Link {
             .flat_map(u32::to_le_bytes)
             .collect()
     }
+    /// Of what `handler_for` has made.
+    pub(crate) fn note_handler(&mut self, at: u32, handler: &[u8]) {
+        for (i, &word) in handler.as_chunks().0.iter().enumerate() {
+            let place = u32::from_le_bytes(word);
+            if i != 1 && place != 0 {
+                self.note(at + i as u32 * 4, Depends::Add32, area_of(place));
+            }
+        }
+    }
+    pub(crate) fn note(&mut self, at: u32, how: Depends, area: usize) {
+        use Depends::*;
+        let is_distance = matches!(how, Distance32 | Distance64 | Page21);
+        if !self.runs_here() && !(is_distance && area == area_of(at)) {
+            self.dependent.push([how as u32 | (area as u32) << 8, at]);
+        }
+    }
+    pub(crate) fn note_distance(&mut self, at: u32, how: Depends, to: u32) {
+        self.note(at, how, area_of(to + MARGIN));
+    }
+    /// To which an address belongs that is written as a symbol and an addend.
+    pub(crate) fn area_meant(&self, g: u32, offset_of_symbol: u64, addend: i64) -> usize {
+        match (g, offset_of_symbol) {
+            (0, _) => area_near(addend).unwrap_or(ORIGIN),
+            (_, 0) => ORIGIN,
+            _ => area_of(offset_of_symbol as u32),
+        }
+    }
+    /// None if it cannot be told from the place that it belongs to the symbol, which lies in the program.
+    #[inline(always)]
+    pub(crate) fn place_beside(&self, g: u32, addend: i64) -> Option<u32> {
+        let at = self.syms[g].addr.wrapping_sub(self.base);
+        let place = addend.wrapping_add(at as i64);
+        let area = area_near(place)?;
+        (g == 0 || (at != 0 && area == area_of(at as u32))).then_some(place as u32)
+    }
+    pub(crate) fn symbol_at(&mut self, place: u32) -> u32 {
+        let g = self.local(b"", false);
+        self.syms[g].addr = self.base + place as u64;
+        self.syms[g].fl |= G_DEFINED;
+        g
+    }
+    fn area_unless_it_runs_here(&self, area: usize, otherwise: usize) -> usize {
+        if self.runs_here() { otherwise } else { area }
+    }
+    pub(crate) fn words_to_write(&mut self, size: u64) -> u32 {
+        self.bump(self.area_unless_it_runs_here(WORDS, SLOTS), size, 8)
+    }
     pub(crate) fn runs_here(&self) -> bool {
         self.memory.is_some()
     }
@@ -441,17 +535,12 @@ impl Link {
             Arch::X64 => EXECUTABLE[1].end as u32,
             Arch::Arm64 => AREAS[CODE] + arm64::REACH_OF_CALL,
         };
-        AREAS.get(area + 1).copied().unwrap_or(end_of_code) as u64
+        (AREAS.get(area + 1).copied().unwrap_or(end_of_code) - 2 * MARGIN) as u64
     }
     /// To the end of the area.
     pub(crate) fn room_at(&self, address: u64) -> i64 {
         let at = address - self.base;
-        (AREAS
-            .iter()
-            .map(|&start| start as u64)
-            .find(|&start| start > at)
-            .unwrap_or(BYTES_OF_PROGRAM as u64)
-            - at) as i64
+        self.end_of(area_of(at as u32)) as i64 - at as i64
     }
     pub(crate) fn end_function(&mut self, end: usize) {
         self.bump(CODE, end as u64 - self.top[CODE] as u64, 1);
@@ -461,7 +550,7 @@ impl Link {
         if let Some(known) = self.thread_locals.iter().find(|known| known[0] == g) {
             return known[1];
         }
-        let words = self.bump(SLOTS, 16, 8);
+        let words = self.words_to_write(16);
         self.thread_locals.push([g, words]);
         words
     }
@@ -537,6 +626,7 @@ impl Link {
             return self.top[area] - 1;
         }
         self.top[area] = (at + size) as u32;
+        self.alignments[area] = self.alignments[area].max(align as u32);
         at as u32
     }
     pub(crate) fn literal_space(&mut self, size: u64, align: u64) -> u32 {
@@ -605,11 +695,16 @@ impl Link {
             self.top[LITERALS] = at;
         }
     }
-    pub(crate) fn place(&mut self, g: u32, size: u64, align: u64, depth: u32) {
-        let area = if size >= 4096 && depth == 0 {
-            BSS
-        } else {
-            DATA + depth.min(2) as usize
+    pub(crate) fn place(&mut self, g: u32, size: u64, align: u64, depth: u32, holds: Holds) {
+        let area = match holds {
+            _ if depth != 0 => DATA + depth.min(2) as usize,
+            _ if self.runs_here() => [DATA, BSS][(size >= 4096) as usize],
+            Holds::Zeros => BSS,
+            Holds::ZerosSoFar if size >= 4096 => BSS,
+            Holds::Variables if size + align > self.end_of(DATA) - self.top[DATA] as u64 => BSS,
+            Holds::ZerosSoFar | Holds::Variables => DATA,
+            Holds::Constants => CONSTANTS,
+            Holds::ConstantAddresses => FIXED,
         };
         if depth >= 3 {
             self.fail(
@@ -629,13 +724,26 @@ impl Link {
         size: u64,
         align: u64,
         depth: u32,
+        holds: Holds,
     ) -> bool {
         let s = self.syms[g];
         if s.fl & G_DEFINED != 0 {
             return s.size as u64 >= size && s.addr.is_multiple_of(align.max(1));
         }
-        self.place(g, size, align, depth);
+        self.place(g, size, align, depth, holds);
         true
+    }
+    /// Of an object that has just been placed and initialized.
+    pub(crate) fn take_no_room_for_zeros(&mut self, g: u32, align: u64, since: Noted) {
+        let (at, size) = ((self.syms[g].addr - self.base) as u32, self.syms[g].size);
+        if self.runs_here() || at + size != self.top[DATA] || since != self.noted() {
+            return;
+        }
+        let known = self.pieces[DATA].bytes.get((at - AREAS[DATA]) as usize..);
+        if bun_highway::index_of_not_char(known.unwrap_or_default(), 0).is_none() {
+            self.top[DATA] = at;
+            self.place(g, size as u64, align, 0, Holds::Zeros);
+        }
     }
     /// The largest of the definitions without an initializer counts, if there is no other.
     pub(crate) fn place_common(&mut self) {
@@ -645,13 +753,14 @@ impl Link {
             let (g, size, _) = same[same.len() - 1];
             let align = same.iter().map(|it| it.2).max().unwrap_or(1);
             if !self.defines(g) {
-                self.place(g, size, align as u64, 0);
+                self.place(g, size, align as u64, 0, Holds::Zeros);
             }
         }
     }
-    pub(crate) fn extend(&mut self, g: u32, size: u64, depth: u32) {
+    pub(crate) fn extend(&mut self, g: u32, size: u64) {
         self.syms[g].size = size as u32;
-        self.bump(DATA + depth.min(2) as usize, size.max(1), 1);
+        let area = area_of((self.syms[g].addr - self.base) as u32);
+        self.bump(area, size.max(1), 1);
     }
     pub(crate) fn aliased(&self, mut g: u32) -> u32 {
         while self.syms[g].alias != 0 {
@@ -734,7 +843,10 @@ impl Link {
     }
     pub(crate) fn pointer(&mut self, at: u32, g: u32, addend: i64) {
         let s = self.syms[g];
-        let known = s.addr != 0 && s.fl & G_IMPORT == 0 && !(self.indirect && s.fl & G_FUNC != 0);
+        let known = s.addr != 0
+            && s.fl & G_IMPORT == 0
+            && !(self.indirect && s.fl & G_FUNC != 0)
+            && (self.runs_here() || self.place_beside(g, addend).is_some());
         let value = addend.wrapping_add(if known { s.addr as i64 } else { 0 });
         self.write(at, &value.to_le_bytes());
         if known {
@@ -770,7 +882,6 @@ impl Link {
         }
     }
     pub(crate) fn clear(&mut self, at: u32, size: usize, since: Noted) {
-        const UNUSED: u32 = 8;
         self.zero(at, size);
         let [absolute, pending, labels] = since.map(|n| n as usize);
         let places = (self.absolute.all_mut()[absolute..].iter_mut())
@@ -791,7 +902,7 @@ impl Link {
         }
     }
     fn ask_host_for(&self, g: u32) -> u64 {
-        // What another platform has shows when the image is loaded.
+        // What another platform has shows when the program is loaded.
         match self.target == Target::HOST {
             true => self.host.symbol(self.name(g)),
             false => 0,
@@ -875,8 +986,27 @@ impl Link {
             if foreign {
                 self.imports.push([slot, self.aliased(g)])
             } else {
-                self.absolute.push(slot)
+                self.note_address(slot, g, a)
             }
+        }
+    }
+    /// Of a word to which the address of a symbol has been added.
+    fn note_address(&mut self, at: u32, g: u32, address: u64) {
+        if !self.runs_here() {
+            let place = u64::from_le_bytes(self.read_array(at)).wrapping_sub(self.base) as i64;
+            let area = self.area_meant(g, address - self.base, place);
+            if area_near(place) != Some(area) {
+                return self.astray.push([at, area as u32]);
+            }
+        }
+        self.absolute.push(at)
+    }
+    /// Code that runs elsewhere is never written to.
+    pub(crate) fn refuse_addresses_in_code(&mut self) {
+        let words = self.astray.iter().chain(self.imports.all()).map(|it| it[0]);
+        let mut words = words.chain(self.absolute.all().iter().copied());
+        if words.any(|at| area_of(at) == CODE) {
+            self.fail("there is an address in the code of an object file or in assembly. It has to be position-independent".into());
         }
     }
     /// Fills in every address.
@@ -897,7 +1027,7 @@ impl Link {
                 if a.wrapping_sub(self.base) >= BYTES_OF_PROGRAM as u64 {
                     self.imports.push([at, self.aliased(g)])
                 } else {
-                    self.absolute.push(at)
+                    self.note_address(at, g, a)
                 }
                 pending += 1;
             }

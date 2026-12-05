@@ -3811,6 +3811,7 @@ pub(crate) mod tests {
                 request.runtime_options,
                 request.compiled_program.as_ref(),
                 ImagePlace::OutsideGraph,
+                None,
             );
             (graph_bytes(request).unwrap(), with_room.unwrap())
         });

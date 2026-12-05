@@ -106,7 +106,15 @@ Bun compiles the file when it is imported, and optimizes the functions that turn
 
 `--no-ffi-cc` and `--no-addons` turn this off.
 
-`bun main.c` runs the `main` function of a file. `bun build --compile` compiles imported C files ahead of time, so the executable needs neither the source nor the headers. The code is optimized, unless `--target` names another kind of processor than the one that Bun runs on.
+`bun main.c` runs the `main` function of a file.
+
+`bun build --compile` and [`bun compile`](/compiler/aot) compile C files ahead of time, so the executable needs neither the source nor the headers. The machine code and the constants are read-only parts of the executable, like its own. The code is optimized, unless `--target` names another kind of processor than the one that Bun runs on. Assembly and object files have to be position-independent.
+
+```sh terminal icon="terminal"
+bun compile --trim main.c
+```
+
+For [`--trim`](/compiler/size), a C file that JavaScript can call counts as a native addon if it uses Node-API or loads a shared library.
 
 ---
 

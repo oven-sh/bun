@@ -1,7 +1,7 @@
 //! What C code has for each thread.
 use crate::os::{Undisturbed, copies, keep_copies};
 use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::alloc::{Layout, alloc, alloc_zeroed, dealloc, handle_alloc_error};
+use std::alloc::{GlobalAlloc, Layout, System, handle_alloc_error};
 
 const MOST_VARIABLES: usize = 1 << 16;
 #[repr(align(16))]
@@ -28,10 +28,10 @@ pub(crate) unsafe fn free(copies: *mut Copies) {
             if !copy.is_null() {
                 let kept = copy.sub(size_of::<Layout>());
                 let layout = kept.cast::<Layout>().read_unaligned();
-                dealloc(copy.sub(layout.align()), layout);
+                System.dealloc(copy.sub(layout.align()), layout);
             }
         }
-        dealloc(copies.cast(), Layout::new::<Copies>());
+        System.dealloc(copies.cast(), Layout::new::<Copies>());
     }
 }
 
@@ -54,7 +54,7 @@ unsafe fn first_access(initial: *const u8, variable: &Variable) -> *mut u8 {
     // SAFETY: the table has room for `index`, and `initial` has `size` bytes.
     unsafe {
         if copies().is_null() {
-            let table = alloc_zeroed(Layout::new::<Copies>());
+            let table = System.alloc_zeroed(Layout::new::<Copies>());
             if table.is_null() {
                 handle_alloc_error(Layout::new::<Copies>());
             }
@@ -63,7 +63,7 @@ unsafe fn first_access(initial: *const u8, variable: &Variable) -> *mut u8 {
         let place = &mut (*copies()).0[index];
         if (*place).is_null() {
             let layout = layout_for(initial, size);
-            let start = alloc(layout);
+            let start = System.alloc(layout);
             if start.is_null() {
                 handle_alloc_error(layout);
             }

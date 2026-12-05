@@ -1,9 +1,13 @@
 //! `import { f } from "./file.c"` and `bun file.c`.
 
 use crate::removed_feature::throw_for_removed_feature;
+use bun_ast::Loader;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, host_fn};
 use bun_removable_features::Feature;
+use bun_standalone_graph::{File, Graph, is_bun_standalone_file_path};
+
+pub(crate) use platform::copy_code_of;
 
 unsafe extern "C" {
     /// Defined in `JSCFFIBridge.cpp`.
@@ -36,6 +40,53 @@ pub(crate) fn load(
         watch,
         log
     )
+}
+
+/// The path, which is that of the source if the program runs in place, and the contents.
+fn parts_of(file: &'static File) -> (&'static [u8], &'static [u8]) {
+    let path = match is_bun_standalone_file_path(file.name) {
+        true => file.name,
+        false => file.name.strip_suffix(b".o").unwrap_or(file.name),
+    };
+    (path, file.contents.as_bytes())
+}
+
+pub(crate) fn load_embedded(cx: &mut JsScope<'_>, path: &[u8]) -> JsResult<JSValue> {
+    load_embedded_addon(cx, path)?.values(cx.global())
+}
+
+pub(crate) fn load_embedded_addon(cx: &mut JsScope<'_>, path: &[u8]) -> JsResult<JSValue> {
+    let global = cx.global();
+    let file = Graph::get_ref().and_then(|graph| graph.find_library(path));
+    let Some((path, contents)) = file.filter(|it| it.loader == Loader::C).map(parts_of) else {
+        let path = bstr::BStr::new(path);
+        return Err(global.throw_type_error(format_args!("\"{path}\" is no embedded C file")));
+    };
+    let (is_main, mut log) = (!is_bun_standalone_file_path(path), bun_ast::Log::init());
+    let is_main = is_main && platform::is_program(contents);
+    match platform::load(global, path, Some(contents), is_main, &mut |_| {}, &mut log) {
+        Err(_) if log.errors != 0 => {
+            let text = bstr::BStr::new(&log.msgs[0].data.text);
+            Err(global.throw(format_args!("{text}")))
+        }
+        loaded => Ok(loaded?),
+    }
+}
+
+/// As for `run`.
+pub(crate) fn run_embedded(
+    graph: &'static Graph,
+    arguments: &[Box<[u8]>],
+    log: &mut bun_ast::Log,
+) -> crate::Result<()> {
+    let mut files = graph.files.values().iter();
+    match files.find(|it| it.loader == Loader::C && platform::is_program(it.contents.as_bytes())) {
+        Some(file) => {
+            let (path, contents) = parts_of(file);
+            run(path, Some(contents), arguments, log)
+        }
+        None => Ok(()),
+    }
 }
 
 /// Ends the process, unless the module loader has to take over.
@@ -72,6 +123,12 @@ mod platform {
     use super::*;
     use bun_bundler::c::compiler::unsupported_platform;
 
+    pub(super) fn is_program(_: &[u8]) -> bool {
+        false
+    }
+
+    pub(crate) fn copy_code_of(_: &'static Graph) {}
+
     #[inline(never)]
     pub(super) fn load(
         _: &JSGlobalObject,
@@ -102,17 +159,17 @@ mod platform {
     use crate::ffi::c_process::{
         self, Alone, Arguments, Engine, NapiModule, arguments_for, before_exit, symbol,
     };
+    use crate::ffi::c_segments::{self, copy_ahead};
     use crate::ffi::ffi_body::{
         Bun__CreateJSCFFIFunction, throw_if_code_cannot_be_written, throw_if_compiler_is_disabled,
         throw_if_disabled,
     };
     use bun_bundler::c::compiler::{Process, compile, message_of};
     use bun_bundler::c::message;
-    use bun_cc::image::{Role, is_image, role_of};
+    use bun_cc::relocatable::{Role, index_in, is_compiled, role_of};
     use bun_cc::{Export, Interface, Options, Signature, Source, Target, ValueType};
-    use bun_cc_runtime::{Image, Program, Purpose};
+    use bun_cc_runtime::{Bound, Program, Purpose};
     use bun_core::{EncodedSlice, Mutex};
-    use bun_standalone_graph::is_bun_standalone_file_path;
     use core::cell::OnceCell;
     use core::ffi::{CStr, c_int, c_void};
     use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -150,25 +207,23 @@ mod platform {
 
     enum Code {
         Program(Program),
-        Image(Image, Box<[u8]>),
+        Bound(Bound, Box<[u8]>),
     }
 
     impl Code {
         fn interface(&self) -> &Interface {
             match self {
                 Code::Program(program) => program.interface(),
-                Code::Image(image, _) => image.interface(),
+                Code::Bound(bound, _) => bound.interface(),
             }
         }
 
         fn export(&self, name: &[u8]) -> Option<&Export> {
-            let mut exports = self.interface().exports.iter();
-            exports.find(|export| export.name == name)
+            self.interface().export(name)
         }
 
         fn entry_point(&self) -> Option<&Export> {
-            let mut names = c_process::ENTRY_POINTS.into_iter();
-            names.find_map(|name| self.export(name))
+            self.interface().entry_point(Target::HOST)
         }
     }
 
@@ -191,17 +246,35 @@ mod platform {
     static LOADED: Mutex<Vec<(Box<[u8]>, &'static Loaded)>> = Mutex::new(Vec::new());
 
     /// Text is left to the compiler, which reads it to where it is needed.
-    fn read_if_image(path: &[u8]) -> bun_sys::Maybe<Option<Vec<u8>>> {
+    fn read_if_compiled(path: &[u8]) -> bun_sys::Maybe<Option<Vec<u8>>> {
         let file = bun_sys::File::openat(bun_sys::Fd::cwd(), path, bun_sys::O::RDONLY, 0)?;
         let mut bytes = vec![0; 16];
         let at_first = file.read_all(&mut bytes)?;
         bytes.truncate(at_first);
-        if !is_image(&bytes) {
+        if !is_compiled(&bytes) {
             return Ok(None);
         }
         bytes.reserve(file.get_end_pos()?);
         file.read_to_end_into(&mut bytes)?;
         Ok(Some(bytes))
+    }
+
+    pub(super) fn is_program(compiled: &[u8]) -> bool {
+        role_of(compiled).is_some_and(|it| it != Role::Library)
+    }
+
+    /// While memory can be written and then run.
+    pub(crate) fn copy_code_of(graph: &'static Graph) {
+        let files = graph.files.values().iter();
+        for file in files.filter(|it| it.loader == Loader::C) {
+            let contents = file.contents.as_bytes();
+            bun_removable_features::call_removable_or!(Ffi, Throw, {}, copy_ahead, contents);
+        }
+    }
+
+    /// Among the programs behind the payload.
+    fn index_in_executable(path: &[u8], contents: &[u8]) -> Option<u32> {
+        index_in(contents).filter(|_| is_bun_standalone_file_path(path))
     }
 
     fn find_or_compile(
@@ -215,34 +288,49 @@ mod platform {
             Some(contents) => Some(contents),
             None => {
                 watch(path);
-                read = read_if_image(path).map_err(|error| {
+                read = read_if_compiled(path).map_err(|error| {
                     message([error.name(), b" reading \"", path, b"\""].concat())
                 })?;
                 read.as_deref()
             }
         };
-        let image = contents.filter(|it| is_image(it));
+        let compiled = contents.filter(|it| is_compiled(it));
         let source = Source { path, contents };
 
         let mut loaded = LOADED.lock();
-        let latest = loaded.iter().rfind(|entry| *entry.0 == *path);
+        let placed = compiled.and_then(|it| index_in_executable(path, it));
+        let latest = loaded.iter().rfind(|entry| match &entry.1.code {
+            Code::Bound(_, bytes) if placed.is_some() => index_in(bytes) == placed,
+            _ => *entry.0 == *path,
+        });
         if let Some(&(_, latest)) = latest
             && match &latest.code {
-                Code::Program(program) => image.is_none() && program.has_been_made_of(source),
-                Code::Image(_, bytes) => image == Some(bytes),
+                Code::Program(program) => compiled.is_none() && program.has_been_made_of(source),
+                Code::Bound(_, bytes) => placed.is_some() || compiled == Some(bytes),
             }
         {
             return Ok(latest);
         }
 
-        let code = if let Some(bytes) = image {
+        let code = if let Some(bytes) = compiled {
             let file = match bun_core::util::self_exe_path() {
                 Ok(executable) if is_bun_standalone_file_path(path) => executable.as_bytes(),
                 _ => path,
             };
             let directory = bun_paths::dirname(file).unwrap_or_default();
-            let image = Image::load(&Process::new(symbol), bytes, directory);
-            image.map(|image| Code::Image(image, bytes.into()))
+            let process = Process::new(symbol);
+            let bound = match placed {
+                None => match c_segments::take_copy_of(bytes) {
+                    Some(copy) => Bound::from_copy(&process, copy, directory),
+                    None => Bound::from_relocatable(&process, bytes, directory),
+                },
+                Some(index) => {
+                    let segments = c_segments::of_executable().map_err(message)?;
+                    // SAFETY: or else it would have been found.
+                    unsafe { Bound::from_segments(&process, segments, index, directory) }
+                }
+            };
+            bound.map(|bound| Code::Bound(bound, bytes.into()))
         } else {
             let (process, options) = (Arc::new(Process::new(symbol)), Options::new(Target::HOST));
             let backend = c_process::backend(engine);
@@ -291,11 +379,6 @@ mod platform {
     fn is_napi_callback(signature: &Signature) -> bool {
         signature.result == ValueType::NapiValue
             && signature.parameters == [ValueType::NapiEnv, ValueType::NapiCallbackInfo]
-    }
-
-    fn uses_napi(signature: &Signature) -> bool {
-        let mut all = signature.parameters.iter().chain([&signature.result]);
-        all.any(|it| matches!(it, ValueType::NapiEnv | ValueType::NapiValue))
     }
 
     fn tag(value: ValueType) -> u8 {
@@ -408,7 +491,7 @@ mod platform {
                 refusal.as_ptr().cast_mut().cast(),
             ));
         }
-        if uses_napi(signature) {
+        if signature.uses_napi() {
             return bun_removable_features::call_removable_or!(
                 NativeAddons,
                 Throw,
@@ -465,6 +548,13 @@ mod platform {
         }
     }
 
+    fn comes_with_program(contents: &[u8]) -> bool {
+        let mut files = Graph::get_ref()
+            .map_or(&[][..], |it| it.files.values())
+            .iter();
+        files.any(|it| it.loader == Loader::C && core::ptr::eq(it.contents.as_bytes(), contents))
+    }
+
     #[inline(never)]
     pub(super) fn load(
         global: &JSGlobalObject,
@@ -475,13 +565,14 @@ mod platform {
         log: &mut bun_ast::Log,
     ) -> crate::Result<JSValue> {
         throw_if_disabled(global)?;
-        throw_if_compiler_is_disabled(global)?;
-        throw_if_code_cannot_be_written(global)?;
+        if !contents.is_some_and(comes_with_program) {
+            throw_if_compiler_is_disabled(global)?;
+            throw_if_code_cannot_be_written(global)?;
+        }
         let loaded = find_or_compile(path, contents, Engine::Runs, watch)
             .map_err(|error| report(log, *error))?;
         let code = &loaded.code;
-        let is_program = is_main
-            || matches!(code, Code::Image(_, bytes) if role_of(bytes) != Some(Role::Library));
+        let is_program = is_main || matches!(code, Code::Bound(_, bytes) if is_program(bytes));
         let vm = global.bun_vm();
         let reloads = vm.hot_reload_counter.get();
         let main = code.entry_point().filter(|_| {
@@ -491,7 +582,7 @@ mod platform {
         });
         let main = main.map(|main| {
             let program = name_of_program(path, is_main);
-            let alone = (!uses_napi(&main.signature)).then(Alone::begin);
+            let alone = (!main.signature.uses_napi()).then(Alone::begin);
             (main, arguments_for(main, program, vm.argv), alone)
         });
 
@@ -551,10 +642,14 @@ mod platform {
             let error = message([b"\"", path, b"\" has no main()"].concat());
             return Err(report(log, *error));
         };
-        if uses_napi(&main.signature) {
+        if main.signature.uses_napi() {
             return Ok(());
         }
-        let arguments = arguments_for(main, name_of_program(path, embedded.is_none()), arguments);
+        if Graph::get_ref().is_some_and(|it| it.compiled_program.is_some()) {
+            bun_jsc::compiled_program::run_without_engine();
+        }
+        let name = name_of_program(path, !is_bun_standalone_file_path(path));
+        let arguments = arguments_for(main, name, arguments);
         let alone = Alone::begin();
         c_process::give_back_descriptors();
         loaded.start(Some(arguments));

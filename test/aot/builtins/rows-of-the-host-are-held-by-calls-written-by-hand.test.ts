@@ -1487,6 +1487,7 @@ function defineTests() {
         "toArrayBuffer",
         "toBuffer",
         "CString",
+        "loadEmbedded",
       ].map(name => `Bun.FFI.${name}`);
       for (const row of [
         ...rows,
@@ -1505,7 +1506,7 @@ function defineTests() {
         ).toEqual([]);
       }
       expect(Reflect.ownKeys(ffi).map(String).sort()).toEqual(
-        [...rows.map(row => row.slice("Bun.FFI.".length)), "read"].sort(),
+        [...rows.map(row => row.slice("Bun.FFI.".length)), "read", "loadEmbeddedAddon"].sort(),
       );
       prototypeOfCallbacks();
       const [made] = overloadsOf({ row: "native:Bindgen:ffi.bind.ts:makeCallback", mode: "Call" } as Case).map(

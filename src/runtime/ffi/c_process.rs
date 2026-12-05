@@ -8,9 +8,7 @@ use core::cell::Cell;
 use core::ffi::{CStr, c_int, c_void};
 use std::sync::Once;
 
-pub(super) use os::{
-    Alone, ENTRY_POINTS, arguments_for, exit, give_back_descriptors, remember_descriptors,
-};
+pub(super) use os::{Alone, arguments_for, exit, give_back_descriptors, remember_descriptors};
 
 /// For the parameters of an entry point, each of which is an integer or a pointer.
 pub(super) type Arguments = [usize; 4];
@@ -195,8 +193,6 @@ mod os {
         safe fn bun_remember_inherited_file_descriptors();
         safe fn bun_give_back_file_descriptors();
     }
-
-    pub(in super::super) const ENTRY_POINTS: [&[u8]; 1] = [b"main"];
 
     pub(super) fn prepare(at_exit: extern "C" fn()) {
         // SAFETY: a function without parameters.
@@ -399,7 +395,7 @@ mod os {
     use bun_sys::windows_format::command_line::push_argument;
     use core::sync::atomic::Ordering::Relaxed;
 
-    pub(in super::super) use c_library::{ENTRY_POINTS, exit};
+    pub(in super::super) use c_library::exit;
     pub(super) use c_library::{flush_streams, prepare};
 
     pub(super) extern "C" fn exit_at_once(status: c_int) -> ! {

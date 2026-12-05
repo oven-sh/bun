@@ -107,7 +107,9 @@ pub(crate) fn describe_frame(link: &mut Link, frame: &Frame<'_>) {
     info[2] = (info.len() / 2 - 2) as u8;
     info.resize(info.len().next_multiple_of(4), 0);
     info.extend(&frame.handler);
+    let size = (info.len() - frame.handler.len()) as u32;
     let info = link.string(&info, 4);
+    link.note_handler(info + size, &frame.handler);
     link.functions
         .extend([frame.code.start, frame.code.end, info]);
 }
@@ -324,6 +326,8 @@ struct Gen<'a> {
     tables: UVec<[u32; 5]>,
     addresses: UVec<[u32; 2]>,
     cold: UVec<[u32; 2]>,
+    /// The displacements, and to where they lead.
+    distances: Vec<[u32; 2]>,
     tries: Vec<[u32; 4]>,
     masks: u32,
 }
@@ -350,6 +354,7 @@ pub(crate) fn write_jump_through(l: &mut Link, area: usize, slot: u32) -> u32 {
     let at = l.bump(area, 8, 8);
     let jump = 0x25ff | (slot.wrapping_sub(at + 6) as u64) << 16;
     l.write(at, &jump.to_le_bytes());
+    l.note_distance(at + 2, Depends::Distance32, slot);
     at
 }
 /// `lea rdi, argument; jmp [slot]`
@@ -357,6 +362,7 @@ pub(crate) fn write_jump_with_argument(l: &mut Link, argument: u32, slot: u32) -
     let at = l.bump(CODE, 8, 8);
     l.write(at, &[0x90, 0x48, 0x8d, 0x3d]);
     l.write(at + 4, &argument.wrapping_sub(at + 8).to_le_bytes());
+    l.note_distance(at + 4, Depends::Distance32, argument);
     write_jump_through(l, CODE, slot);
     at
 }
@@ -374,6 +380,7 @@ pub(crate) fn patch(l: &mut Link, mut at: u32, target: u32) {
     while at > 1 {
         let next = u32::from_le_bytes(l.read_array(at));
         l.write(at, &target.wrapping_sub(at + 4).to_le_bytes());
+        l.note_distance(at, Depends::Distance32, target);
         at = next;
     }
 }
@@ -411,6 +418,7 @@ impl Generator {
             rules,
             free: 0,
             pool: 0,
+            distances: Vec::new(),
             tries: Vec::new(),
             fp: 0,
             live: false,
@@ -505,6 +513,12 @@ impl<'a> Gen<'a> {
             self.bytes(v >> 8, 2)
         }
     }
+    #[inline(always)]
+    fn note_distance(&mut self, at: u32, to: Op) {
+        if !self.link.runs_here() && to.disp != 0 {
+            self.distances.push([at, to.disp as u32]);
+        }
+    }
     #[inline(never)]
     fn rm(&mut self, opc: u32, w: u8, r: u8, o: Op) {
         let (here, takes_vex) = (self.here(), self.avoids_sse | opc & BITS_256);
@@ -539,7 +553,7 @@ impl<'a> Gen<'a> {
             let end = here.wrapping_add(p as u32 + 5 + (opc >> 28));
             *chunk_mut(code, p + 1) = (o.disp as u32).wrapping_sub(end).to_le_bytes();
             self.pc += p + 5;
-            return;
+            return self.note_distance(here + p as u32 + 1, o);
         }
         let n = if o.disp == 0 && o.base & 7 != 5 {
             0
@@ -986,8 +1000,11 @@ impl<'a> Gen<'a> {
     fn global(&mut self, d: &Node, hint: u8) -> Op {
         let (s, off, base) = (self.link.syms[d.a], d.imm(), self.link.base);
         let inside = s.addr != 0 && s.fl & G_IMPORT == 0;
-        if s.fl & G_FUNC == 0 && inside && off.unsigned_abs() < 1 << 28 {
-            return mem(RIP, (s.addr as i64 - base as i64 + off) as i32);
+        if s.fl & G_FUNC == 0
+            && inside
+            && let Some(place) = self.link.place_beside(d.a, off)
+        {
+            return mem(RIP, place as i32);
         }
         let t = self.dst(I64, hint);
         let l = &mut *self.link;
@@ -2232,6 +2249,7 @@ impl<'a> Gen<'a> {
                     let distance = (near.disp as u32).wrapping_sub(self.here());
                     let place = chunk_mut(&mut self.code, start + distance_at as usize);
                     *place = (distance.wrapping_add(u32::from_le_bytes(*place))).to_le_bytes();
+                    self.note_distance(self.origin + start as u32 + distance_at as u32, near);
                 }
             }
             Err(error) => self.link.fail(error.message),
@@ -2530,6 +2548,7 @@ impl<'a> Gen<'a> {
         if s.fl & G_DEFINED != 0 && s.addr != 0 {
             let to = (s.addr - l.base) as u32;
             self.bytes(0xe8 | (to.wrapping_sub(self.here() + 5) as u64) << 8, 5);
+            self.note_distance(self.here() - 4, mem(RIP, to as i32));
         } else {
             self.bytes(0xe8, 5);
             self.await_symbol(g);
@@ -3178,6 +3197,7 @@ impl<'a> Gen<'a> {
         self.tables.clear();
         self.addresses.clear();
         self.cold.clear();
+        self.distances.clear();
         self.tries.clear();
         if self.counter != 0 {
             self.count(Tuning::COST_OF_CALL, 0);
@@ -3449,6 +3469,9 @@ impl<'a> Gen<'a> {
         self.link.end_function(self.origin as usize + self.pc);
         if self.failed {
             return;
+        }
+        for &[at, to] in &self.distances {
+            self.link.note_distance(at, Depends::Distance32, to);
         }
         let (labels, alias) = (&self.labels, self.alias);
         self.link

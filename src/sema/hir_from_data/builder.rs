@@ -125,6 +125,7 @@ impl<'s> Builder<'_, 's> {
                 vec![self.export_default(value)]
             }
             DataModule::NativeAddon { path } => self.native_addon(path),
+            DataModule::CompiledC { path, functions } => self.compiled_c(path, functions),
             DataModule::EmbeddedFile { path } => {
                 let path = self.expr(ExprKind::String(path));
                 self.file.add_flags(path, ExprFlags::RESOLVED_AT_RUNTIME);
@@ -359,6 +360,43 @@ impl<'s> Builder<'_, 's> {
         let module = self.expr(ExprKind::Ident(module_name));
         let value = self.member(module, known::exports);
         vec![declaration, load, self.export_default(value)]
+    }
+
+    /// What is read by name from an object that the compiler does not see could be a member of anything, so functions come as a list.
+    fn compiled_c(&mut self, path: Atom, functions: Option<&[Atom]>) -> Vec<StmtId> {
+        self.file.has_module_syntax = false;
+        self.file.check_directive = Some(false);
+        let load: &[u8] = match functions {
+            Some(_) => b"loadEmbedded",
+            None => b"loadEmbeddedAddon",
+        };
+        let bun = self.expr(ExprKind::Ident(self.atoms.intern(b"Bun")));
+        let ffi = self.member(bun, self.atoms.intern(b"FFI"));
+        let load = self.member(ffi, self.atoms.intern(load));
+        let path = self.expr(ExprKind::String(path));
+        let call = self.call(load, &[path]);
+        let mut value = self.expr(ExprKind::Call(call));
+        let mut statements = Vec::with_capacity(2);
+        if let Some(functions) = functions {
+            let list_name = self.local_names(&[], 1)[0];
+            statements.push(self.constants(&[(list_name, value)]));
+            let mut props = Vec::with_capacity(functions.len());
+            for (index, &name) in functions.iter().enumerate() {
+                let obj = self.expr(ExprKind::Ident(list_name));
+                let index = self.file.number(index as f64);
+                let index = self.expr(ExprKind::Number(index));
+                let chain = Chain::No;
+                let function = self.expr(ExprKind::Index { obj, index, chain });
+                props.push(property(name, data_key_kind(name), function));
+            }
+            let props = self.file.add_props(&props);
+            value = self.expr(ExprKind::Object(props));
+        }
+        let module = self.expr(ExprKind::Ident(known::module));
+        let (op, target) = (None, self.member(module, known::exports));
+        let store = self.expr(ExprKind::Assign { op, target, value });
+        statements.push(self.file.stmt(StmtKind::Expr(store), 0));
+        statements
     }
 
     fn database(&mut self, name: Atom, place: DatabasePlace) -> ExprId {

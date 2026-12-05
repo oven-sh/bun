@@ -1,6 +1,7 @@
 pub(crate) use crate::c_library::{linked_statically, replacement_of};
 use crate::cpu;
 use crate::thread_local::{Copies, free};
+use bun_cc::segments::Layout;
 use bun_cc::{BYTES_OF_PROGRAM, EXECUTABLE};
 use core::cell::Cell;
 use core::ffi::{c_int, c_void};
@@ -35,6 +36,7 @@ const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
 const MEM_RELEASE: u32 = 0x8000;
 const PAGE_NOACCESS: u32 = 1;
+const PAGE_READONLY: u32 = 2;
 const PAGE_READWRITE: u32 = 4;
 const PAGE_EXECUTE_READ: u32 = 0x20;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
@@ -126,7 +128,6 @@ pub(crate) struct Region {
     functions: Functions,
     reservation: Reservation,
     is_committed: Vec<bool>,
-    protection_of_code: u32,
 }
 
 // SAFETY: the table belongs to the process.
@@ -144,22 +145,13 @@ fn is_code(unit: usize) -> bool {
 }
 
 impl Region {
-    fn for_program(protection_of_code: u32) -> Option<Region> {
+    pub(crate) fn for_program_that_grows() -> Option<Region> {
         let reservation = Reservation::new(BYTES_OF_PROGRAM)?;
         Some(Region {
             functions: Functions::of(&reservation)?,
             reservation,
             is_committed: vec![false; BYTES_OF_PROGRAM / BYTES_OF_UNIT],
-            protection_of_code,
         })
-    }
-
-    pub(crate) fn for_program_that_grows() -> Option<Region> {
-        Region::for_program(PAGE_EXECUTE_READWRITE)
-    }
-
-    pub(crate) fn for_image() -> Option<Region> {
-        Region::for_program(PAGE_READWRITE)
     }
 
     fn part(&self, at: usize, len: usize) -> *mut u8 {
@@ -173,7 +165,7 @@ impl Region {
             return true;
         };
         let protection = if is_code(first) {
-            self.protection_of_code
+            PAGE_EXECUTE_READWRITE
         } else {
             PAGE_READWRITE
         };
@@ -183,16 +175,6 @@ impl Region {
             self.is_committed[first..units.end].fill(true);
         }
         is_done
-    }
-
-    pub(crate) fn seal_code(&self) -> bool {
-        EXECUTABLE.into_iter().all(|part| {
-            let units = &self.is_committed[units_of(part.start, part.len())];
-            let len = units.iter().take_while(|&&it| it).count() * BYTES_OF_UNIT;
-            let start = self.part(part.start, len);
-            // SAFETY: the range lies in this region, into which there are no references.
-            len == 0 || unsafe { VirtualProtect(start, len, PAGE_EXECUTE_READ, &mut 0) } != 0
-        })
     }
 }
 
@@ -234,6 +216,70 @@ impl bun_cc::Memory for Region {
 
     fn add_functions(&mut self, functions: &[u32]) -> bool {
         self.functions.add(functions)
+    }
+}
+
+pub(crate) fn bytes_of_page() -> u32 {
+    4096
+}
+
+/// # Safety
+/// Nothing writes to the pages any more.
+pub(crate) unsafe fn allow_reading_only(start: *mut u8, len: usize) {
+    // SAFETY: as the caller says.
+    unsafe { VirtualProtect(start, len, PAGE_READONLY, &mut 0) };
+}
+
+/// For segments.
+pub(crate) struct Room {
+    functions: *mut c_void,
+    base: *mut u8,
+    _reservation: Reservation,
+}
+
+impl Room {
+    pub(crate) fn base(&self) -> *mut u8 {
+        self.base
+    }
+
+    pub(crate) fn with_copy(bytes: &[u8], layout: Layout) -> Option<Room> {
+        let (end, alignment) = (layout.end as usize, layout.alignment as usize);
+        let reservation = Reservation::new(end + alignment)?;
+        let skipped = layout.distance_from(reservation.0.addr());
+        if !reservation.commit(skipped..skipped + end, PAGE_READWRITE) {
+            return None;
+        }
+        let mut room = Room {
+            functions: null_mut(),
+            base: reservation.0.wrapping_add(skipped),
+            _reservation: reservation,
+        };
+        let at = |place: u32| room.base.wrapping_add(place as usize);
+        let (code, len) = (at(layout.code), (layout.data - layout.code) as usize);
+        let [first, last] = layout.functions;
+        let count = (last - first) / 4 / Functions::WORDS_OF_EACH as u32;
+        let (table, end) = (at(first).cast(), at(layout.end));
+        // SAFETY: all lies in what has been committed, into which there are no references, and which outlives the handle.
+        let is_done = unsafe {
+            (room.base).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+            cpu::make_visible_as_code(code, len);
+            allow_reading_only(room.base, layout.code as usize);
+            VirtualProtect(code, len, PAGE_EXECUTE_READ, &mut 0) != 0
+                && (count == 0 || {
+                    let handle = &mut room.functions;
+                    RtlAddGrowableFunctionTable(handle, table, count, count, room.base, end) == 0
+                })
+        };
+        is_done.then_some(room)
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        if !self.functions.is_null() {
+            // SAFETY: made by `with_copy`.
+            unsafe { RtlDeleteGrowableFunctionTable(self.functions) };
+        }
     }
 }
 

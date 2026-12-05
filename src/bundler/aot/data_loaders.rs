@@ -102,8 +102,13 @@ pub(crate) fn parse_data<'s>(
         }),
         Loader::Html => Ok(DataModule::Page),
         Loader::C => {
-            log_diagnostic(log, Code::UnsupportedOption, &[b"the \"c\" loader"]);
-            Err(DataFailure::Build)
+            let (path, functions) = embedded.embed_compiled_c(context, file, log)?;
+            let functions = functions.map(|names| {
+                let names: Vec<_> = names.iter().map(|name| atoms.intern(name)).collect();
+                &*arena.alloc_slice_copy(&names)
+            });
+            let path = atoms.intern(&path);
+            Ok(DataModule::CompiledC { path, functions })
         }
         Loader::Jsx | Loader::Js | Loader::Ts | Loader::Tsx => {
             debug_assert!(false, "the host never asks for a script loader as data");

@@ -1,5 +1,6 @@
 pub(crate) use crate::pthreads::{copies, keep_copies, replacement_of};
 use crate::support::Lookup;
+use bun_cc::segments::Layout;
 use bun_cc::{BYTES_OF_PROGRAM, EXECUTABLE};
 use core::ffi::{c_int, c_void};
 use core::ops::Range;
@@ -15,7 +16,6 @@ pub(crate) struct Region {
     len: usize,
     /// By unit. Empty if all is.
     is_accessible: Vec<bool>,
-    protection_of_code: c_int,
 }
 
 // SAFETY: it owns the mapping, and what takes `&self` is a system call or a read.
@@ -28,6 +28,8 @@ const MAY_HOLD_CODE: c_int = libc::MAP_JIT;
 #[cfg(not(target_os = "macos"))]
 const MAY_HOLD_CODE: c_int = 0;
 const READ_WRITE: c_int = libc::PROT_READ | libc::PROT_WRITE;
+const READ_RUN: c_int = libc::PROT_READ | libc::PROT_EXEC;
+const READ_WRITE_RUN: c_int = READ_WRITE | READ_RUN;
 
 const BYTES_OF_UNIT: usize = 64 << 10;
 
@@ -37,31 +39,33 @@ fn is_code(at: usize) -> bool {
 
 impl Region {
     fn map(len: usize, protection: c_int, flags: c_int) -> Option<Region> {
-        let flags = flags | libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+        Region::map_at(0, len, protection, flags | libc::MAP_NORESERVE)
+    }
+
+    fn map_at(hint: usize, len: usize, protection: c_int, flags: c_int) -> Option<Region> {
+        let flags = flags | libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
         // SAFETY: the kernel picks an address that nothing uses.
-        let ptr = unsafe { libc::mmap(core::ptr::null_mut(), len, protection, flags, -1, 0) };
+        let ptr = unsafe { libc::mmap(hint as _, len, protection, flags, -1, 0) };
         (ptr != libc::MAP_FAILED).then_some(Region {
             ptr: ptr.cast(),
             len,
             is_accessible: Vec::new(),
-            protection_of_code: libc::PROT_NONE,
         })
     }
 
     /// Each part gets its protection once, for Apple's processors allow no change to that of code.
-    fn for_program(protection_of_code: c_int) -> Option<Region> {
+    pub(crate) fn for_program_that_grows() -> Option<Region> {
         let reserve = || Region::map(BYTES_OF_PROGRAM, libc::PROT_NONE, MAY_HOLD_CODE);
         let region = reserve()?;
         let mut data = 0;
         for code in EXECUTABLE {
             let is_done = region.protect(data..code.start, READ_WRITE)
-                && region.protect(code.clone(), protection_of_code);
+                && region.protect(code.clone(), READ_WRITE_RUN);
             if !is_done {
                 // The system counts what may be written, so that comes as it is asked for.
                 drop(region);
                 let mut region = reserve()?;
                 region.is_accessible = vec![false; BYTES_OF_PROGRAM / BYTES_OF_UNIT];
-                region.protection_of_code = protection_of_code;
                 return Some(region);
             }
             data = code.end;
@@ -80,7 +84,7 @@ impl Region {
         };
         let end = (at + len).div_ceil(BYTES_OF_UNIT);
         let protection = if is_code(at) {
-            self.protection_of_code
+            READ_WRITE_RUN
         } else {
             READ_WRITE
         };
@@ -89,14 +93,6 @@ impl Region {
             self.is_accessible[first..end].fill(true);
         }
         is_done
-    }
-
-    pub(crate) fn for_program_that_grows() -> Option<Region> {
-        Region::for_program(READ_WRITE | libc::PROT_EXEC)
-    }
-
-    pub(crate) fn for_image() -> Option<Region> {
-        Region::for_program(READ_WRITE | if WRITES_BY_THREAD { libc::PROT_EXEC } else { 0 })
     }
 
     fn part(&self, at: usize, len: usize) -> *mut u8 {
@@ -110,21 +106,136 @@ impl Region {
         unsafe { libc::mprotect(start.cast(), part.len(), protection) == 0 }
     }
 
-    pub(crate) fn seal_code(&self) -> bool {
-        WRITES_BY_THREAD
-            || EXECUTABLE
-                .into_iter()
-                .all(|part| self.protect(part, libc::PROT_READ | libc::PROT_EXEC))
-    }
-
     /// One call in place of a page fault for each page. Kernels before 5.14 refuse, and then the pages come by fault.
     #[cfg(target_os = "linux")]
     fn populate(&self, at: usize, len: usize) {
-        // SAFETY: takes no pointer.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let page = bytes_of_page() as usize;
         let (start, len) = (at - at % page, len + at % page);
         // SAFETY: the range lies in this region, and its contents stay.
         unsafe { libc::madvise(self.part(start, len).cast(), len, libc::MADV_POPULATE_WRITE) };
+    }
+}
+
+pub(crate) fn bytes_of_page() -> u32 {
+    // SAFETY: takes no pointer.
+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u32 }
+}
+
+/// # Safety
+/// Nothing writes to the pages any more.
+pub(crate) unsafe fn allow_reading_only(start: *mut u8, len: usize) {
+    // SAFETY: as the caller says.
+    unsafe { libc::mprotect(start.cast(), len, libc::PROT_READ) };
+}
+
+/// For segments, which begin that far into the region.
+pub(crate) struct Room(Region, usize);
+
+impl Room {
+    /// With the zeros.
+    fn new(layout: Layout, hint: usize, flags: c_int) -> Option<Room> {
+        let alignment = layout.alignment as usize;
+        let len = layout.end as usize + alignment - (bytes_of_page() as usize).min(alignment);
+        let region = Region::map_at(hint, len, libc::PROT_NONE, flags)?;
+        let skipped = layout.distance_from(region.ptr.addr());
+        let room = Room(region, skipped);
+        room.protect(layout.zeros..layout.end, READ_WRITE)
+            .then_some(room)
+    }
+
+    pub(crate) fn base(&self) -> *mut u8 {
+        self.0.part(self.1, 0)
+    }
+
+    fn part(&self, part: &Range<u32>) -> *mut c_void {
+        self.0.part(self.1 + part.start as usize, part.len()).cast()
+    }
+
+    fn protect(&self, part: Range<u32>, protection: c_int) -> bool {
+        let start = self.1 + part.start as usize;
+        part.is_empty() || self.0.protect(start..start + part.len(), protection)
+    }
+
+    fn parts_with_contents(layout: Layout) -> [(Range<u32>, c_int); 3] {
+        [
+            (0..layout.code, libc::PROT_READ),
+            (layout.code..layout.data, READ_RUN),
+            (layout.data..layout.zeros, READ_WRITE),
+        ]
+    }
+
+    pub(crate) fn with_copy(bytes: &[u8], layout: Layout) -> Option<Room> {
+        let room = Room::new(layout, 0, MAY_HOLD_CODE)?;
+        for (part, protection) in Room::parts_with_contents(layout) {
+            let is_final = WRITES_BY_THREAD && protection == READ_RUN;
+            let at_first = if is_final { READ_WRITE_RUN } else { READ_WRITE };
+            if !room.protect(part.clone(), at_first) {
+                return None;
+            }
+            let (from, to) = (&bytes[part.start as usize..], room.part(&part).cast::<u8>());
+            let_this_thread_write_code(is_final);
+            // SAFETY: the range lies in this region, and can be written.
+            unsafe { to.copy_from_nonoverlapping(from[..part.len()].as_ptr(), part.len()) };
+            let_this_thread_write_code(false);
+            if protection == READ_RUN {
+                crate::cpu::make_visible_as_code(to, part.len());
+            }
+            if !is_final && !room.protect(part, protection) && protection == READ_RUN {
+                return None;
+            }
+        }
+        Some(room)
+    }
+
+    /// # Safety
+    /// The file holds the segments at `offset`.
+    #[cfg(target_os = "linux")]
+    pub(crate) unsafe fn with_file(
+        file: c_int,
+        offset: i64,
+        layout: Layout,
+        hint: usize,
+    ) -> Option<Room> {
+        let room = Room::new(layout, hint, 0)?;
+        let mut parts = Room::parts_with_contents(layout).into_iter();
+        let is_done = parts.all(|(part, protection)| {
+            let (to, from) = (room.part(&part), offset + part.start as i64);
+            let flags = libc::MAP_PRIVATE | libc::MAP_FIXED;
+            // SAFETY: the range lies in this region, into which there are no references.
+            unsafe { libc::mmap(to, part.len(), protection, flags, file, from) == to }
+        });
+        is_done.then_some(room)
+    }
+
+    /// # Safety
+    /// The segments have been loaded there, and nothing uses them.
+    #[cfg(target_os = "linux")]
+    pub(crate) unsafe fn with_pages_from(
+        loaded: *mut u8,
+        layout: Layout,
+        hint: usize,
+    ) -> Option<Room> {
+        let room = Room::new(layout, hint, 0)?;
+        let move_pages = |from: *mut c_void, to: *mut c_void, len| {
+            let flags = libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED;
+            // SAFETY: there are no references into either range.
+            unsafe { libc::mremap(from, len, len, flags, to) == to }
+        };
+        let ends = |part: &Range<u32>| {
+            let from = loaded.wrapping_add(part.start as usize).cast();
+            (from, room.part(part), part.len())
+        };
+        let all = Room::parts_with_contents(layout).map(|it| ends(&it.0));
+        let moved = (all.iter())
+            .take_while(|&&(from, to, len)| move_pages(from, to, len))
+            .count();
+        if moved != all.len() {
+            for &(from, to, len) in &all[..moved] {
+                assert!(move_pages(to, from, len));
+            }
+            return None;
+        }
+        Some(room)
     }
 }
 

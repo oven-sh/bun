@@ -13,17 +13,36 @@ pub fn message(text: impl Into<Vec<u8>>) -> Box<Msg> {
     })
 }
 
-pub(crate) fn compile_to_image(
+#[derive(Copy, Clone)]
+pub(crate) enum Place {
+    Imported,
+    EntryPoint,
+    /// There is nothing else to run.
+    Alone,
+}
+
+impl Place {
+    pub(crate) fn in_bundle(options: &BundleOptions, is_entry_point: bool) -> Place {
+        let has_script = !options.banner.is_empty() || !options.footer.is_empty();
+        match options.entry_points.len() {
+            _ if !is_entry_point => Place::Imported,
+            1 if !has_script => Place::Alone,
+            _ => Place::EntryPoint,
+        }
+    }
+}
+
+pub(crate) fn compile_for_bundle(
     options: &BundleOptions,
     path: &[u8],
     contents: &[u8],
-    is_entry_point: bool,
-    headers: &mut Vec<Vec<u8>>,
+    place: Place,
+    headers: &mut dyn FnMut(Vec<u8>),
 ) -> Result<Vec<u8>, Box<Msg>> {
     if !options.target.is_bun() {
         return Err(message("To import a C file, set target to \"bun\""));
     }
-    compiler::compile_to_image(options, path, contents, is_entry_point, headers)
+    compiler::compile_for_bundle(options, path, contents, place, headers)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -37,22 +56,32 @@ pub mod compiler {
         )
     }
 
-    pub(super) fn compile_to_image(
+    pub(super) fn compile_for_bundle(
         _: &BundleOptions,
         _: &[u8],
         _: &[u8],
-        _: bool,
-        _: &mut Vec<Vec<u8>>,
+        _: super::Place,
+        _: &mut dyn FnMut(Vec<u8>),
     ) -> Result<Vec<u8>, Box<Msg>> {
         Err(unsupported_platform())
+    }
+
+    pub(crate) fn is_same_file(_: &[u8], _: &[u8]) -> bool {
+        false
+    }
+
+    pub(crate) fn functions_kept_from_engine(_: &[u8]) -> Option<Vec<Vec<u8>>> {
+        None
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod compiler {
+    use super::Place;
     use crate::options::BundleOptions;
     use bun_ast::{Location, Msg};
-    use bun_cc::image::{Role, is_image};
+    use bun_cc::relocatable::{Role, is_compiled, is_for, role_of, set_role};
+    use bun_cc::segments::{Outline, damaged};
     use bun_cc::{Arch, Diagnostic, Installed, Options, Sink, Source, Target};
     use bun_cc_runtime::{Backend, Program, Purpose, System, append_with_huge_pages};
     use bun_core::env::{Architecture, OperatingSystem};
@@ -104,7 +133,7 @@ pub mod compiler {
         read() == Some(true)
     }
 
-    fn is_same_file(path: &[u8], other: &[u8]) -> bool {
+    pub(crate) fn is_same_file(path: &[u8], other: &[u8]) -> bool {
         let identity = |path: &[u8]| {
             let stat = bun_sys::stat(&Path::from(path)).ok()?;
             Some((stat.st_dev, stat.st_ino))
@@ -137,7 +166,7 @@ pub mod compiler {
         }
 
         fn fail(&self, _: &Diagnostic) -> ! {
-            unreachable!("an image is complete")
+            unreachable!("nothing is left for later")
         }
     }
 
@@ -421,39 +450,82 @@ pub mod compiler {
         })
     }
 
-    pub(super) fn compile_to_image(
+    fn is_of_system(library: &[u8]) -> bool {
+        #[cfg(windows)]
+        let directory = bun_sys::windows::system::directory();
+        #[cfg(unix)]
+        let directory = cfg!(target_os = "macos").then_some(b"/System/Library/Frameworks");
+        directory.is_some_and(|it| bun_sys::exists(&Path::from_parts(&[&it[..], library])))
+    }
+
+    fn leads_to_engine(import: &[u8]) -> bool {
+        const BEGINNINGS: [&[u8]; 9] = [
+            b"napi_",
+            b"node_",
+            b"_Z",
+            b"?",
+            b"dl",
+            b"uv_dl",
+            b"LoadLibrary",
+            b"GetProcAddress",
+            b"Ldr",
+        ];
+        BEGINNINGS.iter().any(|it| import.starts_with(it))
+    }
+
+    /// Their names, unless the code may get hold of the engine.
+    pub(crate) fn functions_kept_from_engine(compiled: &[u8]) -> Option<Vec<Vec<u8>>> {
+        let outline = Outline::of(compiled)?;
+        let main = outline.interface.entry_point(Target::HOST);
+        let runs_without_engine = role_of(compiled) == Some(Role::WholeBundle)
+            && main.is_some_and(|it| !it.signature.uses_napi());
+        let exports = outline.interface.exports;
+        let may_reach_engine = exports.iter().any(|it| it.signature.uses_napi())
+            || outline.imports.iter().any(|it| leads_to_engine(it))
+            || !outline.libraries.iter().all(|it| is_of_system(it));
+        (runs_without_engine || !may_reach_engine)
+            .then(|| exports.into_iter().map(|it| it.name).collect())
+    }
+
+    pub(super) fn compile_for_bundle(
         options: &BundleOptions,
         path: &[u8],
         contents: &[u8],
-        is_entry_point: bool,
-        headers: &mut Vec<Vec<u8>>,
+        place: Place,
+        headers: &mut dyn FnMut(Vec<u8>),
     ) -> Result<Vec<u8>, Box<Msg>> {
-        if is_image(contents) {
-            return Ok(contents.to_vec());
-        }
         let Some(target) = target_for(options.target_of_c) else {
             return Err(super::message("C cannot be compiled for this target yet"));
         };
-        let has_script = !options.banner.is_empty() || !options.footer.is_empty();
-        let role = match options.entry_points.len() {
-            _ if !is_entry_point => Role::Library,
-            1 if !has_script => Role::WholeBundle,
-            _ => Role::EntryPoint,
+        let role = match place {
+            Place::Alone => Role::WholeBundle,
+            Place::EntryPoint => Role::EntryPoint,
+            _ if role_of(contents).is_some_and(|it| it != Role::Library) => Role::EntryPoint,
+            _ => Role::Library,
         };
+        if is_for(contents, target) && Outline::of(contents).is_some() {
+            let mut compiled = contents.to_vec();
+            set_role(&mut compiled, role);
+            return Ok(compiled);
+        } else if is_compiled(contents) {
+            return Err(message_of(&damaged()));
+        }
         let contents = Some(contents);
         match compile(
             Arc::new(Build),
             Options::new(target),
-            Purpose::Image,
+            Purpose::Relocate,
             __bun_runtime_backend_for_c(),
             &[Source { path, contents }],
         ) {
             Ok(program) => {
-                headers.extend(program.files().into_iter().skip(1));
-                Ok(program.into_image(role))
+                program.files().into_iter().skip(1).for_each(headers);
+                Ok(program.into_relocatable(role))
             }
             Err(error) => {
-                headers.extend((error.path != path).then(|| error.path.clone()));
+                if error.path != path {
+                    headers(error.path.clone());
+                }
                 Err(message_of(&error))
             }
         }

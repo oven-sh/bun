@@ -1332,7 +1332,7 @@ impl Tu {
         let text = l.string(&bytes, 2 - is_ascii as u64);
         let g = l.global(format!("CFSTR {text} {is_ascii}").as_bytes(), false);
         if !l.defines(g) {
-            l.place(g, 32, 8, self.init_depth);
+            l.place(g, 32, 8, self.init_depth, crate::link::Holds::Variables);
             let at = (l.address(g) - l.base) as u32;
             let class = l.global(b"__CFConstantStringClassReference", false);
             l.pointer(at, class, 0);

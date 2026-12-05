@@ -1362,6 +1362,13 @@ const readingSignatures = (made: b.TableType) =>
     writes: externalState,
     implementation: b.generic,
   }) satisfies Partial<b.FunctionField>;
+const embeddedC = {
+  args: { path: stringOrStringObject },
+  capability: "js",
+  throws: true,
+  uses: { path: converted },
+  implementation: b.generic,
+} satisfies Partial<b.FunctionField>;
 // JSFFICString.cpp: called or constructed it answers a text and no object: the bytes at the address, up to a zero or `byteLength` of them. Without an address the text is empty.
 const textAtPointer = {
   args: { ptr: b.any.optional, byteOffset: b.any.optional, byteLength: b.any.optional },
@@ -1731,7 +1738,7 @@ export default b.declarations(
       { start: b.inspected, end: b.inspected },
     ),
   }),
-  // bun:ffi calls its own throwing wrappers (ffi.bind.ts) instead of these six, and deletes callback, closeCallback and cfunction when it loads. cfunction, dlopen and linkSymbols load native code.
+  // bun:ffi calls its own throwing wrappers (ffi.bind.ts) instead of these six, and deletes callback, closeCallback and cfunction when it loads. cfunction, dlopen, linkSymbols and loadEmbeddedAddon load native code.
   b.namespace("Bun.FFI", {
     // Native code calls the function with primitives only and converts its result to the declared return type.
     callback: {
@@ -1778,6 +1785,9 @@ export default b.declarations(
       args: { symbols: b.any.optional },
       uses: { symbols: signaturesByName },
     },
+    // c_module.rs: the functions of a C file of the executable, which answer primitives only, or its exports if the code has a way to the engine.
+    loadEmbedded: { ...embeddedC, returns: b.instance("Array").holding({ element: b.callable }).fresh },
+    loadEmbeddedAddon: { ...embeddedC, returns: b.any },
     // The text of the C wrapper of each signature, or one line of text for a callback.
     viewSource: {
       ...readingSignatures(b.union(b.string, b.instance("Array").holding({ element: b.string }))),

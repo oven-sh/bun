@@ -1219,6 +1219,11 @@ export const linkerFlags: Flag[] = [
     desc: "18MB stack, skip compact unwind",
   },
   {
+    flag: "-Wl,-headerpad,0x400",
+    when: c => c.darwin,
+    desc: "Room for the load commands of the segments that `bun build --compile` adds for C code",
+  },
+  {
     // Force the linker to reserve + emit LC_CODE_SIGNATURE on arm64 cross
     // links so the post-link fixup (shims/macho-postlink.c) has a signature
     // to replace after patching the stack size — arm64 macOS refuses to exec

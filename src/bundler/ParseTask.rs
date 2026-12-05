@@ -2218,14 +2218,14 @@ pub mod parse_worker {
         let topts = unsafe { &(*transpiler).options };
 
         let contents = if loader == Loader::C {
-            let image = crate::c::compile_to_image(
+            let compiled = crate::c::compile_for_bundle(
                 topts,
                 file_path.text,
                 contents,
-                task.is_entry_point,
-                headers_to_watch,
+                crate::c::Place::in_bundle(topts, task.is_entry_point),
+                &mut |header| headers_to_watch.push(header),
             );
-            &*bump.alloc_slice_copy(&image.map_err(|error| {
+            &*bump.alloc_slice_copy(&compiled.map_err(|error| {
                 log.errors += 1;
                 log.add_msg(*error);
                 AnyError::ParserError

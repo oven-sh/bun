@@ -1,8 +1,9 @@
 use crate::backend::Backend;
 use crate::os::{Region, Undisturbed};
+use crate::segments::Segments;
 use crate::stack::{enter, enter_unless_occupied, no_address_space};
 use crate::{cpu, support};
-use bun_cc::image::Role;
+use bun_cc::relocatable::Role;
 use bun_cc::{
     BYTES_OF_PROGRAM, Compiler, Diagnostic, Host, Interface, Machine, Memory, Options, Sink, Source,
 };
@@ -80,7 +81,7 @@ extern "C" fn compile_what_is_hot(context: &Context, saved: &mut cpu::Saved) -> 
 #[derive(Copy, Clone)]
 pub enum Purpose {
     Run,
-    Image,
+    Relocate,
 }
 
 /// Its code may run for as long as it lives.
@@ -178,31 +179,62 @@ impl Program {
             .enter(|compiler, _| Ok(compiler.has_been_made_of(source)))
     }
 
-    /// Of a program that has been compiled for `Purpose::Image`.
-    pub fn into_image(self, role: Role) -> Vec<u8> {
+    /// Of a program that has been compiled for `Purpose::Relocate`.
+    pub fn into_relocatable(self, role: Role) -> Vec<u8> {
         let compiler = self.context.compiler.lock().take();
         let compiler = compiler.expect("the program has been compiled");
-        compiler.into_image(role)
+        compiler.into_relocatable(role)
     }
 }
 
-/// Its code may run for as long as it lives.
-pub struct Image {
-    _memory: Region,
+/// A program that has been compiled beforehand. Its code may run for as long as it lives.
+pub struct Bound {
+    _own: Option<Segments>,
     interface: Interface,
 }
 
-impl Image {
-    pub fn load(system: &dyn System, bytes: &[u8], directory: &[u8]) -> Result<Image, Diagnostic> {
+impl Bound {
+    fn bind(
+        system: &dyn System,
+        segments: &Segments,
+        program: u32,
+        directory: &[u8],
+    ) -> Result<Interface, Diagnostic> {
         let _undisturbed = Undisturbed::begin();
-        let mut memory = Region::for_image().ok_or_else(no_address_space)?;
-        let interface = bun_cc::image::load(&HostOf(system), &mut memory, bytes, directory)?;
-        if !memory.seal_code() {
-            return Err(no_address_space());
-        }
-        Ok(Image {
-            _memory: memory,
-            interface,
+        bun_cc::segments::bind(&HostOf(system), segments, program, directory)
+    }
+
+    /// Libraries are looked for in `directory` first.
+    pub fn from_relocatable(
+        system: &dyn System,
+        bytes: &[u8],
+        directory: &[u8],
+    ) -> Result<Bound, Diagnostic> {
+        Bound::from_copy(system, Segments::of_relocatable(bytes)?, directory)
+    }
+
+    pub fn from_copy(
+        system: &dyn System,
+        segments: Segments,
+        directory: &[u8],
+    ) -> Result<Bound, Diagnostic> {
+        Ok(Bound {
+            interface: Bound::bind(system, &segments, 0, directory)?,
+            _own: Some(segments),
+        })
+    }
+
+    /// # Safety
+    /// That has not been done for this program yet.
+    pub unsafe fn from_segments(
+        system: &dyn System,
+        segments: &'static Segments,
+        program: u32,
+        directory: &[u8],
+    ) -> Result<Bound, Diagnostic> {
+        Ok(Bound {
+            interface: Bound::bind(system, segments, program, directory)?,
+            _own: None,
         })
     }
 

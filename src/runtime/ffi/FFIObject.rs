@@ -5,7 +5,7 @@ use bun_jsc::bun_string_jsc;
 use bun_jsc::host_fn::DomCall;
 use bun_jsc::{self as jsc, ArrayBuffer, JSFunction, JSGlobalObject, JSObject, JSValue, JsResult};
 
-use crate::generated_bindgen::{ffi, ffi_object};
+use crate::generated_bindgen::{c_module, ffi, ffi_object};
 
 /// Reinterpret a user-supplied raw address (from `bun:ffi` JS land) as a
 /// JSC typed-array bytes deallocator. Centralized so the `usize → fn ptr`
@@ -77,7 +77,7 @@ const DOM_CALL: DomCall = DomCall {
 };
 
 pub(crate) fn to_js(global_object: &JSGlobalObject) -> JSValue {
-    let fields: [(&str, jsc::JSHostFn); 8] = [
+    let fields: [(&str, jsc::JSHostFn); 10] = [
         ("viewSource", ffi::Bun__FFI__viewSource),
         ("dlopen", ffi::Bun__FFI__dlopen),
         ("callback", ffi::Bun__FFI__callback),
@@ -86,6 +86,11 @@ pub(crate) fn to_js(global_object: &JSGlobalObject) -> JSValue {
         ("toArrayBuffer", ffi_object::Bun__FFIObject__toArrayBuffer),
         ("closeCallback", ffi::Bun__FFI__closeCallback),
         ("cfunction", ffi::Bun__FFI__cfunction),
+        ("loadEmbedded", c_module::Bun__CModule__loadEmbedded),
+        (
+            "loadEmbeddedAddon",
+            c_module::Bun__CModule__loadEmbeddedAddon,
+        ),
     ];
     let object = JSValue::create_empty_object(global_object, fields.len() + 3);
 

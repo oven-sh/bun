@@ -2070,6 +2070,7 @@ dependencies = [
  "bun_archive",
  "bun_ast",
  "bun_bundler",
+ "bun_cc",
  "bun_collections",
  "bun_core",
  "bun_dotenv",

@@ -11,6 +11,8 @@ use bun_exe_format::mapped_file::ReadOnce;
 pub(crate) use bun_exe_format::mapped_file::{MappedFile, TemplateBytes};
 use bun_sys::Fd;
 
+use crate::native_code::{NativePrograms, Placed};
+
 #[derive(Copy, Clone)]
 pub(crate) struct ImageSymbols<'a> {
     pub(crate) table: &'a [u8],
@@ -34,6 +36,8 @@ pub(crate) struct PayloadParts<'a> {
     graph: &'a mut [u8],
     image: Option<ImageRange>,
     image_outside_graph: Option<&'a mut [u8]>,
+    /// What goes behind the payload.
+    pub(crate) native: NativePrograms<'a>,
 }
 
 impl<'a> PayloadParts<'a> {
@@ -49,6 +53,7 @@ impl<'a> PayloadParts<'a> {
             graph,
             image,
             image_outside_graph,
+            native: NativePrograms::default(),
         }
     }
 
@@ -115,6 +120,7 @@ impl<'a> PayloadParts<'a> {
 pub(crate) enum ElfWriteError {
     Template(bun_elf::ElfError),
     Elf(bun_elf::ElfError),
+    NativeCode(String),
     Seek(bun_sys::Error),
     Write(bun_sys::Error),
     Truncate(bun_sys::Error),
@@ -452,14 +458,29 @@ pub(crate) fn write_elf(
     payload: &mut PayloadParts<'_>,
     symbols: Option<ImageSymbols<'_>>,
 ) -> Result<ElfWritten, ElfWriteError> {
-    use ElfWriteError::{Elf, Template};
+    use ElfWriteError::{Elf, NativeCode, Template};
     let file = bun_sys::File::borrow(&file);
     if payload.image_range().is_some() {
         log_part_outside_stages("behind the engine: the template");
+    }
+    if payload.image_range().is_some() || !payload.native.is_empty() {
         let _ = reserve_payload_segments(&mut template);
     }
     let mut elf = ElfFile::over(template).map_err(Template)?;
     elf.normalize_interpreter();
+    let (length, page) = (payload.len() as u64, elf.segment_alignment());
+    let native = match payload.native.is_empty() {
+        true => None,
+        false => {
+            let address = elf.native_code_address(length).map_err(Elf)?;
+            Some(
+                payload
+                    .native
+                    .place(address, page, &[])
+                    .map_err(NativeCode)?,
+            )
+        }
+    };
     let made_for = payload.address_of_image_outside_graph();
     if let Some(image) = payload.image_range() {
         // An image that is written for its address shares its pages with the file: nothing is written to them at start.
@@ -470,7 +491,7 @@ pub(crate) fn write_elf(
     }
     let code = find_code_range(payload);
     let written = elf
-        .bun_section_in_pieces(&payload.slices(), code)
+        .bun_section_in_pieces(&payload.slices(), code, native.as_ref().map(Placed::parts))
         .map_err(Elf)
         .and_then(|pieces| write_pieces(file, pieces, original));
     // Whoever lent the image has it back as the compiler made it: the next executable is named after the same bytes.
@@ -478,7 +499,20 @@ pub(crate) fn write_elf(
         payload.relocate_image(address);
     }
     let (size, _) = written?;
-    let has_symbols = symbols.is_some_and(|symbols| append_elf_symbols(file, size, symbols));
+    let has_symbols = symbols.is_some_and(|symbols| match &native {
+        None => append_elf_symbols(file, size, symbols),
+        Some(native) => (native.symbol_table(Some(symbols), length, page)).is_some_and(|table| {
+            let (table, image_offset) = (&table[..], 0);
+            append_elf_symbols(
+                file,
+                size,
+                ImageSymbols {
+                    table,
+                    image_offset,
+                },
+            )
+        }),
+    });
     Ok(ElfWritten { has_symbols })
 }
 

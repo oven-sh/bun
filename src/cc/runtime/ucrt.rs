@@ -67,6 +67,16 @@ fn executable() -> *mut c_void {
     unsafe { GetModuleHandleW(null()) }
 }
 
+/// In memory.
+pub fn extent_of_executable() -> core::ops::Range<usize> {
+    const PLACE_OF_HEADERS: usize = 0x3c;
+    const SIZE_OF_IMAGE: usize = 0x50;
+    let start = executable().cast::<u8>();
+    // SAFETY: the headers are loaded with the module.
+    let word = |at: usize| unsafe { start.add(at).cast::<u32>().read_unaligned() } as usize;
+    start.addr()..start.addr() + word(word(PLACE_OF_HEADERS) + SIZE_OF_IMAGE)
+}
+
 pub fn symbol_of_c_library(name: &CStr) -> *const c_void {
     // SAFETY: a library that stays, and a terminated name.
     unsafe { GetProcAddress(library(0), name.as_ptr()) }
@@ -181,8 +191,6 @@ pub fn exit_at_once(status: c_int) -> ! {
     // SAFETY: as above.
     unsafe { _exit(status) }
 }
-
-pub const ENTRY_POINTS: [&[u8]; 4] = [b"main", b"wmain", b"WinMain", b"wWinMain"];
 
 static NARROW_COMMAND_LINE: AtomicPtr<c_char> = AtomicPtr::new(null_mut());
 static WIDE_COMMAND_LINE: AtomicPtr<u16> = AtomicPtr::new(null_mut());

@@ -548,15 +548,43 @@ impl Tu {
         let t = self.t(ty);
         t.kind == KSTRUCT && t.n != 0 && self.t(self.members[t.first + t.n - 1].ty).size < 0
     }
+    fn may_hold_address(&self, ty: Ty) -> bool {
+        let t = self.t(ty);
+        match t.kind {
+            KPTR => true,
+            KARRAY => self.may_hold_address(t.base),
+            KSTRUCT | KUNION => {
+                (t.first..t.first + t.n).any(|m| self.may_hold_address(self.members[m].ty))
+            }
+            _ => false,
+        }
+    }
+    pub(crate) fn constants_in(&self, ty: Ty) -> Option<Holds> {
+        if self.g.link.runs_here() || self.qualifiers_of_elements(ty) != Q_CONST {
+            return None;
+        }
+        Some(match self.may_hold_address(ty) {
+            true => Holds::ConstantAddresses,
+            false => Holds::Constants,
+        })
+    }
     /// Returns the type, which is complete by now.
-    pub(crate) fn static_init(&mut self, g: u32, ty: Ty, align: u32, read: Option<Ex>) -> Res<Ty> {
+    pub(crate) fn static_init(
+        &mut self,
+        g: u32,
+        ty: Ty,
+        align: u32,
+        holds: Holds,
+        read: Option<Ex>,
+    ) -> Res<Ty> {
         self.require_initializable_type(ty)?;
         let t = *self.t(ty);
         let open = t.size < 0 || self.has_flexible_member(ty);
-        let l = &mut self.g.link;
-        if open && l.syms[g].fl & G_DEFINED == 0 {
-            l.place(g, 0, align as u64, self.init_depth);
-        } else if open || !l.place_unless_placed(g, t.size as u64, align as u64, self.init_depth) {
+        let (l, depth) = (&mut self.g.link, self.init_depth);
+        let is_new = l.syms[g].fl & G_DEFINED == 0;
+        if open && is_new {
+            l.place(g, 0, align as u64, depth, holds);
+        } else if open || !l.place_unless_placed(g, t.size as u64, align as u64, depth, holds) {
             return self.err(DOES_NOT_FIT);
         }
         let at = (l.syms[g].addr - l.base) as u32;
@@ -583,7 +611,10 @@ impl Tu {
         self.init_depth -= open as u32;
         self.rewind(mark);
         if open {
-            self.g.link.extend(g, d.end as u64, self.init_depth);
+            self.g.link.extend(g, d.end as u64);
+        }
+        if is_new {
+            (self.g.link).take_no_room_for_zeros(g, align as u64, d.noted);
         }
         Ok(if t.size < 0 {
             self.array_of(t.base, len)? | ty & 3
@@ -690,7 +721,8 @@ impl Tu {
         if self.is_outside_of_code() {
             let g = self.g.link.local(b"", false);
             let noted = self.g.link.noted();
-            let ty = self.static_init(g, ty, t.align.max(s.at.align), None)?;
+            let holds = self.constants_in(ty).unwrap_or(Holds::Variables);
+            let ty = self.static_init(g, ty, t.align.max(s.at.align), holds, None)?;
             let is_constant = t.mt != AGG || t.kind == KVECTOR || ty & Q_CONST != 0;
             if is_constant && noted == self.g.link.noted() {
                 self.g.link.syms[g].fl |= G_CONSTANT;

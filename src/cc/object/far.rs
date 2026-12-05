@@ -144,6 +144,7 @@ impl Link {
         if it.plain_opcode == Some(0x8d) {
             self.write(far.at - 2, &[0x8b]);
             self.write(far.at, &word.wrapping_sub(end).to_le_bytes());
+            self.note_distance(far.at, Depends::Distance32, word);
             return true;
         }
         let register = code[it.operands_at] >> 3 & 7;
@@ -189,6 +190,7 @@ impl Link {
         first.push(0xe9);
         first.extend(end.wrapping_sub(detour + size).to_le_bytes());
         self.write(detour, &first);
+        self.note_distance(detour + loaded - 4, Depends::Distance32, word);
         let mut replacement = vec![0x90; it.len];
         replacement[0] = jump;
         replacement[1..5].copy_from_slice(&detour.wrapping_sub(start + 5).to_le_bytes());

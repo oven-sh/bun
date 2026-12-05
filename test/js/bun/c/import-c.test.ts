@@ -12,7 +12,7 @@ import {
   tempDir,
 } from "harness";
 import { mkfifo } from "mkfifo";
-import { appendFileSync, cpSync, existsSync, readdirSync, rmSync } from "node:fs";
+import { appendFileSync, chmodSync, cpSync, existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 
@@ -1022,18 +1022,23 @@ describe.skipIf(!isSupported).concurrent("programs", () => {
     bundles = tempDir("bundled-c", {});
     const built = await spawn([bunExe(), "build", "--target=bun", ...names, "--outdir=" + bundles], fixtures);
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+    const start = join(String(large), "start.js");
+    await Bun.write(start, `require(import.meta.dir + "/" + process.env.PROGRAM);`);
+    const all = ["--compile", "start.js", ...names, "--outfile=" + join(String(bundles), "out")];
+    expect(await spawn([bunExe(), "build", ...all], String(large))).toMatchObject({ stderr: "", exitCode: 0 });
   });
   afterAll(() => {
     bundles[Symbol.dispose]();
     large[Symbol.dispose]();
   });
 
-  async function check(name: string, entry: string, cwd = fixtures, env = {}) {
+  async function check(name: string, entry: string | undefined, cwd = fixtures, env = {}) {
     const digits = isWindows || (isArm64 && isMacOS) ? 53 : isArm64 ? 113 : 64;
     const variants = [...(isWindows ? [".windows"] : []), "." + digits, ""];
     const outputs = variants.map(variant => join(fixtures, name.replace(/\.c$/, variant + ".out")));
     const expected = await Bun.file(outputs.find(path => existsSync(path))!).text();
-    const { stdout, stderr, exitCode } = await spawn([bunExe(), entry], cwd, env);
+    const cmd = entry ? [bunExe(), entry] : [join(String(bundles), executable)];
+    const { stdout, stderr, exitCode } = await spawn(cmd, cwd, env);
     expect(stderr).toBe("");
     expect(stdout).toBe(normalizeBunSnapshot(expected));
     expect(exitCode).toBe(0);
@@ -1042,6 +1047,9 @@ describe.skipIf(!isSupported).concurrent("programs", () => {
   test.each(names)("%s, function by function", name => check(name, name, String(large)));
   test.each(names)("%s, optimized early", name => check(name, name, fixtures, { BUN_DEBUG_C_OPTIMIZE_AFTER: "20" }));
   test.each(names)("%s, bundled", name => check(name, join(String(bundles), name.replace(/\.c$/, ".js"))));
+  test.each(names)("%s, in an executable", name =>
+    check(name, undefined, fixtures, { PROGRAM: name.replace(/\.c$/, ".js") }),
+  );
 });
 
 describe.skipIf(!isSupported).concurrent("bun build", () => {
@@ -1058,6 +1066,7 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
     "index.js": `import { name } from "./lib.c"; console.log(name(2));`,
     "main.c": `#include <stdio.h>\nint main(int argc, char **argv) { printf("%d %s", argc, argv[1]); return 5; }`,
     "start.c": `#include <stdio.h>\n__attribute__((constructor)) static void start(void) { puts("constructor"); }`,
+    "large.c": `char a[200 << 20] = { 1 }; int main(int n) { a[sizeof a - n] = 2; return a[0] + a[sizeof a - 1]; }`,
     "bare.js": `import "./start.c";`,
     "add.txt": add,
     "attribute.js": `import { add } from "./add.txt" with { type: "c" }; console.log(add(1, 2));`,
@@ -1069,6 +1078,7 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
       __attribute__((noinline)) static void *down(int n) { return n ? down(n - 1) : deepest(); }
       int main(void) { return down(0) == down(9) ? 5 : 6; }`,
     "as-left.c": asLeftByParent,
+    "address-in-code.c": `void f(void) {}\n__asm__(".text\\n.quad ${isMacOS ? "_" : ""}f");`,
     "unused.c": `void nowhere(void);\nstatic void unused(void) { nowhere(); }\nint main(void) {}`,
     "unused-and-broken.c": `static int unused(void) { return missing; }\nint main(void) {}`,
   };
@@ -1123,20 +1133,100 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
   test("--compile for another processor", async () => {
     using dir = tempDir("cross-c", {
       "add.c": `#include <stdint.h>\nvoid missing_here(void);\nint32_t add(int32_t a, int32_t b) { return a + b; }\nvoid call(void) { missing_here(); }`,
-      "index.js": `
-        const image = Buffer.from(await Bun.embeddedFiles[0].arrayBuffer());
-        console.log(image.subarray(16, 16 + image.readUInt32LE(12)).toString());
-        console.log(image.includes(Buffer.from("${!isArm64 ? "0000010bc0035fd6" : isWindows ? "438d040ac3" : "8d0437c3"}", "hex")));
-        try { require("./add.c"); } catch (error) { console.log(error.message); }
-      `,
+      "index.js": `try { require("./add.c"); } catch (error) { console.log(error.message); }`,
     });
     const args = ["--target=bun-" + otherProcessor, "--compile-executable-path=" + bunExe(), "--outfile=out"];
     expect(await spawn([bunExe(), "build", "--compile", ...args, "index.js"], String(dir))).toMatchObject({
       exitCode: 0,
     });
+    const file = readFileSync(join(String(dir), executable));
+    const segments = file.subarray(file.lastIndexOf("\0bun c \0"));
+    const code = segments.subarray(segments.readUInt32LE(16), segments.readUInt32LE(20));
+    expect(code.toString("hex")).toContain(!isArm64 ? "0000010bc0035fd6" : isWindows ? "438d040ac3" : "8d0437c3");
     expect(await spawn([executable], String(dir))).toMatchObject({
-      stdout: `${otherProcessor}\ntrue\nthe compiled C code is damaged, or for another platform or version of Bun`,
+      stdout: "the compiled C code of this executable is damaged, or for another platform or version of Bun",
       exitCode: 0,
+    });
+  });
+
+  describe("the segments of an executable", () => {
+    const expected =
+      "code r-x executable\nliteral r-- executable\nconstant r-- executable\naddress r-- executable\ndata rw- executable";
+    let dir: ReturnType<typeof tempDir>;
+    beforeAll(async () => {
+      dir = tempDir("segments-c", {
+        "main.c": files["main.c"],
+        "index.js": "console.log(1)",
+        "deny.c": `
+          #include <sys/prctl.h>
+          #include <unistd.h>
+          int main(void) { return prctl(65, 1, 0, 0, 0) ? 77 : execl("out", "out", NULL); }`,
+        "fix.c": `
+          #include <sys/personality.h>
+          #include <unistd.h>
+          int main(void) { return personality(ADDR_NO_RANDOMIZE) < 0 ? 77 : execl("out", "out", NULL); }`,
+      });
+      const args = ["build", "--compile", join(import.meta.dir, "protection.c"), "--outfile=out"];
+      expect(await spawn([bunExe(), ...args], String(dir))).toMatchObject({ stderr: "", exitCode: 0 });
+    });
+    afterAll(() => dir[Symbol.dispose]());
+
+    test("hold code, constants and data", async () => {
+      expect(await spawn([executable], String(dir))).toMatchObject({ stdout: expected, exitCode: 0 });
+    });
+
+    test.skipIf(!isLinux || isASAN)("have another address each time", async () => {
+      const [first, second] = await Promise.all([1, 2].map(() => spawn([executable], String(dir))));
+      expect(first.stderr).not.toBe(second.stderr);
+    });
+
+    test.skipIf(!isLinux)("need no memory that is written and then run", async () => {
+      const { stdout, exitCode } = await spawn([bunExe(), "deny.c"], String(dir));
+      expect({ stdout, exitCode }).toEqual(
+        exitCode === 77 ? { stdout: "", exitCode } : { stdout: expected, exitCode: 0 },
+      );
+    });
+
+    test.skipIf(!isLinux)("stay where they are without address randomization", async () => {
+      const [first, second] = await Promise.all([1, 2].map(() => spawn([bunExe(), "fix.c"], String(dir))));
+      expect(first).toEqual(second);
+      expect(first.stdout).toBe(first.exitCode === 77 ? "" : expected);
+    });
+
+    test.skipIf(!isLinux)("are moved if the file cannot be read", async () => {
+      const copy = join(String(dir), "unreadable");
+      cpSync(join(String(dir), "out"), copy);
+      chmodSync(copy, 0o111);
+      expect(await spawn([copy], String(dir))).toMatchObject({
+        stderr: expect.stringMatching(/^0x[0-9a-f]{9,}$/),
+        exitCode: 0,
+      });
+    });
+
+    test.skipIf(!isWindows)("stay where they are when resources grow", async () => {
+      const icon = Buffer.alloc(22 + (1 << 20));
+      icon.set([0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 32, 0, 0, 0, 16, 0, 22]);
+      using dir = tempDir("icon-c", {
+        "icon.ico": icon,
+        "main.c": `
+          #include <stdio.h>
+          int main(void) {
+            __try { *(volatile int *)0 = 1; } __except (1) { puts("caught"); }
+          }`,
+      });
+      const args = ["build", "--compile", "main.c", "--windows-icon=icon.ico", "--outfile=out"];
+      expect(await spawn([bunExe(), ...args], String(dir))).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(await spawn([executable], String(dir))).toMatchObject({ stdout: "caught", exitCode: 0 });
+    });
+
+    test.each([
+      ["main.c", "2 arg", 5],
+      ["index.js", "1", 0],
+    ])("are replaced in an executable that is made of this one: %s", async (entry, stdout, exitCode) => {
+      const outfile = join(String(dir), "again-" + entry + ".exe");
+      const args = ["build", "--compile", entry, "--outfile=" + outfile];
+      expect(await spawn([executable, ...args], String(dir), { BUN_BE_BUN: "1" })).toMatchObject({ exitCode: 0 });
+      expect(await spawn([outfile, "arg"], String(dir))).toMatchObject({ stdout, stderr: "", exitCode });
     });
   });
 
@@ -1161,6 +1251,13 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
     expect(await build([bunExe(), "out/tail.js"], "--target=bun", "tail.c", "--outdir=out")).toMatchObject({
       stderr: "",
       exitCode: 5,
+    });
+  });
+
+  test("a large object with an initializer", async () => {
+    expect(await build([bunExe(), "out/large.js"], "--target=bun", "large.c", "--outdir=out")).toMatchObject({
+      stderr: "",
+      exitCode: 3,
     });
   });
 
@@ -1223,6 +1320,7 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
     [["--compile", "--target=bun-freebsd-x64", "index.js"], "C cannot be compiled for this target yet"],
     [["--compile", "--target=bun-" + otherProcessor, "lacks.c"], `could not find "nothing.h" for ${otherProcessor}`],
     [["--target=bun", "broken.js"], "broken.c:2:"],
+    [["--target=bun", "address-in-code.c"], "It has to be position-independent"],
   ])("%j fails", async (args, message) => {
     const { stderr, exitCode } = await run(files, "build", ...args);
     expect(stderr).toContain(message);

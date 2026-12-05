@@ -1551,7 +1551,7 @@ impl Tu {
         }
         self.declare(name, SY_TYPEDEF, ty, 0);
     }
-    fn qualifiers_of_elements(&self, mut ty: Ty) -> u32 {
+    pub(crate) fn qualifiers_of_elements(&self, mut ty: Ty) -> u32 {
         let mut qualifiers = ty & 3;
         while self.kind(ty) == KARRAY {
             ty = self.t(ty).base;
@@ -1573,6 +1573,7 @@ impl Tu {
                 } else {
                     1
                 });
+        let constants = self.constants_in(ty).filter(|_| at.section.is_none());
         if !matches!(initializer, Initializer::Absent) {
             let l = &mut self.g.link;
             match at.section.unwrap_or(self.section) {
@@ -1589,7 +1590,8 @@ impl Tu {
                 Initializer::Read(e) => Some(e),
                 _ => None,
             };
-            let ty = self.static_init(g, ty, align, read)?;
+            let holds = constants.unwrap_or(Holds::Variables);
+            let ty = self.static_init(g, ty, align, holds, read)?;
             self.syms[s].ty = ty;
             // A function that has been read without the value has to look the same when it is read again.
             let is_constant = g == first_unused
@@ -1608,6 +1610,11 @@ impl Tu {
             t.size as u64,
             align as u64,
             self.init_depth,
+            match constants {
+                _ if self.depth != 0 => Holds::Zeros,
+                Some(constants) if t.size < 4096 => constants,
+                _ => Holds::ZerosSoFar,
+            },
         ) && self.g.link.syms[g].fl & G_INIT == 0
         {
             return self.err(DOES_NOT_FIT);
@@ -1762,7 +1769,7 @@ impl Tu {
                 if self.g.options.common && self.syms[s].fl & SF_STATIC == 0 {
                     l.common.push((g, size as u64, align));
                 } else {
-                    l.place(g, size as u64, align as u64, 0);
+                    l.place(g, size as u64, align as u64, 0, Holds::ZerosSoFar);
                 }
             }
         }

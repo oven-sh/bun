@@ -14,10 +14,12 @@ mod os;
 mod program;
 #[cfg(unix)]
 mod pthreads;
+mod segments;
 mod stack;
 mod support;
 mod thread_local;
 
 pub use backend::Backend;
 pub use os::append_with_huge_pages;
-pub use program::{Image, Program, Purpose, System};
+pub use program::{Bound, Program, Purpose, System};
+pub use segments::Segments;

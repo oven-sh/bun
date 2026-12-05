@@ -324,6 +324,13 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
         uv_loop: crate::napi::uv::UvLoop::new(vm.handle()),
     }));
     RUNTIME_STATE.set(state);
+    if opts.is_main_thread
+        && let Some(graph) = bun_standalone_graph::Graph::get_ref()
+        && graph.has_c_files
+        && graph.native_code.is_null()
+    {
+        crate::ffi::c_module::copy_code_of(graph);
+    }
 
     vm.transpiler.with_mut(|t| {
         // With a module graph, `apply_standalone_runtime_flags` has yet to apply `compile.autoloadTsconfig: false`.
@@ -3286,7 +3293,7 @@ fn get_loader_and_virtual_source<'a>(
             }
             None => return Err(crate::Error::BlobNotFound),
         }
-    } else if let Some(image) = bun_standalone_graph::Graph::get_ref()
+    } else if let Some(file) = bun_standalone_graph::Graph::get_ref()
         .and_then(|graph| graph.find_ref(path.text))
         .filter(|file| file.loader == Loader::C)
     {
@@ -3294,7 +3301,7 @@ fn get_loader_and_virtual_source<'a>(
         virtual_source = Some(
             virtual_source_to_use.insert(bun_ast::Source::init_path_string(
                 path.text,
-                image.contents.as_bytes(),
+                file.contents.as_bytes(),
             )),
         );
     } else if let Some(module) = suffix.and_then(|suffix| suffix.module(path.text, specifier)) {

@@ -12,6 +12,7 @@ use bun_aot::{SourceProvider, WithoutServices};
 use bun_ast::{ASTMemoryAllocator, Loader, Log, Msg, SideEffects};
 use bun_core::ZBox;
 use bun_js_parser::{Define, ExpandedImportMetaGlob};
+use bun_options_types::aot_options::ReadListener;
 use bun_paths::{Path, to_native_in_place};
 use bun_react_compiler::Observer;
 use bun_resolver::compiled_program::{RefusedData, encode_refused_data};
@@ -33,6 +34,8 @@ use core::ptr::NonNull;
 pub(crate) struct BuildContext {
     bundle: NonNull<BundleV2<'static>>,
     pub module_prefix: Box<[u8]>,
+    pub first_entry_point: Option<(Vec<u8>, crate::c::Place)>,
+    pub before_read: Option<ReadListener>,
 }
 
 // SAFETY: immutable after its phase. `build` finishes setting up the carrier before `compile`
@@ -224,6 +227,8 @@ pub(crate) fn with_test_context<R>(
     let context = BuildContext {
         bundle: NonNull::from(&mut *bundle).cast(),
         module_prefix: Box::from(&b"/$bunfs/root/"[..]),
+        first_entry_point: None,
+        before_read: None,
     };
     then(&context)
 }
@@ -463,6 +468,8 @@ impl BundlerServices {
         let context = BuildContext {
             bundle,
             module_prefix: Box::from(module_prefix),
+            first_entry_point: None,
+            before_read: None,
         };
         let plugins = context
             .bundle()
@@ -492,6 +499,20 @@ impl BundlerServices {
     ) -> BundlerServices {
         self.assets = assets;
         self.assets_root = assets_root;
+        self
+    }
+
+    pub(crate) fn with_options(mut self, options: &bun_aot::Options<'_>, directory: &[u8]) -> Self {
+        let paths = &options.entry_points;
+        let place = match paths.len() {
+            1 => crate::c::Place::Alone,
+            _ => crate::c::Place::EntryPoint,
+        };
+        self.context
+            .before_read
+            .clone_from(&options.aot.before_read);
+        self.context.first_entry_point = (paths.first().filter(|_| !options.aot.runs_tests))
+            .map(|path| (super::paths::absolute_path(directory, path), place));
         self
     }
 

@@ -5,7 +5,7 @@ use crate::lex::{Text, tidy};
 use crate::link::{BYTES_OF_PROGRAM, G_FUNC, G_OF_OBJECT, Link, hash};
 use crate::object::{Place, Surroundings};
 use crate::pp::{File, OWN_HEADERS};
-use crate::target::{Arch, Target};
+use crate::target::{Arch, System, Target};
 use crate::tier::{Backend, Interrupted};
 use crate::types::*;
 use crate::unit::{MOST_BYTES_OF_TEXT, Tu};
@@ -116,7 +116,7 @@ impl Tuning {
     /// What a call takes from the counter. A turn of a loop takes one.
     pub(crate) const COST_OF_CALL: i32 = 15;
     pub(crate) const WHEN_OPTIMIZING: Tuning = Tuning::inlining(150, 100_000);
-    const FOR_IMAGE: Tuning = Tuning::inlining(40, 400);
+    const WHEN_IT_RUNS_ELSEWHERE: Tuning = Tuning::inlining(40, 400);
 
     const fn inlining(inline: u32, inline_always: u32) -> Tuning {
         Tuning {
@@ -232,6 +232,27 @@ pub struct Interface {
     pub destructors: Vec<usize>,
     /// Each is a `PIMAGE_TLS_CALLBACK`.
     pub callbacks_for_threads: Vec<usize>,
+}
+
+impl Signature {
+    pub fn uses_napi(&self) -> bool {
+        let mut all = self.parameters.iter().chain([&self.result]);
+        all.any(|it| matches!(it, ValueType::NapiEnv | ValueType::NapiValue))
+    }
+}
+
+impl Interface {
+    pub fn export(&self, name: &[u8]) -> Option<&Export> {
+        self.exports.iter().find(|it| it.name == name)
+    }
+
+    pub fn entry_point(&self, target: Target) -> Option<&Export> {
+        let names: &[&[u8]] = match target.system {
+            System::Windows => &[b"main", b"wmain", b"WinMain", b"wWinMain"],
+            _ => &[b"main"],
+        };
+        names.iter().find_map(|name| self.export(name))
+    }
 }
 
 /// What all translation units share.
@@ -406,7 +427,7 @@ pub struct Compiler {
 }
 
 impl Compiler {
-    /// Without a machine to run on, the program is for `into_image`.
+    /// Without a machine to run on, the program is for `into_relocatable`.
     pub fn compile(
         host: Box<dyn Host>,
         options: Options,
@@ -502,7 +523,7 @@ impl Compiler {
                 g.link.counter_ran_out = g.link.way_into_compiler(context, counter_ran_out);
             }
         } else {
-            g.tuning = Tuning::FOR_IMAGE;
+            g.tuning = Tuning::WHEN_IT_RUNS_ELSEWHERE;
             g.lazy = g.optimizes_ahead();
             g.options.leaves_out_what_is_unused = true;
         }
@@ -607,8 +628,8 @@ impl Compiler {
     }
 
     /// Of a program that has been compiled without a machine.
-    pub fn into_image(self, role: crate::image::Role) -> Vec<u8> {
-        crate::image::write(self.tu.g.link, role, &self.interface)
+    pub fn into_relocatable(self, role: crate::relocatable::Role) -> Vec<u8> {
+        crate::relocatable::write(self.tu.g.link, role, &self.interface)
     }
 }
 
@@ -726,6 +747,8 @@ impl Tu {
             });
         }
         self.finish_linking()?;
+        self.g.link.refuse_addresses_in_code();
+        self.check_linking()?;
         Ok(interface)
     }
 }

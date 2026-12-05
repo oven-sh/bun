@@ -88,6 +88,13 @@ impl Target {
         }
     }
 
+    pub(crate) fn named(name: &[u8]) -> Option<Target> {
+        use System::*;
+        let all = [LinuxGnu, LinuxMusl, MacOs, Windows].into_iter();
+        all.flat_map(|system| [Arch::X64, Arch::Arm64].map(|arch| Target { arch, system }))
+            .find(|it| it.name().as_bytes() == name)
+    }
+
     /// Where the headers of the C library lie on this machine, if it has them.
     pub fn directories_of_headers(
         self,

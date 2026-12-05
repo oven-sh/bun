@@ -3,9 +3,11 @@ use core::mem::size_of;
 // `std.macho` types ported locally (see macho_types.rs).
 use crate::align_up as align_size;
 use crate::image::KnownSection;
+use crate::macho_ranges::{CUT_ALIGNMENT, begins_native_segments, native_segment_commands};
 use crate::macho_types as macho;
 use crate::macho_types::{BlobIndex, CodeDirectory, CommandKind, SuperBlob, command_kind};
 use crate::mapped_file::{Blocks, FileBytes, ReadOnce};
+use crate::native_code::{NativeCode, offset_behind_payload};
 use crate::{read_struct, write_struct};
 
 use bun_core::env_var::feature_flag;
@@ -138,14 +140,36 @@ impl MachoFile {
         }))
     }
 
+    /// As the load commands count.
+    pub fn native_code_address(&self, payload_length: u64) -> Option<u64> {
+        let segments = self
+            .iterator()
+            .filter(|it| it.hdr.cmd == macho::LC::SEGMENT_64);
+        let mut segments = segments.filter_map(|it| it.cast::<macho::segment_command_64>());
+        let payload = segments.find(|it| it.seg_name() == b"__BUN")?;
+        Some(payload.vmaddr + offset_behind_payload(payload_length, CUT_ALIGNMENT))
+    }
+
     pub fn write_section(&mut self, data: &[u8], has_code: bool) -> Result<(), MachoError> {
-        let blob_alignment: u64 = 16 * 1024;
+        self.write_sections(data, has_code, None)
+    }
+
+    /// `native`: for a template that `prepare_for_native_code` has seen to.
+    pub fn write_sections(
+        &mut self,
+        data: &[u8],
+        has_code: bool,
+        native: Option<NativeCode<'_>>,
+    ) -> Result<(), MachoError> {
+        let blob_alignment: u64 = CUT_ALIGNMENT;
         const PAGE_SIZE: u64 = 1 << 12;
         const HASH_SIZE: usize = 32; // SHA256 = 32 bytes
 
         let header_size = size_of::<u64>() as u64;
         let total_size = header_size + data.len() as u64;
-        let mut aligned_size = align_size(total_size, blob_alignment);
+        let native_at = align_size(total_size, blob_alignment);
+        let mut aligned_size = native_at + native.map_or(0, |it| it.bytes.len() as u64);
+        let mut native_commands_at: Option<usize> = None;
 
         // Look for existing __BUN,__BUN section
 
@@ -203,9 +227,9 @@ impl MachoFile {
                                     self.section = sect;
 
                                     // Update segment with proper sizes and alignment
-                                    self.segment.vmsize =
-                                        align_vmsize(aligned_size, blob_alignment);
-                                    self.segment.filesize = aligned_size;
+                                    let own_size = native.map_or(aligned_size, |_| native_at);
+                                    self.segment.vmsize = align_vmsize(own_size, blob_alignment);
+                                    self.segment.filesize = own_size;
                                     let protection = if has_code {
                                         macho::PROT::READ | macho::PROT::EXECUTE
                                     } else {
@@ -247,6 +271,8 @@ impl MachoFile {
                         }
                     } else if command.seg_name() == SEG_LINKEDIT {
                         linkedit_seg_idx = Some(entry.start);
+                    } else if begins_native_segments(&command) {
+                        native_commands_at = Some(entry.start);
                     }
                 }
                 macho::LC::CODE_SIGNATURE => {
@@ -256,7 +282,7 @@ impl MachoFile {
             }
         }
 
-        if !found_bun {
+        if !found_bun || native.is_some() != native_commands_at.is_some() {
             return Err(MachoError::InvalidObject);
         }
 
@@ -338,19 +364,34 @@ impl MachoFile {
             &mut self.data[original_fileoff as usize..][data.len() + 8..aligned_size as usize];
         padding_bytes.fill(0);
 
+        let mut zeros_behind = 0;
+        if let (Some(native), Some(commands_at)) = (native, native_commands_at) {
+            let file = original_fileoff + native_at..original_fileoff + aligned_size;
+            self.data[file.start as usize..][..native.bytes.len()].copy_from_slice(native.bytes);
+            let commands = native_segment_commands(&native, self.segment.vmaddr + native_at, file)
+                .map_err(|_| MachoError::ExecutableTooLarge)?;
+            if commands_at + commands.len() != linkedit_seg_idx
+                || self.section.addr != self.segment.vmaddr
+            {
+                return Err(MachoError::InvalidObject);
+            }
+            self.data[commands_at..linkedit_seg_idx].copy_from_slice(&commands);
+            zeros_behind = (native_at + native.end).saturating_sub(aligned_size);
+        }
+
         if let Some(idx) = code_sign_cmd_idx {
             let cs: macho::linkedit_data_command =
                 read_struct(&self.data[idx..][..size_of::<macho::linkedit_data_command>()]);
             sig_size = cs.datasize as usize;
         }
 
-        if size_diff != 0 {
+        if size_diff + zeros_behind != 0 {
             // We move the offsets of the LINKEDIT segment ahead by `size_diff`
             let seg_sz = size_of::<macho::segment_command_64>();
             let mut v: macho::segment_command_64 =
                 read_struct(&self.data[linkedit_seg_idx..][..seg_sz]);
             v.fileoff += size_diff;
-            v.vmaddr += size_diff;
+            v.vmaddr += size_diff + zeros_behind;
             write_struct(&mut self.data[linkedit_seg_idx..][..seg_sz], &v);
         }
 

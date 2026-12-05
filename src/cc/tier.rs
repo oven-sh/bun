@@ -167,7 +167,7 @@ impl Link {
         let s = self.syms[d.a];
         if !self.defines(d.a) && !(self.runs_here() && s.fl & G_IMPORT != 0) {
             d.x = THROUGH_WORD;
-        } else if !self.indirect && s.addr == 0 {
+        } else if !self.indirect && (s.addr == 0 || self.place_beside(d.a, d.imm()).is_none()) {
             self.want(d.a);
         } else {
             let mut address = self.final_address(d.a);
@@ -487,7 +487,7 @@ impl Tu {
         let backend = self.g.backend.as_mut().expect("there is one");
         backend.compile(&functions, &mut self.g.link)
     }
-    /// For an image.
+    /// For what is built ahead of time.
     pub(crate) fn optimize_what_is_used(&mut self) -> Res {
         let (mut next, mut jobs, mut nodes) = (0, Vec::new(), 0);
         loop {

@@ -2,7 +2,8 @@
 use crate::os::is_main_thread;
 use crate::thread_local::{Copies, free};
 use core::ffi::{CStr, c_int, c_void};
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering::SeqCst};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering::SeqCst};
+use std::alloc::{Layout, handle_alloc_error};
 use std::thread::Thread;
 
 /// `PTHREAD_DESTRUCTOR_ITERATIONS`
@@ -11,6 +12,8 @@ const ROUND: usize = 7;
 const IS_COUNTED: usize = 8;
 
 static RUNNING: AtomicU32 = AtomicU32::new(0);
+/// Another one has forked.
+static HAS_NO_MAIN_THREAD: AtomicBool = AtomicBool::new(false);
 static WAITS_FOR_THE_LAST: AtomicPtr<Thread> = AtomicPtr::new(core::ptr::null_mut());
 
 /// The address of the copies, `IS_COUNTED`, and the round of destructors that comes next.
@@ -39,9 +42,10 @@ pub(crate) fn keep_copies(copies: *mut Copies) {
 
 fn key() -> libc::pthread_key_t {
     extern "C" fn after_fork_in_child() {
-        RUNNING.store(0, SeqCst);
+        let is_counted = state() & IS_COUNTED != 0;
+        RUNNING.store(is_counted.into(), SeqCst);
+        HAS_NO_MAIN_THREAD.store(is_counted, SeqCst);
         WAITS_FOR_THE_LAST.store(core::ptr::null_mut(), SeqCst);
-        set_state(state() & !IS_COUNTED);
     }
     static KEY: std::sync::OnceLock<libc::pthread_key_t> = std::sync::OnceLock::new();
     *KEY.get_or_init(|| {
@@ -60,9 +64,15 @@ unsafe extern "C" fn at_end_of_thread(state: *mut c_void) {
     if state & ROUND < ROUNDS_OF_DESTRUCTORS {
         return set_state(state + 1);
     }
+    let is_last = state & IS_COUNTED != 0 && RUNNING.fetch_sub(1, SeqCst) == 1;
+    if is_last && HAS_NO_MAIN_THREAD.load(SeqCst) {
+        set_state(state & !IS_COUNTED);
+        // SAFETY: ends the process.
+        unsafe { libc::exit(0) };
+    }
     // SAFETY: the key no longer has them.
     unsafe { free(copies_in(state)) };
-    if state & IS_COUNTED != 0 && RUNNING.fetch_sub(1, SeqCst) == 1 {
+    if is_last {
         // SAFETY: null, or leaked by `pthread_exit`.
         unsafe { WAITS_FOR_THE_LAST.load(SeqCst).as_ref() }.map(Thread::unpark);
     }
@@ -70,10 +80,12 @@ unsafe extern "C" fn at_end_of_thread(state: *mut c_void) {
 
 type Start = unsafe extern "C" fn(*mut c_void) -> usize;
 
-unsafe extern "C" fn run(start: *mut c_void) -> usize {
+/// Bun's allocator would start a thread of its own.
+unsafe extern "C" fn run(note: *mut c_void) -> usize {
     // SAFETY: made by `count`.
     unsafe {
-        let (start, argument) = *Box::from_raw(start.cast::<(Start, *mut c_void)>());
+        let (start, argument) = note.cast::<(Start, *mut c_void)>().read();
+        libc::free(note);
         set_state(IS_COUNTED | 1);
         start(argument)
     }
@@ -81,12 +93,19 @@ unsafe extern "C" fn run(start: *mut c_void) -> usize {
 
 fn count(start: Start, argument: *mut c_void, create: impl FnOnce(*mut c_void) -> c_int) -> c_int {
     key();
+    let layout = Layout::new::<(Start, *mut c_void)>();
+    // SAFETY: returns null or that many bytes.
+    let note = unsafe { libc::malloc(layout.size()) };
+    if note.is_null() {
+        handle_alloc_error(layout);
+    }
+    // SAFETY: as above.
+    unsafe { note.cast::<(Start, *mut c_void)>().write((start, argument)) };
     RUNNING.fetch_add(1, SeqCst);
-    let start = Box::into_raw(Box::new((start, argument)));
-    let error = create(start.cast());
+    let error = create(note);
     if error != 0 {
         // SAFETY: no thread has taken it.
-        drop(unsafe { Box::from_raw(start) });
+        unsafe { libc::free(note) };
         RUNNING.fetch_sub(1, SeqCst);
     }
     error
@@ -154,7 +173,7 @@ unsafe extern "C" fn thrd_create(thread: usize, start: Start, argument: *mut c_v
 unsafe extern "C" fn pthread_exit(result: usize) -> ! {
     // SAFETY: as above.
     unsafe {
-        if !is_main_thread() {
+        if !is_main_thread() || state() & IS_COUNTED != 0 {
             core::mem::transmute::<usize, unsafe extern "C" fn(usize) -> !>(
                 PTHREAD_EXIT.load(SeqCst),
             )(result);

@@ -61,6 +61,8 @@ pub(crate) mod jsonc_object;
 pub(crate) mod markdown_object;
 #[path = "api/NativePromiseContext.rs"]
 pub(crate) mod native_promise_context;
+#[path = "api/open.rs"]
+pub(crate) mod open;
 #[path = "api/output_file_jsc.rs"]
 pub(crate) mod output_file_jsc;
 #[path = "api/standalone_graph_jsc.rs"]

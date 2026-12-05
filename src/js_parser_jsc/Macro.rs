@@ -178,13 +178,15 @@ fn call_macro(
             input_specifier,
         )
     {
-        log.add_range_warning_fmt(
+        log.add_range_warning_fmt_with_note(
             Some(source),
             import_range,
             format_args!(
-                "The \"macro\" condition of \"{}\" was not used: package.json lists it after a condition that matched first. List \"macro\" first",
+                "The \"macro\" condition of \"{}\" was not used, because its package.json lists it after a condition that matched first",
                 bstr::BStr::new(import_record_path_without_macro_prefix)
             ),
+            format_args!("List \"macro\" before the other conditions"),
+            import_range,
         );
     }
     Err(err)

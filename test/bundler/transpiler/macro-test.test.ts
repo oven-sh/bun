@@ -1073,23 +1073,49 @@ describe.concurrent('the "macro" export condition', () => {
     }).toEqual({ macroLast: ["index.js"], browserFirstInBun: `"index.macro.js"` });
   });
 
-  test.each(["run", "build"])("bun %s tells a macro that failed that it was not taken", async command => {
-    const files = (exports: object) => ({
-      "node_modules/pkg/package.json": JSON.stringify({ name: "pkg", exports }),
-      "node_modules/pkg/index.js": `export const notTheMacro = 1;`,
-      "node_modules/pkg/index.macro.js": `export const who = () => { throw new Error("thrown by the macro"); };`,
-      "index.ts": `import { who } from "pkg" with { type: "macro" };\nconsole.log(who());`,
-    });
-    const hint = `The "macro" condition of "pkg" was not used: package.json lists it after a condition that matched first. List "macro" first`;
+  describe.each(["run", "build"])("bun %s tells a macro that failed that it was not taken", command => {
+    const hint = [
+      `warn: The "macro" condition of "pkg" was not used, because its package.json lists it after a condition that matched first`,
+      `note: List "macro" before the other conditions`,
+    ];
     const macroLast = { import: "./index.js", default: "./index.js", macro: "./index.macro.js" };
-    const failure = async (exports: object) => {
-      const { stderr, exitCode } = command === "run" ? await run(files(exports)) : await build(files(exports));
-      return { stderr: stderr.includes(hint) ? "has the hint" : stderr, exitCode };
-    };
-    expect(await failure(macroLast)).toEqual({ stderr: "has the hint", exitCode: 1 });
-    const macroFirst = await failure({ macro: "./index.macro.js", default: "./index.js" });
-    expect(macroFirst.stderr).toContain("thrown by the macro");
-    expect(macroFirst.exitCode).toBe(1);
+    async function failure(exports: object, indexJs: string) {
+      const files = {
+        "node_modules/pkg/package.json": JSON.stringify({ name: "pkg", exports }),
+        "node_modules/pkg/index.js": indexJs,
+        "node_modules/pkg/index.macro.js": `export const who = () => { throw new Error("thrown by index.macro.js"); };`,
+        "index.ts": `import { who } from "pkg" with { type: "macro" };\nconsole.log(who());`,
+      };
+      const { stderr, exitCode } = command === "run" ? await run(files) : await build(files);
+      const messages = stderr.split("\n").filter(line => /^(error|warn|note): /.test(line));
+      return { messages, exitCode };
+    }
+
+    test("when the other file does not have the macro", async () => {
+      expect(await failure(macroLast, `export const notTheMacro = 1;`)).toEqual({
+        messages: [
+          expect.stringContaining("error: Macro 'who' not found in "),
+          ...hint,
+          "error: The macro failed: MacroLoadError",
+        ],
+        exitCode: 1,
+      });
+    });
+
+    test("when the macro of the other file throws", async () => {
+      const indexJs = `export const who = () => { throw new Error("thrown by index.js"); };`;
+      expect(await failure(macroLast, indexJs)).toEqual({
+        messages: ["error: thrown by index.js", ...hint, "error: This macro threw an exception"],
+        exitCode: 1,
+      });
+    });
+
+    test("and not a macro that it took", async () => {
+      expect(await failure({ macro: "./index.macro.js", default: "./index.js" }, "")).toEqual({
+        messages: ["error: thrown by index.macro.js", "error: This macro threw an exception"],
+        exitCode: 1,
+      });
+    });
   });
 
   test("keeps the conditions of the build for a macro import", async () => {

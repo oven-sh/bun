@@ -79,13 +79,11 @@ private:
     /* A read that HttpContext::onData() is parsing. */
     struct Parse {
         struct us_socket_t *socket;
-        /* A handler of that one ticks the loop (waitForPromise). */
-        Parse *outer;
         const char *endOfRead;
         /* The new owner already has what follows the request head in this read. */
         bool restOfReadTaken = false;
     };
-    /* The innermost one, nullptr outside a parse. */
+    /* nullptr outside a parse. */
     Parse *parsing = nullptr;
 
     HttpRouter<RouterData> router;
@@ -124,17 +122,12 @@ public:
 
     /* Per socket: the response of another one can complete under a parse, in a microtask of the dispatch. */
     bool isParsing(struct us_socket_t *s) const {
-        for (Parse *parse = parsing; parse; parse = parse->outer) {
-            if (parse->socket == s) {
-                return true;
-            }
-        }
-        return false;
+        return parsing && parsing->socket == s;
     }
 
     void markRestOfReadTaken(struct us_socket_t *s) {
-        for (Parse *parse = parsing; parse; parse = parse->outer) {
-            parse->restOfReadTaken |= parse->socket == s;
+        if (isParsing(s)) {
+            parsing->restOfReadTaken = true;
         }
     }
 };

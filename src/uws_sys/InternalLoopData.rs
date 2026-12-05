@@ -16,7 +16,7 @@ type LoopDataMutex = *mut c_void;
 #[cfg(not(windows))]
 type LoopDataMutex = u32;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque C handle from `us_internal_create_async`.
     pub struct us_internal_async;
 }
@@ -62,7 +62,6 @@ pub struct InternalLoopData {
     // SAFETY: erased `Option<&'static jsc::VM>` — tier-0 crate cannot name jsc types.
     // Higher tier (`bun_runtime`) casts this back when reading.
     pub jsc_vm: Cell<*const c_void>,
-    tick_depth: Cell<c_int>,
     num_unresumable_sockets: Cell<c_int>,
     /// `us_internal_unresumable_socket_t *`. Only `loop.c` reads or frees this list.
     unresumable_sockets: Cell<*mut c_void>,
@@ -80,18 +79,12 @@ impl InternalLoopData {
         self.head.get()
     }
 
-    /// Ends the sleep of an outermost POSIX tick at `monotonic_ns`, unless the loop already wakes to trim its own buffers.
+    /// Ends the sleep of a POSIX tick at `monotonic_ns`, unless the loop already wakes to trim its own buffers.
     #[inline]
     pub fn wake_to_trim_scratch(&self, monotonic_ns: u64) {
         if self.scratch_trim_ns.get() == 0 {
             self.scratch_trim_ns.set(monotonic_ns as i64);
         }
-    }
-
-    /// A tick is on the stack, so one of its handlers may be too.
-    #[inline]
-    pub fn is_ticking(&self) -> bool {
-        self.tick_depth.get() > 0
     }
 
     #[inline]
@@ -125,14 +118,6 @@ impl InternalLoopData {
     pub fn set_parent_raw(&self, tag: c_char, ptr: *mut c_void) {
         self.parent_tag.set(tag);
         self.parent_ptr.set(ptr);
-    }
-
-    /// For a handler that may run outside of a tick. It can close sockets, then tick the loop.
-    pub(crate) fn keeping_closed_sockets<R>(&self, f: impl FnOnce() -> R) -> R {
-        self.tick_depth.update(|depth| depth + 1);
-        let result = f();
-        self.tick_depth.update(|depth| depth - 1);
-        result
     }
 
     #[inline]

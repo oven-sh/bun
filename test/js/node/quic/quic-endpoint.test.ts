@@ -1276,27 +1276,6 @@ describe.concurrent("the event loop", () => {
     `;
     expect(await run(body)).toEqual(promptly);
   });
-
-  test("keeps serving an endpoint while one of its callbacks runs the loop", async () => {
-    const body = `
-      import { runEventLoopUntil } from "bun:internal-for-testing";
-      const received = Promise.withResolvers();
-      const server = await serve(session => {
-        session.closed.catch(() => {});
-        session.ondatagram = received.resolve;
-      });
-      await dial(server.address, {
-        onhandshake() {
-          const start = performance.now();
-          this.sendDatagram(Uint8Array.of(1));
-          runEventLoopUntil(received.promise);
-          console.log(since(start));
-          process.exit(0);
-        },
-      });
-    `;
-    expect(await run(body)).toEqual(promptly);
-  });
 });
 
 describe.skipIf(isWindows)("endpoint UDP socket options", () => {

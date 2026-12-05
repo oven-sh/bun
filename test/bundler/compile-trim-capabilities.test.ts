@@ -244,6 +244,29 @@ test.each([
   ["a jump that begins the second function is a place", "c300e939000000", "800602", 3],
   // the last byte of an instruction; call stub
   ["a call in a function that begins ahead of the section is a place", "00e83a000000", "f005", 2],
+  // cmp dword ptr [rbp - 1], 5; cmp [rax], al; add [rax], al; call stub
+  ["an `ff 05` in the operands of a `cmp` is no place", "837dff0538000000e833000000", "8006", 9],
+  // nop; mov eax, 0x840f0000; add ss:[rax], al; add al, al; call stub
+  ["a `0f 84` in the operand of a `mov` is no place", "90b800000f8436000000c0e830000000", "8006", 12],
+  // call [rip + 0x3a]
+  ["an indirect call is a place", "ff153a000000", "8006", 2],
+  // vprotd xmm0, xmm1, 7; call [rip + 0x34]
+  [
+    "an indirect call behind an instruction that the scan does not know is a place",
+    "8fe878c2c107ff1534000000",
+    "8006",
+    8,
+  ],
+  // ret; one zero; mov rax, [rip + 0x37]
+  ["an operand in a function that the list lacks is a place", "c300488b0537000000", "8006", 5],
+  // je stub
+  ["a conditional jump is a place", "0f843a000000", "8006", 2],
+  // lea rax, [rip + 0x39]
+  ["an operand behind a REX prefix is a place", "488d0539000000", "8006", 3],
+  // notrack jmp [rip + 0x39]
+  ["an operand behind a legacy prefix is a place", "3eff2539000000", "8006", 3],
+  // bnd call stub
+  ["a call behind a legacy prefix is a place", "f2e83a000000", "8006", 2],
 ])("in a Mach-O file for x64 %s", (_, code, distances, place) => {
   const { file, base, text, functionStarts } = machOWithOneStub(false);
   file.writeUInt32LE(0x01000007, 4);

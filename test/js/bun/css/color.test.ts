@@ -959,6 +959,16 @@ describe("the hue of a color converted to a grey is missing", () => {
   );
 });
 
+describe("color-mix() constrains the hues to 0..360", () => {
+  test.each([
+    ["color-mix(in oklch, oklch(50% .1 160deg), oklch(50% .1 350deg))", "#845a0f"],
+    ["color-mix(in oklch, oklch(50% .1 -200deg), oklch(50% .1 350deg))", "#845a0f"],
+    ["color-mix(in oklch, oklch(50% .1 160deg), oklch(50% .1 710deg))", "#845a0f"],
+  ])("%s is %s", (input, expected) => {
+    expect(color(input, "hex")).toBe(expected);
+  });
+});
+
 describe("named colors in any letter case", () => {
   test.each([
     ["Red", "#ff0000"],

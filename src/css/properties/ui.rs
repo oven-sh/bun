@@ -2,6 +2,7 @@
 use crate as css;
 
 use css::css_properties::Property;
+use css::css_values::ident::CustomIdent;
 use css::{PrintErr, Printer, PropertyHandlerContext};
 
 // bumpalo::Bump re-export (CSS is an arena crate)
@@ -26,9 +27,9 @@ impl ColorScheme {
         input: &mut css::Parser<'_, 'bump>,
     ) -> css::Result<'bump, ColorScheme> {
         let mut res = ColorScheme::empty();
-        let ident = input.expect_ident()?;
+        let ident = CustomIdent::parse(input)?;
 
-        if let Some(value) = color_scheme_map_get(ident) {
+        if let Some(value) = color_scheme_map_get(ident.v) {
             match value {
                 ColorSchemeKeyword::Normal => return Ok(res),
                 ColorSchemeKeyword::Only => res.insert(ColorScheme::ONLY),
@@ -37,8 +38,8 @@ impl ColorScheme {
             }
         }
 
-        while let Ok(i) = input.try_parse(|p| p.expect_ident()) {
-            if let Some(value) = color_scheme_map_get(i) {
+        while let Ok(i) = input.try_parse(CustomIdent::parse) {
+            if let Some(value) = color_scheme_map_get(i.v) {
                 match value {
                     ColorSchemeKeyword::Normal => {
                         return Err(input.new_custom_error(css::ParserError::invalid_value));
@@ -49,7 +50,7 @@ impl ColorScheme {
                             return Err(input.new_custom_error(css::ParserError::invalid_value));
                         }
                         res.insert(ColorScheme::ONLY);
-                        return Ok(res);
+                        break;
                     }
                     ColorSchemeKeyword::Light => {
                         if res.contains(ColorScheme::DARK) && !res.contains(ColorScheme::LIGHT) {
@@ -62,8 +63,8 @@ impl ColorScheme {
             }
         }
 
-        // `inherit` or `auto`: without a scheme we know, the value is not `normal`.
-        if res.is_empty() {
+        // `auto` or `only foo`: without a scheme we know, the value is kept as written.
+        if !res.intersects(ColorScheme::LIGHT | ColorScheme::DARK) {
             return Err(input.new_custom_error(css::ParserError::invalid_value));
         }
 
@@ -99,7 +100,6 @@ impl ColorScheme {
     }
 }
 
-// ≤8 entries → plain match on bytes.
 #[derive(Clone, Copy)]
 enum ColorSchemeKeyword {
     Normal,
@@ -109,13 +109,13 @@ enum ColorSchemeKeyword {
 }
 
 fn color_scheme_map_get(ident: &[u8]) -> Option<ColorSchemeKeyword> {
-    match ident {
+    crate::match_ignore_ascii_case! { ident, {
         b"normal" => Some(ColorSchemeKeyword::Normal),
         b"only" => Some(ColorSchemeKeyword::Only),
         b"light" => Some(ColorSchemeKeyword::Light),
         b"dark" => Some(ColorSchemeKeyword::Dark),
         _ => None,
-    }
+    }}
 }
 
 #[derive(Default)]

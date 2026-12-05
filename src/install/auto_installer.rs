@@ -136,8 +136,7 @@ static WAKES: AtomicU32 = AtomicU32::new(0);
 /// Threads blocked on `WAKES` (Workers share the manager). At zero a wake skips the syscall.
 static PARKED: AtomicU32 = AtomicU32::new(0);
 
-/// Blocks the thread, because an event loop would run timers inside `require()`. Uses SeqCst
-/// because each side writes its own word and then reads the other's.
+/// Blocks the thread. Uses SeqCst because each side writes its own word and then reads the other's.
 pub(crate) struct Parked(());
 
 impl Parked {

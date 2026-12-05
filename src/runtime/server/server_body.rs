@@ -2228,6 +2228,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         jsc::mark_binding!();
         // SAFETY: `this` is the live heap server registered as the callback's user data.
         let server = unsafe { &*this };
+        debug_assert!(!server.vm().jsc_vm().is_entered());
 
         let method = method.or_else(|| http::Method::which(req.method()));
 

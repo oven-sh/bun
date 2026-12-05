@@ -264,7 +264,6 @@ impl Peer {
 enum Before {
     Greeting,
     TlsHandshake,
-    IdentityCheck,
     NativeVerdict,
     CachingVerdict,
     VerdictAfterSwitchToNative,
@@ -287,10 +286,9 @@ impl Before {
         Self::PublicKey,
         Self::PublicKeyAfterTwoSwitches,
     ];
-    const OTHERS: [Self; 6] = [
+    const OTHERS: [Self; 5] = [
         Self::Greeting,
         Self::TlsHandshake,
-        Self::IdentityCheck,
         Self::SessionSetup,
         Self::Ready,
         Self::Failed,
@@ -301,7 +299,7 @@ impl Before {
         let to = |plugin| packet(2, &switch(plugin));
         let script = match self {
             Self::Greeting | Self::Failed => vec![],
-            Self::TlsHandshake | Self::IdentityCheck => vec![greeting(MODERN | SSL, CACHING)],
+            Self::TlsHandshake => vec![greeting(MODERN | SSL, CACHING)],
             Self::NativeVerdict => vec![greets(NATIVE)],
             Self::CachingVerdict => vec![greets(CACHING)],
             Self::VerdictAfterSwitchToNative => vec![greets(NATIVE), to(NATIVE)],
@@ -318,10 +316,8 @@ impl Before {
         };
         let mut peer = Peer::new("pw", SSLMode::Prefer);
         peer.feed(&script.concat(), None);
-        match self {
-            Self::IdentityCheck => peer.session.on_tls_handshake(),
-            Self::Failed => peer.session.fail(),
-            _ => {}
+        if self == Self::Failed {
+            peer.session.fail();
         }
         peer
     }
@@ -403,7 +399,6 @@ fn login_state_by_packet() {
     let mut listed = vec![
         (Greeting, Err, SERVER_ERROR),
         (Greeting, EmptyPacket, MALFORMED),
-        (IdentityCheck, Err, SERVER_ERROR),
         (NativeVerdict, SwitchToNative, After::Verdict),
         (CachingVerdict, SwitchToNative, After::Verdict),
         (VerdictAfterSwitchFromPublicKey, SwitchToNative, After::Verdict),
@@ -475,9 +470,6 @@ fn the_login_follows_the_identity_check() {
     peer.feed(&greeting(MODERN | SSL, SHA256), None);
     let ssl_request = core::mem::take(&mut peer.out);
     assert_eq!(ssl_request[..4], [32, 0, 0, 1]);
-    peer.session.on_identity_accepted(&mut peer.out).unwrap();
-    peer.session.on_tls_handshake();
-    assert_eq!(peer.out, b"");
     peer.session.on_identity_accepted(&mut peer.out).unwrap();
     assert_eq!(peer.out[3], 2);
     assert_eq!(peer.out[4..36], ssl_request[4..]);

@@ -615,6 +615,7 @@ fn transpile(
     let log = unsafe { &mut *transpiler.log };
     *log = bun_ast::Log::init();
     let mut file = None;
+    let mut data_url_body = Vec::new();
     let options = &transpiler.options;
     let parse_options = ParseOptions {
         arena: &arena,
@@ -630,6 +631,7 @@ fn transpile(
         experimental_decorators: options.experimental_decorators,
         use_define_for_class_fields: options.use_define_for_class_fields,
         virtual_source,
+        data_url_body: Some(&mut data_url_body),
         replace_exports: Default::default(),
         dont_bundle_twice: true,
         allow_commonjs: true,
@@ -673,6 +675,7 @@ fn transpile(
             transpiler
                 .print_with_source_map(&arena, parsed, &mut tools.printer, format, &chunk, None)
                 .ok()?;
+            drop(data_url_body);
             let code = tools.printer.ctx.get_written();
             let mappings = chunk.take().map_or_else(Vec::new, |it| it.buffer.list);
             cache.put(code, &mappings, None).ok()?;

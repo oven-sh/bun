@@ -1,7 +1,7 @@
 #![allow(non_snake_case)]
 #![allow(non_upper_case_globals)]
 #![warn(unused_must_use)]
-#![feature(adt_const_params, allocator_ext)]
+#![feature(adt_const_params)]
 #![feature(core_io_borrowed_buf)]
 #![cfg_attr(debug_assertions, feature(breakpoint))]
 // ──────────────────────────────────────────────────────────────────────────

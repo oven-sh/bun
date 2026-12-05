@@ -337,7 +337,7 @@ pub mod vec {
     /// might. After the producer writes `n` bytes to the front of this
     /// slice, call [`commit_spare`]`(v, n)` to expose them.
     #[inline]
-    pub unsafe fn spare_bytes_mut<A: core::alloc::Allocator>(v: &mut Vec<u8, A>) -> &mut [u8] {
+    pub unsafe fn spare_bytes_mut(v: &mut Vec<u8>) -> &mut [u8] {
         let spare = v.spare_capacity_mut();
         // SAFETY: `MaybeUninit<u8>` and `u8` have identical layout; the slice
         // covers exactly `[len, capacity)` of `v`'s allocation. Caller upholds
@@ -367,7 +367,7 @@ pub mod vec {
     /// `n <= v.capacity() - v.len()` and `v[len .. len+n]` must have been
     /// fully initialized (typically by the FFI/syscall that just returned `n`).
     #[inline]
-    pub unsafe fn commit_spare<A: core::alloc::Allocator>(v: &mut Vec<u8, A>, n: usize) {
+    pub unsafe fn commit_spare(v: &mut Vec<u8>, n: usize) {
         debug_assert!(n <= v.capacity() - v.len());
         // SAFETY: caller contract — `n <= capacity - len` and `v[len .. len+n]`
         // was fully initialized by the producer before this call.

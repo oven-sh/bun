@@ -605,6 +605,7 @@ impl TranspilerJob {
             _ => ModuleType::Unknown,
         };
 
+        let mut data_url_body = Vec::new();
         let mut parse_options = ParseOptions {
             arena: &arena,
             path,
@@ -619,6 +620,7 @@ impl TranspilerJob {
             experimental_decorators: transpiler.options.experimental_decorators,
             use_define_for_class_fields: transpiler.options.use_define_for_class_fields,
             virtual_source: None,
+            data_url_body: Some(&mut data_url_body),
             replace_exports: Default::default(),
             dont_bundle_twice: true,
             allow_commonjs: true,
@@ -667,7 +669,8 @@ impl TranspilerJob {
             let _ = watcher.add_file(input_file, path.text, hash);
         }
 
-        let Some(mut parse_result) = parse_result else {
+        // The block moves the whole `Option`, so its borrow of `data_url_body` ends with the print.
+        let Some(mut parse_result) = ({ parse_result }) else {
             this.parse_error = Some(crate::CrateError::ParseError);
             return;
         };
@@ -815,6 +818,7 @@ impl TranspilerJob {
                 module_info.as_deref_mut(),
             )
         };
+        drop(data_url_body);
         if let Err(err) = print_result {
             drop(module_info);
             this.parse_error = Some(err.into());

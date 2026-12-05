@@ -1,7 +1,5 @@
 #![feature(core_io_borrowed_buf)]
 
-use std::alloc::{Allocator, Global};
-
 use bun_core::vec::BorrowedBuf;
 use bun_simdutf_sys::simdutf::{self, SIMDUTFResult};
 
@@ -111,15 +109,8 @@ pub enum DecodeAllocError {
 }
 
 pub fn decode_alloc(input: &[u8]) -> Result<Vec<u8>, DecodeAllocError> {
-    decode_alloc_in(input, Global)
-}
-
-pub fn decode_alloc_in<A: Allocator>(
-    input: &[u8],
-    alloc: A,
-) -> Result<Vec<u8, A>, DecodeAllocError> {
     let len = decode_len(input);
-    let mut dest = Vec::with_capacity_in(len, alloc);
+    let mut dest: Vec<u8> = Vec::with_capacity(len);
     // SAFETY: both decoders behind `decode` only write the destination, never read it.
     let destination = unsafe { bun_core::vec::spare_bytes_mut(&mut dest) };
     let result = decode(&mut destination[..len], input);

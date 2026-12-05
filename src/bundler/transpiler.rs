@@ -4,7 +4,7 @@
 
 use core::cell::OnceCell;
 
-use bun_alloc::{Arena, ArenaVecExt as _};
+use bun_alloc::Arena;
 use bun_collections::HashMap;
 use bun_collections::VecExt;
 use bun_dotenv as dot_env;
@@ -706,6 +706,8 @@ pub struct ParseOptions<'a, 'b> {
     pub macro_remappings: MacroRemap,
     pub macro_last_argument: Option<&'a [u8]>,
     pub virtual_source: Option<&'b bun_ast::Source<'a>>,
+    /// Owns the decoded body if `path` is a `data:` URL. Not needed with a `virtual_source`.
+    pub data_url_body: Option<&'a mut Vec<u8>>,
     pub replace_exports: bun_collections::StringArrayHashMap<bun_ast::runtime::ReplaceableExport>,
     pub inject_jest_globals: bool,
     pub is_test_entry_point: bool,
@@ -1077,7 +1079,9 @@ impl<'a> Transpiler<'a> {
                 break 'brk bun_ast::Source::init_path_string(path.text, b"");
             }
 
-            if strings::has_prefix_comptime(path.text, b"data:") {
+            if let Some(body) = this_parse.data_url_body
+                && strings::has_prefix_comptime(path.text, b"data:")
+            {
                 use bun_resolver::data_url::DataURL;
                 let data_url = match DataURL::parse_without_check(path.text) {
                     Ok(u) => u,
@@ -1094,7 +1098,7 @@ impl<'a> Transpiler<'a> {
                         return None;
                     }
                 };
-                let body = match data_url.decode_data_in(arena) {
+                *body = match data_url.decode_data() {
                     Ok(b) => b,
                     Err(err) => {
                         let _ = log.add_error_fmt(
@@ -1109,7 +1113,7 @@ impl<'a> Transpiler<'a> {
                         return None;
                     }
                 };
-                break 'brk bun_ast::Source::init_path_string(path.text, body.into_bump_slice());
+                break 'brk bun_ast::Source::init_path_string(path.text, &**body);
             }
 
             // Thread
@@ -2485,6 +2489,7 @@ impl<'a> Transpiler<'a> {
                     m
                 };
 
+                let mut data_url_body = Vec::new();
                 let parse_opts = ParseOptions {
                     arena: self.arena,
                     path: bun_paths::fs::Path::init(file_path_text),
@@ -2499,6 +2504,7 @@ impl<'a> Transpiler<'a> {
                     experimental_decorators,
                     use_define_for_class_fields,
                     virtual_source: None,
+                    data_url_body: Some(&mut data_url_body),
                     replace_exports: Default::default(),
                     inject_jest_globals: false,
                     is_test_entry_point: false,
@@ -2557,6 +2563,7 @@ impl<'a> Transpiler<'a> {
                         js_printer::Format::EsmAscii,
                     )?,
                 };
+                drop(data_url_body);
                 output_file.value = crate::output_file::Value::Buffer {
                     bytes: writer.ctx.written().to_vec().into_boxed_slice(),
                 };

@@ -301,13 +301,13 @@ pub(crate) fn filter<'a>(
 #[cfg(not(windows))]
 const TRIGGER_FILE_ENV_VAR_Z: &ZStr = bun_core::zstr!("BUN_INTERNAL_TEST_CHANGED_TRIGGER_FILE");
 
-/// Make sure the trigger-file env var is set (generating a fresh temp
+/// Make sure the next process has the trigger-file env var (generating a fresh temp
 /// path if this is the first process in the --watch chain) and return the path.
 pub(crate) fn init_watch_trigger() -> Option<ZBox> {
     #[cfg(windows)]
     {
         // Windows --watch restarts via TerminateProcess + parent
-        // respawn with the parent's (unchanged) env, so a setenv in
+        // respawn with the parent's (unchanged) env, so a variable of
         // the first child would not reach subsequent children. Fall
         // back to re-querying git on each restart there for now.
         return None;
@@ -326,16 +326,8 @@ pub(crate) fn init_watch_trigger() -> Option<ZBox> {
                 ".bun-test-changed-{}.trigger",
                 bun_fmt::hex_lower(&rand)
             ));
-            let fresh = fresh.to_zbox();
-            // Export once so every exec()'d descendant inherits the same
-            // path. Adding (not removing) an env var is safe w.r.t.
-            // the environ snapshot; it simply won't be visible to code that
-            // iterates the startup-captured slice in this process.
-            // SAFETY: both strings are NUL-terminated; setenv copies into libc env storage.
-            unsafe {
-                libc::setenv(TRIGGER_FILE_ENV_VAR_Z.as_ptr(), fresh.as_ptr(), 1);
-            }
-            fresh
+            bun_core::set_restart_variable(TRIGGER_FILE_ENV_VAR_Z.as_bytes(), &fresh);
+            fresh.to_zbox()
         };
 
         Some(path)

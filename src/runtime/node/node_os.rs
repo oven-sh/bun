@@ -391,8 +391,9 @@ mod _impl {
         struct LoadInfo(*mut c::processor_cpu_load_info, c::mach_msg_type_number_t);
         impl Drop for LoadInfo {
             fn drop(&mut self) {
+                let bytes = self.1 as usize * size_of::<c::integer_t>();
                 // SAFETY: nothing borrows the mapping any more.
-                unsafe { c::vm_deallocate(c::mach_task_self(), self.0 as usize, self.1 as usize) };
+                unsafe { c::vm_deallocate(c::mach_task_self(), self.0 as usize, bytes) };
             }
         }
 

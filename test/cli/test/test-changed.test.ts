@@ -3,8 +3,10 @@ import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import {
   bunEnv,
   bunExe,
+  compileFixture,
   forEachLine,
   isASAN,
+  isGlibc,
   isLinux,
   isWindows,
   tempDir,
@@ -676,4 +678,48 @@ describe.skipIf(isWindows)("bun test --changed --watch", () => {
     proc.kill();
     reader.releaseLock();
   }, 60_000);
+
+  // setenv(3) can free the block that getenv(3) is reading on another thread.
+  const hasCompiler = Bun.which("cc") || Bun.which("clang") || Bun.which("gcc");
+  test.skipIf(!isGlibc || !hasCompiler)("does not call setenv while other threads run", async () => {
+    using dir = tempDir("test-changed-watch-setenv", {
+      "a.test.ts": `import { test } from "bun:test";\ntest("a", () => {});\n`,
+      "shim.c": /* c */ `
+        #define _GNU_SOURCE
+        #include <dlfcn.h>
+        #include <stdio.h>
+        #include <sys/stat.h>
+
+        __attribute__((constructor)) static void start(void) { dprintf(2, "shim: loaded\\n"); }
+
+        int setenv(const char *name, const char *value, int overwrite) {
+          struct stat threads;
+          if (stat("/proc/self/task", &threads) || threads.st_nlink > 3) dprintf(2, "shim: setenv(%s)\\n", name);
+          return ((int (*)(const char *, const char *, int))dlsym(RTLD_NEXT, "setenv"))(name, value, overwrite);
+        }
+      `,
+    });
+    initRepo(String(dir));
+    const shim = compileFixture(join(String(dir), "shim.c"), { flags: ["-ldl"] });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--changed", "--watch", "--no-clear-screen"],
+      cwd: String(dir),
+      env: {
+        ...gitEnv,
+        BUN_INTERNAL_TEST_CHANGED_TRIGGER_FILE: undefined,
+        LD_PRELOAD: [shim, bunEnv.LD_PRELOAD].filter(Boolean).join(":"),
+      },
+      stdout: "ignore",
+      stderr: "pipe",
+      stdin: "ignore",
+    });
+    const lines: string[] = [];
+    for await (const line of forEachLine(proc.stderr)) {
+      lines.push(line);
+      if (line.startsWith("Ran ")) break;
+    }
+    expect(lines.at(-1)).toStartWith("Ran 0 tests");
+    expect(lines.filter(line => line.startsWith("shim: "))).toEqual(["shim: loaded"]);
+  });
 });

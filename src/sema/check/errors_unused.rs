@@ -2524,7 +2524,10 @@ fn names_in(text: &[u8]) -> Vec<&[u8]> {
                 }
                 at + 1
             }
-            [b'/', b'/', ..] => (rest.iter().position(|it| *it == b'\n')).unwrap_or(rest.len()),
+            [b'/', b'/', ..] => {
+                let end = bun_core::strings::index_of_char_usize(rest, b'\n');
+                end.unwrap_or(rest.len())
+            }
             [b'/', b'*', ..] => {
                 let end = bun_core::strings::index_of(&rest[2..], b"*/");
                 end.map_or(rest.len(), |it| it + 4)

@@ -1317,10 +1317,9 @@ fn end_hot_run_timers(vm: &VirtualMachine, cancel: CancelHotRunTimers) {
 }
 
 /// `RuntimeHooks::disarm_all_timers_for_vm_teardown`.
-unsafe fn disarm_all_timers_for_vm_teardown() {
+fn disarm_all_timers_for_vm_teardown() {
     if let Some(all) = try_timer_all() {
-        // SAFETY: JS thread; teardown has forbidden script.
-        unsafe { all.disarm_all_for_vm_teardown() };
+        all.disarm_all_for_vm_teardown();
     }
 }
 
@@ -4188,8 +4187,7 @@ pub(crate) fn resolve_embedded_file(input_path: &[u8], extname: &[u8]) -> Option
 /// `getuid()` check would never match in a setuid binary.
 #[cfg(unix)]
 fn extract_owner_uid() -> u32 {
-    // SAFETY: `geteuid` takes no arguments and cannot fail.
-    unsafe { libc::geteuid() as u32 }
+    bun_sys::c::geteuid()
 }
 
 #[cfg(windows)]

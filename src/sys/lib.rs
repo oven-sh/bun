@@ -1365,13 +1365,14 @@ pub(crate) const MAX_COUNT: usize = 0x7ffff000;
 pub(crate) const MAX_COUNT: usize = i32::MAX as usize;
 
 // ── libc shims with no preconditions ────────────────────────────────────────
-// Every fn here takes only by-value scalars (`c_int` fd, `mode_t`, `uid_t`,
+// Every fn here takes references, `CStrRef` or scalars (`c_int` fd, `mode_t`, `uid_t`,
 // `gid_t`, `off_t`). The kernel validates the fd and reports failure via the
 // return value / `errno` — passing a bad fd is `EBADF`, never UB. Declaring
 // them locally as `safe fn` (instead of routing through the `libc` crate's
 // `unsafe extern fn` items) drops the per-call-site `unsafe { }` block.
 #[cfg(unix)]
 mod safe_libc {
+    use bun_core::CStrRef;
     use core::ffi::c_int;
     // `close` is a libc symbol std relies on; this is an FFI import (not a
     // competing definition) with the canonical signature.
@@ -1385,6 +1386,7 @@ mod safe_libc {
         // `libc` does not have it for Darwin.
         pub(crate) safe fn fdatasync(fd: c_int) -> c_int;
         pub(crate) safe fn fchdir(fd: c_int) -> c_int;
+        pub(crate) safe fn flock(fd: c_int, operation: c_int) -> c_int;
         pub(crate) safe fn umask(mode: libc::mode_t) -> libc::mode_t;
         pub safe fn fchmod(fd: c_int, mode: libc::mode_t) -> c_int;
         pub(crate) safe fn fchown(fd: c_int, uid: libc::uid_t, gid: libc::gid_t) -> c_int;
@@ -1435,8 +1437,98 @@ mod safe_libc {
         // `c_uint`-typed enum, same 32-bit register slot).
         pub(crate) safe fn tcsetattr(fd: c_int, action: c_int, t: &libc::termios) -> c_int;
         pub(crate) safe fn tcgetattr(fd: c_int, t: &mut libc::termios) -> c_int;
+        pub safe fn getrusage(who: c_int, usage: &mut libc::rusage) -> c_int;
         pub(crate) safe fn getrlimit(resource: c_int, rlim: &mut libc::rlimit) -> c_int;
-        pub(crate) safe fn setrlimit(resource: c_int, rlim: &libc::rlimit) -> c_int;
+        pub(crate) safe fn setrlimit(
+            resource: crate::posix::RlimitResource,
+            rlim: &libc::rlimit,
+        ) -> c_int;
+        pub(crate) safe fn futimens(fd: c_int, times: Option<&[libc::timespec; 2]>) -> c_int;
+        pub(crate) safe fn utimensat(
+            dir: c_int,
+            path: CStrRef<'_>,
+            times: Option<&[libc::timespec; 2]>,
+            flags: c_int,
+        ) -> c_int;
+        pub(crate) safe fn chdir(path: CStrRef<'_>) -> c_int;
+        pub(crate) safe fn mkdir(path: CStrRef<'_>, mode: libc::mode_t) -> c_int;
+        pub(crate) safe fn mkdirat(dir: c_int, path: CStrRef<'_>, mode: libc::mode_t) -> c_int;
+        pub(crate) safe fn rmdir(path: CStrRef<'_>) -> c_int;
+        pub(crate) safe fn unlink(path: CStrRef<'_>) -> c_int;
+        pub(crate) safe fn unlinkat(dir: c_int, path: CStrRef<'_>, flags: c_int) -> c_int;
+        pub(crate) safe fn rename(from: CStrRef<'_>, to: CStrRef<'_>) -> c_int;
+        pub(crate) safe fn renameat(
+            from_dir: c_int,
+            from: CStrRef<'_>,
+            to_dir: c_int,
+            to: CStrRef<'_>,
+        ) -> c_int;
+        #[cfg(target_os = "macos")]
+        pub(crate) safe fn renameatx_np(
+            from_dir: c_int,
+            from: CStrRef<'_>,
+            to_dir: c_int,
+            to: CStrRef<'_>,
+            flags: libc::c_uint,
+        ) -> c_int;
+        pub(crate) safe fn link(src: CStrRef<'_>, dest: CStrRef<'_>) -> c_int;
+        pub(crate) safe fn linkat(
+            src_dir: c_int,
+            src: CStrRef<'_>,
+            dest_dir: c_int,
+            dest: CStrRef<'_>,
+            flags: c_int,
+        ) -> c_int;
+        pub(crate) safe fn symlink(target: CStrRef<'_>, link: CStrRef<'_>) -> c_int;
+        pub(crate) safe fn symlinkat(target: CStrRef<'_>, dir: c_int, link: CStrRef<'_>) -> c_int;
+        #[cfg(target_os = "macos")]
+        pub(crate) safe fn clonefile(src: CStrRef<'_>, dest: CStrRef<'_>, flags: u32) -> c_int;
+        #[cfg(target_os = "macos")]
+        pub(crate) safe fn clonefileat(
+            src_dir: c_int,
+            src: CStrRef<'_>,
+            dest_dir: c_int,
+            dest: CStrRef<'_>,
+            flags: u32,
+        ) -> c_int;
+        pub(crate) safe fn truncate(path: CStrRef<'_>, len: libc::off_t) -> c_int;
+        pub(crate) safe fn chmod(path: CStrRef<'_>, mode: libc::mode_t) -> c_int;
+        pub(crate) safe fn fchmodat(
+            dir: c_int,
+            path: CStrRef<'_>,
+            mode: libc::mode_t,
+            flags: c_int,
+        ) -> c_int;
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        pub(crate) safe fn lchmod(path: CStrRef<'_>, mode: libc::mode_t) -> c_int;
+        pub(crate) safe fn chown(path: CStrRef<'_>, uid: libc::uid_t, gid: libc::gid_t) -> c_int;
+        pub(crate) safe fn lchown(path: CStrRef<'_>, uid: libc::uid_t, gid: libc::gid_t) -> c_int;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        pub(crate) safe fn faccessat(
+            dir: c_int,
+            path: CStrRef<'_>,
+            mode: c_int,
+            flags: c_int,
+        ) -> c_int;
+        #[cfg(target_os = "linux")]
+        pub(crate) safe fn memfd_create(name: CStrRef<'_>, flags: libc::c_uint) -> c_int;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        pub(crate) safe fn inotify_add_watch(fd: c_int, path: CStrRef<'_>, mask: u32) -> c_int;
+        pub(crate) safe fn getifaddrs(list: &mut *mut libc::ifaddrs) -> c_int;
+        pub(crate) safe fn if_nametoindex(name: CStrRef<'_>) -> libc::c_uint;
+        pub(crate) safe fn if_indextoname(
+            index: libc::c_uint,
+            name: &mut [u8; libc::IF_NAMESIZE],
+        ) -> *mut libc::c_char;
+        #[cfg(target_os = "freebsd")]
+        pub safe fn copy_file_range(
+            in_: c_int,
+            off_in: Option<&mut libc::off_t>,
+            out: c_int,
+            off_out: Option<&mut libc::off_t>,
+            len: usize,
+            flags: libc::c_uint,
+        ) -> isize;
     }
 }
 
@@ -2198,8 +2290,7 @@ mod posix_impl {
 
     pub fn mkdir(path: &ZStr, mode: Mode) -> Maybe<()> {
         check_p!(
-            // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-            unsafe { libc::mkdir(path.as_ptr(), mode as libc::mode_t) },
+            safe_libc::mkdir(path.into(), mode as libc::mode_t),
             Tag::mkdir,
             path
         );
@@ -2209,9 +2300,7 @@ mod posix_impl {
         let dir = dir.as_fd();
         // Tag errors as `.mkdir` (not `.mkdirat`).
         check_p!(
-            // SAFETY: `dir` is a live fd (or AT_FDCWD); `ZStr::as_ptr()` is a
-            // valid NUL-terminated C string.
-            unsafe { libc::mkdirat(dir.native(), path.as_ptr(), mode as libc::mode_t) },
+            safe_libc::mkdirat(dir.native(), path.into(), mode as libc::mode_t),
             Tag::mkdir,
             path
         );
@@ -2233,33 +2322,18 @@ mod posix_impl {
         })
     }
     pub fn unlink(path: &ZStr) -> Maybe<()> {
-        // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-        check_p!(unsafe { libc::unlink(path.as_ptr()) }, Tag::unlink, path);
+        check_p!(safe_libc::unlink(path.into()), Tag::unlink, path);
         Ok(())
     }
     pub fn rename(from: &ZStr, to: &ZStr) -> Maybe<()> {
-        check_p!(
-            // SAFETY: both `ZStr`s are valid NUL-terminated C strings.
-            unsafe { libc::rename(from.as_ptr(), to.as_ptr()) },
-            Tag::rename,
-            from
-        );
+        check_p!(safe_libc::rename(from.into(), to.into()), Tag::rename, from);
         Ok(())
     }
     pub fn renameat(from_dir: impl AsFd, from: &ZStr, to_dir: impl AsFd, to: &ZStr) -> Maybe<()> {
         let from_dir = from_dir.as_fd();
         let to_dir = to_dir.as_fd();
         check_p!(
-            // SAFETY: both dir fds are live (or AT_FDCWD); both `ZStr`s are
-            // valid NUL-terminated C strings.
-            unsafe {
-                libc::renameat(
-                    from_dir.native(),
-                    from.as_ptr(),
-                    to_dir.native(),
-                    to.as_ptr(),
-                )
-            },
+            safe_libc::renameat(from_dir.native(), from.into(), to_dir.native(), to.into()),
             Tag::rename,
             from
         );
@@ -2296,26 +2370,14 @@ mod posix_impl {
         }
         #[cfg(target_os = "macos")]
         {
-            unsafe extern "C" {
-                fn renameatx_np(
-                    fromfd: libc::c_int,
-                    from: *const libc::c_char,
-                    tofd: libc::c_int,
-                    to: *const libc::c_char,
-                    flags: libc::c_uint,
-                ) -> libc::c_int;
-            }
             check_p!(
-                // SAFETY: FFI; all pointers/fds valid for the duration of the call.
-                unsafe {
-                    renameatx_np(
-                        from_dir.native(),
-                        from.as_ptr(),
-                        to_dir.native(),
-                        to.as_ptr(),
-                        mode.int(),
-                    )
-                },
+                safe_libc::renameatx_np(
+                    from_dir.native(),
+                    from.into(),
+                    to_dir.native(),
+                    to.into(),
+                    mode.int(),
+                ),
                 Tag::rename,
                 from
             );
@@ -2335,9 +2397,7 @@ mod posix_impl {
     /// built so the surfaced `SystemError` carries BOTH the dirfd and the path.
     pub(crate) fn unlinkat_with_flags(dir: Fd, path: &ZStr, flags: i32) -> Maybe<()> {
         check_fp!(
-            // SAFETY: `dir` is a live fd (or AT_FDCWD); `ZStr::as_ptr()` is a
-            // valid NUL-terminated C string.
-            unsafe { libc::unlinkat(dir.native(), path.as_ptr(), flags) },
+            safe_libc::unlinkat(dir.native(), path.into(), flags),
             Tag::unlink,
             dir,
             path
@@ -2352,8 +2412,7 @@ mod posix_impl {
     }
     pub fn symlink(target: &ZStr, link: &ZStr) -> Maybe<()> {
         check_p!(
-            // SAFETY: both `ZStr`s are valid NUL-terminated C strings.
-            unsafe { libc::symlink(target.as_ptr(), link.as_ptr()) },
+            safe_libc::symlink(target.into(), link.into()),
             Tag::symlink,
             link
         );
@@ -2506,12 +2565,7 @@ mod posix_impl {
         Ok(())
     }
     pub fn truncate(path: &ZStr, len: i64) -> Maybe<()> {
-        check_p!(
-            // SAFETY: `path` is NUL-terminated.
-            unsafe { libc::truncate(path.as_ptr(), len) },
-            Tag::truncate,
-            path
-        );
+        check_p!(safe_libc::truncate(path.into(), len), Tag::truncate, path);
         Ok(())
     }
     /// `template` ends with `XXXXXX` and a NUL. Returns the name of the new directory.
@@ -2534,8 +2588,7 @@ mod posix_impl {
             FileLockMode::Exclusive => libc::LOCK_EX,
         } | if nonblocking { libc::LOCK_NB } else { 0 };
         loop {
-            // SAFETY: `fd` is a live descriptor; `op` is a valid flock op.
-            if unsafe { libc::flock(fd.native(), op) } == 0 {
+            if safe_libc::flock(fd.native(), op) == 0 {
                 return Ok(true);
             }
             match last_errno() {
@@ -2559,12 +2612,7 @@ mod posix_impl {
     // ── link/perm/time/access group ──
     /// Unlike [`linkat`], it follows a symlink at `src` on macOS and FreeBSD.
     pub fn link(src: &ZStr, dest: &ZStr) -> Maybe<()> {
-        check_p!(
-            // SAFETY: both are NUL-terminated.
-            unsafe { libc::link(src.as_ptr(), dest.as_ptr()) },
-            Tag::link,
-            src
-        );
+        check_p!(safe_libc::link(src.into(), dest.into()), Tag::link, src);
         Ok(())
     }
     pub fn linkat(src_dir: impl AsFd, src: &ZStr, dest_dir: impl AsFd, dest: &ZStr) -> Maybe<()> {
@@ -2572,17 +2620,13 @@ mod posix_impl {
         let dest_dir = dest_dir.as_fd();
         // Tags as `.link`.
         check_p!(
-            // SAFETY: both dir fds are live (or AT_FDCWD); both `ZStr`s are
-            // valid NUL-terminated C strings.
-            unsafe {
-                libc::linkat(
-                    src_dir.native(),
-                    src.as_ptr(),
-                    dest_dir.native(),
-                    dest.as_ptr(),
-                    0,
-                )
-            },
+            safe_libc::linkat(
+                src_dir.native(),
+                src.into(),
+                dest_dir.native(),
+                dest.into(),
+                0,
+            ),
             Tag::link,
             src
         );
@@ -2598,29 +2642,24 @@ mod posix_impl {
         loop {
             let status = CAP_STATUS.load(core::sync::atomic::Ordering::Relaxed);
             let rc = if status != -1 {
-                // SAFETY: tmpfd/dirfd valid; "" with AT_EMPTY_PATH names tmpfd itself.
-                unsafe {
-                    libc::linkat(
-                        tmpfd.native(),
-                        c"".as_ptr(),
-                        dirfd.native(),
-                        name.as_ptr(),
-                        libc::AT_EMPTY_PATH,
-                    )
-                }
+                // "" with AT_EMPTY_PATH names tmpfd itself.
+                safe_libc::linkat(
+                    tmpfd.native(),
+                    c"".into(),
+                    dirfd.native(),
+                    name.into(),
+                    libc::AT_EMPTY_PATH,
+                )
             } else {
                 let mut buf = [0u8; 32];
                 let proc_path = fd_path_z(b"/proc/self/fd/", tmpfd, &mut buf);
-                // SAFETY: `proc_path` is NUL-terminated; dirfd valid.
-                unsafe {
-                    libc::linkat(
-                        libc::AT_FDCWD,
-                        proc_path.as_ptr(),
-                        dirfd.native(),
-                        name.as_ptr(),
-                        libc::AT_SYMLINK_FOLLOW,
-                    )
-                }
+                safe_libc::linkat(
+                    libc::AT_FDCWD,
+                    proc_path.into(),
+                    dirfd.native(),
+                    name.into(),
+                    libc::AT_SYMLINK_FOLLOW,
+                )
             };
             if rc < 0 {
                 let e = last_errno();
@@ -2645,9 +2684,7 @@ mod posix_impl {
     pub fn symlinkat(target: &ZStr, dirfd: impl AsFd, dest: &ZStr) -> Maybe<()> {
         let dirfd = dirfd.as_fd();
         check_p!(
-            // SAFETY: `dirfd` is a live fd (or AT_FDCWD); both `ZStr`s are
-            // valid NUL-terminated C strings.
-            unsafe { libc::symlinkat(target.as_ptr(), dirfd.native(), dest.as_ptr()) },
+            safe_libc::symlinkat(target.into(), dirfd.native(), dest.into()),
             Tag::symlinkat,
             dest
         );
@@ -2681,8 +2718,7 @@ mod posix_impl {
     }
     pub fn chmod(path: &ZStr, mode: Mode) -> Maybe<()> {
         check_p!(
-            // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-            unsafe { libc::chmod(path.as_ptr(), mode as libc::mode_t) },
+            safe_libc::chmod(path.into(), mode as libc::mode_t),
             Tag::chmod,
             path
         );
@@ -2691,9 +2727,7 @@ mod posix_impl {
     pub fn fchmodat(dir: impl AsFd, path: &ZStr, mode: Mode, flags: i32) -> Maybe<()> {
         let dir = dir.as_fd();
         check_p!(
-            // SAFETY: `dir` is a live fd (or AT_FDCWD); `ZStr::as_ptr()` is a
-            // valid NUL-terminated C string.
-            unsafe { libc::fchmodat(dir.native(), path.as_ptr(), mode as libc::mode_t, flags) },
+            safe_libc::fchmodat(dir.native(), path.into(), mode as libc::mode_t, flags),
             Tag::fchmodat,
             path
         );
@@ -2703,15 +2737,8 @@ mod posix_impl {
     pub fn lchmod(path: &ZStr, mode: Mode) -> Maybe<()> {
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         {
-            // The `libc` crate omits the `lchmod` binding on both Darwin
-            // (libSystem since 10.5) and FreeBSD (libc since 3.0). Declare
-            // locally.
-            unsafe extern "C" {
-                fn lchmod(path: *const libc::c_char, mode: libc::mode_t) -> libc::c_int;
-            }
             check_p!(
-                // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-                unsafe { lchmod(path.as_ptr(), mode as libc::mode_t) },
+                safe_libc::lchmod(path.into(), mode as libc::mode_t),
                 Tag::lchmod,
                 path
             );
@@ -2770,21 +2797,11 @@ mod posix_impl {
         .map_err(retag)
     }
     pub fn chown(path: &ZStr, uid: u32, gid: u32) -> Maybe<()> {
-        check_p!(
-            // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-            unsafe { libc::chown(path.as_ptr(), uid, gid) },
-            Tag::chown,
-            path
-        );
+        check_p!(safe_libc::chown(path.into(), uid, gid), Tag::chown, path);
         Ok(())
     }
     pub fn lchown(path: &ZStr, uid: u32, gid: u32) -> Maybe<()> {
-        check_p!(
-            // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-            unsafe { libc::lchown(path.as_ptr(), uid, gid) },
-            Tag::lchown,
-            path
-        );
+        check_p!(safe_libc::lchown(path.into(), uid, gid), Tag::lchown, path);
         Ok(())
     }
     pub fn fstatat(fd: impl AsFd, path: &ZStr) -> Maybe<Stat> {
@@ -2810,12 +2827,7 @@ mod posix_impl {
         }
     }
     pub fn access(path: &ZStr, mode: i32) -> Maybe<()> {
-        check_p!(
-            // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-            unsafe { libc::access(path.as_ptr(), mode) },
-            Tag::access,
-            path
-        );
+        check_p!(bun_core::ffi::access(path.into(), mode), Tag::access, path);
         Ok(())
     }
     /// Never errors; any non-zero rc → `Ok(false)`.
@@ -2824,20 +2836,13 @@ mod posix_impl {
     }
     pub fn futimens(fd: Fd, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
         let ts = [atime.to_timespec(), mtime.to_timespec()];
-        check!(
-            // SAFETY: `fd` is a live descriptor; `ts` is a 2-element stack
-            // array and `futimens` reads exactly two `timespec`s.
-            unsafe { libc::futimens(fd.native(), ts.as_ptr()) },
-            Tag::futimens
-        );
+        check!(safe_libc::futimens(fd.native(), Some(&ts)), Tag::futimens);
         Ok(())
     }
     pub fn utimens(path: &ZStr, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
         let ts = [atime.to_timespec(), mtime.to_timespec()];
         check_p!(
-            // SAFETY: `path` is NUL-terminated (`ZStr`); `ts` is a 2-element
-            // stack array and `utimensat` reads exactly two `timespec`s.
-            unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), ts.as_ptr(), 0) },
+            safe_libc::utimensat(libc::AT_FDCWD, path.into(), Some(&ts), 0),
             Tag::utimensat,
             path
         );
@@ -2846,16 +2851,12 @@ mod posix_impl {
     pub fn lutimens(path: &ZStr, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
         let ts = [atime.to_timespec(), mtime.to_timespec()];
         check_p!(
-            // SAFETY: `path` is NUL-terminated (`ZStr`); `ts` is a 2-element
-            // stack array and `utimensat` reads exactly two `timespec`s.
-            unsafe {
-                libc::utimensat(
-                    libc::AT_FDCWD,
-                    path.as_ptr(),
-                    ts.as_ptr(),
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            },
+            safe_libc::utimensat(
+                libc::AT_FDCWD,
+                path.into(),
+                Some(&ts),
+                libc::AT_SYMLINK_NOFOLLOW,
+            ),
             Tag::utimensat,
             path
         );
@@ -2864,8 +2865,7 @@ mod posix_impl {
     /// Windows uses `GetFileAttributesW`; posix is plain `access`.
     pub fn exists_z(path: &ZStr) -> bool {
         bun_core::blocking::debug_assert_allowed();
-        // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-        unsafe { libc::access(path.as_ptr(), libc::F_OK) == 0 }
+        bun_core::ffi::access(path.into(), libc::F_OK) == 0
     }
     pub fn exists_at(dir: impl AsFd, sub: &ZStr) -> bool {
         bun_core::blocking::debug_assert_allowed();
@@ -2876,22 +2876,15 @@ mod posix_impl {
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
-            // SAFETY: `dir` is a live fd (or AT_FDCWD); `ZStr::as_ptr()` is a
-            // valid NUL-terminated C string.
-            unsafe { libc::faccessat(dir.native(), sub.as_ptr(), libc::F_OK, 0) == 0 }
+            safe_libc::faccessat(dir.native(), sub.into(), libc::F_OK, 0) == 0
         }
     }
     /// Calls extern C `is_executable_file` (c-bindings.cpp:72-89) via FFI.
     pub fn is_executable_file_path(path: &ZStr) -> bool {
         unsafe extern "C" {
-            // `c_char`, not `i8` — `char` is unsigned on aarch64/arm/ppc, so
-            // hard-coding `i8` mismatches `ZStr::as_ptr()` (`*const c_char`)
-            // there. The C side is `const char*` regardless; `c_char` tracks
-            // its platform sign.
-            fn is_executable_file(path: *const c_char) -> bool;
+            safe fn is_executable_file(path: bun_core::CStrRef<'_>) -> bool;
         }
-        // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-        unsafe { is_executable_file(path.as_ptr()) }
+        is_executable_file(path.into())
     }
     /// `fstat`, then clamp a negative `st_size` to 0.
     pub fn get_file_size(fd: Fd) -> Maybe<u64> {
@@ -3078,8 +3071,7 @@ mod posix_impl {
         Ok(rc)
     }
     pub fn chdir(path: &ZStr) -> Maybe<()> {
-        // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-        check_p!(unsafe { libc::chdir(path.as_ptr()) }, Tag::chdir, path);
+        check_p!(safe_libc::chdir(path.into()), Tag::chdir, path);
         Ok(())
     }
     pub fn fchdir(fd: Fd) -> Maybe<()> {
@@ -3215,20 +3207,11 @@ mod posix_impl {
     mod darwin_copy {
         use super::*;
         unsafe extern "C" {
-            fn clonefile(src: *const i8, dst: *const i8, flags: u32) -> i32;
-            fn clonefileat(
-                src_dir: i32,
-                src: *const i8,
-                dst_dir: i32,
-                dst: *const i8,
-                flags: u32,
-            ) -> i32;
             fn fcopyfile(from: i32, to: i32, state: *mut core::ffi::c_void, flags: u32) -> i32;
         }
         pub fn clonefile_(from: &ZStr, to: &ZStr) -> Maybe<()> {
             check_p!(
-                // SAFETY: both `ZStr`s are valid NUL-terminated C strings.
-                unsafe { clonefile(from.as_ptr(), to.as_ptr(), 0) },
+                safe_libc::clonefile(from.into(), to.into(), 0),
                 Tag::clonefile,
                 from
             );
@@ -3236,17 +3219,13 @@ mod posix_impl {
         }
         pub fn clonefileat_(from_dir: Fd, from: &ZStr, to_dir: Fd, to: &ZStr) -> Maybe<()> {
             check_p!(
-                // SAFETY: both dir fds are live (or AT_FDCWD); both `ZStr`s are
-                // valid NUL-terminated C strings.
-                unsafe {
-                    clonefileat(
-                        from_dir.native(),
-                        from.as_ptr(),
-                        to_dir.native(),
-                        to.as_ptr(),
-                        0,
-                    )
-                },
+                safe_libc::clonefileat(
+                    from_dir.native(),
+                    from.into(),
+                    to_dir.native(),
+                    to.into(),
+                    0,
+                ),
                 Tag::clonefile,
                 from
             );
@@ -3376,9 +3355,8 @@ mod posix_impl {
             let rc = unsafe {
                 libc::syscall(libc::SYS_memfd_create, name.as_ptr(), flags) as core::ffi::c_int
             };
-            // SAFETY: `name` is a valid NUL-terminated C string.
             #[cfg(target_os = "linux")]
-            let rc = unsafe { libc::memfd_create(name.as_ptr(), flags) };
+            let rc = safe_libc::memfd_create(name, flags);
             if rc < 0 {
                 let e = last_errno();
                 if e == libc::EINTR {
@@ -4087,21 +4065,22 @@ macro_rules! syslog {
 
 // ── `bun.c` — raw libc surface (no `Maybe` wrapping). ──
 pub mod c {
-    #[cfg(unix)]
-    pub use super::safe_libc::fchmod;
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     pub use super::safe_libc::posix_fadvise;
+    #[cfg(unix)]
+    pub use super::safe_libc::{fchmod, getrusage};
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     use core::ffi::c_int;
     #[cfg(target_os = "macos")]
     use core::ffi::c_void;
-    // `getuid`/`getgid` take no args and read kernel
+    // These take no args and read kernel
     // process state — no preconditions, never fail. Declared locally as
     // `safe fn` (instead of re-exporting the `libc` crate's raw decls) so
     // callers need no per-site proof.
     #[cfg(unix)]
     unsafe extern "C" {
         pub safe fn getuid() -> libc::uid_t;
+        pub safe fn geteuid() -> libc::uid_t;
         pub safe fn getgid() -> libc::gid_t;
     }
     #[cfg(any(
@@ -4145,10 +4124,6 @@ pub mod c {
         integer_t,
         mach_msg_type_number_t,
         mach_port_t,
-        // <string.h> Apple extensions
-        memset_pattern4,
-        memset_pattern8,
-        memset_pattern16,
         // <mach/*.h> — host/processor/vm primitives for `os.cpus()` & memory stats
         natural_t,
         processor_cpu_load_info,
@@ -4166,8 +4141,7 @@ pub mod c {
     #[cfg(target_os = "macos")]
     #[inline]
     pub fn clonefile_rc(src: &bun_core::ZStr, dst: &bun_core::ZStr, flags: u32) -> c_int {
-        // SAFETY: `&ZStr` guarantees a readable NUL-terminated buffer.
-        unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), flags) }
+        super::safe_libc::clonefile(src.into(), dst.into(), flags)
     }
     /// Safe rc-returning `copyfile(3)` with a null state handle.
     #[cfg(target_os = "macos")]
@@ -4180,6 +4154,27 @@ pub mod c {
         // SAFETY: `&ZStr` guarantees a readable NUL-terminated buffer; `state`
         // may be null per copyfile(3).
         unsafe { libc::copyfile(src.as_ptr(), dst.as_ptr(), core::ptr::null_mut(), flags) }
+    }
+    /// Repeats the first `N` bytes of `buf` in the rest of it.
+    #[cfg(target_os = "macos")]
+    pub fn memset_pattern<const N: usize>(buf: &mut [u8]) {
+        let fill = const {
+            match N {
+                4 => libc::memset_pattern4,
+                8 => libc::memset_pattern8,
+                16 => libc::memset_pattern16,
+                _ => panic!("libc has patterns of 4, 8 and 16 bytes"),
+            }
+        };
+        let (pattern, rest) = buf.split_at_mut(N);
+        // SAFETY: it reads the `N` bytes of `pattern` and writes the `rest.len()` bytes of `rest`.
+        unsafe {
+            fill(
+                rest.as_mut_ptr().cast(),
+                pattern.as_ptr().cast(),
+                rest.len(),
+            )
+        };
     }
     /// `PROCESSOR_CPU_LOAD_INFO_COUNT` — sizeof(processor_cpu_load_info)/sizeof(natural_t).
     /// Not bound by `libc`; <mach/processor_info.h>.
@@ -4440,8 +4435,7 @@ pub mod linux {
     }
     #[inline]
     pub fn inotify_add_watch(fd: c_int, path: &bun_core::ZStr, mask: u32) -> c_int {
-        // SAFETY: `path` is NUL-terminated.
-        unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) }
+        crate::safe_libc::inotify_add_watch(fd, path.into(), mask)
     }
     #[inline]
     pub fn inotify_rm_watch(fd: c_int, wd: c_int) -> c_int {
@@ -4926,6 +4920,22 @@ pub mod macho {
         code_segments
             .any(|segment| address.wrapping_sub(segment.vmaddr) < segment.vmsize)
             .then(|| address.wrapping_sub(code_start))
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe extern "C" {
+        /// Not always dyld's image 0: the libraries of `DYLD_INSERT_LIBRARIES` come in front.
+        #[link_name = "_mh_execute_header"]
+        pub safe static MAIN_EXECUTABLE_HEADER: mach_header_64;
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn main_executable_load_commands() -> &'static [u8] {
+        let header = &raw const MAIN_EXECUTABLE_HEADER;
+        let size = MAIN_EXECUTABLE_HEADER.sizeofcmds;
+        // SAFETY: `sizeofcmds` bytes of load commands follow the header in the same segment, which is
+        // mapped read-only for the life of the process.
+        unsafe { core::slice::from_raw_parts(header.add(1).cast(), size as usize) }
     }
 }
 
@@ -5797,8 +5807,7 @@ pub fn exists_os_path(path: &bun_paths::OSPathSliceZ, file_only: bool) -> bool {
     #[cfg(not(windows))]
     {
         let _ = file_only;
-        // SAFETY: path is NUL-terminated.
-        unsafe { libc::access(path.as_ptr().cast(), libc::F_OK) == 0 }
+        exists_z(path)
     }
     #[cfg(windows)]
     {
@@ -6734,8 +6743,7 @@ pub mod posix {
     /// The call that Node.js makes. [`crate::rmdir`] is `unlinkat`.
     #[cfg(unix)]
     pub fn rmdir(path: &bun_core::ZStr) -> super::Maybe<()> {
-        // SAFETY: `path` is NUL-terminated.
-        while unsafe { libc::rmdir(path.as_ptr()) } < 0 {
+        while crate::safe_libc::rmdir(path.into()) < 0 {
             if super::last_errno() != libc::EINTR {
                 return Err(super::err_with_path(super::Tag::rmdir, path));
             }
@@ -6760,6 +6768,12 @@ pub mod posix {
         NOFILE = libc::RLIMIT_NOFILE as _,
         #[cfg(any(target_os = "linux", target_os = "android"))]
         NPROC = libc::RLIMIT_NPROC as _,
+        /// FreeBSD changes the protection of the pages between the old limit and the new one.
+        #[cfg(not(target_os = "freebsd"))]
+        STACK = libc::RLIMIT_STACK as _,
+        CORE = libc::RLIMIT_CORE as _,
+        CPU = libc::RLIMIT_CPU as _,
+        FSIZE = libc::RLIMIT_FSIZE as _,
     }
     #[cfg(unix)]
     pub fn getrlimit(res: RlimitResource) -> core::result::Result<Rlimit, super::Error> {
@@ -6782,7 +6796,7 @@ pub mod posix {
             rlim_cur: lim.cur as _,
             rlim_max: lim.max as _,
         };
-        let rc = crate::safe_libc::setrlimit(res as c_int, &r);
+        let rc = crate::safe_libc::setrlimit(res, &r);
         if rc < 0 {
             return Err(super::err_with(super::Tag::setrlimit));
         }
@@ -6933,6 +6947,19 @@ pub mod net {
             // the address is: that one must not be copied or passed to `as_bytes`.
             unsafe { &*core::ptr::from_ref(any).cast::<Self>() }
         }
+        fn view<T: bun_core::AnyBitPattern>(&self) -> &T {
+            const { assert!(size_of::<T>() <= size_of::<Self>()) };
+            const { assert!(align_of::<T>() <= align_of::<Self>()) };
+            // SAFETY: a `T` fits, and any bytes are a valid `T`. All of `any` is initialized, except in the case that
+            // `from_ref` names: there the struct of the family is, and `as_in4` and `as_in6` ask for no other.
+            unsafe { &*(&raw const self.any).cast() }
+        }
+        fn view_mut<T: bun_core::Pod>(&mut self) -> &mut T {
+            const { assert!(size_of::<T>() <= size_of::<Self>()) };
+            const { assert!(align_of::<T>() <= align_of::<Self>()) };
+            // SAFETY: as in `view`. A `T` has no padding, so the bytes stay initialized. Any bytes are valid for `any`.
+            unsafe { &mut *(&raw mut self.any).cast() }
+        }
         #[inline]
         pub fn family(&self) -> i32 {
             self.any.ss_family as i32
@@ -6981,16 +7008,15 @@ pub mod net {
         #[cfg(unix)]
         pub fn set_port(&mut self, port: u16) {
             if let AF_INET | AF_INET6 = self.family() {
-                // SAFETY: a `sockaddr_in` fits in the storage. `port` has the same offset in a `sockaddr_in6`.
-                unsafe { (*(&raw mut self.any).cast::<sockaddr_in>()).port = port.to_be() };
+                // `port` has the same offset in a `sockaddr_in6`.
+                self.view_mut::<sockaddr_in>().port = port.to_be();
             }
         }
 
         /// The IPv6 zone index (`fe80::1%en0`); ignored for IPv4.
         pub fn set_scope_id(&mut self, scope_id: u32) {
             if self.family() == AF_INET6 {
-                // SAFETY: a `sockaddr_in6` fits in the storage.
-                unsafe { (*(&raw mut self.any).cast::<sockaddr_in6>()).scope_id = scope_id };
+                self.view_mut::<sockaddr_in6>().scope_id = scope_id;
             }
         }
 
@@ -7010,35 +7036,18 @@ pub mod net {
         /// `family() == AF_INET`.
         #[inline]
         pub fn as_in4(&self) -> Option<&sockaddr_in> {
-            if self.family() == AF_INET {
-                // SAFETY: the bytes of `any` are initialized, any bytes are a valid
-                // `sockaddr_in`, and `sockaddr_storage` is guaranteed by POSIX/ws2def.h
-                // to have size and alignment >= `sockaddr_in`.
-                Some(unsafe { &*(&raw const self.any).cast::<sockaddr_in>() })
-            } else {
-                None
-            }
+            (self.family() == AF_INET).then(|| self.view())
         }
         /// Tag-checked borrow of the IPv6 payload. `None` unless
         /// `family() == AF_INET6`.
         #[inline]
         pub fn as_in6(&self) -> Option<&sockaddr_in6> {
-            if self.family() == AF_INET6 {
-                // SAFETY: as in `as_in4`, for `sockaddr_in6`.
-                Some(unsafe { &*(&raw const self.any).cast::<sockaddr_in6>() })
-            } else {
-                None
-            }
+            (self.family() == AF_INET6).then(|| self.view())
         }
         /// `None` unless `family() == AF_UNIX`.
         #[cfg(unix)]
         pub fn as_un(&self) -> Option<&libc::sockaddr_un> {
-            if self.family() == libc::AF_UNIX {
-                // SAFETY: as in `as_in4`, for `sockaddr_un`.
-                Some(unsafe { &*(&raw const self.any).cast::<libc::sockaddr_un>() })
-            } else {
-                None
-            }
+            (self.family() == libc::AF_UNIX).then(|| self.view())
         }
     }
     impl fmt::Debug for Address {
@@ -7223,20 +7232,17 @@ pub mod net {
 
         /// 0 if no interface has that name.
         pub fn if_nametoindex(name: &ZStr) -> c_uint {
-            // SAFETY: `name` is NUL-terminated.
-            unsafe { libc::if_nametoindex(name.as_ptr()) }
+            safe_libc::if_nametoindex(name.into())
         }
 
         pub fn if_indextoname(index: c_uint, buf: &mut [u8; libc::IF_NAMESIZE]) -> Option<&[u8]> {
-            // SAFETY: it writes at most `IF_NAMESIZE` bytes.
-            let name = unsafe { libc::if_indextoname(index, buf.as_mut_ptr().cast()) };
+            let name = safe_libc::if_indextoname(index, buf);
             (!name.is_null()).then(|| bun_core::slice_to_nul(buf))
         }
 
         pub fn getifaddrs() -> Maybe<IfAddrList> {
             let mut list = core::ptr::null_mut();
-            // SAFETY: valid out-pointer
-            if unsafe { libc::getifaddrs(&raw mut list) } != 0 {
+            if safe_libc::getifaddrs(&mut list) != 0 {
                 return Err(err_with(Tag::getifaddrs));
             }
             Ok(IfAddrList(list))
@@ -7437,12 +7443,23 @@ pub mod elf {
         unsafe { libc::dl_iterate_phdr(Some(callback), (&raw mut ctx).cast::<c_void>()) };
         ctx.result
     }
+
+    /// The object that this code is in, and its program headers.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub fn find_own_module() -> Option<(LoadedModule, &'static [libc::Elf64_Phdr])> {
+        static OWN: u8 = 0;
+        let own = find_loaded_module((&raw const OWN).addr())?;
+        // SAFETY: this function's own object is never unloaded, so the loader keeps its
+        // `program_header_count` program headers mapped.
+        let headers =
+            unsafe { core::slice::from_raw_parts(own.program_headers, own.program_header_count) };
+        Some((own, headers))
+    }
 }
 
 /// FreeBSD platform surface.
 #[cfg(target_os = "freebsd")]
 pub mod freebsd {
-    use core::ffi::c_int;
     /// `struct kevent` (FreeBSD).
     pub type Kevent = libc::kevent;
     /// kqueue filter constants (FreeBSD).
@@ -7475,20 +7492,7 @@ pub mod freebsd {
     /// `copy_file_range` (FreeBSD 13+). Thin re-export so callers don't
     /// need a direct `libc` dep. Without an offset the
     /// kernel uses (and advances) the fd's seek position.
-    #[inline]
-    pub fn copy_file_range(
-        in_: c_int,
-        off_in: Option<&mut libc::off_t>,
-        out: c_int,
-        off_out: Option<&mut libc::off_t>,
-        len: usize,
-        flags: u32,
-    ) -> libc::ssize_t {
-        let off_in = off_in.map_or(core::ptr::null_mut(), core::ptr::from_mut);
-        let off_out = off_out.map_or(core::ptr::null_mut(), core::ptr::from_mut);
-        // SAFETY: each offset is null or points to a live `off_t`.
-        unsafe { libc::copy_file_range(in_, off_in, out, off_out, len, flags) }
-    }
+    pub use crate::safe_libc::copy_file_range;
     /// An empty object without a name.
     pub fn create_shared_memory() -> Option<super::Fd> {
         // SAFETY: `SHM_ANON` stands in for a name and is not read.
@@ -7822,10 +7826,7 @@ pub fn move_file_z(from_dir: Fd, filename: &ZStr, to_dir: Fd, destination: &ZStr
         // allow over-writing an empty directory
         Err(e) if e.get_errno() == E::EISDIR => {
             #[cfg(unix)]
-            // SAFETY: destination is NUL-terminated.
-            let _ = unsafe {
-                libc::unlinkat(to_dir.native(), destination.as_ptr(), libc::AT_REMOVEDIR)
-            };
+            let _ = safe_libc::unlinkat(to_dir.native(), destination.into(), libc::AT_REMOVEDIR);
             renameat(from_dir, filename, to_dir, destination)
         }
         Err(e) if e.get_errno() == E::EXDEV => {

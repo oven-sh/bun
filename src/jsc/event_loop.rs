@@ -66,13 +66,8 @@ pub struct EventLoop {
     ///   - immediate_tasks: tasks that will run on the current tick
     ///
     /// Having two queues avoids infinite loops creating by calling `setImmediate` in a `setImmediate` callback.
-    ///
-    /// Note (§Dispatch): payload is `*mut ()` — the real
-    /// `bun_runtime::timer::ImmediateObject` lives in the higher-tier crate
-    /// (cycle). Low tier stores the erased pointer; the high-tier hook
-    /// (link-time `__bun_run_immediate_task`) casts it back.
-    immediate_tasks: Cell<Vec<*mut ()>>,
-    next_immediate_tasks: Cell<Vec<*mut ()>>,
+    immediate_tasks: Cell<Vec<QueuedImmediate>>,
+    next_immediate_tasks: Cell<Vec<QueuedImmediate>>,
     /// Tasks that asked to run on the *next* loop iteration — after I/O and
     /// timers have had a turn — rather than in the current drain, which runs
     /// until the queue is empty (a task that re-posts itself there never lets
@@ -261,13 +256,10 @@ unsafe extern "Rust" {
         vm: &VirtualMachine,
         counter: &mut u32,
     ) -> Result<(), Stopped>;
-    /// `ImmediateObject::run` — `task` is an erased
-    /// `*mut bun_runtime::timer::ImmediateObject`; returns whether the microtask
-    /// checkpoint is still owed. Defined in `bun_runtime::dispatch`. Link-time resolved.
-    fn __bun_run_immediate_task(task: *mut (), vm: &VirtualMachine) -> bool;
-    /// Release the event loop's `+1` ref on a still-queued `ImmediateObject`
-    /// without running it. Defined in `bun_runtime::dispatch`.
-    fn __bun_cancel_pending_immediate(task: *mut ());
+    /// `ImmediateObject::run`: returns whether the caller still has to run the microtask checkpoint.
+    safe fn __bun_run_immediate_task(task: QueuedImmediate, vm: &VirtualMachine) -> bool;
+    /// `ImmediateObject::release_unrun`, while `RuntimeState` is still installed.
+    safe fn __bun_cancel_pending_immediate(task: QueuedImmediate);
     /// `WTFTimer::run` — `timer` is an erased `*mut bun_runtime::timer::WTFTimer`.
     /// Defined in `bun_runtime::dispatch`. Link-time resolved.
     fn __bun_run_wtf_timer(timer: *mut (), vm: &VirtualMachine);
@@ -275,6 +267,20 @@ unsafe extern "Rust" {
     /// `release_unrun` (one arm per tag in `bun_runtime::dispatch`).
     /// JS thread, JSC heap alive. Link-time resolved.
     fn __bun_release_task_unrun(task: bun_event_loop::Task);
+}
+
+/// An owned ref on a type-erased `bun_runtime::timer::ImmediateObject`. Like `Task`, it has no `Drop`.
+pub struct QueuedImmediate(*mut ());
+
+impl QueuedImmediate {
+    /// SAFETY: `task` comes from `RefPtr::<ImmediateObject>::into_raw`, and the caller transfers that ref.
+    pub unsafe fn from_raw(task: *mut ()) -> Self {
+        Self(task)
+    }
+
+    pub fn into_raw(self) -> *mut () {
+        self.0
+    }
 }
 
 /// RAII pairing for [`EventLoop::enter`] / [`EventLoop::exit`].
@@ -934,8 +940,7 @@ impl EventLoop {
     fn release_pending_immediates(&self) {
         drop(self.next_immediate_tasks.take());
         for task in self.immediate_tasks.take() {
-            // SAFETY: `task` came from `enqueue_immediate_task`.
-            unsafe { __bun_cancel_pending_immediate(task) };
+            __bun_cancel_pending_immediate(task);
         }
     }
 
@@ -943,9 +948,7 @@ impl EventLoop {
         !self.has_pending_tasks() && self.immediate_task_count() == 0
     }
 
-    /// Note (§Dispatch): `task` is an erased
-    /// `*mut bun_runtime::timer::ImmediateObject` — see [`RunImmediateFn`].
-    pub fn enqueue_immediate_task(&self, task: *mut ()) {
+    pub fn enqueue_immediate_task(&self, task: QueuedImmediate) {
         // SAFETY: `push` only allocates.
         unsafe { &mut *self.immediate_tasks.as_ptr() }.push(task);
     }
@@ -1009,9 +1012,8 @@ impl EventLoop {
             .replace(self.next_immediate_tasks.take());
 
         let mut exception_thrown = false;
-        for task in to_run_now.iter() {
-            // SAFETY: the queue holds a ref on each, which `__bun_run_immediate_task` consumes.
-            exception_thrown = unsafe { __bun_run_immediate_task(*task, virtual_machine) };
+        for task in to_run_now.drain(..) {
+            exception_thrown = __bun_run_immediate_task(task, virtual_machine);
         }
 
         // make sure microtasks are drained if the last task had an exception
@@ -1022,8 +1024,6 @@ impl EventLoop {
         if to_run_now.capacity() > 1024 * 128 {
             // once in a while, deinit the array to free up memory
             to_run_now = Vec::new();
-        } else {
-            to_run_now.clear();
         }
 
         // Frees the buffer that a nested call left here.
@@ -1436,10 +1436,7 @@ bun_io::link_impl_EventLoopCtx! {
         file_polls_ptr() => (*this).vm_ref().loop_ctx().file_polls_ptr(),
         // The VM takes what it counts off its own loop, and nothing a spawnSync call makes asks for this.
         increment_pending_unref_counter() => unreachable!(),
-        after_event_loop_callback() =>
-            (*this).vm_ref().loop_ctx().after_event_loop_callback(),
-        set_after_event_loop_callback(cb, ctx) =>
-            (*this).vm_ref().loop_ctx().set_after_event_loop_callback(cb, ctx),
+        free_file_polls_after_tick() => (*this).vm_ref().loop_ctx().free_file_polls_after_tick(),
         pipe_read_scratch() => (*this).vm_ref().loop_ctx().pipe_read_scratch(),
     }
 }

@@ -270,6 +270,9 @@ impl TurnBudget {
             if queued > 0 {
                 max = max.min(queued);
             }
+            if let Some(owed @ 1..) = self.owed.get() {
+                max = max.min(owed);
+            }
         }
 
         let start = Instant::now();

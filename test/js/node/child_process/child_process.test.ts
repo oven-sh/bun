@@ -2519,9 +2519,9 @@ let late = 0, hasEnded = false;
 const timer = setInterval(() => { if (hasEnded) late++; }, 1);
 afterEach(() => { hasEnded = false; });
 afterAll(() => { clearInterval(timer); console.log("late: " + late); });
-for (let i = 0; i < 40; i++) test("test " + i, async () => {
+for (let i = 0; i < 60; i++) test("test " + i, async () => {
   const child = Bun.spawn(["head", "-c", "3000000", "/dev/zero"], { stdio: ["ignore", "pipe", "ignore"] });
-  for await (const chunk of child.stdout) Bun.sleepSync(5);
+  for await (const chunk of child.stdout) Bun.sleepSync(1);
   hasEnded = true;
 });
 `,

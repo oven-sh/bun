@@ -60,7 +60,11 @@ enum class CryptoAlgorithmIdentifier : uint8_t {
     ML_DSA_65,
     ML_DSA_87,
     ML_KEM_768,
-    ML_KEM_1024
+    ML_KEM_1024,
+    TurboSHAKE128,
+    TurboSHAKE256,
+    KT128,
+    KT256
 };
 
 } // namespace WebCore

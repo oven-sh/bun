@@ -22,7 +22,6 @@
 
 #if ENABLE(WEB_CRYPTO)
 
-#include "CryptoAlgorithmX25519Params.h"
 #include "CryptoKeyOKP.h"
 #include "ScriptExecutionContext.h"
 #include <openssl/curve25519.h>
@@ -42,11 +41,6 @@ CryptoAlgorithmIdentifier CryptoAlgorithmX25519::identifier() const
 
 void CryptoAlgorithmX25519::generateKey(const CryptoAlgorithmParameters&, bool extractable, CryptoKeyUsageBitmap usages, KeyOrKeyPairCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext&)
 {
-    if (usages & (CryptoKeyUsageEncrypt | CryptoKeyUsageDecrypt | CryptoKeyUsageSign | CryptoKeyUsageVerify | CryptoKeyUsageWrapKey | CryptoKeyUsageUnwrapKey | CryptoKeyUsageKemMask)) {
-        exceptionCallback(ExceptionCode::SyntaxError, ""_s);
-        return;
-    }
-
     auto result = CryptoKeyOKP::generatePair(CryptoAlgorithmIdentifier::X25519, CryptoKeyOKP::NamedCurve::X25519, extractable, usages);
     if (result.hasException()) {
         exceptionCallback(result.releaseException().code(), ""_s);
@@ -75,8 +69,7 @@ void CryptoAlgorithmX25519::deriveBits(const CryptoAlgorithmParameters& paramete
         exceptionCallback(ExceptionCode::InvalidAccessError, ""_s);
         return;
     }
-    auto& ecParameters = downcast<CryptoAlgorithmX25519Params>(parameters);
-    ASSERT(ecParameters.publicKey);
+    auto& ecParameters = std::get<CryptoAlgorithmEcdhKeyDeriveParams>(parameters.dictionary);
     if (ecParameters.publicKey->type() != CryptoKey::Type::Public) {
         exceptionCallback(ExceptionCode::InvalidAccessError, ""_s);
         return;
@@ -86,7 +79,7 @@ void CryptoAlgorithmX25519::deriveBits(const CryptoAlgorithmParameters& paramete
         return;
     }
     auto& ecBaseKey = downcast<CryptoKeyOKP>(baseKey.get());
-    auto& ecPublicKey = downcast<CryptoKeyOKP>(*(ecParameters.publicKey.get()));
+    auto& ecPublicKey = downcast<CryptoKeyOKP>(ecParameters.publicKey.get());
     if (ecBaseKey.namedCurve() != ecPublicKey.namedCurve()) {
         exceptionCallback(ExceptionCode::InvalidAccessError, "Named curve mismatch"_s);
         return;
@@ -118,7 +111,7 @@ void CryptoAlgorithmX25519::deriveBits(const CryptoAlgorithmParameters& paramete
     workQueue.dispatch(
         context.globalObject(),
         [baseKey = WTF::move(baseKey), publicKey = ecParameters.publicKey, unifiedCallback = WTF::move(unifiedCallback), contextIdentifier = context.identifier(), loopKind = context.currentLoopKind()]() mutable {
-            auto derivedKey = platformDeriveBits(downcast<CryptoKeyOKP>(baseKey.get()), downcast<CryptoKeyOKP>(*publicKey));
+            auto derivedKey = platformDeriveBits(downcast<CryptoKeyOKP>(baseKey.get()), downcast<CryptoKeyOKP>(publicKey.get()));
             ScriptExecutionContext::postTaskTo(contextIdentifier, loopKind, [derivedKey = WTF::move(derivedKey), unifiedCallback = WTF::move(unifiedCallback)](auto&) mutable {
                 unifiedCallback(WTF::move(derivedKey));
             });
@@ -138,23 +131,6 @@ void CryptoAlgorithmX25519::importKey(CryptoKeyFormat format, KeyData&& data, co
     case CryptoKeyFormat::Jwk: {
         JsonWebKey key = WTF::move(std::get<JsonWebKey>(data));
 
-        bool isUsagesAllowed = false;
-        if (!key.d.isNull()) {
-            isUsagesAllowed = isUsagesAllowed || !(usages ^ CryptoKeyUsageDeriveKey);
-            isUsagesAllowed = isUsagesAllowed || !(usages ^ CryptoKeyUsageDeriveBits);
-            isUsagesAllowed = isUsagesAllowed || !(usages ^ (CryptoKeyUsageDeriveKey | CryptoKeyUsageDeriveBits));
-        }
-        isUsagesAllowed = isUsagesAllowed || !usages;
-        if (!isUsagesAllowed) {
-            exceptionCallback(ExceptionCode::SyntaxError, "Unsupported key usage for an X25519 key"_s);
-            return;
-        }
-
-        if (usages && !key.use.isNull() && key.use != "enc"_s) {
-            exceptionCallback(ExceptionCode::DataError, "Invalid JWK \"use\" Parameter"_s);
-            return;
-        }
-
         // RFC 8037: "crv" must name the requested curve.
         if (!key.crv.isNull() && key.crv != "X25519"_s) {
             exceptionCallback(ExceptionCode::DataError, "JWK \"crv\" Parameter and algorithm name mismatch"_s);
@@ -165,24 +141,12 @@ void CryptoAlgorithmX25519::importKey(CryptoKeyFormat format, KeyData&& data, co
         break;
     }
     case CryptoKeyFormat::Raw:
-        if (usages) {
-            exceptionCallback(ExceptionCode::SyntaxError, "Unsupported key usage for an X25519 key"_s);
-            return;
-        }
         result = CryptoKeyOKP::importRaw(CryptoAlgorithmIdentifier::X25519, CryptoKeyOKP::NamedCurve::X25519, WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages);
         break;
     case CryptoKeyFormat::Spki:
-        if (usages) {
-            exceptionCallback(ExceptionCode::SyntaxError, "Unsupported key usage for an X25519 key"_s);
-            return;
-        }
         result = CryptoKeyOKP::importSpki(CryptoAlgorithmIdentifier::X25519, CryptoKeyOKP::NamedCurve::X25519, WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages, &keyTypeMismatch);
         break;
     case CryptoKeyFormat::Pkcs8:
-        if (usages && (usages ^ CryptoKeyUsageDeriveKey) && (usages ^ CryptoKeyUsageDeriveBits) && (usages ^ (CryptoKeyUsageDeriveKey | CryptoKeyUsageDeriveBits))) {
-            exceptionCallback(ExceptionCode::SyntaxError, "Unsupported key usage for an X25519 key"_s);
-            return;
-        }
         result = CryptoKeyOKP::importPkcs8(CryptoAlgorithmIdentifier::X25519, CryptoKeyOKP::NamedCurve::X25519, WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages, &keyTypeMismatch);
         break;
     }

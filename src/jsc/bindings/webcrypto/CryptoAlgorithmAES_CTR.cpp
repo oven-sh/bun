@@ -29,10 +29,7 @@
 
 #if ENABLE(WEB_CRYPTO)
 
-#include "CryptoAlgorithmAesCtrParams.h"
-#include "CryptoAlgorithmAesKeyParams.h"
 #include "CryptoKeyAES.h"
-#include <wtf/CrossThreadCopier.h>
 #include <wtf/FlipBytes.h>
 
 namespace WebCore {
@@ -43,21 +40,6 @@ static constexpr auto ALG192 = "A192CTR"_s;
 static constexpr auto ALG256 = "A256CTR"_s;
 static const size_t CounterSize = 16;
 static const uint64_t AllBitsSet = ~(uint64_t)0;
-}
-
-static inline bool usagesAreInvalidForCryptoAlgorithmAES_CTR(CryptoKeyUsageBitmap usages)
-{
-    return usages & (CryptoKeyUsageSign | CryptoKeyUsageVerify | CryptoKeyUsageDeriveKey | CryptoKeyUsageDeriveBits | CryptoKeyUsageKemMask);
-}
-
-static bool parametersAreValid(const CryptoAlgorithmAesCtrParams& parameters)
-{
-    using namespace CryptoAlgorithmAES_CTRInternal;
-    if (parameters.counterVector().size() != CounterSize)
-        return false;
-    if (!parameters.length || parameters.length > 128)
-        return false;
-    return true;
 }
 
 Ref<CryptoAlgorithm> CryptoAlgorithmAES_CTR::create()
@@ -72,40 +54,25 @@ CryptoAlgorithmIdentifier CryptoAlgorithmAES_CTR::identifier() const
 
 void CryptoAlgorithmAES_CTR::encrypt(const CryptoAlgorithmParameters& parameters, Ref<CryptoKey>&& key, Vector<uint8_t>&& plainText, VectorCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext& context, WorkQueue& workQueue)
 {
-    auto& aesParameters = downcast<CryptoAlgorithmAesCtrParams>(parameters);
-    if (!parametersAreValid(aesParameters)) {
-        exceptionCallback(OperationError, ""_s);
-        return;
-    }
-
+    auto& aesParameters = std::get<CryptoAlgorithmAesCtrParams>(parameters.dictionary);
     dispatchOperationInWorkQueue(workQueue, context, WTF::move(callback), WTF::move(exceptionCallback),
-        [parameters = crossThreadCopy(aesParameters), key = WTF::move(key), plainText = WTF::move(plainText)] {
+        [parameters = aesParameters, key = WTF::move(key), plainText = WTF::move(plainText)] {
             return platformEncrypt(parameters, downcast<CryptoKeyAES>(key.get()), plainText);
         });
 }
 
 void CryptoAlgorithmAES_CTR::decrypt(const CryptoAlgorithmParameters& parameters, Ref<CryptoKey>&& key, Vector<uint8_t>&& cipherText, VectorCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext& context, WorkQueue& workQueue)
 {
-    auto& aesParameters = downcast<CryptoAlgorithmAesCtrParams>(parameters);
-    if (!parametersAreValid(aesParameters)) {
-        exceptionCallback(OperationError, ""_s);
-        return;
-    }
-
+    auto& aesParameters = std::get<CryptoAlgorithmAesCtrParams>(parameters.dictionary);
     dispatchOperationInWorkQueue(workQueue, context, WTF::move(callback), WTF::move(exceptionCallback),
-        [parameters = crossThreadCopy(aesParameters), key = WTF::move(key), cipherText = WTF::move(cipherText)] {
+        [parameters = aesParameters, key = WTF::move(key), cipherText = WTF::move(cipherText)] {
             return platformDecrypt(parameters, downcast<CryptoKeyAES>(key.get()), cipherText);
         });
 }
 
 void CryptoAlgorithmAES_CTR::generateKey(const CryptoAlgorithmParameters& parameters, bool extractable, CryptoKeyUsageBitmap usages, KeyOrKeyPairCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext&)
 {
-    const auto& aesParameters = downcast<CryptoAlgorithmAesKeyParams>(parameters);
-
-    if (usagesAreInvalidForCryptoAlgorithmAES_CTR(usages)) {
-        exceptionCallback(SyntaxError, "Unsupported key usage for an AES key"_s);
-        return;
-    }
+    const auto& aesParameters = std::get<CryptoAlgorithmAesKeyParams>(parameters.dictionary);
 
     auto result = CryptoKeyAES::generate(CryptoAlgorithmIdentifier::AES_CTR, aesParameters.length, extractable, usages);
     if (!result) {
@@ -120,12 +87,8 @@ void CryptoAlgorithmAES_CTR::importKey(CryptoKeyFormat format, KeyData&& data, c
 {
     using namespace CryptoAlgorithmAES_CTRInternal;
 
-    if (usagesAreInvalidForCryptoAlgorithmAES_CTR(usages)) {
-        exceptionCallback(SyntaxError, "Unsupported key usage for an AES key"_s);
-        return;
-    }
-
     RefPtr<CryptoKeyAES> result;
+    bool algMismatch = false;
     switch (format) {
     case CryptoKeyFormat::RawSecret:
     case CryptoKeyFormat::Raw:
@@ -143,7 +106,7 @@ void CryptoAlgorithmAES_CTR::importKey(CryptoKeyFormat format, KeyData&& data, c
             }
             return false;
         };
-        result = CryptoKeyAES::importJwk(parameters.identifier, WTF::move(std::get<JsonWebKey>(data)), extractable, usages, WTF::move(checkAlgCallback));
+        result = CryptoKeyAES::importJwk(parameters.identifier, WTF::move(std::get<JsonWebKey>(data)), extractable, usages, WTF::move(checkAlgCallback), &algMismatch);
         break;
     }
     default:
@@ -151,7 +114,7 @@ void CryptoAlgorithmAES_CTR::importKey(CryptoKeyFormat format, KeyData&& data, c
         return;
     }
     if (!result) {
-        exceptionCallback(DataError, ""_s);
+        exceptionCallback(DataError, algMismatch ? "JWK \"alg\" does not match the requested algorithm"_s : "Invalid key length"_s);
         return;
     }
 

@@ -455,7 +455,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSignProtoFuncSign, (JSC::JSGlobalObject * lexicalGlob
     DSASigEnc dsaSigEnc = getDSASigEnc(lexicalGlobalObject, scope, options);
     RETURN_IF_EXCEPTION(scope, {});
 
-    auto prepareResult = KeyObject::preparePrivateKey(lexicalGlobalObject, scope, options);
+    auto prepareResult = KeyObject::preparePrivateKey(lexicalGlobalObject, scope, options, "privateKey"_s);
     RETURN_IF_EXCEPTION(scope, {});
 
     KeyObject keyObject;

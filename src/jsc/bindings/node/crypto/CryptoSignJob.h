@@ -17,7 +17,7 @@ struct SignJobCtx {
         Verify
     };
 
-    SignJobCtx(Mode mode, RefPtr<KeyObjectData> keyData, Vector<uint8_t>&& data, ncrypto::Digest digest, std::optional<int32_t> padding, std::optional<int32_t> saltLength, DSASigEnc dsaSigEnc, bool unsupportedContext, Vector<uint8_t>&& signature = {})
+    SignJobCtx(Mode mode, RefPtr<KeyObjectData> keyData, Vector<uint8_t>&& data, ncrypto::Digest digest, std::optional<int32_t> padding, std::optional<int32_t> saltLength, DSASigEnc dsaSigEnc, Vector<uint8_t>&& context, Vector<uint8_t>&& signature = {})
         : m_mode(mode)
         , m_keyData(keyData)
         , m_data(WTF::move(data))
@@ -26,7 +26,7 @@ struct SignJobCtx {
         , m_padding(padding)
         , m_saltLength(saltLength)
         , m_dsaSigEnc(dsaSigEnc)
-        , m_unsupportedContext(unsupportedContext)
+        , m_context(WTF::move(context))
     {
     }
 
@@ -39,6 +39,7 @@ struct SignJobCtx {
         , m_padding(other.m_padding)
         , m_saltLength(other.m_saltLength)
         , m_dsaSigEnc(other.m_dsaSigEnc)
+        , m_context(WTF::move(other.m_context))
         , m_unsupportedContext(other.m_unsupportedContext)
     {
     }
@@ -57,9 +58,8 @@ struct SignJobCtx {
     std::optional<int32_t> m_padding;
     std::optional<int32_t> m_saltLength;
     DSASigEnc m_dsaSigEnc;
-    // A `context` signing option was provided for a key that cannot use one (BoringSSL has no
-    // Ed448, the only algorithm whose signatures take a context string), so the operation must
-    // fail with "Context parameter is unsupported" on both the sync and callback paths.
+    Vector<uint8_t> m_context;
+    // Set by runTask() when the key cannot use `m_context`.
     bool m_unsupportedContext = false;
 
     std::optional<ncrypto::DataPointer> m_signResult = { std::nullopt };

@@ -31,6 +31,10 @@ template<> JsonWebKey convertDictionary<JsonWebKey>(JSC::JSGlobalObject&, JSC::J
 
 JSC::JSObject* convertDictionaryToJS(JSC::JSGlobalObject&, JSDOMGlobalObject&, const JsonWebKey&);
 
+// Neither runs code that is installed on a prototype. Both can throw.
+String stringifyJsonWebKey(JSDOMGlobalObject&, const JsonWebKey&);
+JsonWebKey parseJsonWebKey(JSC::JSGlobalObject&, const String&);
+
 } // namespace WebCore
 
 #endif // ENABLE(WEB_CRYPTO)

@@ -29,32 +29,24 @@
 
 #if ENABLE(WEB_CRYPTO)
 
+#include "BufferSource.h"
 #include "CryptoAlgorithm.h"
+#include "CryptoAlgorithmParameters.h"
 #include "CryptoAlgorithmRegistry.h"
-#include "CryptoAlgorithmX25519Params.h"
-#include "JSAesCbcCfbParams.h"
-#include "JSAesCtrParams.h"
-#include "JSAeadParams.h"
-#include "JSAesGcmParams.h"
-#include "JSAesKeyParams.h"
-#include "JSCryptoAlgorithmParameters.h"
+#include "CryptoAlgorithmValidation.h"
+#include "CryptoAlgorithmXOF.h"
+#include "CryptoKeyAES.h"
 #include "JSCryptoKey.h"
-#include "JSCryptoKeyPair.h"
+#include "JSDOMConvert.h"
 #include "JSDOMPromiseDeferred.h"
 #include "JSDOMWrapper.h"
-#include "JSEcKeyParams.h"
-#include "JSEcdhKeyDeriveParams.h"
-#include "JSEcdsaParams.h"
-#include "JSHkdfParams.h"
-#include "JSHmacKeyParams.h"
 #include "JSJsonWebKey.h"
-#include "JSPbkdf2Params.h"
-#include "JSMlDsaParams.h"
-#include "JSX25519Params.h"
 #include "CryptoAlgorithmMLDSA.h"
 #include "CryptoKeyAKP.h"
 #include "CryptoKeyEC.h"
+#include "CryptoKeyHMAC.h"
 #include "CryptoKeyOKP.h"
+#include "CryptoKeyPair.h"
 #include "CryptoKeyRSA.h"
 #include "BunString.h"
 #include "ErrorCode.h"
@@ -64,12 +56,13 @@
 #include <openssl/bytestring.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/ObjectConstructor.h>
+#include <JavaScriptCore/Uint8Array.h>
 #include <functional>
-#include "JSRsaHashedImportParams.h"
-#include "JSRsaHashedKeyGenParams.h"
-#include "JSRsaOaepParams.h"
-#include "JSRsaPssParams.h"
+#include <utility>
+#include <variant>
+#include <wtf/text/MakeString.h>
 #include <JavaScriptCore/JSONObject.h>
 
 namespace WebCore {
@@ -92,6 +85,7 @@ enum class Operations {
     GenerateKey,
     DeriveBits,
     ImportKey,
+    ExportKey,
     WrapKey,
     UnwrapKey,
     GetKeyLength,
@@ -99,411 +93,659 @@ enum class Operations {
     Decapsulate
 };
 
-static ExceptionOr<std::unique_ptr<CryptoAlgorithmParameters>> normalizeCryptoAlgorithmParameters(JSGlobalObject&, WebCore::SubtleCrypto::AlgorithmIdentifier, Operations);
+using Dictionary = CryptoAlgorithmParameters::Dictionary;
+using IDLAlgorithmIdentifier = IDLUnion<IDLObject, IDLDOMString>;
+using IDLBufferSourceUnion = IDLUnion<IDLArrayBufferView, IDLArrayBuffer>;
+using IDLEnforcedOctet = IDLEnforceRangeAdaptor<IDLOctet>;
+using IDLEnforcedUnsignedShort = IDLEnforceRangeAdaptor<IDLUnsignedShort>;
+using IDLEnforcedUnsignedLong = IDLEnforceRangeAdaptor<IDLUnsignedLong>;
 
-static ExceptionOr<CryptoAlgorithmIdentifier> toHashIdentifier(JSGlobalObject& state, SubtleCrypto::AlgorithmIdentifier algorithmIdentifier)
+template<typename IDLType> static constexpr ASCIILiteral idlTypeName() = delete;
+template<> constexpr ASCIILiteral idlTypeName<IDLAlgorithmIdentifier>() { return "(object or DOMString)"_s; }
+template<> constexpr ASCIILiteral idlTypeName<IDLBufferSourceUnion>() { return "(ArrayBufferView or ArrayBuffer)"_s; }
+template<> constexpr ASCIILiteral idlTypeName<IDLDOMString>() { return "DOMString"_s; }
+template<> constexpr ASCIILiteral idlTypeName<IDLEnforcedOctet>() { return "octet"_s; }
+template<> constexpr ASCIILiteral idlTypeName<IDLEnforcedUnsignedShort>() { return "unsigned short"_s; }
+template<> constexpr ASCIILiteral idlTypeName<IDLEnforcedUnsignedLong>() { return "unsigned long"_s; }
+
+uint32_t SubtleCrypto::convertEnforcingRange(JSGlobalObject& state, JSValue value, uint32_t maximum, ASCIILiteral prefix, ASCIILiteral name, ASCIILiteral suffix)
 {
-    auto digestParams = normalizeCryptoAlgorithmParameters(state, algorithmIdentifier, Operations::Digest);
-    if (digestParams.hasException())
-        return digestParams.releaseException();
-    return digestParams.returnValue()->identifier;
+    auto scope = DECLARE_THROW_SCOPE(state.vm());
+    double number = value.toNumber(&state);
+    RETURN_IF_EXCEPTION(scope, 0);
+    if (!std::isfinite(number)) {
+        Bun::throwError(&state, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, makeString(prefix, name, suffix, " is not a finite number."_s));
+        return 0;
+    }
+    number = std::trunc(number);
+    if (number < 0 || number > maximum) {
+        Bun::throwError(&state, scope, Bun::ErrorCode::ERR_OUT_OF_RANGE_TypeError, makeString(prefix, name, suffix, " is outside the expected range of 0 to "_s, maximum, '.'));
+        return 0;
+    }
+    return static_cast<uint32_t>(number);
 }
 
-// The lazy *Vector() accessors on the parameter classes copy these dictionary members into
-// Vector<uint8_t> with no size check, and exceeding the Vector capacity cap CRASH()es in
-// allocateBuffer. Validate them while normalizing so an oversized member rejects instead.
-static bool isAcceptableVectorSource(const BufferSource& data)
+BufferSource::VariantType SubtleCrypto::convertBufferSource(JSGlobalObject& state, JSValue value, ASCIILiteral prefix, ASCIILiteral name, ASCIILiteral suffix)
+{
+    auto scope = DECLARE_THROW_SCOPE(state.vm());
+    auto* view = dynamicDowncast<JSArrayBufferView>(value);
+    auto* buffer = dynamicDowncast<JSArrayBuffer>(value);
+    if (view ? view->isShared() : !buffer || buffer->isShared()) {
+        Bun::throwError(&state, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, makeString(prefix, name, suffix, view ? " is a view on a SharedArrayBuffer, which is not allowed."_s : " is not instance of ArrayBuffer, Buffer, TypedArray, or DataView."_s));
+        return {};
+    }
+    if (!(view ? view->isResizableOrGrowableShared() : buffer->isResizableOrGrowableShared()))
+        RELEASE_AND_RETURN(scope, convert<IDLBufferSourceUnion>(state, value));
+    // Later getters can resize it.
+    auto copy = ArrayBuffer::tryCreate(view ? view->span() : buffer->impl()->span());
+    if (!copy)
+        throwOutOfMemoryError(&state, scope);
+    return copy;
+}
+
+namespace {
+
+// Getters observe the order of the calls. Each one can leave an exception pending.
+struct DictionaryReader {
+    JSGlobalObject& state;
+    JSObject& object;
+    ASCIILiteral dictionaryName;
+
+    template<typename IDLType> typename Converter<IDLType>::ReturnType convertMember(JSValue value, ASCIILiteral member) const
+    {
+        using ReturnType = typename Converter<IDLType>::ReturnType;
+        if constexpr (std::is_integral_v<ReturnType>)
+            return static_cast<ReturnType>(SubtleCrypto::convertEnforcingRange(state, value, std::numeric_limits<ReturnType>::max(), "Failed to normalize algorithm: "_s, member, " in passed algorithm"_s));
+        else if constexpr (std::is_same_v<IDLType, IDLBufferSourceUnion>)
+            return SubtleCrypto::convertBufferSource(state, value, "Failed to normalize algorithm: "_s, member, " in passed algorithm"_s);
+        else
+            return convert<IDLType>(state, value);
+    }
+
+    template<typename IDLType> typename Converter<IDLType>::ReturnType convertRequired(JSValue value, ASCIILiteral member) const
+    {
+        auto scope = DECLARE_THROW_SCOPE(state.vm());
+        if (value.isUndefined()) {
+            throwRequiredMemberTypeError(state, scope, member, dictionaryName, idlTypeName<IDLType>());
+            return {};
+        }
+        RELEASE_AND_RETURN(scope, convertMember<IDLType>(value, member));
+    }
+
+    template<typename IDLType> typename Converter<IDLType>::ReturnType required(ASCIILiteral member) const
+    {
+        auto scope = DECLARE_THROW_SCOPE(state.vm());
+        auto value = object.get(&state, Identifier::fromString(state.vm(), member));
+        RETURN_IF_EXCEPTION(scope, {});
+        RELEASE_AND_RETURN(scope, convertRequired<IDLType>(value, member));
+    }
+
+    template<typename IDLType> std::optional<typename Converter<IDLType>::ReturnType> optional(ASCIILiteral member) const
+    {
+        auto scope = DECLARE_THROW_SCOPE(state.vm());
+        auto value = object.get(&state, Identifier::fromString(state.vm(), member));
+        RETURN_IF_EXCEPTION(scope, std::nullopt);
+        if (value.isUndefined())
+            return std::nullopt;
+        RELEASE_AND_RETURN(scope, convertMember<IDLType>(value, member));
+    }
+
+    BufferSource optionalBytes(ASCIILiteral member) const
+    {
+        auto bytes = optional<IDLBufferSourceUnion>(member);
+        return bytes ? BufferSource { WTF::move(*bytes) } : BufferSource {};
+    }
+
+    String name() const
+    {
+        auto scope = DECLARE_THROW_SCOPE(state.vm());
+        auto value = object.get(&state, state.vm().propertyNames->name);
+        RETURN_IF_EXCEPTION(scope, {});
+        RELEASE_AND_RETURN(scope, convertRequired<IDLDOMString>(value, "name"_s));
+    }
+};
+
+}
+
+// Vector CRASH()es above a capacity that is smaller than the largest ArrayBuffer.
+static bool fitsInVector(const BufferSource& data)
 {
     return WTF::isValidCapacityForVector<uint8_t>(data.length());
 }
 
-static bool isAcceptableVectorSource(const std::optional<BufferSource::VariantType>& data)
+// CheckSize is for a caller that never runs the operation: it keeps a prefix longer than any size limit of a member.
+enum class Bytes : bool {
+    CheckSize,
+    Copy
+};
+
+// Readers call it last, after `hash` ran its getters. The size checks run before them, so their error wins.
+[[nodiscard]] static bool tryCopy(Vector<uint8_t>& to, const BufferSource& from, Bytes bytes)
 {
-    if (!data)
+    constexpr size_t prefixLength = 2048;
+    if (bytes == Bytes::CheckSize)
+        return fitsInVector(from) && to.tryAppend(std::span { from.data(), std::min(from.length(), prefixLength) });
+    return to.tryAppend(std::span { from.data(), from.length() });
+}
+
+static Exception inputTooLarge()
+{
+    return Exception { OperationError, "Input data is too large"_s };
+}
+
+static Exception unrecognizedAlgorithm()
+{
+    return Exception { NotSupportedError, "Unrecognized algorithm name"_s };
+}
+
+static ExceptionOr<CryptoAlgorithmParameters> normalizeCryptoAlgorithmParameters(JSGlobalObject&, const SubtleCrypto::AlgorithmIdentifier&, Operations, Bytes = Bytes::Copy);
+
+static ExceptionOr<CryptoAlgorithmIdentifier> toHashIdentifier(const DictionaryReader& reader, const SubtleCrypto::AlgorithmIdentifier& algorithmIdentifier)
+{
+    auto& state = reader.state;
+    auto digestParams = normalizeCryptoAlgorithmParameters(state, algorithmIdentifier, Operations::Digest);
+    if (digestParams.hasException())
+        return digestParams.releaseException();
+    if (std::holds_alternative<CryptoAlgorithmXofParams>(digestParams.returnValue().dictionary))
+        return Exception { NotSupportedError, makeString("Only SHA hashes are supported in "_s, reader.dictionaryName) };
+    return digestParams.returnValue().identifier;
+}
+
+static ExceptionOr<Dictionary> readAeadParams(JSGlobalObject& state, JSObject& object, ASCIILiteral dictionaryName, Bytes bytes)
+{
+    constexpr uint8_t defaultTagLength = 128;
+    auto scope = DECLARE_THROW_SCOPE(state.vm());
+    DictionaryReader reader { state, object, dictionaryName };
+    auto additionalData = reader.optionalBytes("additionalData"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    BufferSource iv = reader.required<IDLBufferSourceUnion>("iv"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    auto tagLength = reader.optional<IDLEnforcedOctet>("tagLength"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    if (!fitsInVector(iv) || !fitsInVector(additionalData))
+        return inputTooLarge();
+    CryptoAlgorithmAeadParams params { {}, {}, tagLength.value_or(defaultTagLength) };
+    if (!tryCopy(params.iv, iv, bytes) || !tryCopy(params.additionalData, additionalData, bytes))
+        return inputTooLarge();
+    return Dictionary { WTF::move(params) };
+}
+
+static ExceptionOr<Dictionary> readAesCbcCfbParams(JSGlobalObject& state, JSObject& object, Bytes bytes)
+{
+    auto scope = DECLARE_THROW_SCOPE(state.vm());
+    DictionaryReader reader { state, object, "AesCbcCfbParams"_s };
+    BufferSource iv = reader.required<IDLBufferSourceUnion>("iv"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    CryptoAlgorithmAesCbcCfbParams params;
+    if (!tryCopy(params.iv, iv, bytes))
+        return inputTooLarge();
+    return Dictionary { WTF::move(params) };
+}
+
+static ExceptionOr<Dictionary> readAesCtrParams(JSGlobalObject& state, JSObject& object, Bytes bytes)
+{
+    auto scope = DECLARE_THROW_SCOPE(state.vm());
+    DictionaryReader reader { state, object, "AesCtrParams"_s };
+    BufferSource counter = reader.required<IDLBufferSourceUnion>("counter"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    auto length = reader.required<IDLEnforcedOctet>("length"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    CryptoAlgorithmAesCtrParams params { {}, length };
+    if (!tryCopy(params.counter, counter, bytes))
+        return inputTooLarge();
+    return Dictionary { WTF::move(params) };
+}
+
+static ExceptionOr<Dictionary> readAesKeyParams(JSGlobalObject& state, JSObject& object)
+{
+    auto scope = DECLARE_THROW_SCOPE(state.vm());
+    DictionaryReader reader { state, object, "AesKeyParams"_s };
+    auto length = reader.required<IDLEnforcedUnsignedShort>("length"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    return Dictionary { CryptoAlgorithmAesKeyParams { length } };
+}
+
+static ExceptionOr<Dictionary> readEcKeyParams(JSGlobalObject& state, JSObject& object)
+{
+    auto scope = DECLARE_THROW_SCOPE(state.vm());
+    DictionaryReader reader { state, object, "EcKeyParams"_s };
+    auto namedCurve = reader.required<IDLDOMString>("namedCurve"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    return Dictionary { CryptoAlgorithmEcKeyParams { WTF::move(namedCurve) } };
+}
+
+static ExceptionOr<Dictionary> readEcdhKeyDeriveParams(JSGlobalObject& state, JSObject& object)
+{
+    auto& vm = state.vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto publicValue = object.get(&state, vm.propertyNames->publicKeyword);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    if (publicValue.isUndefined()) {
+        throwRequiredMemberTypeError(state, scope, "public"_s, "EcdhKeyDeriveParams"_s, "CryptoKey"_s);
+        return Exception { ExistingExceptionError };
+    }
+    auto* publicKey = convert<IDLInterface<CryptoKey>>(state, publicValue, [&](JSGlobalObject& state, ThrowScope& scope) {
+        throwDictionaryMemberTypeError(state, scope, "public"_s, "EcdhKeyDeriveParams"_s, "CryptoKey"_s);
+    });
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    return Dictionary { CryptoAlgorithmEcdhKeyDeriveParams { *publicKey } };
+}
+
+static ExceptionOr<Dictionary> readXofParams(JSGlobalObject& state, JSObject& object, CryptoAlgorithmIdentifier identifier, Bytes bytes)
+{
+    constexpr uint8_t defaultDomainSeparation = 0x1F;
+    bool isTurboShake = identifier == CryptoAlgorithmIdentifier::TurboSHAKE128 || identifier == CryptoAlgorithmIdentifier::TurboSHAKE256;
+    auto scope = DECLARE_THROW_SCOPE(state.vm());
+    DictionaryReader reader { state, object, isTurboShake ? "TurboShakeParams"_s : "KangarooTwelveParams"_s };
+    BufferSource customization;
+    std::optional<uint8_t> domainSeparation;
+    if (isTurboShake)
+        domainSeparation = reader.optional<IDLEnforcedOctet>("domainSeparation"_s);
+    else
+        customization = reader.optionalBytes("customization"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    auto outputLength = reader.required<IDLEnforcedUnsignedLong>("outputLength"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    CryptoAlgorithmXofParams params { outputLength, domainSeparation.value_or(defaultDomainSeparation), {} };
+    if (!tryCopy(params.customization, customization, bytes))
+        return inputTooLarge();
+    return Dictionary { WTF::move(params) };
+}
+
+template<typename Params> static ExceptionOr<Dictionary> readHashParams(JSGlobalObject& state, JSObject& object, ASCIILiteral dictionaryName)
+{
+    auto scope = DECLARE_THROW_SCOPE(state.vm());
+    DictionaryReader reader { state, object, dictionaryName };
+    auto hash = reader.required<IDLAlgorithmIdentifier>("hash"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    auto hashIdentifier = toHashIdentifier(reader, hash);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    if (hashIdentifier.hasException())
+        return hashIdentifier.releaseException();
+    return Dictionary { Params { hashIdentifier.returnValue() } };
+}
+
+static ExceptionOr<Dictionary> readHkdfParams(JSGlobalObject& state, JSObject& object, Bytes bytes)
+{
+    auto scope = DECLARE_THROW_SCOPE(state.vm());
+    DictionaryReader reader { state, object, "HkdfParams"_s };
+    auto hash = reader.required<IDLAlgorithmIdentifier>("hash"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    BufferSource info = reader.required<IDLBufferSourceUnion>("info"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    BufferSource salt = reader.required<IDLBufferSourceUnion>("salt"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    if (!fitsInVector(salt) || !fitsInVector(info))
+        return inputTooLarge();
+    auto hashIdentifier = toHashIdentifier(reader, hash);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    if (hashIdentifier.hasException())
+        return hashIdentifier.releaseException();
+    CryptoAlgorithmHkdfParams params { hashIdentifier.returnValue(), {}, {} };
+    if (!tryCopy(params.salt, salt, bytes) || !tryCopy(params.info, info, bytes))
+        return inputTooLarge();
+    return Dictionary { WTF::move(params) };
+}
+
+static ExceptionOr<Dictionary> readHmacKeyParams(JSGlobalObject& state, JSObject& object, ASCIILiteral dictionaryName)
+{
+    auto scope = DECLARE_THROW_SCOPE(state.vm());
+    DictionaryReader reader { state, object, dictionaryName };
+    auto hash = reader.required<IDLAlgorithmIdentifier>("hash"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    auto length = reader.optional<IDLEnforcedUnsignedLong>("length"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    auto hashIdentifier = toHashIdentifier(reader, hash);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    if (hashIdentifier.hasException())
+        return hashIdentifier.releaseException();
+    return Dictionary { CryptoAlgorithmHmacKeyParams { hashIdentifier.returnValue(), length } };
+}
+
+static ExceptionOr<Dictionary> readContextParams(JSGlobalObject& state, JSObject& object, Bytes bytes)
+{
+    auto scope = DECLARE_THROW_SCOPE(state.vm());
+    DictionaryReader reader { state, object, "ContextParams"_s };
+    auto context = reader.optionalBytes("context"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    CryptoAlgorithmMlDsaParams params;
+    if (!tryCopy(params.context, context, bytes))
+        return inputTooLarge();
+    return Dictionary { WTF::move(params) };
+}
+
+static ExceptionOr<Dictionary> readPbkdf2Params(JSGlobalObject& state, JSObject& object, Bytes bytes)
+{
+    auto scope = DECLARE_THROW_SCOPE(state.vm());
+    DictionaryReader reader { state, object, "Pbkdf2Params"_s };
+    auto hash = reader.required<IDLAlgorithmIdentifier>("hash"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    auto iterations = reader.required<IDLEnforcedUnsignedLong>("iterations"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    BufferSource salt = reader.required<IDLBufferSourceUnion>("salt"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    if (!fitsInVector(salt))
+        return inputTooLarge();
+    auto hashIdentifier = toHashIdentifier(reader, hash);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    if (hashIdentifier.hasException())
+        return hashIdentifier.releaseException();
+    CryptoAlgorithmPbkdf2Params params { hashIdentifier.returnValue(), {}, iterations };
+    if (!tryCopy(params.salt, salt, bytes))
+        return inputTooLarge();
+    return Dictionary { WTF::move(params) };
+}
+
+static ExceptionOr<Dictionary> readRsaHashedKeyGenParams(JSGlobalObject& state, JSObject& object, Bytes bytes)
+{
+    auto scope = DECLARE_THROW_SCOPE(state.vm());
+    DictionaryReader reader { state, object, "RsaHashedKeyGenParams"_s };
+    auto modulusLength = reader.required<IDLEnforcedUnsignedLong>("modulusLength"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    auto publicExponentValue = object.get(&state, Identifier::fromString(state.vm(), "publicExponent"_s));
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    if (!publicExponentValue.isUndefined() && !dynamicDowncast<JSUint8Array>(publicExponentValue)) {
+        Bun::throwError(&state, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "Failed to normalize algorithm: publicExponent in passed algorithm is not an Uint8Array object."_s);
+        return Exception { ExistingExceptionError };
+    }
+    BufferSource publicExponent = reader.convertRequired<IDLBufferSourceUnion>(publicExponentValue, "publicExponent"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    auto hash = reader.required<IDLAlgorithmIdentifier>("hash"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    if (!fitsInVector(publicExponent))
+        return inputTooLarge();
+    auto hashIdentifier = toHashIdentifier(reader, hash);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    if (hashIdentifier.hasException())
+        return hashIdentifier.releaseException();
+    CryptoAlgorithmRsaHashedKeyGenParams params { hashIdentifier.returnValue(), modulusLength, {} };
+    std::span exponentBytes { publicExponent.data(), publicExponent.length() };
+    if (bytes == Bytes::CheckSize) {
+        // Five significant bytes tell that it does not fit in 32 bits.
+        exponentBytes = exponentBytes.subspan(std::ranges::find_if(exponentBytes, std::identity {}) - exponentBytes.begin());
+        exponentBytes = exponentBytes.first(std::min<size_t>(exponentBytes.size(), 5));
+    }
+    if (!params.publicExponent.tryAppend(exponentBytes))
+        return inputTooLarge();
+    return Dictionary { WTF::move(params) };
+}
+
+static ExceptionOr<Dictionary> readRsaOaepParams(JSGlobalObject& state, JSObject& object, Bytes bytes)
+{
+    auto scope = DECLARE_THROW_SCOPE(state.vm());
+    DictionaryReader reader { state, object, "RsaOaepParams"_s };
+    auto label = reader.optionalBytes("label"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    CryptoAlgorithmRsaOaepParams params;
+    if (!tryCopy(params.label, label, bytes))
+        return inputTooLarge();
+    return Dictionary { WTF::move(params) };
+}
+
+static ExceptionOr<Dictionary> readRsaPssParams(JSGlobalObject& state, JSObject& object)
+{
+    auto scope = DECLARE_THROW_SCOPE(state.vm());
+    DictionaryReader reader { state, object, "RsaPssParams"_s };
+    auto saltLength = reader.required<IDLEnforcedUnsignedLong>("saltLength"_s);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    return Dictionary { CryptoAlgorithmRsaPssParams { saltLength } };
+}
+
+static bool isSupportedExportKey(CryptoAlgorithmIdentifier identifier)
+{
+    switch (identifier) {
+    case CryptoAlgorithmIdentifier::RSASSA_PKCS1_v1_5:
+    case CryptoAlgorithmIdentifier::RSA_PSS:
+    case CryptoAlgorithmIdentifier::RSA_OAEP:
+    case CryptoAlgorithmIdentifier::AES_CTR:
+    case CryptoAlgorithmIdentifier::AES_CBC:
+    case CryptoAlgorithmIdentifier::AES_GCM:
+    case CryptoAlgorithmIdentifier::AES_CFB:
+    case CryptoAlgorithmIdentifier::AES_KW:
+    case CryptoAlgorithmIdentifier::HMAC:
+    case CryptoAlgorithmIdentifier::ECDSA:
+    case CryptoAlgorithmIdentifier::ECDH:
+    case CryptoAlgorithmIdentifier::Ed25519:
+    case CryptoAlgorithmIdentifier::X25519:
+    case CryptoAlgorithmIdentifier::ChaCha20_Poly1305:
+    case CryptoAlgorithmIdentifier::ML_DSA_44:
+    case CryptoAlgorithmIdentifier::ML_DSA_65:
+    case CryptoAlgorithmIdentifier::ML_DSA_87:
+    case CryptoAlgorithmIdentifier::ML_KEM_768:
+    case CryptoAlgorithmIdentifier::ML_KEM_1024:
         return true;
-    auto length = std::visit([](auto& buffer) -> size_t { return buffer ? buffer->byteLength() : 0; }, *data);
-    return WTF::isValidCapacityForVector<uint8_t>(length);
+    default:
+        return false;
+    }
 }
 
-// RsaKeyGenParams.publicExponent is a WebIDL BigInteger (a Uint8Array, not a
-// BufferSource), but publicExponentVector() does the same unguarded append.
-static bool isAcceptableVectorSource(const RefPtr<Uint8Array>& data)
+static ExceptionOr<Dictionary> readDictionary(JSGlobalObject& state, JSObject& object, CryptoAlgorithmIdentifier identifier, Operations operation, Bytes bytes)
 {
-    return !data || WTF::isValidCapacityForVector<uint8_t>(data->byteLength());
+    switch (operation) {
+    case Operations::Encrypt:
+    case Operations::Decrypt:
+        switch (identifier) {
+        case CryptoAlgorithmIdentifier::RSAES_PKCS1_v1_5:
+            return Exception { NotSupportedError, "RSAES-PKCS1-v1_5 support is deprecated"_s };
+        case CryptoAlgorithmIdentifier::RSA_OAEP:
+            return readRsaOaepParams(state, object, bytes);
+        case CryptoAlgorithmIdentifier::AES_CBC:
+        case CryptoAlgorithmIdentifier::AES_CFB:
+            return readAesCbcCfbParams(state, object, bytes);
+        case CryptoAlgorithmIdentifier::AES_CTR:
+            return readAesCtrParams(state, object, bytes);
+        case CryptoAlgorithmIdentifier::AES_GCM:
+            return readAeadParams(state, object, "AesGcmParams"_s, bytes);
+        case CryptoAlgorithmIdentifier::ChaCha20_Poly1305:
+            return readAeadParams(state, object, "AeadParams"_s, bytes);
+        default:
+            return unrecognizedAlgorithm();
+        }
+    case Operations::Sign:
+    case Operations::Verify:
+        switch (identifier) {
+        case CryptoAlgorithmIdentifier::RSASSA_PKCS1_v1_5:
+        case CryptoAlgorithmIdentifier::HMAC:
+        case CryptoAlgorithmIdentifier::Ed25519:
+            return Dictionary {};
+        case CryptoAlgorithmIdentifier::ECDSA:
+            return readHashParams<CryptoAlgorithmEcdsaParams>(state, object, "EcdsaParams"_s);
+        case CryptoAlgorithmIdentifier::RSA_PSS:
+            return readRsaPssParams(state, object);
+        case CryptoAlgorithmIdentifier::ML_DSA_44:
+        case CryptoAlgorithmIdentifier::ML_DSA_65:
+        case CryptoAlgorithmIdentifier::ML_DSA_87:
+            return readContextParams(state, object, bytes);
+        default:
+            return unrecognizedAlgorithm();
+        }
+    case Operations::Digest:
+        switch (identifier) {
+        case CryptoAlgorithmIdentifier::SHA_1:
+        case CryptoAlgorithmIdentifier::SHA_224:
+        case CryptoAlgorithmIdentifier::SHA_256:
+        case CryptoAlgorithmIdentifier::SHA_384:
+        case CryptoAlgorithmIdentifier::SHA_512:
+        case CryptoAlgorithmIdentifier::SHA3_256:
+        case CryptoAlgorithmIdentifier::SHA3_384:
+        case CryptoAlgorithmIdentifier::SHA3_512:
+            return Dictionary {};
+        case CryptoAlgorithmIdentifier::TurboSHAKE128:
+        case CryptoAlgorithmIdentifier::TurboSHAKE256:
+        case CryptoAlgorithmIdentifier::KT128:
+        case CryptoAlgorithmIdentifier::KT256:
+            return readXofParams(state, object, identifier, bytes);
+        default:
+            return unrecognizedAlgorithm();
+        }
+    case Operations::GenerateKey:
+        switch (identifier) {
+        case CryptoAlgorithmIdentifier::RSAES_PKCS1_v1_5:
+            return Exception { NotSupportedError, "RSAES-PKCS1-v1_5 support is deprecated"_s };
+        case CryptoAlgorithmIdentifier::RSASSA_PKCS1_v1_5:
+        case CryptoAlgorithmIdentifier::RSA_PSS:
+        case CryptoAlgorithmIdentifier::RSA_OAEP:
+            return readRsaHashedKeyGenParams(state, object, bytes);
+        case CryptoAlgorithmIdentifier::AES_CTR:
+        case CryptoAlgorithmIdentifier::AES_CBC:
+        case CryptoAlgorithmIdentifier::AES_GCM:
+        case CryptoAlgorithmIdentifier::AES_CFB:
+        case CryptoAlgorithmIdentifier::AES_KW:
+            return readAesKeyParams(state, object);
+        case CryptoAlgorithmIdentifier::HMAC:
+            return readHmacKeyParams(state, object, "HmacKeyGenParams"_s);
+        case CryptoAlgorithmIdentifier::ECDSA:
+        case CryptoAlgorithmIdentifier::ECDH:
+            return readEcKeyParams(state, object);
+        case CryptoAlgorithmIdentifier::Ed25519:
+        case CryptoAlgorithmIdentifier::X25519:
+        case CryptoAlgorithmIdentifier::ChaCha20_Poly1305:
+        case CryptoAlgorithmIdentifier::ML_DSA_44:
+        case CryptoAlgorithmIdentifier::ML_DSA_65:
+        case CryptoAlgorithmIdentifier::ML_DSA_87:
+        case CryptoAlgorithmIdentifier::ML_KEM_768:
+        case CryptoAlgorithmIdentifier::ML_KEM_1024:
+            return Dictionary {};
+        default:
+            return unrecognizedAlgorithm();
+        }
+    case Operations::DeriveBits:
+        switch (identifier) {
+        case CryptoAlgorithmIdentifier::ECDH:
+        case CryptoAlgorithmIdentifier::X25519:
+            return readEcdhKeyDeriveParams(state, object);
+        case CryptoAlgorithmIdentifier::HKDF:
+            return readHkdfParams(state, object, bytes);
+        case CryptoAlgorithmIdentifier::PBKDF2:
+            return readPbkdf2Params(state, object, bytes);
+        default:
+            return unrecognizedAlgorithm();
+        }
+    case Operations::ImportKey:
+        switch (identifier) {
+        case CryptoAlgorithmIdentifier::RSAES_PKCS1_v1_5:
+            return Exception { NotSupportedError, "RSAES-PKCS1-v1_5 support is deprecated"_s };
+        case CryptoAlgorithmIdentifier::RSASSA_PKCS1_v1_5:
+        case CryptoAlgorithmIdentifier::RSA_PSS:
+        case CryptoAlgorithmIdentifier::RSA_OAEP:
+            return readHashParams<CryptoAlgorithmRsaHashedImportParams>(state, object, "RsaHashedImportParams"_s);
+        case CryptoAlgorithmIdentifier::AES_CTR:
+        case CryptoAlgorithmIdentifier::AES_CBC:
+        case CryptoAlgorithmIdentifier::AES_GCM:
+        case CryptoAlgorithmIdentifier::AES_CFB:
+        case CryptoAlgorithmIdentifier::AES_KW:
+        case CryptoAlgorithmIdentifier::Ed25519:
+        case CryptoAlgorithmIdentifier::X25519:
+        case CryptoAlgorithmIdentifier::ChaCha20_Poly1305:
+        case CryptoAlgorithmIdentifier::ML_DSA_44:
+        case CryptoAlgorithmIdentifier::ML_DSA_65:
+        case CryptoAlgorithmIdentifier::ML_DSA_87:
+        case CryptoAlgorithmIdentifier::ML_KEM_768:
+        case CryptoAlgorithmIdentifier::ML_KEM_1024:
+            return Dictionary {};
+        case CryptoAlgorithmIdentifier::HMAC:
+            return readHmacKeyParams(state, object, "HmacImportParams"_s);
+        case CryptoAlgorithmIdentifier::ECDSA:
+        case CryptoAlgorithmIdentifier::ECDH:
+            return readEcKeyParams(state, object);
+        case CryptoAlgorithmIdentifier::HKDF:
+        case CryptoAlgorithmIdentifier::PBKDF2:
+            return Dictionary {};
+        default:
+            return unrecognizedAlgorithm();
+        }
+    case Operations::ExportKey:
+        if (!isSupportedExportKey(identifier))
+            return unrecognizedAlgorithm();
+        return Dictionary {};
+    case Operations::WrapKey:
+    case Operations::UnwrapKey:
+        switch (identifier) {
+        case CryptoAlgorithmIdentifier::AES_KW:
+            return Dictionary {};
+        default:
+            return unrecognizedAlgorithm();
+        }
+    case Operations::Encapsulate:
+    case Operations::Decapsulate:
+        switch (identifier) {
+        case CryptoAlgorithmIdentifier::ML_KEM_768:
+        case CryptoAlgorithmIdentifier::ML_KEM_1024:
+            return Dictionary {};
+        default:
+            return unrecognizedAlgorithm();
+        }
+    case Operations::GetKeyLength:
+        switch (identifier) {
+        case CryptoAlgorithmIdentifier::AES_CTR:
+        case CryptoAlgorithmIdentifier::AES_CBC:
+        case CryptoAlgorithmIdentifier::AES_GCM:
+        case CryptoAlgorithmIdentifier::AES_CFB:
+        case CryptoAlgorithmIdentifier::AES_KW:
+            return readAesKeyParams(state, object);
+        case CryptoAlgorithmIdentifier::HMAC:
+            return readHmacKeyParams(state, object, "HmacImportParams"_s);
+        case CryptoAlgorithmIdentifier::HKDF:
+        case CryptoAlgorithmIdentifier::PBKDF2:
+        case CryptoAlgorithmIdentifier::ChaCha20_Poly1305:
+            return Dictionary {};
+        default:
+            return unrecognizedAlgorithm();
+        }
+    }
+
+    return unrecognizedAlgorithm();
 }
 
-static ExceptionOr<std::unique_ptr<CryptoAlgorithmParameters>> normalizeCryptoAlgorithmParameters(JSGlobalObject& state, SubtleCrypto::AlgorithmIdentifier algorithmIdentifier, Operations operation)
+// https://w3c.github.io/webcrypto/#algorithm-normalization-normalize-an-algorithm
+static ExceptionOr<CryptoAlgorithmParameters> normalizeCryptoAlgorithmParameters(JSGlobalObject& state, const SubtleCrypto::AlgorithmIdentifier& algorithmIdentifier, Operations operation, Bytes bytes)
 {
     VM& vm = state.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    if (std::holds_alternative<String>(algorithmIdentifier)) {
-        auto newParams = Strong<JSObject>(vm, constructEmptyObject(&state));
-        newParams->putDirect(vm, vm.propertyNames->name, jsString(vm, std::get<String>(algorithmIdentifier)));
+    JSObject* object;
+    if (auto* name = std::get_if<String>(&algorithmIdentifier)) {
+        object = constructEmptyObject(&state);
+        object->putDirect(vm, vm.propertyNames->name, jsString(vm, *name));
+    } else
+        object = std::get<Strong<JSObject>>(algorithmIdentifier).get();
 
-        RELEASE_AND_RETURN(scope, normalizeCryptoAlgorithmParameters(state, newParams, operation));
-    }
-
-    auto& value = std::get<JSC::Strong<JSC::JSObject>>(algorithmIdentifier);
-
-    auto params = convertDictionary<CryptoAlgorithmParameters>(state, value.get());
+    auto name = DictionaryReader { state, *object, "CryptoAlgorithmParameters"_s }.name();
     RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
 
-    auto identifier = CryptoAlgorithmRegistry::singleton().identifier(params.name);
+    auto identifier = CryptoAlgorithmRegistry::singleton().identifier(name);
     if (!identifier) [[unlikely]]
-        return Exception { NotSupportedError, "Unrecognized algorithm name"_s };
+        return unrecognizedAlgorithm();
 
-    std::unique_ptr<CryptoAlgorithmParameters> result;
-    switch (operation) {
-    case Operations::Encrypt:
-    case Operations::Decrypt:
-        switch (*identifier) {
-        case CryptoAlgorithmIdentifier::RSAES_PKCS1_v1_5:
-            return Exception { NotSupportedError, "RSAES-PKCS1-v1_5 support is deprecated"_s };
-        case CryptoAlgorithmIdentifier::RSA_OAEP: {
-            auto params = convertDictionary<CryptoAlgorithmRsaOaepParams>(state, value.get());
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            if (!isAcceptableVectorSource(params.label))
-                return Exception { OperationError, "Input data is too large"_s };
-            result = makeUnique<CryptoAlgorithmRsaOaepParams>(params);
-            break;
-        }
-        case CryptoAlgorithmIdentifier::AES_CBC:
-        case CryptoAlgorithmIdentifier::AES_CFB: {
-            auto params = convertDictionary<CryptoAlgorithmAesCbcCfbParams>(state, value.get());
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            if (!isAcceptableVectorSource(params.iv))
-                return Exception { OperationError, "Input data is too large"_s };
-            result = makeUnique<CryptoAlgorithmAesCbcCfbParams>(params);
-            break;
-        }
-        case CryptoAlgorithmIdentifier::AES_CTR: {
-            auto params = convertDictionary<CryptoAlgorithmAesCtrParams>(state, value.get());
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            if (!isAcceptableVectorSource(params.counter))
-                return Exception { OperationError, "Input data is too large"_s };
-            result = makeUnique<CryptoAlgorithmAesCtrParams>(params);
-            break;
-        }
-        case CryptoAlgorithmIdentifier::AES_GCM: {
-            auto params = convertDictionary<CryptoAlgorithmAesGcmParams>(state, value.get());
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            if (!isAcceptableVectorSource(params.iv) || !isAcceptableVectorSource(params.additionalData))
-                return Exception { OperationError, "Input data is too large"_s };
-            result = makeUnique<CryptoAlgorithmAesGcmParams>(params);
-            break;
-        }
-        case CryptoAlgorithmIdentifier::ChaCha20_Poly1305: {
-            auto params = convertDictionary<CryptoAlgorithmAeadParams>(state, value.get());
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            if (!isAcceptableVectorSource(params.iv) || !isAcceptableVectorSource(params.additionalData))
-                return Exception { OperationError, "Input data is too large"_s };
-            result = makeUnique<CryptoAlgorithmAeadParams>(params);
-            break;
-        }
-        default:
-            return Exception { NotSupportedError, "Unrecognized algorithm name"_s };
-        }
-        break;
-    case Operations::Sign:
-    case Operations::Verify:
-        switch (*identifier) {
-        case CryptoAlgorithmIdentifier::RSASSA_PKCS1_v1_5:
-        case CryptoAlgorithmIdentifier::HMAC:
-        case CryptoAlgorithmIdentifier::Ed25519:
-            result = makeUnique<CryptoAlgorithmParameters>(params);
-            break;
-        case CryptoAlgorithmIdentifier::ECDSA: {
-            auto params = convertDictionary<CryptoAlgorithmEcdsaParams>(state, value.get());
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            auto hashIdentifier = toHashIdentifier(state, params.hash);
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            if (hashIdentifier.hasException()) return hashIdentifier.releaseException();
-            params.hashIdentifier = hashIdentifier.releaseReturnValue();
-            result = makeUnique<CryptoAlgorithmEcdsaParams>(params);
-            break;
-        }
-        case CryptoAlgorithmIdentifier::RSA_PSS: {
-            auto params = convertDictionary<CryptoAlgorithmRsaPssParams>(state, value.get());
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            result = makeUnique<CryptoAlgorithmRsaPssParams>(params);
-            break;
-        }
-        case CryptoAlgorithmIdentifier::ML_DSA_44:
-        case CryptoAlgorithmIdentifier::ML_DSA_65:
-        case CryptoAlgorithmIdentifier::ML_DSA_87: {
-            auto params = convertDictionary<CryptoAlgorithmMlDsaParams>(state, value.get());
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            if (!isAcceptableVectorSource(params.context))
-                return Exception { OperationError, "Input data is too large"_s };
-            result = makeUnique<CryptoAlgorithmMlDsaParams>(params);
-            break;
-        }
-        default:
-            return Exception { NotSupportedError, "Unrecognized algorithm name"_s };
-        }
-        break;
-    case Operations::Digest:
-        switch (*identifier) {
-        case CryptoAlgorithmIdentifier::SHA_1:
-        case CryptoAlgorithmIdentifier::SHA_224:
-        case CryptoAlgorithmIdentifier::SHA_256:
-        case CryptoAlgorithmIdentifier::SHA_384:
-        case CryptoAlgorithmIdentifier::SHA_512:
-        case CryptoAlgorithmIdentifier::SHA3_256:
-        case CryptoAlgorithmIdentifier::SHA3_384:
-        case CryptoAlgorithmIdentifier::SHA3_512:
-            result = makeUnique<CryptoAlgorithmParameters>(params);
-            break;
-        default:
-            return Exception { NotSupportedError, "Unrecognized algorithm name"_s };
-        }
-        break;
-    case Operations::GenerateKey:
-        switch (*identifier) {
-        case CryptoAlgorithmIdentifier::RSAES_PKCS1_v1_5:
-            return Exception { NotSupportedError, "RSAES-PKCS1-v1_5 support is deprecated"_s };
-        case CryptoAlgorithmIdentifier::RSASSA_PKCS1_v1_5:
-        case CryptoAlgorithmIdentifier::RSA_PSS:
-        case CryptoAlgorithmIdentifier::RSA_OAEP: {
-            auto params = convertDictionary<CryptoAlgorithmRsaHashedKeyGenParams>(state, value.get());
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            if (!isAcceptableVectorSource(params.publicExponent))
-                return Exception { OperationError, "Input data is too large"_s };
-            auto hashIdentifier = toHashIdentifier(state, params.hash);
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            if (hashIdentifier.hasException()) return hashIdentifier.releaseException();
-            params.hashIdentifier = hashIdentifier.releaseReturnValue();
-            result = makeUnique<CryptoAlgorithmRsaHashedKeyGenParams>(params);
-            break;
-        }
-        case CryptoAlgorithmIdentifier::AES_CTR:
-        case CryptoAlgorithmIdentifier::AES_CBC:
-        case CryptoAlgorithmIdentifier::AES_GCM:
-        case CryptoAlgorithmIdentifier::AES_CFB:
-        case CryptoAlgorithmIdentifier::AES_KW: {
-            auto params = convertDictionary<CryptoAlgorithmAesKeyParams>(state, value.get());
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            result = makeUnique<CryptoAlgorithmAesKeyParams>(params);
-            break;
-        }
-        case CryptoAlgorithmIdentifier::HMAC: {
-            auto params = convertDictionary<CryptoAlgorithmHmacKeyParams>(state, value.get());
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            auto hashIdentifier = toHashIdentifier(state, params.hash);
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            if (hashIdentifier.hasException()) return hashIdentifier.releaseException();
-            params.hashIdentifier = hashIdentifier.releaseReturnValue();
-            result = makeUnique<CryptoAlgorithmHmacKeyParams>(params);
-            break;
-        }
-        case CryptoAlgorithmIdentifier::ECDSA:
-        case CryptoAlgorithmIdentifier::ECDH: {
-            auto params = convertDictionary<CryptoAlgorithmEcKeyParams>(state, value.get());
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            result = makeUnique<CryptoAlgorithmEcKeyParams>(params);
-            break;
-        }
-        case CryptoAlgorithmIdentifier::Ed25519:
-            result = makeUnique<CryptoAlgorithmParameters>(params);
-            break;
-        case CryptoAlgorithmIdentifier::X25519:
-        case CryptoAlgorithmIdentifier::ChaCha20_Poly1305:
-        case CryptoAlgorithmIdentifier::ML_DSA_44:
-        case CryptoAlgorithmIdentifier::ML_DSA_65:
-        case CryptoAlgorithmIdentifier::ML_DSA_87:
-        case CryptoAlgorithmIdentifier::ML_KEM_768:
-        case CryptoAlgorithmIdentifier::ML_KEM_1024:
-            result = makeUnique<CryptoAlgorithmParameters>(params);
-            break;
-        default:
-            return Exception { NotSupportedError, "Unrecognized algorithm name"_s };
-        }
-        break;
-    case Operations::DeriveBits:
-        switch (*identifier) {
-        case CryptoAlgorithmIdentifier::ECDH: {
-            // Remove this hack once https://bugs.webkit.org/show_bug.cgi?id=169333 is fixed.
-            JSValue nameValue = value.get()->get(&state, vm.propertyNames->name);
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            JSValue publicValue = value.get()->get(&state, Identifier::fromString(vm, "public"_s));
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            JSObject* newValue = constructEmptyObject(&state);
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            newValue->putDirect(vm, vm.propertyNames->name, nameValue);
-            Bun::putDirectNamed(vm, newValue, "publicKey"_s, publicValue);
+    auto dictionary = readDictionary(state, *object, *identifier, operation, bytes);
+    RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
+    if (dictionary.hasException())
+        return dictionary.releaseException();
+    return CryptoAlgorithmParameters { *identifier, dictionary.releaseReturnValue() };
+}
 
-            auto params = convertDictionary<CryptoAlgorithmEcdhKeyDeriveParams>(state, newValue);
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            result = makeUnique<CryptoAlgorithmEcdhKeyDeriveParams>(params);
-            break;
-        }
-        case CryptoAlgorithmIdentifier::X25519: {
-            // Remove this hack once https://bugs.webkit.org/show_bug.cgi?id=169333 is fixed.
-            JSValue nameValue = value.get()->get(&state, vm.propertyNames->name);
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            JSValue publicValue = value.get()->get(&state, vm.propertyNames->publicKeyword);
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            JSObject* newValue = constructEmptyObject(&state);
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            newValue->putDirect(vm, vm.propertyNames->name, nameValue);
-            Bun::putDirectNamed(vm, newValue, "publicKey"_s, publicValue);
-
-            auto params = convertDictionary<CryptoAlgorithmX25519Params>(state, newValue);
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            result = makeUnique<CryptoAlgorithmX25519Params>(params);
-            break;
-        }
-        case CryptoAlgorithmIdentifier::HKDF: {
-            auto params = convertDictionary<CryptoAlgorithmHkdfParams>(state, value.get());
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            if (!isAcceptableVectorSource(params.salt) || !isAcceptableVectorSource(params.info))
-                return Exception { OperationError, "Input data is too large"_s };
-            auto hashIdentifier = toHashIdentifier(state, params.hash);
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            if (hashIdentifier.hasException()) return hashIdentifier.releaseException();
-            params.hashIdentifier = hashIdentifier.releaseReturnValue();
-            result = makeUnique<CryptoAlgorithmHkdfParams>(params);
-            break;
-        }
-        case CryptoAlgorithmIdentifier::PBKDF2: {
-            auto params = convertDictionary<CryptoAlgorithmPbkdf2Params>(state, value.get());
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            if (!isAcceptableVectorSource(params.salt))
-                return Exception { OperationError, "Input data is too large"_s };
-            auto hashIdentifier = toHashIdentifier(state, params.hash);
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            if (hashIdentifier.hasException()) return hashIdentifier.releaseException();
-            params.hashIdentifier = hashIdentifier.releaseReturnValue();
-            result = makeUnique<CryptoAlgorithmPbkdf2Params>(params);
-            break;
-        }
-        default:
-            return Exception { NotSupportedError, "Unrecognized algorithm name"_s };
-        }
-        break;
-    case Operations::ImportKey:
-        switch (*identifier) {
-        case CryptoAlgorithmIdentifier::RSAES_PKCS1_v1_5:
-            return Exception { NotSupportedError, "RSAES-PKCS1-v1_5 support is deprecated"_s };
-        case CryptoAlgorithmIdentifier::RSASSA_PKCS1_v1_5:
-        case CryptoAlgorithmIdentifier::RSA_PSS:
-        case CryptoAlgorithmIdentifier::RSA_OAEP: {
-            auto params = convertDictionary<CryptoAlgorithmRsaHashedImportParams>(state, value.get());
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            auto hashIdentifier = toHashIdentifier(state, params.hash);
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            if (hashIdentifier.hasException()) return hashIdentifier.releaseException();
-            params.hashIdentifier = hashIdentifier.releaseReturnValue();
-            result = makeUnique<CryptoAlgorithmRsaHashedImportParams>(params);
-            break;
-        }
-        case CryptoAlgorithmIdentifier::AES_CTR:
-        case CryptoAlgorithmIdentifier::AES_CBC:
-        case CryptoAlgorithmIdentifier::AES_GCM:
-        case CryptoAlgorithmIdentifier::AES_CFB:
-        case CryptoAlgorithmIdentifier::AES_KW:
-        case CryptoAlgorithmIdentifier::Ed25519:
-        case CryptoAlgorithmIdentifier::X25519:
-        case CryptoAlgorithmIdentifier::ChaCha20_Poly1305:
-        case CryptoAlgorithmIdentifier::ML_DSA_44:
-        case CryptoAlgorithmIdentifier::ML_DSA_65:
-        case CryptoAlgorithmIdentifier::ML_DSA_87:
-        case CryptoAlgorithmIdentifier::ML_KEM_768:
-        case CryptoAlgorithmIdentifier::ML_KEM_1024:
-            result = makeUnique<CryptoAlgorithmParameters>(params);
-            break;
-        case CryptoAlgorithmIdentifier::HMAC: {
-            auto params = convertDictionary<CryptoAlgorithmHmacKeyParams>(state, value.get());
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            auto hashIdentifier = toHashIdentifier(state, params.hash);
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            if (hashIdentifier.hasException()) return hashIdentifier.releaseException();
-            params.hashIdentifier = hashIdentifier.releaseReturnValue();
-            result = makeUnique<CryptoAlgorithmHmacKeyParams>(params);
-            break;
-        }
-        case CryptoAlgorithmIdentifier::ECDSA:
-        case CryptoAlgorithmIdentifier::ECDH: {
-            auto params = convertDictionary<CryptoAlgorithmEcKeyParams>(state, value.get());
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            result = makeUnique<CryptoAlgorithmEcKeyParams>(params);
-            break;
-        }
-        case CryptoAlgorithmIdentifier::HKDF:
-        case CryptoAlgorithmIdentifier::PBKDF2:
-            result = makeUnique<CryptoAlgorithmParameters>(params);
-            break;
-        case CryptoAlgorithmIdentifier::SHA_1:
-        case CryptoAlgorithmIdentifier::SHA_224:
-        case CryptoAlgorithmIdentifier::SHA_256:
-        case CryptoAlgorithmIdentifier::SHA_384:
-        case CryptoAlgorithmIdentifier::SHA_512:
-        case CryptoAlgorithmIdentifier::SHA3_256:
-        case CryptoAlgorithmIdentifier::SHA3_384:
-        case CryptoAlgorithmIdentifier::SHA3_512:
-            return Exception { NotSupportedError, "Unrecognized algorithm name"_s };
-        case CryptoAlgorithmIdentifier::None:
-            return Exception { NotSupportedError, "Unrecognized algorithm name"_s };
-        }
-
-        break;
-    case Operations::WrapKey:
-    case Operations::UnwrapKey:
-        switch (*identifier) {
-        case CryptoAlgorithmIdentifier::AES_KW:
-            result = makeUnique<CryptoAlgorithmParameters>(params);
-            break;
-        default:
-            return Exception { NotSupportedError, "Unrecognized algorithm name"_s };
-        }
-        break;
-    case Operations::Encapsulate:
-    case Operations::Decapsulate:
-        switch (*identifier) {
-        case CryptoAlgorithmIdentifier::ML_KEM_768:
-        case CryptoAlgorithmIdentifier::ML_KEM_1024:
-            result = makeUnique<CryptoAlgorithmParameters>(params);
-            break;
-        default:
-            return Exception { NotSupportedError, "Unrecognized algorithm name"_s };
-        }
-        break;
-    case Operations::GetKeyLength:
-        switch (*identifier) {
-        case CryptoAlgorithmIdentifier::AES_CTR:
-        case CryptoAlgorithmIdentifier::AES_CBC:
-        case CryptoAlgorithmIdentifier::AES_GCM:
-        case CryptoAlgorithmIdentifier::AES_CFB:
-        case CryptoAlgorithmIdentifier::AES_KW: {
-            auto params = convertDictionary<CryptoAlgorithmAesKeyParams>(state, value.get());
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            result = makeUnique<CryptoAlgorithmAesKeyParams>(params);
-            break;
-        }
-        case CryptoAlgorithmIdentifier::HMAC: {
-            auto params = convertDictionary<CryptoAlgorithmHmacKeyParams>(state, value.get());
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            auto hashIdentifier = toHashIdentifier(state, params.hash);
-            RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            if (hashIdentifier.hasException()) return hashIdentifier.releaseException();
-            params.hashIdentifier = hashIdentifier.releaseReturnValue();
-            result = makeUnique<CryptoAlgorithmHmacKeyParams>(params);
-            break;
-        }
-        case CryptoAlgorithmIdentifier::HKDF:
-        case CryptoAlgorithmIdentifier::PBKDF2:
-        case CryptoAlgorithmIdentifier::ChaCha20_Poly1305:
-            result = makeUnique<CryptoAlgorithmParameters>(params);
-            break;
-        default:
-            return Exception { NotSupportedError, "Unrecognized algorithm name"_s };
-        }
-        break;
+// nullopt: the promise was rejected, or an exception is pending.
+static std::optional<CryptoAlgorithmParameters> normalizeOrReject(JSGlobalObject& state, const SubtleCrypto::AlgorithmIdentifier& algorithmIdentifier, Operations operation, DeferredPromise& promise)
+{
+    auto scope = DECLARE_THROW_SCOPE(state.vm());
+    auto result = normalizeCryptoAlgorithmParameters(state, algorithmIdentifier, operation);
+    RETURN_IF_EXCEPTION(scope, std::nullopt);
+    if (result.hasException()) {
+        promise.reject(result.releaseException());
+        return std::nullopt;
     }
+    return result.releaseReturnValue();
+}
 
-    result->identifier = *identifier;
-    return result;
+// AES-KW, or else any algorithm that encrypts. Unwrapping takes the same dictionaries.
+static std::optional<CryptoAlgorithmParameters> normalizeWrapAlgorithmOrReject(JSGlobalObject& state, const SubtleCrypto::AlgorithmIdentifier& algorithmIdentifier, DeferredPromise& promise)
+{
+    auto scope = DECLARE_THROW_SCOPE(state.vm());
+    auto result = normalizeCryptoAlgorithmParameters(state, algorithmIdentifier, Operations::WrapKey);
+    RETURN_IF_EXCEPTION(scope, std::nullopt);
+    if (result.hasException())
+        RELEASE_AND_RETURN(scope, normalizeOrReject(state, algorithmIdentifier, Operations::Encrypt, promise));
+    return result.releaseReturnValue();
 }
 
 static CryptoKeyUsageBitmap toCryptoKeyUsageBitmap(CryptoKeyUsage usage)
@@ -549,6 +791,38 @@ CryptoKeyUsageBitmap SubtleCrypto::toCryptoKeyUsageBitmap(const Vector<CryptoKey
 }
 
 // Maybe we want more specific error messages?
+// Rejects with a DOMException carrying a `cause`, as Node's do.
+static void rejectWithCause(Ref<DeferredPromise>&& promise, ExceptionCode ec, const String& message, Function<JSC::JSValue(JSDOMGlobalObject&)>&& makeCause)
+{
+    promise->rejectWithCallback([&](JSDOMGlobalObject& globalObject) -> JSC::JSValue {
+        auto& vm = globalObject.vm();
+        JSC::JSValue cause = makeCause(globalObject);
+        auto exception = createDOMException(&globalObject, ec, message);
+        if (auto* exceptionObject = exception.getObject(); exceptionObject && cause)
+            exceptionObject->putDirect(vm, vm.propertyNames->cause, cause, static_cast<unsigned>(PropertyAttribute::DontEnum));
+        return exception;
+    });
+}
+
+// False if there is no error.
+static bool rejectWithOpenSSLError(Ref<DeferredPromise>& promise, ExceptionCode ec, const String& message, uint32_t opensslError)
+{
+    if (!opensslError)
+        return false;
+    ERR_clear_error();
+    rejectWithCause(promise.copyRef(), ec, message, [opensslError](JSDOMGlobalObject& globalObject) -> JSC::JSValue {
+        auto& vm = globalObject.vm();
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        auto cause = Bun::createCryptoError(&globalObject, scope, opensslError, nullptr);
+        if (scope.exception()) [[unlikely]] {
+            (void)scope.tryClearException();
+            return JSC::jsUndefined();
+        }
+        return cause;
+    });
+    return true;
+}
+
 static void rejectWithException(Ref<DeferredPromise>&& passedPromise, ExceptionCode ec, const String& msg)
 {
     // createDOMException() turns this code into JavaScript's own SyntaxError.
@@ -578,9 +852,12 @@ static void rejectWithException(Ref<DeferredPromise>&& passedPromise, ExceptionC
     case DataError:
         passedPromise->reject(ec, "Data provided to an operation does not meet requirements"_s);
         return;
-    case OperationError:
-        passedPromise->reject(ec, "The operation failed for an operation-specific reason"_s);
+    case OperationError: {
+        constexpr auto message = "The operation failed for an operation-specific reason"_s;
+        if (!rejectWithOpenSSLError(passedPromise, ec, message, CryptoAlgorithm::takeErrorOfJob()))
+            passedPromise->reject(ec, message);
         return;
+    }
     default:
         break;
     }
@@ -591,6 +868,13 @@ static void normalizeJsonWebKey(JsonWebKey& webKey)
 {
     // Maybe we shouldn't silently bypass duplicated usages?
     webKey.usages = webKey.key_ops ? SubtleCrypto::toCryptoKeyUsageBitmap(webKey.key_ops.value()) : 0;
+}
+
+static void rejectKeyDataType(DeferredPromise& promise, ASCIILiteral expected)
+{
+    promise.rejectWithCallback([&](JSDOMGlobalObject& globalObject) -> JSC::JSValue {
+        return Bun::createError(&globalObject, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, makeString("The \"keyData\" argument must be an instance of "_s, expected, '.'));
+    });
 }
 
 // FIXME: This returns an std::optional<KeyData> and takes a promise, rather than returning an
@@ -609,16 +893,12 @@ static std::optional<KeyData> toKeyData(SubtleCrypto::KeyFormat format, SubtleCr
         return std::visit(
             WTF::makeVisitor(
                 [&promise](JsonWebKey&) -> std::optional<KeyData> {
-                    // The importKey binding rejects object keyData for buffer
-                    // formats with node's ERR_INVALID_ARG_TYPE before it can
-                    // reach this conversion.
-                    ASSERT_NOT_REACHED();
-                    promise->reject(Exception { TypeError });
+                    rejectKeyDataType(promise, "BufferSource"_s);
                     return std::nullopt;
                 },
                 [&promise](auto& bufferSource) -> std::optional<KeyData> {
                     if (!WTF::isValidCapacityForVector<uint8_t>(bufferSource->byteLength())) {
-                        promise->reject(OperationError, "Input data is too large"_s);
+                        promise->reject(inputTooLarge());
                         return std::nullopt;
                     }
                     return KeyData { Vector(std::span { static_cast<const uint8_t*>(bufferSource->data()), bufferSource->byteLength() }) };
@@ -632,7 +912,7 @@ static std::optional<KeyData> toKeyData(SubtleCrypto::KeyFormat format, SubtleCr
                     return KeyData { webKey };
                 },
                 [&promise](auto&) -> std::optional<KeyData> {
-                    promise->reject(Exception { TypeError });
+                    rejectKeyDataType(promise, "JsonWebKey"_s);
                     return std::nullopt;
                 }),
             keyDataVariant);
@@ -641,44 +921,15 @@ static std::optional<KeyData> toKeyData(SubtleCrypto::KeyFormat format, SubtleCr
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-// WTF::Vector capacity is capped below the maximum legal ArrayBuffer size, and exceeding the cap
-// CRASH()es inside Vector::allocateBuffer. Validate the length before copying and reject the
-// promise instead, mirroring the toKeyData contract: nullopt means the promise was already rejected.
+// nullopt: the promise was rejected.
 static std::optional<Vector<uint8_t>> copyToVector(BufferSource&& data, Ref<DeferredPromise>& promise)
 {
-    if (!WTF::isValidCapacityForVector<uint8_t>(data.length())) {
-        promise->reject(OperationError, "Input data is too large"_s);
+    Vector<uint8_t> copy;
+    if (!tryCopy(copy, data, Bytes::Copy)) {
+        promise->reject(inputTooLarge());
         return std::nullopt;
     }
-    return Vector<uint8_t> { std::span { data.data(), data.length() } };
-}
-
-static bool isSupportedExportKey(CryptoAlgorithmIdentifier identifier)
-{
-    switch (identifier) {
-    case CryptoAlgorithmIdentifier::RSASSA_PKCS1_v1_5:
-    case CryptoAlgorithmIdentifier::RSA_PSS:
-    case CryptoAlgorithmIdentifier::RSA_OAEP:
-    case CryptoAlgorithmIdentifier::AES_CTR:
-    case CryptoAlgorithmIdentifier::AES_CBC:
-    case CryptoAlgorithmIdentifier::AES_GCM:
-    case CryptoAlgorithmIdentifier::AES_CFB:
-    case CryptoAlgorithmIdentifier::AES_KW:
-    case CryptoAlgorithmIdentifier::HMAC:
-    case CryptoAlgorithmIdentifier::ECDSA:
-    case CryptoAlgorithmIdentifier::ECDH:
-    case CryptoAlgorithmIdentifier::Ed25519:
-    case CryptoAlgorithmIdentifier::X25519:
-    case CryptoAlgorithmIdentifier::ChaCha20_Poly1305:
-    case CryptoAlgorithmIdentifier::ML_DSA_44:
-    case CryptoAlgorithmIdentifier::ML_DSA_65:
-    case CryptoAlgorithmIdentifier::ML_DSA_87:
-    case CryptoAlgorithmIdentifier::ML_KEM_768:
-    case CryptoAlgorithmIdentifier::ML_KEM_1024:
-        return true;
-    default:
-        return false;
-    }
+    return copy;
 }
 
 static bool isAkpAlgorithm(CryptoAlgorithmIdentifier identifier)
@@ -686,54 +937,21 @@ static bool isAkpAlgorithm(CryptoAlgorithmIdentifier identifier)
     return CryptoKeyAKP::isMlDsa(identifier) || CryptoKeyAKP::isMlKem(identifier);
 }
 
-// Rejects with a DOMException carrying a `cause`, matching Node's error shapes
-// for the ML-DSA/ML-KEM code paths.
-static void rejectWithCause(Ref<DeferredPromise>&& promise, ExceptionCode ec, const String& message, Function<JSC::JSValue(JSDOMGlobalObject&)>&& makeCause)
-{
-    promise->rejectWithCallback([&](JSDOMGlobalObject& globalObject) -> JSC::JSValue {
-        auto& vm = globalObject.vm();
-        JSC::JSValue cause = makeCause(globalObject);
-        auto exception = createDOMException(&globalObject, ec, message);
-        if (auto* exceptionObject = exception.getObject(); exceptionObject && cause)
-            exceptionObject->putDirect(vm, vm.propertyNames->cause, cause);
-        return exception;
-    });
-}
-
 // Rejects an import failure. The ML import paths leave the BoringSSL parse
 // failure in the error queue; attach it as the DOMException's cause like Node
 // does. Shared by importKey's and unwrapKey's inner-import exceptionCallbacks.
 static void rejectImportKeyException(Ref<DeferredPromise>&& promise, ExceptionCode ec, const String& msg, CryptoAlgorithmIdentifier identifier)
 {
-    if (ec == DataError && isAkpAlgorithm(identifier)) {
-        if (uint32_t opensslError = ERR_get_error()) {
-            ERR_clear_error();
-            rejectWithCause(WTF::move(promise), ec, msg, [opensslError](JSDOMGlobalObject& globalObject) -> JSC::JSValue {
-                auto& vm = globalObject.vm();
-                auto scope = DECLARE_THROW_SCOPE(vm);
-                auto cause = Bun::createCryptoError(&globalObject, scope, opensslError, nullptr);
-                if (scope.exception()) [[unlikely]] {
-                    (void)scope.tryClearException();
-                    return JSC::jsUndefined();
-                }
-                return cause;
-            });
-            return;
-        }
-    }
+    if (ec == DataError && isAkpAlgorithm(identifier) && rejectWithOpenSSLError(promise, ec, msg, ERR_get_error()))
+        return;
     rejectWithException(WTF::move(promise), ec, msg);
 }
 
-// Node rejects oversized ML-DSA context strings with an OperationError whose
-// cause is an ERR_OUT_OF_RANGE error; returns true when it rejected.
-static bool rejectIfMlDsaContextTooLong(const CryptoAlgorithmParameters& params, Ref<DeferredPromise>&& promise)
+static bool rejectIfInvalid(CryptoAlgorithmValidation::Result&& error, Ref<DeferredPromise>& promise)
 {
-    auto* mlDsaParams = dynamicDowncast<CryptoAlgorithmMlDsaParams>(params);
-    if (!mlDsaParams || mlDsaParams->contextVector().size() <= CryptoAlgorithmMLDSA::s_maxContextLength)
+    if (!error)
         return false;
-    rejectWithCause(WTF::move(promise), OperationError, "The operation failed for an operation-specific reason"_s, [](JSDOMGlobalObject& globalObject) -> JSC::JSValue {
-        return Bun::createError(&globalObject, Bun::ErrorCode::ERR_OUT_OF_RANGE, "context string must be at most 255 bytes"_s);
-    });
+    rejectWithException(promise.copyRef(), error->code(), error->message());
     return true;
 }
 
@@ -744,24 +962,32 @@ RefPtr<DeferredPromise> getPromise(DeferredPromise* index, WeakPtr<SubtleCrypto>
     return nullptr;
 }
 
-static std::unique_ptr<CryptoAlgorithmParameters> crossThreadCopyImportParams(const CryptoAlgorithmParameters& importParams)
+// For the callback of a job, which can be destroyed on the work pool. nullopt: the promise was rejected.
+static std::optional<CryptoAlgorithmParameters> isolateOrReject(CryptoAlgorithmParameters&& importParams, DeferredPromise& promise)
 {
-    switch (importParams.parametersClass()) {
-    case CryptoAlgorithmParameters::Class::None: {
-        auto result = makeUnique<CryptoAlgorithmParameters>();
-        result->identifier = importParams.identifier;
-        return result;
+    if (auto* ecParams = std::get_if<CryptoAlgorithmEcKeyParams>(&importParams.dictionary)) {
+        ecParams->namedCurve = tryMakeString(ecParams->namedCurve);
+        if (ecParams->namedCurve.isNull()) {
+            promise.reject(inputTooLarge());
+            return std::nullopt;
+        }
     }
-    case CryptoAlgorithmParameters::Class::EcKeyParams:
-        return makeUnique<CryptoAlgorithmEcKeyParams>(crossThreadCopy(downcast<CryptoAlgorithmEcKeyParams>(importParams)));
-    case CryptoAlgorithmParameters::Class::HmacKeyParams:
-        return makeUnique<CryptoAlgorithmHmacKeyParams>(crossThreadCopy(downcast<CryptoAlgorithmHmacKeyParams>(importParams)));
-    case CryptoAlgorithmParameters::Class::RsaHashedImportParams:
-        return makeUnique<CryptoAlgorithmRsaHashedImportParams>(crossThreadCopy(downcast<CryptoAlgorithmRsaHashedImportParams>(importParams)));
-    default:
-        ASSERT_NOT_REACHED();
-        return nullptr;
+    return WTF::move(importParams);
+}
+
+static JSObject* convertDictionaryToJS(JSGlobalObject& lexicalGlobalObject, JSDOMGlobalObject& globalObject, const CryptoKeyPair& keyPair)
+{
+    auto& vm = lexicalGlobalObject.vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* result = constructEmptyObject(&lexicalGlobalObject, globalObject.objectPrototype());
+    for (auto [name, key] : { std::pair { "privateKey"_s, keyPair.privateKey.get() }, std::pair { "publicKey"_s, keyPair.publicKey.get() } }) {
+        if (!key)
+            continue;
+        auto value = toJS(&lexicalGlobalObject, &globalObject, *key);
+        RETURN_IF_EXCEPTION(scope, {});
+        Bun::putDirectNamed(vm, result, name, value);
     }
+    return result;
 }
 
 // MARK: - Exposed functions.
@@ -771,13 +997,10 @@ void SubtleCrypto::encrypt(JSC::JSGlobalObject& state, AlgorithmIdentifier&& alg
     auto& vm = state.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    auto paramsOrException = normalizeCryptoAlgorithmParameters(state, WTF::move(algorithmIdentifier), Operations::Encrypt);
+    auto params = normalizeOrReject(state, algorithmIdentifier, Operations::Encrypt, promise);
     RETURN_IF_EXCEPTION(scope, void());
-    if (paramsOrException.hasException()) {
-        promise->reject(paramsOrException.releaseException());
+    if (!params)
         return;
-    }
-    auto params = paramsOrException.releaseReturnValue();
 
     auto data = copyToVector(WTF::move(dataBufferSource), promise);
     if (!data)
@@ -792,6 +1015,9 @@ void SubtleCrypto::encrypt(JSC::JSGlobalObject& state, AlgorithmIdentifier&& alg
         promise->reject(InvalidAccessError, "Unable to use this key to encrypt"_s);
         return;
     }
+
+    if (rejectIfInvalid(CryptoAlgorithmValidation::cipherParameters(*params), promise))
+        return;
 
     auto algorithm = CryptoAlgorithmRegistry::singleton().create(key.algorithmIdentifier());
 
@@ -815,13 +1041,10 @@ void SubtleCrypto::decrypt(JSC::JSGlobalObject& state, AlgorithmIdentifier&& alg
     auto& vm = state.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    auto paramsOrException = normalizeCryptoAlgorithmParameters(state, WTF::move(algorithmIdentifier), Operations::Decrypt);
+    auto params = normalizeOrReject(state, algorithmIdentifier, Operations::Decrypt, promise);
     RETURN_IF_EXCEPTION(scope, void());
-    if (paramsOrException.hasException()) {
-        promise->reject(paramsOrException.releaseException());
+    if (!params)
         return;
-    }
-    auto params = paramsOrException.releaseReturnValue();
 
     auto data = copyToVector(WTF::move(dataBufferSource), promise);
     if (!data)
@@ -836,6 +1059,9 @@ void SubtleCrypto::decrypt(JSC::JSGlobalObject& state, AlgorithmIdentifier&& alg
         promise->reject(InvalidAccessError, "Unable to use this key to decrypt"_s);
         return;
     }
+
+    if (rejectIfInvalid(CryptoAlgorithmValidation::cipherParameters(*params), promise))
+        return;
 
     auto algorithm = CryptoAlgorithmRegistry::singleton().create(key.algorithmIdentifier());
 
@@ -859,13 +1085,10 @@ void SubtleCrypto::sign(JSC::JSGlobalObject& state, AlgorithmIdentifier&& algori
     auto& vm = state.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    auto paramsOrException = normalizeCryptoAlgorithmParameters(state, WTF::move(algorithmIdentifier), Operations::Sign);
+    auto params = normalizeOrReject(state, algorithmIdentifier, Operations::Sign, promise);
     RETURN_IF_EXCEPTION(scope, void());
-    if (paramsOrException.hasException()) {
-        promise->reject(paramsOrException.releaseException());
+    if (!params)
         return;
-    }
-    auto params = paramsOrException.releaseReturnValue();
 
     auto data = copyToVector(WTF::move(dataBufferSource), promise);
     if (!data)
@@ -881,7 +1104,7 @@ void SubtleCrypto::sign(JSC::JSGlobalObject& state, AlgorithmIdentifier&& algori
         return;
     }
 
-    if (rejectIfMlDsaContextTooLong(*params, WTF::move(promise)))
+    if (rejectIfInvalid(CryptoAlgorithmValidation::signOrVerify(*params, key, CryptoKeyUsageSign), promise))
         return;
 
     auto algorithm = CryptoAlgorithmRegistry::singleton().create(key.algorithmIdentifier());
@@ -906,13 +1129,10 @@ void SubtleCrypto::verify(JSC::JSGlobalObject& state, AlgorithmIdentifier&& algo
     auto& vm = state.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    auto paramsOrException = normalizeCryptoAlgorithmParameters(state, WTF::move(algorithmIdentifier), Operations::Verify);
+    auto params = normalizeOrReject(state, algorithmIdentifier, Operations::Verify, promise);
     RETURN_IF_EXCEPTION(scope, void());
-    if (paramsOrException.hasException()) {
-        promise->reject(paramsOrException.releaseException());
+    if (!params)
         return;
-    }
-    auto params = paramsOrException.releaseReturnValue();
 
     auto signature = copyToVector(WTF::move(signatureBufferSource), promise);
     if (!signature)
@@ -931,7 +1151,7 @@ void SubtleCrypto::verify(JSC::JSGlobalObject& state, AlgorithmIdentifier&& algo
         return;
     }
 
-    if (rejectIfMlDsaContextTooLong(*params, WTF::move(promise)))
+    if (rejectIfInvalid(CryptoAlgorithmValidation::signOrVerify(*params, key, CryptoKeyUsageVerify), promise))
         return;
 
     auto algorithm = CryptoAlgorithmRegistry::singleton().create(key.algorithmIdentifier());
@@ -955,16 +1175,16 @@ void SubtleCrypto::digest(JSC::JSGlobalObject& state, AlgorithmIdentifier&& algo
 {
     auto& vm = state.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto paramsOrException = normalizeCryptoAlgorithmParameters(state, WTF::move(algorithmIdentifier), Operations::Digest);
+    auto params = normalizeOrReject(state, algorithmIdentifier, Operations::Digest, promise);
     RETURN_IF_EXCEPTION(scope, void());
-    if (paramsOrException.hasException()) {
-        promise->reject(paramsOrException.releaseException());
+    if (!params)
         return;
-    }
-    auto params = paramsOrException.releaseReturnValue();
 
     auto data = copyToVector(WTF::move(dataBufferSource), promise);
     if (!data)
+        return;
+
+    if (rejectIfInvalid(CryptoAlgorithmValidation::digestParameters(*params), promise))
         return;
 
     auto algorithm = CryptoAlgorithmRegistry::singleton().create(params->identifier);
@@ -981,6 +1201,8 @@ void SubtleCrypto::digest(JSC::JSGlobalObject& state, AlgorithmIdentifier&& algo
             rejectWithException(promise.releaseNonNull(), ec, msg);
     };
 
+    if (std::holds_alternative<CryptoAlgorithmXofParams>(params->dictionary))
+        RELEASE_AND_RETURN(scope, CryptoAlgorithmXOF::digest(WTF::move(*params), WTF::move(*data), WTF::move(callback), WTF::move(exceptionCallback), *scriptExecutionContext(), m_workQueue));
     RELEASE_AND_RETURN(scope, algorithm->digest(WTF::move(*data), WTF::move(callback), WTF::move(exceptionCallback), *scriptExecutionContext(), m_workQueue));
 }
 
@@ -988,15 +1210,15 @@ void SubtleCrypto::generateKey(JSC::JSGlobalObject& state, AlgorithmIdentifier&&
 {
     auto& vm = state.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto paramsOrException = normalizeCryptoAlgorithmParameters(state, WTF::move(algorithmIdentifier), Operations::GenerateKey);
+    auto params = normalizeOrReject(state, algorithmIdentifier, Operations::GenerateKey, promise);
     RETURN_IF_EXCEPTION(scope, void());
-    if (paramsOrException.hasException()) {
-        promise->reject(paramsOrException.releaseException());
+    if (!params)
         return;
-    }
-    auto params = paramsOrException.releaseReturnValue();
 
     auto keyUsagesBitmap = toCryptoKeyUsageBitmap(keyUsages);
+
+    if (rejectIfInvalid(CryptoAlgorithmValidation::generateKey(*params, keyUsagesBitmap), promise))
+        return;
 
     auto algorithm = CryptoAlgorithmRegistry::singleton().create(params->identifier);
 
@@ -1008,17 +1230,9 @@ void SubtleCrypto::generateKey(JSC::JSGlobalObject& state, AlgorithmIdentifier&&
             std::visit(
                 WTF::makeVisitor(
                     [&promise](RefPtr<CryptoKey>& key) {
-                        if ((key->type() == CryptoKeyType::Private || key->type() == CryptoKeyType::Secret) && !key->usagesBitmap()) {
-                            rejectWithException(promise.releaseNonNull(), SyntaxError, "Usages cannot be empty when creating a key."_s);
-                            return;
-                        }
                         promise->resolve<IDLInterface<CryptoKey>>(*key);
                     },
                     [&promise](CryptoKeyPair& keyPair) {
-                        if (!keyPair.privateKey->usagesBitmap()) {
-                            rejectWithException(promise.releaseNonNull(), SyntaxError, "Usages cannot be empty when creating a key."_s);
-                            return;
-                        }
                         promise->resolve<IDLDictionary<CryptoKeyPair>>(keyPair);
                     }),
                 keyOrKeyPair);
@@ -1040,29 +1254,20 @@ void SubtleCrypto::deriveKey(JSC::JSGlobalObject& state, AlgorithmIdentifier&& a
 {
     auto& vm = state.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto paramsOrException = normalizeCryptoAlgorithmParameters(state, WTF::move(algorithmIdentifier), Operations::DeriveBits);
+    auto params = normalizeOrReject(state, algorithmIdentifier, Operations::DeriveBits, promise);
     RETURN_IF_EXCEPTION(scope, void());
-    if (paramsOrException.hasException()) {
-        promise->reject(paramsOrException.releaseException());
+    if (!params)
         return;
-    }
-    auto params = paramsOrException.releaseReturnValue();
 
-    auto importParamsOrException = normalizeCryptoAlgorithmParameters(state, derivedKeyType, Operations::ImportKey);
+    auto importParams = normalizeOrReject(state, derivedKeyType, Operations::ImportKey, promise);
     RETURN_IF_EXCEPTION(scope, void());
-    if (importParamsOrException.hasException()) {
-        promise->reject(importParamsOrException.releaseException());
+    if (!importParams)
         return;
-    }
-    auto importParams = importParamsOrException.releaseReturnValue();
 
-    auto getLengthParamsOrException = normalizeCryptoAlgorithmParameters(state, derivedKeyType, Operations::GetKeyLength);
+    auto getLengthParams = normalizeOrReject(state, derivedKeyType, Operations::GetKeyLength, promise);
     RETURN_IF_EXCEPTION(scope, void());
-    if (getLengthParamsOrException.hasException()) {
-        promise->reject(getLengthParamsOrException.releaseException());
+    if (!getLengthParams)
         return;
-    }
-    auto getLengthParams = getLengthParamsOrException.releaseReturnValue();
 
     auto keyUsagesBitmap = toCryptoKeyUsageBitmap(keyUsages);
 
@@ -1076,6 +1281,16 @@ void SubtleCrypto::deriveKey(JSC::JSGlobalObject& state, AlgorithmIdentifier&& a
         return;
     }
 
+    if (auto* hmacParams = std::get_if<CryptoAlgorithmHmacKeyParams>(&getLengthParams->dictionary); hmacParams && hmacParams->length == 0u) {
+        promise->rejectWithCallback([](JSDOMGlobalObject& globalObject) -> JSC::JSValue {
+            return Bun::createError(&globalObject, Bun::ErrorCode::ERR_INVALID_ARG_VALUE, "The property 'algorithm.length' must not be zero. Received 0"_s);
+        });
+        return;
+    }
+
+    if (rejectIfInvalid(CryptoAlgorithmValidation::generateParameters(*getLengthParams), promise))
+        return;
+
     auto getLengthAlgorithm = CryptoAlgorithmRegistry::singleton().create(getLengthParams->identifier);
 
     auto result = getLengthAlgorithm->getKeyLength(*getLengthParams);
@@ -1085,13 +1300,20 @@ void SubtleCrypto::deriveKey(JSC::JSGlobalObject& state, AlgorithmIdentifier&& a
     }
     std::optional<size_t> length = result.releaseReturnValue();
 
+    if (rejectIfInvalid(CryptoAlgorithmValidation::deriveBits(*params, baseKey, length), promise))
+        return;
+
     auto importAlgorithm = CryptoAlgorithmRegistry::singleton().create(importParams->identifier);
     auto algorithm = CryptoAlgorithmRegistry::singleton().create(params->identifier);
+
+    auto isolatedParams = isolateOrReject(WTF::move(*importParams), promise);
+    if (!isolatedParams)
+        return;
 
     auto index = promise.ptr();
     m_pendingPromises.add(index, WTF::move(promise));
     WeakPtr weakThis { *this };
-    auto callback = [index, weakThis, importAlgorithm = WTF::move(importAlgorithm), importParams = crossThreadCopyImportParams(*importParams), extractable, keyUsagesBitmap](const Vector<uint8_t>& derivedKey) mutable {
+    auto callback = [index, weakThis, importAlgorithm = WTF::move(importAlgorithm), importParams = WTF::move(*isolatedParams), extractable, keyUsagesBitmap](const Vector<uint8_t>& derivedKey) mutable {
         // FIXME: https://bugs.webkit.org/show_bug.cgi?id=169395
         KeyData data = derivedKey;
         auto callback = [index, weakThis](CryptoKey& key) mutable {
@@ -1111,13 +1333,7 @@ void SubtleCrypto::deriveKey(JSC::JSGlobalObject& state, AlgorithmIdentifier&& a
                 rejectWithException(promise.releaseNonNull(), ec, msg);
         };
 
-        // Legacy secret-key algorithms accept both raw spellings, but the modern
-        // ones (ChaCha20-Poly1305, AKP) only take raw-secret; HKDF/PBKDF2 only
-        // take raw. Mirrors the encapsulateKey/decapsulateKey import below.
-        auto importFormat = importParams->identifier == CryptoAlgorithmIdentifier::HKDF || importParams->identifier == CryptoAlgorithmIdentifier::PBKDF2
-            ? SubtleCrypto::KeyFormat::Raw
-            : SubtleCrypto::KeyFormat::RawSecret;
-        importAlgorithm->importKey(importFormat, WTF::move(data), *importParams, extractable, keyUsagesBitmap, WTF::move(callback), WTF::move(exceptionCallback));
+        importAlgorithm->validateAndImportKey(KeyFormat::RawSecret, WTF::move(data), importParams, extractable, keyUsagesBitmap, WTF::move(callback), WTF::move(exceptionCallback));
     };
     auto exceptionCallback = [index, weakThis](ExceptionCode ec, const String& msg) mutable {
         if (auto promise = getPromise(index, weakThis))
@@ -1131,13 +1347,10 @@ void SubtleCrypto::deriveBits(JSC::JSGlobalObject& state, AlgorithmIdentifier&& 
 {
     auto& vm = state.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto paramsOrException = normalizeCryptoAlgorithmParameters(state, WTF::move(algorithmIdentifier), Operations::DeriveBits);
+    auto params = normalizeOrReject(state, algorithmIdentifier, Operations::DeriveBits, promise);
     RETURN_IF_EXCEPTION(scope, void());
-    if (paramsOrException.hasException()) {
-        promise->reject(paramsOrException.releaseException());
+    if (!params)
         return;
-    }
-    auto params = paramsOrException.releaseReturnValue();
 
     if (!baseKey.allows(CryptoKeyUsageDeriveBits)) {
         promise->reject(InvalidAccessError, "baseKey does not have deriveBits usage"_s);
@@ -1148,6 +1361,9 @@ void SubtleCrypto::deriveBits(JSC::JSGlobalObject& state, AlgorithmIdentifier&& 
         promise->reject(InvalidAccessError, "Key algorithm mismatch"_s);
         return;
     }
+
+    if (rejectIfInvalid(CryptoAlgorithmValidation::deriveBits(*params, baseKey, length), promise))
+        return;
 
     auto algorithm = CryptoAlgorithmRegistry::singleton().create(params->identifier);
 
@@ -1166,97 +1382,14 @@ void SubtleCrypto::deriveBits(JSC::JSGlobalObject& state, AlgorithmIdentifier&& 
     RELEASE_AND_RETURN(scope, algorithm->deriveBits(*params, baseKey, length, WTF::move(callback), WTF::move(exceptionCallback), *scriptExecutionContext(), m_workQueue));
 }
 
-// Node's aliasKeyFormat maps raw-secret and raw-public to raw for these
-// algorithms and rejects the seed/public formats everywhere else; only the
-// ML algorithms consume them directly (lib/internal/crypto/webcrypto.js).
-// Shared by importKey and unwrapKey; returns false after rejecting the promise.
-static bool aliasImportKeyFormat(CryptoAlgorithmIdentifier identifier, SubtleCrypto::KeyFormat& format, DeferredPromise& promise)
-{
-    using KeyFormat = SubtleCrypto::KeyFormat;
-    switch (identifier) {
-    case CryptoAlgorithmIdentifier::RSAES_PKCS1_v1_5:
-    case CryptoAlgorithmIdentifier::RSASSA_PKCS1_v1_5:
-    case CryptoAlgorithmIdentifier::RSA_PSS:
-    case CryptoAlgorithmIdentifier::RSA_OAEP:
-    case CryptoAlgorithmIdentifier::ECDSA:
-    case CryptoAlgorithmIdentifier::ECDH:
-    case CryptoAlgorithmIdentifier::Ed25519:
-    case CryptoAlgorithmIdentifier::X25519:
-    case CryptoAlgorithmIdentifier::HKDF:
-    case CryptoAlgorithmIdentifier::PBKDF2:
-        if (format == KeyFormat::RawSecret)
-            format = KeyFormat::Raw;
-        break;
-    default:
-        break;
-    }
-    if (!isAkpAlgorithm(identifier) && (format == KeyFormat::RawPublic || format == KeyFormat::RawSeed)) {
-        bool aliasesRawPublic = false;
-        switch (identifier) {
-        case CryptoAlgorithmIdentifier::RSAES_PKCS1_v1_5:
-        case CryptoAlgorithmIdentifier::RSASSA_PKCS1_v1_5:
-        case CryptoAlgorithmIdentifier::RSA_PSS:
-        case CryptoAlgorithmIdentifier::RSA_OAEP:
-        case CryptoAlgorithmIdentifier::ECDSA:
-        case CryptoAlgorithmIdentifier::ECDH:
-        case CryptoAlgorithmIdentifier::Ed25519:
-        case CryptoAlgorithmIdentifier::X25519:
-        case CryptoAlgorithmIdentifier::HKDF:
-        case CryptoAlgorithmIdentifier::PBKDF2:
-            aliasesRawPublic = true;
-            break;
-        default:
-            break;
-        }
-        if (format == KeyFormat::RawPublic && aliasesRawPublic)
-            format = KeyFormat::Raw;
-        else {
-            promise.reject(NotSupportedError, makeString("Unable to import "_s, CryptoAlgorithmRegistry::singleton().name(identifier), " using "_s, format == KeyFormat::RawPublic ? "raw-public"_s : "raw-seed"_s, " format"_s));
-            return false;
-        }
-    }
-    return true;
-}
-
-// Export-side twin of aliasImportKeyFormat, shared by exportKey and wrapKey.
-static bool aliasExportKeyFormat(const CryptoKey& key, SubtleCrypto::KeyFormat& format, DeferredPromise& promise)
-{
-    using KeyFormat = SubtleCrypto::KeyFormat;
-    if (!isAkpAlgorithm(key.algorithmIdentifier()) && (format == KeyFormat::RawPublic || format == KeyFormat::RawSeed)) {
-        bool aliasesRawPublic = false;
-        switch (key.algorithmIdentifier()) {
-        case CryptoAlgorithmIdentifier::ECDSA:
-        case CryptoAlgorithmIdentifier::ECDH:
-        case CryptoAlgorithmIdentifier::Ed25519:
-        case CryptoAlgorithmIdentifier::X25519:
-            aliasesRawPublic = key.type() == CryptoKeyType::Public;
-            break;
-        default:
-            break;
-        }
-        if (format == KeyFormat::RawPublic && aliasesRawPublic)
-            format = KeyFormat::Raw;
-        else {
-            auto type = key.type() == CryptoKeyType::Private ? "private"_s : key.type() == CryptoKeyType::Public ? "public"_s
-                                                                                                                 : "secret"_s;
-            promise.reject(NotSupportedError, makeString("Unable to export "_s, CryptoAlgorithmRegistry::singleton().name(key.algorithmIdentifier()), ' ', type, " key using "_s, format == KeyFormat::RawPublic ? "raw-public"_s : "raw-seed"_s, " format"_s));
-            return false;
-        }
-    }
-    return true;
-}
-
 void SubtleCrypto::importKey(JSC::JSGlobalObject& state, KeyFormat format, KeyDataVariant&& keyDataVariant, AlgorithmIdentifier&& algorithmIdentifier, bool extractable, Vector<CryptoKeyUsage>&& keyUsages, Ref<DeferredPromise>&& promise)
 {
     auto& vm = state.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto paramsOrException = normalizeCryptoAlgorithmParameters(state, WTF::move(algorithmIdentifier), Operations::ImportKey);
+    auto params = normalizeOrReject(state, algorithmIdentifier, Operations::ImportKey, promise);
     RETURN_IF_EXCEPTION(scope, void());
-    if (paramsOrException.hasException()) {
-        promise->reject(paramsOrException.releaseException());
+    if (!params)
         return;
-    }
-    auto params = paramsOrException.releaseReturnValue();
 
     auto keyDataOrNull = toKeyData(format, WTF::move(keyDataVariant), promise);
     if (!keyDataOrNull) {
@@ -1266,9 +1399,6 @@ void SubtleCrypto::importKey(JSC::JSGlobalObject& state, KeyFormat format, KeyDa
 
     auto keyData = *keyDataOrNull;
     auto keyUsagesBitmap = toCryptoKeyUsageBitmap(keyUsages);
-
-    if (!aliasImportKeyFormat(params->identifier, format, promise.get()))
-        return;
 
     auto algorithm = CryptoAlgorithmRegistry::singleton().create(params->identifier);
 
@@ -1296,22 +1426,12 @@ void SubtleCrypto::importKey(JSC::JSGlobalObject& state, KeyFormat format, KeyDa
     // The 11 December 2014 version of the specification suggests we should perform the following task asynchronously:
     // https://www.w3.org/TR/WebCryptoAPI/#SubtleCrypto-method-importKey
     // It is not beneficial for less time consuming operations. Therefore, we perform it synchronously.
-    RELEASE_AND_RETURN(scope, algorithm->importKey(format, WTF::move(keyData), *params, extractable, keyUsagesBitmap, WTF::move(callback), WTF::move(exceptionCallback)));
+    RELEASE_AND_RETURN(scope, algorithm->validateAndImportKey(format, WTF::move(keyData), *params, extractable, keyUsagesBitmap, WTF::move(callback), WTF::move(exceptionCallback)));
 }
 
 void SubtleCrypto::exportKey(KeyFormat format, CryptoKey& key, Ref<DeferredPromise>&& promise)
 {
-    if (!isSupportedExportKey(key.algorithmIdentifier())) {
-        promise->reject(Exception { NotSupportedError });
-        return;
-    }
-
-    if (!key.extractable()) {
-        promise->reject(InvalidAccessError, "key is not extractable"_s);
-        return;
-    }
-
-    if (!aliasExportKeyFormat(key, format, promise.get()))
+    if (rejectIfInvalid(CryptoAlgorithmValidation::exportKey(format, key), promise))
         return;
 
     auto algorithm = CryptoAlgorithmRegistry::singleton().create(key.algorithmIdentifier());
@@ -1355,23 +1475,10 @@ void SubtleCrypto::wrapKey(JSC::JSGlobalObject& state, KeyFormat format, CryptoK
     auto& vm = state.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    bool isEncryption = false;
-
-    auto wrapParamsOrException = normalizeCryptoAlgorithmParameters(state, wrapAlgorithmIdentifier, Operations::WrapKey);
+    auto wrapParams = normalizeWrapAlgorithmOrReject(state, wrapAlgorithmIdentifier, promise);
     RETURN_IF_EXCEPTION(scope, void());
-    if (wrapParamsOrException.hasException()) {
-        ASSERT(wrapParamsOrException.exception().code() != ExistingExceptionError);
-
-        wrapParamsOrException = normalizeCryptoAlgorithmParameters(state, wrapAlgorithmIdentifier, Operations::Encrypt);
-        RETURN_IF_EXCEPTION(scope, void());
-        if (wrapParamsOrException.hasException()) {
-            promise->reject(wrapParamsOrException.releaseException());
-            return;
-        }
-
-        isEncryption = true;
-    }
-    auto wrapParams = wrapParamsOrException.releaseReturnValue();
+    if (!wrapParams)
+        return;
 
     if (wrapParams->identifier != wrappingKey.algorithmIdentifier()) {
         promise->reject(InvalidAccessError, "Key algorithm mismatch"_s);
@@ -1383,21 +1490,10 @@ void SubtleCrypto::wrapKey(JSC::JSGlobalObject& state, KeyFormat format, CryptoK
         return;
     }
 
-    if (!isSupportedExportKey(key.algorithmIdentifier())) {
-        promise->reject(Exception { NotSupportedError });
+    if (rejectIfInvalid(CryptoAlgorithmValidation::exportKey(format, key), promise))
         return;
-    }
 
-    if (!key.extractable()) {
-        promise->reject(InvalidAccessError, "key is not extractable"_s);
-        return;
-    }
-
-    // wrapKey re-uses the exportKey machinery, so it needs the same
-    // raw-public/raw-seed aliasing (subtle.wrapKey('raw-public', ...) works in
-    // Node for EC/OKP public keys). After the extractable check, like
-    // exportKey: node rejects a non-extractable key first.
-    if (!aliasExportKeyFormat(key, format, promise.get()))
+    if (rejectIfInvalid(CryptoAlgorithmValidation::cipherParameters(*wrapParams), promise))
         return;
 
     auto exportAlgorithm = CryptoAlgorithmRegistry::singleton().create(key.algorithmIdentifier());
@@ -1408,7 +1504,7 @@ void SubtleCrypto::wrapKey(JSC::JSGlobalObject& state, KeyFormat format, CryptoK
     auto index = promise.ptr();
     m_pendingPromises.add(index, WTF::move(promise));
     WeakPtr weakThis { *this };
-    auto callback = [index, weakThis, wrapAlgorithm, wrappingKey = Ref { wrappingKey }, wrapParams = WTF::move(wrapParams), isEncryption, context, workQueue = m_workQueue](SubtleCrypto::KeyFormat format, KeyData&& key) mutable {
+    auto callback = [index, weakThis, wrapAlgorithm, wrappingKey = Ref { wrappingKey }, wrapParams = WTF::move(*wrapParams), context, workQueue = m_workQueue](SubtleCrypto::KeyFormat format, KeyData&& key) mutable {
         if (weakThis) {
             // get() peeks the map's Ref as a raw pointer; the JWK error paths below remove that
             // Ref before rejecting, so hold our own reference like the unwrapKey callback does.
@@ -1423,17 +1519,10 @@ void SubtleCrypto::wrapKey(JSC::JSGlobalObject& state, KeyFormat format, CryptoK
                 case SubtleCrypto::KeyFormat::RawPublic:
                 case SubtleCrypto::KeyFormat::RawSeed:
                 case SubtleCrypto::KeyFormat::Raw:
-                    bytes = std::get<Vector<uint8_t>>(key);
+                    bytes = WTF::move(std::get<Vector<uint8_t>>(key));
                     break;
                 case SubtleCrypto::KeyFormat::Jwk: {
-                    // FIXME: Converting to JS just to JSON-Stringify seems inefficient. We should find a way to go directly from the struct to JSON.
-                    auto jwk = toJS<IDLDictionary<JsonWebKey>>(*(promise->globalObject()), *(promise->globalObject()), WTF::move(std::get<JsonWebKey>(key)));
-                    if (scope.exception()) [[unlikely]] {
-                        weakThis->m_pendingPromises.remove(index);
-                        promise->reject(Exception { ExistingExceptionError });
-                        return;
-                    }
-                    String jwkString = JSONStringify(promise->globalObject(), jwk, 0);
+                    String jwkString = stringifyJsonWebKey(*promise->globalObject(), std::get<JsonWebKey>(key));
                     if (scope.exception()) [[unlikely]] {
                         weakThis->m_pendingPromises.remove(index);
                         promise->reject(Exception { ExistingExceptionError });
@@ -1448,7 +1537,7 @@ void SubtleCrypto::wrapKey(JSC::JSGlobalObject& state, KeyFormat format, CryptoK
                         paddedSize = roundUpToMultipleOf(8, paddedSize);
                     if (!jwkUTF8 || paddedSize > Bun::maxVectorSize<uint8_t>() || !bytes.tryReserveInitialCapacity(paddedSize)) [[unlikely]] {
                         weakThis->m_pendingPromises.remove(index);
-                        promise->reject(OperationError, "Input data is too large"_s);
+                        promise->reject(inputTooLarge());
                         return;
                     }
                     bytes.append(jwkUTF8->bytes());
@@ -1466,14 +1555,14 @@ void SubtleCrypto::wrapKey(JSC::JSGlobalObject& state, KeyFormat format, CryptoK
                         rejectWithException(promise.releaseNonNull(), ec, msg);
                 };
 
-                if (!isEncryption) {
+                if (wrapParams.identifier == CryptoAlgorithmIdentifier::AES_KW) {
                     // The 11 December 2014 version of the specification suggests we should perform the following task asynchronously:
                     // https://www.w3.org/TR/WebCryptoAPI/#SubtleCrypto-method-wrapKey
                     // It is not beneficial for less time consuming operations. Therefore, we perform it synchronously.
                     RELEASE_AND_RETURN(scope, wrapAlgorithm->wrapKey(wrappingKey.get(), WTF::move(bytes), WTF::move(callback), WTF::move(exceptionCallback)));
                 }
                 // The following operation should be performed asynchronously.
-                RELEASE_AND_RETURN(scope, wrapAlgorithm->encrypt(*wrapParams, WTF::move(wrappingKey), WTF::move(bytes), WTF::move(callback), WTF::move(exceptionCallback), *context, workQueue));
+                RELEASE_AND_RETURN(scope, wrapAlgorithm->encrypt(wrapParams, WTF::move(wrappingKey), WTF::move(bytes), WTF::move(callback), WTF::move(exceptionCallback), *context, workQueue));
             }
         }
     };
@@ -1495,29 +1584,15 @@ void SubtleCrypto::unwrapKey(JSC::JSGlobalObject& state, KeyFormat format, Buffe
     if (!wrappedKey)
         return;
 
-    bool isDecryption = false;
-
-    auto unwrapParamsOrException = normalizeCryptoAlgorithmParameters(state, unwrapAlgorithmIdentifier, Operations::UnwrapKey);
+    auto unwrapParams = normalizeWrapAlgorithmOrReject(state, unwrapAlgorithmIdentifier, promise);
     RETURN_IF_EXCEPTION(scope, void());
-    if (unwrapParamsOrException.hasException()) {
-        unwrapParamsOrException = normalizeCryptoAlgorithmParameters(state, unwrapAlgorithmIdentifier, Operations::Decrypt);
-        RETURN_IF_EXCEPTION(scope, void());
-        if (unwrapParamsOrException.hasException()) {
-            promise->reject(unwrapParamsOrException.releaseException());
-            return;
-        }
-
-        isDecryption = true;
-    }
-    auto unwrapParams = unwrapParamsOrException.releaseReturnValue();
-
-    auto unwrappedKeyAlgorithmOrException = normalizeCryptoAlgorithmParameters(state, unwrappedKeyAlgorithmIdentifier, Operations::ImportKey);
-    RETURN_IF_EXCEPTION(scope, void());
-    if (unwrappedKeyAlgorithmOrException.hasException()) {
-        promise->reject(unwrappedKeyAlgorithmOrException.releaseException());
+    if (!unwrapParams)
         return;
-    }
-    auto unwrappedKeyAlgorithm = unwrappedKeyAlgorithmOrException.releaseReturnValue();
+
+    auto unwrappedKeyAlgorithm = normalizeOrReject(state, unwrappedKeyAlgorithmIdentifier, Operations::ImportKey, promise);
+    RETURN_IF_EXCEPTION(scope, void());
+    if (!unwrappedKeyAlgorithm)
+        return;
 
     auto keyUsagesBitmap = toCryptoKeyUsageBitmap(keyUsages);
 
@@ -1531,9 +1606,7 @@ void SubtleCrypto::unwrapKey(JSC::JSGlobalObject& state, KeyFormat format, Buffe
         return;
     }
 
-    // unwrapKey re-uses the importKey machinery, so it needs the same
-    // raw-secret/raw-public aliasing that importKey applies.
-    if (!aliasImportKeyFormat(unwrappedKeyAlgorithm->identifier, format, promise.get()))
+    if (rejectIfInvalid(CryptoAlgorithmValidation::cipherParameters(*unwrapParams), promise))
         return;
 
     auto importAlgorithm = CryptoAlgorithmRegistry::singleton().create(unwrappedKeyAlgorithm->identifier);
@@ -1548,10 +1621,14 @@ void SubtleCrypto::unwrapKey(JSC::JSGlobalObject& state, KeyFormat format, Buffe
         return;
     }
 
+    auto isolatedParams = isolateOrReject(WTF::move(*unwrappedKeyAlgorithm), promise);
+    if (!isolatedParams)
+        return;
+
     auto index = promise.ptr();
     m_pendingPromises.add(index, WTF::move(promise));
     WeakPtr weakThis { *this };
-    auto callback = [index, weakThis, format, importAlgorithm, unwrappedKeyAlgorithm = crossThreadCopyImportParams(*unwrappedKeyAlgorithm), extractable, keyUsagesBitmap](const Vector<uint8_t>& bytes) mutable {
+    auto callback = [index, weakThis, format, importAlgorithm, unwrappedKeyAlgorithm = WTF::move(*isolatedParams), extractable, keyUsagesBitmap](const Vector<uint8_t>& bytes) mutable {
         if (weakThis) {
             if (RefPtr promise = weakThis->m_pendingPromises.get(index)) {
                 auto& state = *(promise->globalObject());
@@ -1570,22 +1647,29 @@ void SubtleCrypto::unwrapKey(JSC::JSGlobalObject& state, KeyFormat format, Buffe
                     keyData = bytes;
                     break;
                 case SubtleCrypto::KeyFormat::Jwk: {
-                    String jwkString(byteCast<Latin1Character>(bytes.span()));
-                    auto jwkObject = JSONParse(&state, jwkString);
-                    if (scope.exception()) [[unlikely]] {
-                        weakThis->m_pendingPromises.remove(index);
-                        promise->reject(Exception { ExistingExceptionError });
-                        return;
+                    constexpr std::array<uint8_t, 3> byteOrderMark { 0xEF, 0xBB, 0xBF };
+                    auto json = bytes.span();
+                    if (spanHasPrefix(json, std::span<const uint8_t> { byteOrderMark }))
+                        json = json.subspan(byteOrderMark.size());
+                    auto jwkString = String::fromUTF8(json);
+                    JsonWebKey jwk {};
+                    JSValue cause;
+                    if (jwkString.isNull())
+                        cause = Bun::createError(&state, Bun::ErrorCode::ERR_ENCODING_INVALID_ENCODED_DATA, "The encoded data was not valid for encoding utf-8"_s);
+                    else {
+                        jwk = parseJsonWebKey(state, jwkString);
+                        if (auto* exception = scope.exception()) [[unlikely]] {
+                            cause = exception->value();
+                            if (!scope.tryClearException()) {
+                                weakThis->m_pendingPromises.remove(index);
+                                promise->reject(Exception { ExistingExceptionError });
+                                return;
+                            }
+                        }
                     }
-                    if (!jwkObject) {
+                    if (jwk.kty.isNull()) {
                         weakThis->m_pendingPromises.remove(index);
-                        promise->reject(DataError, "WrappedKey cannot be converted to a JSON object"_s);
-                        return;
-                    }
-                    auto jwk = convert<IDLDictionary<JsonWebKey>>(state, jwkObject);
-                    if (scope.exception()) [[unlikely]] {
-                        weakThis->m_pendingPromises.remove(index);
-                        promise->reject(Exception { ExistingExceptionError });
+                        rejectWithCause(promise.releaseNonNull(), DataError, "Invalid wrapped JWK key"_s, [cause](JSDOMGlobalObject&) { return cause; });
                         return;
                     }
                     normalizeJsonWebKey(jwk);
@@ -1614,7 +1698,7 @@ void SubtleCrypto::unwrapKey(JSC::JSGlobalObject& state, KeyFormat format, Buffe
 
                 ncrypto::ClearErrorOnReturn clearErrorOnReturn;
                 // The following operation should be performed synchronously.
-                RELEASE_AND_RETURN(scope, importAlgorithm->importKey(format, WTF::move(keyData), *unwrappedKeyAlgorithm, extractable, keyUsagesBitmap, WTF::move(callback), WTF::move(exceptionCallback)));
+                RELEASE_AND_RETURN(scope, importAlgorithm->validateAndImportKey(format, WTF::move(keyData), unwrappedKeyAlgorithm, extractable, keyUsagesBitmap, WTF::move(callback), WTF::move(exceptionCallback)));
             }
         }
     };
@@ -1623,7 +1707,7 @@ void SubtleCrypto::unwrapKey(JSC::JSGlobalObject& state, KeyFormat format, Buffe
             rejectWithException(promise.releaseNonNull(), ec, msg);
     };
 
-    if (!isDecryption) {
+    if (unwrapParams->identifier == CryptoAlgorithmIdentifier::AES_KW) {
         // The 11 December 2014 version of the specification suggests we should perform the following task asynchronously:
         // https://www.w3.org/TR/WebCryptoAPI/#SubtleCrypto-method-unwrapKey
         // It is not beneficial for less time consuming operations. Therefore, we perform it synchronously.
@@ -1667,23 +1751,17 @@ void SubtleCrypto::getPublicKey(JSC::JSGlobalObject& state, CryptoKey& key, Vect
     auto keyUsagesBitmap = toCryptoKeyUsageBitmap(keyUsages);
     auto identifier = key.algorithmIdentifier();
 
-    std::unique_ptr<CryptoAlgorithmParameters> importParams;
+    CryptoAlgorithmParameters importParams { identifier, {} };
     switch (identifier) {
     case CryptoAlgorithmIdentifier::RSASSA_PKCS1_v1_5:
     case CryptoAlgorithmIdentifier::RSA_PSS:
-    case CryptoAlgorithmIdentifier::RSA_OAEP: {
-        auto params = makeUnique<CryptoAlgorithmRsaHashedImportParams>();
-        params->hashIdentifier = downcast<CryptoKeyRSA>(key).hashAlgorithmIdentifier();
-        importParams = WTF::move(params);
+    case CryptoAlgorithmIdentifier::RSA_OAEP:
+        importParams.dictionary = CryptoAlgorithmRsaHashedImportParams { downcast<CryptoKeyRSA>(key).hashAlgorithmIdentifier() };
         break;
-    }
     case CryptoAlgorithmIdentifier::ECDSA:
-    case CryptoAlgorithmIdentifier::ECDH: {
-        auto params = makeUnique<CryptoAlgorithmEcKeyParams>();
-        params->namedCurve = downcast<CryptoKeyEC>(key).namedCurveString();
-        importParams = WTF::move(params);
+    case CryptoAlgorithmIdentifier::ECDH:
+        importParams.dictionary = CryptoAlgorithmEcKeyParams { downcast<CryptoKeyEC>(key).namedCurveString() };
         break;
-    }
     case CryptoAlgorithmIdentifier::Ed25519:
     case CryptoAlgorithmIdentifier::X25519:
     case CryptoAlgorithmIdentifier::ML_DSA_44:
@@ -1691,13 +1769,11 @@ void SubtleCrypto::getPublicKey(JSC::JSGlobalObject& state, CryptoKey& key, Vect
     case CryptoAlgorithmIdentifier::ML_DSA_87:
     case CryptoAlgorithmIdentifier::ML_KEM_768:
     case CryptoAlgorithmIdentifier::ML_KEM_1024:
-        importParams = makeUnique<CryptoAlgorithmParameters>();
         break;
     default:
         promise->reject(Exception { NotSupportedError });
         return;
     }
-    importParams->identifier = identifier;
 
     auto spki = marshalPublicKey(key);
     if (!spki) {
@@ -1719,20 +1795,17 @@ void SubtleCrypto::getPublicKey(JSC::JSGlobalObject& state, CryptoKey& key, Vect
             rejectWithException(promise.releaseNonNull(), ec, msg);
     };
 
-    algorithm->importKey(KeyFormat::Spki, KeyData { WTF::move(*spki) }, *importParams, true, keyUsagesBitmap, WTF::move(callback), WTF::move(exceptionCallback));
+    algorithm->validateAndImportKey(KeyFormat::Spki, KeyData { WTF::move(*spki) }, importParams, true, keyUsagesBitmap, WTF::move(callback), WTF::move(exceptionCallback));
 }
 
 void SubtleCrypto::encapsulateBits(JSC::JSGlobalObject& state, AlgorithmIdentifier&& algorithmIdentifier, CryptoKey& encapsulationKey, Ref<DeferredPromise>&& promise)
 {
     auto& vm = state.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto paramsOrException = normalizeCryptoAlgorithmParameters(state, WTF::move(algorithmIdentifier), Operations::Encapsulate);
+    auto params = normalizeOrReject(state, algorithmIdentifier, Operations::Encapsulate, promise);
     RETURN_IF_EXCEPTION(scope, void());
-    if (paramsOrException.hasException()) {
-        promise->reject(paramsOrException.releaseException());
+    if (!params)
         return;
-    }
-    auto params = paramsOrException.releaseReturnValue();
 
     if (params->identifier != encapsulationKey.algorithmIdentifier()) {
         promise->reject(InvalidAccessError, "key algorithm mismatch"_s);
@@ -1779,21 +1852,15 @@ void SubtleCrypto::encapsulateKey(JSC::JSGlobalObject& state, AlgorithmIdentifie
 {
     auto& vm = state.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto paramsOrException = normalizeCryptoAlgorithmParameters(state, WTF::move(algorithmIdentifier), Operations::Encapsulate);
+    auto params = normalizeOrReject(state, algorithmIdentifier, Operations::Encapsulate, promise);
     RETURN_IF_EXCEPTION(scope, void());
-    if (paramsOrException.hasException()) {
-        promise->reject(paramsOrException.releaseException());
+    if (!params)
         return;
-    }
-    auto params = paramsOrException.releaseReturnValue();
 
-    auto importParamsOrException = normalizeCryptoAlgorithmParameters(state, WTF::move(sharedKeyAlgorithm), Operations::ImportKey);
+    auto importParams = normalizeOrReject(state, sharedKeyAlgorithm, Operations::ImportKey, promise);
     RETURN_IF_EXCEPTION(scope, void());
-    if (importParamsOrException.hasException()) {
-        promise->reject(importParamsOrException.releaseException());
+    if (!importParams)
         return;
-    }
-    auto importParams = importParamsOrException.releaseReturnValue();
 
     auto keyUsagesBitmap = toCryptoKeyUsageBitmap(keyUsages);
 
@@ -1810,10 +1877,14 @@ void SubtleCrypto::encapsulateKey(JSC::JSGlobalObject& state, AlgorithmIdentifie
     auto algorithm = CryptoAlgorithmRegistry::singleton().create(params->identifier);
     auto importAlgorithm = CryptoAlgorithmRegistry::singleton().create(importParams->identifier);
 
+    auto isolatedParams = isolateOrReject(WTF::move(*importParams), promise);
+    if (!isolatedParams)
+        return;
+
     auto index = promise.ptr();
     m_pendingPromises.add(index, WTF::move(promise));
     WeakPtr weakThis { *this };
-    auto callback = [index, weakThis, importAlgorithm = WTF::move(importAlgorithm), importParams = crossThreadCopyImportParams(*importParams), extractable, keyUsagesBitmap](Vector<uint8_t>&& sharedKeyBytes, Vector<uint8_t>&& ciphertext) mutable {
+    auto callback = [index, weakThis, importAlgorithm = WTF::move(importAlgorithm), importParams = WTF::move(*isolatedParams), extractable, keyUsagesBitmap](Vector<uint8_t>&& sharedKeyBytes, Vector<uint8_t>&& ciphertext) mutable {
         KeyData data = WTF::move(sharedKeyBytes);
         auto keyCallback = [index, weakThis, ciphertext = WTF::move(ciphertext)](CryptoKey& sharedKey) mutable {
             if (auto promise = getPromise(index, weakThis)) {
@@ -1840,10 +1911,7 @@ void SubtleCrypto::encapsulateKey(JSC::JSGlobalObject& state, AlgorithmIdentifie
             if (auto promise = getPromise(index, weakThis))
                 rejectWithException(promise.releaseNonNull(), ec, msg);
         };
-        auto format = importParams->identifier == CryptoAlgorithmIdentifier::HKDF || importParams->identifier == CryptoAlgorithmIdentifier::PBKDF2
-            ? SubtleCrypto::KeyFormat::Raw
-            : SubtleCrypto::KeyFormat::RawSecret;
-        importAlgorithm->importKey(format, WTF::move(data), *importParams, extractable, keyUsagesBitmap, WTF::move(keyCallback), WTF::move(keyExceptionCallback));
+        importAlgorithm->validateAndImportKey(KeyFormat::RawSecret, WTF::move(data), importParams, extractable, keyUsagesBitmap, WTF::move(keyCallback), WTF::move(keyExceptionCallback));
     };
     auto exceptionCallback = [index, weakThis](ExceptionCode ec, const String& msg) mutable {
         if (auto promise = getPromise(index, weakThis))
@@ -1857,13 +1925,10 @@ void SubtleCrypto::decapsulateBits(JSC::JSGlobalObject& state, AlgorithmIdentifi
 {
     auto& vm = state.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto paramsOrException = normalizeCryptoAlgorithmParameters(state, WTF::move(algorithmIdentifier), Operations::Decapsulate);
+    auto params = normalizeOrReject(state, algorithmIdentifier, Operations::Decapsulate, promise);
     RETURN_IF_EXCEPTION(scope, void());
-    if (paramsOrException.hasException()) {
-        promise->reject(paramsOrException.releaseException());
+    if (!params)
         return;
-    }
-    auto params = paramsOrException.releaseReturnValue();
 
     auto ciphertext = copyToVector(WTF::move(ciphertextBufferSource), promise);
     if (!ciphertext)
@@ -1900,21 +1965,15 @@ void SubtleCrypto::decapsulateKey(JSC::JSGlobalObject& state, AlgorithmIdentifie
 {
     auto& vm = state.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto paramsOrException = normalizeCryptoAlgorithmParameters(state, WTF::move(algorithmIdentifier), Operations::Decapsulate);
+    auto params = normalizeOrReject(state, algorithmIdentifier, Operations::Decapsulate, promise);
     RETURN_IF_EXCEPTION(scope, void());
-    if (paramsOrException.hasException()) {
-        promise->reject(paramsOrException.releaseException());
+    if (!params)
         return;
-    }
-    auto params = paramsOrException.releaseReturnValue();
 
-    auto importParamsOrException = normalizeCryptoAlgorithmParameters(state, WTF::move(sharedKeyAlgorithm), Operations::ImportKey);
+    auto importParams = normalizeOrReject(state, sharedKeyAlgorithm, Operations::ImportKey, promise);
     RETURN_IF_EXCEPTION(scope, void());
-    if (importParamsOrException.hasException()) {
-        promise->reject(importParamsOrException.releaseException());
+    if (!importParams)
         return;
-    }
-    auto importParams = importParamsOrException.releaseReturnValue();
 
     auto ciphertext = copyToVector(WTF::move(ciphertextBufferSource), promise);
     if (!ciphertext)
@@ -1935,10 +1994,14 @@ void SubtleCrypto::decapsulateKey(JSC::JSGlobalObject& state, AlgorithmIdentifie
     auto algorithm = CryptoAlgorithmRegistry::singleton().create(params->identifier);
     auto importAlgorithm = CryptoAlgorithmRegistry::singleton().create(importParams->identifier);
 
+    auto isolatedParams = isolateOrReject(WTF::move(*importParams), promise);
+    if (!isolatedParams)
+        return;
+
     auto index = promise.ptr();
     m_pendingPromises.add(index, WTF::move(promise));
     WeakPtr weakThis { *this };
-    auto callback = [index, weakThis, importAlgorithm = WTF::move(importAlgorithm), importParams = crossThreadCopyImportParams(*importParams), extractable, keyUsagesBitmap](const Vector<uint8_t>& sharedKeyBytes) mutable {
+    auto callback = [index, weakThis, importAlgorithm = WTF::move(importAlgorithm), importParams = WTF::move(*isolatedParams), extractable, keyUsagesBitmap](const Vector<uint8_t>& sharedKeyBytes) mutable {
         KeyData data = sharedKeyBytes;
         auto keyCallback = [index, weakThis](CryptoKey& sharedKey) mutable {
             if (auto promise = getPromise(index, weakThis)) {
@@ -1953,10 +2016,7 @@ void SubtleCrypto::decapsulateKey(JSC::JSGlobalObject& state, AlgorithmIdentifie
             if (auto promise = getPromise(index, weakThis))
                 rejectWithException(promise.releaseNonNull(), ec, msg);
         };
-        auto format = importParams->identifier == CryptoAlgorithmIdentifier::HKDF || importParams->identifier == CryptoAlgorithmIdentifier::PBKDF2
-            ? SubtleCrypto::KeyFormat::Raw
-            : SubtleCrypto::KeyFormat::RawSecret;
-        importAlgorithm->importKey(format, WTF::move(data), *importParams, extractable, keyUsagesBitmap, WTF::move(keyCallback), WTF::move(keyExceptionCallback));
+        importAlgorithm->validateAndImportKey(KeyFormat::RawSecret, WTF::move(data), importParams, extractable, keyUsagesBitmap, WTF::move(keyCallback), WTF::move(keyExceptionCallback));
     };
     auto exceptionCallback = [index, weakThis](ExceptionCode ec, const String& msg) mutable {
         if (auto promise = getPromise(index, weakThis))
@@ -1966,28 +2026,27 @@ void SubtleCrypto::decapsulateKey(JSC::JSGlobalObject& state, AlgorithmIdentifie
     RELEASE_AND_RETURN(scope, algorithm->decapsulate(decapsulationKey, WTF::move(*ciphertext), WTF::move(callback), WTF::move(exceptionCallback)));
 }
 
-ExceptionOr<std::unique_ptr<CryptoAlgorithmParameters>> SubtleCrypto::normalizeImportParameters(JSC::JSGlobalObject& state, AlgorithmIdentifier&& algorithmIdentifier)
+ExceptionOr<CryptoAlgorithmParameters> SubtleCrypto::normalizeImportParameters(JSC::JSGlobalObject& state, const AlgorithmIdentifier& algorithmIdentifier)
 {
-    return normalizeCryptoAlgorithmParameters(state, WTF::move(algorithmIdentifier), Operations::ImportKey);
+    return normalizeCryptoAlgorithmParameters(state, algorithmIdentifier, Operations::ImportKey);
 }
 
 // https://wicg.github.io/webcrypto-modern-algos/#SubtleCrypto-method-supports
 // Mirrors Node's SubtleCrypto.supports: argument conversion failures throw,
 // everything discovered while probing an operation reports false.
-bool SubtleCrypto::supports(JSC::JSGlobalObject& state, const String& operation, AlgorithmIdentifier&& algorithmIdentifier, JSC::JSValue lengthOrAdditionalAlgorithm)
+bool SubtleCrypto::supports(JSC::JSGlobalObject& state, const String& operation, AlgorithmIdentifier&& algorithmIdentifier, LengthOrAdditionalAlgorithm&& lengthOrAdditionalAlgorithm)
 {
     auto& vm = state.vm();
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 
-    auto normalize = [&](const AlgorithmIdentifier& identifier, Operations op) -> std::unique_ptr<CryptoAlgorithmParameters> {
-        AlgorithmIdentifier copy = identifier;
-        auto result = normalizeCryptoAlgorithmParameters(state, WTF::move(copy), op);
+    auto normalize = [&](const AlgorithmIdentifier& identifier, Operations op) -> std::optional<CryptoAlgorithmParameters> {
+        auto result = normalizeCryptoAlgorithmParameters(state, identifier, op, Bytes::CheckSize);
         if (throwScope.exception()) [[unlikely]] {
             (void)throwScope.tryClearException();
-            return nullptr;
+            return std::nullopt;
         }
         if (result.hasException())
-            return nullptr;
+            return std::nullopt;
         return result.releaseReturnValue();
     };
 
@@ -1995,6 +2054,8 @@ bool SubtleCrypto::supports(JSC::JSGlobalObject& state, const String& operation,
         auto params = normalize(identifier, Operations::GetKeyLength);
         RETURN_IF_EXCEPTION(throwScope, std::nullopt);
         if (!params)
+            return std::nullopt;
+        if (CryptoAlgorithmValidation::generateParameters(*params))
             return std::nullopt;
         auto algorithm = CryptoAlgorithmRegistry::singleton().create(params->identifier);
         auto length = algorithm->getKeyLength(*params);
@@ -2004,17 +2065,16 @@ bool SubtleCrypto::supports(JSC::JSGlobalObject& state, const String& operation,
     };
 
     auto checkDeriveBitsLength = [&](const CryptoAlgorithmParameters& params, std::optional<unsigned> length) -> bool {
+        if (CryptoAlgorithmValidation::deriveParameters(params, length))
+            return false;
         switch (params.identifier) {
-        case CryptoAlgorithmIdentifier::HKDF:
-        case CryptoAlgorithmIdentifier::PBKDF2:
-            return length && *length && !(*length % 8);
         case CryptoAlgorithmIdentifier::X25519:
             return !length || *length <= 256;
         case CryptoAlgorithmIdentifier::ECDH: {
-            auto* publicKey = downcast<CryptoAlgorithmEcdhKeyDeriveParams>(params).publicKey.get();
-            if (!publicKey || !is<CryptoKeyEC>(*publicKey))
+            auto* publicKey = dynamicDowncast<CryptoKeyEC>(std::get<CryptoAlgorithmEcdhKeyDeriveParams>(params.dictionary).publicKey.get());
+            if (!publicKey)
                 return false;
-            auto namedCurve = downcast<CryptoKeyEC>(*publicKey).namedCurveString();
+            auto namedCurve = publicKey->namedCurveString();
             unsigned maxLength = namedCurve == "P-256"_s ? 256 : namedCurve == "P-384"_s ? 384
                                                                                          : 528;
             return !length || *length <= maxLength;
@@ -2049,10 +2109,9 @@ bool SubtleCrypto::supports(JSC::JSGlobalObject& state, const String& operation,
             operationKind = Operations::Encapsulate;
         else if (op == "decapsulate"_s)
             operationKind = Operations::Decapsulate;
-        else if (op == "exportKey"_s) {
-            auto params = normalize(algorithm, Operations::ImportKey);
-            return params && isSupportedExportKey(params->identifier);
-        } else
+        else if (op == "exportKey"_s)
+            operationKind = Operations::ExportKey;
+        else
             return false;
 
         auto params = normalize(algorithm, operationKind);
@@ -2065,11 +2124,25 @@ bool SubtleCrypto::supports(JSC::JSGlobalObject& state, const String& operation,
             return false;
         }
 
-        if (op == "deriveBits"_s)
+        // https://wicg.github.io/webcrypto-modern-algos/#dfn-determine-support-from-operation-steps
+        switch (operationKind) {
+        case Operations::Encrypt:
+        case Operations::Decrypt:
+            return !CryptoAlgorithmValidation::cipherParameters(*params);
+        case Operations::Sign:
+        case Operations::Verify:
+            return !CryptoAlgorithmValidation::signParameters(*params);
+        case Operations::Digest:
+            return !CryptoAlgorithmValidation::digestParameters(*params);
+        case Operations::DeriveBits:
             return checkDeriveBitsLength(*params, length);
-        if (op == "generateKey"_s && params->identifier == CryptoAlgorithmIdentifier::HMAC)
-            return getKeyLengthFor(algorithm).has_value();
-        return true;
+        case Operations::GenerateKey:
+            return !CryptoAlgorithmValidation::generateParameters(*params);
+        case Operations::ImportKey:
+            return !CryptoAlgorithmValidation::importParameters(*params);
+        default:
+            return true;
+        }
     };
 
     String op = operation;
@@ -2079,17 +2152,10 @@ bool SubtleCrypto::supports(JSC::JSGlobalObject& state, const String& operation,
         && op != "importKey"_s && op != "sign"_s && op != "unwrapKey"_s && op != "verify"_s && op != "wrapKey"_s)
         return false;
 
-    auto convertAdditionalAlgorithm = [&]() -> std::optional<AlgorithmIdentifier> {
-        auto additional = convert<IDLUnion<IDLObject, IDLDOMString>>(state, lengthOrAdditionalAlgorithm);
-        RETURN_IF_EXCEPTION(throwScope, std::nullopt);
-        return WTF::move(additional);
-    };
-
-    std::optional<unsigned> length;
-    if (op == "deriveKey"_s) {
-        auto additional = convertAdditionalAlgorithm();
-        if (!additional)
-            return false;
+    // Only the overload with an additionalAlgorithm has the steps for it. Its length starts as null.
+    auto* additional = std::get_if<AlgorithmIdentifier>(&lengthOrAdditionalAlgorithm);
+    std::optional<unsigned> length = additional ? std::nullopt : std::get<std::optional<unsigned>>(lengthOrAdditionalAlgorithm);
+    if (op == "deriveKey"_s && additional) {
         if (!check("importKey"_s, *additional, std::nullopt))
             return false;
         auto keyLength = getKeyLengthFor(*additional);
@@ -2098,20 +2164,11 @@ bool SubtleCrypto::supports(JSC::JSGlobalObject& state, const String& operation,
         if (*keyLength)
             length = static_cast<unsigned>(**keyLength);
         op = "deriveBits"_s;
-    } else if (op == "wrapKey"_s || op == "unwrapKey"_s) {
-        auto additional = convertAdditionalAlgorithm();
-        if (!additional)
-            return false;
+    } else if ((op == "wrapKey"_s || op == "unwrapKey"_s) && additional) {
         if (!check(op == "wrapKey"_s ? "exportKey"_s : "importKey"_s, *additional, std::nullopt))
             return false;
-    } else if (op == "deriveBits"_s) {
-        if (!lengthOrAdditionalAlgorithm.isNull()) {
-            auto converted = convert<IDLUnsignedLong>(state, lengthOrAdditionalAlgorithm);
-            RETURN_IF_EXCEPTION(throwScope, false);
-            length = converted;
-        }
     } else if (op == "getPublicKey"_s) {
-        auto params = normalize(algorithmIdentifier, Operations::ImportKey);
+        auto params = normalize(algorithmIdentifier, Operations::ExportKey);
         if (!params)
             return false;
         switch (params->identifier) {
@@ -2131,10 +2188,10 @@ bool SubtleCrypto::supports(JSC::JSGlobalObject& state, const String& operation,
         default:
             return false;
         }
-    } else if (op == "encapsulateKey"_s || op == "decapsulateKey"_s) {
-        auto additional = convertAdditionalAlgorithm();
-        if (!additional)
+    } else if ((op == "encapsulateKey"_s || op == "decapsulateKey"_s) && additional) {
+        if (!normalize(algorithmIdentifier, Operations::Encapsulate))
             return false;
+        RETURN_IF_EXCEPTION(throwScope, false);
         auto additionalParams = normalize(*additional, Operations::ImportKey);
         if (!additionalParams)
             return false;
@@ -2149,8 +2206,8 @@ bool SubtleCrypto::supports(JSC::JSGlobalObject& state, const String& operation,
         case CryptoAlgorithmIdentifier::PBKDF2:
             break;
         case CryptoAlgorithmIdentifier::HMAC: {
-            auto hmacLength = downcast<CryptoAlgorithmHmacKeyParams>(*additionalParams).length;
-            if (!hmacLength || *hmacLength == 256)
+            auto hmacLength = std::get<CryptoAlgorithmHmacKeyParams>(additionalParams->dictionary).length;
+            if (!hmacLength || (*hmacLength + 7) / 8 == 32)
                 break;
             return false;
         }

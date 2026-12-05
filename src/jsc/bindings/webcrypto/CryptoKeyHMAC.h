@@ -34,7 +34,7 @@
 
 namespace WebCore {
 
-class CryptoAlgorithmParameters;
+struct CryptoAlgorithmParameters;
 struct JsonWebKey;
 
 class CryptoKeyHMAC final : public CryptoKey {
@@ -50,16 +50,18 @@ public:
     JsonWebKey exportJwk() const;
 
     CryptoAlgorithmIdentifier hashAlgorithmIdentifier() const { return m_hash; }
+    size_t lengthBits() const { return m_lengthBits; }
 
     static ExceptionOr<std::optional<size_t>> getKeyLength(const CryptoAlgorithmParameters&);
 
 private:
-    CryptoKeyHMAC(Vector<uint8_t>&& key, CryptoAlgorithmIdentifier hash, bool extractable, CryptoKeyUsageBitmap);
+    CryptoKeyHMAC(Vector<uint8_t>&& key, size_t lengthBits, CryptoAlgorithmIdentifier hash, bool extractable, CryptoKeyUsageBitmap);
 
     KeyAlgorithm algorithm() const final;
 
     CryptoAlgorithmIdentifier m_hash;
     Vector<uint8_t> m_key;
+    size_t m_lengthBits;
 };
 
 } // namespace WebCore

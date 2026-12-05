@@ -46,7 +46,10 @@ describe("crypto.subtle.digest SHA-3", () => {
 
 describe("HMAC with SHA-3", () => {
   it("generateKey + sign + verify with SHA3-256", async () => {
-    const key = await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA3-256" }, true, ["sign", "verify"]);
+    const key = await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA3-256", length: 256 }, true, [
+      "sign",
+      "verify",
+    ]);
     const data = new TextEncoder().encode("hello world");
     const sig = await crypto.subtle.sign("HMAC", key, data);
     expect(sig.byteLength).toBe(32);
@@ -65,10 +68,11 @@ describe("HMAC with SHA-3", () => {
     expect(hex(sig)).toBe("4fe8e202c4f058e8dddc23d8c34e467343e23555e24fc2f025d598f558f67205");
   });
 
-  it("HMAC-SHA3-384 generateKey default length", async () => {
-    const key = await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA3-384" }, true, ["sign"]);
-    const raw = await crypto.subtle.exportKey("raw", key);
-    expect(raw.byteLength).toBe(104);
+  it("HMAC-SHA3-384 generateKey has no default length", async () => {
+    await expect(crypto.subtle.generateKey({ name: "HMAC", hash: "SHA3-384" }, true, ["sign"])).rejects.toMatchObject({
+      name: "NotSupportedError",
+      message: "Explicit algorithm length member is required",
+    });
   });
 });
 

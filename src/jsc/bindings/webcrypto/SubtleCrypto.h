@@ -52,7 +52,7 @@ using WorkQueue = Bun::PhonyWorkQueue;
 struct JsonWebKey;
 
 class BufferSource;
-class CryptoAlgorithmParameters;
+struct CryptoAlgorithmParameters;
 class CryptoKey;
 class DeferredPromise;
 
@@ -89,13 +89,19 @@ public:
     void decapsulateKey(JSC::JSGlobalObject&, AlgorithmIdentifier&&, CryptoKey& decapsulationKey, BufferSource&& ciphertext, AlgorithmIdentifier&& sharedKeyAlgorithm, bool extractable, Vector<CryptoKeyUsage>&&, Ref<DeferredPromise>&&);
 
     // https://wicg.github.io/webcrypto-modern-algos/#SubtleCrypto-method-supports
-    static bool supports(JSC::JSGlobalObject&, const String& operation, AlgorithmIdentifier&&, JSC::JSValue lengthOrAdditionalAlgorithm);
+    // The third argument: the length of the first overload, or the additionalAlgorithm of the second.
+    using LengthOrAdditionalAlgorithm = std::variant<std::optional<unsigned>, AlgorithmIdentifier>;
+    static bool supports(JSC::JSGlobalObject&, const String& operation, AlgorithmIdentifier&&, LengthOrAdditionalAlgorithm&&);
 
     // KeyObject.prototype.toCryptoKey needs Node's "importKey" normalization
     // from outside this file.
-    static ExceptionOr<std::unique_ptr<CryptoAlgorithmParameters>> normalizeImportParameters(JSC::JSGlobalObject&, AlgorithmIdentifier&&);
+    static ExceptionOr<CryptoAlgorithmParameters> normalizeImportParameters(JSC::JSGlobalObject&, const AlgorithmIdentifier&);
 
     // KeyObject.prototype.toCryptoKey also reuses the usage-bitmap mapping.
+    // [EnforceRange] with Node's errors. The message starts with the three strings.
+    static uint32_t convertEnforcingRange(JSC::JSGlobalObject&, JSC::JSValue, uint32_t maximum, ASCIILiteral prefix, ASCIILiteral name, ASCIILiteral suffix = ""_s);
+    // BufferSource with Node's errors. Like Node, it takes a resizable buffer.
+    static std::variant<RefPtr<JSC::ArrayBufferView>, RefPtr<JSC::ArrayBuffer>> convertBufferSource(JSC::JSGlobalObject&, JSC::JSValue, ASCIILiteral prefix, ASCIILiteral name, ASCIILiteral suffix = ""_s);
     static CryptoKeyUsageBitmap toCryptoKeyUsageBitmap(const Vector<CryptoKeyUsage>&);
 
 private:

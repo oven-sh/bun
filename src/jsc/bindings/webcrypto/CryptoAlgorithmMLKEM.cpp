@@ -39,14 +39,8 @@
 
 namespace WebCore {
 
-static constexpr CryptoKeyUsageBitmap allMlKemUsages = CryptoKeyUsageEncapsulateKey | CryptoKeyUsageEncapsulateBits | CryptoKeyUsageDecapsulateKey | CryptoKeyUsageDecapsulateBits;
 static constexpr CryptoKeyUsageBitmap publicMlKemUsages = CryptoKeyUsageEncapsulateKey | CryptoKeyUsageEncapsulateBits;
 static constexpr CryptoKeyUsageBitmap privateMlKemUsages = CryptoKeyUsageDecapsulateKey | CryptoKeyUsageDecapsulateBits;
-
-static String mlKemName(CryptoAlgorithmIdentifier identifier)
-{
-    return CryptoAlgorithmRegistry::singleton().name(identifier);
-}
 
 // Node's PKCS#8 length table for the seedless "expandedKey only" form, which
 // gets a dedicated NotSupportedError before hitting the parser.
@@ -64,17 +58,8 @@ static std::optional<size_t> mlKemPrivOnlyPkcs8Length(CryptoAlgorithmIdentifier 
 
 void CryptoAlgorithmMLKEM::generateKey(const CryptoAlgorithmParameters& parameters, bool extractable, CryptoKeyUsageBitmap usages, KeyOrKeyPairCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext&)
 {
-    if (usages & ~allMlKemUsages) {
-        exceptionCallback(SyntaxError, makeString("Unsupported key usage for an "_s, mlKemName(m_identifier), " key"_s));
-        return;
-    }
-
     CryptoKeyUsageBitmap privateUsages = usages & privateMlKemUsages;
     CryptoKeyUsageBitmap publicUsages = usages & publicMlKemUsages;
-    if (!privateUsages) {
-        exceptionCallback(SyntaxError, "Usages cannot be empty when creating a key."_s);
-        return;
-    }
 
     auto result = CryptoKeyAKP::generatePair(parameters.identifier, extractable, publicUsages, privateUsages);
     if (result.hasException()) {
@@ -88,18 +73,15 @@ void CryptoAlgorithmMLKEM::generateKey(const CryptoAlgorithmParameters& paramete
 void CryptoAlgorithmMLKEM::importKey(CryptoKeyFormat format, KeyData&& data, const CryptoAlgorithmParameters& parameters, bool extractable, CryptoKeyUsageBitmap usages, KeyCallback&& callback, ExceptionCallback&& exceptionCallback)
 {
     static constexpr AkpAlgorithmTraits traits {
-        publicMlKemUsages,
-        privateMlKemUsages,
         mlKemPrivOnlyPkcs8Length,
         "Importing an ML-KEM PKCS#8 key without a seed is not supported"_s,
-        "enc"_s,
     };
     importAkpKey(m_identifier, traits, format, WTF::move(data), parameters, extractable, usages, WTF::move(callback), WTF::move(exceptionCallback));
 }
 
 void CryptoAlgorithmMLKEM::exportKey(CryptoKeyFormat format, Ref<CryptoKey>&& key, KeyDataCallback&& callback, ExceptionCallback&& exceptionCallback)
 {
-    exportAkpKey(m_identifier, format, WTF::move(key), WTF::move(callback), WTF::move(exceptionCallback));
+    exportAkpKey(format, WTF::move(key), WTF::move(callback), WTF::move(exceptionCallback));
 }
 
 void CryptoAlgorithmMLKEM::encapsulate(Ref<CryptoKey>&& key, VectorPairCallback&& callback, ExceptionCallback&& exceptionCallback)

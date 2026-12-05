@@ -2270,3 +2270,274 @@ describe("crypto.diffieHellman()", () => {
     );
   });
 });
+
+// node ends the process at the throw of an uncaught error that nothing takes.
+// The tick, the immediate and the timer that the callback queued before the
+// throw do not run. Only 'exit' listeners run. The timer ends the process with
+// status 3: a build that goes on after the report fails here and does not wait
+// for the interval.
+describe("a crypto callback that throws with no 'uncaughtException' listener ends the process at the throw", () => {
+  const prelude = `
+    process.on("exit", code => console.log("exit", code));
+    function boom(label) {
+      process.nextTick(() => console.log("TICK"));
+      setImmediate(() => console.log("IMMEDIATE"));
+      setTimeout(() => {
+        console.log("TIMER");
+        process.exit(3);
+      }, 0);
+      throw new Error(label);
+    }
+    setInterval(() => {}, 1e9);
+  `;
+  it.concurrent.each([
+    ["randomBytes", `require("crypto").randomBytes(8, () => boom("boom-randomBytes"));`],
+    ["pbkdf2", `require("crypto").pbkdf2("p", "s", 1, 8, "sha1", () => boom("boom-pbkdf2"));`],
+    ["scrypt", `require("crypto").scrypt("p", "s", 8, () => boom("boom-scrypt"));`],
+    [
+      "generateKeyPair",
+      `require("crypto").generateKeyPair("ec", { namedCurve: "P-256" }, () => boom("boom-generateKeyPair"));`,
+    ],
+    [
+      "sign",
+      `const crypto = require("crypto"); const { privateKey } = crypto.generateKeyPairSync("ed25519"); crypto.sign(null, Buffer.from("x"), privateKey, () => boom("boom-sign"));`,
+    ],
+  ])("%s", async (name, body) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", prelude + body],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "exit 1\n",
+      stderr: expect.stringContaining("boom-" + name),
+      exitCode: 1,
+    });
+  });
+});
+
+describe("ciphers that BoringSSL has no EVP_CIPHER for", () => {
+  it("chacha20-poly1305 gives the same result however the message is split", () => {
+    const [key, iv, message] = [Buffer.alloc(32, 1), Buffer.alloc(12, 2), Buffer.alloc(200, 3)];
+    const results = [200, 1, 63, 64, 65].map(size => {
+      const cipher = crypto.createCipheriv("chacha20-poly1305", key, iv).setAAD(Buffer.from("aad"));
+      const hash = crypto.createHash("md5");
+      for (let i = 0; i < message.length; i += size) hash.update(cipher.update(message.subarray(i, i + size)));
+      cipher.final();
+      return hash.digest("hex") + " " + cipher.getAuthTag().toString("hex");
+    });
+    expect(results).toEqual(Array(5).fill("7a7144cb903941989992fafaf7f75f1a f8369a3338408a6831311d52e3439025"));
+  });
+
+  it("chacha20-poly1305 does not finish deciphering without a tag", () => {
+    const decipher = crypto.createDecipheriv("chacha20-poly1305", Buffer.alloc(32), Buffer.alloc(12));
+    decipher.update(Buffer.alloc(8));
+    expect(() => decipher.final()).toThrow("Unsupported state or unable to authenticate data");
+  });
+
+  it("CCM takes an empty update() behind the message", () => {
+    const args = ["aes-128-ccm", Buffer.alloc(16), Buffer.alloc(12), { authTagLength: 8 }];
+    const cipher = crypto.createCipheriv(...args);
+    const encrypted = cipher.update("abc");
+    expect(cipher.update("")).toHaveLength(0);
+    expect(cipher.final()).toHaveLength(0);
+    const decipher = crypto.createDecipheriv(...args).setAuthTag(cipher.getAuthTag());
+    expect(decipher.update(encrypted, undefined, "utf8") + decipher.final("utf8")).toBe("abc");
+  });
+
+  it("CCM has no tag after a second update()", () => {
+    const cipher = crypto.createCipheriv("aes-128-ccm", Buffer.alloc(16), Buffer.alloc(12), { authTagLength: 8 });
+    cipher.update("a");
+    expect(() => cipher.update("bc")).toThrow("Trying to add data in unsupported state");
+    expect(() => cipher.final()).toThrow("Unsupported state or unable to authenticate data");
+    expect(() => cipher.getAuthTag()).toThrow("Invalid state for operation getAuthTag");
+  });
+
+  it.each([
+    ["aes128-wrap", 16, 8],
+    ["aes192-wrap-pad", 24, 4],
+    ["aes256-wrap-pad-inv", 32, 4],
+    ["des3-wrap", 24, 0],
+  ])("%s refuses what was tampered with", (name, keyLength, ivLength) => {
+    const [key, iv] = [Buffer.alloc(keyLength, 1), Buffer.alloc(ivLength, 2)];
+    const wrapped = crypto.createCipheriv(name, key, iv).update(Buffer.alloc(24, 3));
+    expect(crypto.createDecipheriv(name, key, iv).update(wrapped)).toEqual(Buffer.alloc(24, 3));
+    wrapped[wrapped.length - 1] ^= 1;
+    expect(() => crypto.createDecipheriv(name, key, iv).update(wrapped)).toThrow(
+      "Trying to add data in unsupported state",
+    );
+  });
+});
+
+describe("published test vectors", () => {
+  const hex = text => Buffer.from(text, "hex");
+  const counting = (from, length) => Buffer.from(Array.from({ length }, (_, i) => from + i));
+  const run = (cipher, input) => Buffer.concat([cipher.update(input), cipher.final()]);
+  const flip = (buffer, index) => {
+    const copy = Buffer.from(buffer);
+    copy[index] ^= 1;
+    return copy;
+  };
+
+  function expectWrap(name, kek, iv, key, wrapped) {
+    expect(run(crypto.createCipheriv(name, kek, iv), key).toString("hex")).toBe(wrapped);
+    expect(run(crypto.createDecipheriv(name, kek, iv), hex(wrapped))).toEqual(key);
+    for (let i = 0; i < wrapped.length / 2; i++) {
+      expect(() => run(crypto.createDecipheriv(name, kek, iv), flip(hex(wrapped), i))).toThrow();
+    }
+  }
+
+  it.each([
+    ["4.1", 128, 128, "1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5"],
+    ["4.2", 192, 128, "96778b25ae6ca435f92b5b97c050aed2468ab8a17ad84e5d"],
+    ["4.3", 256, 128, "64e8c3f9ce0f5ba263e9777905818a2a93c8191e7d6e8ae7"],
+    ["4.4", 192, 192, "031d33264e15d33268f24ec260743edce1c6c7ddee725a936ba814915c6762d2"],
+    ["4.5", 256, 192, "a8f9bc1612c68b3ff6e6f4fbe30e71e4769c8b80a32cb8958cd5d17d6b254da1"],
+    ["4.6", 256, 256, "28c9f404c4b810f4cbccb35cfb87f8263f5786e2d80ed326cbc7f0e71a99f43bfb988b9b7a02dd21"],
+  ])("RFC 3394 section %s", (_, kekBits, keyBits, wrapped) => {
+    const key = hex("00112233445566778899aabbccddeeff000102030405060708090a0b0c0d0e0f").subarray(0, keyBits / 8);
+    expectWrap(`id-aes${kekBits}-wrap`, counting(0, kekBits / 8), hex("a6a6a6a6a6a6a6a6"), key, wrapped);
+  });
+
+  it.each([
+    ["c37b7e6492584340bed12207808941155068f738", "138bdeaa9b8fa7fc61f97742e72248ee5ae6ae5360d1ae6a5f54f373fa543b6a"],
+    ["466f7250617369", "afbeb0f07dfbf5419200f2ccb50bb24f"],
+  ])("RFC 5649 section 6, %s", (key, wrapped) => {
+    const kek = hex("5840df6e29b02af1ab493b705bf16ea1ae8338f4dcc176a8");
+    expectWrap("id-aes192-wrap-pad", kek, hex("a65959a6"), hex(key), wrapped);
+  });
+
+  // From Node.js v26.12.1: no RFC has vectors for what AES_wrap_key() and its kin cannot do.
+  it.each([
+    [
+      "aes-128-wrap",
+      "0001020304050607",
+      "00112233445566778899aabbccddeeff",
+      "beb87da55c198e8fa90ea5667ac1cb4952f61d38481358e1",
+    ],
+    ["aes-128-wrap-pad", "01020304", "0011223344", "668042e8e5382a260155d69e72bbdb67"],
+    ["aes-128-wrap-pad", "01020304", "00112233445566778899aa", "4dde1ff66e45d4b0db0928d6b641b18735e3f53fa1c7be3e"],
+    [
+      "aes-128-wrap-inv",
+      "a6a6a6a6a6a6a6a6",
+      "00112233445566778899aabbccddeeff",
+      "88176ec1a7facee6daf9562fc6ca95f894a41b629a6ae5a2",
+    ],
+    ["aes-128-wrap-pad-inv", "a65959a6", "00112233445566778899aa", "152246440c9367435f7af297d22681ed3ec2b85b381a919e"],
+  ])("%s with the IV %s", (name, iv, key, wrapped) => {
+    expectWrap(name, counting(0, 16), hex(iv), hex(key), wrapped);
+  });
+
+  it("padded key wrap refuses a length or padding that does not fit", () => {
+    const kek = counting(0, 16);
+    const unwrap = (length, blocks) => {
+      const iv = Buffer.from([0xa6, 0x59, 0x59, 0xa6, 0, 0, 0, length]);
+      const wrapped = run(crypto.createCipheriv("aes-128-wrap", kek, iv), hex(blocks));
+      return run(crypto.createDecipheriv("aes-128-wrap-pad", kek, iv.subarray(0, 4)), wrapped).length;
+    };
+    expect(unwrap(9, "01010101010101010100000000000000")).toBe(9);
+    for (const length of [0, 8, 17]) expect(() => unwrap(length, "01010101010101010000000000000000")).toThrow();
+    expect(() => unwrap(9, "01010101010101010100000000000001")).toThrow();
+  });
+
+  it("RFC 3217 section 3.4", () => {
+    const kek = hex("255e0d1c07b646dfb3134cc843ba8aa71f025b7c0838251f");
+    const wrapped = hex("690107618ef092b3b48ca1796b234ae9fa33ebb4159604037db5d6a84eb3aac2768c632775a467d4");
+    expect(run(crypto.createDecipheriv("des3-wrap", kek, null), wrapped).toString("hex")).toBe(
+      "2923bf85e06dd6ae529149f1f1bae9eab3a7da3d860d3e98",
+    );
+    for (let i = 0; i < wrapped.length; i++) {
+      expect(() => run(crypto.createDecipheriv("des3-wrap", kek, null), flip(wrapped, i))).toThrow();
+    }
+  });
+
+  function expectAead(name, key, nonce, aad, plaintext, ciphertext, tag) {
+    const options = { authTagLength: tag.length };
+    const lengths = { plaintextLength: plaintext.length };
+    const cipher = crypto.createCipheriv(name, key, nonce, options).setAAD(aad, lengths);
+    expect(run(cipher, plaintext)).toEqual(ciphertext);
+    expect(cipher.getAuthTag()).toEqual(tag);
+    const open = (aad, ciphertext, tag) =>
+      run(crypto.createDecipheriv(name, key, nonce, options).setAuthTag(tag).setAAD(aad, lengths), ciphertext);
+    expect(open(aad, ciphertext, tag)).toEqual(plaintext);
+    for (let i = 0; i < aad.length; i++) expect(() => open(flip(aad, i), ciphertext, tag)).toThrow();
+    for (let i = 0; i < ciphertext.length; i++) expect(() => open(aad, flip(ciphertext, i), tag)).toThrow();
+    for (let i = 0; i < tag.length; i++) expect(() => open(aad, ciphertext, flip(tag, i))).toThrow();
+  }
+
+  it.each([
+    [1, "00000003020100", 8, "588c979a61c663d2f066d0c2c0f989806d5f6b61dac384", "17e8d12cfdf926e0"],
+    [2, "00000004030201", 8, "72c91a36e135f8cf291ca894085c87e3cc15c439c9e43a3b", "a091d56e10400916"],
+    [3, "00000005040302", 8, "51b1e5f44a197d1da46b0f8e2d282ae871e838bb64da859657", "4adaa76fbd9fb0c5"],
+    [4, "00000006050403", 12, "a28c6865939a9a79faaa5c4c2a9d4a91cdac8c", "96c861b9c9e61ef1"],
+    [7, "00000009080706", 8, "0135d1b2c95f41d5d1d4fec185d166b8094e999dfed96c", "048c56602c97acbb7490"],
+  ])("RFC 3610 packet vector %d", (_, nonce, headerLength, ciphertext, tag) => {
+    expectAead(
+      "aes-128-ccm",
+      counting(0xc0, 16),
+      hex(nonce + "a0a1a2a3a4a5"),
+      counting(0, headerLength),
+      counting(headerLength, ciphertext.length / 2),
+      hex(ciphertext),
+      hex(tag),
+    );
+  });
+
+  it("RFC 8439 section 2.8.2", () => {
+    expectAead(
+      "chacha20-poly1305",
+      counting(0x80, 32),
+      hex("070000004041424344454647"),
+      hex("50515253c0c1c2c3c4c5c6c7"),
+      Buffer.from(
+        "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.",
+      ),
+      hex(
+        "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b" +
+          "1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc" +
+          "3ff4def08e4b7a9de576d26586cec64b6116",
+      ),
+      hex("1ae10b594f09e26a7e902ecbd0600691"),
+    );
+  });
+
+  const [a, b, c, d] = [
+    "97687268d6ecccc0c07b25e25ecfe584",
+    "39312523a78662d5be7fcbcc98ebf5a8",
+    "9dad8bbb96c4cdc03bc103e1a194bbd8",
+    "4807efe836ee89a526730dbc2f7bc840",
+  ];
+  it.each([
+    [17, "c6353568f2bf8cb4d8a580362da7ff7f97"],
+    [31, "fc00783e0efdb2c1d445d4c8eff7ed22" + a.slice(0, 30)],
+    [32, b + a],
+    [47, a + "b3fffd940c16a18c1b5549d2f838029e" + b.slice(0, 30)],
+    [48, a + c + b],
+    [64, a + b + d + c],
+  ])("RFC 3962 appendix B, %d bytes", (length, ciphertext) => {
+    const plaintext = Buffer.from("I would like the General Gau's Chicken, please, and wonton soup.").subarray(
+      0,
+      length,
+    );
+    const args = ["aes-128-cbc-cts", "chicken teriyaki", Buffer.alloc(16), { ctsMode: "CS3" }];
+    expect(run(crypto.createCipheriv(...args), plaintext).toString("hex")).toBe(ciphertext);
+    expect(run(crypto.createDecipheriv(...args), hex(ciphertext))).toEqual(plaintext);
+  });
+});
+
+it("CCM refuses additional data that comes after the message, which the tag would not cover", () => {
+  const args = ["aes-128-ccm", Buffer.alloc(16), Buffer.alloc(12), { authTagLength: 16 }];
+  const cipher = crypto.createCipheriv(...args);
+  const ciphertext = cipher.update("message");
+  const late = () => cipher.setAAD(Buffer.from("late"), { plaintextLength: 7 });
+  expect(late).toThrow(expect.objectContaining({ code: "ERR_CRYPTO_INVALID_STATE" }));
+  cipher.final();
+
+  const decipher = crypto.createDecipheriv(...args).setAuthTag(cipher.getAuthTag());
+  decipher.update(ciphertext);
+  expect(() => decipher.setAAD(Buffer.from("late"), { plaintextLength: 7 })).toThrow(
+    expect.objectContaining({ code: "ERR_CRYPTO_INVALID_STATE" }),
+  );
+});

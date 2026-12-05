@@ -28,8 +28,7 @@
 #include "../wtf-bindings.h"
 #if ENABLE(WEB_CRYPTO)
 
-#include "CryptoAesKeyAlgorithm.h"
-#include "CryptoAlgorithmAesKeyParams.h"
+#include "CryptoAlgorithmParameters.h"
 #include "CryptoAlgorithmRegistry.h"
 #include "ExceptionOr.h"
 #include "JsonWebKey.h"
@@ -38,7 +37,7 @@
 
 namespace WebCore {
 
-static inline bool lengthIsValid(size_t length)
+bool CryptoKeyAES::lengthIsValid(size_t length)
 {
     return (length == CryptoKeyAES::s_length128) || (length == CryptoKeyAES::s_length192) || (length == CryptoKeyAES::s_length256);
 }
@@ -75,23 +74,15 @@ RefPtr<CryptoKeyAES> CryptoKeyAES::importRaw(CryptoAlgorithmIdentifier algorithm
     return adoptRef(new CryptoKeyAES(algorithm, WTF::move(keyData), extractable, usages));
 }
 
-RefPtr<CryptoKeyAES> CryptoKeyAES::importJwk(CryptoAlgorithmIdentifier algorithm, JsonWebKey&& keyData, bool extractable, CryptoKeyUsageBitmap usages, CheckAlgCallback&& callback)
+RefPtr<CryptoKeyAES> CryptoKeyAES::importJwk(CryptoAlgorithmIdentifier algorithm, JsonWebKey&& keyData, bool extractable, CryptoKeyUsageBitmap usages, CheckAlgCallback&& callback, bool* algMismatch)
 {
-    if (keyData.kty != "oct"_s)
-        return nullptr;
-    if (keyData.k.isNull())
-        return nullptr;
     auto octetSequence = base64URLDecode(keyData.k);
-    if (!octetSequence)
+    if (!octetSequence || !lengthIsValid(octetSequence->size() * 8))
         return nullptr;
-    if (!callback(octetSequence->size() * 8, keyData.alg))
+    if (!callback(octetSequence->size() * 8, keyData.alg)) {
+        *algMismatch = true;
         return nullptr;
-    if (usages && !keyData.use.isNull() && keyData.use != "enc"_s)
-        return nullptr;
-    if (!jwkKeyOpsAllow(keyData, usages))
-        return nullptr;
-    if (keyData.ext && !keyData.ext.value() && extractable)
-        return nullptr;
+    }
 
     return adoptRef(new CryptoKeyAES(algorithm, WTF::move(*octetSequence), extractable, usages));
 }
@@ -108,7 +99,7 @@ JsonWebKey CryptoKeyAES::exportJwk() const
 
 ExceptionOr<std::optional<size_t>> CryptoKeyAES::getKeyLength(const CryptoAlgorithmParameters& parameters)
 {
-    auto& aesParameters = downcast<CryptoAlgorithmAesKeyParams>(parameters);
+    auto& aesParameters = std::get<CryptoAlgorithmAesKeyParams>(parameters.dictionary);
     if (!lengthIsValid(aesParameters.length))
         return Exception { OperationError };
     return aesParameters.length;

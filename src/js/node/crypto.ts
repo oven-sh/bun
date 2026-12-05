@@ -24,6 +24,9 @@ const {
   DiffieHellman,
   DiffieHellmanGroup,
   diffieHellman,
+  encapsulate,
+  decapsulate,
+  parsePKCS12: _parsePKCS12,
   checkPrime,
   checkPrimeSync,
   generatePrime,
@@ -126,7 +129,8 @@ const { deprecate, getDeprecationWarningEmitter } = require("internal/util/depre
 
 const StringPrototypeToLowerCase = String.prototype.toLowerCase;
 
-const kHandle = Symbol("kHandle");
+const shared = require("internal/shared");
+const kHandle: typeof shared.kHandle = shared.kHandle;
 
 type CryptoData = $Node.CryptoData;
 type DoneCallback = (error?: Error | null) => void;
@@ -216,6 +220,10 @@ crypto_exports.getRandomValues = function getRandomValues(value) {
   return crypto.getRandomValues(value);
 };
 crypto_exports.constants = $processBindingConstants.crypto;
+{
+  const cipherList = require("internal/options").getOptionValue("--tls-cipher-list");
+  if (cipherList) crypto_exports.constants.defaultCipherList = cipherList;
+}
 
 crypto_exports.KeyObject = KeyObject;
 
@@ -228,6 +236,35 @@ crypto_exports.generateKeyPairSync = generateKeyPairSync;
 crypto_exports.createSecretKey = createSecretKey;
 crypto_exports.createPublicKey = createPublicKey;
 crypto_exports.createPrivateKey = createPrivateKey;
+
+function toBytes(source: BufferSource) {
+  return isAnyArrayBuffer(source)
+    ? new Uint8Array(source)
+    : new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+}
+
+crypto_exports.parsePKCS12 = function parsePKCS12(
+  bundle: BufferSource,
+  options?: { passphrase?: string | BufferSource },
+) {
+  if (!isArrayBufferView(bundle) && !isAnyArrayBuffer(bundle)) {
+    throw $ERR_INVALID_ARG_TYPE("bundle", ["ArrayBuffer", "TypedArray", "DataView", "Buffer"], bundle);
+  }
+
+  let passphraseBytes: Uint8Array | undefined;
+  if (options !== undefined) {
+    validateObject(options, "options");
+    const { passphrase } = options;
+    if (passphrase !== undefined) {
+      passphraseBytes = toBytes(getArrayBufferOrView(passphrase, "options.passphrase", "utf8"));
+      if (passphraseBytes.includes(0)) {
+        throw $ERR_INVALID_ARG_VALUE("options.passphrase", passphrase, "must not contain null bytes");
+      }
+    }
+  }
+
+  return _parsePKCS12(toBytes(bundle), passphraseBytes);
+};
 
 var webcrypto = crypto;
 var _subtle = webcrypto.subtle;
@@ -242,6 +279,19 @@ const maybeEmitDeprecationWarning = getDeprecationWarningEmitter(
     return name === "shake128" || name === "shake256" || name === "shake-128" || name === "shake-256";
   },
 );
+
+function validateCShakeParameter(value, name: string) {
+  value = getArrayBufferOrView(value, name, undefined);
+  if (toBytes(value).includes(0)) {
+    throw $ERR_INVALID_ARG_VALUE(name, value, "must not contain NUL bytes");
+  }
+}
+
+function hasCShakeParameters({ functionName, customization }: HashOptions) {
+  if (functionName !== undefined) validateCShakeParameter(functionName, "options.functionName");
+  if (customization !== undefined) validateCShakeParameter(customization, "options.customization");
+  return functionName !== undefined || customization !== undefined;
+}
 
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/crypto/hash.js#L323-L391
 crypto_exports.hash = function hash(algorithm, input, options) {
@@ -268,7 +318,7 @@ crypto_exports.hash = function hash(algorithm, input, options) {
     validateObject(options, "options");
     outputLength = options.outputLength;
     outputEncoding = options.outputEncoding;
-    hasDigestOptions = options.functionName !== undefined || options.customization !== undefined;
+    hasDigestOptions = hasCShakeParameters(options);
   }
 
   outputEncoding ??= "hex";
@@ -391,7 +441,7 @@ function Hash(this: $Node.Hash, algorithm: string | $Node.NativeHash, options?: 
 
   if (typeof algorithm === "string") {
     // They are for cSHAKE, which BoringSSL does not have.
-    if (options != null && (options.functionName !== undefined || options.customization !== undefined)) {
+    if (options != null && hasCShakeParameters(options)) {
       throw new Error("Digest method not supported");
     }
     if (typeof options !== "object" || options === null || options.outputLength === undefined) {
@@ -408,7 +458,9 @@ Object.assign(Hash.prototype, {
     return new Hash(this[kHandle], options);
   },
   _transform: function (this: $Node.Hash, chunk: CryptoData, encoding: string, callback: DoneCallback) {
-    this[kHandle].update(undefined, chunk, encoding, false);
+    if (this[kHandle].update(undefined, chunk, encoding, false) === false) {
+      return callback($ERR_CRYPTO_HASH_UPDATE_FAILED("Hash update failed"));
+    }
     callback();
   },
   _flush: function (this: $Node.Hash, callback: DoneCallback) {
@@ -469,6 +521,16 @@ crypto_exports.createHmac = function createHmac(
 };
 
 crypto_exports.getHashes = getHashes;
+
+// BoringSSL has no EVP_MAC. Node built with it answers the same.
+crypto_exports.createMac = function createMac(algorithm: string, key: unknown, options?: object) {
+  validateString(algorithm, "algorithm");
+  if (options !== undefined) validateObject(options, "options");
+  throw $ERR_CRYPTO_MAC_NOT_SUPPORTED("MAC is not supported");
+};
+crypto_exports.getMacs = function getMacs() {
+  return [];
+};
 
 crypto_exports.randomInt = randomInt;
 crypto_exports.randomFill = randomFill;
@@ -621,6 +683,7 @@ Object.defineProperty(crypto_exports, "fips", {
 
 for (const rng of ["pseudoRandomBytes", "prng", "rng"]) {
   Object.defineProperty(crypto_exports, rng, {
+    __proto__: null,
     value: deprecate(randomBytes, `crypto.${rng} is deprecated.`, "DEP0115"),
     enumerable: false,
     configurable: true,
@@ -636,6 +699,8 @@ crypto_exports.createDiffieHellman = createDiffieHellman;
 crypto_exports.DiffieHellman = DiffieHellman;
 
 crypto_exports.diffieHellman = diffieHellman;
+crypto_exports.encapsulate = encapsulate;
+crypto_exports.decapsulate = decapsulate;
 
 ECDH.prototype.setPublicKey = deprecate(ECDH.prototype.setPublicKey, "ecdh.setPublicKey() is deprecated.", "DEP0031");
 crypto_exports.ECDH = ECDH;
@@ -647,15 +712,12 @@ crypto_exports.createECDH = function createECDH(curve: string) {
   function getDecoder(decoder: Decoder | null, encoding: string) {
     const normalizedEncoding = normalizeEncoding(encoding);
     decoder ||= new StringDecoder(encoding);
-    if (decoder.encoding !== normalizedEncoding) {
+    const currentEncoding = decoder.encoding;
+    if (currentEncoding !== normalizedEncoding) {
       if (normalizedEncoding === undefined) {
         throw $ERR_UNKNOWN_ENCODING(encoding);
       }
-
-      // there's a test for this
-      // https://github.com/nodejs/node/blob/6b4255434226491449b7d925038008439e5586b2/lib/internal/crypto/cipher.js#L100
-      // https://github.com/nodejs/node/blob/6b4255434226491449b7d925038008439e5586b2/test/parallel/test-crypto-encoding-validation-error.js#L31
-      throw $ERR_INTERNAL_ASSERTION("Cannot change encoding");
+      throw $ERR_INVALID_ARG_VALUE("outputEncoding", encoding, `cannot be changed from '${currentEncoding}'`);
     }
     return decoder;
   }

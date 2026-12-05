@@ -26,8 +26,11 @@
 #include "config.h"
 #include "CryptoAlgorithm.h"
 
+#include <openssl/err.h>
+
 #if ENABLE(WEB_CRYPTO)
 
+#include "CryptoAlgorithmValidation.h"
 #include "ScriptExecutionContext.h"
 
 namespace WebCore {
@@ -65,6 +68,15 @@ void CryptoAlgorithm::generateKey(const CryptoAlgorithmParameters&, bool, Crypto
 void CryptoAlgorithm::deriveBits(const CryptoAlgorithmParameters&, Ref<CryptoKey>&&, std::optional<size_t>, VectorCallback&&, ExceptionCallback&& exceptionCallback, ScriptExecutionContext&, WorkQueue&)
 {
     exceptionCallback(NotSupportedError, ""_s);
+}
+
+void CryptoAlgorithm::validateAndImportKey(CryptoKeyFormat format, KeyData&& data, const CryptoAlgorithmParameters& parameters, bool extractable, CryptoKeyUsageBitmap usages, KeyCallback&& callback, ExceptionCallback&& exceptionCallback)
+{
+    if (auto error = CryptoAlgorithmValidation::importKey(format, data, parameters, extractable, usages)) {
+        exceptionCallback(error->code(), error->message());
+        return;
+    }
+    importKey(format, WTF::move(data), parameters, extractable, usages, WTF::move(callback), WTF::move(exceptionCallback));
 }
 
 void CryptoAlgorithm::importKey(CryptoKeyFormat, KeyData&&, const CryptoAlgorithmParameters&, bool, CryptoKeyUsageBitmap, KeyCallback&&, ExceptionCallback&& exceptionCallback)
@@ -115,15 +127,27 @@ std::optional<Vector<uint8_t>> CryptoAlgorithm::extractDerivedBits(std::optional
     return WTF::move(secret);
 }
 
+static thread_local uint32_t errorOfJob;
+
+uint32_t CryptoAlgorithm::takeErrorOfJob()
+{
+    return std::exchange(errorOfJob, 0);
+}
+
 template<typename ResultCallbackType, typename OperationType>
 static void dispatchAlgorithmOperation(WorkQueue& workQueue, ScriptExecutionContext& context, ResultCallbackType&& callback, CryptoAlgorithm::ExceptionCallback&& exceptionCallback, OperationType&& operation)
 {
     workQueue.dispatch(context.globalObject(),
         [operation = WTF::move(operation), callback = WTF::move(callback), exceptionCallback = WTF::move(exceptionCallback), contextIdentifier = context.identifier(), loopKind = context.currentLoopKind()]() mutable {
+            ERR_clear_error();
             auto result = operation();
-            ScriptExecutionContext::postTaskTo(contextIdentifier, loopKind, [result = crossThreadCopy(WTF::move(result)), callback = WTF::move(callback), exceptionCallback = WTF::move(exceptionCallback)](auto& context) mutable {
+            uint32_t error = ERR_peek_error();
+            ERR_clear_error();
+            ScriptExecutionContext::postTaskTo(contextIdentifier, loopKind, [result = crossThreadCopy(WTF::move(result)), error, callback = WTF::move(callback), exceptionCallback = WTF::move(exceptionCallback)](auto& context) mutable {
                 if (result.hasException()) {
+                    errorOfJob = error;
                     exceptionCallback(result.releaseException().code(), ""_s);
+                    errorOfJob = 0;
                     return;
                 }
                 callback(result.releaseReturnValue());

@@ -42,25 +42,13 @@ namespace WebCore {
 // two helpers below with their traits so every format/JWK-validation fix
 // lands once.
 struct AkpAlgorithmTraits {
-    CryptoKeyUsageBitmap publicUsages;
-    CryptoKeyUsageBitmap privateUsages;
     std::optional<size_t> (*privOnlyPkcs8Length)(CryptoAlgorithmIdentifier);
     ASCIILiteral seedlessPkcs8Message;
-    ASCIILiteral jwkUse;
 };
 
 inline void importAkpKey(CryptoAlgorithmIdentifier identifier, const AkpAlgorithmTraits& traits, CryptoKeyFormat format, KeyData&& data, const CryptoAlgorithmParameters& parameters, bool extractable, CryptoKeyUsageBitmap usages, CryptoAlgorithm::KeyCallback&& callback, CryptoAlgorithm::ExceptionCallback&& exceptionCallback)
 {
     String name = CryptoAlgorithmRegistry::singleton().name(identifier);
-    auto unsupportedUsage = [&](bool isPublic) {
-        if (usages & ~(isPublic ? traits.publicUsages : traits.privateUsages)) {
-            // Node v26.3.0 says "for a ML-..." on importKey/toCryptoKey but
-            // "for an ML-..." in generateKey; match each path verbatim.
-            exceptionCallback(SyntaxError, makeString("Unsupported key usage for a "_s, name, " key"_s));
-            return true;
-        }
-        return false;
-    };
 
     // Parse failures below surface as DataError with the BoringSSL error left
     // in the queue; SubtleCrypto::importKey attaches it as the cause.
@@ -70,13 +58,9 @@ inline void importAkpKey(CryptoAlgorithmIdentifier identifier, const AkpAlgorith
     bool wrongKeyType = false;
     switch (format) {
     case CryptoKeyFormat::Spki:
-        if (unsupportedUsage(true))
-            return;
         result = CryptoKeyAKP::importSpki(parameters.identifier, WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages, &wrongKeyType);
         break;
     case CryptoKeyFormat::Pkcs8: {
-        if (unsupportedUsage(false))
-            return;
         auto& keyData = std::get<Vector<uint8_t>>(data);
         if (auto privOnlyLength = traits.privOnlyPkcs8Length(parameters.identifier); privOnlyLength && keyData.size() == *privOnlyLength) {
             exceptionCallback(NotSupportedError, traits.seedlessPkcs8Message);
@@ -86,57 +70,23 @@ inline void importAkpKey(CryptoAlgorithmIdentifier identifier, const AkpAlgorith
         break;
     }
     case CryptoKeyFormat::RawPublic:
-        if (unsupportedUsage(true))
-            return;
         result = CryptoKeyAKP::importRawPublic(parameters.identifier, WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages);
         break;
     case CryptoKeyFormat::RawSeed:
-        if (unsupportedUsage(false))
-            return;
         result = CryptoKeyAKP::importRawSeed(parameters.identifier, WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages);
         break;
     case CryptoKeyFormat::Jwk: {
         auto& jwk = std::get<JsonWebKey>(data);
-        if (jwk.kty.isNull()) {
-            exceptionCallback(DataError, "Invalid keyData"_s);
-            return;
-        }
-        if (jwk.kty != "AKP"_s) {
-            exceptionCallback(DataError, "Invalid JWK \"kty\" Parameter"_s);
-            return;
-        }
-        if (jwk.alg.isNull() || jwk.pub.isNull()) {
-            exceptionCallback(DataError, "Invalid keyData"_s);
-            return;
-        }
-        if (usages && !jwk.use.isNull() && jwk.use != traits.jwkUse) {
-            exceptionCallback(DataError, "Invalid JWK \"use\" Parameter"_s);
-            return;
-        }
-        if (jwk.hasDuplicateKeyOps) {
-            exceptionCallback(DataError, "Duplicate key operation"_s);
-            return;
-        }
-        if (jwk.key_ops && ((jwk.usages & usages) != usages)) {
-            exceptionCallback(DataError, "Key operations and usage mismatch"_s);
-            return;
-        }
-        if (jwk.ext && !jwk.ext.value() && extractable) {
-            exceptionCallback(DataError, "JWK \"ext\" Parameter and extractable mismatch"_s);
-            return;
-        }
         if (jwk.alg != name) {
             exceptionCallback(DataError, "JWK \"alg\" Parameter and algorithm name mismatch"_s);
             return;
         }
-        if (unsupportedUsage(jwk.priv.isNull()))
-            return;
         result = CryptoKeyAKP::importJwk(parameters.identifier, WTF::move(jwk), extractable, usages);
         break;
     }
     case CryptoKeyFormat::Raw:
     case CryptoKeyFormat::RawSecret:
-        exceptionCallback(NotSupportedError, makeString("Unable to import "_s, name, " using "_s, format == CryptoKeyFormat::Raw ? "raw"_s : "raw-secret"_s, " format"_s));
+        exceptionCallback(NotSupportedError, ""_s);
         return;
     }
 
@@ -147,14 +97,9 @@ inline void importAkpKey(CryptoAlgorithmIdentifier identifier, const AkpAlgorith
     callback(*result);
 }
 
-inline void exportAkpKey(CryptoAlgorithmIdentifier identifier, CryptoKeyFormat format, Ref<CryptoKey>&& key, CryptoAlgorithm::KeyDataCallback&& callback, CryptoAlgorithm::ExceptionCallback&& exceptionCallback)
+inline void exportAkpKey(CryptoKeyFormat format, Ref<CryptoKey>&& key, CryptoAlgorithm::KeyDataCallback&& callback, CryptoAlgorithm::ExceptionCallback&& exceptionCallback)
 {
     const auto& akpKey = downcast<CryptoKeyAKP>(key.get());
-    String name = CryptoAlgorithmRegistry::singleton().name(identifier);
-    auto type = akpKey.type() == CryptoKeyType::Private ? "private"_s : "public"_s;
-    auto unableToExport = [&](ASCIILiteral formatName) {
-        exceptionCallback(NotSupportedError, makeString("Unable to export "_s, name, ' ', type, " key using "_s, formatName, " format"_s));
-    };
 
     KeyData result;
     switch (format) {
@@ -168,10 +113,6 @@ inline void exportAkpKey(CryptoAlgorithmIdentifier identifier, CryptoKeyFormat f
         break;
     }
     case CryptoKeyFormat::Spki: {
-        if (akpKey.type() != CryptoKeyType::Public) {
-            unableToExport("spki"_s);
-            return;
-        }
         auto spki = akpKey.exportSpki();
         if (spki.hasException()) {
             exceptionCallback(spki.releaseException().code(), ""_s);
@@ -181,10 +122,6 @@ inline void exportAkpKey(CryptoAlgorithmIdentifier identifier, CryptoKeyFormat f
         break;
     }
     case CryptoKeyFormat::Pkcs8: {
-        if (akpKey.type() != CryptoKeyType::Private) {
-            unableToExport("pkcs8"_s);
-            return;
-        }
         auto pkcs8 = akpKey.exportPkcs8();
         if (pkcs8.hasException()) {
             exceptionCallback(pkcs8.releaseException().code(), ""_s);
@@ -194,10 +131,6 @@ inline void exportAkpKey(CryptoAlgorithmIdentifier identifier, CryptoKeyFormat f
         break;
     }
     case CryptoKeyFormat::RawPublic: {
-        if (akpKey.type() != CryptoKeyType::Public) {
-            unableToExport("raw-public"_s);
-            return;
-        }
         auto raw = akpKey.exportRawPublic();
         if (raw.hasException()) {
             exceptionCallback(raw.releaseException().code(), ""_s);
@@ -207,10 +140,6 @@ inline void exportAkpKey(CryptoAlgorithmIdentifier identifier, CryptoKeyFormat f
         break;
     }
     case CryptoKeyFormat::RawSeed: {
-        if (akpKey.type() != CryptoKeyType::Private) {
-            unableToExport("raw-seed"_s);
-            return;
-        }
         auto seed = akpKey.exportRawSeed();
         if (seed.hasException()) {
             exceptionCallback(seed.releaseException().code(), ""_s);
@@ -220,10 +149,8 @@ inline void exportAkpKey(CryptoAlgorithmIdentifier identifier, CryptoKeyFormat f
         break;
     }
     case CryptoKeyFormat::Raw:
-        unableToExport("raw"_s);
-        return;
     case CryptoKeyFormat::RawSecret:
-        unableToExport("raw-secret"_s);
+        exceptionCallback(NotSupportedError, ""_s);
         return;
     }
 

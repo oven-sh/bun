@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 
 import { emitPostLink } from "../../scripts/build/bun.ts";
 import { resolveConfig, type Toolchain } from "../../scripts/build/config.ts";
-import { Ninja } from "../../scripts/build/ninja.ts";
+import { Graph } from "../../scripts/build/graph.ts";
 
 const script = resolve(import.meta.dirname, "../../scripts/build/close-elf-gaps.ts");
 const pageSize = 0x1000;
@@ -115,10 +115,10 @@ test.each([true, false])("the strip rule runs it when hardened is %p", hardened 
     },
     toolchain,
   );
-  const ninja = new Ninja({ buildDir });
+  const n = new Graph({ buildDir });
   const exe = resolve(buildDir, "bun-profile");
-  emitPostLink(ninja, cfg, exe, "bun-profile", [], [exe + ".o"]);
-  const command = /^rule strip\n  command = (.*)$/m.exec(ninja.toString().replace(/ \$\n +/g, " "))![1];
+  emitPostLink(n, cfg, exe, "bun-profile", [], [exe + ".o"]);
+  const command = n.ruleOf(n.target("bun")).command;
   const [strip, ...afterwards] = command.split(" && ");
   expect(strip).toEndWith("strip $stripflags $in -o $out");
   expect(afterwards).toEqual(hardened ? [`/fake/bin/bun ${script} $out`] : []);

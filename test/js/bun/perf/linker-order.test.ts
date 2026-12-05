@@ -206,7 +206,7 @@ describe("symbol ordering file", () => {
 });
 
 describe("linker maps", () => {
-  it("are written exactly where linkerMapOutputs() says, which is what declares them to ninja and ships them", () => {
+  it("are written exactly where linkerMapOutputs() says, which is what declares them as outputs and ships them", () => {
     // bun.ts declares the maps as the link's outputs and ci.ts packs them from
     // that list, while the flags that write them live in each platform's entry;
     // the trace-order step on windows reads them out of the profile zip, so the

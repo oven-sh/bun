@@ -1,5 +1,6 @@
 //! `Bun.Archive` — tar, tar.gz and zip: pack + extract.
 
+use core::cell::LazyCell;
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::borrow::Cow;
@@ -15,7 +16,7 @@ use crate::webcore::s3::credentials_jsc::copy_options;
 use crate::webcore::{Blob, BlobExt as _};
 use bun_archive::input::{FilePath, FileRange, Input, Location, SharedBytes, View};
 use bun_archive::pack::{self, NewFile, Origin, Recipe};
-use bun_archive::{Failure, tar, zip};
+use bun_archive::{Failure, extract, tar, zip};
 use bun_collections::index_sort::try_sort_slice_unstable_by;
 use bun_core::{self, Output, Utf8Bytes, ZStr, strings};
 use bun_glob as glob;
@@ -26,10 +27,10 @@ use bun_jsc::{
 };
 use bun_jsc::{StringJsc as _, SysErrorJsc};
 use bun_paths::fs::FileSystem;
-use bun_paths::{OSPathChar, Path, from_portable, portable};
+use bun_paths::{Path, portable};
 #[cfg(unix)]
 use bun_sys::beneath::{self, Symlinks};
-use bun_sys::{Dir, E, Fd, FdDirExt as _, File, MaybeOwnedFile, Mode, O, S, Tmpfile};
+use bun_sys::{Dir, E, Fd, File, MaybeOwnedFile, Mode, O, S, Tmpfile};
 use bun_zip::{Compression, DosTime, Source as _};
 use bun_zlib::deflate::Container;
 use bun_zlib::one_shot::{self, Level};
@@ -484,6 +485,17 @@ pub(crate) fn dos_time_to_ms(global: &JSGlobalObject, time: DosTime) -> JsResult
     global.gregorian_date_time_to_ms(year, month, day, hour, minute, second, 0)
 }
 
+/// The same on any thread. Like `Date`, it goes by the offset from before for what clocks show twice or never.
+fn dos_time_to_ms_in(time_zone: u32, time: DosTime) -> i64 {
+    const DAY: i64 = 24 * 60 * 60;
+    let offset_at = |utc: i64| JSGlobalObject::utc_offset_seconds_in_zone(utc * 1000, time_zone);
+    let local = time.local_seconds();
+    let [before, after] = [local - DAY, local + DAY].map(offset_at);
+    let fits = |offset| offset_at(local - offset) == offset;
+    let is_after = before != after && !fits(before) && fits(after);
+    (local - if is_after { after } else { before }) * 1000
+}
+
 impl Contents {
     fn packed(data: Blob, known: Known, gzip: Option<Level>) -> Self {
         Self::Packed {
@@ -853,7 +865,7 @@ fn get_entry_data<'a>(
 
 /// APPNOTE.TXT 4.4.17: no drive, no root, and `/` only. Empty if that leaves nothing.
 fn zip_name(global: &JSGlobalObject, key: &[u8]) -> JsResult<Vec<u8>> {
-    let mut name = zip::resolved(&key[bun_paths::root(key).len()..])?;
+    let mut name = extract::resolved(&key[bun_paths::root(key).len()..])?;
     if let [drive, colon @ b':', ..] = name.as_mut_slice()
         && drive.is_ascii_alphabetic()
     {
@@ -974,6 +986,7 @@ impl Archive {
     /// Extracts the archive to the given path
     /// Options:
     ///   - glob: string | string[] - Only extract files matching the glob pattern(s). Supports negative patterns with "!".
+    ///   - mtime: boolean - Whether to restore modification times. The default is true.
     /// Returns Promise<number> with count of extracted files
     pub(crate) fn extract(
         &self,
@@ -992,7 +1005,7 @@ impl Archive {
 
         let path = path_from_js(global, path_arg)?;
 
-        let mut globs = None;
+        let (mut globs, mut restores_times) = (None, true);
         if !options_arg.is_undefined_or_null() {
             if !options_arg.is_object() {
                 return Err(global.throw_invalid_arguments(format_args!(
@@ -1003,9 +1016,15 @@ impl Archive {
             if let Some(glob_val) = options_arg.get_truthy(global, "glob")? {
                 globs = parse_pattern_arg(global, glob_val, b"Archive.extract", b"glob")?;
             }
+            restores_times = (options_arg.get_boolean_strict(global, "mtime")?).unwrap_or(true);
         }
 
-        Ok(self.start(&cx, Operation::Extract { path, globs }))
+        let operation = Operation::Extract {
+            path,
+            globs,
+            restores_times,
+        };
+        Ok(self.start(&cx, operation))
     }
 }
 
@@ -1119,6 +1138,7 @@ enum Operation {
     Extract {
         path: Box<[u8]>,
         globs: Option<Vec<GlobPattern>>,
+        restores_times: bool,
     },
     Files {
         globs: Option<Vec<GlobPattern>>,
@@ -1139,7 +1159,7 @@ enum Outcome {
     /// It takes the event loop to read the archive.
     NotReadYet,
     Extracted(u32),
-    /// What is not a zip archive gets no reason.
+    /// What is wrong with a tarball is not told.
     NotExtracted,
     Files(Vec<FileEntry>),
     /// The archive, which had to be made or read.
@@ -1219,27 +1239,30 @@ impl Opened {
         }
     }
 
-    fn extract(self, path: &[u8], globs: Option<&[GlobPattern]>) -> Fallible<Outcome> {
-        match self.format() {
-            Ok(Format::Tar) => {}
-            Ok(Format::Zip) => {
-                let extracted = with_filter(globs, |filter| zip::extract(self.input, path, filter));
-                return extracted.map(Outcome::Extracted);
+    fn extract(
+        self,
+        path: &[u8],
+        globs: Option<&[GlobPattern]>,
+        restores_times: bool,
+    ) -> Fallible<Outcome> {
+        let extracted = with_filter(globs, |filter| match self.format()? {
+            Format::Tar => {
+                let mut buffer = Vec::new();
+                extract::tarball(self.all(&mut buffer)?, path, filter, restores_times)
             }
-            Err(Failure::Tar(_)) => return Ok(Outcome::NotExtracted),
-            Err(error) => return Err(error),
-        }
-        let mut buffer = Vec::new();
-        let data = self.all(&mut buffer)?;
-        if globs.is_some() {
-            let extracted = extract_to_disk_filtered(data, path, globs);
-            return Ok(extracted.map_or(Outcome::NotExtracted, Outcome::Extracted));
-        }
-        let options = bun_archive::ExtractOptions::default();
-        match bun_archive::Archiver::extract_to_disk(data, path, None, &mut (), options) {
-            Ok(count) => Ok(Outcome::Extracted(count)),
-            Err(bun_archive::Error::LeavesDestination(err)) => Err(Failure::Write(err)),
-            Err(_) => Ok(Outcome::NotExtracted),
+            Format::Zip => {
+                // The first look takes milliseconds.
+                let time_zone = LazyCell::new(JSGlobalObject::process_time_zone_id);
+                let to_ms = |modified| match modified {
+                    bun_zip::Modified::Utc(ms) => ms,
+                    bun_zip::Modified::Local(time) => dos_time_to_ms_in(*time_zone, time),
+                };
+                zip::extract(self.input, path, filter, restores_times.then_some(&to_ms))
+            }
+        });
+        match extracted {
+            Err(Failure::Tar(_)) => Ok(Outcome::NotExtracted),
+            extracted => extracted.map(Outcome::Extracted),
         }
     }
 
@@ -1263,10 +1286,10 @@ impl Opened {
 
 fn with_filter<T>(
     globs: Option<&[GlobPattern]>,
-    run: impl FnOnce(Option<zip::Filter<'_>>) -> T,
+    run: impl FnOnce(Option<extract::Filter<'_>>) -> T,
 ) -> T {
     match globs {
-        Some(globs) => run(Some(&|path| judge_zip_entry(globs, path))),
+        Some(globs) => run(Some(&|path| judge(globs, path))),
         None => run(None),
     }
 }
@@ -1279,8 +1302,16 @@ fn read_files_of_tar(data: &[u8], globs: Option<&[GlobPattern]>) -> Fallible<Vec
             continue;
         }
         let path = bun_archive::display_path(entry)?;
-        if !globs.is_none_or(|globs| match_glob_patterns(globs, &path)) {
-            continue;
+        if let Some(globs) = globs {
+            // All that `extract()` selects, and what is asked for by its key.
+            let destination = extract::destination_of(&path, false)?;
+            let verdict = match destination.map(|it| judge(globs, &it)) {
+                None | Some(extract::Verdict::NotSelected) => judge(globs, &path),
+                Some(verdict) => verdict,
+            };
+            if verdict != extract::Verdict::Selected {
+                continue;
+            }
         }
         let path = Box::from(path);
         let size = usize::try_from(entry.size().max(0)).expect("int cast");
@@ -1580,16 +1611,16 @@ impl Task {
             }
         };
         let may_match = |globs: &[GlobPattern], name: &[u8]| match format {
-            Format::Zip => match zip::destination_of(name, pack::is_directory(name)) {
+            Format::Zip => match extract::destination_of(name, pack::is_directory(name)) {
                 Ok(Some(file)) if !file.ends_with(b"/") => match_glob_patterns(globs, &file),
                 _ => true,
             },
             Format::Tar => {
                 // Any other name can read back in another form.
                 let is_plain = name.is_ascii()
-                    && is_safe_path(name)
-                    && !strings::contains_any(name, b"\\\0")
-                    && Path::join(&[name]).into_portable().as_bytes() == name;
+                    && !strings::contains_char(name, 0)
+                    && extract::destination_of(name, false)
+                        .is_ok_and(|it| it.as_deref() == Some(name));
                 !is_plain || match_glob_patterns(globs, name)
             }
         };
@@ -1708,9 +1739,13 @@ impl Task {
     #[optimize(size)]
     fn work(&self) -> Fallible<Outcome> {
         match &self.operation {
-            Operation::Extract { path, globs } => {
+            Operation::Extract {
+                path,
+                globs,
+                restores_times,
+            } => {
                 let globs = globs.as_deref();
-                self.read(globs, |opened| opened.extract(path, globs))
+                self.read(globs, |opened| opened.extract(path, globs, *restores_times))
             }
             Operation::Files { globs } => {
                 let globs = globs.as_deref();
@@ -1962,19 +1997,12 @@ pub(crate) fn error_to_js(global: &JSGlobalObject, error: &Failure) -> JSValue {
     global.err(code, format_args!("{what}: {error}")).to_js()
 }
 
-/// Check if a path is safe (no absolute paths or path traversal)
-pub(crate) fn is_safe_path(pathname: &[u8]) -> bool {
-    pathname.first().is_some_and(|&c| !portable::is_sep(c))
-        && pathname.get(1) != Some(&b':')
-        && !portable::has_dot_dot(pathname)
-}
-
 /// One pattern of the `glob` option.
 pub(crate) struct GlobPattern {
     /// It started with `!`, which isn't part of `glob`.
     is_negative: bool,
     glob: glob::Prepared<Box<[u8]>>,
-    /// For what is [`zip::folded`]. Only of a negative one, where file systems usually ignore case.
+    /// For what is [`extract::folded`]. Only of a negative one, where file systems usually ignore case.
     folded: Option<glob::Prepared<Box<[u8]>>>,
 }
 
@@ -1983,14 +2011,18 @@ const USUALLY_IGNORES_CASE: bool = cfg!(any(windows, target_os = "macos"));
 impl GlobPattern {
     fn new(pattern: &[u8]) -> GlobPattern {
         let positive = pattern.strip_prefix(b"!");
+        let (is_negative, mut pattern) = (positive.is_some(), positive.unwrap_or(pattern));
+        while let Some(rest @ [_, ..]) = pattern.strip_prefix(b"./") {
+            pattern = rest;
+        }
         GlobPattern {
-            is_negative: positive.is_some(),
-            glob: glob::Prepared::new(positive.unwrap_or(pattern).into()),
+            is_negative,
+            glob: glob::Prepared::new(pattern.into()),
             // `[A-Z]` is there to tell case apart.
-            folded: positive
-                .filter(|it| USUALLY_IGNORES_CASE && !it.is_empty())
+            folded: Some(pattern)
+                .filter(|it| USUALLY_IGNORES_CASE && is_negative && !it.is_empty())
                 .filter(|it| !strings::contains_char(it, b'['))
-                .map(|it| glob::Prepared::new(zip::folded(it).as_bytes().into())),
+                .map(|it| glob::Prepared::new(extract::folded(it).as_bytes().into())),
         }
     }
 
@@ -1999,22 +2031,22 @@ impl GlobPattern {
     }
 }
 
-fn judge_zip_entry(patterns: &[GlobPattern], pathname: &[u8]) -> zip::Verdict {
+fn judge(patterns: &[GlobPattern], pathname: &[u8]) -> extract::Verdict {
     let mut folded = None;
     let mut folded_patterns = patterns.iter().filter_map(|it| it.folded.as_ref());
     if USUALLY_IGNORES_CASE
         && folded_patterns.any(|pattern| {
-            let folded = folded.get_or_insert_with(|| zip::folded(pathname));
+            let folded = folded.get_or_insert_with(|| extract::folded(pathname));
             pattern.r#match(folded).matches()
         })
     {
-        zip::Verdict::Excluded
+        extract::Verdict::Excluded
     } else if match_glob_patterns(patterns, pathname) {
-        zip::Verdict::Selected
+        extract::Verdict::Selected
     } else if patterns.iter().any(|it| it.excludes(pathname)) {
-        zip::Verdict::Excluded
+        extract::Verdict::Excluded
     } else {
-        zip::Verdict::NotSelected
+        extract::Verdict::NotSelected
     }
 }
 
@@ -2044,148 +2076,6 @@ pub(crate) fn match_glob_patterns(patterns: &[GlobPattern], pathname: &[u8]) -> 
     // If there are no positive patterns, include everything (that wasn't excluded)
     // If there are positive patterns, at least one must match
     !has_positive_patterns || matches_positive
-}
-
-/// In bytes of memory. Names take next to nothing once they are compressed.
-#[cfg(unix)]
-const DEFERRED_SYMLINKS_LIMIT: usize = 128 * 1024 * 1024;
-
-/// Extract archive to disk with glob pattern filtering.
-/// Supports negative patterns with "!" prefix (e.g., "!node_modules/**").
-fn extract_to_disk_filtered(
-    file_buffer: &[u8],
-    root: &[u8],
-    glob_patterns: Option<&[GlobPattern]>,
-) -> crate::Result<u32> {
-    let mut reader =
-        bun_archive::open_memory(file_buffer, tar::Dialect::General).map_err(|err| match err {
-            tar::Error::Alloc(err) => crate::Error::Alloc(err),
-            _ => crate::Error::ReadError,
-        })?;
-
-    // Open/create target directory using bun.sys
-    let _ = Fd::cwd().make_path(root);
-    let dir = bun_sys::Dir::open(root).map_err(|_| crate::Error::OpenError)?;
-
-    #[cfg(unix)]
-    let make_path = |path: &[u8]| beneath::make_path(dir.fd(), path, Symlinks::FollowInside);
-    #[cfg(windows)]
-    let make_path = |path: &[u8]| dir.fd().make_path(path);
-
-    let mut count: u32 = 0;
-    let mut write_strategy = bun_archive::WriteStrategy::default();
-    #[cfg(unix)]
-    let (mut deferred_symlinks, mut deferred_bytes) = (Vec::new(), 0usize);
-    let mut os_path_buf = Vec::new();
-
-    loop {
-        let entry_ref = match reader.next_entry() {
-            Ok(None) => break,
-            Ok(Some(entry)) => entry,
-            Err(_) => return Err(crate::Error::ReadError),
-        };
-        let name = bun_archive::os_path(entry_ref, &mut os_path_buf)?;
-        let Some(destination) = bun_archive::entry_destination(name) else {
-            continue;
-        };
-        if name.first() == Some(&(b'/' as OSPathChar)) {
-            let name = Path::from(name);
-            let below_root = from_portable(strings::trim_left(&name, b"/\\"));
-            if bun_paths::climbs_out(&below_root) {
-                continue;
-            }
-        }
-        let pathname_z = &Path::from(&destination).into_portable();
-        let pathname = pathname_z.as_bytes();
-
-        // Validate path safety (reject absolute paths, path traversal)
-        if !is_safe_path(pathname) {
-            continue;
-        }
-
-        // Apply glob pattern filtering. Supports negative patterns with "!" prefix.
-        // Positive patterns: at least one must match
-        // Negative patterns: if any matches, the file is excluded
-        if let Some(patterns) = glob_patterns {
-            if !match_glob_patterns(patterns, pathname) {
-                continue;
-            }
-        }
-
-        match entry_ref.kind() {
-            bun_sys::FileKind::Directory => {
-                match make_path(pathname) {
-                    // Directory already exists - don't count as extracted
-                    Err(e) if e.get_errno() == bun_sys::E::EEXIST => continue,
-                    Err(_) => continue,
-                    Ok(()) => {}
-                }
-                count += 1;
-            }
-            bun_sys::FileKind::File => {
-                let size: usize = usize::try_from(entry_ref.size().max(0)).expect("int cast");
-                // Sanitize permissions: use entry perms masked to 0o777, or default 0o644
-                let entry_perm = entry_ref.perm();
-                let mode: Mode = if entry_perm != 0 {
-                    Mode::try_from(entry_perm & 0o777).expect("int cast")
-                } else {
-                    0o644
-                };
-
-                let flags = bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC;
-                #[cfg(unix)]
-                let open =
-                    || beneath::openat(dir.fd(), pathname_z, flags, mode, Symlinks::FollowInside);
-                #[cfg(windows)]
-                let open = || bun_sys::openat(dir.fd(), pathname_z, flags, mode);
-                let opened = open().or_else(|err| {
-                    make_path(bun_paths::dirname(pathname).ok_or(err)?)?;
-                    open()
-                });
-                let Ok(file) = opened.map(bun_sys::File::from_fd) else {
-                    continue;
-                };
-
-                let write_success = size == 0
-                    || bun_archive::read_data_into_file(&mut reader, file, &mut write_strategy)
-                        .is_ok();
-
-                if !write_success {
-                    // Remove partial file on failure
-                    #[cfg(unix)]
-                    let _ = beneath::unlinkat(dir.fd(), pathname, Symlinks::FollowInside);
-                    #[cfg(windows)]
-                    let _ = bun_sys::unlinkat(dir.fd(), pathname_z);
-                    return Err(crate::Error::ReadError);
-                }
-                count += 1;
-            }
-            bun_sys::FileKind::SymLink => {
-                // On Windows, symlinks are skipped since they require elevated privileges.
-                #[cfg(unix)]
-                {
-                    let target = entry_ref.symlink().unwrap_or_default();
-                    if target.len() < bun_paths::MAX_PATH_BYTES && is_safe_path(target) {
-                        deferred_bytes += size_of::<bun_archive::DeferredSymlink>()
-                            + pathname.len()
-                            + target.len();
-                        if deferred_bytes > DEFERRED_SYMLINKS_LIMIT {
-                            return Err(crate::Error::ReadError);
-                        }
-                        deferred_symlinks.push(bun_archive::DeferredSymlink::new(pathname, target));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        count += bun_archive::create_deferred_symlinks(dir.fd(), &deferred_symlinks, false);
-    }
-
-    Ok(count)
 }
 
 /// `bun:internal-for-testing`

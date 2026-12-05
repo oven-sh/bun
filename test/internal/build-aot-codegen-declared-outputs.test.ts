@@ -10,7 +10,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunExe, bunRun, tempDir } from "harness";
 import { readdirSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { resolve } from "node:path";
 
 import {
   builtinTableRust,
@@ -27,9 +27,8 @@ import {
   type EngineSources,
 } from "../../scripts/build/aot.ts";
 import { registerCodegenRules, type CodegenOutputs } from "../../scripts/build/codegen.ts";
-import { registerDirStamps } from "../../scripts/build/compile.ts";
 import { resolveConfig, type Config, type Toolchain } from "../../scripts/build/config.ts";
-import { Ninja, readManifest, type ManifestEdge } from "../../scripts/build/ninja.ts";
+import { Graph } from "../../scripts/build/graph.ts";
 import { quote } from "../../scripts/build/shell.ts";
 import type { Sources } from "../../scripts/glob-sources.ts";
 
@@ -72,9 +71,8 @@ function mockToolchain(): Toolchain {
 
 interface Configured {
   cfg: Config;
-  n: Ninja;
+  n: Graph;
   o: CodegenOutputs;
-  dirStamp: string;
 }
 
 /**
@@ -88,8 +86,7 @@ function configure(buildDir: string): Configured {
     { os: "linux", arch: "x64", abi: "gnu", buildType: "Debug", buildDir, linuxSysroot: buildDir },
     mockToolchain(),
   );
-  const n = new Ninja({ buildDir });
-  registerDirStamps(n, cfg);
+  const n = new Graph({ buildDir });
   registerCodegenRules(n, cfg);
   const o: CodegenOutputs = {
     all: [],
@@ -104,7 +101,7 @@ function configure(buildDir: string): Configured {
     bundledHelpers: resolve(cfg.codegenDir, "runtime.out.js"),
     rootInstall: resolve(buildDir, "stamps", "install.stamp"),
   };
-  return { cfg, n, o, dirStamp: resolve(cfg.codegenDir, ".dir") };
+  return { cfg, n, o };
 }
 
 /** Just the lists the emitter under test reads; it never looks at the rest of `Sources`. */
@@ -112,52 +109,24 @@ function sourceLists(lists: Partial<Sources>): Sources {
   return lists as Sources;
 }
 
-/**
- * The outputs of the `build` line in `n` that produces `output`, spelled as in
- * build.ninja (buildDir-relative), sorted. Ninja.build() also declares every
- * build-dir output under its absolute path (so depfile entries resolve to the
- * edge); those aliases are checked to be exactly the relative set and dropped.
- */
-function edgeOutputs(n: Ninja, output: string): string[] {
-  const lines = n
-    .toString()
-    .replace(/ \$\n +/g, " ")
-    .split("\n");
-  for (const line of lines) {
-    if (!line.startsWith("build ")) continue;
-    const outputs = line
-      .slice("build ".length, line.search(/(?<!\$): /))
-      .split(/(?<!\$) /)
-      .filter(token => token !== "|");
-    if (!outputs.includes(n.rel(output))) continue;
-    const unescaped = outputs.map(o => o.replaceAll("$:", ":"));
-    const relative = unescaped.filter(o => !isAbsolute(o)).sort();
-    const aliases = unescaped.filter(o => isAbsolute(o)).sort();
-    expect(aliases).toEqual(relative.map(o => resolve(n.buildDir, o)).sort());
-    return relative;
-  }
-  throw new Error(`no build edge produces ${output}`);
+/** The outputs of the edge in `n` that produces `output`, from the build directory, sorted. */
+function edgeOutputs(n: Graph, output: string): string[] {
+  const edge = n.target(output);
+  return [...edge.outputs, ...edge.implicitOutputs].map(path => n.rel(path)).sort();
 }
 
-/** The edge in `n` that produces `output`, read back from the text of build.ninja. */
-function edgeOf(n: Ninja, output: string): ManifestEdge {
-  const edge = readManifest(n.toString()).edges.find(edge => edge.outputs.includes(n.rel(output)));
-  if (edge === undefined) throw new Error(`no build edge produces ${output}`);
-  return edge;
-}
-
-/** The inputs of that edge, explicit, implicit and order-only alike, spelled as in build.ninja. */
-function edgeInputs(n: Ninja, output: string): string[] {
-  const edge = edgeOf(n, output);
-  return [...edge.inputs, ...edge.implicitInputs, ...edge.orderOnlyInputs];
+/** The inputs of that edge, explicit, implicit and order-only alike. */
+function edgeInputs(n: Graph, output: string): string[] {
+  const edge = n.target(output);
+  return [...edge.inputs, ...edge.implicitInputs, ...edge.orderOnlyInputs].map(path => n.rel(path));
 }
 
 /** What follows the runtime in the command of that edge. */
-function edgeArgs(n: Ninja, output: string): string {
-  return edgeOf(n, output).bindings.args;
+function edgeArgs(n: Graph, output: string): string {
+  return n.target(output).vars.args;
 }
 
-/** `names` in the codegen dir, spelled as in build.ninja, sorted. */
+/** `names` in the codegen dir, from the build directory, sorted. */
 function inCodegenDir({ cfg, n }: Configured, names: string[]): string[] {
   return names.map(name => n.rel(resolve(cfg.codegenDir, name))).sort();
 }
@@ -212,11 +181,11 @@ function noSources(lists: Partial<Sources> = {}): Sources {
 describe("emitRemovableFeatures", () => {
   test("declares the Rust file, the header and the JSON file on one edge", () => {
     using dir = tempDir("build-aot-removable-features", {});
-    const { cfg, n, o, dirStamp } = configure(String(dir));
+    const { cfg, n, o } = configure(String(dir));
     const script = resolve(cfg.cwd, "src", "codegen", "generate-removable-features.ts");
     const definitions = resolve(cfg.cwd, "src", "trim", "features", "engine.def");
 
-    emitRemovableFeatures({ n, cfg, sources: noSources({ removableFeatures: [definitions] }), o, dirStamp });
+    emitRemovableFeatures({ n, cfg, sources: noSources({ removableFeatures: [definitions] }), o });
 
     const rust = resolve(cfg.codegenDir, "removable_features.rs");
     const header = resolve(cfg.codegenDir, "BunRemovableFeatures.h");
@@ -238,9 +207,9 @@ describe("emitRemovableFeatures", () => {
     async () => {
       using dir = tempDir("build-aot-removable-features-generate", {});
       const c = configure(String(dir));
-      const { cfg, n, o, dirStamp } = c;
+      const { cfg, n, o } = c;
 
-      emitRemovableFeatures({ n, cfg, sources: noSources(), o, dirStamp });
+      emitRemovableFeatures({ n, cfg, sources: noSources(), o });
 
       const script = resolve(cfg.cwd, "src", "codegen", "generate-removable-features.ts");
       expect(await bunRun(["run", script, cfg.cwd, cfg.codegenDir])).toSpawn("");
@@ -254,15 +223,15 @@ describe("emitRemovableFeatures", () => {
 describe("emitAotSchema", () => {
   test("with a checkout of the engine it declares the engine's generated files and Bun's on one edge", () => {
     using dir = tempDir("build-aot-schema", {});
-    const { cfg, n, o, dirStamp } = configure(String(dir));
+    const { cfg, n, o } = configure(String(dir));
 
-    emitAotSchema({ n, cfg, sources: noSources(), o, dirStamp, engine: checkout });
+    emitAotSchema({ n, cfg, sources: noSources(), o, engine: checkout });
 
     const rust = schemaRustFiles(cfg);
     const outputs = [...checkout.schemaOutputs, ...rust, schemaHashHeader(cfg)];
-    const edge = edgeOf(n, rust[0]);
+    const edge = n.target(rust[0]);
     expect(edge.rule).toBe("codegen_bun");
-    expect(normalized(edge.outputs.map(p => resolve(n.buildDir, p)))).toEqual(normalized(outputs));
+    expect(normalized(edge.outputs)).toEqual(normalized(outputs));
     expect(normalized(o.all)).toEqual(normalized(outputs));
     expect(normalized(o.rustInputs)).toEqual(normalized(rust));
     expect(o.cppHeaders).toEqual([schemaHashHeader(cfg)]);
@@ -273,14 +242,14 @@ describe("emitAotSchema", () => {
 
   test("with a prebuilt engine it writes Bun's half alone, by the generator and from the schema of the tarball", () => {
     using dir = tempDir("build-aot-schema-prebuilt", {});
-    const { cfg, n, o, dirStamp } = configure(String(dir));
+    const { cfg, n, o } = configure(String(dir));
 
-    emitAotSchema({ n, cfg, sources: noSources(), o, dirStamp, engine: prebuilt });
+    emitAotSchema({ n, cfg, sources: noSources(), o, engine: prebuilt });
 
     const rust = schemaRustFiles(cfg);
     const outputs = [...rust, schemaHashHeader(cfg)];
-    expect(edgeOf(n, rust[0]).rule).toBe("codegen_bun");
-    expect(normalized(edgeOf(n, rust[0]).outputs.map(p => resolve(n.buildDir, p)))).toEqual(normalized(outputs));
+    expect(n.target(rust[0]).rule).toBe("codegen_bun");
+    expect(normalized(n.target(rust[0]).outputs)).toEqual(normalized(outputs));
     expect(normalized(o.all)).toEqual(normalized(outputs));
     expect(normalized(o.rustInputs)).toEqual(normalized(rust));
     expect(edgeInputs(n, rust[0])).toEqual(expect.arrayContaining(prebuilt.schemaInputs.map(p => n.rel(p))));
@@ -309,7 +278,7 @@ describe("emitBuiltinsTable", () => {
 
   test("declares the three Rust tables, the C++ files, the four data files and the engine's files on one edge", () => {
     using dir = tempDir("build-aot-builtins-table", {});
-    const { cfg, n, o, dirStamp } = configure(String(dir));
+    const { cfg, n, o } = configure(String(dir));
     const script = resolve(cfg.cwd, "src", "codegen", "builtins", "index.ts");
     const prelude = resolve(cfg.cwd, "src", "aot", "prelude", "map-set.ts");
 
@@ -318,7 +287,6 @@ describe("emitBuiltinsTable", () => {
       cfg,
       sources: noSources({ builtinsTableCodegen: [script], aotPrelude: [prelude] }),
       o,
-      dirStamp,
       engine: checkout,
     });
 
@@ -327,7 +295,7 @@ describe("emitBuiltinsTable", () => {
     expect(
       [builtinTableRust(cfg), builtinUsesJson(cfg), engineFunctionsJson(cfg)].filter(p => !inDir.includes(p)),
     ).toEqual([]);
-    expect(normalized(edgeOf(n, cpp).outputs.map(p => resolve(n.buildDir, p)))).toEqual(
+    expect(normalized(n.target(cpp).outputs)).toEqual(
       expect.arrayContaining(normalized([...inDir, ...checkout.builtinTableOutputs])),
     );
     expect(normalized(o.all)).toEqual(normalized([...inDir, ...checkout.builtinTableOutputs]));
@@ -355,14 +323,13 @@ describe("emitBuiltinsTable", () => {
 
   test("with a prebuilt engine it is told where that engine's generated files lie", () => {
     using dir = tempDir("build-aot-builtins-table-prebuilt", {});
-    const { cfg, n, o, dirStamp } = configure(String(dir));
+    const { cfg, n, o } = configure(String(dir));
 
     emitBuiltinsTable({
       n,
       cfg,
       sources: noSources(),
       o,
-      dirStamp,
       engine: prebuilt,
     });
 
@@ -375,16 +342,16 @@ describe("emitBuiltinsTable", () => {
 describe("emitBuiltinSources", () => {
   test("declares the manifest and the archive, and runs behind the table of built-ins", () => {
     using dir = tempDir("build-aot-builtin-sources", {});
-    const { cfg, n, o, dirStamp } = configure(String(dir));
+    const { cfg, n, o } = configure(String(dir));
 
-    emitBuiltinSources({ n, cfg, sources: noSources(), o, dirStamp, engine: checkout });
+    emitBuiltinSources({ n, cfg, sources: noSources(), o, engine: checkout });
 
     const manifest = resolve(cfg.codegenDir, "builtins.manifest");
     const archive = resolve(cfg.codegenDir, "builtin_sources.bin");
     expect(edgeOutputs(n, archive)).toEqual([manifest, archive].map(p => n.rel(p)).sort());
     expect(normalized(o.all)).toEqual(normalized([manifest, archive]));
     expect(o.builtinSourcesArchive).toBe(archive);
-    // A file that the table's step writes: ninja runs this step behind it.
+    // A file that the table's step writes: this step runs behind it.
     expect(edgeInputs(n, archive)).toContain(n.rel(engineFunctionsJson(cfg)));
     expect(edgeArgs(n, archive)).toContain(`--engine-functions=${engineFunctionsJson(cfg)}`);
     // Files that the steps of src/js and of src/runtime.bun.js write.
@@ -399,9 +366,9 @@ describe("emitBuiltinSources", () => {
 describe("emitAotCodegen", () => {
   test("without an engine it generates the removable features and nothing else", () => {
     using dir = tempDir("build-aot-codegen-no-engine", {});
-    const { cfg, n, o, dirStamp } = configure(String(dir));
+    const { cfg, n, o } = configure(String(dir));
 
-    emitAotCodegen({ n, cfg, sources: noSources(), o, dirStamp });
+    emitAotCodegen({ n, cfg, sources: noSources(), o });
 
     expect(normalized(o.all)).toEqual(
       normalized(
@@ -414,12 +381,12 @@ describe("emitAotCodegen", () => {
 
   test("with an engine the removable features come first, and no file is declared twice", () => {
     using dir = tempDir("build-aot-codegen", {});
-    const { cfg, n, o, dirStamp } = configure(String(dir));
+    const { cfg, n, o } = configure(String(dir));
 
-    emitAotCodegen({ n, cfg, sources: noSources(), o, dirStamp, engine: checkout });
+    emitAotCodegen({ n, cfg, sources: noSources(), o, engine: checkout });
 
-    const steps = readManifest(n.toString()).edges.filter(edge => edge.rule === "codegen_bun");
-    expect(steps[0].outputs).toContain(n.rel(removableFeaturesJson(cfg)));
+    const steps = n.edges.filter(edge => edge.rule === "codegen_bun");
+    expect(steps[0].outputs).toContain(removableFeaturesJson(cfg));
     expect(o.all.filter((path, index) => o.all.indexOf(path) !== index)).toEqual([]);
     for (const path of [
       builtinTableRust(cfg),
@@ -435,9 +402,9 @@ describe("emitAotCodegen", () => {
     ["emitBuiltinSources", emitBuiltinSources],
   ] as const)("%s throws without an engine", (name, emit) => {
     using dir = tempDir("build-aot-codegen-needs-an-engine", {});
-    const { cfg, n, o, dirStamp } = configure(String(dir));
+    const { cfg, n, o } = configure(String(dir));
 
-    expect(() => emit({ n, cfg, sources: noSources(), o, dirStamp })).toThrow(`${name} needs an engine`);
+    expect(() => emit({ n, cfg, sources: noSources(), o })).toThrow(`${name} needs an engine`);
     expect(o.all).toEqual([]);
   });
 });

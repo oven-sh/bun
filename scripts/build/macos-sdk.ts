@@ -113,7 +113,7 @@ export function resolveMacosSdkPath(explicit: string | undefined, cacheDir: stri
 /**
  * Make sure `cfg.osxSysroot` exists on disk, downloading + extracting the
  * pinned SDK into the cache dir when that's where resolveMacosSdkPath()
- * pointed. Called from configure() before ninja runs so compile edges never
+ * pointed. Called from configure() before the build runs so compile edges never
  * race the extraction.
  */
 export async function ensureMacosSdk(cfg: {

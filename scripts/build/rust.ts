@@ -1,5 +1,5 @@
 /**
- * Rust build step — every crate a ninja edge.
+ * Rust build step — every crate an edge.
  *
  * The Rust port lives in the workspace rooted at the repo's `Cargo.toml`; the root of the crate graph is
  * `src/executable` (`bun_executable`), an empty library that depends on the crates the link takes and nothing else
@@ -7,18 +7,16 @@
  * Every crate's rlib, std's included, is an input of bun's own link, beside the C/C++ objects: no crate is a
  * final Rust artifact, and nothing copies the crate graph into one archive.
  *
- * cargo plans, ninja executes: `rust/plan.ts` asks cargo for the unit graph it would build for
+ * cargo plans, we execute: `rust/plan.ts` asks cargo for the unit graph it would build for
  * exactly the arguments computed here (`cargoBuildInvocation`: profile, target, `-Zbuild-std`, the
  * profile overrides) and `rust/emit.ts` turns each unit into one rustc edge, `rust/units.ts` holding
- * cargo's rules for the command line. ninja then schedules the rustc invocations together with the
+ * cargo's rules for the command line. The rustc invocations are then scheduled together with the
  * C++ ones instead of handing all of Rust to one opaque `cargo build` job, and what every crate is
- * compiled with is in `build.ninja` and `rust-target/units/*.json` to read. Dependents start on a crate's
- * `.rmeta`, as under cargo, when the build runs under oven-sh/ninja (`ninja-release.ts`), which
- * releases an output its running command announces; under a stock ninja they wait for rustc to exit.
+ * compiled with is in `rust-target/units/*.json` to read. Dependents start on a crate's `.rmeta`, as under cargo.
  *
  * The plan is itself a build edge (`rust-target/plan.json`, rerun when `Cargo.lock`, a manifest or the
- * toolchain changes) and `build.ninja` depends on it: the first configure of a fresh tree emits only
- * that edge, ninja runs it and reconfigures, and from then on the graph is per crate.
+ * toolchain changes) that the graph follows from: the first configure of a fresh tree emits only
+ * that edge, and once it has run the graph is made again, per crate.
  *
  * A Windows target has a second graph of the same kind, `rust-target/shim/`: the `.bin/` launcher
  * (`src/install/windows-shim`), planned with its own profile, flags and `-Zbuild-std`, whose root is a
@@ -39,10 +37,10 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { Abi, Arch, Config, OS } from "./config.ts";
 import { assert } from "./error.ts";
 import { computeCpuTargetFlags, rustLtoInLink, usesIcuOfLinuxSystem } from "./flags.ts";
-import type { Ninja } from "./ninja.ts";
+import type { Graph } from "./graph.ts";
 import { envify } from "./rust/cargo-env.ts";
 import { emitGeneratedInputsCheck, emitRustPlan, emitRustUnits, registerRustUnitRules } from "./rust/emit.ts";
-import { type PlanInput, planEnv, planPath, readPlan } from "./rust/plan.ts";
+import { type PlanInput, planEnv, readPlan } from "./rust/plan.ts";
 import { buildRustGraph, linkedRlibs } from "./rust/units.ts";
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -189,16 +187,11 @@ function shimGraphDir(cfg: Config): string {
   return resolve(rustTargetDir(cfg), "shim");
 }
 
-/** The plans build.ninja is generated from: inputs of the regen edge (configure.ts). */
-export function rustPlanFiles(cfg: Config): string[] {
-  return [planPath(rustTargetDir(cfg)), ...(cfg.windows ? [planPath(shimGraphDir(cfg))] : [])];
-}
-
 // ───────────────────────────────────────────────────────────────────────────
-// Ninja rules
+// Rules
 // ───────────────────────────────────────────────────────────────────────────
 
-export function registerRustRules(n: Ninja, cfg: Config): void {
+export function registerRustRules(n: Graph, cfg: Config): void {
   if (cfg.cargo === undefined) return; // emitRust() asserts with a hint
   registerRustUnitRules(n, cfg);
 }
@@ -252,6 +245,7 @@ const generatedFilesReadBy: Record<string, string[] | "all"> = {
   bun_http_jsc: ["generated_bindgen_bun_http_jsc.rs"],
   bun_install: ["bun-shim-impl.exe"],
   bun_install_jsc: ["generated_bindgen_bun_install_jsc.rs"],
+  bun_js_parser: ["src/js_parser/defines_table.generated.rs"],
   bun_js_parser_jsc: ["generated_bindgen_bun_js_parser_jsc.rs"],
   bun_jsc: [
     "ErrorCode.generated.rs",
@@ -318,7 +312,6 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
     profile,
     "--locked",
   ];
-  if (!cfg.aot) args.push("--no-default-features", "--features", "without_aot");
   // std is compiled from source (cargoBuildStdArg) in every build: the link is bun's own and takes each crate's rlib
   // as the output of an edge (rust/units.ts linkedRlibs), so std's crates have to be units of the graph like the
   // rest; the toolchain's prebuilt std is not. It also gives:
@@ -375,8 +368,8 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
   // expansion / typeck / borrowck, so the critical-path crate (`bun_runtime`)
   // sits on one core while the rest idle. With this, independent compiler
   // queries run on a rayon pool and the long pole roughly halves. These are
-  // threads inside one rustc process; ninja counts the process as one job,
-  // as it does a multi-threaded link.
+  // threads inside one rustc process; the process counts as one job,
+  // as a multi-threaded link does.
   //
   // Why 8, not nproc: returns flatten past ~8 (the query DAG has its own
   // serial spine — macro expansion in particular), and `-Zthreads=0` (= nproc)
@@ -538,7 +531,7 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
   // `cfg.lto`, with the non-LTO build relying on `.cargo/config.toml`'s
   // `rustflags`; but `CARGO_ENCODED_RUSTFLAGS` (always set below) *replaces*
   // the config-file `rustflags` rather than merging, so the config entry was
-  // dead for any ninja build. Push it unconditionally so the ninja build's
+  // dead for any of our builds. Push it unconditionally so the build's
   // behavior doesn't depend on the generated `.cargo/config.toml` at all.
   //
   // Not on Windows: the per-target linker there is `link.exe` / `lld-link.exe`
@@ -644,7 +637,7 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
   //
   // Windows: rustc's `*-msvc` linker flavor passes `link.exe`-style args directly (`/NOLOGO`, `/OUT:`, …).
   // `clang-cl` is a *compiler driver*, not a linker — it reads `/N…` args as input filenames — so use the
-  // discovered MSVC `link.exe` (matches what `dep_cargo` sets for vendored crates, source.ts), falling back to
+  // discovered MSVC `link.exe`, falling back to
   // `lld-link.exe` (`cfg.ld`); both speak the `/X` dialect rustc emits.
   const linker = cfg.windows ? (cfg.msvcLinker ?? cfg.ld) : cfg.cxx;
 
@@ -759,7 +752,7 @@ export interface RustOutputs {
  * exist, one edge per unit. Returns what the link takes beside the C/C++ objects: the rlib of `bun_executable` and of
  * every library it depends on, std's included. No crate is a final Rust artifact; the link is bun's own.
  */
-export function emitRust(n: Ninja, cfg: Config, inputs: RustBuildInputs): RustOutputs {
+export function emitRust(n: Graph, cfg: Config, inputs: RustBuildInputs): RustOutputs {
   assert(cfg.cargo !== undefined, "building bun's Rust crates requires cargo but no rust toolchain was found", {
     hint: "Install rust: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh",
   });
@@ -777,9 +770,6 @@ export function emitRust(n: Ninja, cfg: Config, inputs: RustBuildInputs): RustOu
   // artifact notifications, which a wrapper need not forward, so it is not used. Say so once.
   const wrapper = process.env.RUSTC_WRAPPER || process.env.CARGO_BUILD_RUSTC_WRAPPER;
   if (wrapper) process.stderr.write(`note: RUSTC_WRAPPER (${wrapper}) is not used: the build runs rustc directly\n`);
-
-  n.comment("─── Rust ───");
-  n.blank();
 
   const { args, env, unitEnv, rustflags, linker, targetDir, triple } = cargoBuildInvocation(cfg);
 
@@ -819,13 +809,11 @@ export function emitRust(n: Ninja, cfg: Config, inputs: RustBuildInputs): RustOu
   n.phony("rust-plan", planFiles);
 
   // ─── Units ───
-  // On a fresh tree there is no plan yet: build.ninja depends on the plans (configure.ts), so ninja produces them,
-  // reconfigures, and restarts with the per-crate graph, all before it builds anything else. Until then `bun-rust`
-  // builds just the plans, and the rlibs have no names yet.
+  // On a fresh tree there is no plan yet, so the rlibs have no names. The plans stand in for them: what would take
+  // the rlibs waits, and never runs, since the graph is made again once the plans are written.
   if (runtime.plan === undefined || (shim !== undefined && shim.plan === undefined)) {
     n.phony("bun-rust", planFiles);
-    n.blank();
-    return { rlibs: [], rlibsFor: () => [] };
+    return { rlibs: planFiles, rlibsFor: () => planFiles };
   }
   const toolchainBin = (tool: string) => join(rustSysroot, "bin", `${tool}${cfg.host.exeSuffix}`);
   const context = {
@@ -854,7 +842,7 @@ export function emitRust(n: Ninja, cfg: Config, inputs: RustBuildInputs): RustOu
       {
         generatedInputs: () => [],
         implicitInputs: {},
-        vendorStamps: inputs.vendorStamps,
+        plan: shim.file,
         rootValidations: inputs.shimValidations,
       },
     );
@@ -883,14 +871,13 @@ export function emitRust(n: Ninja, cfg: Config, inputs: RustBuildInputs): RustOu
     {
       generatedInputs,
       implicitInputs: packageInputs,
-      vendorStamps: inputs.vendorStamps,
+      plan: runtime.file,
       rootValidations: [emitGeneratedInputsCheck(n, graph, cfg.codegenDir, generatedFilesOf)],
     },
   );
   const linked = linkedRlibs(graph);
   const rlibs = linked.map(unit => unit.output);
   n.phony("bun-rust", rlibs);
-  n.blank();
   const rlibsFor = (crateNames: readonly string[]): string[] => {
     const roots = linked.filter(unit => crateNames.includes(unit.crateName));
     assert(roots.length === crateNames.length, `not all of ${crateNames.join(", ")} are crates that bun links`);

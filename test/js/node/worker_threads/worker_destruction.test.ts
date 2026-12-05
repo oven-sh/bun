@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, bunRun, isASAN, isCI, isWindows, tempDir } from "harness";
+import { once } from "node:events";
+import { closeSync } from "node:fs";
+import { Worker } from "node:worker_threads";
 import { join } from "path";
 
 describe("Worker destruction", () => {
@@ -8,6 +11,17 @@ describe("Worker destruction", () => {
     test.concurrent("exits cleanly", async () => {
       expect(await bunRun([join(import.meta.dir, "worker_thread_check.ts"), method])).toSpawn();
     });
+  });
+
+  test.failing("trackUnmanagedFds: what fs.open() returned is closed when the Worker exits", async () => {
+    const worker = new Worker(
+      `require("worker_threads").parentPort.postMessage(require("fs").openSync(process.execPath))`,
+      {
+        eval: true,
+      },
+    );
+    const [[fd]] = await Promise.all([once(worker, "message"), once(worker, "exit")]);
+    expect(() => closeSync(fd)).toThrow(expect.objectContaining({ code: "EBADF" }));
   });
 
   // The worker owns a child process whose stdin pipe has a large write in flight that can never

@@ -1,6 +1,6 @@
 /**
- * What runs the build graph (scripts/build/execute.ts, with build-log.ts, depfile.ts, progress.ts, lock.ts and
- * inspect.ts), on graphs of a few small commands. Each command is `step.ts`, which does what its arguments say and
+ * What runs the build graph (scripts/build/execute.ts, with build-log.ts, depfile.ts, progress.ts, oven.ts,
+ * lock.ts and inspect.ts), on graphs of a few small commands. Each command is `step.ts`, which does what its arguments say and
  * notes in `ran` that it started. Commands that have to overlap wait for each other's files, never for time.
  */
 import { describe, expect, test } from "bun:test";
@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { getPriority } from "node:os";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 import { BuildLog, type Ran } from "../../scripts/build/build-log.ts";
 import { parseDepfile } from "../../scripts/build/depfile.ts";
@@ -24,7 +25,8 @@ import { build, type BuildOptions, splitWindowsCommand } from "../../scripts/bui
 import { type BuildNode, EARLY_OUTPUT, Graph, type Rule } from "../../scripts/build/graph.ts";
 import { inspect } from "../../scripts/build/inspect.ts";
 import { lockBuildDir } from "../../scripts/build/lock.ts";
-import { Progress, type ProgressOptions } from "../../scripts/build/progress.ts";
+import { Oven } from "../../scripts/build/oven.ts";
+import { type Command, Progress, type ProgressOptions } from "../../scripts/build/progress.ts";
 import { quoteArgs } from "../../scripts/build/shell.ts";
 
 const scripts = join(import.meta.dirname, "..", "..", "scripts", "build");
@@ -121,6 +123,15 @@ function project(files: Record<string, string> = {}, rule: Partial<Rule> = {}) {
   };
   return { dir: String(dir), at, graph, run, read, edit, [Symbol.dispose]: () => dir[Symbol.dispose]() };
 }
+
+const command = (description: string, rest: Partial<Command> = {}): Command => ({
+  rule: "cxx",
+  lasted: undefined,
+  chain: 0,
+  description,
+  commandLine: description,
+  ...rest,
+});
 
 describe.concurrent("what runs", () => {
   test("everything in order, into directories it makes; then nothing; then what an edit reaches", async () => {
@@ -653,7 +664,7 @@ describe.concurrent("how commands run", () => {
       verbose: false,
       failedCommandLines: false,
     });
-    const [slow, quick, warns] = ["slow", "quick", "warns"].map(name => ({ description: name, commandLine: name }));
+    const [slow, quick, warns] = ["slow", "quick", "warns"].map(name => command(name));
     progress.total = 3;
     progress.started(slow, false);
     progress.started(quick, false);
@@ -661,7 +672,7 @@ describe.concurrent("how commands run", () => {
     progress.started(warns, false);
     progress.finished(warns, false, "a warning\n");
     progress.finished(slow, false, "");
-    progress.end();
+    progress.end(true);
     expect(shown.split("\r\x1b[K")).toEqual([
       "",
       "[0/3] slow",
@@ -1009,6 +1020,249 @@ describe.concurrent("a graph that follows from a file it writes", () => {
     expect(p.read("ran")).toBe("plan\n");
     rmSync(p.at("plan"));
     await expect(p.run(again(), ["stuck"], { again: broken })).rejects.toThrow("no graph");
+  });
+});
+
+// Not concurrent: under a debug build a frame takes long enough to starve the tests beside it.
+describe("Oven", () => {
+  const END_OF_FRAME = "\x1b[?2026l";
+
+  /** What a terminal of any height shows after `written`. */
+  function shown(written: string): string[] {
+    const lines = [""];
+    let [x, y] = [0, 0];
+    for (const [token, n, verb] of written.matchAll(/\x1b\[([?\d;]*)([a-zA-Z])|\r|\n|[^\x1b\r\n]+/g)) {
+      if (token === "\r") x = 0;
+      else if (token === "\n") {
+        x = 0;
+        lines[++y] ??= "";
+      } else if (verb === "A") y -= Number(n);
+      else if (verb === "K" || verb === "J") {
+        lines[y] = lines[y].slice(0, x);
+        if (verb === "J") lines.length = y + 1;
+      } else if (verb === undefined) {
+        lines[y] = lines[y].slice(0, x) + token + lines[y].slice(x + token.length);
+        x += token.length;
+      }
+    }
+    return lines;
+  }
+
+  function oven(p: ReturnType<typeof project>, size = { columns: 100, rows: 30 }, now?: () => number) {
+    const it = {
+      written: "",
+      progress: new Oven({
+        write: text => {
+          it.written += text;
+          if (text.endsWith(END_OF_FRAME)) writeFileSync(p.at("drawn"), "");
+        },
+        terminal: { columns: () => size.columns, rows: () => size.rows },
+        color: true,
+        quiet: false,
+        verbose: false,
+        failedCommandLines: false,
+        title: "loaf",
+        subtitle: "rye",
+        jobs: 40,
+        logPath: p.at("log"),
+        env: {},
+        ...(now && { now }),
+      }),
+    };
+    return it;
+  }
+  const outside = (lines: string[]) => lines.filter(line => !/^[╭│├╰]|^$/.test(line));
+
+  test("is drawn while commands run, and leaves one card behind", async () => {
+    using p = project();
+    const n = p.graph(step => step(["wait=drawn", "stdout=chatter", "write=out=x"], { outputs: ["out"] }));
+    const it = oven(p);
+    expect(await p.run(n, ["out"], { progress: it.progress, explain: true })).toMatchObject({ exitCode: 0 });
+
+    const firstFrame = shown(it.written.slice(0, it.written.indexOf(END_OF_FRAME)));
+    expect(firstFrame.join("\n")).toContain("0/1 · first bake");
+    const lines = shown(it.written);
+    expect(lines.filter(line => line.startsWith("╭"))).toHaveLength(1);
+    expect(lines.join("\n")).toContain("ding! loaf is ready");
+    expect(outside(lines)).toEqual([
+      "explain: make out: it has not run in this build directory",
+      `what the commands printed: ${p.at("log")}`,
+    ]);
+    expect(p.read("log")).toBe("── make out\nchatter\n");
+    expect(it.written.match(/\x1b\[\?25[hl]/g)!.at(-1)).toBe("\x1b[?25h");
+    expect(it.written.match(/\x1b\[\?7[hl]/g)!.at(-1)).toBe("\x1b[?7h");
+  });
+
+  test("stays cold when there is nothing to do", async () => {
+    using p = project();
+    const n = p.graph(step => step(["write=out=x"], { outputs: ["out"] }));
+    await p.run(n, ["out"]);
+    const it = oven(p);
+    await p.run(n, ["out"], { progress: it.progress });
+    expect(it.written).toBe("no work to do.\n");
+  });
+
+  test("prints what a failed command said under the card, with what it streamed", async () => {
+    using p = project({}, { stream: { name: "$name" } });
+    const n = p.graph(step => step(["stdout=fetching", "wait=drawn", "exit=7"], { outputs: ["out"] }));
+    const it = oven(p);
+    expect(await p.run(n, ["out"], { progress: it.progress })).toMatchObject({ exitCode: 7 });
+    const lines = shown(it.written);
+    expect(lines.join("\n")).toContain("burnt at");
+    expect(lines.slice(lines.findLastIndex(line => line.startsWith("╰")) + 1)).toEqual([
+      "",
+      " FAILED  make out",
+      "out (exit code 7)",
+      "[make] fetching",
+      `what the commands printed: ${p.at("log")}`,
+      "build stopped: a command failed.",
+      "",
+    ]);
+  });
+
+  test("does not call an interrupted build ready", async () => {
+    using p = project();
+    const n = p.graph(step => step(["exit=130"], { outputs: ["out"] }));
+    const it = oven(p);
+    expect(await p.run(n, ["out"], { progress: it.progress })).toMatchObject({ exitCode: 130 });
+    expect(shown(it.written).join("\n")).toContain("out early at");
+  });
+
+  test("does not call a target that does not exist ready", async () => {
+    using p = project();
+    const graph = () =>
+      p.graph((step, n) => {
+        step(["write=plan=x"], { outputs: ["plan"] });
+        n.followsFrom("plan");
+      });
+    const it = oven(p);
+    await expect(p.run(graph(), ["typo"], { progress: it.progress, again: graph })).rejects.toThrow("typo");
+    expect(shown(it.written).join("\n")).toContain("out early at");
+  });
+
+  test("shows the last thing a command that is still running said", () => {
+    using p = project();
+    let now = 0;
+    const it = oven(p, undefined, () => now);
+    const plan = command("cargo plan", { rule: "rust_plan", chain: undefined });
+    it.progress.expect(plan, 1);
+    it.progress.started(plan);
+    it.progress.overheard(plan, "    Blocking waiting for file lock");
+    now = 60_000;
+    it.progress["draw"]();
+    const frame = shown(it.written).join("\n");
+    it.progress.abandoned(plan, false, "    Blocking waiting for file lock\n");
+    it.progress.end(false);
+    expect(frame).toContain("0/1 · planning");
+    expect(frame).toContain("Blocking waiting for file lock");
+    expect(p.read("log")).toBe("── cargo plan\n    Blocking waiting for file lock\n");
+  });
+
+  test("prints what it cannot log", async () => {
+    using p = project({ "log/is-a-directory": "" });
+    const n = p.graph(step => step(["stderr=chatter", "write=out=x"], { outputs: ["out"] }));
+    const it = oven(p);
+    expect(await p.run(n, ["out"], { progress: it.progress })).toMatchObject({ exitCode: 0 });
+    expect(outside(shown(it.written))).toEqual(["── make out", "chatter"]);
+  });
+
+  test("keeps the terminal, and counts the graph that follows", async () => {
+    using p = project();
+    const graph = () =>
+      p.graph((step, n) => {
+        step(["stdout=planned", "write=plan=x"], { outputs: ["plan"], pool: "console" });
+        n.followsFrom("plan");
+        step(["write=always=x"], { outputs: ["always"], orderOnlyInputs: ["plan"] });
+        if (existsSync(p.at("plan"))) step(["write=then=x"], { outputs: ["then"] });
+        n.default(existsSync(p.at("plan")) ? ["always", "then"] : ["always"]);
+      });
+    const it = oven(p);
+    await p.run(graph(), [], { progress: it.progress, again: graph });
+    expect(shown(it.written).join("\n")).toMatch(/✓ deps +━+ +3\/3/);
+    expect(p.read("log")).toBe("── make plan\nplanned\n");
+  });
+
+  test("prints a warning once, and only the first few of a sort", () => {
+    using p = project();
+    const it = oven(p);
+    const unused = (line: number) => `a.h:${line}:1: warning: x is not used [-Wunused]\n  int x;\n`;
+    const outputs = [
+      `In file included from a.cpp:1:\n${unused(1)}1 warning generated.\n`,
+      `${unused(1)}${unused(2)}${unused(3)}${unused(4)}b.h(5,6): warning: shadows [-Wshadow]\n`,
+      "warning: unused variable: `a`\n --> a.rs:1:1\nwarning: unused variable: `b`\n --> a.rs:2:1\n",
+      unused(1) + `  7 | puts("a warning: x");\n`,
+      "installing\nwarn: incorrect peer\n",
+    ];
+    outputs.forEach((output, i) => {
+      const compile = command(`cxx ${i}`);
+      it.progress.expect(compile, 1);
+      it.progress.started(compile);
+      it.progress.finished(compile, false, output);
+    });
+    it.progress.end(true);
+    expect(outside(shown(it.written))).toEqual([
+      "▲ cxx 0",
+      "a.h:1:1: warning: x is not used [-Wunused]",
+      "  int x;",
+      "▲ cxx 1",
+      "a.h:2:1: warning: x is not used [-Wunused]",
+      "  int x;",
+      "a.h:3:1: warning: x is not used [-Wunused]",
+      "  int x;",
+      "b.h(5,6): warning: shadows [-Wshadow]",
+      "▲ cxx 2",
+      "warning: unused variable: `a`",
+      " --> a.rs:1:1",
+      "warning: unused variable: `b`",
+      " --> a.rs:2:1",
+      "▲ cxx 4",
+      "warn: incorrect peer",
+      "▲     6 × -Wunused",
+      "▲     2 × unused variable:",
+      "▲     1 × -Wshadow",
+      "▲     1 × incorrect peer",
+      `what the commands printed: ${p.at("log")}`,
+    ]);
+    expect(p.read("log")).toBe(outputs.map((output, i) => `── cxx ${i}\n${output}`).join(""));
+  });
+
+  test("fits the terminal", () => {
+    using p = project();
+    const size = { columns: 0, rows: 0 };
+    let now = 0;
+    const it = oven(p, size, () => now);
+    for (let i = 0; i < 40; i++) {
+      const wide = command(`cxx obj/${"⚡ long/".repeat(i)}${"name".repeat(i)}.cpp.o`, { lasted: i * 100, chain: i });
+      it.progress.expect(wide, 1);
+      it.progress.started(wide);
+    }
+    const overflows: string[] = [];
+    for (size.columns of [2, 44, 45, 77, 300]) {
+      for (size.rows of [2, 10, 22, 90]) {
+        now += 1000;
+        it.written = "";
+        it.progress["draw"]();
+        const lines = shown(it.written);
+        const widest = Math.max(...lines.map(line => Bun.stringWidth(line)));
+        if (widest >= size.columns || lines.length > size.rows) overflows.push(`${size.columns}x${size.rows}`);
+      }
+    }
+    it.progress.end(true);
+    expect(overflows).toEqual([]);
+  });
+
+  test("estimates by the longest chain, once the commands have run before", () => {
+    using p = project();
+    let now = 0;
+    const it = oven(p, undefined, () => now);
+    const crate = command("rustc a", { rule: "rust_rustc", lasted: 10_000, chain: 65_000 });
+    it.progress.expect(crate, 1);
+    it.progress.expect(command("link", { rule: "link", lasted: 55_000 }), 1);
+    it.progress.started(crate);
+    now = 5000;
+    it.progress["draw"]();
+    it.progress.end(true);
+    expect(stripVTControlCharacters(it.written)).toContain("0/2 · ~1:00 left");
   });
 });
 

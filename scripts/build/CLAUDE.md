@@ -73,7 +73,7 @@ Edge dependency types:
 
 **`followsFrom(file)`** — configure reads `file` to make the graph, and an edge writes it (cargo's plan, the stamp of the WebKit tarball). When that edge changes the file, configure makes the graph again and the build goes on with the new one; the commands that are running are taken over. An edge that would come out differently must wait for that edge. Call it before reading the file. A target the graph does not have is looked for again once those files are up to date.
 
-**`console` pool** — depth 1 and owns the terminal. Only for jobs with a TTY UI worth watching (cargo, dsymutil); never for links, checks, or anything else the graph has several of, since it serializes them.
+**`console` pool** — depth 1 and owns the terminal, unless the oven is on it. Only for jobs with a TTY UI worth watching (cargo, dsymutil); never for links, checks, or anything else the graph has several of, since it serializes them.
 
 ## What runs, and when (`execute.ts`)
 
@@ -201,7 +201,7 @@ It is configured by `configureCodegen()`, not `configure()`, and resolves a `Cod
 ### Phase 3 — Execute
 
 - **CI:** collapsible log groups, compiler errors parsed into Buildkite annotations (`reportBuildFailure`), upload/download artifacts.
-- **Local:** on a terminal, one status line naming the command that last started or ended; the rules with `stream` (fetches, generators, checks) print as they go, the others when they end. If positionals given, nothing is printed unless a command fails, and the built binary is exec'd with them.
+- **Local:** on a terminal with colors, the oven (`oven.ts`): a panel redrawn in place, above which go failures, checks and the first few warnings of each sort; all that the commands print is in `<buildDir>/build-output.log`. With `NO_COLOR` or `-v`, one status line naming the command that last started or ended; the rules with `stream` (fetches, generators, checks) print as they go, the others when they end. If positionals given, nothing is printed unless a command fails, and the built binary is exec'd with them.
 
 ## Module inventory
 
@@ -218,6 +218,7 @@ It is configured by `configureCodegen()`, not `configure()`, and resolves a `Cod
 | `build-log.ts`                 | `.build-log`: what ran, on what, and when                                                                                                                               |
 | `depfile.ts`                   | Depfiles and `/showIncludes`                                                                                                                                            |
 | `progress.ts`                  | What a build prints                                                                                                                                                     |
+| `oven.ts`                      | The same, on a terminal with colors                                                                                                                                     |
 | `lock.ts`                      | One build of a build directory at a time                                                                                                                                |
 | `inspect.ts`                   | The `-t` tools                                                                                                                                                          |
 | `timings.ts`                   | `--timings`: where a build directory's time went, from the log and the graph: the report, and `timings.html`, the same as a chart                                       |

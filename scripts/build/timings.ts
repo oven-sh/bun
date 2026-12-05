@@ -525,9 +525,9 @@ const lanes = [
   { name: "link and checks", color: 3 },
   { name: "other", color: 3 },
 ] as const;
-type Lane = (typeof lanes)[number]["name"];
+export type Lane = (typeof lanes)[number]["name"];
 
-const ruleLane: Record<RuleName, Lane> = {
+export const ruleLane: Record<RuleName, Lane> = {
   dep_check_defined: "dependencies",
   dep_check_undefined: "dependencies",
   dep_codegen: "dependencies",

@@ -17,8 +17,8 @@ import { BuildLog, type Ran } from "./build-log.ts";
 import { includedFile, isSystemInclude, parseDepfile } from "./depfile.ts";
 import { BuildError, assert } from "./error.ts";
 import { writeIfChanged } from "./fs.ts";
-import { EARLY_OUTPUT, type Edge, type Graph } from "./graph.ts";
-import type { Command, Progress } from "./progress.ts";
+import { EARLY_OUTPUT, type Edge, type Graph, type RuleName } from "./graph.ts";
+import type { Command, Progress, Work } from "./progress.ts";
 import { formatElapsed } from "./tty.ts";
 
 export interface BuildOptions {
@@ -308,8 +308,13 @@ export async function build(
     else if (edge.rule !== "phony") count(task, (task.expected ??= whyRun(task)) !== undefined);
   }
 
+  function work(task: Task): Work {
+    const ran = log.writerOf(task.outputs[0]!.id);
+    return { rule: task.edge.rule as RuleName, lasted: ran && ran.end - ran.start };
+  }
+
   function count(task: Task, runs: boolean): void {
-    progress.total += Number(runs) - Number(task.counted);
+    if (runs !== task.counted) progress.expect(work(task), runs ? 1 : -1);
     task.counted = runs;
   }
 
@@ -347,7 +352,7 @@ export async function build(
       task.heeded = false;
     }
     for (const pool of pools.values()) pool.queue = [];
-    progress.total = progress.done + running.size;
+    progress.replan(running.size);
 
     // A target that the graph does not have may be in the one that follows.
     const known = targets.every(target => graph.producer(target) !== undefined);
@@ -432,6 +437,8 @@ export async function build(
   }
 
   const describe = (task: Task): Command => ({
+    ...work(task),
+    chain: priority(task) < DECISIVE_DURATION_MS ? priority(task) : undefined,
     description: graph.description(task.edge),
     commandLine: graph.commandLine(task.edge),
   });
@@ -497,7 +504,7 @@ export async function build(
     const rule = graph.ruleOf(edge);
     const command = describe(task);
     const pool = pools.get(edge.pool)!;
-    const takesTerminal = edge.pool === "console" && progress.isTerminal;
+    const takesTerminal = edge.pool === "console" && progress.lendsTerminal;
 
     for (const out of task.outputs) {
       const directory = dirname(out.path);
@@ -521,8 +528,11 @@ export async function build(
     const { stream } = rule;
     const prefix = stream === undefined ? "" : progress.streamPrefix(graph.expand(edge, stream.name), stream.label);
     const say = (line: string) => {
-      if (stream !== undefined && progress.isTerminal) progress.print(`${prefix}${line}\n`);
-      else output += `${prefix}${line}\n`;
+      if (stream !== undefined && progress.isTerminal) progress.streamed(command, `${prefix}${line}\n`);
+      else {
+        output += `${prefix}${line}\n`;
+        progress.overheard(command, line);
+      }
     };
     // `elapsed` goes on the last line, so each is held back until there is another.
     let held: string | undefined;
@@ -539,6 +549,7 @@ export async function build(
       } else if (early !== undefined && edge.earlyOutputs.includes(early)) {
         const file = fileAt(early);
         released.push([file.id, log.now()]);
+        progress.announced(command);
         if (!task.heeded) return;
         epoch++;
         release(file);
@@ -652,7 +663,7 @@ export async function build(
   guarded(dispatch);
   await over;
   for (const signal of INTERRUPTS) process.off(signal, onSignal);
-  progress.end();
+  progress.end(goingOn() && targets.every(target => graph.producer(target) !== undefined));
 
   if (crash !== undefined) throw crash.error;
   if (interrupt !== undefined) {

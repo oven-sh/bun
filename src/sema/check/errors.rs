@@ -12,7 +12,10 @@ use super::errors_operators::has_empty_object_intersection;
 use super::explain::{Explained, NOWHERE};
 use super::sink::{MAX_SERIALIZATION_LEVEL, NO_DIRECTIVE, held};
 use super::*;
-use crate::bind::{ClassOwner, Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId, ScopeKind};
+use crate::bind::{
+    ClassOwner, Decl, Flow, FlowId, FlowTarget, FnOwner, MemberOwner, Parent, PatParent, ScopeId,
+    ScopeKind,
+};
 use crate::program::SymbolTable;
 use crate::util::{PositionSet, SharedSort};
 use bun_core::current_work;
@@ -2386,32 +2389,137 @@ impl Checker<'_, '_> {
         if names.is_empty() && aliases.is_empty() {
             return;
         }
-        let (marked, may_be_marked) =
-            self.functions_with_marked_assignments(file, !aliases.is_empty());
+        let (marked, mut may_be_marked) = self.functions_with_marked_assignments(file);
         for (e, name) in names {
             if super::flow::is_marked(hir, &marked, hir.node(e)) {
                 self.report_unresolved_identifier_if(file, e, name, !bound.is_unchecked(e.idx()));
             }
         }
+        if aliases.is_empty() {
+            return;
+        }
+        let in_flow = self.assignments_in_flow_of_references(file, &mut may_be_marked);
         for (e, alias) in aliases {
-            if super::flow::is_marked(hir, &may_be_marked, hir.node(e)) {
+            if super::flow::is_marked(hir, &may_be_marked, hir.node(e)) || in_flow.contains(&e) {
                 self.check_target_of_alias_symbol(alias);
             }
         }
     }
 
+    /// The targets of the assignments that the control flow analysis of the checked references to variables passes:
+    /// `isMatchingReference` calls `getResolvedSymbol` for each. Adds to `marked` the functions that declare a variable for which a
+    /// condition on the way calls `isConstantReference`.
+    ///
+    /// Follows `getTypeAtFlowNode` in this: a walk ends at an assignment to its variable or at the start of a function, which only
+    /// that of a constant leaves, and a constant with an initializer and no type annotation is taken as an aliased condition.
+    /// Leaves out the types: a loop's back edges are only walked if the variable may be unassigned there, only the first antecedent
+    /// of a join is walked if it's assumed to be initialized, and narrowing never matters. References to properties aren't walked.
+    fn assignments_in_flow_of_references(
+        &mut self,
+        file: FileId,
+        marked: &mut crate::util::FxHashSet<Node>,
+    ) -> crate::util::FxHashSet<ExprId> {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let mut references = crate::util::FxHashMap::<_, Vec<FlowId>>::default();
+        for e in (0..hir.exprs.len()).map(|i| ExprId(i as u32)) {
+            let symbol = bound.symbol_of_expr(e);
+            if !matches!(hir[e].kind, ExprKind::Ident(_))
+                || symbol.is_none()
+                || bound.is_unchecked(e.idx())
+                || self.is_never_checked(hir[e].pos)
+                || self.name_of_value_declaration(file, symbol).is_none()
+            {
+                continue;
+            }
+            let is_constant = bound.symbol(symbol).flags.contains(SymFlags::CONST);
+            match bound.get_assignment_target_kind(hir, e) {
+                AssignmentKind::None => {}
+                AssignmentKind::Compound if !is_constant => {}
+                _ => continue,
+            }
+            let declared = self.type_of_symbol(self.files().sym(file, symbol));
+            let assumes_initialized = self.assumes_initialized(file, e, declared);
+            let leaves_functions = is_constant && declared != self.auto_array_type;
+            references
+                .entry((symbol, leaves_functions, assumes_initialized))
+                .or_default()
+                .push(bound.flow_of_expr(e));
+        }
+        let mut passed = crate::util::FxHashSet::default();
+        for ((symbol, leaves_functions, assumes_initialized), mut open) in references {
+            let mut seen = crate::util::FxHashSet::default();
+            let mut back_edges = Vec::new();
+            let mut may_be_unassigned = false;
+            while let Some(flow) = open.pop().or_else(|| {
+                let back_edge = back_edges.pop();
+                back_edge.filter(|_| may_be_unassigned)
+            }) {
+                if flow.is_none() || !seen.insert(flow) {
+                    continue;
+                }
+                let node = bound.flow[flow.idx()];
+                let antecedents = node.antecedents(&bound.flow_edges);
+                let assigned = match node {
+                    Flow::Start { .. } if !leaves_functions => {
+                        may_be_unassigned |= !assumes_initialized;
+                        continue;
+                    }
+                    // Once an antecedent gives the declared type, the others aren't asked.
+                    Flow::Loop { .. } => {
+                        open.extend(antecedents.first());
+                        back_edges.extend(antecedents.iter().skip(1));
+                        continue;
+                    }
+                    Flow::Label { .. } if assumes_initialized => {
+                        open.extend(antecedents.first());
+                        continue;
+                    }
+                    Flow::Cond { expr, .. } => {
+                        let condition = bound.symbol_of_expr(expr);
+                        if matches!(hir[expr].kind, ExprKind::Ident(_))
+                            && condition != symbol
+                            && condition.is_some()
+                            && bound.symbol(condition).flags.contains(SymFlags::CONST)
+                            && let Some(pat) = self.name_of_value_declaration(file, condition)
+                            && let PatParent::Var(d) = bound.pat_parent[pat.idx()]
+                            && hir[d].ty.is_none()
+                            && hir[d].init.is_some()
+                            && self.is_parameter_or_mutable_local_variable(file, symbol)
+                        {
+                            marked.extend(self.function_that_declares(file, symbol));
+                        }
+                        Default::default()
+                    }
+                    Flow::Assign { target, .. } => match target {
+                        FlowTarget::Var(d) => bound.pat_symbol[hir[d].pat.idx()],
+                        FlowTarget::Pat(pat) => bound.pat_symbol[pat.idx()],
+                        FlowTarget::Expr(e) => {
+                            passed.insert(e);
+                            match bound.get_assignment_target_kind(hir, e) {
+                                AssignmentKind::Definite => bound.symbol_of_expr(e),
+                                _ => Default::default(),
+                            }
+                        }
+                    },
+                    _ => Default::default(),
+                };
+                if assigned != symbol {
+                    open.extend(antecedents);
+                }
+            }
+        }
+        passed
+    }
+
     /// The functions, and the file, that `markNodeAssignments` is called for because they declare a variable whose
-    /// assignments `checkIdentifier` asks for, and those that it may be called for. `includes_captured`: the second set
-    /// includes the functions that declare any captured variable.
+    /// assignments `checkIdentifier` asks for, and those that it may be called for.
     pub(super) fn functions_with_marked_assignments(
         &self,
         file: FileId,
-        includes_captured: bool,
     ) -> (crate::util::FxHashSet<Node>, crate::util::FxHashSet<Node>) {
         let (hir, bound) = (self.hir(file), self.bound(file));
         let is_never_checked =
             |c: &Self, e: ExprId| bound.is_unchecked(e.idx()) || c.is_never_checked(hir[e].pos);
-        let mut captured_in = crate::util::FxHashSet::default();
         let mut markers = Vec::new();
         for e in (0..hir.exprs.len()).map(|i| ExprId(i as u32)) {
             let symbol = bound.symbol_of_expr(e);
@@ -2421,16 +2529,6 @@ impl Checker<'_, '_> {
                 || bound.get_assignment_target_kind(hir, e) == AssignmentKind::Definite
             {
                 continue;
-            }
-            // An immediately invoked function may ask too.
-            if includes_captured
-                && self.is_parameter_or_mutable_local_variable(file, symbol)
-                && let Some(function) = self.function_that_declares(file, symbol)
-                && hir.find_ancestor(hir.parent(hir.node(e)), |n| {
-                    super::flow::is_function_or_source_file(hir.kind(n))
-                }) != function
-            {
-                captured_in.insert(function);
             }
             if self.is_declared_without_initializer(file, e)
                 || self.is_captured_with_outer_flow(file, symbol, e)
@@ -2472,7 +2570,6 @@ impl Checker<'_, '_> {
             }
             may_be_marked.insert(function);
         }
-        may_be_marked.extend(captured_in);
         (marked, may_be_marked)
     }
 

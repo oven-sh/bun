@@ -862,7 +862,7 @@ impl Checker<'_, '_> {
         if names.is_empty() {
             return;
         }
-        let (marked, _) = self.functions_with_marked_assignments(file, false);
+        let (marked, _) = self.functions_with_marked_assignments(file);
         for (stmt, alias) in names {
             if super::flow::is_marked(hir, &marked, hir.node(stmt)) {
                 self.note_alias_looked_up(alias);

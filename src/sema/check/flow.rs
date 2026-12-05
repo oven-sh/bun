@@ -2818,7 +2818,11 @@ impl<'p, 's> Checker<'p, 's> {
     /// Returns the name of `symbol.ValueDeclaration`, if that's a variable declaration, parameter
     /// or binding element in `file`.
     #[inline(always)]
-    fn name_of_value_declaration(&self, file: FileId, symbol: SymbolId) -> Option<PatId> {
+    pub(super) fn name_of_value_declaration(
+        &self,
+        file: FileId,
+        symbol: SymbolId,
+    ) -> Option<PatId> {
         self.name_of_value_declaration_in(self.bound(file), file, symbol)
     }
 

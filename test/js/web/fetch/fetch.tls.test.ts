@@ -1587,7 +1587,8 @@ describe.concurrent("fetch-tls", () => {
     });
   }
 
-  it("fetch timeout works on tls", async () => {
+  // Alone: the others keep the event loop busy for longer than the threshold.
+  it.serial("fetch timeout works on tls", async () => {
     const over = Promise.withResolvers<void>();
     using server = Bun.serve({
       tls: validTls,

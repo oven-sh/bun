@@ -272,6 +272,26 @@ pub(crate) fn has_one_name(extra: &[u8], name: &[u8], flags: u16) -> bool {
     fields(extra).all(|(id, _)| id != id::UNICODE_PATH) || unicode_paths_agree(extra, name, flags)
 }
 
+/// Whether it is UTF-8 to unzip, which only counts the bytes, with more of them for a character than it takes.
+fn has_long_forms(mut bytes: &[u8]) -> bool {
+    let mut has_one = false;
+    while let Some(first) = bytes.first() {
+        let len = first.leading_ones() as usize;
+        match bytes.split_at_checked(len.max(1)) {
+            Some(([_, more @ ..], rest))
+                if len != 1 && len <= 6 && more.iter().all(|it| it.leading_ones() == 1) =>
+            {
+                let start = u32::from(first & (0x7f >> len));
+                let value = (more.iter()).fold(start, |all, it| all << 6 | u32::from(it & 0x3f));
+                has_one |= len != 0 && value >> (5 * len - 4).max(7) == 0;
+                bytes = rest;
+            }
+            _ => return false,
+        }
+    }
+    has_one
+}
+
 #[inline(never)]
 #[optimize(size)]
 fn unicode_paths_agree(extra: &[u8], name: &[u8], flags: u16) -> bool {
@@ -284,8 +304,9 @@ fn unicode_paths_agree(extra: &[u8], name: &[u8], flags: u16) -> bool {
     let taken = unicode_paths(extra, name).next();
     let taken = taken.filter(|_| !is_utf8).unwrap_or(name);
     // zip takes two bytes for the last character of ASCII.
-    let is_taken =
-        first == taken || strings::split(first, b"\xc1\xbf").eq(strings::split(taken, b"\x7f"));
+    let is_taken = !has_long_forms(taken)
+        && (first == taken
+            || strings::split(first, b"\xc1\xbf").eq(strings::split(taken, b"\x7f")));
     // Some take any version, and some take a field to be written for the one in front of it.
     (!taken.is_ascii() || text::may_stand_for(name, taken))
         && all.all(|it| it.path == first && (!it.is_for_name || is_taken))

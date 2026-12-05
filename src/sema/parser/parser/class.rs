@@ -649,9 +649,14 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         key = declared_key(key, name_token, is_default);
         flags |= member_name_flags(name_token, name_kind, key);
         // Neither `tryParseConstructorDeclaration` nor a property with a missing name looks for a `?`.
+        // `parseAccessorDeclaration` doesn't either.
         let mut question = None;
         if self.token() == T::Question
             && has_name
+            && (kind == MemberKind::Property
+                || self.options.compiles
+                || self.is_ecmascript
+                || self.is_for_oxc())
             && !(self.recovers() && is_keyword && kind == MemberKind::Property && !is_generator)
         {
             question = Some(self.pos());

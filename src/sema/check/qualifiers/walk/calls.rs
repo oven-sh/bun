@@ -121,7 +121,6 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         } = hir[call];
         let is_optional = chain != Chain::No
             || matches!(hir[callee].kind, ExprKind::Dot { chain, .. } if chain != Chain::No);
-        let before = is_optional.then(|| self.state.clone());
         let receiver = match hir[callee].kind {
             ExprKind::Dot { obj, .. } => {
                 let value = self.expr(obj);
@@ -136,6 +135,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         };
         let outer = self.state.condition.clone();
         let ways_out = self.frame.ways_out;
+        let mut before = None;
         if is_optional {
             // It decides whether the arguments are evaluated.
             let decides = match hir[callee].kind {
@@ -143,6 +143,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 _ => self.value_of(callee).whole(),
             };
             self.state.condition.join(&decides);
+            before = Some(self.state.clone());
         }
         let resolved = self.c.resolved_signature(self.file, e);
         let target = resolved
@@ -1048,7 +1049,11 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                     summary.result.give_later(&operand_text(hir, it));
                 }
                 QualifierKind::Gives => summary.gives.push(operand_text(hir, it)),
-                QualifierKind::By | QualifierKind::When | QualifierKind::Rejects => {}
+                QualifierKind::By
+                | QualifierKind::When
+                | QualifierKind::Rejects
+                | QualifierKind::That
+                | QualifierKind::Refines => {}
             }
         }
         summary

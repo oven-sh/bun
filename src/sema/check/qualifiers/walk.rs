@@ -265,7 +265,11 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 QualifierKind::Throws | QualifierKind::Rejects => {
                     self.frame.throws_never |= is_never(hir, it.operand_ty);
                 }
-                QualifierKind::By | QualifierKind::Gives | QualifierKind::When => {}
+                QualifierKind::By
+                | QualifierKind::Gives
+                | QualifierKind::When
+                | QualifierKind::That
+                | QualifierKind::Refines => {}
             }
         }
         match func.body {
@@ -720,7 +724,11 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             caught,
             mut leaves,
         } = around;
-        self.frame.ways_out = self.frame.ways_out.saturating_sub(caught);
+        if handler.is_some() {
+            self.frame.ways_out = self.frame.ways_out.saturating_sub(caught);
+        } else if let Some(around) = self.frame.tries.last_mut() {
+            around.caught += caught;
+        }
         if handler.is_some() {
             let after = std::mem::replace(&mut self.state, leaves.clone());
             if param.is_some() {

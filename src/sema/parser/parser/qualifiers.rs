@@ -14,6 +14,7 @@ fn kind_at(text: &[u8], start: u32, end: u32) -> Option<QualifierKind> {
         b"needs" => QualifierKind::Needs,
         b"gives" => QualifierKind::Gives,
         b"when" => QualifierKind::When,
+        b"refines" => QualifierKind::Refines,
         _ => return None,
     })
 }
@@ -67,7 +68,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let pos = self.pos();
         self.next();
         let start = self.pos();
-        self.qualifier_operand();
+        match kind {
+            QualifierKind::Refines => self.refined_function(),
+            _ => self.qualifier_operand(),
+        }
         self.finish_qualifier(ty, kind, pos, start, TypeNodeId::NONE)
     }
 
@@ -138,6 +142,31 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         });
     }
 
+    /// `f on grant`, `args.every(isSafe) on value`
+    fn refined_function(&mut self) {
+        let mut depth = 0;
+        loop {
+            match self.token() {
+                T::OpenParen | T::OpenBracket => depth += 1,
+                T::CloseParen | T::CloseBracket => depth -= 1,
+                T::Identifier if depth == 0 && self.is_at(b"on ") => {
+                    self.next();
+                    self.identifier_name();
+                    return;
+                }
+                T::Eof | T::OpenBrace | T::CloseBrace | T::Semicolon => {
+                    self.expect(T::Identifier);
+                    return;
+                }
+                _ => {}
+            }
+            self.next();
+            if self.has_failed() {
+                return;
+            }
+        }
+    }
+
     /// `F`, `F<..>` or `F(..)`
     fn qualifier_operand(&mut self) {
         self.identifier_name();
@@ -163,6 +192,55 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 return;
             }
         }
+    }
+
+    /// At a `{`.
+    #[inline]
+    pub(super) fn is_start_of_condition(&mut self) -> bool {
+        self.has_qualifiers()
+            && self.look_ahead(|p| {
+                p.next();
+                let is_name = p.is_identifier();
+                p.next();
+                is_name && p.token() == T::Bar
+            })
+    }
+
+    /// `{ x | x > 0 }`
+    #[cold]
+    #[inline(never)]
+    pub(super) fn condition_type(&mut self) -> TypeNodeId {
+        let pos = self.pos();
+        self.next();
+        let start = self.pos();
+        let mut depth = 0;
+        loop {
+            match self.token() {
+                T::CloseBrace if depth == 0 => break,
+                T::OpenBrace | T::OpenParen | T::OpenBracket => depth += 1,
+                T::CloseBrace | T::CloseParen | T::CloseBracket => depth -= 1,
+                T::Eof | T::Semicolon => break,
+                _ => {}
+            }
+            self.next();
+            if self.has_failed() {
+                break;
+            }
+        }
+        let operand = (start, self.prev_end());
+        self.expect(T::CloseBrace);
+        let ty = self.finish_type(TypeNodeKind::Keyword(Keyword::Unknown), pos);
+        if !self.has_failed() {
+            self.f.qualifiers.push(Qualifier {
+                ty,
+                kind: QualifierKind::That,
+                end_of_type: self.prev_end(),
+                pos,
+                operand,
+                operand_ty: TypeNodeId::NONE,
+            });
+        }
+        ty
     }
 
     #[inline]

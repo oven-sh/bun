@@ -1372,9 +1372,12 @@ impl Unused<'_, '_> {
                 self.note_name(scope, first, meaning, bit);
             }
         }
-        // `T when feature()`
+        // `T when feature()`, `{ x | isValid(x) }`
         for it in hir.qualifiers.iter() {
-            if it.kind != QualifierKind::When {
+            if !matches!(
+                it.kind,
+                QualifierKind::When | QualifierKind::That | QualifierKind::Refines
+            ) {
                 continue;
             }
             let text = &hir.text[it.operand.0 as usize..it.operand.1 as usize];

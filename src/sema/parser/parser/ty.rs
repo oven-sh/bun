@@ -756,8 +756,11 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             T::OpenBrace => {
                 let first = self.lx.first_byte_of_next();
                 let can_be_mapped = matches!(first, 0 | b'+' | b'-' | b'r' | b'[');
-                return match can_be_mapped && self.look_ahead(Self::is_start_of_mapped_type) {
-                    true => self.mapped_type(),
+                if can_be_mapped && self.look_ahead(Self::is_start_of_mapped_type) {
+                    return self.mapped_type();
+                }
+                return match self.is_start_of_condition() {
+                    true => self.condition_type(),
                     false => self.type_literal(),
                 };
             }

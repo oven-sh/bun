@@ -68,6 +68,7 @@ mod loop_cycles;
 mod mapped;
 mod order;
 mod print;
+mod proofs;
 mod qualifiers;
 pub(crate) mod regexp_scanner;
 mod relate;
@@ -293,6 +294,8 @@ pub struct Program<'s> {
     package_names_of_linked_files: std::sync::OnceLock<FxHashMap<FileId, Vec<u8>>>,
     /// `None`: no file has a qualifier.
     vocabulary: Option<qualifiers::Vocabulary<'s>>,
+    /// A file has a `{ x | x > 0 }`.
+    has_conditions: bool,
     /// See `Checker::modules_that_export`. Built on first use.
     exporting_modules: std::sync::OnceLock<errors_declaration_emit::ExportingModules>,
     /// What `exporting_modules` returns to a task that was discarded.
@@ -614,6 +617,7 @@ pub struct ProgramInputs {
     node_counts: Vec<(bool, [usize; 10])>,
     aot_symbols: aot::ProgramSymbols,
     qualifiers: Option<qualifiers::Declared>,
+    has_conditions: bool,
 }
 
 impl ProgramInputs {
@@ -639,6 +643,7 @@ impl ProgramInputs {
             node_counts: counts.collect(),
             aot_symbols: aot::ProgramSymbols::resolve(files),
             qualifiers: qualifiers::Declared::read(files),
+            has_conditions: proofs::are_there_conditions(files),
         }
     }
 }
@@ -705,6 +710,7 @@ impl<'s> Program<'s> {
             auto_array_type,
             package_names_of_linked_files: Default::default(),
             vocabulary: (inputs.qualifiers.as_ref()).map(|it| it.in_arena(session.arena())),
+            has_conditions: inputs.has_conditions,
             exporting_modules: Default::default(),
             no_exporting_modules: Default::default(),
             exporting_modules_stopped_at: std::sync::atomic::AtomicU32::new(u32::MAX),

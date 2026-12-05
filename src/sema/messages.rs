@@ -64,6 +64,20 @@ const OWN_MESSAGES: &[(u32, &str)] = &[
         100810,
         "This type is 'any', and nothing that it's made from is.",
     ),
+    (100811, "'{0}' is false for {1}, which returns {2}."),
+    (100812, "Can't prove '{0}'."),
+    (100813, "'{0}' is false for {1}, which {2} calls."),
+    (100814, "The checker can't read this condition: '{0}'."),
+    (100815, "'{0}' is false for {1}."),
+    (
+        100816,
+        "'{0}' has conditions on its parameters, so it can only be called.",
+    ),
+    (
+        100817,
+        "A condition can only be on a variable, or on a parameter or the result of a function with a name.",
+    ),
+    (100818, "Can't check the conditions that apply here."),
 ];
 
 /// Returns the category and text of message `code`. `{0}`, `{1}`, ... are placeholders for its arguments.

@@ -44,7 +44,12 @@ impl Declared {
         for &file in files.order {
             let hir = files.hir(file);
             // TypeScript has an error for `Promise<T, E>`, which has to stay where nothing else is used.
-            let is_used = |it: &Qualifier| it.kind != QualifierKind::Rejects;
+            let is_used = |it: &Qualifier| {
+                !matches!(
+                    it.kind,
+                    QualifierKind::Rejects | QualifierKind::That | QualifierKind::Refines
+                )
+            };
             if hir.origins.is_empty() && !hir.qualifiers.iter().any(is_used) {
                 continue;
             }

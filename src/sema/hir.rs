@@ -2494,6 +2494,10 @@ pub enum QualifierKind {
     Gives,
     /// `T when C`: the value exists only where `C` holds.
     When,
+    /// `T refines f on grant`, on a return type: how the result has to relate to that of another function.
+    Refines,
+    /// `{ x | x > 0 }`: a condition on the value. `ty` is `unknown`, so `number & { x | x > 0 }` is `number`.
+    That,
 }
 
 /// A suffix of a type that TypeScript doesn't have. It isn't part of the type: the checker computes the same type

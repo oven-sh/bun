@@ -107,7 +107,10 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// The declaration that a type reference names, and for an interface all of them.
-    fn declarations_named_by(&mut self, (file, ty): Place) -> SmallVec<[(FileId, Decl); 2]> {
+    pub(in crate::check) fn declarations_named_by(
+        &mut self,
+        (file, ty): Place,
+    ) -> SmallVec<[(FileId, Decl); 2]> {
         let TypeNodeKind::Ref { name, .. } = self.hir(file)[ty].kind else {
             return SmallVec::new();
         };
@@ -263,6 +266,10 @@ impl<'p, 's> Checker<'p, 's> {
                 if args.len() == 2 && self.is_named(place, &[b"Record"]) {
                     return Some((place.0, hir.id_at(args, 1)));
                 }
+                let maps: [&[u8]; 3] = [b"Map", b"ReadonlyMap", b"WeakMap"];
+                if name.is_none() && args.len() == 2 && self.is_named(place, &maps) {
+                    return Some((place.0, hir.id_at(args, 1)));
+                }
                 let lists: [&[u8]; 10] = [
                     b"Array",
                     b"ReadonlyArray",
@@ -325,7 +332,7 @@ impl<'p, 's> Checker<'p, 's> {
         thrown.is_some_and(|it| is_never(hir, it.operand_ty))
     }
 
-    pub(super) fn only_call_signature(&mut self, ty: TypeId) -> Option<SigId> {
+    pub(in crate::check) fn only_call_signature(&mut self, ty: TypeId) -> Option<SigId> {
         match self.structured_members(ty)?.call_signatures() {
             &[only] => Some(only),
             _ => None,

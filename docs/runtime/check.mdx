@@ -483,6 +483,7 @@ TypeScript describes what a value is. A qualifier describes where a value comes 
 | `needs F`  | A return type          | Something has to give `F` before the call                         |
 | `gives F`  | A return type          | `F` holds once the function has returned                          |
 | `when C`   | The type of a variable | The variable exists only where a condition has established `C`    |
+| `refines`  | A return type          | The result allows no more than [another function](#conditions)    |
 
 ### Origins
 
@@ -550,6 +551,58 @@ send();
 ```txt
 app.ts(4,1): error TS100803: 'send' needs 'Config', and nothing gives it before this call: send.
 ```
+
+### Conditions
+
+Write `{ name | condition }` in an intersection to say what is true of a value. `bun check` proves the condition for every call. If the condition is false, the error shows a call that breaks it.
+
+```ts app.ts icon="/icons/typescript.svg"
+type Index = number & { n | Number.isInteger(n) && n >= 0 };
+
+function half(n: Index): Index {
+  return n >> 1;
+}
+
+function largest(all: number[]): number & { r | all.every(x => !(x > r)) } {
+  let best = -Infinity;
+  for (const x of all) if (x > best) best = x;
+  return best;
+}
+```
+
+```txt
+app.ts(3,26): error TS100811: 'Number.isInteger(n) && n >= 0' is false for half(2147483648), which returns -1073741824.
+```
+
+A condition can be on a parameter, on a result, or on a variable. A condition on a result can use the parameters. The function needs a name, because Bun checks the condition where the function is called. A type predicate such as `n is Index` has to establish the condition.
+
+`refines` compares the result with that of another function:
+
+```ts app.ts icon="/icons/typescript.svg"
+function canEdit(p: Path): boolean {
+  return !p.isConfig && p.dir === "work";
+}
+
+function canRead(p: Path): boolean refines canEdit on grant {
+  return p.dir === "work";
+}
+```
+
+```txt
+app.ts(5,28): error TS100811: 'refines canEdit on grant' is false for canRead({ dir: "work", isConfig: true }), which returns true.
+```
+
+| After `on` | Meaning                                                         |
+| ---------- | --------------------------------------------------------------- |
+| `grant`    | If this function returns `true` or `"allow"`, so does the other |
+| `deny`     | If the other function returns `"deny"`, so does this one        |
+| `value`    | Both functions return the same                                  |
+
+Bun reports a condition that it can neither prove nor break as `Can't prove`. Make the condition weaker, add a check to the code, or add a condition to a parameter. Conditions can use numbers, strings, booleans, arrays, the functions of `Math` and `Number`, and your own functions.
+
+A proof holds for a call that returns. It doesn't show that a loop ends. Bun takes the types as given, and takes what a `declare function` says about its result as given. A condition on an object or an array is checked where the value is assigned, not where its contents change later.
+
+Like the checks of origins, proofs find mistakes. They aren't a security boundary.
 
 ### Two more options
 

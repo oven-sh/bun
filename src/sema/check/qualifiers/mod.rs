@@ -114,7 +114,14 @@ impl<'p, 's> Checker<'p, 's> {
         let Some(vocabulary) = &self.p.vocabulary else {
             return false;
         };
-        let is_used = |it: &Qualifier| it.kind != hir::QualifierKind::Rejects;
+        let is_used = |it: &Qualifier| {
+            !matches!(
+                it.kind,
+                hir::QualifierKind::Rejects
+                    | hir::QualifierKind::That
+                    | hir::QualifierKind::Refines
+            )
+        };
         !vocabulary.origins.is_empty() || self.hir(file).qualifiers.iter().any(is_used)
     }
 

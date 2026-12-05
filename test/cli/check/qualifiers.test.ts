@@ -1242,6 +1242,27 @@ export function g(m: Message by plugin) {
 }`);
   });
 
+  test("values of a map, an optional call behind a call, and a try without a catch", async () => {
+    await expectMarkedLines(`${declarations}
+declare const env: Map<string, string by user>;
+env.set("cwd", getCwd()); // error
+env.set("cwd", "/tmp");
+declare const raw: Map<string, string by repo>;
+declare function take(all: Map<string, string by user>): void;
+take(raw); // error
+declare function connect(): { ping(): void } | null gives Connected;
+declare function send(): void needs Connected;
+connect()?.ping();
+send();
+declare function readQueue(): { from: string } by repo;
+declare function allow(): void by user;
+declare function fail(): never;
+if (readQueue().from !== "root") {
+  try { fail(); } finally { console.log("done"); }
+}
+allow(); // error`);
+  });
+
   test("what runs the code of a value of a guest", async () => {
     await expectMarkedLines(`
 declare const a: any by guest;
@@ -1781,5 +1802,341 @@ console.log(greet(name));
     const { stderr, exitCode } = await run(String(dir), [bunExe(), "compile", "a.ts", "--outfile", "a.exe"]);
     expect(stderr).toContain("error: TS100800: 'string by repo' is not assignable to 'string by host'.");
     expect(exitCode).toBe(1);
+  });
+});
+
+describe.concurrent("conditions", () => {
+  const types = `
+type Nat = number & { n | Number.isInteger(n) && n >= 0 };
+declare function takesNat(n: Nat): void;
+`;
+  const errorsOf = async (source: string) => (await check({ "a.ts": types + source })).errors;
+
+  test("what is proved", async () => {
+    expect(
+      await errorsOf(`
+export function abs(x: number & { x | !Number.isNaN(x) }): number & { r | r >= 0 } {
+  return x < 0 ? -x : x;
+}
+export function clamp(x: number, lo: number, hi: number & { h | lo <= h }): number & { r | r >= lo && r <= hi } {
+  if (x >= lo) return x <= hi ? x : hi;
+  return lo;
+}
+export function find(xs: number[], x: number): number & { r | r === -1 || xs[r] === x } {
+  for (let i = 0; i < xs.length; i++) if (xs[i] === x) return i;
+  return -1;
+}
+export function biggest(xs: number[]): number & { r | xs.every(x => !(x > r)) } {
+  let best = -Infinity;
+  for (const x of xs) if (x > best) best = x;
+  return best;
+}
+export function positives(xs: number[]): number[] & { r | r.every(x => x > 0) } {
+  const out: number[] = [];
+  for (const x of xs) if (x > 0) out.push(x);
+  return out;
+}
+export function search(xs: number[], x: number): Nat {
+  let lo = 0, hi = xs.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (xs[mid]! < x) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
+export function factorial(n: Nat): number & { r | r >= 1 } {
+  return n === 0 ? 1 : n * factorial(n - 1);
+}
+export function half(n: Nat): Nat { return Math.floor(n / 2); }
+export function wrap(
+  i: number & { i | Number.isSafeInteger(i) },
+  n: number & { n | Number.isSafeInteger(n) && n > 0 },
+): number & { r | r > -n && r < n } { return i % n; }
+export function use(xs: string[], x: number) {
+  takesNat(3);
+  takesNat(xs.length);
+  if (x > 5 && x % 1 === 0) takesNat(x);
+}
+`),
+    ).toEqual([]);
+  });
+
+  test("what isn't true, with a call that shows it", async () => {
+    expect(
+      await errorsOf(`
+export function abs(x: number): number & { r | r >= 0 } { return x < 0 ? -x : x; }
+export function max(a: number, b: number): number & { r | r >= a && r >= b } { return a > b ? a : b; }
+export function positives(xs: number[]): number[] & { r | r.every(x => x > 0) } { return xs.filter(x => x >= 0); }
+export function half(n: Nat): Nat { return n >> 1; }
+takesNat(-1);
+export function use(xs: string[]) { takesNat(xs.length - 1); }
+export async function later() { await 0; takesNat(0.5); }
+`),
+    ).toMatchInlineSnapshot(`
+      [
+        "a.ts(5,33): error TS100811: 'r >= 0' is false for abs(NaN), which returns NaN.",
+        "a.ts(6,44): error TS100811: 'r >= a && r >= b' is false for max(0, NaN), which returns NaN.",
+        "a.ts(7,42): error TS100811: 'r.every(x => x > 0)' is false for positives([0]), which returns [0].",
+        "a.ts(8,31): error TS100811: 'Number.isInteger(n) && n >= 0' is false for half(2147483648), which returns -1073741824.",
+        "a.ts(9,1): error TS100815: 'Number.isInteger(n) && n >= 0' is false for takesNat(-1).",
+        "a.ts(10,37): error TS100813: 'Number.isInteger(n) && n >= 0' is false for takesNat(-1), which use([]) calls.",
+        "a.ts(11,42): error TS100813: 'Number.isInteger(n) && n >= 0' is false for takesNat(0.5), which later() calls.",
+      ]
+    `);
+  });
+
+  test("the result of another function", async () => {
+    expect(
+      await errorsOf(`
+declare const process: { env: Record<string, string> };
+export function isReadOnly(a: string): boolean { return a === "list" || a === "info"; }
+export function isSafe(args: string[]): boolean refines args.every(a => isReadOnly(a)) on grant {
+  for (const a of args) if (!isReadOnly(a)) return false;
+  return true;
+}
+export function isSafeToo(args: string[]): boolean refines args.every(a => isReadOnly(a)) on grant {
+  for (const a of args) if (!isReadOnly(a) && a !== "--") return false;
+  return true;
+}
+interface Path { dir: string; isConfig: boolean }
+export function canEdit(p: Path): boolean { return !p.isConfig && p.dir === "work"; }
+export function canPreview(p: Path): boolean refines canEdit on grant { return canEdit(p) && p.dir !== ""; }
+export function canRead(p: Path): boolean refines canEdit on grant { return p.dir === "work"; }
+export function decide(p: Path): "allow" | "ask" refines other on grant { return p.isConfig ? "ask" : "allow"; }
+export function other(p: Path): "allow" | "ask" { return p.dir === "work" && !p.isConfig ? "allow" : "ask"; }
+`),
+    ).toMatchInlineSnapshot(`
+      [
+        "a.ts(11,44): error TS100811: 'refines args.every(a => isReadOnly(a)) on grant' is false for isSafeToo(["--"]), which returns true.",
+        "a.ts(18,35): error TS100811: 'refines canEdit on grant' is false for canRead({ dir: "work", isConfig: true }), which returns true.",
+        "a.ts(19,34): error TS100811: 'refines other on grant' is false for decide({ dir: "", isConfig: false }), which returns "allow".",
+      ]
+    `);
+  });
+
+  test("where nothing is checked", async () => {
+    expect(
+      await errorsOf(`
+export const half = (n: Nat): Nat => Math.floor(n / 2);
+[1, 2].map(half);
+export interface P { age: Nat }
+export type F = (x: number) => number & { r | r > 0 };
+export function later(x: number) { a: for (;;) { takesNat(x); break a; } }
+export class C { m(n: Nat) { return n; } field = takesNat(1); }
+export function odd(x: number): number & { r | r ** } { return x; }
+`),
+    ).toMatchInlineSnapshot(`
+      [
+        "a.ts(6,12): error TS100816: 'half' has conditions on its parameters, so it can only be called.",
+        "a.ts(7,27): error TS100817: A condition can only be on a variable, or on a parameter or the result of a function with a name.",
+        "a.ts(8,41): error TS100817: A condition can only be on a variable, or on a parameter or the result of a function with a name.",
+        "a.ts(9,50): error TS100818: Can't check the conditions that apply here.",
+        "a.ts(10,23): error TS100817: A condition can only be on a variable, or on a parameter or the result of a function with a name.",
+        "a.ts(10,50): error TS100818: Can't check the conditions that apply here.",
+        "a.ts(11,42): error TS100814: The checker can't read this condition: '*'.",
+      ]
+    `);
+  });
+
+  test("callbacks, type predicates, and arrays that other code can change", async () => {
+    await expectMarkedLines(`${types}
+function half(n: Nat): Nat { return Math.floor(n / 2); }
+declare function other(x: unknown): number;
+export const a = (xs: number[]) => xs.map(x => half(x)); // error
+export const b = (xs: string[]) => xs.map((x, i) => half(i));
+export const c = (n: Nat, xs: string[]) => xs.map(() => half(n));
+export function d(x: object) { return { a: half(-1), ...x }; } // error
+export function e(x: number) { console.log(half(3)); other(half(x)); } // error
+export function f(): number[] & { r | r.length === 0 } { // error
+  const out: number[] = [];
+  const add = () => { out.push(1); };
+  add();
+  return out;
+}
+export function g(): number[] & { r | r.length === 0 } { // error
+  const out: number[] = [], same = out;
+  same.push(1);
+  return out;
+}
+export const list: Nat[] = []; // error
+export function isNat(n: number): n is Nat { return Number.isInteger(n) && n >= 0; }
+export function isNatToo(n: number): n is Nat { return n >= 0; } // error
+export function h(x: number) { if (isNat(x)) half(x); }
+`);
+  });
+
+  test("what could get past the checks", async () => {
+    const source = `
+import { half, type Nat } from "./b";
+import * as m from "./b";
+import other from "./b";
+declare function takesNat(n: Nat): void;
+m.half(-1); // error
+[-1].map(half); // error
+[-1].map(m.half); // error
+other(-1); // error
+export function many(b: boolean[]) {
+  let s = 0;
+  if (b[0]) s += 1; if (b[1]) s += 1; if (b[2]) s += 1; if (b[3]) s += 1; if (b[4]) s += 1; if (b[5]) s += 1; if (b[6]) s += 1; if (b[7]) s += 1;
+  takesNat(3);
+  takesNat(-1); // error
+}
+export function fin1() { try { return 1; } finally { takesNat(-1); } } // error
+export function fin2(): number[] & { r | r.length === 0 } { const out: number[] = []; try { return out; } finally { out.push(1); } } // error
+interface Path { dir: string }
+export function decide(p: Path): "allow" | "deny" { return p.dir === "x" ? "allow" : "deny"; }
+export function canRead(p: Path): boolean refines decide on grant { return true; } // error
+export function isNat(n: number): n is Nat; // error
+export function isNat(n: number): boolean { return true; }
+export async function canRead2(p: Path): Promise<boolean> refines decide on grant { return false; } // error
+let n = 5; function change() { n = -1; } change(); takesNat(n); // error
+export function cls() { let n = 1; class K { m() { n = -1; } } n = 1; new K().m(); takesNat(n); } // error
+export function self(): unknown[] & { r | r.length === 0 } { const a: unknown[] = []; a.push(a); return a; } // error
+let x1: Nat; x1 = 3;
+declare const limit: Nat; takesNat(limit);
+export function opt(n?: Nat) { if (n !== undefined) takesNat(n); } opt(); opt(1); opt(-1); // error
+declare const s: string | undefined; if (s !== undefined) takesNat(-1); // error
+export function late() { let n = 1; setTimeout(() => takesNat(n), 0); n = -1; } // error
+declare function setTimeout(f: () => void, n: number): void;
+export function und(b: boolean): boolean & { r | r } { const x = b ? 4 : undefined; return x === undefined || !b; } // error
+export function nest(xs: number[], ys: number[]): number & { r | r > 0 } { // error
+  const b = xs.every(x => x > 0); if (xs.length > 0 && ys.length > 0) { const q = xs[0]!, p = ys[0]!; if (q < 5 && ys.every(y => b)) return p; } return 1; }
+let y: Nat = 1; y = -1; // error
+interface Tool { canRead(p: Path): boolean refines decide on grant } // error
+export function res(result: boolean): boolean refines id on grant { return result; }
+export function id(x: boolean) { return x; }
+export function empties(): boolean & { r | r } { return ([] as number[]) === ([] as number[]); } // error
+export function truthy(x: {}): boolean & { r | r } { return !!x; } // error
+let reas = (x: number) => x > 0; reas = x => true;
+export function usesReas(x: number): boolean & { r | !r || reas(x) } { return x > 0; } // error
+export function inl() { return ((x: number): Nat => -1)(1); } // error
+export function dflt(n: Nat = -1): Nat { return n; } // error
+export function dflt2(n: Nat = 1): Nat { return n; }
+export function forin(o: object) { for (const k in o) takesNat(k.length); }
+export function forof(o: Set<string>) { for (const k of o) takesNat(k.length - 1); } // error
+let count: Nat = 0; export function inc() { count++; } export function dec() { count--; } // error
+export function nan(ys: number[], i: number): number & { r | r === r } { const out = [1]; out[0] = ys[i]!; return out[0]! + 1; } // error
+`;
+    const b = `export type Nat = number & { n | Number.isInteger(n) && n >= 0 };
+export function half(n: Nat): Nat { return Math.floor(n / 2); }
+export default half;
+`;
+    await expectMarkedLines(source, { "b.ts": b });
+  });
+
+  test("more of what could get past the checks", async () => {
+    const source = `
+import { half, type Nat } from "./b";
+import * as m from "./b";
+declare function takesNat(n: Nat): void;
+interface Config { port: number }
+const config: Config & { c | c.port > 0 } = { port: 80 };
+export function setPort(port: number) { config.port = port; }
+export function getPort(): number & { r | r > 0 } { return config.port; } // error
+const list: number[] & { l | l.length > 0 } = [1]; list.pop();
+export function l0(): number & { r | r > 0 } { return list.length; } // error
+type Int = number & { n | Number.isInteger(n) }; type Nat2 = Int & { n | n >= 0 }; type Port = Nat2 & { n | n <= 65535 }; type UserPort = Port & { n | n >= 1024 };
+export function f1(n: UserPort) {} f1(2000.5); // error
+export function g1(): UserPort { return 2000.5; } // error
+export function h1(): import("./b").Nat { return -1; } // error
+export function i1() { const r = m.half(-1); return r; } // error
+export function i2(a: [number]) { const r = half(...a); return r; } // error
+function drain(xs: number[]) { xs.some(x => { xs.pop(); return false; }); }
+export function d1(xs: number[] & { xs | xs.length > 0 }): number & { r | r > 0 } { drain(xs); return xs.length; } // error
+interface Path { dir: string }
+function canEdit(p: Path): boolean { return p.dir === "x"; }
+type Safe = boolean refines canEdit on grant; // error
+export function canRead(p: Path): Safe { return true; }
+export function canRead3(p: Path): boolean refines canEdit /* x */	on grant { return true; } // error
+export function sw(xs: number[]) { let n = 1; for (const x of xs) { n = -1; switch (x) { case 1: continue; case 2: break; default: break; } n = 1; } takesNat(n); } // error
+let ready = false; function init() { ready = true; }
+export function rd(): boolean & { r | !r } { if (ready) return false; init(); return ready; } // error
+function slow(x: number): number { let s = 0; for (let i = 0; i < x; i++) s += i; return s; }
+export function mp(xs: number[]): boolean & { r | r } { const all = xs.map(x => slow(x)); return all.length < 2 || all[0] === all[1] || all[0] !== all[0]; } // error
+export function ov(n: number): number; 
+export function ov(n: Nat): number { takesNat(n); return n; } ov(-1); // error
+export function o1(): number[] & { r | r.length === 1 } { const out = [1]; out.map((x, i, all) => all.push(2)); return out; } // error
+export function o2(): number[] & { r | r.length === 0 } { let b: number[] = [0]; const a = (b = []); a.push(1 as never); return b; } // error
+export function o3(): number[] & { r | r.length === 1 } { const out = [1]; const drop = () => { out.length--; }; drop(); return out; } // error
+export async function as1() { let n = 1; (async () => { await 0; n = -1; })(); n = 1; await 0; await 0; takesNat(n); } // error
+let limit = 5; const lower = () => { limit = 1; }; lower(); export const x: number & { x | x < limit } = 3; // error
+export function vr() { var n = 1; for (let i = 0; i < 3; i++) { takesNat(n); var n = -1; } } // error
+export function df(o: { a?: number }): number & { r | r === 1 } { let x = 1; const { a = (x = 2) } = o; return x; } // error
+export function ty(): number & { r | r === 1 } { let x = 1; const s = typeof (x = 2); return x; } // error
+export function tx(xs: number[]): boolean & { r | r } { const a = \`\${xs}\`; xs.push(1); return a === \`\${xs}\`; } // error
+export function dt(d: Date, e: Date): boolean & { r | r } { const a = d < e; d.setTime(0); return a === (d < e); } // error
+function ap(xs: number[], f: (x: number) => boolean): boolean { return xs.every(f); }
+export function t(xs: number[], n: number): boolean & { r | r } { return ap(xs, x => x > n); } // error
+export function ok1(x: number): number & { r | r >= LIMIT } { return x > LIMIT ? x : LIMIT; } // error
+const LIMIT = Math.floor(10.5);
+`;
+    await expectMarkedLines(source, {
+      "b.ts": `export type Nat = number & { n | Number.isInteger(n) && n >= 0 };
+export function half(n: Nat): Nat { return Math.floor(n / 2); }
+`,
+    });
+  });
+
+  test("loops that are left in finally, globals, and what never returns", async () => {
+    const source = `
+import type { Nat } from "./b";
+import * as m from "./b";
+declare function takesNat(n: Nat): void;
+declare function setTimeout(f: () => void, n: number): void;
+export function fi1(): number & { r | r > 0 } { for (;;) { try { throw 0; } finally { break; } } return -1; } // error
+const limits = [1, 2, 3]; function current(): number { return limits.length; } let used: number & { u | u <= current() } = 0; // error
+export function get(): number & { r | r <= current() } { return used; } // error
+gn ||= -1; // error
+[gn] = [-1]; // error
+gn **= -1; // error
+for (gn of [-1]) {} // error
+globalThis.gn = -1; // error
+export function lab() { a: for (;;) { gn = -1; break a; } } // error
+[-1].map(m["half"]); // error
+export const api: { half(n: number): number } = m; // error
+export function vr(xs: number[]) { for (var x of xs) if (Number.isInteger(x) && x >= 0) setTimeout(() => takesNat(x), 0); } // error
+export function thr(): number & { r | r === 1 } { const out: number[] = [1]; try { throw out; } catch (e) { (e as number[]).push(1); } return out.length; } // error
+export function cap(xs: number[], ys: number[], vs: number[]): boolean & { r | r } { // error
+  const a = xs.map(x => ys.every(y => x === y)); return [0].every(w => vs.every(v => Number.isInteger(v) && v >= 0 && v < xs.length && a[v] === true ? ys.every(y => Number.isInteger(y) && y >= 0 && y < xs.length ? xs[y] === y : true) : true)); }
+export function sur(): boolean & { r | r } { const a: string = "\\uD800", b: string = "\\uD801"; return a === b; } // error
+export function zer(): boolean & { r | r } { const a = 1 / 0, b = 1 / -0; return a === b || a !== a; } // error
+function gg(x: number): boolean { return true; } export function nonascii(x: number): boolean refines gg on é { return true; } // error
+declare function fail(m: string): never;
+export function n1(x: number): number & { r | r >= 0 } { if (!(x >= 0)) fail("no"); return x; }
+function bail(): never { throw new Error(); }
+export function n2(x: number): Nat { if (x > 5 && Number.isInteger(x)) return x; return bail(); }
+export function clampAll(xs: number[], lo: number, hi: number & { h | lo <= h }): number[] { return xs.map(x => x > hi ? hi : x); }
+export function next(n: Nat): Nat { return n + 1; }
+export function zero(x: number) { if (x === 0) takesNat(x); switch (x) { case 1: takesNat(x); } }
+export function ex(k: "a" | "b"): Nat { switch (k) { case "a": return 1; case "b": return 2; } }
+type Shape = { kind: "sq"; size: Nat2 } | { kind: "no" }; type Nat2 = number;
+export function area(s: Shape): Nat { switch (s.kind) { case "sq": return s.size >= 0 && Number.isInteger(s.size) ? s.size : 0; case "no": return 0; } }
+export function prev(n: Nat & { n | n > 0 }): Nat { return n - 1; }
+export function add(a: Nat, b: Nat): Nat & { r | r >= a && r >= b } { return a + b; } // error
+export function sumSafe(a: Nat & { a | a <= 1000 }, b: Nat & { b | b <= 1000 }): Nat & { r | r >= a && r >= b } { return a + b; }
+export function count(xs: string[]): Nat { let n = 0; for (const x of xs) if (x !== "") n++; return n; }
+export function avg(xs: number[] & { xs | xs.length > 0 && xs.every(x => x >= 0 && x <= 10) }): number & { r | r >= 0 } { let s = 0; for (const x of xs) s += x; return s / xs.length; }
+`;
+    await expectMarkedLines(source, {
+      "b.ts": `export type Nat = number & { n | Number.isInteger(n) && n >= 0 };
+export function half(n: Nat): Nat { return Math.floor(n / 2); }
+`,
+      "g.d.ts": `declare var gn: number & { n | n >= 0 };
+`,
+    });
+  });
+
+  test("a program with conditions compiles and runs", async () => {
+    using dir = project({
+      "a.ts": `
+function abs(x: number & { x | !Number.isNaN(x) }): number & { r | r >= 0 } { return x < 0 ? -x : x; }
+function same(x: number & { x | !Number.isNaN(x) }): number refines abs on value { return x < 0 ? -x : x; }
+console.log(abs(-3), same(4));
+`,
+    });
+    const outfile = join(String(dir), isWindows ? "a.exe" : "a");
+    const built = await run(String(dir), [bunExe(), "compile", "a.ts", "--outfile", outfile]);
+    expect(built).toMatchObject({ exitCode: 0 });
+    expect(await run(String(dir), [outfile])).toEqual({ stdout: "3 4\n", stderr: "", exitCode: 0 });
   });
 });

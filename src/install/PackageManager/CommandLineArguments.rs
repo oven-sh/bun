@@ -1923,6 +1923,15 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
             cli.registry = registry;
         }
 
+        // `bun --cwd update`: the name is the value of the flag.
+        if matches!(subcommand, Subcommand::Update | Subcommand::Link)
+            && cli.positionals.is_empty()
+            && !cli.interactive
+        {
+            Self::print_help(subcommand);
+            Global::exit(1);
+        }
+
         if subcommand == Subcommand::Patch && cli.positionals.len() < 2 {
             if let PatchOpts::Commit { .. } = cli.patch {
                 Output::err_generic(

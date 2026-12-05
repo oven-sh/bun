@@ -353,13 +353,8 @@ mod _impl {
                 } else {
                     BunString::clone_utf8(arg)
                 });
-                prev = Some(arg);
-                continue;
-            }
-
-            if !seen_run && arg == b"run" {
-                seen_run = true;
-                prev = Some(arg);
+                let is_value = prev.is_some_and(|flag| MAP.contains(flag));
+                prev = (!is_value).then_some(arg);
                 continue;
             }
 
@@ -403,6 +398,12 @@ mod _impl {
                     prev = Some(arg);
                     continue;
                 }
+            }
+
+            if !seen_run && arg == b"run" {
+                seen_run = true;
+                prev = Some(arg);
+                continue;
             }
 
             // we hit the script name

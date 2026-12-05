@@ -1009,7 +1009,6 @@ export const getEventLoopStats: () => {
   activeTasks: number;
   tasks: number;
   immediateTasks: number;
-  concurrentTasksEmpty: boolean;
   concurrentRef: number;
   numPolls: number;
   loopActive: boolean;

@@ -478,7 +478,9 @@ impl EventLoop {
         self.owes_checkpoint
             .set(self.deferred_tasks.may_have_unrun_tasks());
 
-        if vm.event_loop_handle.get().is_some() {
+        // A QUIC pass also calls handlers, so under script it is left to the checkpoint after that script.
+        if vm.event_loop_handle.get().is_some() && vm.uws_loop().has_quic() && !jsc_vm.is_entered()
+        {
             vm.uws_loop().drain_quic_if_necessary();
         }
 
@@ -759,9 +761,16 @@ impl EventLoop {
         Some(task)
     }
 
+    /// No script, task or callback is on the stack. A VM that has stopped leaves its scopes unbalanced.
+    pub fn is_at_top_level(&self) -> bool {
+        let vm = self.vm_ref();
+        !vm.jsc_vm().is_entered()
+            && (self.entered_event_loop_count.get() == 0 || !vm.script_allowed())
+    }
+
     pub fn tick(&self) {
         jsc::mark_binding();
-        debug_assert!(!self.vm_ref().jsc_vm().is_entered());
+        debug_assert!(self.is_at_top_level());
         crate::top_scope!(scope, self.global_ref());
         let _entered = self.enter_scope_without_checkpoint();
         // `Err(Stopped)`: a fold or checkpoint met the VM's termination; the turn is over.
@@ -1061,12 +1070,9 @@ impl EventLoop {
     /// Only valid with no JS on the stack.
     pub fn wait_for_promise(&self, promise: jsc::AnyPromise) -> Result<(), jsc::Stopped> {
         let jsc_vm = self.vm_ref().jsc_vm();
-        debug_assert!(!jsc_vm.is_entered());
+        debug_assert!(self.is_at_top_level());
         while promise.status() == PromiseStatus::Pending {
-            if jsc_vm.execution_forbidden()
-                || !self.vm_ref().script_allowed()
-                || self.global_ref().has_pending_termination_exception()
-            {
+            if jsc_vm.execution_forbidden() || !self.vm_ref().script_allowed() {
                 return Err(jsc::Stopped);
             }
             self.tick();
@@ -1093,12 +1099,9 @@ impl EventLoop {
         mut is_done: impl FnMut() -> bool,
     ) -> Result<(), TopLevelWaitError> {
         let jsc_vm = self.vm_ref().jsc_vm();
-        debug_assert!(!jsc_vm.is_entered());
+        debug_assert!(self.is_at_top_level());
         while !is_done() {
-            if jsc_vm.execution_forbidden()
-                || !self.vm_ref().script_allowed()
-                || self.global_ref().has_pending_termination_exception()
-            {
+            if jsc_vm.execution_forbidden() || !self.vm_ref().script_allowed() {
                 return Err(TopLevelWaitError::Stopped);
             }
             self.tick();
@@ -1297,7 +1300,6 @@ pub(crate) fn get_active_tasks(
         active_tasks: vm_ref.active_tasks.get(),
         tasks: event_loop.queued_task_count(),
         immediate_tasks: event_loop.immediate_task_count(),
-        concurrent_tasks_empty: event_loop.concurrent_tasks.is_empty(),
         loop_active: vm_ref
             .event_loop_handle
             .get()
@@ -1381,7 +1383,6 @@ bun_event_loop::link_impl_JsEventLoop! {
         event_loop_ctx() => (*this).event_loop_ctx(),
         tick() => (*this).tick(),
         auto_tick() => (*this).auto_tick(),
-        auto_tick_active() => (*this).auto_tick_active(),
         global_object() => (*this).global.get().map_or(core::ptr::null_mut(), |p| p.as_ptr().cast()),
         bun_vm() => (*this).virtual_machine.as_ptr().cast(),
         enter() => (*this).enter(),

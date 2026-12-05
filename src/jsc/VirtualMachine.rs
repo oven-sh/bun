@@ -2046,6 +2046,11 @@ impl VirtualMachine {
         // Node-API env teardown below refuses every `NAPI_PREAMBLE` call.
         self.handle.stop();
 
+        // After the stop, so that the pass calls no handler.
+        if uws::Loop::get().has_quic() {
+            uws::Loop::get().drain_quic_if_necessary();
+        }
+
         if self.exit_tears_down_napi_envs() {
             self.run_cleanup_hooks();
         }
@@ -4219,6 +4224,10 @@ impl VirtualMachine {
             (hooks.end_hot_run_timers)(self, cancel);
         }
         self.hot_reload_counter.update(|n| n + 1);
+        // The first load has yet to start.
+        if (self.debugger.get()).is_some_and(|it| it.must_block_until_connected.get()) {
+            return;
+        }
         // reload_entry_point() stores into pending_internal_promise whenever it returns a promise.
         if let Err(err) = self.reload_entry_point(self.main()) {
             let _ = self.reject_failed_load(err);

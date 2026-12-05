@@ -1863,8 +1863,7 @@ mod draft {
             }
             REPORTS_ABORTS.store(true, Ordering::Relaxed);
             bun_sys::windows::set_abort_handler(Some(handle_abort_windows));
-            // SAFETY: the reporter has the signature that the engine calls and is never unloaded.
-            unsafe { WTFSetAbortReporter(Some(report_abort_windows)) };
+            WTFSetAbortReporter(Some(report_abort_windows));
         }
     }
 
@@ -2094,12 +2093,10 @@ mod draft {
             }
             // SAFETY: no memory-safety preconditions; clears the top-level
             // filter back to the OS default.
-            unsafe {
-                bun_sys::windows::kernel32::SetUnhandledExceptionFilter(None);
-                if REPORTS_ABORTS.swap(false, Ordering::Relaxed) {
-                    bun_sys::windows::set_abort_handler(None);
-                    WTFSetAbortReporter(None);
-                }
+            unsafe { bun_sys::windows::kernel32::SetUnhandledExceptionFilter(None) };
+            if REPORTS_ABORTS.swap(false, Ordering::Relaxed) {
+                bun_sys::windows::set_abort_handler(None);
+                WTFSetAbortReporter(None);
             }
             return;
         }
@@ -2258,7 +2255,7 @@ mod draft {
 
     #[cfg(windows)]
     unsafe extern "C" {
-        fn WTFSetAbortReporter(reporter: Option<extern "C" fn()>);
+        safe fn WTFSetAbortReporter(reporter: Option<extern "C" fn()>);
     }
 
     /// An assertion of the engine that fails calls this in front of `abort()`: between the C runtime's reset and the

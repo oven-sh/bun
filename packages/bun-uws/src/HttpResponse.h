@@ -929,7 +929,7 @@ public:
 
             /* If we're no longer in a cork slot, either: (a) the handler wrote
              * large data that triggered an internal uncork, (b) our empty slot
-             * was stolen by another request during an await, or (c) we were
+             * was taken by a write to another socket, or (c) we were
              * upgraded to a WebSocket (upgrade() uncorked it). In all cases
              * our data (if any) was already flushed; nothing to do. After an
              * upgrade HttpResponseData is already destructed, so don't read it. */

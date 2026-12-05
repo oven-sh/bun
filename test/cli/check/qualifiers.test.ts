@@ -2286,6 +2286,52 @@ export function flat(x: boolean): boolean & { r | ${Buffer.alloc(1992, "r ||")} 
 `);
   });
 
+  test("values that can be undefined or null, and objects that are converted", async () => {
+    await expectMarkedLines(`
+type Nat = number & { n | n >= 0 };
+declare function takesNat(n: Nat): void;
+declare function later(f: () => void): void;
+export function u1(n: Nat | undefined) { if (n !== undefined) takesNat(n); }
+export function u2(n: Nat | null) { if (n !== null) takesNat(n); }
+export function u3(n?: Nat | null) { if (n != null) takesNat(n); if (n) takesNat(n); }
+u1(undefined); u1(1); u2(null); u2(2); u3(); u3(null); u3(3);
+u1(-1); // error
+u2(-1); // error
+u3(-1); // error
+export function r1(x: number): Nat | undefined { return x >= 0 ? x : undefined; }
+export function r2(x: number): Nat | undefined { return x > -5 ? x : undefined; } // error
+export function use(x: number) { const r = r1(x); if (r !== undefined) takesNat(r); }
+let best: Nat | undefined; best = 3; best = undefined;
+best = -3; // error
+if (best !== undefined) takesNat(best); // error
+type Maybe = Nat | null;
+export function m(n: Maybe) { if (n !== null) takesNat(n); }
+m(-1); // error
+export function bad(n: Nat | string) { } // error
+export function isM(n: number | undefined): n is Nat | undefined { return n === undefined || n >= 0; }
+export function isM2(n: number | undefined): n is Nat | undefined { return n === undefined || n >= -1; } // error
+export function clos(n: Nat | undefined) { later(() => { const m = n; if (m !== undefined) takesNat(m); }); }
+export function arr(a: (number[] & { a | a.length > 0 }) | undefined): number & { r | r >= 0 } { return a === undefined ? 0 : a.length - 1; }
+export function g(a: boolean): boolean refines on grant { return a; } // error
+export function fns(): boolean & { r | r } { const fns: ((x: number) => number)[] = []; for (let i = 0; i < 2; i++) fns.push(x => x + i); return [1].map(fns[0]!)[0] === 1; } // error
+export function coerce(p: { w: number }): number & { r | r > 0 } { if (p.w > 0) { const s = \`\${p}\`; return p.w; } return 1; } // error
+export function coerce2(p: { w: number }): number & { r | r > 0 } { if (p.w > 0) { const s = -(p as any); return p.w; } return 1; } // error
+export function coerce3(p: { w: number }, q: { w: number }): number & { r | r > 0 } { if (p.w > 0) { if (p < q) return p.w; } return 1; } // error
+`);
+  });
+
+  test("a copy of a variable that other functions change", async () => {
+    await expectMarkedLines(`
+type Nat = number & { n | n >= 0 };
+let low: number & { n | n < 0 } = -1;
+export function set() { low = -2; }
+export function copy() { const m: Nat = low; return m; } // error
+export function copy2(): Nat { const m = low; return m; } // error
+export function copy3(): number & { r | r < 0 } { const m = low; return m; }
+export function copy4() { let m: Nat; m = low; return m; } // error
+`);
+  });
+
   test("a condition that calls a function with conditions", async () => {
     expect(
       await errorsOf(`

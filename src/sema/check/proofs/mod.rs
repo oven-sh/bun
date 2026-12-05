@@ -111,14 +111,15 @@ impl<'p, 's> Checker<'p, 's> {
         }
         for index in 0..lowering.c.hir(file).aliases.len() {
             let ty = lowering.c.hir(file).aliases[index].ty;
-            lowering.conditions(file, ty, &mut Vec::new(), &mut Vec::new());
+            lowering.note_conditions(file, ty);
         }
         // Those in a namespace or `declare global` are checked where they're assigned to.
         for index in 0..lowering.c.hir(file).var_decls.len() {
             let hir = lowering.c.hir(file);
             let declaration = &hir.var_decls[index];
             if matches!(hir[declaration.pat].kind, PatKind::Ident(_)) {
-                lowering.conditions(file, declaration.ty, &mut Vec::new(), &mut Vec::new());
+                let ty = declaration.ty;
+                lowering.note_conditions(file, ty);
             }
         }
         let top_level = lowering.top_level(file);

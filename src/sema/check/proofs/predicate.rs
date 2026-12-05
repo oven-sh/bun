@@ -6,6 +6,7 @@ use std::rc::Rc;
 /// What a name in a predicate refers to.
 pub(super) enum Named {
     Variable(usize),
+    Narrowed(usize, Kind),
     /// One that other code can have changed.
     Given(usize),
     Constant(u32, Kind),
@@ -347,6 +348,9 @@ impl<'a> Reader<'a, '_> {
             Token::Name(name) => {
                 return match self.scope.name(name) {
                     Some(Named::Variable(it)) => Ok(Expr::Variable(it)),
+                    Some(Named::Narrowed(it, kind)) => {
+                        Ok(Expr::Narrow(kind, boxed(Expr::Variable(it))))
+                    }
                     Some(Named::Given(it)) => Ok(Expr::Given(it)),
                     Some(Named::Constant(id, kind)) => Ok(Expr::Constant(id, kind)),
                     Some(Named::Value(it)) => Ok(Expr::Literal(it)),

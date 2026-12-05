@@ -467,6 +467,20 @@ impl Terms {
         self.add(Op::If, &[test, yes, no], kind)
     }
 
+    /// `value`, which is of `kind`.
+    #[optimize(size)]
+    pub(super) fn narrowed(&mut self, value: Term, kind: &Kind) -> Term {
+        if self.kind(value) == *kind || *kind == Kind::Other {
+            return value;
+        }
+        if self.node(value).op == Op::If {
+            let args = Rc::clone(&self.node(value).args);
+            let (yes, no) = (self.narrowed(args[1], kind), self.narrowed(args[2], kind));
+            return self.choose(args[0], yes, no);
+        }
+        self.add(Op::As(kind.clone()), &[value], kind.clone())
+    }
+
     /// `[]` as an array of the kind that `other` is.
     fn like(&mut self, term: Term, other: Term) -> Term {
         let node = self.node(term);

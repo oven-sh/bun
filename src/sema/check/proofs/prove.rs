@@ -300,10 +300,7 @@ impl Prover<'_> {
         let kind = variable.kind_if_given();
         let undefined = self.terms.literal(&Literal::Undefined);
         let is_missing = self.terms.same(value, undefined);
-        let given = match self.terms.kind(value) == kind || kind == Kind::Other {
-            true => value,
-            false => self.terms.add(Op::As(kind.clone()), &[value], kind),
-        };
+        let given = self.terms.narrowed(value, &kind);
         let holds = self.holds(of, state, predicate, given);
         self.terms.any(&[is_missing, holds])
     }
@@ -415,10 +412,7 @@ impl Prover<'_> {
     fn given(&mut self, of: &Function, state: &mut State, variable: usize) -> Term {
         let value = self.unknown_of(of, variable, state);
         // What an object or an array holds can have changed since the conditions were checked.
-        let is_plain = matches!(
-            of.variables[variable].kind_if_given(),
-            Kind::Number | Kind::String | Kind::Boolean
-        );
+        let is_plain = of.variables[variable].kind.is_primitive();
         let predicates = of.variables[variable].predicates.iter();
         for predicate in predicates.filter(|it| is_plain && is_about_value(it)) {
             let holds = self.meets(of, state, variable, predicate, value);
@@ -438,7 +432,12 @@ impl Prover<'_> {
                 self.expr(of, &mut state, e);
             }
             Stmt::Declare(variable, value, at) => match value {
-                Some(Expr::Given(_)) | None => {
+                // `declare const limit: Nat`
+                Some(Expr::Given(it)) if it == variable => {
+                    self.looked_at.push(*at);
+                    state.variables[*variable] = Some(self.given(of, &mut state, *variable));
+                }
+                None => {
                     self.looked_at.push(*at);
                     state.variables[*variable] = Some(self.given(of, &mut state, *variable));
                 }
@@ -1023,14 +1022,14 @@ impl Prover<'_> {
             Expr::Narrow(kind, e) => {
                 let value = self.expr(of, state, e);
                 let kind = kind.base();
-                let is_same = self.terms.kind(value) == kind || kind == Kind::Other;
-                match is_same || self.is_contents(value, state) {
+                match self.is_contents(value, state) {
                     true => value,
-                    false => self.terms.add(Op::As(kind.clone()), &[value], kind),
+                    false => self.terms.narrowed(value, &kind),
                 }
             }
             Expr::Minus(e) => {
                 let value = self.expr(of, state, e);
+                self.converted(state, &[value]);
                 match self.terms.is_number(value) {
                     true => self.terms.negated(value),
                     false => self.terms.unknown(&Kind::Other),
@@ -1244,12 +1243,20 @@ impl Prover<'_> {
         )
     }
 
+    /// `valueOf` and `toString` of an object can do anything.
+    fn converted(&mut self, state: &mut State, values: &[Term]) {
+        if self.in_condition == 0 && !values.iter().all(|it| self.is_primitive(*it)) {
+            state.time = self.terms.unknown(&Kind::Other);
+        }
+    }
+
     /// The number or the text that an object stands for can change.
     #[optimize(size)]
-    fn compared(&mut self, state: &State, a: Term, b: Term, or_equal: bool) -> Term {
+    fn compared(&mut self, state: &mut State, a: Term, b: Term, or_equal: bool) -> Term {
         if self.is_primitive(a) && self.is_primitive(b) {
             return self.terms.compared(a, b, or_equal);
         }
+        self.converted(state, &[a, b]);
         let name = if or_equal { "<= at" } else { "< at" };
         let args = [a, b, state.time];
         self.terms
@@ -1274,6 +1281,7 @@ impl Prover<'_> {
             }
             _ => {}
         }
+        self.converted(state, &[a, b]);
         if !self.terms.is_number(a) || !self.terms.is_number(b) {
             let is_text = self.terms.kind(a) == Kind::String || self.terms.kind(b) == Kind::String;
             if op != Binary::Add || !is_text {
@@ -1752,6 +1760,7 @@ fn is_about_value(predicate: &Predicate) -> bool {
             | Expr::Constant(..)
             | Expr::Minus(_)
             | Expr::Not(_)
+            | Expr::Narrow(..)
             | Expr::Binary(..)
             | Expr::And(..)
             | Expr::Or(..)

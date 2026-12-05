@@ -47,6 +47,30 @@ pub(super) struct Lowering<'a, 'p, 's> {
     pub(super) checked: FxHashSet<(FileId, TypeNodeId)>,
 }
 
+/// What `Nat | undefined` can be besides `Nat`.
+#[derive(Copy, Clone, Default)]
+pub(super) struct OrNothing {
+    undefined: bool,
+    null: bool,
+    /// `Nat`
+    besides: Option<(FileId, TypeNodeId)>,
+}
+
+impl OrNothing {
+    fn with(self, variable: usize, condition: ir::Expr) -> ir::Expr {
+        let mut all = condition;
+        let nothing = [
+            (self.undefined, Literal::Undefined),
+            (self.null, Literal::Null),
+        ];
+        for (_, nothing) in nothing.into_iter().filter(|it| it.0) {
+            let is_nothing = same(ir::Expr::Variable(variable), literal(nothing));
+            all = ir::Expr::Or(boxed(is_nothing), boxed(all));
+        }
+        all
+    }
+}
+
 /// What a name stands for.
 #[derive(Copy, Clone)]
 enum Place {
@@ -233,14 +257,21 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         self.kind(ty, 4)
     }
 
+    /// The conditions of the type are checked.
+    pub(super) fn note_conditions(&mut self, file: FileId, ty: TypeNodeId) {
+        let or = OrNothing::default();
+        self.conditions(file, ty, or, &mut Vec::new(), &mut Vec::new());
+    }
+
     /// The conditions written in a type.
     #[optimize(size)]
-    pub(super) fn conditions(
+    fn conditions(
         &mut self,
         file: FileId,
         ty: TypeNodeId,
+        or: OrNothing,
         seen: &mut Vec<(FileId, TypeNodeId)>,
-        all: &mut Vec<(FileId, Qualifier)>,
+        all: &mut Vec<(FileId, Qualifier, OrNothing)>,
     ) {
         if ty.is_none() || seen.contains(&(file, ty)) {
             return;
@@ -250,17 +281,34 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         for it in hir.qualifiers_of(ty) {
             if it.kind == QualifierKind::That {
                 self.note_type((file, ty));
-                all.push((file, *it));
+                all.push((file, *it, or));
             }
         }
         match hir[ty].kind {
             TypeNodeKind::Intersection(parts) => {
                 let parts: Vec<TypeNodeId> = hir.ids(parts).collect();
                 for part in parts {
-                    self.conditions(file, part, seen, all);
+                    self.conditions(file, part, or, seen, all);
                 }
             }
-            TypeNodeKind::Readonly(inner) => self.conditions(file, inner, seen, all),
+            TypeNodeKind::Union(parts) => {
+                let mut or = or;
+                let mut others = Vec::new();
+                for part in hir.ids(parts) {
+                    match hir[part].kind {
+                        TypeNodeKind::Keyword(Keyword::Undefined | Keyword::Void) => {
+                            or.undefined = true
+                        }
+                        TypeNodeKind::Keyword(Keyword::Null) => or.null = true,
+                        _ => others.push(part),
+                    }
+                }
+                if let [other] = others[..] {
+                    or.besides = Some((file, other));
+                    self.conditions(file, other, or, seen, all);
+                }
+            }
+            TypeNodeKind::Readonly(inner) => self.conditions(file, inner, or, seen, all),
             TypeNodeKind::Import {
                 is_typeof: false, ..
             } => {
@@ -271,7 +319,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
                 let alias = declarations.and_then(|it| it.first().copied());
                 if let Some((file, Decl::Alias(alias))) = alias {
                     let ty = self.c.hir(file)[alias].ty;
-                    self.conditions(file, ty, seen, all);
+                    self.conditions(file, ty, or, seen, all);
                 }
             }
             TypeNodeKind::Ref { .. } => {
@@ -279,7 +327,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
                 let declarations = self.c.declarations_named_by((file, ty));
                 if let Some(&(file, Decl::Alias(alias))) = declarations.first() {
                     let ty = self.c.hir(file)[alias].ty;
-                    self.conditions(file, ty, seen, all);
+                    self.conditions(file, ty, or, seen, all);
                 }
             }
             _ => {}
@@ -295,7 +343,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     fn has_conditions(&mut self, file: FileId, ty: TypeNodeId) -> bool {
         let outer = std::mem::replace(&mut self.is_looking, true);
         let mut found = Vec::new();
-        self.conditions(file, ty, &mut Vec::new(), &mut found);
+        self.conditions(file, ty, OrNothing::default(), &mut Vec::new(), &mut found);
         self.is_looking = outer;
         !found.is_empty()
     }
@@ -349,16 +397,22 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     #[optimize(size)]
     fn predicates(&mut self, scope: &mut Scope, file: FileId, ty: TypeNodeId) -> Vec<Predicate> {
         let mut found = Vec::new();
-        self.conditions(file, ty, &mut Vec::new(), &mut found);
+        self.conditions(file, ty, OrNothing::default(), &mut Vec::new(), &mut found);
         let mut predicates = Vec::new();
-        for (file, condition) in found {
+        for (file, condition, or) in found {
             let text = self.operand(file, &condition);
             let Some(bar) = strings::index_of_char_usize(text.as_bytes(), b'|') else {
                 continue;
             };
             let (name, body) = (&text[..bar], &text[bar + 1..]);
             let shown = body.split_whitespace().collect::<Vec<_>>().join(" ");
-            predicates.extend(self.predicate(scope, (file, &condition), name.trim(), body, &shown));
+            predicates.extend(self.predicate(
+                scope,
+                (file, &condition, or),
+                name.trim(),
+                body,
+                &shown,
+            ));
         }
         predicates
     }
@@ -377,13 +431,14 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     fn predicate(
         &mut self,
         scope: &mut Scope,
-        (file, of): (FileId, &Qualifier),
+        (file, of, or): (FileId, &Qualifier, OrNothing),
         name: &str,
         body: &str,
         shown: &str,
     ) -> Option<Predicate> {
         let binder = scope.variable(name.into(), Kind::Other);
         let mut names = Names {
+            kind: self.kind_besides(or),
             names: vec![(name.to_string(), binder)],
             ty: of.ty,
             file,
@@ -393,7 +448,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         match predicate::read(body, &mut names) {
             Ok(body) => Some(Predicate {
                 binder,
-                body,
+                body: or.with(binder, body),
                 text: shown.into(),
             }),
             Err(what) => {
@@ -406,18 +461,32 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         }
     }
 
+    /// What a value is if it's neither `undefined` nor `null`. `None`: it can't be.
+    fn kind_besides(&mut self, or: OrNothing) -> Option<Kind> {
+        let (file, ty) = or.besides?;
+        let ty = self.c.type_from_node(file, ty);
+        Some(self.kind(ty, 4).base())
+    }
+
     /// `x is T`: if the result is true, the conditions of `T` hold for `x`.
     fn established(&mut self, scope: &mut Scope, ty: TypeNodeId, subject: usize) -> Vec<Predicate> {
         let mut found = Vec::new();
-        self.conditions(scope.file, ty, &mut Vec::new(), &mut found);
+        self.conditions(
+            scope.file,
+            ty,
+            OrNothing::default(),
+            &mut Vec::new(),
+            &mut found,
+        );
         let mut all = Vec::new();
-        for (file, condition) in found {
+        for (file, condition, or) in found {
             let text = self.operand(file, &condition);
             let Some(bar) = strings::index_of_char_usize(text.as_bytes(), b'|') else {
                 continue;
             };
             let binder = scope.variable("result".into(), Kind::Other);
             let mut names = Names {
+                kind: self.kind_besides(or),
                 names: vec![(text[..bar].trim().to_string(), subject)],
                 ty: condition.ty,
                 file,
@@ -431,7 +500,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             let is_false = ir::Expr::Not(boxed(ir::Expr::Variable(binder)));
             all.push(Predicate {
                 binder,
-                body: ir::Expr::Or(boxed(is_false), boxed(body)),
+                body: ir::Expr::Or(boxed(is_false), boxed(or.with(subject, body))),
                 text: text[bar + 1..]
                     .split_whitespace()
                     .collect::<Vec<_>>()
@@ -460,7 +529,8 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             let (other, way) = text.split_at(text.len() - way);
             let other = other.trim_end();
             let other = other.strip_suffix("on").unwrap_or_default();
-            let is_name = other.trim().chars().all(predicate::is_in_name);
+            let is_name =
+                !other.trim().is_empty() && other.trim().chars().all(predicate::is_in_name);
             if is_name && params.iter().any(|it| it == "...") {
                 let at = (scope.file, it.pos, it.operand.1);
                 self.unreadable.push((at, "a rest parameter".to_string()));
@@ -483,7 +553,13 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
                 way => format!("on {way}"),
             };
             let shown = format!("refines {text}");
-            all.extend(self.predicate(scope, (scope.file, it), own, &body, &shown));
+            all.extend(self.predicate(
+                scope,
+                (scope.file, it, OrNothing::default()),
+                own,
+                &body,
+                &shown,
+            ));
         }
         all
     }
@@ -2308,6 +2384,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         left: ExprId,
         right: ExprId,
     ) -> ir::Expr {
+        let hir = self.c.hir(scope.file);
         let found = match operator(op) {
             Some(found) => found,
             None => {
@@ -2318,6 +2395,16 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
                         match op {
                             BinOp::And => ir::Expr::And(left, right),
                             _ => ir::Expr::Or(left, right),
+                        }
+                    }
+                    BinOp::EqEq | BinOp::NotEq if matches!(hir[right].kind, ExprKind::Null) => {
+                        let value = self.expr(scope, left);
+                        let Some(is_missing) = is_missing(&value) else {
+                            return self.unknown_with(scope, e, vec![value]);
+                        };
+                        match op {
+                            BinOp::EqEq => is_missing,
+                            _ => ir::Expr::Not(boxed(is_missing)),
                         }
                     }
                     BinOp::EqEq | BinOp::NotEq => {
@@ -2342,19 +2429,12 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
                     BinOp::Nullish => {
                         let value = self.expr(scope, left);
                         let rest = self.expr(scope, right);
-                        if !matches!(value, ir::Expr::Variable(_) | ir::Expr::Narrow(..))
-                            || matches!(&value, ir::Expr::Narrow(_, inner) if !matches!(**inner, ir::Expr::Variable(_)))
-                        {
+                        let Some(is_missing) = is_missing(&value) else {
                             let parts = vec![value, sometimes(rest)];
                             return self.unknown_with(scope, e, parts);
-                        }
-                        let is = |it: Literal| {
-                            ir::Expr::Binary(Binary::Eq, boxed(value.clone()), boxed(literal(it)))
                         };
-                        let is_missing =
-                            ir::Expr::Or(boxed(is(Literal::Undefined)), boxed(is(Literal::Null)));
                         let kind = self.kind_of_expr(scope.file, e);
-                        let all = Box::new((is_missing, rest, value.clone()));
+                        let all = Box::new((is_missing, rest, value));
                         ir::Expr::Narrow(kind, boxed(ir::Expr::Conditional(all)))
                     }
                     _ => self.unknown(scope, e),
@@ -2432,6 +2512,17 @@ fn hir_body(c: &Checker<'_, '_>, (file, function): (FileId, FnId)) -> FnBody {
 }
 
 #[optimize(size)]
+/// `value == null`. `None`: it can be something else each time.
+fn is_missing(value: &ir::Expr) -> Option<ir::Expr> {
+    let inner = match value {
+        ir::Expr::Narrow(_, inner) => inner,
+        value => value,
+    };
+    let is = |it: Literal| boxed(same(value.clone(), literal(it)));
+    matches!(inner, ir::Expr::Variable(_))
+        .then(|| ir::Expr::Or(is(Literal::Undefined), is(Literal::Null)))
+}
+
 fn same(a: ir::Expr, b: ir::Expr) -> ir::Expr {
     ir::Expr::Binary(Binary::Eq, boxed(a), boxed(b))
 }
@@ -2490,6 +2581,8 @@ const UNNAMED: char = '\u{e000}';
 
 /// The names that a condition can use.
 struct Names<'n, 'a, 'p, 's> {
+    /// What the first one is, if that has to be said.
+    kind: Option<Kind>,
     names: Vec<(String, usize)>,
     file: FileId,
     ty: TypeNodeId,
@@ -2499,8 +2592,12 @@ struct Names<'n, 'a, 'p, 's> {
 
 impl predicate::Scope for Names<'_, '_, '_, '_> {
     fn name(&mut self, name: &str) -> Option<Named> {
-        if let Some(found) = self.names.iter().rev().find(|it| it.0 == name) {
-            return Some(Named::Variable(found.1));
+        if let Some(at) = self.names.iter().rposition(|it| it.0 == name) {
+            let variable = self.names[at].1;
+            return Some(match self.kind.clone().filter(|_| at == 0) {
+                Some(kind) => Named::Narrowed(variable, kind),
+                None => Named::Variable(variable),
+            });
         }
         if name.starts_with(UNNAMED) {
             let at = self.scope.variables.iter().position(|it| &*it.name == name);

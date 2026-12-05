@@ -18,6 +18,15 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    /// Nothing can change such a value.
+    pub(super) fn is_primitive(&self) -> bool {
+        match self {
+            Kind::Number | Kind::String | Kind::Boolean | Kind::Literal(_) => true,
+            Kind::Union(parts) => parts.iter().all(Kind::is_primitive),
+            _ => false,
+        }
+    }
+
     /// What every member is.
     #[optimize(size)]
     pub(super) fn base(&self) -> Kind {

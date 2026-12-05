@@ -492,6 +492,10 @@ impl Runner<'_> {
         function: Library,
         args: &[Expr],
     ) -> Run<Value> {
+        // One that was made before can be about another turn of a loop.
+        if function.takes_callback() && !matches!(args.get(1), Some(Expr::Lambda(_))) {
+            return Err(Stop::Unknown);
+        }
         let mut values = Vec::new();
         for arg in args {
             values.push(self.known(of, frame, arg)?);

@@ -185,11 +185,8 @@ impl Checker<'_, '_> {
             if !merged.iter().any(|it| it.pos <= pos && pos < it.end) {
                 return None;
             }
-            let (ExprKind::Ident(name), local) = (hir[e].kind, bound.symbol_of_expr(e)) else {
-                return None;
-            };
-            let local = local.some()?;
-            self.value_of_other_declaration(file, e, name, files.sym(file, local))?;
+            bound.symbol_of_expr(e).some()?;
+            self.value_of_other_declaration(file, e)?;
             Some((e, self.enclosing_scope_of_expr(file, e)))
         });
         let declared: Vec<_> = declared.collect();

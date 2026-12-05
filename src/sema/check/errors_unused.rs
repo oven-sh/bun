@@ -300,11 +300,8 @@ impl Checker<'_, '_> {
             {
                 continue;
             }
-            if let ExprKind::Ident(name) = hir[e].kind {
-                let local = self.files().sym(file, symbol);
-                if (self.value_of_other_declaration(file, e, name, local)).is_some() {
-                    continue;
-                }
+            if self.value_of_other_declaration(file, e).is_some() {
+                continue;
             }
             if bound.symbol(symbol).flags.intersects(SymFlags::VALUE) {
                 u.referenced[symbol.idx()] |= VALUE;

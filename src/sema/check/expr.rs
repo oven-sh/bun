@@ -2485,7 +2485,7 @@ impl<'p, 's> Checker<'p, 's> {
         let local = bound.symbol_of_expr(e);
         if local.is_some() {
             let sym = files.sym(file, local);
-            if let Some(export) = self.value_of_other_declaration(file, e, name, sym) {
+            if let Some(export) = self.value_of_other_declaration(file, e) {
                 return Ok(Some(export));
             }
             // `getSymbol`: an alias that doesn't resolve to a value doesn't match the value
@@ -2522,36 +2522,30 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// What `e` resolves to instead of `local`, which the binder found in `e`'s own file: the exports of the module,
-    /// namespace or enum around `e`, which other files declare too, come before the names declared around it.
+    /// What the identifier `e` resolves to instead of the symbol that the binder found in `e`'s own file: the exports of
+    /// the module, namespace or enum around `e`, which other files declare too, come before the names declared around it.
     #[inline]
-    pub(super) fn value_of_other_declaration(
-        &self,
-        file: FileId,
-        e: ExprId,
-        name: Atom,
-        local: Sym,
-    ) -> Option<Sym> {
+    pub(super) fn value_of_other_declaration(&self, file: FileId, e: ExprId) -> Option<Sym> {
         match self.file_without_augmentation.get() == Some(file) {
             true => None,
-            false => self.value_in_reach_of_augmentation(file, e, name, local),
+            false => self.value_in_reach_of_augmentation(file, e),
         }
     }
 
+    #[cold]
     #[inline(never)]
-    fn value_in_reach_of_augmentation(
-        &self,
-        file: FileId,
-        e: ExprId,
-        name: Atom,
-        local: Sym,
-    ) -> Option<Sym> {
-        if !self.is_in_augmentation(file, self.hir(file)[e].pos) {
+    fn value_in_reach_of_augmentation(&self, file: FileId, e: ExprId) -> Option<Sym> {
+        let hir::Expr { pos, kind, .. } = self.hir(file)[e];
+        if !self.is_in_augmentation(file, pos) {
             return None;
         }
+        let ExprKind::Ident(name) = kind else {
+            return None;
+        };
         let scope = self.enclosing_scope_of_expr(file, e);
         let meaning = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
         let files = self.files();
+        let local = files.sym(file, self.bound(file).symbol_of_expr(e));
         // An export of the block itself is among its locals, also if it can't merge with the module's.
         let found = files.resolve_name(file, scope, name, meaning)?;
         let found = files.export_symbol_of_value_symbol_if_exported(found);
@@ -2562,6 +2556,12 @@ impl<'p, 's> Checker<'p, 's> {
     /// Whether `pos` is in a `declare module "m"`, a `declare global`, or a namespace or enum that another file declares
     /// too. `file_without_augmentation` is `file` from now on if it has none.
     fn is_in_augmentation(&self, file: FileId, pos: u32) -> bool {
+        if let Some((of, start, end)) = self.reach_of_augmentations.get()
+            && of == file
+            && !(start..end).contains(&pos)
+        {
+            return false;
+        }
         let hir = self.hir(file);
         if hir.modules.is_empty() && hir.enums.is_empty() {
             self.file_without_augmentation.set(Some(file));
@@ -2586,10 +2586,12 @@ impl<'p, 's> Checker<'p, 's> {
             ranges.dedup_by(|inner, outer| inner.end <= outer.end);
             ranges.into_boxed_slice()
         });
-        if ranges.is_empty() {
+        let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else {
             self.file_without_augmentation.set(Some(file));
             return false;
-        }
+        };
+        let reach = (file, first.pos, last.end);
+        self.reach_of_augmentations.set(Some(reach));
         let before = ranges.partition_point(|loc| loc.pos <= pos);
         before > 0 && pos < ranges[before - 1].end
     }

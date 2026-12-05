@@ -1213,16 +1213,11 @@ impl Checker<'_, '_> {
             return None;
         }
         let sym = self.files().sym(file, bound.symbol_of_expr(e));
-        // In an augmentation or another file it's ambient or an outer variable, so it's initialized either way.
-        if let ExprKind::Ident(name) = self.hir(file)[e].kind
-            && (self.value_of_other_declaration(file, e, name, sym)).is_some()
-        {
-            return None;
-        }
         let Some((of, Decl::Var(pat))) = self.files().value_declaration(sym) else {
             return None;
         };
-        if of != file {
+        // In an augmentation or another file it's ambient or an outer variable, so it's initialized either way.
+        if of != file || self.value_of_other_declaration(file, e).is_some() {
             return None;
         }
         match root_declaration(bound, pat) {

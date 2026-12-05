@@ -1551,6 +1551,16 @@ describe("@types/bun integration test", () => {
           line: "streams.ts:64:111",
           message: "Argument of type '\"zstd\"' is not assignable to parameter of type 'CompressionFormat'.",
         },
+        // lib.dom's ReadableStream constructor is an anonymous type without from(),
+        // and bun-types cannot add a member to it. One entry per call in the fixture.
+        ...["79:27", "80:27", "81:27", "82:27", "83:27", "84:27", "85:27", "86:27", "87:27", "88:27", "90:25"].map(
+          at => ({
+            code: 2339,
+            line: `streams.ts:${at}`,
+            message:
+              "Property 'from' does not exist on type '{ new (underlyingSource: UnderlyingByteSource, strategy?: { highWaterMark?: number | undefined; } | undefined): ReadableStream<Uint8Array<ArrayBuffer>>; new <R = any>(underlyingSource: UnderlyingDefaultSource<...>, strategy?: QueuingStrategy<...> | undefined): ReadableStream<...>; new <R = any>(underlyingSource?: Un...'.",
+          }),
+        ),
         {
           code: 2353,
           line: "websocket.ts:25:5",

@@ -20,6 +20,8 @@ import {
   assertManifestsPopulated,
   bunEnv,
   bunExe,
+  githubTarball,
+  hostedGitRepository,
   isDebug,
   isFlaky,
   isLinux,
@@ -70,13 +72,13 @@ afterAll(() => {
  * `serial`, so nothing else may be shared between tests. The serial ones use `toMatchSnapshot()`
  * (not available in concurrent tests) or need the registry to be idle.
  */
-async function setupTest() {
+async function setupTest(baseEnv: NodeJS.Dict<string> = bunEnv) {
   const { packageDir, packageJson } = await registry.createTestDir({
     bunfigOpts: { saveTextLockfile: false, linker: "hoisted" },
   });
   const tmpDir = join(packageDir, ".bun-tmp");
   const env: NodeJS.Dict<string> = {
-    ...bunEnv,
+    ...baseEnv,
     BUN_INSTALL_CACHE_DIR: join(packageDir, ".bun-cache"),
     BUN_TMPDIR: tmpDir,
     TMPDIR: tmpDir,
@@ -2095,41 +2097,56 @@ describe.concurrent("bundledDependencies", () => {
     });
 
     test(`(${textLockfile ? "bun.lock" : "bun.lockb"}) git dependencies`, async () => {
-      const { packageDir, packageJson, env } = await setupTest();
-      await Promise.all([
-        write(
-          packageJson,
-          JSON.stringify({
-            name: "bundled-git",
-            dependencies: {
-              // bundledDependencies: ["zod"],
-              "install-test1": "dylan-conway/bundled-install-test#7824752",
-              // bundledDependencies: true,
-              "install-test2": "git+ssh://git@github.com/dylan-conway/bundled-install-test#1301309",
-            },
-          }),
-        ),
-        // Both git packages depend on `zod`, which the local registry does not have: even though it is
-        // bundled, bun still resolves it, so this test has to use the default registry.
-        write(
-          join(packageDir, "bunfig.toml"),
-          Bun.TOML.stringify({
-            install: {
-              cache: join(packageDir, ".bun-cache"),
-              saveTextLockfile: false,
-            },
-          }),
-        ),
-      ]);
+      // The two packages stand in for two commits of github.com/dylan-conway/bundled-install-test: `github` serves the
+      // tarball of one like api.github.com, and git clones `repository` for the other. Each commits the `no-deps` that
+      // it bundles, as the real repository commits its `zod`. bun resolves a bundled dependency although it does not
+      // install it, so the registry has to have the package.
+      const files = (bundledDependencies: string[] | true) => ({
+        "package.json": JSON.stringify({
+          name: "bundled-install-test",
+          version: "1.0.0",
+          dependencies: { "no-deps": "1.0.0" },
+          bundledDependencies,
+        }),
+        "node_modules/no-deps/package.json": JSON.stringify({ name: "no-deps", version: "1.0.0" }),
+      });
+      const tarball = await githubTarball("dylan-conway-bundled-install-test-7824752", files(["no-deps"]));
+      using github = Bun.serve({
+        port: 0,
+        fetch: request =>
+          new URL(request.url).pathname === "/repos/dylan-conway/bundled-install-test/tarball/7824752"
+            ? new Response(tarball)
+            : new Response("Not Found", { status: 404 }),
+      });
+      using repository = await hostedGitRepository(
+        ["https://github.com/dylan-conway/bundled-install-test"],
+        files(true),
+      );
+      const { packageDir, packageJson, env } = await setupTest({
+        ...repository.env,
+        GITHUB_API_URL: github.url.origin,
+      });
+      await write(
+        packageJson,
+        JSON.stringify({
+          name: "bundled-git",
+          dependencies: {
+            // bundledDependencies: ["no-deps"],
+            "install-test1": "dylan-conway/bundled-install-test#7824752",
+            // bundledDependencies: true,
+            "install-test2": `git+ssh://git@github.com/dylan-conway/bundled-install-test#${repository.sha.slice(0, 7)}`,
+          },
+        }),
+      );
 
       await installSavingLockfile(packageDir, env, textLockfile);
 
       async function check() {
         expect(
           await Promise.all([
-            exists(join(packageDir, "node_modules", "zod", "package.json")),
-            exists(join(packageDir, "node_modules", "install-test1", "node_modules", "zod", "package.json")),
-            exists(join(packageDir, "node_modules", "install-test2", "node_modules", "zod", "package.json")),
+            exists(join(packageDir, "node_modules", "no-deps", "package.json")),
+            exists(join(packageDir, "node_modules", "install-test1", "node_modules", "no-deps", "package.json")),
+            exists(join(packageDir, "node_modules", "install-test2", "node_modules", "no-deps", "package.json")),
           ]),
         ).toEqual([false, true, true]);
       }

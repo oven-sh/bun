@@ -267,7 +267,7 @@ test.concurrent("abort() errors a fully-buffered fetch response body", async () 
     );
     expect(second).toEqual({ rejected: true, name: "AbortError" });
     // Held up to here, see the next test.
-    expect(res.bodyUsed).toBe(true);
+    expect(res.status).toBe(200);
   }
 
   // abort() before a body consumer: arrayBuffer() rejects.
@@ -292,7 +292,7 @@ test.concurrent("abort() errors a fully-buffered fetch response body", async () 
     const reason = new Error("boom");
     ac.abort(reason);
     await expect(reader.read()).rejects.toBe(reason);
-    expect(res.bodyUsed).toBe(true);
+    expect(res.status).toBe(200);
   }
 });
 

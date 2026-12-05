@@ -75,7 +75,7 @@ const response = await fetch("http://example.com", {
 
 Bun sends the `headers` directly to the proxy in `CONNECT` requests (for HTTPS targets) or in the proxy request (for HTTP targets). If you provide a `Proxy-Authorization` header, it overrides any credentials in the proxy URL.
 
-Without a `proxy` option, Bun reads `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` (upper or lower case) each time `fetch` runs, so changes to `process.env` apply to the next request. Bun uses `ALL_PROXY`, for `http:` and `https:` URLs alike, when the scheme-specific variable is unset. It ignores a value that names another kind of proxy, such as `socks5://`. curl reads `ALL_PROXY` too; Node.js does not. A request with the `unix` option never uses the proxy environment.
+Without a `proxy` option, Bun reads `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` (upper or lower case) each time `fetch` runs, so a change to `process.env` applies to the next request. `ALL_PROXY` is used for `http:` and `https:` URLs when the variable for the scheme is unset, as in curl, but not in Node.js. Bun ignores a value that names another kind of proxy, such as `socks5://`, and a request with the `unix` option never uses a proxy from the environment.
 
 `no_proxy` lists hosts that bypass the proxy. Bun reads `NO_PROXY` when `no_proxy` is unset or empty, as curl and Node.js do. Entries are separated by commas or whitespace.
 
@@ -271,7 +271,15 @@ await fetch("https://example.com", {
 
 This option is similar to the one in Node's `tls` module. Bun calls it after the certificate chain verifies. With `rejectUnauthorized: false` Bun still calls it and ignores what it returns.
 
-The function replaces Bun's own hostname check. Return `undefined` to approve the certificate. To reject it, return an `Error` or throw one: the `fetch()` promise rejects with that error. As in Node, any other truthy return value also fails the request. An object is the rejection reason as it is. A `Promise`, or a primitive such as `true`, gives an `ERR_INVALID_RETURN_VALUE` error, so an `async` function approves no certificate. Every falsy return value approves the certificate, as in Node, so `false` does not reject it. For that reason the TypeScript type allows only `undefined` and `Error`.
+The function replaces Bun's own hostname check. Return `undefined` to approve the certificate, and return or throw an `Error` to reject it: the `fetch()` promise rejects with that error. The rest works as in Node:
+
+| The function returns                       | Result                                                                                   |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| Any falsy value, including `false`         | The certificate is approved                                                              |
+| Another object                             | The request fails, with that object as the reason                                        |
+| A `Promise`, or a primitive such as `true` | The request fails with `ERR_INVALID_RETURN_VALUE`, so an `async` function never approves |
+
+That's why the TypeScript type allows only `undefined` and `Error`.
 
 `checkServerIdentity` must be a function. `null` and `undefined` mean no function. For any other value, `fetch()` rejects with an `ERR_INVALID_ARG_TYPE` error.
 

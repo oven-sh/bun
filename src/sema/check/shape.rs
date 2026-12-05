@@ -5060,6 +5060,7 @@ impl<'p, 's> Checker<'p, 's> {
             // `mergeSymbol` resolves an alias that a late-bound symbol is merged into.
             let export = match self.files().is_non_local_alias(export) {
                 true => {
+                    self.check_class_of_export_assignment(export);
                     let container = self.files().canonical(sym);
                     self.resolved_export_of_alias(container, name, export)
                 }

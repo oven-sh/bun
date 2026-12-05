@@ -795,7 +795,8 @@ impl Checker<'_, '_> {
     /// if something else resolves the alias.
     fn modules_resolve_alias_if_used(&mut self, cx: &Cx<'_>, decl: Decl) {
         if let Some(&sym) = cx.aliases.get(&decl)
-            && self.modules_alias_is_used(cx, sym)
+            && (self.modules_alias_is_used(cx, sym)
+                || self.modules_is_first_name_of_misplaced_export_equals(cx.file, sym))
         {
             self.check_target_of_alias_symbol(sym);
         }
@@ -900,6 +901,53 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// `serializeTypeForDeclaration` checks the expression of an `export = a` or `export default a` in a function, which is
+    /// a member of the function's type.
+    pub(super) fn note_export_checked_in_message(&mut self, member: Sym) {
+        let files = self.files();
+        if !files.flags(member).contains(SymFlags::ALIAS) || self.task.file != Some(member.file) {
+            return;
+        }
+        let Some((file, Decl::ExportExpr(s))) = files.declaration_of_alias_symbol(member) else {
+            return;
+        };
+        if file != member.file {
+            return;
+        }
+        let hir = self.hir(file);
+        let (StmtKind::ExportAssign(mut root) | StmtKind::ExportDefault(mut root)) = hir[s].kind
+        else {
+            return;
+        };
+        while let ExprKind::Dot { obj, .. } = hir[root].kind {
+            root = obj;
+        }
+        let is_discarded = self.serialization_level >= super::sink::MAX_SERIALIZATION_LEVEL;
+        self.exports_checked_in_messages
+            .entry(root)
+            .or_insert(is_discarded);
+    }
+
+    /// `getTargetOfAliasLikeExpression`: `checkExpressionCached` for the class that a misplaced `export =` exports from a
+    /// function.
+    pub(super) fn check_class_of_export_assignment(&mut self, alias: Sym) {
+        let files = self.files();
+        let Some((file, Decl::ExportExpr(s))) = files.declaration_of_alias_symbol(alias) else {
+            return;
+        };
+        // A leaf's HIR is freed after its task.
+        if self.task.file != Some(file) && files.module(file).is_leaf {
+            return;
+        }
+        let hir = self.hir(file);
+        if let StmtKind::ExportAssign(e) | StmtKind::ExportDefault(e) = hir[s].kind
+            && matches!(hir[e].kind, ExprKind::Class(_))
+            && !is_parenthesized(hir, e)
+        {
+            self.type_of_expr(file, e);
+        }
+    }
+
     /// True if something other than the check of its declaration resolves the alias `sym`, which the file declares: a
     /// reference in the file that's checked, or `getNamedMembers` of `typeof globalThis`.
     fn modules_alias_is_used(&self, cx: &Cx<'_>, sym: Sym) -> bool {
@@ -928,6 +976,20 @@ impl Checker<'_, '_> {
             || cx.is_global_source_file
                 && files.globals.get(alias) == Some(&sym)
                 && self.modules_resolves_members_of_global_this(cx)
+    }
+
+    /// True if `sym` is the first name of the `export =` of the file, which is misplaced. `checkExternalModuleExports`
+    /// resolves it, `checkExportAssignment` doesn't.
+    fn modules_is_first_name_of_misplaced_export_equals(&self, file: FileId, sym: Sym) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let Some(mut root) = self.misplaced_export_equals(file) else {
+            return false;
+        };
+        while let ExprKind::Dot { obj, .. } = hir[root].kind {
+            root = obj;
+        }
+        bound.symbol_of_expr(root).is_some()
+            && self.files().sym(file, bound.symbol_of_expr(root)) == sym
     }
 
     /// True if the members of `typeof globalThis` are resolved by the time the file's diagnostics are collected.
@@ -1328,12 +1390,20 @@ impl Checker<'_, '_> {
             || hir.exports.iter().enumerate().any(|(x, export)| {
                 !export.has_module_specifier
                     && !export.type_only
-                    && bound.export_scope[x] == scope
                     && is_in_appropriate_context(bound, export.stmt)
-                    && export
-                        .items
-                        .iter()
-                        .any(|s| !hir[s].type_only && hir[s].local == import.name)
+                    && export.items.iter().any(|s| {
+                        !hir[s].type_only
+                            && hir[s].local == import.name
+                            && (bound.export_scope[x] == scope
+                                || bound.export_scope[x].is_some()
+                                    && aliases.get(&Decl::ImportEquals(i)).is_some_and(|&alias| {
+                                        let all =
+                                            SymFlags::VALUE | SymFlags::TYPE | SymFlags::NAMESPACE;
+                                        let from = bound.export_scope[x];
+                                        files.resolve_name(file, from, import.name, all)
+                                            == Some(alias)
+                                    }))
+                    })
             })
             || bound.alias_idents.iter().any(|&(e, _)| {
                 !bound.is_unchecked(e.idx())
@@ -1365,11 +1435,14 @@ impl Checker<'_, '_> {
         })
     }
 
-    /// False if `checkIdentifier` is only called for the identifier `e` when a query gets to it, as in the body of a
-    /// `with`.
+    /// True if `checkIdentifier` is called for the identifier `e`. In the body of a `with` and in a misplaced export it's
+    /// only called for what a query gets to.
     pub(super) fn modules_is_identifier_checked(&self, file: FileId, e: ExprId) -> bool {
         // `MarkLinkedReferencesRecursively`
         if self.files().options.emits_first {
+            return true;
+        }
+        if self.exports_checked_in_messages.get(&e) == Some(&false) {
             return true;
         }
         let (hir, bound) = (self.hir(file), self.bound(file));
@@ -1377,7 +1450,15 @@ impl Checker<'_, '_> {
         let export = hir.find_ancestor(hir.node(e), |n| hir.kind(n) == Kind::ExportAssignment);
         let is_in_misplaced_export =
             matches!(hir.data(export), NodeData::Stmt(s) if !is_in_appropriate_context(bound, s));
-        is_in_misplaced_export || !hir.is_in_with(pos) || !self.is_never_checked(pos)
+        if (is_in_misplaced_export || hir.is_in_with(pos)) && self.is_never_checked(pos) {
+            return false;
+        }
+        // `getTargetOfExportAssignment` resolves an entity name.
+        let mut parent = hir.parent(hir.node(e));
+        while hir.kind(parent) == Kind::PropertyAccessExpression {
+            parent = hir.parent(parent);
+        }
+        !is_in_misplaced_export || parent != export
     }
 
     /// `checkModuleExportName` for the name of an import or an export at `pos`, where a string literal is allowed:

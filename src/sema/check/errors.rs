@@ -350,6 +350,7 @@ impl Checker<'_, '_> {
         self.discards_errors_of_export_equals = None;
         self.functions_marked_in_messages.clear();
         self.aliases_looked_up.clear();
+        self.exports_checked_in_messages.clear();
         self.alias_targets_reported.clear();
         self.signatures_resolved_with_errors_discarded.clear();
         self.expressions_cached_with_errors_discarded.clear();

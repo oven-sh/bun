@@ -62,6 +62,12 @@ impl<'p> Printer<'_, 'p, '_> {
 
     /// `addPropertyToElementList`: the type `ty` of the property `prop`.
     pub(super) fn serialize_type_of_property(&mut self, prop: &Prop, ty: TypeId) -> Node {
+        if self.reuses_nodes()
+            && let PropSource::Symbol(symbol) = prop.source
+            && self.c.serialization_level != 0
+        {
+            self.c.note_export_checked_in_message(symbol);
+        }
         if let Some((file, declaration)) = self.value_declaration_of_property(prop) {
             // `t.symbol == symbol`: a symbol derived from the declared one (`getSpreadSymbol`,
             // `createSymbolWithType`) isn't the symbol of its `unique symbol` type.

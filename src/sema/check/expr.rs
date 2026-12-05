@@ -4537,6 +4537,7 @@ impl<'p, 's> Checker<'p, 's> {
             if !self.is_late_bound_function(file, func, symbol) {
                 for (_, export) in self.exports_in_order(exported) {
                     if self.files().is_non_local_alias(export) {
+                        self.check_class_of_export_assignment(export);
                         self.symbol_is_value(export);
                     }
                 }

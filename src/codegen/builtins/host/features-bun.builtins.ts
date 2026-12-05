@@ -431,6 +431,7 @@ export default b.declarations(
       "clusterRawBind",
       "clusterSockName",
       "clusterValidateFd",
+      "isUnconnectedStream",
     ),
     ...nativeBindings("Bindgen", "node_http_binding.bind.ts", "httpConnectionOf"),
   ),

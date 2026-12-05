@@ -373,3 +373,29 @@ test.concurrent.each([".js", ".json", ".ts", ".mjs", ".mts", ".cts"])(
     });
   },
 );
+
+test("a loader behind a getter and a setter is used", async () => {
+  using dir = tempDir("extensions-accessor", {
+    "main.cjs": `
+      const wrap = (loader, name) => (module, filename) => (console.log(name), loader(module, filename));
+      let current = wrap(require.extensions[".js"], "first");
+      Object.defineProperty(require.extensions, ".js", {
+        configurable: true,
+        get: () => current,
+        set: loader => (current = wrap(loader, "by the setter")),
+      });
+      require("./a.js");
+      require.extensions[".js"] = wrap(require.extensions[".js"], "second");
+      require("./b.js");
+      Object.defineProperty(require.extensions, ".throws", { get() { throw new Error("thrown"); } });
+    `,
+    "a.js": `console.log("a");`,
+    "b.js": `console.log("b");`,
+  });
+  expect(await bunRun(path.join(String(dir), "main.cjs"))).toEqual({
+    stdout: "first\na\nby the setter\nsecond\nfirst\nb",
+    stderr: "",
+    exitCode: 0,
+    signalCode: null,
+  });
+});

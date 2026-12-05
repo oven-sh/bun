@@ -946,6 +946,24 @@ pub(crate) fn get_tls_default_ciphers<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
     }
 }
 
+#[cold]
+pub(crate) fn bundled_and_extra_ca() -> Box<[Box<[u8]>]> {
+    unsafe extern "C" {
+        fn Bun__forEachBundledAndExtraCA(
+            list: *mut c_void,
+            add: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+        );
+    }
+    unsafe extern "C" fn add(list: *mut c_void, pem: *const u8, len: usize) {
+        // SAFETY: the list below, and the text of one certificate, which is alive for this call.
+        unsafe { (*list.cast::<Vec<Box<[u8]>>>()).push(bun_core::ffi::slice(pem, len).into()) };
+    }
+    let mut list: Vec<Box<[u8]>> = Vec::new();
+    // SAFETY: `list` is only handed back to `add`.
+    unsafe { Bun__forEachBundledAndExtraCA((&raw mut list).cast(), add) };
+    list.into()
+}
+
 pub fn get_default_ca() -> Option<&'static [Box<[u8]>]> {
     VirtualMachine::get().tls_default_ca()
 }

@@ -42,6 +42,7 @@ export const obeyed: Record<string, string[]> = {
     "--trace-warnings --trace-deprecation --pending-deprecation --zero-fill-buffers --use-system-ca --use-openssl-ca --use-bundled-ca",
   ),
   ...themselves("--abort-on-uncaught-exception --abort_on_uncaught_exception"),
+  "--no-use-system-ca": ["--no-use-system-ca", "--no_use_system_ca"],
   ...themselves(
     "--allow-addons --allow-child-process --allow-ffi --allow-fs-vfs --allow-inspector --allow-net --allow-openssl-store --allow-wasi --allow-worker",
   ),
@@ -105,6 +106,7 @@ export const obeyed: Record<string, string[]> = {
     "--network-family-autoselection-attempt-timeout=nonsense",
   ],
   "--tls-keylog": ["--tls-keylog=keys.log"],
+  "--tls-cipher-list": ["--tls-cipher-list=AES128-SHA", "--tls-cipher-list AES128-SHA"],
   "--redirect-warnings": ["--redirect-warnings=warnings.txt"],
   "--disable-warning": ["--disable-warning=x"],
   "--title": ["--title=x", "--title x", "--title 'two words'"],
@@ -171,7 +173,8 @@ export const ignoredWithAWarning: Record<string, string[]> = {
 };
 export const loadCode: Record<string, string[]> = {
   ...themselves("--watch --hot --entry-url"),
-  ...themselves("--permission --permission-audit --experimental-shadow-realm --frozen-intrinsics"),
+  ...themselves("--permission --permission-audit --experimental-shadow-realm"),
+  "--frozen-intrinsics": ["--frozen-intrinsics", "--frozen_intrinsics"],
   ...themselves("--jitless"),
   ...themselves(
     "--require-module --no-require-module --experimental-require-module --no-experimental-require-module --experimental-print-required-tla",
@@ -195,7 +198,7 @@ export const obeyedWhereTheProgramUsesTheFeature: Record<string, { forms: string
     forms: ["--fetch-preconnect=http://127.0.0.1:9", "--fetch-preconnect http://127.0.0.1:9"],
     program: "calls-fetch.ts",
   },
-  "--redis-preconnect": { forms: ["--redis-preconnect"], program: "constructs-a-redis-client.ts" },
+  "--redis-preconnect": { forms: ["--redis-preconnect", "--redis_preconnect"], program: "constructs-a-redis-client.ts" },
 };
 export const obeyedWhereTheFeatureIsAllowed: Record<string, { forms: string[]; allow: Bun.Build.TrimFeature }> = {
   "-i": { forms: ["-i"], allow: "install" },

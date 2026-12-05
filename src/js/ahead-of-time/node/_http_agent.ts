@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_agent.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 3e8f882577e444fd4714ec335e1377df407b04dc800f41debf763046baa9406f.
+// Written against that file with the SHA-256 67cc5f97f081690f6df7850bdf8a6bbf1cf2c03185674659ff014b48b6dcdca9.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This is a port of Node.js's lib/_http_agent.js
@@ -756,7 +756,7 @@ function setRequestSocket(agent: $Node.Agent, req: $Node.ClientRequest, socket: 
 // Like Node.js: --use-env-proxy or NODE_USE_ENV_PROXY opts the global agents into
 // proxying via the HTTP_PROXY/HTTPS_PROXY/NO_PROXY environment variables.
 function shouldUseEnvProxy() {
-  const words = require("internal/options").getOptionWords();
+  const words = require("internal/options").getOptionNames();
   const on = words.lastIndexOf("--use-env-proxy");
   const off = words.lastIndexOf("--no-use-env-proxy");
   if (off > on) return false;

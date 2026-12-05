@@ -155,7 +155,7 @@ impl<const SSL: bool> Response<SSL> {
         self.state().is_http_connection_close()
     }
 
-    /// Valid after the close callback: uSockets frees a closed socket only when the outermost tick ends.
+    /// Valid after the close callback: uSockets frees a closed socket only when the tick ends.
     pub(crate) fn is_closed(&self) -> bool {
         self.downcast_socket().is_closed()
     }

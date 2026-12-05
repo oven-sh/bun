@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 8d240c1b54794bfb10ae48150825d08a8f0117d79c1cae13dd3078615ee6cafa.
+// Written against that file with the SHA-256 a870e2c4fb4ac23a64a5e2a9e57a5a94a2b5ccfa7443e873f565e00b5b379f83.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -1458,11 +1458,12 @@ let defaultCACertificateTypes: string[] = getDefaultCACertificateTypes();
 // process.execArgv. The lowest requested minimum and the highest requested
 // maximum win when several are passed, matching node_options precedence.
 {
-  const execArgv: string[] = require("internal/options").getOptionWords();
+  const execArgv: string[] = require("internal/options").getOptionNames();
+  const ofCommandLine = execArgv.slice(execArgv.length - process.execArgv.length);
   // A bound on the command line takes the place of the one in NODE_OPTIONS.
   const hasFlag = (flag: string) => {
     const family = flag.slice(0, "--tls-min-".length);
-    const words = process.execArgv.some(word => word.startsWith(family)) ? process.execArgv : execArgv;
+    const words = ofCommandLine.some(word => word.startsWith(family)) ? ofCommandLine : execArgv;
     return words.lastIndexOf(flag) > words.lastIndexOf(`--no-${flag.slice(2)}`);
   };
   traceTls = require("internal/options").getOptionValue("--trace-tls") === true;

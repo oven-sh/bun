@@ -20,6 +20,10 @@ const expected: string[] = [
   "node/net.ts nameOf",
   // internal/worker/bootstrap is left out: native code clones the error of a worker.
   "node/worker_threads.ts deserializeError",
+  // --experimental-web-worker evaluates text.
+  "node/worker_threads.ts isTrusted",
+  "node/worker_threads.ts newTarget",
+  "node/worker_threads.ts stopImmediatePropagation",
   // Names of types.
   // It answers false, always.
   // `globalThis.TypeError` and `Function.prototype.call`, each kept in a variable.

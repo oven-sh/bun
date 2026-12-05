@@ -2175,6 +2175,24 @@ describe.concurrent("errors and flags of Node's loader", () => {
       });
     });
 
+    test("the default load step returns a format that only the hooks know", async () => {
+      const result = await run(
+        {
+          "a.css": `a {}`,
+          "main.mjs": `import { registerHooks } from "node:module";
+            registerHooks({
+              load(url, context, next) {
+                const { format, source } = next(url, { ...context, format: "custom" });
+                return { format: "module", source: "export default " + JSON.stringify(format + " " + source) };
+              },
+            });
+            for (const type of ["css", "json"]) console.log((await import("./a.css", { with: { type } })).default);`,
+        },
+        ...["--bun", "node", "main.mjs"],
+      );
+      expect(result).toEqual({ stdout: "custom a {}\ncustom a {}", stderr: "", exitCode: 0 });
+    });
+
     test("a preload that fails to require an asynchronous module runs once", async () => {
       const result = await run(
         {

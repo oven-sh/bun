@@ -104,6 +104,7 @@ extern "C" void Bun__Http1Request__path(const Request *, Bytes *);
 extern "C" void Bun__Http1Request__afterHead(const Request *, Bytes *);
 extern "C" bool Bun__Http1Request__isHttp10(const Request *);
 extern "C" bool Bun__Http1Request__endsWithRead(const Request *);
+extern "C" bool Bun__Http1Request__isUpgradeWithBody(const Request *);
 extern "C" uint64_t Bun__Http1Request__contentLength(const Request *);
 extern "C" void Bun__Http1Request__field(const Request *, const char *name, size_t length, Bytes *);
 extern "C" bool Bun__Http1Request__fieldAt(const Request *, size_t index, Bytes *name, Bytes *value);
@@ -119,6 +120,7 @@ struct HttpRequest {
     bool isAncient() { return http1::Bun__Http1Request__isHttp10(parsed); }
     /* The read has the whole request and nothing behind it. */
     bool endsWithRead() { return http1::Bun__Http1Request__endsWithRead(parsed); }
+    bool isUpgradeWithBody() { return http1::Bun__Http1Request__isUpgradeWithBody(parsed); }
     /* The number the parser frames the body by, or NO_CONTENT_LENGTH. */
     uint64_t getContentLength() { return http1::Bun__Http1Request__contentLength(parsed); }
     std::string_view getCaseSensitiveMethod() { return get<http1::Bun__Http1Request__method>(); }
@@ -162,7 +164,7 @@ struct alignas(8) HttpParser {
     /* node:http: every byte until the peer's FIN is body. onEnd delivers the fin and clears this. */
     bool nodeHttpBodyUntilEof;
     bool isConnectRequest;
-    /* Bun.serve: the read stops at the next request boundary. HttpContext::onData derives it, and parks the rest. */
+    /* The read stops at the next request boundary. HttpContext::onData derives it, and parks the rest. */
     bool parkAtNextBoundary;
 
     HttpParser() { http1::Bun__RequestParser__construct(this, BUN_DEFAULT_MAX_HTTP_HEADER_SIZE); }

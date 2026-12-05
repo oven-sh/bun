@@ -58,15 +58,16 @@
 [ WINDOWS ] test/js/node/test/parallel/test-child-process-stdio-merge-stdouts-into-cat.js [ FAIL ] # child.stdin can't be another child's stdio yet: the pipe is bound to the completion port of this process
 [ WINDOWS ] test/js/node/test/report/test-report-uv-handles.js [ FAIL ] # the libuv section of process.report is empty on Windows
 [ WINDOWS ] test/js/node/test/es-module/test-esm-long-path-win.js [ FAIL ] # needs internal/modules/run_main, and a loader that refuses `import` in a "type": "commonjs" package
-[ WINDOWS ] test/js/node/test/parallel/test-windows-failed-heap-allocation.js [ FAIL ] # returned early on Windows until now; not run there yet
 [ WINDOWS ] test/js/node/test/parallel/test-fs-rmSync-special-char-additional-error.js [ FAIL ] # the agents run elevated, so `icacls /deny Everyone` does not hold them back
 [ WINDOWS ] test/js/node/test/wasi/test-wasi-readdir.js [ SKIP ] # skipped there by Node.js too (wasi.status)
+[ WINDOWS ] test/js/node/test/parallel/test-dtls-socket-options.mjs [ FAIL ] # Windows has no SO_REUSEPORT: `reusePort` is ENOTSUP there in Node.js too
 [ DARWIN ] test/js/node/test/parallel/test-cluster-dgram-1.js [ SKIP ] # skipped there by Node.js too: datagrams are not shared out evenly since macOS 15.7 (nodejs/node#60050)
 [ DARWIN ] test/js/node/test/parallel/test-cluster-dgram-bind-fd.js [ TIMEOUT ] # waits for every worker to get datagrams, see test-cluster-dgram-1.js
 [ AARCH64 ] test/js/node/test/parallel/test-crypto-dh-stateless.js [ SKIP ] # skipped there by Node.js too (nodejs/node#31178)
 
 # The text of Node.js cannot pass on these platforms. The file of the same name in test/js/node/test/as-bun runs there.
 [ WINDOWS ] test/js/node/test/parallel/test-fs-rm.js [ FAIL ] # the agents run elevated, so `icacls /deny Everyone` does not hold them back
+[ WINDOWS ] test/js/node/test/parallel/test-process-dlopen-error-message-crash.js [ SKIP ] # test/js/node/tools/build-helpers.ts builds no addon there
 [ WINDOWS ] test/js/node/test/parallel/test-vm-measure-memory-multi-context.js [ FAIL ] # counts a context that V8 has on Windows only
 [ DARWIN ] test/js/node/test/parallel/test-sqlite.js [ FAIL ] # Apple's libsqlite3 has no percentile, rbu and geopoly
 [ DARWIN ] test/js/node/test/parallel/test-sqlite-authz.js [ FAIL ] # Apple's libsqlite3 cannot load extensions

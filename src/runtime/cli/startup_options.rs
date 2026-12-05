@@ -224,8 +224,12 @@ pub(crate) fn visit_option_words<'w>(
     // `AUTO_PARAMS` would retain the help texts in a trimmed executable.
     let params = AUTO_TABLE.params();
     let mut iterator = clap::args::SliceIterator::new(words);
-    let mut stream =
-        clap::streaming::StreamingClap::over_words(params, &mut iterator, NODE_SHORT_ALIASES);
+    let mut stream = clap::streaming::StreamingClap::over_words(
+        params,
+        &mut iterator,
+        NODE_SHORT_ALIASES,
+        super::node_options::long_flag_takes_value,
+    );
     while let Ok(Some(arg)) = stream.next() {
         let names = &arg.param.names;
         if names.long.is_none() && names.short.is_none() {
@@ -352,6 +356,11 @@ fn read_option_words(words: &[&[u8]]) -> ExecArgvOptions {
     };
     for flag in words.iter().filter(needs_library) {
         let label = [&b"--"[..], bootstrap_flag_name(flag)].concat();
+        add_requirement(&mut requirements, RuntimeRequirement::WholeRuntime, label);
+    }
+    let mut names = words.iter().filter_map(|word| word.strip_prefix(b"--"));
+    if names.any(crate::permission::is_flag_among_quotes) {
+        let label = b"--permission".to_vec();
         add_requirement(&mut requirements, RuntimeRequirement::WholeRuntime, label);
     }
     let options = walk_option_words(words);
@@ -572,7 +581,9 @@ pub(crate) fn may_refuse_options() -> bool {
 pub(crate) fn reject_unusable_arguments() {
     let words: Vec<&[u8]> = bun_core::argv().iter().skip(1).collect();
     // The parser raises the level behind this. What is refused here is refused in the words of the level.
-    if words.contains(&&b"--disallow-code-generation-from-strings=strict"[..]) {
+    if (words.iter()).any(|word| {
+        super::node_options::normalize(word) == b"--disallow-code-generation-from-strings=strict"
+    }) {
         bun_core::disallow_code_generation_from_strings(CodeGenerationFromStrings::Strict);
     }
     exit_if_unusable(find_unusable_option(&words, obstacle_in_this_executable));

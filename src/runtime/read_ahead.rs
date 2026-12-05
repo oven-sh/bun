@@ -615,7 +615,7 @@ fn transpile(
     loader: Loader,
     module_type: ModuleType,
 ) -> Option<Module> {
-    let (arena, macro_load_states) = (Arena::new(), Default::default());
+    let arena = Arena::new();
     let mut ast_memory = ASTMemoryAllocator::borrowing(&arena);
     let _ast_scope = ast_memory.enter();
     let mut cache = RuntimeTranspilerCache::default();
@@ -624,6 +624,7 @@ fn transpile(
     let log = unsafe { &mut *transpiler.log };
     *log = bun_ast::Log::init();
     let mut file = None;
+    let mut data_url_body = Vec::new();
     let options = &transpiler.options;
     let parse_options = ParseOptions {
         arena: &arena,
@@ -633,13 +634,13 @@ fn transpile(
         file_descriptor: None,
         opened_file: Some(&mut file),
         macro_remappings: Default::default(),
-        macro_js_ctx: bun_bundler::transpiler::default_macro_js_value(),
-        macro_load_states: &macro_load_states,
+        macro_last_argument: None,
         jsx: options.jsx.clone(),
         emit_decorator_metadata: options.emit_decorator_metadata,
         experimental_decorators: options.experimental_decorators,
         use_define_for_class_fields: options.use_define_for_class_fields,
         virtual_source,
+        data_url_body: Some(&mut data_url_body),
         replace_exports: Default::default(),
         dont_bundle_twice: true,
         allow_commonjs: true,
@@ -655,8 +656,7 @@ fn transpile(
         keep_json_and_toml_as_one_statement: true,
         allow_bytecode_cache: true,
     };
-    let mut parsed = transpiler
-        .parse_maybe_return_file_only_allow_shared_buffer::<false, false>(parse_options, None)?;
+    let mut parsed = transpiler.parse_maybe_return_file_only::<false>(parse_options, None)?;
     // SAFETY: as above.
     let has_errors = unsafe { (*transpiler.log).errors > 0 };
     if has_errors
@@ -685,6 +685,7 @@ fn transpile(
             transpiler
                 .print_with_source_map(&arena, parsed, &mut tools.printer, format, &chunk, None)
                 .ok()?;
+            drop(data_url_body);
             let code = tools.printer.ctx.get_written();
             let mappings = chunk.take().map_or_else(Vec::new, |it| it.buffer.list);
             cache.put(code, &mappings, None, source_mapping_url).ok()?;

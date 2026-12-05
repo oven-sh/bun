@@ -37,11 +37,6 @@ private:
     static void preCb(us_loop_t *loop) {
         LoopData *loopData = (LoopData *) us_loop_ext(loop);
 
-        for (LoopData::Read *read = loopData->reading; read && !read->isHeld; read = read->outer) {
-            read->isHeld = true;
-            read->hold(read->socket);
-        }
-
         postCb(loop);
 
         /* Drain any leftover corks. Two slots max. */

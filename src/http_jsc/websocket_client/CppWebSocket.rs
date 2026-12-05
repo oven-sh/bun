@@ -21,7 +21,7 @@ use bun_uws_sys::UnownedSocket;
 use super::websocket_deflate;
 use super::{ErrorCode, InitialData, WebSocket, WebSocketProxyTunnel};
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque handle to the C++ `WebCore::WebSocket` object.
     pub struct CppWebSocket;
 }

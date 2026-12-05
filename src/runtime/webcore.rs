@@ -400,7 +400,7 @@ pub(crate) enum DrainResult {
     Aborted,
 }
 
-#[derive(Copy, Clone, Eq, PartialEq, core::marker::ConstParamTy)]
+#[derive(Copy, Clone, Eq, PartialEq)]
 pub(crate) enum Lifetime {
     Clone,
     Transfer,

@@ -37,6 +37,7 @@ pub struct Request<'a> {
     pub(super) content_length: Option<u64>,
     pub(super) has_transfer_encoding: bool,
     pub(super) ends_connection: bool,
+    pub(super) is_last_and_may_be_followed: bool,
 }
 
 pub(super) enum Stop {
@@ -123,6 +124,7 @@ impl<'a> Request<'a> {
             content_length: None,
             has_transfer_encoding: false,
             ends_connection: false,
+            is_last_and_may_be_followed: false,
         };
         Ok((request, bytes.len() - rest.len()))
     }
@@ -177,6 +179,16 @@ impl<'a> Request<'a> {
     /// Its framing leaves no room for another request (RFC 9112 §6.3).
     pub fn ends_connection(&self) -> bool {
         self.ends_connection
+    }
+
+    /// It is the last request of its connection, and bytes behind it are no error in llhttp.
+    pub fn is_last_and_may_be_followed(&self) -> bool {
+        self.is_last_and_may_be_followed
+    }
+
+    pub fn is_upgrade_with_body(&self) -> bool {
+        (self.has_transfer_encoding || self.content_length.is_some_and(|len| len != 0))
+            && self.is_upgrade()
     }
 
     #[inline]

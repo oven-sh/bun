@@ -83,6 +83,7 @@ Ref<AbortSignal> AbortSignal::any(ScriptExecutionContext& context, const Vector<
 
     auto abortedSignalIndex = signals.findIf([](auto& signal) { return signal->aborted(); });
     if (abortedSignalIndex != notFound) {
+        resultSignal->shareDefaultReasonOf(*signals[abortedSignalIndex]);
         resultSignal->signalAbort(signals[abortedSignalIndex]->jsReason(*context.jsGlobalObject()));
         return resultSignal;
     }
@@ -120,18 +121,31 @@ AbortSignal::~AbortSignal()
         impl->clear();
 }
 
-static JSValue createDefaultAbortReason(JSC::JSGlobalObject& globalObject)
+JSValue AbortSignal::createCommonReason(JSC::JSGlobalObject& globalObject) const
 {
-    return createDOMException(&globalObject, ExceptionCode::AbortError, "This operation was aborted"_s);
+    if (m_commonReason == CommonAbortReason::UserAbort)
+        return createDOMException(&globalObject, ExceptionCode::AbortError, "This operation was aborted"_s);
+    if (abortedByOwnTimer())
+        return createDOMException(&globalObject, ExceptionCode::TimeoutError, "The operation was aborted due to timeout"_s);
+    return toJS(&globalObject, m_commonReason);
 }
 
+void AbortSignal::shareDefaultReasonOf(const AbortSignal& source)
+{
+    if (source.abortedByOwnTimer())
+        applyFlags(static_cast<uint8_t>(AbortSignalFlags::AbortedByOwnTimer));
+    else if (source.m_commonReason != CommonAbortReason::UserAbort)
+        return;
+    m_commonReason = source.m_commonReason;
+}
+
+// Without a wrapper nothing keeps m_reason alive.
 JSValue AbortSignal::jsReason(JSC::JSGlobalObject& globalObject)
 {
     JSValue existingValue = m_reason.getValue(jsUndefined());
     if (existingValue.isUndefined()) {
         if (m_commonReason != CommonAbortReason::None) {
-            existingValue = m_commonReason == CommonAbortReason::UserAbort ? createDefaultAbortReason(globalObject) : toJS(&globalObject, m_commonReason);
-            m_commonReason = CommonAbortReason::None;
+            existingValue = createCommonReason(globalObject);
             m_reason.set(globalObject.vm(), wrapper(), existingValue);
         }
     }
@@ -235,6 +249,7 @@ void AbortSignal::signalAbort(JSC::JSValue reason)
 
     for (Ref dependentSignal : std::exchange(m_dependentSignals, {})) {
         if (!dependentSignal->aborted()) {
+            dependentSignal->shareDefaultReasonOf(*this);
             dependentSignal->markAborted(reason);
             dependentSignalsToAbort.append(WTF::move(dependentSignal));
         }
@@ -258,12 +273,10 @@ void AbortSignal::signalAbort(JSC::JSGlobalObject* globalObject, CommonAbortReas
     // timeout signal the wrapper is collectible at that point, so protect
     // `this` before the allocation rather than only inside signalAbort(JSValue).
     Ref protectedThis { *this };
-    if (reason == CommonAbortReason::UserAbort)
-        return signalAbort(createDefaultAbortReason(*globalObject));
     if (reason == CommonAbortReason::Timeout && hasActiveTimeoutTimer())
-        return signalAbort(createDOMException(globalObject, ExceptionCode::TimeoutError, "The operation was aborted due to timeout"_s));
+        applyFlags(static_cast<uint8_t>(AbortSignalFlags::AbortedByOwnTimer));
     m_commonReason = reason;
-    signalAbort(toJS(globalObject, reason));
+    signalAbort(createCommonReason(*globalObject));
 }
 
 void AbortSignal::cleanNativeBindings(void* ref)

@@ -14,15 +14,15 @@ use bun_websocket::frame::{
     AUTO_PONG_BACKPRESSURE_LIMIT, Flags, MAX_CONTROL_PAYLOAD, WebsocketHeader, write_unmasked_head,
 };
 use bun_websocket::handshake;
-use bun_websocket::reader::{Failure, Message, Reader, control_frames_len, parse_close};
+use bun_websocket::reader::{Failure, Message, Reader, parse_close};
 use bun_websocket::topics::{self, SubscriberId, Topics};
 
 use crate::response::Response;
 use crate::socket_group::VTable;
 use crate::us_socket::c::us_socket_adopt;
 use crate::{
-    CloseCode, InternalLoopData, Loop, Opcode, Request, SendStatus, SocketGroup, SocketKind,
-    UsIoVec, us_socket_t, uws_res,
+    CloseCode, Loop, Opcode, Request, SendStatus, SocketGroup, SocketKind, UsIoVec, us_socket_t,
+    uws_res,
 };
 
 pub const SHARED_COMPRESSOR: i32 = 1;
@@ -251,7 +251,6 @@ impl WebSockets {
         let index = index.unwrap_or_else(|| {
             let context = Rc::new(WebSocketUpgradeContext {
                 group: SocketGroup::default(),
-                loop_data: &Loop::get().internal_loop_data,
                 key,
                 emit,
                 behavior: Cell::new(behavior),
@@ -367,7 +366,6 @@ extern "C" fn Bun__WebSockets__close(this: &WebSockets, thread_ends: c_int) {
 /// The sockets that have the same handler and behavior.
 pub struct WebSocketUpgradeContext {
     group: SocketGroup,
-    loop_data: &'static InternalLoopData,
     key: *const c_void,
     emit: fn(AnyWebSocket, Event<'_>),
     behavior: Cell<WebSocketBehavior>,
@@ -438,14 +436,10 @@ impl<const SSL: bool> Response<SSL> {
         };
         // Every reason for a pause belonged to the HTTP connection.
         ws.socket().resume();
-        // From a client that didn't wait for the 101 (RFC 6455 4.1).
-        if len != 0 {
-            ws.state().phase.set(Phase::OpenWithUnreadFrames);
-        }
         ws.cork_always(|| {
             ws.emit(Event::Open);
+            // From a client that didn't wait for the 101 (RFC 6455 4.1).
             if len != 0 && !ws.has_stopped_reading() {
-                ws.state().phase.set(Phase::Open);
                 on_data(socket, early_frames.as_mut_ptr(), len as c_int);
             }
         });
@@ -533,20 +527,12 @@ struct State {
     compressor: RefCell<Option<Compressor>>,
     decompressor: RefCell<Option<Decompressor>>,
     subscriber: Cell<Option<SubscriberId>>,
-    phase: Cell<Phase>,
+    is_shutting_down: Cell<bool>,
     /// A socket of the `ws` package reads on until the peer's Close frame.
     is_close_frame_sent: Cell<bool>,
     has_timed_out: Cell<bool>,
     /// A send reported backpressure, and no drain event has seen an empty buffer since.
     needs_drain_event: Cell<bool>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Open,
-    /// More frames were read than the one that a handler has.
-    OpenWithUnreadFrames,
-    ShuttingDown,
 }
 
 impl State {
@@ -560,7 +546,7 @@ impl State {
             ),
             decompressor: RefCell::new(deflate_params.and_then(Decompressor::dedicated)),
             subscriber: Cell::new(None),
-            phase: Cell::new(Phase::Open),
+            is_shutting_down: Cell::new(false),
             is_close_frame_sent: Cell::new(false),
             has_timed_out: Cell::new(false),
             needs_drain_event: Cell::new(false),
@@ -568,7 +554,7 @@ impl State {
     }
 
     fn is_shutting_down(&self) -> bool {
-        self.phase.get() == Phase::ShuttingDown
+        self.is_shutting_down.get()
     }
 }
 
@@ -602,7 +588,7 @@ impl AnyWebSocket {
     }
 
     fn state<'a>(self) -> &'a State {
-        // SAFETY: written by the upgrade. No tick under a handler frees a socket that its caller uses again.
+        // SAFETY: written by the upgrade. A closed socket is freed when the tick ends.
         unsafe { &*self.state_ptr() }
     }
 
@@ -654,7 +640,7 @@ impl AnyWebSocket {
 
     fn cork_always<R>(self, f: impl FnOnce() -> R) -> R {
         c::uws_socket_cork(self.socket());
-        let result = self.context().loop_data.keeping_closed_sockets(f);
+        let result = f();
         c::uws_socket_uncork(self.socket());
         result
     }
@@ -858,7 +844,7 @@ impl AnyWebSocket {
 
     /// The Close frame, then the FIN. False if that has begun before.
     fn shut_down(self, code: i32, message: &[u8]) -> bool {
-        if self.state().phase.replace(Phase::ShuttingDown) == Phase::ShuttingDown {
+        if self.state().is_shutting_down.replace(true) {
             return false;
         }
         self.send_close_frame(code, message);
@@ -903,7 +889,7 @@ impl AnyWebSocket {
             return self.fail(Failure::OutOfMemory);
         }
         // A Close frame would grow the buffer.
-        self.state().phase.set(Phase::ShuttingDown);
+        self.state().is_shutting_down.set(true);
         self.emit_failure(Failure::OutOfMemory);
         self.socket().close(CloseCode::failure);
     }
@@ -978,11 +964,6 @@ impl AnyWebSocket {
         while !input.is_empty() {
             let max_len = self.behavior().max_payload_length;
             let message = (reader.borrow_mut()).read_frame(&mut input, max_len, &mut room);
-            self.state().phase.set(if input.is_empty() {
-                Phase::Open
-            } else {
-                Phase::OpenWithUnreadFrames
-            });
             let Some(message) = message? else {
                 continue;
             };
@@ -1080,10 +1061,8 @@ extern "C" fn on_data(socket: &us_socket_t, data: *mut u8, len: c_int) -> *mut u
     let state = ws.state();
     // SAFETY: the loop lends what it read for the call.
     let data = unsafe { core::slice::from_raw_parts_mut(data, len as usize) };
-    match state.phase.get() {
-        Phase::Open => {}
-        Phase::OpenWithUnreadFrames => return on_data_before_unread_frames(ws, data),
-        Phase::ShuttingDown => return socket,
+    if state.is_shutting_down() {
+        return socket;
     }
     // The rest of a TLS read arrives after a pause too.
     if !ws.is_paused() {
@@ -1101,26 +1080,6 @@ extern "C" fn on_data(socket: &us_socket_t, data: *mut u8, len: c_int) -> *mut u
     }
     c::uws_socket_uncork(ws.socket());
     socket
-}
-
-/// A handler runs the event loop. Only control frames may overtake the others.
-#[cold]
-fn on_data_before_unread_frames(ws: AnyWebSocket, data: &mut [u8]) -> *mut us_socket_t {
-    let (control_frames, rest) = data.split_at_mut(control_frames_len(data));
-    let failure = (rest.first()).map(|byte| Failure::Interleaved(Opcode::from_raw(byte & 0xf)));
-    ws.state().phase.set(Phase::Open);
-    on_data(
-        ws.socket(),
-        control_frames.as_mut_ptr(),
-        control_frames.len() as c_int,
-    );
-    if !ws.has_stopped_reading() {
-        ws.state().phase.set(Phase::OpenWithUnreadFrames);
-        if let Some(failure) = failure {
-            ws.fail(failure);
-        }
-    }
-    ws.0
 }
 
 extern "C" fn on_writable(socket: &us_socket_t) -> *mut us_socket_t {

@@ -57,8 +57,6 @@ private:
 
     struct Subscriber {
         ScriptExecutionContextIdentifier ctxId;
-        // The loop `ctxId` was running when the channel was created there; deliveries are posted to it.
-        BunLoopKind ctxLoopKind;
         ThreadSafeWeakPtr<BroadcastChannel> channel;
         // Raw pointer used only for identity comparison under the lock;
         // never dereferenced.
@@ -66,7 +64,7 @@ private:
         Ref<BroadcastChannelInbox> inbox;
     };
 
-    void drain(const String& name, ScriptExecutionContextIdentifier, BunLoopKind, ScriptExecutionContext&);
+    void drain(const String& name, ScriptExecutionContextIdentifier, ScriptExecutionContext&);
 
     WTF::Lock m_lock;
     HashMap<String, Vector<Subscriber>> m_subscribers WTF_GUARDED_BY_LOCK(m_lock);

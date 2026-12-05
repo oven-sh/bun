@@ -523,93 +523,44 @@ test("ReadableStream with mixed content (starting with ArrayBuffer) can be conve
   expect(text).toContain("Здравствуй, мир!");
 });
 
-// The tee behind Request/Response.clone() keeps one chunk in both branch queues and copies it
-// when script reads it. The copy holds only the bytes the chunk covers, not its whole buffer.
-test.each(["Request", "Response"])("%s.clone(): a chunk read from the clone is a right-sized copy", async kind => {
-  const backing = new Uint8Array(1 << 20);
-  const chunk = backing.subarray(17, 17 + 64);
-  chunk.fill(7);
-  const stream = new ReadableStream({
-    start(controller) {
-      controller.enqueue(chunk);
-      controller.close();
-    },
-  });
-
-  const target =
-    kind === "Request" ? new Request("https://example.com", { method: "POST", body: stream }) : new Response(stream);
-  const clone = target.clone();
-
-  const [originalBytes, clonedRead] = await Promise.all([target.bytes(), clone.body!.getReader().read()]);
-  const clonedChunk = clonedRead.value as Uint8Array<ArrayBuffer>;
-
-  expect(originalBytes).toEqual(chunk);
-  expect(clonedChunk).toEqual(chunk);
-  expect(clonedChunk).not.toBe(chunk);
-  expect(clonedChunk.buffer).not.toBe(backing.buffer);
-  expect(clonedChunk.buffer.byteLength).toBe(64);
-  chunk[0] = 99;
-  expect(clonedChunk[0]).toBe(7);
-});
-
-// https://github.com/oven-sh/bun/issues/45782
-describe("a chunk read from a body doesn't share memory with the body's clone", () => {
-  const makeStream = () =>
-    new ReadableStream({
+// On purpose, and unlike the spec: a copy of each chunk costs the size of the body for each clone.
+test.each(["Request", "Response"])(
+  "%s.clone(): the cloned branch receives the same chunk object, not a copy",
+  async kind => {
+    const backing = new Uint8Array(1 << 20);
+    const chunk = backing.subarray(17, 17 + 64);
+    chunk.fill(7);
+    const stream = new ReadableStream({
       start(controller) {
-        controller.enqueue(new Uint8Array([1, 2, 3]));
+        controller.enqueue(chunk);
         controller.close();
       },
     });
-  const read = async (stream: ReadableStream) => (await stream.getReader().read()).value as Uint8Array<ArrayBuffer>;
 
-  type HasBody = { body: ReadableStream | null };
-  async function expectIsolated(original: HasBody, clone: HasBody) {
-    const a = await read(original.body!);
-    const b = await read(clone.body!);
-    a[0] = 99;
-    expect([a[0], b[0], a.buffer === b.buffer]).toEqual([99, 1, false]);
-  }
+    const target =
+      kind === "Request" ? new Request("https://example.com", { method: "POST", body: stream }) : new Response(stream);
+    const clone = target.clone();
 
-  test("Response.clone()", async () => {
-    const original = new Response(makeStream());
-    await expectIsolated(original, original.clone());
-  });
+    const [originalBytes, clonedRead] = await Promise.all([target.bytes(), clone.body!.getReader().read()]);
+    const clonedChunk = clonedRead.value as Uint8Array<ArrayBuffer>;
 
-  test("Request.clone()", async () => {
-    const original = new Request("https://example.com", { method: "POST", body: makeStream() });
-    await expectIsolated(original, original.clone());
-  });
+    expect(originalBytes).toEqual(chunk);
+    expect(clonedChunk).toBe(chunk);
+    expect(clonedChunk.buffer).toBe(backing.buffer);
+  },
+);
 
-  test("new Request(url, request)", async () => {
-    const original = new Request("https://example.com", { method: "POST", body: makeStream() });
-    await expectIsolated(original, new Request("https://example.com/other", original));
-  });
-
-  test("fetch().clone()", async () => {
-    await using server = Bun.serve({
-      port: 0,
-      fetch: () => new Response(makeStream()),
+describe("the bodies of a clone chain share each chunk", () => {
+  const chunk = new Uint8Array([1, 2, 3]);
+  const makeStream = () =>
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(chunk);
+        controller.close();
+      },
     });
-    const original = await fetch(server.url);
-    await expectIsolated(original, original.clone());
-  });
-
-  test("the clone keeps its bytes after the original's chunk is transferred", async () => {
-    const original = new Response(makeStream());
-    const clone = original.clone();
-    const a = await read(original.body!);
-    structuredClone(a, { transfer: [a.buffer] });
-    expect(a.byteLength).toBe(0);
-    expect([...(await clone.bytes())]).toEqual([1, 2, 3]);
-  });
-
-  test("the clone is read first", async () => {
-    const original = new Response(makeStream());
-    await expectIsolated(original.clone(), original);
-  });
-
   const readers: [string, (stream: ReadableStream) => Promise<Uint8Array>][] = [
+    ["reader.read()", async stream => (await stream.getReader().read()).value],
     [
       "for await",
       async stream => {
@@ -627,65 +578,14 @@ describe("a chunk read from a body doesn't share memory with the body's clone", 
     ],
     ["reader.readMany()", async stream => (await (stream.getReader() as any).readMany()).value[0]],
     ["Bun.readableStreamToArray()", async stream => (await Bun.readableStreamToArray(stream))[0]],
+    ["tee()", async stream => (await stream.tee()[1].getReader().read()).value],
   ];
-  test.each(readers)("%s on the clone", async (_, readFirstChunk) => {
-    const original = new Response(makeStream());
+  test.each(readers)("%s", async (_, readFirstChunk) => {
+    const original = new Request("https://example.com", { method: "POST", body: makeStream() });
     const clone = original.clone();
-    const a = await read(original.body!);
-    const b = await readFirstChunk(clone.body!);
-    a[0] = 99;
-    expect([a[0], b[0], a.buffer === b.buffer]).toEqual([99, 1, false]);
-  });
-
-  test("every body of a clone chain gets its own copy", async () => {
-    const original = new Response(makeStream());
-    const clone1 = original.clone();
-    const clone2 = clone1.clone();
-    const values = await Promise.all([original, clone1, clone2].map(body => read(body.body!)));
-    values[0][0] = 10;
-    values[1][0] = 20;
-    expect(values.map(v => v[0])).toEqual([10, 20, 1]);
-  });
-
-  test("canceling the last clone of a chain doesn't stop the copies", async () => {
-    const original = new Response(makeStream());
-    const clone1 = original.clone();
-    // Not awaited: a tee branch's cancel() settles once both branches are canceled.
-    clone1.clone().body!.cancel();
-    await expectIsolated(clone1, original);
-  });
-
-  test("clone.body.tee() branches don't share memory with the original", async () => {
-    const original = new Response(makeStream());
-    const [x, y] = original.clone().body!.tee();
-    const a = await read(x);
-    a[0] = 99;
-    expect([a[0], (await read(y))[0], (await read(original.body!))[0]]).toEqual([99, 1, 1]);
-  });
-
-  test("the copy has the chunk's type", async () => {
-    class Bytes extends Uint8Array {}
-    const withOwnProperty = Object.assign(Buffer.from("own"), { id: 1 });
-    const chunks = [
-      Buffer.from("hi"),
-      new Bytes([1, 2]),
-      new Float32Array([1.5, 2.5]),
-      new DataView(new ArrayBuffer(4)),
-      new ArrayBuffer(8),
-      withOwnProperty,
-    ];
-    const clone = new Response(
-      new ReadableStream({
-        start(controller) {
-          for (const chunk of chunks) controller.enqueue(chunk);
-          controller.close();
-        },
-      }),
-    ).clone();
-    const copies = await Bun.readableStreamToArray(clone.body!);
-    expect(copies).toEqual([...chunks.slice(0, 5), Buffer.from("own")]);
-    expect(copies.map(copy => Object.getPrototypeOf(copy))).toEqual(chunks.map(chunk => Object.getPrototypeOf(chunk)));
-    for (let i = 0; i < chunks.length; i++) expect(copies[i]).not.toBe(chunks[i]);
+    const bodies = [original, clone, clone.clone(), new Request("https://example.com/other", original)];
+    const chunks = await Promise.all(bodies.map(({ body }) => readFirstChunk(body!)));
+    expect(chunks.map(it => it === chunk)).toEqual([true, true, true, true]);
   });
 
   test("a chunk that isn't bytes is passed through", async () => {
@@ -703,13 +603,13 @@ describe("a chunk read from a body doesn't share memory with the body's clone", 
     for (let i = 0; i < chunks.length; i++) expect(values[i]).toBe(chunks[i]);
   });
 
-  test("ReadableStream.prototype.tee() still shares the chunk object", async () => {
+  test("like the branches of ReadableStream.prototype.tee()", async () => {
     const [a, b] = makeStream().tee();
-    expect(await read(b)).toBe(await read(a));
+    expect((await b.getReader().read()).value).toBe((await a.getReader().read()).value);
   });
 });
 
-test("fetch().clone(): both bodies read the same bytes from different buffers", async () => {
+test("fetch().clone(): chunks buffered for the unread clone share the original branch's buffers", async () => {
   const total = 8 * 1024 * 1024;
   const chunk = new Uint8Array(64 * 1024).fill(42);
   await using server = Bun.serve({
@@ -740,8 +640,7 @@ test("fetch().clone(): both bodies read the same bytes from different buffers", 
       expect(b.done).toBe(true);
       break;
     }
-    expect(b.value).toEqual(a.value);
-    expect(b.value!.buffer).not.toBe(a.value!.buffer);
+    expect(b.value).toBe(a.value);
     bytes += a.value!.byteLength;
   }
   expect(bytes).toBe(total);
@@ -1596,9 +1495,8 @@ test("Blob type from a consumed Response keeps the original content-type after c
   expect(exitCode).toBe(0);
 });
 
-describe("Response.clone() of a stream body keeps one chunk in both tee branch queues", () => {
-  // The tee behind clone() enqueues the same chunk object into both branches and copies it only
-  // when script reads it, so an N-deep chain keeps O(body bytes), not O(N * body bytes).
+describe("Response.clone() of a stream body shares chunk references between tee branches", () => {
+  // Deep-copying every chunk per branch turns an N-deep clone chain into O(N * body bytes) of retained memory.
   test("deep clone chain does not retain O(depth * bytes)", async () => {
     // A 4 MB streaming body cloned 50 deep previously retained ~50 separate copies of every
     // 64 KB chunk (~200 MB). With shared chunk references only one copy of the body bytes is

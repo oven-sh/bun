@@ -68,6 +68,31 @@ JSC_DEFINE_HOST_FUNCTION(getBundledRootCertificates, (JSC::JSGlobalObject * glob
     RELEASE_AND_RETURN(scope, JSValue::encode(JSC::objectConstructorFreeze(globalObject, rootCertificates)));
 }
 
+extern "C" void __attribute__((__noreturn__)) Bun__outOfMemory();
+
+extern "C" void Bun__forEachBundledAndExtraCA(void* list, void (*add)(void*, const Latin1Character*, size_t))
+{
+    auto addCertificate = [&](std::span<const uint8_t> der, PEMStyle style) {
+        auto pem = pemFromDER(der, style);
+        add(list, pem.span8().data(), pem.length());
+    };
+    const uint8_t* const* certs;
+    const size_t* lens;
+    size_t size = us_bundled_root_certs_der(&certs, &lens);
+    for (size_t i = 0; i < size; i++)
+        addCertificate({ certs[i], lens[i] }, PEMStyle::RootCertificates);
+
+    STACK_OF(X509)* extra = us_get_root_extra_cert_instances();
+    for (size_t i = 0; i < sk_X509_num(extra); i++) {
+        uint8_t* der = nullptr;
+        int length = i2d_X509(sk_X509_value(extra, i), &der);
+        if (length < 0)
+            Bun__outOfMemory();
+        addCertificate({ der, static_cast<size_t>(length) }, PEMStyle::OpenSSL);
+        OPENSSL_free(der);
+    }
+}
+
 JSC_DEFINE_HOST_FUNCTION(loadExtraCACertificates, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     us_get_root_extra_cert_instances();

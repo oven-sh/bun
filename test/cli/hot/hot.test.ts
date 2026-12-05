@@ -25,6 +25,7 @@ import {
   waitForFileToExist,
 } from "harness";
 import { join } from "path";
+import { reservedPort } from "../../_util/reserved-port";
 
 const timeout = isDebug ? Infinity : 10_000;
 const longTimeout = isDebug ? Infinity : 30_000;
@@ -709,7 +710,8 @@ ${Buffer.alloc(counter * 2, " ").toString()}throw new Error(${counter});`,
     expect(reloadCounter).toBe(50);
     bundler.kill();
   },
-  timeout,
+  // The bundler starts 50 times.
+  longTimeout,
 );
 
 const long_comment = Buffer.alloc(400000, "BBBB").toString();
@@ -1240,7 +1242,13 @@ it("throws ERR_STRING_TOO_LONG for a module whose transpiled text exceeds the st
   });
 });
 
-it("--hot keeps running and reloading after uncaught exceptions", async () => {
+// `bun --watch <file>` runs the file in a child process. With `-e`, the process starts itself again.
+const inOneProcess = [
+  ["--hot", "main.js"],
+  ["--watch", "-e", `require("./main.js")`],
+];
+
+it.each(inOneProcess)("%s keeps running and reloading after uncaught exceptions", async (flag, ...args) => {
   using dir = tempDir("hot-uncaught", {
     "main.js": `
       const server = Bun.serve({
@@ -1262,7 +1270,7 @@ it("--hot keeps running and reloading after uncaught exceptions", async () => {
     `,
   });
   await using runner = spawn({
-    cmd: [bunExe(), "--hot", "--no-clear-screen", "main.js"],
+    cmd: [bunExe(), flag, "--no-clear-screen", ...args],
     env: bunEnv,
     cwd: String(dir),
     stdout: "pipe",
@@ -1282,25 +1290,50 @@ it("--hot keeps running and reloading after uncaught exceptions", async () => {
   expect(await runner.exited).toBe(0);
 });
 
-it.skipIf(!isWindows)("--hot keeps firing timers after an uncaught exception", async () => {
-  using dir = tempDir("hot-uncaught-timers", {
-    "main.js": `
+it.skipIf(!isWindows).each(inOneProcess)(
+  "%s keeps firing timers after an uncaught exception",
+  async (flag, ...args) => {
+    using dir = tempDir("hot-uncaught-timers", {
+      "main.js": `
       setTimeout(() => {
         setTimeout(() => (console.log("timer fired"), process.exit(0)), 1);
         throw new Error("from a timer");
       }, 1);
     `,
-  });
+    });
+    await using runner = spawn({
+      cmd: [bunExe(), flag, "--no-clear-screen", ...args],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "ignore",
+      stdin: "ignore",
+    });
+    expect(await runner.stdout.text()).toBe("timer fired\n");
+    expect(await runner.exited).toBe(0);
+  },
+);
+
+it.each([
+  ["the entry point", `throw new Error("the bug");`],
+  ["a timer", `setTimeout(() => { throw new Error("the bug"); }, 1);`],
+  ["a promise", `Promise.reject(new Error("the bug"));`],
+])("--watch <file> runs the file again after an uncaught exception from %s", async (_, bug) => {
+  using dir = tempDir("watch-uncaught", { "main.js": `Bun.serve({ port: 0, fetch() {} });\n${bug}` });
   await using runner = spawn({
-    cmd: [bunExe(), "--hot", "--no-clear-screen", "main.js"],
+    cmd: [bunExe(), "--watch", "--no-clear-screen", "main.js"],
     env: bunEnv,
     cwd: String(dir),
     stdout: "pipe",
-    stderr: "ignore",
+    stderr: "pipe",
     stdin: "ignore",
   });
-  expect(await runner.stdout.text()).toBe("timer fired\n");
-  expect(await runner.exited).toBe(0);
+  const stdout = follow(runner.stdout);
+  expect(await follow(runner.stderr)("error: the bug")).toBe(true);
+  expect(await stdout("Failed running")).toBe(true);
+
+  writeFileSync(join(String(dir), "main.js"), `setTimeout(() => console.log("timer fired"), 1);\n`);
+  expect(await stdout("timer fired\nCompleted running")).toBe(true);
 });
 
 it.each([
@@ -1381,17 +1414,10 @@ it.each(isWindows ? ["tcp", "tls"] : ["tcp", "unix", "tls"])(
   "should let Bun.listen() take over the previous run's %s address",
   async transport => {
     const { key, cert } = tls;
+    const listenOn = transport === "unix" ? { unix: "s.sock" } : { hostname: "127.0.0.1", port: await reservedPort() };
     const source = (comment: string) => `
       const generation = (globalThis.generation = (globalThis.generation ?? 0) + 1);
-      if (!globalThis.address) {
-        if (${JSON.stringify(transport)} === "unix") {
-          globalThis.address = { unix: "s.sock" };
-        } else {
-          const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-          globalThis.address = { hostname: "127.0.0.1", port: probe.port };
-          probe.stop(true);
-        }
-      }
+      globalThis.address = ${JSON.stringify(listenOn)};
       Bun.listen({
         ...globalThis.address,
         tls: ${transport === "tls" ? JSON.stringify({ key, cert }) : "undefined"},
@@ -1464,13 +1490,10 @@ it.each(isWindows ? ["tcp", "tls"] : ["tcp", "unix", "tls"])(
 it(
   "should keep the previous run's Bun.listen() serving when the new one has a broken certificate",
   async () => {
+    const reserved = await reservedPort();
     const source = (cert: string) => `
       const generation = (globalThis.generation = (globalThis.generation ?? 0) + 1);
-      if (!globalThis.port) {
-        const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-        globalThis.port = probe.port;
-        probe.stop(true);
-      }
+      globalThis.port = ${reserved};
       let threw = false;
       try {
         Bun.listen({
@@ -1524,16 +1547,13 @@ it.each([
 ])(
   "should leave the previous run's %s its address when a %s asks for it",
   async (first, second) => {
+    const reserved = await reservedPort();
     const source = (api: string) => `
       import { once } from "node:events";
       import net from "node:net";
 
       const generation = (globalThis.generation = (globalThis.generation ?? 0) + 1);
-      if (!globalThis.port) {
-        const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-        globalThis.port = probe.port;
-        probe.stop(true);
-      }
+      globalThis.port = ${reserved};
       const { port } = globalThis;
       let code;
       try {
@@ -1574,11 +1594,7 @@ it(
         import { once } from "node:events";
         import net from "node:net";
 
-        const free = net.createServer().listen(0, "127.0.0.1");
-        await once(free, "listening");
-        const { port } = free.address();
-        free.close();
-        await once(free, "close");
+        const port = ${await reservedPort()};
 
         const app = net.createServer(socket => socket.end("app"));
         await once(app.listen(port, "127.0.0.1"), "listening");

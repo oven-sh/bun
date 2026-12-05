@@ -234,6 +234,7 @@ using namespace JSC;
     macro(warning) \
     macro(webStreamClosedPromise) \
     macro(webStreamControllerError) \
+    macro(webWorkerURL) \
     macro(writable) \
     macro(writableType) \
     macro(write) \

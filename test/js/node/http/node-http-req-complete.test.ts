@@ -7,6 +7,7 @@
  * https://github.com/nodejs/node/blob/v26.3.0/lib/_http_common.js#L143-L163
  */
 import assert from "node:assert";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { once } from "node:events";
 import http from "node:http";
 import type { AddressInfo, Socket } from "node:net";
@@ -466,6 +467,122 @@ describe("a connection given to the server with emit('connection')", () => {
       assert.strictEqual(body, "abcdefgh");
     });
   }
+});
+
+describe("ticks and microtasks wait for the script that feeds the parser of a server's own socket", () => {
+  const get = (path: string) => `GET ${path} HTTP/1.1\r\nHost: x\r\n\r\n`;
+  const storage = new AsyncLocalStorage<string>();
+
+  /** `onConnection` calls `around` with the function that feeds the parser. Resolves once `count` responses have arrived. */
+  async function orderOf(
+    count: number,
+    sent: string,
+    onConnection: (socket: Socket, around: (feed: () => void) => void) => void,
+    options: http.ServerOptions = {},
+  ) {
+    const order: string[] = [];
+    const server = http.createServer(options, (req, res) => {
+      storage.enterWith("request");
+      order.push(req.url!);
+      req.resume();
+      process.nextTick(() => res.end("."));
+    });
+    server.on("connection", socket =>
+      onConnection(socket, feed =>
+        storage.run("script", () => {
+          queueMicrotask(() => order.push("microtask"));
+          process.nextTick(() => order.push("tick"));
+          const rejected = Promise.reject(new Error("handled below"));
+          feed();
+          rejected.catch(() => {});
+          order.push(`returned to ${storage.getStore()}`);
+        }),
+      ),
+    );
+    await withServer(server, async port => {
+      const client = connect(port, "127.0.0.1").setEncoding("latin1");
+      client.write(sent);
+      let received = "";
+      for await (const chunk of client) {
+        received += chunk;
+        if (received.split("HTTP/1.1 200").length > count) break;
+      }
+    });
+    return order;
+  }
+
+  for (const [name, chunk, options] of [
+    ["no body", get("/a"), {}],
+    ["a body", "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\nx", {}],
+    ["HTTP/1.0", "POST /a HTTP/1.0\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx", {}],
+    ["the last one", "GET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", { insecureHTTPParser: true }],
+  ] as const) {
+    test(`emit('data') with a request: ${name}`, async () => {
+      const order = await orderOf(
+        1,
+        "",
+        (socket, around) => setImmediate(around, () => socket.emit("data", Buffer.from(chunk))),
+        options,
+      );
+      assert.deepStrictEqual(order, ["/a", "returned to script", "tick", "microtask"]);
+    });
+  }
+
+  test("read()", async () => {
+    const order = await orderOf(1, get("/a"), (socket, around) => {
+      socket.once("readable", () => around(() => socket.read()));
+    });
+    assert.deepStrictEqual(order, ["/a", "returned to script", "tick", "microtask"]);
+  });
+
+  for (const [name, sent, onConnection] of [
+    [
+      "emit('data')",
+      "",
+      (socket, around) =>
+        setImmediate(around, () => {
+          socket.emit("data", Buffer.from(get("/a") + get("/b")));
+          socket.emit("data", Buffer.from(get("/c")));
+        }),
+    ],
+    [
+      "read()",
+      get("/a") + get("/b") + get("/c"),
+      (socket, around) => {
+        socket.on("readable", () => around(() => socket.read()));
+      },
+    ],
+  ] as [string, string, Parameters<typeof orderOf>[2]][]) {
+    test(`${name} with several requests`, async () => {
+      const order = await orderOf(3, sent, onConnection);
+      assert.deepStrictEqual(
+        order.filter(it => it.startsWith("/")),
+        ["/a", "/b", "/c"],
+      );
+      assert.ok(order.indexOf("returned to script") < order.indexOf("tick"), order.join());
+    });
+  }
+
+  test("emit('data') right after the end of a response", async () => {
+    const urls: string[] = [];
+    const server = http.createServer((req, res) => {
+      urls.push(req.url!);
+      setImmediate(() => {
+        res.end(".");
+        if (req.url === "/a") req.socket.emit("data", Buffer.from(get("/b")));
+      });
+    });
+    await withServer(server, async port => {
+      const client = connect(port, "127.0.0.1").setEncoding("latin1");
+      client.write(get("/a"));
+      let received = "";
+      for await (const chunk of client) {
+        received += chunk;
+        if (received.split("HTTP/1.1 200").length > 2) break;
+      }
+    });
+    assert.deepStrictEqual(urls, ["/a", "/b"]);
+  });
 });
 
 for (const expectation of ["100-continue", "something-else"]) {

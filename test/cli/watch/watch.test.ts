@@ -1078,6 +1078,20 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
     expect(bun.output()).toStartWith(`["--no-deprecation",false]\nCompleted`);
   });
 
+  it.each([[["--watch", "-e", `require("./main.test.js")`]], [["--watch", "test"]], [["--watch-path=.", "test"]]])(
+    "the children of bun %j end with process.execArgv in NODE_OPTIONS",
+    async args => {
+      using dir = tempDir("watch-exec-argv", {
+        "leaf.js": "",
+        "main.test.js": `
+          const env = { ...process.env, NODE_OPTIONS: process.execArgv.map(it => JSON.stringify(it)).join(" ") };
+          console.log("status", require("child_process").spawnSync(process.execPath, ["leaf.js"], { env }).status);`,
+      });
+      await using bun = watch(String(dir), args);
+      await bun.waitFor("status 0\n");
+    },
+  );
+
   it("watches what workers load, and keeps it from the messages of workers and forks", async () => {
     using dir = tempDir("watch-workers", {
       "main.js": `

@@ -574,7 +574,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_getReader, (JSGlobalO
 
     stream->materializeIfNeeded(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    auto* reader = acquireReadableStreamDefaultReader(lexicalGlobalObject, stream, ReaderOwner::Script);
+    auto* reader = acquireReadableStreamDefaultReader(lexicalGlobalObject, stream);
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(reader);
 }
@@ -644,7 +644,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_pipeTo, (JSGlobalObje
 static EncodedJSValue teeIntoArray(JSGlobalObject* lexicalGlobalObject, JSReadableStream* stream, bool structuredCloneForBranch2)
 {
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(lexicalGlobalObject));
-    auto branches = readableStreamTee(lexicalGlobalObject, stream, /* cloneForBranch2 */ false);
+    auto branches = readableStreamTee(lexicalGlobalObject, stream, /* isBodyClone */ false);
     RETURN_IF_EXCEPTION(scope, {});
     if (structuredCloneForBranch2 && branches.first->m_controllerKind == ControllerKind::Default)
         uncheckedDowncast<JSStreamTeeState>(uncheckedDowncast<JSReadableStreamDefaultController>(branches.first->m_controller.get())->m_algorithms.algorithmContext.get())->m_structuredCloneForBranch2 = true;
@@ -704,7 +704,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_values, (JSGlobalObje
 
     auto* domGlobalObject = defaultGlobalObject(lexicalGlobalObject);
     auto* iterator = JSReadableStreamAsyncIterator::create(vm, getDOMStructure<JSReadableStreamAsyncIterator>(vm, *domGlobalObject));
-    auto* reader = acquireReadableStreamDefaultReader(lexicalGlobalObject, stream, ReaderOwner::Script);
+    auto* reader = acquireReadableStreamDefaultReader(lexicalGlobalObject, stream);
     RETURN_IF_EXCEPTION(scope, {});
     iterator->m_reader.set(vm, iterator, reader);
     iterator->m_preventCancel = preventCancel;

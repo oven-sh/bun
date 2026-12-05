@@ -91,7 +91,6 @@ bun_core::define_scoped_log!(log, IPC, visible);
 /// and JSONLineBuffer (for JSON mode with optimized newline tracking).
 enum IncomingBuffer {
     /// For advanced mode - uses length-prefix, no scanning needed.
-    /// The cursor is not a local of the reader: a handler can run the event loop, which reads on from it.
     Advanced(StreamBuffer),
     /// For JSON mode - tracks newline positions to avoid O(n²) scanning
     Json(JSONLineBuffer),
@@ -999,8 +998,6 @@ struct WindowsState {
     reader: BufferedReader,
     writer: StreamingWriter,
     frame_decoder: Cell<ipc_frame::Decoder>,
-    /// `Some` while a read is being decoded: what was read under a listener that runs the event loop.
-    held_input: Cell<Option<Vec<u8>>>,
     /// Message bytes in the in-flight write, excluding the frame header.
     inflight_write_len: Cell<Option<usize>>,
     /// An ACK or NACK that arrived before the write of its handle reported completion.
@@ -1165,11 +1162,6 @@ impl SendQueue {
         self.owner.get()
     }
 
-    /// Script can run the event loop until the close is reported. This keeps a `Subprocess`, and so `self`, past that.
-    fn hold_owner(&self) -> Option<jsc::EnsureStillAlive> {
-        Some(jsc::EnsureStillAlive(self.owner_ref()?.this_jsvalue()))
-    }
-
     pub(crate) fn new(mode: Mode, owner: Option<SendQueueOwner>) -> Attached<SendQueue> {
         log!("SendQueue#init");
         let this = RefPtr::new(Self {
@@ -1202,7 +1194,6 @@ impl SendQueue {
                 reader: BufferedReader::init(),
                 writer: StreamingWriter::default(),
                 frame_decoder: Cell::default(),
-                held_input: Cell::new(None),
                 inflight_write_len: Cell::new(None),
                 try_close_after_write: Cell::new(false),
                 deferred_ack_nack: Cell::new(None),
@@ -1348,7 +1339,6 @@ impl SendQueue {
 
     /// Does now what the queued task would do.
     pub(crate) fn run_pending(&self) {
-        let _alive = self.hold_owner();
         if self.pending_close.get() {
             log!("SendQueue#closeSocketTask");
             #[cfg(not(windows))]
@@ -1371,6 +1361,8 @@ impl SendQueue {
         if self.pending_after_close.replace(false) {
             log!("SendQueue#_onAfterIPCClosed");
             if !self.close_event_sent.replace(true) {
+                // The channel doesn't keep a `Subprocess` alive anymore, and `call_back` can run script.
+                let _alive = (self.owner_ref()).map(|it| jsc::EnsureStillAlive(it.this_jsvalue()));
                 let global = self.get_global_this();
                 #[cfg(windows)]
                 self.incoming_fd.set(None);
@@ -1830,7 +1822,7 @@ impl SendQueue {
         };
         debug_assert!(payload.list.len() == payload_length);
         if self.close_event_sent.get() {
-            // The queue was emptied for the last time, maybe while script serialized `value`.
+            // The queue was emptied for the last time.
             let unsent = SendHandle {
                 data: payload,
                 handle,
@@ -1986,33 +1978,17 @@ impl SendQueue {
         if let IoEvent::Read(ReadEvent::VmTeardown) = event {
             return self.socket_closed();
         }
-        let _alive = self.hold_owner();
         let vm = VirtualMachine::get();
         if let IoEvent::Write(_) = event {
             let _scope = vm.enter_event_loop_scope();
             return self.windows.writer.on_io(self, event);
         }
-        let (reader, held_input) = (&self.windows.reader, &self.windows.held_input);
-        // The end recurs on the read that follows the held input.
-        if !matches!(event, IoEvent::Read(ReadEvent::Data(_)))
-            && held_input.with_taken(|held| held.is_some())
-        {
-            return;
-        }
+        let reader = &self.windows.reader;
         let result = reader.read_chunks(vm.loop_ctx(), Some(event), |chunk, _| {
-            if let Some(mut held) = held_input.replace(Some(Vec::new())) {
-                held.extend_from_slice(&chunk);
-                held_input.set(Some(held));
-                return true;
-            }
-            // Requests the next read, because a listener can wait for the peer to finish writing.
+            // Requests the next read, because a listener can block until the peer has finished writing.
             reader.pause();
             let _ = reader.unpause();
             self.decode_frames(&chunk);
-            while let Some(held) = held_input.take().filter(|held| !held.is_empty()) {
-                held_input.set(Some(Vec::new()));
-                self.decode_frames(&held);
-            }
             true
         });
         if !matches!(result, ReadResult::Pending) {
@@ -2351,7 +2327,7 @@ enum DecodeStep {
 
 fn finish_decode(send_queue: &SendQueue, step: &DecodeStep) {
     if let DecodeStep::Fail(_) = step {
-        // A read that is being delivered further up the stack has nothing left to report.
+        // The rest of the read is not reported.
         (send_queue.incoming).set(IncomingBuffer::init(send_queue.mode));
         send_queue.read_before_close.set(false);
     }
@@ -2378,10 +2354,17 @@ fn finish_decode(send_queue: &SendQueue, step: &DecodeStep) {
     }
 }
 
-fn deliver(send_queue: &SendQueue, message: Unrestored, global: &JSGlobalObject) {
+/// `false`: the message failed the channel.
+fn deliver(send_queue: &SendQueue, message: Unrestored, global: &JSGlobalObject) -> bool {
     match message.restore(global) {
-        Ok(message) => crate::dispatch::fold(handle_ipc_message(send_queue, message, global)),
-        Err(err) => finish_decode(send_queue, &DecodeStep::Fail(err.into())),
+        Ok(message) => {
+            crate::dispatch::fold(handle_ipc_message(send_queue, message, global));
+            true
+        }
+        Err(err) => {
+            finish_decode(send_queue, &DecodeStep::Fail(err.into()));
+            false
+        }
     }
 }
 
@@ -2452,7 +2435,7 @@ fn on_data2(send_queue: &SendQueue, all_data: &[u8]) {
             loop {
                 match decode_next_json(&send_queue.incoming, &global_this) {
                     DecodeStep::Message(result) => {
-                        deliver(send_queue, result.message, &global_this)
+                        deliver(send_queue, result.message, &global_this);
                     }
                     step => return finish_decode(send_queue, &step),
                 }
@@ -2460,57 +2443,42 @@ fn on_data2(send_queue: &SendQueue, all_data: &[u8]) {
         }
         Mode::Advanced | Mode::V8 | Mode::V8BetweenBuns => {
             // Advanced mode: uses length-prefix, no newline scanning needed.
-            // Try to decode the first message directly from the incoming chunk, and buffer the rest.
+            // Decode directly from the incoming chunk. Only a message that is split over reads is buffered.
             let buffered = send_queue.incoming.with_mut(|inc| {
                 let IncomingBuffer::Advanced(adv_buf) = inc else {
                     unreachable!()
                 };
                 adv_buf.is_not_empty()
             });
-            let mut first = None;
             if !buffered {
-                match decode_ipc_message(send_queue.mode, data, &global_this, None) {
-                    Ok(result) => {
-                        data = &data[result.bytes_consumed as usize..];
-                        first = Some(result.message);
+                loop {
+                    match decode_ipc_message(send_queue.mode, data, &global_this, None) {
+                        Ok(result) => {
+                            data = &data[result.bytes_consumed as usize..];
+                            if !deliver(send_queue, result.message, &global_this) || data.is_empty()
+                            {
+                                return;
+                            }
+                        }
+                        Err(IPCDecodeError::NotEnoughBytes) => break,
+                        Err(e) => return finish_decode(send_queue, &DecodeStep::Fail(e)),
                     }
-                    Err(IPCDecodeError::NotEnoughBytes) => {}
-                    Err(e) => return finish_decode(send_queue, &DecodeStep::Fail(e)),
                 }
             }
 
-            // Before the first handler: one that runs the event loop reads on from the buffer.
-            let capacity = send_queue.incoming.with_mut(|inc| {
+            send_queue.incoming.with_mut(|inc| {
                 let IncomingBuffer::Advanced(adv_buf) = inc else {
                     unreachable!()
                 };
-                let capacity = adv_buf.list.capacity();
                 handle_oom(adv_buf.write(data));
-                capacity
             });
-            let read_in_place = first.is_some();
-            if let Some(message) = first {
-                deliver(send_queue, message, &global_this);
-                if data.is_empty() {
-                    return;
-                }
-            }
             loop {
                 match decode_next_advanced(send_queue, &global_this) {
                     DecodeStep::Message(result) => {
-                        deliver(send_queue, result.message, &global_this)
+                        deliver(send_queue, result.message, &global_this);
                     }
-                    step => break finish_decode(send_queue, &step),
+                    step => return finish_decode(send_queue, &step),
                 }
-            }
-            if read_in_place {
-                // Only a message that is split over reads grows the buffer for good.
-                send_queue.incoming.with_mut(|inc| {
-                    let IncomingBuffer::Advanced(adv_buf) = inc else {
-                        unreachable!()
-                    };
-                    adv_buf.list.shrink_to(capacity);
-                });
             }
         }
     }
@@ -2531,7 +2499,6 @@ pub(crate) mod IPCHandlers {
         }
 
         pub(crate) fn on_data(send_queue: &SendQueue, _: Socket, all_data: &[u8]) {
-            let _alive = send_queue.hold_owner();
             let global_this = send_queue.get_global_this();
             let _scope = global_this.bun_vm().enter_event_loop_scope();
             on_data2(send_queue, all_data);
@@ -2556,7 +2523,6 @@ pub(crate) mod IPCHandlers {
         pub(crate) fn on_writable(send_queue: &SendQueue, _: Socket) {
             log!("onWritable");
 
-            let _alive = send_queue.hold_owner();
             let global_this = send_queue.get_global_this();
             let _scope = global_this.bun_vm().enter_event_loop_scope();
             log!("IPC call continueSend() from onWritable");

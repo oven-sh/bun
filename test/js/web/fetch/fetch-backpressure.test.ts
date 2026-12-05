@@ -1869,21 +1869,22 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       });
     });
 
-    test("the upload's cancel() may wait for a body that fails", async () => {
+    test("a body that fails keeps its error when the upload's cancel() aborts the request", async () => {
       await using origin = await http2("content-length", true);
       const { result, exitCode } = await run(
         origin,
-        `import { runEventLoopUntil } from "bun:internal-for-testing";
-         import { readFileSync, writeSync } from "node:fs";
+        `import { readFileSync, writeSync } from "node:fs";
+         const abort = new AbortController();
          const body = new ReadableStream({
            start: controller => controller.enqueue(new Uint8Array(1)),
-           cancel: () => runEventLoopUntil(bytes.then(code => report({ code }))),
+           cancel: () => abort.abort(),
          });
-         const res = await get("damagedInOnePiece", { method: "POST", body, duplex: "half" });
+         const res = await get("damagedInOnePiece", { method: "POST", body, duplex: "half", signal: abort.signal });
          const bytes = res.bytes().catch(e => e.code);
          // Blocks, so the end of the stream and the failure are looked at together.
          writeSync(1, "end\\n");
-         readFileSync(0);`,
+         readFileSync(0);
+         report({ code: await bytes });`,
       );
       expect({ result, exitCode }).toEqual({ result: { code: "ZlibError" }, exitCode: 0 });
     });

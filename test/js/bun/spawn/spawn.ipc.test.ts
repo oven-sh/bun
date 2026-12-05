@@ -1234,11 +1234,8 @@ async function runPair(parent: string, child: string, env: Record<string, string
     const turn = () => new Promise(resolve => setImmediate(resolve));
     const openFds = () => fs.readdirSync("/proc/self/fd").length;
   `;
-  const nested = parent.includes("runEventLoopUntil")
-    ? `const { runEventLoopUntil } = require("bun:internal-for-testing");`
-    : "";
   using dir = tempDir("ipc-pair", {
-    "parent.js": prelude + helpers + nested + parent,
+    "parent.js": prelude + helpers + parent,
     "child.js": helpers + child,
   });
   await using proc = Bun.spawn({
@@ -1286,6 +1283,41 @@ describe.concurrent("the send queue", () => {
     expect(result).toEqual({ stdout: ["a", "b", "c"], stderr: "", exitCode: 0 });
   });
 
+  // `sleep` inherits the channel, so the exit is seen before the channel ends.
+  it.skipIf(isWindows)(
+    "calls onDisconnect if the subprocess is dropped while unsent messages are answered",
+    async () => {
+      const result = await runPair(
+        `
+        child = spawnChild({
+          cmd: ["sh", "-c", "sleep 60 & echo $! > holder"],
+          stdio: ["ignore", "ignore", "ignore"],
+          onExit: () => void (exited = true),
+          onDisconnect: () => console.log("disconnect"),
+        });
+        const big = Buffer.alloc(1 << 20, "a").toString();
+        for (let i = 0; i < 6; i++) child.send(big, () => {});
+        process.on("exit", () => process.kill(Number(fs.readFileSync("holder", "utf8"))));
+      `,
+        "",
+        {},
+        // Before anything has used it.
+        `
+        let child, exited = false;
+        process.nextTick = (callback, ...args) => {
+          if (exited) {
+            child?.unref();
+            child = null;
+            Bun.gc(true);
+          }
+          queueMicrotask(() => callback(...args));
+        };
+      `,
+      );
+      expect(result).toEqual({ stdout: ["disconnect"], stderr: "", exitCode: 0 });
+    },
+  );
+
   // The child uses descriptor 3 directly. Windows frames what goes through its pipe.
   it.skipIf(isWindows)("writes a long backlog of replies without overflowing the stack", async () => {
     const count = isDebug ? 4_000 : 100_000;
@@ -1304,32 +1336,6 @@ describe.concurrent("the send queue", () => {
     );
     expect(result).toEqual({ stdout: [`replies ${count}`], stderr: "", exitCode: 0 });
   });
-
-  it.each(["undefined", "server"])(
-    "calls the callback with EPIPE if the channel closes while its message is serialized (handle: %s)",
-    async handle => {
-      const result = await runPair(
-        `
-        const server = await listen();
-        const { promise: disconnected, resolve: onDisconnect } = Promise.withResolvers();
-        const { promise: ready, resolve: ipc } = Promise.withResolvers();
-        const child = spawnChild({ ipc, onDisconnect });
-        await ready.then(turn);
-        const message = {
-          toJSON() {
-            child.disconnect();
-            runEventLoopUntil(Promise.all([disconnected, child.exited]));
-            return "late";
-          },
-        };
-        child.send(message, ${handle}, {}, error => console.log(error?.code));
-        server.close();
-      `,
-        `process.on("message", () => {}).send("ready");`,
-      );
-      expect(result).toEqual({ stdout: ["EPIPE"], stderr: "", exitCode: 0 });
-    },
-  );
 
   // Windows has given the child its duplicate by then, so the peer sees no end while the child lives.
   it.skipIf(isWindows).each(["json", "advanced"])(

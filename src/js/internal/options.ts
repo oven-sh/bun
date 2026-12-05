@@ -17,12 +17,30 @@ const types = {
   kStringList: 7,
 };
 
-/** `process.execArgv`, after what `NODE_OPTIONS` and the config file hold. */
+/** `process.execArgv`, after what `NODE_OPTIONS` and the config file hold. Names have `-` where `_` was written. */
 function getOptionWords(): string[] {
   const words = presetWords();
   const execArgv = process.execArgv;
-  if (words.length === 0) return execArgv;
-  for (let i = 0; i < execArgv.length; i++) $arrayPush(words, execArgv[i]);
+  for (let i = 0; i < execArgv.length; i++) {
+    const word = `${execArgv[i]}`;
+    const nameLength = optionName(word).length;
+    $arrayPush(
+      words,
+      word.startsWith("--") ? word.slice(0, nameLength).replaceAll("_", "-") + word.slice(nameLength) : word,
+    );
+  }
+  return words;
+}
+
+function optionName(word: string): string {
+  const equals = word.indexOf("=");
+  return equals === -1 ? word : word.slice(0, equals);
+}
+
+/** `getOptionWords()` without what follows a `=`, which Node ignores for a boolean. */
+function getOptionNames(): string[] {
+  const words = getOptionWords();
+  for (let i = 0; i < words.length; i++) words[i] = optionName(words[i]);
   return words;
 }
 
@@ -77,8 +95,10 @@ export default {
   envSettings,
   types,
   getCLIOptionsInfo,
+  getOptionNames,
   getOptionValue,
   getOptionWords,
+  optionName,
   getOptionsAsFlagsFromBinding,
   startedAsNode,
 };

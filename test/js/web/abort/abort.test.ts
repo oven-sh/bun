@@ -344,3 +344,61 @@ describe.concurrent("AbortSignal.timeout() still fires after its observers go aw
     expect(exitCode).toBe(0);
   });
 });
+
+test("a signal that only a Request holds has its default reason after a collection", async () => {
+  const src = `
+    const collect = async () => (await new Promise(resolve => setImmediate(resolve)), Bun.gc(true));
+    const make = signal => new Request("http://localhost/", { signal });
+    const timedOut = Array.from({ length: 32 }, () => make(AbortSignal.timeout(300)));
+    const aborted = Array.from({ length: 32 }, () => {
+      const controller = new AbortController();
+      const request = make(controller.signal);
+      controller.abort();
+      return request;
+    });
+    const fence = AbortSignal.timeout(400);
+    await collect();
+    await new Promise(resolve => fence.addEventListener("abort", resolve));
+    await collect();
+    for (const requests of [timedOut, aborted]) {
+      console.log(await fetch(requests[0]).catch(String));
+      console.log([...new Set(requests.map(request => String(request.signal.reason)))].join());
+    }
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", src], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr }).toEqual({
+    stdout:
+      "TimeoutError: The operation was aborted due to timeout\n".repeat(2) +
+      "AbortError: This operation was aborted\n".repeat(2),
+    stderr: "",
+  });
+  expect(exitCode).toBe(0);
+});
+
+test("a signal that only a Request holds has its default reason after every collection", async () => {
+  const src = `
+    const make = follow => Array.from({ length: 32 }, () => {
+      const controller = new AbortController();
+      const request = new Request("http://localhost/", { signal: follow(controller) });
+      controller.abort();
+      return request;
+    });
+    const lists = [
+      make(controller => controller.signal),
+      make(controller => AbortSignal.any([controller.signal])),
+      make(() => AbortSignal.any([AbortSignal.abort()])),
+    ];
+    const reasons = new Set();
+    for (let round = 0; round < 3; round++) {
+      await new Promise(resolve => setImmediate(resolve));
+      Bun.gc(true);
+      for (const request of lists.flat()) reasons.add(await fetch(request).catch(String));
+    }
+    console.log([...reasons].join());
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", src], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr }).toEqual({ stdout: "AbortError: This operation was aborted\n", stderr: "" });
+  expect(exitCode).toBe(0);
+});

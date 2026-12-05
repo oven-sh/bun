@@ -47,6 +47,7 @@ import { connect as tlsConnect } from "node:tls";
 import { inspect } from "node:util";
 import { runInNewContext } from "node:vm";
 import tunnel from "tunnel";
+import { reservedPort } from "../../../_util/reserved-port";
 import { run as runHTTPProxyTest } from "./node-http-proxy.js";
 const { describe, expect, it, beforeAll, afterAll, createDoneDotAll, mock, test } = createTest(import.meta.path);
 
@@ -473,10 +474,10 @@ describe("node:http", () => {
       const server = createServer();
       try {
         const controller = new AbortController();
+        const port = await reservedPort();
         await new Promise<void>(resolve =>
-          server.listen({ port: 0, host: "127.0.0.1", signal: controller.signal }, resolve),
+          server.listen({ port, host: "127.0.0.1", signal: controller.signal }, resolve),
         );
-        const { port } = server.address() as AddressInfo;
         const closed = once(server, "close");
 
         controller.abort();
@@ -11182,7 +11183,9 @@ describe("server.listen(handle)", () => {
     expect(await text({ host: "127.0.0.1", port: address.port })).toBe("second");
     first.close();
     await once(first, "close");
-    expect(server.listening).toBe(false);
+    const [error] = await once(connect(address.port, "127.0.0.1"), "error");
+    expect([error.code, server.listening]).toEqual(["ECONNREFUSED", true]);
+    expect(await new Promise(resolve => server.close(resolve))).toBeUndefined();
   });
 
   it.each([{}, { host: "localhost" }, { path: "" }, { path: 1 }, true])("rejects %j", options => {

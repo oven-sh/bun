@@ -883,8 +883,9 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         let mut next: Option<router::RouteIndex> = Some(route_index);
         while let Some(current_index) = next {
             let current = router.route_ptr(current_index);
-            pattern.prepend_part(current.part);
-            match current.part {
+            let part = router.part_of(current);
+            pattern.prepend_part(part);
+            match part {
                 router::Part::Param(name) | router::Part::CatchAll(name) => {
                     params_buf.push(name);
                 }

@@ -388,6 +388,11 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
     if let Some(flag) = bun_core::Global::ca_store_flag() {
         argv.push(flag.as_bytes());
     }
+    argv.flag("--no-use-system-ca", bun_core::Global::refuses_system_ca());
+    argv.option(
+        "--tls-cipher-list",
+        crate::cli::node_options::text_of_process("--tls-cipher-list").map(BStr::new),
+    );
     argv.flag(
         "--no-macros",
         matches!(ctx.debug.macros, MacroOptions::Disable),

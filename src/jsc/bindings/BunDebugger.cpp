@@ -29,8 +29,12 @@
 #include "NodeVM.h"
 #include "WorkerMessagingProxy.h"
 #include "vm/NodeVMRunTermination.h"
+#include <JavaScriptCore/Completion.h>
 #include <JavaScriptCore/JSModuleRecord.h>
+#include <JavaScriptCore/JSNativeStdFunction.h>
+#include <JavaScriptCore/JSWithScope.h>
 #include <JavaScriptCore/ObjectConstructor.h>
+#include <JavaScriptCore/StrongInlines.h>
 #include <wtf/text/StringToIntegerConversion.h>
 
 #include "InspectorLifecycleAgent.h"
@@ -267,6 +271,70 @@ static JSValue exposeRequireOfConsole(Zig::GlobalObject* globalObject, const Str
     return require;
 }
 
+static constexpr auto nameOfEvaluation = "__bunInspectorEvaluation"_s;
+
+// Runtime.evaluate and Runtime.callFunctionOn of JSC know one context. They get a call of a function that does the
+// evaluation, and go on with the result. Returns false if it has answered.
+static bool prepareEvaluation(Zig::GlobalObject* globalObject, String& message)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto parsed = JSON::Value::parseJSON(message);
+    auto request = parsed ? parsed->asObject() : nullptr;
+    auto params = request ? request->getObject("params"_s) : nullptr;
+    auto evaluation = params ? params->getObject("bunEvaluation"_s) : nullptr;
+    if (!evaluation)
+        return true;
+
+    JSGlobalObject* realm = globalObject;
+    if (auto contextId = evaluation->getDouble("contextId"_s)) {
+        MarkedArgumentBuffer contexts;
+        collectVMContexts(vm, contexts);
+        realm = nullptr;
+        for (size_t i = 0; i < contexts.size(); ++i) {
+            if (auto* context = uncheckedDowncast<NodeVMGlobalObject>(contexts.at(i)); context->inspectorIdentifier() == *contextId)
+                realm = context;
+        }
+    }
+    if (!realm) {
+        auto error = JSON::Object::create();
+        error->setInteger("code"_s, -32000);
+        error->setString("message"_s, "Cannot find context with specified id"_s);
+        auto response = JSON::Object::create();
+        response->setObject("error"_s, WTF::move(error));
+        if (auto id = request->getValue("id"_s))
+            response->setValue("id"_s, id.releaseNonNull());
+        globalObject->inspectorController().frontendRouter().sendResponse(response->toJSONString());
+        return false;
+    }
+
+    String declaration = params->getString("functionDeclaration"_s);
+    String expression = declaration.isNull() ? params->getString("expression"_s) : makeString('(', declaration, ')');
+    bool hasCommandLineAPI = params->getBoolean("includeCommandLineAPI"_s).value_or(false);
+    auto* function = JSNativeStdFunction::create(vm, globalObject, 0, {}, [realm = Strong<JSGlobalObject>(vm, realm), expression, hasCommandLineAPI](JSGlobalObject* lexicalGlobalObject, CallFrame*) {
+        auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+        auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+        JSCell::deleteProperty(globalObject, globalObject, Identifier::fromString(globalObject->vm(), nameOfEvaluation));
+        RETURN_IF_EXCEPTION(scope, encodedJSValue());
+        auto* commandLineAPI = hasCommandLineAPI ? dynamicDowncast<JSWithScope>(globalObject->globalScopeExtension()) : nullptr;
+        if (commandLineAPI)
+            realm.get()->setGlobalScopeExtension(JSWithScope::create(globalObject->vm(), realm.get(), realm.get()->globalScope(), commandLineAPI->object()));
+        NakedPtr<JSC::Exception> exception;
+        JSValue result = JSC::evaluate(realm.get(), makeSource(expression, {}, SourceTaintedOrigin::Untainted), realm->globalThis(), exception);
+        if (commandLineAPI)
+            realm.get()->clearGlobalScopeExtension();
+        RETURN_IF_EXCEPTION(scope, encodedJSValue());
+        if (exception) {
+            throwException(globalObject, scope, exception.get());
+            return encodedJSValue();
+        }
+        return JSValue::encode(result);
+    });
+    globalObject->putDirect(vm, Identifier::fromString(vm, nameOfEvaluation), function, PropertyAttribute::DontEnum | 0);
+    params->setString(declaration.isNull() ? "expression"_s : "functionDeclaration"_s, makeString(nameOfEvaluation, "()"_s));
+    message = request->toJSONString();
+    return true;
+}
+
 static void dispatchToInspector(Zig::GlobalObject* globalObject, String&& message)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -279,6 +347,17 @@ static void dispatchToInspector(Zig::GlobalObject* globalObject, String&& messag
         JSCell::deleteProperty(globalObject, globalObject, name);
         (void)scope.tryClearException();
     });
+    bool hasEvaluation = message.contains("\"bunEvaluation\":"_s);
+    if (hasEvaluation && !prepareEvaluation(globalObject, message))
+        return;
+    auto dropEvaluationThatDidNotRun = makeScopeExit([&] {
+        if (!hasEvaluation) [[likely]]
+            return;
+        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+        JSCell::deleteProperty(globalObject, globalObject, Identifier::fromString(vm, nameOfEvaluation));
+        (void)scope.tryClearException();
+    });
+
     if (message == "Bun.reportContexts"_s) {
         MarkedArgumentBuffer contexts;
         collectVMContexts(vm, contexts);
@@ -767,7 +846,7 @@ public:
             debuggerScriptExecutionContext->postTaskConcurrently(WTF::move(task));
             return;
         }
-        ScriptExecutionContext::postTaskTo(frontendContextIdentifier, BunLoopKind::Regular, WTF::move(task));
+        ScriptExecutionContext::postTaskTo(frontendContextIdentifier, WTF::move(task));
         Locker<Lock> locker(debuggerThreadMessagesLock);
         if (frontendToInterrupt)
             frontendToInterrupt->notifyNeedShellTimeoutCheck();
@@ -786,7 +865,7 @@ public:
         notifyPausedThread();
 
         if (this->jsThreadMessageScheduledCount++ == 0) {
-            ScriptExecutionContext::postTaskTo(scriptExecutionContextIdentifier, BunLoopKind::Regular, [connection = Ref { *this }](ScriptExecutionContext& context) {
+            ScriptExecutionContext::postTaskTo(scriptExecutionContextIdentifier, [connection = Ref { *this }](ScriptExecutionContext& context) {
                 connection->receiveMessagesOnInspectorThread(context, static_cast<Zig::GlobalObject*>(context.jsGlobalObject()), true);
             });
         }
@@ -802,7 +881,7 @@ public:
         notifyPausedThread();
 
         if (this->jsThreadMessageScheduledCount++ == 0) {
-            ScriptExecutionContext::postTaskTo(scriptExecutionContextIdentifier, BunLoopKind::Regular, [connection = Ref { *this }](ScriptExecutionContext& context) {
+            ScriptExecutionContext::postTaskTo(scriptExecutionContextIdentifier, [connection = Ref { *this }](ScriptExecutionContext& context) {
                 connection->receiveMessagesOnInspectorThread(context, static_cast<Zig::GlobalObject*>(context.jsGlobalObject()), true);
             });
         }

@@ -72,7 +72,7 @@ pub(crate) struct FileSink {
     pub(crate) js_sink_ref: JsCell<bun_jsc::strong::Optional>,
     /// Armed while a file this sink opened for a `Bun.ModuleGraph`'s script is open, and under
     /// `bun test --isolate` while its copy of a descriptor is.
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// It is a test file's: closed once the file's realm is retired, unless something is still unwritten.
     closes_with_test_file: Cell<bool>,
 }

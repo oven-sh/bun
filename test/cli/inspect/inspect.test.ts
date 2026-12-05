@@ -859,3 +859,48 @@ test("LifecycleReporter.getModuleGraph reports an empty argv when process.argv i
   expect(child.exitCode).toBe(null);
   webSocket.close();
 });
+
+test("--hot --inspect-wait runs the entry point with what was saved before the client was ready", async () => {
+  using dir = tempDir("inspect-wait-hot", {
+    "main.mjs": `import version from "./version.mjs";\nconsole.log(version);\nprocess.exit();`,
+    "version.mjs": `export default 1;`,
+  });
+  const versionPath = join(String(dir), "version.mjs");
+  await using child = spawn({
+    cmd: [bunExe(), "--hot", "--no-clear-screen", "--inspect-wait=ws://127.0.0.1:0/", "main.mjs"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  let stderr = "";
+  const decoder = new TextDecoder();
+  for await (const chunk of child.stderr.values({ preventCancel: true })) {
+    stderr += decoder.decode(chunk);
+    if (/ws:\/\/\S+\s/.test(stderr)) break;
+  }
+  const url = stderr.match(/ws:\/\/\S+/)?.[0];
+  if (!url) throw new Error(`Unable to find the inspector URL in:\n${stderr}`);
+
+  const webSocket = new WebSocket(url);
+  const closed = once(webSocket, "close").then(() => Promise.reject(new Error("the inspector closed the socket")));
+  closed.catch(() => {});
+  await Promise.race([once(webSocket, "open"), closed]);
+  const expression = `import(${JSON.stringify(versionPath)}).then(it => (globalThis.version = it.default)), globalThis.version`;
+  async function untilImported(version: number) {
+    for (;;) {
+      webSocket.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression } }));
+      const [reply] = await Promise.race([once(webSocket, "message"), closed]);
+      if (JSON.parse(reply.toString()).result?.result.value === version) return;
+    }
+  }
+
+  await untilImported(1);
+  fs.writeFileSync(versionPath, `export default 2;`);
+  await untilImported(2);
+  webSocket.send(JSON.stringify({ id: 2, method: "Inspector.initialized" }));
+
+  const [stdout, exitCode] = await Promise.all([child.stdout.text(), child.exited]);
+  expect({ stdout, exitCode }).toEqual({ stdout: "2\n", exitCode: 0 });
+});

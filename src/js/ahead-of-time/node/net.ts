@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 366725586bff2fee28b95759dd81a6407a28bd6b4fc6dc57df28e6d1af4104d3.
+// Written against that file with the SHA-256 af379e84700ececefbf222d2f1f446c52ef34f972180385d451d09f4f8025cce.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -615,9 +615,10 @@ function appendTlsKeylog(path: string, line: Uint8Array) {
   const execArgv: string[] = require("internal/options").getOptionWords();
   for (let i = 0; i < execArgv.length; i++) {
     const arg = execArgv[i];
-    if (arg === "--no-network-family-autoselection" || arg === "--no-enable-network-family-autoselection") {
+    const name: string = require("internal/options").optionName(arg);
+    if (name === "--no-network-family-autoselection" || name === "--no-enable-network-family-autoselection") {
       setDefaultAutoSelectFamily(false);
-    } else if (arg === "--network-family-autoselection" || arg === "--enable-network-family-autoselection") {
+    } else if (name === "--network-family-autoselection" || name === "--enable-network-family-autoselection") {
       setDefaultAutoSelectFamily(true);
     } else if (arg.startsWith("--network-family-autoselection-attempt-timeout=")) {
       setAttemptTimeoutFromFlag(arg.slice(arg.indexOf("=") + 1));

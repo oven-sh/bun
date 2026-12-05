@@ -104,7 +104,7 @@ pub(crate) struct Terminal {
     tty_state: Cell<bun_core::tty::State>,
 
     /// Armed while open, for a terminal that script of a `Bun.ModuleGraph` opened: it closes with the graph.
-    abort_handle: jsc::AbortHandle,
+    abort_handle: jsc::AbortHandleOf<Self>,
 }
 
 jsc::impl_abort_handle_owner!(Terminal, abort_handle, |this, _cause| {

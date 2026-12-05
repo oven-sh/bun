@@ -595,6 +595,62 @@ describe("a response that waits for the connection", () => {
   });
 });
 
+describe.each<[string, (req: IncomingMessage, answer: () => void) => void]>([
+  ["a tick", (_, answer) => process.nextTick(answer)],
+  ["a promise job", (_, answer) => void Promise.resolve().then(answer)],
+  ["the end of its request", (req, answer) => void req.resume().on("end", answer)],
+])("a response that is written in %s", (_, soon) => {
+  describe.each([false, true])("'data' listener on the socket: %p", isHeard => {
+    function serve(options = {}) {
+      const server = createServer(options, (req, res) => soon(req, () => res.end(`<${req.url}>`)));
+      if (isHeard) server.on("connection", socket => socket.on("data", () => {}));
+      return server;
+    }
+    const post = (path: string, fields: string, version = "1.1") =>
+      `POST ${path} HTTP/${version}\r\nHost: a\r\n${fields}`;
+
+    test.each([
+      ["a request", get("/1"), ["</1>"]],
+      ["two requests", get("/1") + get("/2"), ["</1>", "</2>"]],
+      ["a request with a body", post("/1", "Content-Length: 1\r\n\r\nx"), ["</1>"]],
+    ])("goes out ahead of 'upgrade' for a request with a body, behind %s", async (_, ahead, answers) => {
+      for (const body of ["Content-Length: 3\r\n\r\nabc", "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"]) {
+        const server = serve();
+        server.on("upgrade", async (req, socket, rest) => {
+          let tunneled = rest.toString();
+          const received = Buffer.concat(await req.toArray());
+          socket.on("data", chunk => (tunneled += chunk)).on("end", () => socket.end(`<${received} ${tunneled}>`));
+        });
+        using client = await connectTo(server);
+        client.socket.write(ahead + post("/up", "Connection: Upgrade\r\nUpgrade: x\r\n" + body) + get("/tunneled"));
+        await client.until(received => received.includes(answers.at(-1)!));
+        client.socket.end();
+        expect((await client.until()).match(/<[^>]*>/g)).toEqual([...answers, `<abc ${get("/tunneled")}>`]);
+      }
+    });
+
+    test.each([
+      ["HTTP/1.0 with keep-alive", {}, "GET /1 HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"],
+      [
+        "HTTP/1.0 with keep-alive and a body",
+        {},
+        post("/1", "Connection: keep-alive\r\nContent-Length: 1\r\n\r\nx", "1.0"),
+      ],
+      ["insecureHTTPParser, HTTP/1.0", { insecureHTTPParser: true }, "GET /1 HTTP/1.0\r\n\r\n"],
+      ["insecureHTTPParser, close", { insecureHTTPParser: true }, get("/1", "Connection: close\r\n")],
+      [
+        "insecureHTTPParser, close and a body",
+        { insecureHTTPParser: true },
+        post("/1", "Connection: close\r\nContent-Length: 1\r\n\r\nx"),
+      ],
+    ])("is sent with a request behind it in the read: %s", async (_, options, request) => {
+      using client = await connectTo(serve(options));
+      client.socket.write(request + get("/2"));
+      expect((await client.until()).match(/HTTP\/1\.1 \d+|<[^>]*>/g)).toEqual(["HTTP/1.1 200", "</1>"]);
+    });
+  });
+});
+
 describe("a connection that is handed over with responses still owed", () => {
   const upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\n";
 

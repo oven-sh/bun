@@ -2,6 +2,7 @@
 
 #include "ErrorCode.h"
 #include "InternalModuleRegistry.h"
+#include "Worker.h"
 #include "ZigGlobalObject.h"
 #include "isBuiltinModule.h"
 #include <JavaScriptCore/GetterSetter.h>
@@ -187,7 +188,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] NEVER_INLINE void Bun__enumerateGlobalsLikeNo
     for (auto name : { "self"_s, "onmessage"_s, "onerror"_s })
         hideOwn(Identifier::fromString(vm, name));
 
-    if (auto name = Identifier::fromString(vm, "navigator"_s); !globalObject->getDirect(vm, name)) {
+    if (auto name = Identifier::fromString(vm, "navigator"_s); !globalObject->getDirect(vm, name) && WebCore::webWorkerURLOfThread(globalObject).isNull()) {
         globalObject->putDirectCustomAccessor(vm, name, CustomGetterSetter::create(vm, reifyNavigatorOfNode, replaceEnumerableGlobal), PropertyAttribute::CustomValue | 0);
         globalObject->putDirectCustomAccessor(vm, Identifier::fromString(vm, "Navigator"_s), CustomGetterSetter::create(vm, reifyNavigatorOfNode, replaceHiddenGlobal), PropertyAttribute::DontEnum | PropertyAttribute::CustomValue);
     }

@@ -593,11 +593,10 @@ pub(crate) extern "C" fn TextDecoder__createForStream(
 /// `TextDecoderStream.prototype.encoding`.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn TextDecoder__encodingToJS(
-    global: &JSGlobalObject,
+    heap: &JsHeap<'_>,
     encoding: EncodingLabel,
 ) -> JSValue {
-    // SAFETY: a host function of a stream called this with no `JsScope` borrowed.
-    unsafe { JsScope::with(global.as_mut_ptr(), |cx| encoding.to_js(&cx.heap).to_js()) }
+    encoding.to_js(heap).to_js()
 }
 
 #[unsafe(no_mangle)]

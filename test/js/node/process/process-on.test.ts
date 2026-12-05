@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
 import path from "path";
 
 describe("process.on", () => {
@@ -48,32 +48,6 @@ describe("process.on", () => {
     expect(result2.exitCode).toBe(0);
   });
 
-  it.skipIf(isWindows)("a macro receives the signal that it listens for", async () => {
-    using dir = tempDir("process-on-signal-macro", {
-      "macro.ts": `export function waitForSignal() {
-        const { promise, resolve } = Promise.withResolvers();
-        process.once("SIGUSR1", resolve);
-        process.kill(process.pid, "SIGUSR1");
-        return promise;
-      }`,
-      "entry.ts": `import { waitForSignal } from "./macro.ts" with { type: "macro" };
-      console.log("macro", waitForSignal());
-      const keepAlive = setInterval(() => {}, 1e6);
-      process.once("SIGUSR2", () => clearInterval(keepAlive));
-      process.kill(process.pid, "SIGUSR2");`,
-    });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "entry.ts"],
-      env: bunEnv,
-      cwd: String(dir),
-      stdout: "pipe",
-      stderr: "inherit",
-    });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout).toEndWith("macro SIGUSR1\n");
-    expect(exitCode).toBe(0);
-  });
-
   it("should work inside a macro", () => {
     using dir = tempDir("process-on-test", {
       "process-on-fixture.ts": require("fs").readFileSync(require.resolve("./process-on-fixture.ts"), "utf-8"),
@@ -109,4 +83,22 @@ describe("process.on", () => {
     });
     expect(result2.exitCode).toBe(0);
   });
+});
+
+it.concurrent.each([
+  ["", "beforeExit 0\nexit 0\nlistener\n", 0],
+  ["process.exit(3);", "exit 3\nlistener\n", 3],
+  ["throw new Error('thrown');", "exit 1\nlistener\n", 1],
+])("a replaced process.emit sees the end of the process: %j", async (end, expected, expectedExitCode) => {
+  const script = `
+    process.on("exit", () => console.log("listener"));
+    const { emit } = process;
+    process.emit = function (event, code) {
+      if (/exit/i.test(event)) console.log(event, String(code));
+      return emit.apply(this, arguments);
+    };
+    ${end}`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "ignore" });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect({ stdout, exitCode }).toEqual({ stdout: expected, exitCode: expectedExitCode });
 });

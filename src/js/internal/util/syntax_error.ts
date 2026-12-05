@@ -60,13 +60,33 @@ function rewordSyntaxError(error: Error) {
   }
 }
 
-function declares(source: string, name: string, compile: (source: string) => unknown) {
-  if (!source.includes(name)) return false;
+function compiles(source: string, compile: (source: string) => unknown) {
   try {
-    compile(`${source}\n;let ${name}`);
-    return false;
-  } catch {
+    compile(source);
     return true;
+  } catch {
+    return false;
+  }
+}
+
+function declares(source: string, name: string, compile: (source: string) => unknown) {
+  return source.includes(name) && !compiles(`${source}\n;let ${name}`, compile);
+}
+
+/** Whether `eval(source)` runs the source in the scope of the call: only the original function does. */
+function hasDirectEval() {
+  try {
+    // oxlint-disable-next-line no-eval
+    const evaluate = globalThis.eval;
+    return (
+      evaluate.name === "eval" &&
+      Function.prototype.toString.$call(evaluate).endsWith("{ [native code] }") &&
+      !$isProxyObject(evaluate) &&
+      // oxlint-disable-next-line no-new-func
+      new Function("local", 'return eval("local")')(evaluate) === evaluate
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -78,6 +98,16 @@ function compileAroundGlobalsOfBun<Script>(source: string, name: string, compile
   }
   if (!declares(source, "Bun", compile)) return script;
   // Built-in modules read the global `Bun`. A `var` of the name stores to the parameter of a catch clause; a function can't.
+  if (!hasDirectEval()) {
+    const directive = compiles(`${source}\n;with ({});`, compile) ? "" : '"use strict"; ';
+    const block = source.startsWith("#!") ? "//" + source.slice(2) : source;
+    try {
+      return compile(`${directive}try { throw undefined; } catch (Bun) {{ ${block}\n}}`);
+    } catch {
+      // A `var` and a function of one name are allowed in a script and not in a block. A function has no completion value.
+      return compile(`(() => { ${block}\n})()`);
+    }
+  }
   const evaluate = `eval(${JSON.stringify(`${source}\n//# sourceURL=${name.replaceAll(" ", "%20")}`)})`;
   return compile(
     new RegExp("\\bfunction[\\s*]+Bun\\b").test(source)

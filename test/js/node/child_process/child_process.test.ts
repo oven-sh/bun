@@ -2482,3 +2482,79 @@ it("a child calls a replaced process.disconnect() once when its parent disconnec
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
   expect({ stdout, exitCode }).toEqual({ stdout: "disconnect() true\n'disconnect' false\nexit 0\n", exitCode: 0 });
 });
+
+it("child.stdin has a readable side that has ended", async () => {
+  const child = spawn(bunExe(), ["-e", "process.stdin.pipe(process.stdout)"], { env: bunEnv });
+  const stdin = child.stdin as unknown as net.Socket;
+  const closed = once(child, "close");
+  expect(stdin.setEncoding("utf8")).toBe(stdin);
+  expect([stdin.unref(), stdin.ref(), stdin.pause(), stdin.resume()]).toEqual([stdin, stdin, stdin, stdin]);
+  expect({ readable: stdin.readable, writable: stdin.writable, read: stdin.read() }).toEqual({
+    readable: false,
+    writable: true,
+    read: null,
+  });
+  let stdout = "";
+  child.stdout.on("data", chunk => (stdout += chunk));
+  stdin.end("written");
+  expect(await closed).toEqual([0, null]);
+  expect(stdout).toBe("written");
+});
+
+it("spawn() works with Object.prototype.writable", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { spawn } = require("child_process");
+      require("fs").WriteStream, require("net");
+      Object.prototype.writable = true;
+      try {
+        spawn(process.execPath, ["-e", "process.stdin.pipe(process.stdout)"], { stdio: ["pipe", "inherit", "inherit"] }).stdin.end("written");
+      } catch (error) {
+        console.log(error.message);
+        process.exit(1);
+      }`,
+    ],
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["written", 0]);
+});
+
+it.each([[[, "pipe", "pipe"]], [[, , "pipe"]], [new Array(3)]])("spawnSync() takes input with stdio %p", stdio => {
+  const args = ["-e", "process.stdin.pipe(process.stdout)"];
+  const options = { env: bunEnv, input: "written", encoding: "utf8", stdio: stdio as any } as const;
+  expect(spawnSync(bunExe(), args, options)).toMatchObject({ stdout: "written", status: 0 });
+  expect(execFileSync(bunExe(), args, options)).toBe("written");
+});
+
+describe.concurrent("code that wraps the start of a process changes its environment", () => {
+  const print = `[process.execPath, ["-p", "process.env.ADDED + process.env.GIVEN"], { env: { ...process.env, GIVEN: "given" }, stdio: "inherit" }]`;
+  const wrap = (holder: string) => `
+    const holder = ${holder}, { spawn } = holder;
+    holder.spawn = function (options) {
+      options.envPairs.push("ADDED=added ");
+      return spawn.call(this, options);
+    };`;
+  it.each([
+    ["spawnSync", `process.binding("spawn_sync")`],
+    ["spawn", `require("child_process").ChildProcess.prototype`],
+  ])("%s()", async (method, holder) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", `${wrap(holder)} require("child_process").${method}(...${print});`],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect({ stdout, exitCode }).toEqual({ stdout: "added given\n", exitCode: 0 });
+  });
+});
+
+it("spawnSync() does not read its input from Object.prototype", async () => {
+  const script = `Object.prototype.input = 1;
+    console.log(require("child_process").spawnSync(process.execPath, ["-p", "2"], { encoding: "utf8" }).stdout.trim());`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit" });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect({ stdout, exitCode }).toEqual({ stdout: "2\n", exitCode: 0 });
+});

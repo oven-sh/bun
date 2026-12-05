@@ -199,7 +199,7 @@ pub struct FetchTasklet {
     url_len: usize,
 
     /// The context whose script called `fetch()`, and its `signal` option.
-    pub(crate) abort_handle: jsc::AbortHandle,
+    pub(crate) abort_handle: jsc::AbortHandleOf<Self>,
     /// That context's id: the handle forgets its context once that stops.
     pub(crate) context: jsc::ContextId,
     pub(crate) signals: Signals,
@@ -779,7 +779,7 @@ impl FetchTasklet {
         self.has_deferred_failure = true;
         self.result.fail = None;
         self.result.has_more = true;
-        // The upload's `cancel()` may wait for the failure.
+        // The upload's `cancel()` runs after the body has the failure.
         self.result.left_transport = false;
         Some(fail)
     }
@@ -800,7 +800,7 @@ impl FetchTasklet {
                 None
             };
             let is_done = !(*this).result.has_more;
-            // A copy: script that runs below can spin the event loop up to the last update.
+            // A copy: the HTTP thread can take it once the lock is released.
             let mut next_update = (!is_done).then(|| JsThreadRef(js_ref.clone()));
             if deferred_failure.is_none() {
                 (*this).js_ref = next_update.take();
@@ -851,7 +851,6 @@ impl FetchTasklet {
             return Ok(());
         };
         let (events, publisher) = (trace.events.clone(), trace.publisher());
-        // One by one: a subscriber that spins the event loop gets the rest in order.
         while let Some(event) = events.pop() {
             let published = match event {
                 TraceEvent::Redirect(_)
@@ -1660,7 +1659,7 @@ impl FetchTasklet {
             b"statusText".as_slice(),
             bun_string_jsc::create_utf8_for_js(global_this, response.status_text())?,
         );
-        let mut headers = HeadersRef::create_from_headers(response.headers());
+        let headers = HeadersRef::create_from_headers(response.headers());
         error.put(
             global_this,
             b"headers".as_slice(),

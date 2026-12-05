@@ -5,14 +5,16 @@ const { validateInt32 } = require("internal/validators");
 
 const binding = $cpp("Worker.cpp", "createNodeWorkerBootstrapBinding") as {
   configure(runsScript: boolean, preloads: string[], postError: (error: unknown) => void): void;
-  evaluateModule(key: string, source?: string): Promise<unknown>;
+  evaluateModule(key: string, source?: string, url?: string): Promise<unknown>;
+  evaluateScript(source: string, url: string): void;
+  scriptOfURL(url: string): string | undefined;
   addUnmanagedFd(fd: number): boolean;
   removeUnmanagedFd(fd: number): boolean;
 };
 const isBunTest: () => boolean = $bindgen("jest.bind.ts", "isBunTest");
 
 interface Script {
-  kind: "classic" | "data-url";
+  kind: "classic" | "data-url" | "web";
   filename: string;
   source?: string;
 }
@@ -112,10 +114,13 @@ function bootstrap(data: { envPort: MessagePort; script?: Script; tracksUnmanage
   scriptToRun = data.script;
   binding.configure(scriptToRun !== undefined, getPreloads(), postError);
   if (data.tracksUnmanagedFds) trackUnmanagedFds();
+  if (scriptToRun?.kind === "web") require("internal/worker/web").installGlobalScope(scriptToRun);
 }
 
 export default {
   bootstrap,
   evaluateModule: binding.evaluateModule,
+  evaluateScript: binding.evaluateScript,
+  scriptOfURL: binding.scriptOfURL,
   getScript: () => scriptToRun!,
 };

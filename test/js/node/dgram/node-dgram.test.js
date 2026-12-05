@@ -1,5 +1,5 @@
 import { describe, expect, it, test } from "bun:test";
-import { bunEnv, bunExe, isIPv6, isMacOS, isWindows } from "harness";
+import { bunEnv, bunExe, isIPv6, isLinux, isMacOS, isWindows } from "harness";
 import * as dgram from "node:dgram";
 
 test("Symbol.asyncDispose doesn't pass a promise-settling internal to a patched Function.prototype.bind", async () => {
@@ -232,10 +232,15 @@ test("membership and option errors read as in Node", async () => {
   expect(message(() => socket.addMembership())).toBe("Not running");
 });
 
-test.skipIf(isWindows)("a connect that fails says why", async () => {
+test("connectSync() to an address of the other family says why it fails", async () => {
+  await using socket = dgram.createSocket("udp4");
+  expect(() => socket.connectSync(9, "::1")).toThrow("connect EINVAL ::1:9");
+});
+
+// The others ask for SO_BROADCAST when something is sent.
+test.skipIf(!isLinux)("a connect that fails says why", async () => {
   const expected = { code: "EACCES", syscall: "connect", address: "255.255.255.255", port: 9 };
   await using socket = dgram.createSocket("udp4");
   expect(() => socket.connectSync(9, "255.255.255.255")).toThrow(expect.objectContaining(expected));
-  expect(() => socket.connectSync(9, "::1")).toThrow("connect EINVAL ::1:9");
   expect(await new Promise(resolve => socket.connect(9, "255.255.255.255", resolve))).toMatchObject(expected);
 });

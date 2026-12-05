@@ -5384,11 +5384,11 @@ describe("an accepted socket whose stream state changes before or during its han
     const order: string[] = [];
     raw!.on("close", () => order.push("raw"));
     socket.on("close", () => order.push("tls"));
-    const closed = once(socket, "close");
+    const closed = [once(socket, "close"), once(raw!, "close")];
     client.on("error", () => {});
     raw!.destroy();
-    await closed;
-    expect(order).toEqual(["raw", "tls"]);
+    await Promise.all(closed);
+    expect(order).toEqual(["tls", "raw"]);
   });
 
   it.each(["secureConnection"] as const)(

@@ -1074,16 +1074,6 @@ fn parked() {
     let log = parks.parse(b"GET / HTTP/1.0\r\n\r\nab");
     assert_eq!(log, "(GET / 1.0 [] close)");
 
-    // What a read under a handler left of a head waits for the rest.
-    let mut server = SERVE.server();
-    SERVE.read(&mut server, b"GET / HT");
-    server.parser.as_mut().unwrap().parks_next_request = true;
-    let outcome = SERVE.read(&mut server, b"TP/1.1\r\n\r\n");
-    assert_eq!(outcome, Outcome::Parked { consumed: 0 });
-    server.parser.as_mut().unwrap().parks_next_request = false;
-    SERVE.read(&mut server, b"TP/1.1\r\n\r\n");
-    assert_eq!(server.log, "(GET / 1.1 [])");
-
     // The body is not the next request.
     let early = Setup {
         after_request: Then::Park,
@@ -1091,6 +1081,13 @@ fn parked() {
     };
     let log = early.parse(&post("Content-Length: 2\r\n", b"abc"));
     assert_eq!(log, "(POST / 1.1 [Content-Length=2] {ab})|c");
+
+    let node = Setup {
+        after_body: Then::Park,
+        ..NODE
+    };
+    let log = node.parse(b"GET / HTTP/1.0\r\n\r\nab");
+    assert_eq!(log, "(GET / 1.0 [] close)|ab");
 }
 
 #[test]

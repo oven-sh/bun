@@ -27,7 +27,6 @@ namespace {
 struct LockRequest {
     uint64_t id;
     ContextID context;
-    BunLoopKind loopKind;
     String name;
     String clientId;
     bool shared;
@@ -42,7 +41,7 @@ enum class Decision : uint8_t {
     Stolen,
 };
 
-using Wakeups = HashMap<ContextID, BunLoopKind>;
+using Wakeups = HashSet<ContextID>;
 
 struct LockManager {
     Lock lock;
@@ -89,8 +88,8 @@ static LockManager& lockManager()
 
 static void wake(const Wakeups& wakeups)
 {
-    for (auto& [id, loopKind] : wakeups) {
-        ScriptExecutionContext::postTaskTo(id, loopKind, [](ScriptExecutionContext& context) {
+    for (auto id : wakeups) {
+        ScriptExecutionContext::postTaskTo(id, [](ScriptExecutionContext& context) {
             auto* globalObject = defaultGlobalObject(context.globalObject());
             auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
             JSValue processQueue = BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalLocks, "navigator.locks", "processQueue"_s);
@@ -124,7 +123,6 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionWebLocksEnqueue, (JSGlobalObject * globalObje
     LockRequest request {
         id,
         context.identifier(),
-        context.currentLoopKind(),
         name.isolatedCopy(),
         clientId.isolatedCopy(),
         callFrame->argument(2).isTrue(),
@@ -156,7 +154,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionWebLocksTakeDecision, (JSGlobalObject * globa
         manager.forEachRequestThatCanProceed([&](size_t index, bool grantable) WTF_IGNORES_THREAD_SAFETY_ANALYSIS {
             auto& request = manager.pending[index];
             if (request.context != context) {
-                wakeups.add(request.context, request.loopKind);
+                wakeups.add(request.context);
                 return false;
             }
             chosen = index;
@@ -170,7 +168,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionWebLocksTakeDecision, (JSGlobalObject * globa
             if (isGranted) {
                 if (request.steal) {
                     for (auto& holder : manager.held.take(request.name)) {
-                        wakeups.add(holder.context, holder.loopKind);
+                        wakeups.add(holder.context);
                         manager.stolen.append(WTF::move(holder));
                     }
                 }
@@ -271,7 +269,7 @@ void releaseWebLocksOfContext(ContextID context)
             return entry.value.isEmpty();
         });
         manager.forEachRequestThatCanProceed([&](size_t index, bool) WTF_IGNORES_THREAD_SAFETY_ANALYSIS {
-            wakeups.add(manager.pending[index].context, manager.pending[index].loopKind);
+            wakeups.add(manager.pending[index].context);
             return false;
         });
     }

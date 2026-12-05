@@ -116,13 +116,17 @@ let urlRevokeRegistry: FinalizationRegistry<string> | undefined = undefined;
 const MessagePort = _MessagePort;
 Object.setPrototypeOf(MessagePort.prototype, NodeEventTarget.prototype);
 
-Object.defineProperty(MessagePort.prototype, kCreateEvent, {
-  __proto__: null,
-  value: function (data: unknown, type: string) {
-    if (type !== "message" && type !== "messageerror") return new CustomEvent(type, { detail: data });
-    return new MessageEvent(type, { data });
-  },
-});
+const messagePortPrototype = MessagePort.prototype;
+// A load that has failed further down has left it there.
+if (!Object.hasOwn(messagePortPrototype, kCreateEvent)) {
+  Object.defineProperty(messagePortPrototype, kCreateEvent, {
+    __proto__: null,
+    value: function (data: unknown, type: string) {
+      if (type !== "message" && type !== "messageerror") return new CustomEvent(type, { detail: data });
+      return new MessageEvent(type, { data });
+    },
+  });
+}
 
 // node's close(cb) registers cb as a one-time "close" listener before the native close.
 // closedMessagePorts lets moveMessagePortToContext report ERR_CLOSED_MESSAGE_PORT.
@@ -456,6 +460,8 @@ function deserializeError(serialized: Uint8Array) {
   return Object.defineProperties(error, Object.getOwnPropertyDescriptors(value));
 }
 
+type WebWorkerStart = { script: object; newTarget: Function; worker?: WebWorker };
+
 class WorkerHandle {
   isRefed: boolean | undefined = true;
 
@@ -486,6 +492,8 @@ class Worker extends EventEmitter {
   #performance;
   #name: string;
   #exited = false;
+  // #worker is what `new Worker()` of --experimental-web-worker returned.
+  #isWebWorker = false;
   #resourceLimits;
   #stdinPort;
   #stdoutPort;
@@ -520,8 +528,13 @@ class Worker extends EventEmitter {
 
     // What internal/worker/entry runs as `node`. A file is left to the loader.
     let script;
+    const webWorkerURL = $getByIdDirectPrivate(options, "webWorkerURL");
+    const web = webWorkerURL === undefined ? undefined : (options as unknown as WebWorkerStart);
     const builtinsGeneratorHatesEval = "ev" + "a" + "l"[0];
-    if (options[builtinsGeneratorHatesEval]) {
+    if (web !== undefined) {
+      this.#isWebWorker = true;
+      $putByIdDirectPrivate(this as any, "webWorkerURL", webWorkerURL);
+    } else if (options[builtinsGeneratorHatesEval]) {
       // node requires the source to be a string when eval is set, rather than
       // letting Blob coerce a URL/object to a confusing SyntaxError later.
       if (typeof filename !== "string")
@@ -544,6 +557,7 @@ class Worker extends EventEmitter {
     }
     if (!require("internal/options").startedAsNode()) script = undefined;
     if (script !== undefined) script.filename = filename;
+    if (web !== undefined) script = web.script;
 
     this.#handle = asyncWrap.hooks?.initHandle(new WorkerHandle(), "WORKER");
 
@@ -591,7 +605,8 @@ class Worker extends EventEmitter {
       stdioTransfer.push(envChannel.port2);
       const workerDataWrapper: any = {
         [BUN_WORKER_MESSAGING_KEY]: portToWorker,
-        [BUN_WORKER_PARENT_PORT_KEY]: parentPortForWorker,
+        // The global scope of a Web Worker stands in for the port.
+        [BUN_WORKER_PARENT_PORT_KEY]: web === undefined ? parentPortForWorker : undefined,
         [BUN_WORKER_BOOTSTRAP_KEY]: {
           envPort: envChannel.port2,
           script,
@@ -624,7 +639,10 @@ class Worker extends EventEmitter {
         // user-supplied value so it can't trigger env sharing on its own.
         options = { ...options, shareEnv: undefined } as NodeWorkerOptions;
       }
-      this.#worker = new WebWorker(filename, options as Bun.WorkerOptions, this);
+      this.#worker =
+        web === undefined
+          ? new WebWorker(filename, options as Bun.WorkerOptions, this)
+          : (web.worker = Reflect.construct(WebWorker, [filename, options, this], web.newTarget));
       // Create the readables eagerly so the worker's writev is ack'd even when
       // worker.stdout/stderr is never touched; only captured streams ref their
       // port on first read (node's kIncrementsPortRef).
@@ -791,6 +809,7 @@ class Worker extends EventEmitter {
 
   postMessage(...args: [any, any]) {
     if (this.#exited) return;
+    if (this.#isWebWorker) return this.#worker.postMessage.$apply(this.#worker, args);
     return this.#publicPort.postMessage.$apply(this.#publicPort, args);
   }
 
@@ -926,6 +945,11 @@ class Worker extends EventEmitter {
   }
 
   #onError(event: ErrorEvent) {
+    if (this.#isWebWorker) {
+      // internal/worker/web dispatches an event of its own for each 'error'.
+      if (!event.isTrusted) return;
+      event.stopImmediatePropagation();
+    }
     let error = event?.error;
     // if the thrown value serialized successfully, the message will be empty
     // if not the message is the actual error

@@ -72,7 +72,7 @@ struct BundleJs {
     /// Set when the realm stops: `finish` does not deliver.
     cancelled: Cell<bool>,
     /// Armed from `schedule` until `finish`: the realm gives up on the result when it stops.
-    abort_handle: jsc::AbortHandle,
+    abort_handle: jsc::AbortHandleOf<Self>,
     caller: CallerOfTheBuild,
 }
 
@@ -108,7 +108,7 @@ struct DeclarationOutputs {
 /// callbacks ran in that context, so whatever they were waiting for went with it.
 struct CallerOfTheBuild {
     /// Armed in the context that called `Bun.build`, when that is a `Bun.ModuleGraph`'s.
-    handle: jsc::AbortHandle,
+    handle: jsc::AbortHandleOf<Self>,
     plugins: Option<NonNull<Plugin>>,
 }
 
@@ -1151,7 +1151,6 @@ impl JSBundleCompletionTask {
             },
             inject: Vec::new(),
             external: config.external.keys().to_vec(),
-            // The macro VM is also created from these.
             loaders: config.loaders.clone(),
             main_fields: Vec::new(),
             extension_order: Vec::new(),

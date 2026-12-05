@@ -1,6 +1,6 @@
 // The end of https://github.com/nodejs/node/blob/v26.12.1/lib/internal/main/worker_thread.js
 // and what it calls of lib/internal/process/execution.js.
-const { evaluateModule, getScript } = require("internal/worker/bootstrap");
+const { evaluateModule, evaluateScript, getScript } = require("internal/worker/bootstrap");
 const { getOptionValue } = require("internal/options");
 const { compileAroundGlobalsOfBun, rewordSyntaxError } = require("internal/util/syntax_error");
 const path = require("node:path");
@@ -24,8 +24,8 @@ function compileScript(filename: string, source: string, importModuleDynamically
   }
 }
 
-function runModule(key: string, source: string) {
-  return evaluateModule(key, source).$then(undefined, (error: any) => {
+function runModule(key: string, source: string, url?: string) {
+  return evaluateModule(key, source, url).$then(undefined, (error: any) => {
     if (error instanceof SyntaxError) {
       rewordSyntaxError(error);
     } else if (error instanceof ReferenceError && commonJSGlobalIsMissing.test(error.message)) {
@@ -109,7 +109,20 @@ function runDataURL(url: string) {
   return evaluateModule(url);
 }
 
+// The type of the Worker says how its script runs, whatever the file is called.
+function runWebWorker({ filename, url, source, type }) {
+  const isFile = source === undefined;
+  if (isFile) source = require("node:fs").readFileSync(filename, "utf8");
+  if (type === "classic") return evaluateScript(source, url);
+  if (!isFile) return runModule(url, source, url);
+  if (getOptionValue("--strip-types") && [".ts", ".mts", ".cts"].includes(path.extname(filename))) {
+    source = require("internal/modules/typescript").stripTypeScriptModuleTypes(source, filename, url);
+  }
+  return runModule(filename + new URL(url).search, source, url);
+}
+
 export default function run() {
   const script = getScript();
+  if (script.kind === "web") return runWebWorker(script as any);
   return script.kind === "classic" ? runEval(script.source, script.filename) : runDataURL(script.filename);
 }

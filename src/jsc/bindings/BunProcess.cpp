@@ -401,6 +401,23 @@ static bool runWhatRunsWhenProcessExits(JSC::JSGlobalObject* globalObject, Proce
     return !thrown || scope.tryClearException();
 }
 
+// signal-exit learns of the end of the process from a process.emit of its own.
+static bool emitThroughReplacedEmit(JSC::JSGlobalObject* globalObject, Process* process, ASCIILiteral event, int exitCode)
+{
+    auto& vm = JSC::getVM(globalObject);
+    JSValue emit = process->getDirect(vm, Identifier::fromString(vm, "emit"_s));
+    if (!emit || emit.isGetterSetter() || !emit.isCallable()) [[likely]]
+        return false;
+    MarkedArgumentBuffer arguments;
+    arguments.append(jsNontrivialString(vm, event));
+    arguments.append(jsNumber(exitCode));
+    NakedPtr<JSC::Exception> exception;
+    JSC::call(globalObject, emit, JSC::getCallData(emit), process, arguments, exception);
+    if (exception) [[unlikely]]
+        Bun__reportUnhandledError(globalObject, JSValue::encode(exception.get()));
+    return true;
+}
+
 static void dispatchExitInternal(JSC::JSGlobalObject* globalObject, Process* process, int exitCode)
 {
     if (process->m_isExiting)
@@ -418,7 +435,7 @@ static void dispatchExitInternal(JSC::JSGlobalObject* globalObject, Process* pro
 
     putDirectNamed(vm, process, "_exiting"_s, jsBoolean(true));
     auto event = Identifier::fromString(vm, "exit"_s);
-    if (emitter.hasEventListeners(event)) {
+    if (!emitThroughReplacedEmit(globalObject, process, "exit"_s, exitCode) && emitter.hasEventListeners(event)) {
         MarkedArgumentBuffer arguments;
         arguments.append(jsNumber(exitCode));
         emitter.emit(event, arguments);
@@ -714,6 +731,11 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
     }
 #endif
 
+#if OS(WINDOWS)
+#define dlsym GetProcAddress
+#endif
+    auto v8Initializer = reinterpret_cast<node::addon_initializer_func>(dlsym(library.get(), "node_register_module_v" STRINGIZE_VALUE_OF(REPORTED_NODEJS_ABI_VERSION)));
+
     if (globalObject->napiModuleRegisterCallCount != 0) {
         // Module self-registered via static constructor(s).
         // Move pending registrations into locals before iterating: an
@@ -738,7 +760,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
 
         // Run V8 init functions here instead of in node_module_register(). See https://github.com/oven-sh/bun/issues/20454
         for (auto* mod : pendingV8Modules) {
-            node::executePendingV8Module(globalObject, mod, strongModule.get());
+            node::executePendingV8Module(globalObject, mod, v8Initializer, strongModule.get());
             RETURN_IF_EXCEPTION(scope, {});
         }
 
@@ -758,19 +780,29 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
         return JSValue::encode(jsUndefined());
     }
 
+    auto throwDidNotSelfRegister = [&] {
+        return throwError(globalObject, scope, ErrorCode::ERR_DLOPEN_FAILED, makeString("Module did not self-register: '"_s, filename, "'."_s));
+    };
+
     // Module didn't self-register on this load. Check if we have cached registrations.
-    if (auto cachedModules = Bun::DLHandleMap::singleton().get(library.get())) {
-        if (!Bun::DLHandleMap::singleton().claimForVM(library.get(), vm)) {
-            return throwError(globalObject, scope, ErrorCode::ERR_DLOPEN_FAILED,
-                makeString("Module did not self-register: '"_s, filename, "'."_s));
-        }
+    auto cachedModules = Bun::DLHandleMap::singleton().get(library.get());
+    bool canReplay = cachedModules && Bun::DLHandleMap::singleton().claimForVM(library.get(), vm);
+    if (!canReplay && v8Initializer) {
+        (void)library.release();
+        node::executePendingV8Module(globalObject, nullptr, v8Initializer, strongModule.get());
+        RETURN_IF_EXCEPTION(scope, {});
+        return JSValue::encode(jsUndefined());
+    }
+    if (cachedModules) {
+        if (!canReplay)
+            return throwDidNotSelfRegister();
         auto handle = library.release();
 
         // Replay all registrations from this handle. napi ones only queue into
         // m_pendingNapiModules; a V8 one runs its nm_register_func right here.
         for (auto& registration : *cachedModules) {
             if (auto* v8Module = std::get_if<Bun::V8ModuleRegistration>(&registration)) {
-                node::executePendingV8Module(globalObject, v8Module->module, strongModule.get());
+                node::executePendingV8Module(globalObject, v8Module->module, v8Initializer, strongModule.get());
                 RETURN_IF_EXCEPTION(scope, {});
             } else {
                 napi_module_register(std::get<napi_module*>(registration));
@@ -791,12 +823,6 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
         return JSValue::encode(jsUndefined());
     }
 
-#if OS(WINDOWS)
-#define dlsym GetProcAddress
-#endif
-
-    // TODO(@190n) look for node_register_module_vXYZ according to BuildOptions.reported_nodejs_version
-    // and the table at https://github.com/nodejs/node/blob/main/doc/abi_version_registry.json
     auto napi_register_module_v1 = reinterpret_cast<napi_value (*)(napi_env, napi_value)>(dlsym(library.get(), "napi_register_module_v1"));
 
     auto node_api_module_get_api_version_v1 = reinterpret_cast<int32_t (*)()>(dlsym(library.get(), "node_api_module_get_api_version_v1"));
@@ -805,12 +831,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
 #undef dlsym
 #endif
 
-    if (!napi_register_module_v1) {
-        if (!scope.exception()) [[likely]] {
-            JSC::throwTypeError(globalObject, scope, "symbol 'napi_register_module_v1' not found in native module. Is this a Node API (napi) module?"_s);
-        }
-        return {};
-    }
+    if (!napi_register_module_v1)
+        return throwDidNotSelfRegister();
     auto handle = library.release();
 
     // TODO(@heimskr): get the API version without node_api_module_get_api_version_v1 a different way
@@ -925,7 +947,7 @@ extern "C" void Process__dispatchOnBeforeExit(Zig::GlobalObject* globalObject, u
     Bun__VirtualMachine__exitDuringUncaughtException(bunVM(vm));
     // What the entry point entered is not the context of the listeners.
     globalObject->m_asyncContextData->putInternalField(vm, 0, jsUndefined());
-    auto fired = process->wrapped().emit(Identifier::fromString(vm, "beforeExit"_s), arguments);
+    auto fired = emitThroughReplacedEmit(globalObject, process, "beforeExit"_s, exitCode) || process->wrapped().emit(Identifier::fromString(vm, "beforeExit"_s), arguments);
     RETURN_IF_EXCEPTION(scope, );
     if (fired) {
         // The ticks and the microtasks of the listeners run now, with or without a tick queue (node: MakeCallback).
@@ -2469,11 +2491,19 @@ __attribute__((minsize)) static NEVER_INLINE void printBacktracesBeforeAbort(JSG
     fputs("----- Native stack trace -----\n\n", stderr);
     void* frames[256] {};
     int size = CrashHandler__captureStackTrace(frames, std::size(frames));
+#if !OS(WINDOWS)
+    // musl and dyld name the file behind the `node` link, which process.execPath does not.
+    Dl_info executable {};
+    dladdr(reinterpret_cast<void*>(&printBacktracesBeforeAbort), &executable);
+    auto execPath = makeUTF8CString(JSValue::decode(Bun__Process__getExecPath(globalObject)).getString(globalObject));
+    if (scope.exception())
+        return;
+#endif
     for (int i = 1; i < size; i++) {
         fprintf(stderr, "%2d: %p ", i, frames[i]);
 #if !OS(WINDOWS)
         if (Dl_info info; dladdr(frames[i], &info) && info.dli_fname)
-            fprintf(stderr, "%s [%s]", info.dli_sname ? info.dli_sname : "", info.dli_fname);
+            fprintf(stderr, "%s [%s]", info.dli_sname ? info.dli_sname : "", info.dli_fbase == executable.dli_fbase ? execPath.legacyCStringPointer() : info.dli_fname);
 #endif
         fputc('\n', stderr);
     }
@@ -3967,7 +3997,10 @@ __attribute__((minsize)) static JSValue constructProcessConfigObject(VM& vm, JSO
     putDirectNamed(vm, variables, "node_without_node_options"_s, JSC::jsBoolean(false));
     putDirectNamed(vm, variables, "clang"_s, JSC::jsNumber(0));
 
-    putDirectNamed(vm, config, "target_defaults"_s, JSC::constructEmptyObject(globalObject));
+    JSC::JSObject* targetDefaults = JSC::constructEmptyObject(globalObject);
+    // What node-gyp builds addons as.
+    putDirectNamed(vm, targetDefaults, "default_configuration"_s, JSC::jsString(vm, String("Release"_s)));
+    putDirectNamed(vm, config, "target_defaults"_s, targetDefaults);
     putDirectNamed(vm, config, "variables"_s, variables);
 
 #if OS(WINDOWS)
@@ -5831,9 +5864,13 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionBinding, (JSGlobalObject * jsGlobalObje
     if (moduleName == "pipe_wrap"_s) PROCESS_BINDING_NOT_IMPLEMENTED("pipe_wrap");
     if (moduleName == "process_wrap"_s) PROCESS_BINDING_NOT_IMPLEMENTED("process_wrap");
     if (moduleName == "signal_wrap"_s) PROCESS_BINDING_NOT_IMPLEMENTED("signal_wrap");
-    if (moduleName == "spawn_sync"_s) PROCESS_BINDING_NOT_IMPLEMENTED("spawn_sync");
+    // The compiler takes what a module of the library exports for read by compiled code alone.
+    if (moduleName == "spawn_sync"_s) {
+        if (vm.hasCompiledCode()) [[unlikely]]
+            PROCESS_BINDING_NOT_IMPLEMENTED("spawn_sync");
+        RELEASE_AND_RETURN(throwScope, JSValue::encode(DeclaredModuleLoad::requireNamedAtRunTime(globalObject, InternalModuleRegistry::InternalSpawnSync, ErrorCode::MODULE_NOT_FOUND)));
+    }
     if (moduleName == "stream_wrap"_s) {
-        // The compiler takes what a module of the library exports for read by compiled code alone.
         if (vm.hasCompiledCode()) [[unlikely]]
             PROCESS_BINDING_NOT_IMPLEMENTED("stream_wrap");
         RELEASE_AND_RETURN(throwScope, JSValue::encode(DeclaredModuleLoad::requireNamedAtRunTime(globalObject, InternalModuleRegistry::InternalStreamWrap, ErrorCode::MODULE_NOT_FOUND)));
@@ -7051,18 +7088,10 @@ JSValue Process::constructNextTickFn(JSC::VM& vm, Zig::GlobalObject* globalObjec
     args.append(nextTickQueueObject);
     args.append(JSC::JSFunction::create(vm, globalObject, 1, String(), jsFunctionDrainMicrotaskQueue, ImplementationVisibility::Private));
 
-    // Lazy property builder: exceptions must not propagate into
-    // reifyStaticProperty, which performs no exception check.
+    // What throws here is thrown at whoever reads the property, and the next read tries again.
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     JSValue nextTickFunction = JSC::profiledCall(globalObject, ProfilingReason::API, initializer, JSC::getCallData(initializer), globalObject->globalThis(), args);
-    if (auto* exception = scope.exception()) [[unlikely]] {
-        if (JSC::AOT::isFunctionDisallowed(initializer))
-            return {};
-        (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
-        RETURN_IF_EXCEPTION(scope, {});
-        return JSC::jsUndefined();
-    }
+    RETURN_IF_EXCEPTION(scope, {});
     if (nextTickFunction && nextTickFunction.isObject()) {
         this->m_nextTickFunction.set(vm, this, nextTickFunction.getObject());
     }

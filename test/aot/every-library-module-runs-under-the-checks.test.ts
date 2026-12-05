@@ -77,6 +77,7 @@ const heldByNoExecutable = new Set<string>([
   "internal:worker/io",
   "internal:worker/move_port",
   "internal:worker/transfer_hooks",
+  "internal:worker/web",
   "internal:webstreams/readablestream",
   "internal:webstreams/transformstream",
   "internal:webstreams/writablestream",

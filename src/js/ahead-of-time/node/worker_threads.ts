@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 2a927bbad0c4db04c173a72e0cc6ae9d50d83faf1b11b193ed29397491ec975f.
+// Written against that file with the SHA-256 9eacda051b3e8191a25ed1d841c39cb284d21df8084e7ae7c254366da69407ba.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -128,13 +128,17 @@ let urlRevokeRegistry: FinalizationRegistry<string> | undefined = undefined;
 const MessagePort = _MessagePort;
 Object.setPrototypeOf(MessagePort.prototype, NodeEventTarget.prototype);
 
-Object.defineProperty(MessagePort.prototype, kCreateEvent, {
-  __proto__: null,
-  value: function (data: unknown, type: string) {
-    if (type !== "message" && type !== "messageerror") return new CustomEvent(type, { detail: data });
-    return new MessageEvent(type, { data });
-  },
-});
+const messagePortPrototype = MessagePort.prototype;
+// A load that has failed further down has left it there.
+if (!Object.hasOwn(messagePortPrototype, kCreateEvent)) {
+  Object.defineProperty(messagePortPrototype, kCreateEvent, {
+    __proto__: null,
+    value: function (data: unknown, type: string) {
+      if (type !== "message" && type !== "messageerror") return new CustomEvent(type, { detail: data });
+      return new MessageEvent(type, { data });
+    },
+  });
+}
 
 // node's close(cb) registers cb as a one-time "close" listener before the native close.
 // closedMessagePorts lets moveMessagePortToContext report ERR_CLOSED_MESSAGE_PORT.

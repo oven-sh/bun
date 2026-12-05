@@ -37,13 +37,15 @@ import {
   pgReadyForQuery,
 } from "./wire-frames";
 
-// connectionTimeout (seconds, fractional allowed) bounds the connect-retry
-// budget; keep it short in tests that expect the failure to surface. Tests
-// that assert a retry COUNT need enough budget for the 40ms first backoff to
-// fire on a slow debug/ASAN runner, so they use a larger value than tests
-// that only assert the resulting error.
-async function connectError(url: string, connectionTimeout = 1): Promise<any> {
-  const db = new SQL({ url, max: 1, connectionTimeout });
+// connectionTimeout limits all attempts together and also each one, so a short one runs out wherever a busy machine
+// happens to be. The pool reads it before each retry: it starts long, and the test says when it is used up.
+const long = 600;
+function useUpRetryBudget(db: SQL) {
+  // Milliseconds, once parsed.
+  db.options.connectionTimeout = 1;
+}
+
+async function errorOfConnect(db: SQL): Promise<any> {
   try {
     await db.connect();
     throw new Error("expected connect() to reject");
@@ -54,6 +56,10 @@ async function connectError(url: string, connectionTimeout = 1): Promise<any> {
   }
 }
 
+function connectError(url: string, connectionTimeout = long) {
+  return errorOfConnect(new SQL({ url, max: 1, connectionTimeout }));
+}
+
 function postgresAuthOkAndReady(socket: net.Socket) {
   socket.write(Buffer.concat([pgAuthenticationOk(), pgReadyForQuery()]));
 }
@@ -61,7 +67,7 @@ function postgresAuthOkAndReady(socket: net.Socket) {
 test("postgres: connection refused is reported distinctly and fails fast", async () => {
   const port = await closedPort();
   // Refused is not retried: with a retry budget this long, a retry would run into the test's timeout.
-  const err = await connectError(`postgres://postgres@127.0.0.1:${port}/postgres`, 600);
+  const err = await connectError(`postgres://postgres@127.0.0.1:${port}/postgres`);
   expect(err.message).toBe(`Failed to connect to 127.0.0.1:${port}`);
   expect(err.code).toBe("ERR_POSTGRES_CONNECTION_REFUSED");
 });
@@ -82,10 +88,13 @@ test.each([
 test("postgres: connection closed before handshake completes is a connect failure", async () => {
   // What a docker port proxy does while the database inside is still
   // initializing: accept, then close with no data.
-  const { port, server } = await listeningServer(socket => socket.destroy());
+  const { port, server } = await listeningServer(socket => {
+    useUpRetryBudget(db);
+    socket.destroy();
+  });
+  const db = new SQL({ url: `postgres://postgres@127.0.0.1:${port}/postgres`, max: 1, connectionTimeout: long });
   try {
-    // only the error is asserted, not a retry count: the smallest budget works
-    const err = await connectError(`postgres://postgres@127.0.0.1:${port}/postgres`, 0.25);
+    const err = await errorOfConnect(db);
     expect(err.message).toBe("Connection closed before the connection was established");
     expect(err.code).toBe("ERR_POSTGRES_CONNECTION_FAILED");
   } finally {
@@ -96,16 +105,14 @@ test("postgres: connection closed before handshake completes is a connect failur
 test("postgres: connect failures are retried while queries wait", async () => {
   let connections = 0;
   const { port, server } = await listeningServer(socket => {
-    connections++;
+    if (++connections === 2) useUpRetryBudget(db);
     socket.destroy();
   });
+  const db = new SQL({ url: `postgres://postgres@127.0.0.1:${port}/postgres`, max: 1, connectionTimeout: long });
   try {
-    // 0.5s budget: the first retry fires after a 40ms backoff, leaving plenty
-    // of headroom for the >= 2 assertion below even on slow debug/ASAN lanes
-    const err = await connectError(`postgres://postgres@127.0.0.1:${port}/postgres`, 0.5);
+    const err = await errorOfConnect(db);
     expect(err.code).toBe("ERR_POSTGRES_CONNECTION_FAILED");
-    // at least one retry happened; the exact count depends on machine speed
-    expect(connections).toBeGreaterThanOrEqual(2);
+    expect(connections).toBe(2);
   } finally {
     server.close();
   }
@@ -192,16 +199,19 @@ test("postgres: established connection that closes keeps the plain message", asy
 
 test("mysql: connection refused is reported distinctly and fails fast", async () => {
   const port = await closedPort();
-  const err = await connectError(`mysql://root@127.0.0.1:${port}/mysql`, 600);
+  const err = await connectError(`mysql://root@127.0.0.1:${port}/mysql`);
   expect(err.message).toBe(`Failed to connect to 127.0.0.1:${port}`);
   expect(err.code).toBe("ERR_MYSQL_CONNECTION_REFUSED");
 });
 
 test("mysql: connection closed before handshake completes is a connect failure", async () => {
-  const { port, server } = await listeningServer(socket => socket.destroy());
+  const { port, server } = await listeningServer(socket => {
+    useUpRetryBudget(db);
+    socket.destroy();
+  });
+  const db = new SQL({ url: `mysql://root@127.0.0.1:${port}/mysql`, max: 1, connectionTimeout: long });
   try {
-    // only the error is asserted, not a retry count: the smallest budget works
-    const err = await connectError(`mysql://root@127.0.0.1:${port}/mysql`, 0.25);
+    const err = await errorOfConnect(db);
     expect(err.message).toBe("Connection closed before the connection was established");
     expect(err.code).toBe("ERR_MYSQL_CONNECTION_FAILED");
   } finally {
@@ -212,16 +222,14 @@ test("mysql: connection closed before handshake completes is a connect failure",
 test("mysql: connect failures are retried while queries wait", async () => {
   let connections = 0;
   const { port, server } = await listeningServer(socket => {
-    connections++;
+    if (++connections === 2) useUpRetryBudget(db);
     socket.destroy();
   });
+  const db = new SQL({ url: `mysql://root@127.0.0.1:${port}/mysql`, max: 1, connectionTimeout: long });
   try {
-    // 0.5s budget: the first retry fires after a 40ms backoff, leaving plenty
-    // of headroom for the >= 2 assertion below even on slow debug/ASAN lanes
-    const err = await connectError(`mysql://root@127.0.0.1:${port}/mysql`, 0.5);
+    const err = await errorOfConnect(db);
     expect(err.code).toBe("ERR_MYSQL_CONNECTION_FAILED");
-    // at least one retry happened; the exact count depends on machine speed
-    expect(connections).toBeGreaterThanOrEqual(2);
+    expect(connections).toBe(2);
   } finally {
     server.close();
   }
@@ -251,15 +259,15 @@ test("postgres: onclose fires once per closed connection, not per retry attempt"
   let connections = 0;
   let oncloseCalls = 0;
   const { port, server } = await listeningServer(socket => {
-    connections++;
-    socket.destroy();
+    // Once the client has closed too, it waits for its next attempt.
+    if (++connections === 2) socket.on("close", () => useUpRetryBudget(db));
+    socket.on("error", () => {});
+    socket.resume().end();
   });
   const db = new SQL({
     url: `postgres://postgres@127.0.0.1:${port}/postgres`,
     max: 1,
-    // 0.5s: enough for the 40ms-backoff first retry (connections >= 2 below)
-    // without waiting out a full second once the budget is exhausted
-    connectionTimeout: 0.5,
+    connectionTimeout: long,
     onclose: () => {
       oncloseCalls++;
     },
@@ -314,15 +322,15 @@ test("mysql: onclose fires once per closed connection, not per retry attempt", a
   let connections = 0;
   let oncloseCalls = 0;
   const { port, server } = await listeningServer(socket => {
-    connections++;
-    socket.destroy();
+    // Once the client has closed too, it waits for its next attempt.
+    if (++connections === 2) socket.on("close", () => useUpRetryBudget(db));
+    socket.on("error", () => {});
+    socket.resume().end();
   });
   const db = new SQL({
     url: `mysql://root@127.0.0.1:${port}/mysql`,
     max: 1,
-    // 0.5s: enough for the 40ms-backoff first retry (connections >= 2 below)
-    // without waiting out a full second once the budget is exhausted
-    connectionTimeout: 0.5,
+    connectionTimeout: long,
     onclose: () => {
       oncloseCalls++;
     },
@@ -378,8 +386,11 @@ test("mysql: a server error during session setup surfaces the server message", a
 
 test("mysql: a socket close during session setup is a connect failure", async () => {
   const onconnect = mock();
-  const { port, server } = await mysqlServerUpToAuthOk(socket => socket.destroy());
-  const db = new SQL({ url: `mysql://root@127.0.0.1:${port}/db`, max: 1, connectionTimeout: 0.25, onconnect });
+  const { port, server } = await mysqlServerUpToAuthOk(socket => {
+    useUpRetryBudget(db);
+    socket.destroy();
+  });
+  const db = new SQL({ url: `mysql://root@127.0.0.1:${port}/db`, max: 1, connectionTimeout: long, onconnect });
   try {
     const err = await db.connect().catch(e => e);
     // onconnect only fires once the session setup OK arrives, so the close is

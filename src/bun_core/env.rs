@@ -187,6 +187,14 @@ impl Architecture {
             Self::Wasm => "wasm",
         }
     }
+
+    /// `process.arch`
+    pub const fn node_name(self) -> &'static str {
+        match self {
+            Self::Arm64 => "arm64",
+            _ => self.npm_name(),
+        }
+    }
 }
 
 crate::comptime_string_map! {

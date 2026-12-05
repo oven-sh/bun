@@ -149,6 +149,32 @@ test("BUN_WATCHER_TRACE with --watch flag", async () => {
   expect(foundScriptEvent).toBe(true);
 }, 10000);
 
+test("BUN_WATCHER_TRACE has no line about the trace file alone", async () => {
+  using dir = tempDir("watcher-trace-own", { "script.js": `console.log("run", 0);` });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--watch", "script.js"],
+    env: { ...bunEnv, BUN_WATCHER_TRACE: join(String(dir), "trace.log") },
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
+    stdin: "ignore",
+  });
+  let run = 0;
+  for await (const chunk of proc.stdout) {
+    if (!Buffer.from(chunk).includes(`run ${run}`)) continue;
+    if (++run === 3) break;
+    await Bun.write(join(String(dir), "script.js"), `console.log("run", ${run});`);
+  }
+  proc.kill();
+  await proc.exited;
+
+  const lines = readFileSync(join(String(dir), "trace.log"), "utf-8")
+    .trim()
+    .split("\n");
+  const changed = lines.map(line => Object.values<any>(JSON.parse(line).files).flatMap(file => file.changed ?? [""]));
+  expect(changed.filter(names => names.every(name => name === "trace.log"))).toEqual([]);
+});
+
 test("BUN_WATCHER_TRACE with empty path does not create trace", async () => {
   using dir = tempDir("watcher-trace-empty", {
     "test.js": `console.log("ready");`,

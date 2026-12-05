@@ -86,6 +86,7 @@ public:
 
     // -- WorkerGlobalScopeProxy (parent thread) --------------------------------------------------
     ExceptionOr<void> startWorkerGlobalScope(const String& scriptURL);
+    void closeWithoutWorkerGlobalScope();
     void terminateWorkerGlobalScope();
     void postMessageToWorkerGlobalScope(MessageWithMessagePorts&&);
     // Queued while Pending, posted while Running, refused (false) once Closing.
@@ -153,9 +154,6 @@ private:
     bool m_askedToTerminate { false };
 
     const ScriptExecutionContextIdentifier m_loaderContextIdentifier;
-    // The parent loop that was current at `new Worker()`: a macro that creates a worker and awaits
-    // it is the one that hears from it.
-    const BunLoopKind m_loaderLoopKind;
     const ScriptExecutionContextIdentifier m_workerContextIdentifier;
     WorkerOptions m_options;
 

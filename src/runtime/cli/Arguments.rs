@@ -154,6 +154,7 @@ const BASE_PARAMS_: &[ParamType] = concat_params!(
             "--use-openssl-ca                  Use OpenSSL's default CA store instead of the bundled one"
         ),
         parse_param!("--use-bundled-ca                  Use bundled CA store"),
+        parse_param!("--no-use-system-ca"),
         parse_param!("-h, --help                        Display this menu and exit"),
     ],
     &[parse_param!("<POS>...")],
@@ -444,6 +445,7 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
     // node:net reads these two from `process.execArgv`.
     parse_param!("--network-family-autoselection-attempt-timeout <STR>"),
     parse_param!("--tls-keylog <STR>"),
+    parse_param!("--tls-cipher-list <STR>"),
     // For bun's own use and tests: no help text.
     parse_param!("--debug-aot"),
     parse_param!("--aot-huge-heap"),
@@ -653,6 +655,7 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
         (Long(b"use-system-ca"), Nothing),
         (Long(b"use-openssl-ca"), Nothing),
         (Long(b"use-bundled-ca"), Nothing),
+        (Long(b"no-use-system-ca"), Nothing),
         (Long(b"tls-min-v1.0"), Nothing),
         (Long(b"tls-min-v1.1"), Nothing),
         (Long(b"tls-min-v1.2"), Nothing),
@@ -664,6 +667,7 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
             Nothing,
         ),
         (Long(b"tls-keylog"), Nothing),
+        (Long(b"tls-cipher-list"), Nothing),
         (
             Long(b"redis-preconnect"),
             RuntimeRequirement::Feature(Feature::Valkey),
@@ -1297,8 +1301,7 @@ fn disallow_code_generation_from_strings(value: &[u8]) {
 /// would let the environment lower it. `embedded` is the embedded flags as the parser is given them.
 pub(crate) fn disallow_code_generation_from_strings_as_compiled(embedded: &[&bun_core::ZStr]) {
     for token in embedded {
-        match token
-            .as_bytes()
+        match node_options::normalize(token.as_bytes())
             .strip_prefix(b"--disallow-code-generation-from-strings".as_slice())
         {
             Some(b"") => disallow_code_generation_from_strings(b""),
@@ -1400,9 +1403,11 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             unknown_long_flags: Some(&mut unknown_long_flags),
             preset_args,
             reads_only_preset_args: as_node.is_some(),
-            // `bun test` ignores such a flag, and the next argument is a filter.
-            node_flag_takes_value: (takes_node_options && cmd != CommandTag::TestCommand)
-                .then_some(node_options::long_flag_takes_value as fn(&[u8]) -> bool),
+            node_flag_takes_value: takes_node_options.then_some(match cmd {
+                // `bun test` ignores such a flag, and the next argument is a filter.
+                CommandTag::TestCommand => |_| false,
+                _ => node_options::long_flag_takes_value,
+            }),
             ..Default::default()
         },
     ) {
@@ -1690,17 +1695,18 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         }
     }
 
+    let refuses_system_ca = args.flag(b"--no-use-system-ca")
+        && !(takes_node_options
+            && args.flag(b"--use-system-ca")
+            && node_options::flag_of_process("--use-system-ca") == Some(true));
+    let has_flag = |flag| args.flag(flag) && !(refuses_system_ca && flag == b"--use-system-ca");
     if takes_node_options {
-        let refuses_system_ca = (unknown_long_flags.iter())
-            .any(|flag| flag.name.ends_with(b"no-use-system-ca"))
-            && node_options::flag_of_process("--use-system-ca") == Some(false);
-        let has_flag = |flag| args.flag(flag) && !(refuses_system_ca && flag == b"--use-system-ca");
         node_options::set_ca_store_from_flags(has_flag);
-        if refuses_system_ca {
-            Global::ignore_node_use_system_ca();
-        }
     } else {
-        Global::set_ca_store_from_flags(|flag| args.flag(flag));
+        Global::set_ca_store_from_flags(has_flag);
+    }
+    if refuses_system_ca {
+        Global::refuse_system_ca();
     }
 
     // runtime commands
@@ -1860,6 +1866,13 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         } else if crate::permission::has_grant_flag(&args) {
             bun_core::pretty_errorln!("TypeError [ERR_MISSING_OPTION]: --permission is required");
             Global::exit(1);
+        }
+
+        if let Some(list) = args
+            .option(b"--tls-cipher-list")
+            .filter(|it| !it.is_empty())
+        {
+            bun_http::ssl_config::set_cipher_list_of_process(list);
         }
 
         if args.flag(b"--no-ffi-cc") {
@@ -2752,23 +2765,17 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     }
     if let Some(name_pattern) = args.option(b"--test-name-pattern") {
         ctx.test_options.test_filter_pattern = Some(name_pattern.into());
-        let regex = match RegularExpression::init(
+        let Some(regex) = RegularExpression::init(
             &bun_core::StringView::from_bytes(name_pattern),
             RegexFlags::None,
-        ) {
-            Ok(r) => r,
-            Err(_) => {
-                bun_core::pretty_errorln!(
-                    "<r><red>error<r>: --test-name-pattern expects a valid regular expression but received {}",
-                    bun_core::fmt::QuotedFormatter { text: name_pattern },
-                );
-                Global::exit(1);
-            }
+        ) else {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: --test-name-pattern expects a valid regular expression but received {}",
+                bun_core::fmt::QuotedFormatter { text: name_pattern },
+            );
+            Global::exit(1);
         };
-        // The compiled regex lives in `bun_jsc::RegularExpression` (T6); the
-        // T3 `TestOptions` field is type-erased to `NonNull<()>` to break the
-        // back-edge. High tier owns construction/destruction.
-        ctx.test_options.test_filter_regex = Some(regex.cast::<()>());
+        ctx.test_options.test_filter_regex = Some(regex.leak());
     }
     if let Some(since) = args.option(b"--changed") {
         ctx.test_options.changed = Some(since.into());

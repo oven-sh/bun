@@ -14,6 +14,7 @@ import {
   appendFileSync,
   chmodSync,
   copyFileSync,
+  cpSync,
   existsSync,
   constants as fs,
   linkSync,
@@ -715,6 +716,7 @@ const runsAsNode = new Set([
   "parallel/test-buffer-constants.js",
   "parallel/test-cli-bad-options.js",
   "parallel/test-cli-eval.js",
+  "parallel/test-cli-node-options-disallowed.js",
   "parallel/test-cli-node-options.js",
   "parallel/test-cli-node-print-help-style.js",
   "parallel/test-cli-node-print-help.js",
@@ -745,6 +747,7 @@ const runsAsNode = new Set([
   "parallel/test-errors-systemerror.js",
   "parallel/test-esm-loader-hooks-inspect-brk.js",
   "parallel/test-esm-loader-hooks-inspect-wait.js",
+  "parallel/test-fastutf8stream-flush-sync.js",
   "parallel/test-force-repl-with-eval.js",
   "parallel/test-force-repl.js",
   "parallel/test-fs-access.js",
@@ -766,7 +769,9 @@ const runsAsNode = new Set([
   "parallel/test-module-main-preserve-symlinks-fail.js",
   "parallel/test-navigator.js",
   "parallel/test-node-output-vm.mjs",
+  "parallel/test-node-run.js",
   "parallel/test-os-userinfo-handles-getter-errors.js",
+  "parallel/test-process-dlopen-error-message-crash.js",
   "parallel/test-process-exit-code-validation.js",
   "parallel/test-process-finalization.mjs",
   "parallel/test-process-timeout-blocked.js",
@@ -857,6 +862,13 @@ function pathInNodeSuite(path: string): string {
       runsAsNode.has(`sequential/${name}`) ? "sequential" : "parallel",
     );
 }
+
+/** These skip without what test/js/node/tools/build-helpers.ts builds. */
+const needsHelpersOfNode =
+  /test-(?:child-process-stdio-overlapped|permission-drop-addons|process-dlopen-error-message-crash|process-execve-no-args|vfs-addon)\.js$/;
+
+/** These skip without a terminal. */
+const needsTerminal = /test-(?:repl-stdin-push-null|util-styletext)\.js$/;
 
 const resolutionGatingFlags = new Set([
   "--expose-internals",
@@ -1737,6 +1749,19 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
     }
   };
 
+  let helpersOfNodeError: string | undefined;
+  if (!isWindows && tests.some(t => needsHelpersOfNode.test(t))) {
+    beforeFirstTest.push(
+      spawnBun(execPath, {
+        args: [join(testsPath, "js/node/tools/build-helpers.ts")],
+        cwd,
+        timeout: integrationTimeout,
+      }).then(({ ok, error }) => {
+        if (!ok) helpersOfNodeError = `build-helpers.ts failed: ${error}`;
+      }),
+    );
+  }
+
   if (!failedResults.length) {
     await Promise.all(beforeFirstTest);
 
@@ -1840,11 +1865,17 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         return runTest(
           title,
           async index => {
+            const command = asNode ? linkAsNode(execPath) : execPath;
+            const inTerminal = !isWindows && needsTerminal.test(title);
+            const startsInCheckout = testsNodeRunner || startsWithLoader || testContent.includes("'test/addons/");
+            const file = testContent.includes("requireNoPackageJSONAbove()")
+              ? copyOutOfRepository(absoluteTestPath)
+              : absoluteTestPath;
             const spawnWith = (subcommand: string) =>
-              spawnBun(asNode ? linkAsNode(execPath) : execPath, {
-                cwd:
-                  (testsNodeRunner || startsWithLoader) && subcommand === "run" ? join(testsPath, "js", "node") : cwd,
+              spawnBun(inTerminal ? execPath : command, {
+                cwd: startsInCheckout && subcommand === "run" ? join(testsPath, "js", "node") : cwd,
                 args: [
+                  ...(inTerminal ? [join(testsPath, "js/node/tools/run-in-terminal.ts"), command] : []),
                   ...(asNode ? [] : [subcommand]),
                   "--config=" + join(import.meta.dirname, "../bunfig.node-test.toml"),
                   ...(subcommand === "run" ? testFlags : []),
@@ -1853,11 +1884,12 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
                   (hasSanitizer(execPath) || /\/test-(?:runner|watch|run-watch)-/.test(title))
                     ? [`--timeout=${getNodeParallelTestTimeout(title)}`]
                     : []),
-                  absoluteTestPath,
+                  file,
                 ],
                 timeout: getNodeParallelTestTimeout(title),
-                // These abort a child on purpose. Node's tools/test.py disables core files for them too.
-                disableCoreFiles: !isWindows && title.includes("js/node/test/abort/"),
+                // These abort a child on purpose.
+                disableCoreFiles:
+                  !isWindows && /js\/node\/test\/(?:abort\/|report\/test-report-fatalerror-)/.test(title),
                 env: {
                   ...env,
                   // test/common/tmpdir.js derives `.tmp.${TEST_SERIAL_ID}` from this;
@@ -1870,6 +1902,9 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
               });
             let result = await spawnWith(subcommands[0]!);
             if (result.ok && subcommands[1]) result = await spawnWith(subcommands[1]);
+            if (helpersOfNodeError && needsHelpersOfNode.test(title)) {
+              result = { ...result, ok: false, error: helpersOfNodeError };
+            }
             const { ok, error, stdout, crashes, exitCode, signalCode, duration } = result;
             const mb = 1024 ** 3;
             let stdoutPreview = stdout.slice(0, mb).split("\n").slice(0, 50).join("\n");
@@ -2824,6 +2859,16 @@ function getCombinedPath(execPath: string): string {
   return combinedPath;
 }
 
+/** Node's checkout has no package.json above its tests. */
+function copyOutOfRepository(testPath: string): string {
+  const suite = dirname(dirname(testPath));
+  const copy = join(ownTemporaryFolder(mkdtempSync(join(tmpdir(), "bun-node-checkout-"))), "test");
+  for (const path of ["common", "fixtures/run-script", relative(suite, testPath)]) {
+    cpSync(join(suite, path), join(copy, path), { recursive: true });
+  }
+  return join(copy, relative(suite, testPath));
+}
+
 const nodeLinks = new Map<string, string>();
 
 /** The same kind of link as `bun --bun` puts in PATH. */
@@ -2831,7 +2876,7 @@ function linkAsNode(execPath: string): string {
   let link = nodeLinks.get(execPath);
   if (!link) {
     // A hard link cannot cross volumes.
-    const folder = ownTemporaryFolder(mkdtempSync(join(isWindows ? dirname(execPath) : tmpdir(), "bun-node-")));
+    const folder = ownTemporaryFolder(mkdtempSync(join(isWindows ? dirname(execPath) : tmpdir(), "as-node-")));
     link = join(realpathSync(folder), isWindows ? "node.exe" : "node");
     (isWindows ? linkSync : symlinkSync)(realpathSync(execPath), link);
     nodeLinks.set(execPath, link);
@@ -3505,7 +3550,7 @@ function isAotProgram(path: string): boolean {
 }
 
 function isTestStrict(path: string): boolean {
-  return isJavaScript(path) && /\.test|spec\./.test(basename(path));
+  return isJavaScript(path) && /\.test|spec\./.test(basename(path)) && !nodeSuites.test(pathInNodeSuite(path));
 }
 
 function isHidden(path: string): boolean {

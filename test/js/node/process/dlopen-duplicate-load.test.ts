@@ -148,6 +148,20 @@ void Initialize(Local<Object> exports, Local<Value> module, void* priv) {
 NODE_MODULE(non_context_aware, demo::Initialize)
 `;
 
+    const initializerSource = `
+#include <node.h>
+
+static void Hello(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  args.GetReturnValue().Set(v8::String::NewFromUtf8(args.GetIsolate(), "world").ToLocalChecked());
+}
+
+extern "C" NODE_MODULE_EXPORT void NODE_MODULE_INITIALIZER(v8::Local<v8::Object> exports,
+                                                           v8::Local<v8::Value> module,
+                                                           v8::Local<v8::Context> context) {
+  NODE_SET_METHOD(exports, "hello", Hello);
+}
+`;
+
     const bindingGyp = `
 {
   "targets": [
@@ -158,6 +172,14 @@ NODE_MODULE(non_context_aware, demo::Initialize)
     {
       "target_name": "non_context_aware",
       "sources": [ "non_context_aware.cpp" ]
+    },
+    {
+      "target_name": "initializer",
+      "sources": [ "initializer.cpp" ]
+    },
+    {
+      "target_name": "not_an_addon",
+      "sources": [ "not_an_addon.c" ]
     }
   ]
 }
@@ -228,6 +250,8 @@ if (!isMainThread) {
     const dir = tempDirWithFiles("dlopen-duplicate-test", {
       "addon.cpp": addonSource,
       "non_context_aware.cpp": nonContextAwareSource,
+      "initializer.cpp": initializerSource,
+      "not_an_addon.c": "int not_an_addon(void) { return 0; }",
       "worker-fixture.js": workerFixture,
       "binding.gyp": bindingGyp,
       "package.json": JSON.stringify({
@@ -607,6 +631,27 @@ if (!isMainThread) {
         mainWhileWorkerAlive: selfRegisterError,
         workerExitCode: 0,
         mainAfterWorkerExit: { loaded: true, hello: "world", initCount: 2, instance: "object" },
+      });
+    });
+
+    test("an addon that only exports NODE_MODULE_INITIALIZER loads on every thread", async () => {
+      const env = { ADDON_PATH: join(addonPath, "../initializer.node"), WORKER_LOADS_FIRST: "1" };
+      const loaded = { loaded: true, hello: "world" };
+      expect(await runJsonFixture([bunExe(), workerFixturePath], env)).toEqual({
+        worker: loaded,
+        mainWhileWorkerAlive: loaded,
+        workerExitCode: 0,
+        mainAfterWorkerExit: loaded,
+      });
+    });
+
+    test("a library without an entry point did not self-register", async () => {
+      const env = { ADDON_PATH: join(addonPath, "../not_an_addon.node"), WORKER_LOADS_FIRST: "1" };
+      expect(await runJsonFixture([bunExe(), workerFixturePath], env)).toEqual({
+        worker: selfRegisterError,
+        mainWhileWorkerAlive: selfRegisterError,
+        workerExitCode: 0,
+        mainAfterWorkerExit: selfRegisterError,
       });
     });
 

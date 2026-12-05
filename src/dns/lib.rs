@@ -669,28 +669,3 @@ fn has_numeric_last_label(name: &[u8]) -> bool {
         digits => digits.iter().all(u8::is_ascii_digit),
     }
 }
-
-/// The process-wide DNS
-/// cache lives in `bun_runtime` (it owns the resolver backends + JSC
-/// stat counters). `bun_install` reaches it via a link-time extern
-/// rather than a `bun_runtime` crate dep, which would cycle.
-pub mod internal {
-    use core::ffi::c_void;
-
-    unsafe extern "Rust" {
-        /// `bun.dns.internal.prefetch` — kick off an async DNS resolution for
-        /// `(hostname, port)` so the result is cached by the time the connect
-        /// path needs it. The resolver/event-loop machinery lives in
-        /// `bun_runtime::dns_jsc::internal::prefetch`; lower-tier crates
-        /// (`bun_install`) reach it via this link-time extern to avoid a crate
-        /// cycle. Defined `#[no_mangle]` in `bun_runtime::dns_jsc`.
-        fn __bun_dns_prefetch(loop_: *const c_void, hostname: &[u8], port: u16);
-    }
-
-    #[inline]
-    pub fn prefetch<L>(loop_: *const L, hostname: &[u8], port: u16) {
-        // SAFETY: link-time extern of this signature. The macOS body dereferences
-        // `loop_`, for which the one caller passes its live uws loop.
-        unsafe { __bun_dns_prefetch(loop_.cast::<c_void>(), hostname, port) }
-    }
-}

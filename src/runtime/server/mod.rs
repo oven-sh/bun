@@ -263,7 +263,7 @@ pub(crate) struct NewServer<const SSL: bool, const DEBUG: bool> {
     /// Set while a frame applies a phase or closes sockets. Reports that arrive meanwhile wait for that frame, and `schedule_deinit` doesn't free the server under it.
     phase_held: core::cell::Cell<bool>,
     /// Armed while listening: the server stops with the context that started it.
-    pub(crate) abort_handle: jsc::AbortHandle,
+    pub(crate) abort_handle: jsc::AbortHandleOf<Self>,
     /// The context of the script that started the server: what a request makes before its
     /// handler runs (its `AbortSignal`) belongs to it.
     pub(crate) context: core::cell::Cell<jsc::ContextId>,
@@ -282,7 +282,7 @@ pub(crate) struct NewServer<const SSL: bool, const DEBUG: bool> {
     terminated: core::cell::Cell<bool>,
 
     /// Shared plugin state; also passed through `JSValue::then` as a promise context.
-    pub(crate) plugins: JsCell<Option<bun_ptr::RefPtr<ServePlugins>>>,
+    pub(crate) plugins: OnceCell<bun_ptr::RefPtr<ServePlugins>>,
 
     pub(crate) dev_server: JsCell<Option<Box<crate::bake::DevServer::DevServer>>>,
 
@@ -336,10 +336,7 @@ impl<const SSL: bool, const DEBUG: bool> Drop for NewServer<SSL, DEBUG> {
         // Before `config`, which owns the arena the dev server's transpilers borrow.
         drop(self.dev_server.take());
         if let Some(plugins) = self.plugins.get() {
-            // SAFETY: the intrusive refcount permits mutation through any owner. Each server has its
-            // own `ServePlugins`, so no other `&mut` to it is live while the server is being freed.
-            unsafe { &mut *plugins.as_ptr() }
-                .forget_server(AnyServer::from(std::ptr::from_ref::<Self>(self)));
+            plugins.forget_server(AnyServer::from(std::ptr::from_ref::<Self>(self)));
         }
         // The remaining owned fields (config, base_url, h3_alt_svc,
         // user_routes, all_closed_promise) drop automatically.
@@ -704,7 +701,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         resp: &mut uws_sys::NewAppResponse<SSL>,
     ) {
         use bun_http_jsc::method_jsc::MethodJsc as _;
-        use node_http_response::Flags as NhrFlags;
+        use node_http_response::{Flags as NhrFlags, drain_microtasks_of_parse};
 
         jsc::mark_binding!();
 
@@ -803,14 +800,16 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 // One `status()` read; only re-read after `drain_microtasks`
                 // (which can settle a pending promise) actually runs.
                 let mut status = promise.status();
+                let mut has_drained = true;
                 if status == jsc::js_promise::Status::Pending {
                     strong_promise.set(global, result);
                     needs_to_drain = false;
                     // Like Node.js, ticks and jobs wait until the rest of this read is parsed.
                     if nhr.defer_drain_until_read_parsed(req) {
                         vm.event_loop().leave_async_context_of_callback();
+                        has_drained = false;
                     } else {
-                        vm.drain_microtasks();
+                        has_drained = drain_microtasks_of_parse(vm);
                     }
                     // The drain ran script: an exception it left (a termination
                     // request landing in it) ends this dispatch like a throw
@@ -833,7 +832,10 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                         break 'brk HttpResult::Rejection(promise.result(global.vm()));
                     }
                     jsc::js_promise::Status::Pending => {
-                        let _ = global.handle_rejected_promises();
+                        // A job that has yet to run can handle them.
+                        if has_drained {
+                            let _ = global.handle_rejected_promises();
+                        }
                         let over = NhrFlags::REQUEST_HAS_COMPLETED | NhrFlags::SOCKET_CLOSED;
                         if nhr.flags.get().intersects(over) {
                             break 'brk HttpResult::Success;
@@ -890,7 +892,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
         drop(strong_promise);
         if needs_to_drain {
-            vm.drain_microtasks();
+            drain_microtasks_of_parse(vm);
         }
     }
 
@@ -1223,20 +1225,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             return;
         }
 
+        // The task frees the server, outside the finalizer that can drop the last ref.
         let vm = server.vm;
         vm.enqueue_task(bun_event_loop::Task::new::<Self>(server));
-    }
-
-    /// `schedule_deinit`'s task: frees the server outside the finalizer that can drop the last ref.
-    pub(crate) fn run_scheduled_deinit(server: bun_ptr::AliasableBox<Self>) {
-        let vm = server.vm;
-        if vm.uws_loop().internal_loop_data.is_ticking() {
-            // A listener turned the event loop, and the app's handler that called it goes on afterwards.
-            return vm
-                .event_loop()
-                .enqueue_task_for_outermost_tick(bun_event_loop::Task::new::<Self>(server));
-        }
-        drop(server);
     }
 
     pub(crate) fn on_listen(
@@ -1360,7 +1351,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             all_closed_promise: JsCell::new(jsc::JSPromiseStrong::default()),
             poll_ref: KeepAlive::default(),
             terminated: core::cell::Cell::new(false),
-            plugins: JsCell::new(None),
+            plugins: OnceCell::new(),
             user_routes: JsCell::new(Vec::new()),
             on_clienterror: core::cell::Cell::new(JSValue::ZERO),
             node_socket_config: JsCell::new(None),
@@ -1416,7 +1407,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             dev.plugin_state = crate::bake::DevServer::PluginState::Pending;
             let server = AnyServer::from(std::ptr::from_ref(self));
             let plugins = ServePlugins::init_pending(self.global_this(), plugin, setup, server);
-            self.plugins.set(Some(plugins));
+            assert!(self.plugins.set(plugins).is_ok());
         }
         // A reload gets here after `set_inspector_server_id` ran.
         dev.inspector_server_id = self.inspector_server_id.get();
@@ -1699,7 +1690,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 .unwrap_or_default();
             // `load_and_resolve_plugins` adds the plugins of `bake.config.ts`.
             if !names.is_empty() || vm.bake_config_plugins.get().has() {
-                self.plugins.set(Some(ServePlugins::init(names)));
+                let _ = self.plugins.set(ServePlugins::init(names));
             }
         }
 

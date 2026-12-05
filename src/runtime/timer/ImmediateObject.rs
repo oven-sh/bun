@@ -1,5 +1,5 @@
 use bun_jsc::bindgen::{JsScope, JsWrapper};
-use bun_jsc::event_loop::EventLoop;
+use bun_jsc::event_loop::{EventLoop, QueuedImmediate};
 use bun_jsc::virtual_machine::{AsyncHooksEvent, VirtualMachine};
 use bun_jsc::{JSValue, JsCell, JsThread, ScriptTimer, Stopped, WrapperGuard};
 use bun_ptr::{RefCount, RefPtr};
@@ -37,7 +37,7 @@ impl ImmediateObject {
         callback: JSValue,
         arguments: JSValue,
         clock: Clock,
-        enqueue: impl FnOnce(&EventLoop, *mut ()),
+        enqueue: impl FnOnce(&EventLoop, QueuedImmediate),
     ) -> JSValue {
         let (vm, global) = (cx.vm(), cx.global());
         let tag = EventLoopTimerTag::ImmediateObject;
@@ -57,7 +57,7 @@ impl ImmediateObject {
 
         let mut armed = Armed::new(this, vm);
         match queued {
-            Some(queued) => enqueue(vm.event_loop(), queued.into_raw().cast()),
+            Some(queued) => enqueue(vm.event_loop(), Self::into_queue(queued)),
             None => {
                 let timers = timer_all_of(vm);
                 let min_delay = i64::from(timers.fake_timers.min_delay_ms());
@@ -69,6 +69,16 @@ impl ImmediateObject {
         wrapper.phase.set(Phase::Live(armed));
         js_timer::did_schedule(cx, id, true);
         this
+    }
+
+    fn into_queue(this: RefPtr<Self>) -> QueuedImmediate {
+        // SAFETY: transfers the ref that `this` owned.
+        unsafe { QueuedImmediate::from_raw(this.into_raw().cast()) }
+    }
+
+    pub(crate) fn from_queue(task: QueuedImmediate) -> RefPtr<Self> {
+        // SAFETY: guaranteed by the contract of `QueuedImmediate::from_raw`.
+        unsafe { RefPtr::from_raw(task.into_raw().cast()) }
     }
 
     fn waits_in(&self) -> WaitsIn {

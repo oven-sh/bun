@@ -250,6 +250,8 @@ void stopSamplingHeap(VM& vm)
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionStartSamplingHeap, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (!callFrame->argument(0).isNumber() || !callFrame->argument(1).isNumber())
+        return JSValue::encode(jsBoolean(false));
     size_t interval = clampTo<size_t>(callFrame->argument(0).asNumber());
     unsigned stackDepth = clampTo<unsigned>(callFrame->argument(1).asNumber());
     return JSValue::encode(jsBoolean(startSamplingHeap(JSC::getVM(globalObject), interval, stackDepth)));

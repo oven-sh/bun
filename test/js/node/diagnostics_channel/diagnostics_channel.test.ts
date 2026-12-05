@@ -22,6 +22,7 @@ import net from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import tls from "node:tls";
 import { getSystemErrorName, promisify } from "node:util";
+import { reservedPort } from "../../../_util/reserved-port";
 import {
   createConnectProxy,
   ignoreAmbientNoProxy,
@@ -1242,7 +1243,7 @@ describe.each<[string, () => net.Server]>([
 });
 
 describe.concurrent.each(["net", "http"])("net.server.listen of %s in a worker of a cluster", name => {
-  /** What the worker prints. The primary holds the port `taken`, and has just let go of the port `free`. */
+  /** What the worker prints. The primary holds the port `taken`, and nobody has the port `free`. */
   async function inWorker(script: string) {
     using dir = tempDir("listen-channels-in-worker", {
       "cluster.js": `
@@ -1251,10 +1252,8 @@ describe.concurrent.each(["net", "http"])("net.server.listen of %s in a worker o
         if (cluster.isPrimary) {
           const net = require("node:net");
           const taken = net.createServer().listen(0, "127.0.0.1", () => {
-            const free = net.createServer().listen(0, "127.0.0.1", () => {
-              const ports = { taken: taken.address().port, free: free.address().port };
-              free.close(() => cluster.fork(ports).on("exit", code => (taken.close(), (process.exitCode = code))));
-            });
+            const ports = { taken: taken.address().port, free: ${await reservedPort()} };
+            cluster.fork(ports).on("exit", code => (taken.close(), (process.exitCode = code)));
           });
         } else {
           const [taken, free] = [+process.env.taken, +process.env.free];

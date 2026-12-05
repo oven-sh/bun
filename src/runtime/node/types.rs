@@ -3,7 +3,7 @@ use core::ffi::c_int;
 use crate::jsc::{self, JSGlobalObject, JSValue, JsResult};
 use bun_core::ZStr;
 use bun_core::{self, Utf8Bytes, Utf8WithString, fmt as bun_fmt, strings};
-use bun_jsc::bindgen::{JsLocal, JsScope, StringOrJsBytes};
+use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope, StringOrJsBytes};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{StringJsc as _, Utf8WithStringJsc as _};
 pub(crate) use bun_jsc::{ThreadIsolated, ThreadIsolatedArg};
@@ -703,19 +703,17 @@ impl Encoding {
         }
     }
 
-    pub fn to_js(self, global_object: &JSGlobalObject) -> JSValue {
+    pub fn to_js<'a>(self, heap: &JsHeap<'a>) -> JsLocal<'a> {
         // `Encoding` is `#[repr(u8)]` matching BufferEncodingType.h.
-        WebCore_BufferEncodingType_toJS(global_object, self)
+        JsLocal::new(heap, WebCore_BufferEncodingType_toJS(heap, self))
     }
 }
 
 // Externs stay in this crate per PORTING.md §FFI: "If your file has externs
 // and isn't already *_sys, leave them in place".
 unsafe extern "C" {
-    safe fn WebCore_BufferEncodingType_toJS(
-        global_object: &JSGlobalObject,
-        encoding: Encoding,
-    ) -> JSValue;
+    // Returns a cached string from `Bun::commonStrings`. It can allocate, but it does not throw or run JavaScript.
+    safe fn WebCore_BufferEncodingType_toJS(heap: &JsHeap<'_>, encoding: Encoding) -> JSValue;
 }
 
 // ──────────────────────────────────────────────────────────────────────────

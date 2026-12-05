@@ -42,7 +42,7 @@ BunBroadcastChannelRegistry& BunBroadcastChannelRegistry::singleton()
 
 void BunBroadcastChannelRegistry::subscribe(const String& name, ScriptExecutionContext& context, BroadcastChannel& channel)
 {
-    Subscriber subscriber { context.identifier(), context.currentLoopKind(), ThreadSafeWeakPtr<BroadcastChannel> { channel }, &channel, channel.m_inbox.copyRef() };
+    Subscriber subscriber { context.identifier(), ThreadSafeWeakPtr<BroadcastChannel> { channel }, &channel, channel.m_inbox.copyRef() };
     Locker locker { m_lock };
     auto& list = m_subscribers.ensure(name.isolatedCopy(), [] { return Vector<Subscriber> {}; }).iterator->value;
     list.append(WTF::move(subscriber));
@@ -65,7 +65,7 @@ void BunBroadcastChannelRegistry::post(const String& name, BroadcastChannel& sou
 {
     // postTaskTo takes the contexts-map lock, so it runs outside of ours. No strong reference to a
     // channel is taken here: the last one has to be dropped on the thread of the channel.
-    Vector<std::pair<ScriptExecutionContextIdentifier, BunLoopKind>, 4> contexts;
+    Vector<ScriptExecutionContextIdentifier, 4> contexts;
     {
         Locker locker { m_lock };
         auto it = m_subscribers.find(name);
@@ -73,19 +73,19 @@ void BunBroadcastChannelRegistry::post(const String& name, BroadcastChannel& sou
             return;
         for (auto& sub : it->value) {
             if (sub.identity != &source && sub.inbox->append(message.copyRef()))
-                contexts.appendIfNotContains(std::pair { sub.ctxId, sub.ctxLoopKind });
+                contexts.appendIfNotContains(sub.ctxId);
         }
     }
 
-    for (auto& [ctxId, ctxLoopKind] : contexts) {
-        ScriptExecutionContext::postTaskTo(ctxId, ctxLoopKind, [name = name.isolatedCopy(), ctxId, ctxLoopKind](ScriptExecutionContext& contextOfVM) {
-            singleton().drain(name, ctxId, ctxLoopKind, contextOfVM);
+    for (auto ctxId : contexts) {
+        ScriptExecutionContext::postTaskTo(ctxId, [name = name.isolatedCopy(), ctxId](ScriptExecutionContext& contextOfVM) {
+            singleton().drain(name, ctxId, contextOfVM);
         });
     }
 }
 
 // As in Node.js: the channels in the order of their creation, each one with everything that it has waiting.
-void BunBroadcastChannelRegistry::drain(const String& name, ScriptExecutionContextIdentifier ctxId, BunLoopKind loopKind, ScriptExecutionContext& context)
+void BunBroadcastChannelRegistry::drain(const String& name, ScriptExecutionContextIdentifier ctxId, ScriptExecutionContext& context)
 {
     Vector<ThreadSafeWeakPtr<BroadcastChannel>, 4> channels;
     {
@@ -94,7 +94,7 @@ void BunBroadcastChannelRegistry::drain(const String& name, ScriptExecutionConte
         if (it == m_subscribers.end())
             return;
         for (auto& sub : it->value) {
-            if (sub.ctxId == ctxId && sub.ctxLoopKind == loopKind)
+            if (sub.ctxId == ctxId)
                 channels.append(sub.channel);
         }
     }

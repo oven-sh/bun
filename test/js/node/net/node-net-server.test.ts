@@ -1404,6 +1404,36 @@ it("listen(server) takes over from a listening server", async () => {
   await once(first, "close");
 });
 
+it("a server whose socket was taken over leaves the next socket of the other server alone", async () => {
+  const first = createServer().listen(0, "127.0.0.1");
+  await once(first, "listening");
+  const second = createServer(socket => socket.end("second")).listen(first);
+  await once(second, "listening");
+  await once(second.close(), "close");
+  await once(second.listen(0, "127.0.0.1"), "listening");
+  expect(() => first.address()).toThrow(expect.objectContaining({ code: "EBADF" }));
+  await once(first.close(), "close");
+  const client = connect((second.address() as AddressInfo).port, "127.0.0.1").setEncoding("utf8");
+  expect(await once(client, "data")).toEqual(["second"]);
+  client.destroy();
+  await once(second.close(), "close");
+});
+
+it("the first of three servers closes the socket that they have", async () => {
+  const first = createServer().listen(0, "127.0.0.1");
+  await once(first, "listening");
+  const { port } = first.address() as AddressInfo;
+  const second = createServer().listen(first);
+  await once(second, "listening");
+  const third = createServer().listen(second);
+  await once(third, "listening");
+  await once(first.close(), "close");
+  const [error] = await once(connect(port, "127.0.0.1"), "error");
+  expect(error.code).toBe("ECONNREFUSED");
+  second.close();
+  third.close();
+});
+
 it("argument errors read as in Node", () => {
   const message = (fn: () => void) => {
     try {

@@ -90,7 +90,7 @@ function asErrorOfNode(error: any) {
   if (error instanceof ResolveMessage) {
     const { code, message, requireStack, stack, referrer, specifier } = error as any;
     const isEntryPoint = referrer === "bun:main" && !getOptionValue("--entry-url");
-    const result: any = new Error(isEntryPoint ? `Cannot find module '${specifier}'` : message);
+    const result: any = new Error(isEntryPoint ? `Cannot find module '${specifier || Bun.main}'` : message);
     result.stack = isEntryPoint ? `Error: ${result.message}` : stack;
     ofLoader.add(result);
     result.code = isEntryPoint ? "MODULE_NOT_FOUND" : code;

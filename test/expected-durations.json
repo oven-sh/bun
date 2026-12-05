@@ -15836,6 +15836,13 @@
     "windows": 55,
     "windows-aarch64": 61
   },
+  "js/node/test/as-bun/test-fastutf8stream-flush-sync.js": {
+    "default": 14,
+    "asan": 120,
+    "musl": 19,
+    "windows": 13,
+    "windows-aarch64": 21
+  },
   "js/node/test/as-bun/test-fs-access.js": {
     "default": 32,
     "asan": 69,
@@ -15898,6 +15905,13 @@
     "musl": 40,
     "windows": 75,
     "windows-aarch64": 31
+  },
+  "js/node/test/as-bun/test-process-dlopen-error-message-crash.js": {
+    "default": 13,
+    "asan": 96,
+    "musl": 34,
+    "windows": 11,
+    "windows-aarch64": 36
   },
   "js/node/test/as-bun/test-process-exit-code-validation.js": {
     "default": 404,
@@ -47334,13 +47348,6 @@
   "regression/issue/23723.test.js": {
     "default": 100,
     "asan": 100,
-    "musl": 100,
-    "windows": 100,
-    "windows-aarch64": 100
-  },
-  "regression/issue/23865.test.ts": {
-    "default": 100,
-    "asan": 150,
     "musl": 100,
     "windows": 100,
     "windows-aarch64": 100

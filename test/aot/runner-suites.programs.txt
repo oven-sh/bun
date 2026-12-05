@@ -396,7 +396,9 @@ test/bundler/compile-argv.test.ts: bundler > compile/CompileExecArgvDisallowCode
 test/bundler/compile-argv.test.ts: bundler > compile/CompileExecArgvDisallowCodeGenerationFromStringsQuotedBunOptionsCannotLower
 # --aot refuses --permission.
 test/bundler/compile-argv.test.ts: bundler > compile/EnvironmentDoesNotWidenPermission
+test/bundler/compile-argv.test.ts: bundler > compile/PermissionRefusesBunBeBunBeforeQuoted
 test/bundler/compile-argv.test.ts: bundler > compile/PermissionRefusesBunBeBunPlain
+test/bundler/compile-argv.test.ts: bundler > compile/PermissionRefusesBunBeBunQuoted
 test/bundler/compile-argv.test.ts: bundler > compile/EvalFlagsInUserArgsDoNotMeanOneShotStartup
 test/bundler/compile-argv.test.ts: bundler > compile/EvalFlagsInUserArgsDoNotMeanOneShotStartupWithExecArgv
 test/bundler/compile-asset-bunfs.test.ts: compile --asset and /$bunfs/ directory semantics > --asset errors on colliding embedded paths

@@ -1,6 +1,7 @@
 // Hardcoded module "node:child_process"
 const EventEmitter = require("node:events");
 const { asyncWrap, kHandle, builtinChannel, ErrnoException, reportUncaughtException } = require("internal/shared");
+const { kBunEnv, asOfChildProcess, parseEnvPairs, spawnSync: spawnOfBinding } = require("internal/spawn");
 const activeResources = IS_COMPILED_AHEAD_OF_TIME ? undefined : require("internal/process/active_resources");
 const {
   validateBoolean,
@@ -43,7 +44,6 @@ var ArrayBufferIsView = ArrayBuffer.isView;
 var ObjectHasOwn = Object.hasOwn;
 var StringPrototypeIncludes = String.prototype.includes;
 const StringPrototypeIndexOf = String.prototype.indexOf;
-const StringPrototypeSlice = String.prototype.slice;
 var StringPrototypeStartsWith = String.prototype.startsWith;
 var Uint8ArrayPrototypeIncludes = Uint8Array.prototype.includes;
 
@@ -169,6 +169,7 @@ function spawn(file, args, options) {
 
   $debug("spawn", options);
   options[kFromNode] = true;
+  if (child.spawn !== spawnOfChildProcess) exposeEnvPairs(options);
   child.spawn(options);
 
   const timeout = options.timeout;
@@ -528,13 +529,6 @@ execFile[kCustomPromisifySymbol][kCustomPromisifySymbol] = execFile[kCustomPromi
  *   error: Error;
  *   }}
  */
-// Bun.spawn() reports the low byte of an exit code, which has 32 bits on Windows.
-// Bun.spawnSync() makes /dev/null of a "pipe" for stdin.
-function asOfChildProcess<T extends object>(options: T): T {
-  $putByIdDirectPrivate(options as any, "internal", true);
-  return options;
-}
-
 function spawnSync(file, args, options?): SpawnSyncResult {
   options = {
     __proto__: null,
@@ -573,130 +567,55 @@ function spawnSync(file, args, options?): SpawnSyncResult {
   // Validate and translate the kill signal, if present.
   options.killSignal = sanitizeKillSignal(options.killSignal);
 
-  const { encoding } = options;
-  const stdio = options.stdio || "pipe";
-  const bunStdio = getBunStdioFromOptions(stdio);
+  const bunStdio = getBunStdioFromOptions(options.stdio || "pipe");
+  const stdio: ReturnType<typeof bunToBindingStdio>[] = (options.stdio = []);
+  for (let i = 0; i < bunStdio.length; i++) {
+    $arrayPush(stdio, bunToBindingStdio(i in bunStdio ? bunStdio[i] : nodeToBun(undefined!, i), i));
+  }
 
-  var { input } = options;
+  const { input } = options;
   if (input) {
     if (ArrayBufferIsView(input)) {
-      bunStdio[0] = input.byteLength === 0 ? "pipe" : input;
+      stdio[0].input = input;
     } else if (typeof input === "string") {
-      bunStdio[0] = Buffer.from(input, encoding || "utf8");
+      stdio[0].input = Buffer.from(input, options.encoding || "utf8");
     } else {
       throw $ERR_INVALID_ARG_TYPE(`options.stdio[0]`, ["string", "Buffer", "TypedArray", "DataView"], input);
     }
   }
 
-  var error;
-  try {
-    var {
-      stdout = null,
-      stderr = null,
-      exitCode,
-      signalCode,
-      exitedDueToTimeout,
-      exitedDueToMaxBuffer,
-      pid,
-    }: Omit<Bun.SyncSubprocess, "exitCode" | "stdout" | "stderr"> & {
-      exitCode: number | null;
-      stdout?: Buffer | number | null;
-      stderr?: Buffer | number | null;
-    } = Bun.spawnSync(
-      asOfChildProcess({
-        // normalizeSpawnargs has already prepended argv0 to the spawnargs array
-        // Bun.spawn() expects cmd[0] to be the command to run, and argv0 to replace the first arg when running the command,
-        // so we have to set argv0 to spawnargs[0] and cmd[0] to file
-        cmd: [options.file, ...Array.prototype.slice.$call(options.args, 1)],
-        // The normalized env (kBunEnv) is built from the live process.env when
-        // options.env is not given, so runtime mutations of process.env reach
-        // the child like in Node.js.
-        env: options[kBunEnv] || options.env || undefined,
-        cwd: options.cwd || undefined,
-        stdio: bunStdio,
-        detached: options.detached,
-        uid: options.uid,
-        gid: options.gid,
-        cgroup: options.cgroup,
-        windowsVerbatimArguments: options.windowsVerbatimArguments,
-        windowsHide: options.windowsHide,
-        argv0: options.args[0],
-        timeout: options.timeout,
-        killSignal: options.killSignal,
-        maxBuffer: options.maxBuffer,
-      }),
-    );
-  } catch (err: any) {
-    if (err?.code === "ERR_ACCESS_DENIED") throw err;
-    error = err;
-    stdout = null;
-    stderr = null;
-    // Bun.spawnSync puts `pid`, `exitCode` and `signalCode` on the error it throws when the process ran and its
-    // output was lost. Any other error means the process never ran, which node reports as `status: null` and
-    // `pid: 0`.
-    exitCode = err?.exitCode ?? null;
-    signalCode = err?.signalCode;
-    pid = err?.pid ?? 0;
-  }
+  const binding = require("internal/spawn_sync");
+  if (binding.spawn !== spawnOfBinding) exposeEnvPairs(options);
+  const result: SpawnSyncResult = binding.spawn(options);
 
-  // When stdio is redirected to a file descriptor, Bun.spawnSync returns the fd number
-  // instead of the actual output. We should treat this as no output available.
-  const outputStdout = typeof stdout === "number" ? null : stdout;
-  const outputStderr = typeof stderr === "number" ? null : stderr;
-
-  const result: SpawnSyncResult = {
-    // A signal with no name (a number from Bun.spawn) is "" in node: https://github.com/nodejs/node/blob/v26.3.0/src/spawn_sync.cc#L732
-    signal: typeof signalCode === "number" ? "" : (signalCode ?? null),
-    status: exitCode,
-    // TODO: Need to expose extra pipes from Bun.spawnSync to child_process
-    // node: `output` is null when the process never ran.
-    output: error !== undefined && error?.pid === undefined ? null : [null, outputStdout, outputStderr],
-    pid,
-  };
-
-  if (error) {
-    result.error = errnoExceptionOf(error, "spawnSync " + options.file, options.file);
-  }
-
-  const output = result.output;
-  if (output) {
-    if (outputStdout && encoding && encoding !== "buffer") {
-      output[1] = output[1]?.toString(encoding);
-    }
-
-    if (outputStderr && encoding && encoding !== "buffer") {
-      output[2] = output[2]?.toString(encoding);
+  const { output, error } = result;
+  const { encoding } = options;
+  if (output && encoding && encoding !== "buffer") {
+    for (let i = 0; i < output.length; i++) {
+      if (output[i]) output[i] = output[i]!.toString(encoding);
     }
   }
 
   result.stdout = output?.[1];
   result.stderr = output?.[2];
 
-  if (error == null && (exitedDueToTimeout || exitedDueToMaxBuffer)) {
-    const errno = exitedDueToMaxBuffer ? enobufsErrorCode() : etimedoutErrorCode();
-    result.error = new ErrnoException(errno, "spawnSync " + options.file) as any;
+  if (typeof error === "number") {
+    result.error = new ErrnoException(error, "spawnSync " + options.file) as any;
     result.error!.path = options.file;
   }
-
-  const resultError = result.error;
-  if (resultError) {
-    resultError.spawnargs = ArrayPrototypeSlice.$call(options.args, 1);
-  }
+  if (error) result.error!.spawnargs = ArrayPrototypeSlice.$call(options.args, 1);
 
   return result;
 }
 
-// What Bun.spawn() threw, as Node words it.
-function errnoExceptionOf(error, syscall: string, path?: string) {
-  const errno = process.binding("uv")[`UV_${error?.code}`];
-  if (errno === undefined) return error;
-  const exception: NodeJS.ErrnoException = new ErrnoException(errno, syscall);
-  if (path !== undefined) exception.path = path;
-  return exception;
+function bunToBindingStdio(item, index: number): { type: string; fd?: number; input?: ArrayBufferView } {
+  if (item === "pipe") {
+    return { __proto__: null, type: item, readable: index !== 1 && index !== 2, writable: index !== 0 } as any;
+  }
+  if (typeof item === "number") return { __proto__: null, type: "fd", fd: item } as any;
+  if (item === "inherit") return { __proto__: null, type: item, fd: index } as any;
+  return { __proto__: null, type: item ?? "ignore" } as any;
 }
-
-const etimedoutErrorCode: () => number = $bindgen("node_util_binding.bind.ts", "etimedoutErrorCode");
-const enobufsErrorCode: () => number = $bindgen("node_util_binding.bind.ts", "enobufsErrorCode");
 
 /**
  * Spawns a file as a shell synchronously.
@@ -960,7 +879,6 @@ function normalizeExecArgs(command, options, callback) {
   };
 }
 
-const kBunEnv = Symbol("bunEnv");
 const hasPermissionModel: boolean = !IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")();
 
 function isPermissionFlag(token: string) {
@@ -1187,28 +1105,15 @@ function checkExecSyncError(ret: SpawnSyncResult, args: string[] | undefined, cm
   }
   return err;
 }
-function parseEnvPairs(envPairs: string[] | undefined): Record<string, string> | undefined {
-  if (!envPairs) return undefined;
-  const resEnv = {};
-  for (const line of envPairs) {
-    // A name can start with "=" on Windows.
-    const separator = StringPrototypeIndexOf.$call(line, "=", 1);
-    if (separator === -1) resEnv[line] = "";
-    else resEnv[StringPrototypeSlice.$call(line, 0, separator)] = StringPrototypeSlice.$call(line, separator + 1);
-  }
-  return resEnv;
-}
 
-/** A subscriber finds the environment where Node has it, and can change it there. */
-function publishSpawnStart(child: ChildProcess, options) {
+/** Code that sees the options before the process starts finds the environment where Node has it, and can change it there. */
+function exposeEnvPairs(options) {
   const env = options[kBunEnv];
-  if (env) {
-    const envPairs: string[] = [];
-    for (const key of ObjectKeys(env)) $arrayPush(envPairs, `${key}=${env[key]}`);
-    options.envPairs = envPairs;
-    options[kBunEnv] = undefined;
-  }
-  spawnStartChannel.publish({ process: child, options });
+  if (!env) return;
+  const envPairs: string[] = [];
+  for (const key of ObjectKeys(env)) $arrayPush(envPairs, `${key}=${env[key]}`);
+  options.envPairs = envPairs;
+  options[kBunEnv] = undefined;
 }
 
 //------------------------------------------------------------------------------
@@ -1344,9 +1249,7 @@ class ChildProcess extends EventEmitter {
               stream.destroy();
               return stream;
             }
-            const result = require("internal/fs/streams").writableFromFileSink(stdin as $Node.FileSink);
-            result.readable = false;
-            return result;
+            return createStdin(stdin as $Node.FileSink);
           }
           case "inherit":
             return null;
@@ -1564,7 +1467,10 @@ class ChildProcess extends EventEmitter {
       return;
     }
 
-    if (spawnStartChannel.hasSubscribers) publishSpawnStart(this, options);
+    if (spawnStartChannel.hasSubscribers) {
+      exposeEnvPairs(options);
+      spawnStartChannel.publish({ process: this, options });
+    }
 
     // normalizeSpawnargs has already prepended argv0 to the spawnargs array
     // Bun.spawn() expects cmd[0] to be the command to run, and argv0 to replace the first arg when running the command,
@@ -1904,6 +1810,8 @@ class ChildProcess extends EventEmitter {
 //------------------------------------------------------------------------------
 // Section 4. ChildProcess helpers
 //------------------------------------------------------------------------------
+const spawnOfChildProcess = ChildProcess.prototype.spawn;
+
 const nodeToBunLookup = {
   ignore: null,
   pipe: "pipe",
@@ -1955,6 +1863,39 @@ class OutputPipe {
   unref() {
     this.#stream.unref();
   }
+}
+
+let stdinPrototype;
+// As the net.Socket of Node, it has a readable side that has ended.
+function createStdin(sink: $Node.FileSink) {
+  const { WriteStream, writableFromFileSink, kWriteStreamFastPath } = require("internal/fs/streams");
+  const Readable = require("internal/streams/readable");
+  if (stdinPrototype === undefined) {
+    stdinPrototype = {
+      __proto__: WriteStream.prototype,
+      ref() {
+        this[kWriteStreamFastPath]?.ref?.();
+        return this;
+      },
+      unref() {
+        this[kWriteStreamFastPath]?.unref?.();
+        return this;
+      },
+    };
+    for (const key of Reflect.ownKeys(Readable.prototype)) {
+      if (key in stdinPrototype && key !== "pipe") continue;
+      Object.defineProperty(stdinPrototype, key, {
+        __proto__: null,
+        ...Object.getOwnPropertyDescriptor(Readable.prototype, key),
+      } as PropertyDescriptor);
+    }
+  }
+  const stream = Object.setPrototypeOf(writableFromFileSink(sink), stdinPrototype);
+  const state = (stream._readableState = new Readable.ReadableState(undefined, stream, true));
+  state.readable = false;
+  state.ended = true;
+  state.endEmitted = true;
+  return stream;
 }
 
 function readOutputPipe(this: { _handle: OutputPipe }, size: number) {

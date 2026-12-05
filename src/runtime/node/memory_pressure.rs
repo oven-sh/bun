@@ -353,7 +353,7 @@ mod windows {
             }
             let lvl = super::level::CRITICAL;
             if let bun_jsc::vm_handle::Posted::Refused(_) =
-                vm.post::<super::MemoryPressureTask>(bun_jsc::LoopKind::Regular, lvl)
+                vm.post::<super::MemoryPressureTask>(lvl)
             {
                 // VM torn down: drop the notification.
                 break;

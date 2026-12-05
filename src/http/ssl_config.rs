@@ -115,6 +115,21 @@ impl core::ops::DerefMut for Builder {
     }
 }
 
+static CIPHER_LIST_OF_PROCESS: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
+
+/// `--tls-cipher-list`
+pub fn set_cipher_list_of_process(list: &[u8]) {
+    let up_to_tls_1_2: Vec<&[u8]> = bun_core::strings::split(list, b":")
+        .filter(|name| !name.starts_with(b"TLS_"))
+        .collect();
+    let _ = CIPHER_LIST_OF_PROCESS.set(up_to_tls_1_2.join(&b':').into());
+}
+
+/// Without the names of TLS 1.3.
+pub fn cipher_list_of_process() -> Option<&'static [u8]> {
+    CIPHER_LIST_OF_PROCESS.get().map(|list| &**list)
+}
+
 impl Builder {
     /// No `ciphers` means `default_ciphers`, and neither `ca` nor `caFile` means `default_ca`, as in Node's `configSecureContext`.
     pub fn build(

@@ -915,26 +915,18 @@ fn fetch_impl(
         .unwrap_or_default();
 
     // headers: Headers | undefined;
-    let mut given_headers = JSValue::UNDEFINED;
-    let fetch_headers: Option<HeadersInit> = sources
-        .member(
-            |object| match object.fast_get(global_this, jsc::BuiltinName::Headers)? {
-                Some(headers) => {
-                    given_headers = headers;
-                    HeadersInit::from_js(global_this, headers).map(Some)
-                }
-                None => Ok(None),
-            },
-            |req| {
-                Ok(Some(req.get_fetch_headers_unless_empty().and_then(
-                    |headers| core::ptr::NonNull::new(headers.as_ptr()).map(HeadersInit::Borrowed),
-                )))
-            },
-        )?
-        .flatten();
-    let mut headers: Option<Headers> = match &fetch_headers {
+    let headers_value =
+        sources.object_member(|object| object.fast_get(global_this, jsc::BuiltinName::Headers))?;
+    let mut headers_init = None;
+    let fetch_headers = match &headers_value {
+        Some(headers) => {
+            headers_init = HeadersInit::from_js(global_this, headers)?;
+            headers_init.as_ref().map(HeadersInit::get)
+        }
+        None => (sources.request).and_then(Request::get_fetch_headers_unless_empty),
+    };
+    let mut headers: Option<Headers> = match fetch_headers {
         Some(fetch_headers) => {
-            let fetch_headers = fetch_headers.get();
             if url.is_s3() {
                 if let Some(range_) = fetch_headers.fast_get(HTTPHeaderName::Range) {
                     range = Some(range_.to_owned_slice_z());
@@ -955,8 +947,9 @@ fn fetch_impl(
         }
         None => None,
     };
-    drop(fetch_headers);
+    drop(headers_init);
     if node_mode::is_on()
+        && let Some(given_headers) = headers_value
         && given_headers.is_object()
         && let Some(headers) = &mut headers
     {

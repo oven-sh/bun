@@ -118,7 +118,7 @@ static void waitForWorkersToRespond(Zig::GlobalObject* globalObject)
     auto workers = runningWorkers(globalObject);
     for (auto& worker : workers) {
         worker->requestInterrupt();
-        WebCore::ScriptExecutionContext::postTaskTo(worker->workerContextIdentifier(), BunLoopKind::Regular, [](WebCore::ScriptExecutionContext& context) {
+        WebCore::ScriptExecutionContext::postTaskTo(worker->workerContextIdentifier(), [](WebCore::ScriptExecutionContext& context) {
             handleProcessTimeoutIfExpired(context.vm());
         });
     }
@@ -212,7 +212,7 @@ extern "C" void Bun__ProcessTimeout__start(Zig::GlobalObject* globalObject, uint
         if (timeoutPhase.load() == Phase::Armed) {
             timeoutPhase.store(Phase::Fired);
             vmOfMainThread->notifyNeedShellTimeoutCheck();
-            WebCore::ScriptExecutionContext::postTaskTo(context, BunLoopKind::Regular, [](WebCore::ScriptExecutionContext& context) {
+            WebCore::ScriptExecutionContext::postTaskTo(context, [](WebCore::ScriptExecutionContext& context) {
                 handleProcessTimeoutIfExpired(context.vm());
             });
             waitWhile(Phase::Fired, MonotonicTime::now() + responseGrace);

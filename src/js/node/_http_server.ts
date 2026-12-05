@@ -2681,7 +2681,9 @@ function unconsumeForListener(this: any, event) {
   if (event === "data" || event === "readable") unconsume(this);
 }
 function nativeSocketOnData(this: any, chunk) {
-  this[kHandle]?.parseHeard(chunk);
+  const frame = AsyncContextFrame.current();
+  this[kHandle]?.parseHeard(chunk, this._httpMessage != null);
+  AsyncContextFrame.exchange(frame);
 }
 // From here on the socket gets every read before the HTTP parser does, like Node's parser.unconsume().
 function unconsume(socket) {

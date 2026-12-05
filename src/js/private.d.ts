@@ -2529,7 +2529,7 @@ declare namespace $Node {
     detachParserAfterRead(): void;
     /** Whether the connection ended in the middle of a message. */
     finishParsing(): boolean;
-    parseHeard(chunk: Uint8Array): void;
+    parseHeard(chunk: Uint8Array, hasResponse: boolean): void;
     closeIfIdle(): boolean;
     /** Defines the first three accessors of `from` on `to`. */
     copyAccessors(to: object, from: object): void;

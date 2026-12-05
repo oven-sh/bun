@@ -364,7 +364,13 @@ function asError(error) {
   return Object.assign(new Error(error.message), error, { code: error.code });
 }
 
-function defaultResolve(specifier: string, context: any = {}, isImportCall = false) {
+interface Resolved {
+  __proto__: null;
+  url: string;
+  format?: string | null;
+}
+
+function defaultResolve(specifier: string, context: any = {}, isImportCall = false): Resolved {
   throwIfInvalidParentURL(context.parentURL);
   specifier = `${specifier}`;
   if (specifier.startsWith("bun:")) specifier = urlToKey(specifier);
@@ -416,7 +422,7 @@ function referrerOf(parentURL: string) {
 }
 
 // The thread of module.register() hooks does not have the plugins of the thread that it serves.
-function resolveWithPlugins(specifier: string, context, isImportCall: boolean) {
+function resolveWithPlugins(specifier: string, context, isImportCall: boolean): Resolved | undefined {
   const { parentURL } = context;
   const referrer = parentURL === undefined ? "bun:main" : referrerOf(`${parentURL}`);
   if (
@@ -482,14 +488,24 @@ function isTypeOfData(type) {
   );
 }
 
+const formatsOfCode = new Set([
+  "module",
+  "module-typescript",
+  "commonjs",
+  "commonjs-typescript",
+  "typescript",
+  "wasm",
+  "addon",
+]);
+
 // `leavesCommonJS`: module.register() hooks get no source for CommonJS, which require()'s loader then reads.
 function defaultLoad(url: string, context: any, leavesCommonJS: boolean) {
   let { format, source } = context;
   const parsed = new URL(url);
   const { protocol } = parsed;
   const type = context.importAttributes?.type;
-  // What is imported as data is loaded as data, whatever format the hooks have found for it.
-  if (format != null && format !== "bun" && format !== "builtin" && isTypeOfData(type)) format = type;
+  // What is imported as data is loaded as data. A format that only the hooks know is theirs to load.
+  if (isTypeOfData(type) && (formatsOfCode.has(format) || isTypeOfData(format))) format = type;
 
   if (url.startsWith("node:")) {
     source = null;

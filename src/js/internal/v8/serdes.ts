@@ -19,8 +19,8 @@ class DefaultSerializer extends Serializer {
 
 class DefaultDeserializer extends Deserializer {}
 
-const method = { __proto__: null, writable: true, configurable: true };
-Object.defineProperty(DefaultSerializer.prototype, "_writeHostObject", { ...method, value: _writeHostObject });
-Object.defineProperty(DefaultDeserializer.prototype, "_readHostObject", { ...method, value: _readHostObject });
+const method = (value: Function) => ({ __proto__: null, value, writable: true, configurable: true });
+Object.defineProperty(DefaultSerializer.prototype, "_writeHostObject", method(_writeHostObject));
+Object.defineProperty(DefaultDeserializer.prototype, "_readHostObject", method(_readHostObject));
 
 export default { DefaultDeserializer, DefaultSerializer, Deserializer, Serializer, deserialize, serialize };

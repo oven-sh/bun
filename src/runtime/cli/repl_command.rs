@@ -72,7 +72,7 @@ impl ReplCommand {
             });
 
         let options = jsc::VirtualMachineInitOptions {
-            transform_options: core::mem::take(&mut ctx.args),
+            transform_options: ctx.args.clone(),
             argv: core::mem::take(&mut ctx.passthrough).leak(),
             debugger: core::mem::take(&mut ctx.runtime_options.debugger),
             global_cache: ctx.debug.global_cache,

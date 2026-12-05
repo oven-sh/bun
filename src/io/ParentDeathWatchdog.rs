@@ -39,6 +39,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use bun_core::ZStr;
 use bun_core::env_var;
+use bun_core::ffi::getpid;
 use bun_spawn_sys::ffi::kill;
 #[cfg(target_os = "macos")]
 use bun_sys::Fd;
@@ -144,18 +145,7 @@ fn kill_sync_pgroups_and_descendants() {
 unsafe extern "C" {
     // safe: no args; no preconditions.
     safe fn Bun__noOrphans_killTracked();
-}
-
-unsafe extern "C" {
-    // safe: no args; read process IDs — no preconditions, never fail.
-    safe fn getpid() -> libc::pid_t;
-    #[cfg(target_os = "macos")]
     safe fn getppid() -> libc::pid_t;
-    // safe: out-param is `&mut c_int` (non-null, valid for write); kernel only
-    // writes the slot and reports failure via the return value — bad pid →
-    // `ECHILD`, never UB. Async-signal-safe.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    safe fn waitpid(pid: libc::pid_t, status: &mut c_int, options: c_int) -> libc::pid_t;
 }
 
 // `should_default_spawn_pdeathsig` moved down to `bun_spawn_sys::pdeathsig::
@@ -466,8 +456,7 @@ pub fn kill_subreaper_adoptees(siblings: &[libc::pid_t]) {
         }
         // Reap what we just killed so their children (if any raced) reparent.
         loop {
-            let mut st: c_int = 0;
-            if waitpid(-1, &mut st, libc::WNOHANG) <= 0 {
+            if bun_spawn_sys::ffi::waitpid(-1, None, libc::WNOHANG) <= 0 {
                 break;
             }
         }

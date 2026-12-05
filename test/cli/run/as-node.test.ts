@@ -34,18 +34,21 @@ describe("fake node cli", () => {
   });
   // A Windows command line is too short for a path longer than the path buffer.
   test.skipIf(isWindows)("reports module not found for a relative script path longer than PATH_MAX", () => {
-    const long = Array(21).fill(Buffer.alloc(200, "a").toString()).join("/") + ".js";
     using temp = tempDir("fake-node-long", {});
-    const { exitCode, stdout, stderr } = Bun.spawnSync({
-      cmd: [bunExe(), "--bun", "node", long],
-      cwd: String(temp),
-      env: { ...bunEnv, NODE_ENV: undefined },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    expect(stdout.toString()).toBe("");
-    expect(stderr.toString().split("\n")[0]).toBe(`Error: Cannot find module '${join(String(temp), long)}' {`);
-    expect(exitCode).toBe(1);
+    // The second is also past the length at which the resolver is not asked.
+    for (const names of [21, 42]) {
+      const long = Array(names).fill(Buffer.alloc(200, "a").toString()).join("/") + ".js";
+      const { exitCode, stdout, stderr } = Bun.spawnSync({
+        cmd: [bunExe(), "--bun", "node", long],
+        cwd: String(temp),
+        env: { ...bunEnv, NODE_ENV: undefined },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(stdout.toString()).toBe("");
+      expect(stderr.toString().split("\n")[0]).toBe(`Error: Cannot find module '${join(String(temp), long)}' {`);
+      expect(exitCode).toBe(1);
+    }
   });
   describe("entrypoint file extension picking", () => {
     // Bun supports JSX and TS, and node doesnt, so our behavior here differs a bit
@@ -262,6 +265,14 @@ describe.concurrent("NODE_OPTIONS", () => {
     expect(stderr).toContain("Warning: w");
   });
 
+  test("the words of a script that follow -e are skipped", async () => {
+    expect(await run("-e a -- --help --title=abc", "-p", "process.title")).toEqual({
+      stdout: "abc\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test("options of other Node versions are skipped", async () => {
     expect(await run("--not-an-option value --no-experimental-fetch --title=abc", "-p", "process.title")).toEqual({
       stdout: "abc\n",
@@ -271,12 +282,96 @@ describe.concurrent("NODE_OPTIONS", () => {
   });
 
   test("an option that Node does not allow there is refused", async () => {
-    const { stdout, stderr, exitCode } = await run("--eval=1", "-p", "1");
-    expect(stderr).toEndWith(": --eval= is not allowed in NODE_OPTIONS\n");
+    const { stdout, stderr, exitCode } = await run("--run=show", "-p", "1");
+    expect(stderr).toEndWith(": --run= is not allowed in NODE_OPTIONS\n");
     expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 9 });
   });
 
-  describe.each(["--eval=1", "--permission", "--allow-net", "--require=./none.js", "--unhandled-rejections=x"])(
+  describe.each([
+    [["--bun"]],
+    [["-b"]],
+    [["--smol", "--no-install", "--silent"]],
+    [["-i"]],
+    [["--env-file=.env.a", "--env-file-if-exists=.env.b"]],
+    [["--no-env-file"]],
+    [["--loader", ".a:text"]],
+    [["-l=.a:text"]],
+    [["--define", "A:1", "-d", "B:2"]],
+    [["--preload", "./empty.js", "-r", "./empty.js"]],
+    [["--config=bunfig.toml"]],
+    [["--title", "name", "--zero-fill-buffers", "--expose-gc", "--stack-trace-limit=5", "--max-old-space-size=512"]],
+    [["--no-experimental-fetch", "--not-an-option"]],
+    [["--eval", `require("./main.js")`]],
+    [[`-e=require( "./main.js")`]],
+  ])("process.execArgv of bun %j can be handed on", flags => {
+    test.each(["env of a Worker", "env of a child", "env of node", "env of a child's Worker", "execArgv of a Worker"])(
+      "in the %s",
+      async way => {
+        using dir = tempDir("exec-argv-handed-on", {
+          ".env.a": "",
+          "bunfig.toml": "",
+          "empty.js": "",
+          "last.js": `globalThis.last = "applied";`,
+          "leaf.js": `console.log(globalThis.last);`,
+          "nested.js": `new (require("worker_threads").Worker)("./leaf.js", {
+            env: { ...process.env, NODE_OPTIONS: process.env.NODE_OPTIONS + " --no-warnings" },
+          });`,
+          "main.js": `
+            const { Worker } = require("worker_threads");
+            const { spawnSync } = require("child_process");
+            const last = "--require=./last.js";
+            // As Next.js writes them, and as they are.
+            const rewritten = [];
+            for (const it of require("util").parseArgs({ args: process.execArgv, strict: false, tokens: true }).tokens) {
+              if (it.kind === "positional") rewritten.push(rewritten.pop() + "=" + it.value);
+              else rewritten.push("--" + it.name + (it.value === undefined ? "" : "=" + it.value));
+            }
+            (async () => {
+              for (const words of [rewritten, process.execArgv]) {
+                const env = { ...process.env, NODE_OPTIONS: [...words, last].map(it => JSON.stringify(it)).join(" ") };
+                const spawn = (...args) => spawnSync(process.execPath, args, { env, stdio: "inherit" });
+                const worker = options => require("events").once(new Worker("./leaf.js", options), "exit");
+                await {
+                  "env of a Worker": () => worker({ env }),
+                  "env of a child": () => spawn("leaf.js"),
+                  "env of node": () => spawn("--bun", "run", "--silent", "node", "leaf.js"),
+                  "env of a child's Worker": () => spawn("nested.js"),
+                  "execArgv of a Worker": () => worker({ execArgv: [...process.execArgv, last] }),
+                }[process.env.WAY]();
+              }
+            })();`,
+        });
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), ...flags, ...(flags[0] === "--eval" ? [] : ["main.js"])],
+          env: { ...bunEnv, WAY: way },
+          cwd: String(dir),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ stdout, stderr, exitCode }).toEqual({ stdout: "applied\napplied\n", stderr: "", exitCode: 0 });
+      },
+    );
+  });
+
+  test.each([
+    [{ env: { NODE_OPTIONS: "--title=a" } }, "NODE_OPTIONS env variable: --title= is not allowed in NODE_OPTIONS"],
+    [{ env: { NODE_OPTIONS: "--other" } }, "NODE_OPTIONS env variable: --other is not allowed in NODE_OPTIONS"],
+    [{ execArgv: ["--stack-trace-limit=6"] }, "execArgv flags: --stack-trace-limit=6"],
+    [
+      { execArgv: ["--disallow-code-generation-from-strings"] },
+      "execArgv flags: --disallow-code-generation-from-strings",
+    ],
+  ])("a Worker is refused %j", async (options, message) => {
+    const { stdout } = await run(
+      "",
+      ...["--stack-trace-limit=5", "--disallow-code-generation-from-strings", "-e"],
+      `try { new worker_threads.Worker("./file.js", ${JSON.stringify(options)}) } catch (e) { console.log(e.message) }`,
+    );
+    expect(stdout).toBe(`Initiated Worker with invalid ${message}\n`);
+  });
+
+  describe.each(["--run=show", "--permission", "--allow-net", "--require=./none.js", "--unhandled-rejections=x"])(
     "%s is only passed on by what runs no JavaScript itself",
     options => {
       // They would run scripts and macros without the restrictions.
@@ -320,19 +415,19 @@ describe.concurrent("NODE_OPTIONS", () => {
     });
     await using proc = Bun.spawn({
       cmd: [bunExe(), "install"],
-      env: { ...bunEnv, NODE_OPTIONS: "--eval=1" },
+      env: { ...bunEnv, NODE_OPTIONS: "--run=show" },
       cwd: String(dir),
       stdout: "pipe",
       stderr: "inherit",
     });
-    expect(await proc.stdout.text()).toContain("--eval=1");
+    expect(await proc.stdout.text()).toContain("--run=show");
     expect(await proc.exited).toBe(0);
   });
 
   test.each(["file.js", "./file.js", "run ./file.js", "bare", "run bare", "run bare.ts", "--cwd=sub ../file.js"])(
     "bun %s reads it",
     async command => {
-      expect(await run("--eval=1", ...command.split(" "))).toMatchObject({ stdout: "", exitCode: 9 });
+      expect(await run("--run=show", ...command.split(" "))).toMatchObject({ stdout: "", exitCode: 9 });
     },
   );
 
@@ -441,6 +536,24 @@ describe.concurrent("started as node", () => {
       stderr: `Missing script: "c" for <dir>/package.json\n\nAvailable scripts are:\n  a: echo a\n  pre: exit 3\n`,
       exitCode: 1,
     });
+  });
+
+  test.each([
+    ["{", "Can't parse <dir>/package.json\n"],
+    ["[]", "Root value unexpected not an object for <dir>/package.json\n\n"],
+    ["{}", `Can't find "scripts" field in <dir>/package.json\n`],
+  ])("--run with %s in package.json", async (text, stderr) => {
+    expect(await node({ "package.json": text }, ["--run", "a"])).toEqual({ stdout: "", stderr, exitCode: 1 });
+  });
+
+  test.skipIf(isWindows)("--run adds the node_modules/.bin that exist to PATH", async () => {
+    const files = {
+      "a:b/node_modules/.bin/file": "",
+      "a:b/dir/package.json": JSON.stringify({ scripts: { a: "echo $PATH" } }),
+    };
+    const script = `child_process.spawnSync(process.execPath, ["--run", "a"], { cwd: "a:b/dir", stdio: "inherit" })`;
+    const { stdout } = await node(files, ["-e", script]);
+    expect(stdout.match(/<dir>.*?\.bin/g)).toEqual(["<dir>/a:b/node_modules/.bin"]);
   });
 
   test("--env-file does not expand, and the last file wins", async () => {
@@ -780,6 +893,8 @@ throw error;`,
     ["--tls-min-v1.1", [], "TLSv1.1"],
     ["--tls-min-v1.1", ["--no-tls-min-v1.1"], "TLSv1.2"],
     ["--tls-min-v1.1", ["--tls-min-v1.3"], "TLSv1.3"],
+    ["--tls-min-v1.1", ["--tls_min_v1.3"], "TLSv1.3"],
+    ["--tls-min-v1.1", ["--no_tls_min_v1.1"], "TLSv1.2"],
   ])("NODE_OPTIONS=%s %j", async (NODE_OPTIONS, flags, version) => {
     const args = [...flags, "-p", "tls.DEFAULT_MIN_VERSION"];
     expect(await node({}, args, undefined, { NODE_OPTIONS })).toEqual({

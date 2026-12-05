@@ -187,13 +187,65 @@ fn is_buns_own(name: &[u8], value: Option<&[u8]>) -> bool {
     }
     match name {
         b"-c" | b"-i" | b"--check" => true,
-        b"--loader" => value.is_some_and(|value| {
-            value.starts_with(b".")
-                && strings::contains_char(value, b':')
-                && !strings::contains_char(value, b'/')
-        }),
+        b"--loader" => value.is_some_and(maps_extension_to_loader),
         _ => false,
     }
+}
+
+/// `.ext:loader`
+fn maps_extension_to_loader(value: &[u8]) -> bool {
+    value.starts_with(b".")
+        && strings::contains_char(value, b':')
+        && !strings::contains_char(value, b'/')
+}
+
+/// Also through the `node` that `--bun` or a Docker image of Bun puts on the `PATH`.
+fn runs_among_processes_of_bun() -> bool {
+    !is_node()
+        || (exec_path().and_then(bun_paths::dirname))
+            .is_some_and(|directory| bun_paths::basename(directory).starts_with(b"bun-node"))
+}
+
+fn was_given_to_process(name: &[u8]) -> bool {
+    let of_environment = (env_var::NODE_OPTIONS.get())
+        .and_then(|text| split_environment_variable(text).ok())
+        .unwrap_or_default();
+    let exec_argv = process_exec_argv();
+    (of_environment.iter().map(Vec::as_slice))
+        .chain(exec_argv.iter().copied())
+        .any(|word| matches!(normalize(word).strip_prefix(name), Some([] | [b'=', ..])))
+}
+
+/// Next.js puts `process.execArgv` into `NODE_OPTIONS`, and writes `-b` as `--b`. `resolved` is the
+/// option that Node takes `written` for, and refuses.
+fn may_come_from_exec_argv(written: &[u8], resolved: &[u8], source: Source) -> bool {
+    let written = normalize(written);
+    // `-e=code`
+    if let [b'-', short, _, ..] = *written
+        && bun_param_takes_next_word(&[b'-', short]) == Some(true)
+        && runs_among_processes_of_bun()
+    {
+        return true;
+    }
+    let is_buns = bun_param_takes_next_word(&written).is_some()
+        && !matches!(resolved, b"--help" | b"--version");
+    let option = find(resolved);
+    if is_buns && option.is_none() {
+        return true;
+    }
+    runs_among_processes_of_bun()
+        && (is_buns && !option.is_some_and(NodeOption::is_allowed_in_environment)
+            || resolved == b"--env-file-if-exists"
+            || source == Source::WorkerEnvironment
+                && (written.len() <= b"--b".len() || was_given_to_process(&written)))
+}
+
+/// `new Worker(file, { execArgv: process.execArgv })`: what belongs to the process holds already.
+fn repeats_exec_argv_of_process(word: &[u8], source: Source) -> bool {
+    source == Source::WorkerExecArgv
+        && !normalize(word).starts_with(b"--disallow-code-generation-from-strings")
+        && runs_among_processes_of_bun()
+        && process_exec_argv().contains(&word)
 }
 
 pub(crate) fn normalize(name: &[u8]) -> Vec<u8> {
@@ -320,6 +372,8 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
         !matches!(source, Source::WorkerEnvironment | Source::WorkerExecArgv);
     let has_bun_flags = matches!(source, Source::CommandLine | Source::WorkerExecArgv);
     let skips_unknown = source == Source::Environment;
+    // Without quotes around it, the code of `-e` goes on for an unknown number of words.
+    let mut may_be_code = false;
 
     let mut parsed = Parsed::default();
     let mut remaining: std::collections::VecDeque<&[u8]> = words.iter().copied().collect();
@@ -334,6 +388,9 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
             continue;
         }
         if word == b"--" {
+            if may_be_code {
+                continue;
+            }
             if is_environment {
                 parsed.error = message(&[b"-- is not allowed in NODE_OPTIONS"]);
             }
@@ -386,6 +443,14 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
                 continue;
             }
         }
+        if is_environment
+            && name == b"--loader"
+            && (attached.or_else(|| remaining.front().copied()))
+                .is_some_and(maps_extension_to_loader)
+            && runs_among_processes_of_bun()
+        {
+            continue;
+        }
         if attached.is_none() && config_file::is_bare_flag(&name) {
             attached = Some(config_file::DEFAULT_NAME);
         }
@@ -417,6 +482,16 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
         let found = find(&name)
             .filter(|option| knows_process_options || option.flags & table::PROCESS == 0);
         if is_environment && !found.is_some_and(NodeOption::is_allowed_in_environment) {
+            may_be_code |= matches!(
+                written_name,
+                b"--eval" | b"--print" | b"--e" | b"--p" | [b'-', b'e' | b'p', ..]
+            ) && runs_among_processes_of_bun();
+            if may_be_code || may_come_from_exec_argv(written_name, &name, source) {
+                if attached.is_none() && takes_next_word(written_name, remaining.front().copied()) {
+                    remaining.pop_front();
+                }
+                continue;
+            }
             if found.is_none() && skips_unknown && name.iter().all(u8::is_ascii_graphic) {
                 if attached.is_none() && remaining.front().is_some_and(|next| next[0] != b'-') {
                     remaining.pop_front();
@@ -453,6 +528,11 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
                         parsed.of_bun.extend(remaining.pop_front().map(Into::into));
                     }
                 }
+                None if repeats_exec_argv_of_process(word, source) => {
+                    if takes_next_word(word, remaining.front().copied()) {
+                        remaining.pop_front();
+                    }
+                }
                 None => parsed.unhandled.push(word.into()),
             }
             continue;
@@ -460,7 +540,7 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
 
         if is_negation && !matches!(option.kind, Kind::Boolean | Kind::V8Option) {
             // `--no-experimental-fetch` and its kin were booleans in earlier versions.
-            if skips_unknown && option.kind == Kind::NoOp {
+            if option.kind == Kind::NoOp && (skips_unknown || runs_among_processes_of_bun()) {
                 continue;
             }
             // `--no-env-file`
@@ -514,7 +594,9 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
             }
             Value::Text(value.into())
         } else if option.kind == Kind::V8Option {
-            parsed.unhandled.push(word.into());
+            if !repeats_exec_argv_of_process(word, source) {
+                parsed.unhandled.push(word.into());
+            }
             match attached {
                 Some(value) => Value::Text(value.into()),
                 None => Value::Bool(!is_negation),
@@ -522,7 +604,7 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
         } else {
             Value::Bool(!is_negation)
         };
-        if option.name == "--stack-trace-limit" {
+        if option.name == "--stack-trace-limit" && !repeats_exec_argv_of_process(word, source) {
             parsed.unhandled.push(word.into());
         }
         parsed.settings.push(Setting {
@@ -1271,10 +1353,13 @@ fn settings_after_command() -> Vec<Setting> {
     let mut settings = Vec::new();
     for (index, &word) in rest.iter().enumerate().take_while(|(_, it)| **it != b"--") {
         let name = strings::index_of_char_usize(word, b'=').map_or(word, |end| &word[..end]);
+        let name = &*normalize(name);
+        let negated = name.strip_prefix(b"--no-").map(|it| [b"--", it].concat());
+        let positive = negated.as_deref().unwrap_or(name);
         if !is_node()
             && name.starts_with(b"--")
-            && !matches!(name, b"--watch" | b"--eval" | b"--print" | b"--preload")
-            && bun_param(name).is_some()
+            && !matches!(positive, b"--watch" | b"--eval" | b"--print" | b"--preload")
+            && (bun_param(name).is_some() || bun_param(positive).is_some())
         {
             let len = 1 + usize::from(takes_next_word(word, rest.get(index + 1).copied()));
             let words = rest.get(index..index + len).unwrap_or_default();

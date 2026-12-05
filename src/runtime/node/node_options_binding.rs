@@ -1,6 +1,6 @@
 use bun_core::String as BunString;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal};
-use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::virtual_machine::{VirtualMachine, WorkerLimits};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, bun_string_jsc};
 use bun_resolve_builtins::Gate;
 
@@ -69,6 +69,14 @@ pub(crate) fn with_thread_options<T>(
     let worker = vm.worker_ref();
     let environment = worker.and_then(|worker| worker.node_options());
     let exec_argv = worker.and_then(|worker| worker.exec_argv());
+    with_options_of_worker(environment, exec_argv, read)
+}
+
+fn with_options_of_worker<T>(
+    environment: Option<&[u8]>,
+    exec_argv: Option<&[bun_core::WTFStringImpl]>,
+    read: impl FnOnce(Options<'_>) -> T,
+) -> T {
     if environment.is_none() && exec_argv.is_none() {
         return read(node_options::process());
     }
@@ -94,12 +102,23 @@ pub(crate) fn gate_builtins_of_worker(vm: &VirtualMachine) {
     });
 }
 
+#[inline(never)]
+pub(crate) fn limits_of_worker(
+    environment: Option<&[u8]>,
+    exec_argv: Option<&[bun_core::WTFStringImpl]>,
+) -> WorkerLimits {
+    bun_removable_features::removable_definition!(Worker, limits_of_worker);
+    with_options_of_worker(environment, exec_argv, |options| WorkerLimits {
+        refuses_system_ca: options.has("--use-system-ca") && !options.flag("--use-system-ca"),
+        refuses_addons: !options.flag("--addons"),
+        freezes_intrinsics: options.flag("--frozen-intrinsics"),
+    })
+}
+
 pub(crate) fn builtin_ids() -> Vec<BunString> {
     (bun_resolve_builtins::node_builtin_ids().map(BunString::from_static_bytes)).collect()
 }
 
-/// For a Worker that has options of its own: the bits of `WarningOptions` in BunProcess.cpp.
-/// Otherwise -1.
 #[unsafe(no_mangle)]
 #[inline(never)]
 extern "C" fn Bun__Node__hasExperimentalVMModules(global: &JSGlobalObject) -> bool {
@@ -109,6 +128,17 @@ extern "C" fn Bun__Node__hasExperimentalVMModules(global: &JSGlobalObject) -> bo
     })
 }
 
+#[unsafe(no_mangle)]
+#[inline(never)]
+extern "C" fn Bun__Node__hasExperimentalWebWorker(global: &JSGlobalObject) -> bool {
+    bun_removable_features::removable_definition!(Tools, Bun__Node__hasExperimentalWebWorker);
+    with_thread_options(global.bun_vm(), |options| {
+        options.flag("--experimental-web-worker")
+    })
+}
+
+/// For a Worker that has options of its own: the bits of `WarningOptions` in BunProcess.cpp.
+/// Otherwise -1.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__Node__workerWarningOptions(global: &JSGlobalObject) -> i32 {
     let vm = global.bun_vm();

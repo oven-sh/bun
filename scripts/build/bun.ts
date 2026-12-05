@@ -331,6 +331,9 @@ export function emitBun(n: Ninja, cfg: Config, sources: Sources): BunOutput {
   noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_zstd_ladder.cpp"));
   noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_zstd_stages.cpp"));
 
+  // It undefines BORINGSSL_NO_CXX before BoringSSL's headers.
+  noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/node/crypto/CipherModes.cpp"));
+
   // Windows-only cpp sources (rescle — PE resource editor for --compile).
   if (cfg.windows) {
     // rescle.h does `#define UNICODE` before including ATL; with PCH the

@@ -132,8 +132,8 @@ impl Loop {
     /// `(*loop_).ready_polls[(*loop_).current_ready_poll]` raw-deref pattern
     /// into one short-lived `&self` borrow. `EventType` is POD (`epoll_event`
     /// / `kevent64_s` / `kevent` — all `Copy` in `libc`), so the by-value
-    /// return is a stack copy the caller may borrow across re-entrant handler
-    /// dispatch without aliasing the loop.
+    /// return is a stack copy the caller may borrow across the handler
+    /// without aliasing the loop.
     #[cfg(not(windows))]
     #[inline]
     pub fn current_ready_event(&self) -> EventType {
@@ -258,13 +258,13 @@ impl Loop {
         Ok(Self::get())
     }
 
-    /// Packetize HTTP/3 stream writes that happened since the last
-    /// process_conns. Early-returns when nothing wrote, so safe to call
-    /// from drainMicrotasks without per-iteration cost.
+    #[inline]
+    pub fn has_quic(&self) -> bool {
+        self.internal_loop_data.has_quic()
+    }
+
+    /// Packetize HTTP/3 stream writes that happened since the last process_conns.
     pub fn drain_quic_if_necessary(&self) {
-        if !self.internal_loop_data.has_quic() {
-            return;
-        }
         // SAFETY: `self` is this thread's live loop. `processing` keeps this out of every lsquic
         // callback but the `on_stream_open` that `us_quic_socket_make_stream` makes, and that one
         // does not flush.
@@ -301,8 +301,7 @@ impl Loop {
     /// `timer::All::get_timeout`), reused by the JS park hook's idle-sweep rate limit rather
     /// than read again. `NOW_NS_UNKNOWN` if the caller has none to share.
     pub fn tick_with_timeout(&self, timespec: Option<&Timespec>, now_ns: u64) {
-        // SAFETY: `self` is this thread's live loop, and `jsc_vm` is null or its live VM. A handler
-        // may tick (`tick_depth`). That can dispatch the same socket again, with another receive buffer.
+        // SAFETY: `self` is this thread's live loop, and `jsc_vm` is null or its live VM.
         unsafe { c::us_loop_run_bun_tick(self, timespec, now_ns) };
     }
 
@@ -394,7 +393,7 @@ pub(crate) type LoopCb = unsafe extern "C" fn(*mut Loop);
 mod c {
     use super::*;
 
-    // `&Loop` is sound for the reentrant callees (`us_loop_run_bun_tick`, `us_loop_close_all_groups`, …),
+    // `&Loop` is sound for the callees (`us_loop_run_bun_tick`, `us_loop_close_all_groups`, …)
     // whose callbacks reach the same loop via `Loop::get()`, because every field is a `Cell`.
     // `safe fn` only where a live loop on its own thread is all that C asks for.
     unsafe extern "C" {

@@ -3654,10 +3654,86 @@ test.concurrent.each([
   expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual([expected + "\n", 0]);
 });
 
+describe.each([
+  ["--disallow-code-generation-from-strings"],
+  ["--import", `data:text/javascript,const e = eval; globalThis.eval = s => (console.log("called"), e(s))`],
+  ["--import", `data:text/javascript,globalThis.eval = eval.bind()`],
+  ["--import", `data:text/javascript,globalThis.eval = new Proxy(eval, {})`],
+  ["--import", `data:text/javascript,globalThis.eval = Object.defineProperty(eval.bind(), "name", { value: "eval" })`],
+  ["--import", `data:text/javascript,delete globalThis.eval`],
+])("node %s %s", (...flags) => {
+  test.concurrent.each([
+    [`var Bun = 1; Bun`, "1"],
+    [`#!a\nlet Bun = 1; Bun // b`, "1"],
+    [`"use strict"; const Bun = 1; (function () { return this; })()`, "undefined"],
+    [`const Bun = 1; var a = 2; function b() {} [globalThis.a, typeof globalThis.b].join()`, "2,function"],
+    [`function Bun() {} typeof Bun + typeof require("fs").readFileSync(process.execPath).length`, "functionnumber"],
+    [`var Bun = 1, a; function a() {} console.log(Bun, typeof a, this === globalThis)`, "1 function true\nundefined"],
+    [`"use strict"; var Bun = 1, a; function a() { return this; } console.log(Bun, a())`, "1 undefined\nundefined"],
+  ])("-p %s", async (source, expected) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...flags.filter(flag => typeof flag === "string"), "-p", source],
+      argv0: "node",
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual([expected + "\n", 0]);
+  });
+});
+
+test("a script that declares Bun and can't be a block runs with a replaced eval", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "--import",
+      "data:text/javascript,globalThis.eval = eval.bind()",
+      "-e",
+      "let Bun, a; var b; function b() {} console.log(typeof b)",
+    ],
+    argv0: "node",
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["function\n", 0]);
+});
+
+test.each([
+  [{ execArgv: ["--frozen-intrinsics"] }, true],
+  [{ execArgv: ["--frozen_intrinsics"] }, true],
+  [{ env: { NODE_OPTIONS: "--frozen-intrinsics" } }, true],
+  [{ execArgv: [] }, false],
+])("a Worker with %j has frozen intrinsics: %p", async (options, expected) => {
+  const source = `require("worker_threads").parentPort.postMessage(Object.isFrozen(Array.prototype))`;
+  expect(await once(new Worker(source, { eval: true, stderr: true, ...options }), "message")).toEqual([expected]);
+});
+
 test("node -e shows the line of a script that declares Bun as it was written", async () => {
   const source = `const Bun = 1; throw new Error("x")`;
   await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], argv0: "node", env: bunEnv, stderr: "pipe" });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
   expect(stderr.split(/\r?\n/).slice(0, 2)).toEqual(["[eval]:1", source]);
   expect(exitCode).toBe(1);
+});
+
+test("the module loads where the first tries find no room on the stack", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `function atTheBrink(run) {
+        try {
+          return atTheBrink(run);
+        } catch (error) {
+          if (!(error instanceof RangeError)) throw error;
+          return run();
+        }
+      }
+      console.log(atTheBrink(() => typeof process.nextTick), atTheBrink(() => typeof require("node:worker_threads").Worker));`,
+    ],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr }).toEqual({ stdout: "function function\n", stderr: "" });
+  expect(exitCode).toBe(0);
 });

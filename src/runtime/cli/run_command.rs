@@ -1273,7 +1273,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             b.options.serve_plugins = ctx.args.serve_plugins.take().map(Vec::into_boxed_slice);
             b.options.bunfig_path = ::core::mem::take(&mut ctx.args.bunfig_path);
 
-            crate::run_main::apply_standalone_runtime_flags(b, graph);
+            bun_standalone_graph::StandaloneModuleGraph::apply_standalone_runtime_flags(b, graph);
 
             b.configure_defines().is_ok()
         });
@@ -3164,6 +3164,7 @@ impl RunCommand {
     #[cold]
     fn run_task_of_node(ctx: &mut ContextData, name: &[u8]) -> crate::Result<()> {
         use bstr::BStr;
+        use cli::script_or_command::NoScripts;
         fn fail(exit_code: u32, message: ::core::fmt::Arguments<'_>) -> ! {
             Output::print_error(message);
             Global::exit(exit_code)
@@ -3177,11 +3178,17 @@ impl RunCommand {
             );
         };
         let shown_path = BStr::new(&path);
-        let Some(scripts) = cli::script_or_command::scripts_of(&path, &contents) else {
-            fail(
+        let scripts = match cli::script_or_command::scripts_of(&path, &contents) {
+            Ok(scripts) => scripts,
+            Err(NoScripts::Unparsable) => fail(1, format_args!("Can't parse {shown_path}\n")),
+            Err(NoScripts::RootIsNoObject) => fail(
+                1,
+                format_args!("Root value unexpected not an object for {shown_path}\n\n"),
+            ),
+            Err(NoScripts::NoField) => fail(
                 1,
                 format_args!("Can't find \"scripts\" field in {shown_path}\n"),
-            );
+            ),
         };
         let Some((_, script)) = scripts.iter().find(|it| *it.0 == *name) else {
             let mut list = String::from("Available scripts are:\n");
@@ -3205,7 +3212,20 @@ impl RunCommand {
         env.map.put(b"NODE_RUN_SCRIPT_NAME", name)?;
         env.map.put(b"NODE_RUN_PACKAGE_JSON_PATH", &path)?;
         let mut shell_path = Vec::new();
-        let search_path = Self::path_for_run(env, b"", Some(&mut shell_path), &cwd, false)?;
+        let with_missing = Self::path_for_run(env, b"", Some(&mut shell_path), &cwd, false)?;
+        let bins: Vec<_> = paths::ancestors(&cwd)
+            .map(|dir| paths::Path::from_parts(&[dir, b"node_modules/.bin"]))
+            .collect();
+        let bins_len: usize = bins.iter().map(|bin| bin.len() + 1).sum();
+        let mut search_path = with_missing;
+        search_path.truncate(search_path.len() - shell_path.len() - bins_len);
+        for bin in &bins {
+            if bun_sys::directory_exists_at(Fd::cwd(), bin).unwrap_or(false) {
+                search_path.extend_from_slice(bin);
+                search_path.push(DELIMITER);
+            }
+        }
+        search_path.extend_from_slice(&shell_path);
         env.map.put(b"PATH", &search_path)?;
         let argv = bun_core::argv();
         let arguments = argv.iter().skip_while(|word| *word != b"--").skip(1);

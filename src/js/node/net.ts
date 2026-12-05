@@ -271,9 +271,10 @@ function appendTlsKeylog(path: string, line: Buffer) {
   const execArgv = require("internal/options").getOptionWords();
   for (let i = 0; i < execArgv.length; i++) {
     const arg = execArgv[i];
-    if (arg === "--no-network-family-autoselection" || arg === "--no-enable-network-family-autoselection") {
+    const name = require("internal/options").optionName(arg);
+    if (name === "--no-network-family-autoselection" || name === "--no-enable-network-family-autoselection") {
       setDefaultAutoSelectFamily(false);
-    } else if (arg === "--network-family-autoselection" || arg === "--enable-network-family-autoselection") {
+    } else if (name === "--network-family-autoselection" || name === "--enable-network-family-autoselection") {
       setDefaultAutoSelectFamily(true);
     } else if (arg.startsWith("--network-family-autoselection-attempt-timeout=")) {
       setAttemptTimeoutFromFlag(arg.slice(arg.indexOf("=") + 1));

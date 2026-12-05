@@ -31,6 +31,8 @@ struct WorkerOptions {
     Kind kind { Kind::Web };
     // The thread that module.register() hooks run on.
     bool isModuleHooksThread { false };
+    // --experimental-web-worker: the URL of the script, which internal/worker/web runs instead of the loader.
+    String webWorkerURL;
     Bun::WorkerResourceLimits resourceLimits;
     // Serialized array containing [workerData, environmentData]
     // (environmentData is always a Map)

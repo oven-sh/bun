@@ -243,8 +243,6 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
         READ_PAUSE_FLOOD = 4,
         /* node:http: the JS socket stopped reading. */
         READ_PAUSE_SOCKET = 8,
-        /* A handler ticks the loop under a read of this socket (LoopData::Read). */
-        READ_PAUSE_NESTED_TICK = 16,
     };
 
     /* What the head that was just parsed says about its response: HTTP/1.0 gets no keep-alive and no chunked framing, `Connection: close` no keep-alive. */
@@ -306,7 +304,7 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
     static constexpr unsigned char PROTOCOL_DECIDED = 255;
     unsigned char h2PrefaceMatched = 0;
 
-    /* Bun.serve: what the parser left for later (parkAtNextBoundary), from parkedRequestBytesStart on. */
+    /* What the parser left for later (parkAtNextBoundary), from parkedRequestBytesStart on. */
     unsigned int parkedRequestBytesStart = 0;
     WTF::Vector<char> parkedRequestBytes;
     /* The buffer HttpContext::replayParkedRequestBytes is parsing, or nullptr. */
@@ -315,9 +313,8 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
     void parkRequestBytes(char *data, unsigned int length) {
         /* A replay parks the tail of its own buffer. Take the buffer back and move the start, so N parked requests don't cost N copies. */
         if (WTF::Vector<char> *replayed = std::exchange(replayedRequestBytes, nullptr)) {
-            const uintptr_t begin = (uintptr_t) replayed->mutableSpan().data();
-            if (parkedRequestBytes.isEmpty() && length >= replayed->size() / 2 && (uintptr_t) data >= begin && (uintptr_t) data + length <= begin + replayed->size()) {
-                parkedRequestBytesStart = (unsigned int) ((uintptr_t) data - begin);
+            if (length >= replayed->size() / 2) {
+                parkedRequestBytesStart = (unsigned int) (data - replayed->mutableSpan().data());
                 replayed->shrink(parkedRequestBytesStart + length);
                 parkedRequestBytes = std::exchange(*replayed, {});
                 return;

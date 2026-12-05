@@ -26,6 +26,7 @@ export const clusterRawBind = b.fn({
   runsOnlyOperandCode: true,
 });
 export const clusterValidateFd = b.fn({ args: { fd: b.f64, wantDgram: b.bool }, returns: b.i32 });
+export const isUnconnectedStream = b.fn({ args: { fd: b.f64 }, returns: b.bool });
 export const clusterCloseHandle = b.fn({ args: { fd: b.f64 } });
 /** Windows only. The `HANDLE` that holds the name of a pipe, or a negative errno. */
 export const reserveNamedPipe = b.fn({ args: { path: b.string.utf8 }, returns: b.f64, capability: "js", throws: true });

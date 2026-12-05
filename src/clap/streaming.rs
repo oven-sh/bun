@@ -430,6 +430,7 @@ impl<'p, 'a, Id> StreamingClap<'p, 'a, Id, crate::args::SliceIterator<'a>> {
         params: &'p [clap::Param<Id>],
         words: &'p mut crate::args::SliceIterator<'a>,
         short_aliases: &'static [(&'static [u8], &'static [u8])],
+        node_flag_takes_value: fn(&[u8]) -> bool,
     ) -> Self {
         Self {
             params,
@@ -441,7 +442,7 @@ impl<'p, 'a, Id> StreamingClap<'p, 'a, Id, crate::args::SliceIterator<'a>> {
             unknown_long_flags_are_positional: false,
             unknown_long_flags_are_errors: false,
             ignored_long_flags: Default::default(),
-            node_flag_takes_value: None,
+            node_flag_takes_value: Some(node_flag_takes_value),
             unknown_long_flags: None,
         }
     }

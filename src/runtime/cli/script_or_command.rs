@@ -423,22 +423,35 @@ fn has_script(name: &[u8], path: &[u8], contents: &[u8]) -> Result<bool, Unparsa
     }
 }
 
-/// The names and the texts, in the order of the file. `None` without an object `scripts`.
-pub(super) fn scripts_of(path: &[u8], contents: &[u8]) -> Option<Vec<(Box<[u8]>, Box<[u8]>)>> {
+pub(super) enum NoScripts {
+    Unparsable,
+    RootIsNoObject,
+    NoField,
+}
+
+/// The names and the texts, in the order of the file.
+pub(super) fn scripts_of(
+    path: &[u8],
+    contents: &[u8],
+) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, NoScripts> {
     bun_ast::initialize_store();
     let source = bun_ast::Source::init_path_string(path, contents);
     let (mut log, bump) = (bun_ast::Log::init(), bun_alloc::Arena::new());
-    let json = bun_parsers::json::parse_package_json_utf8(&source, &mut log, &bump).ok()?;
-    let bun_ast::ExprData::EObject(scripts) = json.as_property(b"scripts")?.expr.data else {
-        return None;
+    let json = bun_parsers::json::parse_package_json_utf8(&source, &mut log, &bump)
+        .map_err(|_| NoScripts::Unparsable)?;
+    if !json.is_object() {
+        return Err(NoScripts::RootIsNoObject);
+    }
+    let Some(bun_ast::ExprData::EObject(scripts)) =
+        json.as_property(b"scripts").map(|it| it.expr.data)
+    else {
+        return Err(NoScripts::NoField);
     };
     let text = |it: Option<bun_ast::Expr>| Some(Box::from(it?.as_utf8_string_literal()?));
     let scripts = scripts.properties.iter();
-    Some(
-        scripts
-            .filter_map(|it| Some((text(it.key)?, text(it.value)?)))
-            .collect(),
-    )
+    Ok(scripts
+        .filter_map(|it| Some((text(it.key)?, text(it.value)?)))
+        .collect())
 }
 
 /// The path of `name` below `dir`, which is absolute.

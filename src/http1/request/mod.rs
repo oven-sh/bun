@@ -122,9 +122,9 @@ impl RequestParser {
         take(&mut self.trailers)
     }
 
-    /// Not behind the last request: parking can pause reads, and closing over unread bytes resets the connection.
+    /// `Bun.serve()`: not behind the last request. Parking can pause reads, and closing over unread bytes resets the connection.
     fn is_parking<const IS_NODE: bool>(&self) -> bool {
-        !IS_NODE && self.parks_next_request && !self.is_closing
+        self.parks_next_request && (IS_NODE || !self.is_closing)
     }
 
     fn check_trailers(&self, options: &RequestOptions) -> Result<(), RequestError> {
@@ -194,7 +194,7 @@ impl<'a, const IS_NODE: bool> Read<'a, IS_NODE> {
         let parser = connection.parser();
         if parser.is_body_until_eof || parser.body != Body::None {
             (connection, rest) = self.continue_body(connection, rest)?;
-        } else if parser.has_partial_head() && !parser.is_parking::<IS_NODE>() {
+        } else if parser.has_partial_head() {
             (connection, rest) = self.continue_head(connection)?;
         }
 
@@ -297,6 +297,11 @@ impl<'a, const IS_NODE: bool> Read<'a, IS_NODE> {
                 true => request.has_in_connection_or_proxy_connection(b"close"),
                 false => request.has_in_connection(b"close"),
             };
+        request.is_last_and_may_be_followed = IS_NODE
+            && parser.is_closing
+            && (self.options.has_lenient_transfer_encoding
+                || (request.is_http_1_0()
+                    && request.has_in_connection_or_proxy_connection(b"keep-alive")));
 
         let content_length = request.content_length_field()?;
         let framing = request.decide_framing::<IS_NODE>(content_length.is_some(), self.options)?;

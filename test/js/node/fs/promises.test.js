@@ -385,15 +385,23 @@ it("close() while an operation is in flight actually closes the fd", async () =>
   await using dir = tempDir("deferred-close", { "x.txt": "hello" });
   const fh = await fsPromises.open(join(String(dir), "x.txt"), "r");
   const fd = fh.fd;
+  const identity = () => (({ dev, ino }) => ({ dev, ino }))(fs.fstatSync(fd, { bigint: true }));
+  const opened = identity();
   // take an extra ref so close() defers, then release it
   const read = fh.read(Buffer.alloc(5), 0, 5, 0);
   const closed = fh.close();
   await read;
   await closed;
   expect(fh.fd).toBe(-1);
-  // the deferred path must have issued the real close; nothing else runs in
-  // this process between the close and this check, so EBADF is deterministic
-  expect(() => fs.fstatSync(fd)).toThrow(expect.objectContaining({ code: "EBADF" }));
+  // the deferred path must have issued the real close, after which anything may have taken the number
+  let now;
+  try {
+    now = identity();
+  } catch (error) {
+    now = error.code;
+    expect(now).toBe("EBADF");
+  }
+  expect(now).not.toEqual(opened);
 });
 
 it("fail()/end() with autoClose defer the close past an in-flight write", async () => {

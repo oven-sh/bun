@@ -1,6 +1,7 @@
 use core::ptr::NonNull;
 
 use bun_bundler::bytecode_order::CodeNamesRef;
+use bun_bundler::dispatch::{BytecodeLinkEncoder, EncoderStringTable};
 use bun_core::String as BunString;
 use bun_core::vec::BorrowedBuf;
 use bun_options_types::Format;
@@ -9,60 +10,6 @@ use bun_simdutf_sys::simdutf::{self, WithUtf16Len};
 bun_opaque::opaque_handle! {
     /// Opaque FFI handle to JSC cached bytecode (a C++ `RefPtr<CachedBytecode>` payload).
     pub struct CachedBytecode;
-}
-
-bun_opaque::opaque_ffi! {
-    /// One `JSC::EncoderStringTable` shared by every `encodeCodeBlock` in a `--compile --bytecode` build so ≥4-char strings become 4-byte ordinals in each chunk's payload and their characters are written once by `serialize()`.
-    pub struct EncoderStringTable;
-}
-
-impl EncoderStringTable {
-    pub fn new() -> NonNull<EncoderStringTable> {
-        Bun__EncoderStringTable__create()
-    }
-    /// `hot_strings`: `bytecodeOrderStringHash` values from a payload order file, hottest first; their records go first.
-    pub fn serialize(this: NonNull<EncoderStringTable>, hot_strings: &[u64]) -> Vec<u8> {
-        let mut out = Vec::<u8>::new();
-        unsafe extern "C" fn append(ctx: *mut core::ffi::c_void, bytes: *const u8, len: usize) {
-            // SAFETY: `ctx` is `&mut Vec<u8>`; `bytes` valid for `len`.
-            unsafe {
-                (*ctx.cast::<Vec<u8>>()).extend_from_slice(core::slice::from_raw_parts(bytes, len))
-            };
-        }
-        // SAFETY: `this` is a valid table; callback receives our `&mut out`.
-        unsafe {
-            Bun__EncoderStringTable__serialize(
-                this.as_ptr(),
-                hot_strings.as_ptr(),
-                hot_strings.len(),
-                (&raw mut out).cast(),
-                append,
-            )
-        };
-        out
-    }
-    pub fn destroy(this: NonNull<EncoderStringTable>) {
-        // SAFETY: `this` was produced by `new`.
-        unsafe { Bun__EncoderStringTable__destroy(this.as_ptr()) };
-    }
-    /// The 4-byte cache slot for a module-info name (`EncoderStringTable::slotFor`).
-    pub fn slot_for_wtf8(this: NonNull<EncoderStringTable>, wtf8: &[u8]) -> u32 {
-        match bun_core::strings::wtf8_to_utf16_alloc(wtf8) {
-            // SAFETY: `this` is a live table; the slice is valid for the call.
-            None => unsafe {
-                Bun__EncoderStringTable__slotForLatin1(this.as_ptr(), wtf8.as_ptr(), wtf8.len())
-            },
-            // SAFETY: as above.
-            Some(units) => unsafe {
-                Bun__EncoderStringTable__slotForUTF16(this.as_ptr(), units.as_ptr(), units.len())
-            },
-        }
-    }
-}
-
-bun_opaque::opaque_ffi! {
-    /// One `JSC::BytecodeLinkEncoder`: every chunk of a `--compile --bytecode` link encoded into one payload, laid out by a payload order file.
-    pub struct BytecodeLinkEncoder;
 }
 
 unsafe extern "C" {
@@ -294,7 +241,7 @@ impl Generated {
     }
 }
 
-/// Link-time entry point for lower-tier crates (declared `extern "Rust"` in
+/// Link-time entry point for lower-tier crates (declared with `declare_linked!` in
 /// `bun_bundler`). Generic "generate JSC bytecode off the main JS thread"
 /// helper: marks the calling thread as a bytecode-only thread (so WTF timer
 /// callbacks don't try to reach a non-existent VM), initializes JSC, generates
@@ -303,7 +250,7 @@ impl Generated {
 ///
 /// Symbol is definer-prefixed (`__bun_jsc_*`) per LAYERING_AUDIT — the body is
 /// jsc-internal setup, not bundler logic.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_bundler)]
 pub(crate) fn __bun_jsc_generate_cached_bytecode(
     format: Format,
     source: &[u8],
@@ -337,7 +284,7 @@ pub fn generate(format: Format, source: &[u8], url: &BunString, depth: u32) -> O
 }
 
 /// A `JSC::BytecodeLinkEncoder` on the calling thread's bytecode VM; every later call must come from the same thread.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_bundler)]
 pub(crate) fn __bun_jsc_bytecode_link_encoder_new(
     external_strings: NonNull<EncoderStringTable>,
     hot_functions: &[u64],
@@ -362,7 +309,7 @@ pub(crate) fn __bun_jsc_bytecode_link_encoder_new(
     }
 }
 
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_bundler)]
 pub(crate) fn __bun_jsc_bytecode_link_encoder_destroy(encoder: NonNull<BytecodeLinkEncoder>) {
     // SAFETY: `encoder` came from `__bun_jsc_bytecode_link_encoder_new` and is not used again.
     unsafe { Bun__BytecodeLinkEncoder__destroy(encoder.as_ptr()) }
@@ -370,7 +317,7 @@ pub(crate) fn __bun_jsc_bytecode_link_encoder_destroy(encoder: NonNull<BytecodeL
 
 /// Parses `source` and adds it to the link's payload; false on a parse error. The source text is what `from_source` would
 /// encode; `names` is what an order file calls its code.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_bundler)]
 pub(crate) fn __bun_jsc_bytecode_link_encoder_add_module(
     encoder: NonNull<BytecodeLinkEncoder>,
     format: Format,
@@ -404,7 +351,7 @@ pub(crate) fn __bun_jsc_bytecode_link_encoder_add_module(
 }
 
 /// This executable's internal module `id` as a module of the link; false if it does not parse.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_bundler)]
 pub(crate) fn __bun_jsc_bytecode_link_encoder_add_internal_module(
     encoder: NonNull<BytecodeLinkEncoder>,
     id: u32,
@@ -417,7 +364,7 @@ pub(crate) fn __bun_jsc_bytecode_link_encoder_add_internal_module(
 
 /// Same, for an internal module of another bun executable (cross-compiling), as
 /// `__bun_jsc_generate_internal_module_bytecode_from_source` takes it.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_bundler)]
 pub(crate) fn __bun_jsc_bytecode_link_encoder_add_internal_module_from_source(
     encoder: NonNull<BytecodeLinkEncoder>,
     source: &[u8],
@@ -447,7 +394,7 @@ pub(crate) fn __bun_jsc_bytecode_link_encoder_add_internal_module_from_source(
 /// The payload, each module's cache-entry offset in it (in the order of the successful `add_*` calls), where each of the
 /// payload's regions ends (`JSC::BytecodeLinkEncoder`), how many of the order files' hot functions are functions
 /// of this link, and for each module how many functions with code its names did not cover.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_bundler)]
 pub(crate) fn __bun_jsc_bytecode_link_encoder_finish(
     encoder: NonNull<BytecodeLinkEncoder>,
     module_count: usize,
@@ -495,25 +442,51 @@ pub fn destroy_bytecode_cache_vm() {
 }
 
 /// Serialize the shared string table into an owned buffer for the standalone graph, then free the table.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_bundler)]
 pub(crate) fn __bun_jsc_encoder_string_table_take(
     table: NonNull<EncoderStringTable>,
     hot_strings: &[u64],
 ) -> Box<[u8]> {
-    let bytes = EncoderStringTable::serialize(table, hot_strings).into_boxed_slice();
-    EncoderStringTable::destroy(table);
-    bytes
+    let mut out = Vec::<u8>::new();
+    unsafe extern "C" fn append(ctx: *mut core::ffi::c_void, bytes: *const u8, len: usize) {
+        // SAFETY: `ctx` is `&mut Vec<u8>`; `bytes` valid for `len`.
+        unsafe {
+            (*ctx.cast::<Vec<u8>>()).extend_from_slice(core::slice::from_raw_parts(bytes, len))
+        };
+    }
+    // SAFETY: `EncoderStringTableHandle`, the only caller, owns `table` and does not use it again. `append` receives
+    // `&mut out`.
+    unsafe {
+        Bun__EncoderStringTable__serialize(
+            table.as_ptr(),
+            hot_strings.as_ptr(),
+            hot_strings.len(),
+            (&raw mut out).cast(),
+            append,
+        );
+        Bun__EncoderStringTable__destroy(table.as_ptr());
+    }
+    out.into_boxed_slice()
 }
 
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_bundler)]
 pub(crate) fn __bun_jsc_encoder_string_table_slot(
     table: NonNull<EncoderStringTable>,
     wtf8: &[u8],
 ) -> u32 {
-    EncoderStringTable::slot_for_wtf8(table, wtf8)
+    match bun_core::strings::wtf8_to_utf16_alloc(wtf8) {
+        // SAFETY: `EncoderStringTableHandle`, the only caller, owns `table`. The slice is valid for the call.
+        None => unsafe {
+            Bun__EncoderStringTable__slotForLatin1(table.as_ptr(), wtf8.as_ptr(), wtf8.len())
+        },
+        // SAFETY: as above.
+        Some(units) => unsafe {
+            Bun__EncoderStringTable__slotForUTF16(table.as_ptr(), units.as_ptr(), units.len())
+        },
+    }
 }
 
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_bundler)]
 pub(crate) fn __bun_jsc_wtf_string_hash(wtf8: &[u8]) -> u32 {
     unsafe extern "C" {
         fn Bun__WTFStringHashLatin1(ptr: *const u8, len: usize) -> u32;
@@ -527,15 +500,15 @@ pub(crate) fn __bun_jsc_wtf_string_hash(wtf8: &[u8]) -> u32 {
     }
 }
 
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_bundler)]
 pub(crate) fn __bun_jsc_encoder_string_table_new() -> NonNull<EncoderStringTable> {
     crate::initialize(crate::InitializeOptions::default());
-    EncoderStringTable::new()
+    Bun__EncoderStringTable__create()
 }
 
 /// `bun build --compile --bytecode`: this executable's builtins section — header, module index and sources
 /// (`bun_exe_format::builtins::Builtins::parse` reads it).
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_bundler)]
 pub(crate) fn __bun_jsc_host_builtins() -> &'static [u8] {
     let mut length: usize = 0;
     // SAFETY: returns a pointer to immutable section data that lives for the whole process, and its length.
@@ -548,7 +521,7 @@ pub(crate) fn __bun_jsc_host_builtins() -> &'static [u8] {
 /// `bun build --compile --bytecode`: bytecode for this executable's internal module `id` (an InternalModuleRegistry
 /// field index), generated the way InternalModuleRegistry consumes it. `depth` bounds nested-function code blocks
 /// (`u32::MAX` = all of them; 0 = just the module wrapper's own).
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_bundler)]
 pub(crate) fn __bun_jsc_generate_internal_module_bytecode(
     id: u32,
     depth: u32,
@@ -564,7 +537,7 @@ pub(crate) fn __bun_jsc_generate_internal_module_bytecode(
 
 /// Same, for an internal module of another bun executable (cross-compiling): `source`, `name` and `url` are that
 /// module's entry in the other executable's builtins section and `source_stamp` is that section's stamp.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_bundler)]
 pub(crate) fn __bun_jsc_generate_internal_module_bytecode_from_source(
     source: &[u8],
     name: &[u8],

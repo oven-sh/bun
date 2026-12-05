@@ -776,7 +776,7 @@ pub(crate) mod command {
     }
 
     fn is_permission_flag(word: &[u8]) -> bool {
-        word == b"--permission"
+        matches!(word.strip_prefix(b"--permission"), Some([] | [b'=', ..]))
             || (word.strip_prefix(b"--")).is_some_and(crate::permission::is_flag_among_quotes)
     }
 
@@ -818,7 +818,7 @@ pub(crate) mod command {
         let is_given = (argv.iter().skip(1).take(of_environment))
             .chain(command_line)
             .any(is_permission_flag)
-            || node_options.iter().any(|word| word == b"--permission");
+            || node_options.iter().any(|word| is_permission_flag(word));
         if is_given {
             Output::err_generic("--permission can't be used with this command", ());
             Global::exit(1);

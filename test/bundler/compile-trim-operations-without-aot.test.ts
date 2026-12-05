@@ -650,6 +650,22 @@ describe.skipIf(!canTrim)("an executable built with --trim and without --aot", (
     expect(model.features.filter(each => families.includes(each.name) && !removed.has(each.index))).toEqual([]);
   }, 600_000);
 
+  test("starts a Worker", async () => {
+    using dir = tempDir("compile-trim-worker-without-aot", {
+      "main.ts": `
+        const worker = new Worker(new URL("./worker.ts", import.meta.url).href);
+        worker.onmessage = ({ data }) => (console.log(data), worker.terminate());`,
+      "worker.ts": `postMessage("started");`,
+    });
+    const cmd = [bunExe(), "build", "--compile", "--trim", "main.ts", "worker.ts", "--outfile", "main"];
+    expect(await spawned(cmd, String(dir), bunEnv)).toMatchObject({ exitCode: 0 });
+    const executable = join(String(dir), "main" + (isWindows ? ".exe" : ""));
+    for (const BUN_OPTIONS of [undefined, "--experimental-web-worker"]) {
+      const ran = await spawned([executable], String(dir), { ...bunEnv, BUN_OPTIONS });
+      expect(ran).toMatchObject({ stdout: "started\n", stderr: "", exitCode: 0 });
+    }
+  });
+
   test("every family has a program here", () => {
     expect(Object.keys(programs).map(file => file.split(".")[0])).toEqual(families);
   });

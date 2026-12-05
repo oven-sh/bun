@@ -1,3 +1,6 @@
+// The private header below is written against the C++ API, which the define (Windows) leaves out.
+#undef BORINGSSL_NO_CXX
+
 #include "CipherModes.h"
 
 #include <algorithm>

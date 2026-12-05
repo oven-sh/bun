@@ -368,12 +368,7 @@ void us_socket_read_now(struct us_socket_t *s) {
     }
     struct pollfd pollfd = { .fd = us_poll_fd(&s->p), .events = POLLIN };
     int hangup = poll(&pollfd, 1, 0) == 1 && (pollfd.revents & POLLHUP);
-
-    /* A callback can tick the loop, which must not free the socket that this dispatch still reads. */
-    struct us_loop_t *loop = s->group->loop;
-    loop->data.tick_depth++;
     us_internal_dispatch_ready_poll(&s->p, 0, hangup ? LIBUS_POLL_HANGUP : 0, LIBUS_SOCKET_READABLE);
-    loop->data.tick_depth--;
 }
 #endif
 
@@ -937,24 +932,24 @@ int us_socket_keepalive_probes(us_socket_r s, unsigned int interval, unsigned in
     return bsd_socket_keepalive_probes(us_poll_fd((struct us_poll_t *) s), interval, count);
 }
 
-static void us_internal_socket_pause(struct us_socket_t *s, int request_writable) {
+void us_socket_pause(struct us_socket_t *s) {
     if (s->flags.is_paused) return;
     // closed cannot be paused because it is already closed
     if (us_socket_is_closed(s)) return;
     // we are readable and writable so we can just pause readable side; after our FIN nothing new waits for writable
     us_poll_change(&s->p, s->group->loop,
-                   request_writable && us_internal_socket_can_raw_write(s) ? LIBUS_SOCKET_WRITABLE : us_poll_events(&s->p) & LIBUS_SOCKET_WRITABLE);
+                   us_internal_socket_can_raw_write(s) ? LIBUS_SOCKET_WRITABLE : us_poll_events(&s->p) & LIBUS_SOCKET_WRITABLE);
     s->flags.is_paused = 1;
 }
 
-static void us_internal_socket_resume(struct us_socket_t *s, int request_writable) {
+void us_socket_resume(struct us_socket_t *s) {
     if (!s->flags.is_paused) return;
     s->flags.is_paused = 0;
     // closed cannot be resumed
     if (us_socket_is_closed(s)) return;
 
     int events = (s->read_eof ? 0 : LIBUS_SOCKET_READABLE) | (us_poll_events(&s->p) & LIBUS_SOCKET_WRITABLE);
-    if ((request_writable || s->flags.last_write_failed) && !us_socket_is_shut_down(s)) {
+    if (!us_socket_is_shut_down(s)) {
         // still writable: a FIN of ours would have left the socket read-only
         events |= LIBUS_SOCKET_WRITABLE;
     }
@@ -967,20 +962,4 @@ static void us_internal_socket_resume(struct us_socket_t *s, int request_writabl
         int err = LIBUS_ERR;
         us_internal_loop_close_unresumable_socket(s->group->loop, s, err > 2 ? err : LIBUS_ECONNRESET);
     }
-}
-
-void us_socket_pause(struct us_socket_t *s) {
-    us_internal_socket_pause(s, 1);
-}
-
-void us_socket_resume(struct us_socket_t *s) {
-    us_internal_socket_resume(s, 1);
-}
-
-void us_socket_hold_reads(struct us_socket_t *s) {
-    us_internal_socket_pause(s, 0);
-}
-
-void us_socket_release_reads(struct us_socket_t *s) {
-    us_internal_socket_resume(s, 0);
 }

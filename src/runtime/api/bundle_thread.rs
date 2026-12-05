@@ -11,7 +11,7 @@ use bun_bundler::bundle_v2::dispatch::Turn;
 use bun_core::{Generation, Output, zstr};
 use bun_event_loop::BoxedTask;
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{LoopKind, Ticket, VmHandle};
+use bun_jsc::{Ticket, VmHandle};
 use bun_threading::guarded::GuardedLock;
 use bun_threading::{Condition, Guarded, Mutex};
 
@@ -307,8 +307,7 @@ pub(crate) fn unpark(call: u64) {
 }
 
 pub(super) fn enqueue(task: Box<JSBundleCompletionTask>, vm: &VirtualMachine, call: Option<u64>) {
-    // A `setup()` can settle while a macro runs.
-    let (ticket, vm) = (vm.ticket_of(LoopKind::Regular), vm.handle());
+    let (ticket, vm) = (vm.ticket(), vm.handle());
     let mut state = STATE.lock();
     let queued = state.tick_clock();
     let call = call.unwrap_or(queued);
@@ -444,7 +443,7 @@ fn watch() -> ! {
         drop(state);
         for vm in to_probe {
             let probe = Box::new(StuckBuildsProbe { progress });
-            let _ = vm.post::<StuckBuildsProbe>(LoopKind::Regular, probe);
+            let _ = vm.post::<StuckBuildsProbe>(probe);
         }
         state = STATE.lock();
     }

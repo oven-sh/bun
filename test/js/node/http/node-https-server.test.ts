@@ -232,6 +232,29 @@ console.log(typeof server.listen, typeof server.close, server.listening);
   expect(exitCode).toBe(0);
 });
 
+test("the other built-in modules load with a polluted Object.prototype", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "--no-warnings",
+      "-e",
+      `
+const names = require("node:module").builtinModules.filter(name => !name.includes(":"));
+Object.prototype.get = function () {};
+Object.prototype.set = function () {};
+for (const name of names) require(name);
+console.log("loaded");
+`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr }).toEqual({ stdout: "loaded\n", stderr: "" });
+  expect(exitCode).toBe(0);
+});
+
 test("loading node:https does not load node:tls until Server is read", async () => {
   // https.Server is set up on first read because its parent class lives in node:tls.
   await using proc = Bun.spawn({

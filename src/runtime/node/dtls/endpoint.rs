@@ -1,5 +1,5 @@
 use core::cell::Cell;
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 use core::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -8,8 +8,8 @@ use bun_core::{String as BunString, ZBox, strings};
 use bun_io::JsKeepAlive;
 use bun_jsc::bindgen::{Callable, JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::{
-    AbortHandle, ContextId, ErrorCode, JSGlobalObject, JSObject, JSValue, JsCell, JsError, JsRef,
-    JsResult, StringJsc,
+    AbortHandle, AbortHandleOf, ContextId, ErrorCode, JSGlobalObject, JSObject, JSValue, JsCell,
+    JsError, JsRef, JsResult, StringJsc,
 };
 use bun_ptr::{BackRef, RefPtr};
 use bun_sys::net::Address;
@@ -41,6 +41,9 @@ enum Stat {
     ServerRefusedCount,
 }
 
+/// A record of the largest size, RFC 6347, section 4.1.
+const LARGEST_RECORD: i32 = 13 + 16384 + 2048;
+
 #[derive(bun_ptr::CellRefCounted)]
 pub(crate) struct Endpoint {
     ref_count: Cell<u32>,
@@ -48,7 +51,7 @@ pub(crate) struct Endpoint {
     pub(crate) this_value: JsCell<JsRef>,
     global: BackRef<JSGlobalObject>,
     script_context: ContextId,
-    abort_handle: AbortHandle,
+    abort_handle: AbortHandleOf<Self>,
     keep_alive: JsKeepAlive,
     options: DTLSEndpointOptions,
     /// It points at `self`.
@@ -64,24 +67,17 @@ pub(crate) struct Endpoint {
     stats: [Cell<u64>; 11],
 }
 
-bun_jsc::impl_abort_handle_owner!(
-    Endpoint,
-    abort_handle,
+bun_jsc::impl_abort_handle_owner!(Endpoint, abort_handle, |this, _cause| {
     // SAFETY: trait contract: `this` is live.
-    keep_alive = |this| -> RefPtr<Endpoint> { unsafe { RefPtr::init_ref(this) } },
-    |this, _cause| {
-        // SAFETY: as above.
-        unsafe { &*this }.close()
-    }
-);
+    unsafe { RefPtr::init_ref(this) }.close()
+});
 
-fn endpoint_of(socket: *mut uws::udp::Socket) -> RefPtr<Endpoint> {
-    let user = uws::udp::Socket::opaque_mut(socket).user();
+fn endpoint_of(socket: &uws::udp::WithUser<Endpoint>) -> RefPtr<Endpoint> {
     // SAFETY: `bind` set it, and `close` closes the socket before the wrapper lets go of the endpoint.
-    unsafe { RefPtr::init_ref(user.cast::<Endpoint>()) }
+    unsafe { RefPtr::init_ref(core::ptr::from_ref(socket.user()).cast_mut()) }
 }
 
-fn on_data(socket: *mut uws::udp::Socket, packets: uws::udp::Packets<'_>) {
+fn on_data(socket: &uws::udp::WithUser<Endpoint>, packets: uws::udp::Packets<'_>) {
     let endpoint = endpoint_of(socket);
     for packet in packets {
         if endpoint.destroyed.get() || endpoint.global().has_exception() {
@@ -95,7 +91,7 @@ fn on_data(socket: *mut uws::udp::Socket, packets: uws::udp::Packets<'_>) {
     }
 }
 
-extern "C" fn on_drain(socket: *mut uws::udp::Socket) {
+extern "C" fn on_drain(socket: &uws::udp::WithUser<Endpoint>) {
     let endpoint = endpoint_of(socket);
     while let Some((peer, datagram)) = endpoint.unsent.with_mut(VecDeque::pop_front) {
         if let Ok(false) = endpoint.try_send(peer, &datagram) {
@@ -107,7 +103,7 @@ extern "C" fn on_drain(socket: *mut uws::udp::Socket) {
     }
 }
 
-extern "C" fn on_close(socket: *mut uws::udp::Socket) {
+extern "C" fn on_close(socket: &uws::udp::WithUser<Endpoint>) {
     let endpoint = endpoint_of(socket);
     // `None`: `close` took it. Otherwise the loop gave up on the socket.
     if let Some(lost) = endpoint.socket.take() {
@@ -117,7 +113,11 @@ extern "C" fn on_close(socket: *mut uws::udp::Socket) {
     }
 }
 
-extern "C" fn on_recv_error(socket: *mut uws::udp::Socket, errno: c_int, _is_errqueue: c_int) {
+extern "C" fn on_recv_error(
+    socket: &uws::udp::WithUser<Endpoint>,
+    errno: c_int,
+    _is_errqueue: c_int,
+) {
     let endpoint = endpoint_of(socket);
     let global = endpoint.global();
     if global.has_exception() {
@@ -246,9 +246,8 @@ impl Endpoint {
         &self.options
     }
 
-    fn socket(&self) -> Option<&mut uws::udp::Socket> {
-        let socket = self.socket.get().as_ref()?;
-        Some(uws::udp::Socket::opaque_mut(socket.as_ptr()))
+    fn socket(&self) -> Option<&uws::udp::Socket> {
+        self.socket.get().as_deref()
     }
 
     fn count(&self, stat: Stat, amount: u64) {
@@ -302,11 +301,12 @@ impl Endpoint {
             address.set_scope_id(peer.scope_id());
         }
         let address = address.into_storage();
-        let sent = socket.send(
-            &[datagram.as_ptr()],
-            &[datagram.len()],
-            &[(&raw const address).cast::<c_void>()],
-        );
+        let sent = socket.send(&[uws::udp::Datagram {
+            payload: datagram.into(),
+            address: uws::udp::Peer {
+                storage: Some(&address),
+            },
+        }]);
         match get_us_error::<true>(sent, bun_sys::Tag::send) {
             // The queue of the interface is full. No event says when it is not: the datagram is lost on its way.
             Some(error) if error.get_errno() == bun_sys::E::ENOBUFS => Ok(true),
@@ -461,38 +461,49 @@ impl Endpoint {
             flags |= uws::LIBUS_LISTEN_REUSE_PORT | uws::LIBUS_LISTEN_DISALLOW_REUSE_PORT_FAILURE;
         }
         let mut errno: c_int = 0;
-        let Some(socket) = uws::udp::Socket::create(
-            uws::Loop::get(),
-            on_data,
-            on_drain,
-            on_close,
-            on_recv_error,
-            &ZBox::from_bytes(host),
-            port,
-            flags,
-            Some(&mut errno),
-            self.as_ptr().cast(),
-        ) else {
+        // SAFETY: `close` closes the socket before the wrapper lets go of the endpoint, and each callback takes a ref.
+        let created = unsafe {
+            uws::udp::OwnedSocket::create(
+                uws::Loop::get(),
+                on_data,
+                on_drain,
+                on_close,
+                on_recv_error,
+                uws::udp::HostOrFd::Host {
+                    host: &ZBox::from_bytes(host),
+                    port,
+                    options: flags,
+                },
+                &mut errno,
+                self.as_ptr(),
+            )
+        };
+        let Some(socket) = created else {
             return refuse(
                 bun_sys::SystemErrno::init(i64::from(errno)).unwrap_or(bun_sys::E::EINVAL),
             );
         };
-        let raw = uws::udp::Socket::opaque_mut(socket.as_ptr());
         let check = |status| match get_us_error::<true>(status, bun_sys::Tag::setsockopt) {
             Some(error) => Err(throw_uv_error(global, &error, "bind")),
             None => Ok(()),
         };
+        // macOS and FreeBSD refuse a datagram that is larger than the send buffer, which starts at 9216 bytes.
+        let mut send_buffer_size = 0;
+        check(socket.buffer_size(false, 0, &mut send_buffer_size))?;
+        if send_buffer_size < LARGEST_RECORD {
+            check(socket.buffer_size(false, LARGEST_RECORD, &mut 0))?;
+        }
         for (is_receive, size) in [
             (true, options.udp_receive_buffer_size),
             (false, options.udp_send_buffer_size),
         ] {
             if let Some(size) = size {
                 let size = i32::try_from(size).unwrap_or(i32::MAX);
-                check(raw.buffer_size(is_receive, size, &mut 0))?;
+                check(socket.buffer_size(is_receive, size, &mut 0))?;
             }
         }
         if let Some(ttl) = options.udp_ttl {
-            check(raw.set_unicast_ttl(ttl as i32))?;
+            check(socket.set_unicast_ttl(ttl as i32))?;
         }
         self.is_ipv6.set(address.is_ipv6());
         self.socket.set(Some(socket));
@@ -605,7 +616,7 @@ impl Endpoint {
             return Ok(JSValue::UNDEFINED);
         };
         #[cfg(windows)]
-        let fd = bun_sys::Fd::from_system(socket.fd() as usize as *mut c_void);
+        let fd = bun_sys::Fd::from_system(socket.fd() as usize as *mut core::ffi::c_void);
         #[cfg(not(windows))]
         let fd = bun_sys::Fd::from_native(socket.fd());
         let address = bun_sys::net::getsockname(fd).ok();

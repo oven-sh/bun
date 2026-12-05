@@ -29,8 +29,9 @@ pub use reg_exp::{Captures, JsRegExp};
 /// Makes `'a` invariant, so two calls' lifetimes never unify.
 type InvariantLifetime<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
 type NotSend = PhantomData<*mut ()>;
-/// As `bun_opaque::opaque_handle!`: a reference to it is a bare pointer to LLVM (no `noalias`).
-type OpaqueFfi = (UnsafeCell<[usize; 0]>, PhantomPinned);
+/// As `bun_opaque::opaque_handle!`: a shared reference to it is a bare pointer to LLVM (no `noalias`).
+#[repr(C)]
+struct OpaqueFfi(UnsafeCell<[usize; 0]>, PhantomData<PhantomPinned>);
 
 // ───────────────────────────── capabilities ─────────────────────────────
 
@@ -42,6 +43,8 @@ pub struct JsHeap<'a>(OpaqueFfi, InvariantLifetime<'a>, NotSend);
 #[repr(C)]
 pub struct JsScope<'a> {
     pub heap: JsHeap<'a>,
+    /// Makes `JsScope` `!UnsafeUnpin` (`PhantomData<PhantomPinned>` does not). Not in `JsHeap`, which must be FFI-safe.
+    _pin: PhantomPinned,
 }
 
 impl<'a> JsHeap<'a> {

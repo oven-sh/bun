@@ -232,7 +232,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketParseHeard, (JSC::JSGloba
     auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(callFrame->thisValue());
     auto* chunk = dynamicDowncast<JSC::JSArrayBufferView>(callFrame->argument(0));
     if (thisObject && chunk) [[likely]] {
-        thisObject->parseHeard(chunk->span());
+        thisObject->parseHeard(chunk->span(), callFrame->argument(1).isTrue());
     }
     return JSValue::encode(JSC::jsUndefined());
 }

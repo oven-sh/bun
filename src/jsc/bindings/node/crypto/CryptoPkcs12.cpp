@@ -39,11 +39,11 @@ JSC_DEFINE_HOST_FUNCTION(jsParsePKCS12, (JSGlobalObject * lexicalGlobalObject, C
     }
 
     const uint8_t* cursor = bundle.data();
-    bssl::UniquePtr<PKCS12> pkcs12(d2i_PKCS12(nullptr, &cursor, bundle.size()));
+    DeleteFnPtr<PKCS12, PKCS12_free> pkcs12(d2i_PKCS12(nullptr, &cursor, bundle.size()));
     EVP_PKEY* rawKey = nullptr;
     X509* rawCertificate = nullptr;
-    STACK_OF(X509)* rawAdditional = nullptr;
-    if (!pkcs12 || !PKCS12_parse(pkcs12.get(), passphrase.isEmpty() ? nullptr : reinterpret_cast<const char*>(passphrase.begin()), &rawKey, &rawCertificate, &rawAdditional)) {
+    STACK_OF(X509)* additional = nullptr;
+    if (!pkcs12 || !PKCS12_parse(pkcs12.get(), passphrase.isEmpty() ? nullptr : reinterpret_cast<const char*>(passphrase.begin()), &rawKey, &rawCertificate, &additional)) {
         uint32_t error = ERR_get_error();
         if (!pkcs12 || (ERR_GET_LIB(error) == ERR_LIB_PKCS8 && ERR_GET_REASON(error) == PKCS8_R_BAD_PKCS12_DATA))
             return ERR::CRYPTO_OPERATION_FAILED(scope, lexicalGlobalObject, "Input is not a valid PKCS#12 structure"_s);
@@ -52,7 +52,7 @@ JSC_DEFINE_HOST_FUNCTION(jsParsePKCS12, (JSGlobalObject * lexicalGlobalObject, C
     }
     EVPKeyPointer key(rawKey);
     X509Pointer certificate(rawCertificate);
-    bssl::UniquePtr<STACK_OF(X509)> additional(rawAdditional);
+    auto freeAdditional = makeScopeExit([&] { sk_X509_pop_free(additional, X509_free); });
 
     JSValue keyValue = jsNull();
     if (key)
@@ -67,7 +67,7 @@ JSC_DEFINE_HOST_FUNCTION(jsParsePKCS12, (JSGlobalObject * lexicalGlobalObject, C
 
     auto* additionalValue = constructEmptyArray(lexicalGlobalObject, nullptr);
     RETURN_IF_EXCEPTION(scope, {});
-    for (unsigned i = 0; X509* next = sk_X509_shift(additional.get()); ++i) {
+    for (unsigned i = 0; X509* next = sk_X509_shift(additional); ++i) {
         auto* item = JSX509Certificate::create(vm, certificateStructure, lexicalGlobalObject, X509Pointer(next));
         RETURN_IF_EXCEPTION(scope, {});
         additionalValue->putDirectIndex(lexicalGlobalObject, i, item);

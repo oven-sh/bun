@@ -16,3 +16,4 @@ fixtures/snapshot/*
 fixtures/repl*
 .tmp.*
 **/fails.txt
+addons/*/build

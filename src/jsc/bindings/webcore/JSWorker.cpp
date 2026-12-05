@@ -64,6 +64,8 @@
 #include <wtf/URL.h>
 #include "SerializedScriptValue.h"
 #include "BunProcess.h"
+#include "InternalModuleRegistry.h"
+#include "PathInlines.h"
 #include "JSEnvironmentVariableMap.h"
 #include <JavaScriptCore/JSMap.h>
 
@@ -96,6 +98,88 @@ static JSC_DECLARE_CUSTOM_SETTER(setJSWorker_onerror);
 using JSWorkerPrototype = JSDOMPrototype<JSWorker>;
 using JSWorkerDOMConstructor = JSDOMConstructor<JSWorker>;
 
+extern "C" bool Bun__Node__hasExperimentalWebWorker(JSGlobalObject*);
+
+// A member of WorkerOptions. `values` are those of an enumeration, the default first.
+static String convertWorkerOption(JSGlobalObject* globalObject, JSObject* options, ASCIILiteral name, ASCIILiteral type, std::initializer_list<ASCIILiteral> values)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue value = options ? options->get(globalObject, Identifier::fromString(vm, name)) : jsUndefined();
+    RETURN_IF_EXCEPTION(scope, {});
+    if (value.isUndefined())
+        return values.size() ? String(*values.begin()) : emptyString();
+    String string = value.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (values.size() && std::ranges::none_of(values, [&](auto it) { return string == it; }))
+        Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_VALUE, makeString("Failed to construct 'Worker': "_s, name, " in Argument 2 '"_s, StringView(string).left(128), "' is not a valid enum value of type "_s, type, '.'));
+    return string;
+}
+
+// --experimental-web-worker: https://html.spec.whatwg.org/multipage/workers.html#dom-worker
+static NEVER_INLINE JSC::EncodedJSValue constructWebWorker(JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame, JSDOMGlobalObject& realm, ScriptExecutionContext& context)
+{
+    auto& vm = JSC::getVM(lexicalGlobalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+
+    String scriptURL = convert<IDLUSVString>(*lexicalGlobalObject, callFrame->uncheckedArgument(0));
+    RETURN_IF_EXCEPTION(scope, {});
+    JSValue options = callFrame->argument(1);
+    if (!options.isUndefinedOrNull() && !options.isObject())
+        return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "Failed to construct 'Worker': Argument 2 cannot be converted to a dictionary"_s);
+    convertWorkerOption(lexicalGlobalObject, options.getObject(), "credentials"_s, "RequestCredentials"_s, { "same-origin"_s, "omit"_s, "include"_s });
+    RETURN_IF_EXCEPTION(scope, {});
+    String name = convertWorkerOption(lexicalGlobalObject, options.getObject(), "name"_s, "DOMString"_s, {});
+    RETURN_IF_EXCEPTION(scope, {});
+    String type = convertWorkerOption(lexicalGlobalObject, options.getObject(), "type"_s, "WorkerType"_s, { "classic"_s, "module"_s });
+    RETURN_IF_EXCEPTION(scope, {});
+
+    auto throwDOMException = [&](ExceptionCode code, const String& message) {
+        JSValue exception = createDOMExceptionObject(lexicalGlobalObject, code, message);
+        RETURN_IF_EXCEPTION(scope, encodedJSValue());
+        throwException(lexicalGlobalObject, scope, exception);
+        return encodedJSValue();
+    };
+    WTF::URL base { webWorkerURLOfThread(globalObject) };
+    if (base.isNull() && !WTF::URL { scriptURL }.isValid()) {
+        JSValue cwdValue = Bun::getCachedCwd(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        String cwd = cwdValue.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        base = WTF::URL::fileURLWithFileSystemPath(cwd.endsWith(PLATFORM_SEP_s) ? cwd : makeString(cwd, PLATFORM_SEP_s));
+    }
+    WTF::URL url { base, scriptURL };
+    if (!url.isValid())
+        return throwDOMException(SyntaxError, makeString("Failed to parse URL: "_s, scriptURL));
+
+    String source;
+    if (Bun::isDataOrBlobURL(url.string())) {
+        if (Bun::isCodeGenerationFromStringsStrictByFlags()) [[unlikely]]
+            return throwVMError(lexicalGlobalObject, scope, Bun::createCodeGenerationFromStringsError(lexicalGlobalObject));
+        source = scriptOfURL(globalObject, url.string(), true);
+        if (source.isNull()) {
+            auto* structure = structureForNewTarget<Worker>(lexicalGlobalObject, callFrame);
+            RETURN_IF_EXCEPTION(scope, {});
+            auto worker = Worker::createWithoutScript(context, makeString("Failed to fetch the worker script: "_s, url.string()));
+            RELEASE_AND_RETURN(scope, JSValue::encode(toJSNewlyCreated<IDLInterface<Worker>>(*lexicalGlobalObject, realm, scope, structure, WTF::move(worker))));
+        }
+    } else if (!url.protocolIsFile())
+        return throwDOMException(NotSupportedError, makeString("Worker scripts must be file:, data: or blob: URLs: "_s, url.string()));
+
+    JSValue module = Bun::DeclaredModuleLoad::requireNamedAtRunTime(globalObject, Bun::InternalModuleRegistry::InternalWorkerWeb, Bun::ErrorCode::MODULE_NOT_FOUND);
+    RETURN_IF_EXCEPTION(scope, {});
+    JSValue start = module.get(globalObject, Identifier::fromString(vm, "start"_s));
+    RETURN_IF_EXCEPTION(scope, {});
+    MarkedArgumentBuffer arguments;
+    arguments.append(callFrame->newTarget());
+    arguments.append(jsString(vm, url.string()));
+    arguments.append(source.isNull() ? jsUndefined() : jsString(vm, source));
+    arguments.append(jsString(vm, type));
+    arguments.append(jsString(vm, name));
+    RELEASE_AND_RETURN(scope, JSValue::encode(JSC::call(globalObject, start, jsUndefined(), arguments, "start"_s)));
+}
+
 template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSWorkerDOMConstructor::construct(JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame)
 {
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(WorkerConstructor, JSWorkerDOMConstructor::construct);
@@ -109,6 +193,8 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
     auto* context = castedThis->scriptExecutionContext();
     if (!context) [[unlikely]]
         return throwConstructorScriptExecutionContextUnavailableError(*lexicalGlobalObject, throwScope, "Worker"_s);
+    if (!callFrame->argument(2).isObject() && !vm.hasCompiledCode() && !JSC::isFeatureRemoved(Bun::Feature::Tools) && Bun__Node__hasExperimentalWebWorker(globalObject)) [[unlikely]]
+        RELEASE_AND_RETURN(throwScope, constructWebWorker(lexicalGlobalObject, callFrame, *castedThis->globalObject(), *context));
     EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
     String scriptUrl;
     if (auto* domUrl = dynamicDowncast<JSDOMURL>(argument0.value()); domUrl && domUrl->wrapped().href().isValid()) {
@@ -136,6 +222,10 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
         nodeWorkerObject = callFrame->argument(2);
         options.kind = WorkerOptions::Kind::Node;
         options.isModuleHooksThread = nodeWorkerObject.isObject() && asObject(nodeWorkerObject)->getDirect(vm, builtinNames(vm).isModuleHooksThreadPrivateName());
+        if (JSValue url = nodeWorkerObject.isObject() ? asObject(nodeWorkerObject)->getDirect(vm, builtinNames(vm).webWorkerURLPrivateName()) : JSValue()) {
+            options.webWorkerURL = url.toWTFString(lexicalGlobalObject).isolatedCopy();
+            RETURN_IF_EXCEPTION(throwScope, {});
+        }
     }
     Bun::Permission::check(lexicalGlobalObject, Bun::Permission::Scope::WorkerThreads);
     RETURN_IF_EXCEPTION(throwScope, {});
@@ -569,81 +659,21 @@ JSC_DEFINE_HOST_FUNCTION(jsWorkerPrototypeFunction_terminate, (JSGlobalObject * 
     return IDLOperation<JSWorker>::call<jsWorkerPrototypeFunction_terminateBody>(*lexicalGlobalObject, *callFrame, "terminate");
 }
 
-static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_postMessage1Body(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSWorker>::ClassParameter castedThis)
+static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_postMessageBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSWorker>::ClassParameter castedThis)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
-    UNUSED_PARAM(throwScope);
-    UNUSED_PARAM(callFrame);
-    auto& impl = castedThis->wrapped();
-    EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
-    auto message = convert<IDLAny>(*lexicalGlobalObject, argument0.value());
+    if (callFrame->argumentCount() < 1) [[unlikely]]
+        return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
+    auto transfer = convertTransferOrOptions(*lexicalGlobalObject, callFrame->argument(1));
     RETURN_IF_EXCEPTION(throwScope, {});
-    EnsureStillAliveScope argument1 = callFrame->uncheckedArgument(1);
-    auto transfer = convert<IDLSequence<IDLObject>>(*lexicalGlobalObject, argument1.value());
-    RETURN_IF_EXCEPTION(throwScope, {});
-    RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLUndefined>(*lexicalGlobalObject, throwScope, [&]() -> decltype(auto) { return impl.postMessage(*uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), WTF::move(message), WTF::move(transfer)); })));
-}
-
-static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_postMessage2Body(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSWorker>::ClassParameter castedThis)
-{
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
-    UNUSED_PARAM(throwScope);
-    UNUSED_PARAM(callFrame);
-    auto& impl = castedThis->wrapped();
-    EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
-    auto message = convert<IDLAny>(*lexicalGlobalObject, argument0.value());
-    RETURN_IF_EXCEPTION(throwScope, {});
-    EnsureStillAliveScope argument1 = callFrame->argument(1);
-    JSValue optionsValue = argument1.value();
-    StructuredSerializeOptions options;
-    if (optionsValue.isObject()) {
-        JSObject* optionsObject = asObject(optionsValue);
-        auto transferListValue = optionsObject->getIfPropertyExists(lexicalGlobalObject, Identifier::fromString(vm, "transfer"_s));
-        RETURN_IF_EXCEPTION(throwScope, {});
-        if (transferListValue) {
-            auto transferList = convert<IDLSequence<IDLObject>>(*lexicalGlobalObject, transferListValue);
-            RETURN_IF_EXCEPTION(throwScope, {});
-            options.transfer = WTF::move(transferList);
-        }
-    }
-
-    RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLUndefined>(*lexicalGlobalObject, throwScope, [&]() -> decltype(auto) { return impl.postMessage(*uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), WTF::move(message), WTF::move(options)); })));
-}
-
-static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_postMessageOverloadDispatcher(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSWorker>::ClassParameter castedThis)
-{
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
-    UNUSED_PARAM(throwScope);
-    UNUSED_PARAM(callFrame);
-    size_t argsCount = std::min<size_t>(2, callFrame->argumentCount());
-    if (argsCount == 1) {
-        RELEASE_AND_RETURN(throwScope, (jsWorkerPrototypeFunction_postMessage2Body(lexicalGlobalObject, callFrame, castedThis)));
-    }
-    if (argsCount == 2) {
-        JSValue distinguishingArg = callFrame->uncheckedArgument(1);
-        if (distinguishingArg.isUndefined())
-            RELEASE_AND_RETURN(throwScope, (jsWorkerPrototypeFunction_postMessage2Body(lexicalGlobalObject, callFrame, castedThis)));
-        if (distinguishingArg.isUndefinedOrNull())
-            RELEASE_AND_RETURN(throwScope, (jsWorkerPrototypeFunction_postMessage2Body(lexicalGlobalObject, callFrame, castedThis)));
-        {
-            bool success = hasIteratorMethod(lexicalGlobalObject, distinguishingArg);
-            RETURN_IF_EXCEPTION(throwScope, {});
-            if (success)
-                RELEASE_AND_RETURN(throwScope, (jsWorkerPrototypeFunction_postMessage1Body(lexicalGlobalObject, callFrame, castedThis)));
-        }
-        if (distinguishingArg.isObject())
-            RELEASE_AND_RETURN(throwScope, (jsWorkerPrototypeFunction_postMessage2Body(lexicalGlobalObject, callFrame, castedThis)));
-    }
-    return argsCount < 1 ? throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject)) : throwVMTypeError(lexicalGlobalObject, throwScope);
+    RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLUndefined>(*lexicalGlobalObject, throwScope, [&]() -> decltype(auto) { return castedThis->wrapped().postMessage(*lexicalGlobalObject, callFrame->uncheckedArgument(0), WTF::move(transfer)); })));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsWorkerPrototypeFunction_postMessage, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Worker, jsWorkerPrototypeFunction_postMessage);
-    return IDLOperation<JSWorker>::call<jsWorkerPrototypeFunction_postMessageOverloadDispatcher>(*lexicalGlobalObject, *callFrame, "postMessage");
+    return IDLOperation<JSWorker>::call<jsWorkerPrototypeFunction_postMessageBody>(*lexicalGlobalObject, *callFrame, "postMessage");
 }
 
 static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_refBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSWorker>::ClassParameter castedThis)
@@ -733,8 +763,7 @@ static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_getHeapSnapshotBody(
     // the map (worker terminated mid-round-trip), so the promise always settles.
     uint64_t reqId = worker.contextProxy().registerCrossVMRequest(vm, promise);
     auto parentId = globalObject->scriptExecutionContext()->identifier();
-    auto parentLoopKind = globalObject->scriptExecutionContext()->currentLoopKind();
-    bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([reqId, parentId, parentLoopKind, exposesNumericValues, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext& workerCtx) mutable {
+    bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([reqId, parentId, exposesNumericValues, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext& workerCtx) mutable {
         auto& vm = workerCtx.vm();
         vm.ensureHeapProfiler();
         auto& heapProfiler = *vm.heapProfiler();
@@ -744,7 +773,7 @@ static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_getHeapSnapshotBody(
         String snapshot = builder.json();
         heapProfiler.clearSnapshots();
 
-        ScriptExecutionContext::postTaskTo(parentId, parentLoopKind,
+        ScriptExecutionContext::postTaskTo(parentId,
             [reqId, protectedProxy = WTF::move(protectedProxy), snapshot = snapshot.isolatedCopy()](ScriptExecutionContext& parentCtx) {
                 resolveCrossVMRequest(protectedProxy.get(), reqId, parentCtx, [&](VM& vm, JSGlobalObject*) -> JSValue { return jsString(vm, snapshot); });
             });
@@ -766,13 +795,12 @@ static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_getHeapStatisticsBod
     auto* promise = JSC::JSPromise::create(vm, globalObject->promiseStructure());
     uint64_t reqId = worker.contextProxy().registerCrossVMRequest(vm, promise);
     auto parentId = globalObject->scriptExecutionContext()->identifier();
-    auto parentLoopKind = globalObject->scriptExecutionContext()->currentLoopKind();
-    bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([reqId, parentId, parentLoopKind, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext& workerCtx) mutable {
+    bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([reqId, parentId, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext& workerCtx) mutable {
         auto& wvm = workerCtx.vm();
         double heapSize = static_cast<double>(wvm.heap.size());
         double capacity = static_cast<double>(wvm.heap.capacity());
         double extra = static_cast<double>(wvm.heap.extraMemorySize());
-        ScriptExecutionContext::postTaskTo(parentId, parentLoopKind, [reqId, protectedProxy = WTF::move(protectedProxy), heapSize, capacity, extra](ScriptExecutionContext& parentCtx) {
+        ScriptExecutionContext::postTaskTo(parentId, [reqId, protectedProxy = WTF::move(protectedProxy), heapSize, capacity, extra](ScriptExecutionContext& parentCtx) {
             resolveCrossVMRequest(protectedProxy.get(), reqId, parentCtx, [&](VM& pvm, JSGlobalObject* go) -> JSValue {
                 JSObject* o = constructEmptyObject(go);
                 auto set = [&](ASCIILiteral k, double v) { o->putDirect(pvm, Identifier::fromString(pvm, k), jsNumber(v)); };
@@ -811,11 +839,10 @@ static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_startCpuProfileInter
     auto* promise = JSC::JSPromise::create(vm, globalObject->promiseStructure());
     uint64_t reqId = worker.contextProxy().registerCrossVMRequest(vm, promise);
     auto parentId = globalObject->scriptExecutionContext()->identifier();
-    auto parentLoopKind = globalObject->scriptExecutionContext()->currentLoopKind();
-    bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([reqId, parentId, parentLoopKind, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext& workerCtx) mutable {
+    bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([reqId, parentId, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext& workerCtx) mutable {
         if (!Bun::isCPUProfilerRunning())
             Bun::startCPUProfiler(workerCtx.vm());
-        ScriptExecutionContext::postTaskTo(parentId, parentLoopKind, [reqId, protectedProxy = WTF::move(protectedProxy)](ScriptExecutionContext& parentCtx) {
+        ScriptExecutionContext::postTaskTo(parentId, [reqId, protectedProxy = WTF::move(protectedProxy)](ScriptExecutionContext& parentCtx) {
             resolveCrossVMRequest(protectedProxy.get(), reqId, parentCtx, [](VM&, JSGlobalObject*) -> JSValue { return jsUndefined(); });
         });
     });
@@ -836,14 +863,13 @@ static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_stopCpuProfileIntern
     auto* promise = JSC::JSPromise::create(vm, globalObject->promiseStructure());
     uint64_t reqId = worker.contextProxy().registerCrossVMRequest(vm, promise);
     auto parentId = globalObject->scriptExecutionContext()->identifier();
-    auto parentLoopKind = globalObject->scriptExecutionContext()->currentLoopKind();
-    bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([reqId, parentId, parentLoopKind, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext& workerCtx) mutable {
+    bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([reqId, parentId, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext& workerCtx) mutable {
         WTF::String result;
         if (Bun::isCPUProfilerRunning())
             Bun::stopCPUProfiler(workerCtx.vm(), &result, nullptr);
         if (result.isEmpty())
             result = kEmptyCpuProfileJSON;
-        ScriptExecutionContext::postTaskTo(parentId, parentLoopKind, [reqId, protectedProxy = WTF::move(protectedProxy), result = result.isolatedCopy()](ScriptExecutionContext& parentCtx) {
+        ScriptExecutionContext::postTaskTo(parentId, [reqId, protectedProxy = WTF::move(protectedProxy), result = result.isolatedCopy()](ScriptExecutionContext& parentCtx) {
             resolveCrossVMRequest(protectedProxy.get(), reqId, parentCtx, [&](VM& vm, JSGlobalObject*) -> JSValue { return jsString(vm, result); });
         });
     });
@@ -868,7 +894,6 @@ static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_heapProfileInternalB
     auto* promise = JSC::JSPromise::create(vm, globalObject->promiseStructure());
     uint64_t reqId = worker.contextProxy().registerCrossVMRequest(vm, promise);
     auto parentId = globalObject->scriptExecutionContext()->identifier();
-    auto parentLoopKind = globalObject->scriptExecutionContext()->currentLoopKind();
     bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([=, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext& workerCtx) mutable {
         bool didStart = false;
         WTF::String profile;
@@ -878,7 +903,7 @@ static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_heapProfileInternalB
             profile = Bun::samplingHeapProfile(workerCtx.vm());
             Bun::stopSamplingHeap(workerCtx.vm());
         }
-        ScriptExecutionContext::postTaskTo(parentId, parentLoopKind, [reqId, didStart, protectedProxy = WTF::move(protectedProxy), profile = WTF::move(profile).isolatedCopy()](ScriptExecutionContext& parentCtx) {
+        ScriptExecutionContext::postTaskTo(parentId, [reqId, didStart, protectedProxy = WTF::move(protectedProxy), profile = WTF::move(profile).isolatedCopy()](ScriptExecutionContext& parentCtx) {
             resolveCrossVMRequest(protectedProxy.get(), reqId, parentCtx, [&](VM& vm, JSGlobalObject*) -> JSValue { return profile.isNull() ? jsBoolean(didStart) : jsString(vm, profile); });
         });
     });
@@ -897,8 +922,7 @@ static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_cpuUsageInternalBody
     auto* promise = JSC::JSPromise::create(vm, globalObject->promiseStructure());
     uint64_t reqId = worker.contextProxy().registerCrossVMRequest(vm, promise);
     auto parentId = globalObject->scriptExecutionContext()->identifier();
-    auto parentLoopKind = globalObject->scriptExecutionContext()->currentLoopKind();
-    bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([reqId, parentId, parentLoopKind, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext&) mutable {
+    bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([reqId, parentId, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext&) mutable {
         double user = 0;
         double sys = 0;
 #if OS(WINDOWS)
@@ -927,7 +951,7 @@ static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_cpuUsageInternalBody
         user = static_cast<double>(ru.ru_utime.tv_sec) * 1e6 + static_cast<double>(ru.ru_utime.tv_usec);
         sys = static_cast<double>(ru.ru_stime.tv_sec) * 1e6 + static_cast<double>(ru.ru_stime.tv_usec);
 #endif
-        ScriptExecutionContext::postTaskTo(parentId, parentLoopKind, [reqId, protectedProxy = WTF::move(protectedProxy), user, sys](ScriptExecutionContext& parentCtx) {
+        ScriptExecutionContext::postTaskTo(parentId, [reqId, protectedProxy = WTF::move(protectedProxy), user, sys](ScriptExecutionContext& parentCtx) {
             resolveCrossVMRequest(protectedProxy.get(), reqId, parentCtx, [&](VM& pvm, JSGlobalObject* go) -> JSValue {
                 JSObject* o = constructEmptyObject(go);
                 o->putDirect(pvm, Identifier::fromString(pvm, "user"_s), jsNumber(user));

@@ -241,17 +241,65 @@ pub(crate) fn body_of_data_url<'a>(
         .transpose()
 }
 
+/// <https://mimesniff.spec.whatwg.org/#javascript-mime-type>
+fn is_javascript_mime_type(serialized: &[u8]) -> bool {
+    let end = strings::index_of_char_usize(serialized, b';').unwrap_or(serialized.len());
+    matches!(
+        &serialized[..end],
+        b"application/ecmascript"
+            | b"application/javascript"
+            | b"application/x-ecmascript"
+            | b"application/x-javascript"
+            | b"text/ecmascript"
+            | b"text/javascript"
+            | b"text/javascript1.0"
+            | b"text/javascript1.1"
+            | b"text/javascript1.2"
+            | b"text/javascript1.3"
+            | b"text/javascript1.4"
+            | b"text/javascript1.5"
+            | b"text/jscript"
+            | b"text/livescript"
+            | b"text/x-ecmascript"
+            | b"text/x-javascript"
+    )
+}
+
+/// The text of a `data:` or `blob:` URL that holds JavaScript. Dead for any other URL.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__scriptOfURL(
+    global: &bun_jsc::JSGlobalObject,
+    url: &BunString,
+    allows_blob_without_type: bool,
+) -> BunString {
+    use crate::webcore::BlobExt as _;
+    let decode =
+        |bytes: &[u8]| BunString::clone_utf8(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes));
+    let url = url.to_utf8();
+    let Some(blob_id) = url.slice().strip_prefix(b"blob:") else {
+        return process_data_url(url.slice())
+            .filter(|data| is_javascript_mime_type(&data.mime_type))
+            .map_or(BunString::DEAD, |data| decode(&data.body));
+    };
+    let end = strings::index_of_char_usize(blob_id, b'#').unwrap_or(blob_id.len());
+    crate::webcore::object_url_registry::ObjectURLRegistry::singleton()
+        .resolve_and_dupe(&blob_id[..end], global)
+        .filter(|blob| !blob.needs_to_read_file() && !blob.is_s3())
+        .filter(|blob| match blob.content_type() {
+            b"" => allows_blob_without_type,
+            given => bun_http_types::MimeType::serialize_mime_type(given)
+                .is_some_and(|it| is_javascript_mime_type(&it)),
+        })
+        .map_or(BunString::DEAD, |blob| decode(blob.shared_view()))
+}
+
 pub(crate) fn normalize_encoding<'a>(heap: &JsHeap<'a>, encoding: &BunString) -> JsLocal<'a> {
-    // SAFETY: the name of an encoding is a string the VM already has.
-    let global = unsafe { heap.global() };
     let found = if encoding.length() == 0 {
         Some(Encoding::Utf8)
     } else {
         Encoding::from_bun_string(encoding)
     };
-    found.map_or(JsLocal::UNDEFINED, |found| {
-        JsLocal::new(heap, found.to_js(global))
-    })
+    found.map_or(JsLocal::UNDEFINED, |found| found.to_js(heap))
 }
 
 pub(crate) fn parse_env<'a>(heap: &JsHeap<'a>, content: &[u8]) -> bindgen::Result<'a, JsLocal<'a>> {

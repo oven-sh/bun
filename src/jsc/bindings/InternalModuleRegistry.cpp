@@ -143,6 +143,8 @@ static unsigned prefillSourceProviderCache(JSC::VM& vm, const SourceCode& source
     readNames(vm, text, cursor, capturedNames);
 
     JSC::SourceProviderCache* cache = vm.addSourceProviderCache(source.provider());
+    // With assertions createBuiltinExecutable() parses the source, as far as the stack goes. Its entries and these do not mix: here one function stands for the names that all of them capture.
+    cache->clear();
     uint32_t functionCount = readVarint(cursor);
     for (uint32_t i = 0, offset = 0; i < functionCount; ++i) {
         uint32_t parametersStart = offset + readVarint(cursor);

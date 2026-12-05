@@ -6,11 +6,8 @@ const rawBind: (
   flags: number,
 ) => { fd: number; port: number } | number = $bindgen("node_cluster_binding.bind.ts", "clusterRawBind");
 const closeFd: (fd: number) => void = $bindgen("node_cluster_binding.bind.ts", "clusterCloseHandle");
-const validateFd: (fd: number, wantDgram: boolean) => number = $bindgen(
-  "node_cluster_binding.bind.ts",
-  "clusterValidateFd",
-);
-const { UV_EACCES, UV_EINVAL, UV_ENAMETOOLONG, UV_ENOENT } = process.binding("uv");
+const isUnconnected: (fd: number) => boolean = $bindgen("node_cluster_binding.bind.ts", "isUnconnectedStream");
+const { UV_EACCES, UV_EBADF, UV_EINVAL, UV_ENAMETOOLONG, UV_ENOENT } = process.binding("uv");
 const { owner_symbol } = require("internal/async_hooks_tick").symbols;
 
 // libuv removes the file of a path that it bound when it closes the handle.
@@ -33,30 +30,43 @@ function releasePipeName(handle: BoundHandle): string | undefined {
   return handle.path;
 }
 
+/** Who accepts the connections of a socket that several servers have. */
+type Acceptor = { server: any; handle: any; isClosed: boolean };
+const acceptors = new WeakMap<object, Acceptor>();
+
 /** The handle of a `net.Server` that was passed to the listen() of another server. In Node the two have the same one. */
 class SharedListener {
-  #server: any;
+  #acceptor: Acceptor;
 
-  constructor(server: any) {
-    this.#server = server;
+  constructor(acceptor: Acceptor) {
+    this.#acceptor = acceptor;
+  }
+
+  /** The other server can have closed the socket, and listen on another one by now. */
+  #server() {
+    const { server, handle, isClosed } = this.#acceptor;
+    return !isClosed && server._handle === handle ? server : undefined;
   }
 
   close(callback?: () => void) {
-    if (this.#server.listening) this.#server.close();
+    if (this.#server() !== undefined) this.#acceptor.handle.stop(false);
+    this.#acceptor.isClosed = true;
     if (typeof callback === "function") setImmediate(callback);
   }
 
   getsockname(out: object) {
-    Object.assign(out, this.#server.address());
+    const server = this.#server();
+    if (server === undefined) return UV_EBADF;
+    Object.assign(out, server.address());
     return 0;
   }
 
   ref() {
-    this.#server.ref();
+    this.#server()?.ref();
   }
 
   unref() {
-    this.#server.unref();
+    this.#server()?.unref();
   }
 }
 
@@ -77,7 +87,10 @@ class BoundHandle {
     this.listener = undefined;
     listener.stop(false);
     require("internal/shared").asyncWrap.hooks?.destroyResource(listener);
-    listener[owner_symbol]._handle = new SharedListener(server);
+    const handle = server._handle;
+    const acceptor = Object.assign(acceptors.get(listener) ?? { isClosed: false }, { server, handle });
+    acceptors.set(handle, acceptor);
+    listener[owner_symbol]._handle = new SharedListener(acceptor);
   }
 
   close(callback?: () => void) {
@@ -153,10 +166,6 @@ function toListenOn(handle: any): BoundHandle | undefined {
   if (typeof owner.address() === "string") return undefined;
   const fd = $bindgen("ipc_host.bind.ts", "duplicateSocket")(handle);
   return fd < 0 ? undefined : Object.assign(new TCP(), { fd, listener: handle });
-}
-
-function isUnconnected(fd: number): boolean {
-  return validateFd(fd, false) === 0;
 }
 
 export default { BoundHandle, TCP, Pipe, isUnconnected, open, releasePipeName, toListenOn };

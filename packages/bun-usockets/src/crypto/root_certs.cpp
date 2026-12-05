@@ -55,6 +55,7 @@ static void us_cert_file_into_bio(void *ctx, const uint8_t *data, size_t len) {
 struct us_default_ca_sources_t {
   bool bundled;
   bool system;
+  bool openssl_paths;
 };
 extern "C" us_default_ca_sources_t Bun__defaultCASources();
 
@@ -221,6 +222,7 @@ static const us_openssl_default_cert_file &us_get_openssl_default_cert_file() {
   static us_openssl_default_cert_file result;
   static std::once_flag once;
   std::call_once(once, []() {
+    if (!Bun__defaultCASources().openssl_paths) return;
     us_cert_file_bio file;
     Bun__readOpenSSLDefaultCertFile(X509_get_default_cert_file(), &file, us_cert_file_into_bio);
     BIO *in = file.bio.get();
@@ -371,7 +373,8 @@ static X509_STORE *us_add_openssl_default_cert_dir(X509_STORE *store) {
 }
 
 extern "C" X509_STORE *us_get_default_ca_store() {
-  return us_add_openssl_default_cert_dir(us_new_store_of_loaded_roots());
+  X509_STORE *store = us_new_store_of_loaded_roots();
+  return Bun__defaultCASources().openssl_paths ? us_add_openssl_default_cert_dir(store) : store;
 }
 
 // What lookups in the default store find in the hashed directory, as of the first call. The files only say which
@@ -380,6 +383,7 @@ static const std::vector<X509 *> &us_get_openssl_default_cert_dir() {
   static std::vector<X509 *> result;
   static std::once_flag once;
   std::call_once(once, []() {
+    if (!Bun__defaultCASources().openssl_paths) return;
     struct lookups_t {
       us_unique_ptr<X509_STORE, X509_STORE_free> loaded{us_new_store_of_loaded_roots()};
       us_unique_ptr<X509_STORE, X509_STORE_free> hashed{us_add_openssl_default_cert_dir(X509_STORE_new())};

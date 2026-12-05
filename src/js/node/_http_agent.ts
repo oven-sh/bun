@@ -636,7 +636,7 @@ function setRequestSocket(agent, req, socket) {
 // Like Node.js: --use-env-proxy or NODE_USE_ENV_PROXY opts the global agents into
 // proxying via the HTTP_PROXY/HTTPS_PROXY/NO_PROXY environment variables.
 function shouldUseEnvProxy() {
-  const words = require("internal/options").getOptionWords();
+  const words = require("internal/options").getOptionNames();
   const on = words.lastIndexOf("--use-env-proxy");
   const off = words.lastIndexOf("--no-use-env-proxy");
   if (off > on) return false;

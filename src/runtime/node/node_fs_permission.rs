@@ -24,6 +24,7 @@ impl Denials {
         let [first, second] = args.paths();
         let needs = |of_first, of_second| Self::of_paths([(first, of_first), (second, of_second)]);
         let disabled = |message| Denials(vec![Denial::disabled(message)]);
+        const FCHMOD: &str = "fchmod API is disabled when Permission Model is enabled.";
         match function {
             Function::Close
             | Function::Fstat
@@ -32,8 +33,12 @@ impl Denials {
             | Function::Readv
             | Function::Write
             | Function::Writev => Denials(Vec::new()),
-            Function::Fchmod | Function::Lchmod => {
-                disabled("fchmod API is disabled when Permission Model is enabled.")
+            Function::Fchmod => disabled(FCHMOD),
+            // `open` and then `fchmod` in Node.
+            Function::Lchmod => {
+                let mut denials = needs(WRITE, &[]);
+                denials.0.push(Denial::disabled(FCHMOD));
+                denials
             }
             Function::Fchown => {
                 disabled("fchown API is disabled when Permission Model is enabled.")

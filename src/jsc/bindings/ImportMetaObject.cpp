@@ -58,6 +58,7 @@
 #include "isBuiltinModule.h"
 #include "VectorSizeLimit.h"
 #include "WebCoreJSBuiltins.h"
+#include "Worker.h"
 
 extern "C" bool isBunTest;
 
@@ -112,6 +113,8 @@ static bool isURLFromModuleHooks(Zig::GlobalObject* globalObject, const String& 
 ImportMetaObject* ImportMetaObject::createFromSpecifier(JSC::JSGlobalObject* globalObject, const String& specifier)
 {
     if (specifier.startsWith("data:"_s) || isURLFromModuleHooks(defaultGlobalObject(globalObject), specifier)) [[unlikely]]
+        return create(globalObject, specifier);
+    if (specifier.startsWith("blob:"_s) && !WebCore::webWorkerURLOfThread(defaultGlobalObject(globalObject)).isNull()) [[unlikely]]
         return create(globalObject, specifier);
 
     auto index = specifier.find('?');

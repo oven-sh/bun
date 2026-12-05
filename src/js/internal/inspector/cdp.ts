@@ -625,6 +625,29 @@ function hasModuleSyntax(source: string): boolean {
   }
 }
 
+/** For prepareEvaluation() of BunDebugger.cpp. */
+function evaluationIn(contextId: number | undefined) {
+  if (contextId !== undefined && contextId !== EXECUTION_CONTEXT_ID) return { contextId };
+}
+
+// An id of JSC is JSON, and JSC passes over what it doesn't know in it.
+function noteContextInObjectIds(result: unknown, contextId: number) {
+  if (typeof result !== "object" || result === null) return;
+  const object = result as AnyObject;
+  const isRemoteObject = typeof object.type === "string";
+  if (isRemoteObject && typeof object.objectId === "string") {
+    object.objectId = `{"contextId":${contextId},${object.objectId.slice(1)}`;
+  }
+  for (const key in object) {
+    if (!isRemoteObject || key !== "value") noteContextInObjectIds(object[key], contextId);
+  }
+}
+
+function contextOfObject(objectId: unknown): number | undefined {
+  const match = typeof objectId === "string" ? /^\{"contextId":(\d+),/.exec(objectId) : null;
+  return match ? Number(match[1]) : undefined;
+}
+
 class InspectorCDPAdapter {
   #writeToBackend: (message: string) => void;
   #writeToClient: (message: string) => void;
@@ -640,7 +663,12 @@ class InspectorCDPAdapter {
   #pauseRequested = false;
   #pending = new Map<
     number,
-    { clientId: number | string | null; method: string; onResult?: (result: AnyObject, error?: AnyObject) => void }
+    {
+      clientId: number | string | null;
+      method: string;
+      onResult?: (result: AnyObject, error?: AnyObject) => void;
+      contextId?: number;
+    }
   >();
   #scripts = new Map<string, ScriptRecord>();
   #moduleCallFrameIds = new Set<string>();
@@ -778,6 +806,24 @@ class InspectorCDPAdapter {
     return throwOnSideEffect === true && this.#emulatesThrowOnSideEffect && !READS_A_PATH.test(expression)
       ? 'throw new EvalError("Possible side-effect in debug-evaluate")'
       : expression;
+  }
+
+  /** Returns undefined if it has answered. */
+  #contextIdOf(id: number | string, contextId: unknown, uniqueContextId: unknown): number | undefined {
+    if (
+      (contextId !== undefined && contextId !== ((contextId as number) | 0)) ||
+      (uniqueContextId !== undefined && typeof uniqueContextId !== "string")
+    ) {
+      return void this.#replyErrorToClient(id, -32602, "Invalid parameters");
+    }
+    if (uniqueContextId === undefined) return (contextId as number | undefined) ?? EXECUTION_CONTEXT_ID;
+    if (contextId !== undefined) {
+      return void this.#replyErrorToClient(id, -32602, "contextId and uniqueContextId are mutually exclusive");
+    }
+    if (!/^\d+$/.test(uniqueContextId as string)) {
+      return void this.#replyErrorToClient(id, -32602, "invalid uniqueContextId");
+    }
+    return Number(uniqueContextId);
   }
 
   /** --experimental-worker-inspection */
@@ -1154,6 +1200,7 @@ class InspectorCDPAdapter {
       {
         objectId: targetObjectId,
         functionDeclaration: params.functionDeclaration,
+        bunEvaluation: evaluationIn(contextOfObject(targetObjectId)),
         arguments: params.arguments,
         doNotPauseOnExceptionsAndMuteConsole: params.silent,
         returnByValue: params.returnByValue,
@@ -1459,7 +1506,8 @@ class InspectorCDPAdapter {
       const pending = this.#pending.$get(id);
       if (!pending) return;
       this.#pending.$delete(id);
-      const { clientId, onResult, method: clientMethod } = pending;
+      const { clientId, onResult, method: clientMethod, contextId } = pending;
+      if (contextId !== undefined) noteContextInObjectIds(parsed.result, contextId);
       if (onResult) {
         onResult(parsed.result || {}, error);
         return;
@@ -1505,10 +1553,10 @@ class InspectorCDPAdapter {
     timeout?: number,
   ): void {
     // The first command sets up the context for the inspector, which is not to be cut short.
-    if (timeout !== undefined)
-      this.#sendToBackend("Runtime.evaluate", { expression: "", contextId: params?.contextId });
+    if (timeout !== undefined) this.#sendToBackend("Runtime.evaluate", { expression: "" });
     const id = this.#allocateBackendId();
-    this.#pending.$set(id, { clientId, method: clientMethod, onResult });
+    const contextId = params?.bunEvaluation?.contextId ?? contextOfObject(params?.objectId ?? params?.promiseObjectId);
+    this.#pending.$set(id, { clientId, method: clientMethod, onResult, contextId });
     // BunDebugger.cpp looks for `timeout` at the start of the message.
     this.#writeToBackend(JSON.stringify({ timeout, id, method, params }));
   }
@@ -1548,10 +1596,11 @@ class InspectorCDPAdapter {
         return;
 
       case "Runtime.evaluate": {
-        // JSC's JSGlobalObjectRuntimeAgent rejects any contextId ("only one
-        // execution context"), so drop it even though CDP clients echo it.
+        const contextId = this.#contextIdOf(id, params.contextId, params.uniqueContextId);
+        if (contextId === undefined) return;
         const jscParams = {
           expression: this.#expressionOf(params),
+          bunEvaluation: evaluationIn(contextId),
           objectGroup: params.objectGroup,
           includeCommandLineAPI: params.includeCommandLineAPI,
           doNotPauseOnExceptionsAndMuteConsole: params.silent,
@@ -1598,20 +1647,31 @@ class InspectorCDPAdapter {
         return;
 
       case "Runtime.callFunctionOn": {
-        const { objectId, executionContextId } = params;
+        const { objectId, executionContextId, uniqueContextId } = params;
         if (objectId) {
           this.#forwardCallFunctionOn(id, method, params, objectId);
           return;
         }
-        if (executionContextId === undefined) {
+        if (executionContextId === undefined && uniqueContextId === undefined) {
           this.#replyErrorToClient(id, -32602, "Either objectId or executionContextId must be specified");
           return;
         }
+        if (executionContextId !== undefined && uniqueContextId !== undefined) {
+          const message = "ObjectId, executionContextId and uniqueContextId must mutually exclude each other";
+          this.#replyErrorToClient(id, -32602, message);
+          return;
+        }
+        const contextId = this.#contextIdOf(id, executionContextId, uniqueContextId);
+        if (contextId === undefined) return;
         // CDP allows executionContextId-only (this === globalThis); JSC requires an objectId, so
         // fetch the global's first. Pass objectGroup so releaseObjectGroup reclaims this handle.
         this.#sendToBackend(
           "Runtime.evaluate",
-          { expression: "globalThis", objectGroup: params.objectGroup },
+          {
+            expression: "globalThis",
+            bunEvaluation: evaluationIn(contextId),
+            objectGroup: params.objectGroup,
+          },
           null,
           method,
           this.#onGlobalObjectForCallFunctionOn.bind(this, id, method, params),

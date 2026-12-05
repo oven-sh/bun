@@ -115,15 +115,15 @@ int bsd_sendmmsg(LIBUS_SOCKET_DESCRIPTOR fd, struct udp_sendbuf* sendbuf, int fl
     for (int i = 0; i < sendbuf->num; i++) {
         while (1) {
             int ret = 0;
-            struct sockaddr *addr = (struct sockaddr *)sendbuf->addresses[i];
+            struct sockaddr *addr = (struct sockaddr *)sendbuf->datagrams[i].address;
             if (!addr || addr->sa_family == AF_UNSPEC) {
-                ret = send(fd, (const char *) sendbuf->payloads[i], sendbuf->lengths[i], flags);
+                ret = send(fd, (const char *) sendbuf->datagrams[i].payload, sendbuf->datagrams[i].length, flags);
             } else if (addr->sa_family == AF_INET) {
                 socklen_t len = sizeof(struct sockaddr_in);
-                ret = sendto(fd, (const char *) sendbuf->payloads[i], sendbuf->lengths[i], flags, addr, len);
+                ret = sendto(fd, (const char *) sendbuf->datagrams[i].payload, sendbuf->datagrams[i].length, flags, addr, len);
             } else if (addr->sa_family == AF_INET6) {
                 socklen_t len = sizeof(struct sockaddr_in6);
-                ret = sendto(fd, (const char *) sendbuf->payloads[i], sendbuf->lengths[i], flags, addr, len);
+                ret = sendto(fd, (const char *) sendbuf->datagrams[i].payload, sendbuf->datagrams[i].length, flags, addr, len);
             } else {
                 errno = EAFNOSUPPORT;
                 return -1;
@@ -260,11 +260,9 @@ void bsd_udp_setup_recvbuf(struct udp_recvbuf *recvbuf, void *databuf, size_t da
 #endif
 }
 
-int bsd_udp_setup_sendbuf(struct udp_sendbuf *buf, size_t bufsize, void** payloads, size_t* lengths, void** addresses, int num) {
+int bsd_udp_setup_sendbuf(struct udp_sendbuf *buf, size_t bufsize, const struct us_udp_datagram_t *datagrams, int num) {
 #if defined(_WIN32)
-    buf->payloads = payloads;
-    buf->lengths = lengths;
-    buf->addresses = addresses;
+    buf->datagrams = datagrams;
     buf->num = num;
     return num;
 #else
@@ -282,7 +280,7 @@ int bsd_udp_setup_sendbuf(struct udp_sendbuf *buf, size_t bufsize, void** payloa
     }
     struct iovec *iov = (struct iovec *) (msgvec + count);
     for (int i = 0; i < count; i++) {
-        struct sockaddr *addr = (struct sockaddr *)addresses[i];
+        struct sockaddr *addr = (struct sockaddr *)datagrams[i].address;
         socklen_t addr_len = 0;
         if (addr) {
             addr_len = addr->sa_family == AF_INET ? sizeof(struct sockaddr_in)
@@ -292,9 +290,9 @@ int bsd_udp_setup_sendbuf(struct udp_sendbuf *buf, size_t bufsize, void** payloa
                 buf->has_addresses = 1;
             }
         }
-        iov[i].iov_base = payloads[i];
-        iov[i].iov_len = lengths[i];
-        msgvec[i].msg_hdr.msg_name = addresses[i];
+        iov[i].iov_base = datagrams[i].payload;
+        iov[i].iov_len = datagrams[i].length;
+        msgvec[i].msg_hdr.msg_name = addr;
         msgvec[i].msg_hdr.msg_namelen = addr_len;
         msgvec[i].msg_hdr.msg_control = NULL;
         msgvec[i].msg_hdr.msg_controllen = 0;
@@ -304,7 +302,7 @@ int bsd_udp_setup_sendbuf(struct udp_sendbuf *buf, size_t bufsize, void** payloa
         msgvec[i].msg_len = 0;
 
 
-        if (lengths[i] == 0) {
+        if (datagrams[i].length == 0) {
             buf->has_empty = 1;
         }
     }

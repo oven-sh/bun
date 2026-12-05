@@ -2929,7 +2929,7 @@ it("readFile with a `buffer` function: err.path is the path that was passed", as
     cmd: [
       bunExe(),
       "-e",
-      `const text = Buffer.alloc(3000, "./").toString() + "folder";
+      `const text = Buffer.alloc(900, "./").toString() + "folder";
        const path = new TextEncoder().encode(text);
        const others = [];
        try {

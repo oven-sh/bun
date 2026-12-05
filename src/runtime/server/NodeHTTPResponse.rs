@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use bitflags::bitflags;
 use bstr::BStr;
 
+use bun_core::ffi::FfiSlice;
 use bun_core::{scoped_log, strings};
 use bun_http::Method as HttpMethod;
 use bun_http1::request::{Field, parse_trailers};
@@ -158,6 +159,8 @@ bitflags! {
         const PARKED                              = 1 << 7;
         /// The dispatch of a queued response threw. It's sent if it has ended by its turn.
         const DISPATCH_THREW                      = 1 << 8;
+        /// `Request::is_last_and_may_be_followed`: ticks and jobs run at the end of the request, wherever the read ends.
+        const DRAINS_AT_END_OF_REQUEST            = 1 << 9;
     }
 }
 
@@ -215,15 +218,13 @@ unsafe extern "C" {
     // `headers` is req.headers if that was built first, for its value strings.
     safe fn Bun__NodeHTTP__buildRawHeadersArray(
         global_object: &JSGlobalObject,
-        data: *const u8,
-        length: usize,
-        headers: JSValue,
+        section: FfiSlice<'_>,
+        headers: JsLocal<'_>,
     ) -> JSValue;
     // req.headers from the same bytes, or jsUndefined(): see its definition.
     safe fn Bun__NodeHTTP__buildHeadersObject(
         global_object: &JSGlobalObject,
-        data: *const u8,
-        length: usize,
+        section: FfiSlice<'_>,
     ) -> JSValue;
 
     // `&JSGlobalObject` encodes non-null/aligned; `status_message` is the
@@ -258,9 +259,9 @@ unsafe extern "C" {
     );
 
     safe fn NodeHTTPServer__bytesOfChunk(
-        chunk: JSValue,
-        bytes: *mut *const u8,
-        length: *mut usize,
+        chunk: JsLocal<'_>,
+        bytes: &mut *const u8,
+        length: &mut usize,
     ) -> bool;
     safe fn NodeHTTPServer__writeWholeResponse(
         is_ssl: bool,
@@ -1059,10 +1060,9 @@ impl NodeHTTPResponse {
         {
             return Ok(JSValue::UNDEFINED);
         }
-        let status_message = status_message.to_js();
-        let status_message = if status_message.is_undefined_or_null() {
+        let status_message = if status_message.to_js().is_undefined_or_null() {
             None
-        } else if !status_message.is_string() {
+        } else if !status_message.to_js().is_string() {
             return Ok(JSValue::UNDEFINED);
         } else {
             match bytes_of_short_chunk(status_message) {
@@ -1070,8 +1070,7 @@ impl NodeHTTPResponse {
                 None => return Ok(JSValue::UNDEFINED),
             }
         };
-        let chunk = chunk.to_js();
-        let body: &[u8] = if chunk.is_undefined_or_null() {
+        let body: &[u8] = if chunk.to_js().is_undefined_or_null() {
             &[]
         } else {
             match bytes_of_short_chunk(chunk) {
@@ -1111,13 +1110,13 @@ impl NodeHTTPResponse {
     }
 }
 
-fn bytes_of_short_chunk<'a>(chunk: JSValue) -> Option<&'a [u8]> {
-    if !chunk.is_cell() {
+fn bytes_of_short_chunk(chunk: JsLocal<'_>) -> Option<&[u8]> {
+    if !chunk.to_js().is_cell() {
         return None;
     }
     let mut bytes: *const u8 = ptr::null();
     let mut length: usize = 0;
-    if !NodeHTTPServer__bytesOfChunk(chunk, &raw mut bytes, &raw mut length)
+    if !NodeHTTPServer__bytesOfChunk(chunk, &mut bytes, &mut length)
         || length > PINNED_WRITE_THRESHOLD
     {
         return None;
@@ -1460,6 +1459,7 @@ impl NodeHTTPResponse {
     pub(crate) fn defer_drain_until_read_parsed(&self, request: &uws_sys::Request) -> bool {
         self.body_read_state.get() == BodyReadState::None
             && !request.parsed().after_head().is_empty()
+            && !self.flags.get().contains(Flags::DRAINS_AT_END_OF_REQUEST)
             && request.method() != b"connect"
             && request.header(b"upgrade").is_none()
             && self.notify_when_read_parsed()
@@ -1929,6 +1929,9 @@ impl NodeHTTPResponse {
             self.on_data_or_aborted(chunk, false, AbortEvent::None, callback);
         }
         self.on_data_or_aborted(b"", true, AbortEvent::None, callback);
+        if self.flags.get().contains(Flags::DRAINS_AT_END_OF_REQUEST) {
+            drain_microtasks_of_parse(VirtualMachine::get());
+        }
     }
 
     /// Release the pin + GC root + byte owner taken by a zero-copy write.
@@ -2634,12 +2637,7 @@ impl NodeHTTPResponse {
             return Ok(JSValue::UNDEFINED);
         }
         bun_jsc::call_zero_is_throw(global_object, || {
-            Bun__NodeHTTP__buildRawHeadersArray(
-                global_object,
-                section.as_ptr(),
-                section.len(),
-                headers.to_js(),
-            )
+            Bun__NodeHTTP__buildRawHeadersArray(global_object, FfiSlice::new(&section), headers)
         })
     }
 
@@ -2651,7 +2649,7 @@ impl NodeHTTPResponse {
         if section.is_empty() {
             return JSValue::UNDEFINED;
         }
-        Bun__NodeHTTP__buildHeadersObject(global_object, section.as_ptr(), section.len())
+        Bun__NodeHTTP__buildHeadersObject(global_object, FfiSlice::new(section))
     }
 
     /// `handle.takeRequestTrailers()` — this request's captured trailer section
@@ -2796,7 +2794,32 @@ fn capture_headers(request: &bun_http1::request::Request<'_>) -> (Vec<u8>, Dispa
 
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Bun__NodeHTTP__drainMicrotasks() {
-    VirtualMachine::get().drain_microtasks();
+    drain_microtasks_of_parse(VirtualMachine::get());
+}
+
+/// Returns false where the script that called the parser is still running: they run after it.
+#[inline]
+pub(crate) fn drain_microtasks_of_parse(vm: &VirtualMachine) -> bool {
+    let drains = !vm.parses_http_under_script.get();
+    if drains {
+        vm.drain_microtasks();
+    }
+    drains
+}
+
+/// # Safety
+/// `parse` takes `context`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__NodeHTTP__parseUnderScript(
+    context: *mut c_void,
+    parse: unsafe extern "C" fn(*mut c_void),
+) {
+    let vm = VirtualMachine::get();
+    let _entered = vm.event_loop().enter_scope_without_checkpoint();
+    let outer = vm.parses_http_under_script.replace(true);
+    // SAFETY: the caller's contract.
+    unsafe { parse(context) };
+    vm.parses_http_under_script.set(outer);
 }
 
 /// # Safety
@@ -2837,6 +2860,16 @@ pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
         uws::AnyResponse::TCP(response_ptr.cast())
     };
 
+    let mut flags = if is_current {
+        Flags::IN_LISTENER | Flags::CURRENT
+    } else {
+        Flags::IN_LISTENER | Flags::HOLDS
+    };
+    flags.set(
+        Flags::DRAINS_AT_END_OF_REQUEST,
+        request_ref.parsed().is_last_and_may_be_followed(),
+    );
+
     let response = RefPtr::new(NodeHTTPResponse {
         ref_count: bun_ptr::RefCount::init(),
         server: any_server_from_packed(any_server_tag),
@@ -2846,11 +2879,7 @@ pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
         } else {
             BodyReadState::None
         }),
-        flags: Cell::new(if is_current {
-            Flags::IN_LISTENER | Flags::CURRENT
-        } else {
-            Flags::IN_LISTENER | Flags::HOLDS
-        }),
+        flags: Cell::new(flags),
         poll_ref: jsc::Ref::default(),
         body_read_ref: jsc::Ref::default(),
         pending_ref: Cell::new(None),

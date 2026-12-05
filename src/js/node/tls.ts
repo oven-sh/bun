@@ -1290,11 +1290,12 @@ let defaultCACertificateTypes: string[] = getDefaultCACertificateTypes();
 // process.execArgv. The lowest requested minimum and the highest requested
 // maximum win when several are passed, matching node_options precedence.
 {
-  const execArgv = require("internal/options").getOptionWords();
+  const execArgv = require("internal/options").getOptionNames();
+  const ofCommandLine = execArgv.slice(execArgv.length - process.execArgv.length);
   // A bound on the command line takes the place of the one in NODE_OPTIONS.
   const hasFlag = (flag: string) => {
     const family = flag.slice(0, "--tls-min-".length);
-    const words = process.execArgv.some(word => word.startsWith(family)) ? process.execArgv : execArgv;
+    const words = ofCommandLine.some(word => word.startsWith(family)) ? ofCommandLine : execArgv;
     return words.lastIndexOf(flag) > words.lastIndexOf(`--no-${flag.slice(2)}`);
   };
   traceTls = require("internal/options").getOptionValue("--trace-tls") === true;

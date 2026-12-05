@@ -259,7 +259,7 @@ fn version_tag(portable: bool) -> String {
     let tag = format!(
         "v{}-{}-{:016x}",
         bun_core::env::REPORTED_NODEJS_VERSION,
-        bun_core::env::ARCH.npm_name(),
+        bun_core::env::ARCH.node_name(),
         bun_wyhash::hash(build.as_bytes())
     );
     #[cfg(not(windows))]

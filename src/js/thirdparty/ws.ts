@@ -1423,7 +1423,7 @@ class WebSocket extends EventEmitter {
 }
 
 for (let i = 0; i < readyStates.length; i++) {
-  const descriptor = { enumerable: true, value: i };
+  const descriptor = { __proto__: null, enumerable: true, value: i };
   Object.defineProperty(WebSocket, readyStates[i], descriptor);
   Object.defineProperty(WebSocket.prototype, readyStates[i], descriptor);
 }

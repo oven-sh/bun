@@ -3,9 +3,13 @@ import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isLinux, isWindows, tls as localhost, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
 import { X509Certificate } from "node:crypto";
+import { once } from "node:events";
 import { closeSync, constants, existsSync, openSync, readFileSync, symlinkSync, writeSync } from "node:fs";
+import https from "node:https";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { rootCertificates } from "node:tls";
+import { WebSocketServer } from "ws";
 
 describe("--use-system-ca", () => {
   test("flag loads system certificates", async () => {
@@ -380,6 +384,164 @@ describe.skipIf(isWindows)("default store and OpenSSL's default paths", () => {
   ] as const)("a CA in the $SSL_CERT_DIR hash directory as %s -> %s", async (name, expected) => {
     using dir = tempDir("default-ca-dir", { [name]: ca1 });
     expect(await connectWith({ SSL_CERT_DIR: String(dir) })).toBe(expected);
+  });
+
+  test.each([
+    ["SSL_CERT_FILE", "468820ba.0", [], "UNABLE_TO_VERIFY_LEAF_SIGNATURE"],
+    ["SSL_CERT_DIR", "", [], "UNABLE_TO_VERIFY_LEAF_SIGNATURE"],
+    ["NODE_EXTRA_CA_CERTS", "468820ba.0", [], "authorized"],
+    ["SSL_CERT_FILE", "468820ba.0", ["--use-openssl-ca"], "authorized"],
+    ["SSL_CERT_DIR", "", ["--use-openssl-ca"], "authorized"],
+  ] as const)("--no-use-system-ca and a CA in $%s (%p) with %p -> %s", async (source, name, flags, expected) => {
+    using dir = tempDir("no-system-ca", { "468820ba.0": ca1 });
+    expect(await connectWith({ [source]: join(String(dir), name) }, ["--no-use-system-ca", ...flags])).toBe(expected);
+  });
+
+  test.each([
+    [["--no-use-system-ca"], undefined, { process: 0, worker: 0 }],
+    [["--no-use-system-ca"], [], { process: 0, worker: 0 }],
+    [[], ["--no-use-system-ca"], { process: 2, worker: 0 }],
+    [[], undefined, { process: 2, worker: 2 }],
+  ] as const)("they are listed with %p, and in a Worker with %p", async (flags, execArgv, expected) => {
+    using dir = tempDir("no-system-ca-list", {
+      "certs/468820ba.0": ca1,
+      "ca2.pem": readFileSync(join(keys, "ca2-cert.pem"), "utf8"),
+      "run.js": `
+        const tls = require("tls"), { Worker, isMainThread, parentPort } = require("worker_threads");
+        const added = tls.getCACertificates("default").length - tls.getCACertificates("bundled").length;
+        if (!isMainThread) parentPort.postMessage(added);
+        else new Worker(__filename, { execArgv: ${JSON.stringify(execArgv)} }).once("message", worker => console.log(JSON.stringify({ process: added, worker })));`,
+    });
+    await using proc = spawn({
+      cmd: [bunExe(), ...flags, "run.js"],
+      cwd: String(dir),
+      env: {
+        ...bunEnv,
+        NODE_USE_SYSTEM_CA: undefined,
+        NODE_EXTRA_CA_CERTS: undefined,
+        SSL_CERT_FILE: join(String(dir), "ca2.pem"),
+        SSL_CERT_DIR: join(String(dir), "certs"),
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), stderr }).toEqual({ stdout: JSON.stringify(expected), stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
+  describe.concurrent("every client follows the flags of its thread", () => {
+    // node:tls loads last.
+    const clients = `
+      const port = +process.env.PORT, host = "127.0.0.1";
+      const clients = {
+        fetch: () => fetch("https://" + host + ":" + port),
+        connect: () => new Promise((resolve, reject) => Bun.connect({ hostname: host, port, tls: true, socket: {
+          handshake(socket) { socket.authorized ? resolve() : reject(); socket.end(); }, data() {}, error: reject, close: reject,
+        } }).catch(reject)),
+        WebSocket: () => new Promise((resolve, reject) => {
+          const socket = new WebSocket("wss://" + host + ":" + port);
+          socket.onopen = () => (resolve(), socket.close());
+          socket.onerror = reject;
+        }),
+        https: () => new Promise((resolve, reject) => require("https").get({ host, port, agent: false }, res => resolve(res.resume())).on("error", reject)),
+        tls: () => new Promise((resolve, reject) => require("tls").connect({ host, port }, function () { resolve(this.destroy()); }).on("error", reject)),
+      };
+      async function print() {
+        const connected = [];
+        for (const name in clients) await clients[name]().then(() => connected.push(name), () => {});
+        console.log("connected:", connected.join());
+      }`;
+    const all = "fetch,connect,WebSocket,https,tls";
+
+    async function connected(args: string[], env: Record<string, string>, worker?: object) {
+      const server = https.createServer(
+        { ...localhost, maxVersion: "TLSv1.2", ciphers: "ECDHE-RSA-AES128-GCM-SHA256" },
+        (req, res) => res.end(),
+      );
+      new WebSocketServer({ server });
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const PORT = String((server.address() as AddressInfo).port);
+      using dir = tempDir("flags-of-thread", {
+        "ca.pem": localhost.cert,
+        "main.test.js": `${clients}; test("prints", print);`,
+        "main.js": `${clients}
+          const { Worker, isMainThread, workerData } = require("worker_threads");
+          const { env, ...options } = ${JSON.stringify(worker ?? {})};
+          if (isMainThread && ${worker !== undefined}) new Worker(__filename, { ...options, env: { ...process.env, ...env } });
+          else if (workerData === "nested") new Worker(__filename);
+          else print();`,
+      });
+      try {
+        await using proc = spawn({
+          cmd: [bunExe(), ...args],
+          cwd: String(dir),
+          env: {
+            ...bunEnv,
+            NODE_USE_SYSTEM_CA: undefined,
+            NODE_EXTRA_CA_CERTS: undefined,
+            SSL_CERT_DIR: "",
+            SSL_CERT_FILE: join(String(dir), "ca.pem"),
+            PORT,
+            ...env,
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { connected: /connected: (.*)/.exec(stdout + stderr)?.[1] ?? stderr, exitCode };
+      } finally {
+        server.closeAllConnections();
+        server.close();
+      }
+    }
+
+    const off = "--no-use-system-ca";
+    test.each([
+      [["main.js"], {}, undefined, all],
+      [["main.js"], {}, { execArgv: [] }, all],
+      [["main.js"], {}, { execArgv: [off, "--use-system-ca"] }, all],
+      [["main.js"], {}, { execArgv: [off] }, ""],
+      [["main.js"], {}, { execArgv: ["--no_use_system_ca"] }, ""],
+      [["main.js"], {}, { execArgv: [off + "=1"] }, ""],
+      [["main.js"], {}, { execArgv: [off], workerData: "nested" }, ""],
+      [["main.js"], {}, { env: { NODE_OPTIONS: off } }, ""],
+      [["main.js"], { NODE_EXTRA_CA_CERTS: "ca.pem" }, { execArgv: [off] }, all],
+      [["--use-openssl-ca", "main.js"], {}, { execArgv: [off] }, all],
+      [["--no_use_system_ca", "main.js"], {}, undefined, ""],
+      [["--no_use_system_ca", "main.js"], { NODE_USE_SYSTEM_CA: "1" }, {}, ""],
+      [["main.js"], { BUN_OPTIONS: "--no_use_system_ca" }, undefined, ""],
+      [[off, "--use_system_ca", "main.js"], {}, undefined, all],
+      [["test", "--no_use_system_ca"], {}, undefined, ""],
+      [["test", off], { NODE_USE_SYSTEM_CA: "1" }, undefined, ""],
+      [["test", "--use-system-ca", off], {}, undefined, ""],
+      [["--tls-cipher-list=ECDHE-RSA-AES128-GCM-SHA256", "main.js"], {}, undefined, all],
+      [["--tls-cipher-list=ECDHE-RSA-AES256-GCM-SHA384", "main.js"], {}, undefined, ""],
+      [["--tls_cipher_list", "TLS_AES_128_GCM_SHA256", "main.js"], {}, {}, ""],
+      [["test", "--parallel=2", "--tls-cipher-list=ECDHE-RSA-AES256-GCM-SHA384"], {}, undefined, ""],
+    ] as [string[], Record<string, string>, object | undefined, string][])(
+      "bun %j with %j, Worker %j -> %j",
+      async (args, env, worker, expected) => {
+        expect(await connected(args, env, worker)).toEqual({ connected: expected, exitCode: 0 });
+      },
+    );
+  });
+
+  test("bun test --parallel passes --no-use-system-ca on to its workers", async () => {
+    const file = `
+      const tls = require("tls");
+      test("lists the bundled roots", () => expect(tls.getCACertificates("default")).toEqual(tls.getCACertificates("bundled")));`;
+    using dir = tempDir("no-system-ca-parallel", { "ca.pem": ca1, "a.test.js": file, "b.test.js": file });
+    await using proc = spawn({
+      cmd: [bunExe(), "test", "--parallel=2", "--no-use-system-ca"],
+      cwd: String(dir),
+      env: { ...bunEnv, NODE_EXTRA_CA_CERTS: undefined, SSL_CERT_FILE: join(String(dir), "ca.pem") },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(" 2 pass");
+    expect(exitCode).toBe(0);
   });
 });
 

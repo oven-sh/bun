@@ -40,13 +40,13 @@ const constructors: any[] = [
   WeakMap,
   WeakSet,
   ArrayBuffer,
-  SharedArrayBuffer,
+  globalThis.SharedArrayBuffer,
   DataView,
   WeakRef,
   FinalizationRegistry,
   Iterator,
   Promise,
-];
+].filter(Boolean);
 
 const generatorFunction = getPrototypeOf(function* () {});
 const asyncGeneratorFunction = getPrototypeOf(async function* () {});

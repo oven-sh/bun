@@ -49,6 +49,8 @@ class Worker final : public RefCounted<Worker>, public EventTargetWithInlineData
 
 public:
     static ExceptionOr<Ref<Worker>> create(ScriptExecutionContext&, const String& url, WorkerOptions&&);
+    // Has no thread, and dispatches 'error' in a task.
+    static Ref<Worker> createWithoutScript(ScriptExecutionContext&, String&& message);
     ~Worker();
 
     // ActiveDOMObject.
@@ -96,6 +98,13 @@ private:
 
 JSC::JSValue createNodeWorkerThreadsBinding(Zig::GlobalObject* globalObject);
 JSC::JSValue createNodeWorkerConstructor(Zig::GlobalObject* globalObject);
+
+// The URL of the script of this thread, if --experimental-web-worker started it.
+String webWorkerURLOfThread(Zig::GlobalObject*);
+// Null unless `url` is a data: or blob: URL that holds JavaScript.
+String scriptOfURL(Zig::GlobalObject*, const String& url, bool allowsBlobWithoutType);
+// The second argument of postMessage(message, transfer) and postMessage(message, options).
+Vector<JSC::Strong<JSC::JSObject>> convertTransferOrOptions(JSC::JSGlobalObject&, JSC::JSValue);
 
 JSC::JSValue createNodeWorkerBootstrapBinding(Zig::GlobalObject*);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionPostMessage);

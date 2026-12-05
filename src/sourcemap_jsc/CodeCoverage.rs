@@ -1,6 +1,5 @@
-use core::cell::UnsafeCell;
+use core::cell::RefCell;
 use core::ffi::{c_int, c_void};
-use core::ptr::NonNull;
 use std::borrow::Cow;
 
 use bun_collections::VecExt;
@@ -842,51 +841,13 @@ pub type ByteRangeMappingHashMap =
     bun_collections::HashMap<u64, ByteRangeMapping, bun_collections::IdentityContext<u64>>;
 
 thread_local! {
-    // Lazily-initialized per-thread map. Stored behind `Box` so the address of the
-    // `HashMap` is stable for the lifetime of the thread (extern "C" fns return
-    // `*mut ByteRangeMapping` pointing into it). The Box is **owned** by the
-    // thread-local — it is dropped on thread exit, never leaked (PORTING.md
-    // §Forbidden: no Box::leak).
-    static MAP: UnsafeCell<Option<Box<ByteRangeMappingHashMap>>> =
-        const { UnsafeCell::new(None) };
-}
-
-/// Returns a raw pointer to this thread's map, lazily creating it.
-/// The pointer is valid until thread exit (the Box is pinned in the thread-local
-/// slot and never moved or dropped earlier).
-fn thread_map() -> *mut ByteRangeMappingHashMap {
-    MAP.with(|cell| {
-        // SAFETY: thread-local; no other reference to this UnsafeCell can exist
-        // concurrently on this thread while we hold this exclusive borrow.
-        let slot = unsafe { &mut *cell.get() };
-        if slot.is_none() {
-            *slot = Some(Box::new(ByteRangeMappingHashMap::default()));
-        }
-        // SAFETY: just ensured Some above; Box deref gives stable address.
-        &raw mut **slot.as_mut().unwrap()
-    })
-}
-
-/// Returns a raw pointer to this thread's map if it has been created, else null.
-fn thread_map_opt() -> Option<NonNull<ByteRangeMappingHashMap>> {
-    MAP.with(|cell| {
-        // SAFETY: thread-local exclusive access.
-        let slot = unsafe { &mut *cell.get() };
-        slot.as_mut().map(|b| NonNull::from(&mut **b))
-    })
+    static MAP: RefCell<ByteRangeMappingHashMap> = RefCell::default();
 }
 
 impl ByteRangeMapping {
-    /// Read-only accessor
-    /// for the per-thread `ByteRangeMappingHashMap`. Returns `None` if no
-    /// coverage data was recorded on this thread.
-    ///
-    /// The pointer borrows the thread-local `Box`, which is pinned for the
-    /// thread's lifetime and never re-entered while the caller holds it
-    /// (single-threaded CLI report path). Callers reborrow per-access —
-    /// PORTING.md §Global mutable state.
-    pub fn map() -> Option<NonNull<ByteRangeMappingHashMap>> {
-        thread_map_opt()
+    /// Panics if `f` re-enters and mutates the map.
+    pub fn with_map<R>(f: impl FnOnce(&ByteRangeMappingHashMap) -> R) -> R {
+        MAP.with_borrow(f)
     }
 
     pub(crate) fn generate_report_from_blocks(
@@ -1151,13 +1112,10 @@ impl ByteRangeMapping {
         let Some(compiled) = CompiledCounts::parse(ranges, counts, text) else {
             return;
         };
-        let this = find_or_insert(
-            &bun_core::StringView::from_bytes(path),
-            transpiled,
-            None,
-            already_bundled,
-        );
-        this.compiled = Some(compiled);
+        MAP.with_borrow_mut(|map| {
+            let path = &bun_core::StringView::from_bytes(path);
+            find_or_insert(map, path, transpiled, None, already_bundled).compiled = Some(compiled);
+        });
     }
 
     /// `scan` sets no brace. Those of an object literal are code, and the printer marks them.
@@ -1361,32 +1319,34 @@ extern "C" fn ByteRangeMapping__generate(
     source_id: i32,
     already_bundled: bool,
 ) {
-    find_or_insert(str_, source_contents_str, Some(source_id), already_bundled);
+    MAP.with_borrow_mut(|map| {
+        find_or_insert(
+            map,
+            str_,
+            source_contents_str,
+            Some(source_id),
+            already_bundled,
+        );
+    });
 }
 
 /// The entry of the file with that text, which JSC knows under `source_id` too.
-fn find_or_insert(
+fn find_or_insert<'a>(
+    map: &'a mut ByteRangeMappingHashMap,
     str_: &bun_core::String,
     source_contents_str: &bun_core::String,
     source_id: Option<i32>,
     already_bundled: bool,
-) -> &'static mut ByteRangeMapping {
-    // SAFETY: thread_map() returns a pointer into this thread's owned Box<HashMap>;
-    // valid for the lifetime of the thread, and we are the only mutable accessor on
-    // this thread for the duration of this call.
-    let map = unsafe { &mut *thread_map() };
-
+) -> &'a mut ByteRangeMapping {
     let source_url = str_.clone().into_utf8();
     let hash = bun_wyhash::hash(source_url.slice());
     let source_contents = source_contents_str.to_utf8();
     let source_hash = bun_wyhash::hash(source_contents.slice());
 
     // Another text replaces the entry: the line table and the saved source map describe one text.
-    if map
-        .get(&hash)
-        .is_some_and(|existing| existing.source_hash == source_hash)
+    if let Some(existing) = map.get_mut(&hash)
+        && existing.source_hash == source_hash
     {
-        let existing = map.get_mut(&hash).unwrap();
         existing.source_ids.extend(source_id);
         return existing;
     }
@@ -1414,25 +1374,23 @@ extern "C" fn ByteRangeMapping__addSourceID(
     source_contents: &bun_core::String,
     source_id: i32,
 ) {
-    let Some(mut this) = find(source_url) else {
-        return;
-    };
-    // SAFETY: pointer into the thread-local map, valid for this call.
-    let this = unsafe { this.as_mut() };
-    if this.source_hash == bun_wyhash::hash(source_contents.to_utf8().slice()) {
-        this.source_ids.push(source_id);
-    }
+    MAP.with_borrow_mut(|map| {
+        if let Some(this) = find(map, source_url)
+            && this.source_hash == bun_wyhash::hash(source_contents.to_utf8().slice())
+        {
+            this.source_ids.push(source_id);
+        }
+    });
 }
 
-fn find(path: &bun_core::String) -> Option<NonNull<ByteRangeMapping>> {
-    let slice = path.to_utf8();
-
-    let map_ptr = thread_map_opt()?;
-    // SAFETY: map_ptr points into this thread's owned Box; valid until thread exit.
-    let map = unsafe { &mut *map_ptr.as_ptr() };
-    let hash = bun_wyhash::hash(slice.slice());
-    let entry = map.get_mut(&hash)?;
-    Some(NonNull::from(entry))
+fn find<'a>(
+    map: &'a mut ByteRangeMappingHashMap,
+    path: &bun_core::String,
+) -> Option<&'a mut ByteRangeMapping> {
+    if map.is_empty() {
+        return None;
+    }
+    map.get_mut(&bun_wyhash::hash(path.to_utf8().slice()))
 }
 
 /// The table row of `source_url`. `undefined`: nothing compiled yet. `null`: not instrumented.
@@ -1442,35 +1400,26 @@ extern "C" fn ByteRangeMapping__findExecutedLines(
     source_url: &bun_core::String,
     ignore_sourcemap: bool,
 ) -> JSValue {
-    let Some(this_ptr) = find(source_url) else {
-        return JSValue::NULL;
-    };
-    // SAFETY: pointer into the thread-local map, valid for this call.
-    let this = unsafe { &*this_ptr.as_ptr() };
-
-    let Some(report) = Report::generate(global_this, this, ignore_sourcemap) else {
-        return JSValue::UNDEFINED;
-    };
-
-    let thresholds = Fraction::default();
-
-    // std.Io.Writer.Allocating → Vec<u8> byte buffer (bun_io::Write target).
     let mut buf: Vec<u8> = Vec::new();
-
-    if text::write_format::<false>(
-        &report,
-        source_url.utf8_byte_length(),
-        &report.fraction(&thresholds),
-        &thresholds,
-        b"",
-        &mut buf,
-    )
-    .is_err()
-    {
-        return global_this.throw_out_of_memory_value();
+    let written = MAP.with_borrow_mut(|map| {
+        let this = find(map, source_url).ok_or(JSValue::NULL)?;
+        let report =
+            Report::generate(global_this, this, ignore_sourcemap).ok_or(JSValue::UNDEFINED)?;
+        let thresholds = Fraction::default();
+        Ok(text::write_format::<false>(
+            &report,
+            source_url.utf8_byte_length(),
+            &report.fraction(&thresholds),
+            &thresholds,
+            b"",
+            &mut buf,
+        ))
+    });
+    match written {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return global_this.throw_out_of_memory_value(),
+        Err(no_row) => return no_row,
     }
-
-    // flush is a no-op for Vec<u8> writer.
 
     let Ok(v) = bun_string_jsc::create_utf8_for_js(global_this, &buf) else {
         return JSValue::ZERO;

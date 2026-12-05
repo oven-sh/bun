@@ -179,7 +179,11 @@ fn check_options(has_file: bool) {
 }
 
 /// Leaves out the flags in `alone`, and those in `with_value` with their values.
-fn without<'a>(words: &[&'a [u8]], alone: &[&str], with_value: &[&str]) -> Vec<&'a [u8]> {
+pub(crate) fn without<'a>(
+    words: &[&'a [u8]],
+    alone: &[&str],
+    with_value: &[&str],
+) -> Vec<&'a [u8]> {
     let mut kept = Vec::with_capacity(words.len());
     let mut words = words.iter().copied();
     while let Some(word) = words.next() {

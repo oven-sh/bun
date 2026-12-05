@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b88ada628ac70419f63c6755a67556124b04cac334692b74b10b6189f199d4b3.
+// Written against that file with the SHA-256 c3588a1f66eab555b863a571162ed3f54f0a1b1e57945ff61bcfc03b660276ff.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -3490,7 +3490,9 @@ function unconsumeForListener(this: $Node.HttpServerSocket, event: $Node.EventNa
   if (event === "data" || event === "readable") unconsume(this);
 }
 function nativeSocketOnData(this: $Node.HttpServerSocket, chunk: Uint8Array) {
-  this[kHandle]?.parseHeard(chunk);
+  const frame = AsyncContextFrame.current();
+  this[kHandle]?.parseHeard(chunk, this._httpMessage != null);
+  AsyncContextFrame.exchange(frame);
 }
 // From here on the socket gets every read before the HTTP parser does, like Node's parser.unconsume().
 function unconsume(socket: $Node.HttpServerSocket) {

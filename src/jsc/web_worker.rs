@@ -57,10 +57,11 @@ use std::thread::JoinHandle;
 use bun_core::{EncodedSlice, String as BunString, Timespec, TimespecMockMode, WTFStringImpl};
 use bun_event_loop::EventLoopTimer::{EventLoopTimer, Tag as TimerTag};
 use bun_io::KeepAlive;
+use bun_resolver::StandaloneModuleGraph as _;
 
 use crate::bun_cpu_profiler::CPUProfilerConfig;
 use crate::bun_heap_profiler::HeapProfilerConfig;
-use crate::virtual_machine::{self, VirtualMachine, runtime_hooks};
+use crate::virtual_machine::{self, VirtualMachine, WorkerLimits, runtime_hooks};
 use crate::{self as jsc, EncodedSliceJsc as _, JSGlobalObject, JSValue, JsError, LogJsc};
 
 bun_core::define_scoped_log!(log, Worker, hidden);
@@ -99,6 +100,7 @@ pub struct WebWorker {
     inherit_exec_argv: bool,
     /// The `NODE_OPTIONS` that hold here in place of the process's.
     node_options: Option<Box<[u8]>>,
+    pub(crate) limits: WorkerLimits,
     unresolved_specifier: Box<[u8]>,
     /// The specifier is a `data:` or `blob:` URL, or a file on disk, that the build has not seen: the Worker runs it and nothing of the compiled program.
     runs_apart_from_compiled_program: bool,
@@ -274,6 +276,7 @@ unsafe extern "C" {
     safe fn WebWorker__reportErrorLikeNode(global: &JSGlobalObject, error: JSValue) -> bool;
     safe fn WebWorker__postOutOfMemoryError(proxy: *mut c_void);
     safe fn WebWorker__postHeapSizeLimitError(proxy: *mut c_void);
+    safe fn WebWorker__fetchesItsScript(proxy: *mut c_void) -> bool;
     safe fn WebWorker__stackSizeInMegabytes(proxy: *mut c_void) -> f64;
     safe fn Bun__exposeGCToWorker(global: &JSGlobalObject);
     safe fn WebWorker__postFailedToStartError(proxy: *mut c_void);
@@ -651,19 +654,11 @@ impl WebWorker {
         }
         if !inherit_exec_argv {
             let hooks = runtime_hooks().expect("RuntimeHooks not installed");
-            // SAFETY: caller passed valid (ptr,len) borrowed from C++ WorkerOptions;
-            // the hook only reads the slice.
-            let parsed = unsafe {
-                (hooks.parse_worker_exec_argv_flags)(bun_core::ffi::slice(
-                    exec_argv_ptr,
-                    exec_argv_len,
-                ))
-            };
-            if let Some(flags) = parsed {
-                if let Some(invalid) = flags.invalid {
-                    use bun_core::WTFStringImplExt as _;
-                    // SAFETY: an index into the same slice, whose strings the caller keeps alive.
-                    let arg = unsafe { &**exec_argv_ptr.add(invalid) }.to_owned_slice_z();
+            // SAFETY: the array is borrowed from the C++ `WorkerOptions`. Each entry is null or a string on which
+            // `WorkerOptions` owns a ref.
+            let exec_argv = unsafe { bun_core::ffi::slice(exec_argv_ptr.cast(), exec_argv_len) };
+            if let Some(flags) = (hooks.parse_worker_exec_argv_flags)(exec_argv) {
+                if let Some(arg) = flags.invalid {
                     let mut message = b"Initiated Worker with invalid execArgv flags: ".to_vec();
                     message.extend_from_slice(arg.as_bytes());
                     *error_message = BunString::clone_utf8(&message);
@@ -677,6 +672,31 @@ impl WebWorker {
                 // As in Node, an `execArgv` stands in for the parent's flag: one without it turns the switch off.
                 transform_options.enable_source_maps = flags.enable_source_maps;
                 (cpu_profiler, heap_profiler) = (flags.cpu_profiler, flags.heap_profiler);
+            }
+        }
+        let mut limits = match parent.worker_ref() {
+            Some(parent) if inherit_exec_argv => parent.limits,
+            _ => WorkerLimits::default(),
+        };
+        if node_options.is_some() || !inherit_exec_argv {
+            let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+            // SAFETY: caller passed valid (ptr,len) borrowed from C++ WorkerOptions.
+            let exec_argv = (!inherit_exec_argv)
+                .then(|| unsafe { bun_core::ffi::slice(exec_argv_ptr, exec_argv_len) });
+            // SAFETY: the hook only reads the strings, which the caller keeps alive.
+            let own = unsafe { (hooks.limits_of_worker)(node_options.as_deref(), exec_argv) };
+            if own.freezes_intrinsics && !crate::compiled_program::can_load_unused_library_modules()
+            {
+                *error_message = BunString::static_(
+                    "Initiated Worker with invalid execArgv flags: --frozen-intrinsics",
+                );
+                *error_is_invalid_exec_argv = true;
+                return None;
+            }
+            limits.refuses_system_ca |= own.refuses_system_ca;
+            limits.freezes_intrinsics |= own.freezes_intrinsics;
+            if own.refuses_addons {
+                transform_options.allow_addons = Some(false);
             }
         }
         // The worker's `process.env` starts as a copy of the parent's now (as in
@@ -728,6 +748,7 @@ impl WebWorker {
             exec_argv_len,
             inherit_exec_argv,
             node_options,
+            limits,
             unresolved_specifier: spec_slice.slice().to_vec().into_boxed_slice(),
             runs_apart_from_compiled_program,
             preloads,
@@ -1199,8 +1220,6 @@ impl WebWorker {
         debug_assert!(self.status.get() == Status::Start);
         debug_assert!(self.vm_ptr().is_null());
 
-        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
-
         if self.runs_apart_from_compiled_program {
             crate::compiled_program::use_no_image_on_this_thread(&self.unresolved_specifier);
         }
@@ -1219,15 +1238,13 @@ impl WebWorker {
         *self.vm_handle.lock() = Some(vm.handle());
 
         // SAFETY: no script has run: nothing else borrows the transpiler.
-        unsafe {
-            let b = vm.transpiler.get_mut();
-            b.resolver.env_loader = NonNull::new(b.env);
-            b.options.env.behavior =
-                bun_options_types::schema::api::DotEnvBehavior::LoadAllWithoutInlining;
+        let b = unsafe { vm.transpiler.get_mut() };
+        b.resolver.env_loader = NonNull::new(b.env);
+        b.options.env.behavior =
+            bun_options_types::schema::api::DotEnvBehavior::LoadAllWithoutInlining;
 
-            if let Some(graph) = crate::virtual_machine::standalone_module_graph() {
-                (hooks.apply_standalone_runtime_flags)(b, graph);
-            }
+        if let Some(graph) = crate::virtual_machine::standalone_module_graph() {
+            bun_standalone_graph::StandaloneModuleGraph::apply_standalone_runtime_flags(b, graph);
         }
 
         // `init_worker` just spent the bulk of startup time;
@@ -1248,6 +1265,7 @@ impl WebWorker {
         if (self.node_options().is_some() || self.exec_argv().is_some())
             && crate::virtual_machine::standalone_module_graph().is_none()
         {
+            let hooks = runtime_hooks().expect("RuntimeHooks not installed");
             (hooks.gate_builtins_of_worker)(vm);
         }
         vm.load_extra_env();
@@ -1279,7 +1297,11 @@ impl WebWorker {
             .with_mut(|preload| preload.clone_from(&self.preloads));
 
         // The parent only stored the raw specifier.
-        let path = match resolve_entry_point_specifier(vm, &self.unresolved_specifier, dot_slash) {
+        let resolved = match WebWorker__fetchesItsScript(self.messaging_proxy) {
+            true => Ok(&*self.unresolved_specifier),
+            false => resolve_entry_point_specifier(vm, &self.unresolved_specifier, dot_slash),
+        };
+        let path = match resolved {
             Ok(p) => p,
             Err(unresolved) => {
                 vm.exit_handler.exit_code.set(1);
@@ -1483,6 +1505,10 @@ impl WebWorker {
             // SAFETY: this thread's VM, whose API lock `run` took; no other
             // thread holds a pointer to it (they only ever held its handle).
             exit_code = i32::from(unsafe { VirtualMachine::exit_and_free(vm_ptr) });
+            // Back to the OS ahead of 'exit', not whenever the allocator's purge delay has passed.
+            // `rss` is the physical footprint there. Elsewhere the next Worker reuses the pages.
+            #[cfg(target_os = "macos")]
+            bun_core::Global::mimalloc_cleanup(true);
         }
         log!(
             "[{}] shutdown: VirtualMachine destroyed",

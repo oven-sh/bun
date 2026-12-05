@@ -59,12 +59,12 @@ class TCP {
     return 1;
   }
   close(callback: () => void) {
-    setImmediate(callback);
     this.#tlsSocket.destroy();
+    setImmediate(callback);
   }
   reset(callback: () => void) {
-    setImmediate(callback);
     this.#tlsSocket._reset();
+    setImmediate(callback);
     return 0;
   }
 

@@ -39,6 +39,7 @@ impl InstallCommand {
 #[inline(never)]
 fn install(ctx: &mut ContextData) -> Result<(), Error> {
     let mut cli = CommandLineArguments::parse(Subcommand::Install)?;
+    crate::cli::dev_engines::check_unless_global(&cli);
 
     if cli.analyze {
         return analyze_dependencies_and_install(ctx, &mut cli, b"install", &mut install_with_cli);

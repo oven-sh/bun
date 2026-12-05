@@ -402,6 +402,7 @@ impl PublishCommand {
         Output::flush();
 
         let cli = install::CommandLineArguments::parse(Subcommand::Publish)?;
+        crate::cli::dev_engines::check_unless_global(&cli);
 
         // `bun --filter='*' publish` means "run every workspace's `publish` script", not "publish
         // every workspace".

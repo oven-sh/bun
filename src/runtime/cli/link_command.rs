@@ -29,6 +29,7 @@ pub(crate) fn init_for_link(
     subcommand: Subcommand,
 ) -> crate::Result<(&'static mut PackageManager, Box<[u8]>)> {
     let cli = CommandLineArguments::parse(subcommand)?;
+    crate::cli::dev_engines::check_unless_global(&cli);
     let (manager, original_cwd) = match pm::init(&mut *ctx, &cli, subcommand) {
         Ok(v) => v,
         Err(bun_install::Error::MissingPackageJSON) if !cli.dry_run => {

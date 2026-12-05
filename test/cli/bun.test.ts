@@ -360,6 +360,7 @@ describe("bun", () => {
           XDG_CONFIG_HOME: undefined,
           XDG_DATA_HOME: undefined,
           fpath: undefined,
+          ZSH: undefined,
           IS_BUN_AUTO_UPDATE: "true",
           ...env,
         },
@@ -393,6 +394,30 @@ describe("bun", () => {
     describe("zsh", () => {
       const zsh = (home: string) =>
         installCompletions([join(home, ".bun")], { HOME: home, ZDOTDIR: home, SHELL: "/bin/zsh" });
+
+      test.concurrent("installs into a custom Oh My Zsh directory without editing .zshrc", async () => {
+        const zshrc = 'source "$ZSH/oh-my-zsh.sh"\n';
+        using dir = tempDir("completions-oh-my-zsh", {
+          "home/.zshrc": zshrc,
+          "custom oh-my-zsh/completions/.keep": "",
+          "bun-install/.keep": "",
+        });
+        const HOME = join(String(dir), "home");
+        const ZSH = join(String(dir), "custom oh-my-zsh");
+        const BUN_INSTALL = join(String(dir), "bun-install");
+        const { stderr, exitCode } = await installCompletions([], {
+          HOME,
+          ZDOTDIR: HOME,
+          SHELL: "/bin/zsh",
+          ZSH,
+          BUN_INSTALL,
+        });
+        expect(stderr).toContain("Installed completions to");
+        expect(fs.readFileSync(join(ZSH, "completions", "_bun"), "utf8")).toContain("#compdef bun");
+        expect(fs.existsSync(join(BUN_INSTALL, "_bun"))).toBe(false);
+        expect(fs.readFileSync(join(HOME, ".zshrc"), "utf8")).toBe(zshrc);
+        expect(exitCode).toBe(0);
+      });
 
       test.concurrent.each([
         '[ -s "$HOME/.bun/_bun" ] && source "$HOME/.bun/_bun"',

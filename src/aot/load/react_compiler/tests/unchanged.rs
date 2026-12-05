@@ -326,6 +326,7 @@ fn name_that_binds_to_another_declaration_behind_the_writer_is_found() {
                 reads_jsdoc: true,
                 accepts_legacy_octal: false,
                 ignores_pure_comments: false,
+                room_for_defines: Default::default(),
             };
             parse_for_compile(arena, &options, text.as_bytes(), atoms)
         };

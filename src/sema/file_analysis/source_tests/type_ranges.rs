@@ -333,6 +333,7 @@ fn parse_typescript<'s>(w: &Workspace<'s>, path: &str, text: &[u8]) -> File<'s> 
         reads_jsdoc: true,
         accepts_legacy_octal: false,
         ignores_pure_comments: false,
+        room_for_defines: Default::default(),
     };
     let mut file = parse_for_compile(w.arena, &options, text, &w.atoms);
     file.text = Cow::Borrowed(w.arena.alloc_slice_copy(text));

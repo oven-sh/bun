@@ -423,6 +423,7 @@ pub(super) fn find_difference_in_kept_texts(
             reads_jsdoc: false,
             accepts_legacy_octal: true,
             ignores_pure_comments: false,
+            room_for_defines: Default::default(),
         },
     };
     let (reader_of_file, reader) = match (hir.is_js, hir.kind) {
@@ -557,6 +558,7 @@ mod tests {
             reads_jsdoc: false,
             accepts_legacy_octal: false,
             ignores_pure_comments: false,
+            room_for_defines: Default::default(),
         };
         let mut hir = parse_for_compile(session.arena(), &options, text_of_tree.as_bytes(), &atoms);
         assert!(hir.syntax_errors().next().is_none());

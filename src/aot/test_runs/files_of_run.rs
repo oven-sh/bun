@@ -94,6 +94,7 @@ impl Manifests {
             reads_jsdoc: false,
             accepts_legacy_octal: false,
             ignores_pure_comments: false,
+            room_for_defines: Default::default(),
         };
         let literal = [b"(", text, b");"].concat();
         let hir = parse_for_compile(session.arena(), &parse_options, &literal, &atoms);
@@ -484,6 +485,7 @@ fn read_what_file_writes_by(
         reads_jsdoc: false,
         accepts_legacy_octal: true,
         ignores_pure_comments: false,
+        room_for_defines: Default::default(),
     };
     let text: &[u8] = arena.alloc_slice_copy(text);
     let mut hir = parse_for_compile_in((arena, &session), &parse_options, text, atoms);

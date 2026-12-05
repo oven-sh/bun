@@ -198,6 +198,7 @@ impl CodeHost for RuntimeHost<'_> {
             reads_jsdoc: request.reads_jsdoc,
             accepts_legacy_octal: false,
             ignores_pure_comments: false,
+            room_for_defines: request.room_for_defines,
         };
         let source = ParsedSource::new(self.source_kind(path), loader_by_name(path));
         ParsedCode {

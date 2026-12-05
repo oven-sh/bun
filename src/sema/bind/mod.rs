@@ -1925,6 +1925,14 @@ impl<S: Storage> BoundIn<S> {
         parent.unwrap_or_default().get()
     }
 
+    /// `a` and `a.b` in `a.b.c`, the value of a define.
+    pub fn is_inside_path_of_define(&self, hir: &File, e: ExprId) -> bool {
+        hir.is_path_of_define(e)
+            && matches!(self.parent_of_expr(e), Parent::Expr(path)
+                if matches!(hir[path].kind, ExprKind::Dot { .. })
+                    && (hir[path].pos, hir[path].end) == (hir[e].pos, hir[e].end))
+    }
+
     /// Returns the parent of `s`, or `Parent::None` if `s` isn't a statement of this file.
     #[inline]
     pub fn parent_of_stmt(&self, s: StmtId) -> Parent {

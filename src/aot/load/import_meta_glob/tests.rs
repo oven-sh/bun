@@ -49,6 +49,7 @@ fn with_expanded<R>(
         reads_jsdoc: true,
         accepts_legacy_octal: false,
         ignores_pure_comments: false,
+        room_for_defines: Default::default(),
     };
     let mut tree = parse_for_compile(arena, &parse_options, text.as_bytes(), &atoms);
     tree.text = Cow::Borrowed(text.as_bytes());

@@ -32,6 +32,7 @@ impl Disk {
             reads_jsdoc: request.reads_jsdoc,
             accepts_legacy_octal: false,
             ignores_pure_comments: false,
+            room_for_defines: request.room_for_defines,
         };
         let file = parse_for_compile(arena, &options, text, atoms);
         let DataModuleTree { file, host_values } = match file.kind {

@@ -100,6 +100,13 @@ fn find_variable_uses(
             continue;
         };
         let is_live = !decisions.is_dead_expr(ident);
+        let is_path = matches!(
+            variable,
+            CommonJsVariable::Filename | CommonJsVariable::Dirname
+        );
+        if !is_path && bound.is_inside_path_of_define(hir, ident) {
+            continue;
+        }
         match variable {
             CommonJsVariable::Module => {
                 if let Some(comparison) = find_main_module_comparison(hir, bound, ident) {

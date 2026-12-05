@@ -1133,6 +1133,159 @@ describe("CLI argument error messages", () => {
   });
 });
 
+describe.concurrent("--platform, the name esbuild has for --target", () => {
+  const files = {
+    "entry.ts": `import { readFileSync } from "node:fs";\nconsole.log(typeof readFileSync);\n`,
+    "index.html": `<!doctype html><html><head><script type="module" src="./entry.ts"></script></head></html>\n`,
+    "a.test.ts": `import { test } from "bun:test";\ntest("runs", () => {});\n`,
+  };
+  const useTarget = "Use --target=browser, --target=bun or --target=node";
+
+  async function bun(cwd: string, args: string[], env: Record<string, string> = {}) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      env: { ...bunEnv, NO_COLOR: "1", ...env },
+      cwd,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  // The bundle of entry.ts, which `bun build` prints, differs for each target.
+  const bundles = {
+    browser: "// entry.ts\nvar {readFileSync} = (() => ({}));\nconsole.log(typeof readFileSync);\n",
+    node: '// entry.ts\nimport { readFileSync } from "node:fs";\nconsole.log(typeof readFileSync);\n',
+    bun: '// @bun\n// entry.ts\nimport { readFileSync } from "fs";\nconsole.log(typeof readFileSync);\n',
+  };
+
+  test.each([
+    [["./entry.ts", "--platform=node"], "node"],
+    [["./entry.ts", "--platform", "node"], "node"],
+    [["--platform", "browser", "./entry.ts"], "browser"],
+    [["./entry.ts", "--platform=node", "--platform=browser"], "browser"],
+    [["./entry.ts", "--platform=browser", "--platform=node"], "node"],
+    // --target wins, before and after.
+    [["./entry.ts", "--target=node", "--platform=browser"], "node"],
+    [["./entry.ts", "--platform=browser", "--target=node"], "node"],
+    [["./entry.ts", "--target=bun", "--platform=node"], "bun"],
+    // With --target, --platform is the unknown flag that it was.
+    [["./entry.ts", "--target=node", "--platform=neutral"], "node"],
+  ] as const)("bun build %j builds for %s", async (args, target) => {
+    using dir = tempDir("build-platform", files);
+    expect(await bun(String(dir), ["build", ...args])).toEqual({ stdout: bundles[target], stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    ["--platform=node", [], "node"],
+    ["--platform=browser", ["--platform=node"], "node"],
+    ["--target=node", ["--platform=browser"], "node"],
+  ] as const)("BUN_OPTIONS=%s bun build %j builds for %s", async (BUN_OPTIONS, args, target) => {
+    using dir = tempDir("build-platform-env", files);
+    expect(await bun(String(dir), ["build", "./entry.ts", ...args], { BUN_OPTIONS })).toEqual({
+      stdout: bundles[target],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("--no-bundle builds for the platform", async () => {
+    using dir = tempDir("build-platform-no-bundle", files);
+    const args = [
+      "--no-bundle",
+      "--platform=node",
+      "./entry.ts",
+      "--outdir=dist",
+      "--entry-naming=[target]/[name].[ext]",
+    ];
+    expect(await bun(String(dir), ["build", ...args])).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(fs.readdirSync(path.join(String(dir), "dist"))).toEqual(["node"]);
+  });
+
+  test("--library builds for the platform, as it does for --target", async () => {
+    using dir = tempDir("build-platform-library", {
+      "package.json": JSON.stringify({ name: "lib", version: "1.0.0", type: "module" }),
+      "src/index.ts": `declare const require: (id: string) => unknown;\nexport const fs: unknown = require("node:fs");\n`,
+    });
+    expect(await bun(String(dir), ["build", "--library", "--platform=browser"])).toMatchObject({ exitCode: 0 });
+    const built = fs.readFileSync(path.join(String(dir), "dist", "index.js"), "utf8");
+    expect(built).toContain("const fs = (() => ({}));");
+    expect(built).not.toContain("node:fs");
+  });
+
+  // `--compile --target=browser` writes a page with its scripts in it, and no executable.
+  test.each([[["build", "--compile"]], [["compile"]]])("bun %j --platform=browser writes a page", async command => {
+    using dir = tempDir("build-platform-page", files);
+    const args = [...command, "--platform=browser", "./index.html", "--outdir=dist"];
+    expect(await bun(String(dir), args)).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(fs.readdirSync(path.join(String(dir), "dist"))).toEqual(["index.html"]);
+    expect(fs.readFileSync(path.join(String(dir), "dist", "index.html"), "utf8")).toContain("console.log(typeof");
+  });
+
+  // These build for bun, with a --platform that is no target too. The second one stops after the flags are read.
+  test("--bytecode and --compile build as they did with a --platform that is no target", async () => {
+    using dir = tempDir("build-platform-bun", files);
+    const bytecode = ["build", "--bytecode", "--platform=neutral", "./entry.ts", "--outdir=dist"];
+    expect(await bun(String(dir), bytecode)).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(fs.readdirSync(path.join(String(dir), "dist")).sort()).toEqual(["entry.js", "entry.js.jsc"]);
+    expect(fs.readFileSync(path.join(String(dir), "dist", "entry.js"), "utf8")).toStartWith("// @bun");
+
+    const compile = ["build", "--compile", "--platform=linux", "./entry.ts", "--outdir=out"];
+    expect(await bun(String(dir), compile)).toEqual({
+      stdout: "",
+      stderr: "error: cannot use --compile with --outdir\n",
+      exitCode: 1,
+    });
+  });
+
+  test.each([
+    [["build", "./entry.ts", "--platform=neutral"], "--platform=neutral is not supported"],
+    [["build", "./entry.ts", "--platform=bun"], "--platform=bun is not supported"],
+    [["build", "./entry.ts", "--platform=nodejs"], "--platform=nodejs is not supported"],
+    [["build", "./entry.ts", "--platform="], "--platform= is not supported"],
+    [["build", "./entry.ts", "--platform"], "--platform needs a value"],
+    [["compile", "./entry.ts", "--platform"], "--platform needs a value"],
+    // The parser takes --minify for the value, so the build would not minify.
+    [["build", "./entry.ts", "--platform", "--minify"], "--platform=--minify is not supported"],
+    [["build", "./entry.ts", "--target=node", "--platform", "--minify"], "--platform=--minify is not supported"],
+    [["build", "./entry.ts", "--compile", "--platform", "--minify"], "--platform=--minify is not supported"],
+    [["compile", "./entry.ts", "--platform", "--minify"], "--platform=--minify is not supported"],
+  ])("bun %j is an error that names --target", async (args, problem) => {
+    using dir = tempDir("build-platform-err", files);
+    expect(await bun(String(dir), args)).toEqual({
+      stdout: "",
+      stderr: `error: ${problem}. ${useTarget}\n`,
+      exitCode: 1,
+    });
+    expect(fs.readdirSync(String(dir)).sort()).toEqual(Object.keys(files).sort());
+  });
+
+  test.each([
+    ["--platform=neutral", "--platform=neutral is not supported"],
+    ["--platform --minify", "--platform=--minify is not supported"],
+  ])("BUN_OPTIONS=%j bun build is an error that names --target", async (BUN_OPTIONS, problem) => {
+    using dir = tempDir("build-platform-env-err", files);
+    expect(await bun(String(dir), ["build", "./entry.ts"], { BUN_OPTIONS })).toEqual({
+      stdout: "",
+      stderr: `error: ${problem}. ${useTarget}\n`,
+      exitCode: 1,
+    });
+  });
+
+  // Were it a flag of these commands too, it would take the file for its value.
+  test("the other commands don't have the flag", async () => {
+    using dir = tempDir("run-platform", files);
+    const ran = { stdout: "function\n", stderr: "", exitCode: 0 };
+    expect(await bun(String(dir), ["--platform", "./entry.ts"])).toEqual(ran);
+    expect(await bun(String(dir), ["run", "--platform", "./entry.ts"])).toEqual(ran);
+    expect(await bun(String(dir), ["test", "--platform", "./a.test.ts"])).toMatchObject({
+      stderr: expect.stringContaining(" 1 pass\n 0 fail\n"),
+      exitCode: 0,
+    });
+  });
+});
+
 describe.concurrent("modules that fail to print", () => {
   // A TOML dotted header builds an object nested arbitrarily deep without
   // recursing in the parser, so the printer's recursion guard is the first

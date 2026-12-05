@@ -899,6 +899,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
         parse_param!(
             "--windows-copyright <STR>        When using --compile targeting Windows, set the executable copyright"
         ),
+        parse_param!("--platform <STR>"),
     ],
     maybe_bake_debug_params!(),
 );
@@ -1202,6 +1203,9 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     ) {
         Ok(a) => a,
         Err(err) => {
+            if is_build && diag.long() == Some(b"platform") {
+                unsupported_platform(None);
+            }
             // Report useful error and exit
             let _ = diag.report(Output::error_writer(), err);
             if !is_removed(Feature::Tools) {
@@ -2482,6 +2486,19 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     }
 }
 
+#[cold]
+fn unsupported_platform(value: Option<&[u8]>) -> ! {
+    const USE_TARGET: &str = "Use --target=browser, --target=bun or --target=node";
+    match value {
+        Some(value) => Output::err_generic(
+            "--platform={} is not supported. {}",
+            (BStr::new(value), USE_TARGET),
+        ),
+        None => Output::err_generic("--platform needs a value. {}", (USE_TARGET,)),
+    }
+    Global::exit(1);
+}
+
 /// Cold path: `bun build` option-group parsing — bundler flags, `--app` (Bake),
 /// `--compile` / `CompileTarget`, sourcemap / format / minify, Windows executable
 /// metadata, etc. Split out of [`parse`] for the same reason as
@@ -2754,6 +2771,24 @@ fn parse_build_command_options(
                     );
                 }
             }
+        }
+    }
+
+    // esbuild's name for `--target`, which `bun build` had too until `--target` replaced it.
+    if let Some(platform) = args.option(b"--platform") {
+        // `--target` wins, and is an error with `--bytecode` and `--app` unless it is bun.
+        let is_read = args.option(b"--target").is_none()
+            && !ctx.bundler_options.bytecode
+            && !ctx.bundler_options.bake;
+        match platform {
+            b"node" | b"browser" if !is_read => {}
+            b"node" => opts.target = Some(api::Target::Node),
+            b"browser" => opts.target = Some(api::Target::Browser),
+            // The flag after `--platform`, which the parser took for its value.
+            [b'-', ..] => unsupported_platform(Some(platform)),
+            // `--compile` builds for bun, so a value that is no target changes nothing there.
+            _ if is_read && !compiles => unsupported_platform(Some(platform)),
+            _ => {}
         }
     }
 

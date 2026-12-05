@@ -78,7 +78,7 @@ impl MemoryAccessor {
                 -2 => break,
                 -1 => {
                     // Not cached: after fork() a stale pid would target the wrong process.
-                    let pid = crate::output::getpid();
+                    let pid = crate::ffi::getpid();
                     let local = libc::iovec {
                         iov_base: buf.as_mut_ptr().cast(),
                         iov_len: buf.len(),

@@ -137,7 +137,7 @@ SampleTimeline::SampleTimeline(JSC::SamplingProfiler::Samples&& samples, Monoton
     };
     for (StackTrace& stackTrace : m_stackTraces) {
         appendWithoutFramesUntil(stackTrace.timestamp);
-        append(&stackTrace, stackTrace.state, stackTrace.timestamp, stackTrace.timestamp, 1);
+        append(&stackTrace, ThreadState::Program, stackTrace.timestamp, stackTrace.timestamp, 1);
     }
     appendWithoutFramesUntil(MonotonicTime::infinity());
 

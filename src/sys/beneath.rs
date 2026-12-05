@@ -3,7 +3,7 @@
 use bun_core::{ZStr, strings};
 use bun_paths::{MAX_PATH_BYTES, Path, path_buffer_pool};
 
-use crate::{Dir, E, Error, Fd, Maybe, Mode, O, Tag};
+use crate::{Dir, E, Error, Fd, Maybe, Mode, O, Tag, TimeLike};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Symlinks {
@@ -36,6 +36,9 @@ const SYMLINKS_LIMIT: u32 = if cfg!(any(target_os = "linux", target_os = "androi
 } else {
     32
 };
+
+/// How many names are looked up for one path where the kernel does not follow the symlinks. Each takes all in front of it along.
+const LOOKUPS_LIMIT: usize = 1 << 16;
 
 /// A `path` that would leave `dir` is `EXDEV`, and a symlink that is not followed `ELOOP` or `ENOTDIR`.
 pub fn openat(dir: Fd, path: &ZStr, flags: i32, mode: Mode, symlinks: Symlinks) -> Maybe<Fd> {
@@ -147,7 +150,7 @@ pub fn symlinkat_where_safe(
     let parent = z(&path[..slash], Tag::symlinkat)?;
     let mut resolved = resolve_symlinks(dir, &parent, 0, Symlinks::FollowInside, Missing::Last)?;
     resolved.pop();
-    resolved.extend_from_slice(&path[slash..]);
+    let resolved = Path::join(&[&resolved, &path[slash + 1..]]);
     if !is_safe(&resolved) {
         return Err(Error::from_code(E::EXDEV, Tag::symlinkat).with_path(path));
     }
@@ -156,6 +159,17 @@ pub fn symlinkat_where_safe(
 
 pub fn unlinkat(dir: Fd, path: &[u8], symlinks: Symlinks) -> Maybe<()> {
     in_parent(dir, path, symlinks, Tag::unlink, crate::unlinkat)
+}
+
+/// Of a symlink, and not of what it leads to.
+pub fn lutimens(dir: Fd, path: &[u8], atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
+    in_parent(
+        dir,
+        path,
+        Symlinks::FollowInside,
+        Tag::utimensat,
+        |parent, name| crate::lutimensat(parent, name, atime, mtime),
+    )
 }
 
 /// `mkdir -p`
@@ -225,6 +239,13 @@ enum Missing {
     Any,
 }
 
+#[derive(PartialEq, Eq)]
+enum Tail {
+    Nothing,
+    Slash,
+    Dot,
+}
+
 /// `path` without its symlinks and with a NUL. Only what refuses symlinks may use it: the disk can change after this has read it.
 fn resolve_symlinks(
     dir: Fd,
@@ -233,19 +254,24 @@ fn resolve_symlinks(
     symlinks: Symlinks,
     missing: Missing,
 ) -> Maybe<Vec<u8>> {
-    fn read_link(dir: Fd, path: &mut Vec<u8>, target: &mut [u8]) -> Maybe<usize> {
+    let mut lookups = 0;
+    let mut read_link = |path: &mut Vec<u8>, target: &mut [u8]| {
+        lookups += strings::count_char(path, b'/') + 1;
+        if lookups > LOOKUPS_LIMIT {
+            return Err(Error::from_code(E::ELOOP, Tag::open));
+        }
         let len = path.len();
         path.push(0);
         let result = crate::readlinkat(dir, ZStr::nul_terminate(path, len), target);
         path.pop();
         result
-    }
+    };
     let with_path = |e: Error| e.with_path(path.as_bytes());
     let fail = |e: E| Err(with_path(Error::from_code(e, Tag::open)));
     let exclusive = flags & (O::CREAT | O::EXCL) == O::CREAT | O::EXCL;
     let mut target_buf = path_buffer_pool::get();
     let mut resolved: Vec<u8> = Vec::with_capacity(path.len() + 3);
-    let mut tail: &[u8] = b"";
+    let mut tail = Tail::Nothing;
     let mut spliced: Vec<u8>;
     let mut rest = path.as_bytes();
     let mut followed = 0;
@@ -259,9 +285,9 @@ fn resolve_symlinks(
         }
         if matches!(name, b"." | b"..") {
             // The kernel looks these up in a directory, and `EINVAL` says that `x/.` is one.
-            if !resolved.is_empty() {
+            if !resolved.is_empty() && tail != Tail::Dot {
                 resolved.extend_from_slice(b"/.");
-                let looked_up = read_link(dir, &mut resolved, &mut target_buf.0);
+                let looked_up = read_link(&mut resolved, &mut target_buf.0);
                 resolved.truncate(parent);
                 match looked_up {
                     Err(err) if err.get_errno() != E::EINVAL => return Err(with_path(err)),
@@ -275,7 +301,7 @@ fn resolve_symlinks(
                 }
                 resolved.truncate(strings::last_index_of_char(&resolved, b'/').unwrap_or(0));
             }
-            tail = b"/.";
+            tail = Tail::Dot;
             rest = after;
             continue;
         }
@@ -285,7 +311,7 @@ fn resolve_symlinks(
         resolved.extend_from_slice(name);
         let last = strings::trim_left(after, b"/").is_empty();
         let may_be_missing = last || missing == Missing::Any;
-        let len = match read_link(dir, &mut resolved, &mut target_buf.0) {
+        let len = match read_link(&mut resolved, &mut target_buf.0) {
             // `O_EXCL` is about the symlink itself.
             Ok(len) if !(last && exclusive) => len,
             Err(err)
@@ -295,7 +321,10 @@ fn resolve_symlinks(
                 return Err(with_path(err));
             }
             _ => {
-                tail = if after.is_empty() { b"" } else { b"/" };
+                tail = match after.is_empty() {
+                    true => Tail::Nothing,
+                    false => Tail::Slash,
+                };
                 rest = after;
                 continue;
             }
@@ -318,7 +347,11 @@ fn resolve_symlinks(
     if resolved.is_empty() {
         resolved.push(b'.');
     } else {
-        resolved.extend_from_slice(tail);
+        resolved.extend_from_slice(match tail {
+            Tail::Nothing => b"",
+            Tail::Slash => b"/",
+            Tail::Dot => b"/.",
+        });
     }
     resolved.push(0);
     Ok(resolved)

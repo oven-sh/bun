@@ -6,6 +6,7 @@ import { rmSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, tempDir, tls } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "path";
+import { reservedPort } from "../../../_util/reserved-port";
 import { collect, heapFromTimer, Lifetimes } from "./module-graph-lifetimes";
 
 const ModuleGraph = Bun.ModuleGraph;
@@ -42,7 +43,7 @@ const dir = String(
       import http from "node:http";
       import https from "node:https";
       export function serve() {
-        const server = Bun.serve({ port: 0, fetch: () => new Response("graph " + TAG) });
+        const server = Bun.serve({ port: control.httpPort, fetch: () => new Response("graph " + TAG) });
         control.httpPort = server.port;
         const watch = setInterval(() => { if (control.stop) { clearInterval(watch); server.stop(true); } }, 1);
       }
@@ -58,7 +59,7 @@ const dir = String(
         Bun.cron("* * * * *", () => { control.ticks++; return promise; });
       }
       export async function connectToOwnServer() {
-        const server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {}, close() { control.heard.push("server socket close"); } } });
+        const server = Bun.listen({ hostname: "127.0.0.1", port: control.tcpPort, socket: { data() {}, close() { control.heard.push("server socket close"); } } });
         control.tcpPort = server.port;
         await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {}, close() { control.heard.push("client close"); } } });
       }
@@ -70,7 +71,7 @@ const dir = String(
       export function listenWithNode(tls) {
         const server = tls ? https.createServer(tls, () => {}) : http.createServer(() => {});
         server.on("close", () => control.heard.push("close"));
-        return new Promise(resolve => server.listen(0, "127.0.0.1", () => { control.httpPort = server.address().port; resolve(); }));
+        return new Promise(resolve => server.listen(control.httpPort, "127.0.0.1", resolve));
       }
       // A close() that waits for a request nobody answers. node:http waits for the promise of its native server to emit
       // 'close', and that reaction reaches the server.
@@ -78,8 +79,7 @@ const dir = String(
         const asked = Promise.withResolvers();
         const server = tls ? https.createServer(tls, () => asked.resolve()) : http.createServer(() => asked.resolve());
         server.on("close", () => control.heard.push("close"));
-        await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-        control.httpPort = server.address().port;
+        await new Promise(resolve => server.listen(control.httpPort, "127.0.0.1", resolve));
         fetch((tls ? "https" : "http") + "://127.0.0.1:" + control.httpPort + "/", { tls: { ca: tls?.cert } }).catch(asked.reject);
         await asked.promise;
         server.close();
@@ -87,8 +87,7 @@ const dir = String(
       // A stop() that waits for a request nobody answers, with a reaction that reaches the server.
       export async function stopThatWaitsForARequest() {
         const asked = Promise.withResolvers();
-        const server = Bun.serve({ port: 0, fetch() { asked.resolve(); return new Promise(() => {}); } });
-        control.httpPort = server.port;
+        const server = Bun.serve({ port: control.httpPort, fetch() { asked.resolve(); return new Promise(() => {}); } });
         fetch("http://127.0.0.1:" + server.port + "/").catch(asked.reject);
         await asked.promise;
         server.stop().then(() => control.heard.push("stopped " + server.id));
@@ -394,10 +393,16 @@ describe("ModuleGraph GC: cells a graph made go with it", () => {
 
 describe("ModuleGraph GC: what the graph's context owns", () => {
   const control = () => ({ stop: false, ticks: 0, httpPort: 0, tcpPort: 0, heard: [] as string[] });
+  // For what checks that a port is closed again.
+  const controlWithPorts = async () => ({
+    ...control(),
+    httpPort: await reservedPort(),
+    tcpPort: await reservedPort(),
+  });
 
   test("a listening server keeps its graph alive and serving after the host dropped the graph; stopping it lets the graph go", async () => {
     const lifetimes = new Lifetimes();
-    const state = control();
+    const state = await controlWithPorts();
     await (async () => {
       const graph = lifetimes.track("graph", new ModuleGraph({ globals: { TAG: "served", control: state } }));
       const io = await graph.import(file("io.mjs"));
@@ -469,7 +474,7 @@ describe("ModuleGraph GC: what the graph's context owns", () => {
   ] as [string, (io: any) => Promise<void>][]) {
     test(`a ${what} when its graph is disposed goes with the graph`, async () => {
       const lifetimes = new Lifetimes();
-      const state = control();
+      const state = await controlWithPorts();
       await (async () => {
         const graph = lifetimes.track("graph", new ModuleGraph({ globals: { control: state } }));
         const io = await graph.import(file("io.mjs"));
@@ -561,7 +566,7 @@ describe("ModuleGraph GC: what the graph's context owns", () => {
 
   test("dispose() and a collection in the same tick: no close handler is called, and the graph goes", async () => {
     const lifetimes = new Lifetimes();
-    const state = control();
+    const state = await controlWithPorts();
     await (async () => {
       const graph = lifetimes.track("graph", new ModuleGraph({ globals: { control: state } }));
       const io = await graph.import(file("io.mjs"));
@@ -578,7 +583,7 @@ describe("ModuleGraph GC: what the graph's context owns", () => {
 
   test("a graph dropped without dispose() while it has things open: closing them from inside lets it go, and nothing of it is left open", async () => {
     const lifetimes = new Lifetimes();
-    const states = Array.from({ length: 10 }, control);
+    const states = await Promise.all(Array.from({ length: 10 }, controlWithPorts));
     await (async () => {
       for (const [i, state] of states.entries()) {
         const graph = lifetimes.track("graph " + i, new ModuleGraph({ globals: { TAG: "n" + i, control: state } }));
@@ -595,7 +600,7 @@ describe("ModuleGraph GC: what the graph's context owns", () => {
 
   test("creating, using and disposing many graphs leaves no graph, no protected value and no open port behind", async () => {
     const round = async (graphs: number) => {
-      const states = Array.from({ length: graphs }, control);
+      const states = await Promise.all(Array.from({ length: graphs }, controlWithPorts));
       for (const [i, state] of states.entries()) {
         const graph = new ModuleGraph({ globals: { TAG: "c" + i, control: state } });
         const io = await graph.import(file("io.mjs"));

@@ -717,18 +717,18 @@ describe.concurrent("--cpu-prof", () => {
       expect(readMarkdown(profile.markdown).idle).toBeGreaterThan(250);
     });
 
-    test("a wait beneath a JavaScript frame belongs to that frame", async () => {
+    test("a wait in spawnSync() belongs to that call", async () => {
       const profile = await runWithBothFormats(
         [],
         `const start = performance.now();
-         const { runEventLoopUntil } = require("bun:internal-for-testing");
-         runEventLoopUntil(Bun.sleep(400));
+         const { success } = Bun.spawnSync([process.execPath, "-e", "Bun.sleepSync(400)"], { stderr: "inherit" });
          console.log(performance.now() - start);
+         if (!success) process.exit(1);
          wait(500);`,
       );
       const blocked = Number(profile.stdout);
 
-      expect(blocked).toBeGreaterThan(390);
+      expect(profile.timeIn("spawnSync")).toBeGreaterThan(blocked / 2);
       expect(profile.idle).toBeWithin(250, profile.duration - blocked);
     });
 
@@ -753,26 +753,18 @@ describe.concurrent("--cpu-prof", () => {
       expect(program).toBeGreaterThan(Math.max(250, 10 * timeIn("")));
     });
 
-    test("a wait beneath that code is (idle) if the stack cannot be read", async () => {
-      const { idle } = await againIfNotSampled(
-        [500, 1500],
-        async ms => {
-          const { json } = await run(
-            ["--cpu-prof"],
-            `const { runEventLoopUntil } = require("bun:internal-for-testing");
-             new HTMLRewriter()
-               .on("a", { element: () => new Promise(setImmediate) })
-               .on("b", { element() { runEventLoopUntil(Bun.sleep(${ms})); } })
-               .transform(new Response("<a></a><b></b>"))
-               .text();`,
-            { ...bunEnv, BUN_JSC_forceSamplingProfilerToMissStacks: "1" },
-          );
-          return readJSON(json);
-        },
-        ({ idle }) => idle > 250,
+    test("so is a call from that code that returns before its stack is read", async () => {
+      const { json } = await run(
+        ["--cpu-prof"],
+        `new HTMLRewriter()
+           .on("a", { element: () => new Promise(setImmediate) })
+           .on("b", { element() { busy(500); } })
+           .transform(new Response("<a></a><b></b>"))
+           .text();`,
+        { ...bunEnv, BUN_JSC_forceSamplingProfilerToMissStacks: "1" },
       );
 
-      expect(idle).toBeGreaterThan(250);
+      expect(readJSON(json).program).toBeGreaterThan(250);
     });
 
     test.each([

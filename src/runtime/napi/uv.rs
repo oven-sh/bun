@@ -164,9 +164,6 @@ pub(crate) struct UvLoop {
     shared: UvLoopShared,
     /// Async handles that are initialized and not closed.
     asyncs: HandleList<AsyncFields>,
-    /// True while a pass is on the stack. A nested event loop run skips the pass.
-    in_pass: Cell<bool>,
-    has_skipped_pass: Cell<bool>,
     /// The [`UvWorkJob`]s of this thread.
     work_count: Cell<u32>,
     /// libuv calls `async_cb` and `after_work_cb` from its poll, so the check handles run right after them.
@@ -327,15 +324,12 @@ impl<T> HandleList<T> {
 /// Lists the started handles of one watcher type. `walk` is libuv's `uv__run_idle` and friends.
 struct WatcherList {
     started: HandleList<WatcherFields>,
-    /// True while a walk is on the stack. A nested event loop run skips the walk.
-    in_walk: Cell<bool>,
 }
 
 impl WatcherList {
     fn new() -> WatcherList {
         WatcherList {
             started: HandleList::new(),
-            in_walk: Cell::new(false),
         }
     }
 
@@ -344,12 +338,12 @@ impl WatcherList {
     }
 
     fn walk(&self, vm: &VirtualMachine) {
-        if self.is_empty() || self.in_walk.replace(true) {
+        if self.is_empty() {
             return;
         }
         self.started.begin_walk();
         let global = vm.global();
-        // SAFETY: nothing ticks the event loop before the callback, which gets the handle.
+        // SAFETY: the loop's thread, and the callback is the last use of the handle.
         while let Some(watcher) = unsafe { self.started.walk_next() } {
             let Some(cb) = watcher.body.cb.get() else {
                 continue;
@@ -368,7 +362,6 @@ impl WatcherList {
             }
         }
         self.started.end_walk();
-        self.in_walk.set(false);
     }
 }
 
@@ -388,8 +381,6 @@ impl UvLoop {
                 closing: Guarded::default(),
             },
             asyncs: HandleList::new(),
-            in_pass: Cell::new(false),
-            has_skipped_pass: Cell::new(false),
             work_count: Cell::new(0),
             is_check_due: Cell::new(false),
             closing_batch: Cell::default(),
@@ -466,9 +457,6 @@ impl UvLoop {
 
     /// Runs the task that `schedule_dispatch` posted.
     pub(crate) fn dispatch(&self, vm: &VirtualMachine) {
-        if self.in_pass.replace(true) {
-            return self.has_skipped_pass.set(true);
-        }
         // A send during the pass posts the next one ahead of what its thread posts later.
         self.shared
             .dispatch_state
@@ -476,10 +464,6 @@ impl UvLoop {
         // A stopping VM runs callbacks only while it waits for a `work_cb`, which may wait for them.
         if vm.script_allowed() || (self.work_count.get() > 0 && completes_work_at_exit(vm)) {
             self.run_pass(vm.global());
-        }
-        self.in_pass.set(false);
-        if self.has_skipped_pass.take() {
-            self.shared.post_dispatch();
         }
     }
 
@@ -498,7 +482,7 @@ impl UvLoop {
                 walking.sort_by_cached_key(|&async_| age(&unsafe { HandleRef::new(async_) }.body));
             });
         }
-        // SAFETY: nothing ticks the event loop before the callback, which gets the handle.
+        // SAFETY: the loop's thread, and the callback is the last use of the handle.
         while let Some(async_) = unsafe { self.asyncs.walk_next() } {
             if cfg!(windows) && age(&async_.body) < 0 {
                 continue;
@@ -519,7 +503,7 @@ impl UvLoop {
             if global.has_exception()
                 && bun_jsc::task::report_error_or_terminate(global, JsError::Thrown).is_err()
             {
-                // The VM outlives the termination of a `node:vm` script.
+                // For the handles not reached: a `work_cb` may wait for them.
                 self.shared.schedule_dispatch();
                 break;
             }

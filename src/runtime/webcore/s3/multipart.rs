@@ -37,7 +37,7 @@ pub(crate) struct NetworkSink {
     target: Target,
     poll_ref: JsKeepAlive,
     /// Fails the upload when the context of its script stops.
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
     context: bun_jsc::ContextId,
     /// Not a root: read it only in a host call, or with a promise of this realm in hand.
     global: GlobalRef,

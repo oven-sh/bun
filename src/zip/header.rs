@@ -183,7 +183,16 @@ impl<'a> Header<'a> {
             0 => size != 0 && !has_slash,
             _ => size != 0 || self.record.crc32 != 0 || compressed_size > nothing,
         };
-        has_contents && (has_slash || !self.names_file() || is_marked)
+        has_contents && (has_slash || !self.names_file() || is_marked || self.is_file_to_some(size))
+    }
+
+    /// Whether it is none, but only to those who look at more than the name and the mode of Unix.
+    pub(crate) fn is_file_to_some(&self, size: u64) -> bool {
+        match self.kind(size) {
+            EntryKind::File => false,
+            EntryKind::Directory => !self.name.ends_with(b"/"),
+            EntryKind::Symlink => !self.is_from_unix(),
+        }
     }
 
     pub(crate) fn kind(&self, size: u64) -> EntryKind {

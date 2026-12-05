@@ -525,7 +525,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         server.vm().event_loop().drain_microtasks()
     }
 
-    /// Runs `on_abort` itself (may free `self`) if a nested event loop run already closed the socket.
+    /// Runs `on_abort` itself (may free `self`) if the handler already closed the socket (`server.stop(true)`).
     pub(crate) fn set_abort_handler(&self) {
         if self.flags.has_abort_handler() {
             return;
@@ -546,13 +546,10 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         resp.on_aborted(Self::on_close, self.as_ctx_ptr());
     }
 
-    pub(crate) fn set_cookies(&self, cookie_map: Option<*mut CookieMap>) {
-        // S008: `CookieMap` is an `opaque_ffi!` ZST — safe `*const → &` deref.
+    pub(crate) fn set_cookies(&self, cookie_map: Option<&CookieMap>) {
         // `new_ref` takes a ref for storage. Replacing drops (and so unrefs)
         // the old one.
-        drop(self.cookies.replace(
-            cookie_map.map(|p| CookieMapRef::new_ref(bun_opaque::opaque_deref(p.cast_const()))),
-        ));
+        drop(self.cookies.replace(cookie_map.map(CookieMapRef::new_ref)));
     }
 
     pub(crate) fn on_resolve(
@@ -1643,7 +1640,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         let Some(if_range) = self.if_range.as_deref() else {
             return true;
         };
-        let Some(headers) = self.response_mut().and_then(|r| r.get_init_headers_mut()) else {
+        let Some(headers) = self.response_mut().and_then(|r| r.get_init_headers()) else {
             return false;
         };
         let etag = headers
@@ -1771,7 +1768,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         // managing partial responses themselves.
         let user_handles_range = if let Some(r) = self.response_mut() {
             r.status_code() != 200
-                || r.get_init_headers_mut()
+                || r.get_init_headers()
                     .map(|h| h.fast_has(jsc::HTTPHeaderName::ContentRange))
                     .unwrap_or(false)
         } else {
@@ -2375,9 +2372,8 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             response.get_body_value(),
             Body::Value::Used | Body::Value::Null | Body::Value::Empty | Body::Value::Error(_)
         );
-        // `fast_get`/`fast_has` take `&mut self` (FFI shim), so use the `_mut` accessor.
         if !body_decides_framing {
-            if let Some(headers) = response.get_init_headers_mut() {
+            if let Some(headers) = response.get_init_headers() {
                 // first respect the headers
                 if !MUX
                     && headers
@@ -3206,7 +3202,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         let user_handles_range = self.response_mut().is_some_and(|response| {
             response.status_code() != 200
                 || response
-                    .get_init_headers_mut()
+                    .get_init_headers()
                     .is_some_and(|headers| headers.fast_has(jsc::HTTPHeaderName::ContentRange))
         });
         if user_handles_range || !self.if_range_matches_response() {
@@ -3283,7 +3279,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             let app_cl = (status == 304)
                 .then(|| {
                     let s = response
-                        .get_init_headers_mut()?
+                        .get_init_headers()?
                         .fast_get(jsc::HTTPHeaderName::ContentLength)?
                         .to_utf8();
                     HTTP::parse_content_length_strict(s.slice())
@@ -3579,7 +3575,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         let mut needs_content_range = self.flags.needs_content_range();
 
         let (content_type, needs_content_type) =
-            get_content_type(response.get_init_headers_mut(), blob);
+            get_content_type(response.get_init_headers(), blob);
         let mut has_content_disposition = false;
         let mut has_content_range = false;
         if let Some(mut headers_) = response.swap_init_headers() {
@@ -3602,7 +3598,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             self.do_write_status(status);
         }
 
-        if let Some(mut cookies) = self.cookies.replace(None) {
+        if let Some(cookies) = self.cookies.replace(None) {
             let server = self.server();
             let global_this = server.global_this();
             let resp = self.resp.get().expect("infallible: resp bound");
@@ -4476,7 +4472,7 @@ fn is_qdtext(byte: u8) -> bool {
     matches!(byte, b'\t' | b' ' | 0x21 | 0x23..=0x5B | 0x5D..=0x7E | 0x80..=0xFF)
 }
 
-fn get_content_type(headers: Option<&mut FetchHeaders>, blob: &AnyBlob) -> (MimeType, bool) {
+fn get_content_type(headers: Option<&FetchHeaders>, blob: &AnyBlob) -> (MimeType, bool) {
     let mut needs_content_type = true;
 
     let content_type: MimeType = 'brk: {

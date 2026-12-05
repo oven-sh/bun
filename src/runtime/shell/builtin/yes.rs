@@ -66,7 +66,6 @@ impl YesTask {
                 owner.enqueue_task_after_yield(bun_jsc::Task::from_boxed(self));
             }
             EventLoopHandle::Mini(mini) => {
-                mini.loop_.tick();
                 mini.inbox.post_intrusive(self, |this| &mut this.mini_task);
             }
         }

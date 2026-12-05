@@ -64,6 +64,7 @@
 #include "GeneratedJsBunSpawnBindings.h"
 #include "GeneratedListener.h"
 #include "GeneratedMarkdownObject.h"
+#include "GeneratedMdxObject.h"
 #include "GeneratedParsedShellScript.h"
 #include "GeneratedPasswordObject.h"
 #include "GeneratedS3Client.h"
@@ -1049,6 +1050,7 @@ JSC_DEFINE_HOST_FUNCTION(functionFileURLToPath, (JSC::JSGlobalObject * globalObj
     JSON5                                          Bun::Bindgen::Generated::JSON5Object::createJSON5                   DontDelete|PropertyCallback
     JSONL                                          constructJSONLObject                                                ReadOnly|DontDelete|PropertyCallback
     markdown                                       Bun::Bindgen::Generated::MarkdownObject::createMarkdown             DontDelete|PropertyCallback
+    mdx                                            Bun::Bindgen::Generated::MdxObject::createMdx                       DontDelete|PropertyCallback
     TOML                                           Bun::Bindgen::Generated::TOMLObject::createTOML                     DontDelete|PropertyCallback
     XML                                            Bun::Bindgen::Generated::XMLObject::createXML                       DontDelete|PropertyCallback
     YAML                                           Bun::Bindgen::Generated::YAMLObject::createYAML                     DontDelete|PropertyCallback

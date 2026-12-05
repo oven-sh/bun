@@ -346,6 +346,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "Listener.bind.ts": null,
   "MarkdownObject.bind.ts": "typeof Bun.markdown",
   "MarkdownObjectInternals.bind.ts": null,
+  "MdxObject.bind.ts": "typeof Bun.mdx",
   "NodeHTTPResponse.bind.ts": null,
   "NodeModuleModule.bind.ts": null,
   "ObjectURLRegistry.bind.ts": null,

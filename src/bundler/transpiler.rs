@@ -757,6 +757,37 @@ pub(crate) fn to_parser_jsx_pragma(
     p
 }
 
+/// The TSX module that the `.mdx` file `source` compiles to, under the file's own
+/// path so diagnostics name it. `None` once the reason it does not compile is logged.
+pub(crate) fn compile_mdx<'s>(
+    arena: &'s Arena,
+    source: &bun_ast::Source<'s>,
+    log: &mut bun_ast::Log,
+) -> Option<&'s bun_ast::Source<'s>> {
+    use std::borrow::Cow;
+    let tsx = match bun_md::mdx::compile(&source.contents, &bun_md::mdx::MdxOptions::default()) {
+        Ok(tsx) => tsx,
+        Err(err) => {
+            let _ = log.add_error_fmt(
+                Some(source),
+                bun_ast::Loc::EMPTY,
+                format_args!("Failed to compile MDX: {err}"),
+            );
+            return None;
+        }
+    };
+    let identifier_name: Cow<'s, [u8]> = match &source.identifier_name {
+        Cow::Borrowed(name) => Cow::Borrowed(name),
+        Cow::Owned(name) => Cow::Borrowed(arena.alloc_slice_copy(name)),
+    };
+    Some(arena.alloc(bun_ast::Source {
+        path: source.path,
+        contents: Cow::Borrowed(arena.alloc_slice_copy(&tsx)),
+        identifier_name,
+        index: source.index,
+    }))
+}
+
 // `crate::options_impl::ModuleType` IS `js_ast::parser::options::ModuleType`
 // (both re-export `bun_options_types::bundle_enums::ModuleType`). Identity shim
 // kept so existing call sites compile unchanged; inlines to a move.
@@ -1174,6 +1205,7 @@ impl<'a> Transpiler<'a> {
             | options::Loader::Jsx
             | options::Loader::Ts
             | options::Loader::Tsx
+            | options::Loader::Mdx
                 if !DATA_ONLY =>
             {
                 // wasm magic number
@@ -1184,6 +1216,13 @@ impl<'a> Transpiler<'a> {
                         options::Loader::Wasm,
                     ));
                 }
+
+                // The parser reads what an `.mdx` file compiles to; the `ParseResult` keeps the file.
+                let parse_source = if loader == options::Loader::Mdx {
+                    compile_mdx(arena, source, log)?
+                } else {
+                    source
+                };
 
                 let target = self.options.target;
 
@@ -1334,7 +1373,7 @@ impl<'a> Transpiler<'a> {
                     opts,
                     define,
                     log,
-                    source,
+                    parse_source,
                     this_parse.runtime_transpiler_cache,
                 ) {
                     Ok(Some(r)) => r,
@@ -1446,6 +1485,7 @@ impl<'a> Transpiler<'a> {
             | options::Loader::Ts
             | options::Loader::Tsx
             | options::Loader::Md
+            | options::Loader::Mdx
             | options::Loader::File
             | options::Loader::Napi
             | options::Loader::Base64
@@ -2464,7 +2504,8 @@ impl<'a> Transpiler<'a> {
             | options::Loader::Json5
             | options::Loader::Xml
             | options::Loader::Text
-            | options::Loader::Md => {
+            | options::Loader::Md
+            | options::Loader::Mdx => {
                 // borrowck — `parse` consumes `&mut self`, so capture
                 // the option fields needed for `ParseOptions` first.
                 let jsx = jsx_pragma_from_resolver(&resolve_result.jsx);

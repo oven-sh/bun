@@ -1344,6 +1344,14 @@ impl JSTranspiler {
         let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
         let _ast_scope = ast_memory_allocator.enter();
 
+        let compiled;
+        let code = if loader == Loader::Mdx {
+            compiled = bun_md::mdx::compile(code, &bun_md::mdx::MdxOptions::default())
+                .map_err(|err| global.throw(format_args!("Failed to compile MDX: {err}")))?;
+            compiled.as_slice()
+        } else {
+            code
+        };
         let source = bun_ast::Source::init_path_string(loader.stdin_name(), code);
         let options = &self.transpiler.get().options;
         let jsx = match self.config.tsconfig.as_deref() {

@@ -10,7 +10,7 @@ use crate::types::{BlockType, JsResult, Renderer, RendererImpl, SpanDetail, Span
 use bun_collections::ByteSet;
 
 /// The bytes of a URL that are written as they are.
-static URL_SAFE: ByteSet = ByteSet::of(b"-._~:/?#@!$()*+,;=%")
+pub(crate) static URL_SAFE: ByteSet = ByteSet::of(b"-._~:/?#@!$()*+,;=%")
     .with_range(b'A', b'Z')
     .with_range(b'a', b'z')
     .with_range(b'0', b'9');

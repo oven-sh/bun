@@ -123,6 +123,84 @@ pub(crate) fn scan_link_destination(text: &[u8], start: usize) -> Option<ParsedD
     })
 }
 
+/// An inline link's `(destination "title")`.
+pub(crate) struct InlineLink<'a> {
+    pub(crate) dest: &'a [u8],
+    pub(crate) title: &'a [u8],
+    /// Position just past the closing `)`.
+    pub(crate) end: usize,
+}
+
+fn skip_whitespace_and_newlines(text: &[u8], mut pos: usize) -> usize {
+    while pos < text.len()
+        && (helpers::is_blank(text[pos]) || text[pos] == b'\n' || text[pos] == b'\r')
+    {
+        pos += 1;
+    }
+    pos
+}
+
+/// The `(destination "title")` at `pos`, behind a label's `]`. `process_link`, `link_end_behind` and `mdx` must agree on it.
+pub(crate) fn parse_inline_link(
+    content: &[u8],
+    pos: usize,
+    parenthesis_can_be_in_a_title: bool,
+) -> Option<InlineLink<'_>> {
+    if content.get(pos) != Some(&b'(') {
+        return None;
+    }
+    let parsed = scan_link_destination(content, skip_whitespace_and_newlines(content, pos + 1))?;
+    let dest_end = parsed.end_pos;
+    let mut pos = skip_whitespace_and_newlines(content, dest_end);
+
+    // Optional title, with whitespace before it
+    let mut title: &[u8] = b"";
+    if pos < content.len()
+        && pos > dest_end
+        && (content[pos] == b'"' || content[pos] == b'\'' || content[pos] == b'(')
+    {
+        let close_char: u8 = if content[pos] == b'(' {
+            b')'
+        } else {
+            content[pos]
+        };
+        let title_open = pos;
+        pos += 1;
+        let title_start = pos;
+        let mut title_valid = true;
+        while pos < content.len() && content[pos] != close_char {
+            if content[pos] == b'\\' && pos + 1 < content.len() {
+                pos += 2;
+                continue;
+            }
+            // A ()-delimited title may not contain an unescaped '('
+            if close_char == b')' && content[pos] == b'(' && !parenthesis_can_be_in_a_title {
+                title_valid = false;
+                break;
+            }
+            pos += 1;
+        }
+        if title_valid {
+            title = &content[title_start..pos];
+            if pos < content.len() {
+                pos += 1; // skip closing quote
+            }
+        } else {
+            pos = title_open;
+        }
+    }
+
+    pos = skip_whitespace_and_newlines(content, pos);
+    if content.get(pos) != Some(&b')') {
+        return None;
+    }
+    Some(InlineLink {
+        dest: parsed.dest,
+        title,
+        end: pos + 1,
+    })
+}
+
 /// A `[` of inline content, outside of code spans, HTML tags/autolinks and
 /// backslash escapes.
 #[derive(Clone, Copy)]
@@ -361,110 +439,29 @@ impl Parser<'_> {
         let label = &content[start + 1..label_end];
         let mut pos = label_end + 1; // skip ']'
 
-        // Inline link: [text](url "title")
-        if pos < content.len() && content[pos] == b'(' {
-            pos += 1;
-            // Skip whitespace (including newlines from merged paragraph lines)
-            while pos < content.len()
-                && (helpers::is_blank(content[pos])
-                    || content[pos] == b'\n'
-                    || content[pos] == b'\r')
-            {
-                pos += 1;
-            }
-
-            let dest: &[u8] = match scan_link_destination(content, pos) {
-                Some(parsed) => {
-                    pos = parsed.end_pos;
-                    parsed.dest
-                }
-                None => {
-                    // Not an inline link: skip the title and ')' checks, keep the reference/shortcut fallback.
-                    pos = content.len();
-                    b""
-                }
-            };
-
-            // Skip whitespace (including newlines)
-            let dest_end = pos;
-            while pos < content.len()
-                && (helpers::is_blank(content[pos])
-                    || content[pos] == b'\n'
-                    || content[pos] == b'\r')
-            {
-                pos += 1;
-            }
-
-            // Optional title, with whitespace before it
-            let mut title: &[u8] = b"";
-            if pos < content.len()
-                && pos > dest_end
-                && (content[pos] == b'"' || content[pos] == b'\'' || content[pos] == b'(')
-            {
-                let close_char: u8 = if content[pos] == b'(' {
-                    b')'
-                } else {
-                    content[pos]
-                };
-                let title_open = pos;
-                pos += 1;
-                let title_start = pos;
-                let mut title_valid = true;
-                while pos < content.len() && content[pos] != close_char {
-                    if content[pos] == b'\\' && pos + 1 < content.len() {
-                        pos += 2;
-                        continue;
-                    }
-                    // A ()-delimited title may not contain an unescaped '('
-                    if close_char == b')'
-                        && content[pos] == b'('
-                        && !compat::parenthesis_can_be_in_a_title(&self.flags)
-                    {
-                        title_valid = false;
-                        break;
-                    }
-                    pos += 1;
-                }
-                if title_valid {
-                    title = &content[title_start..pos];
-                    if pos < content.len() {
-                        pos += 1; // skip closing quote
-                    }
-                } else {
-                    pos = title_open;
-                }
-            }
-
-            // Skip whitespace (including newlines)
-            while pos < content.len()
-                && (helpers::is_blank(content[pos])
-                    || content[pos] == b'\n'
-                    || content[pos] == b'\r')
-            {
-                pos += 1;
-            }
-
-            // Must end with ')'
-            if pos < content.len() && content[pos] == b')' {
-                pos += 1;
-
-                let leave =
-                    self.enter_label_span(dest, title, is_image, Reference::None, base + start)?;
-                return Ok(Some(LabelParse {
-                    label_start: start + 1,
-                    label_end,
-                    link_end: pos,
-                    leave,
-                }));
-            }
+        if let Some(link) = parse_inline_link(
+            content,
+            pos,
+            compat::parenthesis_can_be_in_a_title(&self.flags),
+        ) {
+            let leave = self.enter_label_span(
+                link.dest,
+                link.title,
+                is_image,
+                Reference::None,
+                base + start,
+            )?;
+            return Ok(Some(LabelParse {
+                label_start: start + 1,
+                label_end,
+                link_end: link.end,
+                leave,
+            }));
         }
 
         // Reference link: [text][ref] or [text][] or shortcut [text].
-        // A reference label must start immediately after the closing ']'; a
-        // failed inline-link parse above may have advanced `pos` onto a later
-        // '[' (e.g. "[foo](bar [ref])"), which must not be read as the
-        // reference (link_end_behind checks the byte after ']' too).
-        pos = label_end + 1;
+        // A reference label must start immediately after the closing ']'
+        // (e.g. "[foo](bar [ref])" has none; link_end_behind checks the byte after ']' too).
         if pos < content.len() && content[pos] == b'[' {
             pos += 1;
             let ref_start = pos;
@@ -556,68 +553,12 @@ impl Parser<'_> {
                 .then_some(label_end + 1);
         }
 
-        // Inline link: ](...)
-        if content[pos] == b'(' {
-            let mut p = pos + 1;
-            // Skip whitespace
-            while p < content.len()
-                && (helpers::is_blank(content[p]) || content[p] == b'\n' || content[p] == b'\r')
-            {
-                p += 1;
-            }
-            // Must agree with process_link, or emphasis collection desyncs from rendering.
-            p = match scan_link_destination(content, p) {
-                Some(parsed) => parsed.end_pos,
-                None => content.len(),
-            };
-            // Skip whitespace
-            let dest_end = p;
-            while p < content.len()
-                && (helpers::is_blank(content[p]) || content[p] == b'\n' || content[p] == b'\r')
-            {
-                p += 1;
-            }
-            // Optional title, with whitespace before it
-            if p < content.len()
-                && p > dest_end
-                && (content[p] == b'"' || content[p] == b'\'' || content[p] == b'(')
-            {
-                let close_ch: u8 = if content[p] == b'(' { b')' } else { content[p] };
-                let title_open = p;
-                p += 1;
-                let mut title_valid = true;
-                while p < content.len() && content[p] != close_ch {
-                    if content[p] == b'\\' && p + 1 < content.len() {
-                        p += 2;
-                        continue;
-                    }
-                    // A ()-delimited title may not contain an unescaped '('
-                    if close_ch == b')'
-                        && content[p] == b'('
-                        && !compat::parenthesis_can_be_in_a_title(&self.flags)
-                    {
-                        title_valid = false;
-                        break;
-                    }
-                    p += 1;
-                }
-                if title_valid {
-                    if p < content.len() {
-                        p += 1;
-                    }
-                } else {
-                    p = title_open;
-                }
-            }
-            // Skip whitespace
-            while p < content.len()
-                && (helpers::is_blank(content[p]) || content[p] == b'\n' || content[p] == b'\r')
-            {
-                p += 1;
-            }
-            if p < content.len() && content[p] == b')' {
-                return Some(p + 1);
-            }
+        if let Some(link) = parse_inline_link(
+            content,
+            pos,
+            compat::parenthesis_can_be_in_a_title(&self.flags),
+        ) {
+            return Some(link.end);
         }
 
         // Reference link: ][...]

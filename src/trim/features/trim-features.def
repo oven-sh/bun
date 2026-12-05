@@ -240,7 +240,7 @@ trim-feature secrets : Secrets
   saves 0.0 0.0
 
 trim-feature markdown : Markdown
-  about "`Bun.markdown`. Importing a `.md` file doesn't need it."
+  about "`Bun.markdown` and `Bun.mdx`. Importing a `.md` or `.mdx` file doesn't need it."
   saves 0.0 0.0
 
 trim-feature yaml : Yaml

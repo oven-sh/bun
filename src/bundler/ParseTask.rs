@@ -800,8 +800,14 @@ pub mod parse_worker {
         let topts = unsafe { &mut (*transpiler).options };
 
         match loader {
-            Loader::Jsx | Loader::Tsx | Loader::Js | Loader::Ts => {
+            Loader::Jsx | Loader::Tsx | Loader::Js | Loader::Ts | Loader::Mdx => {
                 let _trace = perf::trace("Bundler.ParseJS");
+                // The parser reads what an `.mdx` file compiles to; the AST keeps the file's path.
+                let parsed_source = match loader {
+                    Loader::Mdx => crate::transpiler::compile_mdx(bump, source, log)
+                        .ok_or(crate::Error::ParserError)?,
+                    _ => source,
+                };
                 // The empty-AST fallback needs the same options; since `opts`
                 // moves into `.parse()`,
                 // snapshot a faithful field-by-field copy via
@@ -816,7 +822,7 @@ pub mod parse_worker {
                     opts,
                     &topts.define,
                     log,
-                    source,
+                    parsed_source,
                     None,
                 )? {
                     // `Cached`/`AlreadyBundled` are runtime-loader
@@ -2212,6 +2218,7 @@ pub mod parse_worker {
         // (both re-export `bun_options_types::jsx::Pragma`). `to_parser_jsx_pragma`
         // applies the `_None → Automatic` runtime fold the old `From` bridge did so
         // parser-side `== Automatic` checks keep their semantics.
+        task.jsx.parse = loader.is_jsx();
         let mut opts = ParserOptions::init(
             crate::transpiler::to_parser_jsx_pragma(task.jsx.clone()),
             loader,

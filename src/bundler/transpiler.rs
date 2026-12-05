@@ -611,7 +611,7 @@ impl<'a> Transpiler<'a> {
 // `ParseResult` / `AlreadyBundled` / `ParseOptions` + `Transpiler::parse*`
 // — used by `ModuleLoader::transpile_source_code` (jsc_hooks.rs) and
 // `JSTranspiler`. The body of
-// `parse_maybe_return_file_only_allow_shared_buffer` does the source-load
+// `parse_internal` does the source-load
 // step (virtual / client-entry / `node:` fallback) and dispatches to the
 // per-loader transpile branches.
 // ══════════════════════════════════════════════════════════════════════════
@@ -657,15 +657,6 @@ pub struct ParseResult<'a> {
     pub ast: bun_ast::Ast<'a>,
     pub already_bundled: AlreadyBundled,
     pub empty: bool,
-
-    /// Owns the bytes that `source.contents` points into when they came from
-    /// `cache::Fs::read_file_with_allocator` (non-shared-buffer path) or a
-    /// decoded `data:` URL. That borrow is erased, so the backing must live at least as long as
-    /// the `ParseResult`; threading it here means it drops when the result is
-    /// recycled instead of leaking via `mem::forget` (PORTING.md §Forbidden).
-    /// `Contents::Empty`/`Borrowed` for the virtual-source / shared-buffer
-    /// paths (no-op on drop).
-    pub source_contents_backing: resolver::cache::Contents,
 }
 
 impl<'a> ParseResult<'a> {
@@ -674,7 +665,6 @@ impl<'a> ParseResult<'a> {
         arena: &'a bun_alloc::Arena,
         source: bun_ast::Source<'a>,
         loader: options::Loader,
-        source_contents_backing: resolver::cache::Contents,
     ) -> Self {
         ParseResult {
             source,
@@ -682,7 +672,6 @@ impl<'a> ParseResult<'a> {
             ast: bun_ast::Ast::empty_in(arena),
             already_bundled: AlreadyBundled::None,
             empty: true,
-            source_contents_backing,
         }
     }
 }
@@ -717,6 +706,8 @@ pub struct ParseOptions<'a, 'b> {
     pub macro_remappings: MacroRemap,
     pub macro_last_argument: Option<&'a [u8]>,
     pub virtual_source: Option<&'b bun_ast::Source<'a>>,
+    /// Owns the decoded body if `path` is a `data:` URL. Not needed with a `virtual_source`.
+    pub data_url_body: Option<&'a mut Vec<u8>>,
     pub replace_exports: bun_collections::StringArrayHashMap<bun_ast::runtime::ReplaceableExport>,
     pub inject_jest_globals: bool,
     pub is_test_entry_point: bool,
@@ -740,7 +731,7 @@ pub struct ParseOptions<'a, 'b> {
     pub keep_json_and_toml_as_one_statement: bool,
     pub allow_bytecode_cache: bool,
     /// In place of reading `path`.
-    pub source_file: Option<resolver::CrateResult<SourceFile>>,
+    pub source_file: Option<resolver::CrateResult<&'a mut SourceFile>>,
 }
 
 /// What the parse of a file needs from the disk.
@@ -1080,25 +1071,7 @@ impl<'a> Transpiler<'a> {
         this_parse: ParseOptions<'p, '_>,
         client_entry_point_: Option<&mut EntryPoints::ClientEntryPoint<'p>>,
     ) -> Option<ParseResult<'p>> {
-        self.parse_maybe_return_file_only_allow_shared_buffer::<RETURN_FILE_ONLY, false>(
-            this_parse,
-            client_entry_point_,
-        )
-    }
-
-    pub fn parse_maybe_return_file_only_allow_shared_buffer<
-        'p,
-        const RETURN_FILE_ONLY: bool,
-        const USE_SHARED_BUFFER: bool,
-    >(
-        &mut self,
-        this_parse: ParseOptions<'p, '_>,
-        client_entry_point_: Option<&mut EntryPoints::ClientEntryPoint<'p>>,
-    ) -> Option<ParseResult<'p>> {
-        self.parse_internal::<RETURN_FILE_ONLY, USE_SHARED_BUFFER, false>(
-            this_parse,
-            client_entry_point_,
-        )
+        self.parse_internal::<RETURN_FILE_ONLY, false>(this_parse, client_entry_point_)
     }
 
     /// References no JavaScript parser, so `--trim` can remove the parser and keep this.
@@ -1106,15 +1079,10 @@ impl<'a> Transpiler<'a> {
         &mut self,
         this_parse: ParseOptions<'p, '_>,
     ) -> Option<ParseResult<'p>> {
-        self.parse_internal::<RETURN_FILE_ONLY, false, true>(this_parse, None)
+        self.parse_internal::<RETURN_FILE_ONLY, true>(this_parse, None)
     }
 
-    fn parse_internal<
-        'p,
-        const RETURN_FILE_ONLY: bool,
-        const USE_SHARED_BUFFER: bool,
-        const DATA_ONLY: bool,
-    >(
+    fn parse_internal<'p, const RETURN_FILE_ONLY: bool, const DATA_ONLY: bool>(
         &mut self,
         this_parse: ParseOptions<'p, '_>,
         // The only caller passes `EntryPoints::ClientEntryPoint`, so the
@@ -1127,18 +1095,10 @@ impl<'a> Transpiler<'a> {
         let path = this_parse.path;
         let loader = this_parse.loader;
         // Every `Log` access in this function body goes through the `log`
-        // binding below (the resolver fs/js caches reached via
-        // `self.resolver.caches.*` do not touch `resolver.log`), so this is
+        // binding below, so this is
         // the unique live `&mut Log` for the duration of the parse.
         let log: &mut bun_ast::Log = self.log_mut();
 
-        // Owns the heap allocation backing `source.contents` for the
-        // non-shared-buffer file-read and `data:` URL paths. Threaded into the
-        // returned `ParseResult` so it drops with the result instead of being
-        // `mem::forget`-ed (PORTING.md §Forbidden patterns). For virtual /
-        // client-entry / `node:` / shared-buffer paths it stays `Empty`
-        // (`Drop` is a no-op).
-        let mut source_backing: resolver::cache::Contents = resolver::cache::Contents::Empty;
         let mut bytecode_of_source_file = None;
 
         let source: &'p bun_ast::Source<'p> = arena.alloc('brk: {
@@ -1158,11 +1118,9 @@ impl<'a> Transpiler<'a> {
                 break 'brk bun_ast::Source::init_path_string(path.text, b"");
             }
 
-            // The decoded body is owned in
-            // `source_backing` (below) so `source.contents` re-borrows it
-            // without leaking; never falls through to `read_file_with_allocator`
-            // (which would try to open `data:...` as a filesystem path).
-            if strings::has_prefix_comptime(path.text, b"data:") {
+            if let Some(body) = this_parse.data_url_body
+                && strings::has_prefix_comptime(path.text, b"data:")
+            {
                 use bun_resolver::data_url::DataURL;
                 let data_url = match DataURL::parse_without_check(path.text) {
                     Ok(u) => u,
@@ -1179,7 +1137,7 @@ impl<'a> Transpiler<'a> {
                         return None;
                     }
                 };
-                let body = match data_url.decode_data() {
+                *body = match data_url.decode_data() {
                     Ok(b) => b,
                     Err(err) => {
                         let _ = log.add_error_fmt(
@@ -1194,15 +1152,7 @@ impl<'a> Transpiler<'a> {
                         return None;
                     }
                 };
-                source_backing = resolver::cache::Contents::from(body);
-                // SAFETY: `source_backing` is moved into the returned
-                // `ParseResult` (or drops on `return None`); the re-borrow is
-                // sound for the lifetime of `source.contents`' consumers, which
-                // never outlive the `ParseResult`. A real lifetime can be
-                // threaded once `bun_ast::Source.contents` becomes `Cow`.
-                let contents: &'static [u8] =
-                    unsafe { bun_ptr::detach_lifetime_ref::<[u8]>(source_backing.as_slice()) };
-                break 'brk bun_ast::Source::init_path_string(path.text, contents);
+                break 'brk bun_ast::Source::init_path_string(path.text, &**body);
             }
 
             // Thread
@@ -1212,18 +1162,17 @@ impl<'a> Transpiler<'a> {
             // return — not the worker thread's default mimalloc heap.
             let entry = match this_parse.source_file {
                 Some(file) => file.map(|file| {
-                    bytecode_of_source_file = Some(file.bytecode);
+                    bytecode_of_source_file = Some(file.bytecode.take());
                     resolver::cache::Entry {
-                        contents: file.contents.into(),
+                        contents: &*file.contents,
                         file: None,
                     }
                 }),
-                None => self.resolver.caches.fs.read_file_with_allocator(
+                None => resolver::cache::Fs::read_file_into_arena(
                     path.text,
                     dirname_fd,
-                    USE_SHARED_BUFFER,
                     file_descriptor,
-                    if USE_SHARED_BUFFER { None } else { Some(arena) },
+                    arena,
                 ),
             };
             let entry = match entry {
@@ -1246,49 +1195,25 @@ impl<'a> Transpiler<'a> {
             {
                 *opened_file = Some(file);
             }
-            // The bytes live either in the per-thread shared
-            // buffer (`USE_SHARED_BUFFER`) or in `this_parse.arena` (no-op drop —
-            // bulk-freed by `mi_heap_destroy` when the per-call arena is
-            // recycled). Thread the
-            // provenance-tagged backing alongside the `ParseResult` so it
-            // drops when the result is recycled — no `mem::forget`
-            // (PORTING.md §Forbidden patterns).
-            source_backing = entry.contents;
-            // SAFETY: `source_backing` outlives every read through
-            // `source.contents` (it is moved into the returned `ParseResult`,
-            // and the only consumers are the parser/printer which run before
-            // the result drops).
-            let contents: &'static [u8] =
-                unsafe { bun_ptr::detach_lifetime_ref::<[u8]>(source_backing.as_slice()) };
             bun_ast::Source {
                 path: bun_paths::fs::Path {
                     namespace: b"file",
                     ..path
                 },
-                contents: std::borrow::Cow::Borrowed(contents),
+                contents: std::borrow::Cow::Borrowed(entry.contents),
                 ..Default::default()
             }
         });
 
         if RETURN_FILE_ONLY {
-            return Some(ParseResult::empty_with(
-                arena,
-                source.clone(),
-                loader,
-                source_backing,
-            ));
+            return Some(ParseResult::empty_with(arena, source.clone(), loader));
         }
 
         if source.contents.is_empty()
             || (source.contents.len() < 33 && strings::trim(&source.contents, b"\n\r ").is_empty())
         {
             if !loader.handles_empty_file() {
-                return Some(ParseResult::empty_with(
-                    arena,
-                    source.clone(),
-                    loader,
-                    source_backing,
-                ));
+                return Some(ParseResult::empty_with(arena, source.clone(), loader));
             }
         }
 
@@ -1305,7 +1230,6 @@ impl<'a> Transpiler<'a> {
                         arena,
                         source.clone(),
                         options::Loader::Wasm,
-                        source_backing,
                     ));
                 }
 
@@ -1471,7 +1395,6 @@ impl<'a> Transpiler<'a> {
                         loader,
                         already_bundled: AlreadyBundled::None,
                         empty: false,
-                        source_contents_backing: source_backing,
                     },
                     js_ast::Result::Cached => ParseResult {
                         ast: bun_ast::Ast::empty_in(arena),
@@ -1479,7 +1402,6 @@ impl<'a> Transpiler<'a> {
                         loader,
                         already_bundled: AlreadyBundled::None,
                         empty: false,
-                        source_contents_backing: source_backing,
                     },
                     js_ast::Result::AlreadyBundled(already_bundled) => ParseResult {
                         ast: bun_ast::Ast::empty_in(arena),
@@ -1510,7 +1432,6 @@ impl<'a> Transpiler<'a> {
                         source: source.clone(),
                         loader,
                         empty: false,
-                        source_contents_backing: source_backing,
                     },
                 });
             }
@@ -1524,28 +1445,19 @@ impl<'a> Transpiler<'a> {
                 return parse_data_loader(
                     source,
                     loader,
-                    source_backing,
                     arena,
                     log,
                     this_parse.keep_json_and_toml_as_one_statement,
                 );
             }
             options::Loader::Text => {
-                return parse_text_loader(source, loader, source_backing, arena);
+                return parse_text_loader(source, loader, arena);
             }
             options::Loader::Md if !DATA_ONLY => {
-                return parse_md_loader(source, loader, source_backing, arena, log);
+                return parse_md_loader(source, loader, arena, log);
             }
             options::Loader::Wasm => {
-                return parse_wasm_loader(
-                    source,
-                    loader,
-                    source_backing,
-                    arena,
-                    &path,
-                    self.options.target,
-                    log,
-                );
+                return parse_wasm_loader(source, loader, arena, &path, self.options.target, log);
             }
             options::Loader::Css => {}
             options::Loader::Js
@@ -1569,7 +1481,7 @@ impl<'a> Transpiler<'a> {
 
 // ---------------------------------------------------------------------------
 // Cold rare-loader parse paths, split out of
-// `Transpiler::parse_maybe_return_file_only_allow_shared_buffer` so the
+// `Transpiler::parse_internal` so the
 // data-format / markdown / wasm code they pull in lands in `.text.unlikely`
 // instead of being interleaved (post-LTO) with the hot JS/TS parse path.
 // ---------------------------------------------------------------------------
@@ -1579,7 +1491,6 @@ impl<'a> Transpiler<'a> {
 fn parse_data_loader<'a>(
     source: &bun_ast::Source<'a>,
     loader: options::Loader,
-    source_backing: resolver::cache::Contents,
     arena: &'a Arena,
     log: &mut bun_ast::Log,
     keep_json_and_toml_as_one_statement: bool,
@@ -1833,7 +1744,6 @@ fn parse_data_loader<'a>(
         loader,
         already_bundled: AlreadyBundled::None,
         empty: false,
-        source_contents_backing: source_backing,
     });
 }
 
@@ -1842,7 +1752,6 @@ fn parse_data_loader<'a>(
 fn parse_text_loader<'a>(
     source: &bun_ast::Source<'a>,
     loader: options::Loader,
-    source_backing: resolver::cache::Contents,
     arena: &'a Arena,
 ) -> Option<ParseResult<'a>> {
     let expr = bun_ast::Expr::init(
@@ -1871,7 +1780,6 @@ fn parse_text_loader<'a>(
         loader,
         already_bundled: AlreadyBundled::None,
         empty: false,
-        source_contents_backing: source_backing,
     });
 }
 
@@ -1880,7 +1788,6 @@ fn parse_text_loader<'a>(
 fn parse_md_loader<'a>(
     source: &bun_ast::Source<'a>,
     loader: options::Loader,
-    source_backing: resolver::cache::Contents,
     arena: &'a Arena,
     log: &mut bun_ast::Log,
 ) -> Option<ParseResult<'a>> {
@@ -1922,7 +1829,6 @@ fn parse_md_loader<'a>(
         loader,
         already_bundled: AlreadyBundled::None,
         empty: false,
-        source_contents_backing: source_backing,
     });
 }
 
@@ -1931,7 +1837,6 @@ fn parse_md_loader<'a>(
 fn parse_wasm_loader<'a>(
     source: &bun_ast::Source<'a>,
     loader: options::Loader,
-    source_backing: resolver::cache::Contents,
     arena: &'a Arena,
     path: &bun_paths::fs::Path<'_>,
     target: options::Target,
@@ -1956,7 +1861,6 @@ fn parse_wasm_loader<'a>(
             loader,
             already_bundled: AlreadyBundled::None,
             empty: false,
-            source_contents_backing: source_backing,
         });
     }
     None
@@ -2604,6 +2508,7 @@ impl<'a> Transpiler<'a> {
                     m
                 };
 
+                let mut data_url_body = Vec::new();
                 let parse_opts = ParseOptions {
                     arena: self.arena,
                     path: bun_paths::fs::Path::init(file_path_text),
@@ -2618,6 +2523,7 @@ impl<'a> Transpiler<'a> {
                     experimental_decorators,
                     use_define_for_class_fields,
                     virtual_source: None,
+                    data_url_body: Some(&mut data_url_body),
                     replace_exports: Default::default(),
                     inject_jest_globals: false,
                     is_test_entry_point: false,
@@ -2677,6 +2583,7 @@ impl<'a> Transpiler<'a> {
                         js_printer::Format::EsmAscii,
                     )?,
                 };
+                drop(data_url_body);
                 output_file.value = crate::output_file::Value::Buffer {
                     bytes: writer.ctx.written().to_vec().into_boxed_slice(),
                 };
@@ -2788,13 +2695,7 @@ impl<'a> Transpiler<'a> {
     ) -> Option<crate::output_file::Value> {
         use crate::bun_css;
 
-        let entry = match self.resolver.caches.fs.read_file_with_allocator(
-            file_path_text,
-            dirname_fd,
-            false,
-            None,
-            None,
-        ) {
+        let contents = match resolver::cache::Fs::read_file_and_close(file_path_text, dirname_fd) {
             Ok(e) => e,
             Err(err) => {
                 let _ = self.log_mut().add_error_fmt(
@@ -2826,7 +2727,7 @@ impl<'a> Transpiler<'a> {
 
         let (mut sheet, extra) = match bun_css::StyleSheet::<bun_css::DefaultAtRule>::parse(
             alloc,
-            entry.contents(),
+            &contents,
             opts,
             None,
             bun_ast::Index::source(0u32),

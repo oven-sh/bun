@@ -57,8 +57,8 @@ unsafe extern "C" fn highway_index_of_untidy_slash(path: *const u8, len: usize) 
         .map_or(len, |at| at - 1)
 }
 
-#[unsafe(no_mangle)]
-extern "Rust" fn __bun_crash_handler_dump_stack_trace(
+#[bun_core::define_linked(bun_core)]
+fn __bun_crash_handler_dump_stack_trace(
     _first_address: Option<usize>,
     _limits: bun_core::DumpStackTraceOptions,
 ) {

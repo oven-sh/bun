@@ -709,6 +709,7 @@ impl TransformTask {
             jsx,
             path: source.path,
             virtual_source: Some(source),
+            data_url_body: None,
             replace_exports: self.replace_exports.entries.clone().expect("OOM"),
             experimental_decorators: tsconfig.is_some_and(|ts| ts.experimental_decorators),
             emit_decorator_metadata: tsconfig.is_some_and(|ts| ts.emit_decorator_metadata),
@@ -1036,6 +1037,7 @@ impl JSTranspiler {
             jsx,
             path: source.path,
             virtual_source: Some(source),
+            data_url_body: None,
             replace_exports: config.runtime.replace_exports.entries.clone().expect("OOM"),
             macro_last_argument,
             experimental_decorators: config

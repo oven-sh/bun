@@ -626,7 +626,7 @@ impl TranspilerJob {
     fn transpile(
         &mut self,
         arena: &Arena,
-        source_file: Option<bun_resolver::CrateResult<SourceFile>>,
+        mut source_file: Option<bun_resolver::CrateResult<SourceFile>>,
         cache: &mut RuntimeTranspilerCache,
     ) {
         let this = self;
@@ -705,6 +705,7 @@ impl TranspilerJob {
             _ => ModuleType::Unknown,
         };
 
+        let mut data_url_body = Vec::new();
         let mut parse_options = ParseOptions {
             arena,
             path,
@@ -719,6 +720,7 @@ impl TranspilerJob {
             experimental_decorators: transpiler.options.experimental_decorators,
             use_define_for_class_fields: transpiler.options.use_define_for_class_fields,
             virtual_source: None,
+            data_url_body: Some(&mut data_url_body),
             replace_exports: Default::default(),
             dont_bundle_twice: true,
             allow_commonjs: true,
@@ -739,7 +741,7 @@ impl TranspilerJob {
             module_type,
             keep_json_and_toml_as_one_statement: false,
             allow_bytecode_cache: source_file.is_some(),
-            source_file,
+            source_file: (source_file.as_mut()).map(|it| it.as_mut().map_err(|err| *err)),
         };
 
         if let Some(code) = node_override(specifier) {
@@ -755,10 +757,10 @@ impl TranspilerJob {
         if let Some(own) = &this.aot_package_config {
             parse_options.apply_aot_package_config(own);
         }
-        let parse_result = transpiler
-            .parse_maybe_return_file_only_allow_shared_buffer::<false, false>(parse_options, None);
+        let parse_result = transpiler.parse_maybe_return_file_only::<false>(parse_options, None);
 
-        let Some(mut parse_result) = parse_result else {
+        // The block moves the whole `Option`, so its borrow of the source ends with the print.
+        let Some(mut parse_result) = ({ parse_result }) else {
             this.parse_error = Some(crate::CrateError::ParseError);
             return;
         };
@@ -906,6 +908,8 @@ impl TranspilerJob {
                 module_info.as_deref_mut(),
             )
         };
+        drop(data_url_body);
+        drop(source_file);
         if let Err(err) = print_result {
             drop(module_info);
             this.parse_error = Some(err.into());

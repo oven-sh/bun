@@ -2051,6 +2051,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     && bun_jsc::runtime_transpiler_store::set_break_point_on_first_line();
 
                 let options = &jsc_vm.transpiler.get().options;
+                let mut data_url_body = Vec::new();
                 let mut parse_options = ParseOptions {
                     arena: &arena_guard.1,
                     path: *path,
@@ -2064,6 +2065,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     experimental_decorators: options.experimental_decorators,
                     use_define_for_class_fields: options.use_define_for_class_fields,
                     virtual_source,
+                    data_url_body: Some(&mut data_url_body),
                     dont_bundle_twice: true,
                     allow_commonjs: true,
                     module_type: module_type_only_for_wrappables,
@@ -2095,7 +2097,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 }
 
                 // Both the file-only and transpiled arms hit the same
-                // `parse_maybe_return_file_only_allow_shared_buffer` body, so
+                // `parse_internal` body, so
                 // dispatch at runtime via the const-generic bool.
                 let return_file_only = disable_transpilying || loader == L::Json;
                 let parse_result: Option<ParseResult> = if DATA_ONLY {
@@ -2118,7 +2120,8 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     }
                 };
 
-                let Some(mut parse_result) = parse_result else {
+                // The block moves the whole `Option`, so its borrow of `data_url_body` ends with the print.
+                let Some(mut parse_result) = ({ parse_result }) else {
                     // Register with watcher even on parse failure.
                     if !disable_transpilying {
                         maybe_watch_file(jsc_vm, &mut input_file, is_node_override, path, hash);
@@ -2205,13 +2208,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // disable_transpiling: return raw source.
                 if disable_transpilying {
                     let source_code = match args.flags {
-                        FetchFlags::PrintSource => {
-                            // The file contents live in a Drop-carrying
-                            // `source_contents_backing` on `parse_result`, so a
-                            // borrow would dangle once `parse_result` drops on
-                            // return. Clone instead.
-                            bun_core::String::clone_utf8(&source.contents)
-                        }
+                        FetchFlags::PrintSource => bun_core::String::clone_utf8(&source.contents),
                         FetchFlags::Transpile => unreachable!(),
                     };
                     return Ok(ResolvedSource {
@@ -2457,6 +2454,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         &mapper,
                         module_info.as_deref_mut(),
                     );
+                    drop(data_url_body);
                     // The printer never took ownership of `module_info`;
                     // drop it here mirroring the async-path error arm.
                     if print_result.is_err() {

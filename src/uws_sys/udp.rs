@@ -140,14 +140,16 @@ impl Socket {
         us_udp_socket_bound_port(self)
     }
 
-    /// Returns the number of bytes written: 4, 16, or 0 on error or for a non-IP family.
-    pub fn bound_ip(&self, buf: &mut [u8; 16]) -> usize {
-        us_udp_socket_bound_ip(self, buf)
+    /// `getsockname()`. `None` when the call fails.
+    pub fn local_sockaddr(&self) -> Option<sockaddr_storage> {
+        let mut addr: sockaddr_storage = bun_core::ffi::zeroed();
+        (us_udp_socket_local_sockaddr(self, &mut addr) != 0).then_some(addr)
     }
 
-    /// Returns the number of bytes written: 4, 16, or 0 on error or for a non-IP family.
-    pub fn remote_ip(&self, buf: &mut [u8; 16]) -> usize {
-        us_udp_socket_remote_ip(self, buf)
+    /// `getpeername()`. `None` when the socket is not connected.
+    pub fn remote_sockaddr(&self) -> Option<sockaddr_storage> {
+        let mut addr: sockaddr_storage = bun_core::ffi::zeroed();
+        (us_udp_socket_remote_sockaddr(self, &mut addr) != 0).then_some(addr)
     }
 
     pub fn connect(&self, hostname: &ZStr, port: c_ushort) -> c_int {
@@ -238,8 +240,8 @@ unsafe extern "C" {
     fn us_udp_socket_send(socket: &Socket, datagrams: *const Datagram<'_>, num: c_int) -> c_int;
     safe fn us_udp_socket_user(socket: &Socket) -> *mut c_void;
     safe fn us_udp_socket_bound_port(socket: &Socket) -> c_int;
-    safe fn us_udp_socket_bound_ip(socket: &Socket, buf: &mut [u8; 16]) -> usize;
-    safe fn us_udp_socket_remote_ip(socket: &Socket, buf: &mut [u8; 16]) -> usize;
+    safe fn us_udp_socket_local_sockaddr(socket: &Socket, out: &mut sockaddr_storage) -> c_int;
+    safe fn us_udp_socket_remote_sockaddr(socket: &Socket, out: &mut sockaddr_storage) -> c_int;
     fn us_udp_socket_close(socket: *mut Socket);
     safe fn us_udp_socket_set_broadcast(socket: &Socket, enabled: c_int) -> c_int;
     safe fn us_udp_socket_buffer_size(

@@ -11,12 +11,13 @@
 use core::cell::Cell;
 use core::ffi::{c_int, c_uint, c_void};
 use core::mem::size_of;
-use core::net::SocketAddr;
 use core::ptr::NonNull;
 
 use bun_core::Fd;
 
-use crate::{CloseCode, ConnectingSocket, QueuedInput, us_bun_verify_error_t, us_socket_t};
+use crate::{
+    CloseCode, ConnectingSocket, QueuedInput, sockaddr_storage, us_bun_verify_error_t, us_socket_t,
+};
 
 bun_core::declare_scope!(uws, visible);
 
@@ -681,32 +682,18 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         }
     }
 
-    pub fn local_address<'b>(&self, buf: &'b mut [u8]) -> Option<&'b [u8]> {
+    /// `getsockname()`. `None` when the call fails, and for a socket that is not connected over IP.
+    pub fn local_sockaddr(&self) -> Option<sockaddr_storage> {
         match self.socket {
-            // getsockname() can fail (EBADF/ENOTCONN/…) on a socket the OS
-            // closed or reset underneath us; callers treat that as "no address".
-            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => s.local_address(buf).ok(),
+            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => s.local_sockaddr(),
             _ => None,
         }
     }
 
-    pub fn remote_address<'b>(&self, buf: &'b mut [u8]) -> Option<&'b [u8]> {
+    /// `getpeername()`, as [`Self::local_sockaddr`].
+    pub fn remote_sockaddr(&self) -> Option<sockaddr_storage> {
         match self.socket {
-            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => s.remote_address(buf).ok(),
-            _ => None,
-        }
-    }
-
-    pub fn local_endpoint(&self) -> Option<SocketAddr> {
-        match self.socket {
-            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => s.local_endpoint(),
-            _ => None,
-        }
-    }
-
-    pub fn remote_endpoint(&self) -> Option<SocketAddr> {
-        match self.socket {
-            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => s.remote_endpoint(),
+            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => s.remote_sockaddr(),
             _ => None,
         }
     }

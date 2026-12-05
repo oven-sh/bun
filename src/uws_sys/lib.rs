@@ -270,6 +270,8 @@ pub mod quic;
 pub mod request;
 #[path = "Response.rs"]
 pub mod response;
+#[path = "SocketAddress.rs"]
+pub mod socket_address;
 #[path = "SocketContext.rs"]
 pub mod socket_context;
 #[path = "SocketGroup.rs"]
@@ -367,8 +369,9 @@ pub use body_reader_mixin::BodyReaderMixin;
 pub use connecting_socket::ConnectingSocket;
 pub use listen_socket::{ListenSocket, OwnedListenSocket};
 pub use request::{AnyRequest, Request};
+pub use response::AnyResponse;
 pub use response::c::uws_res;
-pub use response::{AnyResponse, SocketAddress};
+pub use socket_address::{SocketAddress, sockaddr_is_ipv6, sockaddr_is_loopback, sockaddr_storage};
 pub use socket_context::BunSocketContextOptions;
 pub use socket_group::{ConnectTarget, InitializedGroup, ListenTarget, SocketGroup};
 pub use socket_owner::{

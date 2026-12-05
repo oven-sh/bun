@@ -28,7 +28,8 @@ async function collected(make: (i: number) => Promise<object>) {
   if (left.length) {
     await nextJob();
     const heap = new Heap();
-    expect(left.flatMap(({ address }) => heap.pathTo(address) ?? [])).toEqual([]);
+    // The address of one that is gone by now can be that of another object.
+    expect(left.flatMap(({ ref, address }) => (ref.deref() && heap.pathTo(address)) ?? [])).toEqual([]);
   }
   expect(left.length).toBeLessThan(made.length / 2);
   return [...made.keys()].filter(i => !left.includes(made[i]));

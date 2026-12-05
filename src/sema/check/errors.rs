@@ -3063,7 +3063,7 @@ impl Checker<'_, '_> {
 
     /// `getEntityNameForExtendingInterface`. An `ExpressionWithTypeArguments` is what a class
     /// extends, or an instantiation expression.
-    fn get_entity_name_for_extending_interface(
+    pub(super) fn get_entity_name_for_extending_interface(
         &self,
         file: FileId,
         mut node: ExprId,

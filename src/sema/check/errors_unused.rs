@@ -328,6 +328,38 @@ impl Checker<'_, '_> {
                 u.note_use(found, VALUE);
             }
         }
+        // `checkAndReportErrorForExtendingInterface` resolves the base of a class whose first name isn't a value with
+        // `resolveEntityName`.
+        for class in &hir.classes {
+            let mut first = class.extends;
+            let (mut meaning, mut bit) = (SymFlags::INTERFACE, TYPE);
+            while first.is_some()
+                && let ExprKind::Dot { obj, .. } = hir[first].kind
+            {
+                first = obj;
+                (meaning, bit) = (SymFlags::NAMESPACE, NAMESPACE);
+            }
+            if first.is_some()
+                && let ExprKind::Ident(name) = hir[first].kind
+                && !bound.is_unchecked(first.idx())
+                && !u.is_unchecked(first)
+                && (bound.symbol_of_expr(first).some())
+                    .is_none_or(|symbol| u.referenced[symbol.idx()] & VALUE == 0)
+                && self
+                    .get_entity_name_for_extending_interface(file, first)
+                    .is_some()
+            {
+                let scope = self.enclosing_scope_of_expr(file, first);
+                let value = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
+                if self
+                    .files()
+                    .resolve_name(file, scope, name, value)
+                    .is_none()
+                {
+                    u.note_name(scope, name, meaning, bit);
+                }
+            }
+        }
         // `containsArgumentsReference` also passes it a declaration's name, and such a name is never a write
         // (`IsWriteOnlyAccess`).
         for &(_, scope, local) in bound.names_resolved_for_arguments.iter() {

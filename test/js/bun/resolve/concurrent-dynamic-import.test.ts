@@ -53,3 +53,8 @@ test.skipIf(isWindows)("a module is imported while more sources than there are c
   });
   expect(await bunRun(join(String(dir), "entry.mjs"), { UV_THREADPOOL_SIZE: "2" })).toSpawn("other\nslow");
 });
+
+test("a data: URL that claims to have bytecode is loaded from its text", async () => {
+  const url = "data:text/javascript," + encodeURIComponent("// @bun @bytecode\nexport default 1;");
+  expect((await import(url, { with: { type: "js" } })).default).toBe(1);
+});

@@ -777,7 +777,7 @@ impl TranspilerJob {
                 && unsafe { (*vm).module_loader.eval_source.get().is_some() },
             module_type,
             keep_json_and_toml_as_one_statement: false,
-            allow_bytecode_cache: true,
+            allow_bytecode_cache: source_file.is_some(),
             source_file,
         };
 

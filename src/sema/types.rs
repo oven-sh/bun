@@ -2313,6 +2313,15 @@ impl<'s, V: Record> Interned<'s, V> {
     fn add(&self, spread: u64, item: V) -> u32 {
         (self.index).find_or_add(spread, |_| false, || self.items.push(item))
     }
+
+    /// Number of reserved ids without a record. Call it while no task publishes.
+    #[cfg(any(test, feature = "test_support"))]
+    fn count_holes(&self) -> usize {
+        let is_hole = |&id: &u32| self.get(id).is_same(&V::hole());
+        (self.first_published_id..self.items.len())
+            .filter(is_hole)
+            .count()
+    }
 }
 
 crate::packed_ids!(TypeId, SigId, MapperId, ComponentsId);
@@ -2987,6 +2996,7 @@ macro_rules! windowed_by {
 }
 windowed_by! {
     FileId: |it| Window::of_file_index(it.0, 0);
+    Sym: |it| Window::of_file_index(it.file.0, it.id.idx() as u32);
     (FileId, TypeNodeId): |it| Window::of_file_index(it.0.0, it.1.0);
     (FileId, crate::node::Node): |it| Window::of_file_index(it.0.0, 0);
     (FileId, TypeNodeId, MapperId): |it| window_of_mapper(it.2, || Window::of_file_index(it.0.0, it.1.0));
@@ -3360,6 +3370,18 @@ impl<'s> TypeStore<'s> {
                 spare.push(left);
             }
         }
+    }
+
+    /// Number of ids that tasks have reserved, not used and not returned. Call it while no other task runs.
+    #[cfg(any(test, feature = "test_support"))]
+    pub fn count_unreturned_ids(&self) -> usize {
+        let holes = self.components.count_holes()
+            + self.mappers.count_holes()
+            + self.sigs.count_holes()
+            + self.types.count_holes();
+        let spare_ids = self.spare_ids.lock();
+        let spare: usize = spare_ids.iter().flatten().map(Placeholders::len).sum();
+        holes - spare
     }
 }
 

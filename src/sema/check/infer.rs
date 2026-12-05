@@ -3085,6 +3085,9 @@ impl<'p, 's> Checker<'p, 's> {
         if param == TypeId::ERROR {
             return param;
         }
+        if c.priority & PRIORITY_RETURN != 0 && c.covariant.contains(&TypeId::ANY) {
+            self.type_arguments_from_any += 1;
+        }
         // The type containing the signature has been instantiated. A clone already reflects that.
         let outer = if self.is_cloned_type_param(param) {
             MapperId::IDENTITY

@@ -36,9 +36,11 @@ use crate::ir::{InParallel, drop_each, for_each_mut};
 use crate::known_helpers::{self, Helper, KnownHelpers, resolve_callee};
 use crate::link::{Beside, run_steps_beside};
 use crate::load::Sources;
+use crate::load::loaders::{HostLoaderKind, host_loader_kind};
 use crate::load::react_compiler::POSITION;
 use crate::load::sources::{ParsedSource, SourceKind, may_evaluate_text, parsed_source};
 use crate::lower::LeftOutDeclarations;
+use crate::module_keys::is_code;
 use crate::modules::{
     Candidates, ExportBinding, ExportLookup, ExportUse, ImportBinding, KnownMemberValues,
     KnownObjects, Member, ModuleExport, ModuleGraph, ModuleKind, ModuleRef, ModuleRequest,
@@ -1947,6 +1949,13 @@ impl<'a, 's> FileScan<'a, 's> {
                     self.add_file_loaded_by_call(target);
                     self.units.interests[region].push(Interest::Evaluation(target));
                     if let ImportSiteKind::ImportCall(call) = site.kind {
+                        // The loader finds it by its path and type.
+                        if let ModuleRef::File(file) = target
+                            && !self.is_written_out(site.specifier_node)
+                            && is_code_form(self.input.files, file)
+                        {
+                            self.units.interests[region].push(Interest::FileLeftToLoader(file));
+                        }
                         let mut interests = take(&mut self.units.interests[region]);
                         let is_read_by_names =
                             self.add_names_read_from_awaited_import(target, call, &mut interests);
@@ -1987,8 +1996,13 @@ impl<'a, 's> FileScan<'a, 's> {
                     }
                     let exports = candidates.iter().map(|it| Interest::EveryExport(it.module));
                     self.units.interests[region].extend(exports);
+                    let files = self.input.files;
+                    let is_import_call = matches!(site.kind, ImportSiteKind::ImportCall(_));
                     let left_to_loader = candidates.iter().filter_map(|it| match it.module {
-                        ModuleRef::File(file) if it.is_left_to_loader => {
+                        ModuleRef::File(file)
+                            if it.is_left_to_loader
+                                || (is_import_call && is_code_form(files, file)) =>
+                        {
                             Some(Interest::FileLeftToLoader(file))
                         }
                         _ => None,
@@ -2012,6 +2026,13 @@ impl<'a, 's> FileScan<'a, 's> {
                 | None => {}
             }
         }
+    }
+
+    fn is_written_out(&self, specifier: ExprId) -> bool {
+        matches!(
+            self.input.files.hir(self.file)[specifier].kind,
+            ExprKind::String(_)
+        )
     }
 
     fn is_folded_away(&self, expression: ExprId) -> bool {
@@ -3925,6 +3946,12 @@ fn count_root_folders_spelled(files: &Files<'_>, file: FileId, folders_of_root: 
         }
     }
     most
+}
+
+fn is_code_form(files: &Files<'_>, file: FileId) -> bool {
+    let compiled = files.compiled(file);
+    let kind = compiled.and_then(|it| host_loader_kind(it.loader));
+    matches!(kind, Some(HostLoaderKind::Loader(loader)) if is_code(loader))
 }
 
 struct FilesNamedAtRunTime<'a> {

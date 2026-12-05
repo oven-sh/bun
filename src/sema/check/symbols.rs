@@ -268,8 +268,11 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline(always)]
     fn resolve_type_of_symbol_once(&mut self, sym: Sym) -> TypeId {
         let mut value_declaration = self.files().value_declaration(sym);
-        // A parameter property has the type of its parameter, which is a separate query.
-        if let Some((file, Decl::ParameterProperty(p))) = value_declaration {
+        // A parameter property has the type of its parameter, which is a separate query, unless it's one symbol with
+        // an accessor: `getTypeOfSymbol` tests for an accessor first.
+        if let Some((file, Decl::ParameterProperty(p))) = value_declaration
+            && !self.files().flags(sym).intersects(SymFlags::ACCESSOR)
+        {
             let scope = self.begin_scope();
             let ty = self.type_of_param(file, p);
             // Cached here once it's cached there, because every `this.x` queries it. The cached value is copied,
@@ -336,7 +339,13 @@ impl<'p, 's> Checker<'p, 's> {
                 if self.files().flags(sym).contains(SymFlags::CLASS)
                     && self.stack[from..].contains(&Query::Symbol(sym))
                 {
-                    return self.type_of_class_value(sym);
+                    let ty = self.type_of_class_value(sym);
+                    if !self.found_cycle {
+                        return ty;
+                    }
+                    // `links.resolvedType`
+                    let stored = self.cycle_result();
+                    return self.p.symbol_types.insert(&self.task, sym, ty, stored);
                 }
                 return TypeId::UNRESOLVED;
             }
@@ -911,6 +920,10 @@ impl<'p, 's> Checker<'p, 's> {
                     if annotation.is_some() {
                         return self.type_from_node(file, annotation);
                     }
+                    // `checkExportAssignment` doesn't check the expression if the statement is misplaced.
+                    if !matches!(self.bound(file).parent_of_stmt(stmt), Parent::File) {
+                        self.keep_until_checked();
+                    }
                     // A literal type is preserved, except in a JSON file
                     // (`getTypeOfVariableOrParameterOrPropertyWorker`).
                     let hir = self.hir(file);
@@ -1253,8 +1266,13 @@ impl<'p, 's> Checker<'p, 's> {
         {
             seen_symbols.push(symbol);
             match self.symbol_of_alias_target(symbol) {
-                Ok(target) if seen_symbols.contains(&target) => break,
-                Ok(target) => symbol = target,
+                Ok(target) => {
+                    let target = files.export_symbol_of_value_symbol_if_exported(target);
+                    if seen_symbols.contains(&target) {
+                        break;
+                    }
+                    symbol = target;
+                }
                 Err(target_flags) => return flags | target_flags,
             }
             flags |= files.flags(symbol);
@@ -1262,15 +1280,11 @@ impl<'p, 's> Checker<'p, 's> {
         flags
     }
 
-    /// `getExportSymbolOfValueSymbolIfExported(resolveAlias(alias))`. `Err` has its flags if it
-    /// isn't a symbol in the tables: a property that no symbol declares, or `unknownSymbol`, which
-    /// has every meaning.
+    /// `resolveAlias(alias)`. `Err` has its flags if it isn't a symbol in the tables: a property
+    /// that no symbol declares, or `unknownSymbol`, which has every meaning.
     fn symbol_of_alias_target(&mut self, alias: Sym) -> Result<Sym, SymFlags> {
-        let files = self.files();
         match self.resolve_alias(alias) {
-            AliasTarget::Symbol(target) => {
-                Ok(files.export_symbol_of_value_symbol_if_exported(target))
-            }
+            AliasTarget::Symbol(target) => Ok(target),
             // An export of a namespace or a module is a property of its type, and has the meaning
             // it has there.
             AliasTarget::Property(..) => match self.property_of_alias(alias) {
@@ -1716,6 +1730,17 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn enter_alias_target(&mut self, alias: Sym) -> bool {
         let circular = &self.p.circular_alias_targets;
         circular.get(&self.task, &alias).is_none() && self.enter(Query::AliasTarget(alias))
+    }
+
+    /// `findResolutionCycleStartIndex(alias, TypeSystemPropertyNameAliasTarget)`, an index in `stack`
+    pub(super) fn alias_target_in_progress(&self, alias: Sym) -> Option<usize> {
+        let start = self.resolution_start.min(self.stack.len());
+        let i = (self.stack[start..].iter()).rposition(|&q| q == Query::AliasTarget(alias))?;
+        Some(start + i)
+    }
+
+    pub(super) fn is_any_alias_target_in_progress(&self) -> bool {
+        (self.stack.iter()).any(|q| matches!(q, Query::AliasTarget(_)))
     }
 
     /// The end of `resolveAlias`, after `enter_alias_target(alias)`. Returns `false` if
@@ -2616,6 +2641,11 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(raw) = self.provisional(query) {
             return TypeId(raw as u32);
         }
+        if !self.early_reads.is_empty()
+            && let Some(raw) = self.early_read(query)
+        {
+            return TypeId(raw as u32);
+        }
         if self.is_flow_loop_or_exhaustive_state_in_progress()
             && let Some(ty) = self.recheck_pat_in_flow_loop(file, pat, query)
         {
@@ -2637,6 +2667,12 @@ impl<'p, 's> Checker<'p, 's> {
             // `reportCircularityError`, as where `popTypeResolution` finds the cycle.
             self.report_circularity_error_of_pat(query, file, pat);
             return ty;
+        }
+        // `checkWithStatement` doesn't check the body.
+        let hir = self.hir(file);
+        if !hir.with_bodies.is_empty() && hir.is_in_with(hir[pat].pos) {
+            cold_path();
+            self.keep_until_checked();
         }
         let is_unassigned = self.is_unassigned_parameter_request(file, pat);
         let ty = self.type_of_pat_uncached(file, pat);
@@ -2668,8 +2704,11 @@ impl<'p, 's> Checker<'p, 's> {
         // gets `t`.
         match left {
             // `isParameterOfContextSensitiveSignature`: `links.resolvedType` stays nil, and
-            // `assignBindingElementTypes` assigns the type from that of the pattern.
-            _ if is_unassigned || self.is_in_pattern_assigned_unknown(file, pat) => {}
+            // `assignBindingElementTypes` assigns the type from that of the pattern. A parameter list
+            // isn't stored with such a type either.
+            _ if is_unassigned || self.is_in_pattern_assigned_unknown(file, pat) => {
+                self.cut_parameters += u32::from(is_unassigned);
+            }
             Ok(stored) => {
                 self.p
                     .pat_types
@@ -3886,7 +3925,11 @@ impl<'p, 's> Checker<'p, 's> {
     /// `assignParameterType` types. An object literal's accessor is checked by
     /// `checkAccessorDeclaration` instead.
     #[inline]
-    fn is_function_expression_or_object_literal_method(&self, file: FileId, func: FnId) -> bool {
+    pub(super) fn is_function_expression_or_object_literal_method(
+        &self,
+        file: FileId,
+        func: FnId,
+    ) -> bool {
         matches!(self.bound(file).fns[func.idx()].owner, FnOwner::Expr(_))
             && !matches!(self.hir(file)[func].kind, FnKind::Getter | FnKind::Setter)
     }
@@ -4551,14 +4594,7 @@ impl<'p, 's> Checker<'p, 's> {
         let ty = self.return_type_of_fn_uncached(file, func, CheckMode::empty());
         let left = self.leave(Query::Return(file, func));
         if self.left_a_cycle {
-            let stored = self.cycle_result();
-            // Overwrites the value of an inner evaluation above a `resolution_start` barrier, if
-            // one was stored.
-            let any = (TypeId::ANY, true);
-            self.p
-                .fn_return_types
-                .rewrite(&self.task, (file, func), any, stored);
-            self.report_circular_return_type(Some(Query::Return(file, func)), file, func);
+            self.store_circular_return_type(file, func);
             return TypeId::ANY;
         }
         // `getReturnTypeOfSignature`: `sig.resolvedReturnType` is assigned only if it's nil, and
@@ -4575,6 +4611,17 @@ impl<'p, 's> Checker<'p, 's> {
             Err(open) => self.cache_provisionally(Query::Return(file, func), u64::from(ty.0), open),
         }
         ty
+    }
+
+    #[cold]
+    pub(super) fn store_circular_return_type(&mut self, file: FileId, func: FnId) {
+        let stored = self.cycle_result();
+        // Overwrites the value of an inner evaluation above a `resolution_start` barrier, if one was stored.
+        let any = (TypeId::ANY, true);
+        self.p
+            .fn_return_types
+            .rewrite(&self.task, (file, func), any, stored);
+        self.report_circular_return_type(Some(Query::Return(file, func)), file, func);
     }
 
     /// True if running `checkExpression` on `node` again would have a different result or effect
@@ -5148,8 +5195,12 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return awaited;
         }
+        let is_union = self.is_union(ty);
+        let error = error.filter(|_| !is_union || !self.was_union_awaited(ty));
         let (scope, reported) = (self.begin_scope(), self.reported.len());
+        let lost_before = self.unions_with_lost_members;
         let awaited = self.awaited_no_alias_uncached(ty, error);
+        let has_lost_members = self.unions_with_lost_members != lost_before;
         if let Ok(stored) = self.end_scope_by_counters(scope)
             && cached.is_none()
             // A missing result can be caused by `awaitedTypeStack`. If that's empty it's cached,
@@ -5165,9 +5216,40 @@ impl<'p, 's> Checker<'p, 's> {
             && !(self.reported.len() > reported
                 && (self.frames.last()).is_some_and(|frame| frame.marks.drops_reported()))
         {
-            self.p.awaited_types.insert(&self.task, ty, awaited, stored);
+            if !has_lost_members || ty.is_bound(&self.task.own) {
+                self.p.awaited_types.insert(&self.task, ty, awaited, stored);
+            } else if is_union && let Some(file) = self.task.file {
+                let rank = self.p.files.rank_of_file(file);
+                self.unions_awaited.entry(ty).or_insert(rank);
+            }
         }
         awaited
+    }
+
+    /// True if the file being checked, or an earlier one, has awaited the union `ty`, and a member of it has no result.
+    /// The first caller reported that, or was one that doesn't report, and the others report nothing.
+    fn was_union_awaited(&self, ty: TypeId) -> bool {
+        self.unions_awaited.contains_key(&ty)
+            || self.task.file.is_some_and(|file| {
+                let first = self.p.unions_awaited.lock().get(&ty).copied();
+                first.is_some_and(|first| first <= self.p.files.rank_of_file(file))
+            })
+    }
+
+    /// For a union that has a member with no result. The check of an earlier file may await it first, unless only files
+    /// that import this one can get to it. A caller that reports nothing only has to know that nothing of its own import
+    /// cycle awaits it first.
+    fn note_union_with_lost_members(&mut self, ty: TypeId, reports: bool) {
+        self.unions_with_lost_members += 1;
+        if ty.is_bound(&self.task.own) {
+            return;
+        }
+        let visited = self.task.file;
+        self.task.discard_unless_first(|| {
+            visited.is_some_and(|file| self.files().module(file).is_closed)
+                && (!reports && self.stack.iter().all(|q| q.syntax() == visited)
+                    || self.are_reachable_only_by_importers(&[Query::Shape(ty)]))
+        });
     }
 
     /// A resolution in progress for a type is silently skipped by any caller that re-enters it.
@@ -5216,6 +5298,9 @@ impl<'p, 's> Checker<'p, 's> {
                 mapped.extend(self.awaited_no_alias_ex(part, error));
             }
             self.awaiting.pop();
+            if !mapped.is_empty() && mapped.len() < parts.len() {
+                self.note_union_with_lost_members(ty, error.is_some());
+            }
             // `mapType`: a member with no result is omitted, and if none is left there is no
             // result.
             if mapped[..] == parts[..] {
@@ -6017,7 +6102,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// Calls `callback` and returns it as the diagnostic.
-    fn call_deferred_diagnostic(&mut self, mut callback: Reported) -> Reported {
+    pub(super) fn call_deferred_diagnostic(&mut self, mut callback: Reported) -> Reported {
         let Some(deferred) = callback.deferred.take() else {
             return callback;
         };

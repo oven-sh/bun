@@ -2818,6 +2818,28 @@ impl<'p, 's> Checker<'p, 's> {
         index: usize,
         sig: SigId,
     ) -> Option<TypeId> {
+        // `tryGetTypeAtPosition` requests the type of one parameter. A type in JavaScript that nothing requests isn't
+        // checked either.
+        if self.hir(file).is_js
+            && let SigData::Decl {
+                file: of,
+                func: context,
+                ..
+            } = *self.types().sig(sig)
+            && self.hir(of).is_js
+            && let Some(p) = self.hir(of)[context].params.iter().nth(index)
+            && !self.hir(of)[p].flags.contains(Flags::REST)
+            && !self.hir(file)[func]
+                .params
+                .iter()
+                .nth(index)
+                .is_some_and(|own| self.hir(file)[own].flags.contains(Flags::REST))
+        {
+            let ty = self.type_of_parameter_asked_for(sig, index);
+            if ty != TypeId::UNRESOLVED {
+                return Some(ty);
+            }
+        }
         let params = self.sig_params(sig);
         let own = self.hir(file)[func].params;
         if self.hir(file)[own.at(index)].flags.contains(Flags::REST) && index + 1 == own.len() {

@@ -2676,7 +2676,12 @@ impl<'f, 's> Binder<'f, 's> {
                 }
                 self.pop_scope();
             }
-            StmtKind::Module(m) => self.module(m),
+            StmtKind::Module(m) => {
+                let outside = self.returns.len();
+                self.module(m);
+                // `forEachReturnStatement` doesn't visit a namespace.
+                self.returns.truncate(outside);
+            }
             StmtKind::Return(e) => {
                 self.returns.push(id.0);
                 let is_reached = self.flow != UNREACHABLE;

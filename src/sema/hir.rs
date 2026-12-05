@@ -922,6 +922,8 @@ pub struct LazyCells {
     pub(crate) type_query_ranges: LazyCell<RangeSet<Box<[TextRange]>>>,
     /// `File::is_in_class_extends`
     pub(crate) class_extends_ranges: LazyCell<RangeSet<Box<[TextRange]>>>,
+    /// `File::unchecked_jsdoc_types`
+    pub(crate) unchecked_jsdoc_ranges: LazyCell<RangeSet<Box<[TextRange]>>>,
     /// `File::keyword_identifiers`
     pub(crate) keyword_identifiers: LazyCell<Box<[Node]>>,
     pub(crate) has_ambient_nodes: LazyCell<bool>,
@@ -982,6 +984,7 @@ static EMPTY_FILE_CELLS: LazyCells = LazyCells {
     ambient_or_type_ranges: LazyCell::new(),
     type_query_ranges: LazyCell::new(),
     class_extends_ranges: LazyCell::new(),
+    unchecked_jsdoc_ranges: LazyCell::new(),
     keyword_identifiers: LazyCell::new(),
     has_ambient_nodes: LazyCell::new(),
     ambient_ranges_hold_every_ambient_node: LazyCell::new(),
@@ -4485,6 +4488,7 @@ impl<'s> File<'s> {
             cells.ambient_or_type_ranges.clear();
             cells.type_query_ranges.clear();
             cells.class_extends_ranges.clear();
+            cells.unchecked_jsdoc_ranges.clear();
             cells.keyword_identifiers.clear();
             cells.has_ambient_nodes.clear();
             cells.ambient_ranges_hold_every_ambient_node.clear();

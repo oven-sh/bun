@@ -16,6 +16,38 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-long-chain-of-generic-functions-builds-in-seconds.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/long-rings-and-deep-chains-of-functions-build-in-seconds.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/twelve-parameters-stored-in-a-try.test.ts": {
+    "default": 1200,
+    "asan": 4800
+  },
+  "aot/promise-all-and-await-of-thenables.test.ts": {
+    "default": 1100,
+    "asan": 4400
+  },
+  "aot/requires-of-failing-modules-and-handlers-that-are-found-again.test.ts": {
+    "default": 700,
+    "asan": 2800
+  },
+  "aot/cost-of-requires-in-a-load-and-of-first-throws.test.ts": {
+    "default": 3400,
+    "asan": 13600
+  },
+  "aot/a-test-run-of-many-files-looks-for-the-bodies-of-its-test-files-once.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "aot/a-callback-that-compares-doubles-with-a-captured-number-costs-the-same-for-any-range.test.ts": {
+    "default": 900,
+    "asan": 3600
+  },
   "aot/two-captured-variables-that-hold-one-value-end-the-build-of-their-loop.test.ts": {
     "default": 1200,
     "asan": 4800
@@ -83,6 +115,10 @@
   "aot/the-parent-of-a-restored-module.test.ts": {
     "default": 2000,
     "asan": 2600
+  },
+  "aot/a-project-lists-a-file-that-imports-with-attributes.test.ts": {
+    "default": 6000,
+    "asan": 21000
   },
   "aot/a-build-goes-on-without-a-file-of-its-project-that-it-cannot-read.test.ts": {
     "default": 1000,
@@ -1076,6 +1112,10 @@
     "default": 3000,
     "asan": 7600
   },
+  "aot/a-question-for-a-member-of-bun-makes-what-the-member-reads.test.ts": {
+    "default": 3500,
+    "asan": 14000
+  },
   "aot/a-question-to-require-cache-costs-the-same-in-a-larger-program.test.ts": {
     "default": 1200,
     "asan": 200
@@ -1587,6 +1627,14 @@
   "aot/closed-exports-above-root.test.ts": {
     "default": 7700,
     "asan": 6000
+  },
+  "aot/code-import-with-type-of-unknown-ending.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
+  "aot/code-import-with-type-by-computed-name.test.ts": {
+    "default": 5000,
+    "asan": 20000
   },
   "aot/closed-test-run.test.ts": {
     "default": 2600,
@@ -2356,6 +2404,10 @@
     "default": 6900,
     "asan": 13500
   },
+  "aot/import-meta-main-of-typed-entry.test.ts": {
+    "default": 3500,
+    "asan": 14000
+  },
   "aot/import-order-in-a-test-run.test.ts": {
     "default": 1500,
     "asan": 2900
@@ -2413,8 +2465,8 @@
     "asan": 360
   },
   "aot/large-javascript-files-are-lowered-in-parts.test.ts": {
-    "default": 4000,
-    "asan": 3000
+    "default": 8300,
+    "asan": 40000
   },
   "aot/late-rejections.test.ts": {
     "default": 7100,
@@ -3186,6 +3238,30 @@
   "aot/a-declaration-file-in-a-run-that-may-mock-any-module.test.ts": {
     "default": 1100,
     "asan": 4400
+  },
+  "aot/import-meta-of-a-typed-import-that-a-plugin-loads.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/import-meta-of-typed-import.test.ts": {
+    "default": 2600,
+    "asan": 10400
+  },
+  "aot/re-export-with-code-type.test.ts": {
+    "default": 1400,
+    "asan": 5600
+  },
+  "aot/typed-import-beside-query.test.ts": {
+    "default": 3500,
+    "asan": 14000
+  },
+  "aot/query-beside-data-in-test-run.test.ts": {
+    "default": 17000,
+    "asan": 68000
+  },
+  "aot/place-code.test.ts": {
+    "default": 2100,
+    "asan": 8400
   },
   "aot/a-name-that-a-declaration-file-does-not-export.test.ts": {
     "default": 700,
@@ -8098,12 +8174,112 @@
     "windows": 100,
     "windows-aarch64": 200
   },
+  "cli/check/aliases-that-lookups-resolve.test.ts": {
+    "default": 700,
+    "asan": 3000
+  },
   "cli/check/check.test.ts": {
     "default": 31400,
     "asan": 29600,
     "musl": 36500,
     "windows": 55700,
     "windows-aarch64": 51600
+  },
+  "cli/check/circular-re-exports-another-file-adds-to.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
+  "cli/check/comparisons-in-printed-defaults.test.ts": {
+    "default": 400,
+    "asan": 2000
+  },
+  "cli/check/members-that-a-later-one-replaces.test.ts": {
+    "default": 500,
+    "asan": 2500
+  },
+  "cli/check/misplaced-export-equals-beside-types.test.ts": {
+    "default": 700,
+    "asan": 3000
+  },
+  "cli/check/misplaced-export-equals-expressions.test.ts": {
+    "default": 800,
+    "asan": 3500
+  },
+  "cli/check/misplaced-export-equals-in-messages.test.ts": {
+    "default": 600,
+    "asan": 2500
+  },
+  "cli/check/memory-of-declarations-of-nested-namespaces.test.ts": {
+    "default": 500,
+    "asan": 500
+  },
+  "cli/check/merged-default-functions.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
+  "cli/check/misplaced-export-equals.test.ts": {
+    "default": 400,
+    "asan": 2000
+  },
+  "cli/check/names-in-jsdoc-types.test.ts": {
+    "default": 800,
+    "asan": 3500
+  },
+  "cli/check/names-in-merged-namespaces.test.ts": {
+    "default": 2000,
+    "asan": 9000
+  },
+  "cli/check/declarations-of-a-file-that-exports-from-itself.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
+  "cli/check/optional-accessors.test.ts": {
+    "default": 800,
+    "asan": 3500
+  },
+  "cli/check/optional-properties-that-another-file-adds.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
+  "cli/check/return-types-of-functions-named-in-their-bodies.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
+  "cli/check/assignments-through-a-namespace-import-declared-again.test.ts": {
+    "default": 900,
+    "asan": 4000
+  },
+  "cli/check/members-that-other-files-add-to-an-enum.test.ts": {
+    "default": 1300,
+    "asan": 5500
+  },
+  "cli/check/assignments-in-declaration-files.test.ts": {
+    "default": 800,
+    "asan": 3500
+  },
+  "cli/check/interfaces-that-a-class-extends.test.ts": {
+    "default": 1300,
+    "asan": 5500
+  },
+  "cli/check/interfaces-that-extend-a-class-and-its-mixin.test.ts": {
+    "default": 1300,
+    "asan": 5500
+  },
+  "cli/check/templates-of-intersections.test.ts": {
+    "default": 1300,
+    "asan": 5500
+  },
+  "cli/check/intersections-of-tuples-and-primitives.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
+  "cli/check/types-of-exports-that-share-a-name.test.ts": {
+    "default": 1200,
+    "asan": 5000
+  },
+  "cli/check/names-that-a-literal-assigns-twice.test.ts": {
+    "default": 500,
+    "asan": 2500
   },
   "cli/check/narrowing-by-property.test.ts": {
     "default": 100,
@@ -49059,9 +49235,9 @@
     "windows-aarch64": 45000
   },
   "cli/check/entry-points.test.ts": {
-    "default": 4000,
-    "asan": 4500,
-    "musl": 3700,
+    "default": 4500,
+    "asan": 5100,
+    "musl": 4200,
     "windows": 6700,
     "windows-aarch64": 7400
   },
@@ -51603,6 +51779,10 @@
     "windows": 100,
     "windows-aarch64": 100
   },
+  "cli/check/late-bound-properties-with-accessors.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "aot/a-build-lets-go-of-the-modules-of-its-project-that-nothing-imports.test.ts": {
     "default": 2200,
     "asan": 6500
@@ -52297,12 +52477,28 @@
     "windows": 6600,
     "windows-aarch64": 7100
   },
+  "cli/check/a-pattern-whose-default-reads-a-later-name.test.ts": {
+    "default": 900,
+    "asan": 4500
+  },
+  "cli/check/a-ring-of-calls-with-functions-loses-no-error.test.ts": {
+    "default": 6000,
+    "asan": 24000
+  },
+  "cli/check/a-ring-of-functions-with-patterns-as-parameters.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/a-ring-through-the-type-of-an-assertion.test.ts": {
     "default": 180,
     "asan": 617,
     "musl": 180,
     "windows": 330,
     "windows-aarch64": 400
+  },
+  "cli/check/a-ring-that-is-deeper-than-the-stack-ends.test.ts": {
+    "default": 2000,
+    "asan": 8000
   },
   "cli/check/a-type-that-asks-for-the-variances-measured-around-it.test.ts": {
     "default": 580,
@@ -52318,12 +52514,20 @@
     "windows": 150,
     "windows-aarch64": 190
   },
+  "cli/check/accessors-that-another-file-pairs.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/aliases-in-class-members.test.ts": {
     "default": 130,
     "asan": 379,
     "musl": 150,
     "windows": 200,
     "windows-aarch64": 220
+  },
+  "cli/check/answers-at-every-thread-count.test.ts": {
+    "default": 1500,
+    "asan": 6000
   },
   "cli/check/answers-that-no-shortcut-may-change.test.ts": {
     "default": 4200,
@@ -52360,6 +52564,18 @@
     "windows": 170,
     "windows-aarch64": 180
   },
+  "cli/check/ambient-modules-in-later-entry-points.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
+  "cli/check/awaits-in-unfinished-lists.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
+  "cli/check/errors-in-a-file-that-runs-out-of-stack.test.ts": {
+    "default": 9000,
+    "asan": 36000
+  },
   "cli/check/builds-of-long-chains-of-functions.test.ts": {
     "default": 2500,
     "asan": 1100,
@@ -52381,6 +52597,14 @@
     "windows": 170,
     "windows-aarch64": 190
   },
+  "cli/check/class-in-its-own-base-expression.test.ts": {
+    "default": 1000,
+    "asan": 5000
+  },
+  "cli/check/classes-that-extend-a-missing-member.test.ts": {
+    "default": 800,
+    "asan": 3500
+  },
   "cli/check/comparisons-while-a-loop-is-analyzed.test.ts": {
     "default": 50,
     "asan": 410,
@@ -52395,6 +52619,10 @@
     "windows": 1300,
     "windows-aarch64": 1100
   },
+  "cli/check/computed-members-beside-accessors.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/cycles-through-defaults.test.ts": {
     "default": 230,
     "asan": 1200,
@@ -52402,12 +52630,24 @@
     "windows": 360,
     "windows-aarch64": 470
   },
+  "cli/check/cycles-through-parameter-defaults.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
   "cli/check/cycles-through-resolved-calls.test.ts": {
     "default": 640,
     "asan": 1500,
     "musl": 670,
     "windows": 850,
     "windows-aarch64": 1000
+  },
+  "cli/check/decorators-in-with-statements.test.ts": {
+    "default": 400,
+    "asan": 2500
+  },
+  "cli/check/default-exports-another-file-adds-to.test.ts": {
+    "default": 1500,
+    "asan": 6000
   },
   "cli/check/defaults-in-rings-of-aliases.test.ts": {
     "default": 610,
@@ -52444,12 +52684,24 @@
     "windows": 90,
     "windows-aarch64": 100
   },
+  "cli/check/export-star-from-export-equals.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/exported-names-with-two-meanings.test.ts": {
     "default": 100,
     "asan": 354,
     "musl": 120,
     "windows": 160,
     "windows-aarch64": 190
+  },
+  "cli/check/exports-of-missing-names.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
+  "cli/check/expressions-reached-by-messages.test.ts": {
+    "default": 500,
+    "asan": 2000
   },
   "cli/check/functions-handed-to-calls-in-their-own-results.test.ts": {
     "default": 110,
@@ -52472,12 +52724,20 @@
     "windows": 500,
     "windows-aarch64": 510
   },
+  "cli/check/import-meta-in-declaration-files.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
   "cli/check/imported-types-that-are-exported-again.test.ts": {
     "default": 410,
     "asan": 1200,
     "musl": 490,
     "windows": 570,
     "windows-aarch64": 650
+  },
+  "cli/check/imports-merged-with-globals.test.ts": {
+    "default": 500,
+    "asan": 2000
   },
   "cli/check/instanceof-of-never.test.ts": {
     "default": 440,
@@ -52514,6 +52774,10 @@
     "windows": 190,
     "windows-aarch64": 230
   },
+  "cli/check/members-of-default-exported-namespaces.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/members-of-large-unions-that-are-filtered.test.ts": {
     "default": 450,
     "asan": 746,
@@ -52527,6 +52791,18 @@
     "musl": 120,
     "windows": 220,
     "windows-aarch64": 220
+  },
+  "cli/check/misplaced-import-aliases.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
+  "cli/check/misplaced-module-statements.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
+  "cli/check/missing-names-and-import-aliases.test.ts": {
+    "default": 1000,
+    "asan": 5000
   },
   "cli/check/modules-imported-in-two-modes.test.ts": {
     "default": 80,
@@ -52542,6 +52818,18 @@
     "windows": 2700,
     "windows-aarch64": 2500
   },
+  "cli/check/names-after-syntax-errors.test.ts": {
+    "default": 500,
+    "asan": 2500
+  },
+  "cli/check/names-assigned-in-printed-types.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
+  "cli/check/names-assigned-in-unchecked-code.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
   "cli/check/names-imported-as-types-and-exported.test.ts": {
     "default": 50,
     "asan": 410,
@@ -52549,12 +52837,20 @@
     "windows": 80,
     "windows-aarch64": 100
   },
+  "cli/check/names-in-arguments-of-import-types.test.ts": {
+    "default": 1300,
+    "asan": 5500
+  },
   "cli/check/names-in-loops-read-by-generic-calls.test.ts": {
     "default": 70,
     "asan": 316,
     "musl": 70,
     "windows": 120,
     "windows-aarch64": 140
+  },
+  "cli/check/names-not-found-in-later-entry-points.test.ts": {
+    "default": 500,
+    "asan": 2000
   },
   "cli/check/names-of-type-predicates.test.ts": {
     "default": 190,
@@ -52584,12 +52880,20 @@
     "windows": 1200,
     "windows-aarch64": 980
   },
+  "cli/check/parentheses-in-a-file-that-runs-out-of-stack.test.ts": {
+    "default": 600,
+    "asan": 3000
+  },
   "cli/check/patterns-in-loops.test.ts": {
     "default": 40,
     "asan": 410,
     "musl": 60,
     "windows": 90,
     "windows-aarch64": 110
+  },
+  "cli/check/private-names-of-a-class-that-another-file-adds-to.test.ts": {
+    "default": 1300,
+    "asan": 5500
   },
   "cli/check/properties-declared-by-static-constructors.test.ts": {
     "default": 50,
@@ -52604,6 +52908,18 @@
     "musl": 540,
     "windows": 610,
     "windows-aarch64": 570
+  },
+  "cli/check/protected-members-another-file-makes-public.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
+  "cli/check/re-exports-of-repeated-exports.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
+  "cli/check/reexports-with-invalid-attributes.test.ts": {
+    "default": 500,
+    "asan": 2000
   },
   "cli/check/references-beside-the-flow-depth-limit.test.ts": {
     "default": 6300,
@@ -52647,6 +52963,10 @@
     "windows": 150,
     "windows-aarch64": 190
   },
+  "cli/check/type-predicates-in-cycles.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
   "cli/check/typedefs-found-in-themselves.test.ts": {
     "default": 200,
     "asan": 506,
@@ -52667,6 +52987,10 @@
     "musl": 90,
     "windows": 130,
     "windows-aarch64": 160
+  },
+  "cli/check/unfinished-type-arguments.test.ts": {
+    "default": 800,
+    "asan": 3500
   },
   "cli/check/unions-that-grow.test.ts": {
     "default": 11900,

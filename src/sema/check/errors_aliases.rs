@@ -384,14 +384,14 @@ impl Checker<'_, '_> {
         // Diagnostics at the same position are ordered by message.
         let mut reported: Vec<(StmtId, Vec<Vec<u8>>)> = Vec::new();
         let links = modules.iter().map(|&module| files.module_links(module));
-        for collision in links.flat_map(|links| links.export_collisions.iter()) {
+        let collisions = links.flat_map(|links| links.export_collisions.iter());
+        for collision in collisions.chain(files.export_collisions_at_merge.iter()) {
             if collision.duplicate.0 != file {
                 continue;
             }
             // `extendExportSymbols`
-            if let Some((target, source)) = collision.symbols
-                && self.resolve_symbol(target) == self.resolve_symbol(source)
-            {
+            let (target, source) = collision.symbols;
+            if collision.needs_types && self.resolve_symbol(target) == self.resolve_symbol(source) {
                 continue;
             }
             let (of, first) = collision.first;
@@ -1316,8 +1316,10 @@ impl Checker<'_, '_> {
             let code = if uses_wildcard_types { 2580 } else { 2591 };
             self.error_at(at, code, &[Arg::Atom(spec)]);
         } else {
-            self.error_at(at, 2307, &[Arg::Atom(spec)]).subject =
-                DiagnosticSubject::ModuleSpecifier(spec);
+            let is_js = self.hir(file).is_js;
+            let reported = self.error_at(at, 2307, &[Arg::Atom(spec)]);
+            reported.subject = DiagnosticSubject::ModuleSpecifier(spec);
+            reported.is_dropped_by_first = is_js;
         }
         false
     }

@@ -1968,6 +1968,11 @@
     "aot/an-import-by-name-waits-for-a-pending-factory.test.ts",
     "aot/the-actual-file-after-a-mock-over-a-hooks-mock.test.ts",
     "aot/the-end-of-a-mock-over-a-preloads-mock.test.ts",
-    "aot/what-another-file-lays-on-a-module-object-is-what-require-answers.test.ts"
+    "aot/what-another-file-lays-on-a-module-object-is-what-require-answers.test.ts",
+    "aot/long-rings-and-deep-chains-of-functions-build-in-seconds.test.ts",
+    "aot/a-long-chain-of-generic-functions-builds-in-seconds.test.ts",
+    "aot/query-beside-data-in-test-run.test.ts",
+    "aot/code-import-with-type-by-computed-name.test.ts",
+    "aot/a-project-lists-a-file-that-imports-with-attributes.test.ts"
   ]
 }

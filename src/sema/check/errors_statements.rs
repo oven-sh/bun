@@ -403,7 +403,19 @@ impl Checker<'_, '_> {
         if let StmtKind::Return(e) = hir[s].kind
             && e.is_some()
         {
-            self.never_check(self.start_of(file, e), hir[s].loc.end);
+            // `checkAndAggregateReturnExpressionTypes` skips the `await`, so a query can visit the
+            // operand alone.
+            let operand = match hir[e].kind {
+                ExprKind::Await(operand)
+                    if (self.enclosing_fn(file, Parent::Stmt(s)))
+                        .is_some_and(|func| hir[func].flags.contains(Flags::ASYNC)) =>
+                {
+                    self.never_check(self.start_of(file, e), self.start_of(file, operand));
+                    operand
+                }
+                _ => e,
+            };
+            self.leave_unvisited(file, operand);
         }
         None
     }

@@ -318,6 +318,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 }
                 let (name, pos) = (self.lx.atom, self.pos());
                 self.note_identifier(name, pos);
+                if !self.first_parse_is_off() && self.token() == T::Await {
+                    self.note_await_as_a_name();
+                }
                 self.next_after_name();
                 (name, pos, start)
             } else {
@@ -784,8 +787,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             Tristate::Unknown => {
                 // `parsePossibleParenthesizedArrowFunctionExpression`
                 let at = self.pos();
-                // Outside a speculation the parser never goes back, so earlier positions can be dropped.
-                if self.speculations == 0 {
+                // Outside a speculation only `reparseTopLevelAwait` goes back, so earlier positions can be dropped.
+                if self.speculations == 0 && !self.is_reparse_possible && self.first_parse_is_off()
+                {
                     let read = self.not_arrows.partition_point(|&it| it < at);
                     self.not_arrows.drain(..read);
                 }
@@ -823,6 +827,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let full = self.full_start();
         let (name, pos, end) = (self.lx.atom, self.lx.start, self.lx.end);
         self.note_identifier(name, pos);
+        if !self.first_parse_is_off() && self.token() == T::Await {
+            self.note_await_as_a_name();
+        }
         self.next_after_name();
         Some(self.simple_arrow_function(name, (pos, end, full), true, start, allow_return_type))
     }
@@ -1035,6 +1042,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             }
             // `parseIdentifier`
             _ if self.is_identifier() => {
+                if !self.first_parse_is_off() && self.token() == T::Await {
+                    self.note_await_as_a_name();
+                }
                 self.take_as_name();
                 let name = self.note_identifier(self.lx.atom, self.lx.start);
                 (FnBody::Expr(self.token_expr(ExprKind::Ident(name))), 0)

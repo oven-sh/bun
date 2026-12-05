@@ -658,7 +658,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     pub(crate) fn is_start_of_parameter(&mut self) -> bool {
         self.token() == T::DotDotDot
             || self.is_binding_identifier()
-            || matches!(self.token(), T::OpenBracket | T::OpenBrace)
+            || matches!(
+                self.token(),
+                T::PrivateIdentifier | T::OpenBracket | T::OpenBrace
+            )
             || self.token().is_modifier()
             || self.token() == T::At
             || self.is_start_of_type_without_parenthesis(true)
@@ -922,6 +925,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 && !self.newline_before()
             {
                 self.s.names.push((self.lx.atom, self.lx.start));
+                if !self.first_parse_is_off() && token == T::Await {
+                    self.note_await_as_a_name();
+                }
                 self.next_after_name();
                 continue;
             }

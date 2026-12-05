@@ -199,9 +199,9 @@ pub(super) struct FlowMemo {
     /// One bit per flow node, set for a settled call at which both searches stop no matter what's
     /// settled later. An entry that points to such a call isn't recomputed.
     stopping_calls: Vec<u64>,
-    /// The functions whose `type_predicates_from_body` is being computed:
-    /// `sig.resolvedTypePredicate = c.noTypePredicate`.
-    type_predicates_in_progress: SmallVec<[(FileId, FnId); 2]>,
+    /// The functions whose `type_predicates_from_body` is being computed
+    /// (`sig.resolvedTypePredicate = c.noTypePredicate`), and the length of `Checker::stack` at that point.
+    pub(super) type_predicates_in_progress: FxHashMap<(FileId, FnId), usize>,
     /// `flowNodePostSuper`
     flow_node_post_super: FxHashMap<(FileId, FlowId), bool>,
     /// `finalArrayType` of an evolving array type whose element type is a union.
@@ -1513,7 +1513,7 @@ struct KeyConstant {
 }
 
 /// `IsFunctionOrSourceFile`
-fn is_function_or_source_file(kind: Kind) -> bool {
+pub(super) fn is_function_or_source_file(kind: Kind) -> bool {
     kind.is_function_like() || kind == Kind::SourceFile
 }
 
@@ -1532,6 +1532,16 @@ fn is_skipped_by_mark_node_assignments(kind: Kind) -> bool {
                 | Kind::JSTypeAliasDeclaration
                 | Kind::EnumDeclaration
         )
+}
+
+/// True if `markNodeAssignments` reaches the identifier `node` from one of the functions in `marked`.
+pub(super) fn is_marked(hir: &File, marked: &crate::util::FxHashSet<Node>, node: Node) -> bool {
+    let mut is_marked = false;
+    hir.find_ancestor(hir.parent(node), |n| {
+        is_marked = marked.contains(&n);
+        is_marked || is_skipped_by_mark_node_assignments(hir.kind(n))
+    });
+    is_marked
 }
 
 /// `markNodeAssignmentsWorker`'s `referencingFunction != declaringFunction` for `node`, an identifier
@@ -2808,7 +2818,11 @@ impl<'p, 's> Checker<'p, 's> {
     /// Returns the name of `symbol.ValueDeclaration`, if that's a variable declaration, parameter
     /// or binding element in `file`.
     #[inline(always)]
-    fn name_of_value_declaration(&self, file: FileId, symbol: SymbolId) -> Option<PatId> {
+    pub(super) fn name_of_value_declaration(
+        &self,
+        file: FileId,
+        symbol: SymbolId,
+    ) -> Option<PatId> {
         self.name_of_value_declaration_in(self.bound(file), file, symbol)
     }
 
@@ -3107,7 +3121,11 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `isParameterOrMutableLocalVariable`
-    fn is_parameter_or_mutable_local_variable(&self, file: FileId, symbol: SymbolId) -> bool {
+    pub(super) fn is_parameter_or_mutable_local_variable(
+        &self,
+        file: FileId,
+        symbol: SymbolId,
+    ) -> bool {
         self.is_parameter_or_mutable_local_declaration(file, self.root_declaration(file, symbol))
     }
 
@@ -3400,6 +3418,46 @@ impl<'p, 's> Checker<'p, 's> {
             _ => return None,
         };
         Some(self.get_control_flow_container(file, declared_in))
+    }
+
+    /// The node whose assignments `markNodeAssignments` marks for the variable `symbol`.
+    pub(super) fn function_that_declares(&self, file: FileId, symbol: SymbolId) -> Option<Node> {
+        let hir = self.hir(file);
+        let pat = self.name_of_value_declaration(file, symbol)?;
+        Some(function_or_source_file_of(hir, hir.node(pat)))
+    }
+
+    /// How many of the nodes around `e` are given to `checkNodeDeferred`.
+    pub(super) fn deferral_depth(&self, file: FileId, e: ExprId) -> usize {
+        let hir = self.hir(file);
+        let mut depth = 0;
+        hir.find_ancestor(hir.parent(hir.node(e)), |n| {
+            depth += usize::from(match hir.kind(n) {
+                Kind::FunctionExpression | Kind::ArrowFunction | Kind::ClassExpression => true,
+                Kind::MethodDeclaration | Kind::GetAccessor | Kind::SetAccessor => {
+                    hir.kind(hir.parent(n)) == Kind::ObjectLiteralExpression
+                }
+                _ => false,
+            });
+            false
+        });
+        depth
+    }
+
+    /// True if `checkIdentifier` asks `isPastLastAssignment` for the parameter or mutable local variable `symbol` at `e`.
+    pub(super) fn is_captured_with_outer_flow(
+        &self,
+        file: FileId,
+        symbol: SymbolId,
+        e: ExprId,
+    ) -> bool {
+        if !self.is_parameter_or_mutable_local_variable(file, symbol) {
+            return false;
+        }
+        let container = self.get_control_flow_container(file, self.bound(file).parent_of_expr(e));
+        self.declaration_container(file, symbol)
+            .is_some_and(|declared_in| declared_in != container)
+            && matches!(container, Container::Fn(f) if self.parent_of_function_with_outer_flow(file, f).is_some())
     }
 
     /// From `checkIdentifier`. Returns how many times `flowContainer` moves to the enclosing
@@ -6913,8 +6971,12 @@ impl<'p, 's> Checker<'p, 's> {
             && self.p.files.options.strict_null_checks
         {
             let unsettled = self.highest_unsettled_call(file, flow);
+            let declaration = self.flow_memo.narrowing.declaration_node[s.idx()];
+            // Behind a loop, `unreachableNeverType` at the declaration is `neverType`. A declaration
+            // in unreachable code has no node.
             return matches!(unsettled, 0 | NEVER_RETURNS)
-                || unsettled < self.flow_memo.narrowing.declaration_node[s.idx()];
+                || unsettled < declaration
+                    && (declaration == u32::MAX || self.is_reachable(file, FlowId(declaration)));
         }
         matches!(self.first_unsettled_call(file, flow), 0 | NEVER_RETURNS)
     }
@@ -7469,6 +7531,9 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> bool {
         if !self.is_parameter_or_mutable_local_variable(file, symbol) {
             return false;
+        }
+        if self.serialization_level != 0 {
+            self.look_up_assigned_names_in_message(file, symbol, e);
         }
         let last = self.last_assignment_pos(file, symbol);
         let hir = self.hir(file);
@@ -9273,6 +9338,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getTypeAtFlowArrayMutation`. Returns the array `ty` after the mutation `expr`. See
     /// `add_evolving_element`.
+    #[inline(never)]
     fn after_array_mutation(
         &mut self,
         file: FileId,
@@ -9284,6 +9350,50 @@ impl<'p, 's> Checker<'p, 's> {
         if !matches!(self.data(ty), TypeData::EvolvingArray(_)) {
             return ty;
         }
+        if self.task.commits()
+            && let Some(current) = self.task.file.filter(|&current| current != file)
+            && self.is_checked_no_later_than(file, current)
+        {
+            // The check of `file` resolves what is added in its own context before it asks for the array.
+            if self.task.was_discarded() {
+                return ty;
+            }
+            if self.task.is_trusted_about_every_cycle() {
+                self.resolve_array_mutation(file, expr);
+            }
+            let before = self.type_arguments_from_any;
+            let ty = self.add_mutation(file, ty, expr, unmade, delays_union);
+            if self.type_arguments_from_any != before {
+                self.task.discard_unless_first(|| false);
+            }
+            return ty;
+        }
+        self.add_mutation(file, ty, expr, unmade, delays_union)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_array_mutation(&mut self, file: FileId, expr: ExprId) {
+        let hir = self.hir(file);
+        match hir[expr].kind {
+            ExprKind::Call(_) if !self.is_in_flight(Query::Call(file, expr)) => {
+                self.resolved_signature(file, expr);
+            }
+            ExprKind::Assign { value, .. } if !self.is_in_flight(Query::Expr(file, value)) => {
+                self.type_of_expr(file, value);
+            }
+            _ => {}
+        }
+    }
+
+    fn add_mutation(
+        &mut self,
+        file: FileId,
+        ty: TypeId,
+        expr: ExprId,
+        unmade: &mut Option<ElementsSoFar>,
+        delays_union: bool,
+    ) -> TypeId {
         let hir = self.hir(file);
         match hir[expr].kind {
             ExprKind::Call(c) => {
@@ -9552,12 +9662,19 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_stack_low() {
             return None;
         }
-        let Some(sym) = self.files().resolve_alias_if_needed(sym) else {
-            // `resolveSymbol`: a target that isn't in the symbol tables is a property.
-            let AliasTarget::Property(obj, name, _) = self.resolve_alias(sym) else {
-                return None;
-            };
-            return self.explicit_type_of_property(obj, name, diagnostic);
+        // `resolveSymbol`
+        let sym = match self.files().is_non_local_alias(sym) {
+            true => match self.files().resolve_alias_if_needed(sym) {
+                Some(target) => target,
+                // A target that isn't in the symbol tables is a property.
+                None => {
+                    let AliasTarget::Property(obj, name, _) = self.resolve_alias(sym) else {
+                        return None;
+                    };
+                    return self.explicit_type_of_property(obj, name, diagnostic);
+                }
+            },
+            false => self.files().canonical(sym),
         };
         if let Some(listed) = self.members_that_narrow_of_any(sym) {
             return Some(listed);
@@ -10788,20 +10905,41 @@ impl<'p, 's> Checker<'p, 's> {
         let (body, before) = self.returned_expression_of_type_guard(file, func)?;
         // `sig.resolvedTypePredicate = c.noTypePredicate // avoid infinite loop`. A condition
         // evaluated below may call this function.
-        if (self.flow_memo.type_predicates_in_progress).contains(&(file, func)) {
+        let in_progress = &self.flow_memo.type_predicates_in_progress;
+        if let Some(&height) = in_progress.get(&(file, func)) {
+            self.close_cycle_above(height);
             return None;
         }
-        self.flow_memo
-            .type_predicates_in_progress
-            .push((file, func));
+        self.resolve_return_type_before_predicate(file, func);
+        let height = self.stack.len();
+        (self.flow_memo.type_predicates_in_progress).insert((file, func), height);
+        self.predicate_floors.push(height);
         let (predicate, stored) = self.run_memoizable(|c| {
             c.check_if_expression_refines_any_parameter(file, func, body, before)
         });
-        self.flow_memo.type_predicates_in_progress.pop();
+        self.predicate_floors.pop();
+        (self.flow_memo.type_predicates_in_progress).remove(&(file, func));
         if let Some(stored) = stored {
             (self.p.type_predicates_from_body).insert(&self.task, (file, func), predicate, stored);
         }
         predicate
+    }
+
+    #[inline]
+    fn resolve_return_type_before_predicate(&mut self, file: FileId, func: FnId) {
+        if self.is_half_of_stack_of_rings_in_use()
+            && self.takes_context(file, func).is_none()
+            && !self.is_in_flight(Query::Return(file, func))
+        {
+            cold_path();
+            if self.lacks_stack_of_rings {
+                self.return_type_of_fn(file, func);
+                return;
+            }
+            self.returns_before_predicates.push(self.stack.len());
+            self.return_type_of_fn(file, func);
+            self.returns_before_predicates.pop();
+        }
     }
 
     /// True if every later `inferred_predicate` call for `func` returns the same result without
@@ -10815,7 +10953,7 @@ impl<'p, 's> Checker<'p, 's> {
             .get(&self.task, &(file, func))
             .is_some();
         match is_stored {
-            true => !(self.flow_memo.type_predicates_in_progress).contains(&(file, func)),
+            true => !(self.flow_memo.type_predicates_in_progress).contains_key(&(file, func)),
             false => self.returned_expression_of_type_guard(file, func).is_none(),
         }
     }

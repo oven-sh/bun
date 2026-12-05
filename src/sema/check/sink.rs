@@ -111,6 +111,9 @@ pub(super) struct Reported {
     /// `checkUnusedIdentifiers` for the container of a declaration, `resolveAlias` for a reference.
     /// It's kept even in a range that `checkSourceFile` never visits.
     pub(super) by_another_node: bool,
+    /// It isn't reported if the check of an earlier file got there first and dropped it. See
+    /// `Program::errors_met_by_earlier_files`.
+    pub(super) is_dropped_by_first: bool,
     /// Set for an `addDeferredDiagnostic` callback that hasn't been called yet. `args` is then
     /// empty.
     pub(super) deferred: Option<TypeNotIterable>,
@@ -152,6 +155,7 @@ impl Reported {
             was_bare: false,
             by_emit: false,
             by_another_node: false,
+            is_dropped_by_first: false,
             deferred: None,
         }
     }
@@ -579,6 +583,32 @@ impl Checker<'_, '_> {
         self.work_at_last_error = self.work;
     }
 
+    /// Call for an error at `pos` in `file`. `checkSourceFile` doesn't reach `unchecked_jsdoc_types`, so a task that finds a
+    /// result that follows from such a type doesn't report its errors.
+    /// Returns true if `pos` is in such a type.
+    pub(super) fn keep_unreached_jsdoc_until_checked(&mut self, file: FileId, pos: u32) -> bool {
+        if file == NOWHERE.0 || !self.hir(file).is_js || !self.reports_semantic_errors(file) {
+            return false;
+        }
+        let is_in_file = |q: &Query| matches!(q, Query::TypeNode(of, _) if *of == file);
+        if !self.stack.iter().any(is_in_file) || !self.unchecked_jsdoc_types(file).contain(pos) {
+            return false;
+        }
+        self.task.commit_only_between_files();
+        let is_late = |visited: FileId| !self.is_checked_no_later_than(visited, file);
+        if self.task.file.is_some_and(is_late)
+            && !self.task.is_trusted_about_every_cycle()
+            && !self.is_reported_for_good(file)
+        {
+            self.task.discard_until_imports_are_checked();
+        }
+        // The check of an earlier file finds what's stored under a record, and then it doesn't get here.
+        if self.stack.iter().any(|q| q.file_that_names_it().is_none()) {
+            self.discard_task_unless_first();
+        }
+        true
+    }
+
     /// True if this task doesn't report an error in `file` because it checks a later file. tsc never collects such an
     /// error, since it's reported after `file` was checked. If the check of `file` or of an earlier file also reaches
     /// the error, that file's own task reports it.
@@ -596,8 +626,12 @@ impl Checker<'_, '_> {
     }
 
     /// `c.addDiagnostic`
-    pub(super) fn add_diagnostic(&mut self, diagnostic: Reported) -> &mut Reported {
+    pub(super) fn add_diagnostic(&mut self, mut diagnostic: Reported) -> &mut Reported {
         self.note_error_in(diagnostic.file);
+        if self.keep_unreached_jsdoc_until_checked(diagnostic.file, diagnostic.start) {
+            diagnostic.is_dropped_by_first = true;
+            self.note_error_met_in_later_file(diagnostic.file, diagnostic.start);
+        }
         // "Discard diagnostics created while at the maximum number of recursive TypeToString invocations."
         if self.serialization_level >= MAX_SERIALIZATION_LEVEL {
             // For a diagnostic in another file, tsgo's result depends on file order. Mark the innermost query non-cacheable so that
@@ -628,7 +662,7 @@ impl Checker<'_, '_> {
     /// another number of messages, but not if it finds what this task has stored.
     #[cold]
     pub(super) fn discard_task_unless_first(&self) {
-        let innermost = self.stack.len().saturating_sub(1);
+        let innermost = self.stack.len().saturating_sub(1)..self.stack.len();
         self.task.discard_unless_first(|| {
             (self.task.file).is_some_and(|file| self.files().module(file).is_closed)
                 && self.is_reachable_only_by_importers(innermost)

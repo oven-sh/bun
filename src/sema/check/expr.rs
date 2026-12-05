@@ -9,7 +9,7 @@ use super::errors_operators::{
 use super::infer::Inference;
 use super::shape::{Access, Found, SymbolOfSpread};
 use super::*;
-use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId};
+use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId, SymbolId};
 use smallvec::SmallVec;
 use std::ops::ControlFlow;
 
@@ -498,6 +498,11 @@ impl<'p, 's> Checker<'p, 's> {
             }
             _ => {}
         }
+        // `checkWithStatement` doesn't check the body.
+        if hir.is_in_with(hir[e].pos) {
+            cold_path();
+            self.keep_until_checked();
+        }
         let (ty, stored, may_be_nested) = match self.type_of_plain_literal(hir, kind) {
             Some(ty) => (ty, Some(Stored::new()), true),
             None => {
@@ -622,6 +627,9 @@ impl<'p, 's> Checker<'p, 's> {
             .iter()
             .rev()
             .find(|r| r.0 == file && r.1 == e)?;
+        if self.is_in_pattern_implied_since(file, e, depth) {
+            return None;
+        }
         // `GetConstantValue` does check the access before whatever encloses it. Every resolution
         // since then was started by printing the message, and the second visit closes none of them.
         if self.is_emitting {
@@ -642,14 +650,27 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         }
         // `checkFunctionExpressionOrObjectLiteralMethodDeferred` resolves a function's return type
-        // before it checks the body. In a full check these return types are in progress when the
-        // access is first checked, and printing re-enters them, which reports 7023. When the access
-        // is queried first, as here, it closes no circularity and the functions keep their inferred
-        // return types.
-        for i in visible..self.stack.len() {
+        // before it checks the body. For other functions `checkReturnStatement` is the first to do
+        // so. In a full check the return types of the functions around the access, and of those that
+        // lead to them, are in progress when the access is first checked, and printing re-enters
+        // them, which reports 7023. When the access is queried first, as here, it closes no
+        // circularity and the functions keep their inferred return types.
+        // `contextuallyCheckFunctionExpressionOrObjectLiteralMethod` has already called
+        // `getReturnTypeFromBody`, outside any resolution, for a function with a contextual signature.
+        let hir = self.hir(file);
+        let innermost = self.stack[visible..].iter().rposition(|&q| match q {
+            Query::Return(f, func) if f == file => {
+                let around = hir.node(func);
+                hir.find_ancestor(hir.node(e), |n| n == around).is_some()
+            }
+            _ => false,
+        });
+        for i in visible..innermost.map_or(visible, |last| visible + last + 1) {
             if let Query::Return(f, func) = self.stack[i]
                 && self.hir(f)[func].ret.is_none()
+                && self.is_function_expression_or_object_literal_method(f, func)
                 && !self.stack[..depth].contains(&self.stack[i])
+                && self.contextual_signature(f, func).is_none()
             {
                 (self.p.circular_returns).insert(&self.task, (f, func), (), Stored::new());
                 self.report_circular_return_type(Some(Query::Return(f, func)), f, func);
@@ -709,6 +730,19 @@ impl<'p, 's> Checker<'p, 's> {
         let ty = self.type_of_expr_uncached(file, e);
         self.end_recheck(outer);
         ty
+    }
+
+    /// True if `e` is inside a pattern whose implied type was requested since `stack` had `depth` queries. The pattern's
+    /// names are typed as any there, so checking `e` again takes a different path.
+    fn is_in_pattern_implied_since(&self, file: FileId, e: ExprId, depth: usize) -> bool {
+        let hir = self.hir(file);
+        (self.contextual_binding_patterns.iter().rev())
+            .take_while(|implied| implied.2 >= depth)
+            .filter(|implied| implied.0 == file)
+            .any(|implied| {
+                let pattern = hir.node(implied.1);
+                hir.find_ancestor(hir.node(e), |n| n == pattern).is_some()
+            })
     }
 
     /// If `e` is in a default inside a pattern whose implied initializer type is being computed,
@@ -1774,17 +1808,6 @@ impl<'p, 's> Checker<'p, 's> {
             .then(|| self.type_of_symbol(export))
     }
 
-    /// `checkSatisfiesExpression` compares the types and reports 1360 as soon as the expression is
-    /// checked, and the message prints both types. The comparison can close a circularity, and so
-    /// can the printing.
-    fn print_unsatisfied_types(&mut self, file: FileId, source: TypeId, ty: TypeNodeId) {
-        let target = self.type_from_node(file, ty);
-        if !self.is_assignable(source, target) {
-            self.resolve_by_printing(source);
-            self.resolve_by_printing(target);
-        }
-    }
-
     /// `templateConstraintType`
     pub(super) fn template_constraint_type(&mut self) -> TypeId {
         self.union(&[
@@ -2209,12 +2232,13 @@ impl<'p, 's> Checker<'p, 's> {
                     return target;
                 }
                 // `check_source_file` reports errors for the stored type. A type derived from what
-                // a loop has collected so far isn't stored, but its errors are reported too.
-                if (self.frames.last()).is_some_and(|frame| frame.incomplete_flow) {
-                    check_satisfies(self, file, e, x, source, ty);
-                } else {
-                    self.print_unsatisfied_types(file, source, ty);
-                }
+                // a loop has collected so far isn't stored, but its errors are reported too. In
+                // both cases the comparison, the elaboration and the printing of a message can
+                // close a circularity.
+                let incomplete = (self.frames.last()).is_some_and(|frame| frame.incomplete_flow);
+                let mut reported_later = Vec::new();
+                let output = (!incomplete).then_some(&mut reported_later);
+                check_satisfies(self, file, e, x, source, ty, output);
                 source
             }
             ExprKind::AsConst(x) => {
@@ -2461,12 +2485,15 @@ impl<'p, 's> Checker<'p, 's> {
         let local = bound.symbol_of_expr(e);
         if local.is_some() {
             let sym = files.sym(file, local);
+            if let Some(export) = self.value_of_other_declaration(file, e) {
+                return Ok(Some(export));
+            }
             // `getSymbol`: an alias that doesn't resolve to a value doesn't match the value
             // meaning, and the search continues in outer scopes. If that finds nothing it is an
             // error, and the alias is the only symbol available.
             if !files.flags(sym).intersects(SymFlags::VALUE)
                 && let Ok(i) = bound.alias_idents.binary_search_by_key(&e, |alias| alias.0)
-                && !files.means(sym, SymFlags::VALUE)
+                && !files.means(sym, SymFlags::VALUE | SymFlags::EXPORT_VALUE)
                 && let Some(outer) =
                     files.resolve_name(file, bound.alias_idents[i].1, name, SymFlags::VALUE)
             {
@@ -2495,6 +2522,80 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// What the identifier `e` resolves to instead of the symbol that the binder found in `e`'s own file: the exports of
+    /// the module, namespace or enum around `e`, which other files declare too, come before the names declared around it.
+    #[inline]
+    pub(super) fn value_of_other_declaration(&self, file: FileId, e: ExprId) -> Option<Sym> {
+        match self.file_without_augmentation.get() == Some(file) {
+            true => None,
+            false => self.value_in_reach_of_augmentation(file, e),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn value_in_reach_of_augmentation(&self, file: FileId, e: ExprId) -> Option<Sym> {
+        let hir::Expr { pos, kind, .. } = self.hir(file)[e];
+        if !self.is_in_augmentation(file, pos) {
+            return None;
+        }
+        let ExprKind::Ident(name) = kind else {
+            return None;
+        };
+        let scope = self.enclosing_scope_of_expr(file, e);
+        let meaning = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
+        let files = self.files();
+        let local = files.sym(file, self.bound(file).symbol_of_expr(e));
+        // An export of the block itself is among its locals, also if it can't merge with the module's.
+        let found = files.resolve_name(file, scope, name, meaning)?;
+        let found = files.export_symbol_of_value_symbol_if_exported(found);
+        let local_export = files.export_symbol_of_value_symbol_if_exported(local);
+        (found != local && found != local_export).then_some(found)
+    }
+
+    /// Whether `pos` is in a `declare module "m"`, a `declare global`, or a namespace or enum that another file declares
+    /// too. `file_without_augmentation` is `file` from now on if it has none.
+    fn is_in_augmentation(&self, file: FileId, pos: u32) -> bool {
+        if let Some((of, start, end)) = self.reach_of_augmentations.get()
+            && of == file
+            && !(start..end).contains(&pos)
+        {
+            return false;
+        }
+        let hir = self.hir(file);
+        if hir.modules.is_empty() && hir.enums.is_empty() {
+            self.file_without_augmentation.set(Some(file));
+            return false;
+        }
+        let mut known = self.augmentation_ranges.borrow_mut();
+        let ranges = known.entry(file).or_insert_with(|| {
+            let bound = self.bound(file);
+            let is_merged = |symbol: SymbolId| {
+                symbol.is_some() && bound.symbol(symbol).flags.contains(SymFlags::MERGED)
+            };
+            let modules = hir.modules.iter().zip(bound.module_symbol.iter());
+            let modules = modules.filter(|&(module, &symbol)| {
+                !matches!(module.name, hir::ModuleName::Ident(_)) || is_merged(symbol)
+            });
+            let enums = hir.enums.iter().zip(bound.enum_symbol.iter());
+            let enums = enums.filter(|&(_, &symbol)| is_merged(symbol));
+            let statements = (modules.map(|(module, _)| module.stmt))
+                .chain(enums.map(|(declaration, _)| declaration.stmt));
+            let mut ranges: Vec<_> = statements.map(|statement| hir[statement].loc).collect();
+            ranges.sort_unstable_by_key(|loc| (loc.pos, std::cmp::Reverse(loc.end)));
+            ranges.dedup_by(|inner, outer| inner.end <= outer.end);
+            ranges.into_boxed_slice()
+        });
+        let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else {
+            self.file_without_augmentation.set(Some(file));
+            return false;
+        };
+        let reach = (file, first.pos, last.end);
+        self.reach_of_augmentations.set(Some(reach));
+        let before = ranges.partition_point(|loc| loc.pos <= pos);
+        before > 0 && pos < ranges[before - 1].end
+    }
+
     /// `getSymbol` for `found`, the symbol `resolve_identifier` returned for `e`, this time using
     /// types. The symbol tables assume every name imported from `export = value` is a property of
     /// the value. An alias that doesn't resolve to a value doesn't match the value meaning, so the
@@ -2521,7 +2622,7 @@ impl<'p, 's> Checker<'p, 's> {
         let own = self.files().flags(found);
         if !own.contains(SymFlags::ALIAS)
             || own.intersects(SymFlags::VALUE)
-            || self.get_symbol(Some(found), SymFlags::VALUE).is_some()
+            || (self.get_symbol(Some(found), SymFlags::VALUE | SymFlags::EXPORT_VALUE)).is_some()
         {
             return Some((found, own));
         }
@@ -4430,7 +4531,17 @@ impl<'p, 's> Checker<'p, 's> {
         // whatever is resolving this expression's type.
         let symbol = bound.symbol_of_function(hir, func);
         if symbol.is_some() && bound.symbol(symbol).exports.is_some() {
-            self.late_bound_members(self.files().sym(file, symbol), true);
+            let exported = self.files().sym(file, symbol);
+            self.late_bound_members(exported, true);
+            // `getNamedMembers` resolves an `export =` or `export default`, which is misplaced here.
+            if !self.is_late_bound_function(file, func, symbol) {
+                for (_, export) in self.exports_in_order(exported) {
+                    if self.files().is_non_local_alias(export) {
+                        self.check_class_of_export_assignment(export);
+                        self.symbol_is_value(export);
+                    }
+                }
+            }
         }
         // This creates the signature.
         if hir.is_js {
@@ -4442,7 +4553,11 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(contextual) = contextual_signature {
             let level = self.get_inference_context(file, e);
             if is_context_sensitive {
-                let read = self.types_assigned_from_contextual_signature(file, func, contextual);
+                // A type in JavaScript that nothing requests isn't checked either.
+                let read = match hir.is_js && level.is_none() {
+                    true => SmallVec::new(),
+                    false => self.types_assigned_from_contextual_signature(file, func, contextual),
+                };
                 let instantiated = level.and_then(|level| {
                     if is_inferential && self.inference_contexts[level].context.is_some() {
                         self.infer_from_annotated_parameters_and_return(
@@ -4516,6 +4631,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         }
+        let unmarked_rejections = self.unmarked_rejections;
         self.context_checking.checks[checking].assigned_parameter_count = f.params.len();
         let lacks_first_look = self.expected == Requested::Types
             && self.task.file == Some(file)
@@ -4569,14 +4685,27 @@ impl<'p, 's> Checker<'p, 's> {
         self.end_recheck(outer);
         let assigned_this = self.context_checking.checks[checking].assigned_this;
         self.context_checking.pop();
-        if is_check_final {
+        // Behind a barrier (`eager`), a cycle isn't marked, and the query TypeScript makes instead of the one in progress there
+        // makes the first look at the return type.
+        let is_interrupted = self.unmarked_rejections != unmarked_rejections
+            && contextual_signature.is_some()
+            && f.ret.is_none()
+            && self
+                .innermost_barrier()
+                .is_some_and(|at| at < self.frames.len())
+            && !is_context_sensitive;
+        if is_check_final && !is_interrupted {
             (self.p.context_checked).insert(&self.task, (file, func), assigned, Stored::new());
             self.context_checked_here.insert((file, func));
             if let Some(this) = assigned_this {
                 let name = (file, self.hir(file)[f.this_param].pat);
                 (self.p.pat_types).insert(&self.task, name, (this, false), Stored::new());
             }
-        } else if let Some(at) = self.frames.iter().position(|frame| frame.marks.tainted()) {
+        } else if let Some(at) = self.fully_marked.outermost_tainted(&self.frames) {
+            let barrier = self
+                .innermost_barrier()
+                .filter(|&at| is_interrupted && at < self.frames.len());
+            let at = barrier.map_or(at, |barrier| barrier.max(at));
             let serial = self.frames[at].serial;
             let under = (at, serial, (file, func), assigned, assigned_this);
             self.context_checked_under.push(under);

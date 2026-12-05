@@ -140,6 +140,15 @@ impl<'p, 's> Checker<'p, 's> {
     fn type_of_method_declaration(&mut self, file: FileId, m: MemberId) -> TypeId {
         let bound = self.bound(file);
         let func = self.hir(file)[m].func;
+        let symbol = bound.symbol_of_function(self.hir(file), func);
+        // The type of the symbol also has its exports.
+        if symbol.is_some() && bound.symbol(symbol).exports.is_some() {
+            // Nothing substitutes the outer type parameters of what is decorated, so an instantiation is the same type.
+            let mut shape = Shape::new_in(self.arena);
+            shape.call.push(self.sig_of_declaration(file, func));
+            shape.has_no_instantiable_symbol = true;
+            return self.synth(shape);
+        }
         let parent_scope = bound.scopes[bound.fns[func.idx()].scope.idx()].parent;
         let mapper = self.identity_mapper_for_fns(file, parent_scope, &[(file, func)]);
         self.intern_key(TypeKey::Fns {
@@ -477,7 +486,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         for i in 0..hir.decorators.len() {
             let (owner, e) = hir.decorators[i];
-            if bound.is_unchecked(e.idx()) {
+            // `checkWithStatement` doesn't check the body.
+            if bound.is_unchecked(e.idx())
+                || hir.is_in_with(hir[e].pos) && self.is_never_checked(hir[e].pos)
+            {
                 continue;
             }
             let decorator_span = self.decorator_position(file, e);

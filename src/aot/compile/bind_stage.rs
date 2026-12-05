@@ -6,7 +6,7 @@ use super::program_reach::{
     LeftOutCode, ProgramReachInput, ReachedModules, ReplacedLoaderHook,
     find_left_out_code_seeding_last, find_root_folders_spelled,
 };
-use super::summary::{collect_names_followed, collect_program_file_paths};
+use super::summary::{collect_names_followed, collect_program_file_paths, encode_forms};
 use super::{BoundBuild, BoundProject, Build, LoadedBuild};
 use crate::builtins::{BuiltinValuePaths, RuntimeModule, builtin_type_paths, table};
 use crate::diagnostic_codes::Code;
@@ -1836,6 +1836,8 @@ impl Build<'_> {
                 let held = program_files.into_iter();
                 let held = held.filter(|(file, _)| left_out.files.binary_search(file).is_err());
                 self.started_workers.program_files = held.map(|(_, paths)| paths).collect();
+                self.started_workers.prefixed_forms =
+                    encode_forms(view.files(), view.sources, &self.options.load.loaders);
                 if !self.options.aot.runs_in_place {
                     self.started_workers.names_followed = collect_names_followed(
                         view.files(),

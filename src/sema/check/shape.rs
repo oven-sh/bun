@@ -1812,9 +1812,21 @@ impl<'p, 's> Checker<'p, 's> {
                         }
                         list.push(sig);
                     }
-                    if let [(file, func)] = decls[..] {
-                        let symbol = c.bound(file).symbol_of_function(c.hir(file), func);
-                        shape = c.with_expandos(shape, file, symbol);
+                    if let Some(&(file, func)) = decls.first() {
+                        let bound = c.bound(file);
+                        let symbol = bound.symbol_of_function(c.hir(file), func);
+                        // `lateBindMember` creates a symbol without exports.
+                        let has_exports =
+                            symbol.is_some() && bound.symbol(symbol).exports.is_some();
+                        let is_of_symbol = |&(of, func): &(FileId, FnId)| {
+                            of == file && bound.symbol_of_function(c.hir(file), func) == symbol
+                        };
+                        if has_exports
+                            && decls.iter().all(is_of_symbol)
+                            && !c.is_late_bound_function(file, func, symbol)
+                        {
+                            shape = c.with_expandos(shape, file, symbol);
+                        }
                     }
                     shape
                 });
@@ -2339,10 +2351,22 @@ impl<'p, 's> Checker<'p, 's> {
                         if symbol.is_none() {
                             continue;
                         }
+                        let source = PropSource::Symbol(self.files().sym(file, symbol));
+                        // `ValueDeclaration` is the first of several declarations. A later one adds its `?`.
+                        if let Some(i) = b.position(name)
+                            && b.shape.props[i].source == source
+                        {
+                            let optional =
+                                flags & (PropFlags::OPTIONAL | PropFlags::WITHOUT_OPTIONALITY);
+                            if !b.shape.props[i].flags.contains(PropFlags::OPTIONAL) {
+                                b.shape.props[i].flags |= optional;
+                            }
+                            continue;
+                        }
                         b.add(Prop {
                             name,
                             flags,
-                            source: PropSource::Symbol(self.files().sym(file, symbol)),
+                            source,
                             mapper: MapperId::IDENTITY,
                             name_type: TypeId::UNRESOLVED,
                         });
@@ -2422,10 +2446,16 @@ impl<'p, 's> Checker<'p, 's> {
                     let existing_prop = &mut b.shape.props[i];
                     let mut other = prop.flags;
                     // A parameter property and a member with the same name are one symbol.
-                    // `symbol.ValueDeclaration` determines its flags.
-                    if matches!(files.value_declaration(sym), Some((_, Decl::Member(_)))) {
+                    // `getDeclarationModifierFlagsFromSymbol`: the getter or `symbol.ValueDeclaration`
+                    // determines its flags.
+                    if list
+                        .iter()
+                        .any(|&(f, m)| self.hir(f)[m].kind == MemberKind::Getter)
+                        || matches!(files.value_declaration(sym), Some((_, Decl::Member(_))))
+                    {
                         other = std::mem::replace(&mut existing_prop.flags, other);
                     }
+                    existing_prop.flags |= other & (PropFlags::ACCESSOR | PropFlags::WRITE_ONLY);
                     if other.contains(PropFlags::OPTIONAL)
                         && !existing_prop.flags.contains(PropFlags::OPTIONAL)
                     {
@@ -2509,7 +2539,7 @@ impl<'p, 's> Checker<'p, 's> {
                 flags |= PropFlags::WITHOUT_OPTIONALITY;
             }
         }
-        if list.iter().all(|d| kind(d) == MemberKind::Setter) {
+        if symbol_flags & SymFlags::ACCESSOR == SymFlags::SET_ACCESSOR {
             flags |= PropFlags::WRITE_ONLY;
         }
         // `isReadonlySymbol`
@@ -2745,7 +2775,8 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         if matches!(prop.source, PropSource::Symbol(_))
-            && !(prop.flags).intersects(PropFlags::METHOD | PropFlags::ACCESSOR)
+            && !(prop.flags)
+                .intersects(PropFlags::METHOD | PropFlags::ACCESSOR | PropFlags::WRITE_ONLY)
             && !matches!(self.atoms().bytes(prop.name), [b'#' | 0xFE, ..])
         {
             return true;
@@ -2755,8 +2786,8 @@ impl<'p, 's> Checker<'p, 's> {
         // `createUnionOrIntersectionProperty`: a property that several members of an intersection
         // have is never a method.
         let kinds = match prop.source {
-            PropSource::Intersected(..) => PropFlags::ACCESSOR,
-            _ => PropFlags::METHOD | PropFlags::ACCESSOR,
+            PropSource::Intersected(..) => PropFlags::ACCESSOR | PropFlags::WRITE_ONLY,
+            _ => PropFlags::METHOD | PropFlags::ACCESSOR | PropFlags::WRITE_ONLY,
         };
         !in_class || !is_private && !prop.flags.intersects(kinds)
     }
@@ -3458,20 +3489,17 @@ impl<'p, 's> Checker<'p, 's> {
             || self.files().parts(whole).contains(&own_symbol)
     }
 
-    /// The declaration of class `sym` that has the `extends` clause.
+    /// `GetClassLikeDeclarationOfSymbol(sym)`, if it has an `extends` clause.
     fn extending_declaration(&self, sym: Sym) -> Option<(FileId, ClassId)> {
-        self.files()
-            .decls_of(sym)
-            .into_iter()
-            .find_map(|(file, decl)| match decl {
-                Decl::Class(c)
-                    if self.hir(file)[c].extends.is_some()
-                        && self.is_declaration_of_symbol(sym, file, decl) =>
-                {
-                    Some((file, c))
-                }
-                _ => None,
-            })
+        if !self.files().flags(sym).contains(SymFlags::CLASS) {
+            return None;
+        }
+        let class = |(file, decl)| match decl {
+            Decl::Class(c) => Some((file, c)),
+            _ => None,
+        };
+        (self.files().decls_of(sym).into_iter().find_map(class))
+            .filter(|&(file, c)| self.hir(file)[c].extends.is_some())
     }
 
     /// `getBaseConstructorTypeOfClass`: the type of the expression in the `extends` clause of class
@@ -3628,7 +3656,12 @@ impl<'p, 's> Checker<'p, 's> {
     /// is "the implementation of an overloaded function", which isn't a signature itself. It "has a
     /// body and the previous node is of the same kind and immediately precedes" it: "has the same
     /// parent and ends where the implementation starts", or is synthesized from an `@overload` tag.
-    fn is_implementation_after(&self, file: FileId, previous: MemberId, m: MemberId) -> bool {
+    pub(super) fn is_implementation_after(
+        &self,
+        file: FileId,
+        previous: MemberId,
+        m: MemberId,
+    ) -> bool {
         let (hir, bound) = (self.hir(file), self.bound(file));
         has_body(&hir[hir[m].func])
             && bound.member_owner[previous.idx()] == bound.member_owner[m.idx()]
@@ -3753,9 +3786,14 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         }
-        // `resolveBaseTypesOfInterface`
+        // `resolveBaseTypesOfInterface`. The local symbol of an exported interface doesn't have its flag, but has its
+        // declaration.
+        let is_interface = self.files().flags(sym).contains(SymFlags::INTERFACE);
         for (file, decl) in self.files().decls_of(sym) {
             let Decl::Interface(i) = decl else { continue };
+            if !is_interface {
+                continue;
+            }
             let hir = self.hir(file);
             for node in hir.ids(hir[i].extends) {
                 // A base that isn't of the form `A.B<C>` has the error type (2499), which is
@@ -3803,6 +3841,12 @@ impl<'p, 's> Checker<'p, 's> {
             // See `base_types_in_progress`.
             Err(_) => match self.p.base_types.get_ref(&self.task, &sym) {
                 Some(known) => List::Permanent(known),
+                // `data.baseTypesResolved = true`, where `getBaseConstructorTypeOfClass` finds the cycle.
+                None if in_cycle && bases.is_empty() => {
+                    let stored = self.cycle_result();
+                    let bases = self.list(&bases);
+                    List::Permanent(self.p.base_types.insert_ref(&self.task, sym, bases, stored))
+                }
                 None => List::Own(bases),
             },
         };
@@ -4135,10 +4179,30 @@ impl<'p, 's> Checker<'p, 's> {
                 origin: Origin::ObjectLiteral(file, e, ..),
                 ..
             } => {
-                if let ExprKind::Object(props) = self.hir(file)[e].kind {
-                    for p in props.iter() {
+                let hir = self.hir(file);
+                let ExprKind::Object(props) = hir[e].kind else {
+                    return;
+                };
+                let mut may_repeat = props.len() > 1;
+                for p in props.iter() {
+                    if !matches!(hir[p].kind, PropKind::Init | PropKind::Shorthand) {
                         self.resolve_member_of_literal(file, p, is_widening);
+                        continue;
                     }
+                    let member = self.type_of_literal_prop(file, p);
+                    if !self.contains_object_or_array_literal(member) {
+                        continue;
+                    }
+                    if may_repeat {
+                        if let Some(named) = self.named_members_if_names_repeat(file, props) {
+                            for p in named {
+                                self.resolve_member_of_literal(file, p, is_widening);
+                            }
+                            return;
+                        }
+                        may_repeat = false;
+                    }
+                    self.resolve_spread_symbols_in(member, is_widening);
                 }
             }
             TypeData::Synth(shape) => {
@@ -4166,6 +4230,43 @@ impl<'p, 's> Checker<'p, 's> {
             }
             _ => {}
         }
+    }
+
+    /// `getNamedMembers` of the `propertiesTable` of an object literal with the members `props`. `None` if each has a name
+    /// of its own. The last member of a name stays, and comes where the first one does.
+    fn named_members_if_names_repeat(
+        &mut self,
+        file: FileId,
+        props: Span<PropId>,
+    ) -> Option<Vec<PropId>> {
+        let hir = self.hir(file);
+        let is_accessor = |p: PropId| matches!(hir[p].kind, PropKind::Getter | PropKind::Setter);
+        let has_many = props.len() > 8;
+        let mut indexes = FxHashMap::<Atom, usize>::default();
+        let mut names = SmallVec::<[Option<Atom>; 8]>::new();
+        let mut named = SmallVec::<[PropId; 8]>::new();
+        for p in props.iter() {
+            let name = self.name_of_literal_member(file, p);
+            let first = match name {
+                None => None,
+                Some(name) if has_many => {
+                    let index = *indexes.entry(name).or_insert(named.len());
+                    (index < named.len()).then_some(index)
+                }
+                Some(_) => names.iter().position(|&other| other == name),
+            };
+            match first {
+                // The two accessors of a symbol.
+                Some(first) if !is_accessor(p) || !is_accessor(named[first]) => named[first] = p,
+                _ => {
+                    named.push(p);
+                    if !has_many {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+        (named.len() < props.len()).then(|| named.into_vec())
     }
 
     /// `resolve_spread_symbols` for the property declared by `p`, a member of an object literal.
@@ -4217,10 +4318,14 @@ impl<'p, 's> Checker<'p, 's> {
         !later.any(|q| self.name_of_literal_member(file, q) == name)
     }
 
+    fn contains_object_or_array_literal(&self, ty: TypeId) -> bool {
+        let flags = self.types().object_flags(ty);
+        flags.contains(ObjectFlags::CONTAINS_OBJECT_OR_ARRAY_LITERAL)
+    }
+
     /// Continues `resolve_spread_symbols` with `member`, a property's type.
     fn resolve_spread_symbols_in(&mut self, member: TypeId, is_widening: bool) {
-        let flags = self.types().object_flags(member);
-        if !flags.contains(ObjectFlags::CONTAINS_OBJECT_OR_ARRAY_LITERAL) {
+        if !self.contains_object_or_array_literal(member) {
             return;
         }
         if is_widening {
@@ -4499,7 +4604,9 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 let own = b.shape.props.len();
                 // `declare function C(): T` next to `declare class C`.
-                b.shape.call = self.sigs_of_function_declarations(sym);
+                if self.files().flags(sym).contains(SymFlags::FUNCTION) {
+                    b.shape.call = self.sigs_of_function_declarations(sym);
+                }
                 if declared_prototype.is_none() {
                     let instance = self.get_type_of_prototype_property(sym);
                     b.add_new(Prop {
@@ -4643,7 +4750,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             Origin::Module(sym) => {
                 for &(name, export) in self.files().exports_of_module(sym) {
-                    if name == known::export_equals || !self.symbol_is_value(export) {
+                    if !self.symbol_is_value(export) {
                         continue;
                     }
                     b.add(Prop {
@@ -4892,6 +4999,24 @@ impl<'p, 's> Checker<'p, 's> {
         b.shape
     }
 
+    /// True if `func`, declared as `symbol`, is a method with a late-bound name.
+    pub(super) fn is_late_bound_function(
+        &mut self,
+        file: FileId,
+        func: FnId,
+        symbol: SymbolId,
+    ) -> bool {
+        match self.hir(file).data(self.hir(file).node(func)) {
+            NodeData::Member(m) => self.is_late_bound(file, m),
+            NodeData::Prop(p) => {
+                let key = self.hir(file)[p].key;
+                self.bound(file).symbol(symbol).name == known::computed
+                    && self.declared_member_name(file, key).is_some()
+            }
+            _ => false,
+        }
+    }
+
     /// Adds the properties declared by `this.name = value` in JavaScript that have no other
     /// declaration.
     fn add_this_properties(
@@ -4935,6 +5060,7 @@ impl<'p, 's> Checker<'p, 's> {
             // `mergeSymbol` resolves an alias that a late-bound symbol is merged into.
             let export = match self.files().is_non_local_alias(export) {
                 true => {
+                    self.check_class_of_export_assignment(export);
                     let container = self.files().canonical(sym);
                     self.resolved_export_of_alias(container, name, export)
                 }
@@ -5435,8 +5561,11 @@ impl<'p, 's> Checker<'p, 's> {
                 // The type is the intersection of their types, and such a variable's type has no
                 // `undefined`.
                 let has_variable = !list.iter().all(|p| is_member(&p));
-                prop.flags
-                    .set(PropFlags::WITHOUT_OPTIONALITY, optional && has_variable);
+                let without_optionality = has_variable || every(PropFlags::WITHOUT_OPTIONALITY);
+                prop.flags.set(
+                    PropFlags::WITHOUT_OPTIONALITY,
+                    optional && without_optionality,
+                );
                 prop.flags
                     .set(PropFlags::READONLY, every(PropFlags::READONLY));
                 prop.flags.set(PropFlags::METHOD, every(PropFlags::METHOD));
@@ -6499,7 +6628,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getThisClassAndSymbolTable`: the class whose member contains `e`, an assignment to `this.name`.
-    fn class_of_this_property(&self, file: FileId, e: ExprId) -> Option<ClassId> {
+    pub(super) fn class_of_this_property(&self, file: FileId, e: ExprId) -> Option<ClassId> {
         let bound = self.bound(file);
         let member = match self.this_container(file, e)? {
             Ok(func) => match bound.fns[func.idx()].owner {
@@ -7504,9 +7633,12 @@ impl<'p, 's> Checker<'p, 's> {
                     return ty;
                 }
                 let apparent = self.apparent_type_of_intersection_type(ty, original_type);
-                // References that could have become one type and haven't are left unchanged too.
+                // References that could have become one type and haven't are left unchanged too. So is an intersection
+                // with a tuple, which has no slot for the `this` argument: the members are those of the constituents'
+                // apparent types either way (`members_of_constituent`).
                 let is_unchanged = self.is_intersection(apparent)
-                    && self.types().can_become_one_reference(members);
+                    && (self.types().can_become_one_reference(members)
+                        || members.iter().any(|&member| self.is_tuple(member)));
                 return if is_unchanged { ty } else { apparent };
             }
             TypeData::Intrinsic(Intrinsic::String)
@@ -7793,6 +7925,9 @@ impl<'p, 's> Checker<'p, 's> {
                 None if is_in_flight => self.constraints_marked_circular.push(ty),
                 _ => {}
             }
+            // The flag waits for the commit. A result that follows from it must too: a task that finds the result has no reason
+            // to evaluate the constraint, so it wouldn't come around to it.
+            self.task.stop_writing_immediately();
             // The value of an inner evaluation above a `resolution_start` barrier stays, if one was stored. It gets the flag.
             let known = self.known_constraint(ty);
             let known = known.and_then(|(known, _)| known);

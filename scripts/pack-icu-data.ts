@@ -27,7 +27,7 @@ const directory = mkdtempSync(join(tmpdir(), "icu-"));
 process.on("exit", () => rmSync(directory, { recursive: true }));
 
 const { BUN_ICU_SOURCES: archive = join(directory, "sources.tgz") } = process.env;
-if (!process.env.BUN_ICU_SOURCES) await downloadWithRetry(url, archive, "icu");
+if (!process.env.BUN_ICU_SOURCES) await downloadWithRetry(url, archive);
 checkSha256(archive, sha256);
 await extractTarGz(archive, directory);
 

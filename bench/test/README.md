@@ -48,3 +48,23 @@ hyperfine --warmup 1 \
 gets a fresh global; the VM-level SourceProvider cache means the 2MB is
 transpiled and parsed once, and every subsequent file rebuilds the module
 record from cached `module_info` with zero re-parsing.
+
+## `isolate-wasm/`: a WebAssembly module that every third file loads
+
+```sh
+bun isolate-wasm/setup.ts
+hyperfine --warmup 1 \
+  -n 'bun'                         'bun test ./isolate-wasm/suite' \
+  -n 'bun --isolate (sharing off)' 'BUN_JSC_useWasmModuleSharing=0 bun test --isolate ./isolate-wasm/suite' \
+  -n 'bun --isolate'               'bun test --isolate ./isolate-wasm/suite' \
+  -n 'bun --parallel=4'            'bun test --parallel=4 ./isolate-wasm/suite' \
+  -n 'vitest'                      'npx vitest run isolate-wasm/suite'
+```
+
+120 test files. 40 of them import a module that compiles a 2 MB WebAssembly
+module (3,001 functions) when it is loaded and calls each function 5 times.
+Under `--isolate` each of those files loads that module again. JavaScriptCore
+gives the same bytes the module that is already compiled, with its JIT code,
+and `bun test --isolate` keeps it alive between files, so the suite compiles
+it once per process. With sharing off, each of the 40 files compiles it,
+starts in the interpreter and tiers up again.

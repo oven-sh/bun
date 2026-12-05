@@ -731,7 +731,7 @@ pub(crate) fn run_as_worker(
     vm: &VirtualMachine,
     ctx: Command::Context,
 ) -> ! {
-    vm.test_isolation_enabled.set(ctx.test_options.isolate);
+    vm.set_test_isolation_enabled(ctx.test_options.isolate);
     vm.test_isolation_state
         .shares_global
         .set(crate::cli::run_compiled::test_files_share_global(ctx));

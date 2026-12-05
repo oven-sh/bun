@@ -7,6 +7,9 @@
 #include <JavaScriptCore/JSFunction.h>
 #include <JavaScriptCore/StrongInlines.h>
 #include <JavaScriptCore/UnlinkedFunctionExecutable.h>
+#if ENABLE(WEBASSEMBLY)
+#include <JavaScriptCore/WasmModule.h>
+#endif
 
 namespace Bun {
 
@@ -127,3 +130,14 @@ JSC::JSValue createIsolatedModuleCacheSourceTypeForTesting(Zig::GlobalObject* gl
 }
 
 } // namespace Bun
+
+// `bun test --isolate`: each test file loads its modules again, and what kept the last file's WebAssembly modules
+// alive is garbage by then. JSC gives the same bytes the Wasm::Module that is already compiled, with the code of its
+// JIT tiers, only while that Module is alive (Wasm::Module::Sharing). So for the run, JSC keeps the modules that were
+// used last alive. The limit is of their source: a module with its compiled code takes several times that.
+extern "C" void Bun__keepRecentWasmModulesForTestIsolation()
+{
+#if ENABLE(WEBASSEMBLY)
+    JSC::Wasm::Module::keepRecentlySharedModules(64 * MB);
+#endif
+}

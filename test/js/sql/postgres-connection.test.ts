@@ -628,6 +628,7 @@ async function cancelServer(
   const requests: PromiseWithResolvers<Buffer>[] = [];
   const request = (n: number) => (requests[n] ??= Promise.withResolvers<Buffer>());
   const secondClosed = Promise.withResolvers<void>();
+  const sessionClosed = Promise.withResolvers<void>();
   const held = Promise.withResolvers<() => void>();
   const arrivals = new Map<number, () => void>();
   let session: net.Socket | undefined;
@@ -638,6 +639,7 @@ async function cancelServer(
     let buffered = Buffer.alloc(0);
     let started = false;
     let reply: Buffer[] = [];
+    stream.on("close", () => sessionClosed.resolve());
     stream.on("data", chunk => {
       buffered = Buffer.concat([buffered, chunk]);
       if (!started) {
@@ -722,6 +724,8 @@ async function cancelServer(
     request: (n = 0) => request(n).promise,
     requested: 0,
     secondClosed: secondClosed.promise,
+    /** Resolves when the session is over for the server: `messages` is then all that the client sent. */
+    sessionClosed: sessionClosed.promise,
     /** "holds the SSLRequest": resolves with the function that answers it. */
     held: held.promise,
     batch(n: number) {
@@ -1173,6 +1177,167 @@ test("a query that has settled does not keep its connection", async () => {
   expect(kept).toHaveLength(20);
 });
 
+// The server takes a connection that closes without a Terminate for a client that was lost.
+describe.concurrent("Terminate", () => {
+  const verifyFull = { tls: { ca: localhostTls.cert } };
+  const reserveAndClose = async (sql: SQL) => (await sql.reserve()).close();
+
+  test.each<[string, Bun.SQL.Options, (sql: SQL) => Promise<unknown>, { tls?: boolean }]>([
+    ["close()", {}, sql => sql.close(), {}],
+    ["close() on a TLS session", verifyFull, sql => sql.close(), { tls: true }],
+    ["reserved.close()", {}, reserveAndClose, {}],
+  ])("is the last message of an idle session that %s ends", async (_, options, end, serverOptions) => {
+    await using server = await cancelServer(serverOptions);
+    server.auto = true;
+    await using sql = new SQL(server.url, { max: 1, ...options });
+    await sql`select 1`;
+    await end(sql);
+    await server.sessionClosed;
+    expect(server.messages).toBe("PDBESX");
+  });
+
+  test.each(["idleTimeout", "maxLifetime"])("is the last message of an idle session that %s ends", async option => {
+    const sessions = new Map<net.Socket, string>();
+    const ended = Promise.withResolvers<string>();
+    const mock = await pgMockServer((type, _, socket) => {
+      if (type === "Q") socket.once("close", () => ended.resolve(sessions.get(socket)!));
+      sessions.set(socket, (sessions.get(socket) ?? "") + type);
+      if (type === "Q") return [pgCommandComplete("SELECT 0"), pgReadyForQuery()];
+    });
+    try {
+      await using sql = new SQL(`postgres://u@127.0.0.1:${mock.port}/db`, { max: 1, [option]: 1 });
+      // maxLifetime counts from the dial. On a machine that needs longer for the handshake it rejects the query, and
+      // the next one dials again: the session that is read is the one that ran a query.
+      let rejected: string | undefined;
+      do {
+        rejected = await sql`select 1`.simple().then(
+          () => undefined,
+          e => e.code,
+        );
+      } while (rejected === "ERR_POSTGRES_LIFETIME_TIMEOUT");
+      expect({ rejected, messages: await ended.promise }).toEqual({ rejected: undefined, messages: "QX" });
+    } finally {
+      mock.server.close();
+    }
+  });
+
+  // advance() has taken the writer when it calls the code of a parameter, and has written nothing of the request.
+  test("is written for a close() from the conversion of a parameter", async () => {
+    await using server = await cancelServer();
+    server.auto = true;
+    await using sql = new SQL(server.url, { max: 1 });
+    const text = (value: unknown) => sql`select ${value}::text`;
+    await text("a");
+    const closes = { toString: () => (void sql.close({ timeout: 0 }), "b") };
+    expect(await settled(text(closes))).toMatchObject({ code: "ERR_POSTGRES_CONNECTION_CLOSED" });
+    await server.sessionClosed;
+    expect(server.messages).toBe("PDSBESX");
+  });
+
+  // Nothing has entered the event loop when "beforeExit" runs: the close event of the socket would be the first, and
+  // the microtasks that wait would run at its end, ahead of `onclose`.
+  test("is written by a close() from a beforeExit handler, which runs onclose ahead of the microtasks", async () => {
+    await using server = await cancelServer();
+    server.auto = true;
+    const script = `
+      const order = [];
+      const sql = new Bun.SQL(process.env.POSTGRES_URL, { max: 1, onclose: () => order.push("onclose") });
+      await sql\`select 1\`;
+      process.once("beforeExit", () => {
+        queueMicrotask(() => order.push("microtask"));
+        sql.close({ timeout: 0 });
+        order.push("returned");
+        console.log(order.join(","));
+      });
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: { ...bunEnv, POSTGRES_URL: server.url },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "onclose,microtask,returned\n", stderr: "", exitCode: 0 });
+    await server.sessionClosed;
+    expect(server.messages).toBe("PDBESX");
+  });
+
+  test("is not written behind a query that the server has not answered", async () => {
+    await using server = await cancelServer();
+    await using sql = new SQL(server.url, { max: 1 });
+    const result = settled(sql`select pg_sleep(10)`);
+    await server.batch(1);
+    await sql.close({ timeout: 0 });
+    await server.sessionClosed;
+    expect(server.messages).toBe("PDBES");
+    expect(await result).toMatchObject({ code: "ERR_POSTGRES_CONNECTION_CLOSED" });
+  });
+
+  // Until the server closes the connection of a CancelRequest, the session writes no query: the request could stop it.
+  test.each([
+    ["nothing", false],
+    ["a query that is not written", true],
+  ])("is written while a CancelRequest is on its way, with %s behind it", async (_, queued) => {
+    await using server = await cancelServer({ second: "stays open" });
+    await using sql = new SQL(server.url, { max: 1 });
+    const query = sql`select pg_sleep(10)`.execute();
+    const result = settled(query);
+    await server.batch(1);
+    query.cancel();
+    await server.request();
+    server.reply(pgErrorResponse(canceled), pgReadyForQuery());
+    expect(await result).toEqual(canceledError);
+
+    const behind = queued ? settled(sql`select 'behind'`.execute()) : undefined;
+    await server.fence();
+    await sql.close({ timeout: 0 });
+    await server.sessionClosed;
+    expect(server.messages).toBe("PDBESX");
+    if (behind) expect(await behind).toMatchObject({ code: "ERR_POSTGRES_CONNECTION_CLOSED" });
+  });
+
+  test.each<[string, (server: Awaited<ReturnType<typeof cancelServer>>) => void]>([
+    ["hangs up", server => void server.sockets[0].end()],
+    ["sends a FATAL error", server => server.reply(pgErrorResponse(adminShutdown))],
+  ])("is not written to a server that %s", async (_, leave) => {
+    const closed = Promise.withResolvers<unknown>();
+    await using server = await cancelServer();
+    server.auto = true;
+    await using sql = new SQL(server.url, { max: 1, onclose: closed.resolve });
+    await sql`select 1`;
+    leave(server);
+    await closed.promise;
+    await server.sessionClosed;
+    expect(server.messages).toBe("PDBES");
+  });
+
+  test("is not written to a server that has not said ReadyForQuery", async () => {
+    const received: Buffer[] = [];
+    const startup = Promise.withResolvers<void>();
+    const left = Promise.withResolvers<void>();
+    const { port, server } = await listeningServer(socket => {
+      socket.on("error", () => {});
+      socket.on("data", chunk => {
+        received.push(chunk);
+        startup.resolve();
+      });
+      socket.on("close", () => left.resolve());
+    });
+    try {
+      const sql = new SQL(`postgres://u@127.0.0.1:${port}/db`, { max: 1 });
+      const connecting = settled(sql.connect());
+      await startup.promise;
+      await sql.close({ timeout: 0 });
+      await left.promise;
+      const sent = Buffer.concat(received);
+      expect(sent.length).toBe(sent.readInt32BE(0));
+      expect(await connecting).toMatchObject({ code: "ERR_POSTGRES_CONNECTION_CLOSED" });
+    } finally {
+      server.close();
+    }
+  });
+});
+
 describeWithContainer("postgres", { image: "postgres_plain", concurrent: true }, container => {
   const connect = async (options: Bun.SQL.Options = {}) => {
     await container.ready;
@@ -1511,6 +1676,32 @@ describeWithContainer("postgres", { image: "postgres_plain", concurrent: true },
       });
       while ((await other`select 1 from pg_stat_activity where pid = ${pid}`).length > 0);
     });
+  });
+
+  test("the server does not count a session that close() ends as abandoned", async () => {
+    await container.ready;
+    const at = (database: string) =>
+      new SQL(`postgres://postgres@${container.host}:${container.port}/${database}`, { max: 1 });
+    // The counters are of the database: nobody else connects to this one.
+    const database = `terminate_${randomUUIDv7("hex").replaceAll("-", "")}`;
+    await using admin = at("postgres");
+    await admin.unsafe(`create database ${database}`);
+    try {
+      for (let i = 0; i < 3; i++) {
+        const sql = at(database);
+        await sql`select 1`;
+        await sql.close();
+      }
+      // A backend reports how its session ended before it leaves the database, and a rename waits until all have left.
+      await admin.unsafe(`alter database ${database} rename to ${database}_left`);
+      const counted = await admin`
+        select sessions::int, sessions_abandoned::int as abandoned
+        from pg_stat_database where datname = ${database + "_left"}`;
+      expect([...counted]).toEqual([{ sessions: 3, abandoned: 0 }]);
+    } finally {
+      await admin.unsafe(`drop database if exists ${database} with (force)`);
+      await admin.unsafe(`drop database if exists ${database}_left with (force)`);
+    }
   });
 
   // The timers are 1 s so that a slow build has finished the handshake before maxLifetime, which counts from the dial.

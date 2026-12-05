@@ -417,6 +417,38 @@ const rules: Record<string, Case[]> = {
     { code: `const a = «b.split(",").length»;`, options: countFunction },
     { code: `${count}const a = «b?.split(",").length»;`, options: countFunction },
     { code: `${count}const a = «(b, c).split(",").length»;`, options: countFunction },
+    // No fix, because a call of `count` written there wouldn't call a count function.
+    ...[
+      `${count}function f(count) {\n  return «b.split(",").length»;\n}`,
+      `${count}function f({ count }) {\n  return «b.split(",").length»;\n}`,
+      `${count}function f() {\n  const count = 0;\n  return «b.split(",").length» + count;\n}`,
+      `${count}try {\n  f();\n} catch (count) {\n  g(«b.split(",").length»);\n}`,
+      `${count}function f() {\n  class count {}\n  return «b.split(",").length»;\n}`,
+      `${count}function f() {\n  enum count {}\n  return «b.split(",").length»;\n}`,
+      `${count}function f() {\n  namespace count {}\n  return «b.split(",").length»;\n}`,
+      `const count = «b.split("\\n").length»;`,
+      `let count = 0;\ncount += «b.split(",").length»;`,
+      `const count = (s, c) => 0;\nconst a = «b.split(",").length»;`,
+      `const { count } = require("./count");\nconst a = «b.split(",").length»;`,
+      `type count = number;\nconst a = «b.split(",").length»;`,
+      `interface count {}\nconst a = «b.split(",").length»;`,
+      `import type { count } from "./count";\nconst a = «b.split(",").length»;`,
+      `import { type count } from "./count";\nconst a = «b.split(",").length»;`,
+      `import type count from "./count";\nconst a = «b.split(",").length»;`,
+      `import * as count from "./count";\nconst a = «b.split(",").length»;`,
+      `import count = require("./count");\nconst a = «b.split(",").length»;`,
+      `async function count(s, c) {}\nconst a = «b.split(",").length»;`,
+      `function* count(s, c) {}\nconst a = «b.split(",").length»;`,
+      `function count(s, c) {}\nvar count;\nconst a = «b.split(",").length»;`,
+      // It would call itself.
+      `function count(s) {\n  return «s.split(",").length - 1»;\n}`,
+      `function count(s, c, a = «s.split(",").length») {}`,
+      `const f = function count(s) {\n  return «s.split(",").length»;\n};`,
+      // The function isn't visible from where the call would be.
+      `function f(a = «b.split(",").length») {\n  function count(s, c) {}\n}`,
+      `switch («b.split(",").length») {\n  case 1:\n    function count(s, c) {}\n}`,
+      `{\n  function count(s, c) {}\n}\nconst a = «b.split(",").length»;`,
+    ].map(code => ({ code, options: countFunction })),
     ...[
       [`const a = «b.split(",").length»;`, `const a = count(b, ",") + 1;`],
       [`const a = «b.split(",").length - 1»;`, `const a = count(b, ",");`],
@@ -439,6 +471,21 @@ const rules: Record<string, Case[]> = {
       [`const a = «(b + c).split(",").length»;`, `const a = count(b + c, ",") + 1;`],
       [`const a = «b.c().split('\\n').length»;`, `const a = count(b.c(), '\\n') + 1;`],
     ].map(([code, output]) => ({ code: count + code, options: countFunction, output: count + output })),
+    // Other bindings that are a count function where the call is written.
+    ...[
+      `import count from "./count";\nconst a = «b.split(",").length»;`,
+      `import { tally as count } from "./count";\nconst a = «b.split(",").length»;`,
+      `const a = «b.split(",").length»;\nfunction count(s, c) {}`,
+      `function count(s, c) {}\nfunction f() {\n  return «b.split(",").length»;\n}`,
+      `declare function count(s: string, c: string): number;\nconst a = «b.split(",").length»;`,
+      `{\n  function count(s, c) {}\n  a = «b.split(",").length»;\n}`,
+      // A type with the same name doesn't hide the function.
+      `${count}function f() {\n  type count = number;\n  return «b.split(",").length»;\n}`,
+      `${count}function f<count>() {\n  return «b.split(",").length»;\n}`,
+      // A variable of another scope doesn't either.
+      `${count}function f(count) {}\nconst a = «b.split(",").length»;`,
+      `${count}function f(a = «b.split(",").length») {\n  const count = 0;\n}`,
+    ].map(code => ({ code, options: countFunction, output: code.replace(/«.*»/, `count(b, ",") + 1`) })),
 
     `const a = b.split(",");`,
     `const a = b.split(", ").length;`,

@@ -6,7 +6,7 @@
 //! 1. `scopes.rs`: the scopes, divided the way ESLint divides them. Needed by [`Node::scope`] and
 //!    all of [`Scope`].
 //! 2. `variables.rs`: the symbols by scope and by name. Needed by all of [`Symbol`], [`Pat::symbol`],
-//!    [`Scope::symbols`], [`Scope::get`], [`Scope::resolve`].
+//!    [`Scope::symbols`], [`Scope::get`], [`Scope::resolve`], [`Expr::resolve_value`].
 //! 3. `references.rs`: the references, and what they resolve to. Needed by all of [`Reference`] and
 //!    by [`Expr::symbol`].
 //!
@@ -1457,6 +1457,23 @@ impl<'a> Expr<'a> {
         self.as_ident()?;
         let file = self.file();
         let symbol = Symbol::at(file, file.reference_list().variable_of_expr(self.id())?);
+        (!symbol.is_implicit_arguments()).then_some(symbol)
+    }
+
+    /// The value that `name` would refer to if it were written where this expression starts, for a
+    /// fix that puts a name there. It can be declared after that place. `None` if nothing in the
+    /// file declares a value with that name that is visible there. A type with that name isn't
+    /// one. Unlike [`Scope::resolve`], it leaves out what a default of a parameter can't see of
+    /// the function's body, and it starts in the scope that a reference there would be in, which
+    /// for the discriminant of a `switch` isn't [`Node::scope`]. It doesn't compute the references.
+    pub fn resolve_value(self, name: &[u8]) -> Option<Symbol<'a>> {
+        let file = self.file();
+        let (tree, pos) = (file.scope_tree(), self.span().start);
+        let (from, name) = (tree.scope_at(pos), file.atoms.intern(name));
+        let found = file
+            .variables()
+            .resolve(tree, from, name, pos, variables::VALUE);
+        let symbol = Symbol::at(file, found?);
         (!symbol.is_implicit_arguments()).then_some(symbol)
     }
 

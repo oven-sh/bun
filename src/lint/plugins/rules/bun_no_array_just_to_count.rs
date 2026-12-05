@@ -39,6 +39,18 @@ fn binds_tighter_than_addition(e: Expr) -> bool {
     }
 }
 
+/// True if `symbol` is a function that a call in place of `at` can call, and not the function that `at` is in. An
+/// import and a function declaration have their value before the code around them runs. A variable might not.
+fn is_count_function<'a>(symbol: Symbol<'a>, at: Expr<'a>) -> bool {
+    symbol.declaration_count() > 0
+        && symbol.declarations().all(|it| match it {
+            Declaration::ImportSpec(it) => !it.is_type_only() && !it.import().is_type_only(),
+            Declaration::ImportDefault(it) => !it.is_type_only(),
+            Declaration::Fn(it) => !it.is_async() && !it.is_generator() && !it.span().contains(at.span()),
+            _ => false,
+        })
+}
+
 impl Rule for NoArrayJustToCount {
     const META: Meta = Meta::plugin(Plugin::Bun, "no-array-just-to-count", Kind::Suggestion).fixable(Fixable::Code);
     const ON: On = On::new().exprs(&[ExprTag::Dot]);
@@ -72,20 +84,22 @@ impl Rule for NoArrayJustToCount {
         });
         let reported = minus_one.unwrap_or(e);
         let report = cx.report(reported, ARRAY_TO_COUNT);
-        // The function has to be in scope, and `a?.split(..)` can be `undefined`.
+        // `a?.split(..)` can be `undefined`.
         if let Some(function) = self.count_function.as_deref()
             && !e.is_in_optional_chain()
             && string.binary_op() != Some(BinOp::Comma)
-            && Node::Expr(e).scope().resolve_bytes(function).is_some()
         {
             report.fix(|fixer| {
+                if !e.resolve_value(function).is_some_and(|it| is_count_function(it, e)) {
+                    return None;
+                }
                 let call = [function, b"(", string.text(), b", ", separator.text(), b")"].concat();
                 let text = match (minus_one, binds_tighter_than_addition(e)) {
                     (Some(_), _) => call,
                     (None, true) => [b"(", &call[..], b" + 1)"].concat(),
                     (None, false) => [&call[..], b" + 1"].concat(),
                 };
-                fixer.replace(reported, text)
+                Some(fixer.replace(reported, text))
             });
         }
     }

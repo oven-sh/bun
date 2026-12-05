@@ -460,6 +460,11 @@ function saveClassesOfHappyDOM(exports: any): (() => void) | undefined {
 
 const restorersOfClasses = new $Map<string, (() => void) | undefined>();
 
+// All of them, because the packages share the builtins of this global.
+function restoreClassesOfHappyDOM() {
+  restorersOfClasses.$forEach(restore => restore?.());
+}
+
 function find(name: string, file: string, outlivesTestFiles: boolean) {
   const requireFromTest = createRequire(file);
   let packagePath: string;
@@ -473,8 +478,7 @@ function find(name: string, file: string, outlivesTestFiles: boolean) {
     requireFromTest,
     load() {
       if (failedToLoad.$has(packagePath)) throw failedToLoad.$get(packagePath);
-      // All of them, because the packages share the builtins of this global.
-      restorersOfClasses.$forEach(restore => restore?.());
+      restoreClassesOfHappyDOM();
       const isLoaded = packagePath in requireFromTest.cache;
       let exports;
       try {
@@ -504,7 +508,7 @@ function open(
   const found = (lasting ? lasting.find : find)(name, file, !keep);
   if (typeof found === "string") return found;
   // happy-dom's window has the classes of the global that the package is loaded into.
-  if (name === "happy-dom") lasting?.acceptValuesOfTestFile(classesOfArguments());
+  const forgetTestFile = name === "happy-dom" ? lasting?.acceptValuesOfTestFile(classesOfArguments()) : undefined;
   const { packagePath, requireFromTest } = found;
 
   const id = `${packagePath}\n${optionsText ?? ""}`;
@@ -520,7 +524,18 @@ function open(
     return `its options are not JSON: ${(error as Error).message}`;
   }
   const environment = (name === "jsdom" ? createJSDOM : createHappyDOM)(requireFromTest, found.load(), options ?? {});
-  if (keep && typeof environment !== "string") kept.$set(id, environment);
+  if (typeof environment === "string") return environment;
+  if (keep) kept.$set(id, environment);
+  if (forgetTestFile) {
+    const { close } = environment;
+    environment.close = async () => {
+      try {
+        await close();
+      } finally {
+        forgetTestFile();
+      }
+    };
+  }
   return environment;
 }
 
@@ -738,11 +753,17 @@ setup.find = find;
 let acceptsValuesOfTestFiles = false;
 setup.acceptValuesOfTestFile = (classes: Function[]) => {
   classesOfTestFile = classes;
-  if (acceptsValuesOfTestFiles) return;
-  acceptsValuesOfTestFiles = true;
-  acceptBinaryDataOfOtherRealms(globalThis);
-  // With --aot the engine only lets BINARY_CLASSES have another `Symbol.hasInstance`.
-  if (!hasReadOnlyBuiltins()) acceptInstancesOfTestFiles();
+  if (!acceptsValuesOfTestFiles) {
+    acceptsValuesOfTestFiles = true;
+    acceptBinaryDataOfOtherRealms(globalThis);
+    // With --aot the engine only lets BINARY_CLASSES have another `Symbol.hasInstance`.
+    if (!hasReadOnlyBuiltins()) acceptInstancesOfTestFiles();
+  }
+  // The file's classes and its patches keep its global alive.
+  return function forgetTestFile() {
+    classesOfTestFile = [];
+    restoreClassesOfHappyDOM();
+  };
 };
 // For internal/test/globals.ts.
 setup.isEnvironmentGlobal = (key: PropertyKey) => originalDescriptors.$has(key as string);

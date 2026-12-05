@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, Heap, tempDir } from "harness";
 import { mkdirSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -67,11 +67,15 @@ const logEnvironment = `
   });
 `;
 
-async function bunTest(cwd: string, ...args: string[]) {
+function bunTest(cwd: string, ...args: string[]) {
+  return bunTestWithEnv({}, cwd, ...args);
+}
+
+async function bunTestWithEnv(env: Record<string, string>, cwd: string, ...args: string[]) {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "test", ...args],
     cwd,
-    env: { ...bunEnv, NODE_PATH: undefined },
+    env: { ...bunEnv, NODE_PATH: undefined, ...env },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -1025,40 +1029,50 @@ describe.concurrent("test environment", () => {
   test.each(["--isolate", "--isolate=modules"])("%s: happyDOM.close() closes the window", async flag => {
     const file = `
       import { test } from "bun:test";
-      import { heapStats } from "bun:jsc";
-      test("globals", () => {
-        Bun.gc(true);
-        console.log(stillOpen(), heapStats().objectTypeCounts.GlobalObject);
+      test("patches", () => {
+        HTMLElement.prototype.focus = () => {};
+        console.log(stillOpen());
       });`;
     using dir = tempDir("test-environment", {
       ...fakePackages,
       // As in happy-dom 18 and later: the package holds a window until it's closed, and window.close() doesn't close this one.
       "node_modules/happy-dom/index.js": `
-        const open = new Set();
+        const open = [];
+        class HTMLElement {}
+        // The heap snapshot has no edges for what require.cache holds.
+        globalThis.keptByPackage = { open, HTMLElement };
         exports.Window = class Window {
-          constructor({ console }) {
-            open.add(this);
-            this.console = console;
+          constructor(options) {
+            if (options) open.push(this);
+            this.console = options?.console;
             this.document = {};
-            this.stillOpen = () => open.size;
+            this.HTMLElement = HTMLElement;
+            this.stillOpen = () => open.length;
             this.close = () => {};
             this.happyDOM = {
               async abort() {},
               close: async () => {
                 await Promise.resolve();
-                open.delete(this);
+                open.splice(open.indexOf(this), 1);
               },
             };
           }
         };`,
       "bunfig.toml": `[test]\nenvironment = "happy-dom"\n`,
-      ...Object.fromEntries([1, 2, 3, 4, 5].map(i => [`${i}.test.js`, file])),
+      "1.test.js": file,
+      "2.test.js": file,
+      "3.test.js": `// ${VITEST} node
+        import { generateHeapSnapshotForDebugging } from "bun:jsc";
+        import { test } from "bun:test";
+        ${Heap}
+        test("globals", () => console.log(new Heap({ followers: false }).pathsTo("GlobalObject").join("\\n")), 60_000);`,
     });
-    const { stdout, stderr, exitCode } = await bunTest(String(dir), flag);
-    const counts = stdout.map(line => line.split(" ").map(Number));
-    expect(counts.map(([windows]) => windows)).toEqual([1, 1, 1, 1, 1]);
-    expect(counts[4][1]).toBeLessThanOrEqual(counts[1][1]);
-    expect(summary(stderr)).toEqual(["5 pass", "0 fail"]);
+    // An in-flight JIT compilation roots the code it compiles, which would show up in the snapshot.
+    const { stdout, stderr, exitCode } = await bunTestWithEnv({ BUN_JSC_useConcurrentJIT: "0" }, String(dir), flag);
+    // With --isolate, the global of the last file and the one that the package is loaded into.
+    const globals = Array(flag === "--isolate" ? 2 : 1).fill("root(ProtectedValues) GlobalObject");
+    expect(stdout).toEqual(["1", "1", ...globals]);
+    expect(summary(stderr)).toEqual(["3 pass", "0 fail"]);
     expect(exitCode).toBe(0);
   });
 
@@ -1215,6 +1229,25 @@ describe.concurrent("test environment", () => {
       const { stdout, stderr, exitCode } = await bunTest(String(dir), "--preload=./preload.js", "--isolate", ...paths);
       expect(stdout).toEqual([untouched, untouched, untouched, untouched]);
       expect(summary(stderr)).toEqual(["4 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    });
+
+    test.each(["--isolate", "--isolate=modules"])("keep a method that cannot be put back: %s", async flag => {
+      using dir = tempDir("test-environment", {
+        ...sharesClasses("async () => {}"),
+        "1.test.js": `
+          import { test } from "bun:test";
+          test("freezes", () => {
+            HTMLElement.prototype.focus = function patched() {};
+            Object.freeze(HTMLElement.prototype);
+          });`,
+        "2.test.js": `
+          import { test } from "bun:test";
+          test("calls", () => console.log(HTMLElement.prototype.focus.name));`,
+      });
+      const { stdout, stderr, exitCode } = await bunTest(String(dir), flag);
+      expect(stdout).toEqual(["patched"]);
+      expect(summary(stderr)).toEqual(["2 pass", "0 fail"]);
       expect(exitCode).toBe(0);
     });
 

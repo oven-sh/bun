@@ -37,6 +37,7 @@ const heldByNoExecutable = new Set<string>([
   "internal:test/binding",
   "internal:test/environment",
   "internal:test/globals",
+  "internal:test/saved_properties",
   // Their names resolve only under a flag of the command line.
   "node:stream/iter",
   "node:zlib/iter",

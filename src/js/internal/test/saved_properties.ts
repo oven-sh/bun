@@ -19,7 +19,7 @@ const deleteOwnProperty: (object: object, key: PropertyKey) => boolean = $newCpp
 
 // Test files can patch builtins after this module is evaluated, so only use what's captured here, $-private names,
 // index loops and null-prototype descriptors.
-const { getPrototypeOf, getOwnPropertyDescriptor, defineProperty } = Object;
+const { getPrototypeOf, getOwnPropertyDescriptor, defineProperty, isExtensible } = Object;
 const { ownKeys } = Reflect;
 
 type Properties = Map<PropertyKey, PropertyDescriptor>;
@@ -99,7 +99,10 @@ export default function saveProperties(
       const current = getOwnPropertyDescriptor(object, key)!;
       if (isSame(current, saved)) continue;
       if (!$getByIdDirect(current, "configurable")) {
-        if (saved.configurable) deleteOwnProperty(object, key);
+        if (saved.configurable) {
+          if (!isExtensible(object)) continue;
+          deleteOwnProperty(object, key);
+        }
         // Some builtins have a read-only property that gives a new value each time it's read.
         else if (!$getByIdDirect(current, "writable")) continue;
       }

@@ -70,7 +70,7 @@ element instanceof HTMLElement; // true
 
 With [`--isolate=modules`](/test/parallel#--isolate) there is one global object, the package is loaded into it, and these are ordinary arrays.
 
-The windows of happy-dom share most of their classes. With `--isolate` and `--isolate=modules`, Bun undoes what a file changed on them, such as `HTMLElement.prototype.focus = ...`, before the next file's window opens.
+The windows of happy-dom share most of their classes. With `--isolate` and `--isolate=modules`, Bun undoes what a file changed on them, such as `HTMLElement.prototype.focus = ...` after the file ends.
 
 `require("jsdom")` in a test file loads a second copy of the package. The window's own `JSDOM` object is `globalThis.jsdom`.
 

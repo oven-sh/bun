@@ -3068,7 +3068,11 @@ describe("Bun.serve HTTP/3 stop()", () => {
         },
       });
       const port = server.port;
-      const first = fetch("https://127.0.0.1:" + port + "/", h3).then(r => r.text());
+      // The server hangs up on this. Its end stays in TIME_WAIT, which keeps the TCP port from other servers.
+      const kept = new Promise(close => {
+        Bun.connect({ hostname: "127.0.0.1", port, socket: { open: s => void s.write("no TLS"), data() {}, close } });
+      });
+      const first = kept.then(() => fetch("https://127.0.0.1:" + port + "/", h3)).then(r => r.text());
       inHandler.promise.then(async () => {
         ${beforeStop}
         const stopped = server.stop();

@@ -278,10 +278,6 @@ impl Port {
     /// Returns an upper bound on the number of events. Neither allocates nor frees.
     /// `start_ns` is the clock reading that the timeout was computed from.
     pub fn wait(&self, timeout_ns: Option<u64>, start_ns: Option<u64>) -> usize {
-        // A callback is running the loop. The kernel does not deliver these packets again.
-        if self.batch_pos.get() < self.batch_len.get() {
-            return self.undispatched_count();
-        }
         if timeout_ns == Some(0) || self.has_work() {
             self.fill_batch(Timeout::Zero);
         } else {

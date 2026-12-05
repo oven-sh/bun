@@ -15,7 +15,7 @@ foo();
 
 The first time you run this script, Bun auto-installs `"foo"` and caches it. Later runs use the cached version.
 
-Auto-install is off when a [security scanner](/runtime/bunfig#install-security-scanner) is configured, in the global `.bunfig.toml` or in a `bunfig.toml` of the [project](#project-root). It's also off when Bun can't parse one of those files, or a `package.json` it reads to find the project. `-i` and `--install` don't turn it back on: the import fails and tells you to run `bun install`.
+Auto-install is off when a [security scanner](/runtime/bunfig#install-security-scanner) is configured, in the global `.bunfig.toml` or in a `bunfig.toml` of the [project](#project-root). It's also off when Bun can't parse one of those files, or can't read or parse a `package.json` it reads to find the project. `-i` and `--install` don't turn it back on: the import fails and tells you to run `bun install`.
 
 ---
 
@@ -62,7 +62,7 @@ With `bun --prefer-offline` (or [`install.prefer = "offline"`](/runtime/bunfig#i
 
 - The first import of a package that isn't cached blocks the thread until the download finishes. Timers and other handlers don't run inside that `require()`, `import()` or `Bun.resolveSync()`.
 - The import fails if the registry sends nothing for about 30 seconds. `BUN_CONFIG_HTTP_IDLE_TIMEOUT` changes the limit.
-- A package that the registry says doesn't exist (404) isn't requested again for 5 minutes, or less if the response's `Cache-Control` says so. Other failures, such as a 5xx or a dropped connection, are retried a few times, and an import in a later turn of the event loop tries again.
+- A package that the registry says doesn't exist (404) isn't requested again for 5 minutes, or less if the response's `Cache-Control` says so. Other failures, such as a 500 or a dropped connection, are retried a few times (a 501 is not), and an import in a later turn of the event loop tries again.
 - When Bun can't write to the cache, as on a read-only file system, cached packages still load. An import that needs a download fails with the reason in a note.
 
 ---
@@ -76,7 +76,9 @@ Bun downloads packages from the npm registry (`https://registry.npmjs.org/`) unl
 //npm.myorg.com/:_authToken=${NPM_TOKEN}
 ```
 
-Bun reads your user `.npmrc`, then the `.npmrc` in the folder where you started `bun`, then each `.npmrc` from the [project root](#project-root) down to the importing file. Then it reads the `[install]` section of each `bunfig.toml` in the same folders, in the same order. The file closest to the importing file wins. `install.auto` and `install.prefer` only count in the folder where you started `bun`.
+Bun reads your user `.npmrc`, then the `.npmrc` in the folder where you started `bun`, then each `.npmrc` from the [project root](#project-root) down to the importing file. If you started `bun` in one of those folders, its `.npmrc` keeps its place in that list instead of coming second.
+
+Then Bun reads the `[install]` section of each `bunfig.toml` in the same folders, in the same order. The file closest to the importing file wins. `install.auto` and `install.prefer` only count in the folder where you started `bun`.
 
 In these files, `${NAME}` comes from the script's environment, including its `.env` files. That can differ from `bun install`, which reads `.env.production` where a script reads `.env.development`.
 

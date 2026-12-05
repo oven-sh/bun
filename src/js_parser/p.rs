@@ -385,6 +385,10 @@ pub struct P<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
     /// once for real, which is exponential in the nesting depth. Kept sorted for
     /// binary search.
     pub(crate) ts_conditional_arrow_attempts: Vec<u32>,
+    /// Strip-mode span recorder for `module.stripTypeScriptTypes` (see
+    /// `crate::ts_strip`). `None` for every normal parse, so recording sites
+    /// cost one null check when the feature is off.
+    pub ts_strip: Option<Box<crate::ts_strip::Recorder>>,
 
     /// When this flag is enabled, we attempt to fold all expressions that
     /// TypeScript would consider to be "constant expressions". This flag is
@@ -1492,6 +1496,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     import_record_index,
                     options: state.import_options,
                     namespace_ref,
+                    phase_source: false,
                 },
                 state.loc,
             );
@@ -1516,6 +1521,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 options: state.import_options,
                 import_record_index: u32::MAX,
                 namespace_ref: Ref::NONE,
+                phase_source: false,
             },
             state.loc,
         )
@@ -9374,6 +9380,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             has_commonjs_export_names: self.has_commonjs_export_names,
 
             hashbang: hashbang.into(),
+            source_mapping_url: self
+                .lexer
+                .source_mapping_url
+                .map_or(bun_ast::Range::NONE, |url| url.range),
             export_default_alias_of_import: self.export_default_alias_of_import,
             // TODO: cross-module constant inlining
             // const_values: self.const_values,
@@ -9644,6 +9654,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             reported_stack_overflow: core::cell::Cell::new(false),
             ts_infer_constraint_backtracks: Vec::new(),
             ts_conditional_arrow_attempts: Vec::new(),
+            ts_strip: None,
             arena,
             then_catch_chain: ThenCatchChain {
                 next_target: null_expr_data(),

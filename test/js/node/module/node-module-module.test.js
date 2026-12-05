@@ -20,7 +20,7 @@ describe.concurrent("node-module-module", () => {
     expect(Array.isArray(builtinModules)).toBe(true);
     // "bun:wrap" is no longer listed: it is internal transpiler plumbing,
     // not a requireable public module.
-    expect(builtinModules).toHaveLength(76);
+    expect(builtinModules).toHaveLength(79);
   });
 
   test("isBuiltin() works", () => {
@@ -67,7 +67,7 @@ describe.concurrent("node-module-module", () => {
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
-      stdout: JSON.stringify({ missing: [], builtinModules: 76, globalPaths: true }),
+      stdout: JSON.stringify({ missing: [], builtinModules: 79, globalPaths: true }),
       stderr: "",
       exitCode: 0,
     });
@@ -748,6 +748,44 @@ console.log("survived", require("./late.js"));`,
     expect(exitCode).toBe(0);
   });
 
+  test.concurrent("hooks get the name of a builtin module as it is written", async () => {
+    using dir = tempDir("hooks-builtin-name", {
+      "hooks.cjs": `require("node:module").registerHooks({
+        resolve(specifier, context, next) {
+          if (specifier === "node:own") return { url: "node:os", shortCircuit: true };
+          if (specifier.includes("path")) console.log(specifier);
+          return next(specifier, context);
+        },
+      });`,
+      "main.mjs": `import "path"; import "node:path/posix"; import os from "node:own"; console.log(typeof os.EOL);`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--bun", "node", "--require", "./hooks.cjs", "main.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("path\nnode:path/posix\nstring\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("a Worker has the builtin modules of its own flags", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const code = 'const m = require("node:module"); console.log(m.isBuiltin("stream/iter"), m.builtinModules.includes("zlib/iter"))';
+         new (require("node:worker_threads").Worker)(code, { eval: true, execArgv: ["--experimental-stream-iter"] }).on("exit", () => eval(code));`,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("true true\nfalse false\n");
+    expect(exitCode).toBe(0);
+  });
+
   test("Module.wrap", () => {
     var mod = { exports: {} };
     expect(eval(wrap("exports.foo = 1; return 42"))(mod.exports, mod)).toBe(42);
@@ -1276,6 +1314,12 @@ console.log("survived", require("./late.js"));`,
     expect(dn).toBe(path.dirname(filename));
   });
 
+  test("Module.prototype._compile with a String object as the file name", () => {
+    const module = new Module("module id goes here");
+    module._compile("module.exports = __dirname", new String("/a/b.js"));
+    expect(module.exports).toBe("/a");
+  });
+
   test("Module._extensions", () => {
     expect(".js" in Module._extensions).toBeTrue();
     expect(".json" in Module._extensions).toBeTrue();
@@ -1293,6 +1337,162 @@ console.log("survived", require("./late.js"));`,
 
   test("Module.findSourceMap doesn't throw", () => {
     expect(Module.findSourceMap("foo")).toEqual(undefined);
+  });
+
+  // Each script prints the same under node v26.13.0 with the same flags.
+  describe("getSourceMapsSupport() and setSourceMapsSupport()", () => {
+    async function run(flags, script) {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...flags, "-e", script],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout: stdout.trim(), stderr, exitCode };
+    }
+    const support = (enabled, nodeModules, generatedCode) => ({ enabled, nodeModules, generatedCode });
+
+    test.each([
+      { flags: [], initial: support(false, false, false) },
+      { flags: ["--enable-source-maps"], initial: support(true, true, true) },
+    ])("getSourceMapsSupport() with the flags $flags", async ({ flags, initial }) => {
+      const script = `
+        const support = require("node:module").getSourceMapsSupport();
+        console.log(
+          JSON.stringify({
+            support,
+            keys: Reflect.ownKeys(support),
+            isFrozen: Object.isFrozen(support),
+            prototype: Object.getPrototypeOf(support),
+            enabled: process.sourceMapsEnabled,
+          }),
+        );
+      `;
+      expect(await run(flags, script)).toEqual({
+        stdout: JSON.stringify({
+          support: initial,
+          keys: ["enabled", "nodeModules", "generatedCode"],
+          isFrozen: true,
+          prototype: null,
+          enabled: initial.enabled,
+        }),
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test("setSourceMapsSupport() sets all three, and an option that is left out is false", async () => {
+      const steps = [
+        ["setSourceMapsSupport(true)", support(true, false, false)],
+        ["setSourceMapsSupport(true, { nodeModules: true })", support(true, true, false)],
+        ["setSourceMapsSupport(true, { generatedCode: true })", support(true, false, true)],
+        ["setSourceMapsSupport(true, { nodeModules: true, generatedCode: true })", support(true, true, true)],
+        ["setSourceMapsSupport(true, {})", support(true, false, false)],
+        ["setSourceMapsSupport(true, undefined)", support(true, false, false)],
+        [
+          "setSourceMapsSupport(true, { nodeModules: undefined, generatedCode: undefined })",
+          support(true, false, false),
+        ],
+        ["setSourceMapsSupport(false, { nodeModules: true, generatedCode: true })", support(false, true, true)],
+        ["setSourceMapsSupport(false)", support(false, false, false)],
+        ["process.setSourceMapsEnabled(true)", support(true, true, true)],
+        ["setSourceMapsSupport(true)", support(true, false, false)],
+        ["process.setSourceMapsEnabled(false)", support(false, false, false)],
+      ];
+      const script = `
+        import { getSourceMapsSupport, setSourceMapsSupport } from "node:module";
+        const seen = [];
+        ${steps.map(([call]) => `seen.push([String(${call}), process.sourceMapsEnabled, getSourceMapsSupport()]);`).join("\n")}
+        console.log(JSON.stringify(seen));
+      `;
+      expect(await run([], script)).toEqual({
+        stdout: JSON.stringify(steps.map(([, after]) => ["undefined", after.enabled, after])),
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test("getSourceMapsSupport() gives one object until the switch is set again", async () => {
+      const script = `
+        const { getSourceMapsSupport, setSourceMapsSupport } = require("node:module");
+        const first = getSourceMapsSupport();
+        const again = getSourceMapsSupport() === first;
+        try { setSourceMapsSupport("no"); } catch {}
+        const afterARefusedSet = getSourceMapsSupport() === first;
+        setSourceMapsSupport(false);
+        const afterASetToTheSameValues = getSourceMapsSupport() === first;
+        const second = getSourceMapsSupport();
+        process.setSourceMapsEnabled(false);
+        const afterProcessSetSourceMapsEnabled = getSourceMapsSupport() === second;
+        console.log(JSON.stringify({ again, afterARefusedSet, afterASetToTheSameValues, afterProcessSetSourceMapsEnabled }));
+      `;
+      expect(await run([], script)).toEqual({
+        stdout: JSON.stringify({
+          again: true,
+          afterARefusedSet: true,
+          afterASetToTheSameValues: false,
+          afterProcessSetSourceMapsEnabled: false,
+        }),
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test("setSourceMapsSupport() refuses what Node refuses and leaves the switch as it was", async () => {
+      const enabled = received => `The "enabled" argument must be of type boolean. Received ${received}`;
+      const options = received => `The "options" argument must be of type object. Received ${received}`;
+      const option = (name, received) => `The "options.${name}" property must be of type boolean. Received ${received}`;
+      const refused = [
+        ["", enabled("undefined")],
+        ["null", enabled("null")],
+        ["1", enabled("type number (1)")],
+        ['"true"', enabled("type string ('true')")],
+        ["{}", enabled("an instance of Object")],
+        ["true, null", options("null")],
+        ["true, 1", options("type number (1)")],
+        ["true, []", options("an instance of Array")],
+        ["true, function named() {}", options("function named")],
+        ["true, { nodeModules: null }", option("nodeModules", "null")],
+        ["true, { nodeModules: 1 }", option("nodeModules", "type number (1)")],
+        ['true, { generatedCode: "true" }', option("generatedCode", "type string ('true')")],
+        ['false, { nodeModules: "no", generatedCode: "no" }', option("nodeModules", "type string ('no')")],
+        // `enabled` is checked before an option is read, and both options are read before either is checked.
+        ['"no", observed', enabled("type string ('no')")],
+        ["false, observed", option("nodeModules", "type number (1)")],
+      ];
+      const script = `
+        const { getSourceMapsSupport, setSourceMapsSupport } = require("node:module");
+        const read = [];
+        const observed = {
+          get nodeModules() {
+            read.push("nodeModules");
+            return 1;
+          },
+          get generatedCode() {
+            read.push("generatedCode");
+            return 2;
+          },
+        };
+        const thrown = [];
+        ${refused
+          .map(
+            ([args]) =>
+              `try { setSourceMapsSupport(${args}); thrown.push("no error"); } catch (error) { thrown.push([error.name, error.code, error.message]); }`,
+          )
+          .join("\n")}
+        console.log(JSON.stringify({ thrown, read, support: getSourceMapsSupport() }));
+      `;
+      expect(await run(["--enable-source-maps"], script)).toEqual({
+        stdout: JSON.stringify({
+          thrown: refused.map(([, message]) => ["TypeError", "ERR_INVALID_ARG_TYPE", message]),
+          read: ["nodeModules", "generatedCode"],
+          support: support(true, true, true),
+        }),
+        stderr: "",
+        exitCode: 0,
+      });
+    });
   });
 
   test("require cache relative specifier", () => {
@@ -1534,7 +1734,7 @@ console.log("survived", require("./late.js"));`,
       });
       // What the main file throws is not lost for it.
       expect(await run(handlers + preload, false, `throw new Error("from main");`)).toEqual({
-        stdout: "unhandledRejection: after the original\nuncaughtException: from main\n",
+        stdout: "uncaughtException: from main\nunhandledRejection: after the original\n",
         stderr: "",
         exitCode: 0,
       });
@@ -1683,5 +1883,392 @@ console.log("survived", require("./late.js"));`,
     expect(stdout.trim()).toBe('{"a":1}');
     expect(stderr).toBe("");
     expect(exitCode).toBe(0);
+  });
+});
+
+describe.concurrent("errors and flags of Node's loader", () => {
+  async function run(files, ...args) {
+    using dir = tempDir("node-loader", files);
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: normalizeBunSnapshot(stdout, dir), stderr, exitCode };
+  }
+
+  test("findPackageJSON() finds no package whose name has a null byte", async () => {
+    const result = await run(
+      {
+        "node_modules/pkg/package.json": `{}`,
+        "main.cjs": `try { require("module").findPackageJSON("pkg\\0", __filename); } catch (e) { console.log(e.code); }`,
+      },
+      "main.cjs",
+    );
+    expect(result).toEqual({ stdout: "ERR_MODULE_NOT_FOUND", stderr: "", exitCode: 0 });
+  });
+
+  test("a failed resolution is a ResolveMessage with the code, the message and the require stack of Node.js", async () => {
+    const result = await run(
+      {
+        "node_modules/pkg/package.json": `{ "exports": { ".": "./index.js" } }`,
+        "main.cjs": `require("./a.cjs");`,
+        "a.cjs": `
+          for (const id of ["pkg/hidden", "./missing"]) {
+            try { require(id); } catch (e) { console.log(e.name, e.code, String(e)); }
+          }`,
+      },
+      "main.cjs",
+    );
+    expect(result).toEqual({
+      stdout:
+        `ResolveMessage ERR_PACKAGE_PATH_NOT_EXPORTED Error [ERR_PACKAGE_PATH_NOT_EXPORTED]: Package subpath './hidden' is not defined by "exports" in <dir>/node_modules/pkg/package.json\n` +
+        `ResolveMessage MODULE_NOT_FOUND Error: Cannot find module './missing'\nRequire stack:\n- <dir>/a.cjs\n- <dir>/main.cjs`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("--require-module: a module that catches the error about a cycle goes on", async () => {
+    const files = {
+      "main.cjs": `try { require("./a.mjs"); console.log("loaded"); } catch (e) { console.log(e.code); } exports.done = true;`,
+      "a.mjs": `import "./main.cjs";`,
+    };
+    expect(await run(files, "--require-module", "main.cjs")).toEqual({
+      stdout: "ERR_REQUIRE_CYCLE_MODULE",
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(await run(files, "main.cjs")).toEqual({ stdout: "loaded", stderr: "", exitCode: 0 });
+  });
+
+  test("--require-module: nothing of a graph with top-level await runs", async () => {
+    const files = {
+      "main.cjs": `try { require("./a.mjs"); } catch (e) { console.log(e.code); }`,
+      "a.mjs": `import "./b.cjs"; import "./c.mjs";`,
+      "b.cjs": `console.log("b"); exports.b = 1;`,
+      "c.mjs": `console.log("c"); await 0;`,
+    };
+    expect(await run(files, "--require-module", "main.cjs")).toEqual({
+      stdout: "ERR_REQUIRE_ASYNC_MODULE",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("--frozen-intrinsics freezes after the preloads", async () => {
+    const files = { "polyfill.cjs": `Array.prototype.polyfilled = 1;` };
+    const script = `console.log([].polyfilled, Object.isFrozen(Array.prototype))`;
+    expect(await run(files, "--no-warnings", "--frozen-intrinsics", "-r", "./polyfill.cjs", "-e", script)).toEqual({
+      stdout: "1 true",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("registerHooks() leaves Bun's loaders to the modules that it does not change", async () => {
+    const files = {
+      "hooks.mjs": `import { registerHooks } from "node:module";
+        registerHooks({ resolve: (s, c, next) => next(s === "alias" ? "./data.toml" : s, c), load: (u, c, next) => next(u, c) });`,
+      "data.toml": `a = 1`,
+      "view.tsx": `export const n: number = 2;`,
+      "main.mjs": `import data from "alias"; import { n } from "./view"; console.log(data.a, n);`,
+    };
+    expect(await run(files, "--bun", "node", "--import", "./hooks.mjs", "main.mjs")).toEqual({
+      stdout: "1 2",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.each([
+    [[], "undefined false false win32", false],
+    [["--bun", "node"], "function true true posix", true],
+  ])("registerHooks() and register() are for `node`: %j", async (prefix, stdout, warns) => {
+    const files = {
+      "hooks.mjs": `export const resolve = (s, c, next) => next(s === "node:path/win32" ? "node:path/posix" : s, c);`,
+      "main.mjs": `import * as namespace from "node:module";
+        namespace.register("./hooks.mjs", import.meta.url);
+        const { sep } = await import("node:path/win32");
+        const { registerHooks } = namespace.default;
+        console.log(typeof registerHooks, "registerHooks" in namespace, "registerHooks" in namespace.default, sep === "/" ? "posix" : "win32");`,
+    };
+    const result = await run(files, ...prefix, "main.mjs");
+    expect({ ...result, stderr: result.stderr.includes("DEP0205") }).toEqual({ stdout, stderr: warns, exitCode: 0 });
+  });
+
+  // .pnp.loader.mjs of Yarn answers this for the entry point.
+  test.each([
+    ["main.ts", `const n: number = 1; console.log(n, typeof module);`, "1 object"],
+    ["main.ts", `import os from "node:os"; const n: number = 1; console.log(n, typeof os);`, "1 object"],
+    ["main.js", `import os from "node:os"; console.log(1, typeof os);`, "1 object"],
+    ["main.js", `console.log(1, typeof this);`, "1 object"],
+  ])("a load hook that says commonjs and gives no source: %s %s", async (name, source, stdout) => {
+    const files = {
+      "loader.mjs": `export const load = (url, context, next) =>
+        url.includes("/main.") ? { format: "commonjs", shortCircuit: true } : next(url, context);`,
+      [name]: source,
+    };
+    expect(await run(files, "--no-warnings", "--experimental-loader", "./loader.mjs", name)).toEqual({
+      stdout,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  describe("what loads without module hooks loads with them", () => {
+    const passThrough = `resolve: (s, c, next) => next(s, c), load: (u, c, next) => next(u, c)`;
+    const files = {
+      "loader.mjs": `export const { resolve, load } = { ${passThrough} };`,
+      "register.mjs": `import module from "node:module"; module.register("./loader.mjs", import.meta.url);`,
+      "register-hooks.cjs": `require("node:module").registerHooks({ ${passThrough} });`,
+      "resolve-hook.cjs": `require("node:module").registerHooks({ resolve: (s, c, next) => next(s, c) });`,
+      "mock.cjs": `require("node:test").mock.module("./mocked.cjs", { exports: {} });`,
+      "mocked.cjs": ``,
+      "plugin.cjs": `Bun.plugin({
+        name: "plugin",
+        setup(build) {
+          const text = value => ({ contents: "export default " + JSON.stringify(value), loader: "js" });
+          build.module("virtual", () => ({ exports: { default: "virtual" }, loader: "object" }));
+          build.onResolve({ filter: /^\\.\\/child$/ }, () => ({ path: "child", namespace: "space" }));
+          build.onResolve({ filter: /replaced\\.js$/ }, () => ({ path: __dirname + "/replacement.js" }));
+          build.onResolve({ filter: /missing\\.js$/ }, () => ({ path: __dirname + "/missing.js" }));
+          build.onLoad({ filter: /^child$/, namespace: "space" }, () => text("child"));
+          build.onLoad({ filter: /^parent$/, namespace: "space" }, () => ({ contents: "export { default } from './child'", loader: "js" }));
+          build.onResolve({ filter: /^importer$/ }, ({ namespace }) => ({ path: "importer-in-" + namespace, namespace: "space" }));
+          build.onLoad({ filter: /^importer-in-/, namespace: "space" }, ({ path }) => text(path));
+          build.onLoad({ filter: /^requires$/, namespace: "space" }, () => ({ contents: "export default require('importer').default", loader: "js" }));
+          build.onLoad({ filter: /^json$/, namespace: "space" }, () => ({ contents: '{ "named": "named" }', loader: "json" }));
+          build.onLoad({ filter: /^names$/, namespace: "space" }, () => ({ contents: "export { named as default } from 'space:json'", loader: "js" }));
+          build.onLoad({ filter: /missing\\.js$/ }, () => text("missing"));
+          build.onLoad({ filter: /\\.svelte$/ }, () => text("svelte"));
+        },
+      });`,
+      "replaced.js": `export default "replaced";`,
+      "replacement.js": `export default "replacement";`,
+      "component.svelte": `<p>`,
+      "macro.ts": `export function macro() { console.log("macro"); return "inlined"; }`,
+      "uses-macro.ts": `import { macro } from "./macro.ts" with { type: "macro" }; export default macro();`,
+      "image.png": `x`,
+      "data.json": `1`,
+      "data": `2`,
+      "attributes.mjs": `
+        import image from "./image.png";
+        import json from "./data.json" with { type: "json" };
+        import text from "./data.json" with { type: "text" };
+        import data from "./data" with { type: "json" };
+        import raw from "./replaced.js?é&raw";
+        export default [image.endsWith("image.png"), json, text, data, typeof raw].join();`,
+      "main.mjs": `
+        import { createRequire } from "node:module";
+        const require = createRequire(import.meta.url);
+        for (const name of [
+          "ws", "ws/lib/websocket", "undici", "node-fetch", "isomorphic-fetch", "@vercel/fetch", "utf-8-validate", "abort-controller",
+          "next/dist/compiled/ws", "bun", "bun:ffi", "bun:jsc", "bun:sqlite", "bun:test", "node:sys",
+        ]) {
+          console.log(name, typeof (await import(name)), typeof require(name), require.resolve(name), import.meta.resolve(name));
+        }
+        for (const load of [async name => require(name), name => import(name)]) {
+          for (const name of [
+            "virtual", "space:parent", "space:requires", "space:names", "./replaced.js", "./missing.js", "./component.svelte", "./uses-macro.ts", "./attributes.mjs",
+            "data:text/javascript,export { default } from 'virtual'",
+          ]) {
+            console.log((await load(name)).default);
+          }
+          for (const key in require.cache) delete require.cache[key];
+        }`,
+    };
+    const loaded = [
+      "virtual",
+      "child",
+      "importer-in-space",
+      "named",
+      "replacement",
+      "missing",
+      "svelte",
+      "macro",
+      "inlined",
+      "true,1,1,2,string",
+      "virtual",
+    ];
+    const stdout = [
+      "ws object function ws ws",
+      "ws/lib/websocket object function ws ws",
+      "undici object object undici undici",
+      "node-fetch object function node-fetch node-fetch",
+      "isomorphic-fetch object function isomorphic-fetch isomorphic-fetch",
+      "@vercel/fetch object function @vercel/fetch @vercel/fetch",
+      "utf-8-validate object function utf-8-validate utf-8-validate",
+      "abort-controller object function abort-controller abort-controller",
+      "next/dist/compiled/ws object function ws ws",
+      "bun object object bun bun",
+      "bun:ffi object object bun:ffi bun:ffi",
+      "bun:jsc object object bun:jsc bun:jsc",
+      "bun:sqlite object object bun:sqlite bun:sqlite",
+      "bun:test object object bun:test bun:test",
+      "node:sys object object node:sys node:sys",
+      ...loaded,
+      ...loaded,
+    ].join("\n");
+
+    test.each([
+      [[]],
+      [["--experimental-loader", "./loader.mjs"]],
+      [["--experimental-test-module-mocks", "-r", "./mock.cjs"]],
+      [["--bun", "node"]],
+      [["--bun", "node", "--experimental-loader", "./loader.mjs"]],
+      [["--bun", "node", "--experimental-test-module-mocks", "-r", "./mock.cjs"]],
+      [["--bun", "node", "--import", "./register.mjs"]],
+      [["--bun", "node", "-r", "./register-hooks.cjs"]],
+      [["--bun", "node", "-r", "./resolve-hook.cjs"]],
+      [["--bun", "node", "--import", "./register.mjs", "-r", "./register-hooks.cjs"]],
+    ])("%j", async flags => {
+      const env = ["--no-warnings", "-r", "./plugin.cjs"];
+      expect(await run(files, ...flags, ...env, "main.mjs")).toEqual({ stdout, stderr: "", exitCode: 0 });
+    });
+
+    test("--no-macros", async () => {
+      const result = await run(
+        files,
+        "--no-macros",
+        "--no-warnings",
+        "--experimental-loader=./loader.mjs",
+        "uses-macro.ts",
+      );
+      expect(result).toEqual({ stdout: "", stderr: expect.stringContaining("Macros are disabled"), exitCode: 1 });
+    });
+
+    test("--preload and --tsconfig-override", async () => {
+      const result = await run(
+        {
+          ...files,
+          "preload.mjs": `await 1; console.log("preload");`,
+          "other.json": `{ "compilerOptions": { "paths": { "@alias": ["./replacement.js"] } } }`,
+          "main.mjs": `import value from "@alias"; console.log(value);`,
+        },
+        ...["--no-warnings", "--experimental-loader=./loader.mjs", "--preload", "./preload.mjs"],
+        ...["--tsconfig-override", "./other.json", "main.mjs"],
+      );
+      expect(result).toEqual({ stdout: "preload\nreplacement", stderr: "", exitCode: 0 });
+    });
+
+    test.each([
+      [["--experimental-loader=./loader.mjs"]],
+      [["--bun", "node", "--experimental-loader=./loader.mjs"]],
+      [["--bun", "node", "--import=./register-hooks.mjs"]],
+    ])("what is imported as data is loaded as data, whatever format a resolve hook gives: %j", async flags => {
+      const result = await run(
+        {
+          "loader.mjs": `export const resolve = (s, c, next) => next(s, { ...c, importAttributes: {} });`,
+          "register-hooks.mjs": `import { registerHooks } from "node:module";
+            registerHooks({ resolve: (s, c, next) => ({ ...next(s, c), format: s.includes("main") ? undefined : s.includes("mjs") ? "module" : "commonjs" }) });`,
+          "a.mjs": `console.log(1)`,
+          "a.cjs": `console.log(2)`,
+          "main.mjs": `for (const name of ["./a.mjs", "./a.cjs"]) {
+            console.log(await import(name, { with: { type: "json" } }).catch(error => error.name));
+            console.log((await import(name, { with: { type: "text" } })).default);
+          }`,
+        },
+        ...[...flags, "--no-warnings", "main.mjs"],
+      );
+      expect(result).toEqual({
+        stdout: "SyntaxError\nconsole.log(1)\nSyntaxError\nconsole.log(2)",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test("a preload that fails to require an asynchronous module runs once", async () => {
+      const result = await run(
+        {
+          ...files,
+          "preload.cjs": `console.log("preload"); require("./async.mjs");`,
+          "async.mjs": `await 1;`,
+          "main.mjs": `console.log("main");`,
+        },
+        ...["--no-warnings", "--experimental-loader=./loader.mjs", "-r", "./preload.cjs", "main.mjs"],
+      );
+      expect(result).toEqual({ stdout: "preload", stderr: expect.stringContaining("async.mjs"), exitCode: 1 });
+    });
+
+    test("a resolve hook that says that a module is not found has the last word", async () => {
+      const result = await run(
+        {
+          "loader.mjs": `export function resolve(specifier, context, next) {
+            if (specifier === "./a.mjs") throw Object.assign(new Error("hidden"), { code: "ERR_MODULE_NOT_FOUND" });
+            return next(specifier === "./b.mjs" ? "./missing.mjs" : specifier, context);
+          }`,
+          "a.mjs": ``,
+          "b.mjs": ``,
+          "main.mjs": `for (const name of ["./a.mjs", "./b.mjs"]) await import(name).catch(error => console.log(error.code));`,
+        },
+        ...["--no-warnings", "--experimental-loader=./loader.mjs", "main.mjs"],
+      );
+      expect(result).toEqual({ stdout: "ERR_MODULE_NOT_FOUND\nERR_MODULE_NOT_FOUND", stderr: "", exitCode: 0 });
+    });
+
+    test("hooks and mock.module() can replace a builtin module of Bun", async () => {
+      const result = await run(
+        {
+          ...files,
+          "main.cjs": `
+            require("node:module").registerHooks({
+              load: (url, context, next) =>
+                url === "bun:node-fetch" ? { format: "commonjs", source: "exports.a = 1", shortCircuit: true } : next(url, context),
+            });
+            (async () => {
+              console.log(require("node-fetch").a, (await import("node-fetch")).a);
+              for (const name of ["ws", "bun:sqlite", "virtual", "sys"]) {
+                const mock = require("node:test").mock.module(name, { exports: { a: 2 } });
+                console.log(require(name).a, (await import(name)).a);
+                mock.restore();
+                console.log(require(name).a, (await import(name)).a);
+              }
+            })();`,
+        },
+        ...["--bun", "node", "--no-warnings", "--experimental-test-module-mocks", "-r", "./plugin.cjs", "main.cjs"],
+      );
+      const mockedAndRestored = "\n2 2\nundefined undefined";
+      expect(result).toEqual({ stdout: "1 1" + mockedAndRestored.repeat(4), stderr: "", exitCode: 0 });
+    });
+  });
+
+  test("a resolve hook sees the imports of a file that is in the compile cache", async () => {
+    const result = await run(
+      {
+        "hooks.cjs": `require("module").registerHooks({ resolve(s, c, next) { if (s === "os") console.log("os"); return next(s, c); } });`,
+        "cached.ts": `import os from "os"; const a: string = typeof os; console.log(a);`,
+        "main.cjs": `for (const flags of [[], ["-r", "./hooks.cjs"], []]) {
+          const env = { ...process.env, NODE_COMPILE_CACHE: "cache" };
+          require("child_process").spawnSync(process.execPath, [...flags, "cached.ts"], { env, stdio: "inherit" });
+        }`,
+      },
+      ...["--bun", "node", "main.cjs"],
+    );
+    expect(result).toEqual({ stdout: "object\nos\nobject\nobject", stderr: "", exitCode: 0 });
+  });
+
+  test("a load hook can give JSON as a string with a byte order mark", async () => {
+    const result = await run(
+      {
+        "a.json": ``,
+        "b.json": ``,
+        "main.cjs": `
+          require("module").registerHooks({
+            load: (url, context, next) =>
+              url.endsWith(".json") ? { format: "json", source: "\\ufeff1", shortCircuit: true } : next(url, context),
+          });
+          import("./a.json", { with: { type: "json" } }).then(a => console.log(a.default, require("./b.json")));`,
+      },
+      ...["--bun", "node", "main.cjs"],
+    );
+    expect(result).toEqual({ stdout: "1 1", stderr: "", exitCode: 0 });
+  });
+
+  test("punycode is deprecated outside of node_modules only", async () => {
+    const files = {
+      "node_modules/p/index.js": `module.exports = typeof require("punycode").toASCII`,
+      "dependency.cjs": `process.on("warning", w => console.log(w.code)); console.log(require("p"));`,
+      "own.cjs": `process.on("warning", w => console.log(w.code)); require("punycode");`,
+    };
+    expect(await run(files, "dependency.cjs")).toEqual({ stdout: "function", stderr: "", exitCode: 0 });
+    expect(await run(files, "--no-warnings", "own.cjs")).toEqual({ stdout: "DEP0040", stderr: "", exitCode: 0 });
   });
 });

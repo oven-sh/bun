@@ -272,6 +272,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
                             options: Expr::EMPTY,
                             import_record_index: u32::MAX,
                             namespace_ref: bun_ast::Ref::NONE,
+                            phase_source: false,
                         },
                         stmt.loc,
                     );

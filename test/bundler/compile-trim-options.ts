@@ -31,16 +31,25 @@ export const obeyed: Record<string, string[]> = {
   ...themselves(
     "--silent --version -v --revision --bun -b --no-orphans --workspaces --parallel --sequential --no-exit-on-error",
   ),
-  ...themselves("--no-clear-screen --smol --aot-huge-heap --interactive --check --aot"),
+  ...themselves("--no-clear-screen --smol --aot-huge-heap --interactive --check --aot --enable-source-maps"),
   ...themselves(
     "--if-present --no-install --prefer-offline --prefer-latest --experimental-http2-fetch --experimental-http3-fetch",
   ),
   ...themselves(
-    "--insecure-http-parser --experimental-stream-iter --expose-gc --no-deprecation --throw-deprecation --no-warnings",
+    "--insecure-http-parser --experimental-dtls --experimental-stream-iter --expose-gc --no-deprecation --throw-deprecation --no-warnings",
   ),
   ...themselves(
     "--trace-warnings --trace-deprecation --pending-deprecation --zero-fill-buffers --use-system-ca --use-openssl-ca --use-bundled-ca",
   ),
+  ...themselves("--abort-on-uncaught-exception --abort_on_uncaught_exception"),
+  ...themselves(
+    "--allow-addons --allow-child-process --allow-ffi --allow-fs-vfs --allow-inspector --allow-net --allow-openssl-store --allow-wasi --allow-worker",
+  ),
+  "--allow-fs-read": ["--allow-fs-read=x"],
+  "--allow-fs-write": ["--allow-fs-write=x"],
+  ...themselves("--debug --debug-brk"),
+  "--debug-port": ["--debug-port=0"],
+  "--inspect-port": ["--inspect-port=0"],
   // Native code carries out the first, and nobody does anything for the second.
   "--stack-trace-limit": ["--stack-trace-limit=3", "--stack-trace-limit 3"],
   ...themselves("--trace-env-native-stack"),
@@ -77,10 +86,13 @@ export const obeyed: Record<string, string[]> = {
     "--heap-prof-interval=100",
     "--heap-prof --heap-prof-dir=profiles --heap-prof-name=f.heapprofile --heap-prof-interval=1024",
   ],
+  "--diagnostic-dir": ["--diagnostic-dir=profiles"],
+  "--use-largepages": ["--use-largepages=off", "--use-largepages=on", "--use-largepages=nonsense"],
   "--port": ["--port=4000"],
   "--origin": ["--origin=http://localhost"],
   "-u": ["-u=http://localhost"],
   "--conditions": ["--conditions=x"],
+  "-C": ["-C=x", "-C x"],
   "--max-http-header-size": ["--max-http-header-size=100", "--max-http-header-size=nonsense"],
   "--dns-result-order": [
     "--dns-result-order=ipv4first",
@@ -145,12 +157,30 @@ export const hasNoFunctionSource = `${cantBeUsed} because it was built with --no
 
 // A module of the library carries these out, and the image has the modules that the program uses. They print or write something for whoever started the program, which does the same without them.
 export const ignoredWithAWarning: Record<string, string[]> = {
-  ...themselves("--trace-env --trace-env-js-stack --trace-exit --trace-events-enabled"),
+  ...themselves("--trace-env --trace-env-js-stack --trace-exit --trace-sync-io --trace-events-enabled --experimental-vfs"),
   "--trace-event-categories": ["--trace-event-categories=node", "--trace-event-categories node"],
   "--trace-event-file-pattern": ["--trace-event-file-pattern=trace.log"],
+  ...themselves(
+    "--report-compact --report-exclude-env --report-exclude-network --report-on-fatalerror --report-on-signal --report-uncaught-exception",
+  ),
+  "--report-dir": ["--report-dir=reports"],
+  "--report-directory": ["--report-directory=reports"],
+  "--report-filename": ["--report-filename=report.json"],
+  "--report-signal": ["--report-signal=SIGUSR2"],
+  "--heapsnapshot-signal": ["--heapsnapshot-signal=SIGUSR2"],
 };
 export const loadCode: Record<string, string[]> = {
-  ...themselves("--watch --hot"),
+  ...themselves("--watch --hot --entry-url"),
+  ...themselves("--permission --permission-audit --experimental-shadow-realm --frozen-intrinsics"),
+  ...themselves("--jitless"),
+  ...themselves(
+    "--require-module --no-require-module --experimental-require-module --no-experimental-require-module --experimental-print-required-tla",
+  ),
+  "--disable-proto": ["--disable-proto=delete"],
+  "--experimental-loader": ["--experimental-loader=./preloaded.ts"],
+  "--experimental-package-map": ["--experimental-package-map=map.json"],
+  "--input-type": ["--input-type=module"],
+  "--trace-require-module": ["--trace-require-module=all"],
   "--preload": ["--preload=./preloaded.ts", "--preload ./preloaded.ts"],
   "-r": ["-r=./preloaded.ts", "-r ./preloaded.ts"],
   "--require": ["--require=./preloaded.ts"],

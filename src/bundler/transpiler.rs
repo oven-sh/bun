@@ -597,7 +597,14 @@ impl<'a> Transpiler<'a> {
                 } else {
                     dot_env::DotEnvFileSuffix::Development
                 };
-                env.load(&dir, &env_files, suffix, skip_default_env)?;
+                let replaces_default_env =
+                    !env_files.is_empty() && !self.options.env.files_add_to_defaults;
+                env.load(
+                    &dir,
+                    &env_files,
+                    suffix,
+                    skip_default_env || replaces_default_env,
+                )?;
             }
             DotEnvBehavior::disable => {
                 env.load_process()?;
@@ -1245,7 +1252,7 @@ impl<'a> Transpiler<'a> {
         if source.contents.is_empty()
             || (source.contents.len() < 33 && strings::trim(&source.contents, b"\n\r ").is_empty())
         {
-            if !loader.handles_empty_file() {
+            if !loader.handles_empty_file() && !this_parse.set_breakpoint_on_first_line {
                 return Some(ParseResult::empty_with(
                     arena,
                     source.clone(),
@@ -1263,7 +1270,10 @@ impl<'a> Transpiler<'a> {
                 if !DATA_ONLY =>
             {
                 // wasm magic number
-                if source.is_web_assembly() {
+                if source.is_web_assembly()
+                    && !bun_options_types::node_module_flags::PRETEND_TO_BE_NODE
+                        .load(core::sync::atomic::Ordering::Relaxed)
+                {
                     return Some(ParseResult::empty_with(
                         arena,
                         source.clone(),

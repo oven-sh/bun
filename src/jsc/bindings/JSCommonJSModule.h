@@ -92,6 +92,8 @@ public:
     // If compile is overridden, it is assigned to this field. The default
     // compile function is not stored here, but in
     mutable JSC::WriteBarrier<Unknown> m_overriddenCompile;
+    // What the first import gets. Only as `node`.
+    JSC::WriteBarrier<Unknown> m_exportsAtLoad;
     // The Bun.ModuleGraph the module belongs to (what loaded it, or the module that
     // required it, did): its require cache, its loader for require(esm), and the scope its
     // wrapper closes over are the graph's. Null: the global object's.
@@ -100,6 +102,10 @@ public:
     bool ignoreESModuleAnnotation { false };
     // False means no parent's m_children holds this module, so addChild need not search. Unlike isListedAsChild, it stays true once set.
     bool hasBeenAddedAsChild { false };
+    bool hasEvaluated { false };
+    bool isExecuting : 1 { false };
+    bool wasRequiredInCycle : 1 { false };
+    bool isPreload : 1 { false };
     // Of the module object of a file of an ahead-of-time executable: the number of the file in the executable. Its `exports`, `parent` and `children` are the engine's to answer.
     static constexpr uint32_t noCompiledModule = UINT32_MAX;
     uint32_t compiledModule { noCompiledModule };
@@ -187,7 +193,7 @@ public:
         return WebCore::subspaceForImpl<JSCommonJSModule, WebCore::UseCustomHeapCellType::No>(vm, BUN_SUBSPACE_SLOTS(m_clientSubspaceForJSCommonJSModule, m_subspaceForJSCommonJSModule));
     }
 
-    bool hasEvaluated = false;
+    WTF::Vector<WTF::String> filenamesOfParents();
 
     JSCommonJSModule(JSC::VM& vm, JSC::Structure* structure, JSC::JSString* id, JSC::JSValue filename, JSC::JSString* dirname)
         : Base(vm, structure)

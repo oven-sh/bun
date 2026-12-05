@@ -32,6 +32,7 @@
 #include <JavaScriptCore/JSArrayBuffer.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/SymbolObject.h>
+#include <wtf/HashMap.h>
 #include "JSKeyObject.h"
 
 #include "NodeUtilTypesModule.h"
@@ -224,6 +225,9 @@ static bool partialBufferContentsEquiv(JSC::JSGlobalObject* globalObject, JSC::T
     if (actualResult != ByteSpanResult::Ok || expectedResult != ByteSpanResult::Ok || actualType != expectedType)
         return false;
 
+    if (equalSpans(actual, expected))
+        return true;
+
     bool result;
     switch (actualType) {
     case JSC::TypeInt8:
@@ -263,8 +267,6 @@ static bool partialBufferContentsEquiv(JSC::JSGlobalObject* globalObject, JSC::T
     }
     return result;
 }
-
-extern "C" bool JSC__JSValue__strictDeepEquals(JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::JSGlobalObject*);
 
 // assert.partialDeepStrictEqual (node's kPartial mode), fully native. `expected` must be
 // recursively contained in `actual`; cycles are accepted only when both sides revisit together.
@@ -357,6 +359,58 @@ static bool nonIndexObjectSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedA
     return true;
 }
 
+// Empty for a hole.
+static ALWAYS_INLINE JSValue elementUnlessHole(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, JSC::JSObject* array, uint64_t index)
+{
+    if (JSValue element = array->tryGetIndexQuickly(index)) [[likely]]
+        return element;
+    JSValue element = array->getIndex(globalObject, index);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!element.isUndefined() || index > MAX_ARRAY_INDEX)
+        return element;
+    bool isOwn = array->hasOwnProperty(globalObject, static_cast<unsigned>(index));
+    RETURN_IF_EXCEPTION(scope, {});
+    return isOwn ? element : JSValue();
+}
+
+static void collectElementsFrom(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, JSC::JSObject* array, uint64_t start, JSC::MarkedArgumentBuffer& elements)
+{
+    JSC::PropertyNameArrayBuilder names(globalObject->vm(), JSC::PropertyNameMode::Strings, JSC::PrivateSymbolMode::Exclude);
+    array->methodTable()->getOwnPropertyNames(array, globalObject, names, JSC::DontEnumPropertiesMode::Exclude);
+    RETURN_IF_EXCEPTION(scope, );
+    for (const auto& name : names) {
+        auto index = JSC::parseIndex(name);
+        if (!index || *index < start)
+            continue;
+        JSValue element = array->getIndex(globalObject, *index);
+        RETURN_IF_EXCEPTION(scope, );
+        elements.appendWithCrashOnOverflow(element);
+    }
+}
+
+// Holes are neither asked for nor offered.
+static bool sparseArraySubsequence(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBuffer& gcBuffer, CycleState& cycles, JSC::ThrowScope& scope, JSC::JSObject* actualObject, uint64_t actualStart, JSC::JSObject* expectedObject, uint64_t expectedStart)
+{
+    JSC::MarkedArgumentBuffer actual;
+    collectElementsFrom(globalObject, scope, actualObject, actualStart, actual);
+    RETURN_IF_EXCEPTION(scope, false);
+    JSC::MarkedArgumentBuffer expected;
+    collectElementsFrom(globalObject, scope, expectedObject, expectedStart, expected);
+    RETURN_IF_EXCEPTION(scope, false);
+
+    size_t actualPos = 0;
+    for (size_t i = 0; i < expected.size(); i++) {
+        bool matched = false;
+        while (!matched) {
+            if (actual.size() - actualPos < expected.size() - i)
+                return false;
+            matched = compareBranch(globalObject, gcBuffer, cycles, scope, actual.at(actualPos++), expected.at(i));
+            RETURN_IF_EXCEPTION(scope, false);
+        }
+    }
+    return nonIndexObjectSubset(globalObject, gcBuffer, cycles, scope, actualObject, expectedObject);
+}
+
 // Expected's elements as a subsequence of actual's, in order with gaps, then
 // expected's own enumerable non-index properties.
 static bool arraySubsequence(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBuffer& gcBuffer, CycleState& cycles, JSC::ThrowScope& scope, JSValue actual, JSValue expected)
@@ -373,13 +427,15 @@ static bool arraySubsequence(JSC::JSGlobalObject* globalObject, JSC::MarkedArgum
     uint64_t actualPos = 0;
     for (uint64_t i = 0; i < expectedLength; i++) {
         const uint64_t lastCandidate = actualLength - expectedLength + i;
-        JSValue expectedElement = expectedObject->getIndex(globalObject, i);
+        JSValue expectedElement = elementUnlessHole(globalObject, scope, expectedObject, i);
         RETURN_IF_EXCEPTION(scope, false);
         bool matched = false;
         while (actualPos <= lastCandidate) {
-            JSValue actualElement = actualObject->getIndex(globalObject, actualPos);
+            JSValue actualElement = elementUnlessHole(globalObject, scope, actualObject, actualPos);
             RETURN_IF_EXCEPTION(scope, false);
-            bool equal = compareBranch(globalObject, gcBuffer, cycles, scope, actualElement, expectedElement);
+            if (!actualElement || !expectedElement)
+                return sparseArraySubsequence(globalObject, gcBuffer, cycles, scope, actualObject, actualPos, expectedObject, i);
+            bool equal = actualElement == expectedElement || compareBranch(globalObject, gcBuffer, cycles, scope, actualElement, expectedElement);
             RETURN_IF_EXCEPTION(scope, false);
             actualPos++;
             if (equal) {
@@ -394,121 +450,99 @@ static bool arraySubsequence(JSC::JSGlobalObject* globalObject, JSC::MarkedArgum
     return nonIndexObjectSubset(globalObject, gcBuffer, cycles, scope, actual, expected);
 }
 
-// Expected's entries as a subset of actual's: identity keys fast-path with
-// index reservation so no actual entry is consumed twice; object keys match
-// by partial deep equality.
+// The entries of actual that an entry of expected can still consume, in order.
+class Candidates {
+public:
+    void append() { m_isUsed.append(false); }
+    bool isUsed(size_t index) const { return m_isUsed[index]; }
+    void use(size_t index)
+    {
+        m_isUsed[index] = true;
+        while (m_firstUnused < m_isUsed.size() && m_isUsed[m_firstUnused])
+            m_firstUnused++;
+    }
+    template<typename Matches> bool useFirst(JSC::ThrowScope& scope, Matches matches)
+    {
+        for (size_t i = m_firstUnused; i < m_isUsed.size(); i++) {
+            if (m_isUsed[i])
+                continue;
+            bool isMatch = matches(i);
+            RETURN_IF_EXCEPTION(scope, false);
+            if (isMatch) {
+                use(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    WTF::Vector<bool, 16> m_isUsed;
+    size_t m_firstUnused { 0 };
+};
+
+// Expected's entries as a subset of actual's: by identity of the key first, then object keys by partial deep equality.
 static bool mapSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBuffer& gcBuffer, CycleState& cycles, JSC::ThrowScope& scope, JSValue actual, JSValue expected)
 {
     auto& vm = globalObject->vm();
     JSC::JSMap* actualMap = uncheckedDowncast<JSC::JSMap>(actual.asCell());
     JSC::JSMap* expectedMap = uncheckedDowncast<JSC::JSMap>(expected.asCell());
 
-    // Materialized lazily, rooted in gcBuffer (keys then values, pairwise).
-    bool materialized = false;
-    size_t entriesStart = 0;
-    size_t entryCount = 0;
-    WTF::Vector<bool, 8> usedIndices;
-    JSC::MarkedArgumentBuffer usedIdentityKeys;
-
-    auto materialize = [&]() -> bool {
-        if (materialized)
-            return true;
-        materialized = true;
-        entriesStart = gcBuffer.size();
-        auto iter = JSC::JSMapIterator::create(vm, globalObject->mapIteratorStructure(), actualMap, JSC::IterationKind::Entries);
-        if (scope.exception()) [[unlikely]]
-            return false;
-        JSValue key, value;
-        while (iter->nextKeyValue(globalObject, key, value)) {
-            gcBuffer.append(key);
-            gcBuffer.append(value);
-            entryCount++;
-        }
-        usedIndices.fill(false, entryCount);
-        return true;
-    };
-
-    auto identityKeyUsed = [&](JSValue key) -> bool {
-        for (size_t i = 0; i < usedIdentityKeys.size(); i++) {
-            bool same = JSC::sameValue(globalObject, usedIdentityKeys.at(i), key);
-            // sameValue can resolve ropes and throw; plain check because the macro can't live
-            // inside a lambda — callers RETURN_IF_EXCEPTION right after this returns.
-            if (scope.exception()) [[unlikely]]
-                return false;
-            if (same)
-                return true;
-        }
-        return false;
-    };
-
+    // Listed for the first object key.
+    bool isListed = false;
+    JSC::MarkedArgumentBuffer entries;
+    Candidates candidates;
+    JSValue key, value;
     auto expectedIter = JSC::JSMapIterator::create(vm, globalObject->mapIteratorStructure(), expectedMap, JSC::IterationKind::Entries);
-    RETURN_IF_EXCEPTION(scope, false);
-    JSValue expectedKey, expectedValue;
-    while (expectedIter->nextKeyValue(globalObject, expectedKey, expectedValue)) {
-        bool consumed = false;
-        bool identityPresent = actualMap->has(globalObject, expectedKey);
+    WTF::HashMap<JSC::JSCell*, size_t> indexOfKey;
+    while (expectedIter->nextKeyValue(globalObject, key, value)) {
+        JSValue actualValue = actualMap->get(globalObject, key);
         RETURN_IF_EXCEPTION(scope, false);
-        bool expectedKeyAlreadyUsed = identityKeyUsed(expectedKey);
-        // sameValue can resolve rope strings and throw; the lambda cannot
-        // hold the check macro, so check at every call site.
+        bool has = !actualValue.isUndefined() || actualMap->has(globalObject, key);
         RETURN_IF_EXCEPTION(scope, false);
-        if (identityPresent && !expectedKeyAlreadyUsed) {
-            // Reserve the identity entry's index so the deep-matching loop
-            // below cannot consume it twice.
-            size_t identityIndex = SIZE_MAX;
-            if (materialized) {
-                for (size_t i = 0; i < entryCount; i++) {
-                    bool same = JSC::sameValueZero(globalObject, gcBuffer.at(entriesStart + i * 2), expectedKey);
-                    // Same rope-resolution hazard as identityKeyUsed: bail
-                    // before the next VM-entering call, not after the loop.
-                    RETURN_IF_EXCEPTION(scope, false);
-                    if (same) {
-                        identityIndex = i;
-                        break;
-                    }
-                }
+        if (!key.isObject()) {
+            bool equal = has && compareBranch(globalObject, gcBuffer, cycles, scope, actualValue, value);
+            RETURN_IF_EXCEPTION(scope, false);
+            if (!equal)
+                return false;
+            continue;
+        }
+
+        if (!std::exchange(isListed, true)) {
+            JSValue actualKey, valueOfKey;
+            auto actualIter = JSC::JSMapIterator::create(vm, globalObject->mapIteratorStructure(), actualMap, JSC::IterationKind::Entries);
+            while (actualIter->nextKeyValue(globalObject, actualKey, valueOfKey)) {
+                if (!actualKey.isObject())
+                    continue;
+                entries.appendWithCrashOnOverflow(actualKey);
+                entries.appendWithCrashOnOverflow(valueOfKey);
+                candidates.append();
             }
-            if (identityIndex == SIZE_MAX || !usedIndices[identityIndex]) {
-                JSValue actualValue = actualMap->get(globalObject, expectedKey);
-                RETURN_IF_EXCEPTION(scope, false);
-                bool equal = compareBranch(globalObject, gcBuffer, cycles, scope, actualValue, expectedValue);
+        }
+        if (has) {
+            if (indexOfKey.isEmpty()) {
+                for (size_t i = 0; i < entries.size(); i += 2)
+                    indexOfKey.add(entries.at(i).asCell(), i / 2);
+            }
+            if (auto found = indexOfKey.find(key.asCell()); found != indexOfKey.end() && !candidates.isUsed(found->value)) {
+                size_t index = found->value;
+                bool equal = compareBranch(globalObject, gcBuffer, cycles, scope, actualValue, value);
                 RETURN_IF_EXCEPTION(scope, false);
                 if (equal) {
-                    usedIdentityKeys.append(expectedKey);
-                    if (identityIndex != SIZE_MAX)
-                        usedIndices[identityIndex] = true;
-                    consumed = true;
+                    candidates.use(index);
+                    continue;
                 }
             }
         }
-        if (consumed)
-            continue;
-        if (!expectedKey.isObject())
-            return false;
-        if (!materialize())
-            return false;
+        bool matched = candidates.useFirst(scope, [&](size_t i) {
+            // Found to differ above.
+            if (entries.at(i * 2) == key)
+                return false;
+            bool equal = compareBranch(globalObject, gcBuffer, cycles, scope, entries.at(i * 2), key);
+            RETURN_IF_EXCEPTION(scope, false);
+            return equal && compareBranch(globalObject, gcBuffer, cycles, scope, entries.at(i * 2 + 1), value);
+        });
         RETURN_IF_EXCEPTION(scope, false);
-        bool matched = false;
-        for (size_t i = 0; i < entryCount; i++) {
-            if (usedIndices[i])
-                continue;
-            JSValue candidateKey = gcBuffer.at(entriesStart + i * 2);
-            bool candidateIsUsedIdentity = identityKeyUsed(candidateKey);
-            RETURN_IF_EXCEPTION(scope, false);
-            if (candidateIsUsedIdentity)
-                continue;
-            bool keyEqual = compareBranch(globalObject, gcBuffer, cycles, scope, candidateKey, expectedKey);
-            RETURN_IF_EXCEPTION(scope, false);
-            if (!keyEqual)
-                continue;
-            bool valueEqual = compareBranch(globalObject, gcBuffer, cycles, scope, gcBuffer.at(entriesStart + i * 2 + 1), expectedValue);
-            RETURN_IF_EXCEPTION(scope, false);
-            if (valueEqual) {
-                usedIndices[i] = true;
-                matched = true;
-                break;
-            }
-        }
         if (!matched)
             return false;
     }
@@ -524,36 +558,47 @@ static bool setSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBuff
     JSC::JSSet* actualSet = uncheckedDowncast<JSC::JSSet>(actual.asCell());
     JSC::JSSet* expectedSet = uncheckedDowncast<JSC::JSSet>(expected.asCell());
 
-    const size_t itemsStart = gcBuffer.size();
-    size_t itemCount = 0;
-    {
-        auto iter = JSC::JSSetIterator::create(vm, globalObject->setIteratorStructure(), actualSet, JSC::IterationKind::Keys);
-        RETURN_IF_EXCEPTION(scope, false);
-        JSValue item;
-        while (iter->next(globalObject, item)) {
-            gcBuffer.append(item);
-            itemCount++;
-        }
-    }
-    WTF::Vector<bool, 8> usedIndices;
-    usedIndices.fill(false, itemCount);
-
+    JSC::MarkedArgumentBuffer expectedObjects;
+    size_t leadingObjectsInBoth = 0;
+    JSValue item;
     auto expectedIter = JSC::JSSetIterator::create(vm, globalObject->setIteratorStructure(), expectedSet, JSC::IterationKind::Keys);
-    RETURN_IF_EXCEPTION(scope, false);
-    JSValue expectedItem;
-    while (expectedIter->next(globalObject, expectedItem)) {
-        bool matched = false;
-        for (size_t i = 0; i < itemCount; i++) {
-            if (usedIndices[i])
-                continue;
-            bool equal = compareBranch(globalObject, gcBuffer, cycles, scope, gcBuffer.at(itemsStart + i), expectedItem);
-            RETURN_IF_EXCEPTION(scope, false);
-            if (equal) {
-                usedIndices[i] = true;
-                matched = true;
-                break;
-            }
+    auto sameOrderIter = JSC::JSSetIterator::create(vm, globalObject->setIteratorStructure(), actualSet, JSC::IterationKind::Keys);
+    bool isInSameOrder = true;
+    while ((item = expectedIter->nextWithAdvance(vm))) {
+        if (isInSameOrder && (isInSameOrder = sameOrderIter->nextWithAdvance(vm) == item)) {
+            leadingObjectsInBoth += item.isObject();
+            continue;
         }
+        if (item.isObject()) {
+            expectedObjects.appendWithCrashOnOverflow(item);
+            continue;
+        }
+        bool has = actualSet->has(globalObject, item);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (!has)
+            return false;
+    }
+    if (expectedObjects.isEmpty())
+        return true;
+
+    JSC::MarkedArgumentBuffer actualObjects;
+    Candidates candidates;
+    auto actualIter = JSC::JSSetIterator::create(vm, globalObject->setIteratorStructure(), actualSet, JSC::IterationKind::Keys);
+    while (actualIter->next(globalObject, item)) {
+        if (!item.isObject())
+            continue;
+        if (leadingObjectsInBoth) {
+            leadingObjectsInBoth--;
+            continue;
+        }
+        actualObjects.appendWithCrashOnOverflow(item);
+        candidates.append();
+    }
+    for (size_t i = 0; i < expectedObjects.size(); i++) {
+        bool matched = candidates.useFirst(scope, [&](size_t candidate) {
+            return compareBranch(globalObject, gcBuffer, cycles, scope, actualObjects.at(candidate), expectedObjects.at(i));
+        });
+        RETURN_IF_EXCEPTION(scope, false);
         if (!matched)
             return false;
     }
@@ -574,7 +619,18 @@ static bool errorSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBu
         vm.propertyNames->name,
         JSC::Identifier::fromString(vm, "errors"_s),
     };
+    // objectSubset() compares those.
+    auto isEnumerated = [&](const JSC::Identifier& key) {
+        JSC::PropertySlot slot(expectedObject, JSC::PropertySlot::InternalMethodType::GetOwnProperty);
+        bool isOwn = expectedObject->methodTable()->getOwnPropertySlot(expectedObject, globalObject, key, slot);
+        RETURN_IF_EXCEPTION(scope, false);
+        return isOwn && !(slot.attributes() & JSC::PropertyAttribute::DontEnum);
+    };
     for (const auto& key : keys) {
+        bool isCompared = isEnumerated(key);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (isCompared)
+            continue;
         JSValue expectedValue = expectedObject->get(globalObject, key);
         RETURN_IF_EXCEPTION(scope, false);
         if (expectedValue.isUndefined())
@@ -596,7 +652,7 @@ static bool errorSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBu
     JSC::PropertySlot expectedCauseSlot(expectedObject, JSC::PropertySlot::InternalMethodType::GetOwnProperty);
     bool expectedHasCause = expectedObject->methodTable()->getOwnPropertySlot(expectedObject, globalObject, causeIdentifier, expectedCauseSlot);
     RETURN_IF_EXCEPTION(scope, false);
-    if (expectedHasCause) {
+    if (expectedHasCause && (expectedCauseSlot.attributes() & JSC::PropertyAttribute::DontEnum)) {
         JSC::PropertySlot actualCauseSlot(actualObject, JSC::PropertySlot::InternalMethodType::GetOwnProperty);
         bool actualHasCause = actualObject->methodTable()->getOwnPropertySlot(actualObject, globalObject, causeIdentifier, actualCauseSlot);
         RETURN_IF_EXCEPTION(scope, false);
@@ -606,7 +662,7 @@ static bool errorSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBu
         RETURN_IF_EXCEPTION(scope, false);
         JSValue expectedCause = expectedObject->get(globalObject, causeIdentifier);
         RETURN_IF_EXCEPTION(scope, false);
-        bool equal = compareBranch(globalObject, gcBuffer, cycles, scope, actualCause, expectedCause);
+        bool equal = expectedCause.isUndefined() || compareBranch(globalObject, gcBuffer, cycles, scope, actualCause, expectedCause);
         RETURN_IF_EXCEPTION(scope, false);
         if (!equal)
             return false;
@@ -649,9 +705,7 @@ static bool setSubsetAndProps(JSC::JSGlobalObject* globalObject, JSC::MarkedArgu
 
 static bool isSpecialValue(JSValue value)
 {
-    // `typeof x !== "object"`: primitives, null, and callables are decided
-    // by full strict deep equality. Every specific type (Error, Date, RegExp,
-    // boxed primitives, ...) has already been handled by its own arm above.
+    // `typeof x !== "object"`
     return !value.isObject() || value.isCallable();
 }
 
@@ -669,28 +723,51 @@ static bool compareBranch(JSC::JSGlobalObject* globalObject, JSC::MarkedArgument
         // `actual === expected` except +0 vs -0, which Object.is rejects.
         if (actual.isNumber() && actual.asNumber() == 0)
             return std::signbit(actual.asNumber()) == std::signbit(expected.asNumber());
-        // sameValueZero also accepts NaN === NaN, which the JS fast path
-        // (===) rejected — but every NaN pair falls through to isSpecial →
-        // strict deepEquals, which accepts it, so accepting here matches.
         return true;
     }
 
-    const JSC::JSType actualType = actual.isCell() ? actual.asCell()->type() : JSC::JSType(0);
-    const JSC::JSType expectedType = expected.isCell() ? expected.asCell()->type() : JSC::JSType(0);
+    if (isSpecialValue(actual) || isSpecialValue(expected))
+        return false;
+
+    const JSC::JSType actualType = actual.asCell()->type();
+    const JSC::JSType expectedType = expected.asCell()->type();
+
+    // Objects with different type tags are never partially equal. Views go by their type.
+    if (!JSC::isTypedArrayTypeIncludingDataView(actualType)) {
+        JSC::JSString* actualTag = JSC::objectPrototypeToString(globalObject, actual);
+        RETURN_IF_EXCEPTION(scope, false);
+        JSC::JSString* expectedTag = JSC::objectPrototypeToString(globalObject, expected);
+        RETURN_IF_EXCEPTION(scope, false);
+        bool tagsEqual = actualTag == expectedTag || actualTag->equal(globalObject, expectedTag);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (!tagsEqual)
+            return false;
+        if (actualType == JSC::FinalObjectType && expectedType == JSC::FinalObjectType && actualTag == vm.smallStrings.objectObjectString()) [[likely]]
+            return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
+    }
+
+    bool actualIsArray = JSC::isArray(globalObject, actual);
+    RETURN_IF_EXCEPTION(scope, false);
+    bool expectedIsArray = JSC::isArray(globalObject, expected);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (actualIsArray != expectedIsArray)
+        return false;
+    if (actualIsArray)
+        return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, arraySubsequence);
 
     // Distinct weak collections and promises are never partially equal.
     if (actualType == JSC::JSWeakSetType || actualType == JSC::JSWeakMapType || actualType == JSC::JSPromiseType
         || expectedType == JSC::JSWeakSetType || expectedType == JSC::JSWeakMapType || expectedType == JSC::JSPromiseType)
         return false;
 
-    if (actualType == JSC::JSMapType && expectedType == JSC::JSMapType) {
-        if (uncheckedDowncast<JSC::JSMap>(expected.asCell())->size() > uncheckedDowncast<JSC::JSMap>(actual.asCell())->size())
+    if (actualType == JSC::JSMapType || expectedType == JSC::JSMapType) {
+        if (actualType != expectedType || uncheckedDowncast<JSC::JSMap>(expected.asCell())->size() > uncheckedDowncast<JSC::JSMap>(actual.asCell())->size())
             return false;
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, mapSubsetAndProps);
     }
 
-    const bool actualIsView = actual.isCell() && JSC::isTypedArrayTypeIncludingDataView(actualType);
-    const bool expectedIsView = expected.isCell() && JSC::isTypedArrayTypeIncludingDataView(expectedType);
+    const bool actualIsView = JSC::isTypedArrayTypeIncludingDataView(actualType);
+    const bool expectedIsView = JSC::isTypedArrayTypeIncludingDataView(expectedType);
     if (actualIsView || expectedIsView) {
         if (actualIsView != expectedIsView || actualType != expectedType)
             return false;
@@ -709,14 +786,6 @@ static bool compareBranch(JSC::JSGlobalObject* globalObject, JSC::MarkedArgument
     const bool expectedIsBuffer = expectedType == JSC::ArrayBufferType;
     if (actualIsBuffer || expectedIsBuffer) {
         if (actualIsBuffer != expectedIsBuffer)
-            return false;
-        JSC::JSString* actualTag = JSC::objectPrototypeToString(globalObject, actual);
-        RETURN_IF_EXCEPTION(scope, false);
-        JSC::JSString* expectedTag = JSC::objectPrototypeToString(globalObject, expected);
-        RETURN_IF_EXCEPTION(scope, false);
-        bool tagsEqual = actualTag->equal(globalObject, expectedTag);
-        RETURN_IF_EXCEPTION(scope, false);
-        if (!tagsEqual)
             return false;
         bool contents = partialBufferContentsEquiv(globalObject, scope, actual, expected);
         RETURN_IF_EXCEPTION(scope, false);
@@ -770,16 +839,8 @@ static bool compareBranch(JSC::JSGlobalObject* globalObject, JSC::MarkedArgument
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
     }
 
-    const bool actualIsError = actual.isCell() && actual.asCell()->inherits<JSC::ErrorInstance>();
-    const bool expectedIsError = expected.isCell() && expected.asCell()->inherits<JSC::ErrorInstance>();
-    if (actualIsError || expectedIsError) {
-        if (!actualIsError || !expectedIsError)
-            return false;
-        return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, errorSubset);
-    }
-
-    if (actualType == JSC::JSSetType && expectedType == JSC::JSSetType) {
-        if (uncheckedDowncast<JSC::JSSet>(expected.asCell())->size() > uncheckedDowncast<JSC::JSSet>(actual.asCell())->size())
+    if (actualType == JSC::JSSetType || expectedType == JSC::JSSetType) {
+        if (actualType != expectedType || uncheckedDowncast<JSC::JSSet>(expected.asCell())->size() > uncheckedDowncast<JSC::JSSet>(actual.asCell())->size())
             return false;
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, setSubsetAndProps);
     }
@@ -805,7 +866,7 @@ static bool compareBranch(JSC::JSGlobalObject* globalObject, JSC::MarkedArgument
             return false;
         auto* actualRegExp = uncheckedDowncast<JSC::RegExpObject>(actual.asCell());
         auto* expectedRegExp = uncheckedDowncast<JSC::RegExpObject>(expected.asCell());
-        if (actualRegExp->regExp()->pattern() != expectedRegExp->regExp()->pattern()
+        if (JSC::RegExp::escapedPattern(actualRegExp->regExp()->pattern()) != JSC::RegExp::escapedPattern(expectedRegExp->regExp()->pattern())
             || actualRegExp->regExp()->flags() != expectedRegExp->regExp()->flags())
             return false;
         // node also compares lastIndex strictly (comparisons.js isRegExp arm).
@@ -831,39 +892,22 @@ static bool compareBranch(JSC::JSGlobalObject* globalObject, JSC::MarkedArgument
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
     }
 
-    bool actualIsArray = JSC::isArray(globalObject, actual);
+    const bool actualIsError = actualType == JSC::ErrorInstanceType || JSC::JSObject::defaultHasInstance(globalObject, actual, globalObject->errorPrototype());
     RETURN_IF_EXCEPTION(scope, false);
-    bool expectedIsArray = JSC::isArray(globalObject, expected);
+    const bool expectedIsError = expectedType == JSC::ErrorInstanceType || JSC::JSObject::defaultHasInstance(globalObject, expected, globalObject->errorPrototype());
     RETURN_IF_EXCEPTION(scope, false);
-    if (actualIsArray != expectedIsArray)
-        return false;
-    if (actualIsArray)
-        return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, arraySubsequence);
-
-    // At least one side is a primitive, null, or callable: full strict deep
-    // equality decides.
-    if (isSpecialValue(actual) || isSpecialValue(expected)) {
-        bool equal = JSC__JSValue__strictDeepEquals(JSValue::encode(actual), JSValue::encode(expected), globalObject);
-        RETURN_IF_EXCEPTION(scope, false);
-        return equal;
+    if (actualIsError || expectedIsError) {
+        if (!actualIsError || !expectedIsError)
+            return false;
+        return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, errorSubset);
     }
-
-    // Objects with different type tags are never partially equal.
-    JSC::JSString* actualTag = JSC::objectPrototypeToString(globalObject, actual);
-    RETURN_IF_EXCEPTION(scope, false);
-    JSC::JSString* expectedTag = JSC::objectPrototypeToString(globalObject, expected);
-    RETURN_IF_EXCEPTION(scope, false);
-    bool tagsEqual = actualTag->equal(globalObject, expectedTag);
-    RETURN_IF_EXCEPTION(scope, false);
-    if (!tagsEqual)
-        return false;
 
     return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
 }
 
 } // namespace PartialDeepEqual
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionPartialDeepStrictEqual,
+JSC_DEFINE_HOST_FUNCTION(jsFunction_isPartialDeepStrictEqual,
     (JSC::JSGlobalObject * globalObject,
         JSC::CallFrame* callframe))
 {
@@ -875,13 +919,26 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionPartialDeepStrictEqual,
     return JSValue::encode(jsBoolean(result));
 }
 
+extern "C" bool Bun__deepEqualsNodeLoose(JSC::EncodedJSValue a, JSC::EncodedJSValue b, JSC::JSGlobalObject* globalObject);
+
+// assert.deepEqual: node's kLoose mode.
+JSC_DEFINE_HOST_FUNCTION(jsFunctionIsDeepEqual,
+    (JSC::JSGlobalObject * globalObject,
+        JSC::CallFrame* callframe))
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    bool result = Bun__deepEqualsNodeLoose(JSValue::encode(callframe->argument(0)), JSValue::encode(callframe->argument(1)), globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(jsBoolean(result));
+}
+
 extern "C" bool Bun__deepEqualsNodeStrict(JSC::EncodedJSValue a, JSC::EncodedJSValue b, JSC::JSGlobalObject* globalObject);
 extern "C" bool Bun__deepEqualsNodeStrictSkipProto(JSC::EncodedJSValue a, JSC::EncodedJSValue b, JSC::JSGlobalObject* globalObject);
 
 // util.isDeepStrictEqual / assert.deepStrictEqual: node semantics including the [[Prototype]]
 // identity check Bun.deepEquals omits. argument(2) truthy = node's kStrictWithoutPrototypes.
 // https://github.com/nodejs/node/blob/main/lib/internal/util/comparisons.js
-JSC_DEFINE_HOST_FUNCTION(jsFunctionIsDeepStrictEqual,
+JSC_DEFINE_HOST_FUNCTION(jsFunction_isDeepStrictEqual,
     (JSC::JSGlobalObject * globalObject,
         JSC::CallFrame* callframe))
 {

@@ -1,0 +1,158 @@
+// What NodeRequireModule.cpp throws and warns about.
+const { basename, isAbsolute, join, sep, toNamespacedPath } = require("node:path");
+const { pathToFileURL } = Bun;
+const defaults = () => require("internal/modules/defaults");
+
+function throwIfJavaScript(filename: string, parentPath: string) {
+  const { compilesAsCommonJS, isJavaScriptLike, packageScope } = defaults();
+  if (!isAbsolute(filename) || !isJavaScriptLike(filename)) return;
+  let message = `require() of ES Module ${filename}${parentPath ? ` from ${parentPath}` : ""} not supported.`;
+  const packageJsonPath = filename.endsWith(".js") && packageScope(filename)?.[0];
+  if (filename.endsWith(".mjs")) {
+    message += `\nInstead change the require of ${filename} to a dynamic import() which is available in all CommonJS modules.`;
+  } else if (packageJsonPath) {
+    const name = parentPath && basename(filename) === basename(parentPath) ? filename : basename(filename);
+    message += compilesAsCommonJS(require("node:fs").readFileSync(filename, "utf8"))
+      ? `\n${name} is treated as an ES module file as it is a .js file whose nearest parent package.json contains "type": "module" which declares all .js files in that package scope as ES modules.` +
+        `\nInstead either rename ${name} to end in .cjs, change the requiring code to use dynamic import() which is available in all CommonJS modules, or change "type": "module" to "type": "commonjs" in ${packageJsonPath} to treat all .js files as CommonJS (using .mjs for all ES modules instead).\n`
+      : `\nInstead change the require of ${name} in ${parentPath} to a dynamic import() which is available in all CommonJS modules.`;
+  }
+  throw $ERR_REQUIRE_ESM(message);
+}
+
+function throwIfInESMPackage(filename: string, parentPath: string) {
+  if (isAbsolute(filename) && defaults().packageTypeOf(filename) === "module") throwIfJavaScript(filename, parentPath);
+}
+
+let hasWarned = false;
+function trace(filename: string, parentPath: string, ignoresNodeModules: boolean) {
+  if (hasWarned || !isAbsolute(filename) || !defaults().isJavaScriptLike(filename)) return;
+  if (ignoresNodeModules && parentPath.includes(`${sep}node_modules${sep}`)) return;
+  hasWarned = true;
+  process.emitWarning(
+    (parentPath ? `CommonJS module ${parentPath} is loading ES Module ${filename} using require().\n` : "") +
+      "Support for loading ES Module in require() is an experimental feature and might change at any time",
+    "ExperimentalWarning",
+    undefined,
+    trace,
+  );
+}
+
+function findTopLevelAwaits(filename: string) {
+  const walk = require("internal/repl/acorn-walk");
+  let source: string, ast;
+  try {
+    source = require("node:fs").readFileSync(filename, "utf8");
+    ast = require("internal/repl/acorn").Parser.parse(source, {
+      ecmaVersion: "latest",
+      sourceType: "module",
+      locations: true,
+    });
+  } catch {
+    return [];
+  }
+  const found: any[] = [];
+  walk.simple(
+    ast,
+    {
+      AwaitExpression: node => found.push(node),
+      ForOfStatement: node => node.await && found.push(node),
+      VariableDeclaration: node => node.kind === "await using" && found.push(node),
+    },
+    { ...walk.base, Function() {} },
+  );
+  const lines = source.replaceAll("\r\n", "\n").split("\n");
+  return found
+    .sort((a, b) => a.start - b.start)
+    .map(({ loc: { start } }) => ({
+      __proto__: null,
+      url: pathToFileURL(filename).href,
+      line: start.line,
+      column: start.column + 1,
+      sourceLine: lines[start.line - 1],
+    }));
+}
+
+function throwAsyncModule(filename: string, requireStack: string[], asyncModules: string[] | undefined) {
+  let message = "require() cannot be used on an ESM graph with top-level await. Use import() instead.";
+  if (!asyncModules) message += " To see where the top-level await comes from, use --experimental-print-required-tla.";
+  message += `\nRequired module: ${filename}`;
+  if (requireStack.length > 0) message += `\nRequire stack:\n- ${requireStack.join("\n- ")}`;
+  const locations: any[] = [];
+  for (const path of asyncModules ?? []) {
+    for (const location of findTopLevelAwaits(path)) {
+      locations.push(location);
+      // Node.js prints this above the error.
+      message += `\n\n${path}:${location.line}\n\n${location.sourceLine}\n${" ".repeat(location.column - 1)}^`;
+    }
+  }
+  const error = $ERR_REQUIRE_ASYNC_MODULE(message);
+  Object.defineProperty(error, "code", { value: error.code, writable: true, enumerable: true, configurable: true });
+  const hidden = value => ({ value, writable: true, configurable: true });
+  Object.defineProperty(error, "requireStack", hidden(requireStack));
+  if (locations.length > 0) Object.defineProperty(error, "topLevelAwaitLocations", hidden(locations));
+  throw error;
+}
+
+function warnAboutModuleParent() {
+  process.emitWarning(
+    "module.parent is deprecated due to accuracy issues. Please use require.main to find program entry point instead.",
+    "DeprecationWarning",
+    "DEP0144",
+  );
+}
+
+function willImportWithDefaultLoaderOfVM(referrer: string) {
+  require("internal/shared").emitExperimentalWarning("vm.USE_MAIN_CONTEXT_DEFAULT_LOADER");
+  return referrer || pathToFileURL(join(process.cwd(), "[import]")).href;
+}
+
+const packagesWithInvalidMain = new Set<string>();
+function warnAboutInvalidMain(pjsonPath: string, main: string) {
+  if (packagesWithInvalidMain.$has(pjsonPath)) return;
+  packagesWithInvalidMain.$add(pjsonPath);
+  process.emitWarning(
+    `Invalid 'main' field in '${toNamespacedPath(pjsonPath)}' of '${main}'. Please either fix that or report it to the module author`,
+    "DeprecationWarning",
+    "DEP0128",
+  );
+}
+
+// https://github.com/nodejs/node/blob/v26.12.1/lib/internal/modules/cjs/loader.js#L1341-L1365
+const relativeResolveCache = new Map<unknown, Record<string, string | null>>();
+function load(requireFrom: Function, request: string, parent) {
+  if (!parent) return requireFrom.$call(parent, request);
+  const parentPath = parent.path;
+  let cacheOfDirectory = relativeResolveCache.$get(parentPath);
+  const filename = cacheOfDirectory?.[request];
+  if (filename !== undefined) {
+    const cached = (parent.$requireMap || $requireMap).$get(filename);
+    if (cached !== undefined) {
+      const children = $evaluateCommonJSModule(cached, parent);
+      if (children && children.indexOf(cached) === -1) children.push(cached);
+      return cached.exports;
+    }
+    delete cacheOfDirectory![request];
+  }
+
+  const resolved: any = { __proto__: null };
+  $putByIdDirectPrivate(resolved, "filename", null);
+  const exports = requireFrom.$call(parent, request, resolved);
+  const resolvedFilename = resolved.$filename;
+  if (isAbsolute(resolvedFilename ?? "")) {
+    if (cacheOfDirectory === undefined) relativeResolveCache.$set(parentPath, (cacheOfDirectory = { __proto__: null }));
+    cacheOfDirectory![request] = resolvedFilename;
+  }
+  return exports;
+}
+
+export default {
+  load,
+  throwAsyncModule,
+  throwIfInESMPackage,
+  throwIfJavaScript,
+  trace,
+  warnAboutInvalidMain,
+  warnAboutModuleParent,
+  willImportWithDefaultLoaderOfVM,
+};

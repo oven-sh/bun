@@ -9,7 +9,7 @@ use bun_core::strings;
 use bun_paths::{Path, is_sep, to_portable};
 
 use crate::compiled_program::{
-    ENDS_SEARCH, LEADS_OUTSIDE, LEADS_OUTSIDE_AS_FOLDER, compare_source_paths,
+    ENDS_SEARCH, LEADS_OUTSIDE, LEADS_OUTSIDE_AS_FOLDER, REASONS_OF_REFUSAL, compare_source_paths,
     public_path_from_root,
 };
 use crate::package_json::Package;
@@ -39,6 +39,7 @@ pub struct RefusedName {
     pub directory: Vec<u8>,
     pub specifier: Vec<u8>,
     pub is_require: bool,
+    pub reason: crate::package_json::Status,
 }
 
 /// `compiled_program::CompiledPathAlias`
@@ -846,17 +847,20 @@ impl Resolver<'_> {
                 continue;
             };
             let place = public_path_from_root(root.public_path, levels_above_root, &relative);
-            names.push(PackageName {
-                public_path: to_portable(
-                    &[&place[..], b"/node_modules/", &name.specifier].concat(),
-                )
-                .into_owned(),
-                required: None,
-                imported: None,
-                hides_other_paths: false,
-                is_hidden_from_require: name.is_require,
-                is_hidden_from_import: !name.is_require,
-            });
+            let reason = REASONS_OF_REFUSAL.iter().find(|it| it.1 == name.reason);
+            for mark in core::iter::once(&b""[..]).chain(reason.map(|it| it.0)) {
+                names.push(PackageName {
+                    public_path: to_portable(
+                        &[&place[..], b"/node_modules/", &name.specifier, mark].concat(),
+                    )
+                    .into_owned(),
+                    required: None,
+                    imported: None,
+                    hides_other_paths: false,
+                    is_hidden_from_require: name.is_require,
+                    is_hidden_from_import: !name.is_require,
+                });
+            }
         }
         names
     }

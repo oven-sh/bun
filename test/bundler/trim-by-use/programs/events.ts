@@ -24,4 +24,4 @@ console.log(
   plain instanceof Event,
   typeof plain.timeStamp,
 );
-console.log(plain, message);
+console.log(Bun.inspect([plain, message]).replace(/(?<=timeStamp: )[\d.]+/, "a time"));

@@ -963,8 +963,6 @@ DEFINE_NATIVE_MODULE(NodeConstants)
 
     // fs formats the binding exposes; keep in sync with ProcessBindingConstants.cpp.
     static constexpr NumericConstant kConstants6[] = {
-        { "EXTENSIONLESS_FORMAT_JAVASCRIPT", static_cast<double>(0) },
-        { "EXTENSIONLESS_FORMAT_WASM", static_cast<double>(1) },
         { nullptr, 0 },
     };
     for (const NumericConstant* constant = kConstants6; constant->name; ++constant)

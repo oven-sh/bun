@@ -292,7 +292,7 @@ fn load_macro(
         vm.run_with_api_lock(|| {
             // SAFETY: `vm.global` is the live per-thread global.
             let global = unsafe { &*vm.global.get() };
-            vm.unhandled_rejection(global, result, loaded_result.to_js());
+            vm.unhandled_rejection_keep_alive(global, result, loaded_result.to_js());
         });
         return Err(crate::Error::MacroLoadError);
     }
@@ -490,7 +490,9 @@ impl<'a> Run<'a> {
         use ConsoleObject::formatter::Tag as T;
         match tag {
             T::Error => {
-                let _ = self.vm.uncaught_exception(self.global, value, false);
+                let _ = self
+                    .vm
+                    .uncaught_exception_keep_alive(self.global, value, false);
                 return Ok(self.caller);
             }
             T::Undefined => {
@@ -518,7 +520,9 @@ impl<'a> Run<'a> {
                     } else if let Some(resp) = value.as_class_ref::<WebCore::Blob>() {
                         blob_ = Some(resp);
                     } else if value.is::<ResolveMessage>() || value.is::<BuildMessage>() {
-                        let _ = self.vm.uncaught_exception(self.global, value, false);
+                        let _ = self
+                            .vm
+                            .uncaught_exception_keep_alive(self.global, value, false);
                         return Err(MacroError::MacroFailed);
                     }
                 }
@@ -681,6 +685,9 @@ impl<'a> Run<'a> {
                 let promise = value.as_any_promise().expect("Unexpected promise type");
 
                 let vm = self.vm;
+                // The runner reads the rejection itself and reports it below. Nothing else
+                // may report it, also not while the loop turns in `wait_for_promise`.
+                promise.set_handled(vm.jsc_vm());
                 // The VM stopped before the macro's promise settled: throw its termination and unwind.
                 vm.wait_for_promise(promise)
                     .map_err(|stopped| MacroError::Js(stopped.throw(self.global)))?;
@@ -698,7 +705,11 @@ impl<'a> Run<'a> {
                     || promise_result.is_aggregate_error(self.global)
                     || promise_result.is_exception(self.global.vm())
                 {
-                    vm.unhandled_rejection(self.global, promise_result, promise.as_value());
+                    vm.unhandled_rejection_keep_alive(
+                        self.global,
+                        promise_result,
+                        promise.as_value(),
+                    );
                     return Err(MacroError::MacroFailed);
                 }
                 self.is_top_level = false;

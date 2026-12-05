@@ -960,7 +960,7 @@ describe.concurrent("File and fs.Stats accept a newTarget that belongs to a cont
     },
   ])("$name", async ({ script, expected }) => {
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "-e", prelude + script],
+      cmd: [bunExe(), "--disable-warning=DEP0180", "-e", prelude + script],
       env: bunEnv,
       stdout: "pipe",
       stderr: "pipe",
@@ -1066,6 +1066,22 @@ test("can't use bytecode from a different script", () => {
   expect(secondScript.runInThisContext()).toBe(4);
 });
 
+test("the frames of a SourceTextModule are named by its identifier", async () => {
+  const module = new SourceTextModule(`export function f() { return new Error().stack; }`, {
+    identifier: "file:///a/b.js",
+  });
+  await module.link(() => module);
+  await module.evaluate();
+  expect((module.namespace as any).f().split("\n")[1]).toBe("    at f (file:///a/b.js:1:30)");
+});
+
+test("the frames of a SourceTextModule are where its text has them, also under the name of a loaded file", async () => {
+  const module = new SourceTextModule(`\nexport const stack = new Error().stack;`, { identifier: import.meta.path });
+  await module.link(() => module);
+  await module.evaluate();
+  expect((module.namespace as any).stack.split("\n")[1]).toBe(`    at ${import.meta.path}:2:22`);
+});
+
 test("SourceTextModule accepts the cachedData it produced", () => {
   const source = `{ function inBlock() { return 1; } }\nexport default await Promise.resolve(inBlock);`; // module-only syntax, and a block function (strict semantics)
   const cachedData = (new SourceTextModule(source, { identifier: "m" }) as any).createCachedData();
@@ -1094,7 +1110,7 @@ test("SourceTextModule.link passes each request's import attributes when a speci
   expect(seen).toEqual([
     ["a", {}],
     ["j", { type: "json" }],
-    ["c", { type: "css", hostDefinedImportType: "css" }],
+    ["c", { type: "css" }],
     ["i", { "0": "zero" }],
   ]);
   expect((m.namespace as any).r).toBe("1,1");
@@ -1396,7 +1412,7 @@ describe("Script compiles its source once and links that in every context it run
       lineOffset: 100,
     });
     for (const context of [createContext({}), createContext({})]) {
-      expect(script.runInContext(context)).toBe("at shared.js:103:10");
+      expect(script.runInContext(context)).toBe("at shared.js:103:1");
     }
   });
 });
@@ -3255,7 +3271,9 @@ describe("node:vm SourceTextModule cyclic graph linking", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
     expect(stderr).toBe("");
-    expect(stdout.trim()).toBe("CAUGHT ERR_VM_MODULE_LINK_FAILURE request for 'b' is not in cache");
+    expect(stdout.trim()).toBe(
+      "CAUGHT ERR_VM_MODULE_LINK_FAILURE request for 'b' can not be resolved on module 'a' that is not linked",
+    );
     expect(exitCode).toBe(0);
   });
 
@@ -4014,6 +4032,18 @@ describe.concurrent("an exception thrown by an EventTarget listener from a vm co
   });
 });
 
+test("SourceTextModule.moduleRequests keeps requests apart that hold U+0000", () => {
+  const mod = new SourceTextModule(
+    String.raw`import "a" with { k: "v" }; import "a\0k\0v"; import "a" with { "k\0v": "w" }; import "a" with { k: "v\0w" };`,
+  );
+  expect(mod.moduleRequests.map(({ specifier, attributes }) => [specifier, { ...attributes }])).toEqual([
+    ["a", { k: "v" }],
+    ["a\0k\0v", {}],
+    ["a", { "k\0v": "w" }],
+    ["a", { k: "v\0w" }],
+  ]);
+});
+
 describe("import attributes with an array-index key", () => {
   test("SourceTextModule.moduleRequests[].attributes includes the key", () => {
     const mod = new SourceTextModule('import x from "./y" with { "0": "a", type: "json" };');
@@ -4035,4 +4065,75 @@ describe("import attributes with an array-index key", () => {
     expect(attributes).toEqual({ 0: "a", custom: "b" });
     expect(attributes[0]).toBe("a");
   });
+});
+
+test.each([
+  ["a native function", "JSON.parse('{')"],
+  ["a built-in function", "[].reduce(a => a)"],
+])("the arrow of an error thrown by %s points at the script", (_, source) => {
+  let stack = "";
+  try {
+    runInThisContext(source, "a.js");
+  } catch (error: any) {
+    stack = error.stack;
+  }
+  expect(stack.split("\n").slice(0, 2)).toEqual(["a.js:1", source]);
+});
+
+describe("runInNewContext() with an object that has a context", () => {
+  test("makes another context", () => {
+    const object = {};
+    runInNewContext("let a = 1", object);
+    expect(runInNewContext("typeof a", object)).toBe("undefined");
+  });
+
+  test.each([
+    ["vm", (source: string, ...args: any[]) => runInNewContext(source, ...args)],
+    ["Script", (source: string, ...args: any[]) => new Script(source).runInNewContext(...args)],
+  ])("applies the options of the call (%s)", (_, run) => {
+    const options = { contextCodeGeneration: { strings: false }, microtaskMode: "afterEvaluate" };
+    const object = createContext({});
+    run(
+      "try { eval('1') } catch (e) { error = e.name }; Promise.resolve().then(() => { ran = true })",
+      object,
+      options,
+    );
+    expect(object).toEqual({ error: "EvalError", ran: true });
+  });
+});
+
+test("Error.prepareStackTrace serves the errors of its own context", () => {
+  const { prepareStackTrace } = Error;
+  Error.prepareStackTrace = () => "prepared";
+  try {
+    expect([new Error("a").stack, runInNewContext("new Error('b').stack.split('\\n')[0]")]).toEqual([
+      "prepared",
+      "Error: b",
+    ]);
+  } finally {
+    Error.prepareStackTrace = prepareStackTrace;
+  }
+});
+
+test.each([
+  [1, 1],
+  [2000, 2007],
+])("the column of a variable %d spaces behind the start of its statement is %d", (spaces, column) => {
+  const source = `try { (function () {\nreturn${Buffer.alloc(spaces, " ").toString()}a })() } catch (e) { e.stack }`;
+  expect(runInNewContext(source, {}, "a.js")).toContain(`a.js:2:${column}`);
+});
+
+test.each([
+  ["let a;\n  throw new Error('a');\nlet b", {}, ["f.js:2", "  throw new Error('a');", "  ^"]],
+  ["throw new Error('a');\nlet b", {}, ["f.js:1", "throw new Error('a');", "^"]],
+  ["  throw new Error('a')", { lineOffset: 5, columnOffset: 3 }, ["f.js:6", "  throw new Error('a')", "  ^"]],
+])("the header of the stack has the line of compileFunction(%j, [], %j)", (code, options, header) => {
+  const f = compileFunction(code, [], { filename: "f.js", ...options });
+  let stack = "";
+  try {
+    runInNewContext("f()", { f });
+  } catch (error: any) {
+    stack = error.stack;
+  }
+  expect(stack.split("\n", 3)).toEqual(header);
 });

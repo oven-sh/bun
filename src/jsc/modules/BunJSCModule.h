@@ -1,4 +1,5 @@
 #include "root.h"
+#include "BunPermission.h"
 #include "_NativeModule.h"
 #include "BunCompiledModules.h"
 #include "CodeGenerationFromStrings.h"
@@ -83,6 +84,9 @@ JSC_DEFINE_HOST_FUNCTION(functionStartRemoteDebugger,
         throwException(globalObject, scope, error);
         return {};
     }
+
+    Bun::Permission::check(globalObject, Bun::Permission::Scope::Inspector);
+    RETURN_IF_EXCEPTION(scope, {});
 
     // The debugger evaluates what its client sends, whatever the engine's eval setting.
     THROW_AND_RETURN_IF_CODE_GENERATION_FROM_STRINGS_IS_STRICT(globalObject, scope, {});
@@ -487,6 +491,9 @@ JSC_DEFINE_HOST_FUNCTION(functionStartSamplingProfiler,
                     createTypeError(globalObject, "directory must not contain null bytes"_s));
                 return {};
             }
+            Bun::Permission::pin(path);
+            Bun::Permission::check(globalObject, Bun::Permission::Scope::FileSystemWrite, path);
+            RETURN_IF_EXCEPTION(scope, {});
             auto pathCString = toUTF8CString(String(path));
             if (!Bun__mkdirp(globalObject, pathCString.legacyCStringPointer())) {
                 throwVMError(

@@ -150,6 +150,7 @@ pub mod analyze_transpiled_module {
         pub const Javascript: Self = Self(u32::MAX - 1);
         pub const Webassembly: Self = Self(u32::MAX - 2);
         pub const Json: Self = Self(u32::MAX - 3);
+        pub const Source: Self = Self(u32::MAX - 4);
         #[inline]
         pub(crate) fn host_defined(value: StringID) -> Self {
             Self(value.0)
@@ -165,6 +166,7 @@ pub mod analyze_transpiled_module {
                 Self::None | Self::Javascript => 1,
                 Self::Webassembly => 2,
                 Self::Json => 3,
+                Self::Source => 7,
                 _ => 5,
             }
         }
@@ -325,6 +327,7 @@ pub mod analyze_transpiled_module {
                 FetchParameters::Javascript => 1,
                 FetchParameters::Webassembly => 2,
                 FetchParameters::Json => 3,
+                FetchParameters::Source => 5,
                 _ => 4,
             };
             // (ids written, fetch parameters, elide slot 1, elide slot 2)
@@ -1575,6 +1578,8 @@ pub(crate) mod __gated_printer {
         pub(crate) renamer: rename::Renamer<'a>,
         pub(crate) prev_stmt_tag: StmtTag,
         pub(crate) source_map_builder: SourceMap::chunk::Builder<'a>,
+        /// The text of the file, if it is printed to run as `node`.
+        pub(crate) source_of_node: &'a [u8],
 
         pub(crate) temporary_bindings: Vec<B::Property>,
 
@@ -2337,6 +2342,29 @@ pub(crate) mod __gated_printer {
             }
             self.source_map_builder
                 .add_source_mapping(location, self.writer.slice());
+        }
+
+        /// V8 puts the call of what is not a name at its `(`. The first argument, or the `)`, is at `after`.
+        #[cold]
+        fn add_source_mapping_for_open_paren(&mut self, call: bun_ast::Loc, after: bun_ast::Loc) {
+            let (Ok(start), Ok(end)) = (usize::try_from(call.start), usize::try_from(after.start))
+            else {
+                return;
+            };
+            let Some(text) = self.source_of_node.get(start..end) else {
+                return;
+            };
+            let Some(last) = text
+                .iter()
+                .rposition(|byte| *byte != b'(' && !byte.is_ascii_whitespace())
+            else {
+                return;
+            };
+            if !text[last].is_ascii_alphanumeric()
+                && let Some(index) = strings::index_of_char_usize(&text[last..], b'(')
+            {
+                self.add_source_mapping(bun_ast::usize2loc(start + last + index));
+            }
         }
 
         #[inline]
@@ -3436,8 +3464,12 @@ pub(crate) mod __gated_printer {
                     if e.optional_chain == Some(js_ast::OptionalChain::Start) {
                         self.print(b"?.");
                     }
-                    self.print(b"(");
                     let args = e.args.slice();
+                    if GENERATE_SOURCE_MAP && !self.source_of_node.is_empty() {
+                        let after = args.first().map_or(e.close_paren_loc, |arg| arg.loc);
+                        self.add_source_mapping_for_open_paren(expr.loc, after);
+                    }
+                    self.print(b"(");
 
                     if !args.is_empty() {
                         self.print_expr(args[0], Level::Comma, ExprFlag::none());
@@ -3549,6 +3581,8 @@ pub(crate) mod __gated_printer {
                         if self.options.module_type == bundle_opts::Format::InternalBakeDev {
                             self.print_symbol(self.options.hmr_ref);
                             self.print(b".dynamicImport(");
+                        } else if e.phase_source {
+                            self.print(b"import.source(");
                         } else {
                             self.print(b"import(");
                         }
@@ -6069,6 +6103,10 @@ pub(crate) mod __gated_printer {
                     if phase_defer {
                         self.print(b" defer");
                     }
+                    let phase_source = record.flags.contains(ImportRecordFlags::PHASE_SOURCE);
+                    if phase_source {
+                        self.print(b" source");
+                    }
 
                     let mut item_count: usize = 0;
 
@@ -6225,7 +6263,9 @@ pub(crate) mod __gated_printer {
                         let (irp_id, fetch_parameters) = {
                             let mi = self.module_info().expect("infallible: module_info enabled");
                             let irp_id = mi.str(record.path.text);
-                            let fetch_parameters: FP = if IS_BUN_PLATFORM {
+                            let fetch_parameters: FP = if phase_source {
+                                FP::Source
+                            } else if IS_BUN_PLATFORM {
                                 if let Some(loader) = record.loader {
                                     use bun_ast::Loader;
                                     match loader {
@@ -6911,6 +6951,7 @@ pub(crate) mod __gated_printer {
                 renamer,
                 prev_stmt_tag: StmtTag::SEmpty,
                 source_map_builder,
+                source_of_node: b"",
                 temporary_bindings: Vec::new(),
                 binary_expression_stack: Vec::new(),
                 stack_check: bun_core::StackCheck::init(),
@@ -7682,6 +7723,12 @@ pub fn print_ast<'a, const ASCII_ONLY: bool, const GENERATE_SOURCE_MAP: bool>(
         source_map_builder,
     );
     printer.was_lazy_export = tree.has_lazy_export;
+    if ASCII_ONLY
+        && bun_options_types::node_module_flags::PRETEND_TO_BE_NODE
+            .load(core::sync::atomic::Ordering::Relaxed)
+    {
+        printer.source_of_node = source.contents();
+    }
     // Borrowck: `opts` was moved into `Printer::init`; populate
     // `printer.module_info` by taking it back out of `printer.options`
     // (see `print_with_writer_and_platform`).

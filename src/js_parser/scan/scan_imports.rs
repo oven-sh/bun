@@ -168,7 +168,9 @@ impl<'a> ImportScanner<'a> {
                             }
 
                             // Remove the symbol if it's never used outside a dead code region
-                            if removable!(default_name.ref_) {
+                            if removable!(default_name.ref_)
+                                && !record!().flags.contains(import_record::Flags::PHASE_SOURCE)
+                            {
                                 st.default_name = None;
                             }
                         }

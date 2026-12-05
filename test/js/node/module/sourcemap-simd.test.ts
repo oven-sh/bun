@@ -37,26 +37,24 @@ type Entry = {
   name: string | null;
 };
 
-// Spawn a child that constructs the SourceMap and dumps findEntry results at
+// Spawn a child that parses the mappings and dumps what they have at
 // every probe point. The child runs with or without the SIMD path. The
 // payload (which can be tens of KiB) is piped over stdin rather than
 // embedded in `-e`, since Windows caps the command line at ~32 KiB.
 const dumpScript = `
-  const { SourceMap } = require("node:module");
+  const { internalSourceMap } = require("bun:internal-for-testing");
   const { payload, probes } = await Bun.stdin.json();
   let error = null;
   let entries = [];
   try {
-    const map = new SourceMap(payload);
-    for (const [l, c] of probes) {
-      const e = map.findEntry(l, c);
+    for (const e of internalSourceMap.parseMappings(payload.mappings, payload.sources.length, probes.flat())) {
       entries.push({
-        generatedLine: e.generatedLine ?? null,
-        generatedColumn: e.generatedColumn ?? null,
-        originalLine: e.originalLine ?? null,
-        originalColumn: e.originalColumn ?? null,
-        originalSource: e.originalSource ?? null,
-        name: e.name ?? null,
+        generatedLine: e?.generatedLine ?? null,
+        generatedColumn: e?.generatedColumn ?? null,
+        originalLine: e?.originalLine ?? null,
+        originalColumn: e?.originalColumn ?? null,
+        originalSource: payload.sources[e?.sourceIndex] ?? null,
+        name: payload.names[e?.nameIndex] ?? null,
       });
     }
   } catch (err) {
@@ -235,8 +233,6 @@ describe.concurrent("SourceMap SIMD mappings decode", () => {
   });
 
   test("interleaved 4- and 5-field segments", async () => {
-    // 4-field segments between 5-field ones carry the PREVIOUS name index
-    // forward (scalar parser doesn't reset it).
     const segs: number[][] = [];
     for (let i = 0; i < 120; i++) {
       if (i % 3 === 0) segs.push([2, 0, 0, 1, i === 0 ? 0 : 1]);
@@ -246,6 +242,7 @@ describe.concurrent("SourceMap SIMD mappings decode", () => {
     expect(mappings.length).toBeGreaterThanOrEqual(128);
     const scalar = await assertSimdMatchesScalar("4-5-mixed", mappings, sourcesLen, namesLen, probes);
     expect(scalar.error).toBeNull();
+    expect(scalar.entries.map(it => it.name)).toEqual(segs.map((_, i) => (i % 3 === 0 ? `n${i / 3}` : null)));
   });
 
   test("all-4-field map with non-empty names: every row has name: null", async () => {
@@ -267,7 +264,7 @@ describe.concurrent("SourceMap SIMD mappings decode", () => {
     }
   });
 
-  test("4-field rows before the first 5-field segment keep name: null", async () => {
+  test("4-field rows around a 5-field segment keep name: null", async () => {
     // WithoutNames -> WithNames promotion: scalar copies pre-promotion rows
     // with name_index = -1 (to_named()), so rows before the first 5-field
     // segment resolve to name: null, and 4-field rows AFTER it carry the
@@ -285,8 +282,8 @@ describe.concurrent("SourceMap SIMD mappings decode", () => {
     expect(scalar.entries[0].name).toBeNull();
     expect(scalar.entries[79].name).toBeNull();
     expect(scalar.entries[80].name).toBe("n0");
-    expect(scalar.entries[81].name).toBe("n0");
-    expect(scalar.entries[139].name).toBe("n0");
+    expect(scalar.entries[81].name).toBeNull();
+    expect(scalar.entries[139].name).toBeNull();
   });
 
   test("1-field (generated-column-only) segments are skipped but accumulate", async () => {

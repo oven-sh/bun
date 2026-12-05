@@ -21,6 +21,7 @@ namespace Bun {
 class NodeVMGlobalObject;
 class NodeVMContextOptions;
 class CompileFunctionOptions;
+class NodeVMScriptFetcher;
 
 namespace NodeVM {
 
@@ -39,6 +40,7 @@ void decorateParseErrorStack(JSGlobalObject* globalObject, VM& vm, JSObject* err
 inline NodeVMOptionNames& optionNames(JSC::VM& vm) { return WebCore::clientData(vm)->nodeVMOptionNames(); }
 // The file: URL that code compiled under `filename` has as its origin.
 const WTF::URL& sourceOriginURL(JSC::VM&, const String& filename);
+void setReferrerOfDefaultLoader(JSC::JSGlobalObject*, NodeVMScriptFetcher&, const String& filename);
 // Lowers offset if needed so that offset + 1 + sourceLength fits in an int, JSC's position type.
 OrdinalNumber clampOffsetForSource(OrdinalNumber offset, unsigned sourceLength);
 // JSC adds a provider's start position to derived lines and columns as unsigned numbers, so this clamps at zero.
@@ -95,6 +97,8 @@ public:
     // queue, drained only after each script/module evaluation (Node's
     // own_microtask_queue contextify behavior).
     bool ownMicrotaskQueue = false;
+    String name;
+    String origin;
 };
 
 // This class represents a sandboxed global object for vm contexts
@@ -126,6 +130,9 @@ public:
     // Performs a microtask checkpoint on this context's own queue
     // (microtaskMode: "afterEvaluate" contexts only; no-op otherwise).
     void drainOwnMicrotasks();
+    unsigned inspectorIdentifier() const { return m_inspectorIdentifier; }
+    String nameForInspector() const;
+    const String& originForInspector() const { return m_contextOptions.origin; }
     JSValue dynamicImportCallback() const { return m_dynamicImportCallback.get(); }
 
     // Override property access to delegate to contextified object
@@ -143,6 +150,8 @@ private:
     WriteBarrier<JSObject> m_sandbox;
     WriteBarrier<Unknown> m_dynamicImportCallback;
     NodeVMContextOptions m_contextOptions {};
+    unsigned m_inspectorIdentifier;
+    unsigned m_defaultNameIndex;
 
     NodeVMGlobalObject(VM& vm, Structure* structure, NodeVMContextOptions contextOptions, JSValue importer);
 };
@@ -155,5 +164,9 @@ void configureNodeVM(JSC::VM&, Zig::GlobalObject*);
 JSC_DECLARE_HOST_FUNCTION(vmModule_createContext);
 JSC_DECLARE_HOST_FUNCTION(vmModule_isContext);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionSetNewContextsHaveGC);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionGlobalLexicalScopeNames);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionReadBinding);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionIsStrictFunction);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionIsExposedModuleGlobal);
 
 } // namespace Bun

@@ -209,6 +209,9 @@ bool shouldDropCallbackOfStoppedModuleGraph(Zig::GlobalObject*, JSC::JSValue asy
 // must not keep the graph alive. Their callbacks restore this context, then use a ModuleGraphContextScope.
 JSC::JSValue asyncContextWithoutModuleGraphs(Zig::GlobalObject*, JSC::JSValue asyncContext);
 
+// The opposite: the frame the graph that `asyncContext` is inside of was entered with, or undefined.
+JSC::JSValue asyncContextWithoutStores(Zig::GlobalObject*, JSC::JSValue asyncContext);
+
 // Call after native code sets or restores the current async context. With no script on the stack, `asyncContext`
 // becomes what moduleGraphAsyncContextAtEventLoop() returns. No-op while script is on the stack.
 void noteEnteredFromEventLoop(Zig::GlobalObject*, JSC::JSValue asyncContext);

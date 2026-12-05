@@ -9,6 +9,17 @@ use bun_ast::op::Level;
 use bun_ast::{ClauseItem, E, Expr, LocRef, Ref};
 
 impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+    pub(crate) fn check_source_phase_import(&mut self, loc: bun_ast::Loc) {
+        if self.options.bundle {
+            let r = js_lexer::range_of_identifier(self.source, loc);
+            self.log().add_range_error(
+                Some(self.source),
+                r,
+                b"Source phase imports cannot be bundled yet",
+            );
+        }
+    }
+
     /// Note: The caller has already parsed the "import" keyword
     pub(crate) fn parse_import_expr(
         &mut self,
@@ -16,14 +27,21 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         level: Level,
     ) -> Result<Expr, Error> {
         let p = self;
+        let mut phase_source = false;
         // Parse an "import.meta" expression
         if p.lexer.token == T::TDot {
+            let old_esm_import_keyword = p.esm_import_keyword;
             p.esm_import_keyword = js_lexer::range_of_identifier(p.source, loc);
             p.lexer.next()?;
             if p.lexer.is_contextual_keyword(b"meta") {
                 p.lexer.next()?;
                 p.has_import_meta = true;
                 return Ok(p.new_expr(E::ImportMeta {}, loc));
+            } else if p.lexer.is_contextual_keyword(b"source") {
+                p.lexer.next()?;
+                p.esm_import_keyword = old_esm_import_keyword;
+                p.check_source_phase_import(loc);
+                phase_source = true;
             } else {
                 p.lexer.expected_string(b"\"meta\"")?;
             }
@@ -93,6 +111,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         import_record_index,
                         options: import_options,
                         namespace_ref: Ref::NONE,
+                        phase_source: false,
                     },
                     loc,
                 ));
@@ -108,6 +127,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 import_record_index: u32::MAX,
                 options: import_options,
                 namespace_ref: Ref::NONE,
+                phase_source,
             },
             loc,
         ))
@@ -126,6 +146,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             // The alias may be a keyword;
             let is_identifier = p.lexer.token == T::TIdentifier;
             let alias_loc = p.lexer.loc();
+            // Strip mode: span start of a type-only specifier that produces
+            // no import (blanked including its trailing comma).
+            let mut erased_spec_lo: Option<u32> = None;
             let alias = p.parse_clause_alias(b"import")?;
             let mut name = LocRef {
                 loc: alias_loc,
@@ -161,6 +184,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             // "import { type as as as } from 'mod'"
                             // "import { type as as foo } from 'mod'"
                             had_type_only_imports = true;
+                            erased_spec_lo = Some(alias_loc.start as u32);
                             p.lexer.next()?;
                         } else {
                             // "import { type as as } from 'mod'"
@@ -201,6 +225,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             name,
                             original_name: original_name.into(),
                         });
+                    } else {
+                        // "import { type as } from 'mod'"
+                        erased_spec_lo = Some(alias_loc.start as u32);
                     }
                 } else {
                     let is_identifier_inner = p.lexer.token == T::TIdentifier;
@@ -221,6 +248,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         p.lexer.expected_string(b"\"as\"")?;
                     }
                     had_type_only_imports = true;
+                    erased_spec_lo = Some(alias_loc.start as u32);
                 }
             } else {
                 if p.lexer.is_contextual_keyword(b"as") {
@@ -258,6 +286,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
 
             if p.lexer.token != T::TComma {
+                if let Some(spec_lo) = erased_spec_lo {
+                    p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, spec_lo);
+                }
                 break;
             }
 
@@ -266,6 +297,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
 
             p.lexer.next()?;
+
+            if let Some(spec_lo) = erased_spec_lo {
+                // Include the trailing comma (swc visit_import_specifiers).
+                p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, spec_lo);
+            }
 
             if p.lexer.has_newline_before {
                 is_single_line = false;
@@ -299,6 +335,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         while p.lexer.token != T::TCloseBrace {
             let mut alias = p.parse_clause_alias(b"export")?;
             let mut alias_loc = p.lexer.loc();
+            let spec_lo_for_strip = alias_loc.start as u32;
+            let mut erased_spec_lo: Option<u32> = None;
 
             let name = LocRef {
                 loc: alias_loc,
@@ -338,6 +376,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                 // "export { type as as 'foo' }"
                                 let _ = p.parse_clause_alias(b"export").unwrap_or(b"");
                                 had_type_only_exports = true;
+                                erased_spec_lo = Some(spec_lo_for_strip);
                                 p.lexer.next()?;
                             } else {
                                 // "export { type as as }"
@@ -363,6 +402,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             });
                         } else {
                             had_type_only_exports = true;
+                            erased_spec_lo = Some(spec_lo_for_strip);
                         }
                     } else {
                         // The name can actually be a keyword if we're really an "export from"
@@ -396,6 +436,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         }
 
                         had_type_only_exports = true;
+                        erased_spec_lo = Some(spec_lo_for_strip);
                     }
                 } else {
                     if p.lexer.is_contextual_keyword(b"as") {
@@ -432,6 +473,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
             // we're done if there's no comma
             if p.lexer.token != T::TComma {
+                if let Some(spec_lo) = erased_spec_lo {
+                    p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, spec_lo);
+                }
                 break;
             }
 
@@ -439,6 +483,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 is_single_line = false;
             }
             p.lexer.next()?;
+            if let Some(spec_lo) = erased_spec_lo {
+                // Include the trailing comma (swc visit_named_export).
+                p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, spec_lo);
+            }
             if p.lexer.has_newline_before {
                 is_single_line = false;
             }

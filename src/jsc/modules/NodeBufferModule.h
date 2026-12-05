@@ -16,113 +16,44 @@ namespace Zig {
 using namespace WebCore;
 using namespace JSC;
 
-// TODO: Add DOMJIT fast path
-JSC_DEFINE_HOST_FUNCTION(jsBufferConstructorFunction_isUtf8,
-    (JSC::JSGlobalObject * lexicalGlobalObject,
-        JSC::CallFrame* callframe))
+// A detached buffer is empty.
+template<bool (*validate)(const char*, size_t) noexcept>
+static JSC::EncodedJSValue validateBytes(JSC::JSGlobalObject* lexicalGlobalObject, JSValue input)
 {
     auto throwScope = DECLARE_THROW_SCOPE(lexicalGlobalObject->vm());
-
-    auto buffer = callframe->argument(0);
-    auto* bufferView = dynamicDowncast<JSC::JSArrayBufferView>(buffer);
-    const char* ptr = nullptr;
-    size_t byteLength = 0;
-    if (bufferView) {
-        if (bufferView->isDetached()) [[unlikely]] {
-            throwTypeError(lexicalGlobalObject, throwScope,
-                "ArrayBufferView is detached"_s);
-            return {};
-        }
-
-        byteLength = bufferView->byteLength();
-
-        if (byteLength == 0) {
-            return JSValue::encode(jsBoolean(true));
-        }
-
-        ptr = reinterpret_cast<const char*>(bufferView->vector());
-    } else if (auto* arrayBuffer = dynamicDowncast<JSC::JSArrayBuffer>(buffer)) {
-        auto* impl = arrayBuffer->impl();
-
-        if (!impl) {
-            return JSValue::encode(jsBoolean(true));
-        }
-
-        if (impl->isDetached()) [[unlikely]] {
-            return Bun::ERR::INVALID_STATE(throwScope, lexicalGlobalObject,
-                "Cannot validate on a detached buffer"_s);
-        }
-
-        byteLength = impl->byteLength();
-
-        if (byteLength == 0) {
-            return JSValue::encode(jsBoolean(true));
-        }
-
-        ptr = reinterpret_cast<const char*>(impl->data());
+    const void* ptr;
+    size_t byteLength;
+    if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(input); view && view->type() != DataViewType) {
+        ptr = view->vector();
+        byteLength = view->byteLength();
+    } else if (auto* arrayBuffer = dynamicDowncast<JSC::JSArrayBuffer>(input)) {
+        ptr = arrayBuffer->impl()->data();
+        byteLength = arrayBuffer->impl()->byteLength();
     } else {
-        Bun::throwError(lexicalGlobalObject, throwScope,
-            Bun::ErrorCode::ERR_INVALID_ARG_TYPE,
-            "First argument must be an ArrayBufferView"_s);
-        return {};
+        return Bun::ERR::INVALID_ARG_INSTANCE(throwScope, lexicalGlobalObject, "input"_s, "ArrayBuffer, Buffer, or TypedArray"_s, input);
     }
-
-    RELEASE_AND_RETURN(throwScope, JSValue::encode(jsBoolean(simdutf::validate_utf8(ptr, byteLength))));
+    return JSValue::encode(jsBoolean(!byteLength || validate(static_cast<const char*>(ptr), byteLength)));
 }
 
-// TODO: Add DOMJIT fast path
-JSC_DEFINE_HOST_FUNCTION(jsBufferConstructorFunction_isAscii,
-    (JSC::JSGlobalObject * lexicalGlobalObject,
-        JSC::CallFrame* callframe))
+JSC_DEFINE_HOST_FUNCTION(jsBufferConstructorFunction_isUtf8, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
+{
+    return validateBytes<simdutf::validate_utf8>(lexicalGlobalObject, callframe->argument(0));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsBufferConstructorFunction_isAscii, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
+{
+    return validateBytes<simdutf::validate_ascii>(lexicalGlobalObject, callframe->argument(0));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsBufferConstructorFunction_isLatin1, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
     auto throwScope = DECLARE_THROW_SCOPE(lexicalGlobalObject->vm());
-
-    auto buffer = callframe->argument(0);
-    auto* bufferView = dynamicDowncast<JSC::JSArrayBufferView>(buffer);
-    const char* ptr = nullptr;
-    size_t byteLength = 0;
-    if (bufferView) {
-
-        if (bufferView->isDetached()) [[unlikely]] {
-            return Bun::ERR::INVALID_STATE(throwScope, lexicalGlobalObject,
-                "Cannot validate on a detached buffer"_s);
-        }
-
-        byteLength = bufferView->byteLength();
-
-        if (byteLength == 0) {
-            return JSValue::encode(jsBoolean(true));
-        }
-
-        ptr = reinterpret_cast<const char*>(bufferView->vector());
-    } else if (auto* arrayBuffer = dynamicDowncast<JSC::JSArrayBuffer>(buffer)) {
-        auto* impl = arrayBuffer->impl();
-        if (impl->isDetached()) [[unlikely]] {
-            return Bun::ERR::INVALID_STATE(throwScope, lexicalGlobalObject,
-                "Cannot validate on a detached buffer"_s);
-        }
-
-        if (!impl) {
-            return JSValue::encode(jsBoolean(true));
-        }
-
-        byteLength = impl->byteLength();
-
-        if (byteLength == 0) {
-            return JSValue::encode(jsBoolean(true));
-        }
-
-        ptr = reinterpret_cast<const char*>(impl->data());
-    } else {
-        Bun::throwError(lexicalGlobalObject, throwScope,
-            Bun::ErrorCode::ERR_INVALID_ARG_TYPE,
-            "First argument must be an ArrayBufferView"_s);
-        return {};
-    }
-
-    RELEASE_AND_RETURN(
-        throwScope,
-        JSValue::encode(jsBoolean(simdutf::validate_ascii(ptr, byteLength))));
+    JSValue input = callframe->argument(0);
+    Bun::V::validateString(throwScope, lexicalGlobalObject, input, "input"_s);
+    RETURN_IF_EXCEPTION(throwScope, {});
+    auto view = asString(input)->view(lexicalGlobalObject);
+    RETURN_IF_EXCEPTION(throwScope, {});
+    return JSValue::encode(jsBoolean(view->is8Bit() || WTF::charactersAreAllLatin1(view->span16())));
 }
 
 BUN_DECLARE_HOST_FUNCTION(jsBufferTranscode);
@@ -147,7 +78,7 @@ JSC_DEFINE_CUSTOM_SETTER(jsSetter_INSPECT_MAX_BYTES, (JSGlobalObject * lexicalGl
 
 DEFINE_NATIVE_MODULE(NodeBuffer)
 {
-    INIT_NATIVE_MODULE(NodeBuffer, 12);
+    INIT_NATIVE_MODULE(NodeBuffer, 13);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     put(JSC::Identifier::fromString(vm, "Buffer"_s), globalObject->JSBufferConstructor());
@@ -203,6 +134,8 @@ DEFINE_NATIVE_MODULE(NodeBuffer)
     put(JSC::Identifier::fromString(vm, "resolveObjectURL"_s), resolveObjectURL);
 
     put(JSC::Identifier::fromString(vm, "isAscii"_s), JSC::JSFunction::create(vm, globalObject, 1, "isAscii"_s, jsBufferConstructorFunction_isAscii, ImplementationVisibility::Public, NoIntrinsic));
+
+    put(JSC::Identifier::fromString(vm, "isLatin1"_s), JSC::JSFunction::create(vm, globalObject, 1, "isLatin1"_s, jsBufferConstructorFunction_isLatin1, ImplementationVisibility::Public, NoIntrinsic));
 
     put(JSC::Identifier::fromString(vm, "isUtf8"_s), JSC::JSFunction::create(vm, globalObject, 1, "isUtf8"_s, jsBufferConstructorFunction_isUtf8, ImplementationVisibility::Public, NoIntrinsic));
 }

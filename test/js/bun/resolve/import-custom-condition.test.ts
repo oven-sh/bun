@@ -1,6 +1,6 @@
-import { beforeAll, expect, it } from "bun:test";
+import { beforeAll, describe, expect, it } from "bun:test";
 import { writeFileSync } from "fs";
-import { bunEnv, bunExe, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, tempDir, tempDirWithFiles } from "harness";
 
 let dir: string;
 
@@ -166,4 +166,39 @@ it("custom condition when don't match condition should resolves to default", asy
   });
 
   expect(exitCode).toBe(1);
+});
+
+describe.concurrent('"module-sync"', () => {
+  const files = {
+    "node_modules/pkg/package.json": JSON.stringify({
+      name: "pkg",
+      exports: { "module-sync": "./sync.mjs", default: "./index.js" },
+    }),
+    "node_modules/pkg/sync.mjs": `const f = () => "module-sync"; export { f as "module.exports" };`,
+    "node_modules/pkg/index.js": `module.exports = () => "default";`,
+    "main.cjs": `console.log(require("pkg")());`,
+    "build.cjs": `Bun.build({ entrypoints: ["main.cjs"], target: "node" }).then(({ outputs }) => outputs[0].text()).then(text => console.log(text.includes("module-sync")));`,
+  };
+  async function run(cwd: string, argv0: string | undefined, ...args: string[]) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...args], argv0, cwd, env: bunEnv, stderr: "inherit" });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    return { stdout, exitCode };
+  }
+
+  it.each([
+    ["default", undefined, ["main.cjs"]],
+    ["module-sync", undefined, ["--require-module", "main.cjs"]],
+    ["module-sync", "node", ["main.cjs"]],
+    ["default", "node", ["--no-require-module", "main.cjs"]],
+    ["false", "node", ["build.cjs"]],
+  ])("%s as %s with %j", async (expected, argv0, args) => {
+    using dir = tempDir("module-sync", files);
+    expect(await run(String(dir), argv0, ...args)).toEqual({ stdout: expected + "\n", exitCode: 0 });
+  });
+
+  it.each(["node", "bun"])("is no condition of bun build --target=%s", async target => {
+    using dir = tempDir("module-sync", files);
+    await run(String(dir), undefined, "build", `--target=${target}`, "main.cjs", "--outfile=out.mjs");
+    expect(await run(String(dir), undefined, "out.mjs")).toEqual({ stdout: "default\n", exitCode: 0 });
+  });
 });

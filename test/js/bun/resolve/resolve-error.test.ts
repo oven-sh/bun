@@ -536,3 +536,67 @@ it.skipIf(isWindows)(
   // take well over the default 5s.
   120_000,
 );
+
+it("a refusal of exports or imports has the code and the message of Node.js", async () => {
+  using dir = tempDir("resolve-error-exports", {
+    "package.json": JSON.stringify({ imports: { "#null": null, "#gone": "./gone.js", "#url": "some:url" } }),
+    "node_modules/p/package.json": JSON.stringify({
+      exports: {
+        "./a": [{ other: "./gone.js" }, "./a.js"],
+        "./number": 1,
+        "./bare": "a.js",
+        "./gone": "./gone.js",
+        "./folder": "./folder",
+      },
+    }),
+    "node_modules/p/a.js": "module.exports = 'a'",
+    "node_modules/p/folder/index.js": "",
+    "node_modules/mixed/package.json": JSON.stringify({ exports: { ".": "./a.js", default: "./a.js" } }),
+    "node_modules/main/package.json": JSON.stringify({ main: "gone.js" }),
+    "index.cjs": `
+      const show = error => error.code + " " + error.message.split(__dirname).join("").replaceAll("\\\\", "/");
+      (async () => {
+        for (const name of ["p", "p/a", "p/x", "p/number", "p/bare", "p/gone", "mixed", "main", "#", "#x", "#null", "#gone", "#url"]) {
+          try { console.log(require(name)) } catch (error) { console.log(show(error).split("\\n")[0]) }
+          console.log(await import(name).then(it => it.default, show));
+        }
+        for (const name of ["./gone%20.mjs", "other://x", "@x"])
+          console.log(await import(name).then(it => it.default, show));
+      })();`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "--no-install", "index.cjs"], env: bunEnv, cwd: String(dir) });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toMatchInlineSnapshot(`
+    "ERR_PACKAGE_PATH_NOT_EXPORTED No "exports" main defined in /node_modules/p/package.json
+    ERR_PACKAGE_PATH_NOT_EXPORTED No "exports" main defined in /node_modules/p/package.json imported from /index.cjs
+    a
+    a
+    ERR_PACKAGE_PATH_NOT_EXPORTED Package subpath './x' is not defined by "exports" in /node_modules/p/package.json
+    ERR_PACKAGE_PATH_NOT_EXPORTED Package subpath './x' is not defined by "exports" in /node_modules/p/package.json imported from /index.cjs
+    ERR_INVALID_PACKAGE_TARGET Invalid "exports" target "1" defined for './number' in the package config /node_modules/p/package.json; targets must start with "./"
+    ERR_INVALID_PACKAGE_TARGET Invalid "exports" target "1" defined for './number' in the package config /node_modules/p/package.json imported from /index.cjs; targets must start with "./"
+    ERR_INVALID_PACKAGE_TARGET Invalid "exports" target "a.js" defined for './bare' in the package config /node_modules/p/package.json; targets must start with "./"
+    ERR_INVALID_PACKAGE_TARGET Invalid "exports" target "a.js" defined for './bare' in the package config /node_modules/p/package.json imported from /index.cjs; targets must start with "./"
+    MODULE_NOT_FOUND Cannot find module '/node_modules/p/gone.js'
+    ERR_MODULE_NOT_FOUND Cannot find module '/node_modules/p/gone.js' imported from /index.cjs
+    ERR_INVALID_PACKAGE_CONFIG Invalid package config /node_modules/mixed/package.json. "exports" cannot contain some keys starting with '.' and some not. The exports object must either be an object of package subpath keys or an object of main entry condition name keys only.
+    ERR_INVALID_PACKAGE_CONFIG Invalid package config /node_modules/mixed/package.json. "exports" cannot contain some keys starting with '.' and some not. The exports object must either be an object of package subpath keys or an object of main entry condition name keys only.
+    MODULE_NOT_FOUND Cannot find module '/node_modules/main/gone.js'. Please verify that the package.json has a valid "main" entry
+    ERR_MODULE_NOT_FOUND Cannot find package '/node_modules/main/gone.js' imported from /index.cjs
+    ERR_INVALID_MODULE_SPECIFIER Invalid module "#" is not a valid internal imports specifier name imported from /index.cjs
+    ERR_INVALID_MODULE_SPECIFIER Invalid module "#" is not a valid internal imports specifier name imported from /index.cjs
+    ERR_PACKAGE_IMPORT_NOT_DEFINED Package import specifier "#x" is not defined in package /package.json imported from /index.cjs
+    ERR_PACKAGE_IMPORT_NOT_DEFINED Package import specifier "#x" is not defined in package /package.json imported from /index.cjs
+    ERR_PACKAGE_IMPORT_NOT_DEFINED Package import specifier "#null" is not defined in package /package.json imported from /index.cjs
+    ERR_PACKAGE_IMPORT_NOT_DEFINED Package import specifier "#null" is not defined in package /package.json imported from /index.cjs
+    MODULE_NOT_FOUND Cannot find module '/gone.js'
+    ERR_MODULE_NOT_FOUND Cannot find module '/gone.js' imported from /index.cjs
+    ERR_INVALID_PACKAGE_TARGET Invalid "imports" target "some:url" defined for '#url' in the package config /package.json imported from /index.cjs
+    ERR_INVALID_PACKAGE_TARGET Invalid "imports" target "some:url" defined for '#url' in the package config /package.json imported from /index.cjs
+    ERR_MODULE_NOT_FOUND Cannot find module '/gone .mjs' imported from /index.cjs
+    ERR_UNSUPPORTED_ESM_URL_SCHEME Only URLs with a scheme in: file, data, and node are supported by the default ESM loader. Received protocol 'other:'
+    ERR_INVALID_MODULE_SPECIFIER Invalid module "@x" is not a valid package name imported from /index.cjs
+    "
+  `);
+  expect(exitCode).toBe(0);
+});

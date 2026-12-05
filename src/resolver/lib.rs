@@ -20,6 +20,7 @@ pub mod error;
 #[path = "fs.rs"]
 mod fs_full;
 mod import_meta_glob;
+pub mod node_error;
 pub mod node_fallbacks;
 pub mod package_json;
 pub mod tsconfig_json;
@@ -1822,6 +1823,11 @@ pub mod cache {
             file_handle: Option<Fd>,
             read: impl FnOnce(&bun_sys::File) -> crate::CrateResult<C>,
         ) -> crate::CrateResult<Entry<C>> {
+            if bun_sys::permission::refuses(bun_sys::permission::Scope::FileSystemRead, path) {
+                return Err(
+                    bun_sys::Error::from_code(bun_sys::E::EACCES, bun_sys::Tag::open).into(),
+                );
+            }
             let will_close =
                 fs_mod::FileSystem::get().fs.need_to_close_files() && file_handle.is_none();
 

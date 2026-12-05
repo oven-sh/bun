@@ -21,6 +21,8 @@ use crate::transpiler::{ParseResult, ResolveQueue, ResolveResults};
 pub struct Linker {
     // arena field dropped — global mimalloc (callers pass `bun.default_allocator`)
     pub log: *mut Log,
+    /// The hooks of `node:module` get the names of builtin modules as they are written.
+    pub has_module_hooks: bool,
 }
 
 const RUNTIME_SOURCE_PATH: &[u8] = b"bun:wrap";
@@ -104,7 +106,10 @@ impl Linker {
         // The `LazyLock` accessor initializes `relative_paths_list` lazily on
         // first `intern_path()` / `relative_paths_list()` call, so no eager
         // poke is needed (it would be startup overhead for non-bundling code paths).
-        Self { log }
+        Self {
+            log,
+            has_module_hooks: false,
+        }
     }
 
     // ── getModKey / getHashedFilename ────────────────────────────────────
@@ -224,7 +229,9 @@ impl Linker {
                                 continue;
                             }
                             // The `module.import` tracing channel publishes it as it is written.
-                            if replacement.node_builtin && import_record.kind == ImportKind::Dynamic
+                            if replacement.node_builtin
+                                && (import_record.kind == ImportKind::Dynamic
+                                    || self.has_module_hooks)
                             {
                                 continue;
                             }
@@ -236,6 +243,13 @@ impl Linker {
                             continue;
                         }
                         if strings::starts_with(import_record.path.text, b"node:") {
+                            if self.has_module_hooks
+                                || (import_record.path.text.starts_with(b"node:internal/")
+                                    && bun_options_types::node_module_flags::EXPOSE_INTERNALS
+                                        .load(core::sync::atomic::Ordering::Relaxed))
+                            {
+                                continue;
+                            }
                             // if a module is not found here, it is not found at
                             // all so we can just disable it
                             if Self::when_module_not_found::<IS_BUN>(

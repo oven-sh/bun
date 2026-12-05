@@ -40,6 +40,9 @@ public:
     }
     void owner(JSC::VM&, JSC::JSValue value) { m_owner = makeOwnerWeak(value); }
 
+    // Empty for the working directory.
+    WTF::URL referrerOfDefaultLoader;
+
     bool isUsingDefaultLoader() const { return m_isUsingDefaultLoader; }
     auto temporarilyUseDefaultLoader()
     {

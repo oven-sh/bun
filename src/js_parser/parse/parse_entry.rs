@@ -1,5 +1,6 @@
 use bun_alloc::ArenaVecExt as _;
 use bun_collections::VecExt;
+use bun_options_types::node_module_flags::PRETEND_TO_BE_NODE;
 
 use crate::Error;
 use crate::Macro::{MacroContext, MacroRemap};
@@ -298,6 +299,10 @@ impl<'a> Options<'a> {
             hasher.update(b"NO_TS");
         }
 
+        if PRETEND_TO_BE_NODE.load(core::sync::atomic::Ordering::Relaxed) {
+            hasher.update(b"node");
+        }
+
         if self.ignore_dce_annotations {
             hasher.update(b"no_dce");
         }
@@ -490,6 +495,37 @@ impl<'a> Parser<'a> {
             stmts: stmts.as_slice(),
             p,
         }))
+    }
+
+    /// `module.stripTypeScriptTypes()`. The log has what is wrong with the source, also with an `Ok`.
+    #[cold]
+    pub fn strip_typescript(self) -> Result<Result<Vec<u8>, crate::ts_strip::StripError>, Error> {
+        let p = &mut P::<true, false>::init(
+            self.bump,
+            self.log,
+            self.source,
+            self.define,
+            self.lexer,
+            self.options,
+        );
+        p.ts_strip = Some(Box::default());
+        p.lexer.track_rescans = true;
+        if p.lexer.token == js_lexer::T::THashbang {
+            p.lexer.next()?;
+        }
+        let mut opts = ParseStatementOptions {
+            scope: StatementScope::Module,
+            allow_directive_prologue: true,
+            ..Default::default()
+        };
+        p.parse_stmts_up_to(js_lexer::T::TEndOfFile, &mut opts)?;
+        let tokens = crate::ts_strip::tokens_of(p.source, &p.lexer.rescans, p.arena);
+        let entries = p.ts_strip.take().map_or(Vec::new(), |it| it.entries);
+        Ok(crate::ts_strip::apply(
+            p.source.contents(),
+            &tokens,
+            &entries,
+        ))
     }
 
     /// Bundler-only scan pass (see `bundler/cache.rs`). Never reached from
@@ -1989,6 +2025,10 @@ impl<'a> Parser<'a> {
                         > 0
                         || uses_dirname
                         || uses_filename
+                        || (p.options.features.commonjs_at_runtime
+                            && !p.has_es_module_syntax
+                            && !p.has_import_meta
+                            && PRETEND_TO_BE_NODE.load(core::sync::atomic::Ordering::Relaxed))
                         || (!p.options.bundle
                             // SAFETY: `module_scope` is non-null after `prepare_for_visit_pass`.
                             && p.module_scope().strict_mode

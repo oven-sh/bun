@@ -18,6 +18,7 @@ use bun_sys::Fd;
 
 use crate as resolver;
 use crate::fs;
+use crate::node_error::{Importer, NodeError, Refusal};
 use crate::result::{HasDebugLogs, Indented};
 use bun_parsers::json_parser;
 
@@ -184,6 +185,10 @@ const INSTALLED_DEPENDENCY_GROUPS: [DependencyGroup; 2] =
     [DependencyGroup::DEPENDENCIES, DependencyGroup::OPTIONAL];
 
 impl PackageJSON {
+    pub fn main(&self) -> &[u8] {
+        (self.main_fields.get(b"main".as_slice())).map_or(b"", |main| main)
+    }
+
     /// Returns true if auto-install can look up the version of an imported package in this
     /// package.json.
     pub(crate) fn lists_dependencies(&self) -> bool {
@@ -244,39 +249,25 @@ fn with_slashes(text: &[u8]) -> Cow<'_, [u8]> {
     strings::replace_char(text, b'\\', b'/')
 }
 
+#[inline(never)]
+fn any_glob_matches(globs: &GlobList, path: &[u8]) -> bool {
+    bun_removable_features::removable_definition!(PackageFiles, any_glob_matches);
+    let normalized_path = with_slashes(path);
+    (globs.iter()).any(|pattern| pattern.r#match(&normalized_path).matches())
+}
+
 impl SideEffects {
     pub(crate) fn has_side_effects(&self, path: &[u8]) -> bool {
         match self {
             SideEffects::Unspecified => true,
             SideEffects::False => false,
             SideEffects::Map(map) => map.contains_key(&StringHashMapUnownedKey::init(path)),
-            SideEffects::Glob(glob_list) => {
-                let normalized_path = with_slashes(path);
-
-                for pattern in glob_list.iter() {
-                    if pattern.r#match(&normalized_path).matches() {
-                        return true;
-                    }
-                }
-                false
-            }
+            SideEffects::Glob(glob_list) => any_glob_matches(glob_list, path),
             SideEffects::Mixed(mixed) => {
-                // First check exact matches
-                if mixed
+                mixed
                     .exact
                     .contains_key(&StringHashMapUnownedKey::init(path))
-                {
-                    return true;
-                }
-                // Then check glob patterns with normalized path
-                let normalized_path = with_slashes(path);
-
-                for pattern in mixed.globs.iter() {
-                    if pattern.r#match(&normalized_path).matches() {
-                        return true;
-                    }
-                }
-                false
+                    || any_glob_matches(&mixed.globs, path)
             }
         }
     }
@@ -408,6 +399,8 @@ impl PackageJSON {
                 Ok(contents) => contents.into_boxed_slice(),
                 Err(err) => {
                     if err != crate::Error::Sys(bun_errno::SystemErrno::EISDIR) {
+                        r.failed_to_read_package_json =
+                            err != crate::Error::Sys(bun_errno::SystemErrno::ENOENT);
                         r_log.add_error_fmt(
                             None,
                             bun_ast::Loc::EMPTY,
@@ -1048,6 +1041,21 @@ impl ExportsMap {
         subpaths
     }
 
+    /// The pattern or the folder that `request` falls under.
+    pub(crate) fn key_for(&self, request: &[u8]) -> Option<&[u8]> {
+        let EntryData::Map(map) = &self.root.data else {
+            return None;
+        };
+        if self.root.value_for_key(request).is_some() {
+            return None;
+        }
+        let mut keys = map.expansion_keys.iter().map(|entry| &entry.key[..]);
+        keys.find(|key| {
+            let (start, end) = split_at_star(key).unwrap_or((key, b""));
+            request.starts_with(start) && request.ends_with(end)
+        })
+    }
+
     pub(crate) fn parse(
         source: &bun_ast::Source,
         log: &mut bun_ast::Log,
@@ -1154,7 +1162,7 @@ impl<'a> Visitor<'a> {
                         prev.key_range,
                     );
                 return Entry {
-                    data: EntryData::Invalid,
+                    data: EntryData::Invalid(Box::from(*b"{")),
                 };
             }
 
@@ -1241,8 +1249,11 @@ impl<'a> Visitor<'a> {
             first_token,
             b"This value must be a string, an object, an array, or null",
         );
+        let rest = self.source.contents.get(first_token.loc.to_usize()..);
+        let rest = rest.unwrap_or_default();
+        let len = strings::index_of_any(rest, b",]} \t\r\n").unwrap_or(rest.len());
         Entry {
-            data: EntryData::Invalid,
+            data: EntryData::Invalid(rest[..len].into()),
         }
     }
 
@@ -1254,7 +1265,7 @@ impl<'a> Visitor<'a> {
             b"This value is nested too deeply",
         );
         Entry {
-            data: EntryData::Invalid,
+            data: EntryData::Invalid(Box::default()),
         }
     }
 }
@@ -1267,7 +1278,7 @@ pub struct Entry {
 impl Entry {
     fn names_condition(&self, condition: &[u8]) -> bool {
         match &self.data {
-            EntryData::Invalid | EntryData::Null | EntryData::String(_) => false,
+            EntryData::Invalid(_) | EntryData::Null | EntryData::String(_) => false,
             EntryData::Array(items) => items.iter().any(|item| item.names_condition(condition)),
             EntryData::Map(map) => (map.list.iter())
                 .any(|entry| &*entry.key == condition || entry.value.names_condition(condition)),
@@ -1277,7 +1288,8 @@ impl Entry {
 
 #[derive(Clone)]
 pub enum EntryData {
-    Invalid,
+    /// The start of a value that cannot be a target, or nothing for one that is nested too deeply.
+    Invalid(Box<[u8]>),
     Null,
     String(Box<[u8]>), // owned copy
     Array(Box<[Entry]>),
@@ -1308,7 +1320,7 @@ pub(crate) fn split_at_star(text: &[u8]) -> Option<(&[u8], &[u8])> {
 impl Entry {
     fn for_each_text(&self, each: &mut dyn FnMut(&[u8])) {
         match &self.data {
-            EntryData::Invalid | EntryData::Null => {}
+            EntryData::Invalid(_) | EntryData::Null => {}
             EntryData::String(text) => each(text),
             EntryData::Array(entries) => entries.iter().for_each(|entry| entry.for_each_text(each)),
             EntryData::Map(map) => map
@@ -1370,7 +1382,7 @@ impl Default for Resolution {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, strum::IntoStaticStr)]
 pub enum Status {
     Undefined,
     UndefinedNoConditionsMatch, // A more friendly error message for when no conditions are matched
@@ -1552,7 +1564,7 @@ impl<'a> Package<'a> {
 
 use bun_core::strings::{replace, replacement_size};
 
-const INVALID_PERCENT_CHARS: [&[u8]; 4] = [b"%2f", b"%2F", b"%5c", b"%5C"];
+pub(crate) const INVALID_PERCENT_CHARS: [&[u8]; 4] = [b"%2f", b"%2F", b"%5c", b"%5C"];
 
 struct ModuleBufs {
     resolved_path_buf_percent: PathBuffer,
@@ -1683,14 +1695,14 @@ impl<'a> ESModule<'a> {
         subpath: &[u8],
         exports: &Entry,
     ) -> Resolution {
-        if matches!(exports.data, EntryData::Invalid) {
+        if let EntryData::Invalid(value) = &exports.data {
             if let Some(logs) = self.debug_logs.as_deref_mut() {
                 logs.add_note(b"Invalid package configuration".to_vec());
             }
 
             return Resolution {
                 status: Status::InvalidPackageConfiguration,
-                ..Default::default()
+                path: value.clone(),
             };
         }
 
@@ -1892,7 +1904,7 @@ impl<'a> ESModule<'a> {
                                 ));
                             }
                             return Resolution {
-                                path: Box::<[u8]>::from(subpath),
+                                path: Box::default(),
                                 status: Status::InvalidModuleSpecifier,
                             };
                         }
@@ -1989,22 +2001,16 @@ impl<'a> ESModule<'a> {
                             // (e.g. `@myproject/resolver`) that we hand back to
                             // package-resolve. Per the Node.js packages spec these
                             // are URL-like specifiers and must keep forward slashes.
-                            let mut joined = bun_paths::path_buffer_pool::get();
-                            let result = bun_node_path::join_posix_t(
-                                &[str, subpath],
-                                &mut resolve_target_buf.0,
-                                &mut joined.0,
-                            );
+                            let result = bun_node_path::utf8::posix::join([str, subpath]);
                             if let Some(log) = this.debug_logs.as_deref_mut() {
                                 log.add_note_fmt(format_args!(
                                     "Resolved \".{}\" to \".{}\"",
                                     bstr::BStr::new(str),
-                                    bstr::BStr::new(result)
+                                    bstr::BStr::new(&result)
                                 ));
                             }
-                            let path = Box::<[u8]>::from(result);
                             return Resolution {
-                                path,
+                                path: result.into_boxed_slice(),
                                 status: Status::PackageResolve,
                             };
                         }
@@ -2159,8 +2165,6 @@ impl<'a> ESModule<'a> {
                     };
                 }
 
-                let mut last_exception = Status::Undefined;
-
                 for target_value in array.iter() {
                     // Let resolved be the result, continuing the loop on any Invalid Package Target error.
                     let result = self.resolve_target::<PATTERN>(
@@ -2172,7 +2176,7 @@ impl<'a> ESModule<'a> {
                     if result.status == Status::InvalidPackageTarget
                         || result.status == Status::Null
                     {
-                        last_exception = result.status;
+                        return result;
                     }
 
                     if result.status.is_undefined() {
@@ -2182,10 +2186,7 @@ impl<'a> ESModule<'a> {
                     return result;
                 }
 
-                return Resolution {
-                    path: Box::default(),
-                    status: last_exception,
-                };
+                return Resolution::default();
             }
             EntryData::Null => {
                 if let Some(log) = self.debug_logs.as_deref_mut() {
@@ -2210,9 +2211,15 @@ impl<'a> ESModule<'a> {
             ));
         }
 
-        Resolution {
-            status: Status::InvalidPackageTarget,
-            ..Default::default()
+        match &target.data {
+            EntryData::Invalid(value) if !value.is_empty() => Resolution {
+                status: Status::InvalidPackageTarget,
+                path: value.clone(),
+            },
+            _ => Resolution {
+                status: Status::InvalidPackageConfiguration,
+                path: Box::default(),
+            },
         }
     }
 }
@@ -2299,4 +2306,40 @@ fn is_invalid_segment(segment: &[u8]) -> bool {
     }
     let d = &decoded[..len];
     d == b"." || d == b".." || d == b"node_modules"
+}
+
+/// For a package.json that is not on disk, or is not found by the name of its package: an absolute path, which is not looked
+/// for, or the name that an entry of "imports" stands for. `None` without the field.
+pub fn resolve_in_package_json(
+    r: &mut resolver::Resolver<'_>,
+    source: &bun_ast::Source,
+    request: &[u8],
+    conditions: &ConditionsMap,
+    importer: Importer<'_>,
+) -> Option<Result<Box<[u8]>, NodeError>> {
+    let is_imports = request.starts_with(b"#");
+    let mut log = bun_ast::Log::default();
+    let parsed = r.caches.json.parse_package_json(&mut log, source).ok()??;
+    let field = (parsed.root).as_property(if is_imports { b"imports" } else { b"exports" })?;
+    let map = ExportsMap::parse(source, &mut log, field.expr)?;
+    let mut resolver = ESModule {
+        conditions,
+        debug_logs: None,
+        stack_check: StackCheck::init(),
+    };
+    let resolution = match is_imports {
+        true => resolver.resolve_imports(request, &map.root),
+        false => resolver.resolve(b"/", request, &map.root),
+    };
+    let path = source.path.text;
+    Some(match resolution.status {
+        Status::PackageResolve => Ok(resolution.path),
+        Status::Exact | Status::ExactEndsWithStar | Status::Inexact => {
+            let folder = bun_paths::dirname_or_root(path);
+            Ok(Path::from_parts(&[folder, &resolution.path])
+                .as_bytes()
+                .into())
+        }
+        _ => Err(Refusal::new(&resolution, path, Some(&map), request).to_error(importer)),
+    })
 }

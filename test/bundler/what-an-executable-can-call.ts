@@ -214,8 +214,12 @@ function placesIn(elf: Image, wanted: (name: string) => boolean): Place[] {
           continue;
         }
         const page = here - (here % 4096) + distance * 4096;
+        let hasBranched = false;
         for (let next = at + 4; next < at + 20 && next + 4 <= end; next += 4) {
           const use = view.getUint32(next, true);
+          hasBranched ||= (use & 0x1c000000) === 0x14000000;
+          // A second `adrp x8` or `adr x8` replaces the page, unless a branch can jump over it.
+          if (!hasBranched && (use & 0x1f00001f) === (word & 0x1f00001f)) break;
           if (((use >>> 5) & 31) !== (word & 31)) continue;
           const isLoad = (use & 0xffc00000) >>> 0 === 0xf9400000;
           const isAdd = (use & 0xffc00000) >>> 0 === 0x91000000;

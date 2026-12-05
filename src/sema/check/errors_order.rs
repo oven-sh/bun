@@ -39,7 +39,12 @@ impl Checker<'_, '_> {
                 && !bound.is_unchecked(e.idx())
                 && !self.is_name_with_object_assignment_initializer(file, e)
             {
-                let result = self.files().sym(file, local);
+                let mut result = self.files().sym(file, local);
+                if let ExprKind::Ident(name) = hir[e].kind
+                    && let Some(other) = self.value_of_other_declaration(file, e, name, result)
+                {
+                    result = other;
+                }
                 self.check_resolved_block_scoped_variable(file, result, hir.node(e));
             }
         }

@@ -9,7 +9,7 @@ use super::errors_operators::{
 use super::infer::Inference;
 use super::shape::{Access, Found, SymbolOfSpread};
 use super::*;
-use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId};
+use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId, SymbolId};
 use smallvec::SmallVec;
 use std::ops::ControlFlow;
 
@@ -2474,9 +2474,7 @@ impl<'p, 's> Checker<'p, 's> {
         let local = bound.symbol_of_expr(e);
         if local.is_some() {
             let sym = files.sym(file, local);
-            if self.file_without_augmentation.get() != Some(file)
-                && let Some(export) = self.value_in_reach_of_augmentation(file, e, name, sym)
-            {
+            if let Some(export) = self.value_of_other_declaration(file, e, name, sym) {
                 return Ok(Some(export));
             }
             // `getSymbol`: an alias that doesn't resolve to a value doesn't match the value
@@ -2513,8 +2511,22 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// What `e` resolves to instead of `local`, which the binder found in `e`'s own file: in an augmentation, the
-    /// exports of the module, namespace or enum it's merged with come before the names declared around it.
+    /// What `e` resolves to instead of `local`, which the binder found in `e`'s own file: the exports of the module,
+    /// namespace or enum around `e`, which other files declare too, come before the names declared around it.
+    #[inline]
+    pub(super) fn value_of_other_declaration(
+        &self,
+        file: FileId,
+        e: ExprId,
+        name: Atom,
+        local: Sym,
+    ) -> Option<Sym> {
+        match self.file_without_augmentation.get() == Some(file) {
+            true => None,
+            false => self.value_in_reach_of_augmentation(file, e, name, local),
+        }
+    }
+
     #[inline(never)]
     fn value_in_reach_of_augmentation(
         &self,
@@ -2532,22 +2544,33 @@ impl<'p, 's> Checker<'p, 's> {
         // An export of the block itself is among its locals, also if it can't merge with the module's.
         let found = files.resolve_name(file, scope, name, meaning)?;
         let found = files.export_symbol_of_value_symbol_if_exported(found);
-        (found.file != file && found != local).then_some(found)
+        let local_export = files.export_symbol_of_value_symbol_if_exported(local);
+        (found != local && found != local_export).then_some(found)
     }
 
-    /// Whether `pos` is in a `declare module "m"` or a `declare global`. `file_without_augmentation` is `file` from now on if
-    /// it has none.
+    /// Whether `pos` is in a `declare module "m"`, a `declare global`, or a namespace or enum that another file declares
+    /// too. `file_without_augmentation` is `file` from now on if it has none.
     fn is_in_augmentation(&self, file: FileId, pos: u32) -> bool {
         let hir = self.hir(file);
-        if hir.modules.is_empty() {
+        if hir.modules.is_empty() && hir.enums.is_empty() {
             self.file_without_augmentation.set(Some(file));
             return false;
         }
         let mut known = self.augmentation_ranges.borrow_mut();
         let ranges = known.entry(file).or_insert_with(|| {
-            let augmentations = (hir.modules.iter())
-                .filter(|module| !matches!(module.name, hir::ModuleName::Ident(_)));
-            let mut ranges: Vec<_> = augmentations.map(|module| hir[module.stmt].loc).collect();
+            let bound = self.bound(file);
+            let is_merged = |symbol: SymbolId| {
+                symbol.is_some() && bound.symbol(symbol).flags.contains(SymFlags::MERGED)
+            };
+            let modules = hir.modules.iter().zip(bound.module_symbol.iter());
+            let modules = modules.filter(|&(module, &symbol)| {
+                !matches!(module.name, hir::ModuleName::Ident(_)) || is_merged(symbol)
+            });
+            let enums = hir.enums.iter().zip(bound.enum_symbol.iter());
+            let enums = enums.filter(|&(_, &symbol)| is_merged(symbol));
+            let statements = (modules.map(|(module, _)| module.stmt))
+                .chain(enums.map(|(declaration, _)| declaration.stmt));
+            let mut ranges: Vec<_> = statements.map(|statement| hir[statement].loc).collect();
             ranges.sort_unstable_by_key(|loc| (loc.pos, std::cmp::Reverse(loc.end)));
             ranges.dedup_by(|inner, outer| inner.end <= outer.end);
             ranges.into_boxed_slice()

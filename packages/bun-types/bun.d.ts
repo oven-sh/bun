@@ -10285,6 +10285,8 @@ declare module "bun" {
    * is preserved through re-encode to JPEG, PNG, and WebP so non-sRGB
    * images don't shift colour. Bun leaves out the profile of a PNG if it is
    * damaged or inflates to more than a JPEG has room for (16,707,345 bytes).
+   * A CMYK JPEG's profile is used to convert it to sRGB (perceptual intent)
+   * instead, and is not kept.
    *
    * @example
    * ```ts

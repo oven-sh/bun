@@ -8197,6 +8197,10 @@
     "default": 500,
     "asan": 2500
   },
+  "cli/check/misplaced-export-equals-beside-types.test.ts": {
+    "default": 700,
+    "asan": 3000
+  },
   "cli/check/misplaced-export-equals-expressions.test.ts": {
     "default": 800,
     "asan": 3500

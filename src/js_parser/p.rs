@@ -9196,7 +9196,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             true
         };
 
-        lexer.track_comments = opts.features.minify_identifiers;
+        lexer.track_comments = opts.features.minify_identifiers || opts.comments.is_some();
         let track_scope_uses = opts.bundle && !opts.features.minify_identifiers;
         lexer.track_react_suppressions = opts.features.react_compiler.is_enabled();
 

@@ -1738,6 +1738,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                 let options = normalize::Options::KEY;
                 normalize::normalize_key_pair(path, o, n, options, Otherwise::GiveUp, threads)
             });
+            let mut banner_folded = false;
             match keys {
                 // A re-print that does not parse as the same file is not shown in the file's
                 // place. The raw text is diffed instead.
@@ -1752,8 +1753,20 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                 }) if !ko.map.is_empty() && !kn.map.is_empty() => {
                     rebase_key_onto(&mut ko, &shown_o, disp_o);
                     rebase_key_onto(&mut kn, &shown_n, disp_n);
-                    let (projection, _) =
+                    let (projection, unfolded) =
                         semantic::project(&shown_o.text, &shown_n.text, &ko, &kn, threads);
+                    let folds_banner = {
+                        let [shown, all] = [&projection.ops, &unfolded].map(|ops| {
+                            (ops.iter())
+                                .filter(|op| match op.kind {
+                                    Operation::Equal => false,
+                                    Operation::Delete => op.old_no <= shown_o.banner as usize,
+                                    Operation::Insert => op.new_no <= shown_n.banner as usize,
+                                })
+                                .count()
+                        });
+                        shown != all
+                    };
                     let same_key = ko.text == kn.text;
                     if !same_key && shown_o.text == shown_n.text {
                         // The code differs but the re-prints are identical, so only the raw
@@ -1768,6 +1781,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                         .iter()
                         .any(|op| op.kind != Operation::Equal || op.affected)
                     {
+                        banner_folded = folds_banner;
                         change.hidden = projection.hidden;
                         change.origin = Some([shown_o.origin, shown_n.origin]);
                         render_ops(
@@ -1778,6 +1792,8 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                             (false, false),
                         );
                     } else {
+                        banner_folded = folds_banner;
+                        change.hidden = projection.hidden;
                         change.semantic = Semantic::FormattingOnly;
                         change.formatting_only = true;
                     }
@@ -1790,6 +1806,13 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                     change.origin = Some([shown_o.origin, shown_n.origin]);
                     unified_hunks(&shown_o.text, &shown_n.text, flags.context, style, change);
                 }
+            }
+            if change.semantic != Semantic::Text {
+                let sides = [Some((o, disp_o)), Some((n, disp_n))];
+                show_comments(sides, banner_folded, flags.context, style, change);
+            }
+            if change.semantic == Semantic::FormattingOnly {
+                change.hidden = 0;
             }
         }
         (Some(o), Some(n), Some(ko), Some(kn)) if style.pretty && js_family => {
@@ -1894,6 +1917,13 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         }
         if unterminated {
             change.hunks.extend_from_slice(NO_NEWLINE_MARKER);
+        }
+        if let (Some(_), Some(norm)) = (&shown, norm) {
+            let mut sides = [None, Some((raw, norm))];
+            if op == Operation::Delete {
+                sides.reverse();
+            }
+            show_comments(sides, false, flags.context, style, change);
         }
     }
 }
@@ -3607,7 +3637,141 @@ struct Shown {
     skipped: u32,
 }
 
-fn with_banner(raw: &[u8], norm: &normalize::Normalized) -> Shown {
+/// Lines, and the original `line:col` of each.
+type Placed = (Vec<u8>, Vec<(u32, u32)>);
+
+#[derive(Clone, Copy)]
+struct Comments<'a> {
+    raw: &'a [u8],
+    places: &'a [bun_ast::Range],
+    /// The comment that names the source map of the file, and the URL.
+    map: Option<(usize, &'a [u8])>,
+}
+
+impl<'a> Comments<'a> {
+    fn new(raw: &'a [u8], places: &'a [bun_ast::Range]) -> Self {
+        let mut end = raw.len();
+        let map = (places.iter().enumerate().rev())
+            .take_while(|(_, place)| {
+                let after = raw.get(place.end_i()..end);
+                end = place.loc.start as usize;
+                after.is_some_and(|it| it.trim_ascii().is_empty())
+            })
+            .find_map(|(index, it)| {
+                source_map_url(&raw[it.loc.start as usize..it.end_i()]).map(|url| (index, url))
+            });
+        Comments { raw, places, map }
+    }
+
+    fn texts(self) -> impl Iterator<Item = &'a [u8]> {
+        (self.places.iter()).map(move |it| &self.raw[it.loc.start as usize..it.end_i()])
+    }
+
+    fn map_text(self) -> Option<&'a [u8]> {
+        self.texts().nth(self.map?.0)
+    }
+}
+
+/// The comments of a file and, apart so that no comment can pass for it, its inline source map.
+fn comments_at(Comments { raw, places, map }: Comments<'_>, same_map: bool) -> [Placed; 2] {
+    let map = map.filter(|(_, url)| same_map || is_inline_source_map(url));
+    let (mut comments, mut maps) = (Placed::default(), Placed::default());
+    let (mut at, mut line, mut column) = (0, 1, 1);
+    for (index, place) in places.iter().enumerate() {
+        let start = place.loc.start as usize;
+        let mut between = raw.get(at..start).unwrap_or_default();
+        if let Some(last) = strings::last_index_of_char(between, b'\n') {
+            line += strings::count_char(between, b'\n') as u32;
+            (between, column) = (&between[last + 1..], 1);
+        }
+        // Like the columns of a source map.
+        column += strings::element_length_utf8_into_utf16(between) as u32;
+        at = start;
+        let text = &raw[start..place.end_i()];
+        if map.is_some_and(|it| it.0 == index) {
+            if !same_map {
+                maps.1.push((line, column));
+                let (len, hash) = (text.len(), sha256_hex(text));
+                let _ = writeln!(maps.0, "{len} bytes, sha256 {hash:.32}");
+            }
+            continue;
+        }
+        for (below, part) in Lines(text).enumerate() {
+            (comments.1).push((line + below as u32, if below == 0 { column } else { 1 }));
+            comments.0.extend_from_slice(part);
+            comments.0.push(b'\n');
+        }
+    }
+    [comments, maps]
+}
+
+fn source_map_url(comment: &[u8]) -> Option<&[u8]> {
+    let inside = match comment {
+        [b'/', b'/', b'#' | b'@', rest @ ..] | [b'/', b'*', b'#' | b'@', rest @ .., b'*', b'/'] => {
+            rest
+        }
+        _ => return None,
+    };
+    inside.trim_ascii().strip_prefix(b"sourceMappingURL=")
+}
+
+fn is_inline_source_map(url: &[u8]) -> bool {
+    let Some(rest) = url.strip_prefix(b"data:application/json;") else {
+        return false;
+    };
+    let charsets: [&[u8]; 3] = [b"charset=utf-8;", b"charset=utf8;", b"charset:utf-8;"];
+    let charset = (charsets.into_iter())
+        .find(|it| (rest.get(..it.len())).is_some_and(|start| start.eq_ignore_ascii_case(it)));
+    (rest[charset.map_or(0, <[u8]>::len)..].strip_prefix(b"base64,"))
+        // The decoder skips it, so that a sentence would pass for base64.
+        .filter(|base64| !strings::contains_any(base64, b" \t\n\r\x0C"))
+        .and_then(|base64| bun_base64::decode_forgiving_alloc(base64).ok())
+        .is_some_and(|json| normalize::is_source_map(&json))
+}
+
+/// The un-minified view drops them.
+fn show_comments(
+    sides: [Option<(&[u8], &normalize::Normalized)>; 2],
+    banner_folded: bool,
+    context: usize,
+    style: Style,
+    change: &mut FileChange<'_>,
+) {
+    let [old, new] = sides.map(|side| {
+        let (raw, places) = side.map_or((&b""[..], &[][..]), |it| (it.0, &it.1.comments));
+        let banner = banner_of(raw).len();
+        (
+            raw,
+            places,
+            places.partition_point(|it| it.end_i() <= banner),
+        )
+    });
+    // A comment that moves into or out of the banner has to be on both lists.
+    let skips_banner = (old.2 == new.2 && !banner_folded) || sides.iter().any(Option::is_none);
+    let [old, new] = [old, new].map(|(raw, places, in_banner)| {
+        Comments::new(raw, &places[if skips_banner { in_banner } else { 0 }..])
+    });
+    if old.map == new.map && old.texts().eq(new.texts()) {
+        return;
+    }
+    let same_map = old.map.is_some() && old.map_text() == new.map_text();
+    let [old, new] = [old, new].map(|it| comments_at(it, same_map));
+    for ((old, new), what) in (old.into_iter().zip(new)).zip(["comments", "inline source map"]) {
+        if view_bytes(&old.0, style) == view_bytes(&new.0, style) {
+            continue;
+        }
+        change.semantic = Semantic::Normalized;
+        change.formatting_only = false;
+        change.origin = Some([old.1, new.1]);
+        change.highlight = false;
+        if style.hunks {
+            let _ = writeln!(change.hunks, "\x1b[2m    ⋮ {what}\x1b[0m");
+        }
+        unified_hunks(&old.0, &new.0, context, style, change);
+    }
+}
+
+fn banner_of(raw: &[u8]) -> &[u8] {
     let mut i = 0usize;
     loop {
         while i < raw.len() && raw[i].is_ascii_whitespace() {
@@ -3623,7 +3787,11 @@ fn with_banner(raw: &[u8], norm: &normalize::Normalized) -> Shown {
     }
     // Back to the end of the banner's last full line, so code sharing a line with it stays with the print.
     let end = strings::last_index_of_char(&raw[..i], b'\n').map_or(0, |p| p + 1);
-    let banner = &raw[..end];
+    &raw[..end]
+}
+
+fn with_banner(raw: &[u8], norm: &normalize::Normalized) -> Shown {
+    let banner = banner_of(raw);
     let mut text = Vec::with_capacity(banner.len() + norm.text.len());
     let mut origin = Vec::new();
     for (l, line) in Lines(banner).enumerate() {

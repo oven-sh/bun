@@ -130,6 +130,8 @@ pub struct Options<'a> {
     /// has its string value, an escaped spelling of `"use strict"` is dropped, and the prologue
     /// of the file moves to `Ast.directives`.
     pub keep_directives: bool,
+    /// Gets where the comments are.
+    pub comments: Option<&'a std::sync::OnceLock<Vec<bun_ast::Range>>>,
     pub preserve_unused_imports_ts: bool,
     pub use_define_for_class_fields: bool,
     pub suppress_warnings_about_weird_code: bool,
@@ -197,6 +199,7 @@ impl<'a> Options<'a> {
     ///   user statements to rewrite.
     /// - `features.bundler_feature_flags` — `import { feature } from
     ///   "bun:bundle"` cannot appear in a synthetic single-expr AST.
+    /// - `comments` — nothing is lexed.
     pub fn clone_for_lazy_export(&self) -> Options<'a> {
         let f = &self.features;
         Options {
@@ -205,6 +208,7 @@ impl<'a> Options<'a> {
             keep_names: self.keep_names,
             ignore_dce_annotations: self.ignore_dce_annotations,
             keep_directives: self.keep_directives,
+            comments: None,
             preserve_unused_imports_ts: self.preserve_unused_imports_ts,
             use_define_for_class_fields: self.use_define_for_class_fields,
             suppress_warnings_about_weird_code: self.suppress_warnings_about_weird_code,
@@ -327,6 +331,7 @@ impl<'a> Options<'a> {
             keep_names: true,
             ignore_dce_annotations: false,
             keep_directives: false,
+            comments: None,
             preserve_unused_imports_ts: false,
             use_define_for_class_fields: true,
             suppress_warnings_about_weird_code: true,
@@ -393,7 +398,8 @@ impl<'a, 'log> Parser<'a, 'log> {
         let orig_error_count = log.errors.get();
         let mut lexer = js_lexer::Lexer::init_without_reading(log, source, bump);
         // Must be set before the priming `next()` so leading comments are seen.
-        lexer.track_comments = options.features.minify_identifiers;
+        lexer.track_rare_comments = options.comments.is_some();
+        lexer.track_comments = options.features.minify_identifiers || lexer.track_rare_comments;
         lexer.track_react_suppressions = options.features.react_compiler.is_enabled();
         lexer.jsc_builtin_syntax = options.jsc_builtin_syntax;
         lexer.step();
@@ -2554,6 +2560,9 @@ impl<'a, 'log> Parser<'a, 'log> {
         );
 
         let ast = p.to_ast(&mut parts, exports_kind, wrap_mode, hashbang, directives)?;
+        if let Some(comments) = p.options.comments {
+            let _ = comments.set(core::mem::take(&mut p.lexer.all_comments));
+        }
 
         if reject_import_statements {
             // An empty range marks a parser-generated record, like the JSX runtime import.

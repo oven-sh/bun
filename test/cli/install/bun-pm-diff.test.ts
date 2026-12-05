@@ -1959,6 +1959,265 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
     ["patterns", () => `function(${times("[", levels * 5)}p${times("]", levels * 5)}){}`],
   ])("a tree too deep to walk can end in %s", (_, argument) => tooDeep(folded(times("()"), argument())));
 
+  test("the comments that the un-minified view drops are shown after it", async () => {
+    const long = `;var s="${Buffer.alloc(400, "x")}";`;
+    const map = (text = `{"version":3,"mappings":""}`, charset = "") =>
+      ` sourceMappingURL=data:application/json;${charset}base64,${btoa(text)}`;
+    const summary = (text: string) => `${text.length} bytes, sha256 ${Bun.SHA256.hash(text, "hex").slice(0, 32)}`;
+    // Too many scopes for the locals to be renamed.
+    const scopes = Array.from({ length: 140 }, (_, i) => `l${i}:{`).join("") + Buffer.alloc(140, "}");
+    const jsx = "/*@jsxRuntime classic*/\n";
+    const pairs = {
+      "added.js": ["f()", "f(/*b*/)"],
+      "arrow.ts": ["a?(b)/*1*/:/*a*/c=>d:e", "a?(b)/*1*/:/*b*/c=>d:e"],
+      "async.js": ["async/*a*/x=>1", "async/*b*/x=>1"],
+      "banner-brackets.js": ["/*a\n*/\nf()", "/*a\n[][[]]\n*/\nf()"],
+      "banner-folded-edit.js": ["// @ bun\nf(1)", "// @bun\nf(2)"],
+      "banner-folded.js": ["// @ bun\nf()", "// @bun\nf()"],
+      "banner-grows.js": ["//a\n//c\nf()", "//a\n//b\n//c\nf()"],
+      "banner-moves.js": ["/*a*/f()", "/*a*/\nf(/*a*/)"],
+      "banner.js": ["//a\nf()", "//b\nf()"],
+      "block.js": ["function f(){/*a*/}", "function f(){/*b*/}"],
+      "crlf.js": ["f(/*a\n*/)", "f( /*a\r\n*/ )"],
+      "deep.js": [`${scopes}/*a*/`, `${scopes}/*b*/`],
+      "edit.js": ["f(1/*a*/)", "f(2/*b*/)"],
+      "folded.js": ["f(!0)/*a*/", "f(true)/*b*/"],
+      "generic.tsx": ["</*1*/T,>(a/*a*/)=>a", "</*1*/T,>(a/*b*/)=>a"],
+      "html.js": ["f()\n--> a\n", "f()\n--> b\n"],
+      "indent.js": ["f(/*a\nb*/)", "f( /*a\n  b*/ )"],
+      "large.js": ["a", "b"].map(side => `f("${Buffer.alloc(300_000, "x")}"/*${side}*/)`),
+      "less-than.ts": ["x</*1*/T/*a*/+1", "x</*1*/T/*b*/+1"],
+      "line.js": ["f()//a\n", "f()//b\n"],
+      "map-block.js": ["f()", `f()/*@${map(undefined, "charset=UTF-8;")} */`],
+      "map-colon.js": ["f()", `f()//@${map(undefined, "charset:utf-8;")}\n`],
+      "map-forged.js": [`f()/*\n${summary("//#" + map())}\n*/`, `f()//#${map()}\n`],
+      "map-in-code.js": ["f()", `f(//#${map()}\n)`],
+      "map-index.js": ["f()", `f()//#${map(`{"version":3,"sections":[]}`)}\n`],
+      "map-into-code.js": [`f()//#${map()}\n`, `f(//#${map()}\n)`],
+      "map-kept.js": [`f(/*a*/)//#${map()}\n`, `f(/*b*/)//#${map()}\n`],
+      "map-line-end.js": ["f()", `f()//#${map()}*/\n`],
+      "map-mappings.js": ["f()", `f()//#${map(`{"version":3,"mappings":{}}`)}\n`],
+      "map-not-a-map.js": ["f()", `f()//#${map(`{"version":3}`)}\n`],
+      "map-not-base64.js": ["f()", `f()//#${map()}()\n`],
+      "map-not-json.js": ["f()", `f()//#${map(`{"version":3,"mappings":""};run()`)}\n`],
+      "map-not-utf8.js": ["f()", `f()//#${map(`{"version":3,"mappings":"\xff"}`)}\n`],
+      "map-sentence.js": ["f()", `f()/*#${map(`{"version":3,"mappings":"AA`)}\nYWFh YWFh\n${btoa(`"} `)}*/`],
+      "map-then-comment.js": ["f()", `f()//#${map()}\n//a\n`],
+      "map-tight.js": ["f()", `f()//#${map().trim()}\n`],
+      "map-twice.js": ["f()", `f()//#${map()}\n//# sourceMappingURL=x.js.map\n`],
+      "map-two-charsets.js": ["f()", `f()//#${map(undefined, "charset=utf-8;charset=utf8;")}\n`],
+      "map-utf8.js": ["f()", `f()//#${map(undefined, "charset=utf8;")}\n`],
+      "map-version.js": ["f()", `f()//#${map(`{"version":"3","mappings":""}`)}\n`],
+      "map.js": [`f()//#${map()}\n`, `f()//#${map(`{\n  "version": 3,\n  "mappings": ""\n}\n`)}\n`],
+      "same.js": ["f(/*a*/)", "f( /*a*/ )"],
+      "tag-line.jsx": [jsx + "f(<a//a\n/>)", jsx + "f(<a//b\n/>)"],
+      "tag.jsx": [jsx + "f(<a/*a*//>)", jsx + "f(<a/*b*//>)"],
+      "twice.js": ["f(/*b*/)", "f(/*b*//*b*/)"],
+      "utf16.js": [`f("é😀",/*a*/1)`, `f("é😀",/*b*/1)`],
+    };
+    const files = Object.entries(pairs).flatMap(([name, [a, b]]) => [
+      [`a/${name}`, name.startsWith("map") ? long + a : a + long],
+      [`b/${name}`, name.startsWith("map") ? long + b : b + long],
+    ]);
+    const { text, exitCode } = await pretty({
+      ...Object.fromEntries(files),
+      "a/gone.js": "//top\nf(/*a*/)" + long,
+      "b/new.js": "//top\nf(/*b*/)" + long,
+    });
+    const lines = text.match(/^\S+ ─+ .*|^ +⋮.*|^ +[\d:]+ │[-+] (?!var s).*/gm)!;
+    expect(lines.map(line => line.replace(/ ─+/, "").trim().slice(0, 72)).join("\n")).toMatchInlineSnapshot(`
+      "added.js unminified +1
+      ⋮ comments
+      1:3 │+ /*b*/
+      arrow.ts unminified +1 -1
+      ⋮ comments
+      1:12 │- /*a*/
+      1:12 │+ /*b*/
+      async.js unminified +1 -1
+      ⋮ comments
+      1:6 │- /*a*/
+      1:6 │+ /*b*/
+      banner-brackets.js unminified +1
+      ⋮ comments
+      2:1 │+ [][[]]
+      banner-folded-edit.js 1 folded unminified +2 -2
+      2:1 │- f(1);
+      2:1 │+ f(2);
+      ⋮ comments
+      1:1 │- // @ bun
+      1:1 │+ // @bun
+      banner-folded.js 1 folded unminified +1 -1
+      ⋮ comments
+      1:1 │- // @ bun
+      1:1 │+ // @bun
+      banner-grows.js unminified +2
+      2:1 │+ //b
+      ⋮ comments
+      2:1 │+ //b
+      banner-moves.js unminified +2
+      1:1 │+ /*a*/
+      ⋮ comments
+      2:3 │+ /*a*/
+      banner.js unminified +1 -1
+      1:1 │- //a
+      1:1 │+ //b
+      block.js unminified +1 -1
+      ⋮ comments
+      1:14 │- /*a*/
+      1:14 │+ /*b*/
+      crlf.js formatting only
+      deep.js unminified +1 -1
+      ⋮ comments
+      1:871 │- /*a*/
+      1:871 │+ /*b*/
+      edit.js unminified +2 -2
+      1:1 │- f(1);
+      1:1 │+ f(2);
+      ⋮ comments
+      1:4 │- /*a*/
+      1:4 │+ /*b*/
+      folded.js 1 folded unminified +1 -1
+      ⋮ comments
+      1:6 │- /*a*/
+      1:8 │+ /*b*/
+      generic.tsx unminified +1 -1
+      ⋮ comments
+      1:12 │- /*a*/
+      1:12 │+ /*b*/
+      gone.js unminified deleted -4
+      1:1 │- //top
+      2:1 │- f();
+      ⋮ comments
+      2:3 │- /*a*/
+      html.js unminified +1 -1
+      ⋮ comments
+      2:1 │- --> a
+      2:1 │+ --> b
+      indent.js unminified +1 -1
+      ⋮ comments
+      2:1 │- b*/
+      2:1 │+   b*/
+      large.js unminified +1 -1
+      ⋮ comments
+      1:300005 │- /*a*/
+      1:300005 │+ /*b*/
+      less-than.ts unminified +1 -1
+      ⋮ comments
+      1:9 │- /*a*/
+      1:9 │+ /*b*/
+      line.js unminified +1 -1
+      ⋮ comments
+      1:4 │- //a
+      1:4 │+ //b
+      map-block.js unminified +1
+      ⋮ inline source map
+      1:414 │+ 103 bytes, sha256 0dd407a9db0df056feb79d627495baf8
+      map-colon.js unminified +1
+      ⋮ inline source map
+      1:414 │+ 100 bytes, sha256 388463afc3b1bc97bc4bf6dddacc9d11
+      map-forged.js unminified +1 -3
+      ⋮ comments
+      1:414 │- /*
+      2:1 │- 86 bytes, sha256 f5438642abcea004d8b5c8f688ba98cd
+      3:1 │- */
+      ⋮ inline source map
+      1:414 │+ 86 bytes, sha256 f5438642abcea004d8b5c8f688ba98cd
+      map-in-code.js unminified +1
+      ⋮ comments
+      1:413 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      map-index.js unminified +1
+      ⋮ inline source map
+      1:414 │+ 86 bytes, sha256 6ea4181b112794230151d17dc8789f31
+      map-into-code.js unminified +1 -1
+      ⋮ comments
+      1:413 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      ⋮ inline source map
+      1:414 │- 86 bytes, sha256 f5438642abcea004d8b5c8f688ba98cd
+      map-kept.js unminified +1 -1
+      ⋮ comments
+      1:413 │- /*a*/
+      1:413 │+ /*b*/
+      map-line-end.js unminified +1
+      ⋮ comments
+      1:414 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      map-mappings.js unminified +1
+      ⋮ comments
+      1:414 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      map-not-a-map.js unminified +1
+      ⋮ comments
+      1:414 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      map-not-base64.js unminified +1
+      ⋮ comments
+      1:414 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      map-not-json.js unminified +1
+      ⋮ comments
+      1:414 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      map-not-utf8.js unminified +1
+      ⋮ comments
+      1:414 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      map-sentence.js unminified +3
+      ⋮ comments
+      1:414 │+ /*# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      2:1 │+ YWFh YWFh
+      3:1 │+ In0g*/
+      map-then-comment.js unminified +2
+      ⋮ comments
+      2:1 │+ //a
+      ⋮ inline source map
+      1:414 │+ 86 bytes, sha256 f5438642abcea004d8b5c8f688ba98cd
+      map-tight.js unminified +1
+      ⋮ inline source map
+      1:414 │+ 85 bytes, sha256 587f1bfacf18034701f5dbb078ab0239
+      map-twice.js unminified +2
+      ⋮ comments
+      1:414 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      2:1 │+ //# sourceMappingURL=x.js.map
+      map-two-charsets.js unminified +1
+      ⋮ comments
+      1:414 │+ //# sourceMappingURL=data:application/json;charset=utf-8;charse
+      map-utf8.js unminified +1
+      ⋮ inline source map
+      1:414 │+ 99 bytes, sha256 3933ddc1fdd8964524b3664fbb2bf8d6
+      map-version.js unminified +1
+      ⋮ comments
+      1:414 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      map.js unminified +1 -1
+      ⋮ inline source map
+      1:414 │- 86 bytes, sha256 f5438642abcea004d8b5c8f688ba98cd
+      1:414 │+ 102 bytes, sha256 4f43b56416566617f2a4bbfe57e5af2a
+      new.js unminified new +4
+      1:1 │+ //top
+      2:1 │+ f();
+      ⋮ comments
+      2:3 │+ /*b*/
+      same.js formatting only
+      tag-line.jsx unminified +1 -1
+      ⋮ comments
+      2:5 │- //a
+      2:5 │+ //b
+      tag.jsx unminified +1 -1
+      ⋮ comments
+      2:5 │- /*a*/
+      2:5 │+ /*b*/
+      twice.js unminified +1
+      ⋮ comments
+      1:8 │+ /*b*/
+      utf16.js unminified +1 -1
+      ⋮ comments
+      1:9 │- /*a*/
+      1:9 │+ /*b*/"
+    `);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a comment counts with --stat and is shown with --unminify", async () => {
+    const files = { "a/x.js": "f(/*a*/);\n", "b/x.js": "f(/*b*/);\n" };
+    const [stat, shown] = await Promise.all([pretty(files, ["--unminify", "--stat"]), pretty(files, ["--unminify"])]);
+    expect(stat.text).toMatch(/ x\.js │ +2 \+-\n/);
+    expect(shown.text.match(/│[-+] .*/g)).toEqual(["│- /*a*/", "│+ /*b*/"]);
+    expect([stat.exitCode, shown.exitCode]).toEqual([0, 0]);
+  });
+
   test("a comment-only change is not 'formatting only', and neither is a TypeScript type change", async () => {
     const { text, exitCode } = await pretty({
       // Ordinary comments are not in the re-print, so a change to one must not pass as formatting.
@@ -2649,10 +2908,10 @@ describe.concurrent("bun pm diff (engine invariants)", () => {
       [[], ["--json"], ["--stat"]].map(flags => pretty({ ...Object.fromEntries(files), ...added }, flags)),
     );
     expect(text.match(/^\S+ ─+ .*/gm)!.map(line => line.replace(/ ─+/, ""))).toEqual([
-      "bidi.min.js formatting, +2 invisible",
+      "bidi.min.js +2 invisible unminified +1 -1",
       "bom-kept.json formatting only",
       "bom.json formatting, +1 invisible",
-      "comment.min.js formatting, +3 invisible",
+      "comment.min.js +3 invisible unminified +1",
       "edit.css +1 invisible normalized +1 -1",
       "fewer.css formatting only",
       "joiner.css +1 invisible unminified +1 -1",

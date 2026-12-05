@@ -2,6 +2,7 @@
 
 use crate::block::{Block, Zigzag};
 use crate::header::{ColorSpace, Component, Frame};
+use crate::icc::CmykProfile;
 use crate::{Error, MAX_COMPONENTS, Result, fill_up, filled};
 use bun_highway::{JPEG_PIXEL_GROUP, JPEG_ROW_SLACK, JpegChroma};
 
@@ -195,6 +196,8 @@ pub(crate) struct Output {
     looks_ahead: bool,
     strips_done: usize,
     pixels: Vec<[u8; 4]>,
+    /// For CMYK and YCCK. Without one the inks are multiplied.
+    pub(crate) cmyk_profile: Option<CmykProfile>,
 }
 
 impl Output {
@@ -264,6 +267,7 @@ impl Output {
             strip_height: mcu_height,
             strips_done: 0,
             pixels,
+            cmyk_profile: None,
         })
     }
 
@@ -311,9 +315,13 @@ impl Output {
                 let (yellow, k) = (yellow.full_row(y), k.full_row(y));
                 let c = c.get(..width).unwrap_or_default();
                 let cmyk = c.iter().zip(m).zip(yellow).zip(k);
-                pixels.extend(cmyk.map(|(((&c, &m), &y), &k)| {
-                    [mul_div_255(c, k), mul_div_255(m, k), mul_div_255(y, k), 255]
-                }));
+                let cmyk = cmyk.map(|(((&c, &m), &y), &k)| [c, m, y, k]);
+                match &mut self.cmyk_profile {
+                    Some(profile) => pixels.extend(cmyk.map(|cmyk| profile.to_srgb(cmyk))),
+                    None => pixels.extend(cmyk.map(|[c, m, y, k]| {
+                        [mul_div_255(c, k), mul_div_255(m, k), mul_div_255(y, k), 255]
+                    })),
+                }
             }
             (ColorSpace::Ycc | ColorSpace::Ycck, [luma, cb, cr, k @ ..]) => {
                 let chroma = match (cb.upsampling, cr.upsampling) {
@@ -335,12 +343,15 @@ impl Output {
                     let row = pixels.get_mut(y * width..).unwrap_or_default();
                     for (pixel, &k) in row.iter_mut().zip(k.full_row(y)) {
                         let [r, g, b, _] = *pixel;
-                        *pixel = [
-                            mul_div_255(!r, k),
-                            mul_div_255(!g, k),
-                            mul_div_255(!b, k),
-                            255,
-                        ];
+                        *pixel = match &mut self.cmyk_profile {
+                            Some(profile) => profile.to_srgb([!r, !g, !b, k]),
+                            None => [
+                                mul_div_255(!r, k),
+                                mul_div_255(!g, k),
+                                mul_div_255(!b, k),
+                                255,
+                            ],
+                        };
                     }
                 }
             }

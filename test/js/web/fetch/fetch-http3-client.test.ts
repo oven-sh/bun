@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { listen, QuicError } from "node:quic";
 import zlib from "node:zlib";
+import { isRefused } from "../../../_util/until-refused";
 import { frames, tamperingRelay } from "../../node/quic/tampering-relay";
 
 // In-process server with `http1: false` so the build under test binds UDP only.

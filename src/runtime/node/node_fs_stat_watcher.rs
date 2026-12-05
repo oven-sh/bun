@@ -1,7 +1,7 @@
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering, fence};
 use std::thread::{self, ThreadId};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bun_core::strings;
 use bun_core::{Timespec, TimespecMockMode, ZBox, ZStr};
@@ -83,9 +83,13 @@ struct StatPass {
     ticket: bun_jsc::Ticket,
 }
 
+fn to_duration(interval: i32) -> Duration {
+    Duration::from_millis(u64::from(interval.unsigned_abs()))
+}
+
 /// What a pass needs to skip a watcher without touching it: most of a few thousand are not due.
 struct Scheduled {
-    last_check: Instant,
+    next_check: Instant,
     interval: i32,
     watcher: RefPtr<StatWatcher>,
 }
@@ -246,36 +250,34 @@ impl StatWatcherScheduler {
         // Instant.now will not fail on our target platforms.
         let now = Instant::now();
 
-        let mut next_check_ns = u64::MAX;
+        let mut until_next_check = Duration::MAX;
         // Before the queue is taken and `closed` is read: what is closed later raises the flag again.
         let any_closed = this.any_closed.swap(false, Ordering::Acquire);
         let mut scheduled = this.scheduled.lock();
         for Appended(watcher) in this.watchers.pop_batch() {
             scheduled.push(Scheduled {
-                last_check: watcher.created,
+                next_check: watcher.created + to_duration(watcher.interval),
                 interval: watcher.interval,
                 watcher,
             });
         }
         scheduled.retain_mut(|it| {
-            let time_since =
-                u64::try_from(now.duration_since(it.last_check).as_nanos()).expect("int cast");
-            let interval = u64::try_from(it.interval).expect("int cast") * 1_000_000;
             // A little early is fine, so that watchers started one after another end up in one pass.
-            let is_due = time_since >= interval - (interval / 16).min(250_000_000);
+            let interval = to_duration(it.interval);
+            let early = (interval / 16).min(Duration::from_millis(250));
+            let is_due = it.next_check <= now + early;
 
             if (any_closed || is_due) && it.watcher.closed.load(Ordering::Relaxed) {
                 return false;
             }
             if is_due {
-                it.last_check = now;
+                // From the time it was due, or each early check would shorten the interval.
+                it.next_check = it.next_check.max(now) + interval;
                 it.watcher.restat(&pass.ticket);
             }
-            next_check_ns = next_check_ns.min(if is_due {
-                interval
-            } else {
-                interval - time_since
-            });
+            // `append` takes a wait longer than the interval of a new watcher for one to cut short.
+            until_next_check =
+                until_next_check.min(it.next_check.duration_since(now).min(interval));
             true
         });
         if scheduled.len() < scheduled.capacity() / 4 {
@@ -285,7 +287,7 @@ impl StatWatcherScheduler {
         drop(scheduled);
 
         let interval = if contain_watchers {
-            i32::try_from(next_check_ns.div_ceil(1_000_000)).expect("int cast")
+            i32::try_from(until_next_check.as_nanos().div_ceil(1_000_000)).expect("int cast")
         } else {
             0
         };

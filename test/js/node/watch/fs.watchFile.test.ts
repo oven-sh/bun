@@ -243,6 +243,29 @@ describe("fs.watchFile", () => {
     }
   });
 
+  test("the passes of a short interval do not shorten a longer one", async () => {
+    using dir = tempDir("watch-period", { fast: "", slow: "" });
+    const [fast, slow] = ["fast", "slow"].map(name => path.join(String(dir), name));
+    const done = Promise.withResolvers<number>();
+    let time = 1;
+    const toucher = setInterval(() => {
+      time++;
+      for (const file of [fast, slow]) fs.utimesSync(file, time, time);
+    }, 2);
+    let checks = 0;
+    fs.watchFile(fast, { interval: 5 }, () => {});
+    const start = performance.now();
+    fs.watchFile(slow, { interval: 320 }, () => void (++checks === 4 && done.resolve(performance.now() - start)));
+    try {
+      // Only the last check may be early, by a sixteenth of the interval. A slow machine makes it later.
+      expect(await done.promise).toBeGreaterThan(4 * 320 - 21);
+    } finally {
+      clearInterval(toucher);
+      fs.unwatchFile(fast);
+      fs.unwatchFile(slow);
+    }
+  });
+
   test("watchFile returns a shared StatWatcher and unwatchFile stops it", async () => {
     const file = path.join(testDir, "watch.txt");
     const listener1 = () => {};

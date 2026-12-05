@@ -930,6 +930,22 @@ differential(
     });
     const { theirs, ours } = await checkBoth(declarations, functions);
     expect([...ours]).toEqual([...theirs]);
+    // In a type, a name after `typeof` is not the expression that it looks like, and is narrowed by other rules. At a
+    // loop TypeScript gives the name and the expression the type of whichever it checks first, and `bun check` that
+    // of the expression. So behind the statement that is a loop, the expression is read first.
+    const names = references.filter(reference => /^[\w.]+$/.test(reference));
+    const queries = [...product(names, guards, flows, between)].map(([reference, guard, flow, statement], index) => {
+      const read = `const r: never = ${reference};`;
+      const query = `const q: never = null! as typeof ${reference};`;
+      const reads = [`${read} ${query}`, query, `${query} ${read}`];
+      const body = flow
+        .replace("G", () => withReference(guard, reference))
+        .replace("USE", () => reads[statement.startsWith("for") ? 0 : index % reads.length])
+        .replace("M", () => statement);
+      return `(x: U, w: W, arr: U[], tup: [U, U], cw: Readonly<W>, { d }: { d: U }) { ${body} }`;
+    });
+    const ofQueries = await checkBoth(declarations, queries);
+    expect([...ofQueries.ours]).toEqual([...ofQueries.theirs]);
   },
 );
 
@@ -974,6 +990,12 @@ differential(
     );
     const { theirs, ours } = await checkBoth(declarations, functions);
     expect([...ours]).toEqual([...theirs]);
+    // In a type, `x.length` is a name, and the name of a list that still has no type does not read its length.
+    const queries = [...product(variables, writes, flows)].map(
+      ([variable, write, flow]) => `() { ${variable} ${flow.replace("W", () => write)} let n: typeof x.length; }`,
+    );
+    const ofQueries = await checkBoth(declarations, queries);
+    expect([...ofQueries.ours]).toEqual([...ofQueries.theirs]);
   },
 );
 

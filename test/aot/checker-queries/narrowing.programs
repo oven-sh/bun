@@ -345,6 +345,20 @@ if (x instanceof A) {
 } else {
   x;
 }
+//// narrowing/name-of-a-type-query.queries.txt
+# In a type, `a.b` after `typeof` is a name. No optional chain contains it. The expression beside it is narrowed as always.
+name-of-a-type-query.ts:5 type `box.w` = { kind: "a"; n: number; } | undefined
+name-of-a-type-query.ts:5 type `box.w` = { kind: "a"; n: number; }
+name-of-a-type-query.ts:6 type `q` = { kind: "a"; n: number; }
+//// narrowing/name-of-a-type-query.ts
+// In a type, `a.b` after `typeof` is a name. No optional chain contains it. The expression beside it is narrowed as always.
+type Box = { w?: { kind: "a"; n: number } | { kind: "b"; s: string } };
+export function behindAChain(box: Box) {
+  if (box.w?.kind === "a") {
+    const q: typeof box.w = box.w;
+    q;
+  }
+}
 //// narrowing/nullish.queries.txt
 # A comparison with `null`, `undefined` or `void 0` separates the nullish members. A comparison with a local named `undefined` narrows by the type of that local.
 nullish.ts:4 type `x` = null | undefined

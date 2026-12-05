@@ -1811,7 +1811,8 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             )
         };
         if !http2 {
-            return true;
+            let config = self.config.get();
+            return (config.throw_if_routes_need_http2(self.global_this())).is_ok();
         }
         // node:http compat servers and DevServer's HMR/asset routes are HTTP/1-only.
         if is_node_http || has_dev_server {

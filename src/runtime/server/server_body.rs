@@ -1676,6 +1676,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 previous_routes: !self.user_routes.get().is_empty(),
             },
         )?;
+        if !self.config.get().http2 {
+            new_config.throw_if_routes_need_http2(global)?;
+        }
 
         // `apply_reload` moves `new_config.websocket` into the unscanned
         // `self.config` heap box before `write_ws_handler_slots` roots the 7

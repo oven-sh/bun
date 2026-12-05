@@ -182,6 +182,15 @@ impl ServerConfig {
         self.development.is_development()
     }
 
+    pub(crate) fn throw_if_routes_need_http2(&self, global: &JSGlobalObject) -> JsResult<()> {
+        if (self.user_routes_to_build.iter()).any(|it| it.route.grpc.is_some()) {
+            return Err(
+                global.throw_invalid_arguments(format_args!("gRPC routes need http2: true"))
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn memory_cost(&self) -> usize {
         // ignore size_of::<ServerConfig>(), assume already included.
         let mut cost: usize = 0;

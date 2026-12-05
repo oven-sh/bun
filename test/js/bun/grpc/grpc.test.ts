@@ -544,7 +544,7 @@ describe.concurrent("errors", () => {
   });
 
   test("the server does not speak HTTP/2", async () => {
-    await using server = Bun.serve({ port: 0, routes: Echo.routes(echo) });
+    await using server = Bun.serve({ port: 0, fetch: () => new Response() });
     const error = await failure(new Echo.Client(server.url).unary({}));
     expect(error).toMatchObject({ code: Status.UNAVAILABLE, cause: { code: "HTTP2Unsupported" } });
   });
@@ -801,6 +801,15 @@ describe.concurrent("sizes", () => {
     const unary = () => ({ text: String(Bun.ModuleGraph.current === graph) });
     server.reload({ routes: Echo.routes({ unary } as any) });
     expect((await new Echo.Client(server.url).unary({})).text).toBe("true");
+  });
+
+  test("routes need http2: true", async () => {
+    const routes = Echo.routes(echo);
+    expect(() => Bun.serve({ port: 0, routes })).toThrow("gRPC routes need http2: true");
+    expect(() => Bun.serve({ port: 0, routes, tls })).toThrow("gRPC routes need http2: true");
+    await using server = Bun.serve({ port: 0, fetch: () => new Response("before") });
+    expect(() => server.reload({ routes })).toThrow("gRPC routes need http2: true");
+    expect(await (await fetch(server.url)).text()).toBe("before");
   });
 
   test("a slow handler holds the client back", async () => {

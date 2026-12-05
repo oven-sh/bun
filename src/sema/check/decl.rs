@@ -31,6 +31,9 @@ impl Predicate {
 /// `signature.thisParameter` in `Checker::resolved_parameter_types`.
 const THIS_PARAMETER: u32 = u32::MAX;
 
+/// What `sig_params_to_count` passes as the number of parameters.
+const TO_COUNT: usize = usize::MAX - 1;
+
 /// The parameters whose types `sig_params_of_declaration` instantiates, besides a rest parameter.
 #[derive(Copy, Clone)]
 enum Read {
@@ -4791,6 +4794,26 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> Option<TypeId> {
         match params.get(index) {
             Some(param) if param.ty == TypeId::UNRESOLVED && !param.rest => {
+                if let Some(requested) = self.request_undeclared_type_of_parameter(sig, param) {
+                    return Some(requested);
+                }
+                self.get_type_of_parameter(param);
+                Some(self.type_of_parameter_asked_for(sig, index))
+            }
+            _ => self.param_type_at(params, index),
+        }
+    }
+
+    /// The same for the contextual type of an argument. tsgo checks the arguments of a call that has the wrong number of them
+    /// when nothing is in progress (`checkNodeDeferred`), so it isn't a request.
+    pub(super) fn contextual_param_type_at(
+        &mut self,
+        sig: SigId,
+        params: &[SigParam],
+        index: usize,
+    ) -> Option<TypeId> {
+        match params.get(index) {
+            Some(param) if param.ty == TypeId::UNRESOLVED && !param.rest => {
                 self.get_type_of_parameter(param);
                 Some(self.type_of_parameter_asked_for(sig, index))
             }
@@ -4813,6 +4836,12 @@ impl<'p, 's> Checker<'p, 's> {
             return only.first().map_or(TypeId::UNRESOLVED, |param| param.ty);
         }
         TypeId::UNRESOLVED
+    }
+
+    /// `sig_params` for a caller that counts the parameters. It doesn't request the type of one that has a default or a pattern for
+    /// a name, and no type annotation.
+    pub(super) fn sig_params_to_count(&mut self, sig: SigId) -> List<'p, SigParam> {
+        self.sig_params_with_first(sig, TO_COUNT)
     }
 
     /// `sig_params` for a caller at a point where tsgo requests the types of the first `count`
@@ -4893,6 +4922,34 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some((file, p)) = parameter.declaration {
             self.type_of_param(file, p);
         }
+    }
+
+    /// The same request for one that has a default or a pattern for a name, and no type annotation. Returns the answer.
+    #[inline(never)]
+    fn request_undeclared_type_of_parameter(
+        &mut self,
+        sig: SigId,
+        parameter: &SigParam,
+    ) -> Option<TypeId> {
+        let (file, p) = parameter.declaration?;
+        let declaration = &self.hir(file)[p];
+        let has_default = declaration.default.is_some();
+        if !(has_default || parameter.name.is_none()) || declaration.ty.is_some() {
+            return None;
+        }
+        let mapper = match *self.types().sig(sig) {
+            SigData::Decl { mapper, .. } | SigData::Construct { mapper, .. } => mapper,
+            _ => return None,
+        };
+        let requested = self.type_of_param(file, p);
+        if requested == TypeId::UNRESOLVED {
+            return None;
+        }
+        let declared = match has_default {
+            true => self.optional(requested),
+            false => requested,
+        };
+        Some(self.instantiate(declared, mapper))
     }
 
     /// Records that tsgo has assigned `links.resolvedType` of the first `count` of `params`, the
@@ -5007,15 +5064,25 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if count != usize::MAX
             && let Some(&(first, partial)) = self.partial_sig_params.get(&sig)
-            && count.min(partial.len()) <= first
+            && (count == TO_COUNT || count.min(partial.len()) <= first)
         {
             return List::Permanent(partial);
         }
         let scope = self.begin_scope();
         let target = self.instantiated_target(sig);
-        let read = Read::First(count);
+        let is_requested = count != usize::MAX
+            && (count == TO_COUNT || target.is_none())
+            && self.has_type_to_request(file, func);
+        let count = match (count, is_requested) {
+            (TO_COUNT, true) => 0,
+            (TO_COUNT, false) => usize::MAX,
+            _ => count,
+        };
         let cut_around = std::mem::replace(&mut self.cut_parameters, 0);
-        let params = self.sig_params_of_declaration(file, func, mapper, target, read);
+        let params = match is_requested && target.is_none() {
+            true => self.requested_sig_params(file, func, mapper, count),
+            false => self.sig_params_of_declaration(file, func, mapper, target, Read::First(count)),
+        };
         let is_cut = std::mem::replace(&mut self.cut_parameters, cut_around) != 0;
         let first = (params.iter()).position(|param| param.ty == TypeId::UNRESOLVED);
         match (self.end_scope_by_counters(scope), first) {
@@ -5030,6 +5097,155 @@ impl<'p, 's> Checker<'p, 's> {
             }
             _ => List::Own(params.to_vec()),
         }
+    }
+
+    /// True if a parameter of `func` whose type isn't known has a default or a pattern for a name, and no type annotation, so that
+    /// finding its type may find a cycle. Also true if there's a rest parameter, whose type `getParameterCount` requests. False
+    /// for an immediately invoked function expression, see `sig_params_of_declaration`. Without a body, only a default counts.
+    #[inline(never)]
+    fn has_type_to_request(&self, file: FileId, func: FnId) -> bool {
+        let hir = self.hir(file);
+        let has_body = !matches!(hir[func].body, FnBody::None);
+        let is_requested = |p: ParamId| {
+            let param = &hir[p];
+            let may_need_request = has_body && param.flags.contains(Flags::REST)
+                || param.ty.is_none()
+                    && (param.default.is_some()
+                        || has_body
+                            && !matches!(
+                                hir[param.pat].kind,
+                                PatKind::Ident(_) | PatKind::Missing
+                            ));
+            may_need_request && (self.p.pat_types.get(&self.task, &(file, param.pat))).is_none()
+        };
+        (hir[func].params.iter()).any(is_requested)
+            && (self.bound(file))
+                .get_immediately_invoked_function_expression(hir, func)
+                .is_none()
+    }
+
+    /// True if `param_type_asked_at` requests the type of one of `params`.
+    pub(super) fn has_undeclared_type(&self, params: &[SigParam]) -> bool {
+        params.iter().any(|param| {
+            param.declaration.is_some_and(|(file, p)| {
+                let declaration = &self.hir(file)[p];
+                declaration.ty.is_none() && (declaration.default.is_some() || param.name.is_none())
+            })
+        })
+    }
+
+    /// True if `links.resolvedType` of the parameter at `index` is nil after it has been requested, so that the next request may
+    /// find another type.
+    #[cold]
+    pub(super) fn is_type_of_parameter_unassigned(
+        &self,
+        params: &[SigParam],
+        index: usize,
+    ) -> bool {
+        let Some((file, p)) = params.get(index).and_then(|param| param.declaration) else {
+            return false;
+        };
+        let declaration = &self.hir(file)[p];
+        if declaration.ty.is_some() {
+            return false;
+        }
+        match params[index].name.is_none() {
+            true => !self.is_parameter_symbol_resolved(file, p),
+            false => {
+                declaration.default.is_some()
+                    && (self.p.pat_types.get(&self.task, &(file, declaration.pat))).is_none()
+            }
+        }
+    }
+
+    /// `sig_params_of_declaration` for such a function and a caller that requests the types of the first `count` parameters.
+    /// TypeScript requests the type of a parameter where an argument is checked against it, or where `getMinArgumentCount` needs
+    /// it. Which cycle is found depends on that.
+    #[cold]
+    #[inline(never)]
+    fn requested_sig_params(
+        &mut self,
+        file: FileId,
+        func: FnId,
+        mapper: MapperId,
+        count: usize,
+    ) -> Vec<SigParam, &'s Arena> {
+        let hir = self.hir(file);
+        let len = hir[func].params.len();
+        let mut out = Vec::with_capacity_in(len, self.arena);
+        let is_untyped_in_js = self.is_untyped_signature_in_js_file(file, func);
+        let maps_this_only = self.maps_this_only(mapper);
+        for i in 0..len {
+            let parameter = self
+                .requested_parameter(file, func, i, count, is_untyped_in_js)
+                .unwrap_or_else(|| {
+                    let (mapper, read) = (MapperId::IDENTITY, Read::Only(i));
+                    self.sig_params_of_declaration(file, func, mapper, None, read)[0]
+                });
+            let ty = self.instantiate_parameter(&parameter, mapper, maps_this_only, i < count);
+            out.push(SigParam { ty, ..parameter });
+        }
+        out
+    }
+
+    /// Returns the parameter of `func` at `i`, unless nothing has to be requested for its type, or it's known. The type of one at
+    /// `count` or later is `UNRESOLVED`, unless it's a rest parameter.
+    fn requested_parameter(
+        &mut self,
+        file: FileId,
+        func: FnId,
+        i: usize,
+        count: usize,
+        is_untyped_in_js: bool,
+    ) -> Option<SigParam> {
+        let hir = self.hir(file);
+        let p = self.declaration_of_parameter_symbol(file, func, hir[func].params.at(i));
+        let param = &hir[p];
+        let rest = param.flags.contains(Flags::REST);
+        let name = match hir[param.pat].kind {
+            PatKind::Ident(name) => name,
+            _ => Atom::NONE,
+        };
+        let has_default = param.default.is_some();
+        let is_known = (self.p.pat_types.get(&self.task, &(file, param.pat))).is_some();
+        if is_known || !rest && (param.ty.is_some() || !has_default && !name.is_none()) {
+            return None;
+        }
+        let ty = match rest || i < count {
+            true => {
+                let declared = self.type_of_param(file, p);
+                match has_default {
+                    true => self.optional(declared),
+                    false => declared,
+                }
+            }
+            false => {
+                if has_default
+                    && self.task.commits()
+                    && !self.task.is_trusted_about_every_cycle()
+                    && !self.task.was_discarded()
+                {
+                    // Nothing requests it, but it may lead into a cycle that an earlier file enters. A task that finds it is
+                    // discarded.
+                    let cycles = self.cycles;
+                    let early = self.begin_early_parameter();
+                    self.type_of_param(file, p);
+                    self.end_early_parameter(early);
+                    if self.cycles != cycles {
+                        self.task.discard();
+                    }
+                }
+                TypeId::UNRESOLVED
+            }
+        };
+        Some(SigParam {
+            name,
+            ty,
+            optional: has_default || is_untyped_in_js && !rest,
+            rest,
+            is_required_rest: false,
+            declaration: Some((file, p)),
+        })
     }
 
     /// `getSignatureFromDeclaration`: "Include parameter symbol instead of property symbol in the

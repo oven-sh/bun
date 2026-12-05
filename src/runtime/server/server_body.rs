@@ -2256,13 +2256,19 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 ServerRequestContext<SSL, DEBUG, MUX>,
             >());
 
-        let body_hive = crate::webcore::body::hive_alloc(BodyValue::Null);
-        // SAFETY: the slot stays live: `ctx.request_body` and `Request.body` each hold a ref on it.
-        let body_value: *mut BodyValue =
-            unsafe { core::ptr::addr_of_mut!((*body_hive.as_ptr()).value) };
+        let global = server.global_this();
+        let is_transfer_encoding = request_body_length.is_some() && req.has_transfer_encoding();
+        // HTTP/2 and HTTP/3 frame the body by END_STREAM or QUIC FIN, not Content-Length.
+        let has_body = request_body_length.is_some_and(|len| {
+            len > 0 || is_transfer_encoding || (MUX && !resp.request_body_ended())
+        });
+        let body_hive = crate::webcore::body::hive_alloc(if has_body {
+            ctx.pending_request_body(global)
+        } else {
+            BodyValue::Null
+        });
         ctx.request_body.set(Some(body_hive.clone()));
 
-        let global = server.global_this();
         let _context = server.vm().enter_context(server.context.get());
         let signal = AbortSignal::new(global);
         ctx.signal
@@ -2292,30 +2298,8 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
         if let Some(req_len) = request_body_length {
             ctx.request_body_content_len.set(req_len);
-            let is_transfer_encoding = req.has_transfer_encoding();
             ctx.flags.set_is_transfer_encoding(is_transfer_encoding);
-            // HTTP/2 and HTTP/3 frame the body by END_STREAM or QUIC FIN, not Content-Length.
-            if req_len > 0 || is_transfer_encoding || (MUX && !resp.request_body_ended()) {
-                // The buffer is allocated at the first chunk, so a client that lies about the length or aborts wastes no memory.
-                // SAFETY: `body_value` is the hive payload initialized above.
-                unsafe {
-                    *body_value = BodyValue::Locked(crate::webcore::body::PendingValue {
-                        task: Some(ctx_ptr.cast::<c_void>()),
-                        on_start_buffering: Some(
-                            ServerRequestContext::<SSL, DEBUG, MUX>::on_start_buffering_callback,
-                        ),
-                        on_start_streaming: Some(
-                            ServerRequestContext::<SSL, DEBUG, MUX>::on_start_streaming_request_body_callback,
-                        ),
-                        on_readable_stream_available: Some(
-                            ServerRequestContext::<SSL, DEBUG, MUX>::on_request_body_readable_stream_available,
-                        ),
-                        producer: crate::webcore::streams::SourceHandle::ServerRequestBody(
-                            AnyRequestContext::init(ctx_ptr.as_ptr()),
-                        ),
-                        ..crate::webcore::body::PendingValue::new(global)
-                    });
-                }
+            if has_body {
                 ctx.flags.set_is_waiting_for_request_body(true);
                 // uSockets does not buffer, so the handler is registered before JavaScript runs.
                 resp.on_data(

@@ -1098,7 +1098,12 @@ test.concurrent.each([
     }
     const pkgRoot = join(String(dir), "node_modules", "wide-mode-pkg");
     expect(statSync(join(pkgRoot, "lib")).isDirectory()).toBe(true);
-    expect(readdirSync(join(pkgRoot, "empty"))).toEqual([]);
+    // In the cache: on Windows, only files are linked into node_modules.
+    const cache = join(String(dir), ".cache");
+    const extracted = readdirSync(cache, { withFileTypes: true }).filter(
+      e => e.isDirectory() && e.name.startsWith("@GH@"),
+    );
+    expect(extracted.map(({ name }) => readdirSync(join(cache, name, "empty")))).toEqual([[]]);
     expect(readFileSync(join(pkgRoot, "lib", "index.js")).equals(index)).toBe(true);
     expect(readFileSync(join(pkgRoot, "bulk.bin")).equals(bulk)).toBe(true);
     expect(exitCode).toBe(0);

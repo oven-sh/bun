@@ -8249,6 +8249,10 @@
     "default": 800,
     "asan": 3500
   },
+  "cli/check/interfaces-that-a-class-extends.test.ts": {
+    "default": 1300,
+    "asan": 5500
+  },
   "cli/check/names-that-a-literal-assigns-twice.test.ts": {
     "default": 500,
     "asan": 2500

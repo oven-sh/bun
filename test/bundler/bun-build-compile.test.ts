@@ -1746,15 +1746,16 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
           "SIGWINCH: the recording goes on",
           async () => {
             const dir = built;
+            using outDir = tempDir("build-compile-bytecode-order-out", {});
             const record = async (argv: string[], name: string) => {
               await using proc = Bun.spawn({
                 cmd: [join(dir, exe("app")), ...argv],
-                env: { ...bunEnv, BUN_BYTECODE_ORDER_OUT: join(dir, name) },
+                env: { ...bunEnv, BUN_BYTECODE_ORDER_OUT: join(String(outDir), name) },
                 stdout: "pipe",
                 stderr: "pipe",
               });
               const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-              const lines = (await Bun.file(join(dir, name)).text()).split("\n");
+              const lines = (await Bun.file(join(String(outDir), name)).text()).split("\n");
               return { stdout, exitCode, decoded: lines.filter(line => line.startsWith("F ")).length };
             };
             const winch = await record(["SIGWINCH"], "SIGWINCH.order");
@@ -1773,7 +1774,9 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
             "sent %s: the recording is there",
             async how => {
               const dir = built;
-              const out = join(dir, `${signal}-${how.replaceAll(" ", "-")}.order`);
+              // Of its own: processes that start and end together can pick the same temporary name.
+              using outDir = tempDir("build-compile-bytecode-order-out", {});
+              const out = join(String(outDir), "app.order");
               const onTerminal = how.endsWith("on a terminal");
               await using proc = Bun.spawn({
                 cmd: [join(dir, exe("app")), signal, how],

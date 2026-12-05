@@ -75,6 +75,8 @@ interface SpawnSyncResult {
 }
 
 const kFromNode = Symbol("kFromNode");
+const kIsUsedAsStdio = Symbol("kIsUsedAsStdio");
+let readQueuedData: ((handle: unknown) => void) | undefined;
 
 // Sections:
 // 1. Exported child_process functions
@@ -1246,7 +1248,14 @@ class ChildProcess extends EventEmitter {
       this.emit("error", err);
     }
 
+    // Node's loop reports a child's exit after the reads of the same turn: https://github.com/libuv/libuv/blob/v1.51.0/src/unix/linux.c#L1557-L1566
+    const stdioOptions = this.#stdioOptions;
+    const extraPipes = stdioOptions.length > 3 && stdioOptions.includes("socket-fd", 3) ? this.#stdioObject : undefined;
+    if (extraPipes) readExtraPipes(extraPipes);
+
     this.emit("exit", this.exitCode, this.signalCode);
+
+    if (extraPipes) process.nextTick(flushStdio, extraPipes);
 
     this.#maybeClose();
   }
@@ -1351,7 +1360,11 @@ class ChildProcess extends EventEmitter {
             // net.connect({fd}) -> usockets will close it on socket close.
             const fd = handle && handle.stdio[i];
             if (fd == null) return null;
-            return require("node:net").connect({ fd });
+            const socket = require("node:net").connect({ fd });
+            // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js#L473-L483
+            this.#closesNeeded++;
+            socket.once("close", () => this.#maybeClose());
+            return socket;
         }
         return null;
     }
@@ -1824,6 +1837,28 @@ function stopReadingSharedStdio(stdio) {
     if (typeof readStop !== "function") continue;
     readStop.$call(stream);
     stream.pause();
+    stream[kIsUsedAsStdio] = true;
+  }
+}
+
+function isUnreadExtraPipe(stream: StdioStream | null | undefined): stream is $Node.Socket {
+  return !!stream && (stream as $Node.Socket).readable && !stream[kIsUsedAsStdio];
+}
+
+function readExtraPipes(stdio: (StdioStream | null | undefined)[]) {
+  for (let i = 3; i < stdio.length; i++) {
+    const stream = stdio[i];
+    if (!isUnreadExtraPipe(stream)) continue;
+    const handle = (stream as any)._handle;
+    if (handle) (readQueuedData ??= $bindgen("socket_body.bind.ts", "readQueuedData"))(handle);
+  }
+}
+
+// A pipe that nobody reads gets to its end, so that it closes: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js#L317-L332
+function flushStdio(stdio: (StdioStream | null | undefined)[]) {
+  for (let i = 3; i < stdio.length; i++) {
+    const stream = stdio[i];
+    if (isUnreadExtraPipe(stream)) stream.resume();
   }
 }
 

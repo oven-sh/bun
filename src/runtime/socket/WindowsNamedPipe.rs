@@ -21,8 +21,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use bun_boringssl_sys as boringssl;
 use bun_core::timespec;
 use bun_io::{
-    BufferedReader, IoEvent, Owner, Pipe, PipeConnect, PollTag, ReadResult, StreamingWriter,
-    WriteHandler, WriteStatus,
+    BufferedReader, IoEvent, Owner, Pipe, PipeConnect, PollTag, ReadResult, ReaderFlags,
+    StreamingWriter, WriteHandler, WriteStatus,
 };
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{GlobalRef, SysErrorJsc};
@@ -635,6 +635,18 @@ impl Transport for WindowsNamedPipe {
             let _ = self.reader.unpause();
         }
         has_source
+    }
+
+    fn read_queued_data(&self) {
+        if self.wrapper_ref().is_some()
+            || self.flags.get().disconnected()
+            || self.reader.has_flag(ReaderFlags::IS_PAUSED)
+        {
+            return;
+        }
+        if let Some(event) = self.reader.try_read() {
+            self.on_io(event);
+        }
     }
 
     fn shutdown_read(&self) {

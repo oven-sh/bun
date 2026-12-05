@@ -370,6 +370,38 @@ void us_socket_read_now(struct us_socket_t *s) {
     int hangup = poll(&pollfd, 1, 0) == 1 && (pollfd.revents & POLLHUP);
     us_internal_dispatch_ready_poll(&s->p, 0, hangup ? LIBUS_POLL_HANGUP : 0, LIBUS_SOCKET_READABLE);
 }
+
+/* A JS callback of another socket can call this while that socket's dispatch still reads the loop's
+ * receive buffer, so the bytes go through a buffer of this call. */
+void us_socket_read_queued_data(struct us_socket_t *s) {
+    enum { CHUNK_LENGTH = 65536 };
+    char *buf = NULL;
+    for (int total = 0; total < LIBUS_RECV_BUFFER_LENGTH;) {
+        if (us_socket_is_closed(s) || !us_socket_is_established(s) || s->ssl || s->lingering || s->flags.is_ipc ||
+            s->flags.is_paused || !(us_poll_events(&s->p) & LIBUS_SOCKET_READABLE)) {
+            break;
+        }
+        if (!buf && !(buf = us_malloc(CHUNK_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2))) {
+            break;
+        }
+        int length = bsd_recv(us_poll_fd(&s->p), buf + LIBUS_RECV_BUFFER_PADDING, CHUNK_LENGTH, MSG_DONTWAIT);
+        if (length == LIBUS_SOCKET_ERROR && !bsd_would_block()) {
+            /* recv() took the error off the socket, so the loop would never report it. */
+            us_internal_socket_close_raw(s, LIBUS_ERR, NULL);
+            break;
+        }
+        if (length <= 0) {
+            break;
+        }
+        total += length;
+        s = us_dispatch_data(s, buf + LIBUS_RECV_BUFFER_PADDING, length);
+        /* A short read took all that was queued. */
+        if (!s || length < CHUNK_LENGTH) {
+            break;
+        }
+    }
+    us_free(buf);
+}
 #endif
 
 void us_socket_set_owner_holds_tail(struct us_socket_t *s) {

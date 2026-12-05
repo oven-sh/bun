@@ -3738,6 +3738,15 @@ pub(crate) fn has_pending_read(socket: SocketHandle<'_>) -> bool {
     }
 }
 
+/// node:child_process, before a child's 'exit': what the child wrote to a stdio pipe above stderr reaches the parent's stream first, as in Node.
+pub(crate) fn read_queued_data(_: &mut JsScope<'_>, socket: SocketHandle<'_>) {
+    if let SocketHandle::Tcp(this) = socket
+        && !this.flags.get().contains(Flags::IS_PAUSED)
+    {
+        this.socket.get().read_queued_data();
+    }
+}
+
 pub(crate) fn create_socket_pair(cx: &mut JsScope<'_>) -> JsResult<[c_int; 2]> {
     jsc::mark_binding!();
     let global = cx.global();

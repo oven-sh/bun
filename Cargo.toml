@@ -55,6 +55,7 @@ members = [
   "src/threading",
   "src/valkey",
   "src/watcher",
+  "src/zip",
   "src/clap",
   "src/clap_macros",
   "src/crash_handler",
@@ -440,6 +441,7 @@ bun_tar = { path = "src/tar" }
 bun_threading = { path = "src/threading" }
 bun_valkey = { path = "src/valkey" }
 bun_watcher = { path = "src/watcher" }
+bun_zip = { path = "src/zip" }
 bun_clap = { path = "src/clap" }
 bun_clap_macros = { path = "src/clap_macros" }
 bun_crash_handler = { path = "src/crash_handler" }
@@ -564,6 +566,8 @@ opt-level = 3
 
 # Runs for every byte that is compressed or decompressed.
 [profile.dev.package.bun_zlib]
+opt-level = 3
+[profile.dev.package.bun_zip]
 opt-level = 3
 
 # Runs under all of `Intl`, `Date` and `Temporal`, and for every character that is normalized, compared or changes case.

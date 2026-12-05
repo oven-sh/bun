@@ -1,4 +1,5 @@
 use core::cell::{Cell, OnceCell};
+use core::time::Duration;
 use std::os::windows::io::OwnedHandle;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -27,6 +28,18 @@ const MAX_READS_PER_EVENT: usize = 32;
 
 /// A follow-up read that returns less has caught up with the writer, so more reads would only contend with it.
 const SHORT_READ_THRESHOLD: usize = 8 * 1024;
+
+/// libuv's `eof_timeout`.
+const EOF_TIMEOUT: Duration = Duration::from_millis(50);
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum EofTimer {
+    Off,
+    Running,
+    /// A read was requested during this period, so another period follows.
+    Restarted,
+    Expired,
+}
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum FillMode {
@@ -92,6 +105,9 @@ struct Inner {
     should_drain_eagerly: Cell<bool>,
     inflight_read: Cell<Option<InflightRequest>>,
     inflight_write: Cell<Option<InflightRequest>>,
+    eof_timer: Cell<EofTimer>,
+    /// The flush, and then the timer.
+    inflight_shutdown: Cell<Option<Request>>,
 }
 
 /// When a read on a synchronous handle consumes data.
@@ -121,6 +137,8 @@ impl Pipe {
             should_drain_eagerly: Cell::new(false),
             inflight_read: Cell::new(None),
             inflight_write: Cell::new(None),
+            eof_timer: Cell::new(EofTimer::Off),
+            inflight_shutdown: Cell::new(None),
         }))
     }
 
@@ -233,6 +251,7 @@ impl Pipe {
         self.0
             .state
             .set_read_limit(Some(max_len.min(self.0.max_transfer_len)));
+        self.0.restart_eof_timer();
         self.0.maybe_start_read(ConsumeMode::WaitReadable);
     }
 
@@ -240,6 +259,7 @@ impl Pipe {
         self.0
             .state
             .set_read_limit(Some(max_len.min(self.0.max_transfer_len)));
+        self.0.restart_eof_timer();
         self.0.maybe_start_read(ConsumeMode::Immediate);
     }
 
@@ -314,6 +334,25 @@ impl Pipe {
             }
         }
         Ok(None)
+    }
+
+    /// A pipe has no half-close. Like `uv_shutdown`, this waits for the peer to read what was written, and reports `Eof` to the reader once there has been no input for `EOF_TIMEOUT`.
+    pub(super) fn shutdown(&self) {
+        let this = &self.0;
+        debug_assert!(this.inflight_write.is_none());
+        let weak = Rc::downgrade(this);
+        let on_flushed = move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.start_eof_timer();
+            }
+        };
+        // A synchronous handle serializes I/O, so a flush would block behind the pending read.
+        if let Some(IoMode::Overlapped(file)) = this.io_mode.get()
+            && let Ok(request) = file.flush_pipe(on_flushed)
+        {
+            return this.inflight_shutdown.set(Some(request));
+        }
+        this.start_eof_timer();
     }
 
     fn is_stdout_or_stderr(&self) -> bool {
@@ -402,6 +441,59 @@ impl Inner {
     fn cancel_read(&self) {
         self.inflight_read
             .with_taken(|inflight| inflight.as_ref().map(InflightRequest::cancel));
+    }
+
+    fn start_eof_timer(self: &Rc<Self>) {
+        if self.eof_timer.get() != EofTimer::Expired {
+            self.eof_timer.set(EofTimer::Running);
+        }
+        let this = Rc::downgrade(self);
+        let request = Request::delay(&self.state.port, EOF_TIMEOUT, move || {
+            if let Some(this) = this.upgrade() {
+                this.on_eof_timer();
+            }
+        });
+        self.inflight_shutdown.set(Some(request));
+    }
+
+    fn restart_eof_timer(self: &Rc<Self>) {
+        if self.eof_timer.get() == EofTimer::Off {
+            return;
+        }
+        self.eof_timer.set(EofTimer::Restarted);
+        if self.inflight_shutdown.is_none() {
+            self.start_eof_timer();
+        }
+    }
+
+    /// With input left to read, the timer stays off until the next read is requested.
+    fn on_eof_timer(self: Rc<Self>) {
+        self.inflight_shutdown.take();
+        if self.state.has_buffered_event() {
+            return;
+        }
+        if self.eof_timer.get() == EofTimer::Restarted {
+            return self.start_eof_timer();
+        }
+        self.eof_timer.set(EofTimer::Expired);
+        if self.inflight_read.is_some() {
+            // The read can complete first without data, and be followed by another one.
+            self.start_eof_timer();
+            self.cancel_read();
+        } else if self.is_empty() {
+            self.report_eof();
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        !matches!(named_pipe::peek_available(self.handle.raw()), Ok(Some(_)))
+    }
+
+    /// Also to a paused reader: the peer sees the end of its input only when the pipe closes.
+    fn report_eof(self: Rc<Self>) {
+        self.state.buffer_event(ReadEvent::Eof);
+        self.state.set_read_limit(Some(0));
+        self.report_read();
     }
 
     fn maybe_start_read(self: &Rc<Self>, mode: ConsumeMode) {
@@ -605,6 +697,9 @@ impl Inner {
             return self.report_read();
         }
         match status {
+            NTSTATUS::CANCELLED if self.eof_timer.get() == EofTimer::Expired && self.is_empty() => {
+                return self.report_eof();
+            }
             NTSTATUS::CANCELLED => {}
             NTSTATUS::PIPE_EMPTY if named_pipe::set_blocking(self.handle.raw()).is_ok() => {}
             status if NT_ERROR(status) => {

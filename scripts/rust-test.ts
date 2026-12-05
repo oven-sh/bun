@@ -82,6 +82,7 @@ const crates = [
   "bun_webp",
   "bun_websocket",
   "bun_wyhash",
+  "bun_zip",
   "bun_zlib",
   "bun_zstd",
   "bun_zstd_decoder",

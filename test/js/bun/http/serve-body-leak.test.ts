@@ -183,6 +183,7 @@ function createFixture(http2: boolean) {
 // Indexed by Number(http2).
 const fixtures = [createFixture(false), createFixture(true)];
 
+// For the HTTP/2 fixture of a run that selects only HTTP/1.1 tests.
 afterAll(async () => {
   await Promise.all(fixtures.map(fixture => fixture.stop()));
 });
@@ -198,6 +199,9 @@ function measure(http2: boolean, scenario: Scenario): Promise<Report> {
 
 describe.each([false, true])("request body leak (http2: %p)", http2 => {
   const protocol = http2 ? "HTTP/2" : "HTTP/1.1";
+
+  // Ends the HTTP/1.1 fixture before the HTTP/2 one keeps the bodies of /retain too.
+  afterAll(() => fixtures[Number(http2)].stop());
 
   for (const scenario of scenarios) {
     it(

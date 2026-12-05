@@ -500,8 +500,11 @@ unsafe extern "C" {
 
     safe fn Process__dispatchOnBeforeExit(global: &JSGlobalObject, code: u8);
     safe fn Process__dispatchOnExit(global: &JSGlobalObject, code: u8);
-    safe fn Bun__closeAllSQLiteDatabasesForTermination(global: &JSGlobalObject);
-    safe fn Bun__closeAllNodeSqliteDatabasesForTermination(global: &JSGlobalObject);
+    safe fn Bun__closeAllSQLiteDatabasesForTermination(global: &JSGlobalObject, read_only: bool);
+    safe fn Bun__closeAllNodeSqliteDatabasesForTermination(
+        global: &JSGlobalObject,
+        read_only: bool,
+    );
     safe fn Bun__WebView__closeAllForTermination();
     safe fn Zig__GlobalObject__prepareForDestruction(global: &JSGlobalObject);
     safe fn Zig__GlobalObject__forbidExecution(global: &JSGlobalObject);
@@ -2130,24 +2133,29 @@ impl VirtualMachine {
         exit_code
     }
 
-    /// Checkpoint + close the sqlite connections *this* VM opened, while it is
+    /// Close the sqlite connections *this* VM opened, while it is
     /// alive and no user script will touch them again. Never another VM's: a
     /// worker still running when the main thread exits without joining it owns
     /// live objects on another thread; its WAL is recovered on next open, as
     /// after any abrupt exit (and as in Node).
     fn close_sqlite_databases_for_exit(&self) {
-        bun_removable_features::call_removable!(
-            Sqlite,
-            ReturnDefault,
-            Bun__closeAllSQLiteDatabasesForTermination,
-            self.global()
-        );
-        bun_removable_features::call_removable!(
-            Sqlite,
-            ReturnDefault,
-            Bun__closeAllNodeSqliteDatabasesForTermination,
-            self.global()
-        );
+        // SQLite checkpoints in the last close on a file, and a read-only connection cannot.
+        for read_only in [true, false] {
+            bun_removable_features::call_removable!(
+                Sqlite,
+                ReturnDefault,
+                Bun__closeAllSQLiteDatabasesForTermination,
+                self.global(),
+                read_only
+            );
+            bun_removable_features::call_removable!(
+                Sqlite,
+                ReturnDefault,
+                Bun__closeAllNodeSqliteDatabasesForTermination,
+                self.global(),
+                read_only
+            );
+        }
     }
 
     /// Tear down this thread's VM: the one sequence both a finished worker
@@ -2224,7 +2232,7 @@ impl VirtualMachine {
         self.gc_controller.disabled.set(true);
         crate::web_worker::join_child_workers(self.child_workers.take());
         // Children have closed their own; now this VM's sqlite connections
-        // checkpoint and close, before finalizers could.
+        // close, before finalizers could.
         self.close_sqlite_databases_for_exit();
         // The one place the invariant is enforced: nothing below runs until
         // everything that left this thread (pool jobs, fetches, C++

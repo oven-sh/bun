@@ -9,6 +9,7 @@
 #include <wtf/DateMath.h>
 #include <wtf/NumberOfCores.h>
 #include <JavaScriptCore/JSDateMath-v8.h>
+#include <bmalloc/BPlatform.h>
 #include <atomic>
 #include <cassert>
 
@@ -311,6 +312,19 @@ extern "C" void WTF__DumpStackTrace(void** stack, size_t stack_count)
 extern "C" int WTF__numberOfProcessorCores()
 {
     return WTF::numberOfProcessorCores();
+}
+
+#if BENABLE(LIBPAS)
+// bmalloc/pas_scavenger.h, without the rest of libpas's headers.
+extern "C" size_t pas_scavenger_decommit_free_memory(void);
+#endif
+
+// libpas is in ASAN builds and most debug builds, not in a shipped build. Its scavenger thread decommits 300 ms late.
+extern "C" void Bun__Libpas__decommitFreeMemory()
+{
+#if BENABLE(LIBPAS)
+    pas_scavenger_decommit_free_memory();
+#endif
 }
 
 }

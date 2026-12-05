@@ -513,6 +513,7 @@ unsafe extern "C" {
     safe fn Zig__GlobalObject__retireDerivedRealmsForTestIsolation(global: &JSGlobalObject);
     safe fn Zig__GlobalObject__destructOnExit(global: &JSGlobalObject);
     safe fn WebWorker__teardownJSCVM(global: &JSGlobalObject);
+    safe fn Bun__Libpas__decommitFreeMemory();
 }
 
 bun_core::define_scoped_log!(teardown_log, Worker, hidden);
@@ -1660,6 +1661,7 @@ impl VirtualMachine {
         let size = self.garbage_collect(sync);
         if sync {
             bun_core::Global::mimalloc_cleanup(true);
+            Bun__Libpas__decommitFreeMemory();
         }
         size
     }

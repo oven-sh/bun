@@ -335,7 +335,7 @@ impl ClientSession {
                 core::mem::take(&mut st.decoded_headers),
             )
         });
-        let progress = client.receive_from_stream(head, &st.body_buffer, done);
+        let progress = client.receive_from_stream(head, &st.body_buffer, done, false);
         st.body_buffer.clear();
         match progress {
             Ok(StreamProgress::Open) => st.client = Some(client),

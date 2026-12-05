@@ -2738,6 +2738,7 @@ __attribute__((minsize)) static void rerankAfter(Zig::GlobalObject* globalObject
 {
     auto& vm = JSC::getVM(globalObject);
     if (fetches.isEmpty()) {
+        // Nothing else refers to this promise: `fetches` keeps it alive across the allocations below.
         fetches.append(JSC::JSPromise::create(vm, globalObject->promiseStructure()));
         fetches.last()->fulfill(vm, jsUndefined());
     }

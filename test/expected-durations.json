@@ -6840,6 +6840,10 @@
     "windows": 100,
     "windows-aarch64": 100
   },
+  "aot/the-promise-that-ranks-module-mocks-again-outlives-a-collection.test.ts": {
+    "default": 2800,
+    "asan": 29600
+  },
   "aot/unread-class-prototype-snapshot.test.ts": {
     "default": 1100,
     "asan": 820,

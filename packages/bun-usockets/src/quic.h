@@ -104,9 +104,9 @@ us_quic_socket_context_t *us_create_quic_socket_context(
     struct us_loop_t *loop, struct us_bun_socket_context_options_t options,
     unsigned int ext_size, unsigned int idle_timeout_s);
 
-/* Send GOAWAY on every connection and stop accepting new ones; the engine and
- * timer keep running so in-flight streams drain. The UDP socket closes with
- * the last connection, and on_released reports it. */
+/* Send GOAWAY on every connection and answer a new one with CONNECTION_REFUSED;
+ * the engine and timer keep running so in-flight streams drain. The UDP socket
+ * closes with the last connection, and on_released reports it. */
 void us_quic_socket_context_shutdown(us_quic_socket_context_t *ctx);
 /* 1 once the context has no open UDP socket and no connection left. */
 int us_quic_socket_context_is_released(us_quic_socket_context_t *ctx);

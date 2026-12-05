@@ -13,10 +13,9 @@ fn parse_cgroup_line(line: &[u8]) -> Option<(&[u8], &'static [u8], &'static [u8]
     if controllers.is_empty() {
         return Some((group, b"/sys/fs/cgroup", b"memory.max"));
     }
-    (controllers
-        .split(|&it| it == b',')
-        .any(|it| it == b"memory"))
-    .then_some((group, b"/sys/fs/cgroup/memory", b"memory.limit_in_bytes"))
+    strings::split(controllers, b",")
+        .any(|it| it == b"memory")
+        .then_some((group, b"/sys/fs/cgroup/memory", b"memory.limit_in_bytes"))
 }
 
 /// Parses a limit file. `max` means no limit.
@@ -29,8 +28,7 @@ pub fn parse(text: &[u8]) -> Option<usize> {
 fn cgroup_memory_limit() -> Option<usize> {
     use crate::{Fd, File};
     let groups = File::read_from(Fd::cwd(), b"/proc/self/cgroup").ok()?;
-    let limits = groups
-        .split(|&it| it == b'\n')
+    let limits = strings::split(&groups, b"\n")
         .filter_map(parse_cgroup_line)
         .flat_map(|(group, root, file)| {
             let above = core::iter::successors(Some(group), |it| {

@@ -15,6 +15,7 @@ use super::sink::held;
 use super::*;
 use crate::bind::{Decl, MemberOwner, Parent, PatParent};
 use crate::util::SharedSort;
+use bun_core::strings;
 use smallvec::SmallVec;
 use std::ops::ControlFlow;
 
@@ -1021,7 +1022,7 @@ impl<'p, 's> Checker<'p, 's> {
         // `canParseSemicolon`. At another token there is a missing body, which is the node that is marked.
         let next = self.skip_trivia_from(file, end);
         let can_parse_semicolon = matches!(hir.text.get(next as usize), None | Some(b';' | b'}'))
-            || hir.text[end as usize..next as usize].contains(&b'\n');
+            || strings::contains_char(&hir.text[end as usize..next as usize], b'\n');
         can_parse_semicolon && self.iso_first_syntax_error(file, next, next).is_some()
     }
 

@@ -13,9 +13,6 @@ impl Checker<'_, '_> {
     /// Runs `check_plain_assignment` for every `a = b`.
     pub(super) fn check_plain_assignments(&mut self, file: FileId) {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        if hir.kind == FileKind::Declaration {
-            return;
-        }
         let index = self.exprs_by_kind(file);
         for &e in index.of(ExprTag::Assign) {
             if let ExprKind::Assign {

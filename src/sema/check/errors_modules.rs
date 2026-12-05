@@ -837,9 +837,29 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// `resolveAlias(alias)`, limited to its side effects: it also resolves each alias on the way to the target.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_alias_looked_up(&mut self, mut alias: Sym) {
+        let is_discarded = self.serialization_level >= super::sink::MAX_SERIALIZATION_LEVEL;
+        while self.task.file == Some(alias.file)
+            && self.files().flags(alias).contains(SymFlags::ALIAS)
+            && !self.aliases_looked_up.contains_key(&alias)
+        {
+            self.aliases_looked_up.insert(alias, is_discarded);
+            let Some(next) = self.files().alias_links(alias).immediate_target else {
+                break;
+            };
+            alias = next;
+        }
+    }
+
     /// True if something other than the check of its declaration resolves the alias `sym`, which the file declares: a
     /// reference in the file that's checked, or `getNamedMembers` of `typeof globalThis`.
     fn modules_alias_is_used(&self, cx: &Cx<'_>, sym: Sym) -> bool {
+        if self.aliases_looked_up.get(&sym) == Some(&false) {
+            return true;
+        }
         let (hir, bound, files) = (self.hir(cx.file), self.bound(cx.file), self.files());
         let alias = files.symbol(sym).name;
         let all = SymFlags::VALUE | SymFlags::TYPE | SymFlags::NAMESPACE;

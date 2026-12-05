@@ -1879,6 +1879,10 @@ impl<'p, 's> Checker<'p, 's> {
             candidates.push(vec![symbol]);
         }
         for alias in self.aliases_to_try(table, at, ignores_qualification) {
+            // While a message is printed, `resolveAlias` reports the errors of an alias that isn't checked.
+            if self.serialization_level != 0 {
+                self.note_alias_looked_up(alias);
+            }
             let Some(resolved) = self.resolve_alias_or_unknown(alias) else {
                 continue;
             };

@@ -1240,6 +1240,7 @@ impl<'s> Program<'s> {
             unresolved_identifiers: Vec::new(),
             unknown_symbols: Default::default(),
             functions_marked_in_messages: Default::default(),
+            aliases_looked_up: Default::default(),
             withheld_until_the_file_ends: Vec::new(),
             files_with_errors: Default::default(),
             errors_met_in_later_files: Default::default(),
@@ -2267,6 +2268,9 @@ pub struct Checker<'p, 's> {
     unknown_symbols: FxHashMap<ExprId, bool>,
     /// The functions in the file being checked that `isPastLastAssignment` was called for while a type was printed.
     functions_marked_in_messages: crate::util::FxHashSet<crate::node::Node>,
+    /// The aliases in the file being checked that were resolved by the lookup of a name that isn't a
+    /// reference. `true` if `addDiagnostic` discarded the errors.
+    aliases_looked_up: FxHashMap<Sym, bool>,
     /// The files in which this task has found an error since its last commit. See `View::hides`.
     files_with_errors: crate::util::FxHashSet<FileId>,
     /// What the task adds to `Program::errors_met_by_earlier_files` when it commits.

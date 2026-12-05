@@ -119,6 +119,11 @@ bun build <entry points>
   Exclude modules from the bundle (supports wildcards). Alias: <code>-e</code>
 </ParamField>
 
+<ParamField path="--alias" type="string">
+  Substitute a package name, or a prefix of one, when bundling: <code>--alias react=preact/compat</code>. A relative
+  value resolves from the current directory. Can be repeated
+</ParamField>
+
 <ParamField path="--allow-unresolved" type="string" default="*">
   Allow unresolved dynamic import()/require() specifiers matching these glob patterns. Pass <code>''</code> to allow
   opaque specifiers

@@ -200,6 +200,7 @@ export interface BundlerTestInput {
   backend?: "cli" | "api";
 
   // bundler options
+  /** `{{root}}` in a value is replaced with the root of the test, like in `external`. */
   alias?: Record<string, string>;
   assetNaming?: string;
   banner?: string;
@@ -572,8 +573,8 @@ function expectBundled(
     onAfterApiBundle,
     throw: _throw = false,
     timeoutScale: _timeoutScale, // consumed by itBundled when registering the test
-    // esbuild test-suite options with no bun build equivalent (yet)
     alias,
+    // esbuild test-suite options with no bun build equivalent (yet)
     entryPointsAdvanced,
     extensionOrder,
     mangleProps,
@@ -613,6 +614,8 @@ function expectBundled(
     COMPILES_AHEAD_OF_TIME &&
     run &&
     !compile &&
+    // Ahead-of-time compilation does not support `alias`.
+    !alias &&
     !bundleErrors &&
     !bundleWarnings &&
     bundling &&
@@ -649,8 +652,10 @@ function expectBundled(
   if (!ESBUILD && legalComments) {
     throw new UnsupportedOptionError("legalComments not implemented in bun build");
   }
+  if (ESBUILD && alias) {
+    throw new UnsupportedOptionError("alias not implemented in this harness for esbuild");
+  }
   for (const [name, value] of Object.entries({
-    alias,
     entryPointsAdvanced,
     extensionOrder,
     mangleProps,
@@ -752,6 +757,12 @@ function expectBundled(
     if (external) {
       external = external.map(x =>
         typeof x !== "string" ? x : x.replaceAll("{{root}}", root.replaceAll("\\", "\\\\")),
+      );
+    }
+
+    if (alias) {
+      alias = Object.fromEntries(
+        Object.entries(alias).map(([name, value]) => [name, value.replaceAll("{{root}}", root)]),
       );
     }
 
@@ -889,6 +900,7 @@ function expectBundled(
               `--target=${target}`,
               `--format=${format}`,
               external && external.map(x => ["--external", x]),
+              alias && Object.entries(alias).map(([name, value]) => ["--alias", `${name}=${value}`]),
               allowUnresolved !== undefined &&
                 (allowUnresolved.length === 0
                   ? "--reject-unresolved"
@@ -1263,6 +1275,7 @@ function expectBundled(
         const buildConfig: BuildConfig = {
           entrypoints: [...entryPaths, ...(entryPointsRaw ?? [])],
           external,
+          alias,
           allowUnresolved,
           banner,
           format,

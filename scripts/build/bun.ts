@@ -11,7 +11,7 @@
  *   - smoke test: run `<exe> --revision` to catch load-time failures
  */
 
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 import type { Sources } from "../glob-sources.ts";
 import { binaryExpectations, exportList, shimExpectations, strippedExpectations } from "./binary-expectations.ts";
@@ -1007,29 +1007,9 @@ function emitWindowsResources(n: Ninja, cfg: Config): string {
   writeIfChanged(rcFile, rcOut);
 
   // ─── Compile .rc → .res (ninja time) ───
-  // llvm-rc: /FO sets output. `#include "windows.h"` in the .rc resolves
-  // via the INCLUDE env var set by the VS dev shell (vs-shell.ps1) on a
-  // Windows host; when cross-compiling there is no dev shell, so the SDK
-  // and MSVC include dirs from the winsysroot are passed explicitly.
-  const hostWin = cfg.host.os === "windows";
-  const rcFlags: string[] = [];
-  if (cfg.winsysroot !== undefined) {
-    const includeDirs = windowsSysrootIncludeDirs(cfg.winsysroot);
-    // The include dirs are baked into the rc edge at configure time, so the
-    // sysroot must already be populated (configure.ts fetches it in CI
-    // before emitBun). An empty set would only surface later as a cryptic
-    // llvm-rc "windows.h not found" — fail here with the real cause instead.
-    assert(
-      includeDirs.length > 0,
-      `Windows sysroot at ${cfg.winsysroot} has no MSVC/SDK include dirs — is it a complete xwin splat?`,
-    );
-    for (const dir of includeDirs) {
-      rcFlags.push("/I", quote(dir, hostWin));
-    }
-  }
   const resFile = resolve(cfg.buildDir, "windows-app-info.res");
   n.rule("rc", {
-    command: `${quote(cfg.rc, hostWin)} $rcflags /FO $out $in`,
+    command: `${quote(cfg.rc, cfg.host.os === "windows")} /FO $out $in`,
     description: "rc $out",
   });
   n.build({
@@ -1040,40 +1020,9 @@ function emitWindowsResources(n: Ninja, cfg: Config): string {
     // they change. The template is NOT tracked here: it's substituted at
     // configure time, so template edits need a reconfigure (happens rarely).
     implicitInputs: [ico, manifest],
-    vars: { rcflags: rcFlags.join(" ") },
   });
 
   return resFile;
-}
-
-/**
- * Include dirs inside an xwin-style Windows sysroot, for tools that don't
- * understand `/winsysroot` themselves (llvm-rc). Layout:
- *   <root>/VC/Tools/MSVC/<ver>/include
- *   <root>/Windows Kits/10/Include/<sdkver>/{ucrt,shared,um}
- * The SDK "Include" dir is title-case in a real VS/SDK copy and lowercase
- * in an xwin winsysroot-style splat — accept either.
- */
-function windowsSysrootIncludeDirs(winsysroot: string): string[] {
-  const dirs: string[] = [];
-  const msvcRoot = resolve(winsysroot, "VC", "Tools", "MSVC");
-  if (existsSync(msvcRoot)) {
-    for (const ver of readdirSync(msvcRoot)) {
-      const d = resolve(msvcRoot, ver, "include");
-      if (existsSync(d)) dirs.push(d);
-    }
-  }
-  const sdkRoot = resolve(winsysroot, "Windows Kits", "10");
-  const sdkInclude = ["Include", "include"].map(name => resolve(sdkRoot, name)).find(existsSync);
-  if (sdkInclude !== undefined) {
-    for (const ver of readdirSync(sdkInclude)) {
-      for (const sub of ["ucrt", "shared", "um"]) {
-        const d = resolve(sdkInclude, ver, sub);
-        if (existsSync(d)) dirs.push(d);
-      }
-    }
-  }
-  return dirs;
 }
 
 /**

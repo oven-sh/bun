@@ -284,6 +284,8 @@ export interface DirectBuild {
   defines?: Record<string, string | number | true>;
   /** Extra C flags beyond computeDepFlags globals. */
   cflags?: string[];
+  /** Additions for the sources compiled as C++, after `cflags`. */
+  cxxflags?: string[];
   /** Flags for `.asm` sources (nasm). Separate because nasm doesn't share clang's argv shape. */
   nasmflags?: string[];
   /** Include dirs relative to srcDir (no -I prefix). "." for the root. */
@@ -1333,7 +1335,13 @@ function emitDirect(
     const isC = path.endsWith(".c");
     const isAsm = path.endsWith(".S");
     const opts = {
-      flags: [...(isC && isCxx ? ["-x", "c++"] : []), ...libFlags, ...genInc, ...extra],
+      flags: [
+        ...(isC && isCxx ? ["-x", "c++"] : []),
+        ...libFlags,
+        ...(isAsm || (isC && !isCxx) ? [] : (spec.cxxflags ?? [])),
+        ...genInc,
+        ...extra,
+      ],
       orderOnlyInputs: orderOnly,
       implicitInputs: implicit,
     };

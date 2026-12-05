@@ -31,7 +31,7 @@ const ruleVars = {
   copy_exe: [],
   dsymutil: [],
   duplicate_symbols: [],
-  rc: ["rcflags"],
+  rc: [],
   shim_verify: ["spec"],
   smoke_test: [],
   strip: ["stripflags"],

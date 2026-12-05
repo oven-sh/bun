@@ -13,9 +13,11 @@
 import { Glob } from "bun";
 import { describe, expect, test } from "bun:test";
 import { isWindows, tempDir } from "harness";
+import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../../scripts/build/config.ts";
+import { boringssl } from "../../../scripts/build/deps/boringssl.ts";
 import { mimalloc } from "../../../scripts/build/deps/mimalloc.ts";
 import { webkit } from "../../../scripts/build/deps/webkit.ts";
 import { computeDepFlags, computeFlags } from "../../../scripts/build/flags.ts";
@@ -110,6 +112,12 @@ describe.skipIf(isWindows)("Windows cross-compile LTO config (non-windows host)"
     for (const cfg of [resolveWindowsCross(), resolveWindowsCross({ arch: "aarch64" }), freebsd, darwin]) {
       expect((mimalloc.build(cfg) as DirectBuild).cflags).toContain("-fno-builtin-malloc");
     }
+  });
+
+  test("BoringSSL's assembly is not given a C++ standard, which clang-cl warns about", () => {
+    const { cflags, cxxflags } = boringssl.build(resolveWindowsCross({ arch: "aarch64" })) as DirectBuild;
+    expect(cflags!.filter(flag => flag.includes("std"))).toEqual([]);
+    expect(cxxflags).toEqual(["/std:c++17"]);
   });
 
   test("C and C++ outline their atomics on arm64, as rustc does", () => {
@@ -298,6 +306,10 @@ test("no header of Bindgen/ has the name of another: clang-cl looks beside every
   const inBindgen = new Set(headers.filter(path => path.startsWith("Bindgen/")).map(path => basename(path)));
   expect(inBindgen.size).toBeGreaterThan(0);
   expect(headers.filter(path => !path.startsWith("Bindgen/") && inBindgen.has(basename(path)))).toEqual([]);
+});
+
+test("the resource script includes nothing: llvm-rc is not told where the SDK is", () => {
+  expect(readFileSync(join(import.meta.dir, "../../../src/windows-app-info.rc"), "utf8")).not.toContain("#include");
 });
 
 describe("the check for duplicate definitions in COFF inputs", () => {

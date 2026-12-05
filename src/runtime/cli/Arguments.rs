@@ -30,6 +30,7 @@ use crate::cli::colon_list_type::ColonListType;
 use crate::cli::command::{self, Context, Tag as CommandTag};
 use crate::cli::compile_options;
 use crate::cli::concat_params;
+use crate::cli::node_options;
 use crate::cli::startup_options;
 use crate::cli::{DefineColonList, LoaderColonList};
 
@@ -240,12 +241,28 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
     ),
     parse_param!("--require <STR>...                Alias of --preload, for Node.js compatibility"),
     parse_param!("--import <STR>...                 Alias of --preload, for Node.js compatibility"),
+    parse_param!("--experimental-loader <STR>..."),
+    parse_param!("--disable-proto <STR>"),
+    parse_param!("--entry-url"),
+    parse_param!("--experimental-shadow-realm"),
+    parse_param!("--frozen-intrinsics"),
+    parse_param!("--experimental-package-map <STR>"),
+    parse_param!("--experimental-print-required-tla"),
+    parse_param!("--experimental-require-module"),
+    parse_param!("--input-type <STR>"),
+    parse_param!("--no-experimental-require-module"),
+    parse_param!("--no-require-module"),
+    parse_param!("--require-module"),
+    parse_param!("--trace-require-module <STR>"),
     parse_param!("--inspect <STR>?                  Activate Bun's debugger"),
     parse_param!(
         "--inspect-wait <STR>?             Activate Bun's debugger, wait for a connection before executing"
     ),
     parse_param!(
         "--inspect-brk <STR>?              Activate Bun's debugger, set breakpoint on first line of code and wait"
+    ),
+    parse_param!(
+        "--inspect-port <STR>              Set the [host:]port used by the debugger and reported by process.debugPort"
     ),
     parse_param!(
         "--cpu-prof                        Start CPU profiler and write profile to disk on exit"
@@ -295,7 +312,7 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
     ),
     parse_param!("--port <STR>                      Set the default port for Bun.serve"),
     parse_param!("-u, --origin <STR>"),
-    parse_param!("--conditions <STR>...             Pass custom conditions to resolve"),
+    parse_param!("-C, --conditions <STR>...         Pass custom conditions to resolve"),
     parse_param!("--fetch-preconnect <STR>...       Preconnect to a URL while code is loading"),
     parse_param!(
         "--experimental-http2-fetch        Offer h2 in fetch() TLS ALPN. Same as BUN_FEATURE_FLAG_EXPERIMENTAL_HTTP2_CLIENT=1"
@@ -312,11 +329,16 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
     parse_param!(
         "--dns-result-order <STR>          Set the default order of DNS lookup results. Valid orders: verbatim (default), ipv4first, ipv6first"
     ),
+    parse_param!("--experimental-dtls               Enable the experimental node:dtls module."),
     parse_param!(
         "--experimental-stream-iter        Enable the experimental stream/iter API (node:stream/iter, node:zlib/iter)."
     ),
+    parse_param!("--experimental-vfs                Enable the experimental node:vfs module."),
     parse_param!(
         "--expose-gc                       Expose gc() on the global object. Has no effect on Bun.gc()."
+    ),
+    parse_param!(
+        "--enable-source-maps              Apply the source maps of loaded files to error stack traces"
     ),
     parse_param!(
         "--no-deprecation                  Suppress all reporting of the custom deprecation."
@@ -324,6 +346,28 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
     parse_param!(
         "--throw-deprecation               Determine whether or not deprecation warnings result in errors."
     ),
+    parse_param!(
+        "--abort-on-uncaught-exception     Abort instead of exiting when an uncaught exception is not handled."
+    ),
+    parse_param!("--abort_on_uncaught_exception"),
+    parse_param!(
+        "--permission                      Restrict access to files, the network, child processes, workers and native code"
+    ),
+    parse_param!(
+        "--permission-audit                Report what --permission would refuse, and allow it"
+    ),
+    parse_param!("--allow-fs-read <STR>...          With --permission, allow reading a path"),
+    parse_param!("--allow-fs-write <STR>...         With --permission, allow writing a path"),
+    parse_param!("--jitless"),
+    parse_param!("--allow-fs-vfs"),
+    parse_param!("--allow-addons                    With --permission, allow native addons"),
+    parse_param!("--allow-child-process             With --permission, allow child processes"),
+    parse_param!("--allow-ffi                       With --permission, allow bun:ffi"),
+    parse_param!("--allow-inspector                 With --permission, allow the inspector"),
+    parse_param!("--allow-net                       With --permission, allow network access"),
+    parse_param!("--allow-openssl-store"),
+    parse_param!("--allow-wasi                      With --permission, allow WASI"),
+    parse_param!("--allow-worker                    With --permission, allow worker threads"),
     parse_param!("--no-warnings                     Silence all process warnings"),
     parse_param!("--trace-warnings                  Show stack traces on process warnings"),
     parse_param!("--trace-deprecation               Show stack traces on deprecations"),
@@ -378,8 +422,25 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
     parse_param!("--trace-env-js-stack"),
     parse_param!("--trace-env-native-stack"),
     parse_param!("--trace-exit"),
+    parse_param!("--trace-sync-io"),
+    parse_param!("--report-compact"),
+    parse_param!("--report-dir <STR>"),
+    parse_param!("--report-directory <STR>"),
+    parse_param!("--report-exclude-env"),
+    parse_param!("--report-exclude-network"),
+    parse_param!("--report-filename <STR>"),
+    parse_param!("--report-on-fatalerror"),
+    parse_param!("--report-on-signal"),
+    parse_param!("--report-signal <STR>"),
+    parse_param!("--report-uncaught-exception"),
+    parse_param!("--diagnostic-dir <STR>"),
+    parse_param!("--heapsnapshot-signal <STR>"),
+    parse_param!("--use-largepages <STR>"),
     parse_param!("--expose-internals"),
     parse_param!("--stack-trace-limit <STR>"),
+    parse_param!("--debug-port <STR>"),
+    parse_param!("--debug <STR>?"),
+    parse_param!("--debug-brk <STR>?"),
     // node:net reads these two from `process.execArgv`.
     parse_param!("--network-family-autoselection-attempt-timeout <STR>"),
     parse_param!("--tls-keylog <STR>"),
@@ -445,6 +506,7 @@ pub(crate) const UNHANDLED_REJECTIONS_PARAM: usize =
 pub(crate) const CODE_GENERATION_PARAM: usize =
     startup_options::index_of_long(AUTO_PARAMS, b"disallow-code-generation-from-strings");
 pub(crate) const INSTALL_PARAM: usize = startup_options::index_of_long(AUTO_PARAMS, b"install");
+pub(crate) const LOADER_PARAM: usize = startup_options::index_of_long(AUTO_PARAMS, b"loader");
 /// These need `Feature::HotReload` besides what their rows say.
 pub(crate) const HOT_RELOAD_PARAMS: [usize; 2] = [
     startup_options::index_of_long(AUTO_PARAMS, b"watch"),
@@ -482,6 +544,19 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
         (Long(b"preload"), RuntimeCode),
         (Long(b"require"), RuntimeCode),
         (Long(b"import"), RuntimeCode),
+        (Long(b"experimental-loader"), RuntimeCode),
+        (Long(b"disable-proto"), RuntimeCode),
+        (Long(b"entry-url"), RuntimeCode),
+        (Long(b"experimental-shadow-realm"), RuntimeCode),
+        (Long(b"frozen-intrinsics"), RuntimeCode),
+        (Long(b"experimental-package-map"), RuntimeCode),
+        (Long(b"experimental-print-required-tla"), RuntimeCode),
+        (Long(b"experimental-require-module"), RuntimeCode),
+        (Long(b"input-type"), RuntimeCode),
+        (Long(b"no-experimental-require-module"), RuntimeCode),
+        (Long(b"no-require-module"), RuntimeCode),
+        (Long(b"require-module"), RuntimeCode),
+        (Long(b"trace-require-module"), RuntimeCode),
         (
             Long(b"inspect"),
             RuntimeRequirement::Feature(Feature::Inspector),
@@ -494,8 +569,13 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
             Long(b"inspect-brk"),
             RuntimeRequirement::Feature(Feature::Inspector),
         ),
+        (Long(b"inspect-port"), Nothing),
         (
             Long(b"cpu-prof"),
+            RuntimeRequirement::Feature(Feature::Profilers),
+        ),
+        (
+            Long(b"prof"),
             RuntimeRequirement::Feature(Feature::Profilers),
         ),
         (Long(b"cpu-prof-name"), Nothing),
@@ -539,10 +619,29 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
         (Long(b"max-http-header-size"), Nothing),
         (Long(b"insecure-http-parser"), Nothing),
         (Long(b"dns-result-order"), Nothing),
+        (Long(b"experimental-dtls"), Nothing),
         (Long(b"experimental-stream-iter"), Nothing),
+        (Long(b"experimental-vfs"), WholeRuntime),
         (Long(b"expose-gc"), Nothing),
+        (Long(b"enable-source-maps"), Nothing),
         (Long(b"no-deprecation"), Nothing),
         (Long(b"throw-deprecation"), Nothing),
+        (Long(b"abort-on-uncaught-exception"), Nothing),
+        (Long(b"abort_on_uncaught_exception"), Nothing),
+        (Long(b"permission"), WholeRuntime),
+        (Long(b"permission-audit"), WholeRuntime),
+        (Long(b"allow-fs-read"), Nothing),
+        (Long(b"allow-fs-write"), Nothing),
+        (Long(b"jitless"), RuntimeCode),
+        (Long(b"allow-fs-vfs"), Nothing),
+        (Long(b"allow-addons"), Nothing),
+        (Long(b"allow-child-process"), Nothing),
+        (Long(b"allow-ffi"), Nothing),
+        (Long(b"allow-inspector"), Nothing),
+        (Long(b"allow-net"), Nothing),
+        (Long(b"allow-openssl-store"), Nothing),
+        (Long(b"allow-wasi"), Nothing),
+        (Long(b"allow-worker"), Nothing),
         (Long(b"no-warnings"), Nothing),
         (Long(b"trace-warnings"), Nothing),
         (Long(b"trace-deprecation"), Nothing),
@@ -588,11 +687,28 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
         (Long(b"trace-env-js-stack"), WholeRuntime),
         (Long(b"trace-env-native-stack"), Nothing),
         (Long(b"trace-exit"), WholeRuntime),
+        (Long(b"trace-sync-io"), WholeRuntime),
+        (Long(b"use-largepages"), Nothing),
+        (Long(b"diagnostic-dir"), Nothing),
+        (Long(b"heapsnapshot-signal"), WholeRuntime),
+        (Long(b"report-compact"), WholeRuntime),
+        (Long(b"report-dir"), WholeRuntime),
+        (Long(b"report-directory"), WholeRuntime),
+        (Long(b"report-exclude-env"), WholeRuntime),
+        (Long(b"report-exclude-network"), WholeRuntime),
+        (Long(b"report-filename"), WholeRuntime),
+        (Long(b"report-on-fatalerror"), WholeRuntime),
+        (Long(b"report-on-signal"), WholeRuntime),
+        (Long(b"report-signal"), WholeRuntime),
+        (Long(b"report-uncaught-exception"), WholeRuntime),
         (
             Long(b"expose-internals"),
             RuntimeRequirement::Feature(Feature::InternalForTesting),
         ),
         (Long(b"stack-trace-limit"), Nothing),
+        (Long(b"debug-port"), Nothing),
+        (Long(b"debug"), Nothing),
+        (Long(b"debug-brk"), Nothing),
         (
             Long(b"debug-aot"),
             RuntimeRequirement::Feature(Feature::AotCompiler),
@@ -1073,6 +1189,14 @@ static BASE_RUNTIME_TRANSPILER_TABLE: &clap::ConvertedTable =
 fn tag_table(cmd: CommandTag) -> &'static clap::ConvertedTable {
     match cmd {
         CommandTag::AutoCommand => AUTO_TABLE,
+        _ => table_of_named_command(cmd),
+    }
+}
+
+#[inline(never)]
+fn table_of_named_command(cmd: CommandTag) -> &'static clap::ConvertedTable {
+    bun_removable_features::removable_definition!(Tools, table_of_named_command);
+    match cmd {
         CommandTag::RunCommand | CommandTag::RunAsNodeCommand => RUN_TABLE,
         CommandTag::BuildCommand => BUILD_TABLE,
         CommandTag::CompileCommand => COMPILE_TABLE,
@@ -1094,6 +1218,9 @@ static Bun__Node__ProcessNoDeprecation: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 #[unsafe(no_mangle)]
 static Bun__Node__ProcessThrowDeprecation: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[unsafe(no_mangle)]
+pub(crate) static Bun__Node__AbortOnUncaughtException: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 #[unsafe(no_mangle)]
 pub(crate) static Bun__Node__ProcessNoWarnings: core::sync::atomic::AtomicBool =
@@ -1136,8 +1263,20 @@ pub(crate) use bun_bunfig::arguments::{load_config_path, load_config_with_cmd_ar
 
 /// node aliases `-pe` to `--print --eval` as a whole token (node_options.cc):
 /// it can't be a short in either runtime, being ambiguous with `-p` carrying
-/// the attached value `e`. Bun's `-p` takes the code, so `-pe X` is `-p X`.
-pub(crate) const NODE_SHORT_ALIASES: &[(&[u8], &[u8])] = &[(b"-pe", b"-p")];
+/// the attached value `e`. Bun's `-p` takes the code, so `-pe X` and `-p -e X` are `-p X`.
+pub(crate) const NODE_SHORT_ALIASES: &[(&[u8], &[u8])] = &[
+    (b"-pe", b"-p"),
+    (b"-p=-e", b"-p"),
+    (b"-p=--eval", b"-p"),
+    (b"--print=-e", b"-p"),
+    (b"--print=--eval", b"-p"),
+    (b"-C", b"--conditions"),
+];
+
+/// Whether a value of `--loader` is Bun's `.ext:loader` and not a module of hooks.
+pub(crate) fn is_loader_of_extension(value: &[u8]) -> bool {
+    strings::contains_char(value, b':') && strings::index_of_any(value, b"/\\").is_none()
+}
 
 /// `--disallow-code-generation-from-strings[=<value>]`. Raises the process's level; never lowers it.
 fn disallow_code_generation_from_strings(value: &[u8]) {
@@ -1174,6 +1313,55 @@ pub(crate) fn disallow_code_generation_from_strings_as_compiled(embedded: &[&bun
 /// `command::tag_params(cmd)` does a runtime lookup of the per-subcommand
 /// param table, and the per-`cmd` blocks below are guarded by
 /// `if matches!(cmd, …)`.
+/// Whether this command line starts other processes, or works for a command that runs no program.
+#[cold]
+#[inline(never)]
+fn only_launches(cmd: CommandTag) -> bool {
+    bun_removable_features::removable_definition!(Tools, only_launches);
+    use cli::script_or_command::{directory_of_cwd, is_script_or_executable};
+    let is_run_command = cmd == CommandTag::RunCommand;
+    if !is_run_command && cmd != CommandTag::AutoCommand {
+        return false;
+    }
+    let options = clap::ParseOptions {
+        stop_after_positional_at: if is_run_command { 2 } else { 1 },
+        short_aliases: if is_run_command {
+            &[]
+        } else {
+            NODE_SHORT_ALIASES
+        },
+        node_flag_takes_value: Some(node_options::long_flag_takes_value),
+        ..Default::default()
+    };
+    let Ok(args) = clap::parse_with_table::<clap::Help>(tag_table(cmd), options) else {
+        return false;
+    };
+    let flags: [&[u8]; 4] = [b"--help", b"--workspaces", b"--parallel", b"--sequential"];
+    if flags.into_iter().any(|flag| args.flag(flag)) || !args.options(b"--filter").is_empty() {
+        return true;
+    }
+    if !is_run_command {
+        if args.flag(b"--version") || args.flag(b"--revision") {
+            return true;
+        }
+        if let Some(script) = args.option(b"--eval").or_else(|| args.option(b"--print")) {
+            return script == cli::lint_command::PROGRAM_IS_ON_STDIN
+                || bun_install::package_manager::security_scanner::is_entry(script);
+        }
+    }
+    let target = match args.positionals() {
+        [b"run", target, ..] => target,
+        [b"run"] | [] => return is_run_command && !args.flag(b"--interactive"),
+        [target, ..] => target,
+    };
+    let mut buffer = bun_paths::path_buffer_pool::get();
+    match args.option(b"--cwd") {
+        Some(given) => is_script_or_executable(target, &directory_of_cwd(given), is_run_command),
+        None => bun_core::getcwd(&mut buffer)
+            .is_ok_and(|cwd| is_script_or_executable(target, cwd.as_bytes(), is_run_command)),
+    }
+}
+
 pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::TransformOptions> {
     let mut diag = clap::Diagnostic::default();
     let table = tag_table(cmd);
@@ -1181,8 +1369,21 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     let may_refuse_options =
         cmd == CommandTag::AutoCommand && startup_options::may_refuse_options();
     let mut unknown_long_flags: Vec<clap::UnknownLongFlag<'static>> = Vec::new();
+    let takes_node_options = matches!(
+        cmd,
+        CommandTag::AutoCommand
+            | CommandTag::RunCommand
+            | CommandTag::RunAsNodeCommand
+            | CommandTag::TestCommand
+    );
+    let as_node = (cmd == CommandTag::RunAsNodeCommand).then(node_options::load_as_node);
+    let preset_args = match (&as_node, takes_node_options) {
+        (Some(command_line), _) => command_line.flags,
+        (None, true) => node_options::load(|| only_launches(cmd)),
+        (None, false) => &[],
+    };
 
-    let args = match clap::parse_with_table::<clap::Help>(
+    let mut args = match clap::parse_with_table::<clap::Help>(
         table,
         clap::ParseOptions {
             diagnostic: Some(&mut diag),
@@ -1197,11 +1398,19 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                 _ => &[],
             },
             unknown_long_flags: Some(&mut unknown_long_flags),
+            preset_args,
+            reads_only_preset_args: as_node.is_some(),
+            // `bun test` ignores such a flag, and the next argument is a filter.
+            node_flag_takes_value: (takes_node_options && cmd != CommandTag::TestCommand)
+                .then_some(node_options::long_flag_takes_value as fn(&[u8]) -> bool),
             ..Default::default()
         },
     ) {
         Ok(a) => a,
         Err(err) => {
+            if takes_node_options && bun_standalone_graph::Graph::get_ref().is_none() {
+                node_options::check_command_line();
+            }
             // Report useful error and exit
             let _ = diag.report(Output::error_writer(), err);
             if !is_removed(Feature::Tools) {
@@ -1222,7 +1431,19 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     }
 
     if !unknown_long_flags.is_empty() {
+        for flag in unknown_long_flags.iter().filter(|_| takes_node_options) {
+            if let Some(opposite) = node_options::overruled_by(flag.name) {
+                args.clear_flag(&opposite);
+            }
+        }
+        crate::permission::refuse_flag_among_quotes(unknown_long_flags.iter().map(|it| it.name));
         compile_options::reject_unknown_flags(cmd, &unknown_long_flags);
+    }
+    if takes_node_options
+        && as_node.is_none()
+        && !(unknown_long_flags.is_empty() && preset_args.is_empty())
+    {
+        node_options::check_command_line();
     }
 
     if cmd == CommandTag::AutoCommand {
@@ -1260,6 +1481,8 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             );
             Global::exit(1);
         }
+        #[cfg(windows)]
+        bun_sys::save_working_directory_of_drive();
         // Store the post-chdir physical path (mirrors process.chdir) so
         // process.cwd(), path.resolve, and the resolver agree on one form.
         let mut phys = bun_paths::path_buffer_pool::get();
@@ -1380,7 +1603,15 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
 
     // Node added a `--loader` flag (that's kinda like `--register`). It's
     // completely different from ours.
-    let loader_tuple = if cmd != CommandTag::RunAsNodeCommand {
+    let loader_tuple = if matches!(cmd, CommandTag::AutoCommand | CommandTag::RunCommand) {
+        // What is not `.ext:loader` is Node's, for `internal/process/pre_execution`.
+        let ours: Vec<&[u8]> = (args.options(b"--loader").iter().copied())
+            .filter(|it| is_loader_of_extension(it))
+            .collect();
+        ctx.runtime_options.has_node_loader = ours.len() < args.options(b"--loader").len()
+            || !args.options(b"--experimental-loader").is_empty();
+        LoaderColonList::resolve(&ours)?
+    } else if cmd != CommandTag::RunAsNodeCommand {
         LoaderColonList::resolve(args.options(b"--loader"))?
     } else {
         ColonListType {
@@ -1412,6 +1643,14 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     // we never actually supported inject.
     // opts.inject = args.options(b"--inject");
     opts.env_files = slice_to_owned(args.options(b"--env-file"));
+    if cmd != CommandTag::RunAsNodeCommand
+        && takes_node_options
+        && !args.flag(b"--no-env-file")
+        && (unknown_long_flags.iter()).any(|it| it.name == b"env-file-if-exists")
+    {
+        opts.env_files_add_to_defaults = opts.env_files.is_empty();
+        node_options::add_optional_env_files(&mut opts.env_files);
+    }
     opts.extension_order = slice_to_owned(args.options(b"--extension-order"));
 
     if args.flag(b"--no-env-file") {
@@ -1426,6 +1665,11 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     }
 
     ctx.passthrough = slice_to_owned(args.remaining());
+    if let Some(command_line) = as_node {
+        let mut rest = command_line.rest.into_iter();
+        ctx.positionals = rest.next().into_iter().collect();
+        ctx.passthrough = rest.collect();
+    }
 
     if matches!(
         cmd,
@@ -1434,6 +1678,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             | CommandTag::BuildCommand
             | CommandTag::CompileCommand
             | CommandTag::TestCommand
+            | CommandTag::RunAsNodeCommand
     ) {
         if !args.options(b"--conditions").is_empty() {
             opts.conditions = slice_to_owned(args.options(b"--conditions"));
@@ -1445,7 +1690,18 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         }
     }
 
-    Global::set_ca_store_from_flags(|flag| args.flag(flag));
+    if takes_node_options {
+        let refuses_system_ca = (unknown_long_flags.iter())
+            .any(|flag| flag.name.ends_with(b"no-use-system-ca"))
+            && node_options::flag_of_process("--use-system-ca") == Some(false);
+        let has_flag = |flag| args.flag(flag) && !(refuses_system_ca && flag == b"--use-system-ca");
+        node_options::set_ca_store_from_flags(has_flag);
+        if refuses_system_ca {
+            Global::ignore_node_use_system_ca();
+        }
+    } else {
+        Global::set_ca_store_from_flags(|flag| args.flag(flag));
+    }
 
     // runtime commands
     if matches!(
@@ -1455,10 +1711,74 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             | CommandTag::TestCommand
             | CommandTag::RunAsNodeCommand
     ) {
+        let has_node_flag = |name: &'static str| {
+            !(unknown_long_flags.is_empty() && preset_args.is_empty())
+                && node_options::flag_of_process(name) == Some(true)
+        };
+        // `--watch-path` implies it.
+        let is_watched = env_var::BUN_INTERNAL_WATCHER_PID
+            .get()
+            .is_some_and(is_parent);
+        let watches = args.flag(b"--watch")
+            || (cmd != CommandTag::TestCommand
+                && !is_watched
+                && (has_node_flag("--watch") || node_options::preset_asks_to_watch()));
+        let may_be_node = matches!(cmd, CommandTag::AutoCommand | CommandTag::RunAsNodeCommand);
+        let runs_tests = may_be_node && (has_node_flag("--test") || has_node_flag("--bench"));
+        let watches_like_node = may_be_node
+            && watches
+            && !runs_tests
+            && (cmd == CommandTag::RunAsNodeCommand
+                || (ctx.positionals.is_empty() && node_options::only_node_asks_to_watch()));
+        ctx.runtime_options.watches_like_node = watches_like_node;
+        let node_runner = runs_tests || watches_like_node;
+        ctx.runtime_options.node_runner = node_runner;
+        if has_node_flag("--process-timeout") {
+            ctx.runtime_options.process_timeout =
+                node_options::text_of_process("--process-timeout");
+        }
+        if is_watched {
+            report_to_watcher();
+        }
+        if has_node_flag("--experimental-bench") {
+            bun_resolve_builtins::Gate::Bench.set_open(true);
+        }
+        if node_options::is_node() && !has_node_flag("--experimental-quic") {
+            bun_resolve_builtins::Gate::Quic.set_open(false);
+        }
+        if !(unknown_long_flags.is_empty() && preset_args.is_empty())
+            && node_options::flag_of_process("--experimental-sqlite") == Some(false)
         {
-            let preloads = args.options(b"--preload");
-            let preloads2 = args.options(b"--require");
-            let preloads3 = args.options(b"--import");
+            bun_resolve_builtins::Gate::Sqlite.set_open(false);
+        }
+        {
+            use bun_options_types::node_module_flags::{HAS_LOCAL_STORAGE_FILE, WEB_STORAGE};
+            use core::sync::atomic::Ordering::Relaxed;
+            let has_node_flags = !(unknown_long_flags.is_empty() && preset_args.is_empty());
+            let has_file =
+                has_node_flags && node_options::text_of_process("--localstorage-file").is_some();
+            // On by default in Node.js. Libraries take them for the signs of a browser, so `bun` has to be asked.
+            let is_wanted = has_file
+                || cmd == CommandTag::RunAsNodeCommand
+                || (has_node_flags
+                    && bun_removable_features::removable_body!(NodeOptions, ReturnDefault, {
+                        let options = node_options::process();
+                        options.has("--experimental-webstorage")
+                            || options.has("--experimental-storage-inspection")
+                    }));
+            let is_enabled = !has_node_flags
+                || node_options::flag_of_process("--experimental-webstorage") != Some(false);
+            WEB_STORAGE.store(is_wanted && is_enabled, Relaxed);
+            HAS_LOCAL_STORAGE_FILE.store(has_file, Relaxed);
+        }
+        {
+            // The runner loads them itself, once its root test exists.
+            let preloads_of = |name: &'static [u8]| -> &[&'static [u8]] {
+                if node_runner { &[] } else { args.options(name) }
+            };
+            let preloads = preloads_of(b"--preload");
+            let preloads2 = preloads_of(b"--require");
+            let preloads3 = preloads_of(b"--import");
             let preload4 = env_var::BUN_INSPECT_PRELOAD.get();
             if may_refuse_options && preload4.is_some() {
                 startup_options::reject_unusable_inspect_preload();
@@ -1492,7 +1812,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
 
         if args.flag(b"--hot") {
             ctx.debug.hot_reload = HotReload::Hot;
-        } else if args.flag(b"--watch") {
+        } else if watches && !node_runner {
             ctx.debug.hot_reload = HotReload::Watch;
 
             // Windows applies this to the watcher child process.
@@ -1503,7 +1823,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             }
         }
         ctx.debug.no_clear_screen = args.flag(b"--no-clear-screen");
-        ctx.debug.watch_flag = args.flag(b"--watch");
+        ctx.debug.watch_flag = watches && !node_runner;
         ctx.debug.watch_kill_signal_arg = args.option(b"--watch-kill-signal").map(Into::into);
 
         if let Some(origin) = args.option(b"--origin") {
@@ -1524,6 +1844,24 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             opts.allow_addons = Some(false);
         }
 
+        if args.flag(b"--permission") || args.flag(b"--permission-audit") {
+            // The compiler leaves out what the library does for it.
+            if startup_options::may_refuse_options() {
+                Output::err_generic("--permission can't be used with this executable", ());
+                Global::exit(1);
+            }
+            crate::permission::enable(&args);
+            if crate::permission::refuses(crate::permission::Scope::Addon, b"") {
+                opts.allow_addons = Some(false);
+            }
+            opts.disable_default_env_files = true;
+            bun_jsc::runtime_transpiler_cache::IS_DISABLED
+                .store(true, core::sync::atomic::Ordering::Relaxed);
+        } else if crate::permission::has_grant_flag(&args) {
+            bun_core::pretty_errorln!("TypeError [ERR_MISSING_OPTION]: --permission is required");
+            Global::exit(1);
+        }
+
         if args.flag(b"--no-ffi-cc") {
             opts.allow_ffi_cc = Some(false);
         }
@@ -1539,37 +1877,33 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                 Some(v) => Some(*v),
                 None => {
                     Output::err_generic(
-                        "Invalid value for --unhandled-rejections: \"{}\". Must be one of \"strict\", \"throw\", \"warn\", \"none\", \"warn-with-error-code\"\n",
+                        "invalid value for --unhandled-rejections: \"{}\". Must be one of \"strict\", \"throw\", \"warn\", \"none\", \"warn-with-error-code\"\n",
                         format_args!("{}", BStr::new(unhandled_rejections)),
                     );
                     Global::exit(1);
                 }
             };
+        } else if cmd == CommandTag::RunAsNodeCommand {
+            opts.unhandled_rejections = Some(api::UnhandledRejections::Throw);
         }
 
         if let Some(port_str) = args.option(b"--port") {
-            if cmd == CommandTag::RunAsNodeCommand {
-                // TODO: prevent `node --port <script>` from working
-                ctx.runtime_options.eval.script = port_str;
-                ctx.runtime_options.eval.eval_and_print = true;
-            } else {
-                opts.port = match strings::parse_int::<u16>(port_str, 10) {
-                    Ok(v) => Some(v),
-                    Err(_) => {
-                        Output::err_fmt(bun_core::fmt::out_of_range(
-                            port_str,
-                            bun_core::fmt::OutOfRangeOptions {
-                                field_name: b"--port",
-                                min: 0,
-                                max: u16::MAX as i64,
-                                msg: b"",
-                            },
-                        ));
-                        bun_core::note!("To evaluate TypeScript here, use 'bun --print'");
-                        Global::exit(1);
-                    }
-                };
-            }
+            opts.port = match strings::parse_int::<u16>(port_str, 10) {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    Output::err_fmt(bun_core::fmt::out_of_range(
+                        port_str,
+                        bun_core::fmt::OutOfRangeOptions {
+                            field_name: b"--port",
+                            min: 0,
+                            max: u16::MAX as i64,
+                            msg: b"",
+                        },
+                    ));
+                    bun_core::note!("To evaluate TypeScript here, use 'bun --print'");
+                    Global::exit(1);
+                }
+            };
         }
 
         if let Some(size_str) = args.option(b"--max-http-header-size") {
@@ -1612,11 +1946,9 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                 Some(bun_options_types::offline_mode::OfflineMode::Latest);
         }
 
-        if args.flag(b"--no-install") {
+        if args.flag(b"--no-install") || crate::permission::is_enabled() {
             ctx.debug.global_cache = options::GlobalCache::disable;
-        } else if args.flag(b"-i") && cmd != CommandTag::RunAsNodeCommand {
-            // Under node emulation `-i` is node's --interactive alias, not
-            // --install=fallback (auto-install is meaningless there).
+        } else if args.flag(b"-i") {
             ctx.debug.global_cache = options::GlobalCache::fallback;
         } else if let Some(enum_value) = args.option(b"--install") {
             // -i=auto --install=force, --install=disable
@@ -1635,28 +1967,33 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         }
 
         if let Some(script) = args.option(b"--print") {
-            ctx.runtime_options.eval.script = script;
+            ctx.runtime_options.eval.script = script.strip_prefix(b"--eval=").unwrap_or(script);
             ctx.runtime_options.eval.eval_and_print = true;
         } else if let Some(script) = args.option(b"--eval") {
             ctx.runtime_options.eval.script = script;
         }
         ctx.runtime_options.if_present = args.flag(b"--if-present");
         ctx.runtime_options.smol = args.flag(b"--smol");
-        // To `node`, `--check` means something else.
-        ctx.runtime_options.check = args.flag(b"--check") && cmd != CommandTag::RunAsNodeCommand;
+        ctx.runtime_options.check = args.flag(b"--check");
         // Decided here: on Windows the process that starts it again is set up right after this.
         if ctx.runtime_options.check || compile_options::checks_before_each_run(cmd, &args) {
             super::watch_instead_of_hot_for_check(ctx);
         }
         let restarts = ctx.debug.hot_reload == HotReload::Watch;
         super::apply_watch_mode_flags(ctx, restarts);
-        // node's `-i` is an alias for --interactive; elsewhere `-i` is --install=fallback.
+        // `-i` is --install=fallback, which means nothing without code to run.
         ctx.runtime_options.interactive = args.flag(b"--interactive")
-            || (cmd == CommandTag::RunAsNodeCommand && args.flag(b"-i"));
+            || (args.flag(b"-i")
+                && cmd == CommandTag::AutoCommand
+                && ctx.positionals.is_empty()
+                && ctx.runtime_options.eval.script.is_empty());
         ctx.runtime_options.preconnect = args.options(b"--fetch-preconnect").to_vec();
         ctx.runtime_options.experimental_http2_fetch = args.flag(b"--experimental-http2-fetch");
         ctx.runtime_options.experimental_http3_fetch = args.flag(b"--experimental-http3-fetch");
         ctx.runtime_options.expose_gc = args.flag(b"--expose-gc");
+        if args.flag(b"--enable-source-maps") {
+            opts.enable_source_maps = true;
+        }
         if args.flag(b"--expose-internals") {
             // Same gate the env var `BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING`
             // sets (VirtualMachine::configure_from_env): allows resolving
@@ -1712,6 +2049,16 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             Global::exit(1);
         }
 
+        if matches!(cmd, CommandTag::AutoCommand | CommandTag::RunAsNodeCommand)
+            && (args.option(b"--debug").is_some() || args.option(b"--debug-brk").is_some())
+        {
+            Output::err_generic(
+                "[DEP0062]: `node --debug` and `node --debug-brk` are invalid. Please use `node --inspect` and `node --inspect-brk` instead.",
+                (),
+            );
+            Global::exit(9);
+        }
+
         if let Some(inspect_flag) = args.option(b"--inspect") {
             ctx.runtime_options.debugger = if inspect_flag.is_empty() {
                 Debugger::Enable(Default::default())
@@ -1751,6 +2098,56 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             };
         }
 
+        if (unknown_long_flags.iter())
+            .any(|flag| node_options::overruled_by(flag.name).is_some_and(|it| it == b"inspect"))
+        {
+            ctx.runtime_options.debugger = Debugger::Unspecified;
+        }
+        if let Debugger::Enable(enable) = &mut ctx.runtime_options.debugger {
+            enable.set_breakpoint_on_first_line |= args.option(b"--inspect-brk").is_some();
+            enable.wait_for_connection |=
+                enable.set_breakpoint_on_first_line || args.option(b"--inspect-wait").is_some();
+        }
+
+        // The processes that run the files are the ones to inspect.
+        let isolates = |runner, isolation| {
+            node_options::flag_of_process(runner) == Some(true)
+                && node_options::text_of_process(isolation) != Some(b"none")
+        };
+        let inspect_port_of_children = (isolates("--test", "--test-isolation")
+            || isolates("--bench", "--bench-isolation"))
+        .then(
+            || match core::mem::take(&mut ctx.runtime_options.debugger) {
+                Debugger::Enable(enable) => enable.path_or_port,
+                Debugger::Unspecified => Box::default(),
+            },
+        );
+
+        let inspect_port =
+            (args.option(b"--inspect-port")).or_else(|| args.option(b"--debug-port"));
+        ctx.runtime_options.drops_inspector_signal = has_node_flag("--disable-sigusr1");
+        ctx.runtime_options.inspects_on_signal = (inspect_port.is_some()
+            || cmd == CommandTag::RunAsNodeCommand)
+            && inspect_port_of_children.is_none();
+        if let Some(host_port) = inspect_port.or(inspect_port_of_children.as_deref()) {
+            unsafe extern "C" {
+                safe fn Bun__setProcessDebugPort(port: u16);
+            }
+            let port = match strings::last_index_of_char(host_port, b':') {
+                Some(at) => &host_port[at + 1..],
+                None => host_port,
+            };
+            if let Ok(port) = strings::parse_int::<u16>(port, 10) {
+                Bun__setProcessDebugPort(port);
+                if let Debugger::Enable(enable) = &mut ctx.runtime_options.debugger
+                    && enable.path_or_port.is_empty()
+                {
+                    enable.path_or_port = Box::<[u8]>::from(host_port);
+                }
+            }
+        }
+
+        let diagnostic_dir = args.option(b"--diagnostic-dir");
         let cpu_prof_flag = args.flag(b"--cpu-prof");
         let cpu_prof_md_flag = args.flag(b"--cpu-prof-md");
 
@@ -1762,7 +2159,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             if let Some(name) = args.option(b"--cpu-prof-name") {
                 ctx.runtime_options.cpu_prof.name = replace_pid_placeholder(name);
             }
-            if let Some(dir) = args.option(b"--cpu-prof-dir") {
+            if let Some(dir) = args.option(b"--cpu-prof-dir").or(diagnostic_dir) {
                 ctx.runtime_options.cpu_prof.dir = dir;
             }
             // md_format is true if --cpu-prof-md is passed (regardless of --cpu-prof)
@@ -1816,18 +2213,22 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             if let Some(name) = args.option(b"--heap-prof-name") {
                 ctx.runtime_options.heap_prof.name = name;
             }
-            if let Some(dir) = args.option(b"--heap-prof-dir") {
+            if let Some(dir) = args.option(b"--heap-prof-dir").or(diagnostic_dir) {
                 ctx.runtime_options.heap_prof.dir = dir;
             }
         } else if heap_prof_v8 || heap_prof_md {
-            // --heap-prof-interval is accepted for node CLI parity but unused:
-            // JSC has no allocation-site sampler to configure.
             ctx.runtime_options.heap_prof.enabled = true;
+            if heap_prof_v8 {
+                ctx.runtime_options.heap_prof.sampling_interval = args
+                    .option(b"--heap-prof-interval")
+                    .and_then(|interval| strings::parse_int::<usize>(interval, 10).ok())
+                    .or_else(|| (cmd == CommandTag::RunAsNodeCommand).then_some(512 * 1024));
+            }
             ctx.runtime_options.heap_prof.text_format = heap_prof_md;
             if let Some(name) = args.option(b"--heap-prof-name") {
                 ctx.runtime_options.heap_prof.name = name;
             }
-            if let Some(dir) = args.option(b"--heap-prof-dir") {
+            if let Some(dir) = args.option(b"--heap-prof-dir").or(diagnostic_dir) {
                 ctx.runtime_options.heap_prof.dir = dir;
             }
         } else {
@@ -1860,16 +2261,55 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             }
         }
 
-        if args.flag(b"--experimental-stream-iter") {
-            bun_resolve_builtins::set_stream_iter_enabled(true);
+        match args.option(b"--use-largepages") {
+            None | Some(b"off" | b"silent") => {}
+            Some(b"on") => {
+                bun_core::pretty_errorln!("--use-largepages is no longer supported.");
+            }
+            Some(_) => {
+                let argv0 = bun_core::argv().get(0).unwrap_or(bun_core::zstr!("bun"));
+                bun_core::pretty_errorln!(
+                    "{}: invalid value for --use-largepages",
+                    BStr::new(argv0.as_bytes()),
+                );
+                Output::flush();
+                Global::exit(9);
+            }
         }
-        if args.flag(b"--no-deprecation") {
+
+        if args.flag(b"--experimental-dtls")
+            && node_options::flag_of_process("--experimental-dtls") != Some(false)
+        {
+            bun_resolve_builtins::Gate::Dtls.set_open(true);
+        }
+        if args.flag(b"--experimental-stream-iter")
+            && node_options::flag_of_process("--experimental-stream-iter") != Some(false)
+        {
+            bun_resolve_builtins::Gate::StreamIter.set_open(true);
+        }
+        if args.flag(b"--experimental-vfs")
+            && node_options::flag_of_process("--experimental-vfs") == Some(true)
+        {
+            bun_resolve_builtins::Gate::Vfs.set_open(true);
+            if matches!(cmd, CommandTag::AutoCommand | CommandTag::RunAsNodeCommand)
+                && node_options::flag_of_process("[has_eval_string]") == Some(false)
+            {
+                ctx.runtime_options.vfs_load = node_options::text_of_process("--vfs-load");
+            }
+        }
+        if args.flag(b"--no-deprecation")
+            && node_options::flag_of_process("--deprecation") != Some(true)
+        {
             Bun__Node__ProcessNoDeprecation.store(true, core::sync::atomic::Ordering::Relaxed);
         }
         if args.flag(b"--throw-deprecation") {
             Bun__Node__ProcessThrowDeprecation.store(true, core::sync::atomic::Ordering::Relaxed);
         }
-        if args.flag(b"--no-warnings") {
+        if args.flag(b"--abort-on-uncaught-exception") {
+            Bun__Node__AbortOnUncaughtException.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
+        if args.flag(b"--no-warnings") && node_options::flag_of_process("--warnings") != Some(true)
+        {
             Bun__Node__ProcessNoWarnings.store(true, core::sync::atomic::Ordering::Relaxed);
         }
         if args.flag(b"--trace-warnings") {
@@ -1882,6 +2322,10 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             || env_var::NODE_PENDING_DEPRECATION.get() == Some(b"1" as &[u8])
         {
             Bun__Node__ProcessPendingDeprecation.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
+        parse_node_module_flags(&args, ctx.args.absolute_working_dir.as_deref().unwrap());
+        if bun_options_types::node_module_flags::matches_module_sync() {
+            opts.conditions.push(Box::from(&b"module-sync"[..]));
         }
         if let Some(path) = args.option(b"--redirect-warnings") {
             let _ = cli::Bun__Node__RedirectWarnings.set(path.into());
@@ -1898,6 +2342,8 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             // can drop the previous value; box the argv-borrowed slice up
             // front.
             *cli::Bun__Node__ProcessTitle.lock() = Some(title.into());
+            #[cfg(not(windows))]
+            bun_core::set_process_title(title);
         }
         if args.flag(b"--zero-fill-buffers") {
             Bun__Node__ZeroFillBuffers.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -3215,4 +3661,110 @@ fn parse_build_command_options(
     }
 
     compile_options::parse_build_flags(cmd, args, ctx);
+}
+
+fn parse_node_module_flags(args: &clap::Args<clap::Help>, cwd: &[u8]) {
+    use bun_options_types::node_module_flags::*;
+    use core::sync::atomic::Ordering::Relaxed;
+    EXPOSE_INTERNALS.store(args.flag(b"--expose-internals"), Relaxed);
+    HAS_PRELOAD.store(
+        !args.options(b"--require").is_empty() || !args.options(b"--import").is_empty(),
+        Relaxed,
+    );
+    PRESERVE_SYMLINKS_MAIN.store(
+        args.flag(b"--preserve-symlinks-main")
+            || env_var::NODE_PRESERVE_SYMLINKS_MAIN.get().unwrap_or(false),
+        Relaxed,
+    );
+    bun_removable_features::call_removable!(
+        RuntimeTranspiler,
+        ReturnDefault,
+        parse_flags_for_uncompiled_code,
+        args,
+        cwd
+    );
+}
+
+#[inline(never)]
+fn parse_flags_for_uncompiled_code(args: &clap::Args<clap::Help>, cwd: &[u8]) {
+    use bun_options_types::node_module_flags::*;
+    use core::sync::atomic::Ordering::Relaxed;
+    let refuse = |message: &str| -> ! {
+        let argv0 = bun_core::argv()
+            .get(0)
+            .map_or(&b"bun"[..], |it| it.as_bytes());
+        bun_core::pretty_errorln!("{}: {}", BStr::new(argv0), message);
+        Output::flush();
+        Global::exit(9);
+    };
+
+    if let Some(path) = args.option(b"--experimental-package-map") {
+        let _ = PACKAGE_MAP.set(bun_paths::Path::resolve(&[cwd, path])[..].into());
+    }
+    let prints_tla = args.flag(b"--experimental-print-required-tla");
+    Bun__Node__PrintRequiredTLA.store(prints_tla, Relaxed);
+    if args.flag(b"--no-require-module") || args.flag(b"--no-experimental-require-module") {
+        RequireModule::Disabled.set();
+    } else if prints_tla
+        || args.flag(b"--require-module")
+        || args.flag(b"--experimental-require-module")
+    {
+        RequireModule::LikeNode.set();
+    }
+    match args.option(b"--trace-require-module") {
+        None => {}
+        Some(b"all") => Bun__Node__TraceRequireModule.store(1, Relaxed),
+        Some(b"no-node-modules") => Bun__Node__TraceRequireModule.store(2, Relaxed),
+        Some(_) => refuse("invalid value for --trace-require-module"),
+    }
+    match args.option(b"--disable-proto") {
+        None => {}
+        Some(b"delete") => Bun__Node__DisableProto.store(1, Relaxed),
+        Some(b"throw") => Bun__Node__DisableProto.store(2, Relaxed),
+        Some(_) => {
+            bun_core::pretty_errorln!("invalid mode passed to --disable-proto");
+            Output::flush();
+            Global::exit(12);
+        }
+    }
+    Bun__Node__ExperimentalShadowRealm.store(args.flag(b"--experimental-shadow-realm"), Relaxed);
+    Bun__Node__Jitless.store(args.flag(b"--jitless"), Relaxed);
+    FROZEN_INTRINSICS.store(args.flag(b"--frozen-intrinsics"), Relaxed);
+    ENTRY_URL.store(args.flag(b"--entry-url"), Relaxed);
+    if let Some(input_type) = args.option(b"--input-type") {
+        let (is_module, is_typescript) = match input_type {
+            b"commonjs" => (false, false),
+            b"module" => (true, false),
+            b"commonjs-typescript" => (false, true),
+            b"module-typescript" => (true, true),
+            _ => refuse(
+                "--input-type must be \"commonjs\", \"module\",\"commonjs-typescript\" or \"module-typescript\"",
+            ),
+        };
+        let _ = INPUT_TYPE.set(InputType {
+            is_module,
+            is_typescript,
+        });
+    }
+}
+
+/// A process that the program starts inherits the variables, but not the pipe.
+#[cold]
+fn is_parent(pid: u64) -> bool {
+    #[cfg(unix)]
+    let parent = std::os::unix::process::parent_id();
+    #[cfg(windows)]
+    let parent = bun_sys::windows::parent_process_id().unwrap_or(0);
+    u64::from(parent) == pid
+}
+
+#[cold]
+fn report_to_watcher() {
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    bun_io::parent_death_watchdog::end_with_parent();
+    if let Some(fd) = env_var::BUN_INTERNAL_WATCHER_FD.get()
+        && let Ok(fd) = i32::try_from(fd)
+    {
+        bun_watcher::dependencies::start_reporting(bun_sys::Fd::from_crt(fd));
+    }
 }

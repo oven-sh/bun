@@ -2,15 +2,16 @@
 
 use crate::{Mode, O};
 
-// Only `from_uv` sets these two.
+// Only `from_uv` sets these.
 const WRITE_THROUGH: i32 = 0o10000;
+const EXCLUSIVE_LOCK: i32 = 0o20000;
 const DIRECT: i32 = 0o40000;
 
 /// Cache hint for sequential access.
 pub const SEQUENTIAL: i32 = 0o100000;
 
 /// The values of `fs.constants` and the flags they map to.
-const UV_FLAGS: [(i32, i32); 9] = [
+const UV_FLAGS: [(i32, i32); 10] = [
     (0x0001, O::WRONLY),
     (0x0002, O::RDWR),
     (0x0008, O::APPEND),
@@ -20,6 +21,7 @@ const UV_FLAGS: [(i32, i32); 9] = [
     (0x0200_0000, DIRECT),
     (0x0400_0000, WRITE_THROUGH),
     (0x0800_0000, WRITE_THROUGH),
+    (0x1000_0000, EXCLUSIVE_LOCK),
 ];
 
 /// Drops flags that have no effect.
@@ -61,6 +63,7 @@ pub(crate) struct CreateParams {
     pub(crate) disposition: u32,
     pub(crate) options: u32,
     pub(crate) attributes: u32,
+    pub(crate) is_shared: bool,
     /// The caller truncates the file after opening it.
     pub(crate) should_truncate: bool,
 }
@@ -119,6 +122,7 @@ pub(crate) fn translate(flags: i32, mode: Mode) -> Option<CreateParams> {
         disposition,
         options,
         attributes,
+        is_shared: !has(EXCLUSIVE_LOCK),
         should_truncate,
     })
 }
@@ -132,7 +136,7 @@ mod tests {
         let flags = O::RDWR | O::CREAT | O::EXCL | O::TRUNC | O::APPEND;
         assert_eq!(from_uv(0x70A), flags);
         assert_eq!(to_uv(flags), 0x70A);
-        assert_eq!(from_uv(0x3000_1070 | 1), O::WRONLY);
+        assert_eq!(from_uv(0x2000_1070 | 1), O::WRONLY);
     }
 
     #[test]
@@ -156,6 +160,7 @@ mod tests {
                 disposition,
                 options,
                 attributes: 0x80,
+                is_shared: true,
                 should_truncate: uv_flags == 0x201,
             };
             assert_eq!(translate(from_uv(uv_flags), 0o644), Some(expected));
@@ -166,5 +171,6 @@ mod tests {
         assert_eq!(translate(SEQUENTIAL, 0).unwrap().options, 0x4024);
         assert_eq!(translate(O::CREAT, 0o444).unwrap().attributes, 0x81);
         assert_eq!(translate(O::RDONLY, 0).unwrap().attributes, 0x80);
+        assert!(!translate(from_uv(0x1000_0002), 0).unwrap().is_shared);
     }
 }

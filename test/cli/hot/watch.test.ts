@@ -13,16 +13,18 @@ describe("--watch works", async () => {
         "package.json": JSON.stringify({ name: "foo", version: "0.0.1" }),
       });
       await Bun.sleep(1000);
-      const tmpfile = join(tmpdir_, "tmp.js");
+      const tmpfile = join(String(tmpdir_), "tmp.js");
       const process = spawn({
-        cmd: [bunExe(), "--watch", join(tmpdir_, watchedFile)],
+        cmd: [bunExe(), "--watch", join(String(tmpdir_), watchedFile)],
         cwd: tmpdir_,
         env: bunEnv,
         stdio: ["ignore", "pipe", "inherit"],
       });
       const { stdout } = process;
 
-      const iter = forEachLine(stdout);
+      const iter = (async function* () {
+        for await (const line of forEachLine(stdout)) if (line.startsWith("hello")) yield line;
+      })();
       let { value: line, done } = await iter.next();
       expect(done).toBe(false);
       expect(line).toBe("hello #1");

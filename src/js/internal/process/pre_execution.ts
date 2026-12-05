@@ -253,8 +253,79 @@ function installExitTracing(): void {
   process.exit = exit as typeof process.exit;
 }
 
+function installSyncIOTracing(): void {
+  const milestone = $bindgen("node_timing.bind.ts", "milestone");
+  let depth = 0;
+  function trace(exports: object, name: string, isSync?: (args: unknown[]) => boolean) {
+    const original = exports[name];
+    const traced = {
+      [name](...args: unknown[]) {
+        const isLooping = milestone(4) !== -1 && milestone(5) === -1;
+        if (depth === 0 && isLooping && (isSync === undefined || isSync(args))) {
+          let out = `(node:${process.pid}) WARNING: Detected use of sync API\n`;
+          const stack = new Error().stack!.split("\n");
+          for (let i = 1; i < stack.length; i++) out += rewriteFrame(stack[i]) + "\n";
+          writeStderr(out);
+        }
+        depth++;
+        try {
+          return original.$apply(this, args);
+        } finally {
+          depth--;
+        }
+      },
+    }[name];
+    Object.defineProperties(traced, Object.getOwnPropertyDescriptors(original));
+    exports[name] = traced;
+  }
+  const crypto = require("node:crypto");
+  for (const exports of [require("node:fs"), require("node:zlib"), require("node:child_process"), crypto]) {
+    for (const name of Object.keys(exports)) {
+      if (name.endsWith("Sync") && typeof exports[name] === "function") trace(exports, name);
+    }
+  }
+  const hasNoCallback = (args: unknown[]) => typeof args.at(-1) !== "function";
+  for (const name of ["randomBytes", "sign", "verify", "diffieHellman", "encapsulate", "decapsulate"]) {
+    trace(crypto, name, hasNoCallback);
+  }
+}
+
+function installHeapSnapshotSignalHandler(signal: string, directory: string) {
+  const { signals } = $processBindingConstants.os;
+  if (signals[signal] === undefined) {
+    const hint = signals[signal.toUpperCase()] === undefined ? "" : " (signals must use all capital letters)";
+    throw $ERR_UNKNOWN_SIGNAL(signal + hint);
+  }
+  process.on(signal, function doWriteHeapSnapshot() {
+    const { heapSnapshotFilename } = $cpp("NodeV8.cpp", "Bun::createNodeV8Binding");
+    const path = directory ? `${directory}/${heapSnapshotFilename()}` : heapSnapshotFilename();
+    require("node:fs").writeFileSync(path, "", { mode: 0o600 });
+    require("node:v8").writeHeapSnapshot(path);
+  });
+}
+
+function applyReportOptions(getOptionValue) {
+  for (const [name, option] of [
+    ["compact", "--report-compact"],
+    ["excludeEnv", "--report-exclude-env"],
+    ["excludeNetwork", "--report-exclude-network"],
+    ["reportOnFatalError", "--report-on-fatalerror"],
+    ["reportOnUncaughtException", "--report-uncaught-exception"],
+    ["directory", "--report-dir"],
+    ["filename", "--report-filename"],
+    ["signal", "--report-signal"],
+    ["reportOnSignal", "--report-on-signal"],
+  ]) {
+    const value = getOptionValue(option);
+    // Only the main thread receives signals.
+    if (!value || (name === "reportOnSignal" && !Bun.isMainThread)) continue;
+    if (name !== "signal" || value !== "SIGUSR2") process.report[name] = value;
+  }
+}
+
 {
-  const execArgv: string[] = process.execArgv;
+  const { getOptionValue, getOptionWords } = require("internal/options");
+  const execArgv: string[] = getOptionWords();
   let catString: string | null = null;
   let filePattern: string | null = null;
   let stackTraceLimit: string | null = null;
@@ -295,10 +366,27 @@ function installExitTracing(): void {
     }
   }
 
+  applyReportOptions(getOptionValue);
+  if (Bun.isMainThread) {
+    if (getOptionValue("--entry-url")) require("internal/shared").emitExperimentalWarning("--entry-url");
+    const signal = getOptionValue("--heapsnapshot-signal");
+    if (signal) installHeapSnapshotSignalHandler(signal, getOptionValue("--diagnostic-dir"));
+  }
+
   if (stackTraceLimit !== null) {
     const limit = Number(stackTraceLimit);
     if (Number.isFinite(limit)) Error.stackTraceLimit = limit;
   }
+
+  if ($bindgen("permission.bind.ts", "isEnabled")()) initializePermission();
+
+  if (!getOptionValue("--async-context-frame")) {
+    require("internal/async_context_frame").enabled = false;
+    require("node:async_hooks").AsyncLocalStorage = require("internal/async_local_storage/async_hooks");
+  }
+
+  const heapSnapshotsNearHeapLimit = getOptionValue("--heapsnapshot-near-heap-limit");
+  if (heapSnapshotsNearHeapLimit > 0) require("node:v8").setHeapSnapshotNearHeapLimit(heapSnapshotsNearHeapLimit);
 
   // CLI-driven tracing runs in worker VMs too (workers inherit the parent's
   // execArgv): each worker buffers its own events and flushes them to a
@@ -320,18 +408,107 @@ function installExitTracing(): void {
     require("internal/trace_events").setFilePattern(filePattern);
   }
 
-  if (traceExit || traceEnv || traceEnvJsStack) {
+  const traceSyncIO = getOptionValue("--trace-sync-io");
+  if (traceExit || traceEnv || traceEnvJsStack || traceSyncIO) {
     // The agent's raw binding capture, NOT node:fs — loading node:fs here
     // would freeze unwrapped natives into its bound exports and a later
     // dynamic createTracing(...).enable() of fs categories would miss events;
     // it also keeps our own stderr writes out of fs.sync traces.
     writeSync = require("internal/trace_events").rawWriteSync;
   }
+  let coverageDirectory = process.env.NODE_V8_COVERAGE;
+  if (
+    coverageDirectory &&
+    (coverageDirectory === process.env.BUN_INTERNAL_DOTENV_V8_COVERAGE ||
+      !$bindgen("node_options_binding.bind.ts", "isConfiguredByEnvironment")())
+  ) {
+    coverageDirectory = undefined;
+  }
+  if (coverageDirectory || getOptionValue("--experimental-test-coverage")) {
+    const { setupCoverageHooks, startCoverage } = require("internal/v8/coverage");
+    if (coverageDirectory) process.env.NODE_V8_COVERAGE = setupCoverageHooks(coverageDirectory);
+    startCoverage();
+  }
   if (traceExit) installExitTracing();
   if (traceEnv || traceEnvJsStack) {
     envTracePrintMessage = traceEnv;
     envTracePrintJsStack = traceEnvJsStack;
     installEnvTracing();
+  }
+  if (Bun.env.NODE_DEBUG && require("internal/util/debuglog").debuglog("module_timer").enabled) {
+    require("internal/modules/require_trace").enableLog();
+  }
+
+  if (getOptionValue("--experimental-vfs")) require("internal/vfs/fs_hooks").install();
+  if (traceSyncIO) installSyncIOTracing();
+
+  if (!getOptionValue("--experimental-websocket")) {
+    Reflect.deleteProperty(globalThis, "WebSocket");
+    Reflect.deleteProperty(globalThis, "CloseEvent");
+  }
+  if (getOptionValue("--experimental-eventsource")) {
+    const { EventSource: value } = require("internal/eventsource");
+    Object.defineProperty(globalThis, "EventSource", { __proto__: null, value, writable: true, configurable: true });
+  }
+
+  // `--loader .ext:loader` is Bun's own.
+  const moduleHooks = getOptionValue("--experimental-loader").filter(
+    it => !it.includes(":") || it.includes("/") || it.includes("\\"),
+  );
+  if (moduleHooks.length > 0 && !require("node:worker_threads").isInternalThread) {
+    require("internal/modules/hooks").registerLoadersOfCommandLine(moduleHooks);
+  }
+  if ((getOptionValue("--test") || getOptionValue("--bench")) && Bun.isMainThread) require("internal/test_runner/main");
+}
+
+// https://github.com/nodejs/node/blob/v26.12.1/lib/internal/process/pre_execution.js#L715
+function initializePermission() {
+  const { has, drop } = require("internal/process/permission");
+  Object.freeze(require("node:path"));
+  Object.defineProperty(process, "permission", {
+    __proto__: null,
+    enumerable: true,
+    configurable: false,
+    value: { has, drop },
+  });
+  // A tick would run before the entry point, whose listeners get these in Node.
+  setImmediate(warnAboutPermissionFlags);
+}
+
+function warnAboutPermissionFlags() {
+  const { getOptionValue } = require("internal/options");
+
+  for (const [flag, code] of [
+    ["--allow-addons", "PERM0001"],
+    ["--allow-child-process", "PERM0002"],
+    ["--allow-ffi", "PERM0003"],
+    ["--allow-inspector", "PERM0004"],
+    ["--allow-wasi", "PERM0005"],
+    ["--allow-worker", "PERM0006"],
+    ["--allow-openssl-store", "PERM0007"],
+  ]) {
+    if (getOptionValue(flag)) {
+      process.emitWarning(
+        `The flag ${flag} must be used with extreme caution. It could invalidate the permission model.`,
+        "SecurityWarning",
+        code,
+      );
+    }
+  }
+  for (const flag of ["--allow-fs-read", "--allow-fs-write"]) {
+    const value = getOptionValue(flag);
+    if (value.length === 1 && value[0].includes(",")) {
+      process.emitWarning(
+        `The ${flag} CLI flag has changed. ` +
+          "Passing a comma-separated list of paths is no longer valid. " +
+          "Documentation can be found at " +
+          "https://nodejs.org/api/permissions.html#file-system-permissions",
+        "Warning",
+      );
+    }
+  }
+  if (getOptionValue("--allow-net")) {
+    process.emitWarning("The flag --allow-net is under experimental phase.", "ExperimentalWarning");
   }
 }
 

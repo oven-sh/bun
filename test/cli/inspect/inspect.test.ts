@@ -17,7 +17,7 @@ const anyPathname = expect.stringMatching(/^\/[a-z0-9-]+$/);
  * Get a function that creates a random `.sock` file in the specified temporary directory.
  */
 const randomSocketPathFn = (tempdir: string) => (): string =>
-  join(tempdir, Math.random().toString(36).substring(2, 15) + ".sock");
+  join(String(tempdir), Math.random().toString(36).substring(2, 15) + ".sock");
 
 describe("websocket", () => {
   const tests = [
@@ -297,18 +297,20 @@ describe("websocket", () => {
   // FIXME: Depends on https://github.com/oven-sh/bun/pull/4649
   test.todo("bun --inspect=ws+unix:///tmp/inspect.sock");
 
-  afterEach(() => {
+  afterEach(async () => {
     inspectee?.kill();
+    // The next case listens on the same port.
+    await inspectee?.exited;
   });
 });
 
 describe("http metadata endpoint", () => {
   let metadataInspectee: Subprocess | undefined;
 
-  async function spawnInspectee(): Promise<URL> {
+  async function spawnInspectee(flags = ["--inspect=127.0.0.1:0"]): Promise<URL> {
     metadataInspectee = spawn({
       cwd: import.meta.dir,
-      cmd: [bunExe(), "--inspect=127.0.0.1:0", "inspectee.js"],
+      cmd: [bunExe(), ...flags, "inspectee.js"],
       env: bunEnv,
       stdout: "ignore",
       stderr: "pipe",
@@ -634,7 +636,7 @@ test.todo("junit reporter", async () => {
   const [socket, subprocess] = await Promise.all([
     connect(`unix://${path}`, resolve),
     spawn({
-      cmd: [bunExe(), "--inspect-wait=unix:" + path, "test", join(tempdir, "a.test.js")],
+      cmd: [bunExe(), "--inspect-wait=unix:" + path, "test", join(String(tempdir), "a.test.js")],
       env: bunEnv,
       stdout: "inherit",
       stderr: "inherit",

@@ -91,6 +91,8 @@ pub mod api {
         pub serve: Option<bool>,
         /// env_files
         pub env_files: Vec<Box<[u8]>>,
+        /// `env_files` do not take the place of the default files.
+        pub env_files_add_to_defaults: bool,
         /// disable_default_env_files
         pub disable_default_env_files: bool,
         /// extension_order
@@ -131,6 +133,8 @@ pub mod api {
         pub allow_ffi_cc: Option<bool>,
         /// from `--unhandled-rejections`; default is `Bun`.
         pub unhandled_rejections: Option<UnhandledRejections>,
+        /// from `--enable-source-maps`, or from a Worker's `execArgv`.
+        pub enable_source_maps: bool,
 
         pub bunfig_path: Box<[u8]>,
     }

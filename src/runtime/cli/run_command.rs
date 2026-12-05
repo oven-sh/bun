@@ -14,9 +14,12 @@ use bun_core::{self as core, Global, Output, ZStr};
 use bun_core::{pretty, pretty_errorln, prettyln};
 use bun_dotenv as DotEnv;
 use bun_jsc::js_promise::Status as PromiseStatus;
-use bun_jsc::virtual_machine::{InitOptions as VmInitOptions, MainEntryPoint, VirtualMachine};
+use bun_jsc::virtual_machine::{
+    InitOptions as VmInitOptions, MainEntryPoint, NodeMain, VirtualMachine,
+};
 use bun_jsc::{JSGlobalObject, JSValue};
 use bun_md::root as md;
+use bun_options_types::node_module_flags;
 use bun_options_types::schema::api;
 use bun_paths::{self as paths, DELIMITER, Path};
 use bun_resolver::package_json::PackageJSON;
@@ -80,6 +83,10 @@ enum BootMain {
     /// `bun bake`: `src/js/internal/bake.ts` serves the app in the working directory. There is no
     /// entry module.
     Bake,
+    /// `bun inspect`: the command-line debugger of Node.js. There is no entry module.
+    NodeInspect,
+    /// `node` without a file to run.
+    Node(NodeMain),
 }
 
 impl RunCommand {
@@ -397,6 +404,9 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             if let Some(mode) = bun_core::env_var::NODE_CHANNEL_SERIALIZATION_MODE.get() {
                 env.map.put(b"NODE_CHANNEL_SERIALIZATION_MODE", mode)?;
             }
+            if let Some(v8) = bun_core::env_var::BUN_CHANNEL_V8.get() {
+                env.map.put(b"BUN_CHANNEL_V8", v8)?;
+            }
         }
 
         // TODO: remember to free this when we add --filter or --concurrent
@@ -436,6 +446,9 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                     );
                 }
                 Output::flush();
+                if crate::permission::is_enabled() {
+                    Global::exit(1);
+                }
                 return Ok(());
             }
             Ok(Ok(result)) => result,
@@ -908,6 +921,22 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         )
     }
 
+    /// What is left starts its own process again: it finds files to watch before there is a program to run.
+    #[cold]
+    fn is_watched_from_another_process(
+        ctx: &ContextData,
+        path: &[u8],
+        loader: Option<Loader>,
+    ) -> bool {
+        ctx.debug.hot_reload == cli::command::HotReload::Watch
+            && ctx.runtime_options.eval.script.is_empty()
+            && !ctx.runtime_options.check
+            && !crate::cli::run_compiled::is_requested(ctx)
+            && !crate::cli::run_compiled::is_checked()
+            && !crate::cli::run_compiled::runs_compiled_code()
+            && loader.or_else(|| Self::default_loader_for(path)) != Some(Loader::Html)
+    }
+
     fn boot_main(ctx: &mut ContextData, main: BootMain) -> crate::Result<()> {
         if !ctx.debug.loaded_bunfig {
             arguments::load_config_path(
@@ -936,6 +965,13 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             Global::exit(exit_code as u32);
         }
 
+        if ctx.debug.watch_flag
+            && let BootMain::File { path, loader } = &main
+            && Self::is_watched_from_another_process(ctx, path, *loader)
+        {
+            cli::watch_mode::run(ctx, Some(path));
+        }
+
         // The code of the REPL is not the user's.
         let is_checked =
             ctx.runtime_options.check && ctx.runtime_options.eval.interactive_script.is_none();
@@ -943,15 +979,17 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         let watches = ctx.debug.hot_reload != cli::command::HotReload::None;
         if is_checked && !watches {
             // `bun bake` always watches, so it checks in `Run::start`.
-            let BootMain::File { path, loader } = &main else {
-                unreachable!("bun bake always watches")
-            };
-            let has_type_errors = !Self::check_main(ctx, path, *loader, &ctx.passthrough, None);
-            if has_type_errors {
+            if let BootMain::File { path, loader } = &main
+                && !Self::check_main(ctx, path, *loader, &ctx.passthrough, None)
+            {
                 Global::exit(1);
             }
         }
 
+        if crate::permission::is_enabled() && crate::cli::run_compiled::is_requested(ctx) {
+            Output::err_generic("--aot cannot be used with --permission", ());
+            Global::exit(1);
+        }
         if crate::cli::run_compiled::is_requested(ctx) {
             let BootMain::File { path, .. } = main else {
                 Output::err_generic(
@@ -1007,9 +1045,18 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             .set(bun_dns::Order::from_string_or_die(&ctx.runtime_options.dns_result_order) as u8);
         // `vm.main` is a BACKREF into these bytes and the runner never returns,
         // so the allocation is process-lifetime by construction.
+        let is_node_inspect = matches!(main, BootMain::NodeInspect);
+        let node_main = match main {
+            BootMain::Node(main) => Some(main),
+            _ => None,
+        };
         let (entry, loader): (Option<&'static [u8]>, Option<Loader>) = match main {
             BootMain::File { path, loader } => (Some(Box::leak(path)), loader),
-            BootMain::Bake => (None, None),
+            BootMain::Bake | BootMain::NodeInspect => (None, None),
+            BootMain::Node(NodeMain::Stdin) => {
+                (Some(Box::leak(synthetic_entry_point(b"[stdin]"))), None)
+            }
+            BootMain::Node(_) => (Some(Box::leak(synthetic_entry_point(b"[eval]"))), None),
         };
         // What `Run::start` passes to `vm.load_entry_point`; `mut` because the
         // cron-execution branch below may swap in a synthetic `cwd/[eval]` path
@@ -1018,7 +1065,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         vm.set_main(entry);
 
         if let Some(entry) = entry
-            && !ctx.runtime_options.eval.script.is_empty()
+            && (!ctx.runtime_options.eval.script.is_empty() || node_main == Some(NodeMain::Eval))
         {
             let source = bun_ast::Source::init_path_string(entry, ctx.runtime_options.eval.script);
             let _ = vm.module_loader.eval_source.set(Box::new(source));
@@ -1074,6 +1121,19 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         if !defines_ok {
             crate::run_main::fail_with_build_error(vm);
         }
+        if cli::node_options::is_node() {
+            vm.transpiler.with_mut(|b| {
+                b.options.minify_syntax = false;
+                if !cli::node_options::process().flag("--strip-types") {
+                    (bun_options_types::node_module_flags::NO_STRIP_TYPES)
+                        .store(true, ::core::sync::atomic::Ordering::Relaxed);
+                    for extension in [&b".ts"[..], b".mts", b".cts"] {
+                        bun_core::handle_oom(b.options.loaders.put(extension, Loader::Js));
+                    }
+                }
+                cli::node_options::apply_env_files_of_node(b.env_mut());
+            });
+        }
 
         Self::set_time_zone_from_env(vm);
 
@@ -1095,8 +1155,9 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         );
         Self::do_preconnect(&ctx.runtime_options.preconnect);
 
-        // Only `bun bake` boots with no entry module.
         vm.main_entry_point.set(match entry {
+            _ if let Some(main) = node_main => MainEntryPoint::Node(main),
+            None if is_node_inspect => MainEntryPoint::NodeInspect,
             None => MainEntryPoint::Bake,
             Some(entry)
                 if loader.unwrap_or_else(|| {
@@ -1263,30 +1324,51 @@ pub(crate) fn start_profilers(vm: &VirtualMachine, ctx: &ContextData) {
     // ── CPU profiler ────────────────────────────────────────────────────
     if ctx.runtime_options.cpu_prof.enabled {
         let opts = &ctx.runtime_options.cpu_prof;
-        vm.cpu_profiler_config
-            .set(Some(bun_jsc::bun_cpu_profiler::CPUProfilerConfig {
-                name: opts.name,
-                dir: opts.dir,
-                md_format: opts.md_format,
-                json_format: opts.json_format,
-                interval: opts.interval,
-            }));
-        bun_jsc::bun_cpu_profiler::set_sampling_interval(opts.interval);
-        bun_jsc::bun_cpu_profiler::start_cpu_profiler(vm.jsc_vm());
+        vm.start_cpu_profiler(bun_jsc::bun_cpu_profiler::CPUProfilerConfig {
+            name: opts.name.into(),
+            dir: opts.dir.into(),
+            md_format: opts.md_format,
+            json_format: opts.json_format,
+            interval: opts.interval,
+        });
         bun_analytics::features::cpu_profile.fetch_add(1, Ordering::Relaxed);
     }
 
     // ── Heap profiler ───────────────────────────────────────────────────
     if ctx.runtime_options.heap_prof.enabled {
         let opts = &ctx.runtime_options.heap_prof;
-        vm.heap_profiler_config
-            .set(Some(bun_jsc::bun_heap_profiler::HeapProfilerConfig {
-                name: opts.name,
-                dir: opts.dir,
-                text_format: opts.text_format,
-            }));
+        vm.start_heap_profiler(bun_jsc::bun_heap_profiler::HeapProfilerConfig {
+            name: opts.name.into(),
+            dir: opts.dir.into(),
+            text_format: opts.text_format,
+            sampling_interval: opts.sampling_interval,
+        });
         bun_analytics::features::heap_snapshot.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn start_process_timeout(vm: &VirtualMachine, duration: &[u8]) {
+    bun_removable_features::removable_definition!(NodeOptions, start_process_timeout);
+    unsafe extern "C" {
+        fn Bun__ProcessTimeout__start(
+            global: &JSGlobalObject,
+            milliseconds: u64,
+            duration: *const ::core::ffi::c_char,
+            writes_report: bool,
+        );
+    }
+    let Some(milliseconds) = cli::node_options::duration_in_milliseconds(duration) else {
+        return;
+    };
+    let left = milliseconds.saturating_sub(vm.origin_timer.elapsed().as_millis() as u64);
+    let duration = cli::cli_dupe_z(duration);
+    let writes_report = cli::node_options::process().flag("--report-on-process-timeout");
+    // SAFETY: `duration` ends in a NUL and is never freed.
+    unsafe {
+        Bun__ProcessTimeout__start(vm.global(), left, duration.as_ptr().cast(), writes_report)
+    };
 }
 
 /// Everything [`Run::start`] needs; built on the stack at the end of
@@ -1341,7 +1423,10 @@ impl Run<'_> {
             safe fn Bun__NodeVM__setNewContextsHaveGC(value: bool);
         }
         let ro = &ctx.runtime_options;
-        if !ro.eval.script.is_empty() {
+        if match global.bun_vm().main_entry_point.get() {
+            MainEntryPoint::Node(main) => main == NodeMain::Eval,
+            _ => !ro.eval.script.is_empty(),
+        } {
             bun_jsc::cpp::Bun__ExposeNodeModuleGlobals(global);
         }
         if ro.expose_gc {
@@ -1368,6 +1453,9 @@ impl Run<'_> {
             .set(Run::on_unhandled_rejection_before_close);
 
         start_profilers(vm, ctx);
+        if let Some(duration) = ctx.runtime_options.process_timeout {
+            start_process_timeout(vm, duration);
+        }
 
         Self::add_conditional_globals(global, ctx);
 
@@ -1440,6 +1528,24 @@ impl Run<'_> {
             crate::dispatch::fold(preconnect());
         }
 
+        if ctx.runtime_options.drops_inspector_signal {
+            #[cfg(unix)]
+            {
+                unsafe extern "C" {
+                    safe fn Bun__dropInspectorSignal();
+                }
+                Bun__dropInspectorSignal();
+            }
+        } else if ctx.runtime_options.inspects_on_signal
+            && !crate::cli::run_compiled::runs_compiled_code()
+            && bun_core::env_var::is_trusted()
+        {
+            unsafe extern "C" {
+                safe fn Bun__installInspectorSignalHandler();
+            }
+            Bun__installInspectorSignalHandler();
+        }
+
         // ── hot-reloader enable ─────────────────────────────────────────────
         // `--hot` and `--watch` are refused at start where `--trim` removed reloading.
         match ctx.debug.hot_reload {
@@ -1496,11 +1602,7 @@ impl Run<'_> {
             Some(Ok(promise)) => {
                 if promise.status() == PromiseStatus::Rejected {
                     let result = promise.result(vm.jsc_vm());
-                    // A CJS entry runs synchronously in Node, so its top-level
-                    // throw is an uncaughtException; only an ESM entry
-                    // rejection reports origin "unhandledRejection".
-                    let is_rejection = !vm.entry_point_is_commonjs();
-                    let handled = vm.uncaught_exception(global, result, is_rejection);
+                    let handled = vm.uncaught_exception_of_entry_point(global, result);
                     promise.set_handled();
                     vm.pending_internal_promise_reported_at
                         .set(vm.hot_reload_counter.get());
@@ -1567,7 +1669,9 @@ impl Run<'_> {
                 vm.event_loop().tick_possibly_forever();
             }
         } else {
+            bun_watcher::dependencies::notify(bun_watcher::dependencies::Notice::Settled);
             while vm.is_event_loop_alive() {
+                vm.drained_before_entry_settled.set(false);
                 vm.tick();
                 vm.auto_tick_active();
             }
@@ -1610,7 +1714,18 @@ impl Run<'_> {
                 );
             }
 
-            vm.on_before_exit();
+            if !vm.drained_before_entry_settled.get() {
+                vm.on_before_exit();
+            }
+
+            if (vm.has_abandoned_import.get() || cli::node_options::is_node())
+                && vm.exit_handler.exit_code.get() == 0
+                && (vm.pending_internal_promise())
+                    .is_some_and(|it| it.status() == PromiseStatus::Pending)
+            {
+                bun_jsc::cpp::Bun__warnAboutUnsettledTopLevelAwaits(global);
+                vm.exit_handler.exit_code.set(13);
+            }
         }
 
         if log_has_msgs(vm) {
@@ -1697,8 +1812,7 @@ fn exit_with_unhandled_note(vm: &VirtualMachine) -> ! {
     vm.exit_handler.requested.set(true);
     vm.on_exit();
     if ANY_UNHANDLED.load(Ordering::Relaxed) {
-        bun_sourcemap::SavedSourceMap::MissingSourceMapNoteInfo::print();
-        pretty_errorln!("<r>\n<d>{}<r>", Global::unhandled_error_bun_version_string,);
+        VirtualMachine::print_version_after_fatal_report();
     }
     vm.global_exit();
 }
@@ -1734,8 +1848,7 @@ fn entry_point_load_failed(vm: &VirtualMachine, err: &crate::Error) -> ! {
 )]
 fn print_unhandled_version_note(vm: &VirtualMachine) {
     vm.exit_handler.exit_code.set(1);
-    bun_sourcemap::SavedSourceMap::MissingSourceMapNoteInfo::print();
-    pretty_errorln!("<r>\n<d>{}<r>", Global::unhandled_error_bun_version_string,);
+    VirtualMachine::print_version_after_fatal_report();
 }
 
 impl RunCommand {
@@ -2299,6 +2412,10 @@ impl RunCommand {
             );
         }
 
+        if node_module_flags::ENTRY_URL.load(Ordering::Relaxed) && !target_name.is_empty() {
+            return Ok(Self::boot_entry_url(ctx, target_name));
+        }
+
         // ── try fast run (file exists & not a dir → boot VM) ────────────────
         if try_fast_run && Self::maybe_open_with_bun_js(ctx, target_name) {
             return Ok(true);
@@ -2622,6 +2739,19 @@ impl RunCommand {
             return Ok(true);
         }
 
+        // `bun inspect` in a project with no `inspect` script, file or binary of its own.
+        if target_name == b"inspect" && bin_dirs_only {
+            Self::exec_inspect(ctx);
+            return Ok(true);
+        }
+
+        // A hook can make up the entry point.
+        if ctx.runtime_options.has_node_loader && !target_name.is_empty() {
+            let top_level_dir = bun_resolver::fs::FileSystem::get().top_level_dir();
+            let entry = Path::resolve(&[top_level_dir, target_name]);
+            return Ok(Self::boot_and_handle_error(ctx, &entry, None));
+        }
+
         // `bun bake` in a project with no `bake` script, file or binary of its own.
         if target_name == b"bake" && bun_core::FeatureFlags::bake() {
             // These flags of `bun` mean the same after `bake` as before it: `bun bake --check` is
@@ -2734,6 +2864,28 @@ impl RunCommand {
     ///
     /// `Arguments::parse` does not populate `entry_points` yet, so we
     /// take the target slice explicitly.
+    #[cold]
+    fn boot_entry_url(ctx: &mut ContextData, target: &[u8]) -> bool {
+        let mut cwd_buf = bun_paths::path_buffer_pool::get();
+        let Ok(cwd) = bun_core::getcwd(&mut cwd_buf) else {
+            return false;
+        };
+        let base = bun_url::file_url_from_string(&core::String::clone_utf8(&Path::resolve(&[
+            cwd.as_bytes(),
+            b"[entry]",
+        ])));
+        let href = bun_url::join(&base, &core::String::clone_utf8(target));
+        let url = href.to_utf8();
+        if !url.starts_with(b"file:") {
+            return Self::boot_and_handle_error(ctx, &url, None);
+        }
+        let path = bun_url::path_from_file_url(&href);
+        match strings::index_of_any(&url, b"?#") {
+            None if Self::maybe_open_with_bun_js(ctx, &path.to_utf8()) => true,
+            _ => Self::boot_and_handle_error(ctx, &url, None),
+        }
+    }
+
     fn maybe_open_with_bun_js(ctx: &mut ContextData, target: &[u8]) -> bool {
         if target.is_empty() {
             return false;
@@ -2783,6 +2935,15 @@ impl RunCommand {
                 ..Default::default()
             });
 
+            if node_module_flags::PRESERVE_SYMLINKS_MAIN.load(Ordering::Relaxed) {
+                let mut cwd_buf = bun_paths::path_buffer_pool::get();
+                let Ok(cwd) = bun_core::getcwd(&mut cwd_buf) else {
+                    return false;
+                };
+                let path = Path::resolve(&[cwd.as_bytes(), &to_open]);
+                return Self::boot_and_handle_error(ctx, &path, None);
+            }
+
             // With symlinks resolved.
             let mut script_name_buf = bun_paths::path_buffer_pool::get();
             let Ok(resolved) = file.get_path(&mut script_name_buf) else {
@@ -2796,7 +2957,7 @@ impl RunCommand {
 
     /// `bun run -` — read script from stdin into `ctx.runtime_options.eval`
     /// and boot the VM with the synthetic `[stdin]` path.
-    fn exec_stdin(ctx: &mut ContextData) -> crate::Result<bool> {
+    pub(crate) fn exec_stdin(ctx: &mut ContextData) -> crate::Result<bool> {
         bun_core::scoped_log!(RUN_LOG, "Executing from stdin");
 
         // read from stdin
@@ -2848,6 +3009,25 @@ impl RunCommand {
         Self::exec_eval(ctx)
     }
 
+    /// `bun --test` and `bun --bench`. `internal/process/pre_execution` starts the runner.
+    pub(crate) fn exec_node_runner(ctx: &mut ContextData) -> crate::Result<()> {
+        ctx.runtime_options.eval.interactive_script = Some(ctx.runtime_options.eval.script);
+        ctx.runtime_options.eval.script = b";";
+        ctx.runtime_options.eval.eval_and_print = false;
+        Self::exec_eval(ctx)
+    }
+
+    /// `--vfs-load`. `internal/vfs/load` mounts the source and finds the entry point in it.
+    pub(crate) fn exec_vfs_load(ctx: &mut ContextData, source: &[u8]) -> crate::Result<()> {
+        let mut arguments = ctx.positionals.clone();
+        arguments.append(&mut ctx.passthrough);
+        ctx.passthrough = arguments;
+        let mut cwd_buf = bun_paths::path_buffer_pool::get();
+        let cwd = crate::cli::getcwd_or_exe_dir(&mut cwd_buf);
+        let path = bun_paths::Path::resolve(&[cwd, source]);
+        Self::boot(ctx, Box::from(&path[..]), None)
+    }
+
     /// Synthetic `cwd/[eval]`
     /// entry point + boot. `Arguments::parse` has already stashed the script
     /// in `ctx.runtime_options.eval.script`. Public so `Command::start` can
@@ -2867,6 +3047,14 @@ impl RunCommand {
         Self::boot(ctx, synthetic_entry_point(b"[eval]"), None)
     }
 
+    /// `bun inspect` and `node inspect`.
+    fn exec_inspect(ctx: &mut ContextData) {
+        ctx.debug.hot_reload = cli::command::HotReload::None;
+        if let Err(err) = Self::boot_main(ctx, BootMain::NodeInspect) {
+            Self::boot_failed_exit(ctx, b"inspect", &err);
+        }
+    }
+
     /// `node` argv0 emulation. Port of `execAsIfNode`.
     pub(crate) fn exec_as_if_node(ctx: &mut ContextData) -> crate::Result<()> {
         // SAFETY: single-threaded CLI startup; `PRETEND_TO_BE_NODE` is set in
@@ -2878,32 +3066,78 @@ impl RunCommand {
         // values. Explicit `--env-file` is still honored. #6338
         ctx.args.disable_default_env_files = true;
 
-        // `node --interactive [-e code]`: same gate as AutoCommand — a script
-        // positional wins, and `-p` currently bypasses the REPL (see mod.rs).
-        if ctx.runtime_options.interactive
-            && !ctx.runtime_options.eval.eval_and_print
-            && ctx.positionals.is_empty()
-        {
-            return Self::exec_node_repl(ctx);
+        // https://github.com/nodejs/node/blob/v26.12.1/src/node.cc, `StartExecution`
+        let options = cli::node_options::process();
+        bun_options_types::node_module_flags::NO_EXTRA_INFO_ON_FATAL_EXCEPTION.store(
+            !options.flag("--extra-info-on-fatal-exception"),
+            Ordering::Relaxed,
+        );
+        if let Some(name) = options.text("--run") {
+            return Self::run_task_of_node(ctx, name);
+        }
+        if options.flag("--version") {
+            Output::println(format_args!(
+                "v{}",
+                bun_core::Environment::REPORTED_NODEJS_VERSION
+            ));
+            Global::exit(0);
+        }
+        if options.flag("--completion-bash") {
+            Output::println(format_args!("{}", cli::node_options::bash_completion()));
+            Global::exit(0);
         }
 
-        if !ctx.runtime_options.eval.script.is_empty() {
-            return Self::boot(ctx, synthetic_entry_point(b"[eval]"), None);
+        let first = ctx.positionals.first().map_or(&b""[..], |it| it);
+        let names_file = !first.is_empty() && first != b"-";
+        if first == b"inspect" {
+            Self::exec_inspect(ctx);
+            return Ok(());
         }
-
-        if ctx.positionals.is_empty() {
-            // Node: bare `node` on a TTY starts the REPL. Only in emulation
-            // mode; bun's own `bun` with no args stays the help text. Use
-            // Output's cached stdio flag, as `bun update --interactive` does.
-            if Output::is_stdin_tty() {
+        if options.flag("--help") {
+            cli::node_options::print_help();
+            Global::exit(0);
+        }
+        if ctx.runtime_options.watches_like_node {
+            cli::watch_mode::run(ctx, None);
+        }
+        let interactive = options.flag("--interactive");
+        if let Some(script) = options.text("--eval") {
+            ctx.runtime_options.eval.script = script;
+            if !interactive {
+                Self::exec_node_main(ctx, NodeMain::Eval);
+            }
+        }
+        if options.flag("--check") {
+            let main = match names_file {
+                true => NodeMain::Check,
+                false => NodeMain::CheckStdin,
+            };
+            Self::exec_node_main(ctx, main);
+        }
+        if ctx.runtime_options.node_runner {
+            return Self::exec_node_runner(ctx);
+        }
+        if let Some(source) = ctx.runtime_options.vfs_load {
+            return Self::exec_vfs_load(ctx, source);
+        }
+        if !names_file {
+            if interactive || Output::is_stdin_tty() {
+                let mut arguments = std::mem::take(&mut ctx.positionals);
+                arguments.append(&mut ctx.passthrough);
+                ctx.passthrough = arguments;
                 return Self::exec_node_repl(ctx);
             }
-            Self::exec_as_if_node_missing_script();
+            Self::exec_node_main(ctx, NodeMain::Stdin);
         }
+        ctx.runtime_options.eval.script = b"";
 
         // borrowck — `boot_and_handle_error` takes `&mut ctx`, so
         // dupe the positional out before the call.
         let filename: Box<[u8]> = ctx.positionals[0].clone();
+        if node_module_flags::ENTRY_URL.load(Ordering::Relaxed) {
+            Self::boot_entry_url(ctx, &filename);
+            return Ok(());
+        }
 
         let normalized: Box<[u8]> = if paths::is_absolute(&filename) {
             filename
@@ -2926,18 +3160,85 @@ impl RunCommand {
         Ok(())
     }
 
+    /// `node --run`: https://github.com/nodejs/node/blob/v26.12.1/src/node_task_runner.cc
+    #[cold]
+    fn run_task_of_node(ctx: &mut ContextData, name: &[u8]) -> crate::Result<()> {
+        use bstr::BStr;
+        fn fail(exit_code: u32, message: ::core::fmt::Arguments<'_>) -> ! {
+            Output::print_error(message);
+            Global::exit(exit_code)
+        }
+        let cwd = cli::check_command::working_directory();
+        let Some((dir, path, contents)) = cli::script_or_command::nearest_package_json(&cwd) else {
+            let cwd = BStr::new(&cwd);
+            fail(
+                1,
+                format_args!("Can't find package.json for directory {cwd}\n"),
+            );
+        };
+        let shown_path = BStr::new(&path);
+        let Some(scripts) = cli::script_or_command::scripts_of(&path, &contents) else {
+            fail(
+                1,
+                format_args!("Can't find \"scripts\" field in {shown_path}\n"),
+            );
+        };
+        let Some((_, script)) = scripts.iter().find(|it| *it.0 == *name) else {
+            let mut list = String::from("Available scripts are:\n");
+            for (name, script) in &scripts {
+                list += &format!("  {}: {}\n", BStr::new(name), BStr::new(script));
+            }
+            if name.is_empty() {
+                fail(9, format_args!("{list}"));
+            }
+            let name = BStr::new(name);
+            fail(
+                1,
+                format_args!("Missing script: \"{name}\" for {shown_path}\n\n{list}"),
+            );
+        };
+
+        bun_resolver::fs::FileSystem::init(None)?;
+        let env: &'static mut DotEnv::Loader = Box::leak(Box::new(DotEnv::Loader::init()));
+        env.load_process()?;
+        cli::node_options::apply_env_files_of_node(env);
+        env.map.put(b"NODE_RUN_SCRIPT_NAME", name)?;
+        env.map.put(b"NODE_RUN_PACKAGE_JSON_PATH", &path)?;
+        let mut shell_path = Vec::new();
+        let search_path = Self::path_for_run(env, b"", Some(&mut shell_path), &cwd, false)?;
+        env.map.put(b"PATH", &search_path)?;
+        let argv = bun_core::argv();
+        let arguments = argv.iter().skip_while(|word| *word != b"--").skip(1);
+        let arguments: Vec<Box<[u8]>> = arguments.map(Box::from).collect();
+        Self::run_package_script_foreground_with_shell_path(
+            ctx,
+            script,
+            name,
+            dir,
+            env,
+            &arguments,
+            true,
+            ctx.debug.use_system_shell,
+            Some(&shell_path),
+        )
+    }
+
     #[cold]
     #[inline(never)]
-    #[cfg_attr(
-        any(target_os = "linux", target_os = "android"),
-        unsafe(link_section = ".text.unlikely.exec_as_if_node_missing_script")
-    )]
-    fn exec_as_if_node_missing_script() -> ! {
-        Output::err_generic(
-            "Missing script to execute. Pass --interactive to start the Node.js-compatible REPL.",
-            (),
-        );
-        Global::exit(1);
+    fn exec_node_main(ctx: &mut ContextData, main: NodeMain) -> ! {
+        if matches!(main, NodeMain::Stdin | NodeMain::CheckStdin) {
+            let mut source = Vec::new();
+            let _ = bun_sys::File::borrow(&Fd::stdin()).read_to_end_into(&mut source);
+            ctx.runtime_options.eval.script = source.leak();
+        }
+        let mut arguments = std::mem::take(&mut ctx.positionals);
+        arguments.append(&mut ctx.passthrough);
+        ctx.passthrough = arguments;
+        ctx.debug.hot_reload = cli::command::HotReload::None;
+        if let Err(err) = Self::boot_main(ctx, BootMain::Node(main)) {
+            Self::boot_failed_exit(ctx, b"node", &err);
+        }
+        Global::exit(0);
     }
 
     #[cold]

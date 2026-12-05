@@ -383,3 +383,19 @@ plugin({
     });
   });
 });
+
+test("the parent of a preloaded module can require", async () => {
+  using dir = tempDir("preload-parent-require", {
+    "preload.cjs": `console.log(module.parent.id, module.parent.require(require.resolve("./other.cjs")));`,
+    "other.cjs": `module.exports = "other";`,
+    "main.cjs": ``,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-r", "./preload.cjs", "main.cjs"],
+    cwd: String(dir),
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect({ stdout, exitCode }).toEqual({ stdout: "internal/preload other\n", exitCode: 0 });
+});

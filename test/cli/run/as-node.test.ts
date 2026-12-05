@@ -1,13 +1,14 @@
 import { describe, expect, test } from "bun:test";
+import { chmodSync, copyFileSync, linkSync, symlinkSync } from "fs";
 import { join } from "path";
-import { bunEnv, bunExe, fakeNodeRun, isMacOS, isWindows, tempDir } from "../../harness";
+import { bunEnv, bunExe, fakeNodeRun, isWindows, tempDir } from "../../harness";
 
 describe("fake node cli", () => {
   test("the node cli actually works", () => {
     using temp = tempDir("fake-node", {
       "index.ts": "console.log(Bun.version)",
     });
-    expect(fakeNodeRun(temp, join(temp, "index.ts")).stdout).toBe(Bun.version);
+    expect(fakeNodeRun(temp, join(String(temp), "index.ts")).stdout).toBe(Bun.version);
   });
   test("doesnt resolve bins", () => {
     using temp = tempDir("fake-node", {
@@ -43,12 +44,7 @@ describe("fake node cli", () => {
       stderr: "pipe",
     });
     expect(stdout.toString()).toBe("");
-    const path = join(String(temp), long);
-    // On macOS the lookup fails in a syscall, so the error is ENAMETOOLONG.
-    const expected = isMacOS
-      ? `error: ENAMETOOLONG while resolving '${path}' from 'bun:main'`
-      : `error: Module not found '${path}'`;
-    expect(stderr.toString().split("\n")[0]).toBe(expected);
+    expect(stderr.toString().split("\n")[0]).toBe(`Error: Cannot find module '${join(String(temp), long)}' {`);
     expect(exitCode).toBe(1);
   });
   describe("entrypoint file extension picking", () => {
@@ -113,23 +109,71 @@ describe("fake node cli", () => {
     });
     expect(fakeNodeRun(temp, ["index", "a", "b", "c"]).stdout).toBe(
       // note: no extension here is INTENTIONAL
-      JSON.stringify([join(temp, "index"), "a", "b", "c"]),
+      JSON.stringify([join(String(temp), "index"), "a", "b", "c"]),
     );
   });
 
-  // Bare `node` now matches Node.js: a TTY stdin enters the REPL, a
-  // non-TTY stdin (pipe) prints "Missing script". fakeNodeRun's default
-  // stdin is platform-dependent (Windows may inherit a console), so pin
-  // a piped stdin here.
-  test("no args with piped stdin errors with 'Missing script'", () => {
+  test("a call in tail position keeps the frame of its caller", () => {
+    using temp = tempDir("fake-node", {
+      "index.js": `
+        "use strict";
+        const inner = () => new Error().stack.includes("at outer ");
+        function outer() { return inner(); }
+        console.log(outer() ? "kept" : "dropped");
+      `,
+    });
+    expect(fakeNodeRun(temp, ["index.js"])).toEqual({ stdout: "kept", stderr: "" });
+  });
+
+  test("--enable-source-maps reads the source map that a loaded file names", () => {
+    using temp = tempDir("fake-node", {
+      // What `tsc --sourceMap` makes of a file that throws on its line 4, `new` at column 9.
+      "lib.js": [
+        `"use strict";`,
+        `Object.defineProperty(exports, "__esModule", { value: true });`,
+        `exports.boom = boom;`,
+        `function boom() {`,
+        `    throw new Error("kaboom");`,
+        `}`,
+        `//# sourceMappingURL=lib.js.map`,
+        ``,
+      ].join("\n"),
+      "lib.js.map": JSON.stringify({
+        version: 3,
+        sources: ["lib.ts"],
+        names: [],
+        mappings: ";;AAEA,oBAEC;AAFD,SAAgB,IAAI;IAClB,MAAM,IAAI,KAAK,CAAC,QAAQ,CAAC,CAAC;AAC5B,CAAC",
+      }),
+      "index.js": `
+        try {
+          require("./lib.js").boom();
+        } catch (e) {
+          console.log(e.stack.split("\\n")[1].trim());
+        }
+      `,
+    });
+    expect(fakeNodeRun(temp, ["--enable-source-maps", "index.js"])).toEqual({
+      stdout: `at Object.boom (${join(String(temp), "lib.ts")}:4:9)`,
+      stderr: "",
+    });
+    expect(fakeNodeRun(temp, ["index.js"])).toEqual({
+      stdout: `at Object.boom (${join(String(temp), "lib.js")}:5:11)`,
+      stderr: "",
+    });
+  });
+
+  test.each([
+    ["console.log(1)", "1\n"],
+    ["", ""],
+  ])("no args with piped stdin runs it: %j", (stdin, stdout) => {
     using temp = tempDir("fake-node", {});
     const result = Bun.spawnSync([bunExe(), "--bun", "node"], {
       cwd: temp,
       env: { ...bunEnv, NODE_ENV: undefined },
-      stdin: Buffer.alloc(0),
+      stdin: Buffer.from(stdin),
     });
-    expect(result.stderr.toString()).toContain("Missing script");
-    expect(result.success).toBe(false);
+    expect({ stdout: result.stdout.toString(), stderr: result.stderr.toString() }).toEqual({ stdout, stderr: "" });
+    expect(result.success).toBe(true);
   });
 });
 
@@ -172,3 +216,1359 @@ test.concurrent.each(["--tls-keylog", "--network-family-autoselection-attempt-ti
     }
   },
 );
+
+describe.concurrent("NODE_OPTIONS", () => {
+  async function run(NODE_OPTIONS: string, ...args: string[]) {
+    using dir = tempDir("node-options", {
+      "pre load.js": `console.log("preloaded");`,
+      "package.json": JSON.stringify({
+        name: "root",
+        scripts: { show: "echo $NODE_OPTIONS", "file.js": "echo script" },
+      }),
+      "file.js": `console.log("file");`,
+      "bare.ts": `console.log("bare");`,
+      "show.sh": "echo $NODE_OPTIONS",
+      "sub/keep": "",
+      "node_modules/.bin/tool": "#!/bin/sh\necho $NODE_OPTIONS",
+    });
+    chmodSync(join(String(dir), "node_modules/.bin/tool"), 0o755);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      env: { ...bunEnv, NODE_OPTIONS },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr: stderr.replaceAll(bunExe(), "bun"), exitCode };
+  }
+
+  test("is applied and stays out of process.execArgv", async () => {
+    expect(await run(`--require "./pre load.js" --title=abc`, "-p", "process.title + process.execArgv.length")).toEqual(
+      {
+        stdout: "preloaded\nabc2\n",
+        stderr: "",
+        exitCode: 0,
+      },
+    );
+  });
+
+  test("the command line wins", async () => {
+    const { stdout, stderr } = await run(
+      "--no_warnings --max-http-header-size=1",
+      ...["--warnings", "--max-http-header-size=2", "-e", "process.emitWarning('w'); console.log(http.maxHeaderSize)"],
+    );
+    expect(stdout).toBe("2\n");
+    expect(stderr).toContain("Warning: w");
+  });
+
+  test("options of other Node versions are skipped", async () => {
+    expect(await run("--not-an-option value --no-experimental-fetch --title=abc", "-p", "process.title")).toEqual({
+      stdout: "abc\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("an option that Node does not allow there is refused", async () => {
+    const { stdout, stderr, exitCode } = await run("--eval=1", "-p", "1");
+    expect(stderr).toEndWith(": --eval= is not allowed in NODE_OPTIONS\n");
+    expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 9 });
+  });
+
+  describe.each(["--eval=1", "--permission", "--allow-net", "--require=./none.js", "--unhandled-rejections=x"])(
+    "%s is only passed on by what runs no JavaScript itself",
+    options => {
+      // They would run scripts and macros without the restrictions.
+      const isRefused = (command: string) =>
+        options === "--permission" && /^(exec|install|build|pm) /.test(command + " ");
+      test.each([
+        "run show",
+        "show",
+        "--silent run show",
+        "--cwd=sub run show",
+        "run --shell=bun show",
+        "--filter=root show",
+        "run --parallel show",
+        "show.sh",
+        "run ./show.sh",
+        "exec ./show.sh",
+        ...(isWindows ? [] : ["tool", "run tool", "x tool"]),
+      ])("bun %s", async command => {
+        const args = command === "exec ./show.sh" ? ["exec", "echo $NODE_OPTIONS"] : command.split(" ");
+        const { stdout, exitCode } = await run(options, ...args);
+        if (isRefused(command)) return expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
+        expect(stdout).toContain(options);
+        expect(exitCode).toBe(0);
+      });
+
+      test.each(["--version", "--help", "run", "run file.js", "install", "build file.js", "pm pkg get name"])(
+        "bun %s",
+        async command => {
+          expect(await run(options, ...command.split(" "))).toMatchObject({ exitCode: isRefused(command) ? 1 : 0 });
+        },
+      );
+    },
+  );
+
+  test("the security scanner of an install only passes it on", async () => {
+    using dir = tempDir("node-options-scanner", {
+      "package.json": JSON.stringify({ dependencies: { dep: "file:dep" } }),
+      "dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0" }),
+      "bunfig.toml": `[install.security]\nscanner = "./scanner.js"`,
+      "scanner.js": `export const scanner = { version: "1", scan: () => (console.log(process.env.NODE_OPTIONS), []) };`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "install"],
+      env: { ...bunEnv, NODE_OPTIONS: "--eval=1" },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    expect(await proc.stdout.text()).toContain("--eval=1");
+    expect(await proc.exited).toBe(0);
+  });
+
+  test.each(["file.js", "./file.js", "run ./file.js", "bare", "run bare", "run bare.ts", "--cwd=sub ../file.js"])(
+    "bun %s reads it",
+    async command => {
+      expect(await run("--eval=1", ...command.split(" "))).toMatchObject({ stdout: "", exitCode: 9 });
+    },
+  );
+
+  test("a Node option that Bun has no use for still takes its value", async () => {
+    expect(await run("", "--icu-data-dir", "dir", "-p", "JSON.stringify(process.execArgv.slice(0, 2))")).toEqual({
+      stdout: `["--icu-data-dir","dir"]\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
+describe.concurrent("started as node", () => {
+  /** The same kind of link as `bun --bun` puts in PATH. */
+  function linkNode(dir: string) {
+    const link = join(dir, isWindows ? "node.exe" : "node");
+    if (!isWindows) symlinkSync(bunExe(), link);
+    else {
+      try {
+        linkSync(bunExe(), link);
+      } catch {
+        copyFileSync(bunExe(), link);
+      }
+    }
+    return link;
+  }
+
+  async function node(files: Record<string, string>, args: string[], stdin?: string, env = {}) {
+    using dir = tempDir("as-node", { "bin/.keep": "", ...files });
+    const link = linkNode(join(String(dir), "bin"));
+    await using proc = Bun.spawn({
+      cmd: [link, ...args],
+      cwd: String(dir),
+      env: { ...bunEnv, ...env },
+      stdin: stdin === undefined ? "ignore" : Buffer.from(stdin),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const clean = (text: string) =>
+      text.replaceAll(link, "<node>").replaceAll(String(dir), "<dir>").replaceAll("\\", "/").replaceAll("\r\n", "\n");
+    return { stdout: clean(stdout), stderr: clean(stderr), exitCode };
+  }
+
+  test.each([
+    [["-v"], `${process.version}\n`],
+    [["--version"], `${process.version}\n`],
+    [["-p", "[1, { a: 'b' }]"], "[ 1, { a: 'b' } ]\n"],
+    [["-pe", "process.argv.slice(1).join()", "a", "--", "b"], "a,--,b\n"],
+    [["-p", "process.execArgv.length", "--", "-x"], "2\n"],
+    [["-p", "__filename + __dirname + module.id"], "[eval].[eval]\n"],
+    [["-p", "var a = 1; globalThis.a"], "1\n"],
+    [["-p", "let a: number = 1; a"], "1\n"],
+    [["-e", "import os from 'node:os'; console.log(typeof os)"], "object\n"],
+    [["-e", "import('node:os').then(os => console.log(typeof os))"], "object\n"],
+    [["-e", ""], ""],
+    [["--harmony", "--no-opt", "--max_lazy", "--smol", "-p", "1"], "1\n"],
+  ])("node %j", async (args, stdout) => {
+    expect(await node({}, args)).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    [["--nope"], "<node>: bad option: --nope\n"],
+    [["-e"], "<node>: -e requires an argument\n"],
+    [["-c", "-e", "1"], "<node>: either --check or --eval can be used, not both\n"],
+    [["--env-file=nope", "-p", "1"], "<node>: nope: not found\n"],
+  ])("refuses node %j", async (args, stderr) => {
+    expect(await node({}, args)).toEqual({ stdout: "", stderr, exitCode: 9 });
+  });
+
+  test.each(["./a.js", "node:zlib"])("require(%j) refuses the format wasm of a load hook", async specifier => {
+    const source = `require("module").registerHooks({
+      load: () => ({ format: "wasm", source: new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]), shortCircuit: true }),
+    });
+    try { require(${JSON.stringify(specifier)}); } catch (error) { console.log(error.code); }`;
+    expect(await node({ "a.js": "", "main.js": source }, ["main.js"])).toEqual({
+      stdout: "ERR_UNKNOWN_MODULE_FORMAT\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("runs what stdin holds", async () => {
+    expect(await node({}, [], "console.log(__filename)")).toEqual({ stdout: "[stdin]\n", stderr: "", exitCode: 0 });
+    expect(await node({}, ["-p", "-", "a"], "process.argv[2]")).toEqual({ stdout: "a\n", stderr: "", exitCode: 0 });
+  });
+
+  test("--check parses and does not run", async () => {
+    const files = { "good.js": "throw 1", "bad.js": "var foo bar;" };
+    expect(await node(files, ["-c", "good.js"])).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    const { stderr, exitCode } = await node(files, ["--check", "bad"]);
+    expect(stderr).toStartWith(
+      "<dir>/bad.js:1\nvar foo bar;\n        ^^^\n\nSyntaxError: Unexpected identifier 'bar'\n",
+    );
+    expect(exitCode).toBe(1);
+  });
+
+  test("--run", async () => {
+    const files = {
+      "package.json": JSON.stringify({ scripts: { a: "echo a", pre: "exit 3" } }),
+    };
+    expect(await node(files, ["--run", "a", "--", "b"])).toEqual({ stdout: "a b\n", stderr: "", exitCode: 0 });
+    expect(await node(files, ["--run", "pre"])).toEqual({ stdout: "", stderr: "", exitCode: 3 });
+    expect(await node(files, ["--run", "c"])).toEqual({
+      stdout: "",
+      stderr: `Missing script: "c" for <dir>/package.json\n\nAvailable scripts are:\n  a: echo a\n  pre: exit 3\n`,
+      exitCode: 1,
+    });
+  });
+
+  test("--env-file does not expand, and the last file wins", async () => {
+    const files = { "a.env": "A=1\nB=$A\nC=a", "b.env": "A=2" };
+    const args = ["--env-file=a.env", "--env-file-if-exists=b.env", "--env-file-if-exists=c.env"];
+    expect(
+      await node(files, [...args, "-p", "const { A, B, C } = process.env; A + B + C"], undefined, { C: "c" }),
+    ).toEqual({
+      stdout: "2$Ac\n",
+      stderr: "c.env not found. Continuing without it.\n",
+      exitCode: 0,
+    });
+  });
+
+  test("prints an uncaught error after 'exit'", async () => {
+    const source = `process.on("exit", code => console.error("exit", code));\nfunction f() { throw new TypeError("x"); }\nf();`;
+    expect(await node({ "a.js": source }, ["a.js"])).toEqual({
+      stdout: "",
+      stderr: [
+        "exit 1",
+        "<dir>/a.js:2",
+        `function f() { throw new TypeError("x"); }`,
+        "               ^",
+        "",
+        "TypeError: x",
+        "    at f (<dir>/a.js:2:22)",
+        "    at Object.<anonymous> (<dir>/a.js:3:1)",
+        "",
+        `Node.js ${process.version}`,
+        "",
+      ].join("\n"),
+      exitCode: 1,
+    });
+  });
+
+  test("what a CommonJS entry point throws ends it ahead of ticks and jobs", async () => {
+    const files = {
+      "a.js": `process.nextTick(console.log, "tick"); queueMicrotask(() => console.log("job"));
+process.on("uncaughtExceptionMonitor", () => {});
+const error = new Error("boom");
+throw error;`,
+    };
+    const { stdout, stderr, exitCode } = await node(files, ["a.js"]);
+    expect(stderr).toStartWith("<dir>/a.js:4\nthrow error;\n^\n");
+    expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
+  });
+
+  test("what -e throws after a preload ends it ahead of ticks and jobs", async () => {
+    const script = `process.nextTick(console.log, "tick"); queueMicrotask(() => console.log("job")); throw new Error("boom");`;
+    const { stdout, stderr, exitCode } = await node({ "p.js": "" }, ["-r", "./p.js", "-e", script]);
+    expect(stderr).toContain("Error: boom");
+    expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
+  });
+
+  test("the call of what is not a name is at its parenthesis", async () => {
+    const files = { "a.js": `!function () { console.log(new Error().stack.split("\\n")[2]); } ( (1) );` };
+    expect((await node(files, ["a.js"])).stdout).toBe("    at Object.<anonymous> (<dir>/a.js:1:65)\n");
+  });
+
+  test("--enable-source-maps takes names and the line from the map", async () => {
+    const map = {
+      version: 3,
+      sources: ["webpack:///original.js"],
+      sourcesContent: ["function longName() {\n  throw new Error('boom');\n}\nlongName();\n"],
+      names: ["longName"],
+      mappings: "AAAA,aACE,MAAM,kBAERA",
+    };
+    const files = {
+      "a.js": `function a(){throw new Error("boom")}a();\n//# sourceMappingURL=a.map`,
+      "a.map": JSON.stringify(map),
+    };
+    const { stderr, exitCode } = await node(files, ["--enable-source-maps", "a.js"]);
+    expect(stderr).toStartWith(
+      "webpack:///original.js:2\n  throw new Error('boom');\n  ^\n\nError: boom\n" +
+        "    at longName (webpack:///original.js:2:9)\n    at Object.<anonymous> (webpack:///original.js:4:1)\n",
+    );
+    expect(exitCode).toBe(1);
+  });
+
+  test("prints a value that is not an error", async () => {
+    expect(await node({ "a.js": "throw 42" }, ["--no-extra-info-on-fatal-exception", "a.js"])).toEqual({
+      stdout: "",
+      stderr:
+        "\n<dir>/a.js:1\nthrow 42\n^\n42\n(Use `node --trace-uncaught ...` to show where the exception was thrown)\n",
+      exitCode: 1,
+    });
+  });
+
+  test("a module that does not parse throws a SyntaxError", async () => {
+    const files = { "a.js": "try { require('./b') } catch (e) { console.log(String(e)) }", "b.js": "var a b" };
+    expect(await node(files, ["a.js"])).toEqual({
+      stdout: "SyntaxError: Unexpected identifier 'b'\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("-e runs an ES module as it is written", async () => {
+    const source = "console.log(typeof require, import.meta.main, import.meta.url.endsWith('/[eval1]'))";
+    expect(await node({}, ["--input-type=module", "-e", source])).toEqual({
+      stdout: "undefined true true\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("Error.captureStackTrace() reads the name and the message of an object", async () => {
+    const source = `
+      const object = { name: "A" };
+      Error.captureStackTrace(object);
+      object.message = "b";
+      console.log(object.stack.split("\\n")[0], Object.keys(object).join());
+    `;
+    expect(await node({}, ["-e", source])).toEqual({ stdout: "A: b name,message\n", stderr: "", exitCode: 0 });
+  });
+
+  test("the stack has the code of the errors that Node.js throws from JavaScript only", async () => {
+    const source = `
+      for (const fn of [() => fs.readFileSync(null), () => crypto.timingSafeEqual(Buffer.alloc(1), Buffer.alloc(2))])
+        try { fn(); } catch (error) { console.log(error.stack.split(":")[0]); }
+    `;
+    expect(await node({}, ["-e", `const crypto = require("crypto"); ${source}`])).toEqual({
+      stdout: "TypeError [ERR_INVALID_ARG_TYPE]\nRangeError\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("console formats like Node.js and writes through process.stdout", async () => {
+    const source = `
+      console.log({ a: "b" });
+      process.stdout.write = text => process.stderr.write(text);
+      console.log("c");
+    `;
+    expect(await node({}, ["-e", source])).toEqual({ stdout: "{ a: 'b' }\n", stderr: "c\n", exitCode: 0 });
+  });
+
+  test.each(["freeze", "seal", "preventExtensions"])("console works after Object.%s(console)", async method => {
+    const source = `Object.${method}(console); console.group("a"); console.count(); console.log(Object.isExtensible(console));`;
+    expect(await node({}, ["-e", source])).toEqual({ stdout: "a\n  default: 1\n  false\n", stderr: "", exitCode: 0 });
+  });
+
+  test("console works with --frozen-intrinsics", async () => {
+    expect(await node({ "a.js": "console.log([1]);" }, ["--frozen-intrinsics", "--no-warnings", "a.js"])).toEqual({
+      stdout: "[ 1 ]\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("console shows the members of native classes", async () => {
+    const source = `
+      const form = new FormData();
+      form.append("a", "b");
+      form.append("a", "c");
+      console.log({ form }, new Response(null, { status: 204 }), Response.prototype !== undefined);
+      console.log(require("util").inspect(new Request("http://localhost/")).split("\\n").slice(0, 3).join("|"));
+      try { require("./missing"); } catch (error) { console.log(error); }
+    `;
+    expect((await node({ "a.js": source }, ["a.js"])).stdout).toMatchInlineSnapshot(`
+      "{ form: FormData { a: [ 'b', 'c' ] } } Response {
+        status: 204,
+        statusText: '',
+        headers: Headers {},
+        body: null,
+        bodyUsed: false,
+        ok: true,
+        redirected: false,
+        type: 'default',
+        url: ''
+      } true
+      Request {|  method: 'GET',|  url: 'http://localhost/',
+      Error: Cannot find module './missing'
+      Require stack:
+      - <dir>/a.js
+          at Object.<anonymous> (<dir>/a.js:7:13) {
+        code: 'MODULE_NOT_FOUND',
+        requireStack: [ '<dir>/a.js' ]
+      }
+      "
+    `);
+  });
+
+  test("an error of the loader has no frame that is not on the stack", async () => {
+    expect(await node({}, ["missing.js"])).toEqual({
+      stdout: "",
+      stderr: `Error: Cannot find module '<dir>/missing.js' {\n  code: 'MODULE_NOT_FOUND',\n  requireStack: []\n}\n\nNode.js ${process.version}\n`,
+      exitCode: 1,
+    });
+  });
+
+  test("an uncaught error is printed after fs.writeSync() was replaced", async () => {
+    const { stderr, exitCode } = await node({}, ["-e", `fs.writeSync = () => {}; throw new Error("seen");`]);
+    expect(stderr).toContain("Error: seen");
+    expect(exitCode).toBe(1);
+  });
+
+  test("the header of a stack comes from getters too", async () => {
+    const source = `
+      class Named extends Error { get name() { return "Named"; } }
+      class Throws extends Error { get name() { throw 1; } }
+      console.log(new Named("a").stack.split("\\n")[0], Object.assign(new Error("b"), { name: [1, 2] }).stack.split("\\n")[0]);
+      console.log(new Throws("c").stack.split("\\n")[0]);
+    `;
+    expect(await node({}, ["-e", source])).toEqual({ stdout: "Named: a 1,2: b\nError: c\n", stderr: "", exitCode: 0 });
+  });
+
+  test("Error.captureStackTrace() of a node:vm context formats like V8's", async () => {
+    const source = `
+      const code = \`
+        function inner(target) { Error.captureStackTrace(target, inner); return target.stack; }
+        function outer(target) { return inner(target); }
+        Error.stackTraceLimit = 1;
+        [outer(new TypeError("a")), outer({ name: "b", message: "c" }), Error.captureStackTrace instanceof Function].join("|");
+      \`;
+      console.log(vm.runInNewContext(code, {}, "context.js"));
+    `;
+    expect(await node({}, ["-e", source])).toEqual({
+      stdout: "TypeError: a\n    at outer (context.js:3:41)|b: c\n    at outer (context.js:3:41)|true\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("getThis() of a call site is undefined", async () => {
+    const source = `
+      Error.prepareStackTrace = (_, sites) => sites.filter(site => site.getThis() !== undefined).length;
+      const object = { method() { return [0].map(function () { return new Error().stack; })[0]; } };
+      const inner = async () => (await 0, new Error().stack);
+      const outer = async () => await inner();
+      outer().then(count => console.log(object.method(), count));
+    `;
+    expect(await node({}, ["-e", source])).toEqual({ stdout: "0 0\n", stderr: "", exitCode: 0 });
+  });
+
+  test("the header of a stack calls no getter for a node:vm context, nor once a timeout has ended", async () => {
+    const source = `
+      const code = "throw Object.defineProperty(new Error(), 'message', { get() { calls.push(1); } })";
+      globalThis.calls = [];
+      try { vm.runInNewContext(code, { calls }); } catch {}
+      try { vm.runInThisContext(code, { timeout: 60000 }); } catch {}
+      Error.captureStackTrace(vm.runInNewContext("({ get name() { calls.push(1); } })", { calls }));
+      console.log(calls.length);
+    `;
+    expect(await node({}, ["-e", source])).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+  });
+
+  test("the stack of an object whose name is no string has the default header", async () => {
+    const source = `
+      const own = {};
+      Error.captureStackTrace(own);
+      own.name = Symbol();
+      Error.prepareStackTrace = () => "prepared";
+      const given = vm.runInNewContext("o.name = Symbol(); Error.captureStackTrace(o); o", { o: {} });
+      console.log(own.stack.split("\\n")[0], given.stack.split("\\n")[0]);
+    `;
+    expect(await node({}, ["-e", source])).toEqual({ stdout: "Error Error\n", stderr: "", exitCode: 0 });
+  });
+
+  test("a frame is named from the first objects of the prototype chain of its receiver", async () => {
+    const source = `
+      class A { a() { return new Error().stack.split("\\n")[1].trim().split(" ")[1]; } }
+      const extend = (object, count) => (count ? extend(Object.create(object), count - 1) : object);
+      console.log(extend(new A(), 100).a(), extend(new A(), 2000).a());
+    `;
+    expect(await node({}, ["-e", source])).toEqual({ stdout: "A.a Object.a\n", stderr: "", exitCode: 0 });
+  });
+
+  test("call sites answer like those of V8", async () => {
+    const files = {
+      "a.js": `
+        Error.prepareStackTrace = (_, sites) =>
+          sites.map(site => [site.getFunctionName(), site.getFileName(), site.getLineNumber(), site.isToplevel()]);
+        console.log(JSON.stringify([0].map(() => eval("new Error().stack"))[0]));
+        console.log(JSON.stringify(require("./b.js")));
+      `,
+      "b.js": "module.exports = new Error().stack;",
+    };
+    const { stdout } = await node(files, ["a.js"]);
+    expect(
+      stdout
+        .replaceAll("//", "/")
+        .trim()
+        .split("\n")
+        .map(line => JSON.parse(line)),
+    ).toEqual([
+      [
+        ["eval", null, 1, true],
+        [null, "<dir>/a.js", 4, true],
+        ["map", null, null, false],
+        [null, "<dir>/a.js", 4, false],
+      ],
+      [
+        [null, "<dir>/b.js", 1, false],
+        ["require", null, null, true],
+        [null, "<dir>/a.js", 5, false],
+      ],
+    ]);
+  });
+
+  test.each([
+    ["JavaScript", "for (;;);"],
+    [
+      "WebAssembly",
+      "new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,3,64,12,0,11,11]))).exports.f();",
+    ],
+    ["Atomics.wait()", "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);"],
+  ])("a worker that never returns from %s does not hold up the exit", async (_, loop) => {
+    const source = `
+      new worker_threads.Worker(${JSON.stringify(`require("worker_threads").parentPort.postMessage(0); ${loop}`)}, { eval: true })
+        .on("message", () => process.exit(7));
+    `;
+    expect(await node({}, ["-e", source])).toEqual({ stdout: "", stderr: "", exitCode: 7 });
+  });
+
+  test("navigator is that of Node.js, and can be replaced before it is read", async () => {
+    const source = `
+      const { userAgent } = navigator;
+      globalThis.Navigator = 1;
+      console.log(userAgent, Navigator, Object.keys(globalThis).includes("navigator"));
+    `;
+    expect(await node({}, ["-e", source])).toEqual({
+      stdout: `Node.js/${process.versions.node.split(".")[0]} 1 true\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+    expect((await node({}, ["-p", "navigator = 2; navigator"])).stdout).toBe("2\n");
+  });
+
+  test("--no-strip-types", async () => {
+    const { stderr, exitCode } = await node({ "a.ts": "let a: number;" }, ["--no-strip-types", "a.ts"]);
+    expect(stderr).toContain("SyntaxError");
+    expect(exitCode).toBe(1);
+  });
+
+  test.each([
+    ["--tls-min-v1.1", [], "TLSv1.1"],
+    ["--tls-min-v1.1", ["--no-tls-min-v1.1"], "TLSv1.2"],
+    ["--tls-min-v1.1", ["--tls-min-v1.3"], "TLSv1.3"],
+  ])("NODE_OPTIONS=%s %j", async (NODE_OPTIONS, flags, version) => {
+    const args = [...flags, "-p", "tls.DEFAULT_MIN_VERSION"];
+    expect(await node({}, args, undefined, { NODE_OPTIONS })).toEqual({
+      stdout: version + "\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("--no-inspect switches off the inspector of NODE_OPTIONS", async () => {
+    const env = { NODE_OPTIONS: "--inspect-brk=0" };
+    expect(await node({}, ["--no-inspect", "-p", "1"], undefined, env)).toEqual({
+      stdout: "1\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("NODE_OPTIONS adds to the config file", async () => {
+    const files = { "c.json": JSON.stringify({ nodeOptions: { title: "a", "stack-trace-limit": 3 } }) };
+    const args = ["--config-file=c.json", "-p", "process.title + Error.stackTraceLimit"];
+    expect((await node(files, args, undefined, { NODE_OPTIONS: "--title=b" })).stdout).toBe("b3\n");
+  });
+
+  test("an unsettled top-level await exits with 13", async () => {
+    const { exitCode } = await node({ "a.mjs": "await new Promise(() => {})" }, ["a.mjs"]);
+    expect(exitCode).toBe(13);
+  });
+
+  test.each([
+    [
+      "describes the call site of a promise combinator",
+      `Error.prepareStackTrace = (_, sites) => sites;
+      (async () => {
+        for (const name of ["all", "allSettled", "any"])
+          await Promise[name]([1, (async () => {
+            await 1;
+            const site = new Error().stack[1];
+            console.log(String(site), site.getTypeName(), site.getFunctionName(), site.getMethodName(),
+              site.isToplevel(), site.isNative(), site.isAsync(), site.isPromiseAll(), site.getPromiseIndex());
+          })()].reverse());
+      })()`,
+      "async Promise.all (index 0) Promise all all false false true true 0\n" +
+        "async Promise.allSettled (index 0) Promise allSettled allSettled false false true false 0\n" +
+        "async Promise.any (index 0) Promise any any false false true false 0\n",
+    ],
+    [
+      "gives the call site of an async arrow function the receiver of a plain call",
+      `Error.prepareStackTrace = (_, sites) => sites;
+      (function () {
+        const inner = async () => { await 1; return new Error().stack[1] };
+        const outer = async () => await inner();
+        function keep() { return [inner, outer] }
+        return outer();
+      })().then(site => console.log(site.getTypeName(), site.isToplevel(), [undefined, globalThis].includes(site.getThis())))`,
+      "null true true\n",
+    ],
+    [
+      "calls prepareStackTrace for an error whose receivers were collected",
+      `class Parser { parse() { return [0].map(make)[0] } }
+      function make() { return new Error() }
+      function parse() { return new Parser().parse() }
+      const errors = Array.from({ length: 20 }, parse);
+      Bun.gc(true);
+      Error.prepareStackTrace = (_, sites) => sites.slice(1, 3).map(site => site.getTypeName() + " " + site.getMethodName()).join();
+      console.log([...new Set(errors.map(error => error.stack))].join());`,
+      "Array map,Parser parse\n",
+    ],
+    [
+      "has no origin for an eval that a promise job calls",
+      `Promise.all([Promise.resolve("new Error().stack").then(eval)]).then(([stack]) => console.log(stack.split("\\n")[1]))`,
+      "    at eval (eval at <anonymous> (unknown source), <anonymous>:1:1)\n",
+    ],
+    [
+      "names the value that it cannot destructure",
+      `const o = { p: null };
+      for (const f of [() => { const { a } = o.p }, ({ a }) => {}, () => { const { p: { a } } = o }]) try { f() } catch (e) { console.log(e.message) }`,
+      "Cannot destructure property 'a' of 'o.p' as it is null.\n" +
+        "Cannot destructure property 'a' of 'undefined' as it is undefined.\n" +
+        "Cannot read properties of null (reading 'a')\n",
+    ],
+    [
+      "reports the promise of an async function first, also when it ran before the hooks were set",
+      `async function f() { return Promise.resolve(1) }
+      f();
+      const seen = [];
+      const stop = require("v8").promiseHooks.onInit(promise => seen.push(promise));
+      console.log(seen.indexOf(f()));
+      stop();`,
+      "0\n",
+    ],
+  ])("%s", async (_, source, stdout) => {
+    expect(await node({ "a.js": source }, ["a.js"])).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test("does not run bytecode that has tail calls", async () => {
+    using dir = tempDir("as-node-bytecode", {
+      "a.cjs": `"use strict";
+        function inner() { return new Error().stack }
+        function middle() { return inner() }
+        console.log(middle().includes("middle"));`,
+    });
+    const built = await Bun.build({
+      entrypoints: [join(String(dir), "a.cjs")],
+      outdir: join(String(dir), "out"),
+      target: "bun",
+      format: "cjs",
+      bytecode: true,
+    });
+    expect(await node({}, [built.outputs[0].path])).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+  });
+
+  test("builds bytecode that bun runs", async () => {
+    using dir = tempDir("as-node-bytecode", { "a.cjs": "console.log(1)" });
+    const options = {
+      entrypoints: [join(String(dir), "a.cjs")],
+      outdir: join(String(dir), "out"),
+      target: "bun",
+      format: "cjs",
+      bytecode: true,
+    };
+    expect(await node({}, ["-e", `Bun.build(${JSON.stringify(options)})`])).toEqual({
+      stdout: "",
+      stderr: "",
+      exitCode: 0,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), join(options.outdir, "a.js")],
+      env: { ...bunEnv, BUN_JSC_verboseDiskCache: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, hit: stderr.includes("Cache hit"), exitCode }).toEqual({ stdout: "1\n", hit: true, exitCode: 0 });
+  });
+
+  const sloppyThis = "(function () { return typeof this })()";
+  test.each([
+    ["a.js", `console.log(${sloppyThis})`, "object\n"],
+    ["a.js", `import "node:os"; console.log(${sloppyThis})`, "undefined\n"],
+    ["a.js", `console.log(typeof import.meta.url, ${sloppyThis})`, "string undefined\n"],
+    ["a.mjs", `console.log(${sloppyThis})`, "undefined\n"],
+    ["a.ts", "enum A { B }; export {}; console.log(A.B)", "0\n"],
+    ["a.tsx", "/** @jsxRuntime classic @jsx h */\nconst h = (a: string) => a; console.log(<b />)", "b\n"],
+  ])("runs %s: %s", async (name, source, stdout) => {
+    expect(await node({ [name]: source }, [name])).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  describe("modules", () => {
+    const attempt = (code: string) => `try { console.log(${code}); } catch (e) { console.log(e.code); }`;
+    const esmPackage = (json: object) => ({
+      "node_modules/p/package.json": JSON.stringify({ type: "module", ...json }),
+      "node_modules/p/index.js": "export default 1",
+    });
+
+    test.each([
+      [
+        "require() of a module with top-level await",
+        {
+          "a.cjs": `import("./b.mjs").then(() => { ${attempt(`require("./b.mjs").b`)} })`,
+          "b.mjs": "export { b } from './c.mjs'",
+          "c.mjs": "export const b = await 1",
+        },
+        "ERR_REQUIRE_ASYNC_MODULE\n",
+        "1\n",
+      ],
+      [
+        "require() adds the extensions of Bun",
+        { "a.cjs": attempt(`require("./b").b`), "b.ts": "export const b: number = 1" },
+        "1\n",
+        "1\n",
+      ],
+      [
+        "a cycle with require() of an ES module",
+        {
+          "a.cjs": `require("./b.mjs")`,
+          "b.mjs": `import "./c.cjs"; console.log("b")`,
+          "c.cjs": attempt(`typeof require("./b.mjs")`),
+        },
+        undefined,
+        undefined,
+      ],
+      ...[
+        `import r from "./r.cjs"; import { c } from "./c.mjs";`,
+        `import r from "./r.cjs"; import { c } from "./via-c.mjs";`,
+        `import { c } from "./via-c.mjs"; import r from "./r.cjs";`,
+        `import { r } from "./via-r.mjs"; import { c } from "./via-c.mjs";`,
+      ].map(imports => [
+        `CommonJS requires an ES module of the graph that imports it: ${imports}`,
+        {
+          "a.cjs": `require("./b.mjs")`,
+          "b.mjs": `${imports} console.log(r === c)`,
+          "c.mjs": `export const c = {}; console.log("c")`,
+          "r.cjs": `module.exports = require("./c.mjs").c`,
+          "via-c.mjs": `export { c } from "./c.mjs"`,
+          "via-r.mjs": `export { default as r } from "./r.cjs"`,
+        },
+        "c\ntrue\n",
+        "c\ntrue\n",
+      ]),
+      [
+        "the export `module.exports`",
+        { "a.cjs": `import("./b.cjs").then(b => console.log(Object.keys(b).join()))`, "b.cjs": "exports['a' + 1] = 1" },
+        "a1,default,module.exports\n",
+        "a1,default\n",
+      ],
+      [
+        "a missing export read in a cycle",
+        {
+          "a.cjs": `process.on("warning", w => console.log(w.message)); require("./b.cjs")`,
+          "b.cjs": `const a = require("./a.cjs"); console.log(a.x, Object.getPrototypeOf(a) === Object.prototype)`,
+        },
+        "undefined false\nAccessing non-existent property 'x' of module exports inside circular dependency\n",
+        "undefined true\n",
+      ],
+      [
+        "a `main` that names no file",
+        {
+          "a.cjs": `process.on("warning", w => console.log(w.code)); console.log(require("./p"))`,
+          "p/package.json": `{ "main": "missing.js" }`,
+          "p/index.js": "module.exports = 1",
+        },
+        "1\nDEP0128\n",
+        "1\n",
+      ],
+      [
+        "an entry point that threw is required",
+        {
+          "a.cjs": `if (!globalThis.ran) {
+            globalThis.ran = true;
+            process.on("uncaughtException", () => { ${attempt(`require("./a.cjs")`)} });
+            throw Object.assign(new Error(), { code: "FIRST" });
+          }
+          module.exports = "again";`,
+        },
+        "again\n",
+        "FIRST\n",
+      ],
+      [
+        "process.abort()",
+        {
+          "a.cjs": `const { stderr } = process.platform === "win32"
+              ? require("child_process").spawnSync(process.execPath, ["b.cjs"])
+              : require("child_process").spawnSync("sh", ["-c", 'ulimit -c 0; exec "$0" b.cjs', process.execPath]);
+            console.log(stderr.includes("Native stack trace"))`,
+          "b.cjs": "process.abort()",
+        },
+        "true\n",
+        "false\n",
+      ],
+      [
+        "no global folders",
+        {
+          "a.cjs": attempt(`require("p"), require("module").globalPaths.length`),
+          "node_modules/.keep": "",
+          ".node_modules/p.js": "module.exports = 'p'",
+        },
+        "MODULE_NOT_FOUND\n",
+        "MODULE_NOT_FOUND\n",
+      ],
+      ["node:quic", { "a.cjs": attempt(`typeof require("node:quic")`) }, "ERR_UNKNOWN_BUILTIN_MODULE\n", "object\n"],
+      [
+        "import.meta.main in a Worker",
+        {
+          "a.cjs": `new (require("worker_threads").Worker)("./b.mjs")`,
+          "b.mjs": "console.log(String(import.meta.main))",
+        },
+        "true\n",
+        "false\n",
+      ],
+      [
+        "require.cache",
+        {
+          "a.cjs": `import("./b.mjs").then(() => console.log(require.resolve("./b.mjs") in require.cache))`,
+          "b.mjs": "",
+        },
+        "false\n",
+        "true\n",
+      ],
+      [
+        "JSON that is required and imported",
+        {
+          "a.cjs": `const b = require("./b.json"); import("./b.json", { with: { type: "json" } }).then(c => console.log(b === c.default))`,
+          "b.json": "{}",
+        },
+        "true\n",
+        undefined,
+      ],
+    ])("%s", async (_, files, asNode, asBun) => {
+      using dir = tempDir("as-node-modules", { "bin/.keep": "", ...files });
+      const [fromNode, fromBun] = await Promise.all(
+        [linkNode(join(String(dir), "bin")), bunExe()].map(async executable => {
+          await using proc = Bun.spawn({
+            cmd: [executable, "--no-warnings", "a.cjs"],
+            cwd: String(dir),
+            env: { ...bunEnv, HOME: String(dir), USERPROFILE: String(dir), NODE_PATH: undefined },
+            stderr: "inherit",
+          });
+          const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+          return { stdout, exitCode };
+        }),
+      );
+      expect(fromBun).toEqual({ stdout: asBun ?? expect.any(String), exitCode: 0 });
+      expect(fromNode).toEqual({ stdout: asNode ?? fromBun.stdout, exitCode: 0 });
+    });
+
+    test("imported CommonJS modules run in the order of the imports", async () => {
+      const names = ["a", "b", "c", "d", "e", "f"];
+      const files = {
+        ...Object.fromEntries(names.map(name => [`${name}.js`, `console.log("${name}"); exports.name = "${name}";`])),
+        "clear.js": "for (const key in require.cache) delete require.cache[key];",
+        "main.mjs": `import "./clear.js"; ${names.map(name => `import { name as ${name} } from "./${name}.js";`).join("")}
+          console.log(${names.join("+")});`,
+      };
+      expect(await node(files, ["main.mjs"])).toEqual({
+        stdout: "a\nb\nc\nd\ne\nf\nabcdef\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test.each([
+      ["a", ". true\n"],
+      ["b.mjs", "<dir>/a.js false\n"],
+    ])("the id of a module and require.main: node %s", async (entry, stdout) => {
+      const files = { "a.js": "console.log(module.id, require.main === module)", "b.mjs": "import './a.js'" };
+      expect(await node(files, [entry])).toEqual({ stdout, stderr: "", exitCode: 0 });
+    });
+
+    test.each([
+      ["a.mjs", "job\njob\ntick\n"],
+      ["a.cjs", "tick\njob\njob\n"],
+    ])("the first tick of %s", async (entry, stdout) => {
+      const source = `process.nextTick(console.log, "tick");
+        Promise.resolve().then(() => console.log("job")).then(() => console.log("job"));`;
+      expect(await node({ [entry]: source }, [entry])).toEqual({ stdout, stderr: "", exitCode: 0 });
+    });
+
+    test("require() prefers .js to .ts", async () => {
+      const files = {
+        "a.js": "console.log(require('./b'))",
+        "b.js": "module.exports = 'js'",
+        "b.ts": "module.exports = 'ts'",
+      };
+      expect(await node(files, ["a.js"])).toEqual({ stdout: "js\n", stderr: "", exitCode: 0 });
+    });
+
+    test("--conditions and --entry-url", async () => {
+      const files = {
+        "a b.mjs": `import p from "p"; console.log(p, new URL(import.meta.url).search);`,
+        ...esmPackage({ exports: { own: "./own.js", default: "./index.js" } }),
+        "node_modules/p/own.js": "export default 'own'",
+      };
+      expect(await node(files, ["--no-warnings", "-C", "own", "--entry-url", "./a%20b.mjs?q"])).toEqual({
+        stdout: "own ?q\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test.skipIf(isWindows).each([
+      ["--preserve-symlinks", "real.js true\n"],
+      ["--preserve-symlinks-main", "index.js true\n"],
+    ])("%s with a folder whose index.js is a link", async (flag, stdout) => {
+      const files = {
+        "real.js": `console.log(require("path").basename(__filename), __filename in require.cache)`,
+        "folder/.keep": "",
+        "a.js": `require("fs").symlinkSync("../real.js", "folder/index.js");
+          require("child_process").spawnSync(process.execPath, ["${flag}", "folder"], { stdio: "inherit" });`,
+      };
+      expect(await node(files, ["a.js"])).toEqual({ stdout, stderr: "", exitCode: 0 });
+    });
+
+    test.skipIf(isWindows)("--preserve-symlinks-main with a worker in a folder that is a link", async () => {
+      const files = {
+        "real.js": `console.log(require("path").relative(process.cwd(), __filename))`,
+        "folder/.keep": "",
+        "b.js": `new (require("worker_threads").Worker)("./link/worker.js").on("exit", () => {
+          console.log(require("path").relative(process.cwd(), require.resolve("./link/worker.js")));
+        });`,
+        "a.js": `require("fs").symlinkSync("../real.js", "folder/worker.js");
+          require("fs").symlinkSync("folder", "link");
+          require("child_process").spawnSync(process.execPath, ["--preserve-symlinks-main", "b.js"], { stdio: "inherit" });`,
+      };
+      expect(await node(files, ["a.js"])).toEqual({ stdout: "link/worker.js\nreal.js\n", stderr: "", exitCode: 0 });
+    });
+
+    test.skipIf(isWindows || process.getuid?.() === 0)(
+      "a package.json that could not be read is read again",
+      async () => {
+        const files = {
+          "folder/package.json": `{ "main": "main.js" }`,
+          "folder/main.js": `module.exports = "main";`,
+          "folder/index.js": `module.exports = "index";`,
+          "a.js": `for (const mode of [0, 0, 0o644]) {
+          require("fs").chmodSync("folder/package.json", mode);
+          try {
+            console.log(require("./folder"));
+          } catch (error) {
+            console.log(error.code);
+          }
+        }`,
+        };
+        expect(await node(files, ["a.js"])).toEqual({
+          stdout: "ERR_INVALID_PACKAGE_CONFIG\nERR_INVALID_PACKAGE_CONFIG\nmain\n",
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+    );
+
+    test("the thread of the hooks runs what NODE_OPTIONS requires", async () => {
+      const files = {
+        "preload.js": `require("fs").writeSync(1, require("worker_threads").isMainThread + "\\n");`,
+        "hooks.mjs": "",
+        "a.js": `require("module").register("./hooks.mjs", require("url").pathToFileURL(__filename));`,
+      };
+      expect(await node(files, ["--no-warnings", "a.js"], undefined, { NODE_OPTIONS: "-r ./preload.js" })).toEqual({
+        stdout: "true\nfalse\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test("hooks see the entry point imported after --import in NODE_OPTIONS", async () => {
+      const files = {
+        "hooks.mjs": `import { registerHooks } from "node:module";
+          registerHooks({ resolve: (specifier, context, next) => (console.log(context.conditions.includes("import")), next(specifier)) });`,
+        "a.js": "",
+      };
+      expect(await node(files, ["a.js"], undefined, { NODE_OPTIONS: "--import ./hooks.mjs" })).toEqual({
+        stdout: "true\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test.each([
+      `setImmediate(() => { throw new Error("from the hooks"); })`,
+      `Promise.reject(new Error("from the hooks"))`,
+    ])("an uncaught error in the thread of the hooks is shown: %s", async fail => {
+      const files = {
+        "hooks.mjs": `export function resolve() { ${fail}; return new Promise(() => setInterval(() => {}, 1e6)); }`,
+        "a.mjs": `import { register } from "node:module"; register("./hooks.mjs", import.meta.url); await import("./b.mjs");`,
+      };
+      expect(await node(files, ["--no-warnings", "a.mjs"])).toEqual({
+        stdout: "",
+        stderr: expect.stringContaining("Error: from the hooks\n"),
+        exitCode: 1,
+      });
+    });
+
+    test("an unsettled top-level await is shown", async () => {
+      expect(await node({}, ["--input-type=module", "-e", "await new Promise(() => {})"])).toEqual({
+        stdout: "",
+        stderr: expect.stringMatching(
+          /^Warning: Detected unsettled top-level await at file:.*\/\[eval1\]:1\nawait new Promise/,
+        ),
+        exitCode: 13,
+      });
+    });
+  });
+
+  test.each([
+    [{}, "proxy node"],
+    [{ NODE_USE_ENV_PROXY: "1" }, "proxy node"],
+  ])("fetch() with HTTP_PROXY and %j", async (env, expected) => {
+    const answer = (name: string) => (request: Request) => new Response(`${name} ${request.headers.get("user-agent")}`);
+    using origin = Bun.serve({ port: 0, fetch: answer("origin") });
+    using proxy = Bun.serve({ port: 0, fetch: answer("proxy") });
+    const script = `fetch("${origin.url}").then(response => response.text()).then(console.log)`;
+    const proxyEnv = { http_proxy: proxy.url.href, no_proxy: undefined, NO_PROXY: undefined };
+    expect(await node({}, ["-e", script], undefined, { ...proxyEnv, ...env })).toEqual({
+      stdout: expected + "\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("fetch() follows the dispatchers of undici", async () => {
+    const answer = (name: string) => (request: Request) =>
+      new Response(`${name} ${request.headers.get("proxy-authorization")}`);
+    using origin = Bun.serve({ port: 0, fetch: answer("origin") });
+    using proxy = Bun.serve({ port: 0, fetch: answer("proxy") });
+    const script = `
+      import { Agent, EnvHttpProxyAgent, ProxyAgent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
+      const ask = async dispatcher => console.log(await (await fetch("${origin.url}", { dispatcher })).text());
+      const original = getGlobalDispatcher();
+      await ask(new ProxyAgent({ uri: "${proxy.url}", token: "Bearer x" }));
+      setGlobalDispatcher(new EnvHttpProxyAgent());
+      await ask();
+      await ask(new Agent());
+      setGlobalDispatcher(original);
+      await ask();
+    `;
+    const proxyEnv = { http_proxy: proxy.url.href, no_proxy: undefined, NO_PROXY: undefined };
+    expect(await node({ "main.mjs": script }, ["main.mjs"], undefined, proxyEnv)).toEqual({
+      stdout: "proxy Bearer x\nproxy null\nproxy null\nproxy null\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a ProxyAgent has no TLS options for an https: proxy", async () => {
+    const script = `
+      const { ProxyAgent } = require("undici");
+      for (const uri of ["http://localhost", "https://localhost"]) {
+        for (const name of ["proxyTls", "requestTls"]) {
+          try {
+            new ProxyAgent({ uri, [name]: {} });
+            console.log("made");
+          } catch (error) {
+            console.log(error.code);
+          }
+        }
+      }
+    `;
+    expect(await node({}, ["-e", script])).toEqual({
+      stdout: "made\nmade\nUND_ERR_NOT_SUPPORTED\nUND_ERR_NOT_SUPPORTED\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  describe("process.execPath", () => {
+    const child = (args: string[]) =>
+      `const { stdout, stderr } = require("child_process").spawnSync(process.execPath, ${JSON.stringify(args)}); process.stdout.write(stdout + stderr);`;
+
+    test("is the link, also in children and workers", async () => {
+      const files = {
+        "a.js": `console.log(process.execPath, process.argv[0]);
+          ${child(["-p", "process.execPath"])}
+          new Worker(require.resolve("./worker.js"));`,
+        "worker.js": "console.log(process.execPath)",
+      };
+      expect(await node(files, ["a.js"])).toEqual({
+        stdout: "<node> <node>\n<node>\n<node>\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test("is found through PATH", async () => {
+      using dir = tempDir("as-node-path", {});
+      const link = linkNode(String(dir));
+      const { PATH, Path, ...env } = bunEnv;
+      await using proc = Bun.spawn({ cmd: ["node", "-p", "process.execPath"], env: { ...env, PATH: String(dir) } });
+      expect((await proc.stdout.text()).trim()).toBe(link);
+    });
+
+    test("is the executable if argv0 names something else", async () => {
+      using dir = tempDir("as-node-other", { "node": "#!/bin/sh\n" });
+      chmodSync(join(String(dir), "node"), 0o755);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-p", "process.execPath"],
+        argv0: "node",
+        env: { ...bunEnv, PATH: String(dir) },
+      });
+      expect((await proc.stdout.text()).trim()).toBe(process.execPath);
+    });
+
+    test.skipIf(isWindows)("still takes Bun's commands", async () => {
+      const files = {
+        "package.json": JSON.stringify({ scripts: { hello: "echo hello" } }),
+        "test/unrelated.txt": "",
+        "b.test.js": "test('passes', () => {})",
+        "b.ts": "console.log(process.execPath === process.env.REAL)",
+        "a.js": [["run", "--silent", "hello"], ["--smol", "run", "b.ts"], ["exec", "echo exec"], ["test"]]
+          .map(args => `{${child(args)}}`)
+          .join("\n"),
+      };
+      const { stdout } = await node(files, ["a.js"], undefined, { REAL: process.execPath });
+      expect(stdout).toStartWith(`hello\ntrue\nexec\nbun test v`);
+      expect(stdout).toContain("1 pass");
+    });
+
+    test.each(["install.js", "install/index.js", "install"])("prefers the file %s to a command", async name => {
+      const files = { [name]: "console.log('file')", "a.js": child(["install"]) };
+      expect(await node(files, ["a.js"])).toEqual({ stdout: "file\n", stderr: "", exitCode: 0 });
+    });
+
+    test("a word after -e is not a command", async () => {
+      expect(await node({}, ["-p", "process.argv[1]", "install"])).toEqual({
+        stdout: "install\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test("the full path of the link, started by another program, takes no command", async () => {
+      const { stdout, stderr, exitCode } = await node({}, ["exec", "echo exec"]);
+      expect(stdout).toBe("");
+      expect(stderr).toContain("Cannot find module");
+      expect(exitCode).toBe(1);
+    });
+
+    test.skipIf(isWindows)("takes Bun's commands in a shell string under --bun", async () => {
+      using dir = tempDir("as-node-shell", {
+        "package.json": JSON.stringify({ scripts: { a: "node a.js" } }),
+        "a.js": "process.stdout.write(require('child_process').execSync(`${process.execPath} exec 'echo exec'`))",
+      });
+      await using proc = Bun.spawn({ cmd: [bunExe(), "--bun", "--silent", "run", "a"], cwd: String(dir), env: bunEnv });
+      expect(await proc.stdout.text()).toBe("exec\n");
+      expect(await proc.exited).toBe(0);
+    });
+
+    test("a typed `node install` is not a command", async () => {
+      using dir = tempDir("as-node-typed", {});
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "install"],
+        argv0: "node",
+        cwd: String(dir),
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      expect(await proc.stderr.text()).toContain("Cannot find module");
+      expect(await proc.exited).toBe(1);
+    });
+
+    test.skipIf(isWindows)("can be started after the link is gone", async () => {
+      const files = {
+        "a.js": `const link = require("path").join(__dirname, "bin", "node");
+          require("assert").strictEqual(process.execPath, link);
+          require("fs").unlinkSync(link);
+          ${child(["-v"])}
+          console.log(Bun.spawnSync([process.execPath, "-p", "process.execPath === process.env.REAL"]).stdout.toString().trim());
+          require("child_process").fork("b.js");`,
+        "b.js": "console.log('forked')",
+      };
+      expect(await node(files, ["a.js"], undefined, { REAL: process.execPath })).toEqual({
+        stdout: `${process.version}\ntrue\nforked\n`,
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test.skipIf(isWindows)("is not what the shell and --compile use", async () => {
+      const files = {
+        "a.js": `(async () => {
+          console.log((await Bun.$\`bun -p "process.execPath === process.env.REAL"\`.env({ ...process.env, PATH: "/nowhere" }).text()).trim());
+          await Bun.build({ entrypoints: ["b.js"], compile: { outfile: "out/app" } });
+          console.log(Bun.spawnSync(["out/app", "-v"]).stdout.toString().trim());
+        })();`,
+        "b.js": "console.log(process.execPath, process.argv[2])",
+      };
+      expect(await node(files, ["a.js"], undefined, { REAL: process.execPath })).toEqual({
+        stdout: "true\n<dir>/out/app -v\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+  });
+});
+
+test.concurrent.each([
+  [
+    `function spin() { console.log("ready"); for (;;); } spin();`,
+    "Main thread was executing JavaScript:\n    at spin (",
+  ],
+  [
+    // (import "m" "f" (func $f)) (func (export "spin") (call $f) (loop (br 0)))
+    `const bytes = Buffer.from("0061736d01000000010401600000020701016d0166000003020100070801047370696e00010a0b010900100003400c000b0b", "hex");
+     (function enter() { new WebAssembly.Instance(new WebAssembly.Module(bytes), { m: { f() { console.log("ready"); } } }).exports.spin(); enter; })();`,
+    "Main thread was executing JavaScript:\n    at enter (",
+  ],
+  [`setInterval(() => {}, 1e6); setImmediate(console.log, "ready");`, "Main thread was not executing JavaScript.\n"],
+  [
+    `new (require("worker_threads").Worker)("for (;;);", { eval: true, name: "a" }).on("online", () => console.log("ready"));`,
+    "Main thread was not executing JavaScript.\nResources keeping the event loop alive:\n    Worker (thread 1, name 'a')\n",
+  ],
+])("--process-timeout ends %s", async (source, state) => {
+  // The deadline counts from the start of the process, so it can pass before the script runs.
+  for (let timeout = 200; ; timeout *= 2) {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        `--process-timeout=${timeout}ms`,
+        "-e",
+        `process.on("exit", () => console.log("exit")); ${source}`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    if (stdout === "" && timeout < 3200) continue;
+    expect(stderr.replaceAll("\r\n", "\n")).toStartWith(
+      `(node:${proc.pid}) Process timed out after ${timeout}ms (--process-timeout). Exiting with code 124.\n${state}`,
+    );
+    expect(stdout).toBe("ready\n");
+    expect(exitCode).toBe(124);
+    return;
+  }
+});
+
+test.concurrent.each([
+  ["-e", `console.log(loaded)`, "vm path fs"],
+  ["-e", `process.stdout, console.log, console.log(eval(LOADED))`, "util fs/promises"],
+  ["-e", `new (require("worker_threads").Worker)("console.log(" + LOADED + ")", { eval: true })`, "fs"],
+])("node %s loads no module that it can do without: %s", async (flag, source, names) => {
+  const loaded = `${JSON.stringify(names)}.split(" ").filter(name => process.moduleLoadList.includes("NativeModule " + name)).join()`;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), flag, `const loaded = ${loaded}, LOADED = ${JSON.stringify(loaded)}; ${source}`],
+    argv0: "node",
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("\n");
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent("node -p prints with the global console", async () => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-p", `console.group(), "a\\nb"`],
+    argv0: "node",
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("  a\n  b\n");
+  expect(exitCode).toBe(0);
+});
+
+describe.concurrent("the console of node", () => {
+  async function node(source: string) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], argv0: "node", env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  test.each(["", `require("util");`, "process.stdout, process.stderr;"])(
+    "formats primitives after %p",
+    async before => {
+      expect(
+        await node(`${before}
+        console.log("\\ud800é", -0, 1.5, null, undefined, true, "%s");
+        console.log();
+        console.info("100%");
+        console.debug("%s", "a");
+        console.error(1, "b");`),
+      ).toEqual({ stdout: "�é -0 1.5 null undefined true %s\n\n100%\na\n", stderr: "1 b\n", exitCode: 0 });
+    },
+  );
+
+  test("follows util.inspect.defaultOptions", async () => {
+    const { stdout } = await node(`require("util").inspect.defaultOptions.numericSeparator = true; console.log(1e6)`);
+    expect(stdout).toBe("1_000_000\n");
+  });
+
+  test.each(["numericSeparator", "circular", "FORCE_COLOR", "isTTY", "fs", "start", "loaded"])(
+    "does not take %s from Object.prototype",
+    async name => {
+      const { stdout, stderr } = await node(`Object.prototype.${name} = 1;
+        console.log("%d", 1e6, { a: 1 }); console.dir({ a: 1 }); throw new Error("b");`);
+      expect(stdout).toBe("1000000 { a: 1 }\n{ a: 1 }\n");
+      expect(stderr).toInclude("^\n\nError: b\n");
+    },
+  );
+
+  test.each([
+    `const { write } = process.stdout; process.stdout.write = text => write.call(process.stdout, "> " + text);`,
+    `console._stdout = new (require("stream").Writable)({ write(text, _, done) { require("fs").writeSync(1, "> " + text); done(); } });`,
+  ])("writes to what script has put in place: %s", async replace => {
+    const { stdout } = await node(`console.log("a"); ${replace} console.log("b"); console.log({});`);
+    expect(stdout).toBe("a\n> b\n> {}\n");
+  });
+
+  test.each([
+    ["console.log(line)", "stdout"],
+    ["process.stdout, console.log(line)", "stdout"],
+    [`console.error("%s", line)`, "stderr"],
+  ] as const)("all of %s is written before process.exit()", async (print, stream) => {
+    const output = await node(`const line = Buffer.alloc(999, "a").toString();
+      for (let i = 0; i < 2000; i++) ${print};
+      process.exit(1);`);
+    expect(output[stream].length).toBe(2_000_000);
+  });
+
+  test("all of an uncaught exception is written", async () => {
+    const { stderr } = await node(`process.stderr; throw new Error(Buffer.alloc(2e6, "a").toString())`);
+    expect(stderr).toInclude("Error: " + Buffer.alloc(2e6, "a").toString());
+  });
+
+  test("keeps its place among the writes to process.stdout", async () => {
+    const { stdout } = await node(`for (let i = 0; i < 2000; i++) {
+      const line = String(i).padEnd(999);
+      i % 2 ? console.log(line) : process.stdout.write(line + "\\n");
+    }`);
+    expect(stdout.split("\n", 2000).map(Number)).toEqual(Array.from({ length: 2000 }, (_, i) => i));
+  });
+});

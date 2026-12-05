@@ -330,6 +330,7 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         argv.flag("--heap-prof-md", runtime.heap_prof.text_format);
         argv.flag("--heap-prof", !runtime.heap_prof.text_format);
         argv.pairs("--heap-prof-dir", unless_empty(runtime.heap_prof.dir));
+        argv.option("--heap-prof-interval", runtime.heap_prof.sampling_interval);
     }
     argv.pairs("--preload", ctx.preloads.iter().map(|it| &**it));
     if let Some(define) = &args.define {
@@ -372,6 +373,7 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         "--experimental-http3-fetch",
         runtime.experimental_http3_fetch,
     );
+    argv.flag("--enable-source-maps", args.enable_source_maps);
     argv.option(
         "--dns-result-order",
         Some(BStr::new(&runtime.dns_result_order)).filter(|order| *order != "verbatim"),

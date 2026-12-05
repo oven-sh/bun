@@ -103,7 +103,7 @@ fn disallow_code_generation_before(command: &[u8]) {
 }
 
 /// The `-e` argument of a process that `run_script` starts.
-const PROGRAM_IS_ON_STDIN: &[u8] = b"\x1e--bun-lint-program--\x1e";
+pub(crate) const PROGRAM_IS_ON_STDIN: &[u8] = b"\x1e--bun-lint-program--\x1e";
 
 /// In such a process, reads the program from stdin.
 pub(crate) fn read_program_from_stdin(ctx: &mut ContextData) {

@@ -1240,7 +1240,7 @@ it("throws ERR_STRING_TOO_LONG for a module whose transpiled text exceeds the st
   });
 });
 
-it.each(["--hot", "--watch"])("%s keeps running and reloading after uncaught exceptions", async flag => {
+it("--hot keeps running and reloading after uncaught exceptions", async () => {
   using dir = tempDir("hot-uncaught", {
     "main.js": `
       const server = Bun.serve({
@@ -1262,7 +1262,7 @@ it.each(["--hot", "--watch"])("%s keeps running and reloading after uncaught exc
     `,
   });
   await using runner = spawn({
-    cmd: [bunExe(), flag, "--no-clear-screen", "main.js"],
+    cmd: [bunExe(), "--hot", "--no-clear-screen", "main.js"],
     env: bunEnv,
     cwd: String(dir),
     stdout: "pipe",
@@ -1282,7 +1282,7 @@ it.each(["--hot", "--watch"])("%s keeps running and reloading after uncaught exc
   expect(await runner.exited).toBe(0);
 });
 
-it.skipIf(!isWindows).each(["--hot", "--watch"])("%s keeps firing timers after an uncaught exception", async flag => {
+it.skipIf(!isWindows)("--hot keeps firing timers after an uncaught exception", async () => {
   using dir = tempDir("hot-uncaught-timers", {
     "main.js": `
       setTimeout(() => {
@@ -1292,7 +1292,7 @@ it.skipIf(!isWindows).each(["--hot", "--watch"])("%s keeps firing timers after a
     `,
   });
   await using runner = spawn({
-    cmd: [bunExe(), flag, "--no-clear-screen", "main.js"],
+    cmd: [bunExe(), "--hot", "--no-clear-screen", "main.js"],
     env: bunEnv,
     cwd: String(dir),
     stdout: "pipe",

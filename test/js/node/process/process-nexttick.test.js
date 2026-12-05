@@ -5,7 +5,29 @@ import { expect, it } from "bun:test";
 import { bunEnv, bunExe } from "harness";
 const isBun = !!process.versions.bun;
 
-it("a tick that throws goes to uncaughtException and the ticks queued after it still run, in order", async () => {
+it("a callback whose exception a listener takes leaves no store to the next callback", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const storage = new (require("async_hooks").AsyncLocalStorage)();
+        process.on("uncaughtException", () => {});
+        for (const schedule of [setImmediate, setTimeout]) {
+          schedule(() => { storage.enterWith("left"); throw new Error("thrown"); });
+          schedule(() => console.log(storage.getStore()));
+        }
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "undefined\nundefined\n", stderr: "", exitCode: 0 });
+});
+
+it("a tick that throws goes to uncaughtException and the ticks queued after it run after the next callback, in order", async () => {
   await using proc = Bun.spawn({
     cmd: [
       bunExe(),
@@ -18,7 +40,8 @@ it("a tick that throws goes to uncaughtException and the ticks queued after it s
         process.nextTick(() => { order.push("c"); process.nextTick(() => order.push("e")); });
         process.nextTick(() => { throw new Error("d"); });
         Promise.resolve().then(() => order.push("a microtask"));
-        setImmediate(() => console.log(order.join(", ")));
+        setImmediate(() => order.push("an immediate"));
+        process.on("exit", () => console.log(order.join(", ")));
       `,
     ],
     env: bunEnv,
@@ -27,7 +50,7 @@ it("a tick that throws goes to uncaughtException and the ticks queued after it s
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({
-    stdout: "a, uncaught b, c, uncaught d, e, a microtask\n",
+    stdout: "a, uncaught b, an immediate, c, uncaught d, e, a microtask\n",
     stderr: "",
     exitCode: 0,
   });

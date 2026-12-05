@@ -1,0 +1,846 @@
+//! `node --watch` and `bun --watch <file>`: this process runs no script. It starts the program, and starts it again when a file changes.
+//! https://github.com/nodejs/node/blob/v26.12.1/lib/internal/main/watch_mode.js
+
+use core::cell::RefCell;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use bstr::BStr;
+use bun_collections::StringArrayHashMap;
+use bun_core::{CStrList, Global, Output, SignalCode, ZBox, env_var, strings};
+use bun_paths::{ParentEqual, Path};
+use bun_spawn::{SpawnOptions, SpawnResult, Stdio};
+use bun_sys::File;
+use bun_watcher::dependencies::{self, Notice, Report, Stamp};
+use bun_watcher::{Kind, Op, OwnedWatcher, WatchItemColumns as _, Watcher};
+
+use super::command::ContextData;
+use super::node_options;
+
+/// For the rest of the files of one save.
+const SETTLE: Duration = Duration::from_millis(5);
+/// For a file that was truncated or removed in order to be written again.
+const SETTLE_EMPTY: Duration = Duration::from_millis(200);
+/// From the last report. Files that keep changing must not keep a short program from ever finishing.
+const TIME_TO_FINISH: Duration = Duration::from_millis(300);
+/// The same while a thread starts, and the longest that a change waits for the program.
+const TIME_TO_START: Duration = Duration::from_millis(1000);
+/// In its place once a thread ends.
+const TIME_TO_END: Duration = Duration::from_millis(3000);
+const REPORT_GRACE_AFTER: Duration = Duration::from_millis(500);
+const KILL_AFTER: Duration = Duration::from_millis(2000);
+
+const BLUE: &str = "\x1b[34m";
+const GREEN: &str = "\x1b[32m";
+const RED: &str = "\x1b[31m";
+
+enum Event {
+    /// `path` or something in it.
+    Touched {
+        path: Box<[u8]>,
+        is_unwatched: bool,
+    },
+    Reported {
+        run: u32,
+        path: Box<[u8]>,
+        stamp: Stamp,
+    },
+    Noticed {
+        run: u32,
+        notice: Notice,
+    },
+    Exited,
+    Signal(SignalCode),
+}
+
+struct Forwarder(Sender<Event>);
+
+impl bun_watcher::WatcherContext for Forwarder {
+    fn on_file_update(
+        &mut self,
+        events: &[bun_watcher::WatchEvent],
+        changed_files: &[&[u8]],
+        watchlist: &bun_watcher::WatchList,
+        evictions: &mut bun_watcher::Evictions,
+    ) {
+        for event in events {
+            let Some(path) = watchlist.items_file_path().get(event.index as usize) else {
+                continue;
+            };
+            // What is at this path may be another file by now.
+            let is_unwatched =
+                !bun_watcher::WATCHES_BY_PATH && event.op.intersects(Op::DELETE | Op::RENAME);
+            if is_unwatched {
+                evictions.append_assume_capacity(event.index);
+            }
+            let names = match watchlist.items_kind()[event.index as usize] {
+                Kind::Directory => event.names(changed_files),
+                Kind::File => &[],
+            };
+            for name in names {
+                let _ = self.0.send(Event::Touched {
+                    path: Box::from(&Path::from_parts(&[path, name])[..]),
+                    is_unwatched: false,
+                });
+            }
+            if is_unwatched || names.is_empty() {
+                let path = strings::without_trailing_slash(path).into();
+                let _ = self.0.send(Event::Touched { path, is_unwatched });
+            }
+        }
+    }
+
+    fn on_error(&mut self, error: bun_sys::Error) {
+        Output::err(error.name(), "Watcher crashed", ());
+        Global::exit(1);
+    }
+}
+
+fn start_watcher(
+    sender: &Sender<Event>,
+    root: &'static [u8],
+) -> Result<OwnedWatcher, bun_watcher::Error> {
+    let watcher = Watcher::init(Box::new(Forwarder(sender.clone())), root)?;
+    watcher.report_every_change();
+    watcher.start()?;
+    Ok(watcher)
+}
+
+fn holds(parent: &[u8], path: &[u8]) -> bool {
+    bun_paths::is_parent_or_equal(parent, path) != ParentEqual::Unrelated
+}
+
+struct Supervisor {
+    /// The first is for the working directory. On Windows, each sees the tree below its root only.
+    watchers: RefCell<Vec<OwnedWatcher>>,
+    sender: Sender<Event>,
+    events: Receiver<Event>,
+    /// The files as the program has seen them.
+    stamps: StringArrayHashMap<Stamp>,
+    /// `--watch-path`, which takes the place of what the program reports.
+    watched_paths: Vec<Path>,
+    /// The entry point and the env files.
+    known_files: Vec<Path>,
+    argv: Vec<ZBox>,
+    environment: Vec<ZBox>,
+    /// Above the standard three, in rising order. The program gets them under the same numbers.
+    inherited_fds: Vec<usize>,
+    shown_command: Vec<u8>,
+    kill_signal: SignalCode,
+    keeps_screen: bool,
+    run: u32,
+    child: Option<SpawnResult>,
+    /// Of the last run. `None` if a signal ended it.
+    exit_code: Option<u32>,
+}
+
+/// `entry_point`: if `bun run` has found it. The child gets what was typed and finds it again.
+#[cold]
+pub(crate) fn run(ctx: &ContextData, entry_point: Option<&[u8]>) -> ! {
+    bun_removable_features::removable_body!(HotReload, Abort, { start(ctx, entry_point) });
+    unreachable!()
+}
+
+#[inline(never)]
+fn start(ctx: &ContextData, entry_point: Option<&[u8]>) {
+    bun_removable_features::removable_definition!(Tools, start);
+    let options = &ctx.runtime_options;
+    let supervisor = Supervisor::new(ctx, entry_point);
+    forward_signals(
+        supervisor.sender.clone(),
+        options.inspects_on_signal || options.drops_inspector_signal,
+    );
+    supervisor.supervise();
+}
+
+fn check_options(has_file: bool) {
+    let options = node_options::process();
+    for (flag, name) in [
+        ("--check", "--check"),
+        ("[has_eval_string]", "--eval"),
+        ("--interactive", "--interactive"),
+        ("--test-force-exit", "--test-force-exit"),
+    ] {
+        if options.flag(flag) {
+            let message = format!("either --watch or {name} can be used, not both");
+            node_options::exit_with_error(message.as_bytes());
+        }
+    }
+    if !has_file && options.list("--watch-path").next().is_none() {
+        node_options::exit_with_error(b"--watch requires specifying a file");
+    }
+    if bun_sys::permission::refuses(bun_sys::permission::Scope::ChildProcess, b"") {
+        Output::err_generic(
+            "--watch needs --allow-child-process next to --permission",
+            (),
+        );
+        Global::exit(1);
+    }
+}
+
+/// Leaves out the flags in `alone`, and those in `with_value` with their values.
+fn without<'a>(words: &[&'a [u8]], alone: &[&str], with_value: &[&str]) -> Vec<&'a [u8]> {
+    let mut kept = Vec::with_capacity(words.len());
+    let mut words = words.iter().copied();
+    while let Some(word) = words.next() {
+        // A word of BUN_OPTIONS can hold a flag, spaces and a value in quotes.
+        let end = strings::index_of_any(word, b"= ");
+        let name = node_options::normalize(&word[..end.unwrap_or(word.len())]);
+        let is_among = |names: &[&str]| names.iter().any(|it| it.as_bytes() == name);
+        if is_among(with_value) {
+            if end.is_none() {
+                words.next();
+            }
+        } else if !is_among(alone) {
+            kept.push(word);
+        }
+    }
+    kept
+}
+
+fn node_options_for_child(text: &[u8]) -> Vec<u8> {
+    let words = node_options::split_environment_variable(text).unwrap_or_default();
+    let words: Vec<&[u8]> = words.iter().map(Vec::as_slice).collect();
+    let words = without(
+        &words,
+        &["--watch", "--watch-preserve-output"],
+        &["--watch-path", "--watch-kill-signal"],
+    );
+    let quoted = words.into_iter().map(|word| {
+        if strings::index_of_any(word, b" \"").is_none() {
+            return word.to_vec();
+        }
+        let word = strings::replace_owned(word, b"\\", b"\\\\");
+        [
+            b"\"",
+            &strings::replace_owned(&word, b"\"", b"\\\"")[..],
+            b"\"",
+        ]
+        .concat()
+    });
+    quoted.collect::<Vec<_>>().join(&b' ')
+}
+
+fn bun_options_for_child(text: &[u8]) -> Vec<u8> {
+    let words: Vec<&[u8]> = strings::tokenize_any(text, b" \t\r\n").collect();
+    let mut kept = Vec::new();
+    let mut start = 0;
+    // A word ends at a space outside of quotes.
+    let mut quote = None;
+    for (index, word) in words.iter().enumerate() {
+        for &byte in *word {
+            match quote {
+                None if matches!(byte, b'"' | b'\'') => quote = Some(byte),
+                Some(open) if open == byte => quote = None,
+                _ => {}
+            }
+        }
+        if quote.is_none() || index + 1 == words.len() {
+            kept.push(words[start..=index].join(&b' '));
+            start = index + 1;
+        }
+    }
+    let kept: Vec<&[u8]> = kept.iter().map(Vec::as_slice).collect();
+    without(&kept, &["--watch"], &["--watch-path", "--cwd"]).join(&b' ')
+}
+
+/// To call before this process opens anything that it keeps.
+fn inherited_fds() -> Vec<usize> {
+    let channel = env_var::NODE_CHANNEL_FD.get();
+    let channel = channel.and_then(|fd| bun_core::fmt::parse_int::<u8>(fd, 10).ok());
+    let is_open =
+        |fd: u8| cfg!(unix) && bun_sys::get_fcntl_flags(bun_sys::Fd::from_crt(fd.into())).is_ok();
+    (3..=u8::MAX)
+        .filter(|&fd| channel == Some(fd) || is_open(fd))
+        .map(usize::from)
+        .collect()
+}
+
+fn environment_for_child(report_fd: usize) -> Vec<ZBox> {
+    let own = [
+        ("WATCH_REPORT_DEPENDENCIES", "1".to_owned()),
+        ("BUN_INTERNAL_WATCHER_PID", std::process::id().to_string()),
+        ("BUN_INTERNAL_WATCHER_FD", report_fd.to_string()),
+    ];
+    let entry = |name: &[u8], value: &[u8]| ZBox::from_bytes([name, b"=", value].concat());
+    // SAFETY: copied here. Bun only calls `setenv` on the main thread, while it starts.
+    let inherited = unsafe { bun_sys::environ() }.iter().filter_map(|it| {
+        let (name, value) = strings::split_once_char(it.to_cstr().to_bytes(), b'=')?;
+        match name {
+            b"NODE_OPTIONS" => Some(entry(name, &node_options_for_child(value))),
+            b"BUN_OPTIONS" => Some(entry(name, &bun_options_for_child(value))),
+            _ if own.iter().any(|(it, _)| it.as_bytes() == name) => None,
+            _ => Some(entry(name, value)),
+        }
+    });
+    let own = (own.iter()).map(|(name, value)| entry(name.as_bytes(), value.as_bytes()));
+    inherited.chain(own).collect()
+}
+
+/// `util.inspect(text)`
+fn inspect(text: &[u8]) -> Vec<u8> {
+    let quote = (*b"'\"`")
+        .into_iter()
+        .find(|&quote| {
+            !strings::contains_char(text, quote)
+                && (quote != b'`' || !strings::contains(text, b"${"))
+        })
+        .unwrap_or(b'\'');
+    let mut out = vec![quote];
+    for &byte in text {
+        match byte {
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            0..=0x1f | 0x7f => out.extend_from_slice(format!("\\x{byte:02X}").as_bytes()),
+            _ if byte == b'\\' || byte == quote => out.extend_from_slice(&[b'\\', byte]),
+            _ => out.push(byte),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+fn say(color: &str, text: core::fmt::Arguments<'_>) {
+    match Output::enable_ansi_colors_stderr() {
+        true => Output::print(format_args!("{color}{text}\x1b[39m\n")),
+        false => Output::print(format_args!("{text}\n")),
+    }
+    Output::flush();
+}
+
+fn spawn_thread(body: impl FnOnce() + Send + 'static) {
+    let builder = std::thread::Builder::new().stack_size(256 * 1024);
+    if builder.name("Watch mode".into()).spawn(body).is_err() {
+        Output::err_generic("--watch could not start a thread", ());
+        Global::exit(1);
+    }
+}
+
+#[cfg(unix)]
+fn forward_signals(sender: Sender<Event>, ignores_inspector_signal: bool) {
+    use core::ffi::c_int;
+    use core::sync::atomic::{AtomicI32, Ordering};
+    static PIPE: AtomicI32 = AtomicI32::new(-1);
+    extern "C" fn on_signal(signal: c_int) {
+        let pipe = bun_sys::Fd::from_native(PIPE.load(Ordering::Relaxed));
+        let _ = bun_sys::write(pipe, &[signal as u8]);
+    }
+    let Ok([read_end, write_end]) = bun_sys::pipe() else {
+        return;
+    };
+    PIPE.store(write_end.native(), Ordering::Relaxed);
+    let ignored = ignores_inspector_signal.then_some(libc::SIGUSR1);
+    for signal in [libc::SIGINT, libc::SIGTERM].into_iter().chain(ignored) {
+        let mut action: libc::sigaction = bun_core::ffi::zeroed();
+        action.sa_sigaction = on_signal as *const () as usize;
+        action.sa_flags = libc::SA_RESTART;
+        // SAFETY: `action` is a valid disposition, and the handler only writes to a pipe.
+        unsafe { libc::sigaction(signal, &raw const action, core::ptr::null_mut()) };
+    }
+    spawn_thread(move || {
+        let mut signal = [0u8];
+        let pipe = File::from_fd(read_end);
+        while let Ok(1) = pipe.read(&mut signal) {
+            let _ = match c_int::from(signal[0]) {
+                libc::SIGINT => sender.send(Event::Signal(SignalCode::SIGINT)),
+                libc::SIGTERM => sender.send(Event::Signal(SignalCode::SIGTERM)),
+                _ => Ok(()),
+            };
+        }
+    });
+    #[cfg(target_os = "macos")]
+    if let Some(parent) = bun_io::parent_death_watchdog::ppid_to_watch() {
+        spawn_thread(move || {
+            while std::os::unix::process::parent_id() == parent as u32 {
+                std::thread::sleep(SETTLE_EMPTY);
+            }
+            bun_io::parent_death_watchdog::on_parent_exit();
+        });
+    }
+}
+
+#[cfg(windows)]
+fn forward_signals(sender: Sender<Event>, _ignores_inspector_signal: bool) {
+    use bun_sys::windows as w;
+    static SENDER: std::sync::OnceLock<Sender<Event>> = std::sync::OnceLock::new();
+    extern "system" fn on_control(kind: w::DWORD) -> w::BOOL {
+        match SENDER.get() {
+            Some(sender) if kind == w::CTRL_C_EVENT => {
+                let _ = sender.send(Event::Signal(SignalCode::SIGINT));
+                w::TRUE
+            }
+            _ => w::FALSE,
+        }
+    }
+    let _ = SENDER.set(sender);
+    let _ = w::SetConsoleCtrlHandler(Some(on_control), w::TRUE);
+}
+
+/// Leaves the child to [`reap`], so that its pid stays its own while [`kill`] may use it.
+#[cfg(unix)]
+fn report_exit(child: &SpawnResult, sender: Sender<Event>) {
+    let pid = child.pid;
+    spawn_thread(move || {
+        let mut info = core::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        let flags = libc::WEXITED | libc::WNOWAIT;
+        // SAFETY: `info` is a valid place for the answer.
+        while unsafe { libc::waitid(libc::P_PID, pid as _, info.as_mut_ptr(), flags) } != 0
+            && bun_sys::last_errno() == libc::EINTR
+        {}
+        let _ = sender.send(Event::Exited);
+    });
+}
+
+#[cfg(unix)]
+fn reap(child: &SpawnResult) -> Option<u32> {
+    let status = bun_spawn::wait4(child.pid, 0, None);
+    let status = status.ok()?.status as core::ffi::c_int;
+    libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status) as u32)
+}
+
+#[cfg(unix)]
+fn kill(child: &SpawnResult, signal: SignalCode) {
+    bun_spawn::ffi::kill(child.pid, signal as _);
+}
+
+#[cfg(windows)]
+fn handle_of(child: &SpawnResult) -> &std::os::windows::io::OwnedHandle {
+    child.handle.as_ref().expect("set by spawn_process")
+}
+
+#[cfg(windows)]
+fn report_exit(child: &SpawnResult, sender: Sender<Event>) {
+    use bun_sys::windows as w;
+    use std::os::windows::io::AsRawHandle as _;
+    let handle = handle_of(child).try_clone();
+    spawn_thread(move || {
+        if let Ok(handle) = handle {
+            w::kernel32::WaitForSingleObject(handle.as_raw_handle(), w::INFINITE);
+            let _ = sender.send(Event::Exited);
+        }
+    });
+}
+
+#[cfg(windows)]
+fn reap(child: &SpawnResult) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle as _;
+    bun_sys::windows::process::exit_code(handle_of(child).as_raw_handle()).ok()
+}
+
+#[cfg(windows)]
+fn kill(child: &SpawnResult, signal: SignalCode) {
+    use std::os::windows::io::AsRawHandle as _;
+    let _ = bun_sys::windows::process::kill(handle_of(child).as_raw_handle(), signal as _);
+}
+
+impl Supervisor {
+    fn new(ctx: &ContextData, entry_point: Option<&[u8]>) -> Supervisor {
+        let options = node_options::process();
+        let mut command: Vec<&[u8]> = match entry_point {
+            Some(path) => vec![path],
+            None => ctx.positionals.iter().map(|it| &**it).collect(),
+        };
+        command.extend(ctx.passthrough.iter().map(|it| &**it));
+        check_options(!command.is_empty());
+
+        let kill_signal = (options.text("--watch-kill-signal"))
+            .map_or(SignalCode::SIGTERM, super::watch_kill_signal_or_exit);
+
+        let mut cwd = bun_paths::path_buffer_pool::get();
+        let cwd: &'static [u8] = Box::leak(super::getcwd_or_exe_dir(&mut cwd).into());
+        let absolute = |path: &[u8]| Path::resolve(&[cwd, path]);
+        let file = (command.first())
+            .filter(|it| **it != b"-")
+            .map(|it| absolute(it));
+        if let Some(file) = &file {
+            command[0] = file;
+        }
+
+        let argv: Vec<&[u8]> = bun_core::argv().iter().collect();
+        let (flags, seen_run, typed) = node_options::split_argv(&argv);
+        let flags = flags.get(bun_core::bun_options_argc()..);
+        // This process has changed its directory, which the child inherits.
+        let with_value = ["--watch-path", "--cwd"];
+        let flags = without(flags.unwrap_or_default(), &["--watch"], &with_value);
+        // The file can ask to watch, so the child gets what else it says.
+        let config_file = [
+            "--config-file",
+            "--experimental-config-file",
+            "--experimental-default-config-file",
+        ];
+        let mut typed_flags = without(&flags, &config_file, &[]);
+        let mut flags = match typed_flags.len() == flags.len() {
+            true => Vec::new(),
+            false => without(node_options::preset_words(), &[], &with_value),
+        };
+        flags.append(&mut typed_flags);
+        let rest = match entry_point {
+            Some(_) => typed,
+            None => &command[..],
+        };
+        let run = (seen_run && entry_point.is_some()).then_some(&b"run"[..]);
+        let argv = (argv[..1].iter().copied())
+            .chain(flags)
+            .chain(run)
+            .chain(rest.iter().copied());
+
+        let inherited_fds = inherited_fds();
+        let mut environment = bun_dotenv::env_loader::Loader::init();
+        bun_core::handle_oom(environment.load_process());
+
+        let (sender, events) = channel();
+        let watcher = start_watcher(&sender, cwd).unwrap_or_else(|error| {
+            Output::err_generic("Failed to enable File Watcher: {}", (error.name(),));
+            Global::exit(1)
+        });
+
+        let watched_paths: Vec<Path> = options.list("--watch-path").map(absolute).collect();
+        let env_files = (options.list("--env-file")).chain(options.list("--env-file-if-exists"));
+        Supervisor {
+            watchers: RefCell::new(vec![watcher]),
+            sender,
+            events,
+            stamps: StringArrayHashMap::default(),
+            known_files: (file
+                .as_deref()
+                .filter(|_| watched_paths.is_empty())
+                .into_iter())
+            .map(|it| Path::from(it.as_bytes()))
+            .chain(env_files.map(absolute))
+            .collect(),
+            watched_paths,
+            argv: argv.map(ZBox::from_bytes).collect(),
+            environment: environment_for_child(inherited_fds.last().map_or(3, |fd| fd + 1)),
+            inherited_fds,
+            shown_command: inspect(&command.join(&b' ')),
+            kill_signal,
+            keeps_screen: ctx.debug.no_clear_screen
+                || options.flag("--watch-preserve-output")
+                || environment.has_set_no_clear_terminal_on_reload(false),
+            run: 0,
+            child: None,
+            exit_code: None,
+        }
+    }
+
+    fn supervise(mut self) -> ! {
+        bun_core::set_auto_reload_on_crash(false);
+        for index in 0..self.watched_paths.len() {
+            let path = Path::from(self.watched_paths[index].as_bytes());
+            if let Err(error) = bun_sys::stat(&path) {
+                Output::err(error.with_path(&path), "Failed to watch", ());
+                Global::exit(1);
+            }
+            self.watch_tree(&path);
+        }
+        loop {
+            self.start();
+            let trigger = self.wait_for_change();
+            self.clear_screen();
+            let trigger = inspect(&trigger);
+            say(
+                BLUE,
+                format_args!("Change detected in {}", BStr::new(&trigger)),
+            );
+            let command = BStr::new(&self.shown_command);
+            say(GREEN, format_args!("Restarting {command}"));
+            self.stop();
+        }
+    }
+
+    fn clear_screen(&self) {
+        if !self.keeps_screen && Output::enable_ansi_colors_stderr() {
+            Output::print(format_args!("\x1bc"));
+        }
+    }
+
+    fn start(&mut self) {
+        self.run += 1;
+        if self.watched_paths.is_empty() {
+            self.stamps.clear();
+        }
+        for path in &self.known_files {
+            self.watch_file(path);
+            bun_core::handle_oom(self.stamps.put(path, Stamp::of(path)));
+        }
+
+        let fail = |error: &[u8]| -> ! {
+            Output::err(error, "Failed to start the program", ());
+            Global::exit(1)
+        };
+        let pipe = bun_sys::pipe().unwrap_or_else(|error| fail(error.name()));
+        let [reports, write_end] = pipe.map(File::from_fd);
+        let slots = 3..=self.inherited_fds.last().copied().unwrap_or(0);
+        let mut extra_fds: Vec<_> = slots
+            .map(|fd| match self.inherited_fds.contains(&fd) {
+                true => Stdio::Inherit,
+                false => Stdio::Ignore,
+            })
+            .collect();
+        extra_fds.push(Stdio::Pipe(write_end.fd()));
+        let executable = bun_core::self_exe_path();
+        let executable = executable.unwrap_or_else(|error| fail(error.name().as_bytes()));
+        let options = SpawnOptions {
+            extra_fds: extra_fds.into(),
+            argv0: Some(executable.into()),
+            // Whatever ends this process ends the program, as if they were one.
+            linux_pdeathsig: Some(SignalCode::SIGKILL as u8),
+            ..Default::default()
+        };
+        let argv: Vec<_> = self.argv.iter().map(|it| it.as_zstr()).collect();
+        let environment = self.environment.iter().map(|it| Some(it.as_zstr().into()));
+        let environment: Vec<_> = environment.chain([None]).collect();
+        let child = bun_spawn::spawn_process_z(&options, &argv, Some(CStrList::new(&environment)))
+            .unwrap_or_else(|error| fail(error.name().as_bytes()))
+            .unwrap_or_else(|error| fail(error.name()));
+
+        let (run, sender) = (self.run, self.sender.clone());
+        spawn_thread(move || {
+            dependencies::read_reports(&reports, |report| {
+                let _ = sender.send(match report {
+                    Report::File(path, stamp) => Event::Reported {
+                        run,
+                        path: path.into(),
+                        stamp,
+                    },
+                    Report::Notice(notice) => Event::Noticed { run, notice },
+                });
+            });
+        });
+        report_exit(&child, self.sender.clone());
+        self.child = Some(child);
+    }
+
+    fn next_event(&self, deadline: Option<Instant>) -> Option<Event> {
+        match deadline {
+            None => self.events.recv().ok(),
+            Some(deadline) => (self.events)
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok(),
+        }
+    }
+
+    fn wait_for_change(&mut self) -> Box<[u8]> {
+        let mut pending: Option<(Box<[u8]>, Instant)> = None;
+        let mut first_change = None;
+        let mut last_report = Instant::now();
+        let (mut unsettled_threads, mut longest) = (1, TIME_TO_START);
+        loop {
+            let deadline = pending.as_ref().zip(first_change);
+            let deadline = deadline.map(|(&(_, settled), first_change)| {
+                let time = match (&self.child, unsettled_threads) {
+                    (None, _) => return settled,
+                    (_, ..=0) => TIME_TO_FINISH,
+                    _ => longest,
+                };
+                settled.max((last_report + time).min(first_change + longest))
+            });
+            let Some(event) = self.next_event(deadline) else {
+                break;
+            };
+            let changed = match event {
+                Event::Touched { path, is_unwatched } => self.did_touch(&path, is_unwatched),
+                Event::Reported { run, path, stamp } if run == self.run => {
+                    last_report = Instant::now();
+                    self.did_report(path, stamp)
+                }
+                Event::Noticed { run, notice } if run == self.run => {
+                    last_report = Instant::now();
+                    match notice {
+                        Notice::KeepScreen => self.keeps_screen = true,
+                        Notice::Starting => unsettled_threads += 1,
+                        Notice::Ending => {
+                            unsettled_threads += 1;
+                            longest = TIME_TO_END;
+                        }
+                        Notice::Settled => unsettled_threads -= 1,
+                    }
+                    None
+                }
+                Event::Reported { .. } | Event::Noticed { .. } => None,
+                Event::Exited => {
+                    self.exit_code = self.child.take().as_ref().and_then(reap);
+                    let (color, verb) = match self.exit_code {
+                        Some(0) => (BLUE, "Completed"),
+                        _ => (RED, "Failed"),
+                    };
+                    let command = BStr::new(&self.shown_command);
+                    say(
+                        color,
+                        format_args!(
+                            "{verb} running {command}. Waiting for file changes before restarting..."
+                        ),
+                    );
+                    None
+                }
+                Event::Signal(signal) => self.exit_on(signal),
+            };
+            if let Some((path, stamp)) = changed {
+                let wait = if stamp.is_empty() {
+                    SETTLE_EMPTY
+                } else {
+                    SETTLE
+                };
+                first_change.get_or_insert_with(Instant::now);
+                pending = Some((path, Instant::now() + wait));
+            }
+        }
+        pending
+            .expect("this holds a sender, so only a deadline ends the loop")
+            .0
+    }
+
+    fn did_report(&mut self, path: Box<[u8]>, seen: Stamp) -> Option<(Box<[u8]>, Stamp)> {
+        if !self.watched_paths.is_empty() || self.stamps.contains(&path) {
+            return None;
+        }
+        self.watch_file(&path);
+        let now = Stamp::of(&path);
+        bun_core::handle_oom(self.stamps.put(&path, now));
+        (now != seen).then_some((path, now))
+    }
+
+    /// One change can come as several events, also after the restart. Only a new stamp counts.
+    fn did_touch(&mut self, touched: &[u8], is_unwatched: bool) -> Option<(Box<[u8]>, Stamp)> {
+        let mut changed = None;
+        for index in 0..self.stamps.count() {
+            let path = &self.stamps.keys()[index];
+            if !holds(touched, path) {
+                continue;
+            }
+            let now = Stamp::of(path);
+            if is_unwatched || now != self.stamps.values()[index] || now == Stamp::default() {
+                self.watch_file(path);
+            }
+            if now != self.stamps.values()[index] {
+                changed = Some((path.clone(), now));
+                self.stamps.values_mut()[index] = now;
+            }
+        }
+        if self.watched_paths.iter().any(|it| holds(it, touched)) {
+            self.watch_tree(touched);
+            if !self.stamps.contains(touched) {
+                let now = Stamp::of(touched);
+                bun_core::handle_oom(self.stamps.put(touched, now));
+                // A directory that only has to be watched anew has named what changed in it.
+                if !is_unwatched || !NAMES_CHANGED_FILES {
+                    changed = changed.or_else(|| Some((touched.into(), now)));
+                }
+            }
+        }
+        changed
+    }
+
+    /// A file that is replaced or yet to be made shows in its directory, or in what there is of the path to it.
+    fn watch_file(&self, path: &[u8]) {
+        for directory in bun_paths::ancestors(path).skip(1) {
+            if self.watch_directory(directory) {
+                break;
+            }
+        }
+        if bun_watcher::REQUIRES_FILE_DESCRIPTORS {
+            self.watchers.borrow()[0].add_file_by_path_slow(path);
+        }
+    }
+
+    fn watch_directory(&self, directory: &[u8]) -> bool {
+        let mut directory = Path::from(directory);
+        directory.push_trailing_sep();
+        let mut watchers = self.watchers.borrow_mut();
+        let seen_by = (watchers.iter())
+            .position(|it| !bun_watcher::WATCHES_BY_PATH || holds(it.top_level_dir(), &directory));
+        if seen_by.is_none() {
+            let is_volume = bun_paths::ancestors(&directory).nth(1).is_none();
+            if is_volume || !bun_sys::exists(&directory) {
+                return false;
+            }
+            match start_watcher(&self.sender, Box::leak(directory.as_bytes().into())) {
+                Ok(watcher) => watchers.push(watcher),
+                Err(_) => return false,
+            }
+        }
+        watchers[seen_by.unwrap_or(watchers.len() - 1)]
+            .add_directory(&directory, Watcher::get_hash(&directory))
+            .is_ok()
+    }
+
+    fn watch_tree(&mut self, root: &[u8]) {
+        let mut directories = vec![Path::from(root)];
+        while let Some(directory) = directories.pop() {
+            let Ok(entries) = bun_sys::Dir::open(&directory) else {
+                if (self.watched_paths.iter()).any(|it| it.as_bytes() == directory.as_bytes()) {
+                    self.watch_file(&directory);
+                    let stamp = Stamp::of(&directory);
+                    bun_core::handle_oom(self.stamps.get_or_put_value(&directory, stamp));
+                }
+                continue;
+            };
+            self.watch_directory(&directory);
+            let mut entries = bun_sys::dir_iterator::iterate_owned(entries);
+            while let Ok(Some(entry)) = entries.next() {
+                let name = entry.name.slice_u8();
+                let path = Path::from_parts(&[&directory, name]);
+                if entry.kind != bun_sys::EntryKind::Directory {
+                    if !NAMES_CHANGED_FILES {
+                        self.watch_file(&path);
+                        let stamp = Stamp::of(&path);
+                        bun_core::handle_oom(self.stamps.get_or_put_value(&path, stamp));
+                    }
+                } else if NAMES_CHANGED_FILES || name != b"node_modules" {
+                    directories.push(path);
+                }
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        let Some(child) = &self.child else {
+            return;
+        };
+        kill(child, self.kill_signal);
+        let started = Instant::now();
+        if self.wait_for_exit(Some(started + REPORT_GRACE_AFTER)) {
+            return;
+        }
+        say(BLUE, format_args!("Waiting for graceful termination..."));
+        // `node` waits for ever for a program whose listener of the kill signal does not exit.
+        if !self.wait_for_exit((!node_options::is_node()).then_some(started + KILL_AFTER)) {
+            if let Some(child) = &self.child {
+                kill(child, SignalCode::SIGKILL);
+            }
+            self.wait_for_exit(None);
+        }
+        self.clear_screen();
+        let command = BStr::new(&self.shown_command);
+        say(GREEN, format_args!("Gracefully restarted {command}"));
+    }
+
+    fn wait_for_exit(&mut self, deadline: Option<Instant>) -> bool {
+        while let Some(event) = self.next_event(deadline) {
+            match event {
+                Event::Exited => {
+                    self.exit_code = self.child.take().as_ref().and_then(reap);
+                    return true;
+                }
+                Event::Signal(signal) => self.exit_on(signal),
+                Event::Touched { path, is_unwatched } => {
+                    self.did_touch(&path, is_unwatched);
+                }
+                Event::Reported { .. } | Event::Noticed { .. } => {}
+            }
+        }
+        false
+    }
+
+    fn exit_on(&mut self, signal: SignalCode) -> ! {
+        if let Some(child) = &self.child {
+            kill(child, signal);
+            self.wait_for_exit(None);
+        }
+        Global::exit(self.exit_code.unwrap_or(0))
+    }
+}
+
+/// Elsewhere an event names the watched directory only.
+const NAMES_CHANGED_FILES: bool = cfg!(any(target_os = "linux", target_os = "android"));

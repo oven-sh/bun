@@ -12102,6 +12102,8 @@ describe.concurrent("what bun lint gets from the Bun process", () => {
     { BUN_INSPECT: "ws://127.0.0.1:0/x?wait=1" },
     { BUN_INSPECT_PRELOAD: "./nowhere.js" },
     { BUN_OPTIONS: "--preload=./nowhere.js" },
+    { NODE_OPTIONS: "--inspect-brk=0" },
+    { NODE_OPTIONS: "--require=./nowhere.js" },
   ])("%j isn't passed to the process that runs the config file", async variables => {
     const result = await bun(files, ["lint", "-f", "unix", "sub"], variables);
     expect(result.stdout).toStartWith("<dir>/sub/b.js:1:1: Unexpected 'debugger' statement.");

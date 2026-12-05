@@ -5,6 +5,7 @@
 #include "BunBuiltinNames.h"
 #include "BunClientData.h"
 #include "JSEventEmitter.h"
+#include "OwnPropertyCache.h"
 #include <wtf/Deque.h>
 
 #if OS(WINDOWS)
@@ -25,7 +26,7 @@ extern "C" int getPeakRSS(size_t* peak);
 #if OS(WINDOWS)
 inline constexpr char reportedLibuvVersion[] = STRINGIZE_VALUE_OF(UV_VERSION_MAJOR) "." STRINGIZE_VALUE_OF(UV_VERSION_MINOR) "." STRINGIZE_VALUE_OF(UV_VERSION_PATCH);
 #else
-inline constexpr char reportedLibuvVersion[] = "1.48.0";
+inline constexpr char reportedLibuvVersion[] = "1.52.1";
 #endif
 
 #if OS(WINDOWS)
@@ -41,6 +42,37 @@ extern "C" int Bun__Process__getCpuUsage(CpuUsage*);
 extern "C" int Bun__Process__getThreadCpuUsage(CpuUsage*);
 #endif
 
+struct ProcessReportSettings {
+    String directory { emptyString() };
+    String filename { emptyString() };
+    String signal { "SIGUSR2"_s };
+    bool compact { false };
+    bool excludeNetwork { false };
+    bool excludeEnv { false };
+    bool reportOnFatalError { false };
+    bool reportOnSignal { false };
+    bool reportOnUncaughtException { false };
+};
+
+struct ProcessReportRequest {
+    String event;
+    String trigger {};
+    String fileName {};
+    // Empty: the report holds the current stack.
+    JSValue error {};
+    uint32_t threadId { 0 };
+    bool isOfWorker { false };
+};
+
+String diagnosticFilename(Zig::GlobalObject*, ASCIILiteral prefix, ASCIILiteral extension);
+[[noreturn]] void abortForHeapSizeLimit(Zig::GlobalObject*);
+void putReportHeaderStart(VM&, Zig::GlobalObject*, JSObject* header, const ProcessReportRequest&);
+void putReportCpuUsage(VM&, Zig::GlobalObject*, JSObject* usage, double userSeconds, double kernelSeconds);
+JSValue constructReportJavaScriptStack(VM&, Zig::GlobalObject*, const ProcessReportRequest&);
+JSValue constructReportJavaScriptHeap(VM&, Zig::GlobalObject*);
+JSValue constructReportHandles(VM&, Zig::GlobalObject*, bool excludeNetwork);
+JSValue constructReportWorkers(VM&, Zig::GlobalObject*, const ProcessReportRequest&);
+
 class Process : public WebCore::JSEventEmitter {
     using Base = WebCore::JSEventEmitter;
 
@@ -53,11 +85,21 @@ class Process : public WebCore::JSEventEmitter {
     // Only used by internal code via passing to queueNextTick
     LazyProperty<Process, JSFunction> m_emitHelperFunction;
     WriteBarrier<Unknown> m_uncaughtExceptionCaptureCallback;
+    WriteBarrier<JSC::JSArray> m_auxiliaryCaptureCallbacks;
+    WriteBarrier<Unknown> m_domainErrorHandler;
+    WriteBarrier<Unknown> m_domainWouldClaim;
+    WriteBarrier<Unknown> m_domainRejectionHandler;
+    JSC::Weak<JSC::Exception> m_lastThrowOfCallback;
+    JSC::Weak<JSC::JSCell> m_asyncContextOfLastThrow;
     WriteBarrier<JSObject> m_nextTickFunction;
     // https://github.com/nodejs/node/blob/2eff28fb7a93d3f672f80b582f664a7c701569fb/lib/internal/bootstrap/switches/does_own_process_state.js#L113-L116
     WriteBarrier<JSString> m_cachedCwd;
+    // Bun__cwdGeneration as of m_cachedCwd.
+    uint32_t m_cachedCwdGeneration { 0 };
+    OwnPropertyCache m_cwdProperty;
     // The JS warning printer (ProcessObjectInternals createOnWarning), built on the first warning.
     WriteBarrier<JSObject> m_onWarning;
+    WriteBarrier<JSObject> m_reportSignalHandler;
     // A function of the library: it hands native code what it kept for a tick. No tick runs once the process exits.
     WriteBarrier<JSObject> m_runsWhenProcessExits;
     // Pairs: a message, and the descriptor that came with it or undefined.
@@ -65,16 +107,47 @@ class Process : public WebCore::JSEventEmitter {
     bool m_holdsChannelEvents = false;
     bool m_heldDisconnect = false;
 
+    // process.stdout (0) and process.stderr (1) with the `write` each had when built, and the cached own slot.
+    WriteBarrier<JSObject> m_stdioWriteStream[2];
+    WriteBarrier<Unknown> m_pristineStdioWrite[2];
+    WriteBarrier<Structure> m_stdioWriteStructure[2];
+    PropertyOffset m_stdioWriteOffset[2] = { invalidOffset, invalidOffset };
+
+    // The console, once its `_stdout` or `_stderr` holds a value that script can replace.
+    WriteBarrier<JSObject> m_consoleWithStreams;
+
     void installDefaultWarningListener(JSC::VM&);
+    JSValue resolveStdioWrite(JSC::VM&, unsigned slot);
+    JSValue reifiedStdioProperty(JSC::VM&, unsigned slot);
+    Identifier m_stdioNames[2];
 
 public:
+    // fd is 1 or 2. Called once per stream when the full JS stream is built.
+    void setStdioWriteStream(JSC::VM&, int fd, JSObject* stream);
+    // So that it does not count as a replacement when `console._stdout` holds it.
+    void setLightStdioWriteStream(JSC::VM& vm, int fd, JSObject* stream) { m_stdioWriteStream[fd - 1].setMayBeNull(vm, this, stream); }
+    // Whether the `write` of the stream for fd is no longer the one it was built with. Runs no user code.
+    bool isStdioWriteReplaced(JSC::VM&, int fd);
+    void watchConsoleStreams(JSC::VM&, JSObject* console);
+    // What the console writes to: `console._stdout` or `console._stderr`, else the stream of the process.
+    JSObject* stdioWriteStream(JSC::VM&, int fd);
+    // Script has neither read nor replaced `process.stdout` (or `process.stderr`) and the streams of the console.
+    bool isStdioStreamUnseen(JSC::VM&, int fd);
+    // Whether what the console writes to fd itself lands where and when it would through `process.stdout` or `process.stderr`.
+    bool isStdioStreamPristineAndIdle(JSC::VM&, int fd);
+    WriteBarrier<Unknown> m_stdioSink[2];
+    // What internal/console/global answered.
+    WriteBarrier<JSObject> m_methodsOfNodeConsole;
+    bool m_nodeConsoleHasOpenGroup { false };
     Process(JSC::Structure* structure, WebCore::JSDOMGlobalObject& globalObject, Ref<WebCore::EventEmitter>&& impl)
         : Base(structure, globalObject, WTF::move(impl))
     {
     }
 
     DECLARE_EXPORT_INFO;
-    bool m_reportOnUncaughtException = false;
+    bool m_hasUserCaptureCallback = false;
+    ProcessReportSettings m_reportSettings;
+    void listenForReportSignal(const String& signal);
 
     static void destroy(JSC::JSCell* cell)
     {
@@ -84,7 +157,6 @@ public:
     ~Process();
 
     bool m_isExitCodeObservable = false;
-    bool m_sourceMapsEnabled = false;
     // Node's per-Environment EmitProcessEnvWarning one-shot for DEP0104.
     bool m_emitEnvNonstringWarning = true;
     // Re-entry guard for dispatchExitInternal. Per-Process (i.e. per-VM): a
@@ -112,17 +184,30 @@ public:
     JSObject* ensureOnWarning(Zig::GlobalObject*);
 
     // Opens the IPC channel ahead of the program, unless a preload did. What arrives waits for the first listener (node:cluster's Worker adds one for 'message'), as if that had opened it.
-    void openChannelOfClusterWorker(Zig::GlobalObject*);
+    void openChannelToParent(Zig::GlobalObject*);
     bool holdMessage(JSValue message, JSValue fd);
+    bool m_disconnectWasCalled = false;
+    bool m_isDisconnectingForParent = false;
     bool holdDisconnect() { return m_heldDisconnect = m_holdsChannelEvents; }
     void releaseChannelEvents();
+
+    void reallyExit(Zig::GlobalObject*, uint8_t exitCode);
 
     static JSValue emitWarningErrorInstance(JSC::JSGlobalObject* lexicalGlobalObject, JSValue errorInstance);
     static JSValue emitWarning(JSC::JSGlobalObject* lexicalGlobalObject, JSValue warning, JSValue type, JSValue code, JSValue ctor);
 
-    JSString* cachedCwd() { return m_cachedCwd.get(); }
-    void setCachedCwd(JSC::VM& vm, JSString* cwd) { m_cachedCwd.set(vm, this, cwd); }
+    JSString* cachedCwd(uint32_t generation) { return generation == m_cachedCwdGeneration ? m_cachedCwd.get() : nullptr; }
+    void setCachedCwd(JSC::VM& vm, JSString* cwd, uint32_t generation)
+    {
+        m_cachedCwd.set(vm, this, cwd);
+        m_cachedCwdGeneration = generation;
+    }
     void clearCachedCwd() { m_cachedCwd.clear(); }
+
+    // The own property `cwd`, or the empty value if it is absent or not reified yet.
+    JSValue cwdProperty();
+    bool isCwdReplaced();
+    bool isEnvReplaced(Zig::GlobalObject*);
 
     JSValue getArgv(JSGlobalObject* globalObject);
     JSValue getExecArgv(JSGlobalObject* globalObject);
@@ -158,9 +243,45 @@ public:
         m_uncaughtExceptionCaptureCallback.set(vm(), this, callback);
     }
 
+    JSC::JSArray* auxiliaryCaptureCallbacks() { return m_auxiliaryCaptureCallbacks.get(); }
+    void setAuxiliaryCaptureCallbacks(JSC::JSArray* callbacks) { m_auxiliaryCaptureCallbacks.set(vm(), this, callbacks); }
+
     inline JSC::JSValue getUncaughtExceptionCaptureCallback()
     {
         return m_uncaughtExceptionCaptureCallback.get();
+    }
+
+    inline void setDomainErrorHandler(JSC::JSValue callback)
+    {
+        m_domainErrorHandler.set(vm(), this, callback);
+    }
+
+    void noteAsyncContextOfThrow(JSC::Exception*, JSC::JSValue context);
+    JSC::JSValue takeAsyncContextOfThrow(JSC::JSValue thrown);
+
+    inline JSC::JSValue getDomainErrorHandler()
+    {
+        return m_domainErrorHandler.get();
+    }
+
+    inline void setDomainWouldClaim(JSC::JSValue callback)
+    {
+        m_domainWouldClaim.set(vm(), this, callback);
+    }
+
+    inline JSC::JSValue getDomainWouldClaim()
+    {
+        return m_domainWouldClaim.get();
+    }
+
+    inline void setDomainRejectionHandler(JSC::JSValue callback)
+    {
+        m_domainRejectionHandler.set(vm(), this, callback);
+    }
+
+    inline JSC::JSValue getDomainRejectionHandler()
+    {
+        return m_domainRejectionHandler.get();
     }
 
     inline void setRunsWhenProcessExits(JSC::JSObject* function)
@@ -181,6 +302,9 @@ public:
 };
 
 JSC_DECLARE_HOST_FUNCTION(Process_functionDlopen);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionSetDomainErrorHandler);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionAbortsOnUncaughtException);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionEntriesOfWeakMap);
 
 // Routes its argument onto the uncaught-exception path. Used, via $newCppFunction, by the
 // node-style callback shims in src/js.
@@ -193,6 +317,9 @@ JSC_DECLARE_HOST_FUNCTION(jsFunctionRunWhenProcessExits);
 
 // node:events hands it EventEmitter.prototype, which goes above the native prototype of process.
 JSC_DECLARE_HOST_FUNCTION(jsFunctionMakeProcessInheritFrom);
+
+// `${process.env[name]}`. Null if the value is falsy. Undefined if process.env stands for the environment of the process.
+JSC_DECLARE_HOST_FUNCTION(jsFunctionGetEnvUnlessOfProcess);
 
 // process.cwd() as a JSString, cached on the process object until it changes.
 JSC::JSValue getCachedCwd(JSC::JSGlobalObject*);

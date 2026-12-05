@@ -690,7 +690,13 @@ pub struct RuntimeOptions {
     /// `--check`: type check what is about to be run, and do not run it if there are errors.
     pub check: bool,
     pub debugger: Debugger,
+    /// `SIGUSR1` starts the inspector, as in Node.js.
+    pub inspects_on_signal: bool,
+    /// `--disable-sigusr1`
+    pub drops_inspector_signal: bool,
     pub if_present: bool,
+    /// `--experimental-loader`, or `--loader` in the sense of Node.js.
+    pub has_node_loader: bool,
     pub redis_preconnect: bool,
     pub sql_preconnect: bool,
     pub eval: Eval,
@@ -701,9 +707,17 @@ pub struct RuntimeOptions {
     /// `--expose-gc` makes `globalThis.gc()` available. Added for Node
     /// compatibility.
     pub expose_gc: bool,
+    /// `--process-timeout`, as it was written.
+    pub process_timeout: Option<&'static [u8]>,
     /// `--interactive` starts the Node.js-compatible REPL (node:repl), like
     /// `node --interactive`. (`-i` is taken by `--install=fallback`.)
     pub interactive: bool,
+    /// `--test` or `--bench`: Node.js's runner is the program, and the positionals are its patterns.
+    pub node_runner: bool,
+    /// `--watch`, where it is left to the child process to find the entry point.
+    pub watches_like_node: bool,
+    /// `--vfs-load`: what it names holds the program, and the positionals are its arguments.
+    pub vfs_load: Option<&'static [u8]>,
     pub preserve_symlinks_main: bool,
     pub console_depth: Option<u16>,
     pub cron_title: Box<[u8]>,
@@ -754,6 +768,7 @@ pub struct HeapProf {
     pub text_format: bool,
     pub name: &'static [u8],
     pub dir: &'static [u8],
+    pub sampling_interval: Option<usize>,
 }
 
 impl Default for RuntimeOptions {
@@ -765,6 +780,7 @@ impl Default for RuntimeOptions {
             check: false,
             debugger: Debugger::Unspecified,
             if_present: false,
+            has_node_loader: false,
             redis_preconnect: false,
             sql_preconnect: false,
             eval: Eval::default(),
@@ -773,7 +789,13 @@ impl Default for RuntimeOptions {
             experimental_http3_fetch: false,
             dns_result_order: Box::from(&b"verbatim"[..]),
             expose_gc: false,
+            process_timeout: None,
             interactive: false,
+            node_runner: false,
+            watches_like_node: false,
+            inspects_on_signal: false,
+            drops_inspector_signal: false,
+            vfs_load: None,
             preserve_symlinks_main: false,
             console_depth: None,
             cron_title: Box::default(),

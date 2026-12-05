@@ -294,8 +294,8 @@ test("the protocol snapshot in packages/bun-inspector-protocol matches what bun 
     Readable: [],
     Buffer: ["offset", "parent", "buffer", "byteLength", "byteOffset", "length"],
     URL: [
-      ...["href", "origin", "protocol", "username", "password", "host", "hostname", "port", "pathname", "hash"],
-      ...["search", "searchParams"],
+      ...["href", "origin", "protocol", "username", "password", "host", "hostname", "port", "pathname"],
+      ...["search", "searchParams", "hash"],
     ],
     bound: [],
   });

@@ -3651,3 +3651,32 @@ test("hooks throw in a Worker", async () => {
   expect(stderr).toContain(" 1 pass");
   expect(exitCode).toBe(0);
 });
+
+describe("flags of Node.js after `test`", () => {
+  const input = `
+    import { test } from "bun:test";
+    test("warns", async () => {
+      process.emitWarning("general");
+      process.emitWarning("deprecated", "DeprecationWarning");
+      console.error("stream/iter:", require("module").isBuiltin("node:stream/iter"));
+      await new Promise(resolve => setImmediate(resolve));
+    });`;
+
+  test.each([
+    ["--no-warnings", ["stream/iter: false"]],
+    ["--no-deprecation", ["stream/iter: false", "Warning: general"]],
+    ["--experimental-stream-iter", ["stream/iter: true", "Warning: general", "Warning: deprecated"]],
+  ])("%s applies", (flag, expected) => {
+    const stderr = runTest({ input, args: [flag], expectExitCode: 0 });
+    expect(stderr.match(/stream\/iter: \w+|Warning: \w+/g)).toEqual(expected);
+  });
+
+  test.each(["--test-shard", "--test-skip-pattern", "--test-reporter", "--localstorage-file"])(
+    "the argument after %s is a filter",
+    flag => {
+      expect(runTest({ input, args: [flag, "no-such-file"], expectExitCode: 1 })).toContain(
+        "did not match any test files",
+      );
+    },
+  );
+});

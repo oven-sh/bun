@@ -49,3 +49,40 @@ unsafe extern "C" fn highway_last_index_of_slash(path: *const u8, len: usize) ->
     // SAFETY: `bun_highway` passes a slice.
     unsafe { highway_last_index_of_char(path, len, b'/') }
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn highway_index_of_untidy_slash(path: *const u8, len: usize) -> usize {
+    // SAFETY: `bun_highway` passes a slice.
+    let path = unsafe { core::slice::from_raw_parts(path, len) };
+    let is_untidy = |at: &usize| {
+        matches!(
+            path[*at..],
+            [b'/', b'/', ..]
+                | [b'/', b'.']
+                | [b'/', b'.', b'/', ..]
+                | [b'/', b'.', b'.']
+                | [b'/', b'.', b'.', b'/', ..]
+        )
+    };
+    (0..len).find(is_untidy).unwrap_or(len)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn highway_memmem(
+    haystack: *const u8,
+    len: usize,
+    needle: *const u8,
+    needle_len: usize,
+) -> *const u8 {
+    // SAFETY: `bun_highway` passes two slices.
+    let (haystack, needle) = unsafe {
+        (
+            core::slice::from_raw_parts(haystack, len),
+            core::slice::from_raw_parts(needle, needle_len),
+        )
+    };
+    (0..len)
+        .map(|start| &haystack[start..])
+        .find(|rest| rest.starts_with(needle))
+        .map_or(core::ptr::null(), <[u8]>::as_ptr)
+}

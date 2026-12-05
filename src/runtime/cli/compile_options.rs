@@ -1259,7 +1259,9 @@ fn unknown_flag_message(group: &FlagGroup, flag: &clap::UnknownLongFlag<'_>) -> 
 pub(crate) fn reject_unknown_flags(cmd: Tag, unknown: &[clap::UnknownLongFlag<'static>]) {
     let group = match cmd {
         Tag::AutoCommand | Tag::RunCommand | Tag::TestCommand => &RUN_FLAGS,
-        Tag::BuildCommand | Tag::CompileCommand => &BUILD_FLAGS,
+        Tag::BuildCommand | Tag::CompileCommand => {
+            bun_removable_features::removable_body_behind_value!(Tools, { &BUILD_FLAGS })
+        }
         _ => return,
     };
     let writes_no_aot =

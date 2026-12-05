@@ -131,8 +131,6 @@ const ways: Record<string, string> = {
 
 const quietWays = ["read", "kind", "has", "hasNot", "own", "ownTheOldWay", "listed", "described", "reflectHas", "reflectGet", "ifThere", "callIfThere", "lengthOfIt", "pattern", "patternWithADefault", "walk"];
 
-const storingWays = ["store", "storeAndRead"];
-
 function some<T>(random: Random, from: readonly T[], low: number, high: number): T[] {
   return random.shuffled(from).slice(0, random.between(low, high));
 }
@@ -144,8 +142,6 @@ export function generate(random: Random, typed = false): string {
   const without = (process.env.AOT_FUZZ_ONE_KEY_WITHOUT ?? "").split(",");
   const chosenWays = (random.chance(0.6) ? some(random, quietWays, 2, 6) : some(random, Object.keys(ways), 3, 7)).filter(way => !without.includes(way));
   if (random.chance(0.5) && !chosenWays.includes("read")) chosenWays.unshift("read");
-  // A store into null or undefined throws before the key is converted to a string; plain Bun converts first.
-  if (chosenKeys.includes("asked") && chosenWays.some(way => storingWays.includes(way))) for (const name of ["nothing", "missing"]) if (chosenValues.includes(name)) chosenValues.splice(chosenValues.indexOf(name), 1, "record");
   const turns = random.pick([3, 20, 150, 150, 400]);
   const where = random.pick(["apart", "together", "together", "both", "methods"]);
   const isMixed = random.chance(0.4);

@@ -31,7 +31,7 @@ impl JSFrameworkRouter {
         let options = options.to_js();
         if !options.is_object() {
             return Err(global.throw_invalid_arguments(format_args!(
-                "FrameworkRouter needs an object as it's first argument",
+                "FrameworkRouter needs an object as its first argument",
             )));
         }
 

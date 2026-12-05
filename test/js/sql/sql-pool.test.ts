@@ -1,8 +1,9 @@
 import { SQL } from "bun";
-import { describe, expect, jest, setSystemTime, test } from "bun:test";
+import { afterAll, describe, expect, jest, setSystemTime, test } from "bun:test";
 import { bunEnv, bunExe, describeWithContainer } from "harness";
 import { once } from "node:events";
 import net from "node:net";
+import { pipeline } from "node:stream";
 import {
   listeningServer,
   mysqlAckSessionSetup,
@@ -30,6 +31,9 @@ const unlessPending = (promise: PromiseLike<string>, later: PromiseLike<unknown>
   Promise.race([promise, later.then(() => "pending")]);
 
 const nextTurn = () => new Promise<void>(resolve => setImmediate(resolve));
+// Says that a reservation is held up to this call. The pool releases a reservation whose handle was collected, and a
+// local that nothing reads again does not keep its value across an await.
+const stillHeld = (..._reservations: Bun.ReservedSQL[]) => {};
 
 class Calls {
   count = 0;
@@ -255,7 +259,24 @@ for (const server of servers) {
       return new SQL({ url: server.url(container.host, container.port), max: 1, ...options });
     }
     const sessionId = async (sql: Tag) => (await sql.unsafe(server.sessionId))[0].id;
+
+    // KILL closes the descriptor of a MySQL session on another thread. The last error packet of the session then goes
+    // to the client that is accepted on that number, in whichever test. So a relay hangs up in its place, as KILL does.
+    const relayed = new Map<number, net.Socket>();
+    let relay: ReturnType<typeof listeningServer> | undefined;
+    afterAll(async () => void (await relay)?.server.close());
+    async function poolToEndSessionsOf(options: Bun.SQL.Options = {}) {
+      if (server.image !== "mysql_plain") return pool(options);
+      await container.ready;
+      relay ??= listeningServer(client => {
+        const upstream = net.connect(container.port, container.host);
+        upstream.once("data", greeting => relayed.set(greeting.readUInt32LE(greeting.indexOf(0, 5) + 1), upstream));
+        pipeline(client, upstream, client, () => {});
+      });
+      return pool({ url: server.url("127.0.0.1", (await relay).port), ...options });
+    }
     async function endSession(id: unknown) {
+      if (relay) return void relayed.get(Number(id))!.destroy();
       await using admin = await pool();
       await admin.unsafe(server.endSession(id));
     }
@@ -322,7 +343,7 @@ for (const server of servers) {
       test("a pool that lost connections grows back", async () => {
         const connected = new Calls();
         const closed = new Calls();
-        await using sql = await pool({ max: 3, onconnect: connected.hit, onclose: closed.hit });
+        await using sql = await poolToEndSessionsOf({ max: 3, onconnect: connected.hit, onclose: closed.hit });
         const [kept, ...lost] = await threeSessions(sql, () => connected.reached(3));
         expect(lost.length).toBe(2);
         for (const id of lost) await endSession(id);
@@ -350,7 +371,7 @@ for (const server of servers) {
       ] as const;
 
       test.each(causes)("callers that wait get a new connection when %s", async (_, close) => {
-        await using sql = await pool();
+        await using sql = await poolToEndSessionsOf();
         const reserved = await sql.reserve();
         const id = await sessionId(reserved);
         const waiting = [
@@ -368,10 +389,11 @@ for (const server of servers) {
         );
         await close(reserved, id);
         expect(await Promise.all(waiting)).toEqual([true, true, true]);
+        stillHeld(reserved);
       });
 
       test("only the connection that closed is replaced", async () => {
-        await using sql = await pool({ max: 2 });
+        await using sql = await poolToEndSessionsOf({ max: 2 });
         using kept = await sql.reserve();
         const lost = await sql.reserve();
         const [keptId, lostId] = [await sessionId(kept), await sessionId(lost)];
@@ -379,6 +401,7 @@ for (const server of servers) {
         await endSession(lostId);
         expect([keptId, lostId]).not.toContain(await waiting);
         expect(await sessionId(kept)).toBe(keptId);
+        stillHeld(lost);
       });
 
       test("a statement on a closed reservation does not run on the connection that replaced it", async () => {
@@ -463,7 +486,7 @@ for (const server of servers) {
       ])("%s inside onclose is served by a new connection", async (_, enter) => {
         const entered = Promise.withResolvers<string>();
         const closed = new Calls();
-        await using sql: SQL = await pool({
+        await using sql: SQL = await poolToEndSessionsOf({
           onclose() {
             closed.hit();
             if (closed.count === 1) entered.resolve(outcome(enter(sql)));

@@ -10,24 +10,17 @@
 // `Fd` struct + pure-data accessors are hoisted to `bun_core::Fd`
 // (canonical T0). `fd.rs` is `pub trait FdExt` over that.
 
-// `bun_str` is a historical namespace name; keep a public alias to
-// `bun_core` so any external `bun_sys::bun_core::…` paths continue to resolve.
-#[cfg(windows)]
-pub extern crate bun_core as bun_str;
-#[cfg(windows)]
-pub extern crate bun_libuv_sys;
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
+#[cfg(unix)]
 use core::mem::MaybeUninit;
 #[cfg(windows)]
 use std::os::windows::io::IntoRawHandle as _;
 
 pub mod fd;
-pub use fd::{FdExt, MakeLibUvOwnedError, RawFd};
+pub use fd::{FdExt, RawFd};
 #[path = "Error.rs"]
 mod error;
 pub use error::Error;
-#[cfg(windows)]
-pub use error::ReturnCodeExt;
 impl From<Error> for bun_errno::SystemErrno {
     #[inline]
     fn from(e: Error) -> Self {
@@ -54,17 +47,12 @@ pub struct SystemError {
     pub dest: bun_core::String,
 }
 impl SystemError {
-    /// (`Error::to_system_error` stores `errno` negated to match Node.)
+    /// The inverse of `Error::js_errno`.
     #[inline]
     pub fn get_errno(&self) -> E {
-        // On Windows `self.errno` is a libuv code (e.g. UV_EBUSY = -4082);
-        // canonicalize to the small `E` discriminant so Rust-side callers that
-        // compare against `E::BUSY`/`E::BADF` keep matching.
         #[cfg(windows)]
-        if let Some(d) = crate::windows::libuv::uv_err_to_e_discriminant(self.errno) {
-            if let Some(e) = E::try_from_raw(d) {
-                return e;
-            }
+        if let Some(e) = bun_errno::uv_to_errno(self.errno) {
+            return e;
         }
         e_from_negated(self.errno)
     }
@@ -538,12 +526,15 @@ pub mod dir_iterator {
                         }
                         None => core::ptr::null_mut(),
                     };
-                    let (rc, filled) = crate::windows::sync_io::complete(dir.native(), |io| {
+                    use crate::windows::sync_io::{Context, complete};
+                    let handle = dir.native();
+                    // Only watchers open a directory for overlapped I/O.
+                    let (rc, filled) = complete(handle, Context::SYNCHRONOUS, |event, io| {
                         // SAFETY: all pointer args are valid until `complete` returns.
                         unsafe {
                             w::ntdll::NtQueryDirectoryFile(
-                                dir.native(),
-                                core::ptr::null_mut(),
+                                handle,
+                                event,
                                 core::ptr::null_mut(),
                                 core::ptr::null_mut(),
                                 io,
@@ -763,8 +754,7 @@ pub fn getcwd_alloc() -> Maybe<bun_core::ZBox> {
 }
 
 /// `getcwd` returning a NUL-terminated
-/// borrow into `buf`. POSIX `getcwd(3)` already NUL-terminates; on Windows
-/// the libuv path does too.
+/// borrow into `buf`.
 pub fn getcwd_z(buf: &mut bun_paths::PathBuffer) -> Maybe<&ZStr> {
     let len = getcwd(&mut buf[..])?;
     Ok(ZStr::nul_terminate(buf, len))
@@ -783,6 +773,8 @@ pub use tmp::{DeleteTreeOnDrop, Tmpfile, UnlinkOnDrop};
 // declares an empty module so `bun_sys::windows::*` paths still resolve under
 // `#[cfg(windows)]` arms in dependents.
 pub mod windows;
+#[cfg(any(windows, test))]
+pub mod windows_format;
 
 use core::ffi::c_void;
 #[cfg(not(windows))]
@@ -894,11 +886,7 @@ pub use bun_errno::uv_e as UV_E;
 pub type Maybe<T> = core::result::Result<T, Error>;
 pub type Result<T> = core::result::Result<T, Error>;
 
-/// `Maybe(T)` static helpers — `.success()`, `.errno(e, tag)`,
-/// `.errnoSys(rc, tag)`, as a trait over `Result<T, Error>` so call
-/// sites can write `bun_sys::Result::<()>::errno_sys(rc, tag)`.
-/// Windows-only paths in `windows/mod.rs` lean on these
-/// for the NTSTATUS → `E` mapping.
+/// `Maybe(T)` static helpers, as a trait over `Result<T, Error>`.
 pub trait MaybeExt: Sized {
     type T;
     /// `Maybe(T).success` — `Ok(default())`.
@@ -907,10 +895,6 @@ pub trait MaybeExt: Sized {
         Self::T: Default;
     /// `Maybe(T).errno(e, syscall)` — `Err` from any errno-ish code.
     fn errno<C: error::IntoErrnoInt>(e: C, tag: Tag) -> Self;
-    /// `Maybe(T).errnoSys(rc, syscall)` — `Some(Err(..))` if `rc` maps to an
-    /// errno (NTSTATUS ≠ SUCCESS on Windows; rc == -1 / errno on POSIX).
-    #[cfg(windows)]
-    fn errno_sys(rc: bun_windows_sys::NTSTATUS, tag: Tag) -> Option<Self>;
 }
 impl<T> MaybeExt for Result<T> {
     type T = T;
@@ -924,14 +908,6 @@ impl<T> MaybeExt for Result<T> {
     #[inline]
     fn errno<C: error::IntoErrnoInt>(e: C, tag: Tag) -> Self {
         Err(Error::new(e, tag))
-    }
-    #[cfg(windows)]
-    #[inline]
-    fn errno_sys(rc: bun_windows_sys::NTSTATUS, tag: Tag) -> Option<Self> {
-        if rc == bun_windows_sys::NTSTATUS::SUCCESS {
-            return None;
-        }
-        Some(Err(Error::new(rc, tag)))
     }
 }
 #[cfg(windows)]
@@ -984,9 +960,6 @@ impl RenameMode {
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Tag(pub u8);
-pub mod syscall {
-    pub use super::Tag;
-}
 
 // ──────────────────────────────────────────────────────────────────────────
 // `bun.O` — open flags. cfg-per-platform; values match libc.
@@ -996,9 +969,7 @@ pub mod O {
     pub const WRONLY: i32 = libc::O_WRONLY;
     pub const RDWR: i32 = libc::O_RDWR;
     // On Windows the `O.*` constants are fixed octal, Linux-shaped values,
-    // NOT MSVCRT `_O_*`. `uv::O::from_bun_o` bit-tests
-    // against these exact values, so re-using `libc::O_CREAT` (0x100) etc.
-    // silently dropped CREAT/EXCL/APPEND on Windows.
+    // NOT MSVCRT `_O_*`. `windows_format::open_flags` converts those.
     #[cfg(unix)]
     pub const CREAT: i32 = libc::O_CREAT;
     #[cfg(unix)]
@@ -1019,9 +990,7 @@ pub mod O {
     pub const NONBLOCK: i32 = libc::O_NONBLOCK;
     #[cfg(unix)]
     pub const CLOEXEC: i32 = libc::O_CLOEXEC;
-    // Windows libc has no `O_NONBLOCK`/`O_CLOEXEC`; libuv ignores them. Values
-    // chosen to round-trip through `uv::O::from_bun_o` without colliding with
-    // the `_O_*` flags MSVCRT defines.
+    // Windows libc has no `O_NONBLOCK`/`O_CLOEXEC`; `open` and `openat` ignore them.
     #[cfg(windows)]
     pub const NONBLOCK: i32 = 0o4000;
     #[cfg(windows)]
@@ -1035,19 +1004,12 @@ pub mod O {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub const PATH: i32 = libc::O_PATH;
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub const NOATIME: i32 = libc::O_NOATIME;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub const TMPFILE: i32 = libc::O_TMPFILE;
-    // Windows defines these (non-zero) so the `O.PATH` /
-    // `O.NOATIME` bit-tests in `openat_windows_impl` are meaningful.
+    // Non-zero on Windows so the `O::PATH` bit-test in `openat_windows_impl` is meaningful.
     #[cfg(windows)]
     pub const PATH: i32 = 0o10000000;
-    #[cfg(windows)]
-    pub const NOATIME: i32 = 0o1000000;
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     pub const PATH: i32 = 0;
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-    pub const NOATIME: i32 = 0;
     // Defined for every platform; Darwin-only flags map to 0
     // elsewhere so `flags & O.EVTONLY` etc. compile and are no-ops.
     #[cfg(unix)]
@@ -1056,14 +1018,10 @@ pub mod O {
     pub const NOFOLLOW: i32 = 0o400000;
     #[cfg(unix)]
     pub const SYNC: i32 = libc::O_SYNC;
-    // Windows has no O_SYNC/O_DSYNC; node's stringToFlags() ORs in `undefined`
+    // Windows has no O_SYNC; node's stringToFlags() ORs in `undefined`
     // (→ 0) there, so the 's' flag-string modifier is a no-op. Match that.
     #[cfg(windows)]
     pub const SYNC: i32 = 0;
-    #[cfg(unix)]
-    pub const DSYNC: i32 = libc::O_DSYNC;
-    #[cfg(windows)]
-    pub const DSYNC: i32 = 0;
     #[cfg(unix)]
     pub const NOCTTY: i32 = libc::O_NOCTTY;
     #[cfg(windows)]
@@ -1071,19 +1029,13 @@ pub mod O {
     #[cfg(windows)]
     pub const ACCMODE: i32 = 3;
     #[cfg(target_os = "macos")]
-    pub const SYMLINK: i32 = libc::O_SYMLINK;
-    #[cfg(not(target_os = "macos"))]
-    pub const SYMLINK: i32 = 0;
-    #[cfg(target_os = "macos")]
     pub const EVTONLY: i32 = libc::O_EVTONLY;
     #[cfg(not(target_os = "macos"))]
     pub const EVTONLY: i32 = 0;
     // Darwin-only: fail with ELOOP if *any* path component is a symlink, not
-    // just the final one like O_NOFOLLOW. 0 elsewhere so the bit-or is a no-op.
+    // just the final one like O_NOFOLLOW.
     #[cfg(target_os = "macos")]
     pub const NOFOLLOW_ANY: i32 = libc::O_NOFOLLOW_ANY;
-    #[cfg(not(target_os = "macos"))]
-    pub const NOFOLLOW_ANY: i32 = 0;
 }
 // ──────────────────────────────────────────────────────────────────────────
 // `File` / `Dir` — high-level handles. Extracted to file.rs / dir.rs.
@@ -1104,13 +1056,12 @@ pub use dir::*;
 
 #[cfg(unix)]
 pub type Stat = libc::stat;
-/// On Windows `bun.Stat` is libuv's `uv_stat_t`.
 #[cfg(windows)]
-pub type Stat = bun_libuv_sys::uv_stat_t;
+pub use windows::fs::Stat;
 
 // ──────────────────────────────────────────────────────────────────────────
 // Syscall surface — real posix libc FFI. Windows path lives in
-// `windows_impl` (NT/kernel32/libuv triad) below.
+// `windows::fs` and `windows_impl` below.
 // ──────────────────────────────────────────────────────────────────────────
 use bun_core::ZStr;
 
@@ -1121,15 +1072,6 @@ use bun_core::ZStr;
 #[inline]
 pub fn last_errno() -> i32 {
     bun_core::ffi::errno()
-}
-
-/// Copy `path` into a NUL-terminated buffer.
-/// Returns `ENAMETOOLONG` if `path` contains an interior NUL.
-#[inline]
-pub fn to_posix_path(
-    path: &[u8],
-) -> core::result::Result<std::ffi::CString, bun_errno::SystemErrno> {
-    std::ffi::CString::new(path).map_err(|_| bun_errno::SystemErrno::ENAMETOOLONG)
 }
 
 #[inline]
@@ -1157,6 +1099,7 @@ impl Tag {
     pub const copyfile: Tag = Tag(10);
     pub(crate) const fchmod: Tag = Tag(11);
     pub const fchmodat: Tag = Tag(12);
+    #[cfg(not(windows))]
     pub(crate) const fchown: Tag = Tag(13);
     pub(crate) const fcntl: Tag = Tag(14);
     pub const fdatasync: Tag = Tag(15);
@@ -1182,7 +1125,9 @@ impl Tag {
     #[cfg(not(windows))]
     pub(crate) const munmap: Tag = Tag(34);
     pub const open: Tag = Tag(35);
+    #[cfg(not(windows))]
     pub(crate) const pread: Tag = Tag(36);
+    #[cfg(not(windows))]
     pub(crate) const pwrite: Tag = Tag(37);
     pub const read: Tag = Tag(38);
     pub const readlink: Tag = Tag(39);
@@ -1226,12 +1171,10 @@ impl Tag {
     #[cfg(not(windows))]
     pub(crate) const preadv: Tag = Tag(77);
     pub const ioctl_ficlone: Tag = Tag(78);
-    pub const accept: Tag = Tag(79);
     pub const bind2: Tag = Tag(80);
     pub const connect2: Tag = Tag(81);
     pub const listen: Tag = Tag(82);
     pub const pipe: Tag = Tag(83);
-    pub const try_write: Tag = Tag(84);
     pub const socketpair: Tag = Tag(85);
     pub const setsockopt: Tag = Tag(86);
     pub const rm: Tag = Tag(88);
@@ -1239,7 +1182,6 @@ impl Tag {
     pub const uv_pipe: Tag = Tag(90);
     pub const uv_tty_set_mode: Tag = Tag(91);
     pub const uv_os_homedir: Tag = Tag(93);
-    pub const WriteFile: Tag = Tag(94);
     pub const NtQueryDirectoryFile: Tag = Tag(95);
     #[cfg(windows)]
     pub(crate) const NtSetInformationFile: Tag = Tag(96);
@@ -1249,13 +1191,11 @@ impl Tag {
     pub(crate) const CloseHandle: Tag = Tag(98);
     #[cfg(windows)]
     pub(crate) const SetFilePointerEx: Tag = Tag(99);
-    pub const SetEndOfFile: Tag = Tag(100);
     // ── later additions — appended above the frozen range so existing
     // discriminants never shift.
     pub const dup2: Tag = Tag(101);
     #[cfg(not(windows))]
     pub(crate) const fchdir: Tag = Tag(102);
-    pub const fchownat: Tag = Tag(103);
     pub(crate) const ioctl: Tag = Tag(104);
     #[cfg(not(windows))]
     pub(crate) const getrlimit: Tag = Tag(105);
@@ -1415,21 +1355,20 @@ impl From<Tag> for &'static str {
 
 /// Max single read/write count: Linux caps at 0x7ffff000;
 /// Darwin/BSD use signed 32-bit byte counts.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub(crate) const MAX_COUNT: usize = 0x7ffff000;
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 pub(crate) const MAX_COUNT: usize = i32::MAX as usize;
-#[cfg(windows)]
-pub(crate) const MAX_COUNT: usize = u32::MAX as usize;
 
 // ── libc shims with no preconditions ────────────────────────────────────────
-// Every fn here takes only by-value scalars (`c_int` fd, `mode_t`, `uid_t`,
+// Every fn here takes references, `CStrRef` or scalars (`c_int` fd, `mode_t`, `uid_t`,
 // `gid_t`, `off_t`). The kernel validates the fd and reports failure via the
 // return value / `errno` — passing a bad fd is `EBADF`, never UB. Declaring
 // them locally as `safe fn` (instead of routing through the `libc` crate's
 // `unsafe extern fn` items) drops the per-call-site `unsafe { }` block.
 #[cfg(unix)]
 mod safe_libc {
+    use bun_core::CStrRef;
     use core::ffi::c_int;
     // `close` is a libc symbol std relies on; this is an FFI import (not a
     // competing definition) with the canonical signature.
@@ -1443,6 +1382,7 @@ mod safe_libc {
         // `libc` does not have it for Darwin.
         pub(crate) safe fn fdatasync(fd: c_int) -> c_int;
         pub(crate) safe fn fchdir(fd: c_int) -> c_int;
+        pub(crate) safe fn flock(fd: c_int, operation: c_int) -> c_int;
         pub(crate) safe fn umask(mode: libc::mode_t) -> libc::mode_t;
         pub safe fn fchmod(fd: c_int, mode: libc::mode_t) -> c_int;
         pub(crate) safe fn fchown(fd: c_int, uid: libc::uid_t, gid: libc::gid_t) -> c_int;
@@ -1493,8 +1433,98 @@ mod safe_libc {
         // `c_uint`-typed enum, same 32-bit register slot).
         pub(crate) safe fn tcsetattr(fd: c_int, action: c_int, t: &libc::termios) -> c_int;
         pub(crate) safe fn tcgetattr(fd: c_int, t: &mut libc::termios) -> c_int;
+        pub safe fn getrusage(who: c_int, usage: &mut libc::rusage) -> c_int;
         pub(crate) safe fn getrlimit(resource: c_int, rlim: &mut libc::rlimit) -> c_int;
-        pub(crate) safe fn setrlimit(resource: c_int, rlim: &libc::rlimit) -> c_int;
+        pub(crate) safe fn setrlimit(
+            resource: crate::posix::RlimitResource,
+            rlim: &libc::rlimit,
+        ) -> c_int;
+        pub(crate) safe fn futimens(fd: c_int, times: Option<&[libc::timespec; 2]>) -> c_int;
+        pub(crate) safe fn utimensat(
+            dir: c_int,
+            path: CStrRef<'_>,
+            times: Option<&[libc::timespec; 2]>,
+            flags: c_int,
+        ) -> c_int;
+        pub(crate) safe fn chdir(path: CStrRef<'_>) -> c_int;
+        pub(crate) safe fn mkdir(path: CStrRef<'_>, mode: libc::mode_t) -> c_int;
+        pub(crate) safe fn mkdirat(dir: c_int, path: CStrRef<'_>, mode: libc::mode_t) -> c_int;
+        pub(crate) safe fn rmdir(path: CStrRef<'_>) -> c_int;
+        pub(crate) safe fn unlink(path: CStrRef<'_>) -> c_int;
+        pub(crate) safe fn unlinkat(dir: c_int, path: CStrRef<'_>, flags: c_int) -> c_int;
+        pub(crate) safe fn rename(from: CStrRef<'_>, to: CStrRef<'_>) -> c_int;
+        pub(crate) safe fn renameat(
+            from_dir: c_int,
+            from: CStrRef<'_>,
+            to_dir: c_int,
+            to: CStrRef<'_>,
+        ) -> c_int;
+        #[cfg(target_os = "macos")]
+        pub(crate) safe fn renameatx_np(
+            from_dir: c_int,
+            from: CStrRef<'_>,
+            to_dir: c_int,
+            to: CStrRef<'_>,
+            flags: libc::c_uint,
+        ) -> c_int;
+        pub(crate) safe fn link(src: CStrRef<'_>, dest: CStrRef<'_>) -> c_int;
+        pub(crate) safe fn linkat(
+            src_dir: c_int,
+            src: CStrRef<'_>,
+            dest_dir: c_int,
+            dest: CStrRef<'_>,
+            flags: c_int,
+        ) -> c_int;
+        pub(crate) safe fn symlink(target: CStrRef<'_>, link: CStrRef<'_>) -> c_int;
+        pub(crate) safe fn symlinkat(target: CStrRef<'_>, dir: c_int, link: CStrRef<'_>) -> c_int;
+        #[cfg(target_os = "macos")]
+        pub(crate) safe fn clonefile(src: CStrRef<'_>, dest: CStrRef<'_>, flags: u32) -> c_int;
+        #[cfg(target_os = "macos")]
+        pub(crate) safe fn clonefileat(
+            src_dir: c_int,
+            src: CStrRef<'_>,
+            dest_dir: c_int,
+            dest: CStrRef<'_>,
+            flags: u32,
+        ) -> c_int;
+        pub(crate) safe fn truncate(path: CStrRef<'_>, len: libc::off_t) -> c_int;
+        pub(crate) safe fn chmod(path: CStrRef<'_>, mode: libc::mode_t) -> c_int;
+        pub(crate) safe fn fchmodat(
+            dir: c_int,
+            path: CStrRef<'_>,
+            mode: libc::mode_t,
+            flags: c_int,
+        ) -> c_int;
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        pub(crate) safe fn lchmod(path: CStrRef<'_>, mode: libc::mode_t) -> c_int;
+        pub(crate) safe fn chown(path: CStrRef<'_>, uid: libc::uid_t, gid: libc::gid_t) -> c_int;
+        pub(crate) safe fn lchown(path: CStrRef<'_>, uid: libc::uid_t, gid: libc::gid_t) -> c_int;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        pub(crate) safe fn faccessat(
+            dir: c_int,
+            path: CStrRef<'_>,
+            mode: c_int,
+            flags: c_int,
+        ) -> c_int;
+        #[cfg(target_os = "linux")]
+        pub(crate) safe fn memfd_create(name: CStrRef<'_>, flags: libc::c_uint) -> c_int;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        pub(crate) safe fn inotify_add_watch(fd: c_int, path: CStrRef<'_>, mask: u32) -> c_int;
+        pub(crate) safe fn getifaddrs(list: &mut *mut libc::ifaddrs) -> c_int;
+        pub(crate) safe fn if_nametoindex(name: CStrRef<'_>) -> libc::c_uint;
+        pub(crate) safe fn if_indextoname(
+            index: libc::c_uint,
+            name: &mut [u8; libc::IF_NAMESIZE],
+        ) -> *mut libc::c_char;
+        #[cfg(target_os = "freebsd")]
+        pub safe fn copy_file_range(
+            in_: c_int,
+            off_in: Option<&mut libc::off_t>,
+            out: c_int,
+            off_out: Option<&mut libc::off_t>,
+            len: usize,
+            flags: libc::c_uint,
+        ) -> isize;
     }
 }
 
@@ -2249,8 +2279,7 @@ mod posix_impl {
 
     pub fn mkdir(path: &ZStr, mode: Mode) -> Maybe<()> {
         check_p!(
-            // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-            unsafe { libc::mkdir(path.as_ptr(), mode as libc::mode_t) },
+            safe_libc::mkdir(path.into(), mode as libc::mode_t),
             Tag::mkdir,
             path
         );
@@ -2260,9 +2289,7 @@ mod posix_impl {
         let dir = dir.as_fd();
         // Tag errors as `.mkdir` (not `.mkdirat`).
         check_p!(
-            // SAFETY: `dir` is a live fd (or AT_FDCWD); `ZStr::as_ptr()` is a
-            // valid NUL-terminated C string.
-            unsafe { libc::mkdirat(dir.native(), path.as_ptr(), mode as libc::mode_t) },
+            safe_libc::mkdirat(dir.native(), path.into(), mode as libc::mode_t),
             Tag::mkdir,
             path
         );
@@ -2284,33 +2311,18 @@ mod posix_impl {
         })
     }
     pub fn unlink(path: &ZStr) -> Maybe<()> {
-        // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-        check_p!(unsafe { libc::unlink(path.as_ptr()) }, Tag::unlink, path);
+        check_p!(safe_libc::unlink(path.into()), Tag::unlink, path);
         Ok(())
     }
     pub fn rename(from: &ZStr, to: &ZStr) -> Maybe<()> {
-        check_p!(
-            // SAFETY: both `ZStr`s are valid NUL-terminated C strings.
-            unsafe { libc::rename(from.as_ptr(), to.as_ptr()) },
-            Tag::rename,
-            from
-        );
+        check_p!(safe_libc::rename(from.into(), to.into()), Tag::rename, from);
         Ok(())
     }
     pub fn renameat(from_dir: impl AsFd, from: &ZStr, to_dir: impl AsFd, to: &ZStr) -> Maybe<()> {
         let from_dir = from_dir.as_fd();
         let to_dir = to_dir.as_fd();
         check_p!(
-            // SAFETY: both dir fds are live (or AT_FDCWD); both `ZStr`s are
-            // valid NUL-terminated C strings.
-            unsafe {
-                libc::renameat(
-                    from_dir.native(),
-                    from.as_ptr(),
-                    to_dir.native(),
-                    to.as_ptr(),
-                )
-            },
+            safe_libc::renameat(from_dir.native(), from.into(), to_dir.native(), to.into()),
             Tag::rename,
             from
         );
@@ -2347,26 +2359,14 @@ mod posix_impl {
         }
         #[cfg(target_os = "macos")]
         {
-            unsafe extern "C" {
-                fn renameatx_np(
-                    fromfd: libc::c_int,
-                    from: *const libc::c_char,
-                    tofd: libc::c_int,
-                    to: *const libc::c_char,
-                    flags: libc::c_uint,
-                ) -> libc::c_int;
-            }
             check_p!(
-                // SAFETY: FFI; all pointers/fds valid for the duration of the call.
-                unsafe {
-                    renameatx_np(
-                        from_dir.native(),
-                        from.as_ptr(),
-                        to_dir.native(),
-                        to.as_ptr(),
-                        mode.int(),
-                    )
-                },
+                safe_libc::renameatx_np(
+                    from_dir.native(),
+                    from.into(),
+                    to_dir.native(),
+                    to.into(),
+                    mode.int(),
+                ),
                 Tag::rename,
                 from
             );
@@ -2386,9 +2386,7 @@ mod posix_impl {
     /// built so the surfaced `SystemError` carries BOTH the dirfd and the path.
     pub(crate) fn unlinkat_with_flags(dir: Fd, path: &ZStr, flags: i32) -> Maybe<()> {
         check_fp!(
-            // SAFETY: `dir` is a live fd (or AT_FDCWD); `ZStr::as_ptr()` is a
-            // valid NUL-terminated C string.
-            unsafe { libc::unlinkat(dir.native(), path.as_ptr(), flags) },
+            safe_libc::unlinkat(dir.native(), path.into(), flags),
             Tag::unlink,
             dir,
             path
@@ -2403,8 +2401,7 @@ mod posix_impl {
     }
     pub fn symlink(target: &ZStr, link: &ZStr) -> Maybe<()> {
         check_p!(
-            // SAFETY: both `ZStr`s are valid NUL-terminated C strings.
-            unsafe { libc::symlink(target.as_ptr(), link.as_ptr()) },
+            safe_libc::symlink(target.into(), link.into()),
             Tag::symlink,
             link
         );
@@ -2557,12 +2554,7 @@ mod posix_impl {
         Ok(())
     }
     pub fn truncate(path: &ZStr, len: i64) -> Maybe<()> {
-        check_p!(
-            // SAFETY: `path` is NUL-terminated.
-            unsafe { libc::truncate(path.as_ptr(), len) },
-            Tag::truncate,
-            path
-        );
+        check_p!(safe_libc::truncate(path.into(), len), Tag::truncate, path);
         Ok(())
     }
     /// `template` ends with `XXXXXX` and a NUL. Returns the name of the new directory.
@@ -2585,8 +2577,7 @@ mod posix_impl {
             FileLockMode::Exclusive => libc::LOCK_EX,
         } | if nonblocking { libc::LOCK_NB } else { 0 };
         loop {
-            // SAFETY: `fd` is a live descriptor; `op` is a valid flock op.
-            if unsafe { libc::flock(fd.native(), op) } == 0 {
+            if safe_libc::flock(fd.native(), op) == 0 {
                 return Ok(true);
             }
             match last_errno() {
@@ -2610,12 +2601,7 @@ mod posix_impl {
     // ── link/perm/time/access group ──
     /// Unlike [`linkat`], it follows a symlink at `src` on macOS and FreeBSD.
     pub fn link(src: &ZStr, dest: &ZStr) -> Maybe<()> {
-        check_p!(
-            // SAFETY: both are NUL-terminated.
-            unsafe { libc::link(src.as_ptr(), dest.as_ptr()) },
-            Tag::link,
-            src
-        );
+        check_p!(safe_libc::link(src.into(), dest.into()), Tag::link, src);
         Ok(())
     }
     pub fn linkat(src_dir: impl AsFd, src: &ZStr, dest_dir: impl AsFd, dest: &ZStr) -> Maybe<()> {
@@ -2623,17 +2609,13 @@ mod posix_impl {
         let dest_dir = dest_dir.as_fd();
         // Tags as `.link`.
         check_p!(
-            // SAFETY: both dir fds are live (or AT_FDCWD); both `ZStr`s are
-            // valid NUL-terminated C strings.
-            unsafe {
-                libc::linkat(
-                    src_dir.native(),
-                    src.as_ptr(),
-                    dest_dir.native(),
-                    dest.as_ptr(),
-                    0,
-                )
-            },
+            safe_libc::linkat(
+                src_dir.native(),
+                src.into(),
+                dest_dir.native(),
+                dest.into(),
+                0,
+            ),
             Tag::link,
             src
         );
@@ -2649,29 +2631,24 @@ mod posix_impl {
         loop {
             let status = CAP_STATUS.load(core::sync::atomic::Ordering::Relaxed);
             let rc = if status != -1 {
-                // SAFETY: tmpfd/dirfd valid; "" with AT_EMPTY_PATH names tmpfd itself.
-                unsafe {
-                    libc::linkat(
-                        tmpfd.native(),
-                        c"".as_ptr(),
-                        dirfd.native(),
-                        name.as_ptr(),
-                        libc::AT_EMPTY_PATH,
-                    )
-                }
+                // "" with AT_EMPTY_PATH names tmpfd itself.
+                safe_libc::linkat(
+                    tmpfd.native(),
+                    c"".into(),
+                    dirfd.native(),
+                    name.into(),
+                    libc::AT_EMPTY_PATH,
+                )
             } else {
                 let mut buf = [0u8; 32];
                 let proc_path = fd_path_z(b"/proc/self/fd/", tmpfd, &mut buf);
-                // SAFETY: `proc_path` is NUL-terminated; dirfd valid.
-                unsafe {
-                    libc::linkat(
-                        libc::AT_FDCWD,
-                        proc_path.as_ptr(),
-                        dirfd.native(),
-                        name.as_ptr(),
-                        libc::AT_SYMLINK_FOLLOW,
-                    )
-                }
+                safe_libc::linkat(
+                    libc::AT_FDCWD,
+                    proc_path.into(),
+                    dirfd.native(),
+                    name.into(),
+                    libc::AT_SYMLINK_FOLLOW,
+                )
             };
             if rc < 0 {
                 let e = last_errno();
@@ -2696,9 +2673,7 @@ mod posix_impl {
     pub fn symlinkat(target: &ZStr, dirfd: impl AsFd, dest: &ZStr) -> Maybe<()> {
         let dirfd = dirfd.as_fd();
         check_p!(
-            // SAFETY: `dirfd` is a live fd (or AT_FDCWD); both `ZStr`s are
-            // valid NUL-terminated C strings.
-            unsafe { libc::symlinkat(target.as_ptr(), dirfd.native(), dest.as_ptr()) },
+            safe_libc::symlinkat(target.into(), dirfd.native(), dest.into()),
             Tag::symlinkat,
             dest
         );
@@ -2732,8 +2707,7 @@ mod posix_impl {
     }
     pub fn chmod(path: &ZStr, mode: Mode) -> Maybe<()> {
         check_p!(
-            // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-            unsafe { libc::chmod(path.as_ptr(), mode as libc::mode_t) },
+            safe_libc::chmod(path.into(), mode as libc::mode_t),
             Tag::chmod,
             path
         );
@@ -2742,9 +2716,7 @@ mod posix_impl {
     pub fn fchmodat(dir: impl AsFd, path: &ZStr, mode: Mode, flags: i32) -> Maybe<()> {
         let dir = dir.as_fd();
         check_p!(
-            // SAFETY: `dir` is a live fd (or AT_FDCWD); `ZStr::as_ptr()` is a
-            // valid NUL-terminated C string.
-            unsafe { libc::fchmodat(dir.native(), path.as_ptr(), mode as libc::mode_t, flags) },
+            safe_libc::fchmodat(dir.native(), path.into(), mode as libc::mode_t, flags),
             Tag::fchmodat,
             path
         );
@@ -2754,15 +2726,8 @@ mod posix_impl {
     pub fn lchmod(path: &ZStr, mode: Mode) -> Maybe<()> {
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         {
-            // The `libc` crate omits the `lchmod` binding on both Darwin
-            // (libSystem since 10.5) and FreeBSD (libc since 3.0). Declare
-            // locally.
-            unsafe extern "C" {
-                fn lchmod(path: *const libc::c_char, mode: libc::mode_t) -> libc::c_int;
-            }
             check_p!(
-                // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-                unsafe { lchmod(path.as_ptr(), mode as libc::mode_t) },
+                safe_libc::lchmod(path.into(), mode as libc::mode_t),
                 Tag::lchmod,
                 path
             );
@@ -2821,21 +2786,11 @@ mod posix_impl {
         .map_err(retag)
     }
     pub fn chown(path: &ZStr, uid: u32, gid: u32) -> Maybe<()> {
-        check_p!(
-            // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-            unsafe { libc::chown(path.as_ptr(), uid, gid) },
-            Tag::chown,
-            path
-        );
+        check_p!(safe_libc::chown(path.into(), uid, gid), Tag::chown, path);
         Ok(())
     }
     pub fn lchown(path: &ZStr, uid: u32, gid: u32) -> Maybe<()> {
-        check_p!(
-            // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-            unsafe { libc::lchown(path.as_ptr(), uid, gid) },
-            Tag::lchown,
-            path
-        );
+        check_p!(safe_libc::lchown(path.into(), uid, gid), Tag::lchown, path);
         Ok(())
     }
     pub fn fstatat(fd: impl AsFd, path: &ZStr) -> Maybe<Stat> {
@@ -2860,12 +2815,7 @@ mod posix_impl {
         }
     }
     pub fn access(path: &ZStr, mode: i32) -> Maybe<()> {
-        check_p!(
-            // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-            unsafe { libc::access(path.as_ptr(), mode) },
-            Tag::access,
-            path
-        );
+        check_p!(bun_core::ffi::access(path.into(), mode), Tag::access, path);
         Ok(())
     }
     /// Never errors; any non-zero rc → `Ok(false)`.
@@ -2874,20 +2824,13 @@ mod posix_impl {
     }
     pub fn futimens(fd: Fd, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
         let ts = [atime.to_timespec(), mtime.to_timespec()];
-        check!(
-            // SAFETY: `fd` is a live descriptor; `ts` is a 2-element stack
-            // array and `futimens` reads exactly two `timespec`s.
-            unsafe { libc::futimens(fd.native(), ts.as_ptr()) },
-            Tag::futimens
-        );
+        check!(safe_libc::futimens(fd.native(), Some(&ts)), Tag::futimens);
         Ok(())
     }
     pub fn utimens(path: &ZStr, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
         let ts = [atime.to_timespec(), mtime.to_timespec()];
         check_p!(
-            // SAFETY: `path` is NUL-terminated (`ZStr`); `ts` is a 2-element
-            // stack array and `utimensat` reads exactly two `timespec`s.
-            unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), ts.as_ptr(), 0) },
+            safe_libc::utimensat(libc::AT_FDCWD, path.into(), Some(&ts), 0),
             Tag::utimensat,
             path
         );
@@ -2896,16 +2839,12 @@ mod posix_impl {
     pub fn lutimens(path: &ZStr, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
         let ts = [atime.to_timespec(), mtime.to_timespec()];
         check_p!(
-            // SAFETY: `path` is NUL-terminated (`ZStr`); `ts` is a 2-element
-            // stack array and `utimensat` reads exactly two `timespec`s.
-            unsafe {
-                libc::utimensat(
-                    libc::AT_FDCWD,
-                    path.as_ptr(),
-                    ts.as_ptr(),
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            },
+            safe_libc::utimensat(
+                libc::AT_FDCWD,
+                path.into(),
+                Some(&ts),
+                libc::AT_SYMLINK_NOFOLLOW,
+            ),
             Tag::utimensat,
             path
         );
@@ -2913,8 +2852,7 @@ mod posix_impl {
     }
     /// Windows uses `GetFileAttributesW`; posix is plain `access`.
     pub fn exists_z(path: &ZStr) -> bool {
-        // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-        unsafe { libc::access(path.as_ptr(), libc::F_OK) == 0 }
+        bun_core::ffi::access(path.into(), libc::F_OK) == 0
     }
     pub fn exists_at(dir: impl AsFd, sub: &ZStr) -> bool {
         let dir = dir.as_fd();
@@ -2924,22 +2862,15 @@ mod posix_impl {
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
-            // SAFETY: `dir` is a live fd (or AT_FDCWD); `ZStr::as_ptr()` is a
-            // valid NUL-terminated C string.
-            unsafe { libc::faccessat(dir.native(), sub.as_ptr(), libc::F_OK, 0) == 0 }
+            safe_libc::faccessat(dir.native(), sub.into(), libc::F_OK, 0) == 0
         }
     }
     /// Calls extern C `is_executable_file` (c-bindings.cpp:72-89) via FFI.
     pub fn is_executable_file_path(path: &ZStr) -> bool {
         unsafe extern "C" {
-            // `c_char`, not `i8` — `char` is unsigned on aarch64/arm/ppc, so
-            // hard-coding `i8` mismatches `ZStr::as_ptr()` (`*const c_char`)
-            // there. The C side is `const char*` regardless; `c_char` tracks
-            // its platform sign.
-            fn is_executable_file(path: *const c_char) -> bool;
+            safe fn is_executable_file(path: bun_core::CStrRef<'_>) -> bool;
         }
-        // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-        unsafe { is_executable_file(path.as_ptr()) }
+        is_executable_file(path.into())
     }
     /// `fstat`, then clamp a negative `st_size` to 0.
     pub fn get_file_size(fd: Fd) -> Maybe<u64> {
@@ -3126,8 +3057,7 @@ mod posix_impl {
         Ok(rc)
     }
     pub fn chdir(path: &ZStr) -> Maybe<()> {
-        // SAFETY: `ZStr::as_ptr()` yields a valid NUL-terminated C string.
-        check_p!(unsafe { libc::chdir(path.as_ptr()) }, Tag::chdir, path);
+        check_p!(safe_libc::chdir(path.into()), Tag::chdir, path);
         Ok(())
     }
     pub fn fchdir(fd: Fd) -> Maybe<()> {
@@ -3263,26 +3193,11 @@ mod posix_impl {
     mod darwin_copy {
         use super::*;
         unsafe extern "C" {
-            fn clonefile(src: *const i8, dst: *const i8, flags: u32) -> i32;
-            fn clonefileat(
-                src_dir: i32,
-                src: *const i8,
-                dst_dir: i32,
-                dst: *const i8,
-                flags: u32,
-            ) -> i32;
-            fn copyfile(
-                from: *const i8,
-                to: *const i8,
-                state: *mut core::ffi::c_void,
-                flags: u32,
-            ) -> i32;
             fn fcopyfile(from: i32, to: i32, state: *mut core::ffi::c_void, flags: u32) -> i32;
         }
         pub fn clonefile_(from: &ZStr, to: &ZStr) -> Maybe<()> {
             check_p!(
-                // SAFETY: both `ZStr`s are valid NUL-terminated C strings.
-                unsafe { clonefile(from.as_ptr(), to.as_ptr(), 0) },
+                safe_libc::clonefile(from.into(), to.into(), 0),
                 Tag::clonefile,
                 from
             );
@@ -3290,28 +3205,14 @@ mod posix_impl {
         }
         pub fn clonefileat_(from_dir: Fd, from: &ZStr, to_dir: Fd, to: &ZStr) -> Maybe<()> {
             check_p!(
-                // SAFETY: both dir fds are live (or AT_FDCWD); both `ZStr`s are
-                // valid NUL-terminated C strings.
-                unsafe {
-                    clonefileat(
-                        from_dir.native(),
-                        from.as_ptr(),
-                        to_dir.native(),
-                        to.as_ptr(),
-                        0,
-                    )
-                },
+                safe_libc::clonefileat(
+                    from_dir.native(),
+                    from.into(),
+                    to_dir.native(),
+                    to.into(),
+                    0,
+                ),
                 Tag::clonefile,
-                from
-            );
-            Ok(())
-        }
-        pub fn copyfile_(from: &ZStr, to: &ZStr, flags: u32) -> Maybe<()> {
-            check_p!(
-                // SAFETY: both `ZStr`s are valid NUL-terminated C strings;
-                // a null `copyfile_state_t` is documented as "use defaults".
-                unsafe { copyfile(from.as_ptr(), to.as_ptr(), core::ptr::null_mut(), flags) },
-                Tag::copyfile,
                 from
             );
             Ok(())
@@ -3327,8 +3228,7 @@ mod posix_impl {
     }
     #[cfg(target_os = "macos")]
     pub use darwin_copy::{
-        clonefile_ as clonefile, clonefileat_ as clonefileat, copyfile_ as copyfile,
-        fcopyfile_ as fcopyfile,
+        clonefile_ as clonefile, clonefileat_ as clonefileat, fcopyfile_ as fcopyfile,
     };
 
     // ── mmap/munmap ──
@@ -3441,9 +3341,8 @@ mod posix_impl {
             let rc = unsafe {
                 libc::syscall(libc::SYS_memfd_create, name.as_ptr(), flags) as core::ffi::c_int
             };
-            // SAFETY: `name` is a valid NUL-terminated C string.
             #[cfg(target_os = "linux")]
-            let rc = unsafe { libc::memfd_create(name.as_ptr(), flags) };
+            let rc = safe_libc::memfd_create(name, flags);
             if rc < 0 {
                 let e = last_errno();
                 if e == libc::EINTR {
@@ -3512,78 +3411,22 @@ impl TimeLike {
 }
 #[cfg(unix)]
 pub const UTIME_NOW: i64 = libc::UTIME_NOW;
-#[cfg(windows)]
-pub const UTIME_NOW: i64 = -1;
-
-#[cfg(windows)]
-#[path = "sys_uv.rs"]
-pub mod sys_uv;
-
-/// On non-Windows, `sys_uv` is just an alias for the regular syscall surface so
-/// callers (e.g. `pack_command`) can write `bun_sys::sys_uv::fstat(fd)` portably.
-#[cfg(not(windows))]
-pub mod sys_uv {
-    pub use super::{close, fstat, lstat, mkdir, open, pread, pwrite, rename, stat, unlink, write};
-}
 
 #[cfg(windows)]
 mod windows_impl {
-    // NT/kernel32/libuv triad. The libuv-backed ops
-    // delegate to `crate::sys_uv`; the rest call NT/kernel32 directly.
     use super::windows as w;
-    use super::windows::libuv as uv;
     use super::*;
 
-    // ── libuv-backed ─────────────────────────────────────────────────────
-    pub fn open(path: &ZStr, flags: i32, mode: Mode) -> Maybe<Fd> {
-        sys_uv::open(path, flags, mode)
-    }
+    pub use w::fs::{
+        chmod, chown, fchmod, fchown, fdatasync, fstat, fsync, ftruncate, futimens, lchown, link,
+        lstat, lutimens, mkdir, open, preadv, pwrite, pwritev, readv, realpath, rename, stat,
+        statfs, symlink, umask, unlink, utimens, write, writev,
+    };
+    pub(crate) use w::fs::{pread_uninit, read_uninit};
+
     pub fn close(fd: Fd) -> Maybe<()> {
-        match sys_uv::close(fd) {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    }
-    pub(crate) fn read_uninit(fd: Fd, buf: &mut [MaybeUninit<u8>]) -> Maybe<usize> {
-        // libuv for uv-kind fds, the HANDLE otherwise. The libuv path
-        // requires a CRT fd via `fd.uv()`, which PANICS for HANDLE-backed
-        // (`FdKind::System`) Fds — i.e. anything from `openat()`/NtCreateFile.
-        if fd.kind() == FdKind::Uv {
-            return sys_uv::pread_uninit(fd, buf, -1);
-        }
-        read_handle(fd, buf, None, Tag::read)
-    }
-    fn read_handle(
-        fd: Fd,
-        buf: &mut [MaybeUninit<u8>],
-        off: Option<i64>,
-        tag: Tag,
-    ) -> Maybe<usize> {
-        loop {
-            match w::sync_io::read(fd.native(), buf, off) {
-                Ok(read) => return Ok(read),
-                Err(w::Win32Error::BROKEN_PIPE | w::Win32Error::HANDLE_EOF) => return Ok(0),
-                Err(w::Win32Error::OPERATION_ABORTED) => continue,
-                Err(er) => return Err(Error::from_win32(er, tag).with_fd(fd)),
-            }
-        }
-    }
-    pub fn write(fd: Fd, buf: &[u8]) -> Maybe<usize> {
-        // NOT via libuv — sys_uv::write → fd.uv() panics for HANDLE-backed Fds.
-        debug_assert!(!buf.is_empty());
-        write_handle(fd, buf, None, Tag::write)
-    }
-    fn write_handle(fd: Fd, buf: &[u8], off: Option<i64>, tag: Tag) -> Maybe<usize> {
-        w::sync_io::write(fd.native(), buf, off).map_err(|er| {
-            // A HANDLE that was opened read-only: POSIX has EBADF for "fd not open for writing".
-            let err = if er == w::Win32Error::ACCESS_DENIED {
-                Error::from_code(E::EBADF, tag)
-            } else {
-                Error::from_win32(er, tag)
-            };
-            // Not `with_fd`: a missing standard handle is `Fd::INVALID`.
-            Error { fd, ..err }
-        })
+        fd.close_allowing_bad_file_descriptor(None)
+            .map_or(Ok(()), Err)
     }
     /// Unlike `flock(2)`, `LockFileEx` cannot convert a lock the handle already holds.
     pub fn flock(fd: Fd, mode: FileLockMode, nonblocking: bool) -> Maybe<bool> {
@@ -3600,175 +3443,12 @@ mod windows_impl {
             Err(er) => Err(Error::new(er.to_e(), Tag::flock).with_fd(fd)),
         }
     }
-    pub(crate) fn pread_uninit(fd: Fd, buf: &mut [MaybeUninit<u8>], off: i64) -> Maybe<usize> {
-        if fd.kind() == FdKind::Uv {
-            return sys_uv::pread_uninit(fd, buf, off);
-        }
-        read_handle(fd, buf, Some(off), Tag::pread)
-    }
-    pub fn pwrite(fd: Fd, buf: &[u8], off: i64) -> Maybe<usize> {
-        if fd.kind() == FdKind::Uv {
-            return sys_uv::pwrite(fd, buf, off);
-        }
-        write_handle(fd, buf, Some(off), Tag::pwrite)
-    }
-    pub fn stat(path: &ZStr) -> Maybe<Stat> {
-        sys_uv::stat(path)
-    }
-    pub fn fstat(fd: Fd) -> Maybe<Stat> {
-        if fd.kind() == FdKind::Uv {
-            return sys_uv::fstat(fd);
-        }
-        // HANDLE-backed (`FdKind::System`, e.g. `openat()` results): stat the
-        // HANDLE directly instead of allocating a throwaway CRT fd via
-        // `_open_osfhandle` (which cannot be `_close`d without also closing
-        // the caller's HANDLE, so it leaked a CRT slot per call).
-        fstat_handle(fd)
-    }
-    /// Port of libuv's `fs__fstat_handle` + `fs__stat_handle` +
-    /// `fs__stat_assign_statbuf` (`src/win/fs.c`). Fills a `uv_stat_t` from a
-    /// raw HANDLE without touching the CRT fd table.
-    fn fstat_handle(fd: Fd) -> Maybe<Stat> {
-        use bun_core::S;
-        let handle = fd.native();
-        let nt_err = |rc: w::NTSTATUS| Error::new(rc, Tag::fstat).with_fd(fd);
-        let mut st: Stat = bun_core::ffi::zeroed();
-
-        // Dispatch on handle type; pipes and consoles get a synthetic stat.
-        let file_type = w::GetFileType(handle);
-        if file_type == w::FILE_TYPE_PIPE {
-            st.st_mode = S::IFIFO as u64;
-            st.st_nlink = 1;
-            st.st_rdev = (w::FILE_DEVICE_NAMED_PIPE as u64) << 16;
-            st.st_ino = handle as usize as u64;
-            return Ok(st);
-        }
-        if file_type == w::FILE_TYPE_CHAR {
-            let mut mode: w::DWORD = 0;
-            // SAFETY: FFI; `handle` is a valid HANDLE, `mode` valid for write.
-            if unsafe { w::kernel32::GetConsoleMode(handle, &mut mode) } != 0 {
-                st.st_mode = S::IFCHR as u64;
-                st.st_nlink = 1;
-                st.st_rdev = (w::FILE_DEVICE_CONSOLE as u64) << 16;
-                st.st_ino = handle as usize as u64;
-                return Ok(st);
-            }
-            // Non-console char device (NUL, COM1, ...): fall through to the
-            // disk path, which special-cases `FILE_DEVICE_NULL`.
-        } else if file_type != w::FILE_TYPE_DISK {
-            return Err(Error::new(E::EBADF, Tag::fstat).with_fd(fd));
-        }
-
-        let mut io: w::IO_STATUS_BLOCK = bun_core::ffi::zeroed();
-
-        let mut device_info: w::FILE_FS_DEVICE_INFORMATION = bun_core::ffi::zeroed();
-        // SAFETY: FFI; `handle` valid, output buffers valid for write.
-        let rc = unsafe {
-            w::ntdll::NtQueryVolumeInformationFile(
-                handle,
-                &mut io,
-                core::ptr::from_mut(&mut device_info).cast(),
-                core::mem::size_of::<w::FILE_FS_DEVICE_INFORMATION>() as u32,
-                w::FS_INFORMATION_CLASS::FileFsDeviceInformation,
-            )
-        };
-        if w::NT_ERROR(rc) {
-            return Err(nt_err(rc));
-        }
-        if device_info.DeviceType == w::FILE_DEVICE_NULL {
-            st.st_mode = (S::IFCHR | S::IRUSR | S::IWUSR) as u64;
-            st.st_mode |= (st.st_mode & 0o700) >> 3 | (st.st_mode & 0o700) >> 6;
-            st.st_nlink = 1;
-            st.st_blksize = 4096;
-            st.st_rdev = (w::FILE_DEVICE_NULL as u64) << 16;
-            return Ok(st);
-        }
-
-        let mut file_info: w::FILE_ALL_INFORMATION = bun_core::ffi::zeroed();
-        // SAFETY: FFI; `handle` valid, output buffers valid for write.
-        // STATUS_BUFFER_OVERFLOW (variable-length name truncated) is expected
-        // and is a warning, not an error; `NT_ERROR` excludes it.
-        let rc = unsafe {
-            w::ntdll::NtQueryInformationFile(
-                handle,
-                &mut io,
-                core::ptr::from_mut(&mut file_info).cast(),
-                core::mem::size_of::<w::FILE_ALL_INFORMATION>() as u32,
-                w::FILE_INFORMATION_CLASS::FileAllInformation,
-            )
-        };
-        if w::NT_ERROR(rc) {
-            return Err(nt_err(rc));
-        }
-
-        let mut volume_info: w::FILE_FS_VOLUME_INFORMATION = bun_core::ffi::zeroed();
-        // SAFETY: FFI; `handle` valid, output buffers valid for write.
-        let rc = unsafe {
-            w::ntdll::NtQueryVolumeInformationFile(
-                handle,
-                &mut io,
-                core::ptr::from_mut(&mut volume_info).cast(),
-                core::mem::size_of::<w::FILE_FS_VOLUME_INFORMATION>() as u32,
-                w::FS_INFORMATION_CLASS::FileFsVolumeInformation,
-            )
-        };
-        if rc == w::NTSTATUS::NOT_IMPLEMENTED {
-            st.st_dev = 0;
-        } else if w::NT_ERROR(rc) {
-            return Err(nt_err(rc));
-        } else {
-            st.st_dev = volume_info.VolumeSerialNumber as u64;
-        }
-
-        // libuv's `S_IFLNK` arm is gated on `do_lstat`, which is always 0 on
-        // the fstat path, so reparse points fall through to DIR-or-REG.
-        let attrs = file_info.BasicInformation.FileAttributes;
-        if attrs & w::FILE_ATTRIBUTE_DIRECTORY != 0 {
-            st.st_mode = S::IFDIR as u64;
-            st.st_size = 0;
-        } else {
-            st.st_mode = S::IFREG as u64;
-            st.st_size = file_info.StandardInformation.EndOfFile as u64;
-        }
-        if attrs & w::FILE_ATTRIBUTE_READONLY != 0 {
-            st.st_mode |= S::IRUSR as u64;
-        } else {
-            st.st_mode |= (S::IRUSR | S::IWUSR) as u64;
-        }
-        st.st_mode |= (st.st_mode & 0o700) >> 3 | (st.st_mode & 0o700) >> 6;
-
-        st.atim = w::filetime_to_timespec(file_info.BasicInformation.LastAccessTime);
-        st.mtim = w::filetime_to_timespec(file_info.BasicInformation.LastWriteTime);
-        st.ctim = w::filetime_to_timespec(file_info.BasicInformation.ChangeTime);
-        st.birthtim = w::filetime_to_timespec(file_info.BasicInformation.CreationTime);
-        st.st_ino = file_info.InternalInformation.IndexNumber as u64;
-        st.st_nlink = file_info.StandardInformation.NumberOfLinks as u64;
-        st.st_blocks = (file_info.StandardInformation.AllocationSize as u64) >> 9;
-        st.st_blksize = 4096;
-        Ok(st)
-    }
-    pub fn lstat(path: &ZStr) -> Maybe<Stat> {
-        sys_uv::lstat(path)
-    }
-    pub fn mkdir(path: &ZStr, mode: Mode) -> Maybe<()> {
-        sys_uv::mkdir(path, mode)
-    }
-    pub fn unlink(path: &ZStr) -> Maybe<()> {
-        sys_uv::unlink(path)
-    }
-    pub fn rename(from: &ZStr, to: &ZStr) -> Maybe<()> {
-        sys_uv::rename(from, to)
-    }
-    pub fn symlink(target: &ZStr, link: &ZStr) -> Maybe<()> {
-        sys_uv::symlink_uv(target, link, 0)
-    }
     pub fn readlink(path: &ZStr, buf: &mut [u8]) -> Maybe<usize> {
-        let err = match sys_uv::readlink(path, buf) {
-            Ok(target) => return Ok(target.len()),
+        let err = match w::fs::readlink(path, buf) {
+            Ok(len) => return Ok(len),
             Err(err) => err,
         };
-        // libuv passes the path to Windows unchanged, and a path of 260 characters or more only
-        // works with the `\\?\` prefix, so retry with it.
+        // A path of 260 characters or more only works with the `\\?\` prefix, so retry with it.
         let bytes = path.as_bytes();
         if err.get_errno() != E::ENOENT
             || bytes.len() < 248
@@ -3779,32 +3459,7 @@ mod windows_impl {
         }
         let mut long = bun_paths::Path::from(bytes);
         long.make_long_path();
-        sys_uv::readlink(&long, buf).map(|target| target.len())
-    }
-    pub fn fchmod(fd: Fd, mode: Mode) -> Maybe<()> {
-        sys_uv::fchmod(fd, mode)
-    }
-    pub fn ftruncate(fd: Fd, len: i64) -> Maybe<()> {
-        // Calls `NtSetInformationFile(..,
-        // FileEndOfFileInformation)` directly on the HANDLE (NOT via libuv —
-        // sys_uv::ftruncate requires a CRT fd via `fd.uv()`, which fails for
-        // HANDLE-backed `Fd`s that have no uv mapping).
-        let mut io: w::IO_STATUS_BLOCK = bun_core::ffi::zeroed();
-        let mut eof = bun_windows_sys::FILE_END_OF_FILE_INFORMATION { EndOfFile: len };
-        // SAFETY: FFI; fd is a valid HANDLE, eof/io valid for the call.
-        let rc = unsafe {
-            w::ntdll::NtSetInformationFile(
-                fd.native(),
-                &mut io,
-                core::ptr::from_mut(&mut eof).cast::<core::ffi::c_void>(),
-                core::mem::size_of::<bun_windows_sys::FILE_END_OF_FILE_INFORMATION>() as u32,
-                w::FILE_INFORMATION_CLASS::FileEndOfFileInformation,
-            )
-        };
-        if rc != bun_windows_sys::NTSTATUS::SUCCESS {
-            return Err(Error::new(rc, Tag::ftruncate).with_fd(fd));
-        }
-        Ok(())
+        w::fs::readlink(&long, buf)
     }
     /// `FSCTL_SET_SPARSE`: without it NTFS gives every byte below the end of a file real clusters.
     pub fn set_sparse(fd: Fd) -> Maybe<()> {
@@ -3832,34 +3487,16 @@ mod windows_impl {
         // Route through the NtCreateFile path
         // (normalize → `open_file_at_windows_nt_path`) so the result is a
         // HANDLE-backed `Fd` and `O::DIRECTORY`/`O::NOFOLLOW`/`O::PATH` are
-        // honoured. Do NOT fall back to libuv `open()` here — that returns a
+        // honoured. Do NOT fall back to `open()` here — that returns a
         // CRT-fd-backed `Fd` and ignores the directory/nofollow flags.
         super::openat_windows_a(dir, path.as_bytes(), flags, mode)
     }
     /// `DuplicateHandle` with `bInheritHandle = FALSE`, the equivalent of the
-    /// POSIX arm's `F_DUPFD_CLOEXEC`: libuv spawns children with
-    /// `bInheritHandles = TRUE`, so an inheritable duplicate would leak into
-    /// every process spawned while it is open. Stdio handed to a child is
-    /// duplicated again (inheritable) by libuv itself, so nothing needs it.
+    /// POSIX arm's `F_DUPFD_CLOEXEC`.
     pub fn dup(fd: Fd) -> Maybe<Fd> {
-        // DuplicateHandle on the underlying HANDLE.
-        let process = w::kernel32::GetCurrentProcess();
-        let mut target: w::HANDLE = core::ptr::null_mut();
-        let out = unsafe {
-            w::kernel32::DuplicateHandle(
-                process,
-                fd.native() as w::HANDLE,
-                process,
-                &mut target,
-                0,
-                w::FALSE,
-                w::DUPLICATE_SAME_ACCESS,
-            )
-        };
-        if out == 0 {
-            return Err(Error::from_win32(w::Win32Error::get(), Tag::dup).with_fd(fd));
-        }
-        Ok(Fd::from_native(target as _))
+        w::duplicate_handle(fd.native())
+            .map(|handle| File::from(handle).into_raw())
+            .map_err(|er| Error::from_win32(er, Tag::dup).with_fd(fd))
     }
     pub fn getcwd(buf: &mut [u8]) -> Maybe<usize> {
         // GetCurrentDirectoryW + WTF16→UTF8.
@@ -3925,8 +3562,6 @@ mod windows_impl {
     pub(crate) fn unlinkat_with_flags(dir: Fd, path: &ZStr, flags: i32) -> Maybe<()> {
         // Convert to NT path and call `DeleteFileBun`;
         // `remove_dir = flags & AT_REMOVEDIR != 0`.
-        // AT_REMOVEDIR on Windows = 0x200.
-        const AT_REMOVEDIR: i32 = 0x200;
         super::windows::DeleteFileBun(
             &nt_path_of_entry(dir, path, Tag::unlink)?,
             super::windows::DeleteFileOptions {
@@ -3963,9 +3598,8 @@ mod windows_impl {
     }
     pub fn symlinkat(target: &ZStr, dirfd: impl AsFd, dest: &ZStr) -> Maybe<()> {
         let dirfd = dirfd.as_fd();
-        // Resolve `dest` against `dirfd`, then symlink via libuv.
         let dir = super::get_fd_path_owned(dirfd)?;
-        sys_uv::symlink_uv(target, &bun_paths::Path::join(&[&dir, dest]), 0)
+        symlink(target, &bun_paths::Path::join(&[&dir, dest]))
     }
     pub fn readlinkat(fd: impl AsFd, path: &ZStr, buf: &mut [u8]) -> Maybe<usize> {
         let fd = fd.as_fd();
@@ -4006,25 +3640,6 @@ mod windows_impl {
             Err(_) => Ok(false),
         }
     }
-    pub fn utimens(path: &ZStr, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
-        let a = atime.sec as f64 + atime.nsec as f64 / 1e9;
-        let m = mtime.sec as f64 + mtime.nsec as f64 / 1e9;
-        let mut req = uv::fs_t::uninitialized();
-        let rc = unsafe {
-            uv::uv_fs_utime(
-                core::ptr::null_mut(),
-                &mut req,
-                path.as_ptr().cast::<_>(),
-                a,
-                m,
-                None,
-            )
-        };
-        if let Some(err) = rc.to_error(Tag::utime) {
-            return Err(err.with_path(path.as_bytes()));
-        }
-        Ok(())
-    }
     pub fn exists_z(path: &ZStr) -> bool {
         // GetFileAttributesW != INVALID.
         access(path, 0).is_ok()
@@ -4056,7 +3671,7 @@ mod windows_impl {
     pub fn get_file_size(fd: Fd) -> Maybe<u64> {
         // GetFileSizeEx.
         let mut size: i64 = 0;
-        let ok = unsafe { w::kernel32::GetFileSizeEx(fd.native() as w::HANDLE, &mut size) };
+        let ok = w::kernel32::GetFileSizeEx(fd.native(), &mut size);
         if ok == 0 {
             return Err(Error::from_win32(w::Win32Error::get(), Tag::fstat).with_fd(fd));
         }
@@ -4064,41 +3679,21 @@ mod windows_impl {
         // negative LARGE_INTEGER never becomes ~18 EB after the i64→u64 cast.
         Ok(size.max(0) as u64)
     }
-    pub fn realpath<'a>(path: &ZStr, buf: &'a mut bun_core::PathBuffer) -> Maybe<&'a [u8]> {
-        // sys_uv.rs:216 — open + GetFinalPathNameByHandle (uv_fs_realpath edge cases).
-        let file = super::CloseOnDrop::new(open(path, O::RDONLY, 0)?);
-        super::get_fd_path(file.fd(), buf).map(|s| &*s)
-    }
     pub fn pipe() -> Maybe<[Fd; 2]> {
-        // uv_pipe(fds, 0, 0).
-        let mut fds: [uv::uv_file; 2] = [-1, -1];
-        let rc = unsafe { uv::uv_pipe(&mut fds, 0, 0) };
-        if let Some(err) = rc.to_error(Tag::pipe) {
-            return Err(err);
-        }
-        Ok([Fd::from_uv(fds[0]), Fd::from_uv(fds[1])])
+        use w::{PipeDirection::Inbound, PipeMode::Synchronous};
+        let pair = w::create_pipe_pair(Synchronous, Synchronous, Inbound)
+            .map_err(|er| Error::from_win32(er, Tag::pipe))?;
+        Ok([pair.ours, pair.theirs].map(|end| File::from(end).into_raw()))
     }
     pub fn isatty(fd: Fd) -> bool {
-        // `uv_guess_handle` takes a `uv_file` (CRT int fd); `fd.uv()` PANICS
-        // for HANDLE-backed (`FdKind::System`) Fds that are not stdio. Branch
-        // on the fd kind: uv-backed → libuv probe, HANDLE-backed →
-        // `GetFileType == FILE_TYPE_CHAR` (the canonical Win32 tty test, what
-        // `_isatty()` ultimately calls).
-        match fd.kind() {
-            FdKind::Uv => uv::uv_guess_handle(fd.uv()) == uv::UV_TTY,
-            FdKind::System => w::GetFileType(fd.native()) == w::FILE_TYPE_CHAR,
-        }
+        w::guess_handle(fd) == w::HandleKind::Tty
     }
     pub fn lseek(fd: Fd, offset: i64, whence: i32) -> Maybe<i64> {
-        // SetFilePointerEx.
         let mut new: i64 = 0;
-        let ok = unsafe {
-            w::SetFilePointerEx(fd.native() as w::HANDLE, offset, &mut new, whence as u32)
-        };
-        if ok == 0 {
-            return Err(Error::from_win32(w::Win32Error::get(), Tag::lseek).with_fd(fd));
+        match w::SetFilePointerEx(fd.native(), offset, &mut new, whence as u32) {
+            0 => Err(Error::from_win32(w::Win32Error::get(), Tag::lseek).with_fd(fd)),
+            _ => Ok(new),
         }
-        Ok(new)
     }
     /// `SetFilePointerEx(.., FILE_END)`
     /// returning the new offset as `usize`.
@@ -4109,7 +3704,7 @@ mod windows_impl {
         let mut wpath = super::win32_path(path, Tag::chdir)?;
         // So that `C:` is the root of the drive, and not its saved working directory.
         wpath.push_trailing_sep();
-        if unsafe { w::SetCurrentDirectoryW(wpath.as_ptr()) } == 0 {
+        if w::kernel32::SetCurrentDirectoryW((&*wpath).into()) == 0 {
             return Err(
                 Error::from_win32(w::Win32Error::get(), Tag::chdir).with_path(path.as_bytes())
             );
@@ -4120,42 +3715,15 @@ mod windows_impl {
         let mut buf = bun_paths::path_buffer_pool::get();
         chdir(super::get_fd_path_z(fd, &mut buf)?)
     }
-    pub fn umask(mode: Mode) -> Mode {
-        unsafe extern "C" {
-            safe fn _umask(m: core::ffi::c_int) -> core::ffi::c_int;
-        }
-        _umask(mode as core::ffi::c_int) as Mode
-    }
-    fn recv_uninit(fd: Fd, buf: &mut [MaybeUninit<u8>], flags: i32) -> Maybe<usize> {
-        // Winsock `recv`. Winsock's `len` is a
-        // signed `int`, so clamp to `i32::MAX` (NOT `MAX_COUNT == u32::MAX`)
-        // before the `usize → i32` cast — otherwise ≥2 GiB buffers wrap to a
-        // negative length and Winsock fails with WSAEFAULT.
-        let len = buf.len().min(i32::MAX as usize) as i32;
-        let rc =
-            unsafe { w::ws2_32::recv(fd.native() as _, buf.as_mut_ptr().cast::<_>(), len, flags) };
-        if rc < 0 {
-            return Err(Error::from_win32(w::Win32Error::get(), Tag::recv).with_fd(fd));
-        }
-        Ok(rc as usize)
-    }
-    pub(crate) fn send(fd: Fd, buf: &[u8], flags: i32) -> Maybe<usize> {
-        // Winsock `send`. Clamp to `i32::MAX` so the
-        // `usize → i32` cast can't wrap to a negative length on huge buffers.
-        let len = buf.len().min(i32::MAX as usize) as i32;
-        let rc = unsafe { w::ws2_32::send(fd.native() as _, buf.as_ptr().cast::<_>(), len, flags) };
-        if rc < 0 {
-            return Err(Error::from_win32(w::Win32Error::get(), Tag::send).with_fd(fd));
-        }
-        Ok(rc as usize)
-    }
-    pub(crate) fn recv_non_block_uninit(fd: Fd, buf: &mut [MaybeUninit<u8>]) -> Maybe<usize> {
-        recv_uninit(fd, buf, 0)
-    }
-    pub fn send_non_block(fd: Fd, buf: &[u8]) -> Maybe<usize> {
-        send(fd, buf, 0)
-    }
     pub type FcntlInt = isize;
+    /// `fd` is a socket in non-blocking mode.
+    pub fn send_non_block(fd: Fd, buf: &[u8]) -> Maybe<usize> {
+        let len = buf.len().min(i32::MAX as usize) as i32;
+        // SAFETY: `buf` is readable for `len` bytes.
+        let sent = unsafe { w::ws2_32::send(fd.native() as _, buf.as_ptr().cast(), len, 0) };
+        usize::try_from(sent)
+            .map_err(|_| Error::from_win32(w::Win32Error::get(), Tag::send).with_fd(fd))
+    }
 }
 #[cfg(windows)]
 pub use windows_impl::*;
@@ -4178,6 +3746,17 @@ pub fn pread_buf(fd: Fd, mut cursor: BorrowedCursor<'_, u8>, off: i64) -> Maybe<
     unsafe { pread_uninit(fd, cursor.as_mut(), off).inspect(|&n| _ = cursor.advance(n)) }
 }
 
+#[cfg(windows)]
+use windows::fs::{pread_no_restore, pwrite_no_restore};
+#[cfg(unix)]
+use {pread_uninit as pread_no_restore, pwrite as pwrite_no_restore};
+
+fn pread_no_restore_buf(fd: Fd, mut cursor: BorrowedCursor<'_, u8>, off: i64) -> Maybe<usize> {
+    // SAFETY: as in `read_buf`.
+    unsafe { pread_no_restore(fd, cursor.as_mut(), off).inspect(|&n| _ = cursor.advance(n)) }
+}
+
+#[cfg(unix)]
 pub fn recv_non_block_buf(fd: Fd, mut cursor: BorrowedCursor<'_, u8>) -> Maybe<usize> {
     // SAFETY: as in `read_buf`.
     unsafe { recv_non_block_uninit(fd, cursor.as_mut()).inspect(|&n| _ = cursor.advance(n)) }
@@ -4267,11 +3846,9 @@ mod vectored {
 }
 
 /// `bun.sys.pwritev` — gather-write at `offset`. The write may be short.
+#[cfg(unix)]
 pub fn pwritev(fd: Fd, vecs: &[IoVec<'_>], offset: i64) -> Maybe<usize> {
-    #[cfg(unix)]
-    return vectored::pwritev(fd, vecs, offset).map_err(|e| Error::from_code_int(e, Tag::pwritev));
-    #[cfg(windows)]
-    return sys_uv::pwritev(fd, vecs, offset);
+    vectored::pwritev(fd, vecs, offset).map_err(|e| Error::from_code_int(e, Tag::pwritev))
 }
 
 /// `bun.sys.writev` — gather-write. Retries on EINTR
@@ -4306,14 +3883,12 @@ pub fn preadv(fd: Fd, vecs: &[IoVecMut<'_>], position: i64) -> Maybe<usize> {
 
 // ──────────────────────────────────────────────────────────────────────────
 // `bun.StatFS` / `bun.sys.statfs`.
-// On POSIX `bun.StatFS` aliases `struct statfs` (Linux/macOS/FreeBSD); on
-// Windows it is `uv_statfs_t` populated from `GetDiskFreeSpace` (handled in
-// `sys_uv`).
+// On POSIX `bun.StatFS` aliases `struct statfs` (Linux/macOS/FreeBSD).
 // ──────────────────────────────────────────────────────────────────────────
 #[cfg(unix)]
 pub type StatFS = libc::statfs;
-#[cfg(not(unix))]
-pub type StatFS = self::windows::libuv::uv_statfs_t;
+#[cfg(windows)]
+pub use windows::fs::StatFS;
 
 /// `bun.sys.statfs` — query filesystem stats for `path`. Retries on EINTR.
 ///
@@ -4357,6 +3932,10 @@ pub use bun_core::Timespec;
 /// `bun_sys::time::timestamp()` resolve without an extra dep.
 pub use bun_core::time;
 
+#[cfg(windows)]
+pub use windows::process_info::{self_process_memory_usage, self_process_peak_memory_usage};
+
+#[cfg(not(windows))]
 unsafe extern "C" {
     // safe: the out-param is a valid `&mut usize`; C++ only writes it and returns a status code.
     safe fn getRSS(rss: &mut usize) -> ::core::ffi::c_int;
@@ -4364,6 +3943,7 @@ unsafe extern "C" {
 }
 
 /// What `process.memoryUsage().rss` reports, in bytes (C++ `getRSS` in `BunProcess.cpp`), or `None` on failure.
+#[cfg(not(windows))]
 pub fn self_process_memory_usage() -> Option<usize> {
     let mut rss: usize = 0;
     if getRSS(&mut rss) != 0 {
@@ -4373,6 +3953,7 @@ pub fn self_process_memory_usage() -> Option<usize> {
 }
 
 /// High-water mark of [`self_process_memory_usage`], in bytes.
+#[cfg(not(windows))]
 pub fn self_process_peak_memory_usage() -> Option<usize> {
     let mut peak: usize = 0;
     if getPeakRSS(&mut peak) != 0 {
@@ -4387,7 +3968,7 @@ pub fn self_process_peak_memory_usage() -> Option<usize> {
 #[path = "PosixStat.rs"]
 pub mod posix_stat;
 pub use posix_stat::PosixStat;
-pub use posix_stat::{stat_atime, stat_birthtime, stat_ctime, stat_mtime};
+pub use posix_stat::{stat_atime, stat_mtime};
 
 /// `std::io::Write` adapter for `Fd` (used by `File::buffered_writer`).
 /// Port of `File.Writer = std.Io.GenericWriter(File, anyerror, stdIoWrite)`.
@@ -4404,7 +3985,7 @@ impl std::io::Write for FileWriter {
 // ──────────────────────────────────────────────────────────────────────────
 // Additional surface unblocked for dependents.
 // Symbols are real posix wrappers; Windows arms route
-// through the libuv/kernel32 layer in `windows_impl` above.
+// through `windows_impl` above.
 // ──────────────────────────────────────────────────────────────────────────
 
 /// `bun.sys.Error.Int` — backing integer for `errno`.
@@ -4470,25 +4051,24 @@ macro_rules! syslog {
 
 // ── `bun.c` — raw libc surface (no `Maybe` wrapping). ──
 pub mod c {
-    #[cfg(unix)]
-    pub use super::safe_libc::fchmod;
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     pub use super::safe_libc::posix_fadvise;
+    #[cfg(unix)]
+    pub use super::safe_libc::{fchmod, getrusage};
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     use core::ffi::c_int;
     #[cfg(target_os = "macos")]
     use core::ffi::c_void;
-    // `getuid`/`getgid` take no args and read kernel
+    // These take no args and read kernel
     // process state — no preconditions, never fail. Declared locally as
     // `safe fn` (instead of re-exporting the `libc` crate's raw decls) so
     // callers need no per-site proof.
     #[cfg(unix)]
     unsafe extern "C" {
         pub safe fn getuid() -> libc::uid_t;
+        pub safe fn geteuid() -> libc::uid_t;
         pub safe fn getgid() -> libc::gid_t;
     }
-    #[cfg(unix)]
-    pub use super::UTIME_NOW;
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
@@ -4513,30 +4093,10 @@ pub mod c {
     // single `bun_sys::c::*` import path matching the `bun.c` namespacing.
     #[cfg(target_os = "macos")]
     pub use libc::{
-        _NSGetEnviron,
         COPYFILE_ACL,
-        COPYFILE_CHECK,
-        COPYFILE_CLONE,
-        COPYFILE_CLONE_FORCE,
         COPYFILE_DATA,
         COPYFILE_EXCL,
-        COPYFILE_METADATA,
-        COPYFILE_MOVE,
-        COPYFILE_NOFOLLOW,
-        COPYFILE_NOFOLLOW_DST,
         COPYFILE_NOFOLLOW_SRC,
-        COPYFILE_RECURSIVE,
-        COPYFILE_SECURITY,
-        COPYFILE_STAT,
-        COPYFILE_UNLINK,
-        COPYFILE_XATTR,
-        CPU_STATE_IDLE,
-        CPU_STATE_MAX,
-        CPU_STATE_NICE,
-        CPU_STATE_SYSTEM,
-        CPU_STATE_USER,
-        HOST_VM_INFO64,
-        HOST_VM_INFO64_COUNT,
         PROCESSOR_CPU_LOAD_INFO,
         // <copyfile.h> / <sys/clonefile.h>
         clonefile,
@@ -4547,28 +4107,18 @@ pub mod c {
         fclonefileat,
         fcopyfile,
         host_processor_info,
-        host_statistics64,
         integer_t,
         mach_msg_type_number_t,
         mach_port_t,
-        // <string.h> Apple extensions
-        memset_pattern4,
-        memset_pattern8,
-        memset_pattern16,
         // <mach/*.h> — host/processor/vm primitives for `os.cpus()` & memory stats
         natural_t,
         processor_cpu_load_info,
-        processor_cpu_load_info_data_t,
-        processor_flavor_t,
         processor_info_array_t,
         // <sys/sysctl.h> — `sysctlbyname` already re-exported above for all BSDs.
         sysctl,
-        sysctlnametomib,
         // misc libc
         vm_deallocate,
         vm_size_t,
-        vm_statistics64,
-        vm_statistics64_data_t,
     };
 
     /// Safe rc-returning `clonefile(2)` — callers that want their own
@@ -4577,8 +4127,7 @@ pub mod c {
     #[cfg(target_os = "macos")]
     #[inline]
     pub fn clonefile_rc(src: &bun_core::ZStr, dst: &bun_core::ZStr, flags: u32) -> c_int {
-        // SAFETY: `&ZStr` guarantees a readable NUL-terminated buffer.
-        unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), flags) }
+        super::safe_libc::clonefile(src.into(), dst.into(), flags)
     }
     /// Safe rc-returning `copyfile(3)` with a null state handle.
     #[cfg(target_os = "macos")]
@@ -4591,6 +4140,27 @@ pub mod c {
         // SAFETY: `&ZStr` guarantees a readable NUL-terminated buffer; `state`
         // may be null per copyfile(3).
         unsafe { libc::copyfile(src.as_ptr(), dst.as_ptr(), core::ptr::null_mut(), flags) }
+    }
+    /// Repeats the first `N` bytes of `buf` in the rest of it.
+    #[cfg(target_os = "macos")]
+    pub fn memset_pattern<const N: usize>(buf: &mut [u8]) {
+        let fill = const {
+            match N {
+                4 => libc::memset_pattern4,
+                8 => libc::memset_pattern8,
+                16 => libc::memset_pattern16,
+                _ => panic!("libc has patterns of 4, 8 and 16 bytes"),
+            }
+        };
+        let (pattern, rest) = buf.split_at_mut(N);
+        // SAFETY: it reads the `N` bytes of `pattern` and writes the `rest.len()` bytes of `rest`.
+        unsafe {
+            fill(
+                rest.as_mut_ptr().cast(),
+                pattern.as_ptr().cast(),
+                rest.len(),
+            )
+        };
     }
     /// `PROCESSOR_CPU_LOAD_INFO_COUNT` — sizeof(processor_cpu_load_info)/sizeof(natural_t).
     /// Not bound by `libc`; <mach/processor_info.h>.
@@ -4647,16 +4217,6 @@ pub mod c {
         dyld_get_image_header_raw(image_index).cast()
     }
 
-    /// Darwin `sendfile(fd, s, off, *len, *hdtr, flags)`, without headers or trailers.
-    /// NOTE: on `EINTR`/`EAGAIN` the kernel still writes the
-    /// bytes-sent count back through `*len` before returning -1 — callers MUST
-    /// advance their offset by `*len` even on error. This wrapper is raw (no
-    /// EINTR retry); the caller owns the offset bookkeeping.
-    #[cfg(target_os = "macos")]
-    pub fn sendfile(fd: c_int, s: c_int, off: i64, len: &mut i64, flags: c_int) -> c_int {
-        // SAFETY: `len` is live, and a null `hdtr` is allowed.
-        unsafe { libc::sendfile(fd, s, off, len, core::ptr::null_mut(), flags) }
-    }
     /// FreeBSD `sendfile(fd, s, off, nbytes, *hdtr, *sbytes, flags)`, without headers or trailers.
     #[cfg(target_os = "freebsd")]
     pub fn sendfile(
@@ -4770,14 +4330,10 @@ pub mod linux {
     pub struct E(pub(crate) u16);
     impl E {
         pub const SUCCESS: E = E(0);
-        pub const PERM: E = E(libc::EPERM as u16);
-        pub const NOENT: E = E(libc::ENOENT as u16);
         pub const INTR: E = E(libc::EINTR as u16);
         pub const AGAIN: E = E(libc::EAGAIN as u16);
-        pub const NOMEM: E = E(libc::ENOMEM as u16);
         pub const FAULT: E = E(libc::EFAULT as u16);
         pub const INVAL: E = E(libc::EINVAL as u16);
-        pub const NOSYS: E = E(libc::ENOSYS as u16);
         pub const TIMEDOUT: E = E(libc::ETIMEDOUT as u16);
         /// Decode a raw Linux syscall return (`-errno` on failure, ≥0 on success).
         #[inline]
@@ -4806,7 +4362,6 @@ pub mod linux {
         pub const PRI: u32 = libc::EPOLLPRI as u32;
         pub const ERR: u32 = libc::EPOLLERR as u32;
         pub const HUP: u32 = libc::EPOLLHUP as u32;
-        pub const RDHUP: u32 = libc::EPOLLRDHUP as u32;
         pub const ET: u32 = libc::EPOLLET as u32;
         pub const ONESHOT: u32 = libc::EPOLLONESHOT as u32;
         pub const CTL_ADD: i32 = libc::EPOLL_CTL_ADD;
@@ -4843,12 +4398,8 @@ pub mod linux {
 
     /// inotify mask flags (`IN_*`).
     pub mod IN {
-        pub const ACCESS: u32 = libc::IN_ACCESS;
         pub const MODIFY: u32 = libc::IN_MODIFY;
         pub const ATTRIB: u32 = libc::IN_ATTRIB;
-        pub const CLOSE_WRITE: u32 = libc::IN_CLOSE_WRITE;
-        pub const CLOSE_NOWRITE: u32 = libc::IN_CLOSE_NOWRITE;
-        pub const OPEN: u32 = libc::IN_OPEN;
         pub const MOVED_FROM: u32 = libc::IN_MOVED_FROM;
         pub const MOVED_TO: u32 = libc::IN_MOVED_TO;
         pub const CREATE: u32 = libc::IN_CREATE;
@@ -4856,15 +4407,11 @@ pub mod linux {
         pub const DELETE_SELF: u32 = libc::IN_DELETE_SELF;
         pub const MOVE_SELF: u32 = libc::IN_MOVE_SELF;
         pub const ONLYDIR: u32 = libc::IN_ONLYDIR;
-        pub const DONT_FOLLOW: u32 = libc::IN_DONT_FOLLOW;
         pub const EXCL_UNLINK: u32 = libc::IN_EXCL_UNLINK;
-        pub const MASK_ADD: u32 = libc::IN_MASK_ADD;
         pub const ISDIR: u32 = libc::IN_ISDIR;
-        pub const ONESHOT: u32 = libc::IN_ONESHOT;
         pub const IGNORED: u32 = libc::IN_IGNORED;
         pub const Q_OVERFLOW: u32 = libc::IN_Q_OVERFLOW;
         pub const CLOEXEC: c_int = libc::IN_CLOEXEC;
-        pub const NONBLOCK: c_int = libc::IN_NONBLOCK;
         use core::ffi::c_int;
     }
 
@@ -4874,8 +4421,7 @@ pub mod linux {
     }
     #[inline]
     pub fn inotify_add_watch(fd: c_int, path: &bun_core::ZStr, mask: u32) -> c_int {
-        // SAFETY: `path` is NUL-terminated.
-        unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) }
+        crate::safe_libc::inotify_add_watch(fd, path.into(), mask)
     }
     #[inline]
     pub fn inotify_rm_watch(fd: c_int, wd: c_int) -> c_int {
@@ -5057,11 +4603,7 @@ pub mod darwin {
     pub mod EVFILT {
         pub const READ: i16 = libc::EVFILT_READ;
         pub const WRITE: i16 = libc::EVFILT_WRITE;
-        pub const VNODE: i16 = libc::EVFILT_VNODE;
         pub const PROC: i16 = libc::EVFILT_PROC;
-        pub const SIGNAL: i16 = libc::EVFILT_SIGNAL;
-        pub const TIMER: i16 = libc::EVFILT_TIMER;
-        pub const USER: i16 = libc::EVFILT_USER;
         pub const MACHPORT: i16 = libc::EVFILT_MACHPORT;
         /// xnu-private filter used by libdispatch's `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`.
         /// Not in `<sys/event.h>` (only `<sys/event_private.h>`), so hard-code the value.
@@ -5072,32 +4614,16 @@ pub mod darwin {
         pub const ADD: u16 = libc::EV_ADD;
         pub const DELETE: u16 = libc::EV_DELETE;
         pub const ENABLE: u16 = libc::EV_ENABLE;
-        pub const DISABLE: u16 = libc::EV_DISABLE;
         pub const ONESHOT: u16 = libc::EV_ONESHOT;
         pub const CLEAR: u16 = libc::EV_CLEAR;
-        pub const RECEIPT: u16 = libc::EV_RECEIPT;
         pub const DISPATCH: u16 = libc::EV_DISPATCH;
-        pub const EOF: u16 = libc::EV_EOF;
         pub const ERROR: u16 = libc::EV_ERROR;
     }
     /// kqueue fflags (Darwin).
     pub mod NOTE {
         pub const EXIT: u32 = libc::NOTE_EXIT;
-        pub const EXITSTATUS: u32 = libc::NOTE_EXITSTATUS;
-        pub const SIGNAL: u32 = libc::NOTE_SIGNAL;
-        pub const FORK: u32 = libc::NOTE_FORK;
-        pub const EXEC: u32 = libc::NOTE_EXEC;
-        pub const TRIGGER: u32 = libc::NOTE_TRIGGER;
-        pub const DELETE: u32 = libc::NOTE_DELETE;
-        pub const WRITE: u32 = libc::NOTE_WRITE;
-        pub const EXTEND: u32 = libc::NOTE_EXTEND;
-        pub const ATTRIB: u32 = libc::NOTE_ATTRIB;
-        pub const LINK: u32 = libc::NOTE_LINK;
-        pub const RENAME: u32 = libc::NOTE_RENAME;
-        pub const REVOKE: u32 = libc::NOTE_REVOKE;
         /// `EVFILT_MEMORYSTATUS` fflags (xnu `<sys/event_private.h>`). Values are
         /// ABI-stable; libdispatch depends on them for `DISPATCH_MEMORYPRESSURE_*`.
-        pub const MEMORYSTATUS_PRESSURE_NORMAL: u32 = 0x00000001;
         pub const MEMORYSTATUS_PRESSURE_WARN: u32 = 0x00000002;
         pub const MEMORYSTATUS_PRESSURE_CRITICAL: u32 = 0x00000004;
     }
@@ -5105,9 +4631,8 @@ pub mod darwin {
     /// match `c::E::INTR` etc. against `__ulock_*` return codes.
     pub use bun_errno::E;
 
-    /// Thin re-exports so `bun.darwin.ftruncate`/`bun.darwin.truncate` call
-    /// sites (blob/copy_file.rs) resolve without a direct `libc` dep.
-    pub use libc::{ftruncate, truncate};
+    /// So blob/copy_file.rs resolves it without a direct `libc` dep.
+    pub use libc::ftruncate;
 
     /// `bun.darwin.COPYFILE` — packed-u32 set of <copyfile.h> flags.
     /// Kept as a plain struct + `.bits()` so call sites can use field-init
@@ -5382,6 +4907,22 @@ pub mod macho {
             .any(|segment| address.wrapping_sub(segment.vmaddr) < segment.vmsize)
             .then(|| address.wrapping_sub(code_start))
     }
+
+    #[cfg(target_os = "macos")]
+    unsafe extern "C" {
+        /// Not always dyld's image 0: the libraries of `DYLD_INSERT_LIBRARIES` come in front.
+        #[link_name = "_mh_execute_header"]
+        pub safe static MAIN_EXECUTABLE_HEADER: mach_header_64;
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn main_executable_load_commands() -> &'static [u8] {
+        let header = &raw const MAIN_EXECUTABLE_HEADER;
+        let size = MAIN_EXECUTABLE_HEADER.sizeofcmds;
+        // SAFETY: `sizeofcmds` bytes of load commands follow the header in the same segment, which is
+        // mapped read-only for the life of the process.
+        unsafe { core::slice::from_raw_parts(header.add(1).cast(), size as usize) }
+    }
 }
 
 /// A loaded library.
@@ -5490,7 +5031,6 @@ pub mod RTLD {
     // Windows `LoadLibrary` ignores these; provided so cross-platform call
     // sites compile. Values match POSIX so any bitmask logic stays inert.
     pub const LAZY: i32 = 0x1;
-    pub const LOCAL: i32 = 0;
 }
 
 // ── open helpers (posix arms) ──
@@ -5812,7 +5352,7 @@ pub fn normalize_path_windows_opts(
         }
         // `E.BADFD` (errno 77 'file descriptor in bad state'),
         // not `EBADF` (9).
-        Err(_) => return Err(Error::from_code(E::BADFD, Tag::open)),
+        Err(_) => return Err(Error::from_code(E::EBADFD, Tag::open)),
     };
 
     // The volume boundary is only needed when `..` resolves above the dirfd:
@@ -5837,7 +5377,7 @@ pub fn normalize_path_windows_opts(
             Err(windows::GetFinalPathNameByHandleError::NameTooLong) => {
                 return Err(too_long());
             }
-            Err(_) => return Err(Error::from_code(E::BADFD, Tag::open)),
+            Err(_) => return Err(Error::from_code(E::EBADFD, Tag::open)),
         };
         // A mis-placed boundary would resolve `..` to the wrong file; fail
         // loud when the two names don't compose (e.g. a rename race).
@@ -5846,7 +5386,7 @@ pub fn normalize_path_windows_opts(
                 share_rooted = rooted;
                 len
             }
-            None => return Err(Error::from_code(E::BADFD, Tag::open)),
+            None => return Err(Error::from_code(E::EBADFD, Tag::open)),
         }
     };
     // The `\Device\…` name of a volume-root handle ends in `\`; keep the
@@ -6156,11 +5696,7 @@ fn openat_windows_impl(dir: Fd, norm: &bun_core::WStr, flags: i32, perm: Mode) -
         );
     }
 
-    let nonblock = (flags & O::NONBLOCK) != 0;
-
-    // Matches libuv fs__open: O_RDONLY asks for read access only. GENERIC_WRITE
-    // already includes FILE_WRITE_ATTRIBUTES for the write-mode branches; the
-    // fs.futimes path goes through uv_fs_futime which ReOpenFiles for it.
+    // GENERIC_WRITE includes FILE_WRITE_ATTRIBUTES.
     let mut access_mask: u32 = w::READ_CONTROL | w::SYNCHRONIZE;
     if (flags & O::RDWR) != 0 {
         access_mask |= w::GENERIC_READ | w::GENERIC_WRITE;
@@ -6189,17 +5725,10 @@ fn openat_windows_impl(dir: Fd, norm: &bun_core::WStr, flags: i32, perm: Mode) -
         (false, _, false) => w::FILE_OPEN,
     };
 
-    let blocking_flag: u32 = if !nonblock {
-        w::FILE_SYNCHRONOUS_IO_NONALERT
-    } else {
-        0
-    };
-    let follow = (flags & O::NOFOLLOW) == 0;
-    let opts: u32 = if follow {
-        blocking_flag
-    } else {
-        blocking_flag | w::FILE_OPEN_REPARSE_POINT
-    };
+    let mut opts: u32 = w::FILE_SYNCHRONOUS_IO_NONALERT;
+    if (flags & O::NOFOLLOW) != 0 {
+        opts |= w::FILE_OPEN_REPARSE_POINT;
+    }
 
     let mut attributes: u32 = w::FILE_ATTRIBUTE_NORMAL;
     if (flags & O::CREAT) != 0 && (perm & 0x80) == 0 && perm != 0 {
@@ -6262,8 +5791,7 @@ pub fn exists_os_path(path: &bun_paths::OSPathSliceZ, file_only: bool) -> bool {
     #[cfg(not(windows))]
     {
         let _ = file_only;
-        // SAFETY: path is NUL-terminated.
-        unsafe { libc::access(path.as_ptr().cast(), libc::F_OK) == 0 }
+        exists_z(path)
     }
     #[cfg(windows)]
     {
@@ -6446,12 +5974,6 @@ pub fn update_nonblocking(fd: Fd, nonblocking: bool) -> Maybe<()> {
         let _ = (fd, nonblocking);
         Ok(())
     }
-}
-/// `fcntl(F_DUPFD_CLOEXEC)` (POSIX) / `DuplicateHandle` (Win).
-/// `_flags` is ignored.
-#[inline]
-pub fn dup_with_flags(fd: Fd, _flags: i32) -> Maybe<Fd> {
-    dup(fd)
 }
 
 /// `lseek(fd, offset, SEEK_SET)`; result discarded.
@@ -7036,11 +6558,6 @@ pub mod posix {
         Ok(())
     }
 
-    /// `uname(2)`. Returns a zeroed struct on the (POSIX-impossible) error
-    /// path so callers never observe uninitialised bytes.
-    #[cfg(unix)]
-    pub use bun_core::ffi::uname;
-
     /// `sysinfo(2)` (Linux).
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[inline]
@@ -7068,10 +6585,6 @@ pub mod posix {
         // Windows literals live in `bun_windows_sys::ws2_32` (leaf tier-0); route
         // through it so the hardcoded `2/23` exists in exactly one place.
         #[cfg(windows)]
-        pub const UNSPEC: c_int = bun_windows_sys::ws2_32::AF_UNSPEC;
-        #[cfg(windows)]
-        pub const UNIX: c_int = bun_windows_sys::ws2_32::AF_UNIX;
-        #[cfg(windows)]
         pub const INET: c_int = bun_windows_sys::ws2_32::AF_INET;
         #[cfg(windows)]
         pub const INET6: c_int = bun_windows_sys::ws2_32::AF_INET6;
@@ -7082,14 +6595,10 @@ pub mod posix {
     }
 
     // ── sockaddr family ──
+    #[cfg(windows)]
+    pub use bun_windows_sys::ws2_32::{sockaddr_in, sockaddr_in6, sockaddr_storage};
     #[cfg(unix)]
     pub use libc::{sockaddr_in, sockaddr_in6, sockaddr_storage};
-    // Route through `bun_libuv_sys` (not `bun_windows_sys::ws2_32`) so types
-    // returned by libuv APIs (`uv_udp_*`) are the
-    // *same* nominal type callers see via `bun_sys::posix::sockaddr_*` — Rust
-    // doesn't structurally unify two identical-layout `#[repr(C)]` structs.
-    #[cfg(windows)]
-    pub use bun_libuv_sys::{sockaddr_in, sockaddr_in6, sockaddr_storage};
 
     // ── access(2) mode bits ──
     // POSIX-standard values; libuv re-uses the same numbers on Windows
@@ -7106,11 +6615,6 @@ pub mod posix {
     #[inline]
     pub const fn s_islnk(m: u32) -> bool {
         (m & libc::S_IFMT as u32) == libc::S_IFLNK as u32
-    }
-    #[cfg(unix)]
-    #[inline]
-    pub const fn s_isdir(m: u32) -> bool {
-        (m & libc::S_IFMT as u32) == libc::S_IFDIR as u32
     }
 
     // ── signals ──
@@ -7134,14 +6638,6 @@ pub mod posix {
     pub use libc::timespec;
     #[cfg(unix)]
     pub use libc::timeval;
-
-    #[cfg(windows)]
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    pub struct timespec {
-        pub(crate) tv_sec: i64,
-        pub(crate) tv_nsec: i64,
-    }
 
     // ── poll ──
     #[cfg(unix)]
@@ -7182,8 +6678,6 @@ pub mod posix {
     #[repr(i32)]
     pub enum TCSA {
         Now = libc::TCSANOW,
-        Drain = libc::TCSADRAIN,
-        Flush = libc::TCSAFLUSH,
     }
     #[cfg(unix)]
     pub fn tcgetattr(fd: c_int) -> core::result::Result<Termios, super::Error> {
@@ -7228,11 +6722,12 @@ pub mod posix {
 
     // ── rmdir ──
 
-    /// The call that libuv makes. [`crate::rmdir`] is `unlinkat`.
+    #[cfg(windows)]
+    pub use crate::windows::fs::rmdir;
+    /// The call that Node.js makes. [`crate::rmdir`] is `unlinkat`.
     #[cfg(unix)]
     pub fn rmdir(path: &bun_core::ZStr) -> super::Maybe<()> {
-        // SAFETY: `path` is NUL-terminated.
-        while unsafe { libc::rmdir(path.as_ptr()) } < 0 {
+        while crate::safe_libc::rmdir(path.into()) < 0 {
             if super::last_errno() != libc::EINTR {
                 return Err(super::err_with_path(super::Tag::rmdir, path));
             }
@@ -7255,8 +6750,12 @@ pub mod posix {
     #[repr(i32)]
     pub enum RlimitResource {
         NOFILE = libc::RLIMIT_NOFILE as _,
+        /// FreeBSD changes the protection of the pages between the old limit and the new one.
+        #[cfg(not(target_os = "freebsd"))]
         STACK = libc::RLIMIT_STACK as _,
         CORE = libc::RLIMIT_CORE as _,
+        CPU = libc::RLIMIT_CPU as _,
+        FSIZE = libc::RLIMIT_FSIZE as _,
     }
     #[cfg(unix)]
     pub fn getrlimit(res: RlimitResource) -> core::result::Result<Rlimit, super::Error> {
@@ -7279,7 +6778,7 @@ pub mod posix {
             rlim_cur: lim.cur as _,
             rlim_max: lim.max as _,
         };
-        let rc = crate::safe_libc::setrlimit(res as c_int, &r);
+        let rc = crate::safe_libc::setrlimit(res, &r);
         if rc < 0 {
             return Err(super::err_with(super::Tag::setrlimit));
         }
@@ -7311,10 +6810,9 @@ pub mod net {
     mod sock {
         use crate::windows::Win32Error;
         use crate::{Error, Tag};
-        // Same nominal type as `bun_sys::posix::sockaddr_storage` (see comment there).
-        pub(super) use bun_libuv_sys::sockaddr_storage;
         pub(super) use bun_windows_sys::ws2_32::{
-            AF_INET, AF_INET6, bind, connect, getsockname, recvfrom, setsockopt, socklen_t,
+            AF_INET, AF_INET6, bind, connect, getsockname, recvfrom, setsockopt, sockaddr_storage,
+            socklen_t,
         };
 
         pub(super) fn err_with(tag: Tag) -> Error {
@@ -7329,8 +6827,8 @@ pub mod net {
     // against this shape stay target-agnostic.
     //
     // Layout-identical to the C-named ground truth re-exported at
-    // `crate::posix::sockaddr_in[6]` (= `libc` on Unix, `ws2_32` via
-    // `bun_libuv_sys` on Windows) — asserted below. Kept as a *distinct*
+    // `crate::posix::sockaddr_in[6]` (= `libc` on Unix, `ws2_32` on
+    // Windows) — asserted below. Kept as a *distinct*
     // nominal type because the C structs use `sin_*`/`sin6_*` names AND nest
     // `in_addr`/`in6_addr`; Rust won't structurally unify.
     //
@@ -7431,6 +6929,19 @@ pub mod net {
             // the address is: that one must not be copied or passed to `as_bytes`.
             unsafe { &*core::ptr::from_ref(any).cast::<Self>() }
         }
+        fn view<T: bun_core::AnyBitPattern>(&self) -> &T {
+            const { assert!(size_of::<T>() <= size_of::<Self>()) };
+            const { assert!(align_of::<T>() <= align_of::<Self>()) };
+            // SAFETY: a `T` fits, and any bytes are a valid `T`. All of `any` is initialized, except in the case that
+            // `from_ref` names: there the struct of the family is, and `as_in4` and `as_in6` ask for no other.
+            unsafe { &*(&raw const self.any).cast() }
+        }
+        fn view_mut<T: bun_core::Pod>(&mut self) -> &mut T {
+            const { assert!(size_of::<T>() <= size_of::<Self>()) };
+            const { assert!(align_of::<T>() <= align_of::<Self>()) };
+            // SAFETY: as in `view`. A `T` has no padding, so the bytes stay initialized. Any bytes are valid for `any`.
+            unsafe { &mut *(&raw mut self.any).cast() }
+        }
         #[inline]
         pub fn family(&self) -> i32 {
             self.any.ss_family as i32
@@ -7479,16 +6990,15 @@ pub mod net {
         #[cfg(unix)]
         pub fn set_port(&mut self, port: u16) {
             if let AF_INET | AF_INET6 = self.family() {
-                // SAFETY: a `sockaddr_in` fits in the storage. `port` has the same offset in a `sockaddr_in6`.
-                unsafe { (*(&raw mut self.any).cast::<sockaddr_in>()).port = port.to_be() };
+                // `port` has the same offset in a `sockaddr_in6`.
+                self.view_mut::<sockaddr_in>().port = port.to_be();
             }
         }
 
         /// The IPv6 zone index (`fe80::1%en0`); ignored for IPv4.
         pub fn set_scope_id(&mut self, scope_id: u32) {
             if self.family() == AF_INET6 {
-                // SAFETY: a `sockaddr_in6` fits in the storage.
-                unsafe { (*(&raw mut self.any).cast::<sockaddr_in6>()).scope_id = scope_id };
+                self.view_mut::<sockaddr_in6>().scope_id = scope_id;
             }
         }
 
@@ -7508,35 +7018,18 @@ pub mod net {
         /// `family() == AF_INET`.
         #[inline]
         pub fn as_in4(&self) -> Option<&sockaddr_in> {
-            if self.family() == AF_INET {
-                // SAFETY: the bytes of `any` are initialized, any bytes are a valid
-                // `sockaddr_in`, and `sockaddr_storage` is guaranteed by POSIX/ws2def.h
-                // to have size and alignment >= `sockaddr_in`.
-                Some(unsafe { &*(&raw const self.any).cast::<sockaddr_in>() })
-            } else {
-                None
-            }
+            (self.family() == AF_INET).then(|| self.view())
         }
         /// Tag-checked borrow of the IPv6 payload. `None` unless
         /// `family() == AF_INET6`.
         #[inline]
         pub fn as_in6(&self) -> Option<&sockaddr_in6> {
-            if self.family() == AF_INET6 {
-                // SAFETY: as in `as_in4`, for `sockaddr_in6`.
-                Some(unsafe { &*(&raw const self.any).cast::<sockaddr_in6>() })
-            } else {
-                None
-            }
+            (self.family() == AF_INET6).then(|| self.view())
         }
         /// `None` unless `family() == AF_UNIX`.
         #[cfg(unix)]
         pub fn as_un(&self) -> Option<&libc::sockaddr_un> {
-            if self.family() == libc::AF_UNIX {
-                // SAFETY: as in `as_in4`, for `sockaddr_un`.
-                Some(unsafe { &*(&raw const self.any).cast::<libc::sockaddr_un>() })
-            } else {
-                None
-            }
+            (self.family() == libc::AF_UNIX).then(|| self.view())
         }
     }
     impl fmt::Debug for Address {
@@ -7574,7 +7067,7 @@ pub mod net {
         #[cfg(windows)]
         pub fn new(family: c_int, kind: c_int) -> Maybe<Self> {
             use bun_windows_sys::ws2_32 as ws;
-            bun_libuv_sys::uv__winsock_ensure();
+            ws::ensure_started();
             let flags = ws::WSA_FLAG_OVERLAPPED | ws::WSA_FLAG_NO_HANDLE_INHERIT;
             // SAFETY: no protocol info is given.
             let socket = unsafe { ws::WSASocketW(family, kind, 0, core::ptr::null(), 0, flags) };
@@ -7721,20 +7214,17 @@ pub mod net {
 
         /// 0 if no interface has that name.
         pub fn if_nametoindex(name: &ZStr) -> c_uint {
-            // SAFETY: `name` is NUL-terminated.
-            unsafe { libc::if_nametoindex(name.as_ptr()) }
+            safe_libc::if_nametoindex(name.into())
         }
 
         pub fn if_indextoname(index: c_uint, buf: &mut [u8; libc::IF_NAMESIZE]) -> Option<&[u8]> {
-            // SAFETY: it writes at most `IF_NAMESIZE` bytes.
-            let name = unsafe { libc::if_indextoname(index, buf.as_mut_ptr().cast()) };
+            let name = safe_libc::if_indextoname(index, buf);
             (!name.is_null()).then(|| bun_core::slice_to_nul(buf))
         }
 
         pub fn getifaddrs() -> Maybe<IfAddrList> {
             let mut list = core::ptr::null_mut();
-            // SAFETY: valid out-pointer
-            if unsafe { libc::getifaddrs(&raw mut list) } != 0 {
+            if safe_libc::getifaddrs(&mut list) != 0 {
                 return Err(err_with(Tag::getifaddrs));
             }
             Ok(IfAddrList(list))
@@ -7935,12 +7425,23 @@ pub mod elf {
         unsafe { libc::dl_iterate_phdr(Some(callback), (&raw mut ctx).cast::<c_void>()) };
         ctx.result
     }
+
+    /// The object that this code is in, and its program headers.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub fn find_own_module() -> Option<(LoadedModule, &'static [libc::Elf64_Phdr])> {
+        static OWN: u8 = 0;
+        let own = find_loaded_module((&raw const OWN).addr())?;
+        // SAFETY: this function's own object is never unloaded, so the loader keeps its
+        // `program_header_count` program headers mapped.
+        let headers =
+            unsafe { core::slice::from_raw_parts(own.program_headers, own.program_header_count) };
+        Some((own, headers))
+    }
 }
 
 /// FreeBSD platform surface.
 #[cfg(target_os = "freebsd")]
 pub mod freebsd {
-    use core::ffi::c_int;
     /// `struct kevent` (FreeBSD).
     pub type Kevent = libc::kevent;
     /// kqueue filter constants (FreeBSD).
@@ -7949,29 +7450,19 @@ pub mod freebsd {
         pub const WRITE: i16 = libc::EVFILT_WRITE;
         pub const VNODE: i16 = libc::EVFILT_VNODE;
         pub const PROC: i16 = libc::EVFILT_PROC;
-        pub const SIGNAL: i16 = libc::EVFILT_SIGNAL;
-        pub const TIMER: i16 = libc::EVFILT_TIMER;
-        pub const USER: i16 = libc::EVFILT_USER;
     }
     /// kqueue event flags (FreeBSD).
     pub mod EV {
         pub const ADD: u16 = libc::EV_ADD;
         pub const DELETE: u16 = libc::EV_DELETE;
         pub const ENABLE: u16 = libc::EV_ENABLE;
-        pub const DISABLE: u16 = libc::EV_DISABLE;
         pub const ONESHOT: u16 = libc::EV_ONESHOT;
         pub const CLEAR: u16 = libc::EV_CLEAR;
-        pub const RECEIPT: u16 = libc::EV_RECEIPT;
         pub const DISPATCH: u16 = libc::EV_DISPATCH;
-        pub const EOF: u16 = libc::EV_EOF;
-        pub const ERROR: u16 = libc::EV_ERROR;
     }
     /// kqueue fflags (FreeBSD).
     pub mod NOTE {
         pub const EXIT: u32 = libc::NOTE_EXIT;
-        pub const FORK: u32 = libc::NOTE_FORK;
-        pub const EXEC: u32 = libc::NOTE_EXEC;
-        pub const TRIGGER: u32 = libc::NOTE_TRIGGER;
         pub const DELETE: u32 = libc::NOTE_DELETE;
         pub const WRITE: u32 = libc::NOTE_WRITE;
         pub const EXTEND: u32 = libc::NOTE_EXTEND;
@@ -7983,20 +7474,7 @@ pub mod freebsd {
     /// `copy_file_range` (FreeBSD 13+). Thin re-export so callers don't
     /// need a direct `libc` dep. Without an offset the
     /// kernel uses (and advances) the fd's seek position.
-    #[inline]
-    pub fn copy_file_range(
-        in_: c_int,
-        off_in: Option<&mut libc::off_t>,
-        out: c_int,
-        off_out: Option<&mut libc::off_t>,
-        len: usize,
-        flags: u32,
-    ) -> libc::ssize_t {
-        let off_in = off_in.map_or(core::ptr::null_mut(), core::ptr::from_mut);
-        let off_out = off_out.map_or(core::ptr::null_mut(), core::ptr::from_mut);
-        // SAFETY: each offset is null or points to a live `off_t`.
-        unsafe { libc::copy_file_range(in_, off_in, out, off_out, len, flags) }
-    }
+    pub use crate::safe_libc::copy_file_range;
     /// An empty object without a name.
     pub fn create_shared_memory() -> Option<super::Fd> {
         // SAFETY: `SHM_ANON` stands in for a name and is not read.
@@ -8018,11 +7496,6 @@ impl CloseOnDrop {
     /// As [`File::into_raw`].
     pub fn into_raw(self) -> Fd {
         core::mem::ManuallyDrop::new(self).0
-    }
-    /// As [`File::make_lib_uv_owned_for_syscall`].
-    pub fn make_lib_uv_owned_for_syscall(mut self, syscall_tag: Tag) -> Maybe<Self> {
-        self.0 = self.0.make_lib_uv_owned_for_syscall(syscall_tag)?;
-        Ok(self)
     }
 }
 impl From<File> for CloseOnDrop {
@@ -8092,15 +7565,10 @@ impl WindowsSymlinkOptions {
 // ──────────────────────────────────────────────────────────────────────────
 #[cfg(windows)]
 mod win_symlink_impl {
-    use super::{E, Error, Maybe, Tag, WindowsSymlinkOptions, ZStr, sys_uv, windows};
+    use super::{E, Error, Maybe, Tag, WindowsSymlinkOptions, ZStr, windows};
     use bun_core::WStr;
     use core::sync::atomic::{AtomicU32, Ordering};
-
-    // `CreateSymbolicLinkW` `dwFlags` bits (winbase.h). Not currently exported
-    // by `bun_windows_sys`; spell them locally so we don't widen the leaf
-    // crate's surface for two constants.
-    const SYMBOLIC_LINK_FLAG_DIRECTORY: u32 = 0x1;
-    const SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: u32 = 0x2;
+    use windows::{SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY};
 
     /// `WindowsSymlinkOptions.symlink_flags` — process-global, starts
     /// with `ALLOW_UNPRIVILEGED_CREATE` and is cleared on `INVALID_PARAMETER`
@@ -8129,22 +7597,13 @@ mod win_symlink_impl {
         }
     }
 
-    fn path_ptr(path: &WStr, syscall: Tag) -> Maybe<*const u16> {
-        windows::path_ptr(path).map_err(|err| Error::from_win32(err, syscall))
-    }
-
     /// `symlinkW`. `dest` is the link path, `target` is
     /// the path the link points to. Retries once with `flags = 0` if the
     /// kernel rejects `ALLOW_UNPRIVILEGED_CREATE` (`INVALID_PARAMETER`).
     pub fn symlink_w(dest: &WStr, target: &WStr, options: WindowsSymlinkOptions) -> Maybe<()> {
-        let dest = path_ptr(dest, Tag::symlink)?;
-        let target = path_ptr(target, Tag::symlink)?;
         loop {
             let flags = options.flags();
-            // SAFETY: both inputs are NUL-terminated wide strings.
-            let rc = unsafe { windows::CreateSymbolicLinkW(dest, target, flags) };
-            if rc == 0 {
-                let win_err = windows::Win32Error::get();
+            if let Err(win_err) = windows::CreateSymbolicLinkW(dest, target, flags) {
                 if win_err == windows::Win32Error::INVALID_PARAMETER
                     && (flags & SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) != 0
                 {
@@ -8155,7 +7614,7 @@ mod win_symlink_impl {
                 // Only ENOENT/EEXIST keep `has_failed_to_create_symlink`
                 // unset; every other failure flips the sticky bit so
                 // `symlinkOrJunction` falls through to junctions next time.
-                if !matches!(err.get_errno(), E::NOENT | E::EXIST) {
+                if !matches!(err.get_errno(), E::ENOENT | E::EEXIST) {
                     WindowsSymlinkOptions::set_has_failed_to_create_symlink(true);
                 }
                 return Err(err);
@@ -8166,7 +7625,7 @@ mod win_symlink_impl {
 
     /// `symlinkOrJunction`. Tries `CreateSymbolicLinkW`
     /// (directory flavour) first; on failure other than ENOENT/EEXIST falls
-    /// back to a libuv junction. `abs_fallback_junction_target = None` says
+    /// back to a junction. `abs_fallback_junction_target = None` says
     /// `target` is already absolute and reusable for the junction.
     pub fn symlink_or_junction(
         dest: &ZStr,
@@ -8183,39 +7642,24 @@ mod win_symlink_impl {
                 Err(err) => match err.get_errno() {
                     // EEXIST/ENOENT: surface the symlink error; junctions
                     // would hit the same condition.
-                    E::EXIST | E::NOENT => return Err(err),
+                    E::EEXIST | E::ENOENT => return Err(err),
                     // anything else: fall through to junction.
                     _ => {}
                 },
             }
         }
-        sys_uv::symlink_uv(
-            abs_fallback_junction_target.unwrap_or(target),
-            dest,
-            bun_libuv_sys::UV_FS_SYMLINK_JUNCTION,
-        )
+        windows::create_junction(abs_fallback_junction_target.unwrap_or(target), dest)
     }
 
     /// `unlinkW` — `DeleteFileW` with errno mapping.
     pub fn unlink_w(from: &WStr) -> Maybe<()> {
-        // SAFETY: `from` is NUL-terminated.
-        let rc = unsafe { windows::DeleteFileW(path_ptr(from, Tag::unlink)?) };
-        if rc == 0 {
-            return Err(Error::from_win32(windows::Win32Error::get(), Tag::unlink));
-        }
-        Ok(())
+        windows::DeleteFileW(from).map_err(|err| Error::from_win32(err, Tag::unlink))
     }
 
     /// `mkdirOSPath` (Windows arm) — `CreateDirectoryW` with
     /// errno mapping. Named `mkdir_w` for parity with `unlink_w`/`symlink_w`.
     pub fn mkdir_w(path: &WStr) -> Maybe<()> {
-        let path = path_ptr(path, Tag::mkdir)?;
-        // SAFETY: `path` is NUL-terminated; null security attributes.
-        let rc = unsafe { windows::CreateDirectoryW(path, core::ptr::null_mut()) };
-        if rc == 0 {
-            return Err(Error::from_win32(windows::Win32Error::get(), Tag::mkdir));
-        }
-        Ok(())
+        windows::CreateDirectoryW(path).map_err(|err| Error::from_win32(err, Tag::mkdir))
     }
 }
 #[cfg(windows)]
@@ -8364,10 +7808,7 @@ pub fn move_file_z(from_dir: Fd, filename: &ZStr, to_dir: Fd, destination: &ZStr
         // allow over-writing an empty directory
         Err(e) if e.get_errno() == E::EISDIR => {
             #[cfg(unix)]
-            // SAFETY: destination is NUL-terminated.
-            let _ = unsafe {
-                libc::unlinkat(to_dir.native(), destination.as_ptr(), libc::AT_REMOVEDIR)
-            };
+            let _ = safe_libc::unlinkat(to_dir.native(), destination.into(), libc::AT_REMOVEDIR);
             renameat(from_dir, filename, to_dir, destination)
         }
         Err(e) if e.get_errno() == E::EXDEV => {
@@ -8617,18 +8058,10 @@ fn sink_tty_winsize(fd: Fd) -> Option<bun_core::Winsize> {
 }
 #[cfg(windows)]
 fn sink_tty_winsize(fd: Fd) -> Option<bun_core::Winsize> {
-    let mut info: windows::CONSOLE_SCREEN_BUFFER_INFO = bun_core::ffi::zeroed();
-    // SAFETY: `info` is a valid out-pointer for the duration of the call; a
-    // handle that is not a console makes the call fail rather than misbehave.
-    let rc = unsafe { windows::kernel32::GetConsoleScreenBufferInfo(fd.native(), &raw mut info) };
-    if rc == windows::FALSE {
-        return None;
-    }
-    // `srWindow` is the visible part of the (possibly much taller) screen buffer.
-    let window = info.srWindow;
+    let (col, row) = windows::console::window_size(fd.native())?;
     Some(bun_core::Winsize {
-        row: u16::try_from(i32::from(window.Bottom) - i32::from(window.Top) + 1).ok()?,
-        col: u16::try_from(i32::from(window.Right) - i32::from(window.Left) + 1).ok()?,
+        row,
+        col,
         xpixel: 0,
         ypixel: 0,
     })
@@ -9232,7 +8665,7 @@ mod normalize_path_windows_tests {
             )
             .expect("open NUL"),
         );
-        assert_eq!(normalize_err(nul.fd(), ".\\x").get_errno(), E::BADFD);
+        assert_eq!(normalize_err(nul.fd(), ".\\x").get_errno(), E::EBADFD);
     }
 
     #[test]

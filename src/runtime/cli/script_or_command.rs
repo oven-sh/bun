@@ -7,6 +7,7 @@ use bun_core::strings::without_trailing_slash;
 use bun_core::{Global, UnwrapOrOom, env_var};
 
 use super::check_command::working_directory;
+use super::command::Tag;
 
 /// The kind of thing `bun <command>` runs.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -78,10 +79,15 @@ fn short_with_value(flag: &[u8]) -> Option<u8> {
     }
 }
 
+/// `--filter` for `--filter=pattern`.
+fn name_of(flag: &[u8]) -> &[u8] {
+    bun_core::strings::split_once_char(flag, b'=').map_or(flag, |it| it.0)
+}
+
 /// Whether `flag` is `--eval` or `--print`.
 fn evaluates(flag: &[u8]) -> bool {
-    let name = bun_core::strings::split_once_char(flag, b'=').map_or(flag, |it| it.0);
-    matches!(name, b"--eval" | b"--print") || matches!(short_with_value(flag), Some(b'e' | b'p'))
+    matches!(name_of(flag), b"--eval" | b"--print")
+        || matches!(short_with_value(flag), Some(b'e' | b'p'))
 }
 
 /// Whether `bun <command> <flag>` is a valid command line.
@@ -133,17 +139,100 @@ pub(crate) fn arguments_before(command: &[u8]) -> Vec<&'static [u8]> {
     args
 }
 
+/// How many of `positionals`, which are arguments of this process, stand before the command. In
+/// `bun --preload a.ts compile`, the parser of `compile` doesn't know that `a.ts` is the value of a flag.
+pub(crate) fn count_before_command(positionals: &[&[u8]]) -> usize {
+    let args: Vec<&[u8]> = bun_core::argv().into_iter().collect();
+    let command = place_of_first_word(&args).map(|at| args[at]);
+    let is_command = |it: &&[u8]| command.is_some_and(|command| core::ptr::eq(command, *it));
+    positionals.iter().position(is_command).unwrap_or(0)
+}
+
 /// `bun --cwd <dir> lint`: the command, which comes after the flags of `bun` and their values.
 #[cold]
 #[inline(never)]
 pub(crate) fn command_after_flags() -> Option<&'static [u8]> {
     let args: Vec<&'static [u8]> = bun_core::argv().into_iter().collect();
     let is_command = |arg: &&[u8]| matches!(*arg, b"check" | b"lint" | b"fmt" | b"compile");
-    if !args.iter().any(is_command) {
+    if !args.iter().any(|arg| is_command(arg) || *arg == b"build") {
         return None;
     }
     let word = args.get(place_of_first_word(&args)?)?;
-    is_command(word).then_some(*word)
+    // `bun --cwd <dir> build` runs a script.
+    (is_command(word) || (*word == b"build" && has_library(&args))).then_some(*word)
+}
+
+/// `args` up to `--`, without the values of flags of `bun` and `bun build`.
+fn without_values<'a>(args: &'a [&'a [u8]]) -> impl Iterator<Item = &'a [u8]> {
+    let of_build = |long: &[u8]| {
+        let mut flags = super::arguments::BUILD_ONLY_PARAMS.iter();
+        flags
+            .find(|it| it.names.matches_long(long))
+            .is_some_and(|it| {
+                matches!(
+                    it.takes_value,
+                    bun_clap::Values::One | bun_clap::Values::Many
+                )
+            })
+    };
+    let mut args = args.iter().copied();
+    core::iter::from_fn(move || {
+        let arg = args.next().filter(|arg| *arg != b"--")?;
+        if has_value_in_next_argument(arg) || arg.strip_prefix(b"--").is_some_and(of_build) {
+            args.next();
+        }
+        Some(arg)
+    })
+}
+
+fn has_library(args: &[&[u8]]) -> bool {
+    without_values(args).any(|arg| name_of(arg) == b"--library")
+}
+
+/// What `bun` is asked for by a line that starts with flags and then reads like `bun build`. In
+/// `bun --cwd build server.ts --library` that's a directory, and in `bun --filter=<pattern> build --library` it's the name
+/// of a script, as in `bun --filter <pattern> build`.
+#[cold]
+#[inline(never)]
+pub(crate) fn command_that_reads_like_build() -> Tag {
+    let args: Vec<&[u8]> = bun_core::argv().into_iter().collect();
+    if !has_library(&args) {
+        return Tag::BuildCommand;
+    }
+    let (before, after) = args.split_at(place_of_first_word(&args).unwrap_or(args.len()));
+    match after.first().copied().unwrap_or_default() {
+        b"build" | b"bun" if !(has_library(after) && chooses_packages(before)) => Tag::BuildCommand,
+        b"run" => Tag::RunCommand,
+        _ => Tag::AutoCommand,
+    }
+}
+
+/// Whether the flags `before` a name choose the packages whose script it is, which gets what follows the name.
+fn chooses_packages(before: &[&[u8]]) -> bool {
+    let typed = before.get(1 + bun_core::bun_options_argc()..);
+    let typed = || without_values(typed.unwrap_or_default());
+    let chooses = |flag: &[u8]| {
+        matches!(name_of(flag), b"--filter" | b"--workspaces")
+            || short_with_value(flag) == Some(b'F')
+    };
+    // These take what follows for more scripts.
+    let runs_several = |flag: &[u8]| matches!(flag, b"--parallel" | b"--sequential");
+    typed().any(chooses) && !typed().any(runs_several)
+}
+
+/// Scripts of several packages, whatever this one has, or none.
+fn is_about_scripts(flag: &[u8]) -> bool {
+    match name_of(flag).strip_prefix(b"--") {
+        Some(long) => is_long_flag_about_scripts(long),
+        None => short_with_value(flag) == Some(b'F'),
+    }
+}
+
+pub(crate) fn is_long_flag_about_scripts(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"filter" | b"workspaces" | b"parallel" | b"sequential" | b"if-present"
+    )
 }
 
 /// Whether `arg` asks `bun <command>` about itself, so it isn't passed to the project's own `command`.
@@ -152,9 +241,11 @@ pub(crate) fn command_after_flags() -> Option<&'static [u8]> {
 /// something to ESLint, oxlint, Prettier and others, and `bun lint -v` must not turn a failing script into exit code 0.
 /// `--doctor` and `--explain` are here because the migration guides send people to them who still have `"lint": "eslint ."`.
 /// `--no-script` is for tools that run these commands in projects they know nothing about.
+/// `bun compile --library` says to run `bun build --library`, and a script can ignore the flag and exit with code 0.
 fn asks_the_command(command: &[u8], arg: &[u8]) -> bool {
-    let name = bun_core::strings::split_once_char(arg, b'=').map_or(arg, |it| it.0);
-    match name {
+    match name_of(arg) {
+        // `bun fmt` takes that for "off", and goes on to write files.
+        _ if arg.ends_with(b"=false") => false,
         b"--help" | b"-h" | b"--no-script" => true,
         b"--help-all" | b"--doctor" => command != b"check" && command != b"compile",
         b"--aot" => command == b"check",
@@ -175,11 +266,15 @@ pub(crate) fn is_of_the_project(command: &[u8]) -> bool {
     };
     let (before, of_command) = args.split_at(at);
     // `bun --no-script lint`: the flags of these commands count before them too.
-    if before.iter().any(|arg| *arg == b"--no-script") {
+    let asks = |arg: &&[u8]| {
+        matches!(name_of(arg), b"--no-script" | b"--library") && asks_the_command(command, arg)
+    };
+    if before.iter().any(asks) {
         return false;
     }
     let mut of_command = of_command.iter().take_while(|arg| **arg != b"--");
-    if of_command.any(|arg| asks_the_command(command, arg)) {
+    let is_for_scripts = |arg: &[u8]| name_of(arg) == b"--library" && chooses_packages(before);
+    if of_command.any(|arg| asks_the_command(command, arg) && !is_for_scripts(arg)) {
         return false;
     }
     let is_before = |flags: &[&[u8]]| before.iter().any(|arg| flags.contains(arg));
@@ -213,13 +308,7 @@ pub(crate) fn runs(command: &[u8]) -> Result<Runs, Unparsable> {
     let mut before = before.iter().copied();
     let mut given = None;
     while let Some(arg) = before.next() {
-        // These are about scripts: those of several packages, whatever this one has, or none.
-        if matches!(
-            arg,
-            b"--workspaces" | b"--parallel" | b"--sequential" | b"--if-present"
-        ) || arg.starts_with(b"--filter")
-            || short_with_value(arg) == Some(b'F')
-        {
+        if is_about_scripts(arg) {
             return Ok(Runs::Other);
         }
         let value = match arg.strip_prefix(b"--cwd") {
@@ -370,9 +459,8 @@ fn is_file_or_executable(name: &[u8], cwd: &[u8]) -> bool {
 /// finds no script in it.
 pub(super) fn read_package_json(path: &[u8]) -> Option<Vec<u8>> {
     use bun_sys::{EntryKind, O};
-    // Otherwise opening a named pipe waits for somebody to open it for writing, who may never come.
-    let without_waiting = if cfg!(unix) { O::NONBLOCK } else { 0 };
-    let flags = O::RDONLY | without_waiting;
+    // Without `O_NONBLOCK`, opening a named pipe waits for a writer.
+    let flags = O::RDONLY | O::NONBLOCK;
     let file = bun_sys::File::openat(bun_core::Fd::cwd(), path, flags, 0).ok()?;
     let found = file.stat().ok()?;
     match bun_sys::kind_from_mode(found.st_mode as _) {

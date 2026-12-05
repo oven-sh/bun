@@ -2331,8 +2331,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 let Ok(macro_result) = p.call_macro(macro_ref_data.import_record_id, expr, name)
                 else {
                     if p.log().msgs.len() == start_error_count {
-                        p.log()
-                            .add_error(Some(p.source), expr.loc, b"macro threw exception");
+                        p.log().add_error(
+                            Some(p.source),
+                            expr.loc,
+                            b"This macro threw an exception",
+                        );
                     }
                     return;
                 };

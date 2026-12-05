@@ -269,7 +269,8 @@ type PreallocatedTaskStore = HiveArrayFallback<Task::Task, 64>;
 type PreallocatedNetworkTasks = HiveArrayFallback<NetworkTask, 128>;
 type ResolveTaskQueue = UnboundedQueue<Unique<Task::Task>>;
 
-type RepositoryMap = HashMap<Task::Id, Fd /* , IdentityContext<Task::Id>, 80 */>;
+/// The clone tasks whose bare repository is in the cache.
+type RepositoryMap = HashMap<Task::Id, () /* , IdentityContext<Task::Id>, 80 */>;
 /// Git-commit task id -> the SHA it resolved, for the waiters that re-enter.
 type GitCommitMap = HashMap<Task::Id, Vec<u8> /* , IdentityContext<Task::Id>, 80 */>;
 /// Resolve-task id (git checkout / tarball extract) -> the package that task
@@ -1093,10 +1094,19 @@ impl PackageManager {
         req
     }
 
-    /// Runs the event loop until `is_done`.
+    /// Runs the mini loop, or blocks a JavaScript thread, until `is_done`.
     pub(crate) fn sleep_until(&mut self, mut is_done: impl FnMut(&mut Self) -> bool) {
         Output::flush();
-        while !is_done(self) {
+        let parked = crate::auto_installer::Parked::new();
+        loop {
+            let wakes = parked.wakes();
+            if is_done(self) {
+                return;
+            }
+            if let EventLoopHandle::Js { .. } = self.event_loop {
+                parked.wait(wakes);
+                continue;
+            }
             // No task reads it. It lets `self` escape, because exit handlers write to the manager.
             let ctx = core::ptr::from_mut(self).cast::<c_void>();
             self.event_loop.tick(ctx);
@@ -1240,12 +1250,14 @@ fn ensure_temp_node_gyp_script_run(manager: &mut PackageManager) -> Result<(), E
         Ok(d) => d,
         Err(e) if e.get_errno() == bun_sys::E::EEXIST => {
             // it should not exist
-            bun_core::pretty_errorln!("<r><red>error<r>: node-gyp tempdir already exists");
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: the temporary directory for node-gyp already exists"
+            );
             Global::crash();
         }
         Err(e) => {
             bun_core::pretty_errorln!(
-                "<r><red>error<r>: <b><red>{}<r> creating node-gyp tempdir",
+                "<r><red>error<r>: could not create the temporary directory for node-gyp: <b><red>{}<r>",
                 bstr::BStr::new(e.name()),
             );
             Global::crash();
@@ -1279,7 +1291,7 @@ fn ensure_temp_node_gyp_script_run(manager: &mut PackageManager) -> Result<(), E
         Ok(f) => f,
         Err(e) => {
             bun_core::pretty_errorln!(
-                "<r><red>error<r>: <b><red>{}<r> creating node-gyp tempdir",
+                "<r><red>error<r>: could not create the temporary directory for node-gyp: <b><red>{}<r>",
                 bstr::BStr::new(e.name()),
             );
             Global::crash();
@@ -1309,15 +1321,15 @@ fn ensure_temp_node_gyp_script_run(manager: &mut PackageManager) -> Result<(), E
 
     if let Err(e) = node_gyp_file.write_all(CONTENT.as_bytes()) {
         bun_core::pretty_errorln!(
-            "<r><red>error<r>: <b><red>{}<r> writing to {} file",
-            bstr::BStr::new(e.name()),
+            "<r><red>error<r>: could not write the {} file: <b><red>{}<r>",
             FILE_NAME,
+            bstr::BStr::new(e.name()),
         );
         Global::crash();
     }
 
     // `bun x` removes the PATH entry that equals BUN_WHICH_IGNORE_CWD, so the two must be identical.
-    let node_gyp_abs_dir = Path::from_parts(&[tempdir.name, &manager.node_gyp_tempdir_name]);
+    let node_gyp_abs_dir = Path::from_parts(&[&tempdir.path, &manager.node_gyp_tempdir_name]);
 
     // Add our node-gyp tempdir to the path
     let existing_path = manager.env().get(b"PATH").unwrap_or(b"");
@@ -1345,34 +1357,31 @@ fn http_thread_on_init_error(err: http::InitError, opts: &http::http_thread::Ini
             let mut with_drive = Path::from(abs_ca_z);
             with_drive.add_current_drive();
             if !bun_sys::exists_z(&with_drive) {
-                Output::err(
-                    "HTTPThread",
-                    "could not find CA file: '{s}'",
+                Output::err_generic(
+                    "could not find the CA file '{s}'",
                     &[&bstr::BStr::new(abs_ca_z.as_bytes())],
                 );
             } else {
-                Output::err(
-                    "HTTPThread",
-                    "invalid CA file: '{s}'",
+                Output::err_generic(
+                    "could not load the CA file '{s}': it can't be read, or it holds no valid PEM certificate",
                     &[&bstr::BStr::new(abs_ca_z.as_bytes())],
                 );
             }
         }
         http::InitError::InvalidCAFile => {
-            Output::err(
-                "HTTPThread",
-                "invalid CA file: '{s}'",
+            Output::err_generic(
+                "the CA file '{s}' holds no valid certificate",
                 &[&bstr::BStr::new(abs_ca_z.as_bytes())],
             );
         }
         http::InitError::InvalidCA => {
-            Output::err("HTTPThread", "the CA is invalid", ());
+            Output::err_generic("the \"ca\" setting holds no valid certificate", ());
         }
         http::InitError::InvalidCRL => {
-            Output::err("HTTPThread", "the CRL is invalid", ());
+            Output::err_generic("the certificate revocation list (CRL) is invalid", ());
         }
         http::InitError::FailedToOpenSocket => {
-            Output::err_generic("failed to start HTTP client thread", ());
+            Output::err_generic("could not start the HTTP client thread", ());
         }
     }
     Global::crash();
@@ -1974,7 +1983,6 @@ fn find_workspace_root_above<'a>(
                 names,
                 &json_source,
                 prop.loc,
-                None,
                 Package::WorkspaceMap::MissingWorkspace::Skip,
             );
             drop(log);
@@ -2504,9 +2512,8 @@ pub fn init(
     let abs_ca_file_name = ZBox::from_bytes(manager.options.ca_file_name);
     // The path is still relative if joining it to its directory did not fit in a path buffer.
     if !abs_ca_file_name.is_empty() && !bun_paths::is_absolute(abs_ca_file_name.as_bytes()) {
-        Output::err(
-            "HTTPThread",
-            "could not find CA file: '{s}'",
+        Output::err_generic(
+            "could not find the CA file '{s}'",
             &[&bstr::BStr::new(abs_ca_file_name.as_bytes())],
         );
         Global::crash();
@@ -2762,7 +2769,7 @@ fn init_with_runtime_once(
         && let Ok(dir) = bun_sys::Dir::open(project_dir)
     {
         let mut lockfile = core::mem::replace(&mut manager.lockfile, Box::new(Lockfile::default()));
-        match lockfile.load_from_dir::<false>(dir.fd(), Some(&mut *manager), log) {
+        match lockfile.load_from_dir::<false>(dir.fd(), project_dir, Some(&mut *manager), log) {
             lockfile::LoadResult::Ok(_) => {}
             _ => lockfile.init_empty(),
         }

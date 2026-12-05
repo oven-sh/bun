@@ -2,63 +2,22 @@
 
 use bun_core::{self, declare_scope, scoped_log};
 use bun_core::{EncodedSlice, strings};
+use bun_http::MimeType;
 use bun_jsc::bindgen::JsHeap;
-use bun_jsc::{AnyPromise, DOMFormData, JSGlobalObject, JSValue, JsError, JsResult};
+use bun_jsc::{DOMFormData, JSGlobalObject, JSValue, JsError, JsResult};
 use bun_semver::{self, SlicedString};
 use core::ffi::c_void;
 
 use crate::generated_bindgen::blob::BlobOrBuildArtifact;
 use crate::webcore::Blob;
 use crate::webcore::BlobExt as _;
+use crate::webcore::blob::BlobContentType;
 
 declare_scope!(FormData, visible);
 
 pub(crate) struct FormData {}
 
-pub(crate) use bun_core::form_data::{AsyncFormData, Encoding};
-
-/// JSC-touching extension on `AsyncFormData` (lives in this crate because it
-/// needs `JSGlobalObject` + `AnyPromise`).
-pub(crate) trait AsyncFormDataExt {
-    fn to_js(&self, global: &JSGlobalObject, data: &[u8], promise: AnyPromise) -> JsResult<()>;
-}
-
-impl AsyncFormDataExt for AsyncFormData {
-    /// Parse errors are routed into the promise rejection; only settlement's own exception escapes.
-    fn to_js(&self, global: &JSGlobalObject, data: &[u8], promise: AnyPromise) -> JsResult<()> {
-        if let Encoding::Multipart(b) = &self.encoding {
-            if b.is_empty() {
-                scoped_log!(
-                    FormData,
-                    "AsnycFormData.toJS -> promise.reject missing boundary"
-                );
-                promise.reject(
-                    global,
-                    global.create_error_instance(format_args!("FormData missing boundary")),
-                )?;
-                return Ok(());
-            }
-        }
-
-        let js_value = match FormData::to_js(global, data, &self.encoding) {
-            Ok(v) => v,
-            Err(crate::Error::JSError) => {
-                promise.reject(global, global.take_error(JsError::Thrown))?;
-                return Ok(());
-            }
-            Err(e) => {
-                scoped_log!(FormData, "AsnycFormData.toJS -> failed ");
-                promise.reject(
-                    global,
-                    global.create_error_instance(format_args!("FormData {}", e.name())),
-                )?;
-                return Ok(());
-            }
-        };
-        promise.resolve(global, js_value)?;
-        Ok(())
-    }
-}
+pub(crate) use bun_core::form_data::Encoding;
 
 /// Raw slice into the input buffer. Not using `bun.Semver.String` because
 /// file bodies are binary data that can contain null bytes, which
@@ -85,19 +44,27 @@ impl Default for Field<'_> {
 }
 
 impl FormData {
+    /// Throws `ERR_FORMDATA_PARSE_ERROR` if `input` can't be parsed.
     pub(crate) fn to_js(
         global: &JSGlobalObject,
         input: &[u8],
         encoding: &Encoding,
-    ) -> crate::Result<JSValue> {
+    ) -> JsResult<JSValue> {
         match encoding {
             Encoding::URLEncoded => {
-                let str = EncodedSlice::utf8(strings::without_utf8_bom(input));
-                // C++ may throw (e.g. string too long) — `create_from_url_query`
-                // wraps the FFI in a validation scope and maps zero → JsError.
-                DOMFormData::create_from_url_query(global, &str).map_err(|_| crate::Error::JSError)
+                let query = EncodedSlice::utf8(strings::without_utf8_bom(input));
+                DOMFormData::create_from_url_query(global, &query)
             }
-            Encoding::Multipart(boundary) => to_js_from_multipart_data(global, input, boundary),
+            Encoding::Multipart(boundary) => to_js_from_multipart_data(global, input, boundary)
+                .map_err(|err| match err {
+                    crate::Error::JSError => JsError::Thrown,
+                    err => global
+                        .err(
+                            bun_jsc::ErrorCode::FORMDATA_PARSE_ERROR,
+                            format_args!("FormData parse error {}", err.name()),
+                        )
+                        .throw(),
+                }),
         }
     }
 }
@@ -116,11 +83,7 @@ pub(crate) fn from_bytes(
     // ends the parse.
     let global = unsafe { heap.global() };
 
-    match FormData::to_js(global, input, &encoding) {
-        Ok(v) => Ok(v),
-        Err(crate::Error::JSError) => Err(JsError::Thrown),
-        Err(e) => Err(global.throw_error(e, "while parsing FormData")),
-    }
+    FormData::to_js(global, input, &encoding)
 }
 
 pub(crate) fn from_blob(
@@ -129,6 +92,62 @@ pub(crate) fn from_blob(
     boundary: Option<&[u8]>,
 ) -> JsResult<JSValue> {
     from_bytes(heap, input.blob().shared_view(), boundary)
+}
+
+fn essence(mime_type: &[u8]) -> &[u8] {
+    let end = strings::index_of_char_usize(mime_type, b';').unwrap_or(mime_type.len());
+    strings::trim(&mime_type[..end], b" \t")
+}
+
+/// Whether `declared` says what `text/javascript;charset=utf-8` says.
+fn is_utf8_javascript(declared: &[u8]) -> bool {
+    let essence = essence(declared);
+    let parameters = declared.strip_prefix(essence).unwrap_or(declared);
+    matches!(
+        (essence.strip_prefix(b"text/")).or_else(|| essence.strip_prefix(b"application/")),
+        Some(b"javascript" | b"x-javascript" | b"ecmascript" | b"x-ecmascript")
+    ) && matches!(
+        strings::trim(parameters, b"; \t"),
+        b"" | b"charset=utf-8" | b"charset=\"utf-8\""
+    )
+}
+
+/// The type of a name that a browser would run. `.html`, `a.html.`, `a.html::$DATA` and `a.html?` can all end up as one.
+fn executable_type(filename: &[u8]) -> Option<MimeType::MimeType> {
+    let name = strings::trim_right(filename, b". /\\");
+    let extension = &name[strings::last_index_of_char(name, b'.')? + 1..];
+    let len = extension
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'~'))
+        .count();
+    let extension = extension[..len].to_ascii_lowercase();
+    match &extension[..] {
+        b"html" | b"htm" | b"shtml" | b"xhtml" | b"xht" | b"svg" | b"svgz" | b"xml" | b"xsl"
+        | b"xslt" | b"js" | b"mjs" | b"cjs" => MimeType::by_extension_no_default(&extension),
+        _ => None,
+    }
+}
+
+/// The type of a file part, if it isn't the one of its `Content-Type`. Node always takes that one.
+fn type_over_declared(
+    filename: &[u8],
+    declared: &[u8],
+    bytes: &[u8],
+) -> Option<MimeType::MimeType> {
+    match essence(declared) {
+        // What a client sends for a type it doesn't know.
+        b"" | b"application/octet-stream" => (bun_paths::extension(filename).strip_prefix(b"."))
+            .and_then(MimeType::by_extension_no_default)
+            .or_else(|| executable_type(filename))
+            .or_else(|| MimeType::sniff(bytes)),
+        declared => executable_type(filename).filter(|named| match essence(&named.value) {
+            b"application/xml" if matches!(declared, b"text/xml" | b"image/svg+xml") => false,
+            b"application/xml" if declared.starts_with(b"application/") => {
+                !declared.ends_with(b"xml")
+            }
+            named => named != declared,
+        }),
+    }
 }
 
 pub(crate) fn to_js_from_multipart_data(
@@ -165,30 +184,22 @@ pub(crate) fn to_js_from_multipart_data(
                     .map_err(|_| wrap.global.throw_out_of_memory())?;
                 let filename = EncodedSlice::utf8(filename_str);
 
-                if !field.content_type.is_empty() {
-                    let ct = field.content_type.slice(buf);
+                let mut declared = field.content_type.slice(buf).to_ascii_lowercase();
+                // A browser takes the last type of `image/png;, text/html`. `codecs=vp8,opus` is one type.
+                if strings::index_of_char_usize(&declared, b',')
+                    .is_some_and(|comma| strings::contains_char(&declared[comma..], b'/'))
+                {
+                    declared.clear();
+                }
+                if let Some(mime) = type_over_declared(filename_str, &declared, value_str) {
+                    blob.content_type_was_set.set(
+                        essence(&mime.value) == b"text/javascript" && is_utf8_javascript(&declared),
+                    );
+                    blob.content_type.set(BlobContentType::from(mime));
+                } else if !declared.is_empty() {
                     blob.content_type
-                        .set(crate::webcore::blob::BlobContentType::Owned(ct.into()));
+                        .set(BlobContentType::Owned(declared.into()));
                     blob.content_type_was_set.set(true);
-                } else {
-                    let mime = 'brk: {
-                        if !filename_str.is_empty() {
-                            let extension = bun_paths::extension(filename_str);
-                            if !extension.is_empty() {
-                                if let Some(m) =
-                                    bun_http::MimeType::by_extension_no_default(&extension[1..])
-                                {
-                                    break 'brk Some(m);
-                                }
-                            }
-                        }
-                        bun_http::MimeType::sniff(value_str)
-                    };
-                    if let Some(mime) = mime {
-                        blob.content_type
-                            .set(crate::webcore::blob::BlobContentType::from(mime));
-                        blob.content_type_was_set.set(false);
-                    }
                 }
 
                 wrap.form.append_blob(
@@ -198,16 +209,8 @@ pub(crate) fn to_js_from_multipart_data(
                     &filename,
                 )
             } else {
-                let value = EncodedSlice::utf8(
-                    // > Each part whose `Content-Disposition` header does not
-                    // > contain a `filename` parameter must be parsed into an
-                    // > entry whose value is the UTF-8 decoded without BOM
-                    // > content of the part. This is done regardless of the
-                    // > presence or the value of a `Content-Type` header and
-                    // > regardless of the presence or the value of a
-                    // > `charset` parameter.
-                    strings::without_utf8_bom(value_str),
-                );
+                // "UTF-8 decode without BOM" skips BOM handling, so a leading U+FEFF is data.
+                let value = EncodedSlice::utf8(value_str);
                 wrap.form.append(wrap.global, &key, &value)
             }
         }
@@ -279,7 +282,7 @@ pub(crate) fn for_each_multipart_entry<C>(
         let mut filename: Option<bun_semver::String> = None;
         let mut header_chunk = header;
         let mut is_file = false;
-        while !header_chunk.is_empty() && (filename.is_none() || name.len() == 0) {
+        while !header_chunk.is_empty() {
             let line_end = strings::index_of(header_chunk, b"\r\n")
                 .ok_or(crate::Error::IsMissingHeaderLineEnd)?;
             let line = &header_chunk[..line_end];

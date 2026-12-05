@@ -59,8 +59,8 @@ void us_internal_loop_update_pending_ready_polls(struct us_loop_t *loop,
 #include "internal/eventing/epoll_kqueue.h"
 #endif
 
-#ifdef LIBUS_USE_LIBUV
-#include "internal/eventing/libuv.h"
+#ifdef LIBUS_USE_IOCP
+#include "internal/eventing/iocp.h"
 #endif
 
 #ifndef LIKELY
@@ -115,13 +115,20 @@ struct us_allocated_t {
 #define IS_EINTR(rc) (rc == SOCKET_ERROR && WSAGetLastError() == WSAEINTR)
 #define LIBUS_ERR WSAGetLastError()
 #define LIBUS_ECONNRESET WSAECONNRESET
-/* What libuv translates to UV_ECANCELED (uv_translate_sys_error). */
+#define LIBUS_ECONNREFUSED WSAECONNREFUSED
+#define LIBUS_EADDRINUSE WSAEADDRINUSE
+#define LIBUS_ETIMEDOUT WSAETIMEDOUT
+/* The Winsock code that the runtime maps to ECANCELED. */
 #define LIBUS_ECANCELED WSAEINTR
 #else
 #include <errno.h>
+#include <time.h>
 #define IS_EINTR(rc) (rc == -1 && errno == EINTR)
 #define LIBUS_ERR errno
 #define LIBUS_ECONNRESET ECONNRESET
+#define LIBUS_ECONNREFUSED ECONNREFUSED
+#define LIBUS_EADDRINUSE EADDRINUSE
+#define LIBUS_ETIMEDOUT ETIMEDOUT
 #define LIBUS_ECANCELED ECANCELED
 #endif
 #include <stdbool.h>
@@ -139,10 +146,8 @@ enum {
   POLL_TYPE_POLLING_IN = 16,
 };
 
-#define POLL_TYPE_BITSIZE 5 // make sure to update epoll_kqueue.h if you change this
 #define POLL_TYPE_KIND_MASK 0b111
 #define POLL_TYPE_POLLING_MASK 0b11000
-#define POLL_TYPE_MASK (POLL_TYPE_KIND_MASK | POLL_TYPE_POLLING_MASK)
 
 /* Bun APIs implemented in Zig */
 void Bun__lock(zig_mutex_t *lock);
@@ -172,19 +177,23 @@ extern struct us_socket_t *us_dispatch_fd(us_socket_r s, int fd);
 extern struct us_socket_t *us_dispatch_writable(us_socket_r s);
 extern struct us_socket_t *us_dispatch_close(us_socket_r s, int code, void *reason);
 extern struct us_socket_t *us_dispatch_timeout(us_socket_r s);
-extern struct us_socket_t *us_dispatch_long_timeout(us_socket_r s);
 extern struct us_socket_t *us_dispatch_end(us_socket_r s);
 extern struct us_socket_t *us_dispatch_connect_error(us_socket_r s, int code);
 extern struct us_connecting_socket_t *us_dispatch_connecting_error(struct us_connecting_socket_t *c, int code);
 extern void us_dispatch_handshake(us_socket_r s, int success, struct us_bun_verify_error_t err);
-extern void us_dispatch_session(us_socket_r s, const unsigned char *data, int length);
-extern void us_dispatch_keylog(us_socket_r s, const unsigned char *data, int length);
-struct ssl_session_st;
-/* Runs inside SSL_read/SSL_do_handshake: must not run JS. Returns 1 to get us_dispatch_session later. */
-extern int us_dispatch_new_session(us_socket_r s, struct ssl_session_st *session);
+/* A serialized session or a keylog line for the socket given to us_ssl_set_bun_socket. Returns 0 once that socket has closed, or if nothing listens for keylog lines. */
+extern int us_dispatch_tls_event(void *bun_socket, int is_keylog, const unsigned char *data, unsigned int length);
 /* Returns a US_IDENTITY_* verdict on the name of the server's certificate. Must not run JS. */
 extern int us_dispatch_server_identity(us_socket_r s, struct ssl_st *ssl);
-extern struct ssl_ctx_st *us_dispatch_socket_server_name(us_socket_r s, const char *hostname, int *abort_handshake);
+/* The same, asked of the socket given to us_ssl_set_bun_socket. */
+extern int us_dispatch_bun_socket_identity(void *bun_socket, struct ssl_st *ssl);
+/* Asks the socket given to us_ssl_set_bun_socket for the SSL_CTX to serve for `hostname` on this handshake only. NULL keeps the default one. abort_handshake: 1 refuses, 2 suspends until us_ssl_sni_resolve. */
+extern struct ssl_ctx_st *us_dispatch_server_name(void *bun_socket, const char *hostname, int *abort_handshake);
+/* The ALPN protocols a ClientHello offers, as entries of (u8 length, bytes). Only for an SSL that called us_ssl_on_alpn_offer.
+ * Returns 0 if the owner refuses them all. */
+extern int us_dispatch_alpn_offer(struct ssl_st *ssl, const unsigned char *protocols, unsigned int length);
+/* BoringSSL's ALPN select callback, for a server-side SSL whose listen socket has no us_listen_socket_set_alpn list. */
+extern int us_dispatch_alpn_select(struct ssl_st *ssl, const unsigned char **out, unsigned char *outlen, const unsigned char *in, unsigned int inlen);
 extern struct us_socket_t *us_dispatch_ssl_raw_tap(us_socket_r s, char *data, int length);
 
 extern int Bun__addrinfo_get(struct us_loop_t* loop, const char* host, uint16_t port,  struct addrinfo_request** ptr);
@@ -194,6 +203,11 @@ extern void Bun__addrinfo_set(struct addrinfo_request* ptr, struct us_connecting
 extern int Bun__addrinfo_cancel(struct addrinfo_request* ptr, struct us_connecting_socket_t* socket);
 extern void Bun__addrinfo_freeRequest(struct addrinfo_request* addrinfo_req, int error);
 extern struct addrinfo_result Bun__addrinfo_getRequestResult(struct addrinfo_request* addrinfo_req);
+/* BUN_CONFIG_CONNECT_ATTEMPT_DELAY_MS; 0 = dial the first four addresses at once. */
+extern int Bun__addrinfo_attemptDelayMs(void);
+/* The address that last connected through this cache entry: get returns 0 when none is recorded. */
+extern int Bun__addrinfo_getLastAddress(struct addrinfo_request* addrinfo_req, struct sockaddr_storage* out);
+extern void Bun__addrinfo_setLastAddress(struct addrinfo_request* addrinfo_req, const struct sockaddr_storage* addr);
 
 
 /* Loop related */
@@ -206,13 +220,17 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
 void us_internal_timer_sweep(us_loop_r loop);
 void us_internal_enable_sweep_timer(struct us_loop_t *loop);
 void us_internal_disable_sweep_timer(struct us_loop_t *loop);
-#ifndef LIBUS_USE_LIBUV
+/* Makes the next sweep a whole period from now. */
+void us_internal_restart_sweep_timer(struct us_loop_t *loop);
 /* CLOCK_MONOTONIC in ns. The clock every deadline on the loop is measured
  * against, so anything comparing against one must read it and not another. */
 uint64_t us_internal_monotonic_ns(void);
 long long us_internal_sweep_timeout_ns(struct us_loop_t *loop);
 void us_internal_sweep_if_due(struct us_loop_t *loop);
-#endif
+/* Wake the loop no later than `ns` to start a staggered connect attempt. */
+void us_internal_loop_arm_connect_deadline(struct us_loop_t *loop, long long ns);
+/* Start every staggered attempt that is due and re-arm for the next one. */
+void us_internal_connect_sweep(struct us_loop_t *loop);
 void us_internal_free_closed_sockets(us_loop_r loop);
 /* Defers closing `s` with `code` to us_internal_loop_post. */
 void us_internal_loop_close_unresumable_socket(struct us_loop_t *loop, struct us_socket_t *s, int code);
@@ -229,42 +247,36 @@ struct us_socket_t *us_internal_socket_close_raw(us_socket_r s, int code, void *
 void us_internal_socket_connect_failed(us_socket_r s, int error);
 struct us_socket_t *us_internal_ssl_close(us_socket_r s, int code, void *reason);
 int us_internal_loop_data_init(struct us_loop_t *loop,
-                               void (*wakeup_cb)(us_loop_r loop),
                                void (*pre_cb)(us_loop_r loop),
                                void (*post_cb)(us_loop_r loop));
 void us_internal_loop_data_free(us_loop_r loop);
 void us_internal_loop_pre(us_loop_r loop);
 void us_internal_loop_post(us_loop_r loop);
 
-/* node:quic loop driver (node_quic_shim.c): per-turn engine pass. */
-struct us_nq_driver_s;
-void us_nq_loop_flush_if_pending(struct us_loop_t *loop);
-void us_nq_loop_drain(struct us_loop_t *loop);
-void us_nq_loop_register(struct us_loop_t *loop, struct us_nq_driver_s *d, void *owner);
-void us_nq_loop_unregister(struct us_loop_t *loop, struct us_nq_driver_s *d);
-
-/* lsquic_engine_new after the one lsquic_global_init of the process: a second one breaks handshakes in flight. */
-struct lsquic_engine;
-struct lsquic_engine_api;
-struct lsquic_engine *us_quic_engine_new(unsigned flags, const struct lsquic_engine_api *api);
 
 /* Asyncs (old) */
-struct us_internal_async *us_internal_create_async(struct us_loop_t *loop,
-                                                   int fallthrough,
-                                                   unsigned int ext_size);
+struct us_internal_async *us_internal_create_async(struct us_loop_t *loop);
 void us_internal_async_close(struct us_internal_async *a);
-void us_internal_async_set(struct us_internal_async *a,
-                           void (*cb)(struct us_internal_async *));
 void us_internal_async_wakeup(struct us_internal_async *a);
 
 /* Eventing related */
-size_t us_internal_accept_poll_event(struct us_poll_t *p);
 int us_internal_poll_type(struct us_poll_t *p);
 void us_internal_poll_set_type(struct us_poll_t *p, int poll_type);
-/* Closes a stopped poll's descriptor. On epoll/kqueue this is bsd_close_socket.
- * On libuv the descriptor must outlive the handle's uv_close, which can be
- * deferred (see us_poll_stop in eventing/libuv.c). */
-void us_internal_poll_close_fd(struct us_poll_t *p);
+#ifdef LIBUS_USE_EPOLL
+/* No events until us_poll_change, but for one report of EPOLLHUP/EPOLLERR. Keeps the
+ * registration, so that coming back needs nothing the kernel can be out of. */
+void us_internal_poll_mute(struct us_poll_t *p, struct us_loop_t *loop);
+#endif
+#ifdef _WIN32
+void us_internal_poll_set_shared(struct us_poll_t *p);
+#endif
+struct timespec;
+int us_internal_loop_has_polls(us_loop_r loop);
+/* Nonzero if us_internal_loop_wait is known not to block. */
+int us_internal_loop_prepare_wait(us_loop_r loop);
+/* Must not allocate or free: the thread's heaps may be handed off to mimalloc's scavenger. */
+void us_internal_loop_wait(us_loop_r loop, const struct timespec *timeout, uint64_t now_ns, int will_idle);
+void us_internal_loop_dispatch(us_loop_r loop);
 
 /* SSL loop data */
 void us_internal_init_loop_ssl_data(us_loop_r loop);
@@ -293,14 +305,13 @@ struct us_socket_t *us_internal_ssl_on_open(us_socket_r s, int is_client, char *
 struct us_socket_t *us_internal_ssl_on_data(us_socket_r s, char *data, int length);
 struct us_socket_t *us_internal_ssl_on_writable(us_socket_r s);
 struct us_socket_t *us_internal_ssl_on_timeout(us_socket_r s);
+int us_internal_ssl_sealed_close_notify(us_socket_r s);
 struct us_socket_t *us_internal_ssl_on_close(us_socket_r s, int code, void *reason);
 struct us_socket_t *us_internal_ssl_on_end(us_socket_r s);
-struct us_socket_t *us_internal_ssl_on_end_after_rejected_send(us_socket_r s);
+struct us_socket_t *us_internal_ssl_close_after_rejected_send(us_socket_r s, int unread);
 int us_internal_ssl_defer_end(us_socket_r s);
 int us_internal_ssl_is_low_prio(us_socket_r s);
 
-int us_internal_ssl_is_handshake_finished(us_socket_r s);
-int us_internal_ssl_handshake_callback_has_fired(us_socket_r s);
 int us_internal_ssl_is_shut_down(us_socket_r s);
 void us_internal_ssl_shutdown(us_socket_r s);
 int us_internal_ssl_write(us_socket_r s, const char *data, int length);
@@ -309,8 +320,6 @@ int us_internal_ssl_writev(us_socket_r s, const struct us_iovec_t *iov, int coun
 int us_internal_ssl_fatal_write_error(us_socket_r s);
 unsigned int us_internal_ssl_spill_pending(us_socket_r s);
 void *us_internal_ssl_get_native_handle(us_socket_r s);
-struct us_bun_verify_error_t us_internal_ssl_verify_error(us_socket_r s);
-const char *us_internal_ssl_sni_servername(us_socket_r s);
 /* Drops the listen socket's references to ls->ssl_ctx and ls->server_names. Called from us_listen_socket_close. */
 void us_internal_listen_socket_ssl_free(struct us_listen_socket_t *ls);
 /* Opaque SSL_CTX_up_ref/SSL_CTX_free so context.cpp needn't include OpenSSL. */
@@ -321,8 +330,58 @@ void us_internal_socket_raw_shutdown(us_socket_r s);
 /* us_socket_raw_write that stores us_internal_classify_failed_send's answer for a failed send(). */
 int us_internal_socket_raw_write(us_socket_r s, const char *data, int length, int *fatal_send_error);
 void us_internal_rearm_writable(us_socket_r s);
+/* `error` (LIBUS_ERR numbering) is why a send() failed for good. Ends the write side and has the loop
+ * run us_internal_socket_close_after_rejected_send: no write may close under its caller. */
+void us_internal_socket_reject_send(us_socket_r s, int error);
+/* Closes with the send's error, unless the kernel still holds bytes of the peer. A TLS socket then reads until the peer ends, and a plain one that isn't paused until none are left. */
+struct us_socket_t *us_internal_socket_close_after_rejected_send(us_socket_r s);
 
 int us_internal_handle_dns_results(us_loop_r loop);
+
+#define LIBUS_NO_TIMEOUT UINT32_MAX
+
+/* More than us_internal_coarse_ms() can lag behind the time: a jiffy at HZ=100 is 10 ms, a Windows tick 16 ms. */
+#define LIBUS_COARSE_CLOCK_LAG_MS 50
+
+/* Cheap enough to read whenever a timeout is set. Only differences over a few seconds mean anything. */
+static inline uint64_t us_internal_coarse_ms(void) {
+#if defined(_WIN32)
+    return GetTickCount64();
+#elif defined(__APPLE__)
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW_APPROX) / 1000000;
+#else
+    struct timespec ts;
+#if defined(CLOCK_MONOTONIC_COARSE)
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+#elif defined(CLOCK_MONOTONIC_FAST)
+    clock_gettime(CLOCK_MONOTONIC_FAST, &ts);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+    return (uint64_t) ts.tv_sec * 1000 + (uint64_t) ts.tv_nsec / 1000000;
+#endif
+}
+
+/* Sweeps are at least a period apart, so the n-th from now comes no earlier than n periods after the last one: a timeout never fires early. */
+static inline uint32_t us_internal_timeout_tick(struct us_loop_t *loop, unsigned int seconds) {
+    if (!seconds) {
+        return LIBUS_NO_TIMEOUT;
+    }
+    const uint64_t period = LIBUS_TIMEOUT_GRANULARITY * 1000;
+    uint64_t ms = (uint64_t) seconds * 1000;
+    /* With no socket there are no sweeps, and the first socket starts a whole period. */
+    if (loop->data.sweep_timer_count) {
+        if (UNLIKELY(loop->data.iterator || loop->data.low_prio_iterator)) {
+            /* Set from a timeout handler. Counted from the start of this sweep, whole periods would come a sweep late. */
+            us_internal_restart_sweep_timer(loop);
+        } else {
+            uint64_t since_sweep = us_internal_coarse_ms() - loop->data.sweep_time_ms + LIBUS_COARSE_CLOCK_LAG_MS;
+            /* A sweep that is overdue still comes after this call, and the next a whole period after that one. */
+            ms += since_sweep < period ? since_sweep : period;
+        }
+    }
+    return loop->data.sweep_tick + (uint32_t) ((ms + period - 1) / period);
+}
 
 /* Sockets are polls */
 
@@ -346,8 +405,8 @@ struct us_socket_flags {
 
 struct us_socket_t {
   alignas(LIBUS_EXT_ALIGNMENT) struct us_poll_t p;
-  unsigned char timeout;
-  unsigned char long_timeout;
+  /* The tick of `group` at which on_timeout is due, or LIBUS_NO_TIMEOUT. */
+  uint32_t timeout;
   struct us_socket_flags flags;
   /* enum SocketKind. Selects the static dispatch arm in us_dispatch_*. */
   unsigned char kind;
@@ -361,7 +420,6 @@ struct us_socket_t {
    * sets it. */
   unsigned char ssl_write_parked : 1;
   unsigned char ssl_fatal_error : 1;
-  unsigned char ssl_is_server : 1;
   /* If set, us_internal_ssl_on_data() first dispatches the still-encrypted
    * bytes via us_dispatch_ssl_raw_tap() before feeding them to SSL_read.
    * Used by Bun's `socket.upgradeTLS()` so the returned [raw, tls] pair's
@@ -389,49 +447,52 @@ struct us_socket_t {
    * the driver's epilogue via ssl_pending_detach. */
   unsigned char ssl_in_use : 1;
   unsigned char ssl_pending_detach : 1;
-  /* Client with rejectUnauthorized on: a failed chain fails the handshake before the Certificate flight. */
-  unsigned char ssl_inline_reject : 1;
-  /* The verify callback saw an error in this handshake. */
-  unsigned char ssl_verify_failed : 1;
-  /* The owner checked the server's name inside this handshake. */
-  unsigned char ssl_identity_checked : 1;
-  /* The peer sent a certificate chain in this handshake, and it was checked. */
-  unsigned char ssl_peer_chain_checked : 1;
-  /* US_SNI_*: an async SNICallback has the handshake suspended. */
-  unsigned char ssl_sni_pending : 2;
-  /* Server-side socket adopted into TLS with its own SNICallback. */
-  unsigned char ssl_sni_resolver : 1;
-  /* This socket has entries in the loop's ssl_pending_events. */
-  unsigned char ssl_has_pending_events : 1;
-  /* Peer FIN was dispatched as on_end on a half-open socket; readable interest is never re-added and on_end never re-fires. */
+  /* Peer FIN was dispatched as on_end on a half-open socket. on_end never re-fires, and only a shutdown re-adds readable interest, to close. */
   unsigned char read_eof : 1;
   /* A hangup that leaves bytes unsent closes the socket even while it is paused (loop.c defers it otherwise).
    * For an owner whose pause can wait for those bytes to drain: node:http's pipelining. */
   unsigned char hangup_closes_unsent : 1;
+  /* connect() itself returned 0 (AF_UNIX), so the connection was established before its first poll event. */
+  unsigned char connect_returned_zero : 1;
   /* The close code passed to the deferred close (e.g. a reset requested from
    * inside a handshake callback must still RST, not FIN, when it is finally
    * performed). */
   unsigned char ssl_pending_close_code : 2;
+  /* us_socket_close_lingering: the owner let go, and `timeout` is the deadline of the close. */
+  unsigned char lingering : 1;
   /* us_socket_set_first_flight_before_fin: the first handshake step is still due, and a shutdown waits for it. */
   unsigned char ssl_first_flight_before_fin : 1;
   /* us_internal_ssl_shutdown held its FIN back for that step. */
   unsigned char ssl_shutdown_after_first_flight : 1;
-  /* A send that no retry can save shut the write side down, not the owner. */
-  unsigned char ssl_send_rejected : 1;
-  /* The same on a socket without TLS: loop.c closes it after its next event. */
+  /* A send that no retry can save shut the write side down, not the owner (us_internal_socket_reject_send). */
   unsigned char send_rejected : 1;
-  /* Consecutive send() failures with an errno that is neither
-   * would-block/transient nor a known peer-gone error (see
-   * us_socket_write_check_error). Reset by any send that makes progress.
-   * Lives in the pad-to-pointer gap before `group`, so it costs nothing. */
-  unsigned char unclassified_send_failures;
+  /* us_socket_set_owner_holds_tail */
+  unsigned char owner_holds_tail : 1;
+  union {
+    /* Consecutive send() failures with an errno that is neither
+     * would-block/transient nor a known peer-gone error (see
+     * us_socket_write_check_error). Reset by any send that makes progress.
+     * Lives in the pad-to-pointer gap before `group`, so it costs nothing. */
+    unsigned char unclassified_send_failures;
+    /* Once send_rejected is set nothing is sent again, and this is what us_socket_rejected_send_error decodes. */
+    unsigned char rejected_send_error;
+  };
+  /* Timer-sweep ticks this socket has spent parked in the low-priority queue since us_socket_timeout() armed its timeout. Fits in the same gap. */
+  unsigned char low_prio_ticks;
 
   struct us_socket_group_t *group;
   /* NULL for plain TCP. Direct BoringSSL `SSL*`; set by us_internal_ssl_attach
    * in adopt_tls / connect-with-ssl_ctx / accept-with-ssl_ctx. */
   struct ssl_st *ssl;
   struct us_socket_t *prev, *next;
-  struct us_socket_t *connect_next;
+  union {
+    /* connect_state != NULL: the next candidate of that us_connecting_socket_t. */
+    struct us_socket_t *connect_next;
+    /* connect_state == NULL, still connecting: the DNS cache entry this socket's address came from. */
+    struct addrinfo_request *connect_addrinfo_req;
+    /* lingering, so established: bytes read since. */
+    size_t lingered_bytes;
+  };
   struct us_connecting_socket_t *connect_state;
 };
 
@@ -439,13 +500,24 @@ struct us_socket_t {
 _Static_assert(sizeof(struct us_socket_flags) == 1, "us_socket_flags grew");
 #endif
 
+/* The state every socket starts in. `s->p` belongs to us_poll_init. */
+void us_internal_socket_init(struct us_socket_t *s, struct us_socket_group_t *group, unsigned char kind, int allow_half_open);
+
+/* Call once a connect without a connect_state succeeds, fails or is closed. `failed` evicts the cache entry. */
+static inline void us_internal_socket_release_addrinfo(struct us_socket_t *s, int failed) {
+    if (s->connect_addrinfo_req) {
+        Bun__addrinfo_freeRequest(s->connect_addrinfo_req, failed);
+        s->connect_addrinfo_req = NULL;
+    }
+}
+
 /* Whether a raw write can send: the fd is open and no FIN went out. */
 static inline int us_internal_socket_can_raw_write(struct us_socket_t *s) {
   return !s->flags.is_closed && us_internal_poll_type(&s->p) != POLL_TYPE_SOCKET_SHUT_DOWN;
 }
 
 /* us_socket_adopt relocates a socket whose ext grows and retires the old block
- * (is_closed + adopted, prev -> replacement; freed by the outermost tick's
+ * (is_closed + adopted, prev -> replacement; freed by
  * us_internal_free_closed_sockets, so it is still readable mid-dispatch). A
  * callback may adopt more than once before returning, retiring each block in
  * turn, so walk the whole chain rather than one link: one link can land on a
@@ -478,12 +550,26 @@ struct us_connecting_socket_t {
      * different namespaces that overlap numerically, so consumers of `error`
      * must check this bit first. */
     unsigned int closed : 1, shutdown : 1, shutdown_read : 1, pending_resolve_callback : 1, error_is_dns : 1;
-    unsigned char timeout;
-    unsigned char long_timeout;
     unsigned char kind;
     uint16_t port;
+    /* Every candidate socket starts with this us_socket_t.timeout. */
+    uint32_t timeout;
     int error;
+    /* Why the most recent address failed (LIBUS_ERR numbering). Becomes `error` once every address has. */
+    int last_candidate_error;
     struct addrinfo *addrinfo_head;
+    /* Staggered dial (RFC 8305 §5), only when attempt_delay_ms != 0: `lead` is
+     * dialed first, then the families alternate and addrinfo_head stays at the
+     * head. next_attempt_ns is when the next address may start (0 = not armed). */
+    struct addrinfo *lead;
+    struct addrinfo *next_address;
+    struct addrinfo *next_of_other_family;
+    long long next_attempt_ns;
+    /* The loop's iteration_nr when a sweep found next_attempt_ns elapsed, or 0. */
+    size_t due_iteration;
+    int attempt_delay_ms;
+    /* Attempts opened and not yet failed. */
+    unsigned char pending_attempts;
     // this is used to track pending connecting sockets in the context
     struct us_connecting_socket_t* next_pending;
     struct us_connecting_socket_t* prev_pending;
@@ -509,33 +595,6 @@ struct us_udp_socket_t {
     struct us_udp_socket_t *next;
 };
 
-#if defined(LIBUS_USE_KQUEUE) && defined(__APPLE__)
-/* Internal callback types are polls just like sockets */
-struct us_internal_callback_t {
-  alignas(LIBUS_EXT_ALIGNMENT) struct us_poll_t p;
-  struct us_loop_t *loop;
-  int cb_expects_the_loop;
-  int leave_poll_ready;
-  void (*cb)(struct us_internal_callback_t *cb);
-  mach_port_t port;
-  void *machport_buf;
-};
-
-#else
-
-struct us_internal_callback_t {
-  alignas(LIBUS_EXT_ALIGNMENT) struct us_poll_t p;
-  struct us_loop_t *loop;
-  int cb_expects_the_loop;
-  int leave_poll_ready;
-  void (*cb)(struct us_internal_callback_t *cb);
-#ifdef LIBUS_USE_LIBUV
-  unsigned has_added_timer_to_event_loop;
-#endif
-};
-
-#endif
-
 /* Listen sockets are sockets, with their own embedded group for the listener
  * itself (for the accept-readable poll) plus the accepted-socket parameters
  * stamped on every accept(). The accepted sockets are linked into whatever
@@ -556,6 +615,8 @@ struct us_listen_socket_t {
   /* SNI tree + dynamic resolver, shared with every SSL this listener accepted
    * (crypto/openssl.cpp). NULL until the first name, resolver or TLS accept. */
   struct us_server_names_t *server_names;
+  /* On a clock that stands still during accept batches: us_internal_monotonic_ns() less loop->data.accept_batches_ns. */
+  uint64_t last_batch_ns;
   unsigned int socket_ext_size;
   /* kind to stamp on accepted sockets. */
   unsigned char accept_kind;
@@ -597,7 +658,7 @@ struct us_poll_deleter_t {
 /* NULL if the loop refuses `fd` (e.g. ENOSPC at fs.epoll.max_user_watches), with the reason in errno. */
 inline struct us_poll_t *us_internal_start_poll(struct us_loop_t *loop, LIBUS_SOCKET_DESCRIPTOR fd, int poll_type,
                                                 unsigned int ext_size, int events) {
-    std::unique_ptr<struct us_poll_t, us_poll_deleter_t> p{us_create_poll(loop, 0, ext_size), {loop}};
+    std::unique_ptr<struct us_poll_t, us_poll_deleter_t> p{us_create_poll(loop, ext_size), {loop}};
     us_poll_init(p.get(), fd, poll_type);
     return us_poll_start_rc(p.get(), loop, events) == 0 ? p.release() : NULL;
 }

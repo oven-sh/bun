@@ -35,12 +35,11 @@ pub(crate) fn parse_lockfile(cx: &mut JsScope<'_>, cwd: &[u8]) -> bun_jsc::JsRes
         }
     });
 
-    // as long as we aren't migration from `package-lock.json`, leaving this undefined is okay
     // SAFETY: loading a lockfile runs no script, so nothing else reaches the manager meanwhile.
     let manager = unsafe { &mut *vm.package_manager() };
 
     let load_result: LoadResult =
-        lockfile_.load_from_dir::<true>(dir.fd(), Some(manager), &mut log);
+        lockfile_.load_from_dir::<true>(dir.fd(), cwd, Some(manager), &mut log);
 
     match load_result {
         LoadResult::Err(err) => {

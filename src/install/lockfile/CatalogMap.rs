@@ -255,28 +255,6 @@ impl CatalogMap {
         Ok(entry.value_ptr)
     }
 
-    pub(crate) fn parse_count(&mut self, expr: Expr, builder: &mut StringBuilder) {
-        if let Some(default_catalog) = expr.get(b"catalog") {
-            Self::count_catalog_group(&default_catalog, builder);
-        }
-
-        if let Some(catalogs) = expr.get(b"catalogs") {
-            catalogs.for_each_property(|catalog_name, _, catalog_value| {
-                builder.count(catalog_name);
-                Self::count_catalog_group(&catalog_value, builder);
-            });
-        }
-    }
-
-    fn count_catalog_group(group: &Expr, builder: &mut StringBuilder) {
-        group.for_each_property(|dep_name, _, version| {
-            builder.count(dep_name);
-            if let Some(version_str) = version.as_utf8_string_literal() {
-                builder.count(version_str);
-            }
-        });
-    }
-
     pub(crate) fn parse_append(
         &mut self,
         pm: &mut PackageManager,
@@ -464,23 +442,6 @@ impl CatalogMap {
             .sort(|names: &[String], _: &[Map], l: usize, r: usize| -> bool {
                 names[l].order(names[r], buf, buf) == Ordering::Less
             });
-    }
-
-    pub(crate) fn count(&self, string_bytes: &[u8], builder: &mut StringBuilder) {
-        let buf = string_bytes;
-        for (dep_name, dep) in self.default.keys().iter().zip(self.default.values()) {
-            builder.count(dep_name.slice(buf));
-            dep.count(buf, builder);
-        }
-
-        for (catalog_name, deps) in self.groups.keys().iter().zip(self.groups.values()) {
-            builder.count(catalog_name.slice(buf));
-
-            for (dep_name, dep) in deps.keys().iter().zip(deps.values()) {
-                builder.count(dep_name.slice(buf));
-                dep.count(buf, builder);
-            }
-        }
     }
 
     pub(crate) fn clone<PM: crate::dependency::NpmAliasRegistry>(

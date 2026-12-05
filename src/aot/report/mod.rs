@@ -3,6 +3,7 @@ pub mod build_rows;
 pub mod obfuscation_map;
 
 mod allocations;
+mod blocks;
 mod causes;
 mod code_forms;
 mod entry;
@@ -15,6 +16,7 @@ mod levels;
 mod message;
 mod model;
 mod names;
+mod outline;
 mod positions;
 mod runtime_use;
 mod source_texts;
@@ -35,8 +37,9 @@ pub use self::levels::{
     AccessColumn, CostCounts, LevelCounts, ProgramTotals, SiteTotals, compute_totals,
 };
 pub use self::message::{
-    ReportMessage, add_messages_to_log, is_json_report, is_message_report, write_lines,
+    ReportMessage, is_json_report, is_message_report, write_lines, write_messages,
 };
+pub use self::outline::{Links, Outline};
 pub use self::source_texts::{
     FunctionSources, ModuleLocator, ModuleOrigin, ModuleSource, SourceTexts,
 };
@@ -58,9 +61,8 @@ pub struct ReportInput<'a> {
 #[optimize(size)]
 pub fn collect_entries(input: &ReportInput<'_>, kinds: ExplainSet) -> Vec<ReportEntry> {
     let mut entries = Vec::new();
-    let collectors: [(ExplainSet, fn(&ReportInput<'_>, &mut Vec<ReportEntry>)); 9] = [
+    let collectors: [(ExplainSet, fn(&ReportInput<'_>, &mut Vec<ReportEntry>)); 8] = [
         (ExplainSet::TEXT, causes::collect_text),
-        (ExplainSet::TEXT, summary::collect_details),
         (ExplainSet::JSON, causes::collect_json),
         (ExplainSet::CHECKS, guards::collect_text),
         (ExplainSet::CHECKS_JSON, guards::collect_json),

@@ -22,7 +22,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
     let root = paths::without_trailing_sep(options.root.as_bytes());
     let global = options.vm.global();
 
-    let generic_action = "while initializing development server";
+    let generic_action = "Failed to start the development server";
     // FileSystem is a process-lifetime singleton; `init` interns the path into
     // the `DirnameStore` (process-lifetime arena) so no caller-side leak is
     // needed for the `'static` it stores.
@@ -66,7 +66,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
         Err(err) => {
             return Err(global.throw_error(
                 err,
-                "while initializing file watcher for development server",
+                "Failed to start the file watcher of the development server",
             ));
         }
     };
@@ -149,7 +149,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
     if let Err(err) = dev.bun_watcher.start() {
         return Err(global.throw_error(
             err,
-            "while initializing file watcher thread for development server",
+            "Failed to start the file watcher thread of the development server",
         ));
     }
 
@@ -205,12 +205,8 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
                 Ok(s) => s,
                 Err(e) => Output::panic(format_args!("unhandled {}", e)),
             };
-            // Note: `sys::Stat` is `libc::stat` on POSIX / `uv_stat_t` on
-            // Windows (where mtime is `mtim.sec`). Debug-only cache-bust key.
-            #[cfg(not(windows))]
-            bun_core::write_any_to_hasher(&mut h, stat.st_mtime as i64);
-            #[cfg(windows)]
-            bun_core::write_any_to_hasher(&mut h, stat.mtim.sec as i64);
+            // Debug-only cache-bust key.
+            bun_core::write_any_to_hasher(&mut h, bun_sys::stat_mtime(&stat).sec);
             h.update(crate::bake::get_hmr_runtime(bake::Side::Client).code);
             h.update(crate::bake::get_hmr_runtime(bake::Side::Server).code);
         } else {

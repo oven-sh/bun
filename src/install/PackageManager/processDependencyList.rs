@@ -66,11 +66,6 @@ impl<'a> ResolverContext for GitResolver<'a> {
         true
     }
 
-    fn count(&mut self, builder: &mut StringBuilder<'_>, _json: &Expr) {
-        builder.count(self.resolved);
-        builder.count(self.locked_repo.as_deref().unwrap_or_default());
-    }
-
     fn resolve(
         &mut self,
         builder: &mut StringBuilder<'_>,
@@ -111,10 +106,6 @@ struct TarballResolver<'a> {
 impl<'a> ResolverContext for TarballResolver<'a> {
     fn check_bundled_dependencies(&self) -> bool {
         true
-    }
-
-    fn count(&mut self, builder: &mut StringBuilder<'_>, _json: &Expr) {
-        builder.count(self.url);
     }
 
     fn resolve(
@@ -438,11 +429,6 @@ impl PackageManager {
                     // package.json doesn't exist, no dependencies to worry about but we need to decide on a name for the dependency
                     {
                         let mut builder = self.lockfile.string_builder();
-
-                        builder.count(&fallback_name);
-                        resolver.count(&mut builder, &Expr::default());
-
-                        bun_core::handle_oom(builder.allocate());
 
                         let name = builder.append::<ExternalString>(&fallback_name);
                         pkg.name = name.value;

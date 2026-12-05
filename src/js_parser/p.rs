@@ -2752,6 +2752,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 }
                 js_ast::StmtData::SReturn(mut ret) => {
                     if let Some(value) = ret.value.as_mut() {
+                        // `const value = call(); return value` is not a tail call. `return call()` is one, and it drops the frame of the function.
+                        if replacement.ends_in_call()
+                            && value.any_in_tail_position(&mut |last| {
+                                matches!(last.data, js_ast::ExprData::EIdentifier(id) if self.is_use_of(id.ref_, r#ref))
+                            })
+                        {
+                            return false;
+                        }
                         break 'brk js_ast::StoreRef::from_bump(value);
                     }
                 }
@@ -2826,6 +2834,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         false
     }
 
+    fn is_use_of(&self, used: Ref, r#ref: Ref) -> bool {
+        used.eql(r#ref)
+            || self.symbols[used.inner_index() as usize]
+                .link
+                .get()
+                .eql(r#ref)
+    }
+
     fn substitute_single_use_symbol_in_expr(
         &mut self,
         expr: Expr,
@@ -2843,12 +2859,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         'outer: {
             match expr.data {
                 js_ast::ExprData::EIdentifier(ident) => {
-                    if ident.ref_.eql(r#ref)
-                        || self.symbols[ident.ref_.inner_index() as usize]
-                            .link
-                            .get()
-                            .eql(r#ref)
-                    {
+                    if self.is_use_of(ident.ref_, r#ref) {
                         self.ignore_usage(r#ref);
                         return Substitution::Success(replacement);
                     }
@@ -4540,10 +4551,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 for item in stmt.items.iter() {
                     // `ClauseItem.alias` is an arena-owned `StoreStr` valid for 'a.
                     if item.alias.slice() != b"default" {
-                        self.log().add_error(
+                        self.log().add_error_fmt(
                             Some(self.source),
                             item.name.loc,
-                            b"This loader type only supports the \"default\" import",
+                            format_args!(
+                                "The \"{}\" loader only supports the \"default\" import",
+                                <&'static str>::from(loader)
+                            ),
                         );
                         break;
                     }
@@ -5156,7 +5170,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 self.log().add_range_error(
                     Some(self.source),
                     js_lexer::range_of_identifier(self.source, name.loc),
-                    b"An generator function expression cannot be named \"yield\"",
+                    b"A generator function expression cannot be named \"yield\"",
                 );
             }
         }

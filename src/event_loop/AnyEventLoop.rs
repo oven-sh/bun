@@ -255,23 +255,17 @@ impl EventLoopHandle {
         }
     }
 
-    /// As [`AnyEventLoop::tick`].
+    /// One turn of a mini loop, which waits if there is nothing to run.
     pub fn tick(self, context: *mut core::ffi::c_void) {
         match self {
-            EventLoopHandle::Js { owner } => {
-                owner.tick();
-                owner.auto_tick();
-            }
+            EventLoopHandle::Js { .. } => unreachable!(),
             EventLoopHandle::Mini(mini) => mini.tick_once(context),
         }
     }
 
     pub fn tick_once(self, context: *mut core::ffi::c_void) {
         match self {
-            EventLoopHandle::Js { owner } => {
-                owner.tick();
-                owner.auto_tick_active();
-            }
+            EventLoopHandle::Js { .. } => unreachable!(),
             EventLoopHandle::Mini(mini) => mini.tick_without_idle(context),
         }
     }
@@ -330,22 +324,11 @@ impl EventLoopHandle {
         }
     }
 
-    #[inline]
-    pub fn platform_event_loop(self) -> &'static UwsLoop {
-        self.r#loop()
-    }
-
     /// Alias for [`r#loop`](Self::r#loop) so callers spell `handle.loop_()`
     /// without the raw-identifier escape.
     #[inline]
     pub fn loop_(self) -> &'static UwsLoop {
         self.r#loop()
-    }
-
-    #[cfg(windows)]
-    #[inline]
-    pub fn uv_loop(self) -> *mut bun_io::Loop {
-        self.r#loop().uv_loop()
     }
 
     pub fn env(self) -> *mut DotEnvLoader {

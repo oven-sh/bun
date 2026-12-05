@@ -1,17 +1,23 @@
 import { Subprocess, spawn } from "bun";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import fs from "fs";
-import { bunEnv, bunExe, isPosix, randomPort, tempDir } from "harness";
+import { bunEnv, bunExe, isPosix, tempDir } from "harness";
 import { once } from "node:events";
 import net from "node:net";
 import { join } from "node:path";
 import stripAnsi from "strip-ansi";
 import { WebSocket } from "ws";
+import { reservedPort } from "../../_util/reserved-port";
 import { InspectorSession, JUnitReporter, connect } from "./junit-reporter";
 import { SocketFramer } from "./socket-framer";
 let inspectee: Subprocess;
 const anyPort = expect.stringMatching(/^\d+$/);
 const anyPathname = expect.stringMatching(/^\/[a-z0-9-]+$/);
+
+// The inspector listens with Bun.serve(), on whichever address that takes for "localhost".
+const probe = Bun.serve({ hostname: "localhost", port: 0, fetch: () => new Response() });
+const givenPort = await reservedPort((probe as unknown as { address: net.AddressInfo }).address.address);
+await probe.stop();
 
 /**
  * Get a function that creates a random `.sock` file in the specified temporary directory.
@@ -40,11 +46,11 @@ describe("websocket", () => {
       },
     },
     {
-      args: [`--inspect=${randomPort()}`],
+      args: [`--inspect=${givenPort}`],
       url: {
         protocol: "ws:",
         hostname: "localhost",
-        port: anyPort,
+        port: String(givenPort),
         pathname: anyPathname,
       },
     },

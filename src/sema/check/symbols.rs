@@ -4638,9 +4638,7 @@ impl<'p, 's> Checker<'p, 's> {
                     .insert(&self.task, (file, func), (ty, false), stored);
             }
             Err(open) => {
-                if self.may_be_in_flight(Query::Return(file, func)) {
-                    self.note_return_type_assigned_within(file, func, ty);
-                }
+                self.note_return_type_assigned_within(file, func, ty);
                 self.cache_provisionally(Query::Return(file, func), u64::from(ty.0), open);
             }
         }

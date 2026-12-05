@@ -82,6 +82,9 @@ fn literal_writes_functions_alone(hir: &File<'_>, literal: ExprId) -> bool {
         })
 }
 
+/// A literal has a layout of its own for the names that loops store to it, so their number is not bounded by the length of the file.
+const MOST_NAMES_FROM_LOOPS: usize = 1 << 16;
+
 type Member = (PropertyKeyId, ObjectMemberKind);
 type Members = SmallVec<[Member; 8]>;
 type KeyDescription = SmallVec<[u8; 24]>;
@@ -1776,7 +1779,7 @@ impl FileLowering<'_, '_, '_, '_> {
 
     fn texts_of_written_list(&self, list: ExprId) -> Option<SmallVec<[Atom; 2]>> {
         let hir = self.hir;
-        let ExprKind::Array(elements) = hir[self.find_literal_held_by(list)?].kind else {
+        let ExprKind::Array(elements) = hir[list].kind else {
             return None;
         };
         let texts =
@@ -1867,16 +1870,24 @@ impl FileLowering<'_, '_, '_, '_> {
             return;
         }
         let lists = self.collect_iterated_lists(expressions.of(ExprTag::Call));
+        let mut texts_of_lists: FxHashMap<ExprId, Option<SmallVec<[Atom; 2]>>> =
+            FxHashMap::default();
+        let mut added: FxHashSet<(ExprId, ExprId)> = FxHashSet::default();
+        let mut number_of_names = 0;
         for (key, literal) in stores {
-            if let Some(&list) = lists.get(&key)
-                && let Some(texts) = self.texts_of_written_list(list)
+            let Some(list) = (lists.get(&key)).and_then(|&list| self.find_literal_held_by(list))
+            else {
+                continue;
+            };
+            let texts = texts_of_lists
+                .entry(list)
+                .or_insert_with(|| self.texts_of_written_list(list));
+            if let Some(texts) = texts
+                && number_of_names + texts.len() <= MOST_NAMES_FROM_LOOPS
+                && added.insert((literal, list))
             {
-                let names = laid.entry(literal).or_default();
-                for text in texts {
-                    if !names.contains(&text) {
-                        names.push(text);
-                    }
-                }
+                number_of_names += texts.len();
+                laid.entry(literal).or_default().extend_from_slice(texts);
             }
         }
     }
@@ -1905,16 +1916,17 @@ impl FileLowering<'_, '_, '_, '_> {
                 defined_otherwise.insert((object, name));
                 continue;
             }
-            let names = defined.entry(object).or_default();
-            if !names.contains(&name) {
-                names.push(name);
-            }
+            defined.entry(object).or_default().push(name);
         }
         for (literal, names) in &mut defined {
             names.retain(|name| !defined_otherwise.contains(&(*literal, *name)));
         }
         defined.retain(|_, names| !names.is_empty());
         self.add_names_from_loops(&expressions, &mut defined);
+        for names in defined.values_mut() {
+            let mut known: FxHashSet<Atom> = FxHashSet::default();
+            names.retain(|name| known.insert(*name));
+        }
         defined
     }
 
@@ -1935,11 +1947,8 @@ impl FileLowering<'_, '_, '_, '_> {
                 laid.push((key, ObjectMemberKind::Field));
             }
         }
-        for (key, kind) in laid {
-            if !members.iter().any(|&(listed, _)| listed == key) {
-                members.push((key, kind));
-            }
-        }
+        let mut listed: FxHashSet<PropertyKeyId> = members.iter().map(|&(key, _)| key).collect();
+        members.extend(laid.into_iter().filter(|&(key, _)| listed.insert(key)));
         Some(self.untyped_layout_made_at(&members, Some(literal)))
     }
 
@@ -2271,6 +2280,39 @@ mod tests {
     use bun_sema::atom::known;
 
     use super::*;
+    use crate::compile::testing::lower_program_without;
+    use crate::lower::LeftOutDeclarations;
+
+    fn count_fields_of_layouts(program: &str) -> Vec<usize> {
+        let lowered =
+            lower_program_without(&[("a.js", program)], |_| LeftOutDeclarations::default());
+        let layouts = lowered[0].1.fragment.layouts.iter();
+        layouts.map(|(_, layout)| layout.fields.len()).collect()
+    }
+
+    #[test]
+    fn names_of_lists_are_fields_of_literals() {
+        const PROGRAM: &str = r#"const o = {}, first = ["c", "a"], second = ["b", "a", "b"];
+for (const name of first) o[name] = 1;
+for (const name of second) o[name] = 2;
+for (const name of first) o[name] = 3;
+["d", "c"].forEach(name => { o[name] = 4; });
+Object.defineProperty(o, "e", { get() { return 1; } });
+Object.defineProperty(o, "e", { get() { return 2; } });
+Object.defineProperty(o, "a", { get() { return 3; } });
+"#;
+        let counts = count_fields_of_layouts(PROGRAM);
+        assert!(counts.contains(&5), "{counts:?}");
+    }
+
+    #[test]
+    fn few_literals_hold_the_names_of_a_long_list() {
+        let names: Vec<String> = (0..1000).map(|it| format!("\"n{it}\"")).collect();
+        let stores = "({})[name] = 1;\n".repeat(200);
+        let program = format!("for (const name of [{}]) {{\n{stores}}}", names.join(","));
+        let count: usize = count_fields_of_layouts(&program).into_iter().sum();
+        assert!((1000..=MOST_NAMES_FROM_LOOPS).contains(&count), "{count}");
+    }
 
     #[test]
     fn order_is_known_of_the_list_that_was_put_in_order() {

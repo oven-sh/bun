@@ -257,6 +257,53 @@ enum InitializerHolder {
     Above(Atom),
 }
 
+/// Says that a walk from name to name goes in a circle, some steps after it has closed. For a walk
+/// whose next name depends on the last alone, and whose answer is none where it goes in a circle.
+#[derive(Default)]
+pub struct CircleOfNames {
+    kept: Option<SymbolId>,
+    steps: usize,
+    steps_until_next: usize,
+}
+
+impl CircleOfNames {
+    pub fn is_closed_by(&mut self, name: SymbolId) -> bool {
+        if self.kept == Some(name) {
+            return true;
+        }
+        if self.steps == self.steps_until_next {
+            self.kept = Some(name);
+            self.steps_until_next = 2 * self.steps + 1;
+            self.steps = 0;
+        }
+        self.steps += 1;
+        false
+    }
+}
+
+/// The names that a walk has followed. The walks have no limit: whoever lists what is stored under
+/// paths, or who calls a function, takes the only one it finds for the only one there is.
+#[derive(Default)]
+struct FollowedNames {
+    few: SmallVec<[SymbolId; 4]>,
+    many: FxHashSet<SymbolId>,
+}
+
+impl FollowedNames {
+    const FEW: usize = 16;
+
+    fn contains(&self, name: SymbolId) -> bool {
+        self.few.contains(&name) || self.many.contains(&name)
+    }
+
+    fn push(&mut self, name: SymbolId) {
+        match self.few.len() < Self::FEW {
+            true => self.few.push(name),
+            false => _ = self.many.insert(name),
+        }
+    }
+}
+
 /// The names that lead from a variable to a property: `ns.math.Vector`, outermost last.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PropertyPath {
@@ -271,7 +318,7 @@ fn find_property_path(
     mut expression: ExprId,
 ) -> Option<PropertyPath> {
     let mut names = SmallVec::new();
-    let mut followed: SmallVec<[SymbolId; 4]> = SmallVec::new();
+    let mut followed = FollowedNames::default();
     loop {
         expression = hir.skip_type_assertions(expression);
         if let Some((object, MemberKey::Name(name))) = hir.member_key(expression) {
@@ -283,7 +330,7 @@ fn find_property_path(
             continue;
         }
         let root = bound_symbol(hir, bound, expression)?;
-        if !followed.contains(&root)
+        if !followed.contains(root)
             && let Some(initializer) = find_stable_initializer(hir, bound, expression)
             && hir
                 .member_key(hir.skip_type_assertions(initializer))
@@ -293,7 +340,7 @@ fn find_property_path(
             expression = initializer;
             continue;
         }
-        if !followed.contains(&root)
+        if !followed.contains(root)
             && let Some(argument) = find_argument_in_place(hir, bound, root)
         {
             followed.push(root);
@@ -346,19 +393,19 @@ pub(super) fn find_named_literal(
         return Some(literal);
     }
     let mut value = hir.skip_type_assertions(name);
-    let mut followed: SmallVec<[SymbolId; 4]> = SmallVec::new();
+    let mut circle = CircleOfNames::default();
+    let is_name = matches!(hir[value].kind, ExprKind::Ident(_));
     while matches!(hir[value].kind, ExprKind::Ident(_)) {
         let symbol = bound_symbol(hir, bound, value)?;
-        if followed.contains(&symbol) {
+        if circle.is_closed_by(symbol) {
             return None;
         }
-        followed.push(symbol);
         let held = find_stable_initializer(hir, bound, value)
             .or_else(|| find_argument_of_only_call(hir, bound, symbol))?;
         value = hir.skip_type_assertions(held);
     }
     let is_literal = matches!(hir[value].kind, ExprKind::Object(_));
-    (is_literal && !followed.is_empty()).then_some(value)
+    (is_literal && is_name).then_some(value)
 }
 
 /// The one call of a function that is called where it is written, or of the copy of a factory.
@@ -1470,5 +1517,30 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             FnOwner::Stmt(_) => unreachable!("a declared function has a name"),
             FnOwner::None | FnOwner::Member(_) | FnOwner::Type(_) => true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_walk_goes_in_a_circle_only_where_a_name_comes_back() {
+        for tail in 0..40 {
+            for length in 1..40 {
+                let mut circle = CircleOfNames::default();
+                let step_of = |at: u32| match at < tail + length {
+                    true => at,
+                    false => tail + (at - tail) % length,
+                };
+                let closed = (0..).find(|&at| circle.is_closed_by(SymbolId(step_of(at))));
+                let first_return = tail + length;
+                let closed = closed.expect("the walk is found to go in a circle");
+                assert!(closed >= first_return, "{tail} {length} {closed}");
+                assert!(closed <= 4 * first_return + 4, "{tail} {length} {closed}");
+            }
+        }
+        let mut straight = CircleOfNames::default();
+        assert!((0..10_000).all(|at| !straight.is_closed_by(SymbolId(at))));
     }
 }

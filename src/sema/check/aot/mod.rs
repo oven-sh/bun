@@ -49,6 +49,7 @@ pub use builtin_types::{
     BuiltinValuePath, BuiltinValuePathList, Denotation,
 };
 pub(crate) use const_inlining::ConstLocalPrefixes;
+pub use constructor_evidence::CircleOfNames;
 pub use diagnostic_class::DiagnosticClass;
 pub use diagnostic_effect::{Effect, FileOrigin, effect_of};
 pub use diagnostic_subject::{DiagnosticSubject, containers_completed_by_bun_types};

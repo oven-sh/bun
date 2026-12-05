@@ -785,7 +785,7 @@ describe("bundler files option", () => {
       `);
       expect(result).toEqual({
         success: false,
-        logs: ['ModuleNotFound resolving "<entry point>" (entry point)'],
+        logs: ['Could not find the entry point "<entry point>"'],
       });
     });
   });
@@ -906,7 +906,7 @@ describe("bundler files option", () => {
       });
 
       expect(result.logs.map(String)).toEqual([
-        expect.stringMatching(/^BuildMessage: ModuleNotFound resolving ".*missing\.js" \(entry point\)$/),
+        expect.stringMatching(/^BuildMessage: Could not find the entry point ".*missing\.js"$/),
       ]);
       expect(result.success).toBe(false);
     });

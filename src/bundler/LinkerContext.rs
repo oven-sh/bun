@@ -426,7 +426,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                         Some(&sources[html_import as usize]),
                         bun_ast::Loc::EMPTY,
                         format_args!(
-                            "{} is imported as an HTML page, but the build has no page of it",
+                            "{} is imported as an HTML page, but the browser build did not bundle it",
                             bun_core::fmt::quote(path.pretty)
                         ),
                     );

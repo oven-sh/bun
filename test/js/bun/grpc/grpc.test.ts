@@ -795,6 +795,14 @@ describe.concurrent("sizes", () => {
     expect(await failure(it.client.clientStream([tooLong]))).toMatchObject({ code: Status.RESOURCE_EXHAUSTED });
   });
 
+  test("a handler runs in the module graph of its server", async () => {
+    using graph = new Bun.ModuleGraph();
+    await using server = graph.run(() => Bun.serve({ port: 0, http2: true, fetch: () => new Response() }));
+    const unary = () => ({ text: String(Bun.ModuleGraph.current === graph) });
+    server.reload({ routes: Echo.routes({ unary } as any) });
+    expect((await new Echo.Client(server.url).unary({})).text).toBe("true");
+  });
+
   test("a slow handler holds the client back", async () => {
     const release = Promise.withResolvers<void>();
     await using it = serve({
@@ -942,6 +950,26 @@ describe.concurrent("what the server makes of a request", () => {
       session.close();
     }
   }
+
+  test("expect: 100-continue for a stream that is longer than maxRequestBodySize", async () => {
+    await using it = serve(echo, {}, { maxRequestBodySize: 8 });
+    const body = Buffer.concat([frame(message), frame(message)]);
+    const session = http2.connect(it.server.url);
+    try {
+      const stream = session.request({
+        ":method": "POST",
+        ":path": "/test.v1.Echo/ClientStream",
+        "content-type": "application/grpc",
+        "content-length": body.length,
+        "expect": "100-continue",
+      });
+      await once(stream, "continue");
+      stream.resume().end(body);
+      expect((await once(stream, "trailers"))[0]["grpc-status"]).toBe("0");
+    } finally {
+      session.close();
+    }
+  });
 
   test("the response is headers, a message and trailers", async () => {
     await using it = serve(echo);

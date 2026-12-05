@@ -12,6 +12,7 @@ use core::ptr;
 
 use bun_event_loop::EventLoopTimer::{Clock, EventLoopTimer, OwnedTimer, Tag};
 
+use crate::abort_signal::WebCore__AbortSignal__addListener;
 use crate::virtual_machine::SweepResult;
 use crate::{AbortSignal, AbortSignalRef, JSValue, JsCell, VirtualMachineRef};
 
@@ -210,14 +211,14 @@ impl ScriptExecutionContext {
         self.stopped.set(true);
         self.stop_again_queued.set(false);
         let result = self.stop_handles(reason);
-        self.close_sockets();
+        self.close_sockets(reason);
         result
     }
 
     /// Close every client socket of a graph's context (its script is told nothing).
-    fn close_sockets(&self) {
+    fn close_sockets(&self, reason: StopReason) {
         if let Some(groups) = self.socket_groups.get() {
-            groups.close_all();
+            groups.close_all(reason);
         }
     }
 
@@ -343,7 +344,7 @@ pub struct AbortHandle {
     signal: JsCell<Option<AbortSignalRef>>,
     /// Its context stopped it, or had already stopped when it was armed.
     context_stopped: core::cell::Cell<bool>,
-    /// The owner never runs script by itself, like the sink of an idle `process.stdout`.
+    /// The owner never runs script by itself, like the sink of an idle `process.stdout`, or has a keep-alive to say so.
     only_waits_to_be_closed: core::cell::Cell<bool>,
 }
 
@@ -424,15 +425,15 @@ impl AbortHandle {
         handle.unfollow();
         let raw = signal.get();
         handle.signal.set(Some(signal));
-        // `AbortSignal` is an `opaque_ffi!` handle; the ref just stored keeps it live.
-        let signal = AbortSignal::opaque_ref(raw);
-        signal.add_listener(this.cast(), Self::signal_fired);
+        // SAFETY: the ref just stored keeps `raw` live, and C++ does not touch it after a callback that dropped the ref.
+        // The listener is removed (`unfollow`) before the handle moves or drops.
+        unsafe { WebCore__AbortSignal__addListener(raw, this.cast(), Self::signal_fired) };
     }
 
-    extern "C" fn signal_fired(this: *mut core::ffi::c_void, reason: JSValue) {
+    /// SAFETY: `this` is a handle as [`follow`](Self::follow) takes it.
+    unsafe extern "C" fn signal_fired(this: *mut core::ffi::c_void, reason: JSValue) {
         let this = this.cast::<AbortHandle>();
-        // SAFETY: registered in `follow` with the handle's address; the
-        // listener is removed (`unfollow`) before the handle moves or drops.
+        // SAFETY: fn contract.
         unsafe { ((*this).on_abort)(this, AbortCause::Signal(reason)) }
     }
 

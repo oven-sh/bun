@@ -53,17 +53,6 @@ impl PendingConnect {
         list.push(this);
     }
 
-    pub(crate) fn abort_waiter(list: &mut [Box<Self>], async_http_id: u32) -> bool {
-        for pending in list {
-            let mut waiters = pending.waiters.iter();
-            if let Some(at) = waiters.position(|it| it.async_http_id == async_http_id) {
-                pending.waiters.swap_remove(at).fail(crate::Error::Aborted);
-                return true;
-            }
-        }
-        false
-    }
-
     pub(crate) fn matches(
         &self,
         hostname: &[u8],

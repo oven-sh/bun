@@ -65,12 +65,12 @@ unsafe extern "C" {
         each: unsafe extern "C" fn(*mut core::ffi::c_void, Bytes) -> bool,
     );
     fn Bun__AOT__forEachCountedFile(
-        vm: *mut crate::VM,
+        vm: &crate::VM,
         context: *mut core::ffi::c_void,
         each: unsafe extern "C" fn(*mut core::ffi::c_void, Bytes, *const u64, usize),
     );
     fn Bun__AOT__forEachFirstLoad(
-        vm: *mut crate::VM,
+        vm: &crate::VM,
         context: *mut core::ffi::c_void,
         each: unsafe extern "C" fn(*mut core::ffi::c_void, Bytes, bool),
     );
@@ -515,7 +515,7 @@ pub fn for_each_counted_file(global: &JSGlobalObject, mut each: &mut dyn FnMut(&
     }
     let context = (&raw mut each).cast::<core::ffi::c_void>();
     // SAFETY: the VM is that of this thread, and `context` outlives the call, which does not keep it.
-    unsafe { Bun__AOT__forEachCountedFile(global.vm_ptr(), context, call) };
+    unsafe { Bun__AOT__forEachCountedFile(global.vm(), context, call) };
 }
 
 /// `Bun__AOT__isLoadedSynchronously`: the first load of a CommonJS file decides for every realm of the process, as the text that
@@ -536,7 +536,7 @@ pub fn for_each_first_load(global: &JSGlobalObject, mut each: &mut dyn FnMut(&[u
     }
     let context = (&raw mut each).cast::<core::ffi::c_void>();
     // SAFETY: the VM is that of this thread, and `context` outlives the call, which does not keep it.
-    unsafe { Bun__AOT__forEachFirstLoad(global.vm_ptr(), context, call) };
+    unsafe { Bun__AOT__forEachFirstLoad(global.vm(), context, call) };
 }
 
 /// What `for_each_first_load` named in the process that ran the test files before those of this one.
@@ -948,8 +948,8 @@ fn use_image_on_this_thread(program: &'static CompiledProgram) {
         descriptor: file.descriptor,
         offset: file.offset,
     });
-    // SAFETY: the image is part of the `'static` graph, which is never unmapped. `file` and
-    // `identity` outlive the call.
+    // SAFETY: the image is part of the `'static` graph, which stays mapped (its code may move and
+    // leave zeros behind). `file` and `identity` outlive the call.
     let raw_verdict = unsafe {
         Bun__AOT__useImage(
             image_of(program),
@@ -1193,7 +1193,7 @@ fn sentence_of(verdict: ImageVerdict) -> Option<&'static str> {
         ImageVerdict::StampMismatch => "the compiler that built it doesn't match the runtime in this executable. Rebuild it",
         ImageVerdict::IdentityMismatch => "it was built for a different build of Bun than the one in this executable. Rebuild it",
         #[cfg(not(bun_refuses_execute_only_start))]
-        ImageVerdict::CodeAtFixedAddress => "its code can't be placed at a random address here, and it doesn't run at a fixed one. The system refuses to map the file as executable memory and to move the loaded code with mremap (Linux 5.13 or later)",
+        ImageVerdict::CodeAtFixedAddress => "its code can't be placed at a random address here, and it doesn't run at a fixed one. The system refuses to map the file as executable memory and to move the loaded code with mremap",
         #[cfg(bun_refuses_execute_only_start)]
         ImageVerdict::CodeAtFixedAddress => "its code can't be placed at a random address here, and it doesn't run at a fixed one. The system refuses to map the file as executable memory",
         ImageVerdict::OutsideItsSegments => "its header names code or data outside the segments the executable loads them in. Something modified the executable after it was built",

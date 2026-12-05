@@ -110,9 +110,9 @@ fn call_macro(
                     Some(source),
                     import_range,
                     format_args!(
-                        "{} resolving macro \"{}\"",
+                        "Could not resolve the macro \"{}\": {}",
+                        bstr::BStr::new(import_record_path),
                         e.name(),
-                        bstr::BStr::new(import_record_path)
                     ),
                 );
                 return Err(e.into());
@@ -221,7 +221,7 @@ fn __bun_macro_context_call(
         function_name,
     )
     .map_err(|e| {
-        // visit_expr only prints a fallback "macro threw exception" when
+        // visit_expr only prints a fallback "This macro threw an exception" when
         // nothing was added to the log; record the specific cause here so
         // errors like ToJSError's "Cannot convert argument type to JS"
         // reach the user (03830.test.ts snapshot asserts on this).
@@ -229,7 +229,7 @@ fn __bun_macro_context_call(
             log.add_error_fmt(
                 Some(source),
                 caller_loc,
-                format_args!("\"{}\" error in macro", e.name()),
+                format_args!("The macro failed: {}", e.name()),
             );
         }
         bun_js_parser::Error::MacroFailed
@@ -287,16 +287,12 @@ fn load_macro(
     let loaded_result =
         vm.load_macro_entry_point(input_specifier, function_name, specifier, hash)?;
 
-    // SAFETY: `loaded_result` is a live heap-allocated `JSInternalPromise`
-    // returned by `loadAndEvaluateModule`.
-    let unwrapped =
-        unsafe { (*loaded_result).unwrap(vm.jsc_vm(), jsc::PromiseUnwrapMode::LeaveUnhandled) };
+    let unwrapped = loaded_result.unwrap(vm.jsc_vm(), jsc::PromiseUnwrapMode::LeaveUnhandled);
     if let jsc::PromiseResult::Rejected(result) = unwrapped {
         vm.run_with_api_lock(|| {
-            // SAFETY: `vm.global` is the live per-thread global; `loaded_result`
-            // is a live promise cell.
-            let (global, promise) = unsafe { (&*vm.global.get(), (*loaded_result).to_js()) };
-            vm.unhandled_rejection(global, result, promise);
+            // SAFETY: `vm.global` is the live per-thread global.
+            let global = unsafe { &*vm.global.get() };
+            vm.unhandled_rejection(global, result, loaded_result.to_js());
         });
         return Err(crate::Error::MacroLoadError);
     }
@@ -475,7 +471,7 @@ impl<'a> Run<'a> {
                     self.caller.loc,
                     // `JSType` derives `Debug` (not `IntoStaticStr`).
                     format_args!(
-                        "cannot coerce {} ({:?}) to Bun's AST. Please return a simpler type",
+                        "A macro cannot return a {} ({:?}): return a simpler value, such as a string, number, array or plain object",
                         bstr::BStr::new(name),
                         value.js_type(),
                     ),
@@ -511,8 +507,7 @@ impl<'a> Run<'a> {
                 let mut blob_ = None;
 
                 if value.js_type() == jsc::JSType::DOMWrapper {
-                    // LAYERING: `Response`/`Request` (and their `BodyMixin::
-                    // get_blob_without_call_frame`) live in `bun_runtime::
+                    // LAYERING: `Response`/`Request` (and their `blob()`) live in `bun_runtime::
                     // webcore`, which depends on this crate. The downcast +
                     // body-extract is dispatched through `RuntimeHooks` (the
                     // established §Dispatch cycle-break) so the data shapes
@@ -605,14 +600,10 @@ impl<'a> Run<'a> {
                 );
                 *_entry.value_ptr = expr;
 
-                // SAFETY: tag ensures `value` is an object.
                 let obj = value.get_object().expect("unreachable");
-                // SAFETY: `obj` is a live JSC heap cell; `'a` is bounded by the
-                // surrounding stack frame.
-                let obj_ref = unsafe { &*obj };
                 let object_iter = JSPropertyIterator::init(
                     self.global,
-                    obj_ref,
+                    obj,
                     JSPropertyIteratorOptions::new(false, true),
                 )?;
                 // `object_iter` dropped at scope exit (was `defer object_iter.deinit()`)
@@ -705,11 +696,7 @@ impl<'a> Run<'a> {
                 if rejected
                     || promise_result.is_error()
                     || promise_result.is_aggregate_error(self.global)
-                    // `JSGlobalObject::vm()` returns `&VM`;
-                    // `is_exception` takes `*mut VM` (FFI passthrough). The
-                    // C++ side never writes through it.
-                    || promise_result
-                        .is_exception(std::ptr::from_ref::<jsc::VM>(self.global.vm()).cast_mut())
+                    || promise_result.is_exception(self.global.vm())
                 {
                     vm.unhandled_rejection(self.global, promise_result, promise.as_value());
                     return Err(MacroError::MacroFailed);
@@ -728,7 +715,7 @@ impl<'a> Run<'a> {
             self.caller.loc,
             // `JSType` derives `Debug` (not `IntoStaticStr`).
             format_args!(
-                "cannot coerce {:?} to Bun's AST. Please return a simpler type",
+                "A macro cannot return a {:?}: return a simpler value, such as a string, number, array or plain object",
                 value.js_type(),
             ),
         );

@@ -43,6 +43,7 @@ use crate::server::html_bundle;
 
 #[path = "bundle_thread.rs"]
 mod bundle_thread;
+pub(crate) use bundle_thread::{StuckBuildsProbe, park, unpark};
 #[path = "compile_ahead_of_time.rs"]
 mod compile_ahead_of_time;
 
@@ -114,7 +115,8 @@ struct CallerOfTheBuild {
 impl CallerOfTheBuild {
     fn tombstone_plugins(&self) {
         if let Some(plugins) = self.plugins {
-            Plugin::opaque_ref(plugins.as_ptr()).tombstone();
+            // SAFETY: `BundleJs.owner` keeps them, or its route keeps its server, whose plugins both callers of `Route::on_plugins_resolved` pass.
+            unsafe { plugins.as_ref() }.tombstone();
         }
     }
 }
@@ -143,21 +145,19 @@ impl BundleJs {
 }
 
 impl JSBundleCompletionTask {
-    /// Takes a process-keepalive ref and hands the build to the bundle thread.
+    /// Takes a process-keepalive ref and hands the build to the bundle thread. `call` is what `park` returned.
     pub(crate) fn schedule(
         config: JSBundlerConfig,
         global_this: &JSGlobalObject,
         context: jsc::ContextId,
         owner: BuildOwner,
+        call: Option<u64>,
     ) {
         let vm = global_this.bun_vm();
         let plugins = match &owner {
             BuildOwner::Promise { plugins, .. } => plugins.as_ref().map(OwnedPlugin::as_non_null),
             BuildOwner::Route { plugins, .. } => *plugins,
         };
-        if let Some(plugins) = plugins {
-            Plugin::opaque_ref(plugins.as_ptr()).freeze_filters();
-        }
         let js = bun_core::heap::alloc_nn(BundleJs {
             global_this: BackRef::new(global_this),
             owner,
@@ -174,9 +174,14 @@ impl JSBundleCompletionTask {
         // SAFETY: `js` stays where it is until `finish` takes the task and frees it. Until then it
         // keeps the plugins, or the route in it keeps the server that does.
         let (js, plugins) = unsafe {
+            js.as_ref().abort_handle.set_only_waits_to_be_closed();
+            js.as_ref().caller.handle.set_only_waits_to_be_closed();
             jsc::AbortHandle::arm_owner(js.as_ptr(), vm.root_context());
             if let Some(caller) = vm.as_graph_context(vm.context_of(context)) {
                 jsc::AbortHandle::arm_owner(&raw mut (*js.as_ptr()).caller, caller);
+            }
+            if let Some(plugins) = plugins {
+                plugins.as_ref().freeze_filters();
             }
             (JsPtr::new(js), plugins.map(|plugins| JsPtr::new(plugins)))
         };
@@ -192,10 +197,10 @@ impl JSBundleCompletionTask {
             declarations: None,
             js,
         });
-        bundle_thread::enqueue(task, vm.ticket());
+        bundle_thread::enqueue(task, vm, call);
     }
 
-    fn fail_to_start(mut self: Box<Self>, err: &std::io::Error, ticket: &jsc::Ticket) {
+    fn fail_to_start(mut self: Box<Self>, err: &dyn core::fmt::Display, ticket: &jsc::Ticket) {
         self.log.add_error_fmt(
             None,
             bun_ast::Loc::EMPTY,
@@ -320,7 +325,7 @@ impl JSBundleCompletionTask {
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!(
-                        "{} writing declaration files to {}",
+                        "could not write declaration files to {1}: {0}",
                         bstr::BStr::new(error.name()),
                         bstr::BStr::new(outdir.as_bytes())
                     ),
@@ -334,7 +339,7 @@ impl JSBundleCompletionTask {
     /// BundlePlugin.ts; false means the caller should resolve immediately.
     fn run_on_end_callbacks(
         global_this: &JSGlobalObject,
-        plugin: &mut Plugin,
+        plugin: &Plugin,
         promise: &JSPromise,
         build_result: JSValue,
         rejection: jsc::JsResult<JSValue>,
@@ -343,13 +348,10 @@ impl JSBundleCompletionTask {
         Ok(value != JSValue::UNDEFINED)
     }
 
-    fn plugins_mut(&mut self) -> Option<&mut Plugin> {
-        self.plugins.map(|p| Plugin::opaque_mut(p.as_ptr()))
-    }
-
     fn to_js_error(
         &mut self,
-        promise: &mut JSPromise,
+        promise: &JSPromise,
+        plugins: Option<&Plugin>,
         global_this: &JSGlobalObject,
     ) -> jsc::JsResult<()> {
         let throw_on_error = self.config.throw_on_error;
@@ -365,17 +367,13 @@ impl JSBundleCompletionTask {
             Err(e) => return promise.reject(global_this, Err(e)),
         };
 
-        let did_handle_callbacks = if self.plugins.is_some() {
-            // Compute `rejection` before borrowing the plugin so `&self.log`
-            // does not overlap the `&mut self` taken by `plugins_mut()`.
+        let did_handle_callbacks = if let Some(plugin) = plugins {
             let rejection = if throw_on_error {
                 self.log
                     .to_js_aggregate_error(global_this, format_args!("Bundle failed"))
             } else {
                 Ok(JSValue::UNDEFINED)
             };
-            // Checked `is_some` above; accessor encapsulates the deref.
-            let plugin = self.plugins_mut().unwrap();
             match Self::run_on_end_callbacks(global_this, plugin, promise, build_result, rejection)
             {
                 Ok(b) => b,
@@ -677,8 +675,8 @@ impl JSBundleCompletionTask {
                 }
                 Ok(())
             }
-            BuildOwner::Promise { promise, .. } if deliver => {
-                self.settle(promise.swap(), &global_this)
+            BuildOwner::Promise { promise, plugins } if deliver => {
+                self.settle(promise.swap(), plugins.as_deref(), &global_this)
             }
             BuildOwner::Promise { .. } => Ok(()),
         }
@@ -686,7 +684,8 @@ impl JSBundleCompletionTask {
 
     fn settle(
         &mut self,
-        promise: &mut JSPromise,
+        promise: &JSPromise,
+        plugins: Option<&Plugin>,
         global_this: &JSGlobalObject,
     ) -> bun_event_loop::JsResult<()> {
         if let Ok(build) = &mut self.result
@@ -714,7 +713,7 @@ impl JSBundleCompletionTask {
         }
 
         match &mut self.result {
-            Err(_) => return self.to_js_error(promise, global_this),
+            Err(_) => return self.to_js_error(promise, plugins, global_this),
             Ok(build) => {
                 let output_files = &mut build.output_files;
                 let output_files_js =
@@ -793,7 +792,7 @@ impl JSBundleCompletionTask {
                     );
                 }
 
-                let did_handle_callbacks = if let Some(plugin) = self.plugins_mut() {
+                let did_handle_callbacks = if let Some(plugin) = plugins {
                     match Self::run_on_end_callbacks(
                         global_this,
                         plugin,
@@ -1104,18 +1103,28 @@ impl JSBundleCompletionTask {
         Ok(config)
     }
 
-    fn run(mut self: Box<Self>, ticket: jsc::Ticket, generation: bun_core::Generation) {
+    fn run(
+        mut self: Box<Self>,
+        ticket: jsc::Ticket,
+        seat: &bundle_thread::Seat,
+        generation: bun_core::Generation,
+    ) {
         let heap = Arena::new();
         let mut ast_memory_store = bun_ast::ASTMemoryAllocator::default();
         // Declared here so that it drops after `ticket.post`.
         let mut transpiler = None;
         let _ast_scope = ast_memory_store.enter();
 
-        self.result = self.build(&mut transpiler, &heap, &ticket, generation);
+        if seat.has_turn() {
+            self.result = self.build(&mut transpiler, &heap, &ticket, seat, generation);
+        }
 
         // It knows a source by its address, and the log outlives the sources.
         self.log.line_column_tracker = None;
-        if let Some(declarations) = self.declarations.take() {
+        // Without the turn, what the checker has emitted is another build's.
+        if let Some(declarations) = self.declarations.take()
+            && seat.has_turn()
+        {
             self.add_declarations(&declarations);
         }
         ticket.post(ConcurrentTask::create_boxed(self));
@@ -1171,6 +1180,7 @@ impl JSBundleCompletionTask {
         transpiler: &'a mut Option<Transpiler<'a>>,
         heap: &'a Arena,
         ticket: &'a jsc::Ticket,
+        seat: &'a bundle_thread::Seat,
         generation: bun_core::Generation,
     ) -> bun_bundler::Result<BuildResult> {
         let log = &mut self.log;
@@ -1187,8 +1197,9 @@ impl JSBundleCompletionTask {
         let worker_pool = Some(NonNull::from(WorkPool::get()));
         let plugins = self.plugins.map(JsPtr::as_non_null);
         let completion = dispatch::CompletionHandle {
-            cancelled: &bundle_thread::CANCELLED,
+            cancelled: &seat.cancelled,
             poster: ticket,
+            turn: seat,
         };
         let file_map = (!config.files.map.is_empty()).then_some(&config.files);
         let entry_points: Vec<&[u8]> = config.entry_points.keys().iter().map(|b| &**b).collect();

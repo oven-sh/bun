@@ -12,7 +12,8 @@ use bun_http_jsc::headers_jsc::try_from_fetch_headers;
 use bun_http_types::ETag::Header;
 use bun_jsc::bindgen::{JsHeap, JsScope};
 use bun_jsc::{
-    ArrayBuffer, ContextId, FetchHeaders, GlobalRef, JSUint8Array, JSValue, JsCell, JsRef, JsResult,
+    ArrayBuffer, ContextId, FetchHeaders, GlobalRef, JSUint8Array, JSValue, JsCell, JsRef,
+    JsResult, VM,
 };
 use bun_ptr::RefPtr;
 use bun_removable_features::removable_definition;
@@ -184,6 +185,7 @@ impl GrpcCall {
             }
         };
 
+        response.accept_request_body_of_any_size(request);
         let (global, config) = (server.global_this(), server.config());
         let call = RefPtr::new(GrpcCall {
             ref_count: Cell::new(1),
@@ -213,7 +215,7 @@ impl GrpcCall {
             // The timer of a socket ticks every 4 seconds.
             let seconds = (timeout.div_ceil(1000) + 4).min(255) as u8;
             if config.idle_timeout != 0 && seconds > config.idle_timeout {
-                response.timeout(seconds);
+                AnyResponse::H2(response).timeout(seconds);
             }
             if timeout <= LONGEST_TIMER_MS {
                 let due = Timespec::ms_from_now(TimespecMockMode::ForceRealTime, timeout as i64);
@@ -260,7 +262,7 @@ impl GrpcCall {
             return;
         };
         let result = (self.global.bun_vm().event_loop()).run_callback_with_result(
-            ContextId::NONE,
+            self.context,
             start,
             &self.global,
             JSValue::UNDEFINED,
@@ -278,18 +280,13 @@ impl GrpcCall {
         if !listener.is_callable() {
             return;
         }
-        let vm = self.global.bun_vm();
-        vm.event_loop().run_callback(
+        self.global.bun_vm().event_loop().run_callback(
             self.context,
             listener,
             &self.global,
             JSValue::UNDEFINED,
             &[JSValue::js_number(f64::from(event as u8))],
         );
-        if vm.is_inside_deferred_task_queue.get() {
-            // The microtasks of the listener have not run, and the loop may be about to sleep.
-            vm.event_loop().wakeup();
-        }
     }
 
     fn on_data(&self, chunk: &[u8], is_last: bool) {
@@ -487,9 +484,10 @@ impl GrpcCall {
         };
         write_status(response, write, code, message);
         let trailers = this.and_then(js::response_trailers_get_cached);
-        write_metadata(trailers, response, write);
+        write_metadata(self.global.vm(), trailers, response, write);
         response.end_without_body(false);
-        if AnyResponse::H2(stream.response).get_buffered_amount() > 0 {
+        let response = AnyResponse::H2(response);
+        if response.get_buffered_amount() > 0 {
             response.timeout(stream.server.config().idle_timeout);
         }
         true
@@ -502,7 +500,12 @@ impl GrpcCall {
         }
         write_protocol_headers(response);
         let headers = this.and_then(js::response_headers_get_cached);
-        write_metadata(headers, response, h2::Response::write_header)
+        write_metadata(
+            self.global.vm(),
+            headers,
+            response,
+            h2::Response::write_header,
+        )
     }
 
     fn fields(&self) -> impl Iterator<Item = &[u8]> + Clone {
@@ -726,7 +729,7 @@ fn parse_timeout(value: &[u8]) -> Result<u64, Failure> {
 type WriteField = fn(&mut h2::Response, &[u8], &[u8]);
 
 fn write_protocol_headers(response: &mut h2::Response) {
-    AnyResponse::H2(response).mark_wrote_date_header();
+    response.omit_date_header();
     response.write_header(b"content-type", b"application/grpc");
     response.write_header(b"grpc-accept-encoding", b"identity,gzip,deflate");
 }
@@ -751,11 +754,12 @@ fn write_status(response: &mut h2::Response, write: WriteField, code: u8, messag
 
 /// False if there was nothing to write.
 fn write_metadata(
+    vm: &VM,
     metadata: Option<JSValue>,
     response: &mut h2::Response,
     write: WriteField,
 ) -> bool {
-    let Some(metadata) = metadata.and_then(FetchHeaders::cast) else {
+    let Some(metadata) = metadata.and_then(|it| FetchHeaders::cast_(it, vm)) else {
         return false;
     };
     let metadata = bun_opaque::opaque_deref(metadata.as_ptr());

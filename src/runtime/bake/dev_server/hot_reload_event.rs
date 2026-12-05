@@ -223,7 +223,7 @@ impl PendingReloadEvent {
             bun_core::scoped_log!(DevServer, "HMR Task end");
         }
 
-        if dev.current_bundle.is_some() {
+        if dev.current_bundle.is_some() || dev.plugin_state == PluginState::Pending {
             dev.next_bundle.has_reload_event = true;
             return;
         }

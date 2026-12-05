@@ -17,12 +17,13 @@ use core::cell::Cell;
 use core::ffi::c_void;
 
 use bun_core::strings::AsciiStatus;
+use bun_http_types::Encoding::Encoding;
 use bun_http_types::MimeType::MimeType;
 use bun_ptr::RefPtr;
 
 use crate::JsCell;
 use crate::node_path::{PathLike, PathOrFileDescriptor};
-use crate::{JSGlobalObject, JSValue, JsClass, WrapperGuard};
+use crate::{GlobalRef, JSGlobalObject, JSValue, JsClass, WrapperGuard};
 
 /// Blob size type. Values are masked to 52 bits at the boundary.
 pub type SizeType = u64;
@@ -131,6 +132,38 @@ impl From<MimeType> for BlobContentType {
     }
 }
 
+bitflags::bitflags! {
+    /// What is known about a body's bytes. It moves with them through every form a body takes.
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    pub struct BodyFacts: u8 {
+        /// They are a JS string's, which `Bun.serve` sends as `text/plain;charset=utf-8`.
+        const STRING = 1 << 0;
+        /// They reach a reader through a stream that Bun made, not one the program made.
+        const NATIVE_STREAM = 1 << 1;
+        const DECODED_GZIP = 1 << 2;
+        const DECODED_DEFLATE = 1 << 3;
+        const DECODED_BROTLI = 1 << 4;
+        const DECODED_ZSTD = 1 << 5;
+        /// `fetch()` took one of these codings off, so a `Content-Encoding` that names it no longer describes them.
+        const DECODED = Self::DECODED_GZIP.bits()
+            | Self::DECODED_DEFLATE.bits()
+            | Self::DECODED_BROTLI.bits()
+            | Self::DECODED_ZSTD.bits();
+    }
+}
+
+impl BodyFacts {
+    pub fn decoded_from(coding: Encoding) -> Self {
+        match coding {
+            Encoding::Gzip => Self::DECODED_GZIP,
+            Encoding::Deflate => Self::DECODED_DEFLATE,
+            Encoding::Brotli => Self::DECODED_BROTLI,
+            Encoding::Zstd => Self::DECODED_ZSTD,
+            Encoding::Identity | Encoding::Chunked => Self::empty(),
+        }
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // Blob
 // ──────────────────────────────────────────────────────────────────────────
@@ -154,20 +187,22 @@ pub struct Blob {
     pub charset: Cell<AsciiStatus>,
     /// Was it created via the `File` constructor?
     pub is_jsdom_file: Cell<bool>,
+    /// Set while these are, or were, the bytes of a Request or Response body.
+    pub body_facts: Cell<BodyFacts>,
     /// Zero for a by-value `Blob`. On a heap one, the JS wrapper, `BlobRefPtr`s and `ExternalShared`s each hold a ref.
     ///
     /// Public so `bun_runtime` can construct `Blob { ref_count: …, .. }`
     /// literals.
     pub ref_count: bun_ptr::RawRefCount,
-    pub global_this: Cell<*const JSGlobalObject>,
+    pub global_this: Cell<Option<GlobalRef>>,
     pub last_modified: Cell<f64>,
     /// Only used by `<input type="file">` / `File` (issue #10178).
     pub name: bun_ptr::JsCell<bun_core::String>,
 }
 
-// SAFETY: `global_this` is dereferenced only on its owning JS thread; blobs
-// that cross threads (object-URL registry entries, the standalone-graph
-// template) carry a null global and a `make_thread_shareable()`d `name`;
+// SAFETY: `global_this` is dereferenced only on its owning JS thread: pool jobs
+// carry it unread, and what VMs share (object-URL registry entries, the standalone-graph
+// template) has `None` and a `make_thread_shareable()`d `name`;
 // `store` (`RefPtr<Store>`) / `content_type` are atomically refcounted and
 // `Store::is_all_ascii` is atomic.
 unsafe impl Send for Blob {}
@@ -188,8 +223,9 @@ impl Default for Blob {
             content_type_was_set: Cell::new(false),
             charset: Cell::new(AsciiStatus::Unknown),
             is_jsdom_file: Cell::new(false),
+            body_facts: Cell::new(BodyFacts::empty()),
             ref_count: bun_ptr::RawRefCount::init(0),
-            global_this: Cell::new(core::ptr::null()),
+            global_this: Cell::new(None),
             last_modified: Cell::new(0.0),
             name: bun_ptr::JsCell::new(bun_core::String::DEAD),
         }
@@ -281,13 +317,12 @@ impl Blob {
     /// blobs (e.g. structured-clone payloads before the receiving thread
     /// patches it in); every JS-reachable `Blob` has it set at construction.
     #[inline]
-    pub fn global_this(&self) -> Option<&JSGlobalObject> {
-        // When non-null, `global_this` was stored from a live `&JSGlobalObject`
-        // whose VM outlives this `Blob` (the JS heap that owns the `Blob` is
-        // itself owned by that global). `JSGlobalObject` is an `opaque_ffi!`
-        // ZST handle; `opaque_ref` is the centralised non-null-ZST deref proof.
-        let p = self.global_this.get();
-        (!p.is_null()).then(|| JSGlobalObject::opaque_ref(p))
+    pub fn global_this(&self) -> Option<GlobalRef> {
+        self.global_this.get()
+    }
+
+    pub fn set_global_this(&self, global_this: &JSGlobalObject) {
+        self.global_this.set(Some(global_this.into()));
     }
 
     pub fn init_with_store(store: RefPtr<Store>, global_this: &JSGlobalObject) -> Blob {
@@ -301,7 +336,7 @@ impl Blob {
         blob.size.set(size);
         blob.store.set(Some(store));
         blob.content_type.set(content_type);
-        blob.global_this.set(global_this);
+        blob.set_global_this(global_this);
         blob
     }
 
@@ -316,14 +351,14 @@ impl Blob {
         let blob = Blob::default();
         blob.size.set(size);
         blob.store.set(store);
-        blob.global_this.set(global_this);
+        blob.set_global_this(global_this);
         blob
     }
 
     #[inline]
     pub fn init_empty(global_this: &JSGlobalObject) -> Blob {
         let blob = Blob::default();
-        blob.global_this.set(global_this);
+        blob.set_global_this(global_this);
         blob
     }
 
@@ -358,21 +393,6 @@ impl Blob {
     /// New view onto the same store, +1 ref.
     #[inline]
     pub fn dupe(&self) -> Blob {
-        self.dupe_with_content_type(false)
-    }
-
-    /// Alias for [`Self::dupe`].
-    #[inline]
-    pub fn borrowed_view(&self) -> Blob {
-        self.dupe()
-    }
-
-    /// Ignores
-    /// `include_content_type` and **always** deep-copies a heap-allocated
-    /// `content_type` so freeing one side does not dangle the other (the old
-    /// borrow path was removed because it dropped user-supplied parameters
-    /// like multipart boundaries on a static-mime miss).
-    pub fn dupe_with_content_type(&self, _include_content_type: bool) -> Blob {
         Blob {
             reported_estimated_size: Cell::new(self.reported_estimated_size.get()),
             size: Cell::new(self.size.get()),
@@ -382,6 +402,7 @@ impl Blob {
             content_type_was_set: Cell::new(self.content_type_was_set.get()),
             charset: Cell::new(self.charset.get()),
             is_jsdom_file: Cell::new(self.is_jsdom_file.get()),
+            body_facts: Cell::new(self.body_facts.get()),
             ref_count: bun_ptr::RawRefCount::init(0), // setNotHeapAllocated
             global_this: Cell::new(self.global_this.get()),
             last_modified: Cell::new(self.last_modified.get()),
@@ -397,15 +418,15 @@ impl Blob {
     // pulling the whole `BlobExt` trait into scope.
     // ────────────────────────────────────────────────────────────────────
 
-    /// `Blob.hasContentTypeFromUser()` — `true` when the user set a type
-    /// explicitly *or* the store is file/S3-backed (whose mime is sniffed).
+    /// Returns true if the type isn't empty and the user set it or the store is file/S3-backed (whose mime is sniffed).
     #[inline]
     pub fn has_content_type_from_user(&self) -> bool {
-        self.content_type_was_set.get()
-            || self
-                .store()
-                .map(|s| matches!(s.data, store::Data::File(_) | store::Data::S3(_)))
-                .unwrap_or(false)
+        !self.content_type_slice().is_empty()
+            && (self.content_type_was_set.get()
+                || self
+                    .store()
+                    .map(|s| matches!(s.data, store::Data::File(_) | store::Data::S3(_)))
+                    .unwrap_or(false))
     }
 
     /// `Blob.contentTypeOrMimeType()` — explicit `content_type` if set, else

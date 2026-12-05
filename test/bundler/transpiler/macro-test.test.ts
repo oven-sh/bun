@@ -1,6 +1,6 @@
 import { escapeHTML } from "bun" with { type: "macro" };
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { existsSync, symlinkSync } from "node:fs";
 import path from "node:path";
 import defaultMacro, {
@@ -528,6 +528,29 @@ describe("event loop routing around macros", () => {
       ].join("\n"),
     ],
     [
+      "a dns.lookup() that needs no I/O inside the macro",
+      [
+        `import { lookup } from "node:dns";`,
+        `export function m() {`,
+        `  let returned = false;`,
+        `  lookup("a..b", () => console.log(returned ? "settled" : "called back at once"));`,
+        `  returned = true;`,
+        `  return 1;`,
+        `}`,
+      ].join("\n"),
+    ],
+    [
+      "each of many dns.lookup() that need no I/O inside the macro",
+      [
+        `import { lookup } from "node:dns";`,
+        `export function m() {`,
+        `  let left = 100;`,
+        `  for (let i = left; i--; ) lookup("a..b", () => --left || console.log("settled"));`,
+        `  return 1;`,
+        `}`,
+      ].join("\n"),
+    ],
+    [
       // 64 bytes or more are hashed on the WebCrypto work queue; its reply and keep-alive release come
       // back through the pool task's ticket rather than a thread-pool job like the cases above.
       "a crypto.subtle.digest() inside the macro",
@@ -612,6 +635,137 @@ describe("event loop routing around macros", () => {
       ].join("\n"),
     });
     expect({ lines, stderr }).toEqual({ lines: ["1 chained"], stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("a chain of lookups that need no I/O ends with the macro that starts it", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": [
+        `import { lookup } from "node:dns";`,
+        `let left;`,
+        `const next = () => --left && lookup("a..b", next);`,
+        `export async function start() {`,
+        `  await 0;`,
+        `  left = 100;`,
+        `  next();`,
+        `  return "left";`,
+        `}`,
+        `export const rest = () => left;`,
+      ].join("\n"),
+      "index.ts": [
+        `import { start, rest } from "./m.ts" with { type: "macro" };`,
+        ...Array(4).fill(`console.log(start(), rest());`),
+      ].join("\n"),
+    });
+    expect({ lines, stderr }).toEqual({ lines: Array(4).fill("left 0"), stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("a macro that a task of the program runs waits for what an earlier macro left", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": [
+        `import { lookup } from "node:dns/promises";`,
+        `let code;`,
+        `export function start() {`,
+        `  code = lookup("a..b").catch(err => err.code);`,
+        `  return 1;`,
+        `}`,
+        `export const finish = () => code;`,
+      ].join("\n"),
+      "start.ts": `import { start } from "./m.ts" with { type: "macro" };\nstart();\n`,
+      "finish.ts": `import { finish } from "./m.ts" with { type: "macro" };\nconsole.log(finish());\n`,
+      "index.ts": `require("./start.ts");\nrequire("node:dns").lookup("c..d", () => require("./finish.ts"));\n`,
+    });
+    expect({ lines, stderr }).toEqual({ lines: ["ENOTFOUND"], stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("a lookup of the program waits for the macro that another one's callback runs", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `import { lookup } from "node:dns/promises";\nexport const m = () => lookup("localhost").then(() => "macro");\n`,
+      "with-macro.ts": `import { m } from "./m.ts" with { type: "macro" };\nconsole.log(m());\n`,
+      "index.ts": [
+        `import { lookup } from "node:dns";`,
+        `lookup("localhost", () => require("./with-macro.ts"));`,
+        `lookup("localhost", () => console.log("program"));`,
+      ].join("\n"),
+    });
+    expect({ lines, stderr }).toEqual({ lines: ["macro", "program"], stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("a macro does not sleep for a lookup of the program that has its answer", async () => {
+    const { lines, stderr, exitCode } = await run(
+      {
+        "m.ts": `export const m = () => new Promise(setImmediate).then(() => "macro");\n`,
+        "with-macro.ts": `import { m } from "./m.ts" with { type: "macro" };\nconsole.log(m());\n`,
+        "index.ts": `require("node:dns").lookup("a..b", () => console.log("program"));\nrequire("./with-macro.ts");\n`,
+      },
+      // That timer would wake it.
+      { BUN_GC_TIMER_DISABLE: "1" },
+    );
+    expect({ lines, stderr }).toEqual({ lines: ["macro", "program"], stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("a macro looks up the name that the program is looking up", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": [
+        `import { lookup } from "node:dns/promises";`,
+        `export async function probe() {`,
+        `  return (await lookup("localhost", 4)).address;`,
+        `}`,
+      ].join("\n"),
+      "with-macro.ts": `import { probe } from "./m.ts" with { type: "macro" };\nexport const seen = probe();\n`,
+      "index.ts": [
+        `import { lookup } from "node:dns/promises";`,
+        `const own = lookup("localhost", 4);`,
+        `const { seen } = require("./with-macro.ts");`,
+        `console.log(seen, (await own).address);`,
+      ].join("\n"),
+    });
+    expect({ lines, stderr }).toEqual({ lines: ["127.0.0.1 127.0.0.1"], stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("a macro can look up a name that the program is looking up", async () => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `export async function probe() {\n  return (await Bun.dns.lookup("localhost")).length > 0;\n}\n`,
+      "with-macro.ts": `import { probe } from "./m.ts" with { type: "macro" };\nexport const value = probe();\n`,
+      "index.ts": `Bun.dns.lookup("localhost");\nconsole.log(require("./with-macro.ts").value);\n`,
+    });
+    expect({ lines, stderr }).toEqual({ lines: ["true"], stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
+  // Only Windows joins the messages of a burst into one write.
+  test.concurrent.skipIf(!isWindows).each([
+    ["are sent by a macro", "", "() => (burst(), 1)"],
+    ["are sent before a macro that waits for the last", "burst();", "() => echoed.then(() => 1)"],
+    ["are sent by a macro after one of the program", "child.send(-1);", "() => (burst(), echoed.then(() => 1))"],
+    [
+      "are sent before a macro that waits for the exit",
+      "burst(), child.send(null);",
+      "() => child.exited.then(() => 1)",
+    ],
+  ])("IPC messages arrive that %s", async (_, before, probe) => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `export const probe = () => globalThis.probe();\n`,
+      "with-macro.ts": `import { probe } from "./m.ts" with { type: "macro" };\nexport const value = probe();\n`,
+      "child.ts": `process.on("message", message => (message === null ? process.exit() : process.send(message)));\n`,
+      "index.ts": `
+        const { promise: echoed, resolve } = Promise.withResolvers();
+        const child = Bun.spawn([process.execPath, "child.ts"], { ipc: message => message === 9 && resolve() });
+        const burst = () => Array.from({ length: 10 }, (_, i) => child.send(i));
+        globalThis.probe = ${probe};
+        await new Promise(setImmediate);
+        ${before}
+        console.log(require("./with-macro.ts").value);
+        await echoed;
+        child.kill();
+      `,
+    });
+    expect({ lines, stderr }).toEqual({ lines: ["1"], stderr: "" });
     expect(exitCode).toBe(0);
   });
 });

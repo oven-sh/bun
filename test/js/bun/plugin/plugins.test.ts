@@ -2000,7 +2000,9 @@ describe.concurrent("onLoad that declines", () => {
     const extra = { "entry.ts": entry, ...Object.fromEntries(names.map(name => [name + ".value", ""])) };
     expect(await run(setup, extra)).toEqual({
       stdout: [
-        ...names.map(name => name + " TypeError: onLoad() expects an object returned"),
+        ...names.map(
+          name => name + " TypeError: An onLoad() callback must return an object, or undefined to pass the file on",
+        ),
         names.map(name => `1st ${name}.value,2nd ${name}.value`).join(),
       ],
       stderr: "",
@@ -2156,7 +2158,10 @@ describe.concurrent("onLoad that declines", () => {
         await import(specifier).catch(error => console.log(error.message));
     `;
     expect(await run(setup, { "entry.ts": entry })).toEqual({
-      stdout: [`ENOENT reading "declined:sync"`, `ENOENT reading "declined:pending"`],
+      stdout: [
+        `Could not read "declined:sync": No such file or directory (ENOENT)`,
+        `Could not read "declined:pending": No such file or directory (ENOENT)`,
+      ],
       stderr: "",
       exitCode: 0,
     });

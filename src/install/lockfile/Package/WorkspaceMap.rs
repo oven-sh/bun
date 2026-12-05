@@ -8,7 +8,7 @@ use bun_paths as path;
 use bun_paths::{MAX_PATH_BYTES, Path};
 
 use super::DependencyGroup;
-use crate::lockfile_real::{Lockfile, StringBuilder, pruned_workspaces};
+use crate::lockfile_real::{Lockfile, pruned_workspaces};
 use crate::package_manager::workspace_package_json_cache::{
     GetJSONOptions, WorkspacePackageJSONCache,
 };
@@ -102,20 +102,7 @@ impl WorkspaceMap {
     }
 
     /// `key` is the member's directory relative to the workspace root.
-    fn insert(
-        &mut self,
-        string_builder: Option<&mut StringBuilder<'_>>,
-        key: &[u8],
-        value: Entry,
-    ) -> Result<(), bun_alloc::AllocError> {
-        if let Some(builder) = string_builder {
-            builder.count(&value.name);
-            builder.count(key);
-            builder.cap += MAX_PATH_BYTES;
-            if let Some(version) = &value.version {
-                builder.count(version);
-            }
-        }
+    fn insert(&mut self, key: &[u8], value: Entry) -> Result<(), bun_alloc::AllocError> {
         let entry = self.map.get_or_put(key)?;
         if !entry.found_existing {
             *entry.key_ptr = Box::<[u8]>::from(key);
@@ -296,7 +283,7 @@ fn add_glob_error(
         log,
         Some(source),
         loc,
-        "Failed to run workspace pattern <b>{}<r> due to error <b>{}<r> ({} \"{}\")",
+        "Failed to run workspace pattern <b>{}<r>: <b>{}<r> ({} \"{}\")",
         bun_core::fmt::escape_control_chars(user_pattern),
         BStr::new(err.name()),
         <&'static str>::from(err.syscall),
@@ -327,7 +314,7 @@ impl WorkspaceMap {
         let Some(arr) = NamesArray::from_expr(&q.expr, super::value_loc_of(source, q.loc)) else {
             return Ok(0);
         };
-        self.process_names_array(json_cache, log, arr, source, q.loc, None, missing_workspace)
+        self.process_names_array(json_cache, log, arr, source, q.loc, missing_workspace)
     }
 
     pub(crate) fn process_names_array(
@@ -337,7 +324,6 @@ impl WorkspaceMap {
         arr: NamesArray<'_>,
         source: &bun_ast::Source,
         loc: bun_ast::Loc,
-        mut string_builder: Option<&mut StringBuilder<'_>>,
         missing_workspace: MissingWorkspace<'_>,
     ) -> crate::Result<u32> {
         let workspace_names = self;
@@ -448,7 +434,7 @@ impl WorkspaceMap {
             let Some(workspace_entry) = workspace_entry else {
                 continue;
             };
-            workspace_names.insert(string_builder.as_deref_mut(), &dir, workspace_entry)?;
+            workspace_names.insert(&dir, workspace_entry)?;
         }
 
         if workspace_globs.len() > 0 {
@@ -560,7 +546,6 @@ impl WorkspaceMap {
                         continue;
                     };
                     workspace_names.insert(
-                        string_builder.as_deref_mut(),
                         &workspace_path,
                         Entry {
                             is_behind_link,

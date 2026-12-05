@@ -7,8 +7,6 @@ use crate::ipc::{
     self as IPC, DecodedIPCMessage, Handle, IsInternal, SendQueue, SerializeAndSendResult,
 };
 use bun_jsc::bindgen::{JsLocal, JsScope};
-#[cfg(windows)]
-use bun_jsc::bun_string_jsc;
 use bun_jsc::{JSGlobalObject, JSValue, JsClass, JsResult};
 use bun_ptr::Attached;
 
@@ -31,27 +29,12 @@ pub(crate) enum FromEnum {
     Process,
 }
 
-#[cfg(windows)]
-pub(crate) fn attach_windows_socket_payload(
-    global: &JSGlobalObject,
-    message: JSValue,
-    fd: bun_sys::Fd,
-    peer_pid: u32,
-) -> JsResult<Option<Box<[u8]>>> {
-    if peer_pid == 0 {
-        return Ok(None);
-    }
-    let Some(hex) = IPC::windows_export_socket_hex(fd, peer_pid) else {
-        log!("attachWindowsSocketPayload: WSADuplicateSocketW failed");
-        return Ok(None);
-    };
-    let str_js = bun_string_jsc::create_utf8_for_js(global, &hex)?;
-    message.put(global, IPC::WIN_SOCKET_INFO_KEY, str_js);
-    Ok(Some(hex))
-}
-
 pub(crate) fn emit_process_error_event<'a>(cx: &mut JsScope<'a>, error: JsLocal<'a>) {
     Process__emitErrorEvent(cx.global(), error.to_js());
+}
+
+pub(crate) fn emit_process_disconnect_event(cx: &mut JsScope<'_>) {
+    Process__emitDisconnectEvent(cx.global());
 }
 
 fn do_send_err(
@@ -157,7 +140,6 @@ pub(crate) fn do_send(
 
     let mut zig_handle: Option<Handle> = None;
     let mut pause_target = JSValue::UNDEFINED;
-    #[cfg_attr(windows, allow(unused_mut, unused_variables))]
     let mut dup_err: Option<bun_sys::Error> = None;
     if !handle.is_undefined_or_null() {
         if let Some(listener) = Listener::from_js(&handle) {
@@ -174,11 +156,11 @@ pub(crate) fn do_send(
                     }
                     #[cfg(windows)]
                     {
-                        zig_handle = Some(Handle::init(fd, handle));
+                        zig_handle = Handle::init_export(fd, peer_pid, handle, false);
                     }
                 }
                 #[cfg(windows)]
-                crate::socket::listener::ListenerType::NamedPipe(_named_pipe) => {}
+                crate::socket::listener::ListenerType::NamedPipe { .. } => {}
                 crate::socket::listener::ListenerType::None => {}
             }
         } else if let Some(socket) = crate::socket::TCPSocket::from_js(&handle) {
@@ -199,11 +181,7 @@ pub(crate) fn do_send(
                 }
                 #[cfg(windows)]
                 {
-                    zig_handle = Some(if keep_open {
-                        Handle::init(fd, handle)
-                    } else {
-                        Handle::init_close_on_complete(fd, handle)
-                    });
+                    zig_handle = Handle::init_export(fd, peer_pid, handle, !keep_open);
                 }
             }
         } else if let Some(udp) = handle.as_class_ref::<crate::socket::UDPSocket>() {
@@ -214,9 +192,14 @@ pub(crate) fn do_send(
                     Ok(h) => zig_handle = Some(h),
                     Err(e) => dup_err = Some(e),
                 }
+                // The IPC frame format only carries TCP sockets.
                 #[cfg(windows)]
                 {
-                    zig_handle = Some(Handle::init(fd, handle));
+                    let _ = fd;
+                    dup_err = Some(bun_sys::Error::from_code(
+                        bun_sys::E::ENOTSUP,
+                        bun_sys::Tag::write,
+                    ));
                 }
             }
         }
@@ -240,23 +223,12 @@ pub(crate) fn do_send(
         call_handle_method(global_object, target, "close")
     };
 
-    #[cfg(not(windows))]
     if let Some(e) = dup_err {
         use bun_jsc::SysErrorJsc as _;
         close_detached(global_object, pause_target)?;
         return do_send_err(global_object, callback, e.to_js(global_object), from);
     }
 
-    #[cfg(windows)]
-    if let Some(h) = &mut zig_handle {
-        match attach_windows_socket_payload(global_object, message, h.fd, peer_pid)? {
-            Some(hex) => {
-                h.win_export_hex = Some(hex);
-                h.peer_pid = peer_pid;
-            }
-            None => zig_handle = None,
-        }
-    }
     if zig_handle.is_none() {
         message = original_message;
         close_detached(global_object, pause_target)?;
@@ -351,15 +323,7 @@ pub(crate) fn send<'a>(
     let vm = global.bun_vm();
     let ipc = get_ipc_instance(vm).map(IPCInstance::data);
     #[cfg(windows)]
-    let peer_pid = {
-        let from_pipe = ipc.as_ref().map(|i| i.ipc_peer_pid()).unwrap_or(0);
-        if from_pipe != 0 {
-            from_pipe
-        } else {
-            // SAFETY: the VM's uv loop exists, so `uv__winapi_init` has run.
-            unsafe { bun_libuv_sys::uv_os_getppid() as u32 }
-        }
-    };
+    let peer_pid = ipc.map_or(0, SendQueue::parent_pid);
     #[cfg(not(windows))]
     let peer_pid = 0;
     do_send(
@@ -433,7 +397,17 @@ impl IPCInstance {
         crate::jsc_hooks::ipc_child_singleton_deinit();
         {
             let _entered = vm.enter_event_loop_scope();
-            Process__emitDisconnectEvent(vm.global());
+            // On the next tick, so that it comes after the callbacks of the messages that never went out.
+            let emit = bun_jsc::JSFunction::create(
+                vm.global(),
+                "",
+                crate::generated_bindgen::ipc_host::Bun__IPC__emitProcessDisconnectEvent,
+                0,
+                Default::default(),
+            );
+            if let Err(err) = JSValue::call_next_tick_1(emit, vm.global(), JSValue::UNDEFINED) {
+                let _ = bun_jsc::task::report_error_or_terminate(vm.global(), err);
+            }
         }
         // Group is embedded in RareData and shared with subprocess IPC; nothing
         // to free here.
@@ -467,7 +441,7 @@ pub(crate) fn get_ipc_instance(
 
     #[cfg(not(windows))]
     let data = {
-        let Some(data) = SendQueue::open(mode, Some(IPC::SendQueueOwner::Instance), vm, fd) else {
+        let Ok(data) = SendQueue::open(mode, Some(IPC::SendQueueOwner::Instance), vm, fd) else {
             bun_core::warn!("Unable to start IPC socket");
             return None;
         };
@@ -481,13 +455,7 @@ pub(crate) fn get_ipc_instance(
     #[cfg(windows)]
     let data = {
         let data = SendQueue::new(mode, Some(IPC::SendQueueOwner::Instance));
-        let send_queue: *mut SendQueue = data.as_ptr();
-
-        // `windows_configure_client` STORES the `*mut SendQueue` in
-        // `uv_handle_t.data` for the pipe's lifetime; `send_queue` is the
-        // allocation's root raw pointer.
-        // SAFETY: `send_queue` is the live SendQueue owned by `data`.
-        if let Err(_) = unsafe { SendQueue::windows_configure_client(send_queue, fd) } {
+        if data.windows_configure_client(fd).is_err() {
             bun_core::output::warn(&format_args!("Unable to start IPC pipe '{:?}'", fd));
             return None;
         }
@@ -523,4 +491,13 @@ pub(crate) fn global_object_has_ipc(global: &JSGlobalObject) -> bool {
 // HOST_EXPORT(Bun__ensureProcessIPCInitialized, c)
 pub(crate) fn ensure_process_ipc_initialized(global: &JSGlobalObject) {
     let _ = get_ipc_instance(global.bun_vm());
+}
+
+// HOST_EXPORT(Bun__deliverHeldIPCMessage, c)
+pub(crate) fn deliver_held_ipc_message(global: &JSGlobalObject, message: JSValue, fd: JSValue) {
+    crate::dispatch::fold(if fd.is_undefined() {
+        IPCInstance::handle_ipc_message(&DecodedIPCMessage::Data(message), fd)
+    } else {
+        IPC::deliver_held_handle(global, message, fd)
+    });
 }

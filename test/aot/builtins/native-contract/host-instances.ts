@@ -60,7 +60,7 @@ function openServer(createOptions: () => object): Open {
   };
 }
 
-// What node:http is handed for a request: at 4 the response handle.
+// What node:http is handed for a request: at 3 the response handle.
 function openNodeHTTPHandle(position: number): Open {
   return async () => {
     const { promise, resolve } = Promise.withResolvers<object>();
@@ -237,7 +237,7 @@ const openFrameParser: Open = realm => {
 };
 
 const openResolver: Open = realm => {
-  const resolver = bindingOf(realm, "native:Bindgen:dns_internals.bind.ts:newResolver")({ timeout: -1, tries: 4, maxTimeout: 0 });
+  const resolver = new (bindingOf(realm, "native:Bindgen:dns_internals.bind.ts:ChannelWrap"))(-1, 4, 0);
   resolver.setServers([[4, "127.0.0.1", 1]]);
   return { value: resolver, close: () => resolver.cancel() };
 };
@@ -304,13 +304,20 @@ const openIntervalHistogram: Open = () => {
   return { value: histogram, close: () => histogram.disable() };
 };
 
+function openZip(make: (zip: (name: string) => any, member: any) => object): Open {
+  return realm => {
+    const zip = (name: string) => bindingOf(realm, `native:Bindgen:node_zip_binding.bind.ts:${name}`);
+    return { value: make(zip, zip("createMember")("a.txt", "", false, 0o644, 0)), close: noop };
+  };
+}
+
 const openers: (Open & { className?: string })[] = [
   openTLSSocket,
   openServer(() => ({ development: false })),
   openServer(() => ({ development: false, tls: createTLSOptions() })),
   openServer(() => ({ development: true })),
   openServer(() => ({ development: true, tls: createTLSOptions() })),
-  openNodeHTTPHandle(4),
+  openNodeHTTPHandle(3),
   openGrpcCall,
   realm => ({ value: createGrpcRoute(realm, noop), close: noop }),
   openSubprocess,
@@ -327,6 +334,11 @@ const openers: (Open & { className?: string })[] = [
   openCompressor("native:Bindgen:node_zlib_binding.bind.ts:NativeZlib", 1, handle => handle.init(15, 6, 8, 0, new Uint32Array(2), noop, undefined)),
   openCompressor("native:Bindgen:node_zlib_binding.bind.ts:NativeBrotli", 9, handle => handle.init(new Uint32Array(10), new Uint32Array(2), noop, undefined)),
   openCompressor("native:Bindgen:node_zlib_binding.bind.ts:NativeZstd", 10, handle => handle.init(new Uint32Array(10).fill(-1), undefined, new Uint32Array(2), noop)),
+  openZip((_, member) => member),
+  openZip((_, member) => member.reader(false, true)),
+  openZip((zip, member) => zip("createEncoder")(member.streamed(8, 0))),
+  openZip(zip => zip("createWriter")()),
+  openZip(zip => zip("readIndex")(zip("createWriter")().finish(0, Buffer.alloc(0)))),
   openFrameParser,
   openResolver,
   constructBinding("native:Bindgen:SocketAddress.bind.ts:SocketAddress", { address: "127.0.0.1", port: 1, family: "ipv4" }),

@@ -17,7 +17,7 @@ use bun_jsc::virtual_machine::VirtualMachine;
 use bun_sourcemap::parsed_source_map::AnySourceProvider;
 use bun_sourcemap::{SourceContentPtr, SourceProvider};
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque handle to the C++ `Bake::SourceProvider` for production-build
     /// sources (`BakeSourceProvider.cpp`).
     pub(crate) struct BakeSourceProvider;

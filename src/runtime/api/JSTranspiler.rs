@@ -457,17 +457,8 @@ impl Config {
                             if str.is_empty() {
                                 continue;
                             }
-                            // The capacity bound is sized from UTF-16 code-unit
-                            // lengths and overflowing it must throw. `write!` on a
-                            // `Vec` would silently grow instead, so check the
-                            // bound explicitly to preserve the overflow throw.
                             let start = buf.len();
                             let _ = write!(&mut buf, "{}", str);
-                            if buf.len() > total_name_buf_len as usize {
-                                return Err(global.throw_invalid_arguments(format_args!(
-                                    "Error reading exports.eliminate. TODO: utf-16",
-                                )));
-                            }
                             let name_len = buf.len() - start;
                             // `replacements.put_assume_capacity` boxes the key on insert
                             // (`Box::from(key)`), so the map owns its bytes and `buf`
@@ -776,7 +767,7 @@ impl TransformTask {
         }
     }
 
-    fn then(&mut self, promise: &mut JSPromise, global: &JSGlobalObject) -> JsResult<()> {
+    fn then(&mut self, promise: &JSPromise, global: &JSGlobalObject) -> JsResult<()> {
         // The job drops this `TransformTask` (running its `Drop`: transpiler
         // deref etc.) right after `then` returns.
         if self.log.has_any() || self.err.is_some() {
@@ -806,7 +797,7 @@ impl TransformTask {
         self.finish(promise, global)
     }
 
-    fn finish(&mut self, promise: &mut JSPromise, global: &JSGlobalObject) -> JsResult<()> {
+    fn finish(&mut self, promise: &JSPromise, global: &JSGlobalObject) -> JsResult<()> {
         promise.settle(
             global,
             core::mem::take(&mut self.output_code).into_js(global),
@@ -924,7 +915,7 @@ impl JSTranspiler {
                         log.to_js(global, format_args!("Failed to create transpiler"))?,
                     ));
                 }
-                return Err(global.throw_error(err, "Error creating transpiler"));
+                return Err(global.throw_error(err, "Failed to create the transpiler"));
             }
         };
 

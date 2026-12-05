@@ -7592,10 +7592,12 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// Returns the parent of `sym` if it's a class: `s.Parent != nil && s.Parent.Flags&SymbolFlagsClass != 0`.
+    /// Returns the parent of `sym` if it's a class: `s.Parent != nil && s.Parent.Flags&SymbolFlagsClass != 0`. `s.Parent`
+    /// isn't merged: an interface that another file adds to a class is no class.
     pub(super) fn declaring_class_of_symbol(&self, sym: Sym) -> Option<Sym> {
-        let parent = self.files().parent_of_symbol(sym)?;
-        (self.files().flags(parent).contains(SymFlags::CLASS)).then_some(parent)
+        let files = self.files();
+        let parent = files.symbol_parent(sym)?;
+        (files.flags(parent).contains(SymFlags::CLASS)).then(|| files.canonical(parent))
     }
 
     /// `isValidOverrideOf`

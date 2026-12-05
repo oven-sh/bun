@@ -52872,6 +52872,10 @@
     "windows": 610,
     "windows-aarch64": 570
   },
+  "cli/check/protected-members-another-file-makes-public.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/re-exports-of-repeated-exports.test.ts": {
     "default": 1500,
     "asan": 6000

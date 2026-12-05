@@ -74,3 +74,10 @@ pub(crate) fn append_what_fits(output: &mut BorrowedCursor<'_, u8>, bytes: &[u8]
     output.append(fits);
     fits.len()
 }
+
+/// In pieces for which `memcpy` does not use `rep movsb`, which is slow unless both sides are aligned alike.
+pub(crate) fn extend(vec: &mut Vec<u8>, bytes: &[u8]) {
+    for piece in bytes.chunks(2048) {
+        vec.extend_from_slice(piece);
+    }
+}

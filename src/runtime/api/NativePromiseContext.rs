@@ -26,26 +26,21 @@ use bun_jsc::{JSGlobalObject, JSValue};
 use bun_ptr::{AnyRefCounted, RefPtr};
 
 use crate::api::html_rewriter;
+use crate::api::js_bundler::js_bundler::ParkedBuild;
 use crate::api::server;
 use crate::webcore::s3::multipart::NetworkSink;
 
 // Request contexts are a single generic
-// `NewRequestContext<ThisServer, SSL, DEBUG, MUX>`; alias the eight
+// `NewRequestContext<SSL, DEBUG, MUX>`; alias the eight
 // concrete monomorphizations here so the tag↔type mapping stays readable.
-type HTTPServerRequestContext = server::NewRequestContext<server::HTTPServer, false, false, false>;
-type HTTPSServerRequestContext = server::NewRequestContext<server::HTTPSServer, true, false, false>;
-type DebugHTTPServerRequestContext =
-    server::NewRequestContext<server::DebugHTTPServer, false, true, false>;
-type DebugHTTPSServerRequestContext =
-    server::NewRequestContext<server::DebugHTTPSServer, true, true, false>;
-type HTTPServerMuxRequestContext =
-    server::NewRequestContext<server::HTTPServer, false, false, true>;
-type HTTPSServerMuxRequestContext =
-    server::NewRequestContext<server::HTTPSServer, true, false, true>;
-type DebugHTTPServerMuxRequestContext =
-    server::NewRequestContext<server::DebugHTTPServer, false, true, true>;
-type DebugHTTPSServerMuxRequestContext =
-    server::NewRequestContext<server::DebugHTTPSServer, true, true, true>;
+type HTTPServerRequestContext = server::NewRequestContext<false, false, false>;
+type HTTPSServerRequestContext = server::NewRequestContext<true, false, false>;
+type DebugHTTPServerRequestContext = server::NewRequestContext<false, true, false>;
+type DebugHTTPSServerRequestContext = server::NewRequestContext<true, true, false>;
+type HTTPServerMuxRequestContext = server::NewRequestContext<false, false, true>;
+type HTTPSServerMuxRequestContext = server::NewRequestContext<true, false, true>;
+type DebugHTTPServerMuxRequestContext = server::NewRequestContext<false, true, true>;
+type DebugHTTPSServerMuxRequestContext = server::NewRequestContext<true, true, true>;
 
 /// Must match Bun::NativePromiseContext::Tag in NativePromiseContext.h.
 /// One entry per concrete native type — the tag is packed into the pointer's
@@ -68,10 +63,12 @@ pub(crate) enum Tag {
     HTMLRewriterPipeFree,
     /// The pump of an S3 stream upload (`NetworkSink`).
     S3UploadStream,
+    /// A `Bun.build()` call that waits for `setup()`.
+    ParkedBuild,
 }
 
 impl Tag {
-    pub(crate) const COUNT: usize = 11;
+    pub(crate) const COUNT: usize = 12;
 
     #[inline]
     const fn from_raw(n: u8) -> Tag {
@@ -87,6 +84,7 @@ impl Tag {
             8 => Tag::HTMLRewriterSuspension,
             9 => Tag::HTMLRewriterPipeFree,
             10 => Tag::S3UploadStream,
+            11 => Tag::ParkedBuild,
             _ => unreachable!(),
         }
     }
@@ -98,9 +96,6 @@ pub(crate) trait NativePromiseContextType: AnyRefCounted {
     const TAG: Tag;
 }
 
-// Layering note: blanket-impl over `ThisServer` so that ANY server
-// type (mod.rs::NewServer or server_body::NewServer) yields the same Tag —
-// the tag depends only on (SSL, DBG, MUX), never on the server type.
 const fn npc_tag_for(ssl: bool, dbg: bool, mux: bool) -> Tag {
     match (ssl, dbg, mux) {
         (false, false, false) => Tag::HTTPServerRequestContext,
@@ -113,10 +108,8 @@ const fn npc_tag_for(ssl: bool, dbg: bool, mux: bool) -> Tag {
         (true, true, true) => Tag::DebugHTTPSServerMuxRequestContext,
     }
 }
-impl<ThisServer, const SSL: bool, const DBG: bool, const MUX: bool> NativePromiseContextType
-    for server::NewRequestContext<ThisServer, SSL, DBG, MUX>
-where
-    ThisServer: server::ServerLike + 'static,
+impl<const SSL: bool, const DBG: bool, const MUX: bool> NativePromiseContextType
+    for server::NewRequestContext<SSL, DBG, MUX>
 {
     const TAG: Tag = npc_tag_for(SSL, DBG, MUX);
 }
@@ -125,6 +118,9 @@ impl NativePromiseContextType for html_rewriter::RewriterPipe {
 }
 impl NativePromiseContextType for NetworkSink {
     const TAG: Tag = Tag::S3UploadStream;
+}
+impl NativePromiseContextType for ParkedBuild {
+    const TAG: Tag = Tag::ParkedBuild;
 }
 
 // `&JSGlobalObject` is ABI-identical to a non-null pointer. `ctx` is stored
@@ -187,10 +183,16 @@ unsafe extern "C" fn Bun__NativePromiseContext__destroy(ctx: *mut c_void, tag: u
     bun_removable_features::removable_definition!(Serve, Bun__NativePromiseContext__destroy);
     bun_removable_features::removable_definition!(HtmlRewriter, Bun__NativePromiseContext__destroy);
     bun_removable_features::removable_definition!(S3Client, Bun__NativePromiseContext__destroy);
+    bun_removable_features::removable_definition!(Bundler, Bun__NativePromiseContext__destroy);
     // SAFETY: fn contract.
-    let claim = unsafe { Claim::from_raw(ctx, Tag::from_raw(tag)) };
-    claim.clear_remembered_cell();
-    DeferredDerefTask::schedule(claim);
+    match unsafe { Claim::from_raw(ctx, Tag::from_raw(tag)) } {
+        // Holds no JS value.
+        Claim::ParkedBuild(parked) => drop(parked),
+        claim => {
+            claim.clear_remembered_cell();
+            DeferredDerefTask::schedule(claim);
+        }
+    }
 }
 
 macro_rules! claims {
@@ -244,7 +246,8 @@ claims! {
     DebugHTTPSServerMuxRequestContext;
     HTMLRewriterSuspension(html_rewriter::RewriterPipe),
     HTMLRewriterPipeFree(html_rewriter::RewriterPipe),
-    S3UploadStream(NetworkSink)
+    S3UploadStream(NetworkSink),
+    ParkedBuild(ParkedBuild)
 }
 
 /// Defers the GC-triggered deref to the next event-loop tick so it runs

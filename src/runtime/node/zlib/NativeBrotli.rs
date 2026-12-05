@@ -291,15 +291,32 @@ mod _impl {
 
         fn quick_input_len(&self) -> Option<usize> {
             match self.quality {
-                _ if !self.is_encoder() => Some(4096),
+                _ if !self.is_encoder() => Some(6144),
                 _ if self.has_dictionary => None,
-                0..10 => Some(2048),
+                0..6 => Some(4096),
+                6..10 => Some(2048),
                 _ => Some(128),
             }
         }
 
         fn fills_window_first(&self) -> bool {
             !self.is_encoder()
+        }
+
+        fn can_just_copy(&mut self, in_len: usize, out_len: usize) -> bool {
+            match &self.state {
+                None => false,
+                Some(State::Encoder(it)) => {
+                    self.flush == Operation::Process && in_len < it.room_in_block().min(1 << 18)
+                }
+                Some(State::Decoder(it)) => {
+                    (self.needs_input && in_len == 0) || it.only_flushes(out_len)
+                }
+            }
+        }
+
+        fn is_eager(&self) -> bool {
+            self.is_encoder() && self.quality < 2
         }
 
         fn is_encoder(&self) -> bool {

@@ -5,9 +5,7 @@
 //! Layout:
 //!   1. [`RuntimeState`] — per-VM state the low tier stores as `*mut c_void`
 //!   2. `__BUN_RUNTIME_HOOKS` — `init_runtime_state`, `load_preloads`, … (fn-ptr table).
-//!   3. Module loader: `__bun_transpile_source_code` /
-//!      `__bun_fetch_builtin_module` (declared `extern "Rust"` in
-//!      `bun_jsc::module_loader`, link-time resolved) and the
+//!   3. Module loader: the functions that `bun_jsc::module_loader` declares with `declare_linked!`, and the
 //!      `Bun__transpileFile` / `Bun__transpileVirtualModule` /
 //!      `Bun__resolveAndFetchBuiltinModule` / `Bun__resolveEmbeddedNodeFile`
 //!      C++ entry points.
@@ -15,13 +13,13 @@
 
 use bun_core::WTFStringImplExt as _;
 use bun_options_types::LoaderExt as _;
-use core::cell::Cell;
+use core::cell::{Cell, UnsafeCell};
 use core::ffi::c_void;
 use core::ptr;
 
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
-use bun_jsc::module_loader::{ArenaResetGuard, FetchFlags, TranspileArgs, TranspileExtra};
+use bun_jsc::module_loader::{ArenaResetGuard, FetchFlags};
 use bun_jsc::resolved_source::Bytecode;
 use bun_jsc::runtime_transpiler_cache::RuntimeTranspilerCache;
 use bun_jsc::virtual_machine::{
@@ -42,6 +40,7 @@ use bun_resolver::fs as Fs;
 use bun_resolver::node_fallbacks;
 use bun_resolver::{GlobalCache, ResultUnion as ResolveResultUnion};
 
+use crate::api::SSLContextCache::SSLContextCache;
 use crate::cli::upgrade_command::FileSystemTmpdirExt as _;
 use crate::generated_bindgen::jsc_hooks::{Bun__onRejectPreload, Bun__onResolvePreload};
 use crate::node::node_fs_stat_watcher::StatWatcherScheduler;
@@ -71,7 +70,7 @@ pub(crate) struct RuntimeState {
     pub(crate) sql_rare: bun_sql_jsc::jsc::RareData,
     /// `RareData.ssl_ctx_cache` — concrete digest-keyed weak `SSL_CTX*` cache.
     /// Same cycle-break story as `sql_rare`.
-    pub(crate) ssl_ctx_cache: crate::api::SSLContextCache::SSLContextCache,
+    pub(crate) ssl_ctx_cache: SSLContextCache,
     /// Per-VM resolver.
     /// Lazy-init by [`crate::dns_jsc::global_resolver`]; released when this box
     /// drops in [`deinit_runtime_state`].
@@ -86,9 +85,10 @@ pub(crate) struct RuntimeState {
     /// has not been proven safe; keep the prior behavior of leaking any
     /// still-occupied slot while still freeing the pool allocation itself.
     pub(crate) body_value_pool: Box<core::mem::ManuallyDrop<crate::webcore::body::HiveAllocator>>,
+    /// `Bun.serve`'s `RequestContext` pools.
+    pub(crate) request_pools: crate::server::RequestPools,
     #[cfg(windows)]
     pub(crate) pipe_connect_queues: bun_io::ConnectQueues,
-    pub(crate) request_pools: crate::server::RequestPools,
     /// The wrappers of the running `Bun.cron()` jobs of the main thread under `--hot`, which a reload stops.
     pub(crate) cron_jobs: JsCell<Vec<bun_jsc::Strong>>,
     pub(crate) cron_os_jobs: crate::api::cron_os::OsJobs,
@@ -232,7 +232,6 @@ pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> *mut bun_uws::SslCt
     let slot = &vm.rare_data().default_client_ssl_ctx;
     if slot.get().is_none() {
         let mut err = bun_uws::create_bun_socket_error_t::none;
-        let cache = ssl_ctx_cache();
         // Mode-neutral CTX (VERIFY_NONE). `us_internal_ssl_attach` overrides
         // each client SSL to VERIFY_PEER + the shared bundled-root store, so
         // `new WebSocket("wss://…")` (which shares this CTX and defaults to
@@ -240,12 +239,9 @@ pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> *mut bun_uws::SslCt
         // weak cache so a `tls.connect()` with default options later resolves
         // to the same CTX rather than building a second one with the same
         // digest. The +1 ref returned here is held, so the entry never tombstones.
-        let ctx = if vm.tls_default_ciphers().is_some() {
-            cache.get_or_create(&crate::socket::tls_true_defaults(vm, false), &mut err)
-        } else {
-            cache.get_or_create_opts(&Default::default(), &mut err)
-        };
-        match ctx {
+        let config = vm.tls_config(Default::default(), false);
+        let opts = config.as_usockets();
+        match SSLContextCache::get_or_create_digest(&opts, opts.digest(), &mut err) {
             Some(ctx) => slot.set(Some(ctx)),
             None => bun_core::Output::panic(format_args!(
                 "default client SSL_CTX init failed: {}",
@@ -273,9 +269,9 @@ fn ssl_ctx_cache_get_or_create(
     opts: &bun_uws::SocketContext::BunSocketContextOptions,
     err: &mut bun_uws::create_bun_socket_error_t,
 ) -> Option<bun_boringssl::c::OwnedSslCtx> {
-    // The WebSocket client alone calls it.
-    bun_removable_features::removable_definition!(WebSocket, ssl_ctx_cache_get_or_create);
-    ssl_ctx_cache().get_or_create_opts(opts, err)
+    bun_removable_features::removable_definition!(Tls, ssl_ctx_cache_get_or_create);
+    bun_removable_features::removable_definition!(HttpClient, ssl_ctx_cache_get_or_create);
+    SSLContextCache::get_or_create_for_client(opts, err)
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -329,7 +325,8 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
         // With a module graph, `apply_standalone_runtime_flags` has yet to apply `compile.autoloadTsconfig: false`.
         let reads_tsconfig = opts.graph.is_none_or(|graph| {
             graph
-                .compiled_program()
+                .compiled_program
+                .as_ref()
                 .is_some_and(|program| program.allows_code_from_disk)
         });
         if !reads_tsconfig {
@@ -771,6 +768,7 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
 /// PERF: the one fn-ptr indirection is dwarfed by the kqueue/epoll syscall it
 /// gates.
 fn auto_tick(vm: &VirtualMachine) {
+    debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
     let loop_ = el.usockets_loop();
 
@@ -827,8 +825,6 @@ fn auto_tick(vm: &VirtualMachine) {
             || uv_idle_started
             || el.immediate_task_count() > 0
             || el.has_pending_tasks();
-        // Fold the QUIC deadline into the poll timeout.
-        let quic_next_tick_us = loop_.internal_loop_data.quic_next_tick_us();
         let mut timespec = bun_core::Timespec { sec: 0, nsec: 0 };
         if loop_.is_active() {
             // Before `get_timeout`: the first call arms the idle GC timer, and a
@@ -838,13 +834,8 @@ fn auto_tick(vm: &VirtualMachine) {
             // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
             // and so is the hook: NOW_NS_UNKNOWN means it took none.
             let mut now: Option<bun_core::Timespec> = None;
-            let have_timeout = state.timer.get_timeout(
-                &mut timespec,
-                has_pending_immediate,
-                quic_next_tick_us,
-                vm,
-                &mut now,
-            );
+            let have_timeout =
+                (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
             let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
             loop_.tick_with_timeout(if have_timeout { Some(&timespec) } else { None }, now_ns);
         } else {
@@ -876,6 +867,7 @@ fn run_pending_test_step(global: &JSGlobalObject) {
 /// `on_before_exit` drain loops where blocking when the loop is idle would
 /// hang shutdown.
 fn auto_tick_active(vm: &VirtualMachine) {
+    debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
     let loop_ = el.usockets_loop();
 
@@ -901,7 +893,6 @@ fn auto_tick_active(vm: &VirtualMachine) {
             || uv_idle_started
             || el.immediate_task_count() > 0
             || el.has_pending_tasks();
-        let quic_next_tick_us = loop_.internal_loop_data.quic_next_tick_us();
         let mut timespec = bun_core::Timespec { sec: 0, nsec: 0 };
         if loop_.is_active() {
             // Before `get_timeout` — see the matching call in `auto_tick`.
@@ -910,13 +901,8 @@ fn auto_tick_active(vm: &VirtualMachine) {
             // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
             // and so is the hook: NOW_NS_UNKNOWN means it took none.
             let mut now: Option<bun_core::Timespec> = None;
-            let have_timeout = state.timer.get_timeout(
-                &mut timespec,
-                has_pending_immediate,
-                quic_next_tick_us,
-                vm,
-                &mut now,
-            );
+            let have_timeout =
+                (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
             let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
             loop_.tick_with_timeout(if have_timeout { Some(&timespec) } else { None }, now_ns);
         } else {
@@ -984,7 +970,7 @@ unsafe fn timer_insert(
     timer_all_of(vm).insert(t);
 }
 
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_event_loop)]
 fn __bun_remove_timer(timer: &bun_event_loop::EventLoopTimer::EventLoopTimer) {
     timer_all().remove(timer);
 }
@@ -1037,22 +1023,27 @@ fn name_text_of_blob_url(blob_id: &[u8], vm: &VirtualMachine) -> Option<Vec<u8>>
     loader.map(|it| bun_aot::module_keys::name_of_text(it, blob.shared_view()))
 }
 
-/// `Response::get_blob_without_call_frame` /
-/// `Request::get_blob_without_call_frame`. Downcasts
+/// `blob()` of a `Response` or `Request`. Downcasts
 /// `value` to a `Response`/`Request` (whose data shapes + `BodyMixin` impl live
 /// in this crate, above `bun_jsc` / `bun_js_parser_jsc`) and returns its body
 /// Blob wrapped in a resolved Promise; `Ok(None)` to fall through to the
-/// `Blob`/`BuildMessage`/`ResolveMessage` arms in `Macro::Run::coerce`.
+/// `Blob`/`BuildMessage`/`ResolveMessage` arms in `Macro::Conversion::visit`.
 fn body_mixin_get_blob(
     value: JSValue,
     global: &JSGlobalObject,
 ) -> bun_jsc::JsResult<Option<JSValue>> {
-    use crate::webcore::body::BodyMixin as _;
+    use crate::webcore::body::{Action, BodyMixin as _};
+    use bun_removable_features::removable_body_behind_value;
+    let cx = global.js_thread_of_caller();
     if let Some(resp) = value.as_class_ref::<crate::webcore::Response>() {
-        return Ok(Some(resp.get_blob_without_call_frame(global)?));
+        return removable_body_behind_value!(Bodies, {
+            resp.read_body(&cx, Action::GetBlob).map(Some)
+        });
     }
     if let Some(req) = value.as_class_ref::<crate::webcore::Request>() {
-        return Ok(Some(req.get_blob_without_call_frame(global)?));
+        return removable_body_behind_value!(Bodies, {
+            req.read_body(&cx, Action::GetBlob).map(Some)
+        });
     }
     Ok(None)
 }
@@ -1063,95 +1054,210 @@ fn process_exit(global: &JSGlobalObject, code: u8) {
     crate::node::process::exit(global, code);
 }
 
-/// Lazily decodes the embedded source map for `path`.
-fn load_standalone_sourcemap(
-    path: &[u8],
-) -> Option<std::sync::Arc<bun_sourcemap::ParsedSourceMap>> {
-    let graph = bun_standalone_graph::Graph::get_ref()?;
-    graph.find(path)?.load_sourcemap()
-}
-
 /// `node_cluster_binding.child_singleton.deinit()` —
 /// `IPCInstance.handleIPCClose`.
 ///
 /// Called on the JS thread (the `CHILD_SINGLETON` static is JS-thread-only).
 pub(crate) fn ipc_child_singleton_deinit() {
     // `InternalMsgHolder`'s owned fields (`Strong`s, map, `Vec`) all impl
-    // `Drop`; taking the `Option` runs them.
+    // `Drop`; taking the `Option` runs them. What node:cluster hasn't read yet stays for it.
     // SAFETY: JS-thread-only mutable static (see `child_singleton()` doc).
     unsafe {
-        (*crate::node::node_cluster_binding::CHILD_SINGLETON.get()).take();
+        (*crate::node::node_cluster_binding::CHILD_SINGLETON.get())
+            .take_if(|holder| holder.is_ready());
     }
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// VmLoaderVTable — supplies the high-tier bodies for
-// `bun_bundler::options::{normalize_specifier, get_loader_and_virtual_source}`.
-// The low-tier `VirtualMachine::fetch_without_on_load_plugins` constructs a
-// `VmLoaderCtx { vm: vm.cast(), vtable: hooks.vm_loader_vtable }` and threads
-// it through; every fn pointer here recovers the concrete `*const
-// VirtualMachine` / `*mut Blob` from the erased `*const ()` / `OpaqueBlob`.
-// ────────────────────────────────────────────────────────────────────────────
-
-mod vm_loader_ctx {
+mod without_on_load_plugins {
     use super::*;
     use crate::webcore::Blob;
-    use bun_bundler::options::OpaqueBlob;
+    use crate::webcore::object_url_registry::{ObjectURLRegistry, is_blob_url};
+    use bun_bundler::options::ImportSuffix;
+    use bun_core::strings;
+    use bun_resolver::fs::PathResolverExt as _;
 
-    /// Recover an [`OpaqueBlob`] as a shared `&Blob` (live until `blob_deinit`).
-    ///
-    /// # Safety
-    /// `b` was produced by `resolve_blob` and not yet passed to `blob_deinit`.
-    #[inline]
-    unsafe fn blob(b: OpaqueBlob) -> &'static Blob {
-        // SAFETY: per fn contract.
-        unsafe { &*b.cast::<Blob>() }
+    fn normalize_specifier<'a>(
+        jsc_vm: &VirtualMachine,
+        slice_: &'a [u8],
+    ) -> (&'a [u8], &'a [u8], &'a [u8]) {
+        let mut slice = slice_;
+        if slice.is_empty() {
+            return (slice, slice, b"");
+        }
+
+        let host = jsc_vm.origin.host;
+        let opath = jsc_vm.origin.path;
+        if slice.starts_with(host) {
+            slice = &slice[host.len()..];
+        }
+
+        if opath.len() > 1 {
+            if slice.starts_with(opath) {
+                slice = &slice[opath.len()..];
+            }
+        }
+
+        let specifier = slice;
+        let mut query: &[u8] = b"";
+
+        if let Some(i) = strings::index_of_char(slice, b'?') {
+            let i = i as usize;
+            query = &slice[i..];
+            slice = &slice[..i];
+        }
+
+        (slice, specifier, query)
     }
 
-    bun_bundler::link_impl_VmLoaderCtx! {
-        Runtime for extern VirtualMachine => |this| {
-            origin_host() => (*this).origin.host,
-            origin_path() => (*this).origin.path,
-            loaders() => &raw const (*(*this).transpiler.as_ptr()).options.loaders,
-            eval_source() => (*this)
-                .module_loader
-                .eval_source
-                .get()
-                .map(|source| &raw const **source),
-            main() => (*this).main(),
-            read_dir_info_package_json(dir) => {
-                match (*(*this).transpiler.as_ptr()).resolver.read_dir_info(dir) {
-                    Ok(Some(dir_info)) => {
-                        dir_info
-                            .package_json
-                            .or(dir_info.enclosing_package_json)
-                    }
-                    _ => None,
-                }
-            },
-            is_blob_url(spec) => crate::webcore::object_url_registry::is_blob_url(spec),
-            resolve_blob(spec) => {
-                crate::webcore::object_url_registry::ObjectURLRegistry::singleton()
-                    .resolve_and_dupe(spec, &*(*this).global.get())
-                    .map(|b| bun_core::heap::into_raw(Box::new(b)).cast::<()>())
-            },
-            blob_loader(b) => blob(b).get_loader(&*this),
-            // Returned slices borrow blob heap storage that lives until
-            // `blob_deinit`; erased to `'static` per the interface signature —
-            // sound because the bundler caller drops them before `blob_deinit`.
-            blob_store_path(b) => blob(b).store_path(),
-            blob_needs_read_file(b) => blob(b).needs_to_read_file(),
-            blob_shared_view(b) => blob(b).shared_view(),
-            blob_deinit(b) => {
-                // SAFETY: `b` is the live boxed `Blob`; sole owner.
-                drop(bun_core::heap::take(b.cast::<Blob>()))
-            },
+    fn get_loader_and_virtual_source<'a>(
+        specifier_str: &'a [u8],
+        jsc_vm: &'a VirtualMachine,
+        global_object: &JSGlobalObject,
+        virtual_source_to_use: &'a mut Option<bun_ast::Source<'a>>,
+        source_blob: &'a mut Option<Blob>,
+    ) -> bun_jsc::CrateResult<LoaderResult<'a>> {
+        let (normalized_file_path_from_specifier, specifier, query) =
+            normalize_specifier(jsc_vm, specifier_str);
+        let mut path = Fs::Path::init(normalized_file_path_from_specifier);
+
+        // SAFETY: this runs on the JS thread, and the borrow of `loaders` ends with this statement.
+        let mut loader = path.loader(unsafe { &(*jsc_vm.transpiler.as_ptr()).options.loaders });
+        let mut virtual_source: Option<&'a bun_ast::Source<'a>> = None;
+        let suffix = ImportSuffix::find(query, loader);
+
+        if let Some(eval_source) = jsc_vm.module_loader.eval_source.get() {
+            const EVAL_SUFFIX: &[u8] = bun_paths::path_literal!("/[eval]").as_bytes();
+            const STDIN_SUFFIX: &[u8] = bun_paths::path_literal!("/[stdin]").as_bytes();
+            if strings::ends_with(specifier, EVAL_SUFFIX) {
+                virtual_source = Some(eval_source);
+                loader = Some(Loader::Tsx);
+            }
+            if strings::ends_with(specifier, STDIN_SUFFIX) {
+                virtual_source = Some(eval_source);
+                loader = Some(Loader::Tsx);
+            }
         }
+
+        let is_blob = is_blob_url(specifier);
+        if is_blob {
+            if let Some(blob) = ObjectURLRegistry::singleton()
+                .resolve_and_dupe(&specifier[b"blob:".len()..], global_object)
+            {
+                let blob: &'a Blob = source_blob.insert(blob);
+                loader = blob.get_loader(jsc_vm);
+
+                // "file:" loader makes no sense for blobs, so default to tsx.
+                if let Some(filename) = blob.store_path() {
+                    let current_path = Fs::Path::init(filename);
+
+                    // Only treat it as a file if is a Bun.file()
+                    if blob.needs_to_read_file() {
+                        path = current_path;
+                    }
+                }
+
+                if !blob.needs_to_read_file() {
+                    virtual_source = Some(virtual_source_to_use.insert(
+                        bun_ast::Source::init_path_string(path.text, blob.shared_view()),
+                    ));
+                }
+            } else {
+                return Err(bun_jsc::CrateError::ModuleNotFound);
+            }
+        } else if let Some(module) = suffix.and_then(|suffix| suffix.module(path.text, specifier)) {
+            *virtual_source_to_use = Some(module);
+            virtual_source = virtual_source_to_use.as_ref();
+            path = Fs::Path::init(specifier);
+        }
+
+        loader = suffix.map(ImportSuffix::loader).or(loader);
+
+        let is_main = jsc_vm
+            .main()
+            .is_some_and(|main| strings::eql_long(specifier, main));
+
+        // `path.isFile()` is not always correct. Without a loader, assume a package.json is needed.
+        let is_js_like = loader.map(|l| l.is_js_like()).unwrap_or(true);
+        let package_json = if is_js_like {
+            package_json_of(jsc_vm, &path)
+        } else {
+            None
+        };
+
+        Ok(LoaderResult {
+            loader,
+            virtual_source,
+            path,
+            is_main,
+            is_blob,
+            specifier,
+            package_json,
+        })
+    }
+
+    #[bun_core::define_linked(bun_jsc)]
+    #[inline(never)]
+    fn fetch_without_on_load_plugins(
+        jsc_vm: &VirtualMachine,
+        global_object: &JSGlobalObject,
+        specifier: &bun_core::String,
+        referrer: &bun_core::String,
+        loader: Option<Loader>,
+        log: &mut bun_ast::Log,
+        flags: FetchFlags,
+    ) -> bun_jsc::CrateResult<ResolvedSource> {
+        debug_assert!(VirtualMachine::is_loaded());
+
+        if let Some(resolved) = __bun_fetch_builtin_module(jsc_vm, global_object, specifier) {
+            return Ok(resolved);
+        }
+
+        let specifier_clone = specifier.to_utf8();
+        let referrer_clone = referrer.to_utf8();
+
+        let mut virtual_source_to_use: Option<bun_ast::Source> = None;
+        let mut source_blob = None;
+        let lr = get_loader_and_virtual_source(
+            specifier_clone.slice(),
+            jsc_vm,
+            global_object,
+            &mut virtual_source_to_use,
+            &mut source_blob,
+        )?;
+        let module_type = lr
+            .package_json
+            .map(|pkg| pkg.module_type)
+            .unwrap_or(ModuleType::Unknown);
+
+        let extra = TranspileExtra {
+            path: lr.path,
+            loader: Cell::new(loader.or(lr.loader).unwrap_or(if lr.is_main {
+                Loader::Js
+            } else {
+                Loader::File
+            })),
+            module_type: Cell::new(module_type),
+        };
+        let args = TranspileArgs {
+            specifier: lr.specifier,
+            referrer: referrer_clone.slice(),
+            input_specifier: specifier,
+            log: UnsafeCell::from_mut(log),
+            virtual_source: lr.virtual_source,
+            global_object,
+            flags,
+            extra: &extra,
+        };
+        let result =
+            transpile_source_code::<false>(jsc_vm, &args).map_err(|e| to_jsc_fetch_error(&e));
+        let _reset_arena = (flags != FetchFlags::PrintSource || result.is_err())
+            .then(|| ArenaResetGuard::new(jsc_vm));
+        result
     }
 }
 
 /// The static `RuntimeHooks` instance handed to `bun_jsc`.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_jsc)]
 static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     init_runtime_state,
     deinit_runtime_state,
@@ -1173,8 +1279,6 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     process_exit,
     console_on_before_print,
     console_print_runtime_object,
-    load_standalone_sourcemap,
-    apply_standalone_runtime_flags,
     parse_worker_exec_argv_flags,
     stop_watches_for_vm_teardown,
     cron_clear_all_reload: crate::api::cron::CronJob::stop_all_for_reload,
@@ -1190,37 +1294,10 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
 // WebWorker / Debugger runtime hooks
 // ════════════════════════════════════════════════════════════════════════════
 
-/// Apply the standalone-executable graph's runtime flags to the transpiler.
-///
-/// # Safety
-/// `graph` is the process-lifetime trait object whose data pointer is a
-/// `bun_standalone_graph::Graph` (the only implementor — set in
-/// `init_with_module_graph` / inherited from the parent VM).
-unsafe fn apply_standalone_runtime_flags(
-    transpiler: &mut bun_bundler::Transpiler<'static>,
-    graph: &'static dyn bun_resolver::StandaloneModuleGraph,
-) {
-    // SAFETY: per fn contract — sole implementor; trait-object data pointer IS
-    // the concrete `Graph` (originally upcast from `&Graph`, so the data
-    // pointer is `Graph`-aligned). Read-only downcast (`&*`, not `&mut *` —
-    // the shared-ref provenance carries no write permission); the body only
-    // reads `graph.flags`.
-    let graph = unsafe {
-        &*std::ptr::from_ref::<dyn bun_resolver::StandaloneModuleGraph>(graph)
-            .cast::<c_void>()
-            .cast::<bun_standalone_graph::Graph>()
-    };
-    crate::run_main::apply_standalone_runtime_flags(transpiler, graph);
-}
-
 /// Scan a Worker's `execArgv` for the flags that mean something there. Like the
 /// CLI parser, the scan stops at the first positional.
-///
-/// # Safety
-/// Each `WTFStringImpl` in `exec_argv` is a live WTF string (the C++
-/// `Worker::create` array, kept alive for the worker's lifetime).
-unsafe fn parse_worker_exec_argv_flags(
-    exec_argv: &[bun_core::WTFStringImpl],
+fn parse_worker_exec_argv_flags(
+    exec_argv: &[Option<&bun_core::WTFStringImplStruct>],
 ) -> Option<WorkerExecArgvFlags> {
     let mut flags = WorkerExecArgvFlags {
         allow_addons: true,
@@ -1228,21 +1305,13 @@ unsafe fn parse_worker_exec_argv_flags(
         invalid: None,
     };
     if crate::cli::startup_options::may_refuse_options() {
-        // SAFETY: per fn contract: each entry that is not null is a live `WTFStringImpl*`.
-        let words = exec_argv
-            .iter()
-            .filter(|arg| !arg.is_null())
-            .map(|&arg| unsafe { &*arg }.to_owned_slice_z());
+        let words = exec_argv.iter().flatten().map(|arg| arg.to_owned_slice_z());
         let words: Vec<_> = words.collect();
         let words: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
         crate::cli::startup_options::warn_of_ignored_options(&words);
     }
-    for (index, &arg) in exec_argv.iter().enumerate() {
-        if arg.is_null() {
-            continue;
-        }
-        // SAFETY: per fn contract — `arg` is a live `WTFStringImpl*`.
-        let owned = unsafe { &*arg }.to_owned_slice_z();
+    for arg in exec_argv.iter().flatten() {
+        let owned = arg.to_owned_slice_z();
         let bytes = owned.as_bytes();
         if bytes.first() != Some(&b'-') {
             break;
@@ -1258,7 +1327,7 @@ unsafe fn parse_worker_exec_argv_flags(
             bytes.strip_prefix(b"--disallow-code-generation-from-strings".as_slice()),
             Some([] | [b'=', ..])
         ) {
-            flags.invalid.get_or_insert(index);
+            flags.invalid.get_or_insert(owned);
         }
     }
     Some(flags)
@@ -1326,10 +1395,9 @@ fn end_hot_run_timers(vm: &VirtualMachine, cancel: CancelHotRunTimers) {
 }
 
 /// `RuntimeHooks::disarm_all_timers_for_vm_teardown`.
-unsafe fn disarm_all_timers_for_vm_teardown() {
+fn disarm_all_timers_for_vm_teardown() {
     if let Some(all) = try_timer_all() {
-        // SAFETY: JS thread; teardown has forbidden script.
-        unsafe { all.disarm_all_for_vm_teardown() };
+        all.disarm_all_for_vm_teardown();
     }
 }
 
@@ -1529,7 +1597,7 @@ fn console_print_runtime_object_inner<const C: bool>(
         let result = archive.write_format::<_, _, C>(formatter, &mut w);
         return rethrow_pending(global, result.is_err());
     }
-    if bun_jsc::FetchHeaders::cast_(value, formatter.global_this.vm()).is_some() {
+    if bun_jsc::FetchHeaders::cast(&value).is_some() {
         if let Some(to_json_function) = value.get(formatter.global_this, "toJSON")? {
             formatter.add_for_new_line("Headers ".len());
             let _ = bun_io::Write::write_all(writer_, pf!("<r>Headers ").as_bytes());
@@ -1674,23 +1742,28 @@ fn note_compile_cache_parse_failure(
     }
 }
 
+struct TranspileArgs<'a> {
+    specifier: &'a [u8],
+    referrer: &'a [u8],
+    input_specifier: &'a bun_core::String,
+    log: &'a UnsafeCell<bun_ast::Log>,
+    virtual_source: Option<&'a bun_ast::Source<'a>>,
+    global_object: &'a JSGlobalObject,
+    flags: FetchFlags,
+    extra: &'a TranspileExtra<'a>,
+}
+
+struct TranspileExtra<'a> {
+    path: Fs::Path<'a>,
+    /// `Cell`s so the `.wasm` re-entry can change them and recurse.
+    loader: Cell<Loader>,
+    module_type: Cell<ModuleType>,
+}
+
 /// `ModuleLoader.transpileSourceCode(...)` — the runtime-transpiler path:
 /// read file → `Transpiler::parse`
 /// → `js_printer::print` → `ResolvedSource`.
-///
-/// # Safety
-/// `args.log` is live for the call.
-#[unsafe(no_mangle)]
-unsafe fn __bun_transpile_source_code(
-    jsc_vm: &VirtualMachine,
-    args: &TranspileArgs<'_>,
-) -> Result<ResolvedSource, bun_jsc::CrateError> {
-    transpile_source_code_inner::<false>(jsc_vm, args).map_err(|e| to_jsc_fetch_error(&e))
-}
-
-/// Inner body of [`__bun_transpile_source_code`] — split for `?`-on-`Result`
-/// error flow.
-fn transpile_source_code_inner<const DATA_ONLY: bool>(
+fn transpile_source_code<const DATA_ONLY: bool>(
     jsc_vm: &VirtualMachine,
     args: &TranspileArgs<'_>,
 ) -> crate::Result<ResolvedSource> {
@@ -1721,7 +1794,7 @@ fn is_input_static(vm: &VirtualMachine, args: &TranspileArgs<'_>) -> bool {
     }
 }
 
-/// The body of [`transpile_source_code_inner`], which says whether the result is static code.
+/// The body of [`transpile_source_code`], which says whether the result is static code.
 fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
     jsc_vm: &VirtualMachine,
     args: &TranspileArgs<'_>,
@@ -1786,8 +1859,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
             let is_preload = jsc_vm.is_in_preload.get() && jsc_vm.preload_hash.get() == hash;
 
             // ── Arena take/give-back ────────────────────────────────────────
-            // Reuse the per-VM arena when free; allocate a
-            // fresh boxed one otherwise. `give_back_arena` is cleared on the
+            // Reuse the per-VM arena. `give_back_arena` is cleared on the
             // ParseError path, which leaves it for the caller to inspect.
             let arena: Box<bun_alloc::Arena> = jsc_vm
                 .module_loader
@@ -1813,8 +1885,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         // into arena-owned source bytes. Freeing here would be
                         // a use-after-free.
                         //
-                        // We can't widen `TranspileExtra` (lower tier) to carry
-                        // the `Box<Arena>` back, so park it in the per-VM slot
+                        // Park the `Box<Arena>` in the per-VM slot
                         // UN-reset. `Bun__transpileFile`'s `_reset_arena` guard
                         // (`ModuleLoader::reset_arena`) runs after
                         // `process_fetch_log` and resets/reclaims it then —
@@ -1822,49 +1893,46 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         slot.set(Some(arena));
                         return;
                     }
-                    if slot.get().is_none() {
-                        if flags != FetchFlags::PrintSource {
-                            if jsc_vm.smol {
-                                arena.reset();
-                            } else {
-                                // See `MimallocArena::reset_retain_with_limit`
-                                // for why this is a no-op-until-limit rather
-                                // than a bump-pointer reset (each fresh
-                                // `mi_heap`'s first alloc pays
-                                // `mi_arena_pages_alloc` → bitmap memset).
-                                //
-                                // PERF NOTE: the over-limit branch of this is
-                                // `MimallocArena::reset()` = `mi_heap_destroy`
-                                // + `mi_heap_new`, and `mi_heap_destroy` is
-                                // the costly half (per-page free-list/bitmap
-                                // teardown, plus `_mi_stats_merge_from`'s
-                                // `mi_stats_t` walk when stats are compiled in).
-                                // Because `AstAlloc::deallocate` is a no-op (the
-                                // AST graph is abandoned, not freed — see the
-                                // `Expr::Data::clone_in` aliasing invariant in
-                                // `ast_alloc.rs`), this heap's footprint only
-                                // *grows* across retained modules, so a tight
-                                // cap means a `mi_heap_destroy` every few
-                                // modules — and `next lint` transpiles a few
-                                // hundred. `mi_heap_collect` can't substitute:
-                                // it only returns *empty* pages, and there are
-                                // none while the dead AST blocks pin them. So
-                                // the lever is the cap: raise it to the spec's
-                                // 8 MB (matching every other
-                                // `reset_retain_with_limit` call site) so the
-                                // common case retains the warm heap and the
-                                // destroy fires ~4× less often. This re-adds the
-                                // ~6 MB anon-rw mid-run footprint that commit
-                                // bfe6056b1e8e shaved off by going to 2 MB —
-                                // accepted: the lint/create-next RSS budget has
-                                // headroom, and the
-                                // per-destroy CPU is the bigger lever.
-                                arena.reset_retain_with_limit(8 * 1024 * 1024);
-                            }
+                    if flags != FetchFlags::PrintSource {
+                        if jsc_vm.smol {
+                            arena.reset();
+                        } else {
+                            // See `MimallocArena::reset_retain_with_limit`
+                            // for why this is a no-op-until-limit rather
+                            // than a bump-pointer reset (each fresh
+                            // `mi_heap`'s first alloc pays
+                            // `mi_arena_pages_alloc` → bitmap memset).
+                            //
+                            // PERF NOTE: the over-limit branch of this is
+                            // `MimallocArena::reset()` = `mi_heap_destroy`
+                            // + `mi_heap_new`, and `mi_heap_destroy` is
+                            // the costly half (per-page free-list/bitmap
+                            // teardown, plus `_mi_stats_merge_from`'s
+                            // `mi_stats_t` walk when stats are compiled in).
+                            // Because `AstAlloc::deallocate` is a no-op (the
+                            // AST graph is abandoned, not freed — see the
+                            // `Expr::Data::clone_in` aliasing invariant in
+                            // `ast_alloc.rs`), this heap's footprint only
+                            // *grows* across retained modules, so a tight
+                            // cap means a `mi_heap_destroy` every few
+                            // modules — and `next lint` transpiles a few
+                            // hundred. `mi_heap_collect` can't substitute:
+                            // it only returns *empty* pages, and there are
+                            // none while the dead AST blocks pin them. So
+                            // the lever is the cap: raise it to the spec's
+                            // 8 MB (matching every other
+                            // `reset_retain_with_limit` call site) so the
+                            // common case retains the warm heap and the
+                            // destroy fires ~4× less often. This re-adds the
+                            // ~6 MB anon-rw mid-run footprint that commit
+                            // bfe6056b1e8e shaved off by going to 2 MB —
+                            // accepted: the lint/create-next RSS budget has
+                            // headroom, and the
+                            // per-destroy CPU is the bigger lever.
+                            arena.reset_retain_with_limit(8 * 1024 * 1024);
                         }
-                        slot.set(Some(arena));
                     }
-                    // else: drop the fresh Box.
+                    slot.set(Some(arena));
                 },
             );
             // Per-transpile `AstAlloc` state spilling into the transpile
@@ -1884,20 +1952,18 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
             // Note: `vm.transpiler` is already read live below
             // (`.reset_store()`, `.linker`, `.log` at :338) so the original
             // "uninitialized Transpiler" gate was stale.
-            // `transpiler.log` / `args.log` are never-null (set in
-            // `Transpiler::init` / by the C++ caller respectively).
+            // `transpiler.log` is never null (set in `Transpiler::init`).
             let old_log = jsc_vm.transpiler.get().log;
             let old_log_nn = core::ptr::NonNull::new(old_log).expect("transpiler.log is non-null");
-            let args_log_nn = core::ptr::NonNull::new(args.log).expect("args.log is non-null");
+            let args_log_nn = core::ptr::NonNull::from(args.log).cast::<bun_ast::Log>();
             let transpiler = jsc_vm.transpiler.as_ptr();
-            // SAFETY: field writes on the JS thread;
-            // `args.log` is non-null (checked above) and outlives this call.
+            // SAFETY: field writes on the JS thread. `_log_guard` restores the fields before this function returns.
             unsafe {
-                (*transpiler).log = args.log;
+                (*transpiler).log = args.log.get();
                 (*transpiler).resolver.log = args_log_nn;
-                (*transpiler).linker.log = args.log;
+                (*transpiler).linker.log = args.log.get();
                 if let Some(pm) = (*transpiler).resolver.package_manager {
-                    (*pm.cast::<bun_install::PackageManager>().as_ptr()).log = args.log;
+                    (*pm.cast::<bun_install::PackageManager>().as_ptr()).log = args.log.get();
                 }
             }
             let _log_guard = scopeguard::guard(transpiler, move |transpiler| {
@@ -1914,9 +1980,8 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
 
             let is_node_override = !DATA_ONLY && specifier.starts_with(node_fallbacks::IMPORT_PATH);
 
-            let macro_mode = jsc_vm.macro_mode.get();
             let has_any_macro_remappings = !DATA_ONLY && jsc_vm.has_any_macro_remappings.get();
-            let macro_remappings = if macro_mode || !has_any_macro_remappings || is_node_override {
+            let macro_remappings = if !has_any_macro_remappings || is_node_override {
                 bun_resolver::package_json::MacroMap::default()
             } else {
                 // Note: `MacroMap`'s value type
@@ -1986,6 +2051,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     && bun_jsc::runtime_transpiler_store::set_break_point_on_first_line();
 
                 let options = &jsc_vm.transpiler.get().options;
+                let mut data_url_body = Vec::new();
                 let mut parse_options = ParseOptions {
                     arena: &arena_guard.1,
                     path: *path,
@@ -1999,6 +2065,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     experimental_decorators: options.experimental_decorators,
                     use_define_for_class_fields: options.use_define_for_class_fields,
                     virtual_source,
+                    data_url_body: Some(&mut data_url_body),
                     dont_bundle_twice: true,
                     allow_commonjs: true,
                     module_type: module_type_only_for_wrappables,
@@ -2019,8 +2086,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     // entry point.
                     remove_cjs_module_wrapper: is_main
                         && jsc_vm.module_loader.eval_source.get().is_some(),
-                    macro_js_ctx: bun_bundler::transpiler::default_macro_js_value(),
-                    macro_load_states: &jsc_vm.module_loader.macro_load_states,
+                    macro_last_argument: None,
                     replace_exports: Default::default(),
                 };
                 let own = (jsc_vm.transpiler)
@@ -2030,7 +2096,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 }
 
                 // Both the file-only and transpiled arms hit the same
-                // `parse_maybe_return_file_only_allow_shared_buffer` body, so
+                // `parse_internal` body, so
                 // dispatch at runtime via the const-generic bool.
                 let return_file_only = disable_transpilying || loader == L::Json;
                 let parse_result: Option<ParseResult> = if DATA_ONLY {
@@ -2047,14 +2113,14 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         (*transpiler).parse_maybe_return_file_only::<true>(parse_options, None)
                     }
                 } else {
-                    // SAFETY: JS thread. Does not hold for a macro: loading it comes back here
-                    // while this parse still borrows the transpiler.
+                    // SAFETY: JS thread, and a parse runs no script on it.
                     unsafe {
                         (*transpiler).parse_maybe_return_file_only::<false>(parse_options, None)
                     }
                 };
 
-                let Some(mut parse_result) = parse_result else {
+                // The block moves the whole `Option`, so its borrow of `data_url_body` ends with the print.
+                let Some(mut parse_result) = ({ parse_result }) else {
                     // Register with watcher even on parse failure.
                     if !disable_transpilying {
                         maybe_watch_file(jsc_vm, &mut input_file, is_node_override, path, hash);
@@ -2077,7 +2143,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         module_type: Cell::new(ModuleType::Unknown),
                     };
                     // Re-enter with `&parse_result.source` as `virtual_source`.
-                    return transpile_source_code_inner::<DATA_ONLY>(
+                    return transpile_source_code::<DATA_ONLY>(
                         jsc_vm,
                         &TranspileArgs {
                             specifier: args.specifier,
@@ -2141,13 +2207,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // disable_transpiling: return raw source.
                 if disable_transpilying {
                     let source_code = match args.flags {
-                        FetchFlags::PrintSource => {
-                            // The file contents live in a Drop-carrying
-                            // `source_contents_backing` on `parse_result`, so a
-                            // borrow would dangle once `parse_result` drops on
-                            // return. Clone instead.
-                            bun_core::String::clone_utf8(&source.contents)
-                        }
+                        FetchFlags::PrintSource => bun_core::String::clone_utf8(&source.contents),
                         FetchFlags::Transpile => unreachable!(),
                     };
                     return Ok(ResolvedSource {
@@ -2393,6 +2453,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         &mapper,
                         module_info.as_deref_mut(),
                     );
+                    drop(data_url_body);
                     // The printer never took ownership of `module_info`;
                     // drop it here mirroring the async-path error arm.
                     if print_result.is_err() {
@@ -2535,7 +2596,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
             // Recurse as `.file`.
             extra.loader.set(L::File);
             extra.module_type.set(ModuleType::Unknown);
-            transpile_source_code_inner::<DATA_ONLY>(jsc_vm, args)
+            transpile_source_code::<DATA_ONLY>(jsc_vm, args)
         }
 
         // ────────────────────────────────────────────────────────────────────
@@ -2629,8 +2690,8 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         global_object,
                         path.text,
                         args.virtual_source,
-                        // SAFETY: `args.log` is the caller's live `Log`; nothing else borrows it in this arm.
-                        unsafe { &mut *args.log }
+                        // SAFETY: nothing else borrows `args.log` in this arm.
+                        unsafe { &mut *args.log.get() }
                     )?;
                     return Ok(ResolvedSource {
                         jsvalue_for_export: exports,
@@ -2939,7 +3000,7 @@ fn get_hardcoded_module(
 
 /// `ModuleLoader.fetchBuiltinModule(jsc_vm, specifier)` — `HardcodedModule`
 /// lookup + macro-namespace + standalone-module-graph probe.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_jsc)]
 fn __bun_fetch_builtin_module(
     jsc_vm: &VirtualMachine,
     global: &JSGlobalObject,
@@ -3067,13 +3128,7 @@ export default db;
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// `Bun__transpileFile` helpers — local copies of `options.normalizeSpecifier` /
-// `options.getLoaderAndVirtualSource`.
-//
-// Porting the body inline here lets us name `VirtualMachine` directly (no
-// vtable) and look the loader up in `transpiler.options.loaders` (which is
-// already
-// `StringArrayHashMap<bun_ast::Loader>`), so no inter-enum bridge is required.
+// `Bun__transpileFile` helpers — the counterparts of those in `without_on_load_plugins`.
 // ────────────────────────────────────────────────────────────────────────────
 
 /// Maps the wire `Api::Loader` (`#[repr(u8)]`, `_none = 254`) discriminant that
@@ -3143,7 +3198,7 @@ pub(crate) fn loader_for_path(
     result
 }
 
-/// `options.normalizeSpecifier(jsc_vm, slice)` — strip the VM's origin
+/// Strip the VM's origin
 /// host/path prefix and split off the `?query`.
 fn normalize_specifier_for_loader<'a>(
     origin: &bun_url::URL<'_>,
@@ -3176,8 +3231,7 @@ fn normalize_specifier_for_loader<'a>(
     (slice, specifier, query)
 }
 
-/// Result of [`get_loader_and_virtual_source`] — mirrors
-/// `options.LoaderResult`.
+/// Result of [`get_loader_and_virtual_source`].
 struct LoaderResult<'a> {
     loader: Option<Loader>,
     virtual_source: Option<&'a bun_ast::Source<'a>>,
@@ -3190,7 +3244,6 @@ struct LoaderResult<'a> {
     package_json: Option<&'a bun_resolver::package_json::PackageJSON>,
 }
 
-/// `options.getLoaderAndVirtualSource` — high-tier body.
 fn get_loader_and_virtual_source<'a>(
     specifier_str: &'a [u8],
     jsc_vm: &'a VirtualMachine,
@@ -3740,7 +3793,7 @@ fn transpile_file<const DATA_ONLY: bool>(
         && !lr.is_main
         && lr.path.is_file()
         && !lr.specifier.starts_with(node_fallbacks::IMPORT_PATH)
-        && !jsc_vm.macro_mode.get()
+        && !jsc_vm.runs_macros()
         && !jsc_vm.has_any_macro_remappings.get()
         && !bun_jsc::node_compile_cache::is_enabled()
         && (jsc_vm.transpiler)
@@ -3884,14 +3937,14 @@ fn transpile_file<const DATA_ONLY: bool>(
         specifier: lr.specifier,
         referrer: referrer_slice.slice(),
         input_specifier: specifier,
-        log: &raw mut log,
+        log: UnsafeCell::from_mut(&mut log),
         virtual_source: lr.virtual_source,
         global_object: global,
         flags: FetchFlags::Transpile,
         extra: &extra,
     };
 
-    match transpile_source_code_inner::<DATA_ONLY>(jsc_vm, &args) {
+    match transpile_source_code::<DATA_ONLY>(jsc_vm, &args) {
         Ok(resolved) => *ret = ErrorableResolvedSource::ok(resolved),
         Err(err) => {
             if let Some(value) = transpile_error_value(global, specifier, referrer, &mut log, err) {
@@ -3959,13 +4012,13 @@ pub(crate) fn transpile_as_loaded(
         specifier: path,
         referrer: b"",
         input_specifier: &specifier,
-        log: &raw mut log,
+        log: UnsafeCell::from_mut(&mut log),
         virtual_source: Some(&virtual_source),
         global_object: global,
         flags: FetchFlags::Transpile,
         extra: &extra,
     };
-    transpile_source_code_inner::<false>(jsc_vm, &args).ok()
+    transpile_source_code::<false>(jsc_vm, &args).ok()
 }
 
 /// BunCompiledModules.cpp. An error of the class that `bun run` throws at the import of a file of data that its parser refuses, with the place that the parser named at the build. Empty where the build kept nothing under the path.
@@ -4093,14 +4146,14 @@ pub(crate) extern "C" fn Bun__transpileVirtualModule(
         specifier,
         referrer: referrer_slice.slice(),
         input_specifier: specifier_str,
-        log: &raw mut log,
+        log: UnsafeCell::from_mut(&mut log),
         virtual_source: Some(&virtual_source),
         global_object: global,
         flags: FetchFlags::Transpile,
         extra: &extra,
     };
 
-    match transpile_source_code_inner::<false>(jsc_vm, &args) {
+    match transpile_source_code::<false>(jsc_vm, &args) {
         Ok(resolved) => {
             *ret = ErrorableResolvedSource::ok(resolved);
             bun_analytics::features::virtual_modules
@@ -4199,8 +4252,7 @@ pub(crate) fn resolve_embedded_file(input_path: &[u8], extname: &[u8]) -> Option
 /// `getuid()` check would never match in a setuid binary.
 #[cfg(unix)]
 fn extract_owner_uid() -> u32 {
-    // SAFETY: `geteuid` takes no arguments and cannot fail.
-    unsafe { libc::geteuid() as u32 }
+    bun_sys::c::geteuid()
 }
 
 #[cfg(windows)]
@@ -4352,9 +4404,7 @@ pub(crate) extern "C" fn Bun__resolveAndFetchBuiltinModule(
 // `__bun_run_wtf_timer`) live in [`crate::dispatch`] alongside the other
 // §Dispatch hot-path bodies (`__bun_tick_queue_with_count` / `__bun_run_io`).
 
-/// `bun_io::__bun_get_vm_ctx` body. Declared
-/// `extern "Rust"` in `bun_io`; link-time resolved.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_io)]
 fn __bun_get_vm_ctx() -> bun_io::EventLoopCtx {
     VirtualMachine::get().loop_ctx()
 }

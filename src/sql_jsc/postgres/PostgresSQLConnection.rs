@@ -68,12 +68,6 @@ mod copy_stream;
 
 use crate::jsc::verify_error_to_js;
 
-/// The `onnotification` callback, with the channel and the payload.
-struct PendingNotification {
-    callback: JSValue,
-    arguments: [JSValue; 2],
-}
-
 // JS can re-enter any method, so they all take `&self` and the fields are cells.
 #[derive(bun_ptr::CellRefCounted)]
 pub struct PostgresSQLConnection {
@@ -85,8 +79,6 @@ pub struct PostgresSQLConnection {
 
     write_buffer: JsCell<OffsetByteList>,
     read_buffer: JsCell<OffsetByteList>,
-    /// While set, a read from a nested event loop tick only appends to `read_buffer`.
-    defer_reads: Cell<bool>,
     writer: Cell<Writer>,
 
     pub(crate) poll_ref: KeepAlive,
@@ -209,7 +201,7 @@ impl PostgresSQLConnection {
         }
     }
 
-    /// User code inside a Bind runs the event loop. It may wait for a request that cannot be written before it returns.
+    /// User code inside a Bind closes the connection, or reaches the auto flusher (`process.exit()`).
     fn abandon_incomplete_request(&self) {
         if let Writer::Encoding { start } = self.writer.get() {
             self.writer.set(Writer::Terminated);
@@ -557,12 +549,13 @@ impl PostgresSQLConnection {
         }
 
         let socket = self.socket.get();
-        let tls = socket.as_tls();
         // SAFETY: the close event detaches the socket, and both checks last use `ssl` before user code runs.
-        let ssl = tls.and_then(|tls| unsafe { tls.ssl_mut() });
+        let ssl = socket.as_tls().and_then(|tls| unsafe { tls.ssl_mut() });
         if let Some(callback) = self.check_server_identity_callback() {
             let hostname = self.tls_config.server_name_bytes();
-            if let Err(reason) = server_identity::check(self.global(), callback, ssl, hostname) {
+            if let Err(reason) =
+                server_identity::check(self.global(), callback, socket, ssl, hostname)
+            {
                 self.fail_with_js_value(reason);
                 return;
             }
@@ -622,20 +615,11 @@ impl PostgresSQLConnection {
             return;
         }
         SocketMonitor::read(data);
-        if self.defer_reads.get() {
-            bun_core::handle_oom(self.read_buffer.with_mut(|buffer| buffer.write(data)));
-            return;
-        }
         self.update_flags(|f| f.insert(ConnectionFlags::IS_PROCESSING_DATA));
 
         let entered = self.event_loop().enter_scope();
 
-        let mut result = self.parse(data);
-        while let Ok(Some(pending)) = result {
-            run_callback(self.global(), pending.callback, &pending.arguments);
-            result = self.parse(b"");
-        }
-        if let Err(err) = result
+        if let Err(err) = self.parse(data)
             && err != AnyPostgresError::ShortRead
         {
             self.fail(b"Failed to read data", err);
@@ -653,34 +637,25 @@ impl PostgresSQLConnection {
         }
     }
 
-    /// Handles what is buffered, then `data`, up to a notification. The rest is in `read_buffer`.
-    fn parse(&self, mut data: &[u8]) -> Result<Option<PendingNotification>, AnyPostgresError> {
+    /// Handles what is buffered, then `data`. The rest is in `read_buffer`.
+    fn parse(&self, data: &[u8]) -> Result<(), AnyPostgresError> {
         let mut buffer = self.read_buffer.take();
-        let result = loop {
-            let cursor = Cell::new(0usize);
-            let message_start = Cell::new(0usize);
-            let result;
-            if buffer.remaining().is_empty() {
-                let reader = protocol::NewReader::new(data, &cursor, &message_start);
-                result = self.read_messages(&reader);
-                if let Ok(Some(_)) | Err(AnyPostgresError::ShortRead) = result {
-                    bun_core::handle_oom(buffer.write(&data[message_start.get()..]));
-                }
-            } else {
-                bun_core::handle_oom(buffer.write(data));
-                let reader = protocol::NewReader::new(buffer.remaining(), &cursor, &message_start);
-                result = self.read_messages(&reader);
-                buffer.consume(message_start.get());
+        let cursor = Cell::new(0usize);
+        let message_start = Cell::new(0usize);
+        let result;
+        if buffer.remaining().is_empty() {
+            let reader = protocol::NewReader::new(data, &cursor, &message_start);
+            result = self.read_messages(&reader);
+            if let Err(AnyPostgresError::ShortRead) = result {
+                bun_core::handle_oom(buffer.write(&data[message_start.get()..]));
             }
-            let read_meanwhile = self.read_buffer.take();
-            bun_core::handle_oom(buffer.write(read_meanwhile.remaining()));
-            if read_meanwhile.is_empty() || !matches!(result, Err(AnyPostgresError::ShortRead)) {
-                break result;
-            }
-            data = b"";
-        };
+        } else {
+            bun_core::handle_oom(buffer.write(data));
+            let reader = protocol::NewReader::new(buffer.remaining(), &cursor, &message_start);
+            result = self.read_messages(&reader);
+            buffer.consume(message_start.get());
+        }
         self.read_buffer.set(buffer);
-        self.defer_reads.set(false);
         result
     }
 }
@@ -851,7 +826,6 @@ fn open(
         )),
         write_buffer: JsCell::new(OffsetByteList::default()),
         read_buffer: JsCell::new(OffsetByteList::default()),
-        defer_reads: Cell::new(false),
         writer: Cell::new(Writer::Idle),
         poll_ref: KeepAlive::default(),
         global_object: BackRef::new(global_object),
@@ -919,7 +893,6 @@ unsafe impl<const SSL: bool> uws::SocketOwner<SSL> for PostgresSQLConnection {
         uws::SocketKind::Postgres
     };
     const HAS_ON_TIMEOUT: bool = false;
-    const HAS_ON_LONG_TIMEOUT: bool = false;
 
     type Handle = Socket<'static>;
     fn socket(&self) -> &uws::AnySocketCell {
@@ -1233,7 +1206,7 @@ impl PostgresSQLConnection {
         if request.staged.replace(true) {
             return true;
         }
-        // That code can wait for the reply to a request that is still in the write buffer.
+        // `process.exit()` in that code still sends what is in the write buffer.
         self.register_auto_flusher();
         match PostgresRequest::stage_parameters(self.global(), values, statement) {
             Ok(replaced) => !replaced,
@@ -1359,11 +1332,7 @@ impl PostgresSQLConnection {
         PostgresRequest::bind_and_execute(self, self.global(), statement, values, formats)
     }
 
-    /// Stops after a notification: a listener can run the event loop, which reuses the receive buffer.
-    fn read_messages(
-        &self,
-        reader: &protocol::NewReader<'_>,
-    ) -> Result<Option<PendingNotification>, AnyPostgresError> {
+    fn read_messages(&self, reader: &protocol::NewReader<'_>) -> Result<(), AnyPostgresError> {
         if let Phase::SslRequest { .. } = self.state() {
             // The one byte without a frame. What follows it is not a reply to anything, and is dropped.
             let reply = reader.int::<u8>()?;
@@ -1372,7 +1341,7 @@ impl PostgresSQLConnection {
                 Ok(false) => self.start(),
                 Err(refusal) => self.refuse(&refusal),
             }
-            return Ok(None);
+            return Ok(());
         }
         // A handler can `fail()` and user code can close: the rest of the read is dropped.
         while !self.is_closed() {
@@ -1382,18 +1351,13 @@ impl PostgresSQLConnection {
 
             let (before, length) = reader.peek_length()?;
             let after = before - length;
-            // The column transform can run the event loop; rows must wait for it.
-            self.defer_reads.set(after != 0 || c == b'T');
 
             if c != b'A' {
                 self.on_message(c, reader)?;
             } else {
                 let notification = protocol::NotificationResponse::decode_internal(reader)?;
-                if reader.peek().len() == after
-                    && let Some(pending) = self.prepare_notification(&notification)?
-                {
-                    reader.mark_message_start();
-                    return Ok(Some(pending));
+                if reader.peek().len() == after {
+                    self.on_notification(&notification)?;
                 }
             }
 
@@ -1409,7 +1373,7 @@ impl PostgresSQLConnection {
                 return Err(AnyPostgresError::InvalidMessage);
             }
         }
-        Ok(None)
+        Ok(())
     }
 
     #[inline]
@@ -1738,23 +1702,21 @@ impl PostgresSQLConnection {
 
     /// A conversion the VM cut short (OOM, a worker's termination) is this connection's
     /// failure like any other in [`Self::on_data`]: `JSError` takes the pending exception.
-    fn prepare_notification(
+    fn on_notification(
         &self,
         notification: &protocol::NotificationResponse<'_>,
-    ) -> Result<Option<PendingNotification>, AnyPostgresError> {
+    ) -> Result<(), AnyPostgresError> {
         let Some(this_value) = self.js_value.get().try_get() else {
-            return Ok(None);
+            return Ok(());
         };
         let Some(callback) = js::onnotification_get_cached(this_value) else {
-            return Ok(None);
+            return Ok(());
         };
         let global = self.global();
         let channel_js = self.channel_name_js(global, notification.channel)?;
         let payload_js = bun_string_jsc::create_utf8_for_js(global, notification.payload)
             .map_err(crate::jsc::js_error_to_postgres)?;
-        Ok(Some(PendingNotification {
-            callback,
-            arguments: [channel_js, payload_js],
-        }))
+        run_callback(global, callback, &[channel_js, payload_js]);
+        Ok(())
     }
 }

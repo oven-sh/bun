@@ -1,9 +1,9 @@
 //! The `ModuleLoader` struct, `FetchFlags`, and the builtin-module lookup
-//! helpers. `transpile_source_code` / `fetch_builtin_module` and the
+//! helpers. `fetch_without_on_load_plugins` / `fetch_builtin_module` and the
 //! `Bun__transpile*` / `Bun__resolve*` C++ entry points live in
 //! `bun_runtime::jsc_hooks` (they reach into `node::fs`, the transpiler, and
 //! the standalone graph); this crate calls the first two through link-time
-//! `extern "Rust"` decls.
+//! `declare_linked!` decls.
 
 use bun_alloc::Arena as ArenaAllocator;
 use bun_options_types::LoaderExt as _;
@@ -26,7 +26,6 @@ pub struct ModuleLoader {
     pub eval_source: core::cell::OnceCell<Box<bun_ast::Source<'static>>>,
     /// User's `-e` bytes under `--interactive` (see `Eval::interactive_script`).
     pub interactive_eval_script: core::cell::Cell<Option<&'static [u8]>>,
-    pub macro_load_states: bun_js_parser::Macro::MacroLoadStates,
 }
 
 static IS_ALLOWED_TO_USE_INTERNAL_TESTING_APIS: core::sync::atomic::AtomicBool =
@@ -97,33 +96,20 @@ impl FetchFlags {
     }
 }
 
-pub struct TranspileArgs<'a> {
-    pub specifier: &'a [u8],
-    pub referrer: &'a [u8],
-    pub input_specifier: &'a bun_core::String,
-    pub log: *mut bun_ast::Log,
-    pub virtual_source: Option<&'a bun_ast::Source<'a>>,
-    pub global_object: &'a JSGlobalObject,
-    pub flags: FetchFlags,
-    pub extra: &'a TranspileExtra<'a>,
-}
-
-pub struct TranspileExtra<'a> {
-    pub path: bun_resolver::fs::Path<'a>,
-    /// `Cell`s so the `.wasm` re-entry can change them and recurse.
-    pub loader: core::cell::Cell<bun_ast::Loader>,
-    pub module_type: core::cell::Cell<bun_bundler::options::ModuleType>,
-}
-
-unsafe extern "Rust" {
+bun_core::declare_linked! {
     /// Defined in `bun_runtime::jsc_hooks`.
-    pub(crate) fn __bun_transpile_source_code(
+    pub(crate) fn fetch_without_on_load_plugins(
         jsc_vm: &VirtualMachine,
-        args: &TranspileArgs<'_>,
-    ) -> Result<ResolvedSource, crate::CrateError>;
+        global_object: &JSGlobalObject,
+        specifier: &bun_core::String,
+        referrer: &bun_core::String,
+        loader: Option<bun_ast::Loader>,
+        log: &mut bun_ast::Log,
+        flags: FetchFlags,
+    ) -> crate::CrateResult<ResolvedSource>;
     /// Defined in `bun_runtime::jsc_hooks`. `None` when the specifier is not a
     /// builtin / standalone-graph module.
-    pub(crate) safe fn __bun_fetch_builtin_module(
+    fn __bun_fetch_builtin_module(
         jsc_vm: &VirtualMachine,
         global: &JSGlobalObject,
         specifier: &bun_core::String,

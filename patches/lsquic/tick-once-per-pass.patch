@@ -1,0 +1,15 @@
+--- a/src/liblsquic/lsquic_engine.c
++++ b/src/liblsquic/lsquic_engine.c
+@@ -3229,6 +3229,12 @@ process_connections (lsquic_engine_t *en
+     while ((conn = next_conn(engine))
+                             || (conn = next_new_full_conn(&new_full_conns)))
+     {
++        /* bun: never tick a connection twice in one pass.  A second tick would
++         * link it on ticked_conns or closed_conns again.  This is a promoted
++         * connection that was also on the Tickable Queue.
++         */
++        if (conn->cn_flags & (LSCONN_TICKED|LSCONN_CLOSING))
++            continue;
+         tick_st = conn->cn_if->ci_tick(conn, now);
+ #if LSQUIC_CONN_STATS
+         if (conn == engine->busy.current)

@@ -49,6 +49,11 @@ use crate::package_manager_task as Task;
 
 use super::security_scanner;
 
+bun_core::declare_linked! {
+    /// Starts a lookup of `hostname` that fills the process-wide DNS cache in `bun_runtime`.
+    fn __bun_dns_prefetch(loop_: &bun_uws::Loop, hostname: &[u8], port: u16);
+}
+
 pub fn install_with_manager(
     manager: &mut PackageManager,
     ctx: Command::Context,
@@ -70,7 +75,7 @@ pub fn install_with_manager(
         // And don't try to resolve DNS if it's an IP address.
         let scope_url = manager.options.scope.url.url();
         if !scope_url.hostname.is_empty() && !scope_url.is_ip_address() {
-            bun_dns::internal::prefetch(
+            __bun_dns_prefetch(
                 manager.event_loop.loop_(),
                 scope_url.hostname,
                 scope_url.get_port_auto(),

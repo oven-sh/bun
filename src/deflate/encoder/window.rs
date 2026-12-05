@@ -80,7 +80,10 @@ impl Window {
     /// Drops the first `len` bytes, which are in front of the position.
     pub fn slide(&mut self, len: u32) {
         if let Some(input) = self.bytes.get_mut(FRONT..self.end as usize) {
-            input.copy_within(input.len().min(len as usize).., 0);
+            // For more at once, glibc takes `rep movsb`, which is slow on AMD.
+            for from in (len as usize..input.len()).step_by(2048) {
+                input.copy_within(from..input.len().min(from + 2048), from - len as usize);
+            }
         }
         self.position -= len;
         self.end -= len;

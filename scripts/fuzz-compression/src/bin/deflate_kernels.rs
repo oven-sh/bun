@@ -182,6 +182,7 @@ fn batches(mut choices: Choices<'_>, trace: &mut Trace) {
             expects_few_matches: choices.flag(),
             were_tokens_few: choices.flag(),
             is_hasty: choices.flag(),
+            is_dense: choices.flag(),
             max_distance: [32768, near(choices, BORDERS, 15) as u32][choices.below(2)],
             stamp,
         };

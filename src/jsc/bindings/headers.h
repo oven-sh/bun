@@ -237,91 +237,91 @@ CPP_DECL void JSC__VM__enableControlFlowProfiler(JSC::VM* arg0);
 CPP_DECL void JSC__VM__shrinkFootprint(JSC::VM* arg0);
 CPP_DECL void JSC__VM__throwError(JSC::VM* arg0, JSC::JSGlobalObject* arg1, JSC::EncodedJSValue JSValue2);
 
-CPP_DECL void FFI__ptr__put(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+CPP_DECL void FFI__ptr__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
 
 #ifdef __cplusplus
 
 extern "C" JSC::EncodedJSValue SYSV_ABI FFI__ptr__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
 
 #endif
-CPP_DECL void Reader__u8__put(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+CPP_DECL void Reader__u8__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
 
 #ifdef __cplusplus
 
 extern "C" JSC::EncodedJSValue SYSV_ABI Reader__u8__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
 
 #endif
-CPP_DECL void Reader__u16__put(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+CPP_DECL void Reader__u16__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
 
 #ifdef __cplusplus
 
 extern "C" JSC::EncodedJSValue SYSV_ABI Reader__u16__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
 
 #endif
-CPP_DECL void Reader__u32__put(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+CPP_DECL void Reader__u32__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
 
 #ifdef __cplusplus
 
 extern "C" JSC::EncodedJSValue SYSV_ABI Reader__u32__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
 
 #endif
-CPP_DECL void Reader__ptr__put(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+CPP_DECL void Reader__ptr__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
 
 #ifdef __cplusplus
 
 extern "C" JSC::EncodedJSValue SYSV_ABI Reader__ptr__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
 
 #endif
-CPP_DECL void Reader__i8__put(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+CPP_DECL void Reader__i8__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
 
 #ifdef __cplusplus
 
 extern "C" JSC::EncodedJSValue SYSV_ABI Reader__i8__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
 
 #endif
-CPP_DECL void Reader__i16__put(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+CPP_DECL void Reader__i16__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
 
 #ifdef __cplusplus
 
 extern "C" JSC::EncodedJSValue SYSV_ABI Reader__i16__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
 
 #endif
-CPP_DECL void Reader__i32__put(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+CPP_DECL void Reader__i32__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
 
 #ifdef __cplusplus
 
 extern "C" JSC::EncodedJSValue SYSV_ABI Reader__i32__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
 
 #endif
-CPP_DECL void Reader__f32__put(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+CPP_DECL void Reader__f32__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
 
 #ifdef __cplusplus
 
 extern "C" JSC::EncodedJSValue SYSV_ABI Reader__f32__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
 
 #endif
-CPP_DECL void Reader__f64__put(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+CPP_DECL void Reader__f64__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
 
 #ifdef __cplusplus
 
 extern "C" JSC::EncodedJSValue SYSV_ABI Reader__f64__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
 
 #endif
-CPP_DECL void Reader__i64__put(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+CPP_DECL void Reader__i64__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
 
 #ifdef __cplusplus
 
 extern "C" JSC::EncodedJSValue SYSV_ABI Reader__i64__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
 
 #endif
-CPP_DECL void Reader__u64__put(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+CPP_DECL void Reader__u64__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
 
 #ifdef __cplusplus
 
 extern "C" JSC::EncodedJSValue SYSV_ABI Reader__u64__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
 
 #endif
-CPP_DECL void Reader__intptr__put(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+CPP_DECL void Reader__intptr__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
 
 #ifdef __cplusplus
 

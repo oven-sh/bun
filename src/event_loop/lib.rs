@@ -48,7 +48,6 @@ bun_dispatch::link_interface! {
         fn event_loop_ctx() -> bun_io::EventLoopCtx;
         fn tick();
         fn auto_tick();
-        fn auto_tick_active();
         fn global_object() -> *mut ();
         fn bun_vm() -> *mut ();
         fn enter();

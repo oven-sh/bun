@@ -768,6 +768,7 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
 /// PERF: the one fn-ptr indirection is dwarfed by the kqueue/epoll syscall it
 /// gates.
 fn auto_tick(vm: &VirtualMachine) {
+    debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
     let loop_ = el.usockets_loop();
 
@@ -776,7 +777,7 @@ fn auto_tick(vm: &VirtualMachine) {
     // the `has_pending_immediate` read below is correct.
     let did_run_immediates = el.immediate_task_count() > 0;
     el.tick_immediate_tasks();
-    let has_yielded_tasks = el.promote_yield_tasks(loop_.internal_loop_data.is_ticking());
+    let has_yielded_tasks = el.promote_yield_tasks();
 
     // ── pending unref ───────────────────────────────────────────────────
     let pending_unref = vm.take_pending_unref();
@@ -866,11 +867,12 @@ fn run_pending_test_step(global: &JSGlobalObject) {
 /// `on_before_exit` drain loops where blocking when the loop is idle would
 /// hang shutdown.
 fn auto_tick_active(vm: &VirtualMachine) {
+    debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
     let loop_ = el.usockets_loop();
 
     el.tick_immediate_tasks();
-    let has_yielded_tasks = el.promote_yield_tasks(loop_.internal_loop_data.is_ticking());
+    let has_yielded_tasks = el.promote_yield_tasks();
 
     let pending_unref = vm.take_pending_unref();
     if pending_unref > 0 {
@@ -1857,8 +1859,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
             let is_preload = jsc_vm.is_in_preload.get() && jsc_vm.preload_hash.get() == hash;
 
             // ── Arena take/give-back ────────────────────────────────────────
-            // Reuse the per-VM arena when free; allocate a
-            // fresh boxed one otherwise. `give_back_arena` is cleared on the
+            // Reuse the per-VM arena. `give_back_arena` is cleared on the
             // ParseError path, which leaves it for the caller to inspect.
             let arena: Box<bun_alloc::Arena> = jsc_vm
                 .module_loader
@@ -1892,49 +1893,46 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         slot.set(Some(arena));
                         return;
                     }
-                    if slot.get().is_none() {
-                        if flags != FetchFlags::PrintSource {
-                            if jsc_vm.smol {
-                                arena.reset();
-                            } else {
-                                // See `MimallocArena::reset_retain_with_limit`
-                                // for why this is a no-op-until-limit rather
-                                // than a bump-pointer reset (each fresh
-                                // `mi_heap`'s first alloc pays
-                                // `mi_arena_pages_alloc` → bitmap memset).
-                                //
-                                // PERF NOTE: the over-limit branch of this is
-                                // `MimallocArena::reset()` = `mi_heap_destroy`
-                                // + `mi_heap_new`, and `mi_heap_destroy` is
-                                // the costly half (per-page free-list/bitmap
-                                // teardown, plus `_mi_stats_merge_from`'s
-                                // `mi_stats_t` walk when stats are compiled in).
-                                // Because `AstAlloc::deallocate` is a no-op (the
-                                // AST graph is abandoned, not freed — see the
-                                // `Expr::Data::clone_in` aliasing invariant in
-                                // `ast_alloc.rs`), this heap's footprint only
-                                // *grows* across retained modules, so a tight
-                                // cap means a `mi_heap_destroy` every few
-                                // modules — and `next lint` transpiles a few
-                                // hundred. `mi_heap_collect` can't substitute:
-                                // it only returns *empty* pages, and there are
-                                // none while the dead AST blocks pin them. So
-                                // the lever is the cap: raise it to the spec's
-                                // 8 MB (matching every other
-                                // `reset_retain_with_limit` call site) so the
-                                // common case retains the warm heap and the
-                                // destroy fires ~4× less often. This re-adds the
-                                // ~6 MB anon-rw mid-run footprint that commit
-                                // bfe6056b1e8e shaved off by going to 2 MB —
-                                // accepted: the lint/create-next RSS budget has
-                                // headroom, and the
-                                // per-destroy CPU is the bigger lever.
-                                arena.reset_retain_with_limit(8 * 1024 * 1024);
-                            }
+                    if flags != FetchFlags::PrintSource {
+                        if jsc_vm.smol {
+                            arena.reset();
+                        } else {
+                            // See `MimallocArena::reset_retain_with_limit`
+                            // for why this is a no-op-until-limit rather
+                            // than a bump-pointer reset (each fresh
+                            // `mi_heap`'s first alloc pays
+                            // `mi_arena_pages_alloc` → bitmap memset).
+                            //
+                            // PERF NOTE: the over-limit branch of this is
+                            // `MimallocArena::reset()` = `mi_heap_destroy`
+                            // + `mi_heap_new`, and `mi_heap_destroy` is
+                            // the costly half (per-page free-list/bitmap
+                            // teardown, plus `_mi_stats_merge_from`'s
+                            // `mi_stats_t` walk when stats are compiled in).
+                            // Because `AstAlloc::deallocate` is a no-op (the
+                            // AST graph is abandoned, not freed — see the
+                            // `Expr::Data::clone_in` aliasing invariant in
+                            // `ast_alloc.rs`), this heap's footprint only
+                            // *grows* across retained modules, so a tight
+                            // cap means a `mi_heap_destroy` every few
+                            // modules — and `next lint` transpiles a few
+                            // hundred. `mi_heap_collect` can't substitute:
+                            // it only returns *empty* pages, and there are
+                            // none while the dead AST blocks pin them. So
+                            // the lever is the cap: raise it to the spec's
+                            // 8 MB (matching every other
+                            // `reset_retain_with_limit` call site) so the
+                            // common case retains the warm heap and the
+                            // destroy fires ~4× less often. This re-adds the
+                            // ~6 MB anon-rw mid-run footprint that commit
+                            // bfe6056b1e8e shaved off by going to 2 MB —
+                            // accepted: the lint/create-next RSS budget has
+                            // headroom, and the
+                            // per-destroy CPU is the bigger lever.
+                            arena.reset_retain_with_limit(8 * 1024 * 1024);
                         }
-                        slot.set(Some(arena));
                     }
-                    // else: drop the fresh Box.
+                    slot.set(Some(arena));
                 },
             );
             // Per-transpile `AstAlloc` state spilling into the transpile

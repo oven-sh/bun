@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test";
 import { readFileSync } from "fs";
-import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, isMacOS, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { canTrim } from "../bundler/compile-trim-features";
 import { isHardened } from "./hardened";
@@ -75,6 +75,15 @@ const files = {
       printf("%d %s %d\\n", argc, argv[1], prctl(66, 0, 0, 0, 0) ?: prctl(65, 3, 0, 0, 0));
       return 5;
     }`,
+  "signal.c": `
+    #include <signal.h>
+    #include <sys/syscall.h>
+    #include <unistd.h>
+    static void handle(int number) {}
+    __attribute__((constructor)) static void *tail_call(void) { return signal(SIGSEGV, handle); }
+    _Bool kernel_has_it(void) { void *action[8]; syscall(SYS_rt_sigaction, SIGSEGV, 0, action, 8); return action[0] == handle; }
+    _Bool program_sees_it(void) { return signal(SIGSEGV, SIG_DFL) == handle; }`,
+  "signal.ts": `import * as c from "./signal.c"; console.log(c.kernel_has_it(), c.program_sees_it());`,
   "number.c": `
     #include <node_api.h>
     NAPI_MODULE_INIT() {
@@ -186,6 +195,16 @@ describe.skipIf(!!unsupported || !(isLinux || isMacOS || isWindows)).concurrent(
       const { said, exitCode } = await compileAndRun(entry, trims);
       expect(exitCode).toBe(status);
       expect(said.includes("the program loads a native addon or a shared library")).toBe(keeps);
+    }),
+  );
+
+  test.skipIf(!isLinux || isASAN)("leave the handler of access faults to the engine", () =>
+    slot(async () => {
+      expect(await compileAndRun("signal.ts", trims)).toMatchObject({
+        stdout: "false true\n",
+        stderr: "",
+        exitCode: 0,
+      });
     }),
   );
 

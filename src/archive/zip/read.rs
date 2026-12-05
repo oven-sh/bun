@@ -626,11 +626,8 @@ impl Extraction {
             reader.read(&input, buffer, PIECE_LEN)
         };
         let mut progress = read(reader, buffer)?;
-        // Only the CRC-32 tells for sure that it is the right password.
-        if let (Progress::More, Some(Encryption::Traditional { .. })) =
-            (progress, file.contents.encryption)
-            && self.disk.has(path)
-        {
+        // Only the end tells for sure that it is the right password.
+        if progress == Progress::More && file.contents.encryption.is_some() && self.disk.has(path) {
             while read(reader, buffer)? == Progress::More {}
             reader.start(file.contents, Checksum::Verify)?;
             progress = read(reader, buffer)?;

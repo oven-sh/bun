@@ -3380,6 +3380,13 @@ describe.concurrent("the password option", () => {
       code: "ERR_ZIP_ENTRY_CORRUPT",
     });
     expect(listing(join(String(dir), "damaged"))).toEqual([]);
+    expect(await failure(open("damaged.zip").extract(join(String(dir), "out")))).toMatchObject({
+      code: "ERR_ZIP_ENTRY_CORRUPT",
+    });
+    expect(data.equals(readFileSync(join(String(dir), "out/0")))).toBe(true);
+    expect(await open("in.zip").extract(join(String(dir), "out"))).toBe(3);
+    for (const name of "0 8 93".split(" "))
+      expect(data.equals(readFileSync(join(String(dir), "out", name)))).toBe(true);
   });
 
   test("many files, on several threads", async () => {
@@ -3889,9 +3896,11 @@ describe.concurrent("the options for reading", () => {
     using dir = tempDir("zip-options", {});
     const path = join(String(dir), "fifo");
     mkfifo(path);
-    const reading = texts(new Bun.Archive(Bun.file(path), { password: "a", encoding: "cp850" }));
-    await writeFile(path, build([zipCrypto("a", { name: Buffer.of(0x9b), flags: 0, data: "a" })]));
-    expect(await reading).toEqual({ "ø": "a" });
+    const bytes = build([zipCrypto("a", { name: Buffer.of(0x9b), flags: 0, data: "a" })]);
+    // On macOS, Bun.file() is not told of the end of a named pipe.
+    const archive = new Bun.Archive(Bun.file(path).slice(0, bytes.length), { password: "a", encoding: "cp850" });
+    const [read] = await Promise.all([texts(archive), writeFile(path, bytes)]);
+    expect(read).toEqual({ "ø": "a" });
   });
 });
 

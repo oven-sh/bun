@@ -42,6 +42,7 @@ impl Limit {
     }
 
     pub fn take(&self, len: u64) -> Result<(), Problem> {
+        // It says nothing about other memory.
         let order = Ordering::Relaxed;
         let taken = (self.left).try_update(order, order, |left| left.checked_sub(len));
         taken.map(drop).map_err(|_| self.otherwise)

@@ -65,9 +65,11 @@ Bun.file("./foo.csv").stream().pipeThrough(new CompressionStream("zstd")).pipeTh
 
 // ReadableStream.from() has type errors when lib.dom.d.ts is present, for the
 // same reason as the direct stream above. The stream awaits the promises of a
-// sync iterable. It enqueues the values of an async iterable as they are.
+// sync iterable. It enqueues the values of an async iterable as they are. It
+// reads a value that is both as an async iterable.
 declare const asyncPromises: AsyncIterable<Promise<string>>;
 declare const syncOrAsync: Iterable<number> | AsyncIterable<number>;
+declare const syncAndAsync: Iterable<number> & AsyncIterable<string>;
 async function* asyncBytes() {
   yield new Uint8Array([1, 2, 3]);
 }
@@ -77,12 +79,17 @@ function* syncPromises() {
 expectType(ReadableStream.from(asyncBytes())).is<ReadableStream<Uint8Array<ArrayBuffer>>>();
 expectType(ReadableStream.from(asyncPromises)).is<ReadableStream<Promise<string>>>();
 expectType(ReadableStream.from(uint8stream)).is<ReadableStream<Uint8Array<ArrayBuffer>>>();
+expectType(ReadableStream.from(syncAndAsync)).is<ReadableStream<string>>();
 expectType(ReadableStream.from([1, Promise.resolve(2)])).is<ReadableStream<number>>();
 expectType(ReadableStream.from([1, Promise.resolve("a")])).is<ReadableStream<number | string>>();
 expectType(ReadableStream.from(syncPromises())).is<ReadableStream<number>>();
 expectType(ReadableStream.from("ab")).is<ReadableStream<string>>();
 expectType(ReadableStream.from(syncOrAsync)).is<ReadableStream<number>>();
 expectType(ReadableStream.from<string>([Promise.resolve("a")])).is<ReadableStream<string>>();
+function toStream<T>(chunks: Iterable<T>): ReadableStream<T> {
+  return ReadableStream.from(chunks);
+}
+expectType(toStream([1])).is<ReadableStream<number>>();
 // @ts-expect-error - a number is not iterable
 ReadableStream.from(1);
 // @ts-expect-error - the chunk type is given as a string

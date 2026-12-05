@@ -343,6 +343,10 @@ pub(crate) enum Hasher {
     Sha512(Crypto::SHA512),
 }
 
+// SAFETY: a digest's `EVP_MD_CTX` points only to a static `EVP_MD` and to state that it owns,
+// and BoringSSL ties neither to a thread.
+unsafe impl Send for Hasher {}
+
 impl Streaming {
     pub(crate) fn init(expected: &Integrity, compute_if_missing: bool) -> Streaming {
         Streaming {

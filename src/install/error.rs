@@ -404,6 +404,12 @@ impl From<bun_archive::Error> for Error {
     }
 }
 
+impl From<bun_archive::WriteError> for Error {
+    fn from(e: bun_archive::WriteError) -> Self {
+        Self::Sys(e.errno)
+    }
+}
+
 impl From<std::io::Error> for Error {
     fn from(_: std::io::Error) -> Self {
         Self::WriteFailed

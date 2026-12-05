@@ -5,7 +5,7 @@
 // must reassemble them into the same on-disk layout the buffered
 // extractor would produce.
 
-import { describe, expect, setDefaultTimeout, test } from "bun:test";
+import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { bunEnv, bunExe, isMacOS, isWindows, readdirSorted, runCommandMaxRSS, tempDir } from "harness";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -1047,6 +1047,8 @@ test.concurrent.each([
       tarHeader(`${root}/lib/`, 0, "5", wideMode),
       ...tarFile(`${root}/lib/index.js`, index),
       ...tarFile(`${root}/bulk.bin`, bulk),
+      // After the first MiB, where streaming may leave it to another thread.
+      tarHeader(`${root}/empty/`, 0, "5", wideMode),
       Buffer.alloc(1024, 0),
     ]),
   );
@@ -1096,6 +1098,7 @@ test.concurrent.each([
     }
     const pkgRoot = join(String(dir), "node_modules", "wide-mode-pkg");
     expect(statSync(join(pkgRoot, "lib")).isDirectory()).toBe(true);
+    expect(readdirSync(join(pkgRoot, "empty"))).toEqual([]);
     expect(readFileSync(join(pkgRoot, "lib", "index.js")).equals(index)).toBe(true);
     expect(readFileSync(join(pkgRoot, "bulk.bin")).equals(bulk)).toBe(true);
     expect(exitCode).toBe(0);
@@ -1544,13 +1547,25 @@ function readFiles(root: string): Record<string, string> {
 // "buffered" and "streaming": downloaded, from the registry or as a URL dependency, and extracted that way.
 // `files`: also what `readFiles` finds in the installed package.
 // `gzipEncoded`: the server compresses `tgz` and says so with `Content-Encoding: gzip`.
+// `threads`: the size of the thread pool, if not the number of CPUs.
 type ExtractPath = "file" | "buffered" | "streaming";
 async function installStreamPkg(
   path: ExtractPath,
   tgz: Buffer,
-  { installs = 1, url = false, trusted = false, files = false, gzipEncoded = false } = {},
+  {
+    installs = 1,
+    url = false,
+    trusted = false,
+    files = false,
+    gzipEncoded = false,
+    chunkBytes = 512,
+    drainThreshold = 1,
+    threads = 0,
+    integrityOf = tgz,
+  } = {},
 ) {
-  const sha = (algorithm: string, encoding: "hex" | "base64") => createHash(algorithm).update(tgz).digest(encoding);
+  const sha = (algorithm: string, encoding: "hex" | "base64") =>
+    createHash(algorithm).update(integrityOf).digest(encoding);
   // A tarball is streamed only if its body arrives in more than one piece. The first
   // drain creates the extraction directory, so the rest waits until that exists.
   // An install that fails may remove it again, or hang up, before this looks.
@@ -1563,13 +1578,13 @@ async function installStreamPkg(
     waits.push(wait);
     return wait;
   };
-  // The integrity is that of the bytes as they are: it holds.
+  // By default the integrity is that of the bytes as they are: it holds.
   await using reg = await makeRegistry(
     // Stored blocks: a small body still takes more than one write.
     gzipEncoded ? gzipSync(tgz, { level: 0 }) : tgz,
     sha("sha1", "hex"),
     `sha512-${sha("sha512", "base64")}`,
-    512,
+    chunkBytes,
     { ...(path === "streaming" ? { afterFirstWrite } : {}), contentEncoding: gzipEncoded ? "gzip" : undefined },
   );
   const downloaded = path === "buffered" || path === "streaming";
@@ -1592,8 +1607,9 @@ async function installStreamPkg(
     const { stderr, exitCode } = await runInstall(String(dir), {
       BUN_TMPDIR: tmp,
       BUN_INSTALL_STREAMING_MIN_SIZE: "1",
-      BUN_INSTALL_STREAMING_DRAIN_THRESHOLD: "1",
+      BUN_INSTALL_STREAMING_DRAIN_THRESHOLD: String(drainThreshold),
       ...(path === "buffered" ? { BUN_FEATURE_FLAG_DISABLE_STREAMING_INSTALL: "1" } : {}),
+      ...(threads ? { UV_THREADPOOL_SIZE: String(threads) } : {}),
     });
     results.push({
       // What another thread writes to the verbose log can come anywhere in this line.
@@ -2084,4 +2100,132 @@ describe.concurrent("entries that npm skips or names differently", () => {
       });
     },
   );
+});
+
+// After the first MiB, an idle thread writes the files while the tarball is still being decompressed,
+// and another hashes each piece of 512 KiB or more. A pool of two threads does neither.
+describe.concurrent("a large package", () => {
+  const paths = ["buffered", "streaming"] as const;
+  const failed = { streamed: false, installed: false, cached: 0, tmp: [".keep"], exitCode: 1 };
+  const digests = (files: [string, string | Buffer][]) =>
+    Object.fromEntries(files.map(([path, body]) => [path, `${body.length} ${Bun.hash(body)}`]));
+
+  let good: ReturnType<typeof buildTarball>;
+  let expected: Record<string, string>;
+  let withBadFile: Record<string, Buffer>;
+  beforeAll(() => {
+    // Repeats further apart than gzip can see, and out of step with every buffer size.
+    const pattern = incompressible(40_028, 1).toString("base64");
+    const text = (length: number, skip: number) => Buffer.alloc(skip + length, pattern).subarray(skip);
+    const head: Entry[] = [
+      { path: "package.json", body: Buffer.from(JSON.stringify({ name: "stream-pkg", version: "1.0.0" })) },
+      { path: "head.txt", body: text(2 * 1024 * 1024, 1) },
+    ];
+    const tail: Entry = { path: "tail.txt", body: text(3 * 1024 * 1024 + 1, 2) };
+    const sizes = [0, 1, 511, 4096, 65535, 65537];
+    const entries: Entry[] = [
+      ...head,
+      { path: "twice.txt", body: text(300_000, 3) },
+      ...Array.from({ length: 30 }, (_, i) => ({
+        path: `lib/${i % 7}/${i % 2}/${i}.txt`,
+        body: text(sizes[i % sizes.length], i + 4),
+      })),
+      tail,
+      { path: "twice.txt", body: Buffer.from("the last one wins") },
+      { path: "head.txt", body: Buffer.alloc(0) },
+    ];
+    good = buildTarball(entries);
+    expected = digests(entries.map(({ path, body }) => [path, body]));
+
+    const bad: Entry = { path: "head.txt/inside-a-file", body: text(100_000, 0) };
+    const badLast = buildTarball([...head, bad]).tgz;
+    withBadFile = {
+      "in the middle": buildTarball([...head, bad, tail]).tgz,
+      "at the end": badLast,
+      "just before the tarball is cut short": badLast.subarray(0, -1000),
+    };
+  });
+
+  describe.each([2, 4])("with %d threads", threads => {
+    const options = { threads, chunkBytes: 1024 * 1024, drainThreshold: 512 * 1024 };
+
+    test.each(paths)("has every file as the last entry of that name left it (%s)", async path => {
+      const [{ files, ...result }] = await installStreamPkg(path, good.tgz, { ...options, files: true });
+      expect(digests(Object.entries(files!))).toEqual(expected);
+      expect(result).toEqual({
+        error: undefined,
+        streamed: path === "streaming",
+        installed: true,
+        cached: 1,
+        tmp: [".keep"],
+        exitCode: 0,
+      });
+    });
+
+    describe.each(["in the middle", "at the end", "just before the tarball is cut short"])(
+      "and a file that cannot be created %s",
+      where => {
+        test.each(paths)("fails with that error and leaves nothing behind (%s)", async path => {
+          const error = expect.stringMatching(
+            path === "streaming"
+              ? /^error: (ENOTDIR|ENOENT) extracting tarball for "stream-pkg": head\.txt[\\/]inside-a-file /
+              : /^error: (ENOTDIR|ENOENT) extracting tarball /,
+          );
+          expect(await installStreamPkg(path, withBadFile[where], options)).toEqual([{ ...failed, error }]);
+        });
+      },
+    );
+
+    test.each(paths)("that is cut short fails and leaves nothing behind (%s)", async path => {
+      const error = expect.stringMatching(/^error: Fail extracting tarball /);
+      expect(await installStreamPkg(path, good.tgz.subarray(0, -500_000), options)).toEqual([{ ...failed, error }]);
+    });
+
+    test("fails the integrity check if only the last byte differs", async () => {
+      const integrityOf = Buffer.from(good.tgz);
+      integrityOf[integrityOf.length - 1] ^= 1;
+      expect(await installStreamPkg("streaming", good.tgz, { ...options, integrityOf })).toEqual([
+        { ...failed, error: "error: Integrity check failed for tarball: stream-pkg" },
+      ]);
+    });
+
+    test("installs when there are more such packages than threads", async () => {
+      const names = Array.from({ length: threads + 1 }, (_, i) => `stream-pkg-${i}`);
+      await using reg = await makeRegistry(good.tgz, good.shasum, good.integrity, options.chunkBytes);
+      using dir = tempDir("large-packages", {
+        "package.json": JSON.stringify({ dependencies: Object.fromEntries(names.map(name => [name, "1.0.0"])) }),
+        "bunfig.toml": Bun.TOML.stringify({ install: { registry: reg.url } }),
+      });
+      const { stderr, exitCode } = await runInstall(String(dir), { UV_THREADPOOL_SIZE: String(threads) });
+      expect(stderr).not.toContain("error:");
+      for (const name of names) {
+        const read = (path: string) => readFileSync(join(String(dir), "node_modules", name, path));
+        expect(digests(Object.keys(expected).map(path => [path, read(path)]))).toEqual(expected);
+      }
+      expect(exitCode).toBe(0);
+    });
+
+    test.skipIf(isWindows)("names the error when the file system refuses a write (buffered)", async () => {
+      using dir = tempDir("refused-write-buffered", {
+        "package.json": JSON.stringify({ dependencies: { "stream-pkg": "file:./pkg.tgz" } }),
+        "pkg.tgz": good.tgz,
+        "tmp/.keep": "",
+      });
+      const tmp = join(String(dir), "tmp");
+      // 2.5 MiB, which only tail.txt exceeds. The sh of macOS counts blocks of 1024 bytes, not 512.
+      const limited = `trap '' XFSZ; ulimit -f ${isMacOS ? 2560 : 5120} && exec "$@"`;
+      await using proc = Bun.spawn({
+        cmd: ["sh", "-c", limited, "sh", bunExe(), "install", "--linker=hoisted"],
+        cwd: String(dir),
+        env: installEnv(String(dir), { BUN_TMPDIR: tmp, UV_THREADPOOL_SIZE: String(threads) }),
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr).toContain("EFBIG extracting tarball");
+      expect(existsSync(join(String(dir), "node_modules", "stream-pkg"))).toBe(false);
+      expect(readdirSync(tmp)).toEqual([".keep"]);
+      expect(exitCode).toBe(1);
+    });
+  });
 });

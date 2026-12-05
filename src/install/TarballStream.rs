@@ -7,25 +7,27 @@
 //! data arrives, until the decoder has consumed everything that is
 //! buffered. At that point the drain task returns and the worker is
 //! released. The next HTTP chunk reschedules the drain task, which resumes
-//! exactly where it left off because the decoder and the open output
-//! `bun.FD` live on the heap in this struct.
+//! exactly where it left off because the decoder and the `TreeWriter`
+//! live on the heap in this struct.
 //!
 //! This lets `bun install` overlap download and extraction on the normal
-//! resolve thread pool without ever parking a worker on a condvar, and
+//! resolve thread pool without a worker ever waiting for the network, and
 //! without holding the full compressed or decompressed tarball in memory.
+//!
+//! Only decompression has to be serial. Idle workers take hashing and
+//! writing the files off the drain task.
 
+use std::sync::Arc;
+
+use bun_archive::TreeWriter;
 use bun_archive::tar::{self, Event};
-use bun_collections::VecExt;
 #[cfg(windows)]
 use bun_core::strings;
 use bun_core::{self, Output, env_var, fmt as bun_fmt};
-use bun_paths::{self, OSPathChar, OSPathSliceZ};
+use bun_paths::{self, OSPathChar};
 use bun_ptr::Unique;
-#[cfg(windows)]
-use bun_sys::Dir;
-#[cfg(not(windows))]
-use bun_sys::FdDirExt;
-use bun_sys::{self, Fd, File, FileKind, Mode, O};
+use bun_sys::{self, File, FileKind, O};
+use bun_threading::serial_queue::{Consumer, SerialQueue};
 use bun_threading::{Guarded, thread_pool};
 
 use crate::NetworkTask;
@@ -34,7 +36,47 @@ use crate::cache_publish::UnfinishedEntry;
 use crate::integrity::{self, Integrity};
 use crate::package_manager_real::{INBOX, PackageManager, THREAD_POOL};
 
-type OSPathZ<'a> = &'a OSPathSliceZ;
+impl Consumer for integrity::Streaming {
+    type Item = Arc<Vec<u8>>;
+    type Error = core::convert::Infallible;
+
+    fn consume(&mut self, bytes: Self::Item) -> Result<(), Self::Error> {
+        self.update(&bytes);
+        Ok(())
+    }
+}
+
+struct BodyHasher {
+    queue: SerialQueue<integrity::Streaming>,
+    has_digest: bool,
+}
+
+impl BodyHasher {
+    /// Less than this piles up when the drain task keeps up with the download.
+    const MIN_LEN_TO_SHARE: usize = 512 * 1024;
+    const MAX_WAITING_BUFFERS: usize = 2;
+
+    fn new(hasher: integrity::Streaming) -> Self {
+        Self {
+            has_digest: !matches!(hasher.hasher, integrity::Hasher::None),
+            queue: SerialQueue::new(&THREAD_POOL, Self::MAX_WAITING_BUFFERS, hasher),
+        }
+    }
+
+    fn update(&mut self, bytes: &Arc<Vec<u8>>) {
+        let is_slow = self.has_digest && bytes.len() >= Self::MIN_LEN_TO_SHARE;
+        if self.queue.should_push(is_slow) {
+            let Ok(()) = self.queue.push(Arc::clone(bytes));
+        } else {
+            self.with(|hasher| hasher.update(bytes));
+        }
+    }
+
+    fn with<R>(&mut self, f: impl FnOnce(&mut integrity::Streaming) -> R) -> R {
+        let Ok(result) = self.queue.with_consumer(|hasher| Ok(f(hasher)));
+        result
+    }
+}
 
 // Crosses threads via `drain_task` and frees itself in `finish()`, so it cannot borrow its tasks.
 pub struct TarballStream {
@@ -49,7 +91,7 @@ pub struct TarballStream {
     /// Bytes currently being decoded. Populated by swapping with `pending`
     /// under the mutex so the HTTP thread can keep appending while the
     /// decoder works without the lock held.
-    reading: Vec<u8>,
+    reading: Arc<Vec<u8>>,
     read_pos: usize,
 
     decoder: Option<tar::Decoder>,
@@ -57,7 +99,7 @@ pub struct TarballStream {
 
     /// Incremental SHA over the *compressed* bytes, matching
     /// `Integrity.verify` / `Integrity.forBytes` in the buffered path.
-    hasher: integrity::Streaming,
+    hasher: BodyHasher,
 
     /// `Content-Length` of the response, when the server sent one.
     pub(crate) content_length: Option<usize>,
@@ -90,10 +132,8 @@ struct Extraction {
     /// The decoder reached the end of the archive.
     done: bool,
 
-    /// Output file for the entry currently being written. `None` while
-    /// between entries or when the current entry is being skipped.
-    out: Option<bun_archive::EntryWriter>,
-    write_strategy: bun_archive::WriteStrategy,
+    /// Writes into `dest`, from other threads too, so it is dropped before `dest` is.
+    writer: Option<TreeWriter>,
 
     /// Temp directory files are written into before being renamed into the
     /// cache. Lazily opened on the first drain so the HTTP thread never
@@ -112,7 +152,7 @@ struct Extraction {
     /// Compressed bytes the decoder has consumed so far.
     bytes_consumed: usize,
     entry_count: u32,
-    /// The decoder's message for `fail == Some(Fail)`.
+    /// The decoder's message for `fail == Some(Fail)`, or the file that could not be written.
     fail_detail: Vec<u8>,
     invalid_name: bool,
 
@@ -188,13 +228,12 @@ impl TarballStream {
         Box::new(TarballStream {
             incoming: Guarded::default(),
             status_code: 0,
-            reading: Vec::new(),
+            reading: Arc::default(),
             read_pos: 0,
             decoder: None,
             extraction: Extraction {
                 done: false,
-                out: None,
-                write_strategy: bun_archive::WriteStrategy::default(),
+                writer: None,
                 dest: None,
                 staging: None,
                 resolved_github_dirname,
@@ -206,7 +245,7 @@ impl TarballStream {
                 invalid_name: false,
                 extract_task,
             },
-            hasher,
+            hasher: BodyHasher::new(hasher),
             content_length: None,
             fail: None,
             drain_task: thread_pool::Task {
@@ -306,6 +345,8 @@ impl TarballStream {
                     let more = Self::take_pending(this);
 
                     if let Err(err) = Self::step(this) {
+                        // The writer is behind the decoder, so its error is the first one.
+                        let err = (*this).extraction.stop_writer().unwrap_or(err);
                         // If the body was cut short by a transport error,
                         // that is the failure; the decoder's complaint about
                         // the truncated input is just its symptom.
@@ -314,7 +355,6 @@ impl TarballStream {
                             (crate::Error::Fail, Some(http_err)) => http_err,
                             (err, _) => err,
                         });
-                        (*this).extraction.out = None;
                     }
 
                     if (*this).fail.is_none() && !(*this).extraction.done {
@@ -337,24 +377,26 @@ impl TarballStream {
                 // will not be called again, so `reading` is dead — drop it
                 // now rather than carrying its capacity until `finish()`.
                 // `reading` is drain-local, so this needs no lock.
-                (*this).reading = Vec::new();
+                (*this).reading = Arc::default();
                 (*this).read_pos = 0;
 
+                // After EOF/failure we stop feeding the decoder but must keep
+                // consuming (and discarding) chunks until the HTTP thread
+                // closes the stream; freeing ourselves earlier would let the
+                // next `notify` dereference a dead pointer.
                 let mut incoming = (*this).incoming.lock();
                 // Hash any bytes that arrived after the decoder hit
                 // end-of-archive so the integrity digest covers the full
                 // response (tar zero-padding, gzip footer). Skip this once
                 // an error is recorded — the digest won't be checked anyway.
-                if (*this).fail.is_none() && !incoming.pending.is_empty() {
-                    (*this).hasher.update(&incoming.pending);
-                }
-                // After EOF/failure we stop feeding the decoder but must keep
-                // consuming (and discarding) chunks until the HTTP thread
-                // closes the stream; freeing ourselves earlier would let the
-                // next `notify` dereference a dead pointer.
+                let rest = ((*this).fail.is_none() && !incoming.pending.is_empty())
+                    .then(|| core::mem::take(&mut incoming.pending));
                 incoming.pending.clear();
                 let closed = incoming.closed;
                 drop(incoming);
+                if let Some(rest) = rest {
+                    (*this).hasher.update(&Arc::new(rest));
+                }
                 if closed {
                     Self::finish(this);
                     // `this` is freed; nothing below may touch it.
@@ -390,24 +432,22 @@ impl TarballStream {
                 return incoming.closed;
             }
 
-            // Hash before the decoder sees the bytes so integrity covers exactly
-            // what came off the socket.
-            (*this).hasher.update(&incoming.pending);
+            let unread = (&(*this).reading)[(*this).read_pos..].to_vec();
+            (*this).read_pos = 0;
+            // The HTTP thread reuses the previous buffer, unless that is still being hashed.
+            let mut spare =
+                Arc::into_inner(core::mem::take(&mut (*this).reading)).unwrap_or_default();
+            spare.clear();
+            let arrived = Arc::new(core::mem::replace(&mut incoming.pending, spare));
+            // Every download stalls while the HTTP thread waits for this lock.
+            drop(incoming);
 
-            if (*this).reading.len() == (*this).read_pos {
-                // Previous buffer fully consumed — swap so the HTTP thread can
-                // reuse its capacity without reallocating.
-                (*this).reading.clear();
-                core::mem::swap(&mut (*this).reading, &mut incoming.pending);
-                (*this).read_pos = 0;
+            (*this).hasher.update(&arrived);
+            (*this).reading = if unread.is_empty() {
+                arrived
             } else {
-                // Keep the unconsumed tail in front of the new bytes.
-                let read_pos = (*this).read_pos;
-                (*this).reading.drain_front(read_pos);
-                (*this).read_pos = 0;
-                (*this).reading.extend_from_slice(&incoming.pending);
-                incoming.pending.clear();
-            }
+                Arc::new([&unread[..], &arrived[..]].concat())
+            };
             true
         } // unsafe
     }
@@ -479,13 +519,12 @@ impl Extraction {
             match event {
                 Event::NeedInput => return Ok(()),
                 Event::Entry(entry) => {
-                    self.begin_entry(entry)?;
-                    if self.out.is_none() {
+                    if !self.begin_entry(entry)? {
                         decoder.skip_entry();
                     }
                 }
-                Event::Data { offset, bytes } => self.write_block(offset, bytes)?,
-                Event::EndOfEntry { size } => self.finish_output_file(size)?,
+                Event::Data { offset, bytes } => self.writer().write(offset, bytes)?,
+                Event::EndOfEntry { size } => self.writer().close(size)?,
                 Event::EndOfArchive => {
                     // A body that is not an archive also ends here, because the tar
                     // reader skips every block that is not a valid header.
@@ -493,6 +532,7 @@ impl Extraction {
                         self.fail_detail = b"archive is empty".to_vec();
                         return Err(crate::Error::Fail);
                     }
+                    self.writer().flush()?;
                     self.done = true;
                     return Ok(());
                 }
@@ -523,30 +563,26 @@ impl Extraction {
 
         let dest =
             bun_sys::make_path::make_open_path(tmpdir, tmpname.as_bytes(), Default::default())?;
+        self.writer = Some(TreeWriter::new(dest.fd(), &THREAD_POOL));
         self.dest = Some(File::from_fd(dest.into_raw()));
         Ok(())
     }
 
-    /// The entry's data ended at `end`, so the output file is set to that length.
-    fn finish_output_file(&mut self, end: i64) -> crate::Result<()> {
-        let Some(mut out) = self.out.take() else {
-            return Ok(());
-        };
-        out.finish(end).map_err(|e| e.to_zig_err().into())
+    fn writer(&mut self) -> &mut TreeWriter {
+        self.writer.as_mut().expect("`open_destination` has run")
     }
 
-    fn write_block(&mut self, offset: i64, bytes: &[u8]) -> crate::Result<()> {
-        let Some(out) = self.out.as_mut() else {
-            return Ok(());
-        };
-        out.write(&mut self.write_strategy, offset, bytes)
-            .map_err(|e| e.to_zig_err().into())
+    /// Returns the error that the writer ran into, if any.
+    fn stop_writer(&mut self) -> Option<crate::Error> {
+        let err = self.writer.take()?.flush().err()?;
+        let path = bun_fmt::fmt_os_path(&err.path, Default::default());
+        self.fail_detail = path.to_string().into_bytes();
+        Some(err.into())
     }
 
     /// Process one entry header. Opens the output file (or creates the
-    /// directory). With `out` left empty, the entry's data is skipped.
-    fn begin_entry(&mut self, entry: &tar::Entry) -> crate::Result<()> {
-        debug_assert!(self.out.is_none());
+    /// directory). Returns whether the entry's data is wanted.
+    fn begin_entry(&mut self, entry: &tar::Entry) -> crate::Result<bool> {
         let mut os_path_buf: Vec<OSPathChar> = Vec::new();
         let pathname: &[OSPathChar] = bun_archive::os_path(entry, &mut os_path_buf)?;
 
@@ -575,16 +611,16 @@ impl Extraction {
         let kind = entry.kind();
 
         if self.npm_mode && kind != FileKind::File {
-            // npm tarballs only contain files; like Archiver.extractToDir
+            // npm tarballs only contain files; like `extract_npm_package`
             // we skip everything else.
-            return Ok(());
+            return Ok(false);
         }
 
         // Strip the leading `package/` (or `<repo>-<sha>/` for GitHub) and
-        // normalise. Same transformation as Archiver.extractToDir so both
-        // paths produce identical on-disk layouts.
+        // normalise. Same transformation as `extract_npm_package` (`extract_to_dir`
+        // for GitHub) so both paths produce identical on-disk layouts.
         let Some(rest) = bun_archive::skip_path_components(pathname, 1) else {
-            return Ok(());
+            return Ok(false);
         };
         let destination = if self.npm_mode {
             bun_archive::npm_entry_destination(entry)?
@@ -596,33 +632,24 @@ impl Extraction {
                 "Skipping entry with a path longer than the maximum path length: {}\n",
                 bun_fmt::EscapeControlChars(bun_fmt::fmt_os_path(rest, Default::default())),
             );
-            return Ok(());
+            return Ok(false);
         };
         if path.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        let path: OSPathZ = &path;
-        let path_slice: &[OSPathChar] = &path[..];
-        let dest = self.dest.as_ref().unwrap().fd();
 
         match kind {
             FileKind::Directory => {
-                make_directory(entry, dest, path, path_slice);
+                self.writer().make_directory(path, entry.perm())?;
+                Ok(false)
             }
             FileKind::File => {
-                #[cfg(windows)]
-                let mode: Mode = 0;
-                // Mask to permission bits so setuid/setgid/sticky bits from the
-                // archive never reach `openat`'s mode argument.
-                #[cfg(not(windows))]
-                let mode: Mode = Mode::try_from((entry.perm() & 0o777) | 0o666).expect("int cast");
-                let file = File::from_fd(open_output_file(dest, path, path_slice, mode)?);
+                self.writer().create(path, entry.perm())?;
                 self.entry_count += 1;
-                self.out = Some(bun_archive::EntryWriter::new(file));
+                Ok(true)
             }
-            _ => {}
+            _ => Ok(false),
         }
-        Ok(())
     }
 }
 
@@ -643,7 +670,7 @@ impl TarballStream {
             let task: *mut Task = (*this).extraction.extract_task.as_mut_ptr();
             let network: *mut NetworkTask = (*this).network_task;
 
-            (*this).extraction.out = None;
+            (*this).extraction.writer = None;
 
             // The HTTP thread has delivered the final `has_more=false` chunk
             // (that's the only way `closed` gets set) and `notify()` does not
@@ -760,7 +787,7 @@ impl TarballStream {
         }
 
         if !tarball.skip_verify && tarball.integrity.tag.is_supported() {
-            if !self.hasher.verify() {
+            if !self.hasher.with(integrity::Streaming::verify) {
                 if let Some(http_err) = self.incoming.get_mut().http_err {
                     // The decoder found the end-of-archive marker but the
                     // body still ended early (gzip trailer, tar padding):
@@ -808,7 +835,8 @@ impl TarballStream {
 
         let (name, basename) = tarball.name_and_basename();
 
-        let integrity = tarball.lockfile_integrity(|| self.hasher.final_());
+        let integrity =
+            tarball.lockfile_integrity(|| self.hasher.with(integrity::Streaming::final_));
         let staging = self.extraction.staging.take().unwrap();
         let mut result = staging.finish(|staged| {
             let resolved = self.extraction.resolved_github_dirname;
@@ -857,78 +885,6 @@ fn drain_callback(task: *mut thread_pool::Task) {
     // the callback, and only one drain runs at a time (see `draining` flag).
     // `drain` may free `this`; nothing touches it after this call.
     unsafe { TarballStream::drain(this) };
-}
-
-fn open_output_file(
-    dest_fd: Fd,
-    path: OSPathZ,
-    path_slice: &[OSPathChar],
-    mode: Mode,
-) -> crate::Result<Fd> {
-    let flags = O::WRONLY | O::CREAT | O::TRUNC;
-    #[cfg(windows)]
-    {
-        let _ = mode;
-        return match bun_sys::openat_windows(dest_fd, path, flags, 0) {
-            Ok(fd) => Ok(fd),
-            Err(e) => match e.get_errno() {
-                bun_sys::E::EPERM | bun_sys::E::ENOENT => 'brk: {
-                    let Some(dir) = bun_paths::dirname(path_slice) else {
-                        return Err(e.to_zig_err().into());
-                    };
-                    let _ = bun_sys::make_path::make_path(Dir::borrow(&dest_fd), dir);
-                    break 'brk bun_sys::openat_windows(dest_fd, path, flags, 0)
-                        .map_err(|e| e.to_zig_err().into());
-                }
-                _ => Err(e.to_zig_err().into()),
-            },
-        };
-    }
-    #[cfg(not(windows))]
-    {
-        match bun_sys::openat(dest_fd, path, flags, mode) {
-            Ok(fd) => Ok(fd),
-            Err(e) => match e.get_errno() {
-                bun_sys::E::EACCES | bun_sys::E::ENOENT => 'brk: {
-                    let Some(dir) = bun_paths::dirname(path_slice) else {
-                        return Err(e.to_zig_err().into());
-                    };
-                    let _ = dest_fd.make_path(dir);
-                    break 'brk bun_sys::openat(dest_fd, path, flags, mode)
-                        .map_err(|e| e.to_zig_err().into());
-                }
-                _ => Err(e.to_zig_err().into()),
-            },
-        }
-    }
-}
-
-fn make_directory(entry: &tar::Entry, dest_fd: Fd, path: OSPathZ, path_slice: &[OSPathChar]) {
-    #[cfg(windows)]
-    {
-        let _ = bun_sys::make_path::make_path(Dir::borrow(&dest_fd), &path[..]);
-        let _ = (entry, path_slice);
-    }
-    #[cfg(not(windows))]
-    {
-        match bun_sys::mkdirat_z(
-            dest_fd,
-            path,
-            bun_archive::directory_mode(entry.perm() as Mode),
-        ) {
-            Ok(()) => {}
-            Err(e) => match e.get_errno() {
-                bun_sys::E::EEXIST | bun_sys::E::ENOTDIR => {}
-                _ => {
-                    let Some(dir) = bun_paths::dirname(path_slice) else {
-                        return;
-                    };
-                    let _ = dest_fd.make_path(dir);
-                    let _ = bun_sys::mkdirat_z(dest_fd, path, 0o777);
-                }
-            },
-        }
-    }
 }
 
 use crate::package_manager_task::{Job, Status as TaskStatus, TarballSource, Task};

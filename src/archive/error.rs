@@ -110,6 +110,12 @@ impl From<bun_tar::Error> for Error {
     }
 }
 
+impl From<crate::WriteError> for Error {
+    fn from(e: crate::WriteError) -> Self {
+        Self::Sys(e.errno)
+    }
+}
+
 impl From<bun_sys::Error> for Error {
     fn from(e: bun_sys::Error) -> Self {
         match e.get_errno() {

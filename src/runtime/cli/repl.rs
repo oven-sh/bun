@@ -18,7 +18,7 @@ use core::ops::{Deref, DerefMut};
 
 use bstr::BStr;
 
-use bun_bundler::transpiler::{MacroJSCtx, Transpiler};
+use bun_bundler::transpiler::Transpiler;
 use bun_collections::VecExt;
 use bun_core::strings;
 #[cfg(unix)]
@@ -2002,15 +2002,9 @@ impl<'a> Repl<'a> {
 
         let define = &vm.transpiler.get().options.define;
         opts.macro_remap = Some(&vm.transpiler.get().options.macro_remap);
-        // SAFETY: JS thread; the VM outlives the parse. Does not hold for a macro: `enable_macro_mode`
-        // borrows the transpiler mutably while the parser holds `define` and `macro_remap`.
-        opts.macro_context = Some(unsafe {
-            Transpiler::macro_context(
-                vm.transpiler.as_ptr(),
-                &vm.module_loader.macro_load_states,
-                MacroJSCtx::ZERO,
-            )
-        });
+        // SAFETY: JS thread; the VM outlives the parse.
+        opts.macro_context =
+            Some(unsafe { Transpiler::macro_context(vm.transpiler.as_ptr(), None) });
 
         // Create log for errors
         let mut log = bun_ast::Log::init();
@@ -2699,14 +2693,8 @@ impl Drop for SignalsEnabled<'_, '_> {
                 .set_mode(0, tty::Mode::Raw, tty::SetAttrWhen::Drain);
 
             // Restore default SIGINT handling
-            // SAFETY: zeroed `sigaction` is a valid empty mask + null restorer; SIG_DFL
-            // restores the default disposition. `act` is valid for the duration of the call.
-            unsafe {
-                let mut act: bun_sys::posix::Sigaction = bun_core::ffi::zeroed();
-                act.sa_sigaction = libc::SIG_DFL;
-                act.sa_flags = 0;
-                bun_sys::posix::sigaction(libc::SIGINT, &raw const act, core::ptr::null_mut());
-            }
+            let act = bun_core::signal::DefaultAction::default();
+            bun_core::signal::sigaction(libc::SIGINT, Some(&act), None);
         }
     }
 }

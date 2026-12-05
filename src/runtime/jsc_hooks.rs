@@ -769,6 +769,7 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
 /// PERF: the one fn-ptr indirection is dwarfed by the kqueue/epoll syscall it
 /// gates.
 fn auto_tick(vm: &VirtualMachine) {
+    debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
     let loop_ = el.usockets_loop();
 
@@ -777,7 +778,7 @@ fn auto_tick(vm: &VirtualMachine) {
     // the `has_pending_immediate` read below is correct.
     let did_run_immediates = el.immediate_task_count() > 0;
     el.tick_immediate_tasks();
-    let has_yielded_tasks = el.promote_yield_tasks(loop_.internal_loop_data.is_ticking());
+    let has_yielded_tasks = el.promote_yield_tasks();
 
     // ── pending unref ───────────────────────────────────────────────────
     let pending_unref = vm.take_pending_unref();
@@ -867,11 +868,12 @@ fn run_pending_test_step(global: &JSGlobalObject) {
 /// `on_before_exit` drain loops where blocking when the loop is idle would
 /// hang shutdown.
 fn auto_tick_active(vm: &VirtualMachine) {
+    debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
     let loop_ = el.usockets_loop();
 
     el.tick_immediate_tasks();
-    let has_yielded_tasks = el.promote_yield_tasks(loop_.internal_loop_data.is_ticking());
+    let has_yielded_tasks = el.promote_yield_tasks();
 
     let pending_unref = vm.take_pending_unref();
     if pending_unref > 0 {
@@ -1026,7 +1028,7 @@ fn name_text_of_blob_url(blob_id: &[u8], vm: &VirtualMachine) -> Option<Vec<u8>>
 /// `value` to a `Response`/`Request` (whose data shapes + `BodyMixin` impl live
 /// in this crate, above `bun_jsc` / `bun_js_parser_jsc`) and returns its body
 /// Blob wrapped in a resolved Promise; `Ok(None)` to fall through to the
-/// `Blob`/`BuildMessage`/`ResolveMessage` arms in `Macro::Run::coerce`.
+/// `Blob`/`BuildMessage`/`ResolveMessage` arms in `Macro::Conversion::visit`.
 fn body_mixin_get_blob(
     value: JSValue,
     global: &JSGlobalObject,
@@ -1317,10 +1319,9 @@ fn end_hot_run_timers(vm: &VirtualMachine, cancel: CancelHotRunTimers) {
 }
 
 /// `RuntimeHooks::disarm_all_timers_for_vm_teardown`.
-unsafe fn disarm_all_timers_for_vm_teardown() {
+fn disarm_all_timers_for_vm_teardown() {
     if let Some(all) = try_timer_all() {
-        // SAFETY: JS thread; teardown has forbidden script.
-        unsafe { all.disarm_all_for_vm_teardown() };
+        all.disarm_all_for_vm_teardown();
     }
 }
 
@@ -1520,7 +1521,7 @@ fn console_print_runtime_object_inner<const C: bool>(
         let result = archive.write_format::<_, _, C>(formatter, &mut w);
         return rethrow_pending(global, result.is_err());
     }
-    if bun_jsc::FetchHeaders::cast_(value, formatter.global_this.vm()).is_some() {
+    if bun_jsc::FetchHeaders::cast(&value).is_some() {
         if let Some(to_json_function) = value.get(formatter.global_this, "toJSON")? {
             formatter.add_for_new_line("Headers ".len());
             let _ = bun_io::Write::write_all(writer_, pf!("<r>Headers ").as_bytes());
@@ -1777,8 +1778,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
             let is_preload = jsc_vm.is_in_preload.get() && jsc_vm.preload_hash.get() == hash;
 
             // ── Arena take/give-back ────────────────────────────────────────
-            // Reuse the per-VM arena when free; allocate a
-            // fresh boxed one otherwise. `give_back_arena` is cleared on the
+            // Reuse the per-VM arena. `give_back_arena` is cleared on the
             // ParseError path, which leaves it for the caller to inspect.
             let arena: Box<bun_alloc::Arena> = jsc_vm
                 .module_loader
@@ -1813,49 +1813,46 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         slot.set(Some(arena));
                         return;
                     }
-                    if slot.get().is_none() {
-                        if flags != FetchFlags::PrintSource {
-                            if jsc_vm.smol {
-                                arena.reset();
-                            } else {
-                                // See `MimallocArena::reset_retain_with_limit`
-                                // for why this is a no-op-until-limit rather
-                                // than a bump-pointer reset (each fresh
-                                // `mi_heap`'s first alloc pays
-                                // `mi_arena_pages_alloc` → bitmap memset).
-                                //
-                                // PERF NOTE: the over-limit branch of this is
-                                // `MimallocArena::reset()` = `mi_heap_destroy`
-                                // + `mi_heap_new`, and `mi_heap_destroy` is
-                                // the costly half (per-page free-list/bitmap
-                                // teardown, plus `_mi_stats_merge_from`'s
-                                // `mi_stats_t` walk when stats are compiled in).
-                                // Because `AstAlloc::deallocate` is a no-op (the
-                                // AST graph is abandoned, not freed — see the
-                                // `Expr::Data::clone_in` aliasing invariant in
-                                // `ast_alloc.rs`), this heap's footprint only
-                                // *grows* across retained modules, so a tight
-                                // cap means a `mi_heap_destroy` every few
-                                // modules — and `next lint` transpiles a few
-                                // hundred. `mi_heap_collect` can't substitute:
-                                // it only returns *empty* pages, and there are
-                                // none while the dead AST blocks pin them. So
-                                // the lever is the cap: raise it to the spec's
-                                // 8 MB (matching every other
-                                // `reset_retain_with_limit` call site) so the
-                                // common case retains the warm heap and the
-                                // destroy fires ~4× less often. This re-adds the
-                                // ~6 MB anon-rw mid-run footprint that commit
-                                // bfe6056b1e8e shaved off by going to 2 MB —
-                                // accepted: the lint/create-next RSS budget has
-                                // headroom, and the
-                                // per-destroy CPU is the bigger lever.
-                                arena.reset_retain_with_limit(8 * 1024 * 1024);
-                            }
+                    if flags != FetchFlags::PrintSource {
+                        if jsc_vm.smol {
+                            arena.reset();
+                        } else {
+                            // See `MimallocArena::reset_retain_with_limit`
+                            // for why this is a no-op-until-limit rather
+                            // than a bump-pointer reset (each fresh
+                            // `mi_heap`'s first alloc pays
+                            // `mi_arena_pages_alloc` → bitmap memset).
+                            //
+                            // PERF NOTE: the over-limit branch of this is
+                            // `MimallocArena::reset()` = `mi_heap_destroy`
+                            // + `mi_heap_new`, and `mi_heap_destroy` is
+                            // the costly half (per-page free-list/bitmap
+                            // teardown, plus `_mi_stats_merge_from`'s
+                            // `mi_stats_t` walk when stats are compiled in).
+                            // Because `AstAlloc::deallocate` is a no-op (the
+                            // AST graph is abandoned, not freed — see the
+                            // `Expr::Data::clone_in` aliasing invariant in
+                            // `ast_alloc.rs`), this heap's footprint only
+                            // *grows* across retained modules, so a tight
+                            // cap means a `mi_heap_destroy` every few
+                            // modules — and `next lint` transpiles a few
+                            // hundred. `mi_heap_collect` can't substitute:
+                            // it only returns *empty* pages, and there are
+                            // none while the dead AST blocks pin them. So
+                            // the lever is the cap: raise it to the spec's
+                            // 8 MB (matching every other
+                            // `reset_retain_with_limit` call site) so the
+                            // common case retains the warm heap and the
+                            // destroy fires ~4× less often. This re-adds the
+                            // ~6 MB anon-rw mid-run footprint that commit
+                            // bfe6056b1e8e shaved off by going to 2 MB —
+                            // accepted: the lint/create-next RSS budget has
+                            // headroom, and the
+                            // per-destroy CPU is the bigger lever.
+                            arena.reset_retain_with_limit(8 * 1024 * 1024);
                         }
-                        slot.set(Some(arena));
                     }
-                    // else: drop the fresh Box.
+                    slot.set(Some(arena));
                 },
             );
             // Per-transpile `AstAlloc` state spilling into the transpile
@@ -1905,9 +1902,8 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
 
             let is_node_override = !DATA_ONLY && specifier.starts_with(node_fallbacks::IMPORT_PATH);
 
-            let macro_mode = jsc_vm.macro_mode.get();
             let has_any_macro_remappings = !DATA_ONLY && jsc_vm.has_any_macro_remappings.get();
-            let macro_remappings = if macro_mode || !has_any_macro_remappings || is_node_override {
+            let macro_remappings = if !has_any_macro_remappings || is_node_override {
                 bun_resolver::package_json::MacroMap::default()
             } else {
                 // Note: `MacroMap`'s value type
@@ -2010,8 +2006,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     // entry point.
                     remove_cjs_module_wrapper: is_main
                         && jsc_vm.module_loader.eval_source.get().is_some(),
-                    macro_js_ctx: bun_bundler::transpiler::default_macro_js_value(),
-                    macro_load_states: &jsc_vm.module_loader.macro_load_states,
+                    macro_last_argument: None,
                     replace_exports: Default::default(),
                 };
                 let own = (jsc_vm.transpiler)
@@ -2038,8 +2033,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         (*transpiler).parse_maybe_return_file_only::<true>(parse_options, None)
                     }
                 } else {
-                    // SAFETY: JS thread. Does not hold for a macro: loading it comes back here
-                    // while this parse still borrows the transpiler.
+                    // SAFETY: JS thread, and a parse runs no script on it.
                     unsafe {
                         (*transpiler).parse_maybe_return_file_only::<false>(parse_options, None)
                     }
@@ -3731,7 +3725,7 @@ fn transpile_file<const DATA_ONLY: bool>(
         && !lr.is_main
         && lr.path.is_file()
         && !lr.specifier.starts_with(node_fallbacks::IMPORT_PATH)
-        && !jsc_vm.macro_mode.get()
+        && !jsc_vm.runs_macros()
         && !jsc_vm.has_any_macro_remappings.get()
         && !bun_jsc::node_compile_cache::is_enabled()
         && (jsc_vm.transpiler)
@@ -4190,8 +4184,7 @@ pub(crate) fn resolve_embedded_file(input_path: &[u8], extname: &[u8]) -> Option
 /// `getuid()` check would never match in a setuid binary.
 #[cfg(unix)]
 fn extract_owner_uid() -> u32 {
-    // SAFETY: `geteuid` takes no arguments and cannot fail.
-    unsafe { libc::geteuid() as u32 }
+    bun_sys::c::geteuid()
 }
 
 #[cfg(windows)]

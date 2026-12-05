@@ -228,6 +228,12 @@ pub mod vlq {
             &self.bytes[0..self.len as usize]
         }
 
+        /// [`Self::slice`] and zeros. A copy of a fixed length needs no call.
+        #[inline]
+        pub fn padded(&self) -> &[u8; VLQ_MAX_IN_BYTES] {
+            &self.bytes
+        }
+
         pub const ZERO: VLQ = VLQ_LOOKUP_TABLE[0];
 
         #[inline]

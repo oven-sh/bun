@@ -85,9 +85,8 @@ pub struct Port {
     pub(crate) sockets: Sockets,
     pub(crate) requests: Requests,
     timer: Timer,
-    /// `batch[batch_pos..batch_len]` is dequeued and not dispatched yet.
+    /// `batch[..batch_len]` is dequeued and not dispatched yet.
     batch: [Cell<Packet>; BATCH_SIZE],
-    batch_pos: Cell<usize>,
     batch_len: Cell<usize>,
     /// The last dequeue removed `BATCH_SIZE` packets, so the port may have more.
     is_batch_full: Cell<bool>,
@@ -126,7 +125,6 @@ impl Port {
             requests: Requests::new(),
             timer: Timer::default(),
             batch: [const { Cell::new(Packet::EMPTY) }; BATCH_SIZE],
-            batch_pos: Cell::new(0),
             batch_len: Cell::new(0),
             is_batch_full: Cell::new(false),
             has_posted: Cell::new(false),
@@ -260,9 +258,7 @@ impl Port {
 
     fn undispatched_count(&self) -> usize {
         let deferred_count = self.deferred.borrow().len() + self.next_iteration.borrow().len();
-        self.batch_len.get() - self.batch_pos.get()
-            + deferred_count
-            + self.pending_hangups.borrow().len()
+        self.batch_len.get() + deferred_count + self.pending_hangups.borrow().len()
     }
 
     fn has_work(&self) -> bool {
@@ -278,10 +274,6 @@ impl Port {
     /// Returns an upper bound on the number of events. Neither allocates nor frees.
     /// `start_ns` is the clock reading that the timeout was computed from.
     pub fn wait(&self, timeout_ns: Option<u64>, start_ns: Option<u64>) -> usize {
-        // A callback is running the loop. The kernel does not deliver these packets again.
-        if self.batch_pos.get() < self.batch_len.get() {
-            return self.undispatched_count();
-        }
         if timeout_ns == Some(0) || self.has_work() {
             self.fill_batch(Timeout::Zero);
         } else {
@@ -334,7 +326,6 @@ impl Port {
                 len += 1;
             }
         }
-        self.batch_pos.set(0);
         self.batch_len.set(len);
         len > 0
     }
@@ -390,10 +381,8 @@ impl Port {
     }
 
     fn dispatch_batch(&self, on_event: &impl Fn(Event)) {
-        while self.batch_pos.get() < self.batch_len.get() {
-            let packet = self.batch[self.batch_pos.get()].get();
-            self.batch_pos.update(|pos| pos + 1);
-            self.dispatch_packet(packet, on_event);
+        for packet in &self.batch[..self.batch_len.take()] {
+            self.dispatch_packet(packet.get(), on_event);
         }
     }
 

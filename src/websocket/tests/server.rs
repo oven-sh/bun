@@ -4,7 +4,7 @@ use std::mem::MaybeUninit;
 
 use bun_websocket::frame::{Flags, Opcode, write_unmasked_head};
 use bun_websocket::handshake::{has_broken_compression, negotiate_compression};
-use bun_websocket::reader::{ControlFrameRoom, Failure, Reader, control_frames_len, parse_close};
+use bun_websocket::reader::{ControlFrameRoom, Failure, Reader, parse_close};
 use bun_websocket::topics::{Message, Receiver, Topics};
 
 #[unsafe(no_mangle)]
@@ -249,15 +249,6 @@ mod reader {
             allowed.push(reader.allows_compression());
         }
         assert_eq!(allowed, [true, false, false, true]);
-    }
-
-    #[test]
-    fn finds_the_end_of_control_frames() {
-        let control_frames = [frame(FIN | 9, b""), frame(FIN | 10, &bytes(125))].concat();
-        for rest in [&b""[..], &frame(FIN | 1, b""), &frame(FIN | 9, b"a")[..6]] {
-            let input = [&control_frames, rest].concat();
-            assert_eq!(control_frames_len(&input), control_frames.len());
-        }
     }
 
     #[test]

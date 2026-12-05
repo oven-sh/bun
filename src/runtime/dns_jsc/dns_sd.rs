@@ -629,8 +629,8 @@ impl SharedConnection {
         self.early_out_armed_for.set(deadline);
     }
 
-    /// Timer fire (via dispatch.rs): complete overdue queries. SAFETY: the heap has just popped `early_out_timer`.
-    pub(crate) unsafe fn on_early_out() {
+    /// Timer fire (via dispatch.rs): complete overdue queries.
+    pub(crate) fn on_early_out() {
         let _exit = event_loop_scope();
         let Some(mut this) = Self::current() else {
             return;

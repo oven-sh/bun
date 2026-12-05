@@ -868,7 +868,7 @@ unsafe extern "C" {
         md_out: *mut u8,
         out_size: *mut c_uint,
     ) -> c_int;
-    pub fn EVP_get_digestbyname(name: *const c_char) -> Option<&'static EVP_MD>;
+    pub safe fn EVP_get_digestbyname(name: CStrRef<'_>) -> Option<&'static EVP_MD>;
     pub fn EVP_Digest(
         data: *const c_void,
         len: usize,

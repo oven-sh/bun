@@ -113,38 +113,34 @@ impl Context {
     }
 
     fn close(&self, thread_ends: bool) {
-        Loop::get().internal_loop_data.keeping_closed_sockets(|| {
-            // The close of the group looks like the end of a whole stream.
-            for res in self.open_connections() {
-                if (res.is_ssl() && !(res.has_responded() && res.has_fully_drained()))
-                    || res.is_close_delimited_and_unfinished()
-                {
-                    res.raw().close(CloseCode::failure);
-                }
+        // The close of the group looks like the end of a whole stream.
+        for res in self.open_connections() {
+            if (res.is_ssl() && !(res.has_responded() && res.has_fully_drained()))
+                || res.is_close_delimited_and_unfinished()
+            {
+                res.raw().close(CloseCode::failure);
             }
-            match thread_ends {
-                true => self.group.close_all_as_thread_ends(),
-                false => self.group.close_all(),
-            }
-            self.web_sockets.close(thread_ends);
-            if let Some(http2) = self.http2.get() {
-                http2.app.close_all(thread_ends);
-            }
-        });
+        }
+        match thread_ends {
+            true => self.group.close_all_as_thread_ends(),
+            false => self.group.close_all(),
+        }
+        self.web_sockets.close(thread_ends);
+        if let Some(http2) = self.http2.get() {
+            http2.app.close_all(thread_ends);
+        }
     }
 
     fn close_idle_connections(&self, close_when_idle: bool) -> usize {
         let mut closed = 0;
-        Loop::get().internal_loop_data.keeping_closed_sockets(|| {
-            for res in self.open_connections() {
-                // A program that exits once `stop()` resolves would reset what the kernel has not delivered.
-                if res.close_if_idle(close_when_idle) {
-                    closed += 1;
-                } else if close_when_idle {
-                    res.close_when_idle();
-                }
+        for res in self.open_connections() {
+            // A program that exits once `stop()` resolves would reset what the kernel has not delivered.
+            if res.close_if_idle(close_when_idle) {
+                closed += 1;
+            } else if close_when_idle {
+                res.close_when_idle();
             }
-        });
+        }
         if close_when_idle {
             for socket in self.group.low_priority_sockets() {
                 // SAFETY: it is in the group.

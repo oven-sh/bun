@@ -106,12 +106,6 @@ impl server::Socket for Socket {
     fn request_writable(self) {
         log("request writable");
     }
-    fn pause(self) {
-        log("pause");
-    }
-    fn resume(self) {
-        log("resume");
-    }
     fn shutdown(self) {
         log("shutdown");
         IS_SHUT_DOWN.set(!HOLDS_BYTES_BACK.get());
@@ -342,44 +336,6 @@ fn reads_may_end_anywhere() {
                     "DATA 1 0 2",
                     "6 0 1 8"
                 ]
-            );
-        }
-    }
-}
-
-#[test]
-fn a_handler_may_run_the_event_loop() {
-    let (head, tail) = GET.split_at(2);
-    let second = [get(3), frame(HEADERS, END_STREAM, 5, head)].concat();
-    let third = frame(CONTINUATION, END_HEADERS, 5, tail);
-    for first in [
-        get(1),
-        [
-            frame(HEADERS, END_STREAM, 1, head),
-            frame(CONTINUATION, END_HEADERS, 1, tail),
-        ]
-        .concat(),
-    ] {
-        for at in 1..=first.len() {
-            let nested = Cell::new([&second, &third[..4]].concat());
-            let peer = Peer::new(move |stream| {
-                nested.take().chunks(20).for_each(send);
-                stream.end(b"");
-            });
-            send(&first[..at]);
-            send(&first[at..]);
-            send(&third[4..]);
-            assert_eq!(
-                peer.frames(),
-                [
-                    "HEADERS 1 5 200 0",
-                    "HEADERS 3 5 200 0",
-                    "HEADERS 5 5 200 0"
-                ]
-            );
-            assert_eq!(
-                EVENTS.take(),
-                ["request", "pause", "pause", "resume", "request", "request"]
             );
         }
     }
@@ -892,7 +848,6 @@ fn a_writable_handler_may_stop_the_server() {
 fn a_writable_handler_that_sends_nothing_has_one_turn() {
     let handler: server::OnWritable<Host> = |_, _, _| {
         log("writable");
-        send(&frame(PING, 0, 0, &[0; 8]));
         EVENTS.with_borrow(Vec::len) > 3
     };
     let peer = Peer::new(|_| {});

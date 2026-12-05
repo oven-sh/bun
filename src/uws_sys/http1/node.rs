@@ -6,6 +6,7 @@ use core::ptr::{self, NonNull};
 
 use bun_core::ffi::slice;
 use bun_core::{Timespec, TimespecMockMode};
+use bun_http_types::ResponseField;
 use bun_http1::queue::Queue;
 
 use super::{Connection, Pause};
@@ -440,6 +441,18 @@ unsafe extern "C" fn uws_res_write_header(
 ) {
     // SAFETY: forwarded.
     unsafe { res.write_header(slice(key, key_len), slice(value, value_len)) }
+}
+
+/// SAFETY: `name` and `value` have that many bytes.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn uws_classify_response_field(
+    name: *const u8,
+    name_len: usize,
+    value: *const u8,
+    value_len: usize,
+) -> ResponseField {
+    // SAFETY: forwarded.
+    unsafe { ResponseField::new(slice(name, name_len), slice(value, value_len)) }
 }
 
 /// Null if `len` bytes cannot be corked. SAFETY: the caller fills them before it uses a socket.

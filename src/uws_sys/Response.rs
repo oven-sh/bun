@@ -70,7 +70,7 @@ impl<const SSL: bool> core::ops::Deref for Response<SSL> {
 impl<const SSL: bool> Response<SSL> {
     /// The `AnyResponse` variant for this `SSL` flag.
     #[inline]
-    pub fn res_to_any(res: *mut uws_res) -> AnyResponse {
+    pub(crate) fn res_to_any(res: *mut uws_res) -> AnyResponse {
         if SSL {
             AnyResponse::SSL(res.cast())
         } else {

@@ -57,7 +57,7 @@ impl uws_res {
         self.state().is_http_connection_close()
     }
 
-    /// Valid after the close callback: uSockets frees a closed socket only when the outermost tick ends.
+    /// Valid after the close callback: uSockets frees a closed socket only when the tick ends.
     pub(crate) fn is_closed(&self) -> bool {
         self.raw().is_closed()
     }
@@ -125,32 +125,10 @@ impl uws_res {
         }
         let rest = connection.pauses.get() - reasons;
         connection.pauses.set(rest);
-        if !Pause::NESTED_TICK.contains(rest) {
-            return;
-        }
         if rest.is_empty() {
             self.raw().resume();
-        }
-        self.reset_timeout();
-        self.set_parked(false);
-    }
-
-    /// The timeout and the writes stay as they are.
-    pub(super) fn hold_reads(&self) {
-        let connection = self.connection();
-        if !self.is_closed_or_upgraded() && !connection.has(State::HTTP_NODE_PARSER_DETACHED) {
-            self.raw().hold_reads();
-            connection
-                .pauses
-                .update(|pauses| pauses | Pause::NESTED_TICK);
-        }
-    }
-
-    pub(super) fn release_reads(&self) {
-        let pauses = &self.connection().pauses;
-        pauses.update(|pauses| pauses - Pause::NESTED_TICK);
-        if pauses.get().is_empty() {
-            self.raw().release_reads();
+            self.reset_timeout();
+            self.set_parked(false);
         }
     }
 
@@ -184,15 +162,13 @@ impl uws_res {
 
     /// Run `f` while the response is corked.
     pub(crate) fn corked<F: FnOnce()>(&self, f: F) {
-        self.socket().keeping_closed_sockets(|| {
-            let was_corked = self.is_corked();
-            self.socket().cork();
-            f();
-            // Else it was sent, or a WebSocket has the socket.
-            if !was_corked && self.is_corked() {
-                self.uncork_and_close_if_done();
-            }
-        });
+        let was_corked = self.is_corked();
+        self.socket().cork();
+        f();
+        // Else it was sent, or a WebSocket has the socket.
+        if !was_corked && self.is_corked() {
+            self.uncork_and_close_if_done();
+        }
     }
 
     pub(crate) fn run_corked_with_type<U>(&self, handler: fn(&U), data: &U) {

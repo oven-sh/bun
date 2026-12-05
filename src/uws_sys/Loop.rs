@@ -8,7 +8,6 @@ use bun_ptr::BackRef;
 use crate::InternalLoopData;
 use crate::Timespec;
 use crate::async_socket::CorkSlots;
-use crate::http1::events::Read;
 use crate::web_socket::{SharedDeflate, WebSockets};
 
 bun_core::declare_scope!(Loop, visible);
@@ -307,8 +306,7 @@ impl Loop {
     /// `timer::All::get_timeout`), reused by the JS park hook's idle-sweep rate limit rather
     /// than read again. `NOW_NS_UNKNOWN` if the caller has none to share.
     pub fn tick_with_timeout(&self, timespec: Option<&Timespec>, now_ns: u64) {
-        // SAFETY: `self` is this thread's live loop, and `jsc_vm` is null or its live VM. A handler
-        // may tick (`tick_depth`). That can dispatch the same socket again, with another receive buffer.
+        // SAFETY: `self` is this thread's live loop, and `jsc_vm` is null or its live VM.
         unsafe { c::us_loop_run_bun_tick(self, timespec, now_ns) };
     }
 
@@ -379,8 +377,6 @@ pub(crate) struct LoopData {
     /// Http3Response.h reads it.
     pub(crate) date: Cell<[u8; 29]>,
     date_second: Cell<u64>,
-    /// The innermost one.
-    pub(crate) reading: Cell<*const Read>,
     pub(crate) cork_slots: CorkSlots,
     /// Before and after an iteration. Through a pointer, so that a program without a server can be trimmed.
     pub(crate) topic_drains: RefCell<Vec<(BackRef<WebSockets>, fn(&WebSockets))>>,
@@ -408,10 +404,6 @@ impl LoopData {
     }
 
     fn flush_pending_writes(&self) {
-        if !self.reading.get().is_null() {
-            // SAFETY: it is.
-            unsafe { Read::hold_all(self.reading.get()) };
-        }
         self.drain_topics();
         self.cork_slots.uncork_all();
     }
@@ -450,7 +442,6 @@ extern "C" fn Bun__ThreadLoop__create() -> *mut Loop {
             c::us_loop_ext(loop_).cast::<LoopData>().write(LoopData {
                 date: Cell::new([0; 29]),
                 date_second: Cell::new(u64::MAX),
-                reading: Cell::new(core::ptr::null()),
                 cork_slots: CorkSlots::new(),
                 topic_drains: RefCell::default(),
                 shared_deflate: OnceCell::new(),
@@ -478,7 +469,7 @@ pub(crate) type LoopCb = unsafe extern "C" fn(*mut Loop);
 mod c {
     use super::*;
 
-    // `&Loop` is sound for the reentrant callees (`us_loop_run_bun_tick`, `us_loop_close_all_groups`, …),
+    // `&Loop` is sound for the callees (`us_loop_run_bun_tick`, `us_loop_close_all_groups`, …)
     // whose callbacks reach the same loop via `Loop::get()`, because every field is a `Cell`.
     // `safe fn` only where a live loop on its own thread is all that C asks for.
     unsafe extern "C" {

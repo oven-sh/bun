@@ -140,7 +140,7 @@ impl AsyncSocket {
     }
 
     pub(crate) fn data(&self) -> &SocketData {
-        // SAFETY: written by the open event. No tick under a handler frees a socket that its caller uses again.
+        // SAFETY: written by the open event. A closed socket is freed when the tick ends.
         unsafe { &*self.raw().ext_ptr() }
     }
 
@@ -157,11 +157,6 @@ impl AsyncSocket {
         self.raw().write(bytes).max(0) as usize
     }
 
-    pub(crate) fn keeping_closed_sockets<R>(&self, f: impl FnOnce() -> R) -> R {
-        // SAFETY: as in `loop_data`.
-        (unsafe { &*self.raw().group_loop() }.internal_loop_data).keeping_closed_sockets(f)
-    }
-
     #[inline]
     pub(crate) fn cork(&self) {
         if !self.is_corked() {
@@ -170,6 +165,10 @@ impl AsyncSocket {
     }
 
     fn take_cork_slot(&self) {
+        // Nothing would release it before the socket is freed.
+        if self.raw().is_closed() {
+            return;
+        }
         let corks = &self.loop_data().cork_slots;
         if corks.take(self).is_none() {
             let [first, second] = &corks.slots;

@@ -510,15 +510,6 @@ impl us_socket_t {
         (c::us_socket_delivered_since(self, &mut mark, min_bytes) != 0).then_some(mark)
     }
 
-    /// A pause that asks for no writable event.
-    pub(crate) fn hold_reads(&self) {
-        c::us_socket_hold_reads(self);
-    }
-
-    pub(crate) fn release_reads(&self) {
-        c::us_socket_release_reads(self);
-    }
-
     pub(crate) fn is_paused(&self) -> bool {
         c::uws_socket_is_paused(self)
     }
@@ -698,8 +689,6 @@ pub(crate) mod c {
             mark: &mut u64,
             min_bytes: u64,
         ) -> c_int;
-        pub(super) safe fn us_socket_hold_reads(s: &us_socket_t);
-        pub(super) safe fn us_socket_release_reads(s: &us_socket_t);
         pub(super) safe fn uws_socket_is_paused(s: &us_socket_t) -> bool;
         pub(super) safe fn uws_socket_has_blocked_write(s: &us_socket_t) -> bool;
         pub(super) safe fn uws_socket_set_allow_half_open(s: &us_socket_t, allows: bool);

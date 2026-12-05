@@ -89,8 +89,6 @@ bitflags::bitflags! {
         const FLOOD = 4;
         /// The JS socket has stopped reading.
         const SOCKET = 8;
-        /// A handler ticks the loop under a read of this socket.
-        const NESTED_TICK = 16;
     }
 }
 
@@ -125,9 +123,8 @@ impl Parked {
     fn append(&mut self, input: Input<'_>, consumed: usize) {
         match input {
             // Or each request would cost a copy of those behind it.
-            Input::Owned(mut owned)
-                if self.bytes.is_empty() && owned.len() - consumed >= owned.bytes.len() / 2 =>
-            {
+            Input::Owned(mut owned) if owned.len() - consumed >= owned.bytes.len() / 2 => {
+                debug_assert!(self.bytes.is_empty());
                 owned.start += consumed;
                 *self = owned;
             }

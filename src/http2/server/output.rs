@@ -169,8 +169,14 @@ impl Output {
         }
     }
 
-    pub(super) fn room_below_high_water_mark(&self) -> usize {
+    fn room_below_high_water_mark(&self) -> usize {
         HIGH_WATER_MARK.saturating_sub(self.queue.len())
+    }
+
+    pub(super) fn share_room(&mut self, streams: usize) {
+        debug_assert_eq!(self.slice, 0);
+        let slice = self.room_below_high_water_mark() / streams.max(1);
+        self.slice = slice.max(self.max_frame_size as usize);
     }
 
     pub(super) fn can_send_data(&self) -> bool {

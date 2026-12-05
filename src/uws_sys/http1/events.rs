@@ -1,4 +1,3 @@
-use core::cell::Cell;
 use core::ffi::{c_int, c_void};
 use core::ptr;
 use core::sync::atomic::Ordering;
@@ -8,7 +7,7 @@ use bun_http_types::Method::Method;
 use bun_http_types::h2::frame::CONNECTION_PREFACE;
 use bun_http1::request::{self, Outcome, Request, RequestError, RequestParser};
 
-use super::{Connection, Input, OnWritable, Parked, Pause, node};
+use super::{Connection, Input, Parked, Pause, node};
 use crate::app::{BUN_DEFAULT_MAX_HTTP_HEADER_SIZE, ConnectionChange, Context, Http2};
 use crate::idle_timeout::MIN_BYTES_PER_SECOND;
 use crate::response::State;
@@ -167,27 +166,6 @@ extern "C" fn on_data<const IS_NODE: bool>(
     res.raw().as_mut_ptr()
 }
 
-/// A read whose handlers are on the stack.
-pub(crate) struct Read {
-    res: *const uws_res,
-    outer: *const Read,
-    is_held: Cell<bool>,
-}
-
-impl Read {
-    /// So that no read overtakes the rest of an earlier one. SAFETY: `read` is `LoopData::reading`.
-    #[cold]
-    pub(crate) unsafe fn hold_all(mut read: *const Self) {
-        // SAFETY: `uws_res::read` unlinks it before it returns.
-        while let Some(this) = unsafe { read.as_ref() }
-            && !this.is_held.replace(true)
-        {
-            uws_res::opaque_ref(this.res).hold_reads();
-            read = this.outer;
-        }
-    }
-}
-
 struct Reader<'a, const IS_NODE: bool> {
     res: &'a uws_res,
     context: &'a Context,
@@ -249,7 +227,7 @@ extern "C" fn on_writable<const IS_NODE: bool>(res: &uws_res) -> *mut us_socket_
     if let Some(on_writable) = connection.on_writable.get() {
         res.raw().set_timeout(0);
         let offset = connection.offset.get();
-        let has_succeeded = res.call_on_writable(on_writable);
+        let has_succeeded = on_writable(res, offset, connection.writable_user_data.get());
         if res.is_closed_or_upgraded() {
             return socket;
         }
@@ -383,27 +361,7 @@ extern "C" fn on_timeout(res: &uws_res) -> *mut us_socket_t {
 }
 
 impl uws_res {
-    fn read<const IS_NODE: bool>(&self, input: Input<'_>) {
-        let connection = self.connection();
-        // The loop drains a paused socket ahead of the close for a reset.
-        if connection.pauses.get().contains(Pause::NESTED_TICK) {
-            return;
-        }
-        let reading = &self.socket().loop_data().reading;
-        let read = Read {
-            res: self,
-            outer: reading.get(),
-            is_held: Cell::new(false),
-        };
-        reading.set(&raw const read);
-        self.parse::<IS_NODE>(input);
-        reading.set(read.outer);
-        if read.is_held.get() && !self.is_closed_or_upgraded() {
-            self.release_reads();
-        }
-    }
-
-    fn parse<const IS_NODE: bool>(&self, mut input: Input<'_>) {
+    fn read<const IS_NODE: bool>(&self, mut input: Input<'_>) {
         let (connection, context) = (self.connection(), self.context());
         if IS_NODE {
             let len = input.bytes().len() as u64;
@@ -464,7 +422,8 @@ impl uws_res {
         }
 
         self.socket().cork();
-        let was_parsing = connection.is_parsing.replace(true);
+        debug_assert!(!connection.is_parsing.get());
+        connection.is_parsing.set(true);
         let was_idle = connection.is_idle.replace(false);
         let mut reader = Reader::<IS_NODE> {
             res: self,
@@ -476,7 +435,7 @@ impl uws_res {
                 connection.parks_next_request();
         }
         let outcome = request::read::<IS_NODE>(reader, data, &context.request_options.get());
-        connection.is_parsing.set(was_parsing);
+        connection.is_parsing.set(false);
 
         if let Outcome::Failed(error) = outcome {
             return self.on_parse_error::<IS_NODE>(context, error, data);
@@ -825,19 +784,6 @@ impl uws_res {
             // SAFETY: both were just checked. These requests, or the WebSocket that one became, have not heard of it.
             unsafe { self.raw().dispatch_end() };
         }
-    }
-
-    /// If it ticks the loop, it is not called again.
-    fn call_on_writable(&self, on_writable: OnWritable) -> bool {
-        let connection = self.connection();
-        let placeholder: OnWritable = |_, _, _| true;
-        connection.on_writable.set(Some(placeholder));
-        let user_data = connection.writable_user_data.get();
-        let has_succeeded = on_writable(self, connection.offset.get(), user_data);
-        if (connection.on_writable.get()).is_some_and(|it| ptr::fn_addr_eq(it, placeholder)) {
-            connection.on_writable.set(Some(on_writable));
-        }
-        has_succeeded
     }
 
     /// The flag goes first: TLS defers a close for what it holds back, and a second close would drop that.

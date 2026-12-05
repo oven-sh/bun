@@ -277,12 +277,6 @@ impl server::Socket for Socket {
     fn request_writable(self) {
         self.get().request_writable()
     }
-    fn pause(self) {
-        self.get().pause()
-    }
-    fn resume(self) {
-        self.get().resume()
-    }
     fn shutdown(self) {
         self.get().shutdown()
     }

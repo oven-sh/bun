@@ -36,19 +36,11 @@ static inline bool asciiIEquals(std::string_view a, const char *lower) {
 /* What a request without a Content-Length has for one. */
 static constexpr uint64_t NO_CONTENT_LENGTH = UINT64_MAX;
 
-/* The response fields that the layer framing a response has to know. RFC 9113 §8.2.2 and RFC 9114 §4.2 forbid the last three kinds. */
+/* src/http_types/response_field.rs */
 enum class ResponseField : uint8_t { Other, Date, ContentLength, Connection, TransferEncoding, HopByHop };
+extern "C" ResponseField uws_classify_response_field(const char *name, size_t nameLength, const char *value, size_t valueLength);
 static inline ResponseField classifyResponseField(std::string_view name, std::string_view value) {
-    switch (name.size()) {
-    case 2: if (asciiIEquals(name, "te") && !(value.size() == 8 && asciiIEquals(value, "trailers"))) return ResponseField::HopByHop; break;
-    case 4: if (asciiIEquals(name, "date")) return ResponseField::Date; break;
-    case 7: if (asciiIEquals(name, "upgrade")) return ResponseField::HopByHop; break;
-    case 10: if (asciiIEquals(name, "connection")) return ResponseField::Connection; if (asciiIEquals(name, "keep-alive")) return ResponseField::HopByHop; break;
-    case 14: if (asciiIEquals(name, "content-length")) return ResponseField::ContentLength; break;
-    case 16: if (asciiIEquals(name, "proxy-connection")) return ResponseField::HopByHop; break;
-    case 17: if (asciiIEquals(name, "transfer-encoding")) return ResponseField::TransferEncoding; break;
-    }
-    return ResponseField::Other;
+    return uws_classify_response_field(name.data(), name.size(), value.data(), value.size());
 }
 
 namespace utils {

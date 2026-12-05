@@ -1,5 +1,6 @@
-/// What the layer that frames a response has to know. HTTP/2 forbids the last three (RFC 9113 §8.2.2).
+/// What the layer that frames a response has to know. RFC 9113 §8.2.2 and RFC 9114 §4.2 forbid the last three.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum ResponseField {
     Other,
     Date,
@@ -8,6 +9,12 @@ pub enum ResponseField {
     TransferEncoding,
     HopByHop,
 }
+
+// `uWS::ResponseField`
+bun_core::assert_ffi_discr!(
+    ResponseField, u8;
+    Other = 0, Date = 1, ContentLength = 2, Connection = 3, TransferEncoding = 4, HopByHop = 5,
+);
 
 impl ResponseField {
     #[inline]

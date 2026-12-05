@@ -44,8 +44,6 @@ pub trait Socket: Copy {
     fn write(self, bytes: &[u8]) -> usize;
     /// [`Connection::on_writable`] follows, as after a short write.
     fn request_writable(self);
-    fn pause(self);
-    fn resume(self);
     fn shutdown(self);
     fn is_shut_down(self) -> bool;
     /// [`Connection::on_close`] runs under it, or later.

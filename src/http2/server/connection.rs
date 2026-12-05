@@ -13,7 +13,6 @@ use bun_http_types::h2::settings::{self, DEFAULT_MAX_FRAME_SIZE, MAX_MAX_FRAME_S
 use bun_http1::queue::Queue;
 
 use super::output::{Output, RecentStreams};
-use super::request::DecodeBuffer;
 use super::stream::{DEFAULT_TIMEOUT, State, Stream};
 use super::{
     CONNECTION_WINDOW, Close, HIGH_WATER_MARK, Host, INITIAL_STREAM_WINDOW, MAX_CONCURRENT_STREAMS,
@@ -66,11 +65,8 @@ pub struct Connection<H: Host> {
     output: RefCell<Output>,
 
     decoder: RefCell<Decoder>,
-    is_reading: Cell<bool>,
     /// TLS goes on reading until it has sent what it holds back.
     has_failed: Cell<bool>,
-    /// What has arrived while a handler under `on_data` ran the event loop.
-    held_back: RefCell<Vec<u8>>,
     partial_frame: RefCell<Queue>,
     partial_header_block: RefCell<Option<PartialHeaderBlock>>,
     missing_preface: Cell<&'static [u8]>,
@@ -199,9 +195,7 @@ impl<H: Host> Connection<H> {
             has_stream_timeouts: Cell::new(false),
             output: RefCell::new(output),
             decoder: RefCell::new(Decoder::new()),
-            is_reading: Cell::new(false),
             has_failed: Cell::new(false),
-            held_back: RefCell::default(),
             partial_frame: RefCell::default(),
             partial_header_block: RefCell::new(None),
             missing_preface: Cell::new(CONNECTION_PREFACE.get(preface_len..).unwrap_or_default()),
@@ -259,47 +253,26 @@ impl<H: Host> Connection<H> {
 
     pub fn on_data(self: &Rc<Self>, data: &[u8]) {
         self.borrow_shared_queue();
-        if self.is_reading.replace(true) {
-            return self.hold_back(data);
-        }
         let this = Pin::new(self);
-        this.read_or_fail(data);
-        while !this.held_back.borrow().is_empty() {
-            let held_back = this.held_back.take();
-            if let Some(socket) = this.socket() {
-                socket.resume();
+        if !this.has_failed.get() {
+            if let Err(code) = this.read(data) {
+                this.fail(code);
+            // PINGs do not keep a connection alive whose streams are stalled, or whose server has stopped.
+            } else if this.has_progressed.take()
+                || (this.streams.borrow().is_empty() && !this.server.is_stopping())
+            {
+                this.restart_idle_timeout();
             }
-            this.read_or_fail(&held_back);
-        }
-        this.is_reading.set(false);
-        // PINGs do not keep a connection alive whose streams are stalled, or whose server has stopped.
-        if !this.has_failed.get()
-            && (this.has_progressed.take()
-                || (this.streams.borrow().is_empty() && !this.server.is_stopping()))
-        {
-            this.restart_idle_timeout();
         }
         this.end_event();
     }
 
-    #[cold]
-    fn hold_back(&self, data: &[u8]) {
-        self.held_back.borrow_mut().extend_from_slice(data);
+    fn fail(&self, code: ErrorCode) {
+        self.has_failed.set(true);
+        self.go_away(code);
         if let Some(socket) = self.socket() {
-            socket.pause();
-        }
-    }
-
-    fn read_or_fail(self: &Rc<Self>, data: &[u8]) {
-        if !self.has_failed.get()
-            && let Err(code) = self.read(data)
-        {
-            self.has_failed.set(true);
-            self.go_away(code);
-            if let Some(socket) = self.socket() {
-                socket.shutdown();
-                socket.close(Close::Normally);
-            }
+            socket.shutdown();
+            socket.close(Close::Normally);
         }
     }
 
@@ -497,12 +470,7 @@ impl<H: Host> Connection<H> {
         for stream in &streams {
             stream.is_waiting.set(false);
         }
-        let outer_slice = {
-            let output = &mut *self.output();
-            let slice = output.room_below_high_water_mark() / streams.len().max(1);
-            let slice = slice.max(output.max_frame_size as usize);
-            core::mem::replace(&mut output.slice, slice)
-        };
+        self.output().share_room(streams.len());
         let mut unserved = streams.as_slice();
         while let [stream, rest @ ..] = unserved
             && self.output().can_send_data()
@@ -522,7 +490,7 @@ impl<H: Host> Connection<H> {
         streams.append(waiting);
         core::mem::swap(waiting, &mut streams);
         self.spare.set(streams);
-        self.output().slice = outer_slice;
+        self.output().slice = 0;
     }
 
     fn find_stream(&self, id: u32) -> Option<Rc<Stream<H>>> {
@@ -859,10 +827,7 @@ impl<H: Host> Connection<H> {
             server.max_header_block_size(),
         );
 
-        // A handler that runs the event loop still has the one of the server.
-        let (mut shared, mut own) = (server.decode_buffer.try_borrow_mut(), None);
-        let buffer =
-            (shared.as_deref_mut()).unwrap_or_else(|_| own.insert(DecodeBuffer::default()));
+        let buffer = &mut *server.decode_buffer.borrow_mut();
         let decoded = buffer.decode(
             &mut self.decoder.borrow_mut(),
             block,

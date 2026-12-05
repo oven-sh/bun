@@ -17,6 +17,7 @@ use crate::shared::start_tls::{StartTlsError, start_tls, verifies_certificate};
 use bun_boringssl_sys::OwnedSslCtx;
 use bun_collections::OffsetByteList;
 use bun_core::fmt::ConnTimeoutKind;
+use bun_core::scoped::ScopedFlag as _;
 use bun_core::strings;
 use bun_jsc::rare_data::SocketGroups;
 use bun_ptr::{BackRef, RefPtr};
@@ -63,20 +64,12 @@ pub struct JSMySQLConnection {
     write_buffer: JsCell<OffsetByteList>,
     has_backpressure: Cell<bool>,
     read_buffer: JsCell<OffsetByteList>,
-    reading: Cell<Reading>,
+    is_reading: Cell<bool>,
     /// The handshake finished during this read; `onconnect` runs at the end of it.
     on_connect_pending: Cell<bool>,
 
     auto_flush_registered: Cell<bool>,
     timers: ConnectionTimers,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reading {
-    Idle,
-    LastPacket,
-    /// A read from a nested event loop tick only appends to `read_buffer`.
-    Deferring,
 }
 
 bun_event_loop::impl_timer_owner!(JSMySQLConnection;
@@ -146,7 +139,7 @@ impl TimedConnection for JSMySQLConnection {
     }
 
     fn is_processing_data(&self) -> bool {
-        self.reading.get() != Reading::Idle
+        self.is_reading.get()
     }
 
     fn fail_timeout(&self, kind: ConnTimeoutKind, message: core::fmt::Arguments<'_>) {
@@ -424,7 +417,7 @@ impl JSMySQLConnection {
             write_buffer: JsCell::default(),
             has_backpressure: Cell::new(false),
             read_buffer: JsCell::default(),
-            reading: Cell::new(Reading::Idle),
+            is_reading: Cell::new(false),
             on_connect_pending: Cell::new(false),
             auto_flush_registered: Cell::new(false),
             timers: ConnectionTimers::new(
@@ -616,36 +609,20 @@ impl JSMySQLConnection {
         run_callback(&self.global_object, on_connect, &[JSValue::NULL, js_value]);
     }
 
-    fn read(&self, mut data: &[u8]) {
+    fn read(&self, data: &[u8]) {
         SocketMonitor::read(data);
-        if self.reading.get() == Reading::Deferring {
-            self.read_buffer
-                .with_mut(|buffer| buffer.byte_list.extend_from_slice(data));
-            return;
-        }
-        self.reading.set(Reading::LastPacket);
+        let _reading = self.is_reading.raise_for_scope();
 
         let mut buffer = self.read_buffer.take();
-        loop {
-            if buffer.is_empty() {
-                let rest = self.handle_packets(data);
-                buffer.byte_list.extend_from_slice(rest);
-            } else {
-                buffer.byte_list.extend_from_slice(data);
-                let rest = self.handle_packets(buffer.remaining());
-                buffer.consume(buffer.len() - rest.len());
-            }
-            let read_meanwhile = self.read_buffer.take();
-            if read_meanwhile.is_empty() {
-                break;
-            }
-            buffer
-                .byte_list
-                .extend_from_slice(read_meanwhile.remaining());
-            data = b"";
+        if buffer.is_empty() {
+            let rest = self.handle_packets(data);
+            buffer.byte_list.extend_from_slice(rest);
+        } else {
+            buffer.byte_list.extend_from_slice(data);
+            let rest = self.handle_packets(buffer.remaining());
+            buffer.consume(buffer.len() - rest.len());
         }
         self.read_buffer.set(buffer);
-        self.reading.set(Reading::Idle);
     }
 
     /// Returns what has to wait for more bytes.
@@ -659,10 +636,6 @@ impl JSMySQLConnection {
                     return b"";
                 }
             };
-            self.reading.set(match rest {
-                [] => Reading::LastPacket,
-                _ => Reading::Deferring,
-            });
             match self.handle_packet(&packet) {
                 Ok(()) => continue,
                 Err(Failure::Protocol(err)) => self.on_error(err),
@@ -712,8 +685,6 @@ impl JSMySQLConnection {
             ReplyEvent::ColumnRedescribed => statement.clear_description(),
             ReplyEvent::ColumnRenamed(index) => {
                 statement.clear_structure();
-                // The column transform can run the event loop; rows must wait for it.
-                self.reading.set(Reading::Deferring);
                 self.on_column_name(request, statement, index)?;
             }
             ReplyEvent::Result(result) => {

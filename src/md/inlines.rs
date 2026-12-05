@@ -427,8 +427,16 @@ impl Parser<'_> {
                             }
                         }
                     }
+                    if !is_hard && self.flags.hard_soft_breaks {
+                        // A hard break drops the blanks before it.
+                        while emit_end > text_start && matches!(content[emit_end - 1], b' ' | b'\t')
+                        {
+                            emit_end -= 1;
+                        }
+                        is_hard = true;
+                    }
                     flush_text!(emit_end);
-                    if is_hard || self.flags.hard_soft_breaks {
+                    if is_hard {
                         self.at(base + emit_end, base + i + 1);
                         self.emit_text(TextType::Br, b"")?;
                     } else {

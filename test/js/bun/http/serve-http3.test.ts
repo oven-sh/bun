@@ -3089,8 +3089,9 @@ describe("Bun.serve HTTP/3 stop()", () => {
     expect(result).toEqual({ stdout: "first,second\n", stderr: "", exitCode: 0 });
   });
 
-  // 1 MB takes several round trips of acknowledgements.
-  test.concurrent("delivers a response in flight before the process exits", async () => {
+  // 1 MB takes several round trips of acknowledgements. It overflows the one UDP socket of fetch(), so it does not run
+  // beside the next tests, whose servers are gone before they can send again what was dropped.
+  test("delivers a response in flight before the process exits", async () => {
     const expected = Buffer.alloc(1024 * 1024, "abcdefghijklmnop");
     await using proc = Bun.spawn({
       cmd: [

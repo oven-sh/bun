@@ -398,6 +398,8 @@ describe("Bun.Terminal", () => {
   });
 
   describe("termios flags", () => {
+    const flagNames = ["inputFlags", "outputFlags", "localFlags", "controlFlags"] as const;
+
     test("can read termios flags", async () => {
       await using terminal = new Bun.Terminal({});
 
@@ -483,6 +485,169 @@ describe("Bun.Terminal", () => {
 
       // Still 0
       expect(terminal.inputFlags).toBe(0);
+    });
+
+    test("a closed terminal does not look at the assigned value", () => {
+      const terminal = new Bun.Terminal({});
+      terminal.close();
+
+      let coerced = 0;
+      const counting = {
+        valueOf() {
+          coerced++;
+          return 0;
+        },
+      };
+      for (const prop of flagNames) {
+        terminal[prop] = counting as any;
+        // ToNumber throws a TypeError for both.
+        terminal[prop] = Symbol("flags") as any;
+        terminal[prop] = 1n as any;
+      }
+      expect(coerced).toBe(0);
+    });
+
+    // The setter of Windows does not read the value.
+    test.skipIf(isWindows)("a valueOf() that closes the terminal makes the assignment a no-op", () => {
+      for (const prop of flagNames) {
+        const terminal = new Bun.Terminal({});
+        terminal[prop] = {
+          valueOf() {
+            terminal.close();
+            return 0;
+          },
+        } as any;
+        expect({ prop, closed: terminal.closed }).toEqual({ prop, closed: true });
+      }
+    });
+
+    test("a controlFlags value that a PTY does not take is not an error", async () => {
+      await using terminal = new Bun.Terminal({});
+
+      // On Linux a PTY always has CS8 and CREAD, so 0 does not read back as 0.
+      terminal.controlFlags = 0;
+      const taken = terminal.controlFlags;
+      // This request changes nothing. Debian's glibc reports EINVAL for it.
+      terminal.controlFlags = 0;
+      expect(terminal.controlFlags).toBe(taken);
+    });
+
+    // Puts REPLACEMENT in the descriptor slot of the PTY master, behind the terminal's back,
+    // then assigns each flag its own value and prints what each assignment threw.
+    const replacedMasterFixture = /* js */ `
+      const fs = require("node:fs");
+
+      const shell = Number(process.env.FIXTURE_SHELL_PID);
+      if (shell) {
+        // This process group is orphaned when the shell that started it has exited.
+        const deadline = Date.now() + 2000;
+        while (process.ppid === shell && Date.now() < deadline) Bun.sleepSync(1);
+        if (process.ppid === shell) {
+          // An assignment would stop this process: the group is in the background and not orphaned.
+          console.log(JSON.stringify({ orphaned: false }));
+          process.exit(1);
+        }
+      }
+
+      // The first terminal of a process can open other descriptors on the side.
+      new Bun.Terminal({}).close();
+      // The master gets the lowest free descriptor, which is the one that this probe names.
+      const probe = fs.openSync(process.execPath, "r");
+      fs.closeSync(probe);
+      const terminal = new Bun.Terminal({});
+      const readBefore = terminal.localFlags !== 0;
+      fs.closeSync(probe);
+      const replacement = fs.openSync(process.env.REPLACEMENT, process.env.REPLACEMENT_FLAGS);
+
+      const thrown = {};
+      for (const prop of ["inputFlags", "outputFlags", "localFlags", "controlFlags"]) {
+        try {
+          terminal[prop] = terminal[prop];
+          thrown[prop] = null;
+        } catch (e) {
+          thrown[prop] = { code: e.code, syscall: e.syscall };
+        }
+      }
+      console.log(JSON.stringify({
+        orphaned: shell ? true : null,
+        swapped: replacement === probe,
+        readBefore,
+        readAfter: terminal.localFlags !== 0,
+        closed: terminal.closed,
+        thrown,
+      }));
+      terminal.close();
+    `;
+
+    test.skipIf(isWindows)("assigning a flag throws when the flags cannot be read", async () => {
+      // A regular file is in the master's slot, so tcgetattr() fails with ENOTTY.
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", replacedMasterFixture],
+        env: { ...bunEnv, REPLACEMENT: bunExe(), REPLACEMENT_FLAGS: "r" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+      const enotty = { code: "ENOTTY", syscall: "ioctl" };
+      expect(stderr).toBe("");
+      expect(JSON.parse(stdout)).toEqual({
+        orphaned: null,
+        swapped: true,
+        readBefore: true,
+        readAfter: false,
+        closed: false,
+        thrown: { inputFlags: enotty, outputFlags: enotty, localFlags: enotty, controlFlags: enotty },
+      });
+      expect(exitCode).toBe(0);
+    });
+
+    test.skipIf(isWindows)("assigning a flag throws when the flags cannot be written", async () => {
+      // The controlling terminal is in the master's slot, and the fixture runs in an orphaned
+      // background process group. Such a group can read the termios of its controlling terminal,
+      // and tcsetattr() fails with EIO. The inner shell starts the fixture as a background job
+      // and exits, which orphans the group. `cat` keeps the session alive until the fixture ends.
+      const { promise: reported, resolve, reject } = Promise.withResolvers<string>();
+      const decoder = new TextDecoder();
+      let output = "";
+      await using proc = Bun.spawn({
+        cmd: ["sh", "-c", `sh -c 'set -m; FIXTURE_SHELL_PID=$$ "$FIXTURE_BUN" -e "$FIXTURE" & exit 0' | cat`],
+        env: {
+          ...bunEnv,
+          FIXTURE_BUN: bunExe(),
+          FIXTURE: replacedMasterFixture,
+          REPLACEMENT: "/dev/tty",
+          REPLACEMENT_FLAGS: "r+",
+        },
+        terminal: {
+          data(_terminal, chunk) {
+            output += decoder.decode(chunk, { stream: true });
+            // The last element is a line that is not complete yet.
+            const line = output
+              .split("\n")
+              .slice(0, -1)
+              .find(line => line.startsWith("{"));
+            if (line) resolve(line);
+          },
+          exit() {
+            reject(new Error(`the fixture ended without a result: ${JSON.stringify(output)}`));
+          },
+        },
+      });
+      try {
+        const eio = { code: "EIO", syscall: "ioctl" };
+        expect(JSON.parse(await reported)).toEqual({
+          orphaned: true,
+          swapped: true,
+          readBefore: true,
+          readAfter: true,
+          closed: false,
+          thrown: { inputFlags: eio, outputFlags: eio, localFlags: eio, controlFlags: eio },
+        });
+        expect(await proc.exited).toBe(0);
+      } finally {
+        proc.terminal!.close();
+      }
     });
 
     test.skipIf(isWindows)("NaN clamps to tcflag_t max, same as Infinity", async () => {

@@ -351,20 +351,16 @@ pub(crate) fn log_account_of_process(who: core::fmt::Arguments<'_>) {
     #[cfg(unix)]
     if env_var::BUN_JSC_logAOTPhaseTimes.get() == Some(true) {
         let usage_of = |who: libc::c_int| {
-            let mut usage = core::mem::MaybeUninit::<libc::rusage>::zeroed();
-            // SAFETY: all zeroes is a valid `rusage`, and the kernel writes one.
-            unsafe {
-                libc::getrusage(who, usage.as_mut_ptr());
-                usage.assume_init()
-            }
+            let mut usage: libc::rusage = bun_core::ffi::zeroed();
+            bun_sys::c::getrusage(who, &mut usage);
+            usage
         };
         let (own, children) = (usage_of(libc::RUSAGE_SELF), usage_of(libc::RUSAGE_CHILDREN));
         let mut main_thread = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        // SAFETY: the kernel writes the time into it.
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut main_thread) };
+        bun_core::ffi::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut main_thread);
         let ms = |time: libc::timeval| time.tv_sec as i64 * 1000 + time.tv_usec as i64 / 1000;
         bun_core::print_errorln!(
             "AOT account | {} | wall {} ms | user {} ms | system {} ms | main thread {} ms | waited for: user {} ms | system {} ms | minor faults {} | major faults {} | switches of its own will {} | against it {} | peak {} MB",
@@ -1147,11 +1143,11 @@ pub(crate) fn load_program_file() -> bun_standalone_graph::Result<Option<&'stati
     Ok(graph)
 }
 
-pub(crate) fn graph() -> Option<&'static dyn bun_resolver::StandaloneModuleGraph> {
+pub(crate) fn graph() -> Option<&'static Graph> {
     if !runs_compiled_code() {
         return None;
     }
-    Some(Graph::get_ref()?)
+    Graph::get_ref()
 }
 
 /// The compiled program, to pass on to the workers of `bun test --parallel`.

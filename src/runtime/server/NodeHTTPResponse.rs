@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use bitflags::bitflags;
 use bstr::BStr;
 
+use bun_core::ffi::FfiSlice;
 use bun_core::{scoped_log, strings};
 use bun_http::Method as HttpMethod;
 use bun_http1::request::{Field, parse_trailers};
@@ -215,15 +216,13 @@ unsafe extern "C" {
     // `headers` is req.headers if that was built first, for its value strings.
     safe fn Bun__NodeHTTP__buildRawHeadersArray(
         global_object: &JSGlobalObject,
-        data: *const u8,
-        length: usize,
-        headers: JSValue,
+        section: FfiSlice<'_>,
+        headers: JsLocal<'_>,
     ) -> JSValue;
     // req.headers from the same bytes, or jsUndefined(): see its definition.
     safe fn Bun__NodeHTTP__buildHeadersObject(
         global_object: &JSGlobalObject,
-        data: *const u8,
-        length: usize,
+        section: FfiSlice<'_>,
     ) -> JSValue;
 
     // `&JSGlobalObject` encodes non-null/aligned; `status_message` is the
@@ -258,9 +257,9 @@ unsafe extern "C" {
     );
 
     safe fn NodeHTTPServer__bytesOfChunk(
-        chunk: JSValue,
-        bytes: *mut *const u8,
-        length: *mut usize,
+        chunk: JsLocal<'_>,
+        bytes: &mut *const u8,
+        length: &mut usize,
     ) -> bool;
     safe fn NodeHTTPServer__writeWholeResponse(
         is_ssl: bool,
@@ -1059,10 +1058,9 @@ impl NodeHTTPResponse {
         {
             return Ok(JSValue::UNDEFINED);
         }
-        let status_message = status_message.to_js();
-        let status_message = if status_message.is_undefined_or_null() {
+        let status_message = if status_message.to_js().is_undefined_or_null() {
             None
-        } else if !status_message.is_string() {
+        } else if !status_message.to_js().is_string() {
             return Ok(JSValue::UNDEFINED);
         } else {
             match bytes_of_short_chunk(status_message) {
@@ -1070,8 +1068,7 @@ impl NodeHTTPResponse {
                 None => return Ok(JSValue::UNDEFINED),
             }
         };
-        let chunk = chunk.to_js();
-        let body: &[u8] = if chunk.is_undefined_or_null() {
+        let body: &[u8] = if chunk.to_js().is_undefined_or_null() {
             &[]
         } else {
             match bytes_of_short_chunk(chunk) {
@@ -1111,13 +1108,13 @@ impl NodeHTTPResponse {
     }
 }
 
-fn bytes_of_short_chunk<'a>(chunk: JSValue) -> Option<&'a [u8]> {
-    if !chunk.is_cell() {
+fn bytes_of_short_chunk(chunk: JsLocal<'_>) -> Option<&[u8]> {
+    if !chunk.to_js().is_cell() {
         return None;
     }
     let mut bytes: *const u8 = ptr::null();
     let mut length: usize = 0;
-    if !NodeHTTPServer__bytesOfChunk(chunk, &raw mut bytes, &raw mut length)
+    if !NodeHTTPServer__bytesOfChunk(chunk, &mut bytes, &mut length)
         || length > PINNED_WRITE_THRESHOLD
     {
         return None;
@@ -2594,12 +2591,7 @@ impl NodeHTTPResponse {
             return Ok(JSValue::UNDEFINED);
         }
         bun_jsc::call_zero_is_throw(global_object, || {
-            Bun__NodeHTTP__buildRawHeadersArray(
-                global_object,
-                section.as_ptr(),
-                section.len(),
-                headers.to_js(),
-            )
+            Bun__NodeHTTP__buildRawHeadersArray(global_object, FfiSlice::new(&section), headers)
         })
     }
 
@@ -2611,7 +2603,7 @@ impl NodeHTTPResponse {
         if section.is_empty() {
             return JSValue::UNDEFINED;
         }
-        Bun__NodeHTTP__buildHeadersObject(global_object, section.as_ptr(), section.len())
+        Bun__NodeHTTP__buildHeadersObject(global_object, FfiSlice::new(section))
     }
 
     /// `handle.takeRequestTrailers()` — this request's captured trailer section

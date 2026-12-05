@@ -1214,7 +1214,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             b.options.serve_plugins = ctx.args.serve_plugins.take().map(Vec::into_boxed_slice);
             b.options.bunfig_path = ::core::mem::take(&mut ctx.args.bunfig_path);
 
-            crate::run_main::apply_standalone_runtime_flags(b, graph);
+            bun_standalone_graph::StandaloneModuleGraph::apply_standalone_runtime_flags(b, graph);
 
             b.configure_defines().is_ok()
         });

@@ -33,15 +33,6 @@ mod coverage {
         ByteRangeMapping, Fraction, Report as CodeCoverageReport, lcov, text,
     };
 
-    /// Less-than predicate adapted to the `Ordering` shape `sort_by` wants.
-    #[inline]
-    pub(super) fn is_less_than_cmp(
-        a: &&mut ByteRangeMapping,
-        b: &&mut ByteRangeMapping,
-    ) -> core::cmp::Ordering {
-        bun_core::order(a.source_url.slice(), b.source_url.slice())
-    }
-
     pub(super) fn is_ignored(
         ignore_patterns: &[bun_glob::Prepared<&[u8]>],
         relative_dir: &[u8],
@@ -2319,33 +2310,34 @@ impl CommandLineReporter {
         opts: &CodeCoverageOptions,
         mut each: impl FnMut(CodeCoverageReport<'_>),
     ) {
-        let Some(map) = ByteRangeMapping::map() else {
-            return;
-        };
-        // SAFETY: thread-local Box pinned for the thread; sole `&mut` for the
-        // collection loop below (single-threaded CLI report path).
-        let map = unsafe { &mut *map.as_ptr() };
-        let relative_dir = FileSystem::get().top_level_dir();
-        let ignore_patterns: Vec<bun_glob::Prepared<&[u8]>> = (opts
-            .ignore_patterns
-            .iter()
-            .map(|it| bun_glob::Prepared::new(&**it)))
-        .collect();
-        let mut byte_ranges: Vec<&mut ByteRangeMapping> = Vec::with_capacity(map.len());
-        for entry in map.values_mut() {
-            if !coverage::is_ignored(&ignore_patterns, relative_dir, entry.source_url.slice()) {
-                byte_ranges.push(entry);
+        ByteRangeMapping::with_map(|map| {
+            if map.is_empty() {
+                return;
             }
-        }
-        index_sort::sort_slice_by(&mut byte_ranges, coverage::is_less_than_cmp);
+            let relative_dir = FileSystem::get().top_level_dir();
+            let ignore_patterns: Vec<bun_glob::Prepared<&[u8]>> = (opts
+                .ignore_patterns
+                .iter()
+                .map(|it| bun_glob::Prepared::new(&**it)))
+            .collect();
+            let mut byte_ranges: Vec<&ByteRangeMapping> = Vec::with_capacity(map.len());
+            for entry in map.values() {
+                if !coverage::is_ignored(&ignore_patterns, relative_dir, entry.source_url.slice()) {
+                    byte_ranges.push(entry);
+                }
+            }
+            index_sort::sort_slice_by(&mut byte_ranges, |a, b| {
+                bun_core::order(a.source_url.slice(), b.source_url.slice())
+            });
 
-        for entry in byte_ranges {
-            if let Some(report) =
-                CodeCoverageReport::generate(vm.global(), entry, opts.ignore_sourcemap)
-            {
-                each(report);
+            for entry in byte_ranges {
+                if let Some(report) =
+                    CodeCoverageReport::generate(vm.global(), entry, opts.ignore_sourcemap)
+                {
+                    each(report);
+                }
             }
-        }
+        });
     }
 
     /// Returns false if `lcov.info` could not be written.
@@ -2356,10 +2348,7 @@ impl CommandLineReporter {
     ) -> bool {
         let _trace = bun::perf::trace("TestCommand.printCodeCoverage");
         Self::add_compiled_files_to_coverage(vm);
-        if ByteRangeMapping::map().is_none_or(|m| {
-            // SAFETY: see `for_each_coverage_report`.
-            unsafe { m.as_ref() }.is_empty()
-        }) {
+        if ByteRangeMapping::with_map(|map| map.is_empty()) {
             return true;
         }
         let mut reports: Vec<CodeCoverageReport<'static>> = Vec::new();
@@ -2702,11 +2691,7 @@ impl TestCommand {
                 environment: ctx.test_options.environment,
                 coverage_skips_test_files: ctx.test_options.coverage.skip_test_files,
                 reports_to_junit: ctx.test_options.reporters.junit,
-                // SAFETY: only `Arguments` stores it, from `RegularExpression::init`, and nothing frees it.
-                filter_regex: ctx
-                    .test_options
-                    .test_filter_regex()
-                    .map(|p| unsafe { p.cast::<jsc::RegularExpression>().as_ref() }),
+                filter_regex: ctx.test_options.test_filter_regex.take(),
                 snapshots: RefCell::new(Snapshots::init(ctx.test_options.update_snapshots)),
                 bun_test_root: bun_test::BunTestRoot::init(),
                 current_file: jest::CurrentFile::default(),
@@ -3947,7 +3932,7 @@ impl TestCommand {
 
                 let mut prev_unhandled_count = vm.unhandled_error_counter.get();
                 while buntest.phase.get() != bun_test::Phase::Done {
-                    // `RunTestsTask` leaves results queued when it fires in an event loop nested under JS.
+                    // A step that throws ends `BunTest::run` with the other results still queued.
                     if buntest.has_queued_results() {
                         bun_test::BunTest::run_next_tick(
                             &std::rc::Rc::downgrade(&buntest),

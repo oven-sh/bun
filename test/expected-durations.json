@@ -47094,13 +47094,6 @@
     "windows": 100,
     "windows-aarch64": 100
   },
-  "regression/issue/23865.test.ts": {
-    "default": 100,
-    "asan": 150,
-    "musl": 100,
-    "windows": 100,
-    "windows-aarch64": 100
-  },
   "regression/issue/24007.test.ts": {
     "default": 100,
     "asan": 200,
@@ -52737,13 +52730,6 @@
     "musl": 30,
     "windows": 70,
     "windows-aarch64": 190
-  },
-  "internal/bindings-without-the-compiler.test.ts": {
-    "default": 50,
-    "asan": 90,
-    "musl": 10,
-    "windows": 20,
-    "windows-aarch64": 20
   },
   "internal/builtins-table/a-method-that-a-schema-gains-needs-no-other-prebuilt-engine.test.ts": {
     "default": 12700,

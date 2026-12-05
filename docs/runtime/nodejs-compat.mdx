@@ -123,7 +123,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:domain`](https://nodejs.org/api/domain.html)
 
-🟡 Missing `Domain` `members`. A domain only catches errors thrown synchronously inside `run()`/`bind()` or emitted by emitters passed to `add()`. Bun does not route errors from timers, `process.nextTick`, promises and other async callbacks to the domain.
+🟡 Missing `Domain` `members`. A domain follows callbacks and promises wherever `AsyncLocalStorage` does, and gets their uncaught errors and unhandled rejections, except the rejection of a promise that comes straight from a built-in function such as `fetch()`. Emitters are not bound to a domain: their listeners run in the domain that `emit()` is called in, and `add()` only routes unhandled `'error'` events.
 
 ### [`node:http2`](https://nodejs.org/api/http2.html)
 

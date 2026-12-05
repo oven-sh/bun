@@ -333,6 +333,25 @@ export default b.declarations(
     reads: externalState,
     implementation: b.hostCall,
   }),
+  b.static(cpp("BunProcess.cpp", "jsFunctionSetDomainErrorHandler"), {
+    args: { handler: b.any.optional },
+    returns: b.undefined,
+    capability: "none",
+    uses: {
+      handler: [
+        b.retained,
+        b.called({
+          afterwards: "TouchesOnlyWhatRowNames",
+          times: "PerEvent",
+          this: b.any,
+          args: [b.any, b.bool, b.any],
+          result: "Tested",
+        }),
+      ],
+    },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("NodeAsyncHooks.cpp", "jsSetAsyncHooksEnabled"), {
     args: { enabled: b.any },
     returns: b.undefined,

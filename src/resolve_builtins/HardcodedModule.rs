@@ -125,6 +125,8 @@ pub enum HardcodedModule {
     Undici,
     #[strum(serialize = "ws")]
     Ws,
+    #[strum(serialize = "cls-hooked")]
+    ClsHooked,
     #[strum(serialize = "isomorphic-fetch")]
     IsomorphicFetch,
     #[strum(serialize = "node-fetch")]
@@ -299,6 +301,7 @@ bun_core::comptime_string_map! {
         b"node:_http_server" => HardcodedModule::NodeHttpServerInternal,
 
         b"node-fetch" => HardcodedModule::NodeFetch,
+        b"cls-hooked" => HardcodedModule::ClsHooked,
         b"isomorphic-fetch" => HardcodedModule::IsomorphicFetch,
         b"undici" => HardcodedModule::Undici,
         b"ws" => HardcodedModule::Ws,
@@ -748,6 +751,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
     //
     // Thirdparty packages we override
     entry!("@vercel/fetch"),
+    entry!("cls-hooked"),
     entry!("isomorphic-fetch"),
     entry!("node-fetch"),
     entry!("undici"),

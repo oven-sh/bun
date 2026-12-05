@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 46f9db3b8cdb8ba82d5d9fc1ce323afec6ffa6472b75a3ec8cff44fe13e98d3a.
+// Written against that file with the SHA-256 6204f666b9fe6f2e890fd03ff880e9c81674924d5cd18bccc14b75d881a44840.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -981,14 +981,8 @@ function parserOnIncomingClient(this: $Node.HTTPParser, res: $Node.IncomingMessa
   req.res = res;
   res.req = req;
 
-  // Bind the response to the domain that was active when the request was
-  // created, so unhandled 'error' events on the response are routed to
-  // domain.on('error') like in node.
   const reqDomain = req.domain;
-  if (reqDomain != null && typeof reqDomain.add === "function" && res.domain == null) {
-    res.domain = reqDomain;
-    reqDomain.add(res);
-  }
+  if (reqDomain != null && res.domain == null) res.domain = reqDomain;
 
   // Add our listener first, so that we guarantee socket cleanup
   res.on("end", responseOnEnd);

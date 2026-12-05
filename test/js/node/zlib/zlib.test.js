@@ -2364,7 +2364,34 @@ describe.concurrent("the callback of a convenience method", () => {
       const storage = new (require("async_hooks").AsyncLocalStorage)();
       run = (it, fn) => storage.run(it, fn);
       callback = () => { throw new Error("thrown"); };
-      process.on("uncaughtException", () => seen(storage.getStore()));`;
+      process.on("uncaughtException", () => seen(storage.getStore()));
+      limits.push(5);`;
+    expect(await lost(setup)).toEqual(["36\n", 0]);
+  });
+
+  it("runs in its domain", async () => {
+    const setup = `
+      run = (it, fn) => Object.assign(require("domain").create(), { it }).run(fn);
+      callback = () => seen(process.domain?.it);
+      limits.push(5);`;
+    expect(await lost(setup)).toEqual(["36\n", 0]);
+  });
+
+  it("throws to its domain", async () => {
+    const setup = `
+      run = (it, fn) => require("domain").create().on("error", () => seen(it)).run(fn);
+      callback = () => { throw new Error("thrown"); };
+      process.on("uncaughtException", () => seen());
+      limits.push(5);`;
+    expect(await lost(setup)).toEqual(["36\n", 0]);
+  });
+
+  it("has its cls-hooked context", async () => {
+    const setup = `
+      const namespace = require("cls-hooked").createNamespace("zlib");
+      run = (it, fn) => namespace.run(() => fn(namespace.set("it", it)));
+      callback = () => seen(namespace.get("it"));
+      limits.push(5);`;
     expect(await lost(setup)).toEqual(["36\n", 0]);
   });
 

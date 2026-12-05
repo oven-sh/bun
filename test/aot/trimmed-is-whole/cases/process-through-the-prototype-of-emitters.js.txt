@@ -61,7 +61,6 @@ Object.defineProperty(Object.getPrototypeOf(new EventEmitter()), "domain", { get
 http.request({ host: "127.0.0.1", port: 1 }).on("error", () => {}).destroy();
 seen();
 //// the-domain-that-is-entered
-//@ exit 1
 Object.defineProperty(Object.getPrototypeOf(new EventEmitter()), "domain", { get() { return null; }, set(value) { got = this; }, configurable: true });
 domain.create().run(() => {});
 seen();

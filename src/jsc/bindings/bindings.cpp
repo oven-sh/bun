@@ -3820,7 +3820,7 @@ extern "C" JSC::EncodedJSValue Bun__JSValue__call(JSC::JSGlobalObject* globalObj
     auto result = JSC::profiledCall(globalObject, ProfilingReason::API, jsObject, callData, jsThisObject, argList);
 
     if (asyncContextData) {
-        asyncContextData->putInternalField(vm, 0, restoreAsyncContext);
+        AsyncContextFrame::leave(globalObject, restoreAsyncContext);
     }
 
     RETURN_IF_EXCEPTION(scope, {});

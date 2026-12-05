@@ -53,6 +53,7 @@ class Process : public WebCore::JSEventEmitter {
     // Only used by internal code via passing to queueNextTick
     LazyProperty<Process, JSFunction> m_emitHelperFunction;
     WriteBarrier<Unknown> m_uncaughtExceptionCaptureCallback;
+    WriteBarrier<JSObject> m_domainErrorHandler;
     WriteBarrier<JSObject> m_nextTickFunction;
     // https://github.com/nodejs/node/blob/2eff28fb7a93d3f672f80b582f664a7c701569fb/lib/internal/bootstrap/switches/does_own_process_state.js#L113-L116
     WriteBarrier<JSString> m_cachedCwd;
@@ -153,6 +154,9 @@ public:
 
     void finishCreation(JSC::VM& vm);
 
+    void setDomainErrorHandler(JSObject* handler) { m_domainErrorHandler.setMayBeNull(vm(), this, handler); }
+    JSObject* domainErrorHandler() { return m_domainErrorHandler.get(); }
+
     inline void setUncaughtExceptionCaptureCallback(JSC::JSValue callback)
     {
         m_uncaughtExceptionCaptureCallback.set(vm(), this, callback);
@@ -181,6 +185,7 @@ public:
 };
 
 JSC_DECLARE_HOST_FUNCTION(Process_functionDlopen);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionSetDomainErrorHandler);
 
 // Routes its argument onto the uncaught-exception path. Used, via $newCppFunction, by the
 // node-style callback shims in src/js.

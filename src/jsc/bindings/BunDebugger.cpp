@@ -775,6 +775,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReportNodeInspectorServerStarted, (JSGlobalOb
 }
 
 extern "C" bool Debugger__startNodeInspectorServer(BunString* url);
+extern "C" void Debugger__printNodeInspectorUrl(const BunString* url);
 
 // Posts a control message to the node-inspector server's debugger thread
 // without checking whether the server is currently listening (the reopen path
@@ -890,6 +891,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
         return {};
     }
 
+    BunString urlToPrint = Bun::toString(resolvedUrl);
+    Debugger__printNodeInspectorUrl(&urlToPrint);
     return JSValue::encode(jsString(vm, resolvedUrl));
 }
 

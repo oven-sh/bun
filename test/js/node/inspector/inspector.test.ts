@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import inspector from "node:inspector";
 
 test("inspector.url()", () => {
@@ -603,6 +603,41 @@ test.concurrent.each([
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
   expect(stdout).toBe("resumed\n");
   expect(exitCode).toBe(0);
+});
+
+// On Windows, process.stderr.write() blocks until the pipe has room.
+test.concurrent.skipIf(isWindows)("the listening line arrives during the wait if stderr was full", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const inspector = require("node:inspector");
+        process.stderr.write(Buffer.alloc(4 * 1024 * 1024, "e"));
+        inspector.open(0, "127.0.0.1");
+        console.log(inspector.url());
+        inspector.waitForDebugger();
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+    lazy: true,
+  });
+
+  // stderr is not read before this, so it is full when open() prints.
+  let url = "";
+  for await (const chunk of proc.stdout) {
+    url += Buffer.from(chunk).toString();
+    if (url.endsWith("\n")) break;
+  }
+
+  let stderrText = "";
+  for await (const chunk of proc.stderr) {
+    stderrText += Buffer.from(chunk).toString();
+    if (stderrText.endsWith("\n")) break;
+  }
+  expect(stderrText.replace(/^e+/, "")).toBe(`Debugger listening on ${url}`);
 });
 
 test("Runtime.consoleAPICalled is emitted while the Runtime domain is enabled", () => {

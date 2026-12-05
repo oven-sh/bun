@@ -248,9 +248,10 @@ test("BUN_JSC_useWasmModuleSharing=0 turns the sharing off", async () => {
 // bytes. A function asks for its compile in the next tier once, and nobody asks again while that compile is pending.
 // The compiles a thread asked for are cancelled when the thread ends.
 //
-// The Worker has to end before the one compiler thread has done what it asked for. A debug build compiles some
-// hundred times slower, so it gets fewer functions. Where the compiler thread is done first, no compile is cancelled
-// and the test shows nothing.
+// The Worker has to end before the one compiler thread has done what it asked for, and whether it does is a matter of
+// timing. So the fixture tries again, with another module, until a compile was cancelled: then this thread is asked
+// for that compile when it calls the function. A debug build compiles some hundred times slower, so it gets fewer
+// functions.
 test.skipIf(!enabled)(
   "a Worker that ends does not leave functions of a shared native module waiting for a cancelled compile",
   async () => {
@@ -264,50 +265,68 @@ test.skipIf(!enabled)(
       //     (loop (br_if 0 (i32.lt_u (local.tee 0 (i32.add (local.get 0) (i32.const 1))) (i32.const 300))))
       //     (local.set 0 (i32.add (local.get 0) (i32.const 1))) ... 1500 times
       //     (local.get 0))
+      // Each attempt has a module of its own: the number of the attempt is in a custom section.
       const count = Number(process.argv[2]), additions = 1500;
-      const body = new Uint8Array(19 + additions * 7 + 3);
-      body.set([1, 1, 0x7f, 0x03, 0x40, 0x20, 0, 0x41, 1, 0x6a, 0x22, 0, 0x41, 0xac, 0x02, 0x49, 0x0d, 0, 0x0b]);
-      for (let i = 0; i < additions; i++) body.set([0x20, 0, 0x41, 1, 0x6a, 0x21, 0], 19 + i * 7);
-      body.set([0x20, 0, 0x0b], 19 + additions * 7);
-      const entry = [...leb(body.length), ...body];
-      const code = new Uint8Array(leb(count).length + count * entry.length);
-      code.set(leb(count));
-      for (let i = 0; i < count; i++) code.set(entry, code.length - (count - i) * entry.length);
-      const start = [
-        0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
-        ...section(1, [1, 0x60, 0, 1, 0x7f]),
-        ...section(3, [...leb(count), ...Array(count).fill(0)]),
-        ...section(7, [...leb(count), ...Array.from({ length: count }, (_, i) => [("f" + i).length, ...Buffer.from("f" + i), 0, ...leb(i)]).flat()]),
-        10, ...leb(code.length),
-      ];
-      const bytes = new Uint8Array(start.length + code.length);
-      bytes.set(start);
-      bytes.set(code, start.length);
-      const module = new WebAssembly.Module(bytes);
-      const worker = new Worker(new URL("./worker.mjs", import.meta.url));
-      await new Promise(resolve => {
-        worker.onmessage = resolve;
+      function moduleBytes(attempt) {
+        const body = new Uint8Array(19 + additions * 7 + 3);
+        body.set([1, 1, 0x7f, 0x03, 0x40, 0x20, 0, 0x41, 1, 0x6a, 0x22, 0, 0x41, 0xac, 0x02, 0x49, 0x0d, 0, 0x0b]);
+        for (let i = 0; i < additions; i++) body.set([0x20, 0, 0x41, 1, 0x6a, 0x21, 0], 19 + i * 7);
+        body.set([0x20, 0, 0x0b], 19 + additions * 7);
+        const entry = [...leb(body.length), ...body];
+        const code = new Uint8Array(leb(count).length + count * entry.length);
+        code.set(leb(count));
+        for (let i = 0; i < count; i++) code.set(entry, code.length - (count - i) * entry.length);
+        const start = [
+          0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+          ...section(0, [1, 0x61, attempt]),
+          ...section(1, [1, 0x60, 0, 1, 0x7f]),
+          ...section(3, [...leb(count), ...Array(count).fill(0)]),
+          ...section(7, [...leb(count), ...Array.from({ length: count }, (_, i) => [("f" + i).length, ...Buffer.from("f" + i), 0, ...leb(i)]).flat()]),
+          10, ...leb(code.length),
+        ];
+        const bytes = new Uint8Array(start.length + code.length);
+        bytes.set(start);
+        bytes.set(code, start.length);
+        return bytes;
+      }
+      const waiting = module => wasmModuleSharing(module).tierUpsInFlight;
+      // What still waits when nothing is left that it can wait for.
+      async function leftWaiting(module) {
+        const deadline = performance.now() + 3_000;
+        while (waiting(module) && performance.now() < deadline) await new Promise(resolve => setImmediate(resolve));
+        return waiting(module);
+      }
+      let result;
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const module = new WebAssembly.Module(moduleBytes(attempt));
+        const worker = new Worker(new URL("./worker.mjs", import.meta.url));
+        const closed = new Promise(resolve => worker.addEventListener("close", resolve));
         worker.postMessage(module);
-      });
-      await new Promise(resolve => worker.addEventListener("close", resolve));
-      // The compiles that were running when the Worker ended finish on their own.
-      let waiting;
-      const deadline = performance.now() + 3_000;
-      while ((waiting = wasmModuleSharing(module).tierUpsInFlight) && performance.now() < deadline)
-        await new Promise(resolve => setImmediate(resolve));
-      console.log(JSON.stringify({ waiting }));
+        await closed;
+        // The compile that was running when the Worker ended finishes on its own.
+        result = { afterWorker: await leftWaiting(module), cancelled: false };
+        if (result.afterWorker) break;
+        // A function whose compile was cancelled asks again when this thread calls it.
+        let askedAgain = 0;
+        for (const f of Object.values(new WebAssembly.Instance(module).exports)) {
+          f();
+          askedAgain = Math.max(askedAgain, waiting(module));
+        }
+        result = { afterWorker: 0, cancelled: askedAgain > 0, afterAskedAgain: await leftWaiting(module) };
+        if (result.cancelled) break;
+      }
+      console.log(JSON.stringify(result));
     `,
       "worker.mjs": `
       onmessage = event => {
         const { exports } = new WebAssembly.Instance(event.data);
         for (const f of Object.values(exports)) f();
-        postMessage("called");
         process.exit(0);
       };
     `,
     });
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "main.mjs", isDebug || isASAN ? "24" : "400"],
+      cmd: [bunExe(), "main.mjs", isDebug || isASAN ? "16" : "400"],
       // One compiler thread: the Worker asks for compiles faster than they are done.
       env: { ...bunEnv, BUN_JSC_numberOfWasmCompilerThreads: "1" },
       cwd: String(dir),
@@ -316,7 +335,7 @@ test.skipIf(!enabled)(
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toBe("");
-    expect(JSON.parse(stdout)).toEqual({ waiting: 0 });
+    expect(JSON.parse(stdout)).toEqual({ afterWorker: 0, cancelled: true, afterAskedAgain: 0 });
     expect(exitCode).toBe(0);
   },
 );

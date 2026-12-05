@@ -162,9 +162,6 @@
 #include "streams/JSTransformStreamDefaultController.h"
 #include "JSURLSearchParams.h"
 #include "JSWasmStreamingCompiler.h"
-#if ENABLE(WEBASSEMBLY)
-#include <JavaScriptCore/WasmModule.h>
-#endif
 #include <JavaScriptCore/WebAssemblyCompileOptions.h>
 #include "JSWebSocket.h"
 #include "JSWorker.h"
@@ -5458,17 +5455,6 @@ extern "C" void Zig__GlobalObject__retireDerivedRealmsForTestIsolation(Zig::Glob
         if (derived)
             derived->setMicrotaskRunnability(JSC::QueuedTaskResult::Discard);
     }
-}
-
-// `bun test --isolate`: each test file loads its modules again, and what kept the last file's WebAssembly modules
-// alive is garbage by then. JSC gives the same bytes the Wasm::Module that is already compiled, with the code of its
-// JIT tiers, only while that Module is alive (Wasm::Module::Sharing). So for the run, JSC keeps the modules that were
-// used last alive. The limit is of their source: a module with its compiled code takes several times that.
-extern "C" void Bun__keepRecentWasmModulesForTestIsolation()
-{
-#if ENABLE(WEBASSEMBLY)
-    JSC::Wasm::Module::keepRecentlySharedModules(64 * MB);
-#endif
 }
 
 extern "C" bool Bun__JSValue__isFromRetiredTestIsolationRealm(JSC::EncodedJSValue encodedValue)

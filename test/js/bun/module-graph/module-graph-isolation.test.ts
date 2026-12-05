@@ -1692,6 +1692,14 @@ const dir = String(
       // An empty module with a custom section of random bytes. Bytes that are compiled again while their module is
       // alive get that module at once, and it is the compile on the compiler thread that is wanted here.
       const wasmNotCompiledBefore = () => new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 0, 9, 0, ...new Uint8Array(new Float64Array([Math.random()]).buffer)]);
+      // An empty module that is compiled twice, and kept alive, before it is handed to \`compile\`: the second compile of
+      // some bytes is the one that later compiles get.
+      const withWasmCompiledBefore = compile => {
+        const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+        new WebAssembly.Module(bytes);
+        const compiledBefore = new WebAssembly.Module(bytes);
+        return compile(bytes).finally(() => compiledBefore);
+      };
       export const steps = {
         "fetch a server that never answers": ({ http }) => fetch("http://127.0.0.1:" + http + "/hang?tag=retry"),
         "fetch a refused port": () => fetch("http://127.0.0.1:1/"),
@@ -1704,7 +1712,7 @@ const dir = String(
         "crypto.subtle.digest": () => crypto.subtle.digest("SHA-256", new Uint8Array(8)),
         "Bun.build": () => Bun.build({ entrypoints: [import.meta.path] }),
         "WebAssembly.compile": () => WebAssembly.compile(wasmNotCompiledBefore()),
-        "WebAssembly.compile of bytes that were compiled before": () => WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
+        "WebAssembly.compile of bytes that were compiled before": () => withWasmCompiledBefore(bytes => WebAssembly.compile(bytes)),
         "fs.promises.readFile": () => fs.promises.readFile(import.meta.path),
         "Bun.file().text()": () => Bun.file(import.meta.path).text(),
         "zlib.gzip": () => promisify(zlib.gzip)("hello"),
@@ -1884,7 +1892,7 @@ const dir = String(
         "setImmediate": () => new Promise(resolve => setImmediate(resolve)),
         "WebAssembly.compile": () => WebAssembly.compile(wasmNotCompiledBefore()),
         "WebAssembly.instantiate": () => WebAssembly.instantiate(wasmNotCompiledBefore()),
-        "WebAssembly.instantiate of bytes that were compiled before": () => WebAssembly.instantiate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
+        "WebAssembly.instantiate of bytes that were compiled before": () => withWasmCompiledBefore(bytes => WebAssembly.instantiate(bytes)),
         "Atomics.waitAsync": () => Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1).value,
         "new Bun.Archive().bytes()": () => new Bun.Archive({ "a.txt": "hello" }).bytes(),
         "new Bun.Archive().files()": () => new Bun.Archive({ "a.txt": "hello" }).files(),

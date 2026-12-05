@@ -68,6 +68,55 @@ describe.each([1, 8])("at %d threads", threads => {
     expect(await check(files, threads)).toEqual({ errors: ["b.ts:3:10 TS2303"], exitCode: 1 });
   });
 
+  test("a re-export of a file that exports everything of the re-exporting file", async () => {
+    const files = {
+      "a.ts": 'export { A } from "./d";\n',
+      "b.ts": augmentation("d", added),
+      "d.ts": 'export * from "./a";\n',
+    };
+    expect(await check(files, threads)).toEqual({ errors: ["a.ts:1:10 TS2303"], exitCode: 1 });
+  });
+
+  test("an import that is exported to a file that exports everything", async () => {
+    const files = {
+      "a.ts": 'import { A } from "./d";\nexport { A };\n',
+      "b.ts": augmentation("d", added),
+      "d.ts": 'export * from "./a";\n',
+    };
+    expect(await check(files, threads)).toEqual({ errors: ["a.ts:1:10 TS2303", "a.ts:2:10 TS2303"], exitCode: 1 });
+  });
+
+  test("a value use of a type-only re-export of a file that exports everything", async () => {
+    const files = {
+      "a.ts": 'export type { A } from "./d";\n',
+      "b.ts": augmentation("d", added),
+      "d.ts": 'export * from "./a";\n',
+      "u.ts": 'import { A } from "./a";\nexport const v = A;\n',
+    };
+    expect(await check(files, threads)).toEqual({ errors: ["a.ts:1:15 TS2303", "u.ts:2:18 TS1362"], exitCode: 1 });
+  });
+
+  test("a circular re-export that collides with a class", async () => {
+    const files = {
+      "a.ts": 'export { A } from "./d";\n',
+      "b.ts": augmentation("d", added),
+      "c.ts": "export class A { }\n",
+      "d.ts": 'export * from "./c";\nexport * from "./a";\n',
+    };
+    expect(await check(files, threads)).toEqual({ errors: ["a.ts:1:10 TS2303", "d.ts:2:1 TS2308"], exitCode: 1 });
+  });
+
+  test("a re-export through export * that isn't circular", async () => {
+    const files = {
+      "a.ts": 'export { A } from "./c";\n',
+      "b.ts": augmentation("d", added),
+      "c.ts": "export class A { }\n",
+      "d.ts": 'export * from "./c";\nexport * from "./a";\n',
+      "u.ts": 'import { A } from "./d";\nexport const x: 1 = new A().a;\n',
+    };
+    expect(await check(files, threads)).toEqual({ errors: [], exitCode: 0 });
+  });
+
   test("a re-export that isn't circular", async () => {
     const files = {
       "a.ts": "export class A { }\n",

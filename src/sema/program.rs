@@ -803,8 +803,10 @@ pub struct Files<'s> {
     /// non-module entity at the time (2671).
     pub augmentations_of_non_modules: ArenaVec<'s, Sym>,
     /// The aliases `resolveAlias` found to be circular (2303) while `mergeSymbol` resolved the target of a merge. Their
-    /// `aliasTarget` stays `unknownSymbol`, even if the merge breaks the cycle, and their `immediateTarget` stays too.
-    pub circular_at_merge: ArenaVec<'s, (Sym, Option<Sym>)>,
+    /// links stay the same, even if the merge breaks the cycle.
+    pub circular_at_merge: ArenaVec<'s, (Sym, AliasSymbolLinks)>,
+    /// The collisions found by `mergeModuleAugmentation`, which collects the exports of the module before the merge.
+    pub export_collisions_at_merge: ArenaVec<'s, ExportCollision>,
     /// The aliases that `mergeSymbol` resolved so that it could merge into their target, with the
     /// links they got then. `aliasTarget` has since become a part of a merged symbol
     /// (`cloneSymbol`), and `resolveAlias` doesn't call `getMergedSymbol`.
@@ -874,9 +876,11 @@ pub struct ExportCollision {
     /// The `export *` that exported it first. `specifierText` is its specifier.
     pub first: (FileId, StmtId),
     pub name: Atom,
-    /// `targetSymbol` and `sourceSymbol`, set when only types can tell whether both `resolveSymbol`
-    /// to the same symbol (`Resolve::may_need_types_to_resolve`). If they do, there's no error.
-    pub symbols: Option<(Sym, Sym)>,
+    /// `targetSymbol` and `sourceSymbol`.
+    pub symbols: (Sym, Sym),
+    /// True if only types can tell whether both `resolveSymbol` to the same symbol
+    /// (`Resolve::may_need_types_to_resolve`). If they do, there's no error.
+    pub needs_types: bool,
 }
 
 /// `ModuleSymbolLinks`. Allocated in the arena of the thread that computes them.
@@ -2713,7 +2717,8 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
                         duplicate: node,
                         first: lookup_table[first],
                         name,
-                        symbols: needs_types.then_some((target, source)),
+                        symbols: (target, source),
+                        needs_types,
                     });
                 }
             }
@@ -7307,6 +7312,7 @@ impl<'s> Files<'s> {
             augmentations_of_non_modules: ArenaVec::new_in(arena),
             files_with_rejected_merges: set_in(arena),
             circular_at_merge: ArenaVec::new_in(arena),
+            export_collisions_at_merge: ArenaVec::new_in(arena),
             resolved_at_merge: ArenaVec::new_in(arena),
             module_links_at_merge: Guarded::new(ArenaVec::new_in(arena)),
             modules_resolved_at_merge: &[],
@@ -8783,16 +8789,26 @@ impl<'s> Files<'s> {
                         SymbolMap::new_in(self.arena)
                     } else {
                         let links = resolve!(&*self, resolver => resolver.exports_of_module_worker(main_module));
+                        for collision in links.export_collisions {
+                            let (target, source) = collision.symbols;
+                            self.record_circular_aliases(target);
+                            self.record_circular_aliases(source);
+                            self.export_collisions_at_merge.push(*collision);
+                        }
                         links.resolved_exports
                     };
                     for (name, addition) in self.exports_in_table(sym) {
                         if self.export(main_module, name).is_none()
                             && let Some(&found) = resolved_exports.get(name)
-                            && let Some(resolved) = match self.is_non_local_alias(found) {
+                        {
+                            let resolved = match self.is_non_local_alias(found) {
                                 true => self.resolve_alias_if_needed(found),
                                 false => Some(found),
-                            }
-                        {
+                            };
+                            let Some(resolved) = resolved else {
+                                self.record_circular_aliases(found);
+                                continue;
+                            };
                             // `mergeSymbol`: symbols that can't merge stay separate, and the
                             // module has the augmentation's symbol under the name.
                             if self
@@ -8887,16 +8903,7 @@ impl<'s> Files<'s> {
         let session = self.session;
         let symbols = Bases::new_in(counts.into_iter(), &session);
         self.alias_symbol_links = ByNodeIndirect::new_in(&symbols, session);
-        // Their `aliasTarget` stays `unknownSymbol`, even if the merge broke the cycle.
-        for &(alias, immediate_target) in &self.circular_at_merge {
-            let links = AliasSymbolLinks {
-                immediate_target,
-                is_circular: true,
-                ..AliasSymbolLinks::default()
-            };
-            self.alias_symbol_links.insert_ref(alias, links);
-        }
-        for &(alias, links) in &self.resolved_at_merge {
+        for &(alias, links) in self.circular_at_merge.iter().chain(&self.resolved_at_merge) {
             self.alias_symbol_links.insert_ref(alias, links);
         }
         self.memo = Memo::new_in(&symbols, session);
@@ -9582,7 +9589,7 @@ impl<'s> Files<'s> {
                 if self.circular_at_merge.iter().any(|it| it.0 == alias) {
                     return;
                 }
-                self.circular_at_merge.push((alias, links.immediate_target));
+                self.circular_at_merge.push((alias, links));
             }
             match links.immediate_target {
                 Some(next) if links.is_circular || next != alias => alias = next,

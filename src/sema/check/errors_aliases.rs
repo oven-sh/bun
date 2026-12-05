@@ -384,14 +384,14 @@ impl Checker<'_, '_> {
         // Diagnostics at the same position are ordered by message.
         let mut reported: Vec<(StmtId, Vec<Vec<u8>>)> = Vec::new();
         let links = modules.iter().map(|&module| files.module_links(module));
-        for collision in links.flat_map(|links| links.export_collisions.iter()) {
+        let collisions = links.flat_map(|links| links.export_collisions.iter());
+        for collision in collisions.chain(files.export_collisions_at_merge.iter()) {
             if collision.duplicate.0 != file {
                 continue;
             }
             // `extendExportSymbols`
-            if let Some((target, source)) = collision.symbols
-                && self.resolve_symbol(target) == self.resolve_symbol(source)
-            {
+            let (target, source) = collision.symbols;
+            if collision.needs_types && self.resolve_symbol(target) == self.resolve_symbol(source) {
                 continue;
             }
             let (of, first) = collision.first;

@@ -29,8 +29,11 @@ impl Checker<'_, '_> {
         for i in 0..bound.symbols.len() {
             let (id, symbol) = (SymbolId(i as u32), bound.symbol(SymbolId(i as u32)));
             // "If localSymbol is defined on node then node itself is exported", or else "symbol might contain other
-            // declarations that are exported".
-            if symbol.export_symbol.is_some() && symbol.decls.len() > 1 {
+            // declarations that are exported". A clone has no `ExportSymbol`.
+            if symbol.export_symbol.is_some()
+                && symbol.decls.len() > 1
+                && !symbol.flags.contains(SymFlags::TRANSIENT)
+            {
                 self.check_exports_on_merged_declarations(file, id);
             }
             if (symbol.decls.iter()).any(|decl| matches!(decl, Decl::Class(_))) {
@@ -51,7 +54,7 @@ impl Checker<'_, '_> {
             && bound.symbol(symbol).parent.is_some()
             && let Some(scope) = bound.scope_of_declaration(hir, decl).some()
             && let Some(local) = bound.lookup(bound.scopes[scope.idx()].locals, hir[function].name)
-            && bound.symbol(local).export_symbol == symbol
+            && bound.symbol(local).decls.contains(&decl)
         {
             self.check_function_or_constructor_symbol_at(file, local, Some(decl));
         }
@@ -85,7 +88,11 @@ impl Checker<'_, '_> {
         {
             return;
         }
-        let sym = files.sym(file, id);
+        // `node.LocalSymbol()` isn't merged.
+        let sym = match at {
+            Some(decl) if bound.symbol_of_declaration(decl) != id => Sym { file, id },
+            _ => files.sym(file, id),
+        };
         // Checked once per symbol, whichever of its parts the loop over the symbols reaches. A function has the symbol
         // it declares, which is a part, never the clone that the parts are merged into.
         if at.is_none() && sym.file == file && sym.id != id {
@@ -358,6 +365,14 @@ impl Checker<'_, '_> {
     /// isn't in any file.
     fn error_at_name_of_declaration(&mut self, declaration: Declaration, code: u32) {
         match declaration.1 {
+            Decl::ImportDefault(_)
+            | Decl::ImportSpec(_)
+            | Decl::ImportEquals(_)
+            | Decl::ExportSpec(_) => {
+                if let Some(at) = self.span_of_declaration(declaration.0, declaration.1) {
+                    self.error_at(at, code, &[]);
+                }
+            }
             Decl::Member(m) if self.hir(declaration.0)[m].kind == MemberKind::Constructor => {
                 self.report_global_error(code, Vec::new());
             }
@@ -624,10 +639,20 @@ impl Checker<'_, '_> {
                     | Decl::Alias(_)
             )
         };
-        if !declarations.iter().any(runs_this_check) {
+        // The first declaration of each kind runs the check. If `symbol` was merged, one that isn't exported has the
+        // clone, which has no `ExportSymbol`.
+        let (local, symbol) = (symbol, self.files().sym(file, symbol));
+        let is_merged = symbol != (Sym { file, id: local });
+        let is_first_exported = |decl: &Decl| {
+            let kind = std::mem::discriminant(decl);
+            let first = (declarations.iter()).find(|it| std::mem::discriminant(*it) == kind);
+            first == Some(decl) && self.bound(file).symbol_of_declaration(*decl) != local
+        };
+        if !(declarations.iter())
+            .any(|decl| runs_this_check(decl) && (!is_merged || is_first_exported(decl)))
+        {
             return;
         }
-        let symbol = self.files().sym(file, symbol);
         let (mut exported, mut non_exported, mut default_exported) = (0, 0, 0);
         for &d in declarations {
             let declaration_spaces = self.get_declaration_spaces(symbol, (file, d), 0);

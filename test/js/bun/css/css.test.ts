@@ -8739,6 +8739,92 @@ describe("color-mix()", () => {
     ".a { color: color-mix(in xyz-d50, color(xyz-d50 none .2 .3), color(xyz-d50 .3 .2 .1)) }",
     ".a{color:color(xyz-d50 .3 .2 .2)}",
   );
+
+  // https://drafts.csswg.org/css-color-4/#hue-interpolation
+  describe.each([
+    ["oklch", ".1"],
+    ["lch", "30"],
+  ])("hues in %s", (space, chroma) => {
+    const color = (hue: string) => `${space}(50% ${chroma} ${hue})`;
+    const mix_test = (method: string, first: string, second: string, expected: string, percentage = "") =>
+      minify_test(
+        `.a{color:color-mix(in ${space} ${method},${color(first)} ${percentage},${color(second)})}`,
+        `.a{color:${color(expected)}}`,
+      );
+
+    describe("are constrained to 0..360 before the fixup", () => {
+      mix_test("", "160deg", "350deg", "75");
+      mix_test("", "-200deg", "350deg", "75");
+      mix_test("", "350deg", "-200deg", "75");
+      mix_test("", "1090", "30", "25", "25%");
+      mix_test("", "-1070", "30", "25", "25%");
+      mix_test("", "-.75turn", "300", "15");
+      mix_test("shorter hue", "-200", "350", "75");
+      mix_test("shorter hue", "10", "740", "15");
+      mix_test("longer hue", "380", "10", "282.5", "25%");
+      mix_test("longer hue", "10", "380", "107.5", "25%");
+      mix_test("longer hue", "-30", "340", "67.5", "25%");
+      mix_test("increasing hue", "-30", "340", "335");
+      mix_test("increasing hue", "10", "380", "15");
+      mix_test("decreasing hue", "380", "10", "15");
+      mix_test("decreasing hue", "340", "-30", "335");
+    });
+
+    describe("360 is 0", () => {
+      mix_test("", "360", "180", "90");
+      mix_test("longer hue", "360", "0", "270", "25%");
+      mix_test("increasing hue", "0", "360", "0");
+      mix_test("decreasing hue", "360", "0", "0");
+      mix_test("decreasing hue", "0", "-360", "0");
+    });
+
+    // 359.999999 is 360 as a 32-bit float.
+    describe("just below 0 is not 0", () => {
+      mix_test("", "-.000001", "180", "270");
+      mix_test("longer hue", "-.000001", "0", "90", "25%");
+      mix_test("increasing hue", "0", "-.000001", "180");
+      mix_test("decreasing hue", "-.000001", "0", "180");
+    });
+
+    describe("in range keep their digits", () => {
+      mix_test("", ".123456", ".123456", ".123456");
+      mix_test("increasing hue", ".001234", ".001236", ".001235");
+      mix_test("decreasing hue", ".012346", ".012344", ".012345");
+    });
+
+    describe("missing", () => {
+      mix_test("", "none", "-200", "160");
+      mix_test("longer hue", "none", "-200", "340");
+      mix_test("", "none", "none", "none");
+    });
+
+    describe("specified hue mixes the angles as written", () => {
+      mix_test("specified hue", "160", "350", "255");
+      mix_test("specified hue", "-200", "350", "75");
+      mix_test("specified hue", "380", "10", "195");
+    });
+  });
+
+  // An hsl() or hwb() with `none` keeps the hue as written.
+  minify_test(".a{color:color-mix(in hsl,hsl(-260 none 50%),hsl(300 100% 50%))}", ".a{color:#f50}");
+  minify_test(".a{color:color-mix(in hsl increasing hue,hsl(-100 none 50%),hsl(300 100% 50%))}", ".a{color:#a0f}");
+  minify_test(".a{color:color-mix(in hsl decreasing hue,hsl(460 none 50%),hsl(60 100% 50%))}", ".a{color:#af0}");
+  minify_test(".a{color:color-mix(in hwb,hwb(-260 none 0%),hwb(300 0% 0%))}", ".a{color:#f50}");
+
+  minify_test(
+    ".a{color:color-mix(in oklch,oklch(from oklch(50% .1 160) l c calc(h - 360)),oklch(50% .1 350))}",
+    ".a{color:oklch(50% .1 75)}",
+  );
+  minify_test(
+    ".a{color:color-mix(in oklch,light-dark(oklch(50% .1 -200),oklch(50% .1 -210)),oklch(50% .1 350))}",
+    ".a{color:light-dark(oklch(50% .1 75),oklch(50% .1 70))}",
+  );
+  test("the fallbacks have the mixed hue", () => {
+    const compile = (color: string) => cssInternals.minifyTest(`.a{color:${color}}`, "", { chrome: 90 << 16 });
+    const output = compile("color-mix(in oklch,oklch(50% .1 -200deg),oklch(50% .1 350deg))");
+    expect(output).toStartWith(".a{color:#845a0f;color:lab(");
+    expect(output).toBe(compile("oklch(50% .1 75)"));
+  });
 });
 
 describe("color() color spaces", () => {
@@ -10325,6 +10411,45 @@ describe("color-scheme keeps the order of its schemes", () => {
      @media (prefers-color-scheme: dark){a{--buncss-light: ;--buncss-dark:initial;}}`,
     { chrome: 90 << 16 },
   );
+});
+
+describe("color-scheme keywords in any letter case", () => {
+  minify_test("a{color-scheme:NORMAL}", "a{color-scheme:normal}");
+  minify_test("a{color-scheme:LIGHT}", "a{color-scheme:light}");
+  minify_test("a{color-scheme:DARK}", "a{color-scheme:dark}");
+  minify_test("a{color-scheme:Dark light}", "a{color-scheme:dark light}");
+  minify_test("a{color-scheme:dark Light}", "a{color-scheme:dark light}");
+  minify_test("a{color-scheme:Light dark}", "a{color-scheme:light dark}");
+  minify_test("a{color-scheme:light Dark}", "a{color-scheme:light dark}");
+  minify_test("a{color-scheme:light ONLY}", "a{color-scheme:light only}");
+  minify_test("a{color-scheme:ONLY light}", "a{color-scheme:light only}");
+  minify_test("a{color-scheme:DARK LIGHT ONLY}", "a{color-scheme:dark light only}");
+  // A browser drops these.
+  minify_test("a{color-scheme:light NORMAL}", "a{color-scheme:light NORMAL}");
+  minify_test("a{color-scheme:only light ONLY}", "a{color-scheme:only light ONLY}");
+  minify_test("a{color-scheme:light ONLY dark}", "a{color-scheme:light ONLY dark}");
+  describe.each(["light inherit", "LIGHT inherit", "inherit light", "INHERIT Dark", "dark default"])("%s", value => {
+    minify_test(`a{color-scheme:${value}}`, `a{color-scheme:${value}}`);
+  });
+  // U+212A KELVIN SIGN lowercases to "k" in Unicode. Only ASCII letters fold.
+  minify_test("a{color-scheme:dar\u212A}", "a{color-scheme:dar\u212A}");
+
+  prefix_test("a{color-scheme:DARK}", "a{--buncss-light: ;--buncss-dark:initial;color-scheme:dark;}", {
+    chrome: 90 << 16,
+  });
+  prefix_test(
+    "a{color-scheme:Light dark}",
+    `a{--buncss-light:initial;--buncss-dark: ;color-scheme:light dark;}
+     @media (prefers-color-scheme: dark){a{--buncss-light: ;--buncss-dark:initial;}}`,
+    { chrome: 90 << 16 },
+  );
+});
+
+// `only` on its own is invalid, so a browser would drop the declaration.
+describe("color-scheme: only without a scheme we know is kept as written", () => {
+  describe.each(["only foo", "foo only", "ONLY foo", "foo ONLY", "only"])("%s", value => {
+    minify_test(`a{color-scheme:${value}}`, `a{color-scheme:${value}}`);
+  });
 });
 
 describe("scrollbar pseudo-classes", () => {

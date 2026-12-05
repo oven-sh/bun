@@ -2386,9 +2386,10 @@ pub enum HueInterpolationMethod {
 impl HueInterpolationMethod {
     fn interpolate(self, a: &mut f32, b: &mut f32) {
         // https://drafts.csswg.org/css-color/#hue-interpolation
-        if self == HueInterpolationMethod::Specified {
-            *a = ((*a).rem_euclid(360.0) + 360.0).rem_euclid(360.0);
-            *b = ((*b).rem_euclid(360.0) + 360.0).rem_euclid(360.0);
+        if self != HueInterpolationMethod::Specified {
+            // A hue just below 0 rounds to 360, which keeps it above every other hue.
+            *a = a.rem_euclid(360.0);
+            *b = b.rem_euclid(360.0);
         }
 
         match self {
@@ -2411,7 +2412,7 @@ impl HueInterpolationMethod {
                 }
             }
             HueInterpolationMethod::Increasing => {
-                // https://www.w3.org/TR/css-color-4/#hue-decreasing
+                // https://www.w3.org/TR/css-color-4/#hue-increasing
                 if *b < *a {
                     *b += 360.0;
                 }

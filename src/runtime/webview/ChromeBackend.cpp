@@ -24,6 +24,7 @@
 #include "JSBuffer.h"
 #include <wtf/JSONValues.h>
 #include <wtf/NeverDestroyed.h>
+#include <wtf/Scope.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/Base64.h>
 
@@ -668,6 +669,14 @@ static void settle(JSGlobalObject* g, JSWebView* view, PendingSlot slot, bool ok
     settleSlot(g, view, slotFor(view, slot), ok, v);
 }
 
+static void callOnNavigationFailed(JSGlobalObject* g, JSWebView* view, JSValue errValue)
+{
+    if (JSObject* cb = view->m_onNavigationFailed.get()) {
+        Bun__EventLoop__runCallback2(g, JSValue::encode(cb), JSValue::encode(jsUndefined()),
+            JSValue::encode(errValue), JSValue::encode(jsUndefined()));
+    }
+}
+
 // Reject one op's slot on a CDP failure. A Navigate-slot failure also fires
 // onNavigationFailed and clears loading, like WebKit's NavFailEvent, except
 // for PageTitle: that is the post-load title fetch, and its failure (for
@@ -679,12 +688,7 @@ static void settleFailure(JSGlobalObject* g, JSWebView* view, PendingSlot slot, 
     bool navigationFailed = slot == PendingSlot::Navigate && method != Method::PageTitle;
     if (navigationFailed) view->m_loading = false;
     settle(g, view, slot, false, errValue);
-    if (navigationFailed) {
-        if (JSObject* cb = view->m_onNavigationFailed.get()) {
-            Bun__EventLoop__runCallback2(g, JSValue::encode(cb), JSValue::encode(jsUndefined()),
-                JSValue::encode(errValue), JSValue::encode(jsUndefined()));
-        }
-    }
+    if (navigationFailed) callOnNavigationFailed(g, view, errValue);
 }
 
 // Slots, not m_pending: a navigation that Chrome has already answered is
@@ -697,6 +701,18 @@ static void rejectViewSlots(JSGlobalObject* g, JSWebView* view, JSValue err)
     settleSlot(g, view, view->m_pendingScreenshot, false, err);
     settleSlot(g, view, view->m_pendingMisc, false, err);
     settleSlot(g, view, view->m_pendingCdp, false, err);
+}
+
+// The view's page is gone and the user did not close it. Routing goes first,
+// so a reply or an event that Chrome still sends for it finds no entry.
+void Transport::endView(JSWebView* view, JSValue err)
+{
+    uint32_t vid = view->m_viewId;
+    m_sessions.remove(view->m_sessionId);
+    m_views.remove(vid);
+    m_pending.removeIf([vid](auto& kv) { return kv.value.viewId == vid; });
+    view->m_closed = true;
+    rejectViewSlots(m_global, view, err);
 }
 
 // close() variant of rejectViewSlots: see rejectSlotAsHandled (JSWebView.h).
@@ -819,6 +835,13 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
         // sessionId now available — the remaining chain goes to the page.
         auto ss = WTF::makeUTF8CString(view->m_sessionId);
         std::span<const char> sidSpan = byteCast<char>(ss.span());
+
+        // Inspector.enable — fire-and-forget, untracked. Chrome sends
+        // Inspector.targetCrashed once, when the renderer dies. If that was
+        // before this session existed, nothing answers Page.enable and only
+        // this command makes Chrome send the event again.
+        send(0, Command(nextId(), "Inspector.enable"_s, sidSpan));
+
         uint32_t cid = nextId();
         m_pending.add(cid, Pending { Method::PageEnable, entry.slot, entry.viewId });
         send(cid, Command(cid, "Page.enable"_s, sidSpan));
@@ -1106,31 +1129,62 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
     }
 }
 
+// Dispatch a CDP event to the view's EventTarget if it has a listener for
+// this method name. Check hasEventListeners first: Chrome is chatty
+// (frameScheduledNavigation, lifecycleEvent, etc.) and most events won't
+// have listeners; skipping the JSONParse saves an alloc per unwanted event.
+// The listener was added via
+// view.addEventListener("Network.responseReceived", e => e.data.response).
+static void dispatchToListeners(JSGlobalObject* g, JSWebView* view, std::span<const char> method, std::span<const char> params)
+{
+    auto& vm = g->vm();
+    auto methodAtom = AtomString::fromUTF8(method);
+    if (!view->wrapped().hasEventListeners(methodAtom)) return;
+
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue data = JSONParse(g, WTF::String::fromUTF8(params));
+    RETURN_IF_EXCEPTION(scope, void());
+    if (!data) data = jsUndefined();
+    // MessageEvent::m_jsData is a JSValueInWrappedObject (Weak<>). The
+    // wrapper's visitAdditionalChildren roots it AFTER wrapper creation;
+    // dispatchEvent allocates that wrapper which can GC in between. Keep
+    // the parsed object alive across the gap.
+    JSC::EnsureStillAliveScope dataRoot { data };
+
+    WebCore::MessageEvent::Init init;
+    init.data = data;
+    auto event = WebCore::MessageEvent::create(methodAtom, WTF::move(init), WebCore::Event::IsTrusted::Yes);
+    scope.release();
+    view->wrapped().dispatchEvent(event);
+}
+
 void Transport::handleEvent(std::span<const char> method, std::span<const char> params, std::span<const char> sessionId)
 {
     auto* g = m_global;
     auto& vm = g->vm();
 
     // Target.detachedFromTarget — fires when an attached session's target
-    // dies (renderer crash, OOM, kill). params: {sessionId, targetId}.
-    // Browser-level (no sessionId on the envelope). close() handles user-
-    // initiated closes eagerly; this is the only notification for external
-    // death. Without it, pending evaluates on the dead view hang forever.
+    // is closed from outside Bun. params: {sessionId, targetId}. Browser-
+    // level (no sessionId on the envelope). close() handles user-initiated
+    // closes eagerly. A renderer death does not detach the session: see
+    // the Inspector.* events below.
     if (sessionId.empty()) {
         if (method.size() != 25 || memcmp(method.data(), "Target.detachedFromTarget", 25) != 0)
             return;
         auto sidStr = decodeSessionId(jsonString(jsonField(params, { "sessionId", 9 })));
         auto it = m_sessions.find(sidStr);
         if (it == m_sessions.end()) return;
-        uint32_t vid = it->value;
-        m_sessions.remove(it);
-        JSWebView* view = viewFor(vid);
-        m_views.remove(vid);
-        if (!view) return;
-        rejectViewSlots(g, view, createError(g, "page detached (crashed or closed)"_s));
-        // Erase stale m_pending entries — replies won't come.
-        m_pending.removeIf([vid](auto& kv) { return kv.value.viewId == vid; });
-        view->m_closed = true;
+        JSWebView* view = viewFor(it->value);
+        if (!view) {
+            m_views.remove(it->value);
+            m_sessions.remove(it);
+            return;
+        }
+        JSC::EnsureStillAliveScope viewRoot { view };
+        bool navigationFailed = !!view->m_pendingNavigate;
+        JSValue err = createError(g, "page detached (crashed or closed)"_s);
+        endView(view, err);
+        if (navigationFailed) callOnNavigationFailed(g, view, err);
         updateKeepAlive();
         return;
     }
@@ -1281,30 +1335,35 @@ void Transport::handleEvent(std::span<const char> method, std::span<const char> 
         return;
     }
 
-    // Unhandled CDP event — dispatch to the view's EventTarget if it has
-    // a listener for this method name. Check hasEventListeners first:
-    // Chrome is chatty (frameScheduledNavigation, lifecycleEvent, etc.)
-    // and most events won't have listeners; skipping the JSONParse saves
-    // an alloc per unwanted event. The listener was added via
-    // view.addEventListener("Network.responseReceived", e => e.data.response).
-    auto methodAtom = AtomString::fromUTF8(method);
-    if (!view->wrapped().hasEventListeners(methodAtom)) return;
+    // The view's renderer process is gone and the session stays attached.
+    // Chrome never answers Runtime.evaluate on such a session, and Chrome 153
+    // segfaults on Emulation.setDeviceMetricsOverride (resize()), so the view
+    // ends here. Listeners and onNavigationFailed run on a view that is
+    // already closed: a call they make throws.
+    //   Inspector.targetCrashed  a crash or a kill. params: {}.
+    //   Inspector.detached       any other exit. It also precedes
+    //                            Target.detachedFromTarget when the tab is
+    //                            closed from outside Bun, with the same params.
+    bool crashed = method.size() == 23 && memcmp(method.data(), "Inspector.targetCrashed", 23) == 0;
+    if (crashed || (method.size() == 18 && memcmp(method.data(), "Inspector.detached", 18) == 0)) {
+        JSC::EnsureStillAliveScope viewRoot { view };
+        // Last, so a view that a listener creates keeps a WebSocket connection open.
+        auto keepAlive = WTF::makeScopeExit([this] { updateKeepAlive(); });
+        bool navigationFailed = !!view->m_pendingNavigate;
+        // close() is a no-op on a closed view, so nothing else closes the tab.
+        send(0, Command(nextId(), "Target.closeTarget"_s).str("targetId"_s, view->m_targetId));
+        view->m_crashed = crashed;
+        JSValue err = createError(g, crashed ? "page crashed (renderer process died)"_s : "page detached (crashed or closed)"_s);
+        endView(view, err);
 
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue data = JSONParse(g, WTF::String::fromUTF8(params));
-    RETURN_IF_EXCEPTION(scope, void());
-    if (!data) data = jsUndefined();
-    // MessageEvent::m_jsData is a JSValueInWrappedObject (Weak<>). The
-    // wrapper's visitAdditionalChildren roots it AFTER wrapper creation;
-    // dispatchEvent allocates that wrapper which can GC in between. Keep
-    // the parsed object alive across the gap.
-    JSC::EnsureStillAliveScope dataRoot { data };
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        dispatchToListeners(g, view, method, params);
+        RETURN_IF_EXCEPTION(scope, void());
+        if (navigationFailed) callOnNavigationFailed(g, view, err);
+        return;
+    }
 
-    WebCore::MessageEvent::Init init;
-    init.data = data;
-    auto event = WebCore::MessageEvent::create(methodAtom, WTF::move(init), WebCore::Event::IsTrusted::Yes);
-    scope.release();
-    view->wrapped().dispatchEvent(event);
+    dispatchToListeners(g, view, method, params);
 }
 
 void Transport::onClose()

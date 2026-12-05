@@ -3632,6 +3632,25 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                         self.mark_linked_aliases(target);
                     }
                 }
+                // `getExternalModuleMember`. Declarations of other files aren't this file's to emit.
+                StmtKind::ExportNamed(export) => {
+                    for spec in hir[export].items.iter() {
+                        let decl = Decl::ExportSpec(spec);
+                        let target = files
+                            .external_module_member_of(self.file(), decl)
+                            .and_then(|(specifier, mode, name)| {
+                                let module =
+                                    files.module_of_specifier_as(self.file(), specifier, mode)?;
+                                files.resolve_symbol(files.module_export(module, name)?)
+                            })
+                            .map(|target| files.canonical(target))
+                            .filter(|&target| {
+                                let declarations = files.decls_of(target);
+                                declarations.iter().any(|it| it.0 == self.file())
+                            });
+                        self.mark_linked_aliases(target);
+                    }
+                }
                 // `isCommonJSModuleExports`
                 StmtKind::Expr(e)
                     if bound.commonjs_indicator.is_some()

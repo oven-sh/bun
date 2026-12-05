@@ -623,6 +623,13 @@ impl<'p, 's> Checker<'p, 's> {
                     let key = self.key_of_assignment_declaration(file, e);
                     (file, (key, Default::default()))
                 }
+                // `export = x` is keyed by "x".
+                Some((file, Decl::ExportExpr(statement)))
+                    if let StmtKind::ExportAssign(e) = self.hir(file)[statement].kind
+                        && let ExprKind::Ident(name) = self.hir(file)[e].kind =>
+                {
+                    return Some(self.string_literal(name, false));
+                }
                 // An alias: `export { x as "0" }`.
                 None if !text.starts_with(crate::atom::SYMBOL_NAME_PREFIX) => {
                     return Some(self.string_literal(prop.name, false));

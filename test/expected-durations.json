@@ -52691,6 +52691,10 @@
     "windows": 90,
     "windows-aarch64": 100
   },
+  "cli/check/export-star-from-export-equals.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/exported-names-with-two-meanings.test.ts": {
     "default": 100,
     "asan": 354,

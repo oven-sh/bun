@@ -4750,7 +4750,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             Origin::Module(sym) => {
                 for &(name, export) in self.files().exports_of_module(sym) {
-                    if name == known::export_equals || !self.symbol_is_value(export) {
+                    if !self.symbol_is_value(export) {
                         continue;
                     }
                     b.add(Prop {

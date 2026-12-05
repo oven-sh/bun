@@ -10,6 +10,8 @@ pub mod function_identities;
 pub use error::Error;
 pub use error::Result as CrateResult;
 
+pub enum LinkedSignatures {}
+
 // ─── module layout (see docs/REFACTOR_BUN_AST.md) ───────────────────────────
 pub mod parser;
 // Re-export parser-helper types at crate root so p.rs can `use crate::{...}`.
@@ -53,9 +55,9 @@ pub mod Macro {
         pub last_argument: Option<&'a [u8]>,
     }
 
-    // Defined `#[no_mangle]` in `bun_js_parser_jsc::Macro`.
-    unsafe extern "Rust" {
-        safe fn __bun_macro_context_call(
+    // Defined in `bun_js_parser_jsc::Macro`.
+    bun_core::declare_linked! {
+        fn __bun_macro_context_call(
             ctx: MacroContext<'_>,
             arena: &bun_alloc::Arena,
             import_record_path: &[u8],

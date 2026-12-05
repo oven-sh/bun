@@ -438,9 +438,9 @@ pub mod compiler {
         Program::compile(system, options, purpose, backend, sources)
     }
 
-    unsafe extern "Rust" {
-        safe fn __bun_runtime_backend_for_c() -> Option<Backend>;
-        safe fn __bun_runtime_engine_for_c() -> Engine;
+    bun_core::declare_linked! {
+        fn __bun_runtime_backend_for_c() -> Option<Backend>;
+        fn __bun_runtime_engine_for_c() -> Engine;
     }
 
     fn target_for(target: CompileTarget) -> Option<Target> {

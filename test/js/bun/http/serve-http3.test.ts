@@ -2962,6 +2962,84 @@ describe("Bun.serve HTTP/3 SNI", () => {
 // A graceful stop() keeps the UDP socket open for connections that still have a
 // response to deliver. Its promise resolves once the last of them is gone and
 // the socket is closed.
+// The relay follows the packet of the request with a write to another socket, so that one poll reports both.
+test.skipIf(!isLinux).concurrent.each([
+  [
+    "the caller of stop()",
+    `const other = await Bun.udpSocket({
+       hostname: "127.0.0.1",
+       socket: { data: () => storage.run("store", () => server.stop()) },
+     });
+     const write = () => relay.send("x", other.port, "127.0.0.1");`,
+  ],
+  [
+    "a node:http request",
+    `class IncomingMessage extends http.IncomingMessage {
+       constructor(...args) {
+         super(...args);
+         storage.enterWith("store");
+         parked.resolve();
+       }
+     }
+     const other = http.createServer({ IncomingMessage }, (req, res) => res.end()).listen(0, "127.0.0.1");
+     const accepted = once(other, "connection");
+     await once(other, "listening");
+     const socket = net.connect(other.address().port, "127.0.0.1");
+     await Promise.all([accepted, once(socket, "connect")]);
+     const write = () => socket.write("GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n");`,
+  ],
+])("an HTTP/3 handler doesn't get the AsyncLocalStorage store of %s", async (_, setup) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        import { AsyncLocalStorage } from "node:async_hooks";
+        import { once } from "node:events";
+        import http from "node:http";
+        import net from "node:net";
+        const storage = new AsyncLocalStorage();
+        const [inHandler, parked] = [Promise.withResolvers(), Promise.withResolvers()];
+        const server = Bun.serve({
+          port: 0, hostname: "127.0.0.1", tls: ${JSON.stringify(tls)}, http3: true, http1: false,
+          fetch(req) {
+            if (!req.url.endsWith("/parked")) return new Response(String(storage.getStore()));
+            inHandler.resolve();
+            return parked.promise.then(() => new Response());
+          },
+        });
+        const serverPort = server.port;
+        let clientPort, follow;
+        const relay = await Bun.udpSocket({
+          hostname: "127.0.0.1",
+          socket: {
+            data(relay, packet, port) {
+              if (port === serverPort) return relay.send(packet, clientPort, "127.0.0.1");
+              clientPort = port;
+              relay.send(packet, serverPort, "127.0.0.1");
+              // Longer than an acknowledgement, shorter than a path MTU probe.
+              if (packet.length > 400 && packet.length < 1000) follow?.(), (follow = undefined);
+            },
+          },
+        });
+        const get = path =>
+          fetch("https://127.0.0.1:" + relay.port + path, { protocol: "http3", tls: { rejectUnauthorized: false } });
+        ${setup}
+        get("/parked");
+        await inHandler.promise;
+        follow = write;
+        console.log(await (await get("/${randomBytes(400).toString("hex")}")).text(), follow);
+        process.exit();
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "undefined undefined\n", stderr: "", exitCode: 0 });
+});
+
 describe("Bun.serve HTTP/3 stop()", () => {
   async function run(script: string) {
     await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "pipe" });
@@ -2990,7 +3068,11 @@ describe("Bun.serve HTTP/3 stop()", () => {
         },
       });
       const port = server.port;
-      const first = fetch("https://127.0.0.1:" + port + "/", h3).then(r => r.text());
+      // The server hangs up on this. Its end stays in TIME_WAIT, which keeps the TCP port from other servers.
+      const kept = new Promise(close => {
+        Bun.connect({ hostname: "127.0.0.1", port, socket: { open: s => void s.write("no TLS"), data() {}, close } });
+      });
+      const first = kept.then(() => fetch("https://127.0.0.1:" + port + "/", h3)).then(r => r.text());
       inHandler.promise.then(async () => {
         ${beforeStop}
         const stopped = server.stop();
@@ -3036,6 +3118,35 @@ describe("Bun.serve HTTP/3 stop()", () => {
     expect(Buffer.compare(body, expected)).toBe(0);
     expect(await proc.exited).toBe(0);
   });
+
+  test.concurrent.each(["server.stop(); process.exit(0);", "process.exit(0);"])(
+    "delivers a response written in the same turn as %s",
+    async exit => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+            const server = Bun.serve({
+              port: 0, hostname: "127.0.0.1", tls: ${JSON.stringify(tls)}, http3: true, http1: false,
+              fetch() {
+                const response = new Promise(resolve => setImmediate(resolve, new Response("last")));
+                response.then(() => queueMicrotask(() => { ${exit} }));
+                return response;
+              },
+            });
+            console.log(server.port);
+          `,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const { value } = await proc.stdout.getReader().read();
+      expect(await fetchH3(Number(new TextDecoder().decode(value)), "/").then(res => res.text())).toBe("last");
+      expect(await proc.exited).toBe(0);
+    },
+  );
 
   test("frees the port when only an idle connection is left", async () => {
     const options = { hostname: "127.0.0.1", tls, http3: true, http1: false, fetch: () => new Response("ok") };

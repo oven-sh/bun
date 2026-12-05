@@ -16,6 +16,8 @@ mod native_test_shims;
 pub mod error;
 pub use error::{Error, Result};
 
+pub enum LinkedSignatures {}
+
 pub use bun_resolver::fs as bun_fs;
 pub use bun_resolver::node_fallbacks as bun_node_fallbacks;
 
@@ -408,44 +410,23 @@ bun_dispatch::link_interface! {
         fn log_for_resolution_failures(abs_path: &[u8], graph: bake_types::Graph) -> *mut bun_ast::Log;
         fn finalize_bundle(bv2: *mut bundle_v2::BundleV2<'_>, result: bundle_v2::DevServerOutput<'_>) -> Result<(), crate::Error>;
         fn handle_parse_task_failure(err: crate::Error, graph: bake_types::Graph, abs_path: &[u8], log: *const bun_ast::Log, bv2: *mut bundle_v2::BundleV2<'_>) -> Result<(), crate::Error>;
-        fn put_or_overwrite_asset(path: *const (), contents: &[u8], content_hash: u64) -> Result<(), crate::Error>;
+        fn put_or_overwrite_asset(path: &bun_paths::fs::Path<'_>, contents: &[u8], content_hash: u64) -> Result<(), crate::Error>;
         fn track_resolution_failure(import_source: &[u8], specifier: &[u8], renderer: bake_types::Graph, loader: bun_ast::Loader) -> Result<(), crate::Error>;
         fn is_file_cached(abs_path: &[u8], side: bake_types::Graph) -> Option<bake_types::CacheEntry>;
         fn asset_hash(abs_path: &[u8]) -> Option<u64>;
-        fn current_bundle_start_data() -> *mut ();
+        fn current_bundle_start_data() -> *mut bundle_v2::DevServerInput;
         fn register_barrel_with_deferrals(path: &[u8]) -> Result<(), crate::Error>;
         fn register_barrel_export(barrel_path: &[u8], alias: &[u8]);
     }
 }
 // SAFETY: the handle is `{ kind, owner: *mut () }`; the raw pointer is what
 // defeats the auto-impl. `owner` is the single per-process `bake::DevServer`
-// (established at `unsafe fn new()`), which outlives every bundler worker
+// (established at `unsafe fn of()`), which outlives every bundler worker
 // thread that carries this handle; thread-safety of each dispatched method is
 // upheld by the `link_impl_DevServerHandle!` bodies, not by the handle itself.
 unsafe impl Send for DevServerHandle {}
 // SAFETY: see `Send` above — sharing the tagged pointer is sound for the same reason.
 unsafe impl Sync for DevServerHandle {}
-
-// VirtualMachine accessors for `normalize_specifier` / `get_loader_and_virtual_source`.
-// `bun_runtime::jsc_hooks` provides the `Runtime` arm.
-bun_dispatch::link_interface! {
-    pub VmLoaderCtx[Runtime] {
-        fn origin_host() -> &'static [u8];
-        fn origin_path() -> &'static [u8];
-        fn loaders() -> *const bun_collections::StringArrayHashMap<bun_ast::Loader>;
-        fn eval_source() -> Option<*const bun_ast::Source<'static>>;
-        // The path of the entry module, `None` when there is none (`bun bake`).
-        fn main() -> Option<&'static [u8]>;
-        fn read_dir_info_package_json(dir: &[u8]) -> Option<&'static bun_resolver::PackageJSON>;
-        fn is_blob_url(specifier: &[u8]) -> bool;
-        fn resolve_blob(specifier: &[u8]) -> Option<options::OpaqueBlob>;
-        fn blob_loader(blob: options::OpaqueBlob) -> Option<bun_ast::Loader>;
-        fn blob_store_path(blob: options::OpaqueBlob) -> Option<&'static [u8]>;
-        fn blob_needs_read_file(blob: options::OpaqueBlob) -> bool;
-        fn blob_shared_view(blob: options::OpaqueBlob) -> &'static [u8];
-        fn blob_deinit(blob: options::OpaqueBlob);
-    }
-}
 
 // `OutputFile.Options` field defaults. Kept here rather than in `OutputFile.rs` so the
 // derive-free struct stays codegen-friendly while every `init(..)` call site

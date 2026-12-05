@@ -137,6 +137,7 @@ checksum = "5d20789868f4b01b2f2caec9f5c4e0213b41e3e5702a50157d699ae31ced2fcb"
 name = "bun_alloc"
 version = "0.0.0"
 dependencies = [
+ "bun_dispatch",
  "bun_mimalloc_sys",
  "bun_wyhash",
  "libc",
@@ -536,6 +537,7 @@ name = "bun_cron"
 version = "0.0.0"
 dependencies = [
  "bstr",
+ "bun_alloc",
  "bun_core",
  "thiserror",
 ]
@@ -629,6 +631,7 @@ dependencies = [
 name = "bun_dns_client"
 version = "0.0.0"
 dependencies = [
+ "bun_alloc",
  "bun_collections",
  "bun_core",
  "bun_wyhash",
@@ -821,6 +824,7 @@ name = "bun_http1"
 version = "0.0.0"
 dependencies = [
  "bitflags",
+ "bun_alloc",
  "bun_core",
  "bun_http_types",
  "thiserror",
@@ -928,7 +932,6 @@ dependencies = [
  "bun_collections",
  "bun_core",
  "bun_crash_handler",
- "bun_dns",
  "bun_dotenv",
  "bun_errno",
  "bun_event_loop",
@@ -994,6 +997,7 @@ dependencies = [
  "bun_paths",
  "bun_semver",
  "bun_wyhash",
+ "bun_yarr",
  "strum",
 ]
 
@@ -1025,6 +1029,7 @@ name = "bun_iocp"
 version = "0.0.0"
 dependencies = [
  "bitflags",
+ "bun_alloc",
  "bun_core",
  "bun_ptr",
  "bun_sys",
@@ -1158,12 +1163,14 @@ dependencies = [
  "bun_simdutf_sys",
  "bun_sourcemap",
  "bun_spawn",
+ "bun_standalone_graph",
  "bun_sys",
  "bun_threading",
  "bun_url",
  "bun_uws",
  "bun_watcher",
  "bun_wyhash",
+ "bun_yarr",
  "libc",
  "scopeguard",
  "strum",
@@ -1447,6 +1454,7 @@ dependencies = [
  "bun_sys",
  "bun_url",
  "bun_wyhash",
+ "bun_yarr",
  "const_format",
  "enum-map",
  "strum",
@@ -2157,6 +2165,7 @@ name = "bun_text_diff"
 version = "0.0.0"
 dependencies = [
  "bstr",
+ "bun_alloc",
  "bun_core",
  "bun_wyhash",
 ]
@@ -2280,6 +2289,7 @@ dependencies = [
 name = "bun_websocket"
 version = "0.0.0"
 dependencies = [
+ "bun_alloc",
  "bun_base64",
  "bun_collections",
  "bun_core",
@@ -2312,6 +2322,10 @@ dependencies = [
 [[package]]
 name = "bun_yarr"
 version = "0.0.0"
+dependencies = [
+ "bun_core",
+ "bun_opaque",
+]
 
 [[package]]
 name = "bun_zip"

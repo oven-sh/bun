@@ -71,7 +71,7 @@ pub(super) struct Offsets {
 
 pub(super) const MOST_PARAMETERS: usize = 32;
 
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_bundler)]
 fn __bun_runtime_engine_for_c() -> bun_cc::Engine {
     let offsets = Bun__FFI__offsets();
     bun_cc::Engine {
@@ -113,7 +113,7 @@ pub(super) fn backend(engine: Engine) -> Option<Backend> {
     bun_removable_features::call_removable!(Jit, ReturnDefault, backend_of, engine)
 }
 
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_bundler)]
 fn __bun_runtime_backend_for_c() -> Option<Backend> {
     backend(Engine::StartsWhenNeeded)
 }

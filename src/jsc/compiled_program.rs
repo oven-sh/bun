@@ -1045,7 +1045,7 @@ pub(crate) fn use_no_image_on_this_thread(specifier: &[u8]) {
     }
 }
 
-pub(crate) fn use_image(graph: &'static dyn StandaloneModuleGraph) {
+pub(crate) fn use_image(graph: &'static bun_standalone_graph::Graph) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     let Some(program) = graph.compiled_program() else {
         return;
@@ -1258,9 +1258,6 @@ mod tests {
             None
         }
         fn base_public_path_with_default_suffix(&self) -> &'static [u8] {
-            b""
-        }
-        fn compile_exec_argv(&self) -> &[u8] {
             b""
         }
         fn compiled_program(&self) -> Option<&CompiledProgram> {

@@ -46,6 +46,7 @@ import { join } from "node:path";
 import { Duplex, duplexPair } from "node:stream";
 import { createServer as createTLSServer, connect as tlsConnect, TLSSocket } from "node:tls";
 import { getSystemErrorMap } from "node:util";
+import { reservedPort } from "../../../_util/reserved-port";
 
 const socket_domain = tmpdirSync();
 
@@ -703,11 +704,7 @@ describe("net.Socket write", () => {
 });
 
 it("should handle connection error", async () => {
-  // Bind a port and release it so connecting to it is refused.
-  const probe = createServer();
-  await once(probe.listen(0, "127.0.0.1"), "listening");
-  const { port } = probe.address() as import("node:net").AddressInfo;
-  await new Promise(resolve => probe.close(resolve));
+  const port = await reservedPort();
 
   const { promise: closed, resolve, reject } = Promise.withResolvers<void>();
   const events: unknown[] = [];
@@ -1343,13 +1340,8 @@ describe("net.connect({ localPort }) with multiple lookup addresses #30697", () 
 
       // Non-zero localPort is required to enter the branch that used to
       // crash, and the local bind is actually applied during connect, so it
-      // must be a free unprivileged port: grab an ephemeral one and release it.
-      const { promise: probing, resolve: onProbe, reject: onProbeError } = Promise.withResolvers<number>();
-      const probe = createServer();
-      probe.once("error", onProbeError);
-      probe.listen(0, "127.0.0.1", () => onProbe((probe.address() as { port: number }).port));
-      const localPort = await probing;
-      await new Promise(resolve => probe.close(resolve));
+      // must be a free unprivileged port.
+      const localPort = await reservedPort();
 
       const { promise: connected, resolve: onConnect, reject: onError } = Promise.withResolvers<void>();
       const client = new Socket();
@@ -4051,19 +4043,15 @@ describe("writes under cork()", () => {
 // sequential/test-net-localport.js order-dependent in CI. Windows is skipped
 // because libuv intentionally does not set SO_REUSEADDR there.
 it.skipIf(isWindows)("connect({ localPort }) succeeds when the local port has TIME_WAIT sockets", async () => {
-  // Reserve a port and release it so nothing else is listening on it.
-  const probe = createServer();
-  await new Promise<void>((resolve, reject) => {
-    probe.on("error", reject);
-    probe.listen(0, "127.0.0.1", resolve);
-  });
-  const localPort = (probe.address() as import("node:net").AddressInfo).port;
-  await new Promise<void>(r => probe.close(() => r()));
+  // First, so that it does not get the port of a client below: that pair of ports is in TIME_WAIT itself.
+  const target = createServer(c => c.end());
+  try {
+    await once(target.listen(0, "127.0.0.1"), "listening");
+    const targetPort = (target.address() as import("node:net").AddressInfo).port;
 
-  // Leave a few server-side TIME_WAIT sockets on localPort: the server sends
-  // and then active-closes each connection, which is what puts its local end
-  // (localPort) into TIME_WAIT.
-  {
+    // Leave a few server-side TIME_WAIT sockets on localPort: the server sends
+    // and then active-closes each connection, which is what puts its local end
+    // (localPort) into TIME_WAIT.
     const { promise: drained, resolve: onDrained } = Promise.withResolvers<void>();
     let accepted = 0;
     let closed = 0;
@@ -4074,28 +4062,18 @@ it.skipIf(isWindows)("connect({ localPort }) succeeds when the local port has TI
         if (++closed === 4) onDrained();
       });
     });
-    await new Promise<void>((resolve, reject) => {
-      waitServer.on("error", reject);
-      waitServer.listen(localPort, "127.0.0.1", resolve);
-    });
+    await once(waitServer.listen(0, "127.0.0.1"), "listening");
+    const localPort = (waitServer.address() as import("node:net").AddressInfo).port;
     for (let i = 0; i < 4; i++) {
       const c = connect(localPort, "127.0.0.1");
       c.on("error", () => {});
       c.resume();
     }
     await drained;
-  }
 
-  // Now bind an outgoing connection's local port to localPort. Without
-  // SO_REUSEADDR the kernel rejects this with EADDRINUSE while the TIME_WAIT
-  // entries exist.
-  const target = createServer(c => c.end());
-  try {
-    await new Promise<void>((resolve, reject) => {
-      target.on("error", reject);
-      target.listen(0, "127.0.0.1", resolve);
-    });
-    const targetPort = (target.address() as import("node:net").AddressInfo).port;
+    // Now bind an outgoing connection's local port to localPort. Without
+    // SO_REUSEADDR the kernel rejects this with EADDRINUSE while the TIME_WAIT
+    // entries exist.
     const { promise, resolve, reject } = Promise.withResolvers<Socket>();
     const c = connect({ host: "127.0.0.1", port: targetPort, localPort });
     c.on("connect", () => resolve(c));

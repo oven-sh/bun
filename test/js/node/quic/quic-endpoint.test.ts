@@ -1375,6 +1375,45 @@ describe.skipIf(isWindows)("endpoint UDP socket options", () => {
   });
 });
 
+test.concurrent.each([
+  ["in ondatagram", (destroy: () => void) => destroy()],
+  ["a microtask after ondatagram", queueMicrotask],
+])("a session that is destroyed %s sends one packet, its ACK", async (_, when) => {
+  const transportParams = { maxDatagramFrameSize: 1200 };
+  const sentByDestroy = Promise.withResolvers<bigint>();
+  const gotToken = Promise.withResolvers<void>();
+  await using server = await listen(
+    session => {
+      session.ondatagram = () =>
+        when(() => {
+          const before = server.stats.packetsSent;
+          session.destroy();
+          sentByDestroy.resolve(server.stats.packetsSent - before);
+        });
+    },
+    {
+      endpoint: { disableStatelessReset: true },
+      sni: { "*": { keys: [key], certs: [cert] } },
+      alpn: ["quic-test"],
+      transportParams,
+    },
+  );
+  const session = await connect(server.address!, {
+    alpn: "quic-test",
+    verifyPeer: "manual",
+    reuseEndpoint: false,
+    transportParams,
+    onnewtoken: () => gotToken.resolve(),
+    onerror() {},
+  } as SessionOptions);
+  // The last that the server sends on its own.
+  await Promise.all([session.opened, Promise.race([gotToken.promise, session.closed])]);
+  await session.sendDatagram(new Uint8Array([1]));
+  // destroy() without options sends no CONNECTION_CLOSE.
+  expect(await Promise.race([sentByDestroy.promise, session.closed])).toBe(1n);
+  session.destroy();
+});
+
 describe("node:quic in a Worker", () => {
   test("worker.terminate() doesn't crash with live sessions and streams", async () => {
     await using proc = Bun.spawn({

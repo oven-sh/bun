@@ -291,9 +291,7 @@ describe.concurrent.each([
         ${blackholeHelper}
         const { sweepSocketTimers } = require("bun:internal-for-testing");
 
-        const free = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-        const port = free.port;
-        free.stop(true);
+        const port = ${await reservedPort()};
         blackhole("127.0.0.2", port);
         blackhole("127.0.0.3", port);
         const host = "he-timeout-" + port + ".test";

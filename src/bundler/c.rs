@@ -32,17 +32,25 @@ impl Place {
     }
 }
 
+/// The JavaScript that calls the functions.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Callers {
+    HaveJit,
+    AreCompiledAhead,
+}
+
 pub(crate) fn compile_for_bundle(
     options: &BundleOptions,
     path: &[u8],
     contents: &[u8],
     place: Place,
+    callers: Callers,
     headers: &mut dyn FnMut(Vec<u8>),
 ) -> Result<Vec<u8>, Box<Msg>> {
     if !options.target.is_bun() {
         return Err(message("To import a C file, set target to \"bun\""));
     }
-    compiler::compile_for_bundle(options, path, contents, place, headers)
+    compiler::compile_for_bundle(options, path, contents, place, callers, headers)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -61,6 +69,7 @@ pub mod compiler {
         _: &[u8],
         _: &[u8],
         _: super::Place,
+        _: super::Callers,
         _: &mut dyn FnMut(Vec<u8>),
     ) -> Result<Vec<u8>, Box<Msg>> {
         Err(unsupported_platform())
@@ -77,12 +86,12 @@ pub mod compiler {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod compiler {
-    use super::Place;
+    use super::{Callers, Place};
     use crate::options::BundleOptions;
     use bun_ast::{Location, Msg};
     use bun_cc::relocatable::{Role, is_compiled, is_for, role_of, set_role};
     use bun_cc::segments::{Outline, damaged};
-    use bun_cc::{Arch, Diagnostic, Installed, Options, Sink, Source, Target};
+    use bun_cc::{Arch, Diagnostic, Engine, Installed, Options, Sink, Source, Target};
     use bun_cc_runtime::{Backend, Program, Purpose, System, append_with_huge_pages};
     use bun_core::env::{Architecture, OperatingSystem};
     use bun_core::{Mutex, ZStr, env_var, strings};
@@ -431,6 +440,7 @@ pub mod compiler {
 
     unsafe extern "Rust" {
         safe fn __bun_runtime_backend_for_c() -> Option<Backend>;
+        safe fn __bun_runtime_engine_for_c() -> Engine;
     }
 
     fn target_for(target: CompileTarget) -> Option<Target> {
@@ -492,6 +502,7 @@ pub mod compiler {
         path: &[u8],
         contents: &[u8],
         place: Place,
+        callers: Callers,
         headers: &mut dyn FnMut(Vec<u8>),
     ) -> Result<Vec<u8>, Box<Msg>> {
         let Some(target) = target_for(options.target_of_c) else {
@@ -510,10 +521,13 @@ pub mod compiler {
         } else if is_compiled(contents) {
             return Err(message_of(&damaged()));
         }
-        let contents = Some(contents);
+        let (contents, mut for_c) = (Some(contents), Options::new(target));
+        if role == Role::Library && callers == Callers::AreCompiledAhead {
+            for_c.entries_for = Some(__bun_runtime_engine_for_c());
+        }
         match compile(
             Arc::new(Build),
-            Options::new(target),
+            for_c,
             Purpose::Relocate,
             __bun_runtime_backend_for_c(),
             &[Source { path, contents }],

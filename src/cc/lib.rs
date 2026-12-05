@@ -11,6 +11,7 @@ mod asm;
 mod builtin;
 mod complex;
 mod decl;
+mod entries;
 mod expr;
 mod features;
 mod flags;
@@ -41,6 +42,7 @@ mod wide;
 mod x64;
 
 pub use asm::{Bound, Manner};
+pub use entries::Engine;
 pub use features::this_machine_has;
 pub use float::{float_from_half, half_from_double, half_from_long_double};
 pub use ir::{FnIr, Node, Scope, Stmt, Var, hash_of_declarations};

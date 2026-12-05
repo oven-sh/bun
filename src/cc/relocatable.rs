@@ -4,7 +4,7 @@ use crate::program::Interface;
 use crate::target::Target;
 
 const MAGIC: &[u8] = b"\0bun cc\0";
-pub(crate) const VERSION: u32 = 7;
+pub(crate) const VERSION: u32 = 8;
 /// In place of the index among the programs of an executable.
 const FOLLOWS: u32 = u32::MAX;
 
@@ -98,6 +98,7 @@ fn table(link: &Link, addresses: Vec<[u32; 2]>, interface: &Interface) -> Vec<u8
     for export in &interface.exports {
         out.bytes(&export.name);
         out.word((export.address as u64 - link.base) as u32);
+        out.word(export.entry.map_or(0, |it| (it as u64 - link.base) as u32));
         out.word(export.signature.is_variadic as u32);
         out.word(export.signature.result as u32);
         out.words(export.signature.parameters.iter().map(|&t| t as u32));

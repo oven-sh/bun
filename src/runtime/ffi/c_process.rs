@@ -4,6 +4,7 @@ use bun_bundler::c::compiler::Find;
 use bun_cc::{Export, Interface};
 use bun_cc_runtime::Backend;
 use bun_core::Mutex;
+use bun_jsc::JSType;
 use core::cell::Cell;
 use core::ffi::{CStr, c_int, c_void};
 use std::sync::Once;
@@ -50,6 +51,39 @@ unsafe extern "C" {
     safe fn Bun__onExit();
     fn Bun__C__optimize(input: *const c_void);
     safe fn Bun__C__hashOfDeclarations() -> u32;
+    pub(super) safe fn Bun__FFI__offsets() -> Offsets;
+    fn Bun__FFI__callSlowly();
+    fn Bun__FFI__valueOfResult();
+    fn Bun__FFI__copyShortText();
+}
+
+/// Mirrors `FFIFields` in `src/jsc/bindings/ffi.cpp`.
+#[repr(C)]
+pub(super) struct Offsets {
+    pub(super) js_array_buffer_view_offset_of_length: u32,
+    js_array_buffer_view_offset_of_byte_offset: u32,
+    pub(super) js_array_buffer_view_offset_of_vector: u32,
+    pub(super) js_cell_offset_of_type: u32,
+    pub(super) call_frame_argument_count_including_this_slot: u32,
+    call_frame_callee_slot: u32,
+    js_ffi_function_offset_of_target: u32,
+}
+
+pub(super) const MOST_PARAMETERS: usize = 32;
+
+#[unsafe(no_mangle)]
+fn __bun_runtime_engine_for_c() -> bun_cc::Engine {
+    let offsets = Bun__FFI__offsets();
+    bun_cc::Engine {
+        slot_of_callee: offsets.call_frame_callee_slot,
+        slot_of_count: offsets.call_frame_argument_count_including_this_slot,
+        slot_of_arguments: bun_jsc::sizes::BUN_FFI_POINTER_OFFSET_TO_ARGUMENTS_LIST as u32,
+        offset_of_type: offsets.js_cell_offset_of_type,
+        offset_of_vector: offsets.js_array_buffer_view_offset_of_vector,
+        offset_of_target: offsets.js_ffi_function_offset_of_target,
+        types_of_views: [JSType::MIN_TYPED_ARRAY.0, JSType::MAX_TYPED_ARRAY.0],
+        most_parameters: MOST_PARAMETERS,
+    }
 }
 
 unsafe extern "C" fn initialize_and_optimize(input: *const c_void) {
@@ -174,6 +208,9 @@ pub(super) fn symbol(name: &CStr, find: Find<'_>) -> *const c_void {
         b"at_quick_exit" => at_quick_exit as *const c_void,
         b"quick_exit" => quick_exit as *const c_void,
         b"napi_module_register" => napi_module_register as *const c_void,
+        b"__bun_cc_call_slowly" => Bun__FFI__callSlowly as *const c_void,
+        b"__bun_cc_value_of_result" => Bun__FFI__valueOfResult as *const c_void,
+        b"__bun_cc_copy_short_text" => Bun__FFI__copyShortText as *const c_void,
         _ => os::symbol(name, find),
     }
 }

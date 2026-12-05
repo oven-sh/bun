@@ -441,6 +441,10 @@ fn exports(from: &mut Reader<'_>, address: &dyn Fn(u32) -> Option<usize>) -> Opt
         interface.exports.push(Export {
             name: from.bytes()?.to_vec(),
             address: address(from.word()?)?,
+            entry: match from.word()? {
+                0 => None,
+                at => Some(address(at)?),
+            },
             signature: Signature {
                 is_variadic: from.word()? != 0,
                 result: value_type(from.word()?),

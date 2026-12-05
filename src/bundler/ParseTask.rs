@@ -2223,6 +2223,7 @@ pub mod parse_worker {
                 file_path.text,
                 contents,
                 crate::c::Place::in_bundle(topts, task.is_entry_point),
+                crate::c::Callers::HaveJit,
                 &mut |header| headers_to_watch.push(header),
             );
             &*bump.alloc_slice_copy(&compiled.map_err(|error| {

@@ -53,8 +53,9 @@ impl EmbeddedFiles {
                 (listener.0)(&from_native(&header));
             }
         };
-        let options = context.options();
-        let compiled = c::compile_for_bundle(options, file.path, file.contents, place, &mut watch)?;
+        let (options, callers) = (context.options(), c::Callers::AreCompiledAhead);
+        let (path, contents) = (file.path, file.contents);
+        let compiled = c::compile_for_bundle(options, path, contents, place, callers, &mut watch)?;
         let mut all = self.compiled_c.lock();
         Ok(Arc::clone(
             all.entry(key).or_insert_with(|| compiled.into()),

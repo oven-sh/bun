@@ -1,4 +1,5 @@
 use crate::asm::is_assembly;
+use crate::entries::Engine;
 use crate::features::{self, Features};
 use crate::ir::{AGG, F64, FN_ASM, FnIr, I8, I32, Ir, labels_of_asm};
 use crate::lex::{Text, tidy};
@@ -174,6 +175,8 @@ pub struct Options {
     pub optimizes_after: Option<u32>,
     /// Among the `static` functions. That takes longer.
     pub leaves_out_what_is_unused: bool,
+    /// For `Export::entry`.
+    pub entries_for: Option<Engine>,
 }
 
 #[derive(Clone)]
@@ -207,7 +210,7 @@ pub enum ValueType {
     Other,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Signature {
     pub result: ValueType,
     pub parameters: Vec<ValueType>,
@@ -219,6 +222,8 @@ pub struct Signature {
 pub struct Export {
     pub name: Vec<u8>,
     pub address: usize,
+    /// A host function of the engine that calls it.
+    pub entry: Option<usize>,
     pub signature: Signature,
 }
 
@@ -395,7 +400,7 @@ impl Tu {
             _ => ValueType::Other,
         }
     }
-    fn signature_for_export(&self, ty: Ty) -> Signature {
+    pub(crate) fn signature_for_export(&self, ty: Ty) -> Signature {
         let t = self.t(ty);
         // Without a prototype the caller promotes.
         let promote = |v| {
@@ -663,11 +668,16 @@ impl Tu {
             self.g.exported.push([g, self.index, ty]);
         }
     }
-    fn link_program(&mut self) -> Res<Interface> {
+    fn link_program(self: &mut Box<Tu>) -> Res<Interface> {
         self.g.link.add_given_objects();
         self.g.link.place_common();
         self.choose_among_weak_definitions();
         self.export_main_of_object();
+        let mut entries = Vec::new();
+        if let Some(engine) = self.g.options.entries_for {
+            entries = self.define_entries(engine)?;
+            self.g.link.add_given_objects();
+        }
         for f in core::mem::take(&mut self.g.may_define_labels) {
             match self.g.optimizes_ahead() {
                 true => self.g.link.want(f),
@@ -687,6 +697,7 @@ impl Tu {
             let listed = [&l.ctors, &l.dtors].into_iter().flatten().map(|it| it.1);
             let exported = self.g.exported.all().iter().map(|it| it[0]);
             let mut roots: Vec<u32> = listed.chain(exported).chain(asked_for).collect();
+            roots.extend(entries.iter().filter(|&&it| it != 0));
             roots.retain(|&f| l.defines(f));
             for f in roots {
                 l.want(f);
@@ -745,6 +756,8 @@ impl Tu {
             interface.exports.push(Export {
                 name: l.name(f).to_vec(),
                 address: l.final_address(f) as usize,
+                entry: (entries.get(i as usize).filter(|&&it| it != 0))
+                    .map(|&it| l.final_address(it) as usize),
                 signature,
             });
         }

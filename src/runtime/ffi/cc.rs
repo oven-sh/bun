@@ -40,7 +40,7 @@ mod platform {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod platform {
     use super::Request;
-    use crate::ffi::c_process::{self, Engine};
+    use crate::ffi::c_process::{self, Bun__FFI__offsets, Engine};
     use crate::ffi::ffi_body::{Function, throw_if_disabled};
     use crate::removed_feature::throw_for_removed_feature;
     use bstr::BStr;
@@ -53,20 +53,6 @@ mod platform {
     use core::ffi::{CStr, c_void};
     use core::mem::ManuallyDrop;
     use std::sync::Arc;
-
-    /// Mirrors `FFIFields` in `src/jsc/bindings/ffi.cpp`.
-    #[repr(C)]
-    struct Offsets {
-        js_array_buffer_view_offset_of_length: u32,
-        js_array_buffer_view_offset_of_byte_offset: u32,
-        js_array_buffer_view_offset_of_vector: u32,
-        js_cell_offset_of_type: u32,
-        call_frame_argument_count_including_this_slot: u32,
-    }
-
-    unsafe extern "C" {
-        safe fn Bun__FFI__offsets() -> Offsets;
-    }
 
     struct Code {
         program: Program,

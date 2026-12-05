@@ -228,15 +228,13 @@ impl Global {
             return (known.1 != u32::MAX).then_some(known.1);
         }
         let own = path.strip_prefix(OWN_HEADERS).map(own_header);
-        let loaded = self
-            .text
-            .add_file(|text| match own.or_else(|| contents.map(Some)) {
-                None => self.link.host.read_file(path, Sink(text)),
-                Some(at_hand) => at_hand.is_some_and(|contents| {
-                    let room = Sink(text).with_room(contents.len());
-                    room.map(|it| it.extend_from_slice(contents)).is_some()
-                }),
-            });
+        let loaded = self.text.add_file(|text| match contents.map(Some).or(own) {
+            None => self.link.host.read_file(path, Sink(text)),
+            Some(at_hand) => at_hand.is_some_and(|contents| {
+                let room = Sink(text).with_room(contents.len());
+                room.map(|it| it.extend_from_slice(contents)).is_some()
+            }),
+        });
         let f = loaded.map(|(start, len)| {
             self.bytes_read += len as u64;
             let file = File {
@@ -1278,10 +1276,13 @@ impl Tu {
         }
         Ok(())
     }
-    pub(crate) fn start_main(&mut self, f: u32) {
+    pub(crate) fn start_without_prelude(&mut self, f: u32) {
         (self.main, self.file) = (f, f);
         self.dir = -1;
         self.p = self.g.files[f as usize].start as usize - 1;
+    }
+    pub(crate) fn start_main(&mut self, f: u32) {
+        self.start_without_prelude(f);
         self.frames.push(Frame {
             p: self.p,
             file: f,

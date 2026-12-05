@@ -2,6 +2,7 @@
 #include "root.h"
 
 #include <JavaScriptCore/BunFFI.h>
+#include <JavaScriptCore/FFICallHost.h>
 #include <JavaScriptCore/FFIConversions.h>
 #include <JavaScriptCore/FFISignature.h>
 #include <JavaScriptCore/FFIStubs.h>
@@ -31,7 +32,17 @@ static JSC::EncodedJSValue throwBuiltWithoutFFI(JSC::JSGlobalObject* globalObjec
     return {};
 }
 
-extern "C" JSC::EncodedJSValue Bun__CreateJSCFFIFunction(Zig::GlobalObject* globalObject, const EncodedSlice*, const uint8_t*, unsigned, uint8_t, void*, JSC::EncodedJSValue)
+extern "C" JSC::EncodedJSValue Bun__CreateJSCFFIFunction(Zig::GlobalObject* globalObject, const EncodedSlice*, const uint8_t*, unsigned, uint8_t, void*, JSC::EncodedJSValue, JSC::NativeFunction::Ptr)
+{
+    return throwBuiltWithoutFFI(globalObject);
+}
+
+extern "C" JSC::EncodedJSValue Bun__FFI__callSlowly(JSC::JSGlobalObject* globalObject, JSC::CallFrame*)
+{
+    return throwBuiltWithoutFFI(globalObject);
+}
+
+extern "C" JSC::EncodedJSValue Bun__FFI__valueOfResult(JSC::JSGlobalObject* globalObject, JSC::CallFrame*, uint64_t)
 {
     return throwBuiltWithoutFFI(globalObject);
 }
@@ -78,7 +89,8 @@ extern "C" JSC::EncodedJSValue Bun__CreateJSCFFIFunction(
     unsigned argCount,
     uint8_t returnType,
     void* target,
-    JSC::EncodedJSValue ownerValue)
+    JSC::EncodedJSValue ownerValue,
+    JSC::NativeFunction::Ptr hostFunction)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -97,12 +109,26 @@ extern "C" JSC::EncodedJSValue Bun__CreateJSCFFIFunction(
     JSC::JSObject* owner = JSC::JSValue::decode(ownerValue).getObject();
 
     WTF::String name = symbolName ? Zig::toStringCopy(*symbolName) : WTF::String();
-    JSC::JSFFIFunction* function = JSC::JSFFIFunction::create(vm, globalObject, globalObject->ffiFunctionStructure(), signature.releaseNonNull(), target, name, owner, nullptr);
+    JSC::JSFFIFunction* function = JSC::JSFFIFunction::create(vm, globalObject, globalObject->ffiFunctionStructure(), signature.releaseNonNull(), target, name, owner, nullptr, hostFunction);
     RETURN_IF_EXCEPTION(scope, {});
     if (!function)
         RELEASE_AND_RETURN(scope, {});
 
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(function));
+}
+
+// For src/cc/entries.h, which follows the calling convention of the system.
+extern "C" JSC::EncodedJSValue Bun__FFI__callSlowly(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame)
+{
+    return JSC::FFI::ffiHostCall(globalObject, callFrame);
+}
+
+extern "C" JSC::EncodedJSValue Bun__FFI__valueOfResult(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame, uint64_t result)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    RETURN_IF_EXCEPTION(scope, {});
+    auto type = uncheckedDowncast<JSC::JSFFIFunction>(callFrame->jsCallee())->signature().returnType();
+    RELEASE_AND_RETURN(scope, JSC::JSValue::encode(JSC::FFI::jsValueFromSlot(globalObject, globalObject->ffiContext(), type, result)));
 }
 
 // The caller in JavaScript does not pass a `napi_env`.
@@ -269,6 +295,17 @@ extern "C" uint64_t Bun__FFI__jsValueToSlotSlow(JSC::JSGlobalObject* globalObjec
 extern "C" JSC::EncodedJSValue Bun__CreateFunctionForNapiCallback(napi_env env, const EncodedSlice* symbolName, napi_callback callback)
 {
     return JSC::JSValue::encode(Zig::NapiClass::create(env->vm(), env, Zig::toStringCopy(*symbolName), callback, nullptr, 0, nullptr));
+}
+
+extern "C" bool Bun__FFI__copyShortText(JSC::JSCell* cell, char* into, size_t room)
+{
+    auto* string = dynamicDowncast<JSC::JSString>(cell);
+    auto* impl = string ? string->tryGetValueImpl() : nullptr;
+    if (!impl || !impl->is8Bit() || impl->length() >= room || !charactersAreAllASCII(impl->span8()))
+        return false;
+    memcpy(into, impl->span8().data(), impl->length());
+    into[impl->length()] = 0;
+    return true;
 }
 
 extern "C" bool Bun__FFI__isDisabled()

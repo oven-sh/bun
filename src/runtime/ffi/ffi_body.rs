@@ -41,6 +41,7 @@ unsafe extern "C" {
         return_type: u8,
         target: *mut c_void,
         owner: JSValue,
+        host_function: *const c_void,
     ) -> JSValue;
 
     fn Bun__CreateJSCFFICallback(
@@ -78,6 +79,7 @@ fn create_jsc_ffi_function(
             function.return_type as u8,
             target,
             owner,
+            core::ptr::null(),
         )
     })
 }

@@ -169,7 +169,8 @@ mod platform {
     use super::*;
     use crate::ffi::abi_type::ABIType;
     use crate::ffi::c_process::{
-        self, Alone, Arguments, Engine, NapiModule, arguments_for, before_exit, symbol,
+        self, Alone, Arguments, Engine, MOST_PARAMETERS, NapiModule, arguments_for, before_exit,
+        symbol,
     };
     use crate::ffi::c_segments::{self, copy_ahead};
     use crate::ffi::ffi_body::{
@@ -386,8 +387,6 @@ mod platform {
         })
     }
 
-    const MOST_PARAMETERS: usize = 32;
-
     fn is_napi_callback(signature: &Signature) -> bool {
         signature.result == ValueType::NapiValue
             && signature.parameters == [ValueType::NapiEnv, ValueType::NapiCallbackInfo]
@@ -525,6 +524,7 @@ mod platform {
                 tag(signature.result),
                 export.address as *mut c_void,
                 JSValue::UNDEFINED,
+                export.entry.unwrap_or(0) as *const c_void,
             )
         })
     }

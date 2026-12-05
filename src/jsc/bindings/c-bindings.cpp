@@ -1,5 +1,6 @@
 // when we don't want to use @cInclude, we can just stick wrapper functions here
 #include "root.h"
+#include "BunSignalActions.h"
 #include "OwnedFd.h"
 #include <cstdio>
 #include <cstdlib>
@@ -879,6 +880,8 @@ extern "C" void bun_initialize_process()
 #if OS(LINUX)
     // A seccomp policy may trap bun_close_range.
     installSIGSYSHandler();
+
+    Bun::findDefinitionsForSignalHandler();
 
     // Prevent leaking inherited file descriptors on Linux
     // This is less of an issue for macOS due to posix_spawn

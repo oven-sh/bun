@@ -293,10 +293,10 @@ async function build(directory: string, file: string, ...furtherEntryPoints: str
   return executable;
 }
 
-async function buildLibrary(directory: string) {
+async function buildLibrary(directory: string, ...flags: string[]) {
   const path = join(directory, "libtakes.so");
   const built = await run(
-    [compiler!, "-shared", "-fPIC", "-w", "-o", path, "library.c", "-lpthread", "-ldl"],
+    [compiler!, "-shared", "-fPIC", "-w", ...flags, "-o", path, "library.c", "-lpthread", "-ldl"],
     directory,
   );
   expect(built).toMatchObject({ exitCode: 0 });
@@ -573,4 +573,52 @@ describe.skipIf(skipped).concurrent("reading a property of null throws a TypeErr
       signalCode: null,
     });
   }, 120_000);
+});
+
+const signalsWhileAnotherThreadLoads = `#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static void require(int holds, const char* text) { if (!holds) { write(2, text, strlen(text)); _exit(2); } }
+static int threads(void) { struct stat folder; require(!stat("/proc/self/task", &folder), "no /proc"); return folder.st_nlink; }
+static void handle(int n) { sigset_t set; pthread_sigmask(SIG_BLOCK, 0, &set); sigprocmask(SIG_BLOCK, 0, &set); _exit(70); }
+static void* load(void* path) { dlopen(path, RTLD_NOW); _exit(1); }
+static void* send_signal(void* unused)
+{
+    int before = threads();
+    // System calls, so that the handler is the first to call the functions.
+    unsigned long all = ~0ul, action[4] = { 0 };
+    syscall(SYS_rt_sigprocmask, SIG_BLOCK, &all, 0, 8);
+    while (action[0] <= 1) syscall(SYS_rt_sigaction, SIGINT, 0, action, 8);
+    signal(SIGUSR2, handle);
+    pthread_t thread;
+    // open() returns when the loader has opened the other end, from which it reads for good.
+    require(!pthread_create(&thread, 0, load, "./fifo") && open("./fifo", O_WRONLY) >= 0, "no thread is in the loader");
+    require(threads() == before + 1, "Bun has started a thread, for which it calls the functions");
+    kill(getpid(), SENT);
+    return 0;
+}
+__attribute__((constructor)) static void start(void)
+{
+    pthread_t thread;
+    require(!mkfifo("./fifo", 0600) && !pthread_create(&thread, 0, send_signal, 0), "no FIFO, or no thread");
+}
+`;
+
+// The executable finds the definitions of libc with dlsym(), which waits for a dlopen() on another thread.
+test.concurrent.skipIf(skipped || !isLinux).each([
+  ["Bun", "SIGINT", { signalCode: "SIGINT" }],
+  ["a library", "SIGUSR2", { exitCode: 70 }],
+])("the handler of %s for %s does not wait for the loader", async (_, sent, end) => {
+  using directory = tempDir("aot-a-handler-and-the-loader", { "library.c": signalsWhileAnotherThreadLoads });
+  const path = await buildLibrary(String(directory), `-DSENT=${sent}`);
+  const preloaded = bunEnv.LD_PRELOAD ? `${path}:${bunEnv.LD_PRELOAD}` : path;
+  const command = ["env", `LD_PRELOAD=${preloaded}`, bunExe(), "exec", "yes > /dev/null"];
+  expect(await run(command, String(directory), {}, 60_000)).toMatchObject({ stdout: "", stderr: "", ...end });
 });

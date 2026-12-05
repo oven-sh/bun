@@ -277,39 +277,183 @@ mod tests {
     use bun_core::current_work::{Step, set_step_of_build, working_on};
     use core::ffi::c_void;
 
-    extern "C" fn work(_: *mut c_void) -> *mut c_void {
+    /// The step is that of the process, so one test at a time has it.
+    fn at_step<T>(step: Option<Step>, run: impl FnOnce() -> T) -> T {
+        static STEP_OF_BUILD: bun_threading::Mutex = bun_threading::Mutex::new();
+        let _alone = STEP_OF_BUILD.lock_guard();
+        set_step_of_build(step);
+        scopeguard::defer! { set_step_of_build(None) }
+        run()
+    }
+
+    fn has_signal_stack() -> bool {
         // SAFETY: all-zero is a valid `stack_t`.
         let mut current: libc::stack_t = unsafe { core::mem::zeroed() };
         // SAFETY: `current` is a valid out-pointer.
-        let ask = || unsafe { libc::sigaltstack(core::ptr::null(), &raw mut current) };
-        assert_eq!(working_on(Step::Check, b"/project/checked.ts", ask), 0);
-        core::ptr::without_provenance_mut(usize::from(current.ss_flags & libc::SS_DISABLE == 0))
+        let rc = unsafe { libc::sigaltstack(core::ptr::null(), &raw mut current) };
+        assert_eq!(rc, 0);
+        current.ss_flags & libc::SS_DISABLE == 0
+    }
+
+    extern "C" fn work(_: *mut c_void) -> *mut c_void {
+        let has = working_on(Step::Check, b"/project/checked.ts", has_signal_stack);
+        core::ptr::without_provenance_mut(usize::from(has))
     }
 
     /// Not a thread of `std`, which gives its own a stack for signals in a test.
-    fn has_signal_stack_at_work() -> bool {
+    fn on_new_thread(
+        start: extern "C" fn(*mut c_void) -> *mut c_void,
+        argument: *mut c_void,
+    ) -> *mut c_void {
         // SAFETY: all-zero is a valid `pthread_t` to write over.
         let mut thread: libc::pthread_t = unsafe { core::mem::zeroed() };
         let mut answer = core::ptr::null_mut();
         // SAFETY: the thread is joined before either place goes.
         unsafe {
-            let (attributes, argument) = (core::ptr::null(), core::ptr::null_mut());
             assert_eq!(
-                libc::pthread_create(&raw mut thread, attributes, work, argument),
+                libc::pthread_create(&raw mut thread, core::ptr::null(), start, argument),
                 0
             );
             assert_eq!(libc::pthread_join(thread, &raw mut answer), 0);
         }
-        !answer.is_null()
+        answer
+    }
+
+    fn has_signal_stack_at_work() -> bool {
+        !on_new_thread(work, core::ptr::null_mut()).is_null()
     }
 
     /// The handler that says where a build ran out of stack runs on that stack. `bun check` starts its threads without one.
     #[test]
     fn a_thread_at_work_has_a_stack_for_signals_in_a_build_alone() {
-        assert!(!has_signal_stack_at_work());
-        set_step_of_build(Some(Step::Check));
-        let has_in_build = has_signal_stack_at_work();
-        set_step_of_build(None);
-        assert!(has_in_build);
+        assert!(!at_step(None, has_signal_stack_at_work));
+        assert!(at_step(Some(Step::Check), has_signal_stack_at_work));
+    }
+
+    /// glibc runs the destructor of a key after those of `thread_local!`.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    mod end_of_thread {
+        use super::*;
+        use core::cell::Cell;
+        use core::ffi::c_int;
+
+        thread_local! {
+            static SMALLEST_SIZE: Cell<usize> = const { Cell::new(0) };
+            static STACK: Cell<(*mut c_void, usize)> = const { Cell::new((core::ptr::null_mut(), 0)) };
+            static IS_UNMAPPED: Cell<bool> = const { Cell::new(false) };
+        }
+
+        /// macOS compares the size also where `SS_DISABLE` makes it mean nothing.
+        ///
+        /// SAFETY: as that of libc, which it replaces in this program.
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn sigaltstack(
+            new: *const libc::stack_t,
+            old: *mut libc::stack_t,
+        ) -> c_int {
+            // SAFETY: the caller's contract.
+            unsafe {
+                if let Some(new) = new.as_ref() {
+                    if !new.ss_sp.is_null() {
+                        STACK.set((new.ss_sp, new.ss_size));
+                    }
+                    if new.ss_size < SMALLEST_SIZE.get() {
+                        return -1;
+                    }
+                }
+                libc::syscall(libc::SYS_sigaltstack, new, old) as c_int
+            }
+        }
+
+        /// SAFETY: as that of libc, which it replaces in this program.
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn munmap(address: *mut c_void, length: usize) -> c_int {
+            if (address, length) == STACK.get() {
+                IS_UNMAPPED.set(true);
+            }
+            // SAFETY: the caller's contract.
+            unsafe { libc::syscall(libc::SYS_munmap, address, length) as c_int }
+        }
+
+        #[derive(Debug, PartialEq)]
+        struct Left {
+            has_stack: bool,
+            is_unmapped: bool,
+        }
+
+        struct Case {
+            key: libc::pthread_key_t,
+            smallest_size: usize,
+            left: Option<Left>,
+        }
+
+        extern "C" fn work_and_end(case: *mut c_void) -> *mut c_void {
+            assert!(!work(case).is_null());
+            // SAFETY: `left_at_the_end` keeps it until this thread is joined.
+            unsafe {
+                SMALLEST_SIZE.set((*case.cast::<Case>()).smallest_size);
+                assert_eq!(
+                    libc::pthread_setspecific((*case.cast::<Case>()).key, case),
+                    0
+                );
+            }
+            core::ptr::null_mut()
+        }
+
+        extern "C" fn look_at_what_is_left(case: *mut c_void) {
+            let left = Left {
+                has_stack: has_signal_stack(),
+                is_unmapped: IS_UNMAPPED.get(),
+            };
+            // SAFETY: as in `work_and_end`.
+            unsafe { (*case.cast::<Case>()).left = Some(left) };
+        }
+
+        fn left_at_the_end(smallest_size: usize) -> Option<Left> {
+            let mut case = Case {
+                key: 0,
+                smallest_size,
+                left: None,
+            };
+            // SAFETY: it writes `key`.
+            let rc =
+                unsafe { libc::pthread_key_create(&raw mut case.key, Some(look_at_what_is_left)) };
+            assert_eq!(rc, 0);
+            on_new_thread(work_and_end, (&raw mut case).cast());
+            // SAFETY: the one thread that used it has ended.
+            unsafe { libc::pthread_key_delete(case.key) };
+            case.left
+        }
+
+        #[test]
+        fn a_stack_for_signals_is_unmapped_if_its_thread_no_longer_has_it() {
+            const MINSIGSTKSZ_OF_MACOS: usize = 32768;
+            let left = at_step(Some(Step::Check), || {
+                [MINSIGSTKSZ_OF_MACOS, usize::MAX].map(left_at_the_end)
+            });
+            let removed = Left {
+                has_stack: false,
+                is_unmapped: true,
+            };
+            let kept = Left {
+                has_stack: true,
+                is_unmapped: false,
+            };
+            assert_eq!(left, [Some(removed), Some(kept)]);
+        }
+
+        extern "C" fn work_with_every_stack_refused(_: *mut c_void) -> *mut c_void {
+            SMALLEST_SIZE.set(usize::MAX);
+            assert!(work(core::ptr::null_mut()).is_null());
+            core::ptr::without_provenance_mut(usize::from(IS_UNMAPPED.get()))
+        }
+
+        #[test]
+        fn a_stack_for_signals_that_is_refused_is_unmapped() {
+            let is_unmapped = at_step(Some(Step::Check), || {
+                on_new_thread(work_with_every_stack_refused, core::ptr::null_mut())
+            });
+            assert!(!is_unmapped.is_null());
+        }
     }
 }

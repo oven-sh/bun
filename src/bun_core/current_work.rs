@@ -117,14 +117,28 @@ impl Drop for SignalStack {
         let none = libc::stack_t {
             ss_sp: core::ptr::null_mut(),
             ss_flags: libc::SS_DISABLE,
-            ss_size: 0,
+            // macOS returns `ENOMEM` for less than `MINSIGSTKSZ`.
+            ss_size: GivesRecordBack::SIGNAL_STACK_SIZE,
         };
-        // SAFETY: the thread takes no signal on the mapping once it has none, and nobody else knows it.
-        unsafe {
-            libc::sigaltstack(&raw const none, core::ptr::null_mut());
-            libc::munmap(self.0.as_ptr(), GivesRecordBack::SIGNAL_STACK_SIZE);
+        // SAFETY: it reads `none`, which names no memory.
+        let is_removed = unsafe { libc::sigaltstack(&raw const none, core::ptr::null_mut()) } == 0;
+        if is_removed || lacks_signal_stack() {
+            // SAFETY: the thread takes no signal on the mapping any more, and nobody else knows it.
+            unsafe { libc::munmap(self.0.as_ptr(), GivesRecordBack::SIGNAL_STACK_SIZE) };
         }
     }
+}
+
+#[cfg(unix)]
+fn lacks_signal_stack() -> bool {
+    let mut current = libc::stack_t {
+        ss_sp: core::ptr::null_mut(),
+        ss_flags: 0,
+        ss_size: 0,
+    };
+    // SAFETY: `current` is a valid out-pointer.
+    let is_asked = unsafe { libc::sigaltstack(core::ptr::null(), &raw mut current) } == 0;
+    is_asked && current.ss_flags & libc::SS_DISABLE != 0
 }
 
 #[cfg(unix)]
@@ -132,17 +146,7 @@ impl GivesRecordBack {
     const SIGNAL_STACK_SIZE: usize = 512 * 1024;
 
     fn ensure_signal_stack(&self) {
-        if self.signal_stack.get().is_some() {
-            return;
-        }
-        let mut current = libc::stack_t {
-            ss_sp: core::ptr::null_mut(),
-            ss_flags: 0,
-            ss_size: 0,
-        };
-        // SAFETY: `current` is a valid out-pointer.
-        let is_asked = unsafe { libc::sigaltstack(core::ptr::null(), &raw mut current) } == 0;
-        if !is_asked || current.ss_flags & libc::SS_DISABLE == 0 {
+        if self.signal_stack.get().is_some() || !lacks_signal_stack() {
             return;
         }
         // SAFETY: a private mapping of its own.

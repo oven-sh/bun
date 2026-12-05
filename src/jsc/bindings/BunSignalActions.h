@@ -17,6 +17,9 @@ void setDefaultSignalAction(int signalNumber);
 void reportOwnCrash(int signalNumber, siginfo_t*, void* context);
 bool mayReportOwnCrash(int signalNumber);
 
+// While the process starts. A signal handler cannot call dlsym().
+void findDefinitionsForSignalHandler();
+
 } // namespace Bun
 
 #endif // !OS(WINDOWS)

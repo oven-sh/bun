@@ -34,7 +34,9 @@ const ESCAPE = /#\[\s*(?:cfg_attr\([^\]]+?,\s*)?allow\([^)]*\bdead_code\b[^)]*\)
 // rustc evaluates an associated const only where code names it. So `const _FITS: () = assert!(..);` in an
 // `impl` never runs. The spellings that run are `const _: () = assert!(..);` at module level and
 // `const { assert!(..) }` in a function. A name without the underscore is one that `dead_code` checks.
-const UNDERSCORE_UNIT_CONST = /\bconst\s+_[A-Za-z0-9]\w*\s*:\s*\(\s*\)\s*=(?!>)/g;
+// `__JS_AFFINE_FIELDS` (src/jsc_macros/lib.rs) is allowed: it only calls functions that have trait bounds,
+// and the type checker enforces a bound without an evaluation.
+const UNDERSCORE_UNIT_CONST = /\bconst\s+_(?!_JS_AFFINE_FIELDS\b)\w+\s*:\s*\(\s*\)\s*=(?!>)/g;
 
 const root = path.resolve(import.meta.dir, "..", "..", "..");
 const rustSources = globAllSources().rust.filter(p => p.endsWith(".rs"));

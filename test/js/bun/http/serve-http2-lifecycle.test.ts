@@ -376,7 +376,6 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
     test(`${name} frames do not keep a connection alive whose streams are all stalled at a zero window`, async () => {
       await using fx = await startFixture({ tls: false, idleTimeout: 8 });
       const stalled = await RawH2.connect(fx.port, false, { settings: Buffer.from([0, 4, 0, 0, 0, 0]) }); // INITIAL_WINDOW_SIZE = 0
-      const connectedAt = Date.now();
       await stalled.waitFor(f => f.type === T.SETTINGS && (f.flags & F.ACK) !== 0);
       for (let i = 0, id = 1; i < 8; i++, id += 2) stalled.headers(id, baseHeaders("/big"));
       stalled.write(frame(T.HEADERS, F.END_HEADERS, 101, hpackLiteral(baseHeaders("/echo", "POST"))));

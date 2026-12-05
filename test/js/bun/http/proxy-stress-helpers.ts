@@ -18,7 +18,6 @@ import tls from "node:tls";
 import zlib from "node:zlib";
 import { once } from "node:events";
 import { tls as tlsCert } from "harness";
-import { untilRefused } from "../../../_util/until-refused";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Environment hygiene: ambient HTTP_PROXY / NO_PROXY on CI hosts will reroute
@@ -714,7 +713,8 @@ export interface DeadPort {
 }
 
 /**
- * A port that refuses connections, on 127.0.0.1 and ::1, for as long as the returned handle is alive.
+ * A port on 127.0.0.1 that refuses connections for as long as the returned
+ * handle is alive.
  *
  * The port is held as the *local* side of a live TCP connection: bound, so
  * the kernel's ephemeral allocator will not hand it to a concurrent
@@ -728,33 +728,33 @@ export interface DeadPort {
  * never picks a port that `bind()` holds.
  */
 export async function deadPort(): Promise<DeadPort> {
-  const held: net.Socket[] = [];
-  const release = () => held.splice(0).forEach(socket => socket.destroy());
-  async function hold(port: number, host: string) {
-    const server = net.createServer().listen(port, host);
-    await once(server, "listening");
-    ({ port } = server.address() as net.AddressInfo);
-    const holder = net.connect(port, host);
-    const [[peer]] = await Promise.all([once(server, "connection"), once(holder, "connect")]);
-    for (const socket of [holder, peer]) held.push(socket.on("error", () => {}));
-    server.close();
-    await untilRefused(port, host);
-    return port;
-  }
-  for (;;) {
-    const port = await hold(0, "127.0.0.1");
-    try {
-      await hold(port, "::1");
-    } catch (error: any) {
-      if (error.code === "EADDRINUSE") {
-        release();
-        continue;
-      }
-      // This machine has no IPv6.
-      if (error.code !== "EADDRNOTAVAIL" && error.code !== "EAFNOSUPPORT") throw error;
-    }
-    return { port, [Symbol.dispose]: release };
-  }
+  let accepted: net.Socket | undefined;
+  const sink = net.createServer(s => {
+    accepted = s;
+    s.on("error", () => {});
+  });
+  sink.listen(0, "127.0.0.1");
+  await once(sink, "listening");
+  const holder = net.connect({
+    host: "127.0.0.1",
+    port: (sink.address() as net.AddressInfo).port,
+    localAddress: "127.0.0.1",
+  });
+  holder.on("error", () => {});
+  await once(holder, "connect");
+  const port = (holder.address() as net.AddressInfo).port;
+  // `sink` has served its purpose (giving `holder` something to connect to);
+  // stop accepting so its listening port can be recycled. The established
+  // connection — and with it `holder`'s local-port binding — survives
+  // server.close().
+  sink.close();
+  return {
+    port,
+    [Symbol.dispose]() {
+      holder.destroy();
+      accepted?.destroy();
+    },
+  };
 }
 
 /**

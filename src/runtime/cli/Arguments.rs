@@ -899,7 +899,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
         parse_param!(
             "--windows-copyright <STR>        When using --compile targeting Windows, set the executable copyright"
         ),
-        parse_param!("--platform <STR>"),
+        parse_param!("--platform <STR>..."),
     ],
     maybe_bake_debug_params!(),
 );
@@ -1204,7 +1204,8 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         Ok(a) => a,
         Err(err) => {
             if is_build && diag.long() == Some(b"platform") {
-                unsupported_platform(None);
+                Output::err_generic("--platform needs a value. {}", (USE_TARGET,));
+                Global::exit(1);
             }
             // Report useful error and exit
             let _ = diag.report(Output::error_writer(), err);
@@ -2486,16 +2487,15 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     }
 }
 
+const USE_TARGET: &str = "Use --target=browser, --target=bun or --target=node";
+
+/// `separator` is what the user typed between the flag and `value`: `--platform=neutral`, `--platform ./cli.ts`.
 #[cold]
-fn unsupported_platform(value: Option<&[u8]>) -> ! {
-    const USE_TARGET: &str = "Use --target=browser, --target=bun or --target=node";
-    match value {
-        Some(value) => Output::err_generic(
-            "--platform={} is not supported. {}",
-            (BStr::new(value), USE_TARGET),
-        ),
-        None => Output::err_generic("--platform needs a value. {}", (USE_TARGET,)),
-    }
+fn unsupported_platform(separator: &str, value: &[u8]) -> ! {
+    Output::err_generic(
+        "--platform{}{} is not supported. {}",
+        (separator, BStr::new(value), USE_TARGET),
+    );
     Global::exit(1);
 }
 
@@ -2774,20 +2774,30 @@ fn parse_build_command_options(
         }
     }
 
-    // esbuild's name for `--target`, which `bun build` had too until `--target` replaced it.
-    if let Some(platform) = args.option(b"--platform") {
-        // `--target` wins, and is an error with `--bytecode` and `--app` unless it is bun.
+    // esbuild's name for `--target`, which `bun build` had too until `--target` replaced it. The last one counts.
+    let platforms = args.options(b"--platform");
+    if let Some(platform) = platforms.last().copied() {
+        let is_target = |value: &[u8]| matches!(value, b"node" | b"browser");
+        // `--platform ./cli.ts`, `--platform --minify`: the parser took the next argument for the value.
+        let is_argument = |value: &[u8]| {
+            let mut arguments = bun_core::argv().into_iter();
+            arguments.any(|argument| core::ptr::eq(argument, value))
+        };
+        let mut values = platforms.iter().copied();
+        if let Some(taken) = values.find(|value| !is_target(value) && is_argument(value)) {
+            unsupported_platform(" ", taken);
+        }
+        // `--target` wins. `--bytecode` and `--app` build for bun.
         let is_read = args.option(b"--target").is_none()
             && !ctx.bundler_options.bytecode
             && !ctx.bundler_options.bake;
         match platform {
-            b"node" | b"browser" if !is_read => {}
-            b"node" => opts.target = Some(api::Target::Node),
-            b"browser" => opts.target = Some(api::Target::Browser),
-            // The flag after `--platform`, which the parser took for its value.
-            [b'-', ..] => unsupported_platform(Some(platform)),
+            b"node" if is_read => opts.target = Some(api::Target::Node),
+            b"browser" if is_read => opts.target = Some(api::Target::Browser),
             // `--compile` builds for bun, so a value that is no target changes nothing there.
-            _ if is_read && !compiles => unsupported_platform(Some(platform)),
+            _ if is_read && !compiles && !is_target(platform) => {
+                unsupported_platform("=", platform)
+            }
             _ => {}
         }
     }

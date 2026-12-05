@@ -1166,6 +1166,7 @@ describe.concurrent("--platform, the name esbuild has for --target", () => {
     [["--platform", "browser", "./entry.ts"], "browser"],
     [["./entry.ts", "--platform=node", "--platform=browser"], "browser"],
     [["./entry.ts", "--platform=browser", "--platform=node"], "node"],
+    [["./entry.ts", "--platform=neutral", "--platform", "node"], "node"],
     // --target wins, before and after.
     [["./entry.ts", "--target=node", "--platform=browser"], "node"],
     [["./entry.ts", "--platform=browser", "--target=node"], "node"],
@@ -1246,11 +1247,17 @@ describe.concurrent("--platform, the name esbuild has for --target", () => {
     [["build", "./entry.ts", "--platform="], "--platform= is not supported"],
     [["build", "./entry.ts", "--platform"], "--platform needs a value"],
     [["compile", "./entry.ts", "--platform"], "--platform needs a value"],
-    // The parser takes --minify for the value, so the build would not minify.
-    [["build", "./entry.ts", "--platform", "--minify"], "--platform=--minify is not supported"],
-    [["build", "./entry.ts", "--target=node", "--platform", "--minify"], "--platform=--minify is not supported"],
-    [["build", "./entry.ts", "--compile", "--platform", "--minify"], "--platform=--minify is not supported"],
-    [["compile", "./entry.ts", "--platform", "--minify"], "--platform=--minify is not supported"],
+    // The parser takes the next argument for the value: the build would not minify, or would have no entry point.
+    [["build", "./entry.ts", "--platform", "--minify"], "--platform --minify is not supported"],
+    [["build", "./entry.ts", "--target=node", "--platform", "--minify"], "--platform --minify is not supported"],
+    [["build", "./entry.ts", "--compile", "--platform", "--minify"], "--platform --minify is not supported"],
+    [["compile", "./entry.ts", "--platform", "--minify"], "--platform --minify is not supported"],
+    [["build", "--platform", "./entry.ts"], "--platform ./entry.ts is not supported"],
+    [["build", "--target=node", "--platform", "./entry.ts"], "--platform ./entry.ts is not supported"],
+    [["build", "--bytecode", "--platform", "./entry.ts", "--outdir=dist"], "--platform ./entry.ts is not supported"],
+    [["compile", "--platform", "./entry.ts"], "--platform ./entry.ts is not supported"],
+    [["compile", "--platform", "./entry.ts", "--platform=linux"], "--platform ./entry.ts is not supported"],
+    [["compile", "./entry.ts", "--platform", "linux"], "--platform linux is not supported"],
   ])("bun %j is an error that names --target", async (args, problem) => {
     using dir = tempDir("build-platform-err", files);
     expect(await bun(String(dir), args)).toEqual({
@@ -1263,7 +1270,7 @@ describe.concurrent("--platform, the name esbuild has for --target", () => {
 
   test.each([
     ["--platform=neutral", "--platform=neutral is not supported"],
-    ["--platform --minify", "--platform=--minify is not supported"],
+    ["--platform --minify", "--platform --minify is not supported"],
   ])("BUN_OPTIONS=%j bun build is an error that names --target", async (BUN_OPTIONS, problem) => {
     using dir = tempDir("build-platform-env-err", files);
     expect(await bun(String(dir), ["build", "./entry.ts"], { BUN_OPTIONS })).toEqual({

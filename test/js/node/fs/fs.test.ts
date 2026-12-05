@@ -1,5 +1,5 @@
 import { dlopen } from "bun:ffi";
-import { beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import {
   bunEnv,
   bunExe,
@@ -9763,5 +9763,361 @@ describe.skipIf(!isWindows)("Node.js compatibility on Windows", () => {
       ],
       it.todo,
     );
+  });
+});
+
+// NFS, SMB and FUSE report a failed write-back at close(2): the write returned
+// success, so the close is the only report. Node passes that error to the caller.
+//
+// CI has no such mount. An LD_PRELOAD shim fails the close of each file named
+// "<name>.<errno>.close-fault" that is open for writing, and of /dev/full,
+// after it released the descriptor. bun closes through libc's syscall(), which
+// only a dynamically linked libc lets the shim interpose.
+const closeFaultCompiler = isGlibc ? Bun.which("cc") || Bun.which("gcc") || Bun.which("clang") : null;
+describe.skipIf(!closeFaultCompiler)("a close(2) that reports an error", () => {
+  const { ENOSPC, EIO, EINTR, EINPROGRESS } = os.constants.errno;
+  const hasDevFull = existsSync("/dev/full");
+
+  const shimSource = /* c */ `
+  #define _GNU_SOURCE
+  #include <ctype.h>
+  #include <dlfcn.h>
+  #include <errno.h>
+  #include <fcntl.h>
+  #include <stdarg.h>
+  #include <stdio.h>
+  #include <stdlib.h>
+  #include <string.h>
+  #include <sys/syscall.h>
+  #include <unistd.h>
+
+  #define SUFFIX ".close-fault"
+
+  static long (*next_syscall)(long, ...);
+
+  // The errno that the close of fd reports, or 0.
+  static int fault_for(int fd) {
+    char link[64], target[4096];
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) return 0;
+    // FUSE calls flush for each close, also of a descriptor that only read.
+    if ((flags & O_ACCMODE) == O_RDONLY && !getenv("CLOSE_FAULT_READERS")) return 0;
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, target, sizeof target - 1);
+    if (n <= 0) return 0;
+    target[n] = 0;
+    if (strcmp(target, "/dev/full") == 0) return EIO;
+    if (n <= (ssize_t)strlen(SUFFIX)) return 0;
+    char *suffix = target + n - strlen(SUFFIX);
+    if (strcmp(suffix, SUFFIX) != 0) return 0;
+    char *digits = suffix;
+    while (digits > target && isdigit((unsigned char)digits[-1])) digits--;
+    if (digits == suffix || digits == target || digits[-1] != '.') return 0;
+    return atoi(digits);
+  }
+
+  static long close_with_fault(int fd) {
+    if (!next_syscall) next_syscall = dlsym(RTLD_NEXT, "syscall");
+    int fault = fault_for(fd);
+    long rc = next_syscall(SYS_close, fd);
+    if (fault == 0 || rc != 0) return rc;
+    errno = fault;
+    return -1;
+  }
+
+  long syscall(long nr, ...) {
+    va_list ap;
+    va_start(ap, nr);
+    long a1 = va_arg(ap, long), a2 = va_arg(ap, long), a3 = va_arg(ap, long);
+    long a4 = va_arg(ap, long), a5 = va_arg(ap, long), a6 = va_arg(ap, long);
+    va_end(ap);
+    if (nr == SYS_close) return close_with_fault((int)a1);
+    if (!next_syscall) next_syscall = dlsym(RTLD_NEXT, "syscall");
+    return next_syscall(nr, a1, a2, a3, a4, a5, a6);
+  }
+
+  // Node.js closes through close(), so the same fixtures run under it.
+  int close(int fd) { return (int)close_with_fault(fd); }
+  `;
+
+  // `settle(fn)` is what the call did: "returned", or the code and the syscall of its error.
+  const settle = /* js */ `
+    const settle = async fn => {
+      try {
+        await fn();
+        return "returned";
+      } catch (e) {
+        return e.code + " " + e.syscall;
+      }
+    };
+  `;
+
+  const nodeFsFixture = /* js */ `
+    import fs from "node:fs";
+    const data = Buffer.alloc(4096, "a");
+    const fault = (name, errno = ${ENOSPC}) => name + "." + errno + ".close-fault";
+    const opened = path => {
+      const fd = fs.openSync(path, "w");
+      fs.writeSync(fd, data);
+      return fd;
+    };
+    ${settle}
+    const out = { closeSync: {} };
+    process.on("exit", () => console.log(JSON.stringify(out)));
+
+    for (const [name, errno] of Object.entries(${JSON.stringify({ ENOSPC, EIO, EINTR, EINPROGRESS })})) {
+      out.closeSync[name] = await settle(() => fs.closeSync(opened(fault("closeSync", errno))));
+    }
+    try {
+      fs.closeSync(opened(fault("keys")));
+    } catch (e) {
+      out.keys = Object.keys(e).sort().join();
+    }
+
+    out.close = await settle(
+      () => new Promise((resolve, reject) => fs.close(opened(fault("close")), e => (e ? reject(e) : resolve()))),
+    );
+
+    const handle = await fs.promises.open(fault("FileHandle"), "w");
+    await handle.write(data);
+    out.fileHandle = { close: await settle(() => handle.close()), fd: handle.fd };
+
+    const events = [];
+    await new Promise(resolve =>
+      fs
+        .createWriteStream(fault("stream"))
+        .on("finish", () => events.push("finish"))
+        .on("error", e => events.push(e.code + " " + e.syscall))
+        .on("close", resolve)
+        .end(data),
+    );
+    out.createWriteStream = events;
+
+    // writeFile and appendFile by path close the file themselves.
+    const withCallback = (fn, path) => new Promise((resolve, reject) => fn(path, data, e => (e ? reject(e) : resolve())));
+    const byPath = {
+      "writeFileSync": path => fs.writeFileSync(path, data),
+      "writeFile": path => withCallback(fs.writeFile, path),
+      "promises.writeFile": path => fs.promises.writeFile(path, data),
+      "appendFileSync": path => fs.appendFileSync(path, data),
+      "appendFile": path => withCallback(fs.appendFile, path),
+      "promises.appendFile": path => fs.promises.appendFile(path, data),
+    };
+    out.byPath = {};
+    for (const [api, write] of Object.entries(byPath)) {
+      const path = fault(api);
+      let error = "returned";
+      try {
+        await write(path);
+      } catch (e) {
+        error = { code: e.code, syscall: e.syscall, keys: Object.keys(e).sort().join() };
+      }
+      out.byPath[api] = { error, size: fs.statSync(path).size };
+    }
+
+    // The write fails with ENOSPC, then the close fails with EIO.
+    if (${hasDevFull}) {
+      out.writeAndCloseFail = {};
+      for (const [api, write] of Object.entries(byPath)) out.writeAndCloseFail[api] = await settle(() => write("/dev/full"));
+    }
+
+    // fs.promises.writeFile with an iterable closes the file itself.
+    async function* chunks(then) {
+      yield data;
+      if (then) yield then();
+    }
+    const codes = e => ({ code: e.code, errors: e.errors?.map(inner => inner.code) });
+    out.writeFileIterable = {
+      close: await settle(() => fs.promises.writeFile(fault("iterable"), chunks())),
+      iterableAndClose: await fs.promises
+        .writeFile(
+          fault("iterable-error"),
+          chunks(() => {
+            throw Object.assign(new Error("from the iterable"), { code: "EITER" });
+          }),
+        )
+        .then(() => "returned", codes),
+    };
+
+    // fsync(2) of /dev/null fails with EINVAL.
+    out.flush = await settle(() => fs.writeFileSync("/dev/null", data, { flush: true }));
+
+    // Bun.write and copyFile close their own descriptor and drop the result. A debug build asserts that it is not EBADF.
+    if (typeof Bun !== "undefined") {
+      await Bun.write(fault("bun-write"), data);
+      fs.copyFileSync(fault("writeFileSync"), fault("copy"));
+    }
+    out.afterInternalCloses = "alive";
+
+    // The open of a file by path gets the lowest free number, which can be one of standard input and output.
+    fs.closeSync(0);
+    out.lowestDescriptor = { write: await settle(() => fs.writeFileSync(fault("fd0"), data)), stillOpen: true };
+    try {
+      fs.fstatSync(0);
+    } catch {
+      out.lowestDescriptor.stillOpen = false;
+    }
+
+    // Without a callback, the error goes to the process.
+    process.on("uncaughtException", e => (out.closeWithoutCallback = e.code + " " + e.syscall));
+    fs.close(opened(fault("no-callback")));
+  `;
+
+  // respondWithFile opens the file for reading. "/cancelled": statCheck cancels the send, and http2 closes the
+  // descriptor. "/sent": the read stream closes it after the last byte, and the trailers keep the http2 stream open
+  // until the callback of that close has run.
+  const http2Fixture = /* js */ `
+    import fs from "node:fs";
+    import http2 from "node:http2";
+
+    const sentFileClosed = Promise.withResolvers();
+    const close = fs.close;
+    fs.close = (fd, callback) => {
+      if (!fs.readlinkSync("/proc/self/fd/" + fd).endsWith("sent.${EIO}.close-fault")) return close(fd, callback);
+      close(fd, err => {
+        callback(err);
+        sentFileClosed.resolve();
+      });
+    };
+
+    const server = http2.createServer();
+    server.on("stream", (stream, headers) => {
+      if (headers[":path"] === "/cancelled") {
+        stream.respondWithFile("cancelled.${EIO}.close-fault", {}, {
+          statCheck() {
+            stream.respond({ ":status": 200 });
+            stream.end("from statCheck");
+            return false;
+          },
+        });
+        return;
+      }
+      stream.on("error", () => {});
+      stream.on("wantTrailers", async () => {
+        await sentFileClosed.promise;
+        setImmediate(() => stream.closed || stream.sendTrailers({ "x-file": "closed" }));
+      });
+      stream.respondWithFile("sent.${EIO}.close-fault", {}, { waitForTrailers: true });
+    });
+
+    // What the client got: the body, and the code that closed the stream (0 is NGHTTP2_NO_ERROR).
+    const get = (client, path) =>
+      new Promise(resolve => {
+        const request = client.request({ ":path": path });
+        let body = "";
+        request.setEncoding("utf8");
+        request.on("data", chunk => (body += chunk));
+        request.on("error", () => {});
+        request.on("close", () => resolve({ body, rstCode: request.rstCode }));
+        request.end();
+      });
+
+    server.listen(0, "127.0.0.1", async () => {
+      const client = http2.connect("http://127.0.0.1:" + server.address().port);
+      const out = { cancelled: await get(client, "/cancelled"), sent: await get(client, "/sent") };
+      client.close();
+      server.close();
+      console.log(JSON.stringify(out));
+    });
+  `;
+
+  let shim: string;
+  let shimDir: ReturnType<typeof tempDir> | undefined;
+
+  beforeAll(async () => {
+    shimDir = tempDir("fs-close-error-shim", { "shim.c": shimSource });
+    shim = join(String(shimDir), "shim.so");
+    await using compile = Bun.spawn({
+      cmd: [closeFaultCompiler!, "-shared", "-fPIC", "-o", shim, join(String(shimDir), "shim.c"), "-ldl"],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, err, compiled] = await Promise.all([compile.stdout.text(), compile.stderr.text(), compile.exited]);
+    if (compiled !== 0) throw new Error(`Failed to build the shim:\n${err || out}`);
+  });
+
+  afterAll(() => shimDir?.[Symbol.dispose]());
+
+  async function run(cwd: string, env: Record<string, string> = {}) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.mjs"],
+      env: { ...bunEnv, LD_PRELOAD: [shim, bunEnv.LD_PRELOAD].filter(Boolean).join(":"), ...env },
+      cwd,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    let parsed: unknown = stdout;
+    try {
+      parsed = JSON.parse(stdout);
+    } catch {}
+    return { stdout: parsed, exitCode };
+  }
+
+  it.concurrent("fs.close, FileHandle.close, write streams, writeFile and appendFile report it", async () => {
+    using dir = tempDir("fs-close-error", { "main.mjs": nodeFsFixture });
+    const writeApis = [
+      "writeFileSync",
+      "writeFile",
+      "promises.writeFile",
+      "appendFileSync",
+      "appendFile",
+      "promises.appendFile",
+    ];
+    expect(await run(String(dir))).toEqual({
+      stdout: {
+        closeSync: {
+          ENOSPC: "ENOSPC close",
+          EIO: "EIO close",
+          // libuv: "The close is in progress, not an error."
+          EINTR: "returned",
+          EINPROGRESS: "returned",
+        },
+        keys: "code,errno,syscall",
+        close: "ENOSPC close",
+        fileHandle: { close: "ENOSPC close", fd: -1 },
+        createWriteStream: ["finish", "ENOSPC close"],
+        // As in node, the error names only the syscall, and the file stays.
+        byPath: Object.fromEntries(
+          writeApis.map(api => [
+            api,
+            { error: { code: "ENOSPC", syscall: "close", keys: "code,errno,syscall" }, size: 4096 },
+          ]),
+        ),
+        // Node's sync calls close in a finally, so the error of the close is the one thrown.
+        // Its async calls reject with an AggregateError of the two. Here they reject with the first.
+        ...(hasDevFull && {
+          writeAndCloseFail: Object.fromEntries(
+            writeApis.map(api => [api, api.endsWith("Sync") ? "EIO close" : "ENOSPC write"]),
+          ),
+        }),
+        writeFileIterable: {
+          close: "ENOSPC close",
+          // Node's handleFdClose: the error that came first keeps its place, in an AggregateError.
+          iterableAndClose: { code: "EITER", errors: ["EITER", "ENOSPC"] },
+        },
+        flush: "EINVAL fsync",
+        afterInternalCloses: "alive",
+        lowestDescriptor: { write: "ENOSPC close", stillOpen: false },
+        closeWithoutCallback: "ENOSPC close",
+      },
+      exitCode: 0,
+    });
+  });
+
+  // The descriptor was only read, so nothing can act on the result of its close.
+  it.concurrent("http2 respondWithFile ignores it", async () => {
+    using dir = tempDir("fs-close-error", {
+      "main.mjs": http2Fixture,
+      // Written here, without the shim. The http2 server only reads them.
+      [`cancelled.${EIO}.close-fault`]: "hello",
+      [`sent.${EIO}.close-fault`]: "hello",
+    });
+    expect(await run(String(dir), { CLOSE_FAULT_READERS: "1" })).toEqual({
+      stdout: { cancelled: { body: "from statCheck", rstCode: 0 }, sent: { body: "hello", rstCode: 0 } },
+      exitCode: 0,
+    });
   });
 });

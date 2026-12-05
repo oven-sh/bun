@@ -614,6 +614,7 @@ impl JSBundleCompletionTask {
                             dirfd: root_dir.fd,
                             signal: None,
                         },
+                        node_fs::Flavor::Async,
                     );
                     match write_result {
                         Err(err) => {

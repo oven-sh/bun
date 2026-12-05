@@ -93,6 +93,15 @@ impl File {
     pub fn into_raw(self) -> Fd {
         core::mem::ManuallyDrop::new(self).handle
     }
+    /// Closes the descriptor and returns the error of the close, which Drop ignores.
+    /// For a caller that wrote through the descriptor and has someone to tell.
+    /// Unlike Drop, it also closes a descriptor that `open` put at 0, 1 or 2.
+    pub fn close(self) -> Maybe<()> {
+        match self.into_raw().close_allowing_standard_io(None) {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
     /// Converts a `HANDLE` to a CRT descriptor, the number that JavaScript uses. `None` if the CRT cannot allocate one.
     pub fn make_crt_owned(self) -> Option<Self> {
         #[cfg(windows)]

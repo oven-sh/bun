@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 34497e3ef3cb4c492c761905263891ef9004cfacbd4c70ef335bd2ba44fa6971.
+// Written against that file with the SHA-256 5ea56b3eb8410a89291c554094d58c40333b1a0c329a60f082ac685e818ee1b7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -3217,10 +3217,12 @@ function withStreamFrame<A = undefined, B = undefined, C = undefined>(
     return runInFrame(frame, handler, undefined, self, stream, a, b, c);
   };
 }
+// The descriptor was only read, so the error of its close says nothing about the response.
+function ignoreCloseError() {}
 // Only for a descriptor that the stream opened itself, which is a number.
 function tryClose(fd: number | InstanceType<typeof FileHandle>) {
   try {
-    fs.close(fd as number);
+    fs.close(fd as number, ignoreCloseError);
   } catch {}
 }
 
@@ -3398,7 +3400,7 @@ function doSendFileFD(
   // stream itself goes away (peer reset, session destroy), stop reading the file. Like node's
   // onFileUnpipe, only an fd the stream opened itself (respondWithFile) is closed here; an fd
   // handed to respondWithFD stays the caller's to close.
-  fileStream.on("error", onFileStreamError.bind(this));
+  fileStream.on("error", onFileStreamError.bind(this, fileStream));
   this.once("close", () => {
     fileStream.unpipe(sink);
     if (ownsFd) fileStream.destroy();
@@ -3406,7 +3408,9 @@ function doSendFileFD(
   });
   fileStream.pipe(sink);
 }
-function onFileStreamError(this: Http2Stream) {
+function onFileStreamError(this: Http2Stream, fileStream: { readableEnded: boolean }) {
+  // After "end" the whole file is read, and only the close of the descriptor can fail.
+  if (fileStream.readableEnded) return;
   if (!this.destroyed && !this.closed) this.close(NGHTTP2_INTERNAL_ERROR);
 }
 const kFileResponseFinal = Symbol("fileResponseFinal");

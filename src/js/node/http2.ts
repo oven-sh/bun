@@ -3126,9 +3126,11 @@ function withStreamFrame(handler) {
     return runInFrame(frame, handler, undefined, self, stream, a, b, c);
   };
 }
+// The descriptor was only read, so the error of its close says nothing about the response.
+function ignoreCloseError() {}
 function tryClose(fd) {
   try {
-    fs.close(fd);
+    fs.close(fd, ignoreCloseError);
   } catch {}
 }
 
@@ -3298,7 +3300,7 @@ function doSendFileFD(options, fd, headers, err, stat) {
   // stream itself goes away (peer reset, session destroy), stop reading the file. Like node's
   // onFileUnpipe, only an fd the stream opened itself (respondWithFile) is closed here; an fd
   // handed to respondWithFD stays the caller's to close.
-  fileStream.on("error", onFileStreamError.bind(this));
+  fileStream.on("error", onFileStreamError.bind(this, fileStream));
   this.once("close", () => {
     fileStream.unpipe(sink);
     if (ownsFd) fileStream.destroy();
@@ -3306,7 +3308,9 @@ function doSendFileFD(options, fd, headers, err, stat) {
   });
   fileStream.pipe(sink);
 }
-function onFileStreamError(this: Http2Stream) {
+function onFileStreamError(this: Http2Stream, fileStream: { readableEnded: boolean }) {
+  // After "end" the whole file is read, and only the close of the descriptor can fail.
+  if (fileStream.readableEnded) return;
   if (!this.destroyed && !this.closed) this.close(NGHTTP2_INTERNAL_ERROR);
 }
 const kFileResponseFinal = Symbol("fileResponseFinal");

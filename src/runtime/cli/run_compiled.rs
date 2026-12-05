@@ -1247,7 +1247,8 @@ fn read_whole_file(descriptor: Fd) -> Maybe<Vec<u8>> {
             count => bytes.extend_from_slice(&chunk[..count]),
         }
     }
-    bun_sys::close(descriptor)?;
+    // Everything is read, so the result of the close changes nothing.
+    let _ = bun_sys::close(descriptor);
     Ok(bytes)
 }
 

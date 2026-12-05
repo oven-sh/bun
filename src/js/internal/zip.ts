@@ -152,6 +152,13 @@ function isTooLong(text: string) {
 
 let unclosedFiles: FinalizationRegistry<number> | undefined;
 
+/** The error that the caller already has is the one to report, not that of this close. */
+async function closeAfterError(fd: number) {
+  try {
+    await binding.close(fd);
+  } catch {}
+}
+
 function closeWhenCollected(owner: object, fd: number) {
   unclosedFiles ??= new FinalizationRegistry(fd => $pokePromiseAsHandled(binding.close(fd)));
   unclosedFiles.register(owner, fd, owner);
@@ -981,7 +988,7 @@ async function entryOfFile(pair: [string, string], followSymlinks: boolean) {
       if (data.length > kReadLength) streamed = (await binding.fstat(fd)).size || Infinity;
     }
   } catch (error) {
-    await binding.close(fd);
+    await closeAfterError(fd);
     throw error;
   }
   if (streamed !== 0) return stream(entry, fileSource(fd, streamed), kDeflate, MathMin(size, Number.MAX_SAFE_INTEGER));
@@ -1500,7 +1507,7 @@ class ZipFile {
       const archive = new ZipFile(kToken, fd, await openIndex(fd), writable);
       return archive.#opened(writable ? await readInFront(archive.#handle, archive.#directoryOffset) : kEmpty);
     } catch (error) {
-      await binding.close(fd);
+      await closeAfterError(fd);
       throw error;
     }
   }
@@ -1512,7 +1519,9 @@ class ZipFile {
       const archive = new ZipFile(kToken, fd, openIndexSync(fd), writable);
       return archive.#opened(writable ? readInFrontSync(archive.#handle, archive.#directoryOffset) : kEmpty);
     } catch (error) {
-      binding.closeSync(fd);
+      try {
+        binding.closeSync(fd);
+      } catch {}
       throw error;
     }
   }

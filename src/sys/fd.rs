@@ -1,4 +1,4 @@
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(windows)]
 use core::ffi::c_int;
 
 // `Fd` (the packed handle struct + pure-data accessors) is canonical in
@@ -31,6 +31,9 @@ pub trait FdExt: Copy + Sized {
     /// EBADF since it means we could have replaced the file descriptor,
     /// closing something completely unrelated; fd would cause weird behavior
     /// as you see EBADF errors in unrelated places.
+    ///
+    /// Drops every other error of the close. A caller that wrote to the
+    /// descriptor and can report reads the result of one of the two below.
     fn close(self);
     /// fd function will NOT CLOSE stdin/stdout/stderr.
     /// Prefer asserting that EBADF does not happen with `.close()`.
@@ -39,7 +42,7 @@ pub trait FdExt: Copy + Sized {
         return_address: Option<usize>,
     ) -> Option<sys::Error>;
     /// fd allows you to close standard io. It also returns the error.
-    /// Use fd API to implement `node:fs` close: EBADF must surface to the caller.
+    /// Use fd API to implement `node:fs` close: the error must surface to the caller.
     /// Consider fd the raw close method.
     fn close_allowing_standard_io(self, return_address: Option<usize>) -> Option<sys::Error>;
     fn make_path_u8(self, subpath: &[u8]) -> sys::Maybe<()>;
@@ -49,6 +52,10 @@ pub trait FdExt: Copy + Sized {
 impl FdExt for Fd {
     fn close(self) {
         let err = self.close_allowing_bad_file_descriptor(None);
+        // Any other errno still released the descriptor, and this caller has nobody to tell.
+        #[cfg(unix)]
+        debug_assert!(err.is_none_or(|err| err.get_errno() != sys::E::EBADF)); // use after close!
+        #[cfg(windows)]
         debug_assert!(err.is_none()); // use after close!
     }
 
@@ -81,46 +88,10 @@ impl FdExt for Fd {
         };
 
         let result: Option<sys::Error> = {
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(unix)]
             {
                 debug_assert!(self.native() >= 0);
-                // Raw `SYS_close` via rustix — no glibc wrapper (which is a
-                // pthread cancellation point). Never retry on EINTR.
-                match sys::linux_syscall::close(self.native()) {
-                    Err(e) if e == libc::EBADF => Some(sys::Error {
-                        errno: sys::E::EBADF as _,
-                        syscall: sys::Tag::close,
-                        fd: self,
-                        ..Default::default()
-                    }),
-                    _ => None,
-                }
-            }
-            #[cfg(target_os = "freebsd")]
-            {
-                debug_assert!(self.native() >= 0);
-                match sys::get_errno(sys::safe_libc::close(self.native())) {
-                    sys::E::EBADF => Some(sys::Error {
-                        errno: sys::E::EBADF as _,
-                        syscall: sys::Tag::close,
-                        fd: self,
-                        ..Default::default()
-                    }),
-                    _ => None,
-                }
-            }
-            #[cfg(target_os = "macos")]
-            {
-                debug_assert!(self.native() >= 0);
-                match sys::get_errno(close_nocancel(self.native())) {
-                    sys::E::EBADF => Some(sys::Error {
-                        errno: sys::E::EBADF as _,
-                        syscall: sys::Tag::close,
-                        fd: self,
-                        ..Default::default()
-                    }),
-                    _ => None,
-                }
+                sys::close(self).err()
             }
             #[cfg(windows)]
             {
@@ -223,14 +194,3 @@ impl FdExt for Fd {
 //   getFdPath, getFdPathW, getFdPathZ.
 // TODO: move these methods defined in bun.sys.File to bun.sys, then delete
 // bun.sys.File.
-
-// ──────────────────────────────────────────────────────────────────────────
-// Platform helpers.
-// ──────────────────────────────────────────────────────────────────────────
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    // Darwin libc: close that doesn't get interrupted by pthread cancellation.
-    // By-value `c_int` only; bad fd → `EBADF`, no UB.
-    #[link_name = "close$NOCANCEL"]
-    safe fn close_nocancel(fd: c_int) -> c_int;
-}

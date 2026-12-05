@@ -11,7 +11,7 @@
     ]
   },
   "src/jsc/Debugger.rs": {
-    "thread spawn": 2
+    "thread spawn": 1
   },
   "src/jsc/JSSecrets.rs": {
     "unsafe impl Send": [

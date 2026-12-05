@@ -492,27 +492,6 @@ pub fn start_node_inspector_server(url: &mut BunString) -> bool {
     true
 }
 
-/// Not through `process.stderr`: nothing queued there is written while the thread waits for a client.
-// HOST_EXPORT(Debugger__printNodeInspectorUrl, c)
-pub fn print_node_inspector_url(url: &BunString) {
-    let stderr = bun_sys::Fd::stderr();
-    let line = format!("Debugger listening on {url}\n").into_bytes();
-    let written = match bun_sys::write(stderr, &line) {
-        Ok(written) => written,
-        Err(err) if err.is_retry() => 0,
-        Err(_) => return,
-    };
-    if written < line.len() {
-        // SAFETY: the thread holds no VM state.
-        let _ = std::thread::Builder::new()
-            .name("InspectorUrl".to_string())
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                let _ = bun_sys::write_all_to_stdio(stderr, &line[written..]);
-            });
-    }
-}
-
 // HOST_EXPORT(Debugger__didConnect, c)
 pub fn did_connect() {
     let this = VirtualMachine::get();

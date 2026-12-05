@@ -457,7 +457,7 @@ pub(crate) struct UDPSocket {
     pub poll_ref: JsKeepAlive,
     connect_info: Cell<Option<ConnectInfo>>,
     /// Armed while open: the socket closes with the context that opened it.
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
 
 bun_jsc::impl_abort_handle_owner!(UDPSocket, abort_handle, |this, _cause| {

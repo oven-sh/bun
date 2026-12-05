@@ -131,7 +131,7 @@ pub(crate) struct ShellSubprocess {
     ctrl_c_child: Option<bun_spawn::ctrl_c::Child>,
 
     /// A child a `Bun.ModuleGraph`'s script started with `Bun.$` is killed with the graph.
-    abort_handle: jsc::AbortHandle,
+    abort_handle: jsc::AbortHandleOf<Self>,
 }
 
 jsc::impl_abort_handle_owner!(ShellSubprocess, abort_handle, |this, cause| {

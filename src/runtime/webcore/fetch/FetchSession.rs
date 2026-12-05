@@ -179,7 +179,7 @@ pub(crate) struct FetchSession {
     ref_count: Cell<u32>,
     /// Armed in the context whose script made the session: the connections its pool keeps
     /// alive are that context's, and close with it. (The session itself stays usable.)
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
 
 bun_jsc::impl_abort_handle_owner!(FetchSession, abort_handle, |this, _cause| {

@@ -2662,7 +2662,7 @@ struct TsfnJsSide {
     /// Armed in the function's context until the JS thread lets go of the function (`finalize`,
     /// `env_teardown`): once the context has stopped, the function no longer keeps the loop
     /// alive, whoever asked it to. Addon threads can still call it and it is finalized as usual.
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// Taken out for a call, which can tear the env down, and for good by `finalize` or `env_teardown`.
     target: Cell<Option<TsfnTarget>>,
     finalizer_fun: Cell<napi_finalize>,

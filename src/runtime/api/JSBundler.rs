@@ -1887,7 +1887,7 @@ pub(crate) mod js_bundler {
     pub(crate) struct ParkedBuild {
         ref_count: core::cell::Cell<u32>,
         call: u64,
-        abort_handle: jsc::AbortHandle,
+        abort_handle: jsc::AbortHandleOf<Self>,
     }
 
     jsc::impl_abort_handle_owner!(ParkedBuild, abort_handle, |this, _cause| {

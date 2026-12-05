@@ -245,14 +245,19 @@ VersionSqlite3::~VersionSqlite3()
 // Shared with node:sqlite's termination path (Bun__closeAllNodeSqliteDatabasesForTermination):
 // with unfinalized statements close_v2 only zombifies the connection and
 // defers the WAL checkpoint to a finalize that never comes, so flush the WAL
-// into the main database file explicitly. Zero busy_timeout first — TRUNCATE
-// waits on readers via the connection's busy-handler, so a large user-set
-// timeout plus a cross-process reader would stall process.exit(); with a
-// zero handler TRUNCATE degrades to a passive checkpoint immediately.
+// into the main database file explicitly. Zero busy_timeout first so a large
+// user-set timeout plus a cross-process reader cannot stall process.exit().
+//
+// PASSIVE (not TRUNCATE/RESTART): a TRUNCATE/RESTART checkpoint rewrites the
+// WAL-index header even when other processes still hold the file open. Their
+// next read then runs pager_reset() and bumps PRAGMA data_version, so a pure
+// reader exiting looks like a writer to every other connection (#49734).
+// PASSIVE still copies frames into the database file (the exit-flush goal)
+// without resetting salts or frame count.
 extern "C" void Bun__sqliteCheckpointForTermination(sqlite3* db)
 {
     sqlite3_busy_timeout(db, 0);
-    sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
+    sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
 }
 
 // Called from the exiting VM's teardown once script is forbidden and its child workers are

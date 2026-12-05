@@ -3439,7 +3439,7 @@ it("exit-time WAL checkpoint runs even with a never-finalized prepared statement
   // Sibling of the node:sqlite test. With un-finalized statements, close_v2
   // zombifies the connection and defers the WAL checkpoint to a finalize
   // that never comes; Bun__closeAllSQLiteDatabasesForTermination now
-  // checkpoints explicitly first.
+  // checkpoints explicitly first (PASSIVE), then force-closes.
   await using dir = tempDir("bun-sqlite-exit-zombie", {});
   await using proc = Bun.spawn({
     cmd: [
@@ -3462,13 +3462,47 @@ it("exit-time WAL checkpoint runs even with a never-finalized prepared statement
   const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stdout).toBe("true\n");
   const wal = path.join(dir, "exit.db-wal");
-  // TRUNCATE moved every frame into exit.db (or the sidecar was unlinked
-  // by a full close). Either way, no un-checkpointed data is stranded.
+  // PASSIVE copied frames into exit.db; force-close as the last connection
+  // unlinks the sidecars. Either way, no un-checkpointed data is stranded.
   expect(existsSync(wal) ? statSync(wal).size : 0).toBe(0);
   const verify = new Database(path.join(dir, "exit.db"));
   expect(verify.query("SELECT x FROM t").get().x).toBe(42);
   verify.close();
   expect(exitCode).toBe(0);
+});
+
+// A short-lived reader that exits without closing must not bump
+// PRAGMA data_version in another process that still holds the same WAL
+// database. Exit-time TRUNCATE/RESTART rewrites the WAL-index header;
+// PASSIVE does not (#49734).
+it("exit-time WAL checkpoint from a pure reader does not bump data_version in another process", async () => {
+  using dir = tempDir("bun-sqlite-exit-data-version", {});
+  const file = path.join(String(dir), "w.db");
+  using held = new Database(file, { create: true });
+  held.exec("PRAGMA journal_mode=WAL");
+  held.exec("CREATE TABLE t (x INTEGER)");
+  const ins = held.prepare("INSERT INTO t VALUES (?)");
+  for (let i = 0; i < 20; i++) ins.run(i);
+  const dataVersion = () => held.query("PRAGMA data_version").get().data_version;
+  const before = dataVersion();
+
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { Database } = require("bun:sqlite");
+       const db = new Database(process.argv[1]);
+       db.prepare("SELECT count(*) FROM t").get();
+       // intentionally not closed; exit runs the termination checkpoint`,
+      file,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+  expect(dataVersion()).toBe(before);
 });
 
 // sqlite3_prepare_v3 treats an interior NUL byte as end-of-SQL. The exec/run

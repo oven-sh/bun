@@ -53,6 +53,7 @@ mod _impl {
             write_state: JsLocal<'_>,
             process_callback: JsLocal<'_>,
             dictionary: JsLocal<'_>,
+            reject_garbage_after_end: bool,
         ) -> JsResult<()> {
             let global = cx.global();
             let this_value = this_value.to_js();
@@ -130,6 +131,7 @@ mod _impl {
                 mem_level,
                 strategy,
                 dictionary,
+                reject_garbage_after_end,
             );
             if result.is_err() {
                 self.close();
@@ -215,6 +217,8 @@ pub(crate) struct Context {
     level: c_int,
     /// With a smaller one, it depends on the room that a call has how far back a match may reach.
     has_largest_window: bool,
+    /// `options.rejectGarbageAfterEnd`: what follows a gzip member stays in the input, and `zlib.ts` refuses it.
+    reject_garbage_after_end: bool,
     dictionary: Vec<u8>,
     put_aside: PutAside,
     max_put_aside: usize,
@@ -254,6 +258,7 @@ impl Context {
             flush: Flush::None,
             level: 0,
             has_largest_window: false,
+            reject_garbage_after_end: false,
             dictionary: Vec::new(),
             put_aside: PutAside::default(),
             max_put_aside: 0,
@@ -269,6 +274,7 @@ impl Context {
         mem_level: c_int,
         strategy: c_int,
         dictionary: &[u8],
+        reject_garbage_after_end: bool,
     ) -> bun_zlib::Result<()> {
         use NodeMode::*;
         self.flush = Flush::None;
@@ -276,6 +282,7 @@ impl Context {
         self.has_largest_window = matches!(window_bits, 0 | 15);
         self.max_put_aside = 1 << window_bits.min(mem_level.saturating_add(7)).clamp(0, 15);
         self.dictionary = dictionary.to_vec();
+        self.reject_garbage_after_end = reject_garbage_after_end;
 
         let window_bits = match self.mode {
             GZIP | GUNZIP => window_bits.saturating_add(16),
@@ -415,6 +422,7 @@ impl Context {
                 // Another member of the archive, or trailing garbage. Trailing zero bytes are padding.
                 inflate::Status::StreamEnd
                     if self.mode == NodeMode::GUNZIP
+                        && !self.reject_garbage_after_end
                         && input.first().is_some_and(|&byte| byte != 0) =>
                 {
                     inflater.reset();

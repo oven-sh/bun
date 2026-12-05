@@ -1,0 +1,162 @@
+// A socket that is bound and neither listens nor is connected yet: what Node's TCP and Pipe handles are after bind().
+const rawBind: (
+  addressType: number,
+  address: string,
+  port: number,
+  flags: number,
+) => { fd: number; port: number } | number = $bindgen("node_cluster_binding.bind.ts", "clusterRawBind");
+const closeFd: (fd: number) => void = $bindgen("node_cluster_binding.bind.ts", "clusterCloseHandle");
+const validateFd: (fd: number, wantDgram: boolean) => number = $bindgen(
+  "node_cluster_binding.bind.ts",
+  "clusterValidateFd",
+);
+const { UV_EACCES, UV_EINVAL, UV_ENAMETOOLONG, UV_ENOENT } = process.binding("uv");
+const { owner_symbol } = require("internal/async_hooks_tick").symbols;
+
+// libuv removes the file of a path that it bound when it closes the handle.
+function unlinkBoundPath(path: string) {
+  if (process.platform === "win32" || path.charCodeAt(0) === 0) return;
+  try {
+    require("internal/fs/binding").unlinkSync(path);
+  } catch {}
+}
+
+/** Windows: what holds the name of a pipe, which has no descriptor. */
+const reservations = new WeakMap<BoundHandle, number>();
+
+/** Returns the name, which is then free to listen on. */
+function releasePipeName(handle: BoundHandle): string | undefined {
+  const reservation = reservations.get(handle);
+  if (reservation === undefined) return undefined;
+  reservations.delete(handle);
+  $bindgen("node_cluster_binding.bind.ts", "releaseNamedPipe")(reservation);
+  return handle.path;
+}
+
+/** The handle of a `net.Server` that was passed to the listen() of another server. In Node the two have the same one. */
+class SharedListener {
+  #server: any;
+
+  constructor(server: any) {
+    this.#server = server;
+  }
+
+  close(callback?: () => void) {
+    if (this.#server.listening) this.#server.close();
+    if (typeof callback === "function") setImmediate(callback);
+  }
+
+  getsockname(out: object) {
+    Object.assign(out, this.#server.address());
+    return 0;
+  }
+
+  ref() {
+    this.#server.ref();
+  }
+
+  unref() {
+    this.#server.unref();
+  }
+}
+
+class BoundHandle {
+  /** -1 once a socket or a server has taken the descriptor. */
+  fd = -1;
+  path: string | undefined = undefined;
+  address: string | undefined = undefined;
+  family: string | undefined = undefined;
+  port = -1;
+  /** The handle of a listening `net.Server` that `fd` is a duplicate of. */
+  listener: any = undefined;
+
+  didListen(server: any) {
+    this.fd = -1;
+    const { listener } = this;
+    if (listener === undefined) return;
+    this.listener = undefined;
+    listener.stop(false);
+    require("internal/shared").asyncWrap.hooks?.destroyResource(listener);
+    listener[owner_symbol]._handle = new SharedListener(server);
+  }
+
+  close(callback?: () => void) {
+    const { fd, path } = this;
+    if (process.platform === "win32") releasePipeName(this);
+    this.fd = -1;
+    this.path = undefined;
+    closeFd(fd);
+    if (path !== undefined) unlinkBoundPath(path);
+    if (typeof callback === "function") setImmediate(callback);
+  }
+}
+
+function bindTCP(handle: BoundHandle, addressType: number, address: string, port: number, flags: number): number {
+  if (handle.fd !== -1) return UV_EINVAL;
+  const bound = rawBind(addressType, address, port, flags);
+  if (typeof bound === "number") return bound;
+  handle.fd = bound.fd;
+  handle.port = bound.port;
+  handle.family = addressType === 6 ? "IPv6" : "IPv4";
+  handle.address = new (require("node:net").SocketAddress)({ address, family: `ipv${addressType}` }).address;
+  return 0;
+}
+
+class TCP extends BoundHandle {
+  bind(address: string, port: number, flags = 0): number {
+    return bindTCP(this, 4, address, port, flags);
+  }
+
+  bind6(address: string, port: number, flags = 0): number {
+    return bindTCP(this, 6, address, port, flags);
+  }
+
+  getsockname(out: { address?: string; family?: string; port?: number }): number {
+    if (this.fd === -1) return UV_EINVAL;
+    out.address = this.address;
+    out.family = this.family;
+    out.port = this.port;
+    return 0;
+  }
+}
+
+class Pipe extends BoundHandle {
+  bind(path: string): number {
+    if (this.fd !== -1) return UV_EINVAL;
+    if (process.platform === "win32") {
+      if (reservations.has(this)) return UV_EINVAL;
+      const reservation = $bindgen("node_cluster_binding.bind.ts", "reserveNamedPipe")(path);
+      if (reservation < 0) return reservation;
+      reservations.set(this, reservation);
+      this.path = path;
+      return 0;
+    }
+    const bound = rawBind(-1, path, -1, 0);
+    // As uv_pipe_bind2(UV_PIPE_NO_TRUNCATE) reports them.
+    if (typeof bound === "number")
+      return bound === UV_ENOENT ? UV_EACCES : bound === UV_ENAMETOOLONG ? UV_EINVAL : bound;
+    this.fd = bound.fd;
+    this.path = path;
+    return 0;
+  }
+}
+
+function open(fd: number): BoundHandle {
+  const name = $bindgen("node_cluster_binding.bind.ts", "clusterSockName")(fd);
+  return Object.assign(name === undefined ? new Pipe() : new TCP(), name, { fd });
+}
+
+function toListenOn(handle: any): BoundHandle | undefined {
+  if (handle instanceof BoundHandle) return handle;
+  const owner = handle[owner_symbol];
+  if (!(owner instanceof require("node:net").Server) || owner._handle !== handle) return undefined;
+  if (typeof owner.address() === "string") return undefined;
+  const fd = $bindgen("ipc_host.bind.ts", "duplicateSocket")(handle);
+  return fd < 0 ? undefined : Object.assign(new TCP(), { fd, listener: handle });
+}
+
+function isUnconnected(fd: number): boolean {
+  return validateFd(fd, false) === 0;
+}
+
+export default { BoundHandle, TCP, Pipe, isUnconnected, open, releasePipeName, toListenOn };

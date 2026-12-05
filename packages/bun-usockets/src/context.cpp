@@ -509,8 +509,9 @@ void us_listen_socket_set_shared(struct us_listen_socket_t *ls) {
 
 static struct us_socket_t *us_socket_group_connect_resolved_dns(struct us_socket_group_t *group,
         unsigned char kind, struct ssl_ctx_st *ssl_ctx,
-        struct sockaddr_storage *addr, struct sockaddr_storage *local_addr, int options, int socket_ext_size) {
-    us_fd_t connect_socket_fd = bsd_create_connect_socket(addr, local_addr);
+        struct sockaddr_storage *addr, struct sockaddr_storage *local_addr, int options, int socket_ext_size,
+        us_fd_t bound = {}) {
+    us_fd_t connect_socket_fd = bsd_create_connect_socket(addr, local_addr, std::move(bound));
     if (!connect_socket_fd) {
         return NULL;
     }
@@ -616,11 +617,29 @@ void *us_socket_group_connect(struct us_socket_group_t *group, unsigned char kin
     return c;
 }
 
+struct us_socket_t *us_socket_group_connect_bound(struct us_socket_group_t *group,
+        unsigned char kind, struct ssl_ctx_st *ssl_ctx, LIBUS_SOCKET_DESCRIPTOR bound_fd,
+        const char *ip, int port, int options, int socket_ext_size) {
+    us_fd_t bound{bsd_set_nonblocking(bound_fd)};
+    struct sockaddr_storage addr;
+    if (!try_parse_ip(ip, port, &addr)) {
+        bound = {};
+#ifdef _WIN32
+        WSASetLastError(WSAEINVAL);
+#else
+        errno = EINVAL;
+#endif
+        return NULL;
+    }
+    return us_socket_group_connect_resolved_dns(group, kind, ssl_ctx, &addr, NULL, options, socket_ext_size, std::move(bound));
+}
+
 struct us_socket_t *us_socket_group_connect_unix(struct us_socket_group_t *group,
-        unsigned char kind, struct ssl_ctx_st *ssl_ctx,
+        unsigned char kind, struct ssl_ctx_st *ssl_ctx, LIBUS_SOCKET_DESCRIPTOR bound_fd,
         const char *server_path, size_t pathlen, int options, int socket_ext_size) {
     int connected = 0;
-    us_fd_t connect_socket_fd = bsd_create_connect_socket_unix(server_path, pathlen, &connected);
+    us_fd_t bound{bsd_set_nonblocking(bound_fd)};
+    us_fd_t connect_socket_fd = bsd_create_connect_socket_unix(server_path, pathlen, &connected, std::move(bound));
     if (!connect_socket_fd) {
         return 0;
     }

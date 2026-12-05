@@ -70,6 +70,7 @@ fn errno_sys(rc: c_int, tag: bun_sys::Tag) -> Option<bun_sys::Error> {
 
 use bun_core::ip_address;
 use bun_sys::net::Address;
+use bun_sys::posix::AF;
 
 extern "C" fn on_close(socket: *mut uws::udp::Socket) {
     let this: &UDPSocket = UDPSocket::from_uws(socket);
@@ -501,6 +502,7 @@ impl UDPSocket {
         if cx.context().is_stopped() {
             return Ok(bun_jsc::JSPromise::create(cx.global()).to_js());
         }
+        crate::permission::check(cx.global(), crate::permission::Scope::Net, b"")?;
 
         let this_value = Self {
             open: JsCell::new(None),
@@ -705,13 +707,13 @@ impl UDPSocket {
             return;
         }
         if callback.is_empty_or_undefined_or_null() {
-            let _ = vm.uncaught_exception(global_this, err, false);
+            let _ = vm.uncaught_exception_keep_alive(global_this, err, false);
             return;
         }
 
         // A top-level call from the UDP socket callbacks: what `error` itself
         // throws is reported.
-        vm.event_loop().run_callback(
+        vm.event_loop().run_callback_keep_alive(
             bun_event_loop::ContextId::NONE,
             callback,
             global_this,
@@ -1026,6 +1028,7 @@ impl UDPSocket {
     }
 
     pub(crate) fn send_many(&self, cx: &mut JsScope<'_>, packets: JsLocal<'_>) -> JsResult<i32> {
+        crate::permission::check(cx.global(), crate::permission::Scope::Net, b"")?;
         // Iterating the input array can run arbitrary user JS: `iter.next()`'s
         // slow path hits `JSObject.getIndex`, and `parse_port`/`parse_addr`
         // coerce the port (ToNumber) and address (`toBunString`). That JS can drop
@@ -1211,6 +1214,7 @@ impl UDPSocket {
         port: JsLocal<'_>,
         address: JsLocal<'_>,
     ) -> JsResult<bool> {
+        crate::permission::check(cx.global(), crate::permission::Scope::Net, b"")?;
         let global_this = cx.global();
         if self.get_closed() {
             return Err(global_this.throw(format_args!("Socket is closed")));
@@ -1530,6 +1534,7 @@ pub(crate) fn connect(
     port: i32,
 ) -> JsResult<()> {
     let global_this = cx.global();
+    crate::permission::check(global_this, crate::permission::Scope::Net, b"")?;
     if this.connect_info.get().is_some() {
         return Err(global_this.throw(format_args!("Socket is already connected")));
     }
@@ -1552,7 +1557,8 @@ pub(crate) fn connect(
 
     // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
     if uws::udp::Socket::opaque_mut(socket).connect(&connect_host, port as u32) == -1 {
-        return Err(global_this.throw(format_args!("Failed to connect socket")));
+        let error = dgram_last_error(bun_sys::Tag::connect);
+        return Err(global_this.throw_value(error.to_js(global_this)));
     }
     this.connect_info.set(Some(ConnectInfo { port }));
 
@@ -1607,27 +1613,25 @@ fn bad_fd() -> bun_sys::Error {
 // ─── Raw-descriptor helpers for node:dgram's internal UDP handle shim ────────
 // Free functions: they operate on descriptors that are not owned by any
 // UDPSocket — `internal/dgram`'s `_createSocketHandle`, `socket.bind({ fd })`'s
-// type check, and cluster-shared sockets. POSIX-only; Windows reports ENOTSUP,
-// matching Node's cluster behavior for shared dgram handles.
+// type check, and cluster-shared sockets. On Windows the number is a `SOCKET`,
+// and adopting one reports ENOTSUP, like Node's cluster for shared dgram handles.
 
 /// Whether the raw helpers may close a registered descriptor. `Owned` means
 /// the wrap layer created or received it; `Adopted` means a live `UDPSocket`
 /// owns it now (read-only for the helpers, pruned when that socket closes).
-#[cfg(not(windows))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DgramFdState {
     Owned,
+    #[cfg(not(windows))]
     Adopted,
 }
 
 /// One registry with atomic state transitions so builtin JS can never close a
 /// descriptor this module does not own. A process-wide mutex because worker
 /// threads share the descriptor space; the set stays tiny so a Vec is enough.
-#[cfg(not(windows))]
 static DGRAM_FDS: bun_threading::Guarded<Vec<(c_int, DgramFdState)>> =
     bun_threading::Guarded::new(Vec::new());
 
-#[cfg(not(windows))]
 fn dgram_fd_state(fd: c_int) -> Option<DgramFdState> {
     DGRAM_FDS
         .lock()
@@ -1709,7 +1713,6 @@ impl Drop for AdoptedFd {
 
 /// Registers a descriptor `socket(2)` just returned to the wrap layer: any
 /// existing entry for that number is stale by construction.
-#[cfg(not(windows))]
 fn dgram_register_created_fd(fd: c_int) {
     let mut fds = DGRAM_FDS.lock();
     match fds.iter_mut().find(|(known_fd, _)| *known_fd == fd) {
@@ -1719,7 +1722,6 @@ fn dgram_register_created_fd(fd: c_int) {
 }
 
 /// If this returns true, the caller closes `fd`.
-#[cfg(not(windows))]
 fn dgram_remove_owned_fd(fd: c_int) -> bool {
     let mut fds = DGRAM_FDS.lock();
     match (fds.iter()).position(|known| *known == (fd, DgramFdState::Owned)) {
@@ -1731,7 +1733,6 @@ fn dgram_remove_owned_fd(fd: c_int) -> bool {
     }
 }
 
-#[cfg(not(windows))]
 fn dgram_owned_fd(fd: c_int) -> bun_sys::Result<c_int> {
     if fd < 0 || dgram_fd_state(fd) != Some(DgramFdState::Owned) {
         return Err(bun_sys::Error::from_code_int(
@@ -1744,7 +1745,6 @@ fn dgram_owned_fd(fd: c_int) -> bun_sys::Result<c_int> {
 
 /// Like `dgram_owned_fd`, but also accepts descriptors a `UDPSocket` has
 /// adopted — a wrap that shared its fd may still ask for its address.
-#[cfg(not(windows))]
 fn dgram_known_fd(fd: c_int) -> bun_sys::Result<c_int> {
     if fd < 0 || dgram_fd_state(fd).is_none() {
         return Err(bun_sys::Error::from_code_int(
@@ -1753,6 +1753,13 @@ fn dgram_known_fd(fd: c_int) -> bun_sys::Result<c_int> {
         ));
     }
     Ok(fd)
+}
+
+fn dgram_last_error(tag: bun_sys::Tag) -> bun_sys::Error {
+    #[cfg(windows)]
+    return bun_sys::Error::from_win32(bun_sys::windows::Win32Error::get(), tag);
+    #[cfg(not(windows))]
+    return bun_sys::Error::from_code_int(bun_sys::last_errno(), tag);
 }
 
 #[cfg(windows)]
@@ -1778,33 +1785,21 @@ pub(crate) fn dgram_is_fd_adopted(fd: i32) -> bool {
 /// descriptor (CLOEXEC + non-blocking + SO_NOSIGPIPE), created through
 /// bsd_create_socket so this doesn't fork its platform gate/EINTR loop.
 pub(crate) fn dgram_new_socket_fd(is_ipv6: bool, is_stream: bool) -> bun_sys::Result<i32> {
-    #[cfg(not(windows))]
-    {
-        let domain = if is_ipv6 {
-            libc::AF_INET6
-        } else {
-            libc::AF_INET
-        };
-        let sock_type = if is_stream {
-            libc::SOCK_STREAM
-        } else {
-            libc::SOCK_DGRAM
-        };
-
-        let mut err: c_int = 0;
-        let fd = uws::udp::raw::bsd_create_socket(domain, sock_type, 0, &mut err);
-        if fd < 0 {
-            return Err(bun_sys::Error::from_code_int(err, bun_sys::Tag::open));
-        }
-
-        dgram_register_created_fd(fd);
-        Ok(fd)
-    }
     #[cfg(windows)]
-    {
-        let _ = (is_ipv6, is_stream);
-        Err(dgram_not_supported())
+    use bun_sys::windows::ws2_32::{SOCK_DGRAM, SOCK_STREAM};
+    #[cfg(not(windows))]
+    use libc::{SOCK_DGRAM, SOCK_STREAM};
+
+    let domain = if is_ipv6 { AF::INET6 } else { AF::INET };
+    let sock_type = if is_stream { SOCK_STREAM } else { SOCK_DGRAM };
+    let mut err: c_int = 0;
+    let fd = uws::udp::raw::bsd_create_socket(domain, sock_type, 0, &mut err) as c_int;
+    if fd < 0 {
+        return Err(dgram_last_error(bun_sys::Tag::open));
     }
+
+    dgram_register_created_fd(fd);
+    Ok(fd)
 }
 
 /// `(fd)` → registers an externally created datagram descriptor (received over
@@ -1839,43 +1834,32 @@ pub(crate) fn dgram_adopt_fd(fd: i32) -> bun_sys::Result<()> {
 /// `dgram_new_socket_fd`. `address` must be a numeric IPv4/IPv6 literal.
 /// flags bit 4 is UV_UDP_REUSEADDR.
 pub(crate) fn dgram_bind_fd(fd: i32, address: &[u8], port: i32, flags: i32) -> bun_sys::Result<()> {
-    #[cfg(not(windows))]
-    {
-        let fd = dgram_owned_fd(fd)?;
-        let port: u16 = if (0..=0xffff).contains(&port) {
-            port as u16
-        } else {
-            0
-        };
-        // Numeric literals only — the JS layer resolves names before calling.
-        let Some(ip) = ip_address::to_ip_address(address) else {
-            return Err(bun_sys::Error::from_code_int(
-                SystemErrno::EINVAL as c_int,
-                bun_sys::Tag::bind2,
-            ));
-        };
-        let addr = Address::from_ip(ip, port);
-        let addr = addr.as_bytes();
+    let fd = dgram_owned_fd(fd)?;
+    let port: u16 = if (0..=0xffff).contains(&port) {
+        port as u16
+    } else {
+        0
+    };
+    // Numeric literals only — the JS layer resolves names before calling.
+    let Some(ip) = ip_address::to_ip_address(address) else {
+        return Err(bun_sys::Error::from_code_int(
+            SystemErrno::EINVAL as c_int,
+            bun_sys::Tag::bind2,
+        ));
+    };
+    let addr = Address::from_ip(ip, port);
+    let addr = addr.as_bytes();
 
-        // IPV6_V6ONLY, SO_REUSEADDR/SO_REUSEPORT and bind(2) go through bsd.cpp
-        // so this doesn't fork its platform gate.
-        // SAFETY: `addr` is a `sockaddr_in` or `sockaddr_in6`.
-        let rc = unsafe {
-            uws::udp::raw::bsd_bind_udp_fd(fd, addr.as_ptr().cast(), addr.len() as c_int, flags)
-        };
-        if rc != 0 {
-            return Err(bun_sys::Error::from_code_int(
-                bun_sys::last_errno(),
-                bun_sys::Tag::bind2,
-            ));
-        }
-        Ok(())
+    // IPV6_V6ONLY, SO_REUSEADDR/SO_REUSEPORT and bind(2) go through bsd.cpp
+    // so this doesn't fork its platform gate.
+    // SAFETY: `addr` is a `sockaddr_in` or `sockaddr_in6`.
+    let rc = unsafe {
+        uws::udp::raw::bsd_bind_udp_fd(fd as _, addr.as_ptr().cast(), addr.len() as c_int, flags)
+    };
+    if rc != 0 {
+        return Err(dgram_last_error(bun_sys::Tag::bind2));
     }
-    #[cfg(windows)]
-    {
-        let _ = (fd, address, port, flags);
-        Err(dgram_not_supported())
-    }
+    Ok(())
 }
 
 /// `(fd)` → `{ address, port, family }` of an owned raw descriptor's local
@@ -1884,30 +1868,26 @@ pub(crate) fn dgram_get_sock_name_fd<'a>(
     cx: &mut JsScope<'a>,
     fd: i32,
 ) -> bindgen::Result<'a, JSValue> {
-    #[cfg(not(windows))]
-    {
-        let fd = dgram_known_fd(fd).map_err(|err| err.into_error(&cx.heap))?;
-        let addr = bun_sys::net::getsockname(bun_sys::Fd::from_native(fd)).map_err(|err| {
-            bun_sys::Error::from_code_int(err.errno.into(), bun_sys::Tag::open).into_error(&cx.heap)
-        })?;
-        let (bytes, port): (&[u8], u16) = if let Some(addr4) = addr.as_in4() {
-            (bun_core::bytes_of(&addr4.addr), u16::from_be(addr4.port))
-        } else if let Some(addr6) = addr.as_in6() {
-            (&addr6.addr, u16::from_be(addr6.port))
-        } else {
-            return Err(bun_sys::Error::from_code_int(
-                SystemErrno::EINVAL as c_int,
-                bun_sys::Tag::open,
-            )
-            .into_error(&cx.heap));
-        };
-        Ok(UDPSocket::create_sock_addr(cx.global(), bytes, port)?)
-    }
+    let fd = dgram_known_fd(fd).map_err(|err| err.into_error(&cx.heap))?;
     #[cfg(windows)]
-    {
-        let _ = fd;
-        Err(dgram_not_supported().into_error(&cx.heap))
-    }
+    let fd = bun_sys::Fd::from_system(fd as usize as *mut c_void);
+    #[cfg(not(windows))]
+    let fd = bun_sys::Fd::from_native(fd);
+    let addr = bun_sys::net::getsockname(fd).map_err(|err| {
+        bun_sys::Error::from_code_int(err.errno.into(), bun_sys::Tag::open).into_error(&cx.heap)
+    })?;
+    let (bytes, port): (&[u8], u16) = if let Some(addr4) = addr.as_in4() {
+        (bun_core::bytes_of(&addr4.addr), u16::from_be(addr4.port))
+    } else if let Some(addr6) = addr.as_in6() {
+        (&addr6.addr, u16::from_be(addr6.port))
+    } else {
+        return Err(bun_sys::Error::from_code_int(
+            SystemErrno::EINVAL as c_int,
+            bun_sys::Tag::open,
+        )
+        .into_error(&cx.heap));
+    };
+    Ok(UDPSocket::create_sock_addr(cx.global(), bytes, port)?)
 }
 
 /// `(fd)` → "UDP" | "TCP" | "PIPE" | "TTY" | "FILE" | "UNKNOWN", like Node's
@@ -1973,20 +1953,12 @@ pub(crate) fn dgram_listen_fd(fd: i32) -> bun_sys::Result<()> {
 
 /// `(fd)` → closes a raw descriptor created by `dgram_new_socket_fd`.
 pub(crate) fn dgram_close_fd(fd: i32) -> bun_sys::Result<()> {
-    #[cfg(not(windows))]
-    {
-        // Adopted descriptors belong to a live UDPSocket (its close prunes
-        // them); only owned ones are closed here.
-        if dgram_remove_owned_fd(fd) {
-            uws::udp::raw::bsd_close_socket(fd);
-        }
-        Ok(())
+    // Adopted descriptors belong to a live UDPSocket (its close prunes
+    // them); only owned ones are closed here.
+    if dgram_remove_owned_fd(fd) {
+        uws::udp::raw::bsd_close_socket(fd as _);
     }
-    #[cfg(windows)]
-    {
-        let _ = fd;
-        Err(dgram_not_supported())
-    }
+    Ok(())
 }
 
 struct Destination {

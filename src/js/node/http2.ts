@@ -77,6 +77,7 @@ type Http2ConnectOptions = {
   maxConcurrentStreams?: number;
   maxOutstandingSettings?: number;
   maxOriginSetSize?: number;
+  connectionWindowSize?: number;
   maxReservedRemoteStreams?: number;
   remoteCustomSettings?: number[];
   strictFieldWhitespaceValidation?: boolean;
@@ -116,11 +117,11 @@ const kSettingIds: Record<number, string> = {
 const kDefaultSettings = {
   headerTableSize: 4096,
   enablePush: true,
-  maxConcurrentStreams: 2 ** 32 - 1,
   initialWindowSize: 65535,
   maxFrameSize: 16384,
-  maxHeaderListSize: 65535,
+  maxConcurrentStreams: 2 ** 32 - 1,
   maxHeaderSize: 65535,
+  maxHeaderListSize: 65535,
   enableConnectProtocol: false,
 };
 
@@ -287,19 +288,8 @@ function getPackedSettings(settings?: any): Buffer {
 }
 
 function getUnpackedSettings(buf?: any, options?: any): any {
-  if (buf === undefined) {
-    return { ...kDefaultSettings };
-  }
-
   if (!Buffer.isBuffer(buf) && !isTypedArray(buf)) {
-    {
-      // node renders this as instance-of (class names), not of-type.
-      const err = new TypeError(
-        `The "buf" argument must be an instance of Buffer or TypedArray. Received ` + receivedValueLabel(buf),
-      );
-      err.code = "ERR_INVALID_ARG_TYPE";
-      throw err;
-    }
+    throw $ERR_INVALID_ARG_TYPE("buf", ["Buffer", "TypedArray"], buf);
   }
 
   if (buf.length % 6 !== 0) {
@@ -445,6 +435,7 @@ const {
   validateFunction,
   checkIsHttpToken,
   validateLinkHeaderValue,
+  validateInt32,
   validateUint32,
   validateBuffer,
   validateNumber,
@@ -465,8 +456,8 @@ function emitSessionCloseNT(self: Http2Session, frame) {
     runInFrame(frame, self.emit, self, "close");
   }
 }
-function emitOutofStreamErrorNT(self: any) {
-  self.destroy($ERR_HTTP2_OUT_OF_STREAMS());
+function failRequestNT(req: Http2Stream) {
+  req.destroy($ERR_HTTP2_OUT_OF_STREAMS());
 }
 function getAuthority(headers) {
   // For non-CONNECT requests, HTTP/2 allows either :authority
@@ -1382,8 +1373,8 @@ const proxySocketHandler = {
       case "setTimeout":
       case "ref":
       case "unref":
-        return FunctionPrototypeBind.$call(session[prop], session);
       case "destroy":
+        return FunctionPrototypeBind.$call(session[prop], session);
       case "emit":
       case "end":
       case "pause":
@@ -1423,9 +1414,9 @@ const proxySocketHandler = {
       case "setTimeout":
       case "ref":
       case "unref":
+      case "destroy":
         session[prop] = value;
         return true;
-      case "destroy":
       case "emit":
       case "end":
       case "pause":
@@ -1799,6 +1790,124 @@ class NghttpError extends Error {
   }
 }
 
+const NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE = -509;
+Object.defineProperties(constants, {
+  NGHTTP2_HCAT_REQUEST: { __proto__: null, value: 0 },
+  NGHTTP2_HCAT_RESPONSE: { __proto__: null, value: 1 },
+  NGHTTP2_HCAT_PUSH_RESPONSE: { __proto__: null, value: 2 },
+  NGHTTP2_HCAT_HEADERS: { __proto__: null, value: 3 },
+  NGHTTP2_NV_FLAG_NONE: { __proto__: null, value: 0 },
+  NGHTTP2_NV_FLAG_NO_INDEX: { __proto__: null, value: 1 },
+  NGHTTP2_ERR_DEFERRED: { __proto__: null, value: -508 },
+  NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE: { __proto__: null, value: NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE },
+  NGHTTP2_ERR_INVALID_ARGUMENT: { __proto__: null, value: -501 },
+  NGHTTP2_ERR_STREAM_CLOSED: { __proto__: null, value: -510 },
+  NGHTTP2_ERR_NOMEM: { __proto__: null, value: -901 },
+});
+
+function reserveStreamId(parser: $Bindgen.H2FrameParser): number {
+  const id = parser.getNextStream();
+  return id < 0 ? NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE : id;
+}
+
+// The indexes are those of SessionOption in h2_frame_parser.rs. The second element is the least value.
+const kNumericSessionOptions: [string, number | undefined][] = [
+  ["maxDeflateDynamicTableSize", undefined],
+  ["maxReservedRemoteStreams", undefined],
+  ["maxSendHeaderBlockLength", undefined],
+  ["peerMaxConcurrentStreams", undefined],
+  ["paddingStrategy", undefined],
+  ["maxHeaderListPairs", undefined],
+  ["maxOutstandingPings", undefined],
+  ["maxOutstandingSettings", 1],
+  ["maxSessionMemory", 1],
+  ["maxSettings", 1],
+  ["streamResetRate", 1],
+  ["streamResetBurst", 1],
+];
+const IDX_OPTIONS_STRICT_HTTP_FIELD_WHITESPACE_VALIDATION = 12;
+const IDX_OPTIONS_CONNECTION_WINDOW_SIZE = 13;
+const IDX_OPTIONS_FLAGS = 14;
+const optionsBuffer = new Uint32Array(IDX_OPTIONS_FLAGS + 1);
+
+function updateOptionsBuffer(options) {
+  let flags = 0;
+  for (let i = 0; i < kNumericSessionOptions.length; i++) {
+    const least = kNumericSessionOptions[i][1];
+    const value = options[kNumericSessionOptions[i][0]];
+    if (typeof value !== "number") continue;
+    flags |= 1 << i;
+    optionsBuffer[i] = Math.min(least === undefined ? value : Math.max(least, value), 0xffffffff);
+  }
+  const { strictFieldWhitespaceValidation, connectionWindowSize } = options;
+  if (typeof strictFieldWhitespaceValidation === "boolean") {
+    flags |= 1 << IDX_OPTIONS_STRICT_HTTP_FIELD_WHITESPACE_VALIDATION;
+    optionsBuffer[IDX_OPTIONS_STRICT_HTTP_FIELD_WHITESPACE_VALIDATION] = strictFieldWhitespaceValidation ? 0 : 1;
+  }
+  if (typeof connectionWindowSize === "number") {
+    flags |= 1 << IDX_OPTIONS_CONNECTION_WINDOW_SIZE;
+    optionsBuffer[IDX_OPTIONS_CONNECTION_WINDOW_SIZE] = connectionWindowSize;
+  }
+  optionsBuffer[IDX_OPTIONS_FLAGS] = flags;
+}
+
+const debug: ((...args: unknown[]) => void) | undefined = process.env.NODE_DEBUG
+  ? require("internal/util/debuglog").debuglog("http2")
+  : undefined;
+const debugsNative = /http2/i.test(process.env.NODE_DEBUG_NATIVE ?? "");
+let debugIds: WeakMap<object, number> | undefined;
+let lastDebugId = 0;
+
+function debugId(object: object) {
+  debugIds ??= new WeakMap();
+  let id = debugIds.get(object);
+  if (id === undefined) debugIds.set(object, (id = ++lastDebugId));
+  return id;
+}
+function debugNativeSession(session: ClientHttp2Session | ServerHttp2Session, message: string) {
+  fs.writeSync(2, `Http2Session ${sessionName(session.type)} (${debugId(session)}) ${message}\n`);
+}
+function debugNativeStream(stream: Http2Stream, message: string) {
+  const session = stream[bunHTTP2Session];
+  if (!session || !stream.id) return;
+  const name = `Http2Session ${sessionName(session.type)} (${debugId(session)})`;
+  fs.writeSync(2, `HttpStream ${stream.id} (${debugId(stream)}) [${name}] ${message}\n`);
+}
+
+// Like Node.js, which hands a stream written in JavaScript each frame apart, and each part of a DATA frame.
+function writeFrames(socket: import("node:stream").Duplex, buffer: Buffer) {
+  const { length } = buffer;
+  let offset = 0;
+  function writeUntil(end: number) {
+    if (end > offset) socket.write(buffer.subarray(offset, end));
+    offset = end;
+  }
+  socket.cork();
+  try {
+    // No frame is long enough to start like the "PRI" of the connection preface.
+    if (buffer[0] === 0x50 && buffer[1] === 0x52 && buffer[2] === 0x49 && length >= 24) writeUntil(24);
+    while (length - offset >= 9) {
+      const end = offset + 9 + buffer.readUIntBE(offset, 3);
+      if (end > length) break;
+      if (buffer[offset + 3] === 0) {
+        const isPadded = (buffer[offset + 4] & constants.NGHTTP2_FLAG_PADDED) !== 0;
+        writeUntil(offset + 9);
+        if (isPadded && end > offset) {
+          const dataEnd = end - buffer[offset];
+          writeUntil(offset + 1);
+          if (dataEnd > offset) writeUntil(dataEnd);
+        }
+      }
+      writeUntil(end);
+    }
+    writeUntil(length);
+  } finally {
+    socket.uncork();
+  }
+  const { writableLength } = socket;
+  return !writableLength || writableLength < socket.writableHighWaterMark;
+}
+
 const NoPayloadMethods = new Set([HTTP2_METHOD_DELETE, HTTP2_METHOD_GET, HTTP2_METHOD_HEAD]);
 
 type Settings = {
@@ -1955,7 +2064,7 @@ function nativeSessionSettings(options) {
   if (settings !== undefined && (typeof settings !== "object" || settings === null || $isArray(settings))) {
     throw $ERR_INVALID_ARG_TYPE("settings", "object", settings);
   }
-  const merged = { ...options, ...settings };
+  const merged = { __proto__: null, ...options, ...settings };
   validateSettingValues(merged);
   return merged;
 }
@@ -2106,6 +2215,17 @@ function isFinalWrite(stream: Http2Stream, pendingLength: number) {
     !stream[bunHTTP2WaitForTrailers] &&
     (stream[bunHTTP2StreamStatus] & StreamState.RstPending) === 0
   );
+}
+
+// write() and then end(): the DATA frame gets END_STREAM if it has not left yet.
+function endWithLastWrite(stream: Http2Stream) {
+  const state = stream._writableState;
+  if (!state.writing || state.bufferedRequestCount !== 0 || state.destroyed || stream[bunHTTP2WaitForTrailers]) return;
+  if ((stream[bunHTTP2StreamStatus] & (StreamState.RstPending | StreamState.Closed)) !== 0 || stream.pending) return;
+  const settled = stream[bunHTTP2Session]?.[bunHTTP2Native]?.endLastDataFrame(stream.id!);
+  if (!settled) return;
+  stream[bunHTTP2StreamStatus] |= StreamState.EndStreamSent;
+  if (settled === 5) markWritableDone(stream);
 }
 
 function markWritableDone(stream: Http2Stream) {
@@ -2259,6 +2379,7 @@ function closeStreamOnce(stream: Http2Stream, endWritable = false) {
   const status = stream[bunHTTP2StreamStatus];
   if ((status & StreamState.Closed) !== 0) return false;
   stream[bunHTTP2StreamStatus] = status | StreamState.Closed;
+  if (debugsNative) debugNativeStream(stream, `closed with code ${stream.rstCode ?? 0}`);
   if (stream[kPush]) (stream[bunHTTP2Session] as ClientHttp2Session)[kOpenPushes]--;
   if (stream[kTimeout]) clearTimeout(stream[kTimeout]);
   stream[kTimeout] = null;
@@ -2306,11 +2427,13 @@ function rstNextTick(session: Http2Session, id: number, rstCode: number) {
 function streamOnPause(this: Http2Stream) {
   const session = this[bunHTTP2Session];
   const id = this.id;
+  if (debugsNative) debugNativeStream(this, "reading stopped");
   if (session && id) session[bunHTTP2Native]?.setStreamReading(id, false);
 }
 function streamOnResume(this: Http2Stream) {
   const session = this[bunHTTP2Session];
   const id = this.id;
+  if (debugsNative) debugNativeStream(this, "reading starting");
   if (session && id) session[bunHTTP2Native]?.setStreamReading(id, true);
 }
 // A close() on a stream that has not been submitted yet (no id): the RST_STREAM has to follow the
@@ -2385,6 +2508,8 @@ interface Http2StreamReadableState {
   ended: boolean;
 }
 interface Http2StreamWritableState {
+  writing: boolean;
+  bufferedRequestCount: number;
   ending: boolean;
   destroyed: boolean;
 }
@@ -2531,7 +2656,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
     // Note: the sensitiveHeaders symbol stays on the object — the native header walk skips
     // symbol keys, and deleting it here would flip the object into dictionary mode,
     // pessimizing every later property access on it.
-    const sensitiveNames = buildSensitiveNames(headers, sensitives);
+    const sensitiveNames = buildSensitiveNames(sensitives);
     assertNoConnectionHeaders(headers);
     // node keeps the never-index list visible on sentTrailers (symbol keys are not iterated by
     // the wire-encoding path, so re-attaching is safe).
@@ -2706,6 +2831,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
     // push(null)) and a throwing listener would otherwise skip the clear and
     // leave a retained stream pinning the store.
     this[bunHTTP2AsyncContextFrame] = undefined;
+    if (debugsNative) debugNativeStream(this, "tearing down stream");
     if (this[kQueuedRequest] !== undefined) this[bunHTTP2Session]?.[kRemoveQueuedRequest](this);
     this.push(null);
     // `destroyed` is already set, so end() skips _final and the peer gets RST_STREAM instead of END_STREAM.
@@ -2946,6 +3072,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
     // Creating an empty buffer here causes an extra empty DATA frame to be sent.
     const hasChunk = chunk !== undefined && chunk !== null && chunk.length > 0;
     if (hasChunk) this[kEndingWithChunk] = true;
+    else if (chunk == null) endWithLastWrite(this);
     try {
       return super.end(chunk, encoding, callback);
     } catch (err) {
@@ -3253,6 +3380,11 @@ function doSendFileFD(options, fd, headers, err, stat) {
     return;
   }
 
+  if (this.destroyed) {
+    if (ownsFd) tryClose(fd);
+    return;
+  }
+
   // The file is piped to the native stream directly below; its completion runs the regular
   // _final (END_STREAM / wantTrailers) logic returned here.
   const finishNativeStream = closeWritableForFileResponse(this);
@@ -3429,7 +3561,7 @@ class ServerHttp2Stream extends Http2Stream {
     if (sensitives !== undefined && !$isArray(sensitives)) {
       throw $ERR_INVALID_ARG_VALUE("headers[http2.neverIndex]", sensitives);
     }
-    const sensitiveNames = buildSensitiveNames(headers, sensitives);
+    const sensitiveNames = buildSensitiveNames(sensitives);
     // A PUSH_PROMISE carries a request; default the method/path/scheme/authority like node does.
     const parentRequestHeaders = this[kRequestHeaders];
     if (headers[HTTP2_HEADER_METHOD] === undefined) headers[HTTP2_HEADER_METHOD] = "GET";
@@ -3450,8 +3582,8 @@ class ServerHttp2Stream extends Http2Stream {
       process.nextTick(callback, err);
       return;
     }
-    const pushId = parser.getNextStream();
-    if (pushId === -1) {
+    const pushId = reserveStreamId(parser);
+    if (pushId < 0) {
       process.nextTick(callback, $ERR_HTTP2_OUT_OF_STREAMS());
       return;
     }
@@ -3672,7 +3804,7 @@ class ServerHttp2Stream extends Http2Stream {
     if (sensitives !== undefined && !$isArray(sensitives)) {
       throw $ERR_INVALID_ARG_VALUE("headers[http2.neverIndex]", sensitives);
     }
-    const sensitiveNames = buildSensitiveNames(headers, sensitives);
+    const sensitiveNames = buildSensitiveNames(sensitives);
     assertNoConnectionHeaders(headers);
     if (headers[HTTP2_HEADER_STATUS] != null) {
       const statusCode = (headers[HTTP2_HEADER_STATUS] |= 0);
@@ -3690,7 +3822,7 @@ class ServerHttp2Stream extends Http2Stream {
     }
 
     // The last argument keeps the stream open for respond() if this block is over maxSendHeaderBlockLength.
-    session[bunHTTP2Native]?.request(this.id, undefined, headers, sensitiveNames, undefined, true);
+    session[bunHTTP2Native]?.request(this.id!, undefined, headers, sensitiveNames, undefined, true);
   }
   respond(headers?: HeadersObject | any[] | null, options?: any) {
     if (this.destroyed || this.closed || this.session === undefined) {
@@ -3761,7 +3893,7 @@ class ServerHttp2Stream extends Http2Stream {
     if (sensitives !== undefined && !$isArray(sensitives)) {
       throw $ERR_INVALID_ARG_VALUE("headers[http2.neverIndex]", sensitives);
     }
-    const sensitiveNames = buildSensitiveNames(headers, sensitives);
+    const sensitiveNames = buildSensitiveNames(sensitives);
     assertNoConnectionHeaders(headers);
     // node keeps the never-index list visible on sentHeaders (symbol keys are not iterated by the
     // wire-encoding path, so re-attaching is safe).
@@ -3805,17 +3937,18 @@ class ServerHttp2Stream extends Http2Stream {
     this[kSendingHeaders] = true;
     try {
       const paddingStrategy = options?.paddingStrategy;
-      if (!endStream && !waitForTrailers && paddingStrategy === undefined) {
-        session[bunHTTP2Native]?.request(this.id, undefined, wireHeaders, sensitiveNames);
-      } else {
+      debug?.("Http2Stream %s [Http2Session server]: initiating response", this.id);
+      session[bunHTTP2Native]?.request(
+        this.id!,
+        undefined,
+        wireHeaders,
+        sensitiveNames,
         // request() shares the native writer, which also reads parent, weight, exclusive and silent.
-        session[bunHTTP2Native]?.request(this.id, undefined, wireHeaders, sensitiveNames, {
-          endStream,
-          waitForTrailers,
-          paddingStrategy,
-        });
-        if (waitForTrailers) this[bunHTTP2WaitForTrailers] = true;
-      }
+        !endStream && !waitForTrailers && paddingStrategy === undefined
+          ? undefined
+          : { endStream, waitForTrailers, paddingStrategy },
+      );
+      if (waitForTrailers) this[bunHTTP2WaitForTrailers] = true;
       this[kSendingHeaders] = false;
       this.headersSent = true;
       this[bunHTTP2Headers] = headers;
@@ -3914,7 +4047,7 @@ function closeStreamResetWithNoError(session: Http2Session, stream: Http2Stream)
   // An 'aborted' listener or a close-channel subscriber can destroy the stream.
   if (stream.destroyed) return;
   endReadableAtClose(stream);
-  destroyClosedStream(session, stream);
+  destroyClosedStream(session, stream, true);
 }
 
 function emitStreamErrorNT(self, stream, error, destroy_self) {
@@ -4071,24 +4204,11 @@ function receivedValueLabel(value) {
   return `type ${typeof value} (${JSON.stringify(value)})`;
 }
 
-function buildSensitiveNames(headers, sensitives): Record<string, boolean> {
+function buildSensitiveNames(sensitives): Record<string, boolean> {
   const map: Record<string, boolean> = {};
   if (sensitives) {
     for (let i = 0; i < sensitives.length; i++) {
       map[String(sensitives[i]).toLowerCase()] = true;
-    }
-  }
-  if (headers != null && typeof headers === "object") {
-    // Header keys arrive in the user's casing; match case-insensitively like nghttp2.
-    const keys = Object.keys(headers);
-    for (let i = 0; i < keys.length; i++) {
-      const lower = keys[i].toLowerCase();
-      if (lower === "authorization") {
-        map["authorization"] = true;
-      } else if (lower === "cookie") {
-        const cookie = headers[keys[i]];
-        if (typeof cookie === "string" && cookie.length < 20) map["cookie"] = true;
-      }
     }
   }
   return map;
@@ -4289,6 +4409,7 @@ class ServerHttp2Session extends Http2Session {
     },
     streamData(self: ServerHttp2Session, stream: ServerHttp2Stream, data: Buffer) {
       if (!self || typeof stream !== "object" || !data) return;
+      if (debugsNative) debugNativeSession(self, `handling data frame for stream ${stream.id}`);
       pushToStream(stream, data);
     },
     streamHeaders(
@@ -4467,11 +4588,27 @@ class ServerHttp2Session extends Http2Session {
       if (transportClosed) return writeToClosedTransport(self, socket);
       if (socket && !socket.writableEnded && self.#connected) {
         // redirect writes to socket
-        return socket.write(buffer) === false ? 0 : 1;
+        return (socket instanceof net.Socket ? socket.write(buffer) : writeFrames(socket, buffer)) === false ? 0 : 1;
       }
       return -1;
     },
   };
+  static #socketOnRead(this: any, data: Buffer) {
+    const session: ServerHttp2Session | undefined = this[kBoundSession];
+    if (session !== undefined) session.#onRead(data);
+  }
+  static #socketOnClose(this: any) {
+    const session: ServerHttp2Session | undefined = this[kBoundSession];
+    if (session !== undefined) session.#onClose();
+  }
+  static #socketOnError(this: any, error: Error) {
+    const session: ServerHttp2Session | undefined = this[kBoundSession];
+    if (session !== undefined) session.#onError(error);
+  }
+  static #socketOnDrain(this: any) {
+    const session: ServerHttp2Session | undefined = this[kBoundSession];
+    if (session !== undefined) session.#onDrain();
+  }
   #onRead(data: Buffer) {
     // Inbound traffic refreshes the session's idle timer (node's [kUpdateTimer]).
     if (this[kTimeout]) this[kTimeout].refresh();
@@ -4643,6 +4780,9 @@ class ServerHttp2Session extends Http2Session {
     }
     const nativeSettings = serverNativeSettings(options);
     this.#localSettings = initialLocalSettings(nativeSettings);
+    updateOptionsBuffer(nativeSettings);
+    debug?.("Http2Session %s: created", sessionName(this.type));
+    if (debugsNative) debugNativeSession(this, "session created");
     this.#parser = new H2FrameParser({
       native: nativeSocket,
       context: this,
@@ -4653,17 +4793,20 @@ class ServerHttp2Session extends Http2Session {
       // the setting is simply never serialized (node's initial SETTINGS frame
       // is empty for default options).
       settings: nativeSettings,
+      optionsBuffer,
       type: 0, // server type
       handlers: ServerHttp2Session.#Handlers,
     });
-    socket.on("close", this.#onClose.bind(this));
-    socket.on("error", this.#onError.bind(this));
+    const connectionWindowSize = options?.connectionWindowSize;
+    if (connectionWindowSize !== undefined) this.#parser.setLocalWindowSize(connectionWindowSize);
+    socket.on("close", ServerHttp2Session.#socketOnClose);
+    socket.on("error", ServerHttp2Session.#socketOnError);
     closeDuplexTransportOnEnd(socket);
     initHttp2SessionPerf(this, "server");
-    socket.on("data", this.#onRead.bind(this));
+    socket.on("data", ServerHttp2Session.#socketOnRead);
     // on("data") leaves a socket paused that was handed over after pause() and unshift().
     socket.resume();
-    socket.on("drain", this.#onDrain.bind(this));
+    socket.on("drain", ServerHttp2Session.#socketOnDrain);
 
     process.nextTick(emitConnectNT, this, socket);
   }
@@ -4920,6 +5063,7 @@ class ServerHttp2Session extends Http2Session {
       throw e;
     }
     this[bunHTTP2Socket] = null;
+    if (socket) socket[kBoundSession] = undefined;
     // No ACK can arrive now, so a retained session shouldn't pin its callers' callbacks and stores. `pendingSettingsAck` stays as it is.
     this.#pendingSettingsCallbacks.fill(null);
 
@@ -4993,7 +5137,8 @@ function destroySessionSocketDelayedNT(socket, error) {
   }
 }
 function endThenDestroySessionSocket(socket, error) {
-  socket.end(() => setImmediate(destroySessionSocketDelayedNT, socket, error));
+  // libuv completes a shutdown in the next turn of the loop, so that node polls once ahead of its immediate.
+  socket.end(() => setImmediate(() => setImmediate(destroySessionSocketDelayedNT, socket, error)));
 }
 function destroyTransportSoon(this: DuplexStream) {
   if (this.writable) this.end();
@@ -5068,10 +5213,10 @@ function destroySelfIfErrored(this: Http2Stream) {
   if (this.errored != null) process.nextTick(destroyIfNotDestroyedNT, this);
 }
 // The native side fully closed the stream and freed it: streamEnd(7), or RST_STREAM(NO_ERROR) from the peer.
-function destroyClosedStream(session: Http2Session, stream: Http2Stream) {
+function destroyClosedStream(session: Http2Session, stream: Http2Stream, isResetByPeer = false) {
   if (stream.readable && !stream.rstCode && !session.destroyed) {
     // Like node's onStreamClose, wait for 'end' so a reader that attaches late still gets the buffered data.
-    stream.once("end", destroySelfOnEndAndFinish);
+    stream.once("end", isResetByPeer ? destroySelfOnEnd : destroySelfOnEndAndFinish);
     stream.on(EventEmitter.errorMonitor, destroySelfIfErrored);
     // A flowing stream with nothing buffered emits 'end' within a few ticks, whatever happens to its session.
     if (!stream.readableFlowing || stream.readableLength > 0) {
@@ -5300,6 +5445,7 @@ class ClientHttp2Session extends Http2Session {
     }),
     streamData: withStreamFrame((self: ClientHttp2Session, stream: ClientHttp2Stream, data: Buffer) => {
       if (!self || typeof stream !== "object" || !data) return;
+      if (debugsNative) debugNativeSession(self, `handling data frame for stream ${stream.id}`);
       pushToStream(stream, data);
     }),
     streamHeaders: withStreamFrame(
@@ -5516,7 +5662,7 @@ class ClientHttp2Session extends Http2Session {
       if (transportClosed) return writeToClosedTransport(self, socket);
       if (socket && !socket.writableEnded && self.#connected) {
         // redirect writes to socket
-        return socket.write(buffer) === false ? 0 : 1;
+        return (socket instanceof net.Socket ? socket.write(buffer) : writeFrames(socket, buffer)) === false ? 0 : 1;
       }
       return -1;
     },
@@ -5774,6 +5920,8 @@ class ClientHttp2Session extends Http2Session {
       options.strictSingleValueFields = true;
     }
 
+    validateConnectionWindowSize(options);
+
     if (typeof url === "string") url = new URL(url);
 
     assertIsObject(url, "authority", ["string", "Object", "URL"]);
@@ -5875,11 +6023,17 @@ class ClientHttp2Session extends Http2Session {
       const nativeSettings = nativeSessionSettings(options);
       this.#localSettings = initialLocalSettings(nativeSettings);
       // #onConnect attaches the native socket; frames written before that (the preface) queue.
+      updateOptionsBuffer(nativeSettings);
+      debug?.("Http2Session %s: created", sessionName(this.type));
+      if (debugsNative) debugNativeSession(this, "session created");
       this.#parser = new H2FrameParser({
         context: this,
         settings: nativeSettings,
+        optionsBuffer,
         handlers: ClientHttp2Session.#Handlers,
       });
+      const { connectionWindowSize } = options;
+      if (connectionWindowSize !== undefined) this.#parser.setLocalWindowSize(connectionWindowSize);
     } catch (e) {
       // The caller never gets this session, so close the socket it started connecting.
       constructorThrew = true;
@@ -6218,7 +6372,7 @@ class ClientHttp2Session extends Http2Session {
       if (sensitives !== undefined && !$isArray(sensitives)) {
         throw $ERR_INVALID_ARG_VALUE("headers[http2.neverIndex]", sensitives);
       }
-      const sensitiveNames = buildSensitiveNames(headers, sensitives);
+      const sensitiveNames = buildSensitiveNames(sensitives);
       assertNoConnectionHeaders(headers);
       // node keeps the never-index list visible on the request's sentHeaders (symbol keys are
       // not iterated by the wire-encoding path, so re-attaching is safe).
@@ -6371,7 +6525,7 @@ class ClientHttp2Session extends Http2Session {
       // 0 if the limit leaves no slot.
       const stream_id: number =
         this.#connected && (this.#pendingRequests === null || this.#pendingRequests.size === 0)
-          ? parser.getNextStream()
+          ? reserveStreamId(parser)
           : 0;
       // getNextStream() can run another session's transport.
       const refused = this.destroyed || this.closed || this[kReceivedGoaway];
@@ -6409,7 +6563,7 @@ class ClientHttp2Session extends Http2Session {
 
       if (stream_id < 0) {
         const req = new ClientHttp2Stream(undefined, this, headers);
-        process.nextTick(emitOutofStreamErrorNT, req);
+        process.nextTick(failRequestNT, req);
         publishClientStreamCreated(req, headers);
         return req;
       }
@@ -6459,7 +6613,7 @@ class ClientHttp2Session extends Http2Session {
         req.destroy();
         continue;
       }
-      const stream_id = parser.getNextStream();
+      const stream_id = reserveStreamId(parser);
       if (stream_id === 0) break;
       if (req[kQueuedRequest] === undefined) {
         // Another session's transport ran inside getNextStream() and submitted or destroyed the request.
@@ -6482,7 +6636,7 @@ class ClientHttp2Session extends Http2Session {
     { headers, wireHeaders, sensitiveNames, options }: NonNullable<ClientHttp2Stream[typeof kQueuedRequest]>,
   ) {
     if (stream_id < 0) {
-      process.nextTick(emitOutofStreamErrorNT, req);
+      process.nextTick(failRequestNT, req);
       return;
     }
     req[kSetStreamId](stream_id);
@@ -6598,6 +6752,10 @@ function connectionListener(socket: TLSSocket | Socket) {
   }
 }
 
+function validateConnectionWindowSize({ connectionWindowSize }: { connectionWindowSize?: number }) {
+  if (connectionWindowSize !== undefined) validateInt32(connectionWindowSize, "options.connectionWindowSize", 1);
+}
+
 function initializeOptions(options) {
   assertIsObject(options, "options");
   options = { ...options };
@@ -6613,6 +6771,8 @@ function initializeOptions(options) {
   if (options.strictSingleValueFields !== undefined) {
     validateBoolean(options.strictSingleValueFields, "options.strictSingleValueFields");
   }
+
+  validateConnectionWindowSize(options);
 
   if (options.maxSessionInvalidFrames !== undefined)
     validateUint32(options.maxSessionInvalidFrames, "options.maxSessionInvalidFrames");
@@ -6847,16 +7007,16 @@ function performServerHandshake(socket, options = {}) {
   return new ServerHttp2Session(socket, options, undefined);
 }
 function getDefaultSettings() {
-  // return default settings
-  return getUnpackedSettings();
+  return { __proto__: null, ...kDefaultSettings };
 }
 
+const http2Connect = connect;
 Object.defineProperty(connect, promisify.custom, {
   __proto__: null,
-  value: function (authority, options) {
+  value: function connect(authority, options) {
     const { promise, resolve, reject } = Promise.withResolvers();
     try {
-      const server = connect(authority, options, () => {
+      const server = http2Connect(authority, options, () => {
         server.removeListener("error", reject);
         return resolve(server);
       });
@@ -6901,6 +7061,10 @@ export default {
       assertValidPseudoHeader,
       sessionName,
       NghttpError,
+      getAuthority,
+      toHeaderObject,
+      updateOptionsBuffer,
     },
+    binding: { optionsBuffer },
   },
 };

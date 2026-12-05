@@ -1,5 +1,7 @@
+use bun_core::{Timespec, TimespecMockMode};
 use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void};
+use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use crate::{ConnectingSocket, Loop, SocketGroup, udp, us_socket_t};
 
@@ -69,9 +71,44 @@ pub struct InternalLoopData {
     accept_retry_ns: Cell<i64>,
     num_lingering: Cell<usize>,
     connect_next_tick_ns: Cell<i64>,
+    metrics: Cell<*const LoopMetrics>,
+}
+
+/// `us_loop_metrics_t`
+#[repr(C)]
+#[derive(Default)]
+pub struct LoopMetrics {
+    idle: AtomicI64,
+    events: AtomicU64,
+    events_waiting: AtomicU64,
+}
+
+impl LoopMetrics {
+    pub fn idle_ns(&self) -> u64 {
+        let idle = self.idle.load(Ordering::Relaxed);
+        let now = match idle & 1 {
+            0 => 0,
+            _ => Timespec::now(TimespecMockMode::ForceRealTime).ns() as i64,
+        };
+        ((idle >> 1) + now) as u64
+    }
+
+    pub fn events(&self) -> u64 {
+        self.events.load(Ordering::Relaxed)
+    }
+
+    pub fn events_waiting(&self) -> u64 {
+        self.events_waiting.load(Ordering::Relaxed)
+    }
 }
 
 impl InternalLoopData {
+    /// # Safety
+    /// `metrics` outlives every later tick of the loop.
+    pub unsafe fn set_metrics(&self, metrics: &LoopMetrics) {
+        self.metrics.set(metrics);
+    }
+
     /// The first socket group linked into the loop.
     #[inline]
     pub fn head(&self) -> *mut SocketGroup {

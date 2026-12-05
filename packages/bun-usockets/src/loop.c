@@ -337,6 +337,17 @@ int us_loop_listens_on(struct us_loop_t *loop, LIBUS_SOCKET_DESCRIPTOR fd) {
     return 0;
 }
 
+void us_loop_for_each_socket(struct us_loop_t *loop, void *context, void (*callback)(void *context, struct us_socket_t *s, int is_readable, int is_writable)) {
+    for (struct us_socket_group_t *g = loop->data.head; g; g = g->next) {
+        for (struct us_listen_socket_t *ls = g->head_listen_sockets; ls; ls = ls->next) {
+            callback(context, &ls->s, 0, 0);
+        }
+        for (struct us_socket_t *s = g->head_sockets; s; s = s->next) {
+            callback(context, s, !s->read_eof, !us_socket_is_shut_down(s));
+        }
+    }
+}
+
 /* Hold a parked socket's timeouts back for at most 120 s, Node's default TLS handshakeTimeout. */
 static const int MAX_LOW_PRIO_TICKS = 120 / LIBUS_TIMEOUT_GRANULARITY;
 
@@ -624,6 +635,23 @@ static const struct timespec *us_internal_clamp_timeout(struct us_loop_t *loop, 
 extern void Bun__JSC_onBeforeWait(void * _Nonnull jsc_vm, int * _Nonnull released_heap_access);
 extern void Bun__JSC_acquireHeapAccessAfterWait(void * _Nonnull jsc_vm);
 
+static void us_internal_loop_wait_measured(struct us_loop_t *loop, const struct timespec *timeout, uint64_t now_ns, int will_idle) {
+    struct us_loop_metrics_t *metrics = loop->data.metrics;
+    if (will_idle) {
+        const int64_t idle_less_start = metrics->idle / 2 - (int64_t) us_internal_monotonic_ns();
+        __atomic_store_n(&metrics->idle, idle_less_start * 2 + 1, __ATOMIC_RELAXED);
+        us_internal_loop_wait(loop, timeout, now_ns, will_idle);
+        __atomic_store_n(&metrics->idle, (idle_less_start + (int64_t) us_internal_monotonic_ns()) * 2, __ATOMIC_RELAXED);
+    } else {
+        us_internal_loop_wait(loop, timeout, now_ns, will_idle);
+    }
+    if (loop->num_ready_polls > 0) {
+        __atomic_fetch_add(&metrics->events, (uint64_t) loop->num_ready_polls, __ATOMIC_RELAXED);
+        if (!will_idle)
+            __atomic_fetch_add(&metrics->events_waiting, (uint64_t) loop->num_ready_polls, __ATOMIC_RELAXED);
+    }
+}
+
 void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout, uint64_t now_ns) {
     if (!us_internal_loop_has_polls(loop))
         return;
@@ -686,7 +714,10 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
         }
     }
 
-    us_internal_loop_wait(loop, timeout, now_ns, will_idle_inside_event_loop);
+    if (UNLIKELY(loop->data.metrics != NULL))
+        us_internal_loop_wait_measured(loop, timeout, now_ns, will_idle_inside_event_loop);
+    else
+        us_internal_loop_wait(loop, timeout, now_ns, will_idle_inside_event_loop);
 
     /* Before anything can allocate again. */
     if (handed_off)

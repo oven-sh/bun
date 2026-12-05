@@ -1205,7 +1205,7 @@ test.concurrent.each([
       res.write("hel");
       res.end("lo");
     },
-    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n",
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
   ],
   [
     "chunked sends trailers to an HTTP/1.0 request",
@@ -2087,7 +2087,7 @@ describe("res.useChunkedEncodingByDefault = false makes the response close-delim
     }, GET11);
     expect(result).toEqual({
       head: "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nDate: <D>\r\nConnection: close",
-      body: "3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n",
+      body: "5\r\nhello\r\n0\r\n\r\n",
       framing: "chunked",
       connection: "closed",
     });

@@ -165,7 +165,7 @@ describe("sessions that share an endpoint", () => {
     expect(seen).toEqual({
       protocols: ["quic-test", "h3"],
       echo: "echo raw bytes",
-      response: { ":status": "200", "x-path": "/h3" },
+      response: { ":status": 200, "x-path": "/h3" },
     });
   });
 
@@ -1525,7 +1525,7 @@ describe("a server session and its handshake", () => {
     const noApplicationProtocol = { code: "ERR_QUIC_TRANSPORT_ERROR", errorCode: 0x178n };
     expect({ client, server: serverSide }).toEqual({
       client: ["fulfilled", noApplicationProtocol],
-      server: ["fulfilled", noApplicationProtocol],
+      server: ["fulfilled"],
     });
   });
 

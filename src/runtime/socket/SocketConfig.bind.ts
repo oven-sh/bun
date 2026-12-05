@@ -24,6 +24,8 @@ export const SocketHandler = b.dictionary(
     alpnCallback: { type: b.any, rustName: "on_alpn_callback" },
     /** node:net only: how a `$write` that answered "queued" ended. */
     writeComplete: { type: b.any, rustName: "on_write_complete" },
+    /** node:net only: what `enableTLSCallbacks` turned on. */
+    tlsCallback: { type: b.any, rustName: "on_tls_callback" },
     binaryType: SocketHandlerBinaryType.default("buffer"),
   },
   { fromJS: true },

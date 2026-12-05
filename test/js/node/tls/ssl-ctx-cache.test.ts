@@ -1059,9 +1059,9 @@ describe("servers that share an SSL_CTX", () => {
       const session = await promise;
       socket.destroy();
       expect({
-        first: await hello(first.port!, { session, maxVersion }),
-        sameOptions: await hello(sameOptions.port!, { session, maxVersion }),
-        otherOptions: await hello(otherOptions.port!, { session, maxVersion }),
+        first: await hello(first.port!, { session, maxVersion, servername: "agent1" }),
+        sameOptions: await hello(sameOptions.port!, { session, maxVersion, servername: "agent1" }),
+        otherOptions: await hello(otherOptions.port!, { session, maxVersion, servername: "agent1" }),
       }).toEqual({ first: "agent1 false true", sameOptions: "agent1 false true", otherOptions: "agent1 false false" });
     },
   );

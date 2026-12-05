@@ -88,6 +88,18 @@ private:
     /* The innermost one, nullptr outside a parse. */
     Parse *parsing = nullptr;
 
+    /* node:http: a read that the listeners of the JS socket are hearing. The first of them stands for the parser. */
+    struct RawRead {
+        struct us_socket_t *socket;
+        char *data;
+        int length;
+        RawRead *outer;
+        /* What that listener got of it in pieces. */
+        int heard = 0;
+        bool isParsed = false;
+    };
+    RawRead *rawRead = nullptr;
+
     HttpRouter<RouterData> router;
     /* Set by enableNodeHttpCompat(). A socket only has socketData in such a context. */
     const NodeHttpSocketHooks *nodeHttpHooks = nullptr;

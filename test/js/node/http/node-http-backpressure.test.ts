@@ -673,7 +673,7 @@ describe("backpressure", () => {
         const { bytes, ended } = await client.done;
         expect(bytes.length - bytes.indexOf("\r\n\r\n") - 4).toBe(BODY);
         expect(ended).toBe(true);
-        expect(events).toEqual(["finish", "end callback", "close"]);
+        expect(events).toEqual(["end callback", "finish", "close"]);
         expect(stateAtFinish).toEqual({ writableFinished: true, writableLength: 0 });
       } finally {
         // A second close() is harmless (Node reports ERR_SERVER_NOT_RUNNING to the callback).
@@ -718,12 +718,10 @@ describe("backpressure", () => {
       if (backlog) expect(events).toEqual([]);
       await Promise.all([client.read(1), closed.promise]);
       expect(client.received).toBe(client.headLength + BODY);
-      expect(events).toEqual(["write callback", "finish", "end callback", "close"]);
+      expect(events).toEqual(["write callback", "end callback", "finish", "close"]);
     });
 
-    // Node's failed socket write still runs its callback and the response still
-    // emits 'finish', so the order is the same when the bytes never leave.
-    it("a client that goes away without reading still completes the response, in the same order", async () => {
+    it("a client that goes away without reading fails the callbacks, and the response doesn't finish", async () => {
       const events: string[] = [];
       const state: Record<string, unknown> = {};
       const handled = Promise.withResolvers<void>();
@@ -757,24 +755,17 @@ describe("backpressure", () => {
       await Promise.race([handled.promise, client.done]);
       client.destroy();
       await closed.promise;
-      expect(events).toEqual(["write callback", "finish", "end callback", "close"]);
-      expect(state).toEqual({
-        writableFinishedAtFinish: true,
-        tornDownAtFinish: false,
-        writableFinishedAtClose: true,
-        streamFinished: "ok",
-      });
+      expect(events).toEqual(["write callback", "end callback", "close"]);
+      expect(state).toEqual({ writableFinishedAtClose: false, streamFinished: "ERR_STREAM_PREMATURE_CLOSE" });
     });
 
     // Reads are paused while a request waits behind the backed-up response, so
-    // the failed write is the only sign of the client's death. The response
-    // still completes, and its request, which is still open, is not aborted:
-    // it left the connection's queue of requests when the response finished.
+    // the failed write is the only sign of the client's death.
     it.each([
       ["http", false],
       ["https", true],
     ] as const)(
-      "a client that goes away with a request queued behind the unfinished response still completes it: %s",
+      "a client that goes away with a request queued behind the unfinished response aborts it: %s",
       async (_name, tls) => {
         const events: string[] = [];
         let backlog = false;
@@ -811,7 +802,7 @@ describe("backpressure", () => {
         if (backlog) expect(events).toEqual([]);
         client.destroy();
         await closed.promise;
-        expect(events).toEqual(["finish, request destroyed: false", "close"]);
+        expect(events).toEqual(["request aborted", "close"]);
       },
     );
 
@@ -1168,13 +1159,11 @@ describe("backpressure", () => {
         const { bytes, ended } = await client.done;
         expect(bytes.length - bytes.indexOf("\r\n\r\n") - 4).toBe(BODY);
         expect(ended).toBe(true);
-        expect(events).toEqual(["finish", "end callback", "close"]);
+        expect(events).toEqual(["end callback", "finish", "close"]);
         expect(stateAtFinish).toEqual({ writableFinished: true, writableLength: 0 });
       });
 
-      // Node's failed socket write still runs its callback and the response still
-      // emits 'finish', so the order is the same when the bytes never leave.
-      it("a client that goes away without reading still completes the response, in the same order", async () => {
+      it("a client that goes away without reading fails the callbacks, and the response doesn't finish", async () => {
         const events: string[] = [];
         const state: Record<string, unknown> = {};
         let socket!: net.Socket;
@@ -1207,18 +1196,13 @@ describe("backpressure", () => {
         if (socket.writableLength > 0) expect(events).toEqual([]);
         client.destroy();
         await closed.promise;
-        expect(events).toEqual(["finish", "end callback", "close"]);
-        expect(state).toEqual({
-          writableFinishedAtFinish: true,
-          tornDownAtFinish: false,
-          writableFinishedAtClose: true,
-          streamFinished: "ok",
-        });
+        expect(events).toEqual(["end callback", "close"]);
+        expect(state).toEqual({ writableFinishedAtClose: false, streamFinished: "ERR_STREAM_PREMATURE_CLOSE" });
       });
 
       // The server side drops the connection (a timeout handler does this). The
-      // response completes in the same order, and not inside the destroy() call.
-      it("a socket destroyed while the response drains completes it once destroy() has returned", async () => {
+      // callback fails, and not inside the destroy() call.
+      it("a socket destroyed while the response drains fails it once destroy() has returned", async () => {
         const events: string[] = [];
         let socket!: net.Socket;
         const handled = Promise.withResolvers<void>();
@@ -1242,9 +1226,10 @@ describe("backpressure", () => {
         socket.destroy();
         events.push("destroy() returned");
         await closed.promise;
-        const completed = ["finish", "end callback", "close"];
         const destroyed = ["destroy()", "destroy() returned"];
-        expect(events).toEqual(backlog ? [...destroyed, ...completed] : [...completed, ...destroyed]);
+        expect(events).toEqual(
+          backlog ? [...destroyed, "end callback", "close"] : ["end callback", "finish", "close", ...destroyed],
+        );
       });
 
       // The server answers the client's FIN by ending its own side, and an ended
@@ -1452,7 +1437,7 @@ describe("backpressure", () => {
         await closed.promise;
         const bytes = Buffer.concat(chunks);
         expect(bytes.subarray(bytes.indexOf("\r\n\r\n") + 4).equals(body)).toBe(true);
-        expect(events).toEqual(["finish", "end callback", "close"]);
+        expect(events).toEqual(["end callback", "finish", "close"]);
       } finally {
         for (const side of [clientSide, serverSide, pingClientSide, pingServerSide]) side.destroy();
       }
@@ -1530,9 +1515,8 @@ describe("backpressure", () => {
         );
         expect(await exited).toEqual([0, null]);
         const events: string[] = JSON.parse(stdout.slice(stdout.indexOf("\n") + 1));
-        expect({ sent: events.slice(0, 3), first: events.slice(3, 5), closed: events.slice(5).sort() }).toEqual({
+        expect({ sent: events.slice(0, 3), closed: events.slice(3).sort() }).toEqual({
           sent: ["finish sent", "uncaughtException: from 'finish'", "close sent"],
-          first: ["finish first", "uncaughtException: from 'finish'"],
           closed: ["close first", "close second"],
         });
       } finally {
@@ -2399,7 +2383,7 @@ describe("backpressure", () => {
     const writeCallback = (events: string[], name: string) => (err?: Error | null) =>
       events.push(`${name} write callback: ${err ? "error" : "done"}`);
 
-    it("the write() callbacks that wait for the socket fail when the connection dies, before 'close'", async () => {
+    it("the write() callbacks that wait for the socket fail when the connection dies", async () => {
       const events: string[] = [];
       const closed = Promise.withResolvers<void>();
       const server = http.createServer((req, res) => {
@@ -2415,7 +2399,7 @@ describe("backpressure", () => {
       server.emit("connection", socket);
       socket.push("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
       await closed.promise;
-      expect(events).toEqual(["first write callback: error", "second write callback: error", "close"]);
+      expect(events).toEqual(["close", "first write callback: error", "second write callback: error"]);
     });
 
     // The remaining cases use the duplexPair() side: it takes less than one
@@ -2553,7 +2537,7 @@ describe("backpressure", () => {
       key: readFileSync(path.join(keysDir, "agent1-key.pem")),
     };
     it.each([1, 16 * 1024 - 200, 16 * 1024 - 1, 16 * 1024, 16 * 1024 + 1, 100_000, 3_000_000])(
-      "three chunks of %d bytes to a client that reads late",
+      "three writes of %d bytes to a client that reads late",
       async size => {
         const chunks = ["a", "b", "c"].map(fill => Buffer.alloc(size, fill));
         const written = Promise.withResolvers<void>();
@@ -2582,9 +2566,11 @@ describe("backpressure", () => {
 
           const response = Buffer.concat(received);
           const body = response.subarray(response.indexOf("\r\n\r\n") + 4);
-          const line = Buffer.from(size.toString(16) + "\r\n");
+          // What the cork buffer takes in one tick is one chunk.
+          const framed = size <= 16 * 1024 ? [Buffer.concat(chunks)] : chunks;
+          const line = Buffer.from(framed[0].length.toString(16) + "\r\n");
           const crlf = Buffer.from("\r\n");
-          const expected = Buffer.concat([...chunks.flatMap(chunk => [line, chunk, crlf]), Buffer.from("0\r\n\r\n")]);
+          const expected = Buffer.concat([...framed.flatMap(chunk => [line, chunk, crlf]), Buffer.from("0\r\n\r\n")]);
           expect({ length: body.length, same: body.equals(expected) }).toEqual({ length: expected.length, same: true });
         } finally {
           client.destroy();

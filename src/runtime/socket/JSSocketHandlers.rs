@@ -55,6 +55,7 @@ enum Field {
     ServerName,
     AlpnCallback,
     WriteComplete,
+    TlsCallback,
     /// Not a callback: the pending `Bun.connect` promise, cleared once settled.
     Promise,
 }
@@ -125,6 +126,7 @@ impl JSSocketHandlers {
         on_server_name => ServerName,
         on_alpn_callback => AlpnCallback,
         on_write_complete => WriteComplete,
+        on_tls_callback => TlsCallback,
     }
 
     /// Replaces every callback on a live cell. `JSValue::ZERO` entries clear

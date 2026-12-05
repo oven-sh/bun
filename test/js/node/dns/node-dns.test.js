@@ -760,24 +760,14 @@ describe("dns.lookupService", () => {
   });
 });
 
-// Deprecated reference: https://nodejs.org/api/deprecations.html#DEP0118
-describe("lookup deprecated behavior", () => {
+// https://nodejs.org/api/deprecations.html#DEP0118
+describe("lookup without a hostname", () => {
   it.each([undefined, false, null, NaN, ""])("dns.lookup(%p)", async domain => {
-    const calls = [];
-    const lookup = options => new Promise(resolve => dns.lookup(domain, options, (...it) => resolve(calls.push(it))));
-    const done = Promise.all([undefined, 6, { all: true }].map(lookup));
-    expect(calls).toEqual([]);
-    await done;
-    expect(calls).toEqual([
-      [null, null, 4],
-      [null, null, 6],
-      [null, []],
-    ]);
-    expect(await Promise.all([undefined, 6, { all: true }].map(it => dns_promises.lookup(domain, it)))).toEqual([
-      { address: null, family: 4 },
-      { address: null, family: 6 },
-      [],
-    ]);
+    const expected = expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" });
+    for (const options of [undefined, 6, { all: true }]) {
+      expect(() => dns.lookup(domain, options, () => {})).toThrow(expected);
+      await expect(dns_promises.lookup(domain, options)).rejects.toEqual(expected);
+    }
   });
 });
 
@@ -1788,7 +1778,7 @@ describe("resolve record types", () => {
     expect(await bunRun(["-e", script])).toSpawn("store");
   });
 
-  test.concurrent("answers that need no I/O arrive under --watch after an uncaught error", async () => {
+  test.concurrent("answers that need no I/O arrive under --hot after an uncaught error", async () => {
     using dir = tempDir("dns-watch", {
       "index.js": `
         const dns = require("node:dns");
@@ -1803,7 +1793,7 @@ describe("resolve record types", () => {
       `,
     });
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "--watch", "--no-clear-screen", "index.js"],
+      cmd: [bunExe(), "--hot", "--no-clear-screen", "index.js"],
       env: bunEnv,
       cwd: String(dir),
       stderr: "ignore",

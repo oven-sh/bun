@@ -265,6 +265,63 @@ pub(crate) extern "C" fn us_dispatch_alpn_offer(
     1
 }
 
+/// Calls the `tlsCallback` handler from inside the handshake. Returns 1 if it answered `true`.
+///
+/// # Safety
+/// `bun_socket` is the live `TLSSocket` that owns the `SSL`. `a` and `b` are null or readable for their lengths.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn us_dispatch_tls_callback(
+    bun_socket: *mut c_void,
+    kind: c_int,
+    a: *const u8,
+    a_len: c_uint,
+    b: *const u8,
+    b_len: c_uint,
+) -> c_int {
+    // SAFETY: fn contract.
+    let this = unsafe { RefPtr::init_ref(bun_socket.cast::<TLSSocket>()) };
+    let Some(handlers) = this.handlers_opt() else {
+        return 0;
+    };
+    let callback = handlers.on_tls_callback();
+    if callback.is_empty()
+        || handlers.vm.script_execution_status() != jsc::ScriptExecutionStatus::Running
+    {
+        return 0;
+    }
+    let _scope = ScopeExit {
+        socket: &this,
+        scope: Some(handlers.enter()),
+    };
+    let global = handlers.global_object;
+    let this_value = this.get_this_value(&global);
+    let to_js = |data: *const u8, len: c_uint| {
+        if data.is_null() {
+            return Ok(JSValue::UNDEFINED);
+        }
+        // SAFETY: fn contract.
+        jsc::ArrayBuffer::create_buffer(&global, unsafe {
+            core::slice::from_raw_parts(data, len as usize)
+        })
+    };
+    let call = || {
+        let args = [
+            this_value,
+            JSValue::js_number_from_int32(kind),
+            to_js(a, a_len)?,
+            to_js(b, b_len)?,
+        ];
+        callback.call(&global, this_value, &args)
+    };
+    match call() {
+        Ok(result) => c_int::from(result == JSValue::TRUE),
+        Err(err) => {
+            fold(Err(err));
+            0
+        }
+    }
+}
+
 /// BoringSSL's ALPN select callback for a server whose listen socket has no protocol list of its own.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn us_dispatch_alpn_select(
@@ -345,7 +402,7 @@ pub(crate) struct NewSocket<const SSL: bool> {
     pub(crate) connection: JsCell<Option<super::listener::UnixOrHost>>,
     /// `localAddress`/`localPort` from the connect options: the socket is
     /// bound to this address before connecting. Always a literal IP.
-    pub(crate) local_binding: JsCell<Option<(Box<[u8]>, u16)>>,
+    pub(crate) local_binding: JsCell<Option<super::handlers::LocalBinding>>,
     pub(crate) protos: JsCell<Option<Box<[u8]>>>,
     pub(crate) server_name: JsCell<Option<Box<[u8]>>>,
     pub(crate) buffered_data_for_node_net: JsCell<PendingWrites>,
@@ -702,6 +759,9 @@ impl<const SSL: bool> NewSocket<SSL> {
             return false;
         }
         self.native_callback.set(callback);
+        if SSL {
+            self.socket.get().set_splits_short_records(false);
+        }
         true
     }
 
@@ -749,21 +809,31 @@ impl<const SSL: bool> NewSocket<SSL> {
                 .map_err(|_| sys::SystemErrno::from_raw(sys::last_error() as u16))
         };
 
+        use super::handlers::LocalBinding;
         use super::listener::UnixOrHost;
+        let local_binding = self.local_binding.with_mut(Option::take);
         match connection {
             UnixOrHost::Host { host, port } => {
-                // Bind to the requested local address before connecting, if any.
-                let local = self.local_binding.get();
-                let local_z = local
-                    .as_ref()
-                    .map(|(h, p)| (bun_core::ZBox::from_bytes(h), *p));
-                let local = local_z.as_ref().map(|(z, p)| (z.as_zstr(), *p));
-                connect(
-                    uws::ConnectTarget::Host(host, c_int::from(*port), local),
-                    flags,
-                )?;
+                let port = c_int::from(*port);
+                let local_z;
+                let target = match local_binding {
+                    Some(LocalBinding::Fd(fd)) => {
+                        uws::ConnectTarget::FromBound(fd, host, Some(port))
+                    }
+                    Some(LocalBinding::Address(address, local_port)) => {
+                        local_z = bun_core::ZBox::from_bytes(&address);
+                        uws::ConnectTarget::Host(host, port, Some((local_z.as_zstr(), local_port)))
+                    }
+                    None => uws::ConnectTarget::Host(host, port, None),
+                };
+                connect(target, flags)?;
             }
-            UnixOrHost::Unix(u) => connect(uws::ConnectTarget::Unix(u), flags)?,
+            UnixOrHost::Unix(path) => match local_binding {
+                Some(LocalBinding::Fd(fd)) => {
+                    connect(uws::ConnectTarget::FromBound(fd, path, None), flags)?
+                }
+                _ => connect(uws::ConnectTarget::Unix(path), flags)?,
+            },
             UnixOrHost::Fd(f) if !SSL && self.flags.get().contains(Flags::WRITE_ONLY_FD) => {
                 // SAFETY: `!SSL`, so `Self` is `TCPSocket`.
                 let tcp = unsafe { RefPtr::init_ref(self.as_ptr().cast::<TCPSocket>()) };
@@ -836,8 +906,26 @@ impl<const SSL: bool> NewSocket<SSL> {
         cx: &mut JsScope<'_>,
         enable: bool,
         initial_delay: JsLocal<'_>,
+        interval: JsLocal<'_>,
+        count: JsLocal<'_>,
     ) -> JsResult<bool> {
         let global = cx.global();
+
+        // As the `_handle` of a `net.Socket`, it is Node's `handle.setKeepAlive()`, which takes seconds.
+        if let Some(owner) = self
+            .this_value
+            .get()
+            .try_get()
+            .and_then(Self::data_get_cached)
+            && owner.is_object()
+            && (owner.fast_get(global, bun_jsc::BuiltinName::ownsNetHandle)?).is_some()
+        {
+            let [delay, interval, count] = [initial_delay.to_js(), interval.to_js(), count.to_js()]
+                .map(|value| value.get_number().map_or(0, |number| number as u32));
+            let socket = self.socket.get();
+            return Ok(socket.set_keep_alive(enable, delay)
+                && (!enable || socket.set_keep_alive_probes(interval, count)));
+        }
 
         // `initialDelay` is documented in milliseconds; TCP_KEEPIDLE is seconds.
         let initial_delay_ms = u32::try_from(global.validate_integer_range(
@@ -854,6 +942,10 @@ impl<const SSL: bool> NewSocket<SSL> {
         log!("setKeepAlive({}, {})", enable, initial_delay);
 
         Ok(self.socket.get().set_keep_alive(enable, initial_delay))
+    }
+
+    pub(crate) fn has_pending_read(&self) -> bool {
+        self.socket.get().queued_input() != uws::QueuedInput::None
     }
 
     pub(crate) fn set_no_delay(&self, no_delay: &[JsLocal<'_>]) -> bool {
@@ -1299,7 +1391,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             match handlers.reject_promise(err_val)? {
                 true => return Ok(()),
                 false => {
-                    handlers.call_error_handler(this_value, &[this_value, err_val])?;
+                    handlers.handler_threw(this_value, err_val)?;
                 }
             }
         } else if let Some(val) = handlers.take_promise() {
@@ -1548,6 +1640,9 @@ impl<const SSL: bool> NewSocket<SSL> {
 
         // Add SNI support for TLS (mongodb and others requires this)
         if SSL {
+            if !handlers.on_write_complete().is_empty() {
+                self.socket.get().set_splits_short_records(true);
+            }
             if let Some(ssl_ptr) = self.socket.get().ssl() {
                 // SAFETY: the socket has just opened, and nothing in this block closes it.
                 let ssl = unsafe { &*ssl_ptr };
@@ -1634,7 +1729,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             }
 
             let delivered = match handlers.reject_promise(err) {
-                Ok(false) => handlers.call_error_handler(this_value, &[this_value, err]),
+                Ok(false) => handlers.handler_threw(this_value, err),
                 rejected => rejected.map(drop),
             };
             // A socket whose `open` threw is closed whatever delivering that
@@ -1891,6 +1986,11 @@ impl<const SSL: bool> NewSocket<SSL> {
 
         let global = handlers.global_object;
         let this_value = self.get_this_value(&global);
+        let _cell = handlers.keep_cell_alive();
+        let completes_writes = first_report && !handlers.on_write_complete().is_empty();
+        if completes_writes {
+            self.update_flags(|f| f.insert(Flags::IN_ON_HANDSHAKE));
+        }
 
         let result: JSValue;
         // open callback only have 1 parameters and its the socket
@@ -1935,10 +2035,20 @@ impl<const SSL: bool> NewSocket<SSL> {
         }
 
         let handled = match result.to_error() {
-            Some(err_value) => handlers.call_error_handler(this_value, &[this_value, err_value]),
+            Some(err_value) if is_error => {
+                handlers.call_error_handler(this_value, &[this_value, err_value])
+            }
+            Some(err_value) => handlers.handler_threw(this_value, err_value),
             None => Ok(()),
         };
         drop(scope);
+        if completes_writes {
+            while self.flags.get().contains(Flags::OWES_WRITE_COMPLETE) {
+                self.update_flags(|f| f.remove(Flags::OWES_WRITE_COMPLETE));
+                handlers.call_write_complete(this_value, 0);
+            }
+            self.update_flags(|f| f.remove(Flags::IN_ON_HANDSHAKE));
+        }
         // Fail closed: an unauthorized connection is rejected whatever happened
         // in the handlers.
         if reject_unauthorized {
@@ -2033,7 +2143,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             Err(err) => global.take_exception(err),
         };
         if let Some(err_value) = result.to_error() {
-            handlers.call_error_handler(this_value, &[this_value, err_value])?;
+            handlers.handler_threw(this_value, err_value)?;
         }
         Ok(())
     }
@@ -2063,7 +2173,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             Err(err) => global.take_exception(err),
         };
         if let Some(err_value) = result.to_error() {
-            handlers.call_error_handler(this_value, &[this_value, err_value])?;
+            handlers.handler_threw(this_value, err_value)?;
         }
         Ok(!result.is_null())
     }
@@ -2195,7 +2305,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         });
 
         if let Err(e) = callback.call(&global, this_value, &[this_value, js_error]) {
-            handlers.call_error_handler(this_value, &[this_value, global.take_error(e)])?;
+            handlers.handler_threw(this_value, global.take_error(e))?;
         }
         Ok(())
     }
@@ -2256,7 +2366,7 @@ impl<const SSL: bool> NewSocket<SSL> {
 
         // const encoding = handlers.encoding;
         if let Err(err) = callback.call(&global, this_value, &[this_value, output_value]) {
-            handlers.call_error_handler(this_value, &[this_value, global.take_error(err)])?;
+            handlers.handler_threw(this_value, global.take_error(err))?;
         }
         Ok(())
     }
@@ -2585,6 +2695,12 @@ impl<const SSL: bool> NewSocket<SSL> {
         if usize::try_from(wrote.max(0)).expect("int cast") == total
             && !self.holds_unsent_tls_records()
         {
+            if self.flags.get().contains(Flags::IN_ON_HANDSHAKE)
+                && !matches!(self.socket.get().socket, uws::InternalSocket::UwsHttp(_))
+            {
+                self.update_flags(|f| f.insert(Flags::OWES_WRITE_COMPLETE));
+                return Ok(JSValue::FALSE);
+            }
             return Ok(JSValue::TRUE);
         }
         if self.socket.get().is_detached() {
@@ -2944,8 +3060,15 @@ impl<const SSL: bool> NewSocket<SSL> {
         self.keep_if_still_closing(closing);
     }
 
-    pub(crate) fn shutdown(&self, _: &mut JsScope<'_>, half_close: bool) {
-        if half_close {
+    /// `how`: `true` shuts down the read side. An object with `oncomplete` is the `ShutdownWrap` of Node's `handle.shutdown(req)`.
+    pub(crate) fn shutdown(&self, cx: &mut JsScope<'_>, how: JsLocal<'_>) -> JsResult<()> {
+        let global = cx.global();
+        let how = how.to_js();
+        let on_complete = match how.is_object() {
+            true => how.get(global, "oncomplete")?.filter(|it| it.is_callable()),
+            false => None,
+        };
+        if on_complete.is_none() && how.to_boolean() {
             self.socket.get().shutdown_read();
         } else if !self.native_callback.get().defer_shutdown()
             && !self.waits_to_send_tail()
@@ -2954,6 +3077,11 @@ impl<const SSL: bool> NewSocket<SSL> {
             // Otherwise the parser sends the FIN after its output, or `end(data)` does once its tail is sent.
             self.socket.get().shutdown();
         }
+        if let Some(on_complete) = on_complete {
+            let bound = on_complete.bind(global, how, &bun_core::String::EMPTY, 0.0, &[])?;
+            global.queue_microtask(bound, &[JSValue::js_number(0.0)]);
+        }
+        Ok(())
     }
 
     pub(crate) fn close(&self, _: &mut JsScope<'_>) {
@@ -3040,6 +3168,15 @@ impl<const SSL: bool> NewSocket<SSL> {
             || !self.closing.get().is_detached()
     }
 
+    #[cfg(not(windows))]
+    pub(crate) fn is_reffed(&self) -> bool {
+        if self.holds_loop_when_reffed() && !self.flags.get().contains(Flags::HELD_BY_SERVER) {
+            self.poll_ref.is_active()
+        } else {
+            self.ref_pollref_on_connect.get()
+        }
+    }
+
     pub(crate) fn js_ref(&self) {
         if self.holds_loop_when_reffed() {
             self.poll_ref.ref_(bun_io::js_vm_ctx());
@@ -3114,8 +3251,16 @@ impl<const SSL: bool> NewSocket<SSL> {
         self.total_bytes_written() as f64
     }
 
-    pub(crate) fn get_write_queue_size(&self) -> f64 {
-        self.write_queue_size() as f64
+    pub(crate) fn get_write_queue_size(&self, cx: &mut JsScope<'_>) -> JsResult<f64> {
+        let mut size = self.write_queue_size() as f64;
+        let wrapper = self.this_value.get().try_get().filter(|_| SSL);
+        if let Some(stream) = wrapper.and_then(js_TLSSocket::duplex_origin_get_cached) {
+            let held = stream.get(cx.global(), "writableLength")?;
+            size += held
+                .filter(|it| it.is_number())
+                .map_or(0.0, |it| it.as_number());
+        }
+        Ok(size)
     }
 }
 
@@ -3161,7 +3306,9 @@ impl TCPSocket {
                 "upgradeTLS requires an established socket"
             )));
         }
+        let owner = self.get_handlers().owner.get();
         let options = UpgradeOptions::from_js(global, opts, self.is_server())?;
+        options.handlers.owner.set(owner);
         let is_server = options.is_server;
 
         // An option getter can close this socket, or re-enter upgradeTLS and adopt its fd.
@@ -3350,7 +3497,6 @@ enum WriteResult {
     },
 }
 
-/// The end of a write that has to come from the event loop.
 pub(crate) struct DeferredWriteCompletion<const SSL: bool> {
     socket: RefPtr<NewSocket<SSL>>,
     /// A closed socket holds its wrapper weakly.
@@ -3436,6 +3582,10 @@ bitflags::bitflags! {
         const WRITE_ONLY_FD        = 1 << 18;
         /// C++ points at this socket for a node:http connection, or for the `ws` WebSocket made of it, until `Bun__NodeHTTPSocket__onClose`. The ext of the `us_socket_t` is uWS's.
         const HELD_BY_SERVER       = 1 << 19;
+        /// `on_handshake` is calling node:net.
+        const IN_ON_HANDSHAKE      = 1 << 20;
+        /// `on_handshake` calls `writeComplete` before it returns.
+        const OWES_WRITE_COMPLETE  = 1 << 21;
         /// TCP_NODELAY is known to be on, so asking for it again costs no syscall. node:net asks for each connection of an http.Server, and the accept has set it.
         const NO_DELAY = 1 << 30;
         /// The `ws` package's WebSocket on this connection has closed, and the kernel had taken everything it queued.
@@ -3685,6 +3835,60 @@ pub(crate) fn check_server_identity_in_handshake(socket: SocketHandle<'_>, in_ha
     }
 }
 
+/// For node:tls, from the `open` handler: the handshake has not started.
+pub(crate) fn enable_tls_callbacks(
+    socket: SocketHandle<'_>,
+    sessions: bool,
+    ocsp: bool,
+    psk: bool,
+) {
+    if let SocketHandle::Tls(this) = socket
+        && let Some(ssl) = this.socket.get().ssl()
+    {
+        tls_socket_functions::ffi::us_ssl_enable_tls_callbacks(
+            // SAFETY: an attached socket is open, and the call runs no JS.
+            unsafe { &*ssl },
+            sessions.into(),
+            ocsp.into(),
+            psk.into(),
+        );
+    }
+}
+
+pub(crate) fn enable_tls_trace(socket: SocketHandle<'_>) {
+    if let SocketHandle::Tls(this) = socket
+        && let Some(ssl) = this.socket.get().ssl()
+    {
+        // SAFETY: an attached socket is open, and the call runs no JS.
+        tls_socket_functions::ffi::us_ssl_enable_trace(unsafe { &*ssl });
+    }
+}
+
+pub(crate) fn answer_tls_callback(socket: SocketHandle<'_>, kind: i32, data: &[u8]) -> bool {
+    let SocketHandle::Tls(this) = socket else {
+        return false;
+    };
+    this.socket.get().ssl().is_some_and(|ssl| {
+        // SAFETY: an attached socket is open, the call runs no JS, and it copies `data`.
+        unsafe {
+            tls_socket_functions::ffi::us_ssl_answer_tls_callback(
+                &*ssl,
+                kind,
+                data.as_ptr(),
+                data.len(),
+            ) != 0
+        }
+    })
+}
+
+pub(crate) fn write_bypassing_tls(socket: SocketHandle<'_>, data: &[u8]) -> bool {
+    let SocketHandle::Tls(this) = socket else {
+        return false;
+    };
+    this.takes_writes()
+        && i32::try_from(data.len()).is_ok_and(|len| this.socket.get().raw_write(data) == len)
+}
+
 /// `tls.connect()`'s first 'connect' listener, where node sends the ClientHello.
 pub(crate) fn first_flight_before_fin(socket: SocketHandle<'_>) {
     if let SocketHandle::Tls(this) = socket {
@@ -3703,6 +3907,7 @@ pub(crate) fn upgrade_duplex_to_tls<'a>(
     // The upgraded socket is the calling script's.
     let context = global.bun_vm().context_of_caller();
     let options = UpgradeOptions::from_js(global, options.to_js(), false)?;
+    options.handlers.owner.set(super::HandlersOwner::NodeNet);
     // node:tls owns server-identity policy in its JS layer.
     let tls = options.new_socket(true);
     let tls_js_value = tls.get_this_value(global);
@@ -3734,6 +3939,15 @@ pub(crate) fn is_named_pipe_socket(socket: SocketHandle<'_>) -> bool {
     }
 }
 
+pub(crate) fn is_owned_by_http(socket: SocketHandle<'_>) -> bool {
+    let transport = match socket {
+        SocketHandle::Tcp(this) => this.socket.get().socket,
+        SocketHandle::Tls(this) => this.socket.get().socket,
+        SocketHandle::Ignored(_) => return false,
+    };
+    matches!(transport, uws::InternalSocket::UwsHttp(_))
+}
+
 pub(crate) fn get_bytes_read(socket: SocketHandle<'_>) -> f64 {
     match socket {
         SocketHandle::Tcp(this) => this.total_bytes_read() as f64,
@@ -3744,8 +3958,8 @@ pub(crate) fn get_bytes_read(socket: SocketHandle<'_>) -> f64 {
 
 pub(crate) fn has_pending_read(socket: SocketHandle<'_>) -> bool {
     match socket {
-        SocketHandle::Tcp(this) => this.socket.get().queued_input() != uws::QueuedInput::None,
-        SocketHandle::Tls(this) => this.socket.get().queued_input() != uws::QueuedInput::None,
+        SocketHandle::Tcp(this) => this.has_pending_read(),
+        SocketHandle::Tls(this) => this.has_pending_read(),
         SocketHandle::Ignored(_) => false,
     }
 }

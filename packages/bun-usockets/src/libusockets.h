@@ -319,6 +319,8 @@ void us_socket_group_close_all_ex(us_socket_group_r group, int also_listeners, i
 int us_loop_close_all_groups(us_loop_r loop) nonnull_fn_decl;
 /* Whether `fd` is the descriptor of a listen socket of this loop. */
 int us_loop_listens_on(us_loop_r loop, LIBUS_SOCKET_DESCRIPTOR fd) nonnull_fn_decl;
+/* Listen sockets too. The callback leaves the loop as it is. */
+void us_loop_for_each_socket(us_loop_r loop, void *context, void (*callback)(void *context, struct us_socket_t *s, int is_readable, int is_writable));
 
 struct us_loop_t *us_socket_group_loop(us_socket_group_r group) nonnull_fn_decl __attribute((returns_nonnull));
 void *us_socket_group_ext(us_socket_group_r group) nonnull_fn_decl;
@@ -358,6 +360,8 @@ void us_ssl_set_verify_mode(struct ssl_st *ssl, int request_cert, int reject_una
 void us_socket_release_held_flight(us_socket_r s) nonnull_fn_decl;
 /* Call it from on_open. A shutdown before the first handshake step sends its FIN after that step. */
 void us_socket_set_first_flight_before_fin(us_socket_r s) nonnull_fn_decl;
+/* A short TLS record ends an on_data, so what follows a message that switches protocols comes by itself. Node.js emits every record by itself. */
+void us_socket_set_splits_short_records(us_socket_r s, int splits) nonnull_fn_decl;
 
 /* ── Listen ───────────────────────────────────────────────────────────────
  * The listener owns: an embedded group for accepted sockets, the SSL_CTX
@@ -421,6 +425,23 @@ int us_ssl_sni_refused(const struct ssl_st *ssl);
 /* For a server-side SSL, before its handshake starts. us_dispatch_alpn_offer then runs before BoringSSL picks the
  * cipher, the certificate and the session: ahead of the server name resolvers on TLS 1.3, after them on TLS 1.2. */
 void us_ssl_on_alpn_offer(struct ssl_st *ssl);
+/* Shared with src/js/internal/tls_callbacks.ts. */
+enum {
+  US_TLS_CALLBACK_RESUME_SESSION = 0,
+  US_TLS_CALLBACK_NEW_SESSION = 1,
+  US_TLS_CALLBACK_OCSP_REQUEST = 2,
+  US_TLS_CALLBACK_OCSP_RESPONSE = 3,
+  US_TLS_CALLBACK_PSK = 4,
+  /* Only an answer: a client's identity, or a server's identity hint. */
+  US_TLS_CALLBACK_PSK_IDENTITY = 5,
+  /* The answer: the result in one byte, 16 bytes each of AES key, name and IV, and the HMAC key. */
+  US_TLS_CALLBACK_TICKET_ENCRYPT = 6,
+  US_TLS_CALLBACK_TICKET_DECRYPT = 7,
+};
+/* Before the handshake starts. us_dispatch_tls_callback then asks, and us_ssl_answer_tls_callback takes the answers. */
+void us_ssl_enable_trace(struct ssl_st *ssl);
+void us_ssl_enable_tls_callbacks(struct ssl_st *ssl, int sessions, int ocsp, int psk);
+int us_ssl_answer_tls_callback(struct ssl_st *ssl, int kind, const unsigned char *data, size_t length);
 /* node:tls setKeyCert() on a server: gives this connection `ctx`'s certificate, key and CAs, with `sid_ctx` as its session
  * id context. A context that SNI selects later replaces them. Returns 0 if `ctx` has no certificate. */
 int us_ssl_set_key_cert(struct ssl_st *ssl, struct ssl_ctx_st *ctx, const unsigned char *sid_ctx, size_t sid_ctx_length);
@@ -434,10 +455,16 @@ void *us_socket_group_connect(us_socket_group_r group, unsigned char kind,
     const char *local_host, int local_port, int options,
     int socket_ext_size, int *is_connecting)
     __attribute__((nonnull(1, 4, 10)));  /* ssl_ctx, local_host nullable */
+/* Both take bound_fd, a socket that is bound and not connected, and close it on failure. */
+struct us_socket_t *us_socket_group_connect_bound(us_socket_group_r group,
+    unsigned char kind, struct ssl_ctx_st *ssl_ctx, LIBUS_SOCKET_DESCRIPTOR bound_fd,
+    const char *ip, int port, int options, int socket_ext_size)
+    __attribute__((nonnull(1, 5)));  /* ssl_ctx nullable */
+/* An invalid bound_fd makes a new socket. */
 struct us_socket_t *us_socket_group_connect_unix(us_socket_group_r group,
-    unsigned char kind, struct ssl_ctx_st *ssl_ctx,
+    unsigned char kind, struct ssl_ctx_st *ssl_ctx, LIBUS_SOCKET_DESCRIPTOR bound_fd,
     const char *server_path, size_t pathlen, int options, int socket_ext_size)
-    __attribute__((nonnull(1, 4)));  /* ssl_ctx nullable */
+    __attribute__((nonnull(1, 5)));  /* ssl_ctx nullable */
 
 int us_socket_is_established(us_socket_r s) nonnull_fn_decl;
 void us_connecting_socket_free(struct us_connecting_socket_t *c) nonnull_fn_decl;
@@ -536,9 +563,12 @@ void us_listen_socket_set_alpn(struct us_listen_socket_t *ls, const unsigned cha
 /* 1 iff the completed handshake on `s` negotiated ALPN "h2". */
 int us_socket_alpn_is_h2(us_socket_r s);
 long us_ssl_ctx_live_count(void);
+void us_ssl_ctx_enable_ticket_key_callback(struct ssl_ctx_st *ctx);
 /* Appends the certificates in the PEM `content` to `ctx`'s trust store;
  * returns 0 when nothing could be added. */
 int us_ssl_ctx_add_ca_cert(struct ssl_ctx_st *ctx, const char *content);
+int us_ssl_ctx_add_cert_compression(struct ssl_ctx_st *ctx, int algorithm);
+void us_ssl_ctx_set_options(struct ssl_ctx_st *ctx, uint32_t options);
 /* SSL_new and the client or server setup of us_internal_ssl_attach, for an SSL that no us_socket_t drives. */
 struct ssl_st *us_ssl_new(struct ssl_ctx_st *ctx, int is_client);
 /* Answers SSL_ERROR_WANT_RENEGOTIATE within the context's budget. 0 if refused: whoever drives `ssl` then fails the session. */
@@ -737,6 +767,7 @@ int us_socket_delivered_since(us_socket_r s, uint64_t *mark, uint64_t min_bytes)
 
 void us_socket_nodelay(us_socket_r s, int enabled);
 int us_socket_keepalive(us_socket_r s, int enabled, unsigned int delay);
+int us_socket_keepalive_probes(us_socket_r s, unsigned int interval, unsigned int count);
 /* IP type-of-service (IPv4 IP_TOS / IPv6 IPV6_TCLASS). set returns 0 or a
  * negative platform errno; get returns the value (>= 0) or a negative errno. */
 int us_socket_set_tos(us_socket_r s, int tos);

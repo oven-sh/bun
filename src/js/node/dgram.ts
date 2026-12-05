@@ -44,13 +44,23 @@ const internalDgram = require("internal/dgram");
 const kStateSymbol: typeof internalDgram.kStateSymbol = internalDgram.kStateSymbol;
 const guessHandleType = internalDgram.guessHandleType;
 const kOwnerSymbol = Symbol("owner symbol");
-const async_id_symbol = Symbol("async_id_symbol");
+const { async_id_symbol } = require("internal/async_hooks_tick").symbols;
+const { asyncWrap } = require("internal/shared");
+const activeResources = IS_COMPILED_AHEAD_OF_TIME ? undefined : require("internal/process/active_resources");
 
-const { throwNotImplemented, ErrnoException, ExceptionWithHostPort, builtinChannel } = require("internal/shared");
+const {
+  throwNotImplemented,
+  ErrnoException,
+  ExceptionWithHostPort,
+  builtinChannel,
+  guardCallback,
+  reportUncaughtException,
+} = require("internal/shared");
 const {
   validateString,
   validateStringWithoutNullBytes,
   validateNumber,
+  validateObject,
   validateFunction,
   validatePort,
   validateAbortSignal,
@@ -60,6 +70,8 @@ const {
 const { isIP } = require("internal/net/isIP");
 
 const EventEmitter = require("node:events");
+// Read once at load. The export is writable, and a listener under any other key would count as an 'error' handler.
+const kErrorMonitor = EventEmitter.errorMonitor;
 
 const { deprecate } = require("internal/util/deprecate");
 
@@ -68,59 +80,9 @@ const SymbolAsyncDispose = Symbol.asyncDispose;
 const ObjectDefineProperty = Object.defineProperty;
 const FunctionPrototypeBind = Function.prototype.bind;
 
-// Mirrors Node's SystemError shape for ERR_SOCKET_BUFFER_SIZE: name
-// "SystemError", an enumerable `info` object, errno/syscall accessors that
-// read through to it, a "SystemError [ERR_...]" stack header, and a custom
-// inspect that renders the accessor values like Node's SystemError does.
-class ERR_SOCKET_BUFFER_SIZE extends Error {
-  constructor(ctx: { errno: number; code: string; message: string; syscall: string }) {
-    super(`Could not get or set buffer size: ${ctx.syscall} returned ${ctx.code} (${ctx.message})`);
-    this.code = "ERR_SOCKET_BUFFER_SIZE";
-    ObjectDefineProperty(this, "name", {
-      value: "SystemError",
-      enumerable: false,
-      writable: true,
-      configurable: true,
-    });
-    const stack = this.stack;
-    if (typeof stack === "string") {
-      const rest = stack.indexOf("\n");
-      this.stack = `${this.toString()}${rest === -1 ? "" : stack.slice(rest)}`;
-    }
-    ObjectDefineProperty(this, "info", { value: ctx, enumerable: true, configurable: true, writable: false });
-    ObjectDefineProperty(this, "errno", {
-      get() {
-        return ctx.errno;
-      },
-      set(value) {
-        ctx.errno = value;
-      },
-      enumerable: true,
-      configurable: true,
-    });
-    ObjectDefineProperty(this, "syscall", {
-      get() {
-        return ctx.syscall;
-      },
-      set(value) {
-        ctx.syscall = value;
-      },
-      enumerable: true,
-      configurable: true,
-    });
-  }
-
-  toString() {
-    return `${this.name} [${this.code}]: ${this.message}`;
-  }
-
-  [Symbol.for("nodejs.util.inspect.custom")](_recurseTimes, ctx) {
-    return require("node:util").inspect(this, {
-      ...ctx,
-      getters: true,
-      customInspect: false,
-    });
-  }
+function bufferSizeError(context: { errno: number; code: string; message: string; syscall: string }) {
+  const { SystemError } = require("internal/system_error");
+  return new SystemError("ERR_SOCKET_BUFFER_SIZE", "Could not get or set buffer size", context);
 }
 
 // uv_strerror() text and libuv Windows constants for the buffer-size path.
@@ -166,7 +128,7 @@ const getSockNameFn: (fd: number) => { address: string; port: number; family: st
 
 let BlockList: $Node.BlockListConstructor | undefined;
 function isBlockList(value: unknown): value is $Node.BlockList {
-  BlockList ??= $bindgen("BlockList.bind.ts", "BlockList") as $Node.BlockListConstructor;
+  BlockList ??= $bindgen("BlockList.bind.ts", "BlockList") as unknown as $Node.BlockListConstructor;
   return BlockList.isBlockList(value);
 }
 
@@ -177,13 +139,19 @@ function loadClusterOfWorker() {
   return isPrimary ? undefined : loadChild();
 }
 
-// placeholder
+function isOpen(socket: $Node.DgramSocket) {
+  return socket[kStateSymbol].handle !== null;
+}
+
 function defaultTriggerAsyncIdScope<Args extends unknown[], Result>(
-  triggerAsyncId: unknown,
+  triggerAsyncId: number | undefined,
   block: (...args: Args) => Result,
   ...args: Args
 ): Result {
-  return block.$apply(null, args);
+  const { hooks } = asyncWrap;
+  return hooks === undefined
+    ? block.$apply(null, args)
+    : hooks.defaultTriggerAsyncIdScope(triggerAsyncId, block, ...args);
 }
 
 function lookup4(lookup: LookupFunction, address: string | null | undefined, callback: LookupCallback) {
@@ -222,7 +190,6 @@ interface DgramState {
   sendBufferSize: number | undefined;
   receiveBlockList: $Node.BlockList | undefined;
   sendBlockList: $Node.BlockList | undefined;
-  unrefOnBind: boolean;
   sharedHandle: SharedHandle | undefined;
 }
 
@@ -253,7 +220,6 @@ declare global {
     interface DgramSocket extends EventEmitter {
       type: string;
       [kStateSymbol]: DgramState;
-      [async_id_symbol]?: number;
       bind(
         port?: number | BindOptions | (() => void) | null,
         address?: string | (() => void) | null,
@@ -261,6 +227,8 @@ declare global {
       ): this;
       connect(port: number, address?: string | ((err?: Error) => void), callback?: (err?: Error) => void): void;
       disconnect(): void;
+      bindSync(options?: { port?: unknown; address?: unknown }): { address: string; family: string; port: number };
+      connectSync(port: number, address?: string | null): void;
       send(
         buffer: string | ArrayBufferView | readonly (string | ArrayBufferView)[],
         offset?: number | SendCallback | null,
@@ -318,6 +286,9 @@ interface UDPHandle {
   getSendQueueSize: typeof handleGetSendQueueSize;
   getSendQueueCount: typeof handleGetSendQueueCount;
   readonly fd: number;
+  ref?: () => void;
+  unref?: () => void;
+  hasRef?: () => boolean;
   lookup?: (address: string | null | undefined, callback: LookupCallback) => void;
   onmessage?: typeof onMessage;
   [kOwnerSymbol]?: $Node.DgramSocket;
@@ -331,6 +302,8 @@ function defaultLookup(address: string, family: number, callback: LookupCallback
   }
   return require("node:dns").lookup(address, family, callback);
 }
+
+const { addHandleWrapMethods } = require("internal/handle_wrap");
 
 function newHandle(type: string, lookup: LookupFunction | undefined) {
   if (lookup === undefined) {
@@ -367,6 +340,11 @@ function newHandle(type: string, lookup: LookupFunction | undefined) {
   }
 
   handle.onmessage = onMessage;
+  addHandleWrapMethods(
+    handle,
+    (hasRef: boolean) => (hasRef ? handle.socket?.ref() : handle.socket?.unref()),
+    () => handle.socket?.close(),
+  );
 
   return handle;
 }
@@ -578,7 +556,8 @@ function Socket(this: $Node.DgramSocket, type: string | DgramOptions, listener?:
   const handle = newHandle(type as string, lookup);
   handle[kOwnerSymbol] = this;
 
-  // this[async_id_symbol] = handle.getAsyncId();
+  const { hooks } = asyncWrap;
+  if (hooks !== undefined) this[async_id_symbol] = hooks.initHandle(handle, "UDPWRAP")[async_id_symbol];
   this.type = type as string;
 
   if (typeof listener === "function") this.on("message", listener);
@@ -596,9 +575,9 @@ function Socket(this: $Node.DgramSocket, type: string | DgramOptions, listener?:
     sendBufferSize,
     receiveBlockList,
     sendBlockList,
-    unrefOnBind: false,
     sharedHandle: undefined,
   };
+  activeResources?.track(this, "UDPWrap", isOpen);
 
   if (options?.signal !== undefined) {
     const { signal } = options;
@@ -639,7 +618,7 @@ function bufferSize(self: $Node.DgramSocket, size: number, buffer: boolean) {
   // The handle takes the size as a C int, so anything past INT32_MAX is
   // rejected by libuv with EINVAL before it reaches the kernel.
   if (size > 0x7fffffff) {
-    throw new ERR_SOCKET_BUFFER_SIZE({
+    throw bufferSizeError({
       errno: UV_EINVAL,
       code: "EINVAL",
       message: kUvErrors.EINVAL[1],
@@ -651,7 +630,7 @@ function bufferSize(self: $Node.DgramSocket, size: number, buffer: boolean) {
   if (!socket) {
     // Node reports the libuv failure from the unbound handle's missing fd.
     const code = process.platform === "win32" ? "ENOTSOCK" : "EBADF";
-    throw new ERR_SOCKET_BUFFER_SIZE({
+    throw bufferSizeError({
       errno: process.platform === "win32" ? kUvErrors[code][0] : UV_EBADF,
       code,
       message: kUvErrors[code][1],
@@ -663,7 +642,7 @@ function bufferSize(self: $Node.DgramSocket, size: number, buffer: boolean) {
     return bufferSizeFn(socket, size, buffer === RECV_BUFFER);
   } catch (err: any) {
     const known = kUvErrors[err.code];
-    throw new ERR_SOCKET_BUFFER_SIZE({
+    throw bufferSizeError({
       // err.errno is only libuv-semantic on POSIX; on Windows it is Bun's
       // own negated discriminant, so re-derive from the code string.
       errno: process.platform === "win32" && known ? known[0] : err.errno,
@@ -693,7 +672,7 @@ Socket.prototype.bind = function (this: $Node.DgramSocket, port_, address_ /* , 
   const cb: unknown = arguments.length && arguments[arguments.length - 1];
   if (typeof cb === "function") {
     function removeListeners(this: $Node.DgramSocket) {
-      this.removeListener("error", removeListeners);
+      this.removeListener(kErrorMonitor, removeListeners);
       this.removeListener("listening", onListening);
     }
 
@@ -702,7 +681,7 @@ Socket.prototype.bind = function (this: $Node.DgramSocket, port_, address_ /* , 
       (cb as (this: $Node.DgramSocket) => void).$call(this);
     }
 
-    this.on("error", removeListeners);
+    this.on(kErrorMonitor, removeListeners);
     this.on("listening", onListening);
   }
 
@@ -757,22 +736,8 @@ Socket.prototype.bind = function (this: $Node.DgramSocket, port_, address_ /* , 
       return;
     }
 
-    let flags = uSockets.LISTEN_DISALLOW_REUSE_PORT_FAILURE;
-
-    if (state.reuseAddr) {
-      flags |= uSockets.LISTEN_REUSE_ADDR;
-    }
-
-    if (state.ipv6Only) {
-      flags |= uSockets.SOCKET_IPV6_ONLY;
-    }
-
-    if (state.reusePort) {
-      // SO_REUSEPORT load-balances in the kernel; treat it as exclusive like
-      // Node so the cluster does not also share one descriptor.
-      exclusive = true;
-      flags |= uSockets.LISTEN_REUSE_PORT;
-    }
+    // SO_REUSEPORT sockets are bound per worker. The kernel spreads the datagrams.
+    if (state.reusePort) exclusive = true;
 
     if (loadClusterOfWorker()?.isWorker && !exclusive) {
       // Non-exclusive binds in a cluster worker go through the primary, which
@@ -797,10 +762,52 @@ Socket.prototype.bind = function (this: $Node.DgramSocket, port_, address_ /* , 
       return;
     }
 
-    startBunSocket(this, state, { hostname: ip, port: port || 0, flags });
+    startBunSocket(this, state, { hostname: ip, port: port || 0, flags: bindFlags(state) });
   });
 
   return this;
+};
+
+function bindFlags(state: DgramState): number {
+  let flags = uSockets.LISTEN_DISALLOW_REUSE_PORT_FAILURE;
+  if (state.reuseAddr) flags |= uSockets.LISTEN_REUSE_ADDR;
+  if (state.ipv6Only) flags |= uSockets.SOCKET_IPV6_ONLY;
+  if (state.reusePort) flags |= uSockets.LISTEN_REUSE_PORT;
+  return flags;
+}
+
+function emitIfOpenNT(self: $Node.DgramSocket, event: string) {
+  if (self[kStateSymbol].handle) self.emit(event);
+}
+
+Socket.prototype.bindSync = function (this: $Node.DgramSocket, options: { port?: unknown; address?: unknown } = {}) {
+  healthCheck(this);
+  validateObject(options, "options");
+  const state = this[kStateSymbol];
+
+  if (state.bindState !== BIND_STATE_UNBOUND) throw $ERR_SOCKET_ALREADY_BOUND();
+
+  const port = validatePort(options.port ?? 0, "options.port");
+  let address = options.address as string;
+  if (!address) {
+    address = this.type === "udp4" ? "0.0.0.0" : "::";
+  } else {
+    validateString(address, "options.address");
+    if (isIP(address) === 0) {
+      throw $ERR_INVALID_ARG_VALUE(
+        "options.address",
+        address,
+        "must be a numeric IP address; bindSync does not perform DNS resolution",
+      );
+    }
+  }
+  if (isIP(address) !== (this.type === "udp4" ? 4 : 6)) {
+    throw new ExceptionWithHostPort(process.binding("uv").UV_EINVAL, "bind", address, port);
+  }
+
+  startBunSocket(this, state, { hostname: address, port, flags: bindFlags(state) }, undefined, true);
+  process.nextTick(emitIfOpenNT, this, "listening");
+  return this.address();
 };
 
 // Asks the cluster primary for a shared descriptor and adopts it. Mirrors
@@ -858,7 +865,9 @@ function startBunSocket(
     | { fd: number | undefined; hostname?: undefined; port?: undefined }
     | { fd?: undefined; hostname: string; port: number; flags: number },
   sharedHandle?: SharedHandle,
+  isSync?: boolean,
 ) {
+  let opened: Promise<$Node.UDPSocketHandle>;
   try {
     const udpOptions: any = {
       ...createOptions,
@@ -876,17 +885,23 @@ function startBunSocket(
           if (state.receiveBlockList?.check(address, flags?.ipv6 ? "ipv6" : "ipv4")) {
             return;
           }
-          self.emit("message", data, {
-            port: port,
-            address: address,
-            size: data.length,
-            family,
-          });
+          const rinfo = { port: port, address: address, size: data.length, family };
+          const { hooks } = asyncWrap;
+          const handle = hooks !== undefined && state.handle;
+          try {
+            if (handle) {
+              hooks!.makeCallback(handle, self.emit, self, ["message", data, rinfo]);
+            } else {
+              self.emit("message", data, rinfo);
+            }
+          } catch (err) {
+            reportUncaughtException(err);
+          }
         },
-        drain: () => {
+        drain: guardCallback(() => {
           handleDrain.$call(state.handle!);
-        },
-        error: error => {
+        }),
+        error: guardCallback(error => {
           if (error?.syscall === "recv") {
             // Drop errqueue-origin ICMP errors on unconnected sockets like
             // Node (which never enables IP_RECVERR); always emit real
@@ -902,55 +917,60 @@ function startBunSocket(
             return;
           }
           self.emit("error", error);
-        },
+        }),
       },
     };
     // Private name: a cluster-shared descriptor is read one datagram at a time so workers share the load.
     if (sharedHandle) $putByIdDirectPrivate(udpOptions, "sharedFd", true);
-    (Bun.udpSocket(udpOptions) as Promise<$Node.UDPSocketHandle>).$then(
-      (socket: $Node.UDPSocketHandle) => {
-        if (!state.handle) {
-          // Closed while the bind was in flight.
-          socket.close();
-          return;
-        }
-        if (state.unrefOnBind) {
-          socket.unref();
-          state.unrefOnBind = false;
-        }
-        state.handle.socket = socket;
-        state.receiving = true;
-        state.bindState = BIND_STATE_BOUND;
-
-        // Node applies these in startListening(), before 'listening' fires.
-        const { recvBufferSize, sendBufferSize } = state;
-        try {
-          if (recvBufferSize) bufferSize(self, recvBufferSize, RECV_BUFFER);
-          if (sendBufferSize) bufferSize(self, sendBufferSize, SEND_BUFFER);
-        } catch (err) {
-          self.emit("error", err);
-          return;
-        }
-
-        self.emit("listening");
-      },
-      err => {
-        state.bindState = BIND_STATE_UNBOUND;
-        if (sharedHandle) releaseSharedHandle(state, sharedHandle);
-        self.emit(
-          "error",
-          require("internal/net/errors").bindException(err, createOptions.hostname, createOptions.port),
-        );
-      },
-    );
+    opened = Bun.udpSocket(udpOptions) as Promise<$Node.UDPSocketHandle>;
   } catch (nativeError) {
     const err = require("internal/net/errors").bindException(nativeError, createOptions.hostname, createOptions.port);
     state.bindState = BIND_STATE_UNBOUND;
     if (sharedHandle) releaseSharedHandle(state, sharedHandle);
     // bind({ fd }) is the caller, and node throws what handle.open(fd) returns.
-    else if (createOptions.fd !== undefined) throw err;
+    else if (isSync || createOptions.fd !== undefined) throw err;
     self.emit("error", err);
+    return;
   }
+
+  // Bun.udpSocket() binds before it returns. Only the promise of a module graph that was stopped stays pending.
+  if (isSync) {
+    const socket = $peekPromiseSettledValue(opened);
+    if (socket) startReceiving(self, state, socket);
+    return;
+  }
+
+  opened.$then(
+    (socket: $Node.UDPSocketHandle) => {
+      if (!state.handle) {
+        // Closed while the bind was in flight.
+        socket.close();
+        return;
+      }
+      try {
+        startReceiving(self, state, socket);
+      } catch (err) {
+        self.emit("error", err);
+        return;
+      }
+      self.emit("listening");
+    },
+    err => {
+      state.bindState = BIND_STATE_UNBOUND;
+      if (sharedHandle) releaseSharedHandle(state, sharedHandle);
+      self.emit("error", require("internal/net/errors").bindException(err, createOptions.hostname, createOptions.port));
+    },
+  );
+}
+
+function startReceiving(self: $Node.DgramSocket, state: DgramState, socket: $Node.UDPSocketHandle) {
+  if (state.handle?.hasRef!() === false) socket.unref();
+  state.handle!.socket = socket;
+  state.receiving = true;
+  state.bindState = BIND_STATE_BOUND;
+  const { recvBufferSize, sendBufferSize } = state;
+  if (recvBufferSize) bufferSize(self, recvBufferSize, RECV_BUFFER);
+  if (sendBufferSize) bufferSize(self, sendBufferSize, SEND_BUFFER);
 }
 
 Socket.prototype.connect = function (this: $Node.DgramSocket, port, address, callback) {
@@ -979,6 +999,39 @@ Socket.prototype.connect = function (this: $Node.DgramSocket, port, address, cal
   _connect.$apply(this, [port, address, callback]);
 };
 
+Socket.prototype.connectSync = function (this: $Node.DgramSocket, port, address) {
+  healthCheck(this);
+  port = validatePort(port, "Port", false);
+
+  const state = this[kStateSymbol];
+  if (state.connectState !== CONNECT_STATE_DISCONNECTED) throw $ERR_SOCKET_DGRAM_IS_CONNECTED();
+
+  if (address == null || address === "") {
+    address = this.type === "udp4" ? "127.0.0.1" : "::1";
+  } else {
+    validateString(address, "address");
+    if (isIP(address) === 0) {
+      throw $ERR_INVALID_ARG_VALUE(
+        "address",
+        address,
+        "must be a numeric IP address; connectSync does not perform DNS resolution",
+      );
+    }
+  }
+
+  if (state.bindState === BIND_STATE_UNBOUND) this.bindSync();
+  else if (state.bindState !== BIND_STATE_BOUND) throw $ERR_SOCKET_ALREADY_BOUND();
+
+  if (state.sendBlockList?.check(address, `ipv${isIP(address)}`)) throw $ERR_IP_BLOCKED(address);
+
+  if (isIP(address) !== (this.type === "udp4" ? 4 : 6)) {
+    throw new ExceptionWithHostPort(process.binding("uv").UV_EINVAL, "connect", address, port);
+  }
+  connectHandle(state.handle!.socket!, address, address, port);
+  state.connectState = CONNECT_STATE_CONNECTED;
+  process.nextTick(emitIfOpenNT, this, "connect");
+};
+
 function _connect(this: $Node.DgramSocket, port: number, address: string, callback?: (err?: Error) => void) {
   const state = this[kStateSymbol];
   if (callback) this.once("connect", callback);
@@ -995,6 +1048,14 @@ const connectFn = $bindgen("udp_socket.bind.ts", "connect") as (
   host: string,
   port: number,
 ) => void;
+
+function connectHandle(socket: $Node.UDPSocketHandle, ip: string, address: string, port: number) {
+  try {
+    connectFn(socket, ip, port);
+  } catch (err: any) {
+    throw err.syscall === "connect" ? new ExceptionWithHostPort(err.errno, "connect", address, port) : err;
+  }
+}
 
 function doConnect(
   ex: Error | null,
@@ -1013,7 +1074,7 @@ function doConnect(
 
   if (!ex) {
     try {
-      connectFn(state.handle.socket!, ip, port);
+      connectHandle(state.handle.socket!, ip, address, port);
     } catch (e) {
       ex = e as Error;
     }
@@ -1103,14 +1164,14 @@ function enqueue(self: $Node.DgramSocket, toEnqueue: () => void) {
   // event handler that flushes the send queue after binding is done.
   if (state.queue === undefined) {
     state.queue = [];
-    self.once(EventEmitter.errorMonitor, onListenError);
+    self.once(kErrorMonitor, onListenError);
     self.once("listening", onListenSuccess);
   }
   state.queue.push(toEnqueue);
 }
 
 function onListenSuccess(this: $Node.DgramSocket) {
-  this.removeListener(EventEmitter.errorMonitor, onListenError);
+  this.removeListener(kErrorMonitor, onListenError);
   clearQueue.$call(this);
 }
 
@@ -1270,7 +1331,7 @@ function doSend(
 
   if (err === 0) {
     // Queued behind kernel backpressure: completion arrives via on_drain.
-    req.oncomplete = afterQueuedSend;
+    req.oncomplete = asyncWrap.hooks?.wrapRequest("UDPSENDWRAP", afterQueuedSend, req) ?? afterQueuedSend;
     return;
   }
 
@@ -1322,6 +1383,7 @@ Socket.prototype.close = function (this: $Node.DgramSocket, callback?: () => voi
   const handle = state.handle!;
   state.handle!.socket?.close();
   state.handle = null;
+  asyncWrap.hooks?.destroyResource(handle);
   // Requests still queued behind backpressure never reach the kernel once the
   // descriptor is gone. libuv reports each as ECANCELED, not EBADF
   // (uv__udp_finish_close); callbacks fire on the next tick, after close.
@@ -1390,23 +1452,29 @@ Socket.prototype.remoteAddress = function (this: $Node.DgramSocket) {
   healthCheck(this);
 
   const state = this[kStateSymbol];
-  const socket = state.handle!.socket;
-
-  if (!socket) throw $ERR_SOCKET_DGRAM_NOT_RUNNING();
-
   if (state.connectState !== CONNECT_STATE_CONNECTED) throw $ERR_SOCKET_DGRAM_NOT_CONNECTED();
 
-  if (!socket.remoteAddress) throw $ERR_SOCKET_DGRAM_NOT_CONNECTED();
+  const remoteAddress = state.handle!.socket?.remoteAddress;
+  if (!remoteAddress) throw $ERR_SOCKET_DGRAM_NOT_CONNECTED();
 
-  return socket.remoteAddress;
+  return remoteAddress;
 };
+
+/** Keeps the platform's code, with the message of an ErrnoException ("setTTL EINVAL"). */
+function asErrnoException(err: any, syscall: string) {
+  // Addresses of two families.
+  if (err.errno === undefined) return new ErrnoException(UV_EINVAL, syscall);
+  err.syscall = syscall;
+  err.message = `${syscall} ${err.code}`;
+  return err;
+}
 
 Socket.prototype.setBroadcast = function (this: $Node.DgramSocket, arg: boolean) {
   const handle = this[kStateSymbol].handle;
   if (!handle?.socket) {
     throw new ErrnoException(UV_EBADF, "setBroadcast");
   }
-  return handle.socket.setBroadcast(arg);
+  handle.socket.setBroadcast(!!arg);
 };
 
 Socket.prototype.setTTL = function (this: $Node.DgramSocket, ttl: number) {
@@ -1414,16 +1482,12 @@ Socket.prototype.setTTL = function (this: $Node.DgramSocket, ttl: number) {
 
   const handle = this[kStateSymbol].handle;
   if (!handle?.socket) {
-    throw new ErrnoException(UV_EBADF, "setTTL");
+    throw new ErrnoException((ttl | 0) >= 1 && (ttl | 0) <= 255 ? UV_EBADF : UV_EINVAL, "setTTL");
   }
   try {
     handle.socket.setTTL(ttl);
-  } catch (err: any) {
-    // Reuse the native error's platform-correct code, reported the way Node's
-    // ErrnoException would ("setTTL EINVAL").
-    err.syscall = "setTTL";
-    err.message = `setTTL ${err.code}`;
-    throw err;
+  } catch (err) {
+    throw asErrnoException(err, "setTTL");
   }
   return ttl;
 };
@@ -1433,14 +1497,12 @@ Socket.prototype.setMulticastTTL = function (this: $Node.DgramSocket, ttl: numbe
 
   const handle = this[kStateSymbol].handle;
   if (!handle?.socket) {
-    throw new ErrnoException(UV_EBADF, "setMulticastTTL");
+    throw new ErrnoException((ttl | 0) >= 0 && (ttl | 0) <= 255 ? UV_EBADF : UV_EINVAL, "setMulticastTTL");
   }
   try {
     handle.socket.setMulticastTTL(ttl);
-  } catch (err: any) {
-    err.syscall = "setMulticastTTL";
-    err.message = `setMulticastTTL ${err.code}`;
-    throw err;
+  } catch (err) {
+    throw asErrnoException(err, "setMulticastTTL");
   }
   return ttl;
 };
@@ -1454,39 +1516,45 @@ Socket.prototype.setMulticastLoopback = function (this: $Node.DgramSocket, arg: 
 };
 
 Socket.prototype.setMulticastInterface = function (this: $Node.DgramSocket, interfaceAddress: string) {
+  healthCheck(this);
   validateString(interfaceAddress, "interfaceAddress");
   const handle = this[kStateSymbol].handle;
   if (!handle?.socket) {
-    throw $ERR_SOCKET_DGRAM_NOT_RUNNING();
+    throw new ErrnoException(isIP(interfaceAddress) ? UV_EBADF : UV_EINVAL, "setMulticastInterface");
   }
   if (!handle.socket.setMulticastInterface(interfaceAddress)) {
     throw new ErrnoException(UV_EINVAL, "setMulticastInterface");
   }
 };
 
+function validateMembership(syscall: string, address: unknown, interfaceAddress: unknown) {
+  if (!isIP(address as string) || (interfaceAddress != null && !isIP(interfaceAddress as string))) {
+    throw new ErrnoException(UV_EINVAL, syscall);
+  }
+}
+
 Socket.prototype.addMembership = function (
   this: $Node.DgramSocket,
   multicastAddress: string,
   interfaceAddress?: string,
 ) {
+  healthCheck(this);
   if (!multicastAddress) {
     throw $ERR_MISSING_ARGS("multicastAddress");
   }
-  validateString(multicastAddress, "multicastAddress");
-  if (typeof interfaceAddress !== "undefined") {
-    validateString(interfaceAddress, "interfaceAddress");
-  }
+  validateMembership("addMembership", multicastAddress, interfaceAddress);
   const { handle, bindState } = this[kStateSymbol];
   if (!handle?.socket) {
-    if (!isIP(multicastAddress)) {
-      throw new ErrnoException(UV_EINVAL, "addMembership");
-    }
     throw $ERR_SOCKET_DGRAM_NOT_RUNNING();
   }
   if (bindState === BIND_STATE_UNBOUND) {
     this.bind({ port: 0, exclusive: true }, null);
   }
-  return handle.socket.addMembership(multicastAddress, interfaceAddress);
+  try {
+    handle.socket.addMembership(multicastAddress, interfaceAddress ?? undefined);
+  } catch (err) {
+    throw asErrnoException(err, "addMembership");
+  }
 };
 
 Socket.prototype.dropMembership = function (
@@ -1494,21 +1562,20 @@ Socket.prototype.dropMembership = function (
   multicastAddress: string,
   interfaceAddress?: string,
 ) {
+  healthCheck(this);
   if (!multicastAddress) {
     throw $ERR_MISSING_ARGS("multicastAddress");
   }
-  validateString(multicastAddress, "multicastAddress");
-  if (typeof interfaceAddress !== "undefined") {
-    validateString(interfaceAddress, "interfaceAddress");
-  }
+  validateMembership("dropMembership", multicastAddress, interfaceAddress);
   const { handle } = this[kStateSymbol];
   if (!handle?.socket) {
-    if (!isIP(multicastAddress)) {
-      throw new ErrnoException(UV_EINVAL, "dropMembership");
-    }
     throw $ERR_SOCKET_DGRAM_NOT_RUNNING();
   }
-  return handle.socket.dropMembership(multicastAddress, interfaceAddress);
+  try {
+    handle.socket.dropMembership(multicastAddress, interfaceAddress ?? undefined);
+  } catch (err) {
+    throw asErrnoException(err, "dropMembership");
+  }
 };
 
 Socket.prototype.addSourceSpecificMembership = function (
@@ -1517,23 +1584,24 @@ Socket.prototype.addSourceSpecificMembership = function (
   groupAddress: string,
   interfaceAddress?: string,
 ) {
+  healthCheck(this);
   validateString(sourceAddress, "sourceAddress");
   validateString(groupAddress, "groupAddress");
-  if (typeof interfaceAddress !== "undefined") {
-    validateString(interfaceAddress, "interfaceAddress");
-  }
+  validateMembership("addSourceSpecificMembership", sourceAddress, undefined);
+  validateMembership("addSourceSpecificMembership", groupAddress, interfaceAddress);
 
   const { handle, bindState } = this[kStateSymbol];
   if (!handle?.socket) {
-    if (!isIP(sourceAddress) || !isIP(groupAddress)) {
-      throw new ErrnoException(UV_EINVAL, "addSourceSpecificMembership");
-    }
     throw $ERR_SOCKET_DGRAM_NOT_RUNNING();
   }
   if (bindState === BIND_STATE_UNBOUND) {
     this.bind(0);
   }
-  return handle.socket.addSourceSpecificMembership(sourceAddress, groupAddress, interfaceAddress);
+  try {
+    handle.socket.addSourceSpecificMembership(sourceAddress, groupAddress, interfaceAddress ?? undefined);
+  } catch (err) {
+    throw asErrnoException(err, "addSourceSpecificMembership");
+  }
 };
 
 Socket.prototype.dropSourceSpecificMembership = function (
@@ -1542,44 +1610,35 @@ Socket.prototype.dropSourceSpecificMembership = function (
   groupAddress: string,
   interfaceAddress?: string,
 ) {
+  healthCheck(this);
   validateString(sourceAddress, "sourceAddress");
   validateString(groupAddress, "groupAddress");
-  if (typeof interfaceAddress !== "undefined") {
-    validateString(interfaceAddress, "interfaceAddress");
-  }
+  validateMembership("dropSourceSpecificMembership", sourceAddress, undefined);
+  validateMembership("dropSourceSpecificMembership", groupAddress, interfaceAddress);
 
   const { handle, bindState } = this[kStateSymbol];
   if (!handle?.socket) {
-    if (!isIP(sourceAddress) || !isIP(groupAddress)) {
-      throw new ErrnoException(UV_EINVAL, "dropSourceSpecificMembership");
-    }
     throw $ERR_SOCKET_DGRAM_NOT_RUNNING();
   }
   if (bindState === BIND_STATE_UNBOUND) {
     this.bind(0);
   }
-  return handle.socket.dropSourceSpecificMembership(sourceAddress, groupAddress, interfaceAddress);
+  try {
+    handle.socket.dropSourceSpecificMembership(sourceAddress, groupAddress, interfaceAddress ?? undefined);
+  } catch (err) {
+    throw asErrnoException(err, "dropSourceSpecificMembership");
+  }
 };
 
 Socket.prototype.ref = function (this: $Node.DgramSocket) {
-  const socket = this[kStateSymbol].handle?.socket;
-
-  if (socket) socket.ref();
-  // The last ref()/unref() before bind wins, like Node's always-present handle.
-  else this[kStateSymbol].unrefOnBind = false;
-
+  activeResources?.setHasRef(this, true);
+  this[kStateSymbol].handle?.ref!();
   return this;
 };
 
 Socket.prototype.unref = function (this: $Node.DgramSocket) {
-  const socket = this[kStateSymbol].handle?.socket;
-
-  if (socket) {
-    socket.unref();
-  } else {
-    this[kStateSymbol].unrefOnBind = true;
-  }
-
+  activeResources?.setHasRef(this, false);
+  this[kStateSymbol].handle?.unref!();
   return this;
 };
 
@@ -1609,6 +1668,7 @@ Socket.prototype.getSendQueueCount = function (this: $Node.DgramSocket) {
 
 // Deprecated private APIs.
 ObjectDefineProperty(Socket.prototype, "_handle", {
+  __proto__: null,
   get: deprecate(
     function (this: $Node.DgramSocket) {
       return this[kStateSymbol].handle;
@@ -1626,6 +1686,7 @@ ObjectDefineProperty(Socket.prototype, "_handle", {
 });
 
 ObjectDefineProperty(Socket.prototype, "_receiving", {
+  __proto__: null,
   get: deprecate(
     function (this: $Node.DgramSocket) {
       return this[kStateSymbol].receiving;
@@ -1643,6 +1704,7 @@ ObjectDefineProperty(Socket.prototype, "_receiving", {
 });
 
 ObjectDefineProperty(Socket.prototype, "_bindState", {
+  __proto__: null,
   get: deprecate(
     function (this: $Node.DgramSocket) {
       return this[kStateSymbol].bindState;
@@ -1660,6 +1722,7 @@ ObjectDefineProperty(Socket.prototype, "_bindState", {
 });
 
 ObjectDefineProperty(Socket.prototype, "_queue", {
+  __proto__: null,
   get: deprecate(
     function (this: $Node.DgramSocket) {
       return this[kStateSymbol].queue;
@@ -1677,6 +1740,7 @@ ObjectDefineProperty(Socket.prototype, "_queue", {
 });
 
 ObjectDefineProperty(Socket.prototype, "_reuseAddr", {
+  __proto__: null,
   get: deprecate(
     function (this: $Node.DgramSocket) {
       return this[kStateSymbol].reuseAddr;

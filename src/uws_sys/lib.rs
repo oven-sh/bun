@@ -200,6 +200,22 @@ pub mod ssl {
         pub safe fn us_ssl_sni_refused(ssl: &SSL) -> c_int;
         /// Hands the ALPN protocols of this SSL's ClientHello to `us_dispatch_alpn_offer`.
         pub safe fn us_ssl_on_alpn_offer(ssl: &SSL);
+        /// Prints the records of this SSL to stderr.
+        pub safe fn us_ssl_enable_trace(ssl: &SSL);
+        /// Turns on `us_dispatch_tls_callback` for this SSL.
+        pub safe fn us_ssl_enable_tls_callbacks(
+            ssl: &SSL,
+            sessions: c_int,
+            ocsp: c_int,
+            psk: c_int,
+        );
+        /// SAFETY: `data` is readable for `length` bytes.
+        pub fn us_ssl_answer_tls_callback(
+            ssl: &SSL,
+            kind: c_int,
+            data: *const u8,
+            length: usize,
+        ) -> c_int;
         /// `setKeyCert()` on a server. Returns 0 if `ctx` has no certificate.
         pub fn us_ssl_set_key_cert(
             ssl: *mut SSL,
@@ -359,7 +375,7 @@ pub use socket::{
 
 // ───────────────────────────── re-exports ────────────────────────────────────
 
-pub use internal_loop_data::InternalLoopData;
+pub use internal_loop_data::{InternalLoopData, LoopMetrics};
 pub use loop_::{Loop, NOW_NS_UNKNOWN, ThreadLoop};
 pub use socket_kind::SocketKind;
 

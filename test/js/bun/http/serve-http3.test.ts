@@ -1463,6 +1463,7 @@ describe.concurrent("Bun.serve HTTP/3 lifecycle", () => {
       servername: "localhost",
       verifyPeer: "manual",
       transportParams: { maxIdleTimeout: 5 },
+      truncatedReads: "ignore",
       onerror() {},
       ongoaway: () => goaway.resolve(),
     } as SessionOptions);

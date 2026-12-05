@@ -575,7 +575,7 @@ describe.concurrent("re-entering a session from its Duplex transport's _write", 
     const result = await run(/* js */ `
       const written = [];
       const duplex = transport({}, chunk => written.push(Buffer.from(chunk)));
-      duplex.minLength = 65535;
+      duplex.minLength = 16000;
       duplex.inNextWrite = () => duplex.push(Buffer.concat([frame(SETTINGS, 0, 0), windowUpdate(0), windowUpdate(1)]));
       const session = http2.connect("http://localhost:1", { createConnection: () => duplex });
       const req = session.request(post).on("error", () => {});

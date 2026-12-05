@@ -364,7 +364,7 @@ private:
     }
 
     template <bool IsNodeHttp>
-    static us_socket_t *parseRead(us_socket_t *s, char *data, int length) {
+    static us_socket_t *parseRead(us_socket_t *s, char *data, int length, bool isHeard = false) {
         // total overhead is about 210k down to 180k
         // ~210k req/sec is the original perf with write in data
         // ~200k req/sec is with cork and formatting
@@ -375,7 +375,7 @@ private:
         HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(s);
 
         if constexpr (IsNodeHttp) {
-            ((HttpResponseData<SSL, true> *) httpResponseData)->bytesRead += (unsigned int) length;
+            ((HttpResponseData<SSL, true> *) httpResponseData)->bytesRead += isHeard ? 0 : (unsigned int) length;
             /* The FIN waited for the response, so the kernel can still hold its end. A timeout that closes under these bytes resets it. */
             constexpr uint32_t finFollowedDrain = HttpResponseData<SSL>::HTTP_NODE_SHUTDOWN_AFTER_DRAIN | HttpResponseData<SSL>::HTTP_NODE_HALF_CLOSED;
             if ((httpResponseData->state & finFollowedDrain) == finFollowedDrain && httpResponseData->socketData) [[unlikely]] {
@@ -434,12 +434,16 @@ private:
         }
 
         if constexpr (IsNodeHttp) {
-            if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_RAW_READS) && httpResponseData->socketData) [[unlikely]] {
+            if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_RAW_READS) && httpResponseData->socketData && !isHeard) [[unlikely]] {
+                typename HttpContextData<SSL>::RawRead rawRead{s, data, length, httpContextData->rawRead};
+                httpContextData->rawRead = &rawRead;
                 httpContextData->nodeHttpHooks->onRawRead(httpResponseData->socketData, data, length);
+                httpContextData->rawRead = rawRead.outer;
                 /* That ran JavaScript: a closed or upgraded socket no longer has an HttpResponseData. */
-                if (isClosedOrUpgraded(s)) {
+                if (rawRead.isParsed || isClosedOrUpgraded(s)) {
                     return s;
                 }
+                ((HttpResponseData<SSL, true> *) httpResponseData)->bytesParsedAhead += (unsigned int) (length - std::min(rawRead.heard, length));
             }
         }
 
@@ -1243,6 +1247,35 @@ private:
     };
 
 public:
+    /* node:http: the JS socket emitted 'data'. It's a read of the connection, or something that the program pushed. */
+    static void parseHeard(us_socket_t *s, std::string_view chunk) {
+        HttpContextData<SSL> *httpContextData = getSocketContextDataS(s);
+        auto *httpResponseData = (HttpResponseData<SSL, true> *) us_socket_ext(s);
+        size_t parsed = (size_t) std::min<uint64_t>(httpResponseData->bytesParsedAhead, chunk.length());
+        httpResponseData->bytesParsedAhead -= parsed;
+        chunk.remove_prefix(parsed);
+        if (chunk.empty() || chunk.length() > INT_MAX) {
+            return;
+        }
+        for (auto *parse = httpContextData->parsing; parse; parse = parse->outer) {
+            if (parse->socket == s) {
+                return;
+            }
+        }
+        if (auto *rawRead = httpContextData->rawRead; rawRead && rawRead->socket == s && !rawRead->isParsed) {
+            if (rawRead->heard == 0 && chunk.length() == (size_t) rawRead->length) {
+                rawRead->isParsed = true;
+                parseRead<true>(s, rawRead->data, rawRead->length, true);
+            } else {
+                rawRead->heard += (int) std::min<size_t>(chunk.length(), (size_t) (rawRead->length - rawRead->heard));
+            }
+            return;
+        }
+        std::string padded(chunk.length() + LIBUS_RECV_BUFFER_PADDING * 2, 0);
+        memcpy(padded.data() + LIBUS_RECV_BUFFER_PADDING, chunk.data(), chunk.length());
+        parseRead<true>(s, padded.data() + LIBUS_RECV_BUFFER_PADDING, (int) chunk.length(), true);
+    }
+
     /* Construct a new HttpContext using specified loop. SSL_CTX is built and
      * owned by TemplatedApp; we only learn about it at listen() time. */
     explicit HttpContext(Loop *loop) {

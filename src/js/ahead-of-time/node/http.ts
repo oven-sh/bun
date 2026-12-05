@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e711819988cc5c66d009856c4f5973bcfd7e0909a15a207f06610c97f5ddc543.
+// Written against that file with the SHA-256 b0cf3ce9be6d6905f682045eefd7ed06e822b2f71c59b42e8e3e6ac6e5c5805b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 const { validateInteger, validateObject } = require("internal/validators");
@@ -8,12 +8,15 @@ const { Agent } = require("node:_http_agent");
 const { ClientRequest } = require("node:_http_client");
 const { validateHeaderName, validateHeaderValue, parsers } = require("node:_http_common");
 const { IncomingMessage } = require("node:_http_incoming");
-const { OutgoingMessage } = require("node:_http_outgoing");
+const { OutgoingMessage, isValidHeaderName, isValidHeaderValue } = require("node:_http_outgoing");
 const { Server, ServerResponse, _connectionListener } = require("node:_http_server");
 
 const { METHODS, STATUS_CODES, setMaxHTTPHeaderSize, getMaxHTTPHeaderSize } = require("internal/http");
 
-if (process.env.NODE_DEBUG) require("node:util").debuglog("http");
+if (process.env.NODE_DEBUG) {
+  const { debuglog, debuglogImpl } = require("internal/util/debuglog");
+  debuglogImpl(debuglog("http").enabled, "HTTP");
+}
 
 type ServerParameters = Parameters<typeof Server>;
 type ClientRequestParameters = Parameters<typeof ClientRequest>;
@@ -50,6 +53,46 @@ function get(url?: ClientRequestParameters[0], options?: ClientRequestParameters
   return req;
 }
 
+const mask: (
+  source: ArrayBufferView,
+  key: ArrayBufferView,
+  output: ArrayBufferView,
+  offset: number,
+  length: number,
+) => void = $bindgen("node_http_binding.bind.ts", "websocketMask");
+
+function validateView(value: unknown, name: string): void {
+  if (!ArrayBuffer.isView(value)) throw $ERR_INVALID_ARG_TYPE(name, ["Buffer", "TypedArray", "DataView"], value);
+}
+
+function validateMask(key: ArrayBufferView): void {
+  validateView(key, "mask");
+  if (key.byteLength !== 4) throw $ERR_INVALID_ARG_VALUE("mask", key, "must be 4 bytes long");
+}
+
+function websocketMask(
+  source: ArrayBufferView,
+  key: ArrayBufferView,
+  output: ArrayBufferView,
+  offset: number,
+  length: number,
+): void {
+  validateView(source, "source");
+  validateMask(key);
+  validateView(output, "output");
+  const outputLength = output.byteLength;
+  validateInteger(offset, "offset", 0, outputLength);
+  validateInteger(length, "length", 0, source.byteLength);
+  if (length > outputLength - offset) throw $ERR_OUT_OF_RANGE("length", `<= ${outputLength - offset}`, length);
+  mask(source, key, output, offset, length);
+}
+
+function websocketUnmask(buffer: ArrayBufferView, key: ArrayBufferView): void {
+  validateView(buffer, "buffer");
+  validateMask(key);
+  mask(buffer, key, buffer, 0, buffer.byteLength);
+}
+
 const http_exports = {
   _connectionListener,
   Agent,
@@ -67,6 +110,8 @@ const http_exports = {
   set maxHeaderSize(value) {
     setMaxHTTPHeaderSize(value);
   },
+  isValidHeaderName,
+  isValidHeaderValue,
   validateHeaderName,
   validateHeaderValue,
   setMaxIdleHTTPParsers(max: number) {
@@ -74,6 +119,8 @@ const http_exports = {
     parsers.max = max;
   },
   setGlobalProxyFromEnv,
+  websocketMask,
+  websocketUnmask,
   // Assigning http.globalAgent must affect the agent used by http.request
   // (which reads it from the node:_http_agent module), like Node.js.
   get globalAgent() {
@@ -96,7 +143,7 @@ function noopRestore() {}
 // Points the global http and
 // https agents at the proxy servers configured through the given environment
 // variables, returning a function that restores the previous agents.
-// (The fetch() global dispatcher half is not applicable here.)
+// fetch() follows only in an executable that was started as `node`, which a compiled program never is.
 function setGlobalProxyFromEnv(env: Record<string, string | undefined> = process.env) {
   validateObject(env, "proxyEnv");
   const { parseProxyUrl, redactInvalidProxyUrl } = require("internal/http");

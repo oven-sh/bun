@@ -6121,11 +6121,7 @@ it.each([
   // Node's bytes.
   ["flushHeaders()", (res: ServerResponse) => res.flushHeaders(), "Content-Length: 2\r\n\r\nok"],
   // Node sends Content-Length: 2 in front of these three bytes.
-  [
-    "write()",
-    (res: ServerResponse) => res.write("w"),
-    "Transfer-Encoding: chunked\r\n\r\n1\r\nw\r\n2\r\nok\r\n0\r\n\r\n",
-  ],
+  ["write()", (res: ServerResponse) => res.write("w"), "Transfer-Encoding: chunked\r\n\r\n3\r\nwok\r\n0\r\n\r\n"],
 ])("res.end(data) sends the body when a replaced writeHead() calls %s", async (_, send, expected) => {
   await using server = createServer((req, res) => {
     res.sendDate = false;
@@ -11106,4 +11102,103 @@ it.skipIf(!isLinux)("a request behind the tail of a res.write() gets its body af
   } finally {
     client.destroy();
   }
+});
+
+// node ends the process at the throw of an uncaught error that nothing takes.
+// The tick, the immediate and the timer that the callback queued before the
+// throw do not run. Only 'exit' listeners run. The timer ends the process with
+// status 3: a build that goes on after the report fails here and does not wait
+// for the interval.
+describe("a server listener that throws with no 'uncaughtException' listener ends the process at the throw", () => {
+  const prelude = `
+    process.on("exit", code => console.log("exit", code));
+    function boom(label) {
+      process.nextTick(() => console.log("TICK"));
+      setImmediate(() => console.log("IMMEDIATE"));
+      setTimeout(() => {
+        console.log("TIMER");
+        process.exit(3);
+      }, 0);
+      throw new Error(label);
+    }
+    setInterval(() => {}, 1e9);
+  `;
+  it.concurrent.each([
+    [
+      "request",
+      `const http = require("http"); const s = http.createServer(() => boom("boom-request")); s.listen(0, "127.0.0.1", () => http.get({ port: s.address().port, host: "127.0.0.1" }).on("error", () => {}));`,
+    ],
+    [
+      "connection",
+      `const http = require("http"); const s = http.createServer(() => {}); s.on("connection", () => boom("boom-connection")); s.listen(0, "127.0.0.1", () => http.get({ port: s.address().port, host: "127.0.0.1" }).on("error", () => {}));`,
+    ],
+    [
+      "data",
+      `const http = require("http"); const s = http.createServer(req => req.on("data", () => boom("boom-data"))); s.listen(0, "127.0.0.1", () => { const r = http.request({ port: s.address().port, host: "127.0.0.1", method: "POST" }); r.on("error", () => {}); r.end("body"); });`,
+    ],
+  ])("%s", async (name, body) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", prelude + body],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "exit 1\n",
+      stderr: expect.stringContaining("boom-" + name),
+      exitCode: 1,
+    });
+  });
+});
+
+describe("server.listen(handle)", () => {
+  const text = (options: object) =>
+    new Promise<string>((resolve, reject) => {
+      http.get({ agent: false, ...options }, res => res.setEncoding("utf8").on("data", resolve)).on("error", reject);
+    });
+
+  it("adopts a net.BoundSocket", async () => {
+    const bound = new (require("node:net").BoundSocket)({ host: "127.0.0.1" });
+    const { port } = bound.address();
+    await using server = http.createServer((req, res) => res.end("bound")).listen(bound);
+    await once(server, "listening");
+    expect((server.address() as AddressInfo).port).toBe(port);
+    expect(await text({ host: "127.0.0.1", port })).toBe("bound");
+    expect(() => bound.address()).toThrow(expect.objectContaining({ code: "ERR_SOCKET_HANDLE_ADOPTED" }));
+  });
+
+  it.each([
+    ["server", (server: any) => server],
+    ["{ handle }", (server: any) => ({ handle: server._handle })],
+    ["server._handle", (server: any) => server._handle],
+  ])("takes over from a listening net.Server: %s", async (_, pick) => {
+    const first = createNetServer(socket => socket.destroy()).listen(0, "127.0.0.1");
+    await once(first, "listening");
+    const address = first.address() as AddressInfo;
+    const server = http.createServer((req, res) => res.end("second")).listen(pick(first));
+    await once(server, "listening");
+    expect([server.address(), first.address()]).toEqual([address, address]);
+    expect(await text({ host: "127.0.0.1", port: address.port })).toBe("second");
+    first.close();
+    await once(first, "close");
+    expect(server.listening).toBe(false);
+  });
+
+  it.each([{}, { host: "localhost" }, { path: "" }, { path: 1 }, true])("rejects %j", options => {
+    expect(() => http.createServer().listen(options as any)).toThrow(
+      expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" }),
+    );
+  });
+});
+
+it("a request emits 'drain' once a connecting socket with more room has taken what it held", async () => {
+  await using server = createServer((req, res) => req.pipe(res)).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  const req = http.request({ method: "POST", highWaterMark: 16, createConnection: () => connect(port, "127.0.0.1") });
+  expect(req.write(Buffer.alloc(100, "a"))).toBe(false);
+  await once(req, "drain");
+  const [res] = await once(req.end(), "response");
+  expect(Buffer.concat(await res.toArray())).toHaveLength(100);
 });

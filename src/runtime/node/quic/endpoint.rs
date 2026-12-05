@@ -62,10 +62,11 @@ pub(crate) const ENDPOINT_STATS_FIELDS: &[&str] = &[
     "PACKETS_BLOCKED",
 ];
 const IDX_STATS_SERVER_BUSY_COUNT: usize = 8;
+const IDX_STATS_VERSION_NEGOTIATION_COUNT: usize = 11;
 const IDX_STATS_STATELESS_RESET_COUNT: usize = 13;
 const IDX_STATS_STATELESS_RESET_RATE_LIMITED: usize = 14;
 /// QUIC transport error code for CONNECTION_REFUSED (RFC 9000 §20.1).
-const QUIC_TRANSPORT_CONNECTION_REFUSED: core::ffi::c_uint = 0x2;
+const QUIC_TRANSPORT_CONNECTION_REFUSED: u64 = 0x2;
 /// QUIC v1 wire version (RFC 9000).
 const QUIC_VERSION_1: u32 = 0x0000_0001;
 /// QUIC v2 wire version (RFC 9369 §3).
@@ -861,6 +862,7 @@ impl QuicEndpoint {
             on_early_data_failed: QuicSession::on_early_data_failed,
             on_path_switch: QuicSession::on_path_switch,
             on_origin: QuicSession::on_origin,
+            on_h3_settings: QuicSession::on_h3_settings,
             lookup_cert: Self::lookup_cert,
             on_new_mini_conn: session::on_new_mini_conn,
             on_mini_conn_failed: QuicSession::on_mini_conn_failed,
@@ -1076,6 +1078,9 @@ impl QuicEndpoint {
         if let Some((sent, limited)) = self.server_engine().and_then(|e| e.raw.sreset_stats()) {
             self.write_stat(IDX_STATS_STATELESS_RESET_COUNT, sent);
             self.write_stat(IDX_STATS_STATELESS_RESET_RATE_LIMITED, limited);
+        }
+        if let Some(sent) = self.server_engine().and_then(|e| e.raw.verneg_count()) {
+            self.write_stat(IDX_STATS_VERSION_NEGOTIATION_COUNT, sent);
         }
 
         // Every callback below runs user JS that can synchronously destroy
@@ -1390,6 +1395,8 @@ impl QuicEndpoint {
         let mut settings = lsquic::Settings::new(is_server, is_http);
         // Node always advertises datagram support.
         settings.datagrams(1);
+        // RFC 9218 sends the streams of one urgency one after the other. Without HTTP/3 they take turns.
+        settings.ext_http_prio(c_int::from(is_http));
         // Delayed ACKs send ACK_FREQUENCY, and an lsquic server closes the connection on one in a 0-RTT packet.
         settings.delayed_acks(0);
         // Node's `closed` promise on the peer resolves on receipt of CONNECTION_CLOSE.
@@ -1562,6 +1569,7 @@ impl QuicEndpoint {
         options: JsLocal<'_>,
     ) -> JsResult<()> {
         let global = cx.global();
+        crate::permission::check(global, crate::permission::Scope::Net, b"")?;
         self.check_open(global)?;
         if !self.ensure_bound(global, this_value)? {
             return Ok(());
@@ -1629,6 +1637,7 @@ impl QuicEndpoint {
         session_ticket: JsLocal<'_>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
+        crate::permission::check(global, crate::permission::Scope::Net, b"")?;
         self.check_open(global)?;
         if !self.ensure_bound(global, this_value)? {
             return Ok(JSValue::UNDEFINED);

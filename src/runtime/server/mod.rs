@@ -430,6 +430,11 @@ impl DispatchedRequest<'_> {
 }
 
 impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
+    #[cfg(not(windows))]
+    pub(crate) fn listener_fd(&self) -> Option<bun_sys::Fd> {
+        self.listener.get().as_ref().map(|listener| listener.fd())
+    }
+
     pub(crate) const HAS_H3: bool = SSL;
 
     // ── raw-field accessors ──────────────────────────────────────────────────
@@ -801,7 +806,12 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 if status == jsc::js_promise::Status::Pending {
                     strong_promise.set(global, result);
                     needs_to_drain = false;
-                    vm.drain_microtasks();
+                    // Like Node.js, ticks and jobs wait until the rest of this read is parsed.
+                    if nhr.defer_drain_until_read_parsed(req) {
+                        vm.event_loop().leave_async_context_of_callback();
+                    } else {
+                        vm.drain_microtasks();
+                    }
                     // The drain ran script: an exception it left (a termination
                     // request landing in it) ends this dispatch like a throw
                     // from the handler; nothing below may enter script over it.
@@ -1111,7 +1121,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 server_config::Address::Unix(path) if self.config.get().listen_fd.is_none() => {
                     let bytes = path.as_bytes();
                     if !bytes.is_empty() && bytes[0] != 0 {
-                        let _ = bun_sys::unlink(path.as_zstr());
+                        bun_sys::permission::unlink_socket(path.as_zstr());
                     }
                 }
                 server_config::Address::Unix(_) | server_config::Address::Tcp { .. } => {}

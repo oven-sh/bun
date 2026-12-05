@@ -178,3 +178,64 @@ function getInterface() {
 
   return "::%lo";
 }
+
+test("node:dgram 'message' listener throw is a fatal uncaught exception", async () => {
+  const fixture = `
+    const dgram = require("node:dgram");
+    const rx = dgram.createSocket("udp4");
+    rx.on("message", () => {
+      throw new Error("dgram-boom");
+    });
+    rx.bind(0, "127.0.0.1", () => {
+      const tx = dgram.createSocket("udp4");
+      // Resend until one lands; the fatal exit ends the process.
+      setInterval(() => tx.send("hi", rx.address().port, "127.0.0.1"), 20);
+    });
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", fixture],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "",
+    stderr: expect.stringContaining("dgram-boom"),
+    exitCode: 1,
+  });
+});
+
+test("membership and option errors read as in Node", async () => {
+  const socket = dgram.createSocket("udp4");
+  const message = fn => {
+    try {
+      return fn();
+    } catch (e) {
+      return e.message;
+    }
+  };
+  expect([
+    message(() => socket.remoteAddress()),
+    message(() => socket.setTTL(0)),
+    message(() => socket.setMulticastInterface("nope")),
+    message(() => socket.addMembership(1)),
+  ]).toEqual(["Not connected", "setTTL EINVAL", "setMulticastInterface EINVAL", "addMembership EINVAL"]);
+  socket.bindSync();
+  expect([
+    message(() => socket.setBroadcast(true)),
+    message(() => socket.addMembership("224.0.0.114", "nope")),
+    message(() => socket.addMembership("224.0.0.114", "::1")),
+    message(() => socket.addSourceSpecificMembership("nope", "232.1.1.1")),
+  ]).toEqual([undefined, "addMembership EINVAL", "addMembership EINVAL", "addSourceSpecificMembership EINVAL"]);
+  socket.close();
+  expect(message(() => socket.addMembership())).toBe("Not running");
+});
+
+test.skipIf(isWindows)("a connect that fails says why", async () => {
+  const expected = { code: "EACCES", syscall: "connect", address: "255.255.255.255", port: 9 };
+  await using socket = dgram.createSocket("udp4");
+  expect(() => socket.connectSync(9, "255.255.255.255")).toThrow(expect.objectContaining(expected));
+  expect(() => socket.connectSync(9, "::1")).toThrow("connect EINVAL ::1:9");
+  expect(await new Promise(resolve => socket.connect(9, "255.255.255.255", resolve))).toMatchObject(expected);
+});

@@ -1,4 +1,4 @@
-// Ported from Node.js lib/internal/quic/quic.js (v26.3.0).
+// Ported from Node.js lib/internal/quic/quic.js (v26.12.1).
 /*
  * Portions of this code are derived from the Node.js project (https://nodejs.org/),
  * originally developed by Node.js contributors and Joyent, Inc.
@@ -48,6 +48,7 @@ function wrapCertificate(der: Uint8Array | undefined) {
 }
 
 // Stand-ins for the Node.js primordials used by the original source.
+const ArrayFrom = Array.from;
 const ArrayIsArray = Array.isArray;
 const StringPrototypeIncludes = uncurryThis(String.prototype.includes);
 const NumberIsInteger = Number.isInteger;
@@ -76,7 +77,7 @@ const TypedArrayPrototypeGetByteLength = uncurryThis(
   Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "byteLength")!.get,
 );
 
-let debug = debuglog("quic", fn => {
+let debug: (...args: unknown[]) => void = debuglog("quic", fn => {
   debug = fn;
 });
 
@@ -140,9 +141,6 @@ function ERR_QUIC_OPEN_STREAM_FAILED() {
 function ERR_QUIC_STREAM_ABORTED(message) {
   return $ERR_QUIC_STREAM_ABORTED(`${message}`);
 }
-function ERR_QUIC_STREAM_RESET(code) {
-  return $ERR_QUIC_STREAM_RESET(`The QUIC stream was reset by the peer with error code ${code}`);
-}
 function ERR_QUIC_VERSION_NEGOTIATION_ERROR() {
   return $ERR_QUIC_VERSION_NEGOTIATION_ERROR("The QUIC session requires version negotiation");
 }
@@ -180,12 +178,11 @@ const FileHandle = {
 
 const { drainableProtocol, kValidatedSource } = require("internal/streams/iter/types");
 
-const { toUint8Array, convertChunks } = require("internal/streams/iter/utils");
+const { convertChunks, getWriterSignal, toWriterUint8Array } = require("internal/streams/iter/utils");
 
 const { from: streamFrom, fromSync: streamFromSync } = require("internal/streams/iter/from");
 
 const {
-  validateAbortSignal,
   validateBoolean,
   validateFunction,
   validateInteger,
@@ -232,6 +229,7 @@ const kStreamIdleTimeout: typeof symbols.kStreamIdleTimeout = symbols.kStreamIdl
 const kPathValidation: typeof symbols.kPathValidation = symbols.kPathValidation;
 const kPrivateConstructor: typeof symbols.kPrivateConstructor = symbols.kPrivateConstructor;
 const kReset: typeof symbols.kReset = symbols.kReset;
+const kSessionApplication: typeof symbols.kSessionApplication = symbols.kSessionApplication;
 const kSessionTicket: typeof symbols.kSessionTicket = symbols.kSessionTicket;
 const kStopSending: typeof symbols.kStopSending = symbols.kStopSending;
 const kTrailers: typeof symbols.kTrailers = symbols.kTrailers;
@@ -265,6 +263,7 @@ const {
   onSessionReceiveDatagramStatusChannel,
   onSessionPathValidationChannel,
   onSessionNewTokenChannel,
+  onSessionApplicationChannel,
   onSessionTicketChannel,
   onSessionVersionNegotiationChannel,
   onSessionOriginChannel,
@@ -281,24 +280,20 @@ const {
   onEndpointConnectChannel,
 } = require("internal/quic/diagnostics");
 
-// Ported verbatim from Node lib/internal/blob.js createBlobReaderIterable().
+// Ported from Node lib/internal/blob.js createBlobReaderIterable().
 const kMaxBatchChunks = 16;
+const kMaxBatchBytes = 65536;
 
-interface BlobReaderIterableOptions {
-  getReadError?: (status: number) => unknown;
-}
-
-async function* createBlobReaderIterable(reader: QuicStreamReader, options: BlobReaderIterableOptions = {}) {
-  const { getReadError } = options;
+async function* createBlobReaderIterable(reader: QuicStreamReader) {
   let wakeup = PromiseWithResolvers();
   reader.setWakeup(wakeup.resolve);
 
   try {
     while (true) {
       const batch = [];
+      let batchBytes = 0;
       let blocked = false;
       let eos = false;
-      let error: unknown = null;
 
       let pullStatus = 0;
       let pullBuffer: ArrayBuffer | null | undefined = null;
@@ -313,19 +308,13 @@ async function* createBlobReaderIterable(reader: QuicStreamReader, options: Blob
           eos = true;
           break;
         }
-        if (pullStatus < 0) {
-          error =
-            typeof getReadError === "function"
-              ? getReadError(pullStatus)
-              : $ERR_INVALID_STATE("The reader is not readable");
-          break;
-        }
         if (pullStatus === 2) {
           blocked = true;
           break;
         }
         ArrayPrototypePush(batch, new Uint8Array(pullBuffer!));
-        if (batch.length >= kMaxBatchChunks) break;
+        batchBytes += pullBuffer!.byteLength;
+        if (batchBytes >= kMaxBatchBytes || batch.length >= kMaxBatchChunks) break;
       }
 
       if (batch.length > 0) {
@@ -333,13 +322,11 @@ async function* createBlobReaderIterable(reader: QuicStreamReader, options: Blob
       }
 
       if (eos) return;
-      if (error) throw error;
 
       if (blocked) {
-        const fin = await wakeup.promise;
+        await wakeup.promise;
         wakeup = PromiseWithResolvers();
         reader.setWakeup(wakeup.resolve);
-        if (fin) continue;
       }
     }
   } finally {
@@ -385,7 +372,7 @@ process.on("exit", () => {
  *   (e.g. HTTP/3).
  * @property {'high'|'default'|'low'} [priority] The priority level of the stream.
  * @property {boolean} [incremental] Whether to interleave data with same-priority streams.
- * @property {number} [highWaterMark] The high water mark for write
+ * @property {number} [budget] The byte budget for write
  *   backpressure, in bytes. **Default:** `65536`.
  * @property {OnHeadersCallback} [onheaders] Callback for incoming initial headers
  * @property {OnTrailersCallback} [ontrailers] Callback for incoming trailing headers
@@ -836,11 +823,6 @@ setCallbacks({
     this[kOwner]![kFinishClose](errorType, code, reason, errorName);
   },
 
-  /** For `session.onapplication`, which isn't implemented. Node's setCallbacks() requires it. */
-  onSessionApplication(settings) {
-    debug("session application callback", settings, this[kOwner]);
-  },
-
   /**
    * Called when the peer sends a GOAWAY frame (HTTP/3 only).
    * @param {bigint} lastStreamId The highest stream ID the peer may have
@@ -945,6 +927,11 @@ setCallbacks({
     );
   },
 
+  onSessionApplication(this: SessionHandle, applicationoptions) {
+    debug("session application callback", this[kOwner]);
+    this[kOwner]![kSessionApplication](applicationoptions);
+  },
+
   /**
    * Called when the session generates a new TLS session ticket
    * @param {object} ticket An opaque session ticket
@@ -1038,6 +1025,7 @@ setCallbacks({
   },
 
   onStreamClose(this: StreamHandle, error) {
+    if (!this[kOwner]) return;
     if (error !== undefined) {
       error = convertQuicError(error);
     } else if (this[kOwner] && !this[kOwner].destroyed) {
@@ -1102,6 +1090,7 @@ const kMaxQuicErrorCode = (1n << 62n) - 1n;
  * that `error.code` is a string.
  */
 interface QuicErrorOptions {
+  __proto__?: null;
   errorCode?: bigint | number;
   code?: string;
   type?: "transport" | "application";
@@ -1300,14 +1289,17 @@ function parseHeaderPairs(pairs) {
   assert(pairs.length % 2 === 0);
   const block = { __proto__: null };
   for (let n = 0; n + 1 < pairs.length; n += 2) {
-    if (block[pairs[n]] !== undefined) {
-      if (ArrayIsArray(block[pairs[n]])) {
-        ArrayPrototypePush(block[pairs[n]], pairs[n + 1]);
+    const name = pairs[n];
+    let value = pairs[n + 1];
+    if (name === ":status") value |= 0;
+    if (block[name] !== undefined) {
+      if (ArrayIsArray(block[name])) {
+        ArrayPrototypePush(block[name], value);
       } else {
-        block[pairs[n]] = [block[pairs[n]], pairs[n + 1]];
+        block[name] = [block[name], value];
       }
     } else {
-      block[pairs[n]] = pairs[n + 1];
+      block[name] = value;
     }
   }
   return block;
@@ -1317,6 +1309,7 @@ function parseHeaderPairs(pairs) {
 function updateHeaderInterest(inner: QuicStreamInner) {
   inner.state.wantsHeaders =
     inner.onheaders !== undefined || inner.ontrailers !== undefined || inner.oninfo !== undefined;
+  inner.state.wantsTrailers = inner.onwanttrailers !== undefined || inner.pendingTrailers !== undefined;
 }
 
 /**
@@ -1340,6 +1333,7 @@ function applyCallbacks(session, cbs) {
     ongoaway,
     onkeylog,
     onqlog,
+    onapplication,
     onheaders,
     ontrailers,
     oninfo,
@@ -1360,6 +1354,7 @@ function applyCallbacks(session, cbs) {
   if (ongoaway) session.ongoaway = ongoaway;
   if (onkeylog) session.onkeylog = onkeylog;
   if (onqlog) session.onqlog = onqlog;
+  if (onapplication) session.onapplication = onapplication;
   if (onheaders || ontrailers || oninfo || onwanttrailers) {
     session[kStreamCallbacks] = {
       __proto__: null,
@@ -1381,7 +1376,7 @@ function applyCallbacks(session, cbs) {
  * @param {QuicStream} stream The JS stream object
  * @param {any} body The body source
  */
-const kDefaultHighWaterMark = 65536;
+const kDefaultBudget = 65536;
 const kDefaultMaxPendingDatagrams = 128;
 
 function configureOutbound(handle: StreamHandle, stream: QuicStream, body) {
@@ -1470,11 +1465,11 @@ function configureOutbound(handle: StreamHandle, stream: QuicStream, body) {
 
 function initStreamingBackpressure(stream) {
   const state = getQuicStreamState(stream);
-  if (state.highWaterMark === 0) {
-    state.highWaterMark = kDefaultHighWaterMark;
+  if (state.budget === 0) {
+    state.budget = kDefaultBudget;
   }
   if (state.writeDesiredSize === 0) {
-    state.writeDesiredSize = state.highWaterMark;
+    state.writeDesiredSize = state.budget;
   }
 }
 
@@ -1573,8 +1568,8 @@ let isQuicEndpoint: (val: unknown) => val is QuicEndpoint;
 
 // A reset is an abnormal end of the stream even if the stream or its session then closes cleanly.
 function streamResetError(stream) {
-  const resetCode = getQuicStreamState(stream).resetCode;
-  if (resetCode !== undefined && resetCode > 0n) {
+  const resetCode = getQuicStreamState(stream).closeCode;
+  if (resetCode > 0n) {
     return makeQuicError(
       "ERR_QUIC_APPLICATION_ERROR",
       "QUIC application error",
@@ -1639,7 +1634,7 @@ interface QuicStreamWriterOptions {
 
 interface QuicStreamWriter {
   __proto__?: null;
-  readonly desiredSize: number | null;
+  readonly canWrite: boolean | null;
   writeSync(chunk: string | Uint8Array): boolean;
   write(chunk: string | Uint8Array, options?: QuicStreamWriterOptions): Promise<void>;
   writevSync(chunks: Array<string | Uint8Array>): boolean;
@@ -1648,7 +1643,7 @@ interface QuicStreamWriter {
   end(options?: QuicStreamWriterOptions): Promise<number>;
   fail(reason?: unknown): void;
   [drainableProtocol](): Promise<unknown> | null;
-  [SymbolAsyncDispose](): Promise<void>;
+  [SymbolAsyncDispose](): Promise<unknown>;
   [SymbolDispose](): void;
 }
 
@@ -1680,6 +1675,8 @@ interface QuicStreamInner {
   iteratorLocked: boolean;
   outboundSet: boolean;
   localResetError: QuicError | undefined;
+  stopSendingCode: bigint | undefined;
+  truncatedReads: string | undefined;
   writer: QuicStreamWriter | undefined;
   fileHandle: $Node.FileHandle | undefined;
   headers: object | undefined;
@@ -1693,8 +1690,6 @@ interface QuicStreamInner {
   oninfo: Callback | undefined;
   onwanttrailers: Callback | undefined;
   earlySnapshot?: boolean;
-  finReceivedSnapshot?: boolean;
-  cutByConnection?: boolean;
 }
 
 class QuicStream {
@@ -1708,6 +1703,8 @@ class QuicStream {
     stats: undefined,
     pendingClose: undefined,
     pendingOpen: undefined,
+    stopSendingCode: undefined,
+    truncatedReads: undefined,
     reader: undefined,
     destroying: false,
     iteratorLocked: false,
@@ -1761,8 +1758,9 @@ class QuicStream {
    * @param {QuicSession} session
    * @param {number} direction
    * @param {boolean} [isLocal]
+   * @param {"error"|"ignore"} [truncatedReads]
    */
-  constructor(privateSymbol, handle, session, direction, isLocal) {
+  constructor(privateSymbol, handle, session, direction, isLocal, truncatedReads) {
     assertPrivateSymbol(privateSymbol);
 
     this.#handle = handle;
@@ -1771,6 +1769,7 @@ class QuicStream {
     inner.session = session;
     inner.direction = direction;
     inner.isLocal = isLocal;
+    inner.truncatedReads = truncatedReads;
     inner.state = new QuicStreamState(kPrivateConstructor, handle.state, handle.stateByteOffset);
     if (inner.state.pending) {
       inner.pendingOpen = PromiseWithResolvers();
@@ -1801,27 +1800,41 @@ class QuicStream {
     }
     inner.iteratorLocked = true;
 
-    inner.reader ??= this.#handle?.getReader();
-    if (!inner.reader) return;
+    if (inner.direction === kStreamDirectionUnidirectional && inner.isLocal) return;
 
-    yield* createBlobReaderIterable(inner.reader, {
-      getReadError: () => {
-        if (inner.state.readEnded && !inner.state.finReceived) {
-          if (inner.state.reset) {
-            return ERR_QUIC_STREAM_RESET(Number(inner.state.resetCode ?? 0n));
-          }
-          return ERR_QUIC_STREAM_ABORTED("Stream aborted before FIN was received");
-        }
-        return $ERR_INVALID_STATE("The stream is not readable");
-      },
-    });
+    const reader = (inner.reader ??= this.#handle?.getReader());
+    if (reader) {
+      yield* createBlobReaderIterable(reader);
+    }
 
-    // The stream was destroyed before a FIN arrived, so the read is truncated. `closed` has the reason.
-    const writeOnly = inner.direction === kStreamDirectionUnidirectional && inner.isLocal;
-    if (inner.finReceivedSnapshot === false && !writeOnly) {
-      await this.closed;
-      // An idle timeout and a close with no error code leave `closed` fulfilled.
-      if (inner.cutByConnection) throw ERR_QUIC_STREAM_ABORTED("Stream aborted before FIN was received");
+    if (inner.state.readEnded && !inner.state.finReceived) {
+      const { stopSendingCode } = inner;
+      if (stopSendingCode! > 0n) {
+        throw new QuicError("Stream aborted before FIN was received", {
+          __proto__: null,
+          errorCode: stopSendingCode,
+        });
+      }
+
+      const peerResetCode = inner.state.resetCode;
+      if (peerResetCode > 0n) {
+        throw new QuicError(`The QUIC stream was reset by the peer with error code ${peerResetCode}`, {
+          __proto__: null,
+          code: "ERR_QUIC_STREAM_RESET",
+          errorCode: peerResetCode,
+        });
+      }
+
+      if (this.destroyed || this.stats.destroyedAt !== 0n) {
+        await this.closed;
+      }
+
+      if (inner.truncatedReads === "error") {
+        throw new QuicError("Stream aborted before FIN was received", {
+          __proto__: null,
+          errorCode: peerResetCode ?? 0n,
+        });
+      }
     }
   }
 
@@ -1856,21 +1869,20 @@ class QuicStream {
   }
 
   /**
-   * The high water mark for write backpressure. When the total queued
-   * outbound bytes exceeds this value, writeSync returns false and
-   * desiredSize drops to 0. Default is 65536 (64KB).
+   * The byte budget for write backpressure. Once this many outbound bytes are
+   * queued, writeSync returns false and canWrite is false. Default is 65536.
    * @type {number}
    */
-  get highWaterMark() {
+  get budget() {
     assertIsQuicStream(this);
-    return this.#inner.state.highWaterMark;
+    return this.#inner.state.budget;
   }
 
-  set highWaterMark(val) {
+  set budget(val) {
     assertIsQuicStream(this);
-    validateInteger(val, "highWaterMark", 0, 0xffffffff);
+    validateInteger(val, "budget", 0, 0xffffffff);
     const inner = this.#inner;
-    inner.state.highWaterMark = val;
+    inner.state.budget = val;
     if (inner.state.writeDesiredSize === 0 && val > 0) {
       inner.state.writeDesiredSize = val;
     }
@@ -2020,13 +2032,12 @@ class QuicStream {
     const inner = this.#inner;
     if (fn === undefined) {
       inner.onwanttrailers = undefined;
-      inner.state.wantsTrailers = false;
     } else {
       validateFunction(fn, "onwanttrailers");
       assertHeadersSupported(inner.session);
       inner.onwanttrailers = FunctionPrototypeBind(fn, this);
-      inner.state.wantsTrailers = true;
     }
+    updateHeaderInterest(inner);
   }
 
   /**
@@ -2055,10 +2066,12 @@ class QuicStream {
     assertHeadersSupported(inner.session);
     if (headers === undefined) {
       inner.pendingTrailers = undefined;
+      updateHeaderInterest(inner);
       return;
     }
     validateObject(headers, "headers");
     inner.pendingTrailers = headers;
+    updateHeaderInterest(inner);
   }
 
   /**
@@ -2185,8 +2198,6 @@ class QuicStream {
     }
     // Node doesn't call `onerror` for a stream that its connection closed. `session.closed` rejects with the same error.
     const closedByConnection = cascadingFromSessionDestroy && isQuicSessionClosedByNative(inner.session);
-    // As in Node, the read of a stream that the peer never wrote to just ends.
-    inner.cutByConnection = closedByConnection && (inner.headers !== undefined || this.stats.bytesReceived > 0n);
     if (closedByConnection) error ??= inner.localResetError ?? streamResetError(this);
     const { onerror } = inner;
     if (error !== undefined && closedByConnection) {
@@ -2195,6 +2206,7 @@ class QuicStream {
       invokeOnerror(onerror, error);
     }
     const handle = this.#handle;
+    if (closedByConnection) inner.reader ??= handle!.getReader();
     this[kFinishClose](error);
     handle!.destroy(cascadingFromSessionDestroy);
   }
@@ -2289,10 +2301,42 @@ class QuicStream {
     const handle = this.#handle;
     const stream = this;
     let closed = false;
+    let ending = false;
     let errored = false;
     let error: unknown = null;
     let totalBytesWritten = 0;
     let drainWakeup: PromiseWithResolvers<unknown> | null = null;
+    let pendingWrite: { done: PromiseWithResolvers<unknown> } | null = null;
+    let pendingEnd: Promise<number> | null = null;
+
+    function raceWithSignal(promise, signal) {
+      if (signal === undefined) return promise;
+      signal.throwIfAborted();
+
+      const deferred = PromiseWithResolvers();
+      const onAbort = () => deferred.reject(signal.reason);
+      signal.addEventListener("abort", onAbort, {
+        __proto__: null,
+        once: true,
+      });
+      PromisePrototypeThen(
+        promise,
+        value => {
+          signal.removeEventListener("abort", onAbort);
+          deferred.resolve(value);
+        },
+        reason => {
+          signal.removeEventListener("abort", onAbort);
+          deferred.reject(reason);
+        },
+      );
+      return deferred.promise;
+    }
+
+    function waitForDrain(signal) {
+      drainWakeup ??= PromiseWithResolvers();
+      return raceWithSignal(drainWakeup.promise, signal);
+    }
 
     stream[kDrain] = () => {
       if (drainWakeup) {
@@ -2317,11 +2361,17 @@ class QuicStream {
       onStopSending.$call(stream, reason);
     };
 
-    function writeSync(chunk) {
-      if (closed || errored || stream.#inner.state.writeEnded || drainWakeup != null) {
+    function writeConvertedSync(chunk, token?) {
+      const isPending = pendingWrite === token && token !== undefined;
+      if (
+        closed ||
+        errored ||
+        stream.#inner.state.writeEnded ||
+        (ending && !isPending) ||
+        (pendingWrite !== null && !isPending)
+      ) {
         return false;
       }
-      chunk = toUint8Array(chunk);
       const len = TypedArrayPrototypeGetByteLength(chunk);
       if (len === 0) return true;
       if (stream.#inner.state.writeDesiredSize === 0) return false;
@@ -2331,31 +2381,70 @@ class QuicStream {
       return true;
     }
 
-    async function write(chunk, options: QuicStreamWriterOptions = kEmptyObject) {
-      validateObject(options, "options");
-      const { signal } = options;
-      if (signal !== undefined) {
-        validateAbortSignal(signal, "options.signal");
-        signal.throwIfAborted();
-      }
+    function writeSync(chunk) {
+      return writeConvertedSync(toWriterUint8Array(chunk));
+    }
+
+    function write(chunk, options: QuicStreamWriterOptions = kEmptyObject) {
+      chunk = toWriterUint8Array(chunk);
+      const signal = getWriterSignal(options);
+      return writeAsync(chunk, signal);
+    }
+
+    async function writeAsync(chunk, signal) {
       if (errored) throw error;
-      if (closed || stream.#inner.state.writeEnded) {
-        throw $ERR_INVALID_STATE("Writer is closed");
+      if (closed || ending || stream.#inner.state.writeEnded) {
+        throw $ERR_INVALID_STATE_TypeError("Writer is closed");
       }
-      if (drainWakeup != null) {
+      signal?.throwIfAborted();
+
+      if (writeConvertedSync(chunk)) return;
+      await writeWhenDrained(chunk, writeConvertedSync, signal);
+    }
+
+    async function writeWhenDrained(chunks, writeConverted, signal) {
+      if (pendingWrite !== null) {
+        throw $ERR_INVALID_STATE_RangeError(
+          "Backpressure violation: too many pending writes. " + "Await each write() call to respect backpressure.",
+        );
+      }
+      if (stream.#inner.state.writeDesiredSize !== 0) {
         throw $ERR_INVALID_STATE("Stream write buffer is full");
       }
 
-      if (!writeSync(chunk)) {
-        throw $ERR_INVALID_STATE("Stream write buffer is full");
+      const done = PromiseWithResolvers();
+      const token = { __proto__: null, done };
+      pendingWrite = token;
+      try {
+        while (true) {
+          await waitForDrain(signal);
+          if (errored) throw error;
+          if (closed || stream.#inner.state.writeEnded) {
+            throw $ERR_INVALID_STATE_TypeError("Writer is closed");
+          }
+          signal?.throwIfAborted();
+          if (writeConverted(chunks, token)) return;
+          if (stream.#inner.state.writeDesiredSize !== 0) {
+            throw $ERR_INVALID_STATE("Stream write buffer is full");
+          }
+        }
+      } finally {
+        if (pendingWrite === token) pendingWrite = null;
+        done.resolve();
       }
     }
 
-    function writevSync(chunks) {
-      if (closed || errored || stream.#inner.state.writeEnded || drainWakeup != null) {
+    function writevConvertedSync(chunks, token?) {
+      const isPending = pendingWrite === token && token !== undefined;
+      if (
+        closed ||
+        errored ||
+        stream.#inner.state.writeEnded ||
+        (ending && !isPending) ||
+        (pendingWrite !== null && !isPending)
+      ) {
         return false;
       }
-      chunks = convertChunks(chunks);
       let len = 0;
       for (const c of chunks) len += TypedArrayPrototypeGetByteLength(c);
       if (len === 0) return true;
@@ -2366,26 +2455,25 @@ class QuicStream {
       return true;
     }
 
-    async function writev(chunks, options: QuicStreamWriterOptions = kEmptyObject) {
-      validateObject(options, "options");
-      const { signal } = options;
-      if (signal !== undefined) {
-        validateAbortSignal(signal, "options.signal");
-        signal.throwIfAborted();
-      }
+    function writevSync(chunks) {
+      return writevConvertedSync(convertChunks(chunks));
+    }
 
+    function writev(chunks, options: QuicStreamWriterOptions = kEmptyObject) {
+      chunks = convertChunks(chunks);
+      const signal = getWriterSignal(options);
+      return writevAsync(chunks, signal);
+    }
+
+    async function writevAsync(chunks, signal) {
       if (errored) throw error;
-      if (closed || stream.#inner.state.writeEnded) {
-        throw $ERR_INVALID_STATE("Writer is closed");
+      if (closed || ending || stream.#inner.state.writeEnded) {
+        throw $ERR_INVALID_STATE_TypeError("Writer is closed");
       }
+      signal?.throwIfAborted();
 
-      if (drainWakeup != null) {
-        throw $ERR_INVALID_STATE("Stream write buffer is full");
-      }
-
-      if (!writevSync(chunks)) {
-        throw $ERR_INVALID_STATE("Stream write buffer is full");
-      }
+      if (writevConvertedSync(chunks)) return;
+      await writeWhenDrained(chunks, writevConvertedSync, signal);
     }
 
     function endSync() {
@@ -2393,39 +2481,56 @@ class QuicStream {
 
       if (closed) return totalBytesWritten;
 
-      if (drainWakeup != null) return -1;
+      if (ending || pendingWrite !== null || drainWakeup !== null) return -1;
 
       handle!.endWrite();
       closed = true;
       return totalBytesWritten;
     }
 
-    async function end(options: QuicStreamWriterOptions = kEmptyObject) {
-      validateObject(options, "options");
-      const { signal } = options;
-      if (signal !== undefined) {
-        validateAbortSignal(signal, "options.signal");
-        signal.throwIfAborted();
-      }
+    function end(options: QuicStreamWriterOptions = kEmptyObject) {
+      const signal = getWriterSignal(options);
+      return endAsync(signal);
+    }
+
+    async function endAsync(signal) {
+      if (errored) throw error;
+      if (closed) return totalBytesWritten;
+      signal?.throwIfAborted();
 
       const n = endSync();
 
       if (n >= 0) return n;
       if (errored) throw error;
 
-      drainWakeup ??= PromiseWithResolvers();
-      try {
-        await drainWakeup.promise;
-      } finally {
-        drainWakeup = null;
+      if (pendingEnd === null) {
+        ending = true;
+        pendingEnd = finishEnd();
       }
-      return endSync();
+      return raceWithSignal(pendingEnd, signal);
+    }
+
+    async function finishEnd() {
+      if (pendingWrite !== null) {
+        await pendingWrite.done.promise;
+      }
+      if (errored) throw error;
+
+      if (drainWakeup !== null) {
+        await drainWakeup.promise;
+      }
+      if (errored) throw error;
+
+      if (!stream.#inner.state.writeEnded) handle!.endWrite();
+      closed = true;
+      ending = false;
+      return totalBytesWritten;
     }
 
     function fail(reason?: unknown) {
       if (closed || errored) return;
       errored = true;
-      error = reason ?? $ERR_INVALID_STATE("Failed");
+      error = reason;
       const code =
         reason === undefined
           ? 0n
@@ -2435,6 +2540,7 @@ class QuicStream {
       handle!.resetStream(code);
       markPromiseAsHandled(stream.closed);
       if (drainWakeup != null) {
+        markPromiseAsHandled(drainWakeup.promise);
         drainWakeup.reject(error);
         drainWakeup = null;
       }
@@ -2442,9 +2548,11 @@ class QuicStream {
 
     const writer: QuicStreamWriter = {
       __proto__: null,
-      get desiredSize() {
-        if (closed || errored || stream.#inner.state.writeEnded) return null;
-        return stream.#inner.state.writeDesiredSize;
+      get canWrite() {
+        if (closed || ending || errored || stream.#inner.state.writeEnded) {
+          return null;
+        }
+        return stream.#inner.state.writeDesiredSize > 0;
       },
       writeSync,
       write,
@@ -2454,13 +2562,14 @@ class QuicStream {
       end,
       fail,
       [drainableProtocol]() {
-        if (closed || errored) return null;
+        if (closed || ending || errored) return null;
         if (drainWakeup != null) return drainWakeup.promise;
         if (stream.#inner.state.writeDesiredSize > 0) return null;
         drainWakeup = PromiseWithResolvers();
         return drainWakeup.promise;
       },
       [SymbolAsyncDispose]() {
+        if (ending) return pendingEnd!;
         if (!closed && !errored) fail();
         return PromiseResolve() as Promise<void>;
       },
@@ -2525,7 +2634,9 @@ class QuicStream {
   stopSending(code = 0n) {
     assertIsQuicStream(this);
     if (this.destroyed) return;
-    this.#handle!.stopSending(BigInt(code));
+    const abortCode = BigInt(code);
+    this.#inner.stopSendingCode = abortCode;
+    this.#handle!.stopSending(abortCode);
   }
 
   /**
@@ -2630,11 +2741,10 @@ class QuicStream {
     }
     inner.stats?.[kFinishClose]();
     inner.earlySnapshot = inner.state?.early;
-    inner.finReceivedSnapshot = inner.state?.finReceived;
     inner.state?.[kFinishClose]();
     inner.session![kRemoveStream](this);
     inner.writer?.fail(error);
-    inner.reader ??= this.#handle?.getReader();
+    if (!inner.destroying) inner.reader ??= this.#handle?.getReader();
     inner.session = undefined;
     inner.pendingClose.reject = undefined;
     inner.pendingClose.resolve = undefined;
@@ -2766,6 +2876,7 @@ class QuicStream {
         return;
       }
       inner.pendingTrailers = undefined;
+      updateHeaderInterest(inner);
     } else {
       const { onwanttrailers } = inner;
       if (typeof onwanttrailers === "function") safeCallbackInvoke(onwanttrailers, this);
@@ -2821,7 +2932,7 @@ interface OpenStreamOptions {
   headers?: object;
   priority?: "high" | "default" | "low";
   incremental?: boolean;
-  highWaterMark?: number;
+  budget?: number;
   onheaders?: Callback;
   ontrailers?: Callback;
   oninfo?: Callback;
@@ -2864,6 +2975,10 @@ interface QuicSessionInfo {
 
 interface QuicSessionInner {
   __proto__?: null;
+  truncatedReads: string;
+  servername?: string | boolean;
+  alpnProtocol?: string | false;
+  onapplication?: Callback;
   endpoint: QuicEndpoint | undefined;
   isPendingClose: boolean;
   selfInitiatedClose: boolean;
@@ -2934,12 +3049,15 @@ class QuicSession {
     onqlog: undefined,
     pendingQlog: undefined,
     verifyPeer: "manual",
+    truncatedReads: "error",
     handshakeInfo: undefined,
     /** @type {QuicSessionPath|undefined} */
     path: undefined,
     certificate: undefined,
     peerCertificate: undefined,
     ephemeralKeyInfo: undefined,
+    servername: undefined,
+    alpnProtocol: undefined,
     localTransportParams: undefined,
     remoteTransportParams: undefined,
   };
@@ -2976,7 +3094,7 @@ class QuicSession {
    * @param {object} handle
    * @param {QuicEndpoint} endpoint
    */
-  constructor(privateSymbol, handle, endpoint) {
+  constructor(privateSymbol, handle, endpoint, options: { truncatedReads?: string } = kEmptyObject) {
     assertPrivateSymbol(privateSymbol);
 
     this.#handle = handle;
@@ -2984,6 +3102,8 @@ class QuicSession {
 
     const inner = this.#inner;
     inner.endpoint = endpoint;
+    const { truncatedReads } = options;
+    if (truncatedReads !== undefined) inner.truncatedReads = truncatedReads;
     if (handle._pendingQlog !== undefined) {
       inner.pendingQlog = handle._pendingQlog;
       handle._pendingQlog = undefined;
@@ -3076,6 +3196,28 @@ class QuicSession {
       validateFunction(fn, "onstream");
       inner.onstream = FunctionPrototypeBind(fn, this);
     }
+  }
+
+  get servername() {
+    assertIsQuicSession(this);
+    const inner = this.#inner;
+    const { servername } = inner;
+    if (servername !== undefined) return servername;
+    if (this.destroyed) return null;
+    const value = this.#handle!.getServername();
+    if (value !== null) inner.servername = value;
+    return value;
+  }
+
+  get alpnProtocol() {
+    assertIsQuicSession(this);
+    const inner = this.#inner;
+    const { alpnProtocol } = inner;
+    if (alpnProtocol !== undefined) return alpnProtocol;
+    if (this.destroyed) return null;
+    const value = this.#handle!.getAlpnProtocol();
+    if (value !== null) inner.alpnProtocol = value;
+    return value;
   }
 
   /** @type {OnDatagramCallback} */
@@ -3194,6 +3336,24 @@ class QuicSession {
       validateFunction(fn, "onsessionticket");
       inner.onsessionticket = FunctionPrototypeBind(fn, this);
       inner.state.hasSessionTicketListener = true;
+    }
+  }
+
+  get onapplication() {
+    assertIsQuicSession(this);
+    return this.#inner.onapplication;
+  }
+
+  set onapplication(fn) {
+    assertIsQuicSession(this);
+    const inner = this.#inner;
+    if (fn === undefined) {
+      inner.onapplication = undefined;
+      inner.state.hasApplicationListener = false;
+    } else {
+      validateFunction(fn, "onapplication");
+      inner.onapplication = FunctionPrototypeBind(fn, this);
+      inner.state.hasApplicationListener = true;
     }
   }
 
@@ -3419,7 +3579,7 @@ class QuicSession {
       body,
       priority = "default",
       incremental = false,
-      highWaterMark = kDefaultHighWaterMark,
+      budget = kDefaultBudget,
       headers,
       onheaders,
       ontrailers,
@@ -3443,7 +3603,7 @@ class QuicSession {
       handle.setPriority((urgency << 1) | (incremental ? 1 : 0));
     }
 
-    const stream = new QuicStream(kPrivateConstructor, handle, this, direction, true);
+    const stream = new QuicStream(kPrivateConstructor, handle, this, direction, true, inner.truncatedReads);
     inner.streams.add(stream);
     if (typeof this.#inner.onerror === "function") {
       markPromiseAsHandled(stream.closed);
@@ -3453,7 +3613,7 @@ class QuicSession {
       stream[kAttachFileHandle](body);
     }
 
-    stream.highWaterMark = highWaterMark;
+    stream.budget = budget;
 
     if (onheaders) stream.onheaders = onheaders;
     if (ontrailers) stream.ontrailers = ontrailers;
@@ -3719,6 +3879,7 @@ class QuicSession {
     }
 
     if (error) {
+      markPromiseAsHandled(inner.pendingClose.promise);
       inner.pendingClose.reject?.(error);
     } else {
       inner.pendingClose.resolve?.();
@@ -3748,6 +3909,7 @@ class QuicSession {
     inner.ondatagramstatus = undefined;
     inner.onpathvalidation = undefined;
     inner.onsessionticket = undefined;
+    inner.onapplication = undefined;
     inner.onkeylog = undefined;
     inner.onversionnegotiation = undefined;
     inner.onhandshake = undefined;
@@ -3950,6 +4112,19 @@ class QuicSession {
     safeCallbackInvoke(inner.onsessionticket, this, ticket);
   }
 
+  [kSessionApplication](applicationoptions) {
+    if (this.destroyed) return;
+    if (onSessionApplicationChannel.hasSubscribers) {
+      onSessionApplicationChannel.publish({
+        __proto__: null,
+        applicationoptions,
+        session: this,
+      });
+    }
+    const { onapplication } = this.#inner;
+    if (typeof onapplication === "function") safeCallbackInvoke(onapplication, this, applicationoptions);
+  }
+
   /**
    * @param {Buffer} token
    * @param {SocketAddress} address
@@ -4116,19 +4291,30 @@ class QuicSession {
     this.#inner.verifyPeer = value;
   }
 
+  #hasStreamConsumer() {
+    if (typeof this.#inner.onstream === "function") return true;
+    if (typeof this[kStreamCallbacks]?.onheaders !== "function") return false;
+    return getQuicSessionState(this).streamCallbacksSupported === 1;
+  }
+
   /**
    * @param {object} handle
    * @param {number} direction
    */
   [kNewStream](handle, direction) {
     const inner = this.#inner;
-    const stream = new QuicStream(kPrivateConstructor, handle, this, direction, false);
+    const stream = new QuicStream(kPrivateConstructor, handle, this, direction, false, inner.truncatedReads);
 
-    stream.highWaterMark = kDefaultHighWaterMark;
+    stream.budget = kDefaultBudget;
 
-    if (typeof inner.onstream !== "function") {
-      process.emitWarning("A new stream was received but no onstream callback was provided");
-      stream.destroy();
+    if (!this.#hasStreamConsumer()) {
+      process.emitWarning("A new stream was received but no stream consumer callback was provided");
+      const rejectedCode = getQuicSessionState(this).requestRejectedCode;
+      if (getQuicSessionState(this).streamCallbacksSupported === 1) {
+        stream.destroy(undefined, { code: rejectedCode });
+      } else {
+        stream.destroy();
+      }
       return;
     }
 
@@ -4169,7 +4355,10 @@ class QuicSession {
       });
     }
 
-    safeCallbackInvoke(inner.onstream, this, stream);
+    const { onstream } = inner;
+    if (typeof onstream === "function") {
+      safeCallbackInvoke(onstream, this, stream);
+    }
   }
 
   [kRemoveStream](stream) {
@@ -4347,6 +4536,7 @@ interface ProcessSessionOptions {
 
 interface SessionCallbacks {
   __proto__?: null;
+  onapplication: Callback | undefined;
   onerror: Callback | undefined;
   onstream: Callback | undefined;
   ondatagram: Callback | undefined;
@@ -4374,6 +4564,7 @@ interface SNIContextOptions {
 
 interface QuicEndpointInner {
   __proto__?: null;
+  truncatedReads: string | undefined;
   address: import("node:net").SocketAddress | undefined;
   busy: boolean;
   isPendingClose: boolean;
@@ -4402,6 +4593,7 @@ class QuicEndpoint {
     sessions: new SafeSet(),
     state: undefined as unknown as QuicEndpointState,
     stats: undefined as unknown as QuicEndpointStats,
+    truncatedReads: undefined,
     onsession: undefined,
     sessionCallbacks: undefined,
   };
@@ -4497,6 +4689,9 @@ class QuicEndpoint {
         validateInteger(v, `options.${name}`, 0);
       }
     }
+    if (addressLRUSize === 0 || addressLRUSize === 0n) {
+      throw $ERR_INVALID_ARG_VALUE("options.addressLRUSize", addressLRUSize, "must be greater than 0");
+    }
 
     for (const [name, v] of [
       ["retryRate", retryRate],
@@ -4574,8 +4769,8 @@ class QuicEndpoint {
     };
   }
 
-  #newSession(handle) {
-    const session = new QuicSession(kPrivateConstructor, handle, this);
+  #newSession(handle, options) {
+    const session = new QuicSession(kPrivateConstructor, handle, this, options);
     this.#inner.sessions.add(session);
     session.maxPendingDatagrams = kDefaultMaxPendingDatagrams;
     return session;
@@ -4740,12 +4935,16 @@ class QuicEndpoint {
       ongoaway,
       onkeylog,
       onqlog,
+      onapplication,
       onheaders,
       ontrailers,
       oninfo,
       onwanttrailers,
+      truncatedReads,
       ...rest
     } = options;
+
+    inner.truncatedReads = truncatedReads;
 
     inner.sessionCallbacks = {
       __proto__: null,
@@ -4763,6 +4962,7 @@ class QuicEndpoint {
       ongoaway,
       onkeylog,
       onqlog,
+      onapplication,
       onheaders,
       ontrailers,
       oninfo,
@@ -4786,14 +4986,14 @@ class QuicEndpoint {
     assertEndpointNotClosedOrClosing(this);
     assertEndpointIsNotBusy(this);
     validateObject(options, "options");
-    const { sessionTicket, ...rest } = options;
+    const { sessionTicket, truncatedReads, ...rest } = options;
 
     debug("endpoint connecting as a client");
     const handle = this.#handle!.connect(address, rest, sessionTicket);
     if (handle === undefined) {
       throw ERR_QUIC_CONNECTION_FAILED();
     }
-    const session = this.#newSession(handle);
+    const session = this.#newSession(handle, { __proto__: null, truncatedReads });
     applyCallbacks(session, options);
     const { verifyPeer } = options;
     if (verifyPeer !== undefined) {
@@ -4872,7 +5072,9 @@ class QuicEndpoint {
     assertIsQuicEndpoint(this);
     debug("destroying the endpoint");
     const inner = this.#inner;
-    if (error !== undefined) inner.pendingError ??= error;
+    // Node finishes a graceful close as the last session goes, so an error that comes after that is too late.
+    const drained = inner.isPendingClose && inner.sessions.size === 0;
+    if (error !== undefined && !drained) inner.pendingError ??= error;
     const closeOptions = errorToCloseOptions(error);
     // Node's Endpoint::Send drops packets in the closing state.
     const alreadyClosing = this.#isClosedOrClosing;
@@ -4977,7 +5179,7 @@ class QuicEndpoint {
   [kNewSession](handle) {
     const inner = this.#inner;
     assert(typeof inner.onsession === "function", "onsession callback not specified");
-    const session = this.#newSession(handle);
+    const session = this.#newSession(handle, { __proto__: null, truncatedReads: inner.truncatedReads });
     const { sessionCallbacks } = inner;
     if (sessionCallbacks) {
       applyCallbacks(session, sessionCallbacks);
@@ -5057,6 +5259,18 @@ function findSuitableEndpoint() {
     }
   }
   return undefined;
+}
+
+function listEndpoints(options: { active?: boolean } = kEmptyObject) {
+  validateObject(options, "options");
+  const { active = true } = options;
+  validateBoolean(active, "options.active");
+  if (!active) {
+    return ArrayFrom(endpointRegistry);
+  }
+  return ArrayFrom(endpointRegistry).filter(endpoint => {
+    return !endpoint.destroyed && !endpoint.closing && !endpoint.busy;
+  });
 }
 
 /**
@@ -5139,6 +5353,7 @@ type TlsCertificateInput = ArrayBuffer | ArrayBufferView | Array<ArrayBuffer | A
 
 interface SharedTlsOptions {
   __proto__?: null;
+  certificateCompression: unknown;
   servername: string | undefined;
   alpn: Buffer | undefined;
   ciphers: string | undefined;
@@ -5163,6 +5378,7 @@ function processTlsOptions(tls, forServer) {
     rejectUnauthorized = true,
     enableEarlyData = true,
     tlsTrace = false,
+    certificateCompression,
     sni,
     keys,
     certs,
@@ -5186,11 +5402,45 @@ function processTlsOptions(tls, forServer) {
   validateBoolean(enableEarlyData, "options.enableEarlyData");
   validateBoolean(tlsTrace, "options.tlsTrace");
 
+  let packedCertificateCompression = 0;
+  if (certificateCompression !== undefined) {
+    if (!ArrayIsArray(certificateCompression)) {
+      throw $ERR_INVALID_ARG_TYPE("options.certificateCompression", "Array", certificateCompression);
+    }
+    if (certificateCompression.length > 3) {
+      throw $ERR_INVALID_ARG_VALUE(
+        "options.certificateCompression",
+        certificateCompression,
+        "can specify at most 3 algorithms",
+      );
+    }
+    let packed = certificateCompression.length;
+    for (let i = 0; i < certificateCompression.length; i++) {
+      const algoName = certificateCompression[i];
+      let id;
+      if (algoName === "zlib") id = 1;
+      else if (algoName === "brotli") id = 2;
+      else if (algoName === "zstd") id = 3;
+      else {
+        throw $ERR_INVALID_ARG_VALUE(
+          `options.certificateCompression[${i}]`,
+          algoName,
+          "must be 'zlib', 'brotli', or 'zstd'",
+        );
+      }
+      packed |= id << (8 * (i + 1));
+    }
+    packedCertificateCompression = packed;
+  }
+
   let encodedAlpn;
   if (alpn !== undefined) {
     const protocols = forServer ? (ArrayIsArray(alpn) ? alpn : [alpn]) : [alpn];
     if (!forServer) {
       validateString(alpn, "options.alpn");
+    }
+    if (protocols.length === 0) {
+      throw $ERR_INVALID_ARG_VALUE("options.alpn", alpn, "must offer at least one protocol");
     }
     let totalLen = 0;
     for (let i = 0; i < protocols.length; i++) {
@@ -5239,6 +5489,7 @@ function processTlsOptions(tls, forServer) {
     rejectUnauthorized,
     enableEarlyData,
     tlsTrace,
+    certificateCompression: packedCertificateCompression,
     ca,
     crl,
   };
@@ -5335,6 +5586,12 @@ function validateCloseOptions(options) {
     if (typeof code !== "bigint" && typeof code !== "number") {
       throw $ERR_INVALID_ARG_TYPE("options.code", ["bigint", "number"], code);
     }
+    if (typeof code === "number" && !NumberIsInteger(code)) {
+      throw $ERR_OUT_OF_RANGE("options.code", "an integer", code);
+    }
+    if (code < 0 || code > kMaxQuicErrorCode) {
+      throw $ERR_OUT_OF_RANGE("options.code", `>= 0 and <= ${kMaxQuicErrorCode}`, code);
+    }
   }
   validateOneOf(type, "options.type", ["transport", "application"]);
   if (reason !== undefined) {
@@ -5381,6 +5638,7 @@ function processSessionOptions(options, config: ProcessSessionOptions = kEmptyOb
     maxDatagramSendAttempts = 5,
     streamIdleTimeout,
     verifyPeer = "auto",
+    truncatedReads = "error",
     application = kEmptyObject,
     onerror,
     onstream,
@@ -5396,6 +5654,7 @@ function processSessionOptions(options, config: ProcessSessionOptions = kEmptyOb
     ongoaway,
     onkeylog,
     onqlog,
+    onapplication,
     onheaders,
     ontrailers,
     oninfo,
@@ -5417,6 +5676,8 @@ function processSessionOptions(options, config: ProcessSessionOptions = kEmptyOb
   validateOneOf(datagramDropPolicy, "options.datagramDropPolicy", ["drop-oldest", "drop-newest"]);
 
   validateOneOf(verifyPeer, "options.verifyPeer", ["strict", "auto", "manual"]);
+
+  validateOneOf(truncatedReads, "options.truncatedReads", ["error", "ignore"]);
 
   validateInteger(drainingPeriodMultiplier, "options.drainingPeriodMultiplier", 3, 255);
 
@@ -5545,6 +5806,7 @@ function processSessionOptions(options, config: ProcessSessionOptions = kEmptyOb
       verifyHostname: verifyPeer !== "manual",
     },
     verifyPeer,
+    truncatedReads,
     qlog,
     handshakeTimeout,
     keepAlive,
@@ -5567,6 +5829,7 @@ function processSessionOptions(options, config: ProcessSessionOptions = kEmptyOb
     ongoaway,
     onkeylog,
     onqlog,
+    onapplication,
     onheaders,
     ontrailers,
     oninfo,
@@ -5681,4 +5944,5 @@ export default {
   getQuicStreamState,
   getQuicSessionState,
   getQuicEndpointState,
+  listEndpoints,
 };

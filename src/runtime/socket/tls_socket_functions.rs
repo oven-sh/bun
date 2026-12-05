@@ -775,7 +775,9 @@ impl Members<'_> {
             if ffi::SSL_is_server(ssl) != 0 || client_random != [0u8; 32] {
                 return Ok(());
             }
-            if let Some(session) = boringssl::OwnedSslSession::from_der(session_slice) {
+            if let Some(session) =
+                boringssl::OwnedSslSession::from_der(without_server_name(session_slice))
+            {
                 boringssl::SSL_set_session(ssl, &session);
             }
             Ok(())
@@ -845,6 +847,15 @@ impl Members<'_> {
             .map(|context| context.ctx.clone());
         self.tls_socket().sni_resolve(ctx, is_error);
     }
+}
+
+/// Skips the prefix of `wrapSessionState` in internal/tls.ts.
+fn without_server_name(session: &[u8]) -> &[u8] {
+    session
+        .strip_prefix(b"\0nodejs:tls:session:1\0")
+        .and_then(|rest| rest.split_first_chunk::<2>())
+        .and_then(|(length, rest)| rest.get(usize::from(u16::from_be_bytes(*length))..))
+        .unwrap_or(session)
 }
 
 /// What `getSession()` and `getTLSTicket()` read: the newest delivered session (a TLS 1.3 client gets its tickets only there), or else the SSL's own.

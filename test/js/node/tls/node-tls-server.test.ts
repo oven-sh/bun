@@ -30,7 +30,7 @@ const socket_domain = join(realpathSync(tmpdir()), "node-tls-server.sock");
 describe("tls.createServer listen", () => {
   it("should throw when no port or path when using options", done => {
     expect(() => createServer(COMMON_CERT).listen({ exclusive: true })).toThrow(
-      'The argument \'options\' must have the property "port" or "path". Received {"exclusive":true}',
+      'The argument \'options\' must have the property "port" or "path". Received { exclusive: true }',
     );
     done();
   });
@@ -846,13 +846,12 @@ it("writing to the socket from inside SNICallback or ALPNCallback delivers the d
   // call unwinds and the handshake completes; encrypting it on the spot
   // re-enters the TLS engine mid-handshake and the client gets
   // TLSV1_ALERT_INTERNAL_ERROR instead of a connection.
-  const connections: TLSSocket[] = [];
   const cases: Array<[string, tls.TlsOptions, string | false]> = [
     [
       "ALPNCallback",
       {
-        ALPNCallback({ protocols }) {
-          connections.at(-1)!.write("from-callback;");
+        ALPNCallback(this: TLSSocket, { protocols }) {
+          this.write("from-callback;");
           return protocols[0];
         },
       },
@@ -861,8 +860,8 @@ it("writing to the socket from inside SNICallback or ALPNCallback delivers the d
     [
       "SNICallback",
       {
-        SNICallback(_name, cb) {
-          connections.at(-1)!.write("from-callback;");
+        SNICallback(this: TLSSocket, _name, cb) {
+          this.write("from-callback;");
           cb(null, undefined);
         },
       },
@@ -870,10 +869,8 @@ it("writing to the socket from inside SNICallback or ALPNCallback delivers the d
     ],
   ];
   for (const [label, extra, expectedAlpn] of cases) {
-    connections.length = 0;
     const tlsClientErrors: Error[] = [];
     const server = createServer({ ...COMMON_CERT, ...extra }, socket => socket.end("after-handshake;"));
-    server.on("connection", socket => connections.push(socket as TLSSocket));
     server.on("tlsClientError", err => tlsClientErrors.push(err));
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
@@ -1482,7 +1479,7 @@ it("a socket that end()s while an asynchronous SNICallback is pending reports tl
     // The handshake fails inside this call: the socket is shut down.
     answerSni!();
     await closed.promise;
-    expect(events).toEqual(["tlsClientError ECONNRESET", "close hadError=true"]);
+    expect(events).toEqual(["tlsClientError ECONNRESET", "close hadError=false"]);
   } finally {
     client.destroy();
     for (const socket of proxied) socket.destroy();
@@ -1826,9 +1823,9 @@ describe("setSecureContext() on a listening server", () => {
         // resumed handshake skips client authentication.
         resumed: (await judged(port, agent1, before.session)).verdict,
       }).toEqual({
-        removedCA: "refused UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+        removedCA: "refused ECONNRESET",
         addedCA: "agent3 authorized=true reused=false",
-        resumed: "refused UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+        resumed: "refused ECONNRESET",
       });
     } finally {
       server.close();
@@ -2745,19 +2742,19 @@ describe.each([
     name: "only the deadline fires",
     handshakeTimeout: 1,
     own: 0,
-    events: ["tlsClientError ERR_TLS_HANDSHAKE_TIMEOUT", "timeout"],
+    events: ["tlsClientError ERR_TLS_HANDSHAKE_TIMEOUT"],
   },
   {
     name: "the program's setTimeout() fires, then the deadline",
     handshakeTimeout: 300,
     own: 1,
-    events: ["timeout", "tlsClientError ERR_TLS_HANDSHAKE_TIMEOUT", "timeout"],
+    events: ["timeout", "tlsClientError ERR_TLS_HANDSHAKE_TIMEOUT"],
   },
   {
     name: "the deadline fires, then the program's setTimeout()",
     handshakeTimeout: 1,
     own: 300,
-    events: ["tlsClientError ERR_TLS_HANDSHAKE_TIMEOUT", "timeout", "timeout"],
+    events: ["tlsClientError ERR_TLS_HANDSHAKE_TIMEOUT", "timeout"],
   },
 ])("a client that stalls in its handshake", ({ name, handshakeTimeout, own, events }) => {
   it(name, async () => {
@@ -3541,26 +3538,17 @@ describe("node v26.3.0 tls.Server parity follow-ups", () => {
   // 'tlsClientError' without emitting 'error' or destroying the connection.
   // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L961-L962
   // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1056-L1058
-  it("emits 'timeout' and 'tlsClientError' on the deadline and keeps the socket open", async () => {
+  it("emits 'tlsClientError' on the deadline and keeps the socket open", async () => {
     const server = createServer({ ...COMMON_CERT, handshakeTimeout: 200 });
     const timedOut = Promise.withResolvers<{ order: string[]; code: string; destroyed: boolean }>();
     const order: string[] = [];
-    // The accepted socket is reachable before the deadline, so the 'timeout'
-    // listener is in place when it fires. Node's own _handleTimeout is
-    // registered first and emits 'tlsClientError' from inside that dispatch,
-    // so a user listener always observes it second.
     let accepted: net.Socket | undefined;
-    server.on("connection", socket => {
+    server.on("connection", socket => socket.once("timeout", () => order.push("timeout")));
+    server.on("tlsClientError", (err, socket) => {
       accepted = socket;
-      socket.once("timeout", () => {
-        order.push("timeout");
-        timedOut.resolve({ order, code, destroyed: socket.destroyed });
-      });
-    });
-    let code = "";
-    server.on("tlsClientError", err => {
       order.push("tlsClientError");
-      code = (err as Error & { code?: string }).code!;
+      const code = (err as Error & { code?: string }).code!;
+      setImmediate(() => timedOut.resolve({ order, code, destroyed: socket.destroyed }));
     });
     let plain: net.Socket | undefined;
     try {
@@ -3570,7 +3558,7 @@ describe("node v26.3.0 tls.Server parity follow-ups", () => {
       plain.on("error", () => {});
       const result = await timedOut.promise;
       expect(result.code).toBe("ERR_TLS_HANDSHAKE_TIMEOUT");
-      expect(result.order).toEqual(["tlsClientError", "timeout"]);
+      expect(result.order).toEqual(["tlsClientError"]);
       expect(result.destroyed).toBe(false);
     } finally {
       plain?.destroy();
@@ -3762,6 +3750,45 @@ describe("throwing 'secureConnection' listener", () => {
       socketError: null,
     });
     expect(exitCode).toBe(0);
+  });
+
+  // The server still listens, so a report that the process survives would
+  // leave it running, and the immediate is work that a later exit would still
+  // run. Node v26.3.0 prints the error and exits 1 at the throw.
+  it("ends the process when nothing listens for uncaughtException", async () => {
+    const script = `
+      const tlsMod = require("node:tls");
+      const server = tlsMod.createServer(${JSON.stringify(cert1)}, function onConn(sock) {
+        sock.on("error", function onSockErr(err) {
+          console.log("socket-error:" + err.message);
+        });
+        setImmediate(() => console.log("immediate-ran"));
+        throw new Error("boom-secureConnection");
+      });
+      server.on("tlsClientError", function onTlsClientError(err) {
+        console.log("tlsClientError:" + err.message);
+      });
+      server.listen(0, "127.0.0.1", function onListen() {
+        const client = tlsMod.connect({
+          port: server.address().port,
+          host: "127.0.0.1",
+          rejectUnauthorized: false,
+        });
+        client.on("error", function onClientError() {});
+      });
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "",
+      stderr: expect.stringContaining("boom-secureConnection"),
+      exitCode: 1,
+    });
   });
 });
 
@@ -5344,8 +5371,27 @@ describe("an accepted socket whose stream state changes before or during its han
     await clientClosed;
   }
 
-  // The 'connection' row is Bun only: node hands that event the raw socket, so the TLSSocket is not paused.
-  it.each(["connection", "secureConnection"] as const)(
+  it("s.pause() in a 'connection' listener leaves the TLSSocket as it is", async () => {
+    let raw: net.Socket | undefined;
+    using t = await accept({ on: { connection: socket => void (raw = socket).pause() } });
+    const { client, socket } = t;
+    expect({
+      encrypted: (raw as any).encrypted,
+      isParent: (socket as any)._parent === raw,
+      samePeer: raw!.remotePort === socket.remotePort,
+      paused: socket.isPaused(),
+    }).toEqual({ encrypted: undefined, isParent: true, samePeer: true, paused: false });
+    const order: string[] = [];
+    raw!.on("close", () => order.push("raw"));
+    socket.on("close", () => order.push("tls"));
+    const closed = once(socket, "close");
+    client.on("error", () => {});
+    raw!.destroy();
+    await closed;
+    expect(order).toEqual(["raw", "tls"]);
+  });
+
+  it.each(["secureConnection"] as const)(
     "s.pause() in a '%s' listener completes the handshake and buffers the bytes until resume()",
     async event => {
       using t = await accept({ on: { [event]: socket => socket.pause() } });
@@ -6454,3 +6500,145 @@ it.concurrent.each(["tls.createServer", "https.createServer", "http2.createSecur
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "from 'drop'\n", stderr: "", exitCode: 0 });
   },
 );
+
+describe("pskCallback", () => {
+  const psk = Buffer.from("d731ef57be09e5204f0b205b60627028", "hex");
+  const common = { ciphers: "PSK", maxVersion: "TLSv1.2" } as const;
+
+  async function exchange(create: (options: tls.TlsOptions) => tls.Server, clientKey: Buffer, overDuplex = false) {
+    const seen: unknown[] = [];
+    const server = create({
+      ...common,
+      pskIdentityHint: "hint",
+      pskCallback(socket, identity) {
+        seen.push(socket instanceof TLSSocket, identity);
+        return psk;
+      },
+    });
+    server.on("tlsClientError", () => {});
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as AddressInfo;
+    const raw = overDuplex ? net.connect(port, "127.0.0.1") : undefined;
+    const client = connect({
+      ...common,
+      port,
+      host: "127.0.0.1",
+      socket: raw && Duplex.from({ readable: raw, writable: raw }),
+      checkServerIdentity: () => undefined,
+      pskCallback(hint) {
+        seen.push(hint);
+        return { psk: clientKey, identity: "me" };
+      },
+    });
+    try {
+      await once(client, "secureConnect");
+      seen.push(client.authorized, client.getCipher().name.includes("PSK"));
+    } catch (error: any) {
+      seen.push(error.code);
+    } finally {
+      client.destroy();
+      raw?.destroy();
+      server.close();
+    }
+    return seen;
+  }
+
+  it.each([
+    ["tls", (options: tls.TlsOptions) => createServer(options), false],
+    ["tls, client over a Duplex", (options: tls.TlsOptions) => createServer(options), true],
+    ["https", (options: tls.TlsOptions) => https.createServer(options), false],
+  ] as const)("connects without a certificate (%s)", async (_, create, overDuplex) => {
+    expect(await exchange(create, psk, overDuplex)).toEqual(["hint", true, "me", true, true]);
+  });
+
+  it("refuses another key", async () => {
+    expect(await exchange(createServer, Buffer.alloc(16, 1))).toEqual([
+      "hint",
+      true,
+      "me",
+      "ERR_SSL_SSLV3_ALERT_BAD_RECORD_MAC",
+    ]);
+  });
+
+  it.each([
+    [true, "tlsClientError"],
+    [false, { authorized: false, authorizationError: "UNABLE_TO_GET_ISSUER_CERT" }],
+  ])(
+    "a key does not stand in for the certificate of requestCert (rejectUnauthorized: %p)",
+    async (reject, expected) => {
+      const { promise, resolve } = Promise.withResolvers<unknown>();
+      const server = createServer({
+        ...COMMON_CERT,
+        ...common,
+        requestCert: true,
+        rejectUnauthorized: reject,
+        pskCallback: () => psk,
+      });
+      server.on("secureConnection", ({ authorized, authorizationError }) =>
+        resolve({ authorized, authorizationError }),
+      );
+      server.on("tlsClientError", () => resolve("tlsClientError"));
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const client = connect({
+        ...common,
+        port: (server.address() as AddressInfo).port,
+        host: "127.0.0.1",
+        checkServerIdentity: () => undefined,
+        pskCallback: () => ({ psk, identity: "me" }),
+      }).on("error", () => {});
+      try {
+        expect(await promise).toEqual(expected);
+      } finally {
+        client.destroy();
+        server.close();
+      }
+    },
+  );
+});
+
+it.each(["TLSv1.2", "TLSv1.3"] as const)("https.Server staples what 'OCSPRequest' answers (%s)", async maxVersion => {
+  const server = https.createServer(COMMON_CERT);
+  server.on("OCSPRequest", (certificate, _issuer, callback) => {
+    setImmediate(callback, null, certificate.subarray(0, 8));
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const { port } = server.address() as AddressInfo;
+  const client = connect({ port, host: "127.0.0.1", maxVersion, rejectUnauthorized: false, requestOCSP: true } as any);
+  try {
+    const [[response]] = await Promise.all([once(client, "OCSPResponse"), once(client, "secureConnect")]);
+    expect(response).toEqual(client.getPeerCertificate().raw.subarray(0, 8));
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
+
+it("'resumeSession' loads what 'newSession' stored", async () => {
+  const events: string[] = [];
+  const stored = new Map<string, Buffer>();
+  const server = createServer(
+    { ...COMMON_CERT, maxVersion: "TLSv1.2", secureOptions: crypto.constants.SSL_OP_NO_TICKET },
+    socket => {
+      events.push(`secureConnection ${socket.isSessionReused()}`);
+      socket.on("data", data => socket.end(data));
+    },
+  );
+  server.on("newSession", (id, session, done) => {
+    events.push("stored");
+    stored.set(id.toString("hex"), session);
+    done();
+  });
+  server.on("resumeSession", (id, done) => setImmediate(done, null, stored.get(id.toString("hex")) ?? null));
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const { port } = server.address() as AddressInfo;
+  let session: Buffer | undefined;
+  for (let i = 0; i < 2; i++) {
+    const client = connect({ port, host: "127.0.0.1", maxVersion: "TLSv1.2", rejectUnauthorized: false, session });
+    client.write("x");
+    await once(client, "data");
+    session = client.getSession()!;
+    client.destroy();
+  }
+  server.close();
+  expect(events).toEqual(["stored", "secureConnection false", "secureConnection true"]);
+});

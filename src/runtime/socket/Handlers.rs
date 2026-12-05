@@ -7,6 +7,7 @@ use crate::generated_bindgen::socket_config::{
 };
 use bun_core::Utf8Bytes;
 use bun_jsc::array_buffer::BinaryType;
+use bun_jsc::event_loop::EventLoop;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsResult, Strong};
 use bun_sys::Fd;
@@ -28,6 +29,15 @@ unsafe extern "C" {
 }
 
 bun_output::declare_scope!(Listener, visible);
+
+/// Who registered a handler table. It decides what a throw from a handler does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandlersOwner {
+    /// `Bun.listen` or `Bun.connect`: `error` gets it, or it is printed and the socket goes on.
+    Bun,
+    /// `node:net`: the throw is an uncaught exception, as in node.
+    NodeNet,
+}
 
 /// The callbacks and lifecycle bookkeeping shared by a listener and every
 /// socket it accepts, or by one `Bun.connect` socket and its reconnects.
@@ -55,6 +65,7 @@ pub(crate) struct Handlers {
     /// idle release; ownership itself is the `Rc`.
     pub(crate) active_connections: Cell<u32>,
     pub(crate) mode: SocketMode,
+    pub(crate) owner: Cell<HandlersOwner>,
     /// The listener that accepted these sockets, for `mode == Server`.
     ///
     /// Deliberately a nullable raw pointer and not a `BackRef`: a `BackRef`
@@ -161,6 +172,9 @@ impl Handlers {
     }
     pub(crate) fn on_write_complete(&self) -> JSValue {
         self.cell.on_write_complete()
+    }
+    pub(crate) fn on_tls_callback(&self) -> JSValue {
+        self.cell.on_tls_callback()
     }
 
     /// The context of the script that gave these handlers.
@@ -293,15 +307,25 @@ impl Handlers {
             return Err(bun_jsc::JsError::Thrown);
         }
         let on_error = self.on_error();
+        let keep_alive = self.owner.get() == HandlersOwner::Bun;
+        let vm = global_object.bun_vm();
 
         if on_error.is_empty() {
-            let _ = global_object
-                .bun_vm()
-                .uncaught_exception(&global_object, args[1], false);
+            let _ = if keep_alive {
+                vm.uncaught_exception_keep_alive(&global_object, args[1], false)
+            } else {
+                vm.uncaught_exception(&global_object, args[1], false)
+            };
             return Ok(());
         }
 
-        global_object.bun_vm().event_loop().run_callback(
+        let run = if keep_alive {
+            EventLoop::run_callback_keep_alive
+        } else {
+            EventLoop::run_callback
+        };
+        run(
+            vm.event_loop(),
             bun_event_loop::ContextId::NONE,
             on_error,
             &global_object,
@@ -311,12 +335,22 @@ impl Handlers {
         Ok(())
     }
 
-    /// Calls `callback(socket)` and routes what it throws to `call_error_handler`.
+    /// Routes what a handler threw, as [`HandlersOwner`] says.
+    pub(crate) fn handler_threw(&self, this_value: JSValue, thrown: JSValue) -> JsResult<()> {
+        let global = self.global_object;
+        if self.owner.get() == HandlersOwner::Bun || global.has_exception() {
+            return self.call_error_handler(this_value, &[this_value, thrown]);
+        }
+        let _ = global.bun_vm().uncaught_exception(&global, thrown, false);
+        Ok(())
+    }
+
+    /// Calls `callback(socket)` and routes what it throws to `handler_threw`.
     pub(crate) fn call_with_socket(&self, callback: JSValue, this_value: JSValue) -> JsResult<()> {
         let global = self.global_object;
         match callback.call(&global, this_value, &[this_value]) {
             Ok(_) => Ok(()),
-            Err(err) => self.call_error_handler(this_value, &[this_value, global.take_error(err)]),
+            Err(err) => self.handler_threw(this_value, global.take_error(err)),
         }
     }
 
@@ -366,6 +400,7 @@ impl Handlers {
             context: global_object.bun_vm().context_of_caller().id(),
             active_connections: Cell::new(0),
             mode,
+            owner: Cell::new(HandlersOwner::Bun),
             listener: Cell::new(None),
         }))
     }
@@ -406,6 +441,7 @@ impl Handlers {
         let on_server_name = validated_callback!(on_server_name, "onServerName");
         let on_alpn_callback = validated_callback!(on_alpn_callback, "onALPNCallback");
         let on_write_complete = validated_callback!(on_write_complete, "onWriteComplete");
+        let on_tls_callback = validated_callback!(on_tls_callback, "onTLSCallback");
 
         if on_data.is_empty() && on_writable.is_empty() {
             return Err(global_object.throw_invalid_arguments(format_args!(
@@ -428,6 +464,7 @@ impl Handlers {
             on_server_name,
             on_alpn_callback,
             on_write_complete,
+            on_tls_callback,
         ])
     }
 
@@ -493,13 +530,19 @@ impl Scope<'_> {
     }
 }
 
+pub(crate) enum LocalBinding {
+    Address(Box<[u8]>, u16),
+    /// node:net sets the private `$boundFd`: the dial takes this socket, which is bound already.
+    Fd(uws::LIBUS_SOCKET_DESCRIPTOR),
+}
+
 pub(crate) struct SocketConfig {
     pub(crate) hostname_or_unix: Utf8Bytes<'static>,
     pub(crate) port: Option<u16>,
     pub(crate) fd: Option<Fd>,
     /// node:net sets the private `$fdIsWriteOnly`: `fd` is a pipe, a terminal or a socket that is only written to, in its own blocking mode.
     pub(crate) fd_is_write_only: bool,
-    pub(crate) local_binding: Option<(Box<[u8]>, u16)>,
+    pub(crate) local_binding: Option<LocalBinding>,
     pub(crate) ssl: Option<SSLConfig>,
     pub(crate) handlers: Rc<Handlers>,
     /// No wrapper holds the cell of `handlers` yet.
@@ -571,12 +614,13 @@ impl SocketConfig {
                     if mode.is_server() || generated.fd_is_raw_socket {
                         return Fd::from_system(v as u32 as usize as *mut core::ffi::c_void);
                     }
+                    bun_jsc::web_worker::forget_unmanaged_fd(vm, v);
                     Fd::from_crt(v)
                 }),
                 fd_is_write_only: false,
                 local_binding: generated.local_address.map(|address| {
                     let port = generated.local_port.unwrap_or(0.0).clamp(0.0, 65535.0) as u16;
-                    (address.into_utf8().into_vec().into_boxed_slice(), port)
+                    LocalBinding::Address(address.into_utf8().into_vec().into_boxed_slice(), port)
                 }),
                 ssl,
                 handlers,
@@ -648,12 +692,19 @@ impl SocketConfig {
         let mut config = SocketOptions::from_js(global_object, opts, |generated| {
             Self::from_generated(vm, global_object, generated, mode)
         })?;
-        config.default_timeout = opts
-            .fast_get(global_object, bun_jsc::BuiltinName::defaultTimeout)?
-            .is_none_or(|value| value.to_boolean());
+        let default_timeout = opts.fast_get(global_object, bun_jsc::BuiltinName::defaultTimeout)?;
+        config.default_timeout = default_timeout.is_none_or(|value| value.to_boolean());
+        // A private name: only the servers of node:net pass it.
+        if default_timeout.is_some() {
+            config.handlers.owner.set(HandlersOwner::NodeNet);
+        }
         config.fd_is_write_only = opts
             .fast_get(global_object, bun_jsc::BuiltinName::fdIsWriteOnly)?
             .is_some_and(|value| value.to_boolean());
+        if let Some(fd) = opts.fast_get(global_object, bun_jsc::BuiltinName::boundFd)? {
+            let fd = fd.as_number() as u64 as uws::LIBUS_SOCKET_DESCRIPTOR;
+            config.local_binding = Some(LocalBinding::Fd(fd));
+        }
         Ok(config)
     }
 }

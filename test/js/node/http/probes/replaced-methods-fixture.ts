@@ -53,7 +53,10 @@ function record(receiver: unknown, name: string, args: unknown[]) {
             ? "server"
             : "";
   if (!who) return;
-  const argument = typeof args[0] === "object" || typeof args[0] === "function" ? typeof args[0] : formatValue(args[0]);
+  const argument =
+    typeof args[0] === "object" || typeof args[0] === "function"
+      ? typeof args[0]
+      : formatValue(args[0]).replace(/Date: .*? GMT/, "Date: <date>");
   report.current(`${who}.${name}(${args.length ? argument : ""})`);
 }
 

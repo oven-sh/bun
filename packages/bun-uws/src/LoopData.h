@@ -55,6 +55,13 @@ private:
         void *socket = nullptr;
         unsigned int offset = 0;
         unsigned int ssl : 1 = 0;
+        /* The last HTTP chunk in the buffer: where its head and its data start, and where its framing ends (0: none). */
+        unsigned int chunkHeadStart = 0, chunkDataStart = 0, chunkEnd = 0;
+
+        void clear() {
+            offset = 0;
+            chunkEnd = 0;
+        }
     };
 
     CorkSlot corkSlots[2];
@@ -107,7 +114,7 @@ public:
         if (slot != INVALID_CORK_SLOT) {
             corkSlots[slot].socket = socket;
             corkSlots[slot].ssl = ssl;
-            corkSlots[slot].offset = 0;
+            corkSlots[slot].clear();
             lastTouchedSlot1 = (slot == 1);
         }
         return slot;
@@ -128,7 +135,7 @@ public:
     void releaseCorkSlot(int slot) {
         ASSERT(slot == 0 || slot == 1);
         corkSlots[slot].socket = nullptr;
-        corkSlots[slot].offset = 0;
+        corkSlots[slot].clear();
     }
 
     CorkSlot *getCorkSlot(int slot) {
@@ -144,8 +151,8 @@ public:
      * socket close/destroy paths to avoid leaving a dangling pointer that the
      * drain loop would later dereference. */
     void unborrowCorkSlot(void *socket) {
-        if (corkSlots[0].socket == socket) { corkSlots[0].socket = nullptr; corkSlots[0].offset = 0; }
-        if (corkSlots[1].socket == socket) { corkSlots[1].socket = nullptr; corkSlots[1].offset = 0; }
+        if (corkSlots[0].socket == socket) { corkSlots[0].socket = nullptr; corkSlots[0].clear(); }
+        if (corkSlots[1].socket == socket) { corkSlots[1].socket = nullptr; corkSlots[1].clear(); }
     }
 
     /* Legacy accessor for drain loops: returns any corked socket (slot 0 first)

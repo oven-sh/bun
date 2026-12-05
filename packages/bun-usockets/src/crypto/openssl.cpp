@@ -33,6 +33,7 @@
 #include <openssl/bytestring.h>
 #include <openssl/dh.h>
 #include <openssl/err.h>
+#include <openssl/hmac.h>
 #include <openssl/ssl.h>
 #include <openssl/pkcs12.h>
 #include <openssl/pool.h>
@@ -66,7 +67,16 @@ extern "C" {
  * longer is truncated by ERR_error_string_n itself (always NUL-terminated). */
 #define US_SSL_FATAL_ERROR_REASON_MAX 256
 
+/* The ciphertext that a read has left while its handler runs. */
+struct ssl_unread_input {
+  struct ssl_unread_input *outer;
+  struct us_socket_t *socket;
+  char *data;
+  unsigned int length, offset;
+};
+
 struct loop_ssl_data : us_allocated_t {
+  struct ssl_unread_input *ssl_unread_inputs;
   char *ssl_read_input;
   us_unique_ptr<char, us_free> ssl_read_output;
   unsigned int ssl_read_input_length;
@@ -210,9 +220,28 @@ struct us_ssl_held_t {
 /* A ChangeCipherSpec record, then as much rejected early data as BoringSSL skips (kMaxEarlyDataSkipped in tls_record.cc). */
 #define US_SSL_SNI_HELD_MAX (6 + 16384)
 
+/* Below the one-segment records that servers start a bulk transfer with. */
+#define US_SSL_SHORT_RECORD 1024
+
 static void us_server_names_unref(struct us_server_names_t *names);
 using us_server_names_ptr = us_unique_ptr<struct us_server_names_t, us_server_names_unref>;
 static us_server_names_ptr us_server_names_ref(struct us_listen_socket_t *ls);
+
+/* us_ssl_enable_tls_callbacks: what node:tls asked for, and its answers. */
+struct us_ssl_callbacks_t : us_allocated_t {
+  us_unique_ptr<SSL_SESSION, SSL_SESSION_free> session;
+  std::string psk, psk_identity, ticket_key;
+  unsigned char wants_new_session : 1;
+  unsigned char wants_hello : 1;
+  unsigned char wants_ocsp_request : 1;
+  /* us_ssl_rare_t::sni_pending is about one of the two above. */
+  unsigned char is_waiting : 1;
+  unsigned char has_selected_ctx : 1;
+  ~us_ssl_callbacks_t() {
+    OPENSSL_cleanse(psk.data(), psk.size());
+    OPENSSL_cleanse(ticket_key.data(), ticket_key.size());
+  }
+};
 
 using us_session_sink_ptr = std::unique_ptr<void, void (*)(void *sink)>;
 
@@ -237,6 +266,7 @@ struct us_ssl_rare_t : us_allocated_t {
   struct us_ssl_pending_event_t *pending_tail;
   /* The session the new-session callback delivered last: TLS 1.3 never stores it on the SSL. */
   us_unique_ptr<SSL_SESSION, SSL_SESSION_free> latest_session;
+  std::unique_ptr<struct us_ssl_callbacks_t> callbacks;
   us_session_sink_ptr session_sink{nullptr, nullptr};
   void (*session_sink_on_session)(void *sink, SSL_SESSION *session);
   uint64_t reneg_window_start_ms;
@@ -333,6 +363,18 @@ static void us_ssl_keylog_cb(const SSL *ssl, const char *line) {
   event->data[line_len] = '\n';
 }
 
+/* Runs JS from inside an SSL_* call. */
+static int ssl_dispatch_tls_callback(SSL *ssl, struct us_ssl_rare_t *rare, int kind, const void *a, size_t a_length,
+                                     const void *b, size_t b_length) {
+  if (!rare->bun_socket) return 0;
+  void *saved_loop_state[US_SSL_LOOP_STATE_SLOTS];
+  us_internal_ssl_loop_state_save(ssl, saved_loop_state);
+  int result = us_dispatch_tls_callback(rare->bun_socket, kind, (const unsigned char *)a, (unsigned int)a_length,
+                                        (const unsigned char *)b, (unsigned int)b_length);
+  us_internal_ssl_loop_state_restore(saved_loop_state);
+  return result;
+}
+
 static int us_ssl_new_session_cb(SSL *ssl, SSL_SESSION *session) {
   struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
   if (!rare) {
@@ -347,6 +389,15 @@ static int us_ssl_new_session_cb(SSL *ssl, SSL_SESSION *session) {
   rare->latest_session.reset(session);
   int length = i2d_SSL_SESSION(session, NULL);
   if (length <= 0 || length > US_SSL_PENDING_SESSION_MAX) {
+    return 0;
+  }
+  if (rare->callbacks && rare->callbacks->wants_new_session) {
+    std::string der((size_t)length, 0);
+    unsigned char *end = (unsigned char *)der.data();
+    i2d_SSL_SESSION(session, &end);
+    unsigned id_length;
+    const uint8_t *id = SSL_SESSION_get_id(session, &id_length);
+    ssl_dispatch_tls_callback(ssl, rare, US_TLS_CALLBACK_NEW_SESSION, id, id_length, der.data(), der.size());
     return 0;
   }
   struct us_ssl_pending_event_t *event = ssl_park_event(rare, 0, (size_t)length);
@@ -883,8 +934,9 @@ static X509_STORE *us_ssl_ctx_get_own_cert_store(SSL_CTX *ctx) {
  * with a full parse here so a bad one fails the context rather than a later handshake; the parsed object is dropped and
  * the store keeps the DER lazily. Returns the number appended, or -1 for content that is not PEM or whose first
  * certificate block does not decode or parse. As with a PEM_read_bio_X509 loop, a PEM document with no certificates
- * (Node's tests pass a private key) counts as zero, and blocks after one that fails are ignored. */
-static int us_collect_ca_pem(SSL_CTX *ctx, const char *content, STACK_OF(CRYPTO_BUFFER) *certs) {
+ * (Node's tests pass a private key) counts as zero, and blocks after one that fails are ignored. A TRUSTED CERTIFICATE
+ * goes to `with_trust`: the lazy set has no place for trust settings. */
+static int us_collect_ca_pem(SSL_CTX *ctx, const char *content, STACK_OF(CRYPTO_BUFFER) *certs, STACK_OF(X509) *with_trust) {
   if (content == NULL) return 0;
   ERR_clear_error();
   us_bio_ptr in{BIO_new_mem_buf(content, strlen(content))};
@@ -893,11 +945,24 @@ static int us_collect_ca_pem(SSL_CTX *ctx, const char *content, STACK_OF(CRYPTO_
   for (;;) {
     uint8_t *out = NULL;
     long der_len = 0;
-    if (!PEM_bytes_read_bio(&out, &der_len, NULL, PEM_STRING_X509, in.get(), SSL_CTX_get_default_passwd_cb(ctx),
+    char *out_name = NULL;
+    if (!PEM_bytes_read_bio(&out, &der_len, &out_name, PEM_STRING_X509_TRUSTED, in.get(), SSL_CTX_get_default_passwd_cb(ctx),
                             SSL_CTX_get_default_passwd_cb_userdata(ctx))) {
       break;
     }
     us_unique_ptr<uint8_t, OPENSSL_free> der{out};
+    us_unique_ptr<char, OPENSSL_free> name{out_name};
+    if (strcmp(name.get(), PEM_STRING_X509_TRUSTED) == 0) {
+      const uint8_t *cursor = der.get();
+      us_x509_ptr cert{d2i_X509_AUX(NULL, &cursor, der_len)};
+      if (cert == NULL || !sk_X509_push(with_trust, cert.get())) {
+        if (count == 0) count = -1;
+        break;
+      }
+      cert.release();
+      count++;
+      continue;
+    }
     us_crypto_buffer_ptr buf{CRYPTO_BUFFER_new(der.get(), der_len, NULL)};
     if (buf == NULL || !us_x509_ptr{X509_parse_from_buffer(buf.get())} || !sk_CRYPTO_BUFFER_push(certs, buf.get())) {
       if (count == 0) count = -1;
@@ -966,8 +1031,8 @@ static int add_ca_cert_to_ctx_store(SSL_CTX *ctx, const char *content, X509_STOR
     return 0;
   }
 
-  while (us_x509_ptr x{PEM_read_bio_X509(in.get(), NULL, SSL_CTX_get_default_passwd_cb(ctx),
-                                         SSL_CTX_get_default_passwd_cb_userdata(ctx))}) {
+  while (us_x509_ptr x{PEM_read_bio_X509_AUX(in.get(), NULL, SSL_CTX_get_default_passwd_cb(ctx),
+                                             SSL_CTX_get_default_passwd_cb_userdata(ctx))}) {
     X509_STORE_add_cert(store, x.get());
     if (!SSL_CTX_add_client_CA(ctx, x.get())) return 0;
     count++;
@@ -1267,6 +1332,11 @@ static int us_cert_verify_cb(X509_STORE_CTX *ctx, void *arg) {
   if (!ssl) return ok;
   struct us_ssl_rare_t *rare = us_ssl_rare_ensure(ssl);
   rare->peer_chain_checked = 1;
+  if (!ok && !SSL_is_server(ssl) && SSL_get_verify_callback(ssl)) {
+    /* A malformed extension ends the walk without asking the callback. It is a verdict for the owner like any other. */
+    if (X509_STORE_CTX_get_error(ctx) == X509_V_OK) X509_STORE_CTX_set_error(ctx, X509_V_ERR_UNSPECIFIED);
+    return SSL_get_verify_callback(ssl)(0, ctx);
+  }
   if (SSL_is_server(ssl) || X509_STORE_CTX_get_error(ctx) != X509_V_OK) return ok;
   struct us_socket_t *s;
   int verdict = rare->bun_socket           ? us_dispatch_bun_socket_identity(rare->bun_socket, ssl)
@@ -1335,6 +1405,10 @@ void us_socket_release_held_flight(struct us_socket_t *s) {
 
 void us_socket_set_first_flight_before_fin(struct us_socket_t *s) {
   s->ssl_first_flight_before_fin = 1;
+}
+
+void us_socket_set_splits_short_records(struct us_socket_t *s, int splits) {
+  s->ssl_splits_short_records = splits != 0;
 }
 
 /* BoringSSL's kVerifySignatureAlgorithms (ssl/extensions.cc) plus the two it leaves out and Node.js accepts. */
@@ -1449,12 +1523,21 @@ SSL_CTX *us_ssl_ctx_build_raw(struct us_bun_socket_context_options_t options,
      * any client certificate that chains to a public root. */
     X509_STORE *cert_store = SSL_CTX_get_cert_store(ssl_context.get());
     us_crypto_buffer_stack_ptr ca_certs{sk_CRYPTO_BUFFER_new_null()};
+    us_x509_stack_ptr with_trust{sk_X509_new_null()};
+    if (with_trust == NULL) Bun__outOfMemory();
     for (size_t i = 0; ca_certs != NULL && i < options.ca_count; i++) {
-      if (us_collect_ca_pem(ssl_context.get(), options.ca[i], ca_certs.get()) < 0) ca_certs = NULL;
+      if (us_collect_ca_pem(ssl_context.get(), options.ca[i], ca_certs.get(), with_trust.get()) < 0) ca_certs = NULL;
     }
     if (ca_certs == NULL || !us_install_ca_buffers(ssl_context.get(), cert_store, ca_certs.get(), !options.ca_is_default)) {
       *err = CREATE_BUN_SOCKET_ERROR_INVALID_CA;
       return NULL;
+    }
+    for (size_t i = 0; i < sk_X509_num(with_trust.get()); i++) {
+      X509 *cert = sk_X509_value(with_trust.get(), i);
+      if (!X509_STORE_add_cert(cert_store, cert) || !SSL_CTX_add_client_CA(ssl_context.get(), cert)) {
+        *err = CREATE_BUN_SOCKET_ERROR_INVALID_CA;
+        return NULL;
+      }
     }
     ERR_clear_error();
   } else {
@@ -1617,6 +1700,39 @@ int us_ssl_ctx_add_ca_cert(SSL_CTX *ctx, const char *content) {
   return add_ca_cert_to_ctx_store(ctx, content, store);
 }
 
+/* src/runtime/socket/cert_compression.rs */
+int Bun__transcodeCertificate(int algorithm, const uint8_t *input, size_t input_length, ptrdiff_t decompressed_length,
+                              void *ctx, int (*take)(void *ctx, const uint8_t *data, size_t length));
+
+extern "C++" {
+template <int algorithm> static int us_compress_cert(SSL *, CBB *out, const uint8_t *in, size_t in_length) {
+  return Bun__transcodeCertificate(algorithm, in, in_length, -1, out, [](void *out, const uint8_t *data, size_t length) {
+    return CBB_add_bytes((CBB *)out, data, length);
+  });
+}
+
+template <int algorithm>
+static int us_decompress_cert(SSL *, CRYPTO_BUFFER **out, size_t out_length, const uint8_t *in, size_t in_length) {
+  return Bun__transcodeCertificate(algorithm, in, in_length, (ptrdiff_t)out_length, out, [](void *out, const uint8_t *data, size_t length) {
+    return (int)((*(CRYPTO_BUFFER **)out = CRYPTO_BUFFER_new(data, length, NULL)) != NULL);
+  });
+}
+}
+
+/* `algorithm` is the RFC 8879 id. Returns 0 for one that `ctx` already has. */
+int us_ssl_ctx_add_cert_compression(SSL_CTX *ctx, int algorithm) {
+  switch (algorithm) {
+  case 1: return SSL_CTX_add_cert_compression_alg(ctx, 1, us_compress_cert<1>, us_decompress_cert<1>);
+  case 2: return SSL_CTX_add_cert_compression_alg(ctx, 2, us_compress_cert<2>, us_decompress_cert<2>);
+  case 3: return SSL_CTX_add_cert_compression_alg(ctx, 3, us_compress_cert<3>, us_decompress_cert<3>);
+  default: return 0;
+  }
+}
+
+void us_ssl_ctx_set_options(SSL_CTX *ctx, uint32_t options) {
+  SSL_CTX_set_options(ctx, options);
+}
+
 /* node:tls `pfx` support: parse a PKCS#12 blob and hand back PEM-encoded
  * key / certificate / extra-chain strings the regular key/cert/ca options can
  * consume. Returns 1 on success; the three out-strings are libc malloc'd (not
@@ -1658,7 +1774,7 @@ int us_ssl_parse_pkcs12(const char *data, size_t len, const char *pass,
   }
   us_unique_ptr<PKCS12, PKCS12_free> p12{d2i_PKCS12_bio(in.get(), NULL)};
   if (!p12) {
-    *err_reason = "parse";
+    *err_reason = ERR_reason_error_string(ERR_peek_error());
     ERR_clear_error();
     return 0;
   }
@@ -1666,7 +1782,9 @@ int us_ssl_parse_pkcs12(const char *data, size_t len, const char *pass,
   X509 *parsed_cert = NULL;
   STACK_OF(X509) *parsed_extra = NULL;
   if (!PKCS12_parse(p12.get(), pass ? pass : "", &parsed_pkey, &parsed_cert, &parsed_extra)) {
-    *err_reason = "mac";
+    uint32_t error = ERR_peek_error();
+    int is_mac = ERR_GET_LIB(error) == ERR_LIB_PKCS8 && ERR_GET_REASON(error) == PKCS8_R_INCORRECT_PASSWORD;
+    *err_reason = is_mac ? "mac verify failure" : ERR_reason_error_string(error);
     ERR_clear_error();
     return 0;
   }
@@ -1788,7 +1906,7 @@ void us_internal_ssl_attach(struct us_socket_t *s, SSL_CTX *ctx,
   BIO_up_ref(loop_ssl_data->shared_rbio.get());
   BIO_up_ref(loop_ssl_data->shared_wbio.get());
   if (is_client && sni) SSL_set_tlsext_host_name(ssl, sni);
-  /* sni_cb recovers the names per-SSL — never via the shared SSL_CTX. */
+  /* us_select_cert_cb recovers the names per-SSL — never via the shared SSL_CTX. */
   if (!is_client && listener) us_ssl_rare_ensure(ssl)->server_names = us_server_names_ref(listener);
 
   s->ssl = ssl;
@@ -1807,6 +1925,7 @@ void us_internal_ssl_attach(struct us_socket_t *s, SSL_CTX *ctx,
   s->ssl_pending_close_code = 0;
   s->ssl_first_flight_before_fin = 0;
   s->ssl_shutdown_after_first_flight = 0;
+  s->ssl_splits_short_records = 0;
 }
 
 void us_internal_ssl_detach(struct us_socket_t *s) {
@@ -1879,7 +1998,8 @@ static long us_internal_verify_peer_certificate(const SSL *ssl, long def) {
   long err = def;
   if (us_x509_ptr{SSL_get_peer_certificate(ssl)}) {
     err = SSL_get_verify_result(ssl);
-  } else {
+  } else if (!SSL_is_server(ssl)) {
+    /* A PSK does not stand in for a client certificate: https://github.com/nodejs/node/blob/v26.12.1/lib/internal/tls/wrap.js#L1339-L1345 */
     const SSL_CIPHER *curr_cipher = SSL_get_current_cipher(ssl);
     if (curr_cipher && SSL_CIPHER_get_auth_nid(curr_cipher) == NID_auth_psk) {
       return X509_V_OK;
@@ -2581,6 +2701,17 @@ static int ssl_hold_input(struct us_socket_t *s, struct loop_ssl_data *loop_ssl_
   return 1;
 }
 
+/* Anything else that follows, the next SSL_read reports again. */
+static int ssl_data_follows(struct us_socket_t *s, struct loop_ssl_data *loop_ssl_data) {
+  if (!loop_ssl_data->ssl_read_input_length || s->ssl_handshake_state != HANDSHAKE_COMPLETED) return 0;
+  char byte;
+  if (SSL_peek(s_ssl(s), &byte, 1) > 0) return 1;
+  ERR_clear_error();
+  return 0;
+}
+
+static struct us_socket_t *ssl_read_records(struct us_socket_t *s, char *data, int length);
+
 struct us_socket_t *us_internal_ssl_on_data(struct us_socket_t *socket, char *data, int length) {
   /* The parameter is _Nonnull in release builds, and the helpers below return NULL for a socket that is gone. */
   struct us_socket_t *s = socket;
@@ -2594,6 +2725,17 @@ struct us_socket_t *us_internal_ssl_on_data(struct us_socket_t *socket, char *da
     if (!s || us_socket_is_closed(s) || !s->ssl) return s;
   }
 
+  /* A tick nested in the handler of an earlier read: what that read has left comes first. */
+  struct ssl_unread_input *unread = ((struct loop_ssl_data *)s->group->loop->data.ssl_data)->ssl_unread_inputs;
+  for (; unread; unread = unread->outer) {
+    if (unread->socket != s || !unread->length) continue;
+    s = ssl_read_records(s, unread->data + unread->offset, (int)std::exchange(unread->length, 0));
+    if (!s || ssl_gone(s)) return NULL;
+  }
+  return ssl_read_records(s, data, length);
+}
+
+static struct us_socket_t *ssl_read_records(struct us_socket_t *s, char *data, int length) {
   struct loop_ssl_data *loop_ssl_data = ssl_set_loop_data(s);
 
   loop_ssl_data->ssl_read_input = data;
@@ -2794,20 +2936,21 @@ restart:
 
     read += just_read;
 
-    if (read == LIBUS_RECV_BUFFER_LENGTH) {
-      char *saved_input = loop_ssl_data->ssl_read_input;
-      unsigned int saved_length = loop_ssl_data->ssl_read_input_length;
-      unsigned int saved_offset = loop_ssl_data->ssl_read_input_offset;
+    if (read == LIBUS_RECV_BUFFER_LENGTH ||
+        (just_read < US_SSL_SHORT_RECORD && s->ssl_splits_short_records && ssl_data_follows(s, loop_ssl_data))) {
+      struct ssl_unread_input unread = {loop_ssl_data->ssl_unread_inputs, s, loop_ssl_data->ssl_read_input,
+                                        loop_ssl_data->ssl_read_input_length, loop_ssl_data->ssl_read_input_offset};
+      loop_ssl_data->ssl_unread_inputs = &unread;
       /* Same flush-before-dispatch as the loop exit below; the save/restore
        * around this block protects the ciphertext still in the BIO from any
        * JS the session handler runs. */
       ssl_flush_pending_events(s);
-      if (ssl_gone(s)) return NULL;
-      s = us_dispatch_data(s, output.data(), read);
+      s = ssl_gone(s) ? NULL : us_dispatch_data(s, output.data(), read);
+      loop_ssl_data->ssl_unread_inputs = unread.outer;
       if (!s || ssl_gone(s)) return NULL;
-      loop_ssl_data->ssl_read_input = saved_input;
-      loop_ssl_data->ssl_read_input_length = saved_length;
-      loop_ssl_data->ssl_read_input_offset = saved_offset;
+      loop_ssl_data->ssl_read_input = unread.data;
+      loop_ssl_data->ssl_read_input_length = unread.length;
+      loop_ssl_data->ssl_read_input_offset = unread.offset;
       loop_ssl_data->ssl_socket = s;
       read = 0;
       goto restart;
@@ -3328,7 +3471,7 @@ static enum ssl_select_cert_result_t ssl_refuse_server_name(struct us_socket_t *
 /* The SNI stage of us_select_cert_cb: asks the JS resolver (a user SNICallback) for a context. A resolver that
  * can't answer synchronously suspends the handshake (ssl_select_cert_retry -> SSL_ERROR_PENDING_CERTIFICATE)
  * until us_socket_sni_resolve() resumes it. */
-/* With no answer, sni_cb serves the listener's entry for the name. */
+/* With no answer, ssl_select_listener_ctx serves the listener's entry for the name. */
 static enum ssl_select_cert_result_t ssl_apply_resolved_ctx(SSL *ssl, struct us_ssl_rare_t *rare, us_ssl_ctx_ptr ctx) {
   if (ctx) {
     us_ssl_apply_selected_ctx(ssl, ctx.get(), 1);
@@ -3381,7 +3524,7 @@ static enum ssl_select_cert_result_t us_select_cert_sni(const SSL_CLIENT_HELLO *
   return ssl_apply_resolved_ctx(ssl, rare, std::move(dyn));
 }
 
-static int sni_cb(SSL *ssl, int *al, void *arg);
+static void ssl_select_listener_ctx(SSL *ssl, struct us_ssl_rare_t *rare);
 
 /* Returns 1 if BoringSSL's negotiate_version, which runs after us_select_cert_cb, will pick TLS 1.3. */
 static int us_client_hello_is_tls13(const SSL_CLIENT_HELLO *hello) {
@@ -3424,36 +3567,293 @@ static int us_select_cert_alpn(const SSL_CLIENT_HELLO *hello, struct us_ssl_rare
 /* BoringSSL picks the cipher, the certificate and the session after this callback and only then runs its ALPN
  * callback, too late for node:tls setKeyCert(). So us_dispatch_alpn_offer runs here, in OpenSSL's order: before
  * SNI on TLS 1.3, after it on TLS 1.2. */
-static enum ssl_select_cert_result_t us_select_cert_cb(const SSL_CLIENT_HELLO *hello) {
+static enum ssl_select_cert_result_t us_select_cert_ctx(const SSL_CLIENT_HELLO *hello, struct us_ssl_rare_t *rare) {
   SSL *ssl = hello->ssl;
-  if (!ssl) return ssl_select_cert_success;
-  struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
   if (rare && rare->alpn_offer_wanted && us_client_hello_is_tls13(hello) && !us_select_cert_alpn(hello, rare)) {
     /* BoringSSL's ALPN selection sends the alert. */
     return ssl_select_cert_success;
   }
   enum ssl_select_cert_result_t result = rare ? us_select_cert_sni(hello, rare) : ssl_select_cert_success;
-  if (result == ssl_select_cert_success && rare && rare->alpn_offer_wanted) {
-    sni_cb(ssl, NULL, NULL);
-    /* BoringSSL calls sni_cb again later. Dropping the names keeps that call from undoing a us_ssl_set_key_cert. */
-    rare->server_names = NULL;
-    us_select_cert_alpn(hello, rare);
+  if (result == ssl_select_cert_success && rare) {
+    /* Not from BoringSSL's servername callback: by then certificate compression is negotiated, with the context that `ssl` was on. */
+    ssl_select_listener_ctx(ssl, rare);
+    if (rare->alpn_offer_wanted) us_select_cert_alpn(hello, rare);
   }
   return result;
 }
 
-static int sni_cb(SSL *ssl, int *al, void *arg) {
-  (void)al; (void)arg;
-  if (!ssl) return SSL_TLSEXT_ERR_NOACK;
+static std::string us_x509_to_der(X509 *cert) {
+  int length = cert ? i2d_X509(cert, NULL) : 0;
+  if (length <= 0) return {};
+  std::string der((size_t)length, 0);
+  unsigned char *end = (unsigned char *)der.data();
+  i2d_X509(cert, &end);
+  return der;
+}
+
+/* Node's SSL_CTX_use_certificate_chain: from the chain that came with the certificate, or else from the store. */
+static us_x509_ptr us_ssl_ctx_issuer_of(SSL_CTX *ctx, X509 *cert) {
+  STACK_OF(X509) *chain = NULL;
+  SSL_CTX_get0_chain_certs(ctx, &chain);
+  for (size_t i = 0; i < sk_X509_num(chain); i++) {
+    X509 *candidate = sk_X509_value(chain, i);
+    if (X509_check_issued(candidate, cert) == X509_V_OK) {
+      X509_up_ref(candidate);
+      return us_x509_ptr{candidate};
+    }
+  }
+  X509 *issuer = NULL;
+  us_unique_ptr<X509_STORE_CTX, X509_STORE_CTX_free> store_ctx{X509_STORE_CTX_new()};
+  if (store_ctx && X509_STORE_CTX_init(store_ctx.get(), SSL_CTX_get_cert_store(ctx), NULL, NULL) == 1) {
+    X509_STORE_CTX_get1_issuer(&issuer, store_ctx.get(), cert);
+  }
+  return us_x509_ptr{issuer};
+}
+
+static enum ssl_select_cert_result_t ssl_wait_for_tls_callback(struct us_ssl_rare_t *rare) {
+  rare->callbacks->is_waiting = 1;
+  rare->sni_pending = US_SNI_WAITING;
+  return ssl_select_cert_retry;
+}
+
+/* 'resumeSession', then the context, then 'OCSPRequest'. Each can suspend the handshake until us_ssl_sni_resolve. */
+static enum ssl_select_cert_result_t us_select_cert_cb(const SSL_CLIENT_HELLO *hello) {
+  SSL *ssl = hello->ssl;
+  if (!ssl) return ssl_select_cert_success;
+  struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
+  struct us_ssl_callbacks_t *callbacks = rare ? rare->callbacks.get() : NULL;
+  if (!callbacks) return us_select_cert_ctx(hello, rare);
+
+  if (callbacks->is_waiting) {
+    if (rare->sni_pending == US_SNI_WAITING) return ssl_select_cert_retry;
+    if (rare->sni_pending == US_SNI_REFUSED) return ssl_refuse_server_name(us_ssl_socket(ssl), rare);
+    rare->sni_pending = US_SNI_NONE;
+    callbacks->is_waiting = 0;
+  }
+
+  const uint8_t *extension;
+  size_t extension_length;
+  if (callbacks->wants_hello) {
+    callbacks->wants_hello = 0;
+    int has_ticket = SSL_early_callback_ctx_extension_get(hello, TLSEXT_TYPE_session_ticket, &extension, &extension_length) &&
+                     extension_length > 0;
+    if (hello->session_id_len && !has_ticket &&
+        ssl_dispatch_tls_callback(ssl, rare, US_TLS_CALLBACK_RESUME_SESSION, hello->session_id, hello->session_id_len, NULL, 0)) {
+      return ssl_wait_for_tls_callback(rare);
+    }
+  }
+
+  if (!callbacks->has_selected_ctx) {
+    enum ssl_select_cert_result_t result = us_select_cert_ctx(hello, rare);
+    if (result != ssl_select_cert_success) return result;
+    callbacks->has_selected_ctx = 1;
+  }
+
+  if (callbacks->wants_ocsp_request) {
+    callbacks->wants_ocsp_request = 0;
+    if (SSL_early_callback_ctx_extension_get(hello, TLSEXT_TYPE_status_request, &extension, &extension_length) &&
+        extension_length > 0 && extension[0] == TLSEXT_STATUSTYPE_ocsp) {
+      SSL_CTX *ctx = SSL_get_SSL_CTX(ssl);
+      X509 *cert = SSL_CTX_get0_certificate(ctx);
+      std::string cert_der = us_x509_to_der(cert);
+      std::string issuer_der = cert ? us_x509_to_der(us_ssl_ctx_issuer_of(ctx, cert).get()) : std::string{};
+      if (ssl_dispatch_tls_callback(ssl, rare, US_TLS_CALLBACK_OCSP_REQUEST, cert_der.empty() ? NULL : cert_der.data(), cert_der.size(),
+                                    issuer_der.empty() ? NULL : issuer_der.data(), issuer_der.size())) {
+        return ssl_wait_for_tls_callback(rare);
+      }
+    }
+  }
+  return ssl_select_cert_success;
+}
+
+static SSL_SESSION *us_ssl_get_session_cb(SSL *ssl, const uint8_t *id, int id_length, int *out_copy) {
+  (void)id; (void)id_length;
+  *out_copy = 0;
+  struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
+  return rare && rare->callbacks ? rare->callbacks->session.release() : NULL;
+}
+
+static int us_ssl_ocsp_status_cb(SSL *ssl, void *arg) {
+  (void)arg;
+  if (SSL_is_server(ssl)) return SSL_TLSEXT_ERR_OK;
+  struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
+  if (rare && rare->callbacks) {
+    const uint8_t *response;
+    size_t length;
+    SSL_get0_ocsp_response(ssl, &response, &length);
+    ssl_dispatch_tls_callback(ssl, rare, US_TLS_CALLBACK_OCSP_RESPONSE, length ? response : NULL, length, NULL, 0);
+  }
+  return 1;
+}
+
+static unsigned ssl_take_psk(struct us_ssl_callbacks_t *callbacks, uint8_t *psk, unsigned max_psk_length) {
+  size_t length = callbacks->psk.size();
+  if (length <= max_psk_length) memcpy(psk, callbacks->psk.data(), length);
+  OPENSSL_cleanse(callbacks->psk.data(), length);
+  callbacks->psk.clear();
+  return length <= max_psk_length ? (unsigned)length : 0;
+}
+
+static unsigned us_ssl_psk_server_cb(SSL *ssl, const char *identity, uint8_t *psk, unsigned max_psk_length) {
+  struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
+  ssl_dispatch_tls_callback(ssl, rare, US_TLS_CALLBACK_PSK, identity, strlen(identity), NULL, 0);
+  return ssl_take_psk(rare->callbacks.get(), psk, max_psk_length);
+}
+
+static unsigned us_ssl_psk_client_cb(SSL *ssl, const char *hint, char *identity, unsigned max_identity_length,
+                                     uint8_t *psk, unsigned max_psk_length) {
+  struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
+  ssl_dispatch_tls_callback(ssl, rare, US_TLS_CALLBACK_PSK, hint, hint ? strlen(hint) : 0, NULL, 0);
+  unsigned length = ssl_take_psk(rare->callbacks.get(), psk, max_psk_length);
+  const std::string &answer = rare->callbacks->psk_identity;
+  if (answer.size() >= max_identity_length) return 0;
+  memcpy(identity, answer.c_str(), answer.size() + 1);
+  return length;
+}
+
+static int us_ssl_ticket_key_cb(SSL *ssl, uint8_t *name, uint8_t *iv, EVP_CIPHER_CTX *cipher, HMAC_CTX *hmac, int encrypts) {
+  constexpr size_t part = 16;
+  struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
+  if (!rare || !rare->bun_socket) return 0;
+  if (!rare->callbacks) rare->callbacks.reset(new us_ssl_callbacks_t());
+  if (encrypts) {
+    memset(name, 0, part);
+    memset(iv, 0, part);
+  }
+  ssl_dispatch_tls_callback(ssl, rare, encrypts ? US_TLS_CALLBACK_TICKET_ENCRYPT : US_TLS_CALLBACK_TICKET_DECRYPT, name, part, iv, part);
+  std::string &answer = rare->callbacks->ticket_key;
+  const uint8_t *bytes = (const uint8_t *)answer.data();
+  int result = -1;
+  if (answer.size() >= 1 + 3 * part) {
+    const uint8_t *aes = bytes + 1;
+    if (encrypts) {
+      memcpy(name, aes + part, part);
+      memcpy(iv, aes + 2 * part, part);
+    }
+    if (HMAC_Init_ex(hmac, aes + 3 * part, answer.size() - 1 - 3 * part, EVP_sha256(), NULL) &&
+        EVP_CipherInit_ex(cipher, EVP_aes_128_cbc(), NULL, aes, iv, encrypts)) {
+      result = bytes[0];
+    }
+  }
+  OPENSSL_cleanse(answer.data(), answer.size());
+  answer.clear();
+  return result;
+}
+
+void us_ssl_ctx_enable_ticket_key_callback(SSL_CTX *ctx) {
+  SSL_CTX_set_tlsext_ticket_key_cb(ctx, us_ssl_ticket_key_cb);
+}
+
+/* What it sets on the SSL_CTX is permanent and does nothing for an SSL that did not come here. */
+void us_ssl_enable_tls_callbacks(SSL *ssl, int sessions, int ocsp, int psk) {
+  struct us_ssl_rare_t *rare = us_ssl_rare_ensure(ssl);
+  if (!rare->callbacks) rare->callbacks.reset(new us_ssl_callbacks_t());
+  SSL_CTX *ctx = SSL_get_SSL_CTX(ssl);
+  if (SSL_is_server(ssl)) {
+    rare->callbacks->wants_hello = rare->callbacks->wants_new_session = sessions != 0;
+    rare->callbacks->wants_ocsp_request = ocsp != 0;
+    if (sessions) SSL_CTX_sess_set_get_cb(ctx, us_ssl_get_session_cb);
+    if (sessions || ocsp) SSL_CTX_set_select_certificate_cb(ctx, us_select_cert_cb);
+    if (psk) SSL_set_psk_server_callback(ssl, us_ssl_psk_server_cb);
+  } else {
+    if (ocsp) {
+      SSL_enable_ocsp_stapling(ssl);
+      SSL_CTX_set_tlsext_status_cb(ctx, us_ssl_ocsp_status_cb);
+    }
+    if (psk) SSL_set_psk_client_callback(ssl, us_ssl_psk_client_cb);
+  }
+}
+
+static const char *us_trace_name(int content_type, int handshake_type) {
+  switch (content_type) {
+  case SSL3_RT_CHANGE_CIPHER_SPEC: return "ChangeCipherSpec";
+  case SSL3_RT_ALERT: return "Alert";
+  case SSL3_RT_APPLICATION_DATA: return "ApplicationData";
+  case SSL3_RT_HANDSHAKE: break;
+  default: return "UNKNOWN";
+  }
+  switch (handshake_type) {
+  case -1: return "Handshake";
+  case SSL3_MT_HELLO_REQUEST: return "HelloRequest";
+  case SSL3_MT_CLIENT_HELLO: return "ClientHello";
+  case SSL3_MT_SERVER_HELLO: return "ServerHello";
+  case SSL3_MT_NEW_SESSION_TICKET: return "NewSessionTicket";
+  case SSL3_MT_END_OF_EARLY_DATA: return "EndOfEarlyData";
+  case SSL3_MT_ENCRYPTED_EXTENSIONS: return "EncryptedExtensions";
+  case SSL3_MT_CERTIFICATE: return "Certificate";
+  case SSL3_MT_SERVER_KEY_EXCHANGE: return "ServerKeyExchange";
+  case SSL3_MT_CERTIFICATE_REQUEST: return "CertificateRequest";
+  case SSL3_MT_SERVER_HELLO_DONE: return "ServerHelloDone";
+  case SSL3_MT_CERTIFICATE_VERIFY: return "CertificateVerify";
+  case SSL3_MT_CLIENT_KEY_EXCHANGE: return "ClientKeyExchange";
+  case SSL3_MT_FINISHED: return "Finished";
+  case SSL3_MT_CERTIFICATE_STATUS: return "CertificateStatus";
+  case SSL3_MT_KEY_UPDATE: return "KeyUpdate";
+  case SSL3_MT_COMPRESSED_CERTIFICATE: return "CompressedCertificate";
+  default: return "UNKNOWN";
+  }
+}
+
+/* The outline of OpenSSL's SSL_trace(), with the bodies of the messages in hex. */
+static void us_ssl_trace_cb(int is_write, int, int content_type, const void *buf, size_t length, SSL *, void *) {
+  const uint8_t *message = (const uint8_t *)buf;
+  if (content_type == SSL3_RT_HEADER && length >= SSL3_RT_HEADER_LENGTH) {
+    fprintf(stderr, "%s TLS Record\nHeader:\n  Version = 0x%x\n  Content Type = %s (%d)\n  Length = %d\n",
+            is_write ? "Sent" : "Received", message[1] << 8 | message[2], us_trace_name(message[0], -1), message[0],
+            message[3] << 8 | message[4]);
+  } else if (content_type == SSL3_RT_ALERT && length == 2) {
+    int alert = message[0] << 8 | message[1];
+    fprintf(stderr, "    Level=%s(%d), description=%s(%d)\n", SSL_alert_type_string_long(alert), message[0],
+            SSL_alert_desc_string_long(alert), message[1]);
+  } else if (content_type == SSL3_RT_HANDSHAKE && length >= 4) {
+    fprintf(stderr, "    %s, Length=%zu", us_trace_name(content_type, message[0]), length - 4);
+    for (size_t i = 4; i < length; i++) fprintf(stderr, (i - 4) % 32 ? "%02X" : "\n      %02X", message[i]);
+    fputc('\n', stderr);
+  } else {
+    fprintf(stderr, "    %s\n", us_trace_name(content_type, -1));
+  }
+}
+
+void us_ssl_enable_trace(SSL *ssl) {
+  SSL_set_msg_callback(ssl, us_ssl_trace_cb);
+}
+
+int us_ssl_answer_tls_callback(SSL *ssl, int kind, const unsigned char *data, size_t length) {
+  struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
+  if (!rare || !rare->callbacks) return 0;
+  int ok = 1;
+  switch (kind) {
+  case US_TLS_CALLBACK_RESUME_SESSION:
+    rare->callbacks->session.reset(d2i_SSL_SESSION(NULL, &data, (long)length));
+    break;
+  case US_TLS_CALLBACK_OCSP_REQUEST:
+    ok = SSL_set_ocsp_response(ssl, data, length);
+    break;
+  case US_TLS_CALLBACK_PSK:
+    rare->callbacks->psk.assign((const char *)data, length);
+    break;
+  case US_TLS_CALLBACK_TICKET_ENCRYPT:
+  case US_TLS_CALLBACK_TICKET_DECRYPT:
+    rare->callbacks->ticket_key.assign((const char *)data, length);
+    break;
+  case US_TLS_CALLBACK_PSK_IDENTITY:
+    if (SSL_is_server(ssl)) {
+      ok = SSL_use_psk_identity_hint(ssl, std::string((const char *)data, length).c_str());
+    } else {
+      rare->callbacks->psk_identity.assign((const char *)data, length);
+    }
+    break;
+  }
+  ERR_clear_error();
+  return ok;
+}
+
+static void ssl_select_listener_ctx(SSL *ssl, struct us_ssl_rare_t *rare) {
   /* The names are per-SSL (set at accept), not the CTX-level arg — the
    * SSL_CTX is shared and may outlive any one listener. */
-  struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
-  struct us_server_names_t *names = rare ? rare->server_names.get() : NULL;
-  if (!names) return SSL_TLSEXT_ERR_OK;
-  if (rare->sni_resolver) {
-    /* The resolver made its choice in us_select_cert_cb. */
-    return SSL_TLSEXT_ERR_OK;
-  }
+  struct us_server_names_t *names = rare->server_names.get();
+  /* A resolver has made its choice. */
+  if (!names || rare->sni_resolver) return;
   const char *hostname = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
   if (hostname && hostname[0]) {
     const struct us_server_name_t *node = us_server_names_find(names, hostname);
@@ -3464,7 +3864,6 @@ static int sni_cb(SSL *ssl, int *al, void *arg) {
       }
     }
   }
-  return SSL_TLSEXT_ERR_OK;
 }
 
 void us_listen_socket_add_server_name(struct us_listen_socket_t *ls,
@@ -3478,7 +3877,7 @@ void us_listen_socket_add_server_name(struct us_listen_socket_t *ls,
     names->tree = std::make_unique<sni_node<struct us_server_name_t>>();
     /* Idempotent across listeners sharing this SSL_CTX — the callback reads
      * the names off the SSL, not the arg. */
-    SSL_CTX_set_tlsext_servername_callback(default_ctx, sni_cb);
+    SSL_CTX_set_select_certificate_cb(default_ctx, us_select_cert_cb);
   }
 
   SSL_CTX_up_ref(ctx);
@@ -3492,7 +3891,7 @@ void us_listen_socket_set_default_ssl_ctx(struct us_listen_socket_t *ls,
   /* Carry over the listener-level callbacks registered on the old default. */
   struct us_server_names_t *names = ls->server_names;
   if (names && names->tree) {
-    SSL_CTX_set_tlsext_servername_callback(ctx, sni_cb);
+    SSL_CTX_set_select_certificate_cb(ctx, us_select_cert_cb);
   }
   us_internal_ssl_ctx_unref(ls->ssl_ctx);
   ls->ssl_ctx = ctx;

@@ -15,7 +15,7 @@ const socket_domain = join(realpathSync(tmpdir()), "node-net-server.sock");
 describe("net.createServer listen", () => {
   it("should throw when no port or path when using options", done => {
     expect(() => createServer().listen({ exclusive: true })).toThrow(
-      'The argument \'options\' must have the property "port" or "path". Received {"exclusive":true}',
+      'The argument \'options\' must have the property "port" or "path". Received { exclusive: true }',
     );
     done();
   });
@@ -198,6 +198,13 @@ describe("net.createServer listen", () => {
       expect(exitCode).toBe(0);
     },
   );
+
+  it("the properties of a listen() error are in Node's order", async () => {
+    await using occupant = createServer();
+    await once(occupant.listen(0, "127.0.0.1"), "listening");
+    const [err] = await once(createServer().listen((occupant.address() as AddressInfo).port, "127.0.0.1"), "error");
+    expect(Object.keys(err)).toEqual(["code", "errno", "syscall", "address", "port"]);
+  });
 
   it.skipIf(isWindows)("a listen() error has the properties Node gives it", async () => {
     using dir = tempDir("net-listen-error", { "file.txt": "" });
@@ -1380,4 +1387,44 @@ describe("net.Server.listen() with no host", () => {
       exitCode: 0,
     });
   });
+});
+
+it("listen(server) takes over from a listening server", async () => {
+  const first = createServer(socket => socket.end("first")).listen(0, "127.0.0.1");
+  await once(first, "listening");
+  const second = createServer(socket => socket.end("second")).listen(first);
+  await once(second, "listening");
+  expect(second.address()).toEqual(first.address());
+  const client = connect((first.address() as AddressInfo).port, "127.0.0.1").setEncoding("utf8");
+  expect(await once(client, "data")).toEqual(["second"]);
+  client.destroy();
+  second.close();
+  await once(second, "close");
+  first.close();
+  await once(first, "close");
+});
+
+it("argument errors read as in Node", () => {
+  const message = (fn: () => void) => {
+    try {
+      fn();
+    } catch (e: any) {
+      return `${e.code}: ${e.message}`;
+    }
+  };
+  expect([
+    message(() => createServer().listen(99999)),
+    message(() => createServer().listen(true as any)),
+    message(() => createServer(1 as any)),
+    message(() => createServer().getConnections(undefined as any)),
+    message(() => new Socket(-1 as any)),
+    message(() => new BlockList().addAddress(1 as any)),
+  ]).toEqual([
+    "ERR_SOCKET_BAD_PORT: options.port should be >= 0 and < 65536. Received type number (99999).",
+    "ERR_INVALID_ARG_VALUE: The argument 'options' is invalid. Received { port: true }",
+    'ERR_INVALID_ARG_TYPE: The "options" argument must be of type object. Received type number (1)',
+    'ERR_INVALID_ARG_TYPE: The "callback" argument must be of type function. Received undefined',
+    'ERR_OUT_OF_RANGE: The value of "fd" is out of range. It must be >= 0 && <= 2147483647. Received -1',
+    'ERR_INVALID_ARG_TYPE: The "address" argument must be of type string. Received type number (1)',
+  ]);
 });

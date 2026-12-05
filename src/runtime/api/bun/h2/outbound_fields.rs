@@ -191,8 +191,11 @@ impl Walk<'_> {
         };
 
         // A property lookup by an index-like name asserts, and such a name is never sensitive.
-        let never_index = !lowered.iter().all(u8::is_ascii_digit)
-            && self.sensitive.get_truthy(global, lowered)?.is_some();
+        let is_sensitive = lowered == b"authorization"
+            || (!lowered.iter().all(u8::is_ascii_digit)
+                && (self.sensitive)
+                    .get_own(global, &bun_core::String::clone_latin1(lowered))?
+                    .is_some());
         let mut push = |item: JSValue| -> JsResult<()> {
             let view = item.to_js_string_view(global)?;
             let value = header_value_bytes(&view);
@@ -204,6 +207,8 @@ impl Walk<'_> {
                     )
                     .throw());
             }
+            // nghttp2's deflate_nv()
+            let never_index = is_sensitive || (value.len() < 20 && lowered == b"cookie");
             block
                 .push(lowered, &value, never_index)
                 .map_err(|_| global.throw(format_args!("Failed to allocate header buffer")))

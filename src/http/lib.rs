@@ -223,6 +223,8 @@ pub struct Flags {
     pub redirect_credentials: RedirectCredentialsPolicy,
     /// While all connections are taken, this request lets the ones without the flag go first.
     pub yields_to_other_requests: bool,
+    /// The connection fields that a proxy gets are those of Node.js's `fetch`.
+    pub proxies_like_node: bool,
 }
 
 impl Default for Flags {
@@ -232,6 +234,7 @@ impl Default for Flags {
             disable_keepalive: false,
             pool_bypass: PoolBypass::Off,
             disable_decompression: false,
+            proxies_like_node: false,
             unfinished_stream: UnfinishedStream::Reject,
             did_have_handshaking_error: false,
             reused_socket_verification: PeerVerification::None,
@@ -677,6 +680,7 @@ use core::ptr::NonNull;
 /// HTTP thread can re-resolve `HTTPClient::http_proxy` per redirect hop.
 /// curl / Node's undici `EnvHttpProxyAgent` both re-run the no_proxy match
 /// and the http/https proxy choice against each redirected URL.
+#[derive(Clone)]
 pub struct ProxySettings {
     http_proxy: Box<[u8]>,
     https_proxy: Box<[u8]>,
@@ -711,6 +715,16 @@ impl ProxySettings {
         Self::new(http, https, env.no_proxy_list())
     }
 
+    /// undici's `EnvHttpProxyAgent`, which falls back to the `http` proxy.
+    pub fn like_node(http_proxy: &[u8], https_proxy: &[u8], no_proxy: &[u8]) -> Option<Box<Self>> {
+        let https_proxy = if https_proxy.is_empty() {
+            http_proxy
+        } else {
+            https_proxy
+        };
+        Self::new(Some(http_proxy), Some(https_proxy), no_proxy)
+    }
+
     /// Build from an explicit `proxy` option. The same proxy is used for both
     /// schemes. `NO_PROXY` is consulted per hop unless `respect_no_proxy` is false.
     pub fn from_explicit(
@@ -724,6 +738,13 @@ impl ProxySettings {
             b""
         };
         Self::new(Some(proxy_href), Some(proxy_href), no_proxy)
+    }
+
+    /// Whether either proxy is an `https:` one.
+    pub fn has_https_proxy(&self) -> bool {
+        [&self.http_proxy, &self.https_proxy]
+            .into_iter()
+            .any(|href| URL::parse(href).is_https())
     }
 
     /// Proxy href to use for `url`, or `None` for a direct connection.
@@ -1224,6 +1245,7 @@ fn write_proxy_connect(writer: &mut Vec<u8>, client: &HTTPClient) {
         port,
         client.proxy_authorization.as_deref(),
         client.proxy_headers.as_ref(),
+        client.flags.proxies_like_node,
     );
 }
 
@@ -1235,6 +1257,7 @@ pub fn write_connect_request(
     port: &[u8],
     proxy_authorization: Option<&[u8]>,
     proxy_headers: Option<&Headers>,
+    like_node: bool,
 ) {
     let user_provided = |name: &[u8]| proxy_headers.is_some_and(|hdrs| hdrs.get(name).is_some());
 
@@ -1253,7 +1276,11 @@ pub fn write_connect_request(
     }
 
     if !user_provided(b"proxy-connection") {
-        writer.extend_from_slice(b"Proxy-Connection: Keep-Alive\r\n");
+        writer.extend_from_slice(if like_node {
+            b"connection: close\r\nproxy-connection: keep-alive\r\n"
+        } else {
+            b"Proxy-Connection: Keep-Alive\r\n"
+        });
     }
 
     write_proxy_auth_and_headers(writer, proxy_authorization, proxy_headers);
@@ -1276,7 +1303,10 @@ fn write_proxy_request(writer: &mut Vec<u8>, request: &Request<'_>, client: &HTT
         writer.extend_from_slice(client.url.port);
     }
     writer.extend_from_slice(request.path);
-    writer.extend_from_slice(b" HTTP/1.1\r\nProxy-Connection: Keep-Alive\r\n");
+    writer.extend_from_slice(b" HTTP/1.1\r\n");
+    if !client.flags.proxies_like_node {
+        writer.extend_from_slice(b"Proxy-Connection: Keep-Alive\r\n");
+    }
 
     write_proxy_auth_and_headers(
         writer,

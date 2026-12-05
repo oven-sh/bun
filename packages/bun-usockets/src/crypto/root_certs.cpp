@@ -5,6 +5,7 @@
 #include <mutex>
 #include <set>
 #include <string.h>
+#include <string>
 #include <string_view>
 #include <unordered_set>
 #include <vector>
@@ -71,7 +72,7 @@ extern "C" int us_no_password_callback(char *buf, int size, int rwflag, void *u)
   return 0;
 }
 
-static STACK_OF(X509) *us_ssl_ctx_load_all_certs_from_file(const char *filename) {
+static STACK_OF(X509) *us_ssl_ctx_load_all_certs_from_file(const char *filename, std::string &failure) {
   BIO *in = NULL;
   us_x509_stack_ptr certs;
   unsigned long last_err;
@@ -80,7 +81,7 @@ static STACK_OF(X509) *us_ssl_ctx_load_all_certs_from_file(const char *filename)
 
   us_cert_file_bio file;
   if (int err = Bun__readCertificateFile(filename, &file, us_cert_file_into_bio)) {
-    BUN__warn__extra_ca_load_failed(filename, strerror(err));
+    failure = strerror(err);
     return NULL;
   }
   in = file.bio.get();
@@ -121,7 +122,7 @@ static STACK_OF(X509) *us_ssl_ctx_load_all_certs_from_file(const char *filename)
 end:
   char error_msg[256];
   ERR_error_string_n(ERR_peek_last_error(), error_msg, sizeof(error_msg));
-  BUN__warn__extra_ca_load_failed(filename, error_msg);
+  failure = error_msg;
   ERR_clear_error();
 
   return NULL;
@@ -162,16 +163,31 @@ extern "C" size_t us_bundled_root_certs_der(const uint8_t *const **out_certs, co
 
 // std::call_once, not a flag: concurrent Workers must block until the list is
 // fully parsed rather than observe a half-built STACK_OF(X509).
+struct us_extra_certs_t {
+  STACK_OF(X509) *certs = nullptr;
+  std::string failure;
+};
+
+static const us_extra_certs_t &us_load_extra_certs(const char *filename) {
+  static us_extra_certs_t extra;
+  static std::once_flag once;
+  std::call_once(once, [&]() { extra.certs = us_ssl_ctx_load_all_certs_from_file(filename, extra.failure); });
+  return extra;
+}
+
 STACK_OF(X509) *us_get_root_extra_cert_instances() {
   const char *extra_certs = getenv("NODE_EXTRA_CA_CERTS");
   if (!extra_certs || !extra_certs[0]) return nullptr;
-  static STACK_OF(X509) *root_extra_cert_instances = nullptr;
-  static std::once_flag once;
-  std::call_once(once, [&]() {
-    root_extra_cert_instances = us_ssl_ctx_load_all_certs_from_file(extra_certs);
-  });
-  return root_extra_cert_instances;
+  const us_extra_certs_t &extra = us_load_extra_certs(extra_certs);
+  static std::once_flag warned;
+  if (!extra.certs) std::call_once(warned, [&]() { BUN__warn__extra_ca_load_failed(extra_certs, extra.failure.c_str()); });
+  return extra.certs;
 }
+
+// For the thread that loads them ahead of their first use (cert_files.rs).
+extern "C" void us_preload_bundled_root_certs() { us_bundled_roots(); }
+extern "C" void us_preload_extra_root_certs(const char *filename) { us_load_extra_certs(filename); }
+extern "C" void us_preload_system_root_certs() { us_get_root_system_certs(); }
 
 // The file half of X509_STORE_set_default_paths ($SSL_CERT_FILE, else X509_get_default_cert_file(), usually
 // /etc/ssl/cert.pem), trusting exactly what X509_load_cert_crl_file would, but read once per process into a lazy set

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/http.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 416d6684b00bd0c8ee13102d907851f361b252d4ddd32cb3ce064940ccce4df7.
+// Written against that file with the SHA-256 3e8ab221ff635feda1b09308b81a1f0eaadfac0617509e4f23c3031697f7cc05.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 const { isIPv4 } = require("internal/net/isIP");
@@ -17,7 +17,8 @@ const kMadeOverHandle = Symbol("handle");
 const kLeaveHttp = Symbol("kLeaveHttp");
 // On a server socket: the stream that 'upgrade' got in its place, while the body of the request is incomplete.
 const kUpgradeStream = Symbol("kUpgradeStream");
-const kRealListen = Symbol("kRealListen");
+const netSymbols = require("internal/net/symbols");
+const kRealListen: typeof netSymbols.kHTTPRealListen = netSymbols.kHTTPRealListen;
 const noBodySymbol = Symbol("noBody");
 const tlsSymbol = Symbol("tls");
 const kAbortController = Symbol.for("kAbortController");
@@ -205,7 +206,7 @@ function onDataIncomingMessage(
   // inactivity timeout (socket.setTimeout / server.timeout) further out, like
   // Node.js does for reads on the socket.
   const socket = this.socket;
-  if (socket?.timeout) socket._unrefTimer?.();
+  if (socket?.timeout || socket?._parent) socket._unrefTimer?.();
   return takeBodyDataInFull(this, socket, chunk, isLast);
 }
 
@@ -363,7 +364,19 @@ const getMaxHTTPHeaderSize: () => number = $bindgen("node_http_binding.bind.ts",
 const RE_CONN_CLOSE = /(?:^|\W)close(?:$|\W)/i;
 const kOutHeaders = Symbol("kOutHeaders");
 const kNeedDrain = Symbol("kNeedDrain");
-const kFinishesWithoutLastWrite = Symbol("kFinishesWithoutLastWrite");
+const kWritableFinished = Symbol("kWritableFinished");
+const kEndCallbacks = Symbol("kEndCallbacks");
+const kFlushError = Symbol("kFlushError");
+
+// As for a Writable: null once the message has finished, or else the error that kept it from being flushed.
+function flushEndCallbacks(msg: $Node.OutgoingMessage, err: Error | null): void {
+  if (err === null) msg[kWritableFinished] = true;
+  else msg[kFlushError] = err;
+  const callbacks = msg[kEndCallbacks];
+  if (!callbacks) return;
+  msg[kEndCallbacks] = null;
+  for (let i = 0; i < callbacks.length; i++) callbacks[i](err);
+}
 const kFailHeldWrites = Symbol("kFailHeldWrites");
 const kErrored = Symbol("errored");
 const kHighWaterMark = Symbol("kHighWaterMark");
@@ -418,6 +431,7 @@ declare global {
       setTimeout?(msecs: number, callback?: () => void): this | undefined;
       destroySoon?(): void;
       _unrefTimer?(): void;
+      _parent?: Socket | null;
       /** The HTTP side of the connection, while the native listener parses it. */
       [kHandle]?: NodeHTTPServerSocket;
       [kCloseCallback]?: (this: HttpSocket) => void;
@@ -470,8 +484,9 @@ declare global {
       [kUniqueHeaders]?: Set<string> | null;
       /** Of a `ServerResponse`. */
       [kHandle]?: NodeHTTPResponse | null;
-      /** Only `ServerResponse.prototype` has it, until the message fails what it holds. */
-      [kFinishesWithoutLastWrite]?: boolean;
+      [kWritableFinished]: boolean;
+      [kEndCallbacks]: HttpWriteCallback[] | null;
+      [kFlushError]: Error | null;
       /** Whether the message held anything. */
       [kFailHeldWrites](error?: Error): boolean;
     }
@@ -690,6 +705,7 @@ export {
   emitErrorNextTickIfErrorListenerNT,
   eofInProgress,
   fakeSocketSymbol,
+  flushEndCallbacks,
   getMaxHTTPHeaderSize,
   httpServerParts,
   isTlsSymbol,
@@ -699,9 +715,10 @@ export {
   kChunkedLength,
   kCloseCallback,
   kCorked,
+  kEndCallbacks,
   kErrored,
   kFailHeldWrites,
-  kFinishesWithoutLastWrite,
+  kFlushError,
   kHandle,
   kHeaderSource,
   kHighWaterMark,
@@ -723,6 +740,7 @@ export {
   kUniqueHeaders,
   kUpgradeStream,
   kWaitForProxyTunnel,
+  kWritableFinished,
   loadAllOfNodeHttp,
   noBodySymbol,
   nop,

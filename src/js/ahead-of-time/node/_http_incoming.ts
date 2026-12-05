@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_incoming.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 7470c1fa258f956881da850ac8274fccea7e1117be92340f4c743d264de38c76.
+// Written against that file with the SHA-256 b4716cda632c5d338e93e93b037320ae7503c0c3d82705e8329b774d75b3f46f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_incoming"
@@ -44,9 +44,12 @@ const {
 } = http;
 // A symbol taken out of a pattern is a plain `symbol` for the type checker, and what it keys is untyped.
 const kCapture: typeof shared.kCapture = shared.kCapture;
+const domainHooks = shared.domainHooks;
 const kShapeMode: typeof shared.kShapeMode = shared.kShapeMode;
 const abortedSymbol: typeof http.abortedSymbol = http.abortedSymbol;
 const kAbortController: typeof http.kAbortController = http.kAbortController;
+// `null` until the signal is read, then what ties it to the socket, and `false` once the exchange is over.
+const kAbortSignalState = Symbol("kAbortSignalState");
 const eofInProgress: typeof http.eofInProgress = http.eofInProgress;
 const kHandle: typeof http.kHandle = http.kHandle;
 const kMadeOverHandle: typeof http.kMadeOverHandle = http.kMadeOverHandle;
@@ -208,6 +211,7 @@ declare global {
       [kTrailersDistinct]?: Dictionary<string[]>;
       [kTrailersCount]: number;
       [kAbortController]: AbortController | null;
+      [kAbortSignalState]: { socket: HttpSocket; listener: () => void } | false | null;
     }
 
     /** A stream that a program passes to a response in place of a request, with the members that the response reads. */
@@ -279,6 +283,7 @@ function IncomingMessage(
     this[kTrailersCount] = 0;
     this.rawTrailers = rawTrailers;
     this[kAbortController] = null;
+    this[kAbortSignalState] = null;
     this.url = nativeUrl!;
     this.method = nativeMethod!;
     this[kHandle] = nativeHandle;
@@ -288,6 +293,10 @@ function IncomingMessage(
     this.upgrade = null;
     this._events = events as unknown as $Node.Events;
     this._readableState = state;
+    if (domainHooks.bindEmitter !== undefined) {
+      ("unlikely");
+      domainHooks.bindEmitter(this);
+    }
     this[kShapeMode] = true;
     this._maxListeners ??= undefined;
     if ((this[kCapture] = EventEmitterPrototype[kCapture])) {
@@ -312,6 +321,7 @@ function IncomingMessage(
   this[kTrailersCount] = 0;
   this.rawTrailers = [];
   this[kAbortController] = null;
+  this[kAbortSignalState] = null;
 
   if (isFromNativeServer) {
     this.url = nativeUrl!;
@@ -557,17 +567,36 @@ ObjectDefineProperty(IncomingMessage.prototype, "signal", {
     if (this[kAbortController] === null) {
       const ac: AbortController = new AbortController();
       this[kAbortController] = ac;
-      if (this.destroyed) {
+      if (this.destroyed && (!this.readableEnded || !this.complete)) {
         ac.abort();
-      } else {
-        this.once("close", function () {
-          ac.abort();
-        });
+      } else if (this[kAbortSignalState] === null) {
+        attachAbortSignal(this);
       }
     }
     return this[kAbortController]!.signal;
   },
 });
+
+function attachAbortSignal(self: $Node.IncomingMessage): void {
+  const socket = self.socket;
+  if (!socket) return;
+  if (socket.destroyed) return abortSignal(self);
+
+  const listener = abortSignal.bind(undefined, self);
+  self[kAbortSignalState] = { socket, listener };
+  socket.once("close", listener);
+}
+
+function detachAbortSignal(self: $Node.IncomingMessage): void {
+  const attached = self[kAbortSignalState];
+  self[kAbortSignalState] = false;
+  if (attached) attached.socket.removeListener("close", attached.listener);
+}
+
+function abortSignal(self: $Node.IncomingMessage): void {
+  detachAbortSignal(self);
+  self[kAbortController]?.abort();
+}
 
 // Like Node.js: req.setTimeout configures the inactivity timeout of the
 // underlying socket; the 'timeout' event itself reaches the request through
@@ -669,6 +698,7 @@ const incomingMessageDestroy = function _destroy(
   if (shouldEmitAborted) {
     this[abortedSymbol] = true;
     this.emit("aborted");
+    abortSignal(this);
   }
 
   const handle = this[kHandle] as $Node.NodeHTTPResponse | undefined;
@@ -1975,4 +2005,4 @@ function onError(self: $Node.IncomingMessage, error: Error | null | undefined, c
 
 http.responseRoad.IncomingMessage = IncomingMessage;
 
-export { IncomingMessage, kReqShouldKeepAlive, readStart, readStop };
+export { IncomingMessage, detachAbortSignal, kReqShouldKeepAlive, readStart, readStop };

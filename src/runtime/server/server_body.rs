@@ -233,7 +233,7 @@ impl AnyRoute {
         let mut route_path = Path::from(b"/");
         let relative_path = Path::relative(cwd, &abs_path);
         route_path.push_inside(&strings::replace_char(&relative_path, b'\\', b'/'));
-        let is_index_route = path.path().slice() == index_path;
+        let is_index_route = path.path().as_written() == index_path;
 
         let Some(headers_js) = argument.get(init_ctx.global, b"headers")? else {
             return Ok(None);
@@ -1367,7 +1367,8 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         // fetch() can respond. |Connection| isn't checked: it's hop-by-hop, so a proxy may have
         // rewritten it.
         if !header_has_token(&upgrade_header, b"websocket")
-            || !is_valid_sec_websocket_key(&sec_websocket_key)
+            || !(is_valid_sec_websocket_key(&sec_websocket_key)
+                || (bun_jsc::debugger::is_debugger_thread() && !sec_websocket_key.is_empty()))
         {
             return Ok(false);
         }
@@ -2455,6 +2456,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         };
         let handlers =
             crate::socket::Handlers::from_js(global, table, crate::socket::SocketMode::Server)?;
+        handlers.owner.set(crate::socket::HandlersOwner::NodeNet);
         extern "C" fn on_filter<const SSL: bool, const DEBUG: bool>(
             socket: *mut uws_sys::us_socket_t,
             event: i32,

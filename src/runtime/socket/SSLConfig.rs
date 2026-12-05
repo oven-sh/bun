@@ -299,6 +299,9 @@ fn handle_path(
             )
             .throw());
     }
+    let pinned = bun_sys::permission::pin(name);
+    let name = pinned.as_deref().unwrap_or(name);
+    crate::permission::check(global, crate::permission::Scope::FileSystemRead, name)?;
     // Opened later (for fetch, on the HTTP thread), and the SSL_CTX caches key on this string.
     let mut path = if cfg!(windows) || !bun_paths::is_absolute(name) {
         bun_paths::Path::from_top_level_dir()

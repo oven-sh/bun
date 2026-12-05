@@ -351,7 +351,9 @@ public:
             const bool messageOpen = nodeHttpData->lastMessageStartMs != 0;
             /* The parser still counts the body of a head that onData refused. */
             const bool refusedHead = !messageOpen && (data->state & HttpResponseData<SSL>::HTTP_NODE_PARSING_STOPPED) && nodeHttpData->parseError == HTTP_PARSER_ERROR_NONE;
-            idle = refusedHead || (!(messageOpen && data->inStream != nullptr) && !data->hasIncompleteRequestBody() && !data->hasBufferedPartialRequestHeaders());
+            /* Nor is it for a program that reads the socket itself. */
+            const bool hasReader = data->inStream != nullptr || (data->state & HttpResponseData<SSL>::HTTP_NODE_RAW_READS);
+            idle = refusedHead || (!(messageOpen && hasReader) && !data->hasIncompleteRequestBody() && !data->hasBufferedPartialRequestHeaders());
             if (idle && messageOpen && !Super::hasFullyDrained()) {
                 /* The handler of this request still runs and its response has unsent bytes: close when they are out. */
                 data->state |= HttpResponseData<SSL>::HTTP_CLOSE_WHEN_IDLE;
@@ -828,10 +830,64 @@ public:
             this->uncork();
         }
     }
+    /* node:http sends the writes of one tick as one chunk. The next write() adds to the chunk before it, if that has not left. */
+    void joinNextChunk() {
+        getHttpResponseData()->state |= HttpResponseData<SSL>::HTTP_NODE_JOINS_NEXT_CHUNK;
+    }
+
+    bool addToCorkedChunk(std::string_view data, std::string_view tail) {
+        LoopData *loopData = Super::getLoopData();
+        int slot = loopData->findCorkSlot(this);
+        if (slot == LoopData::INVALID_CORK_SLOT || data.length() > LoopData::CORK_COPY_MAX) {
+            return false;
+        }
+        auto *s = loopData->getCorkSlot(slot);
+        if (!s->chunkEnd || s->chunkEnd != s->offset) {
+            return false;
+        }
+        const size_t oldLength = s->chunkEnd - 2 - s->chunkDataStart;
+        char head[CHUNK_HEAD_MAX];
+        const size_t headLength = chunkHead(head, (unsigned int) (oldLength + data.length()));
+        const size_t dataStart = s->chunkHeadStart + headLength;
+        const size_t end = dataStart + oldLength + data.length() + tail.length();
+        if (end > LoopData::CORK_BUFFER_SIZE) {
+            return false;
+        }
+        char *buffer = s->buffer.get();
+        if (dataStart != s->chunkDataStart) {
+            memmove(buffer + dataStart, buffer + s->chunkDataStart, oldLength);
+        }
+        memcpy(buffer + s->chunkHeadStart, head, headLength);
+        memcpy(buffer + dataStart + oldLength, data.data(), data.length());
+        memcpy(buffer + end - tail.length(), tail.data(), tail.length());
+        s->chunkDataStart = (unsigned int) dataStart;
+        s->offset = (unsigned int) end;
+        s->chunkEnd = tail.length() == 2 ? s->offset : 0;
+        loopData->touchCorkSlot(slot);
+        return true;
+    }
+
+    /* The chunk and its framing were just written. They are whole in the cork buffer if it is that long. */
+    void noteCorkedChunk(unsigned int corkedBefore, size_t headLength, size_t length) {
+        LoopData *loopData = Super::getLoopData();
+        int slot = loopData->findCorkSlot(this);
+        if (slot == LoopData::INVALID_CORK_SLOT) {
+            return;
+        }
+        auto *s = loopData->getCorkSlot(slot);
+        if (s->offset == corkedBefore + headLength + length + 2) {
+            s->chunkHeadStart = corkedBefore;
+            s->chunkDataStart = corkedBefore + (unsigned int) headLength;
+            s->chunkEnd = s->offset;
+        }
+    }
+
     /* Write parts of the response in chunking fashion. Starts timeout if failed. */
     /* isLast: the terminating chunk of a chunked body goes out with this one. */
     bool write(std::string_view data, size_t *writtenPtr = nullptr, bool isLast = false) {
         writeStatus(HTTP_200_OK);
+        const bool joinsChunk = getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_NODE_JOINS_NEXT_CHUNK;
+        getHttpResponseData()->state &= ~HttpResponseData<SSL>::HTTP_NODE_JOINS_NEXT_CHUNK;
 
         /* Do not allow sending 0 chunks, they mark end of response */
         if (data.empty()) {
@@ -884,8 +940,24 @@ public:
         if (isChunked()) {
             chunkHeadLength = chunkHead(chunkHeadBuffer, (unsigned int) data.length());
             chunkTail = isLast ? "\r\n0\r\n\r\n" : "\r\n";
+            if (joinsChunk && addToCorkedChunk(data, chunkTail)) {
+                this->resetTimeout();
+                if (writtenPtr) {
+                    *writtenPtr = length;
+                }
+                return true;
+            }
+        }
+        const bool canBeJoined = chunkHeadLength && !isLast && length <= LoopData::CORK_COPY_MAX;
+        unsigned int corkedBefore = 0;
+        if (canBeJoined) {
+            int slot = Super::getLoopData()->findCorkSlot(this);
+            corkedBefore = slot != LoopData::INVALID_CORK_SLOT ? Super::getLoopData()->getCorkSlot(slot)->offset : 0;
         }
         auto [written, failed] = Super::writeFramed({chunkHeadBuffer, chunkHeadLength}, data.data(), length, chunkTail);
+        if (canBeJoined) {
+            noteCorkedChunk(corkedBefore, chunkHeadLength, length);
+        }
 
         /* Reset timeout on each sended chunk */
         this->resetTimeout();

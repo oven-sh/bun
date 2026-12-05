@@ -478,7 +478,13 @@ describe.each(["http", "https"])("%s: a response is the same whether or not it w
         [false, true].map(waits => exchange(waits, request, handler, options)),
       );
       expect(atOnce.received).toStartWith("HTTP/1.1 ");
-      expect(waited).toEqual({ received: AHEAD + atOnce.received, log: atOnce.log });
+      // Only a response that has the connection sends the writes of a tick as one chunk, like in Node.
+      const unframed = (received: string) =>
+        name.startsWith("write() and end()") ? received.replace(/\r\n[1-9a-f][0-9a-f]*\r\n/g, "") : received;
+      expect({ ...waited, received: unframed(waited.received) }).toEqual({
+        received: unframed(AHEAD + atOnce.received),
+        log: atOnce.log,
+      });
     });
   }
 });
@@ -509,8 +515,8 @@ describe("a response that waits for the connection", () => {
       "/1 finish",
       "/1 close",
       "write()",
-      "/2 finish",
       "end()",
+      "/2 finish",
       "/2 close",
     ]);
   });
@@ -543,7 +549,7 @@ describe("a response that waits for the connection", () => {
     );
     client.socket.write(get("/1") + get("/2"));
     await closed;
-    expect(seen).toEqual(["write() /2", "finish /2", "end() /2"]);
+    expect(seen).toEqual(["write() /2", "end() /2", "finish /2"]);
   });
 
   test("keeps the buffers it was given alive, and lets go of them when the client leaves", async () => {

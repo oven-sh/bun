@@ -3672,6 +3672,42 @@ describe("throwing 'secureConnect' listener", () => {
     expect(JSON.parse(stdout.trim())).toEqual({ uncaught: "boom-secureConnect", socketError: null });
     expect(exitCode).toBe(0);
   });
+
+  // The server still listens, so a report that the process survives would
+  // leave it running, and the immediate is work that a later exit would still
+  // run. Node v26.3.0 prints the error and exits 1 at the throw.
+  it("ends the process when nothing listens for uncaughtException", async () => {
+    const script = `
+      const tlsMod = require("node:tls");
+      const server = tlsMod.createServer(${JSON.stringify(COMMON_CERT_)}, function onConn() {});
+      server.listen(0, "127.0.0.1", function onListen() {
+        const client = tlsMod.connect({
+          port: server.address().port,
+          host: "127.0.0.1",
+          rejectUnauthorized: false,
+        });
+        client.on("secureConnect", function onSecureConnect() {
+          setImmediate(() => console.log("immediate-ran"));
+          throw new Error("boom-secureConnect");
+        });
+        client.on("error", function onError(err) {
+          console.log("socket-error:" + err.message);
+        });
+      });
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "",
+      stderr: expect.stringContaining("boom-secureConnect"),
+      exitCode: 1,
+    });
+  });
 });
 
 describe.concurrent("a client paused while connecting", () => {
@@ -7512,4 +7548,62 @@ describe("large writes and reads of a TLS socket over a Duplex", () => {
       intact: true,
     });
   });
+});
+
+it("unref() of a TLSSocket over a TLSSocket lets the process exit", async () => {
+  const inner = tls.createServer(COMMON_CERT_, socket => socket.on("error", () => {}).write("hello"));
+  await using outer = tls.createServer(COMMON_CERT_, socket =>
+    inner.emit(
+      "connection",
+      socket.on("error", () => {}),
+    ),
+  );
+  await once(outer.listen(0, "127.0.0.1"), "listening");
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const tls = require("node:tls");
+       const socket = tls.connect({ host: "127.0.0.1", port: ${(outer.address() as AddressInfo).port}, rejectUnauthorized: false }, () => {
+         const inner = tls.connect({ socket, rejectUnauthorized: false });
+         inner.once("data", data => (console.log(String(data)), inner.unref()));
+       });`,
+    ],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "hello\n", stderr: "", exitCode: 0 });
+});
+
+it.each(["client", "server"])("what a %s writes until the event loop turns leaves as one record", async writer => {
+  const { promise, resolve, reject } = Promise.withResolvers<string[]>();
+  async function write(socket: tls.TLSSocket) {
+    socket.write("a");
+    await new Promise(tick => process.nextTick(tick));
+    socket.write("b");
+    await new Promise(tick => process.nextTick(tick));
+    socket.write("c");
+    await Promise.resolve();
+    socket.end("d");
+  }
+  function read(socket: tls.TLSSocket) {
+    const chunks: string[] = [];
+    socket.on("data", chunk => chunks.push(String(chunk))).on("end", () => resolve(chunks));
+  }
+  await using server = tls.createServer(COMMON_CERT_, socket => {
+    socket.on("error", reject);
+    (writer === "server" ? write : read)(socket);
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const { port } = server.address() as AddressInfo;
+  const client = tls.connect({ port, host: "127.0.0.1", rejectUnauthorized: false }, () => {
+    (writer === "client" ? write : read)(client);
+  });
+  client.on("error", reject);
+  try {
+    expect(await promise).toEqual(["a", "bcd"]);
+  } finally {
+    client.destroy();
+  }
 });

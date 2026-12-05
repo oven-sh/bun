@@ -228,6 +228,8 @@ pub struct FetchTasklet {
     pub(crate) tracker: AsyncTaskTracker,
     /// JS thread only.
     trace: Option<Box<FetchTrace>>,
+    /// Under `mutex`. Only in a program that has loaded `node:perf_hooks`.
+    resource_timing: Option<Box<ResourceTiming>>,
 
     pub(crate) ref_count: bun_ptr::ThreadSafeRefCount<FetchTasklet>,
 }
@@ -805,6 +807,10 @@ impl FetchTasklet {
             }
             // Rebound so that it drops before `_context`.
             let _js_ref = js_ref;
+            if is_done && let Some(timing) = (*this).resource_timing.take() {
+                let url = &(&(*this).url_proxy_buffer)[..(*this).url_len];
+                timing.publish(&(*this).global_this, url);
+            }
             let result = (*this).update_progress(vm, lock, is_done);
             if let Some((fail, update)) = deferred_failure.zip(next_update) {
                 // This run delivered the bytes, and the HTTP thread is done. The next one fails the body.
@@ -2051,6 +2057,7 @@ impl FetchTasklet {
             mutex: Mutex::new(),
             tracker: AsyncTaskTracker::init(cx.vm()),
             trace: None,
+            resource_timing: ResourceTiming::start(cx.vm()),
             ref_count: bun_ptr::ThreadSafeRefCount::init(),
         });
 
@@ -2072,6 +2079,7 @@ impl FetchTasklet {
             } => http::ProxySettings::from_explicit(href, env, *respect_no_proxy),
             // A unix socket is the whole route; the proxy env never applies to it.
             ProxyPolicy::Env if !fetch_tasklet.unix_socket_path.is_empty() => None,
+            ProxyPolicy::Settings(settings) => Some(settings.clone()),
             ProxyPolicy::Env => http::ProxySettings::from_env(env),
         };
         // Hop-0 proxy borrows the boxed `ProxySettings` heap storage, which is
@@ -2167,6 +2175,7 @@ impl FetchTasklet {
             HTTPRequestBody::ReadableStream(_)
         );
         http.client.flags.is_streaming_request_body = is_stream;
+        http.client.flags.proxies_like_node = super::node_mode::is_on();
         http.client.flags.forced_protocol = fetch_options.forced_protocol;
         http.client.flags.unfinished_stream = http::UnfinishedStream::Accept;
         if fetch_tasklet.upgraded_connection {
@@ -2619,6 +2628,9 @@ impl FetchTasklet {
         if let Some(metadata) = task_ref.result.metadata.take().or(prev_metadata) {
             bun_output::scoped_log!(FetchTasklet, "added callback metadata");
             if task_ref.metadata.is_none() {
+                if let Some(timing) = &mut task_ref.resource_timing {
+                    timing.did_receive_head(metadata.status_code());
+                }
                 task_ref.metadata = Some(metadata);
             }
 
@@ -2626,6 +2638,10 @@ impl FetchTasklet {
         }
 
         let success = task_ref.result.is_success();
+
+        if let Some(timing) = &mut task_ref.resource_timing {
+            timing.did_receive_body(body.len().max(body_owned.len()), &task_ref.result);
+        }
 
         if task_ref.signal_store.body_receive_mode() == BodyReceiveMode::Abandoned {
             if task_ref.scheduled_response_buffer.list.capacity() > 0 {
@@ -2706,6 +2722,74 @@ impl FetchTasklet {
         drop(lock);
         // This thread's ref keeps the ticket alive across the post.
         Self::from_raw_ref(task).ticket().post(update);
+    }
+}
+
+/// The `resource` entry of the performance timeline. Mirrors `FetchResourceTiming` in Performance.cpp.
+#[repr(C)]
+#[derive(Default)]
+struct ResourceTimes {
+    start: f64,
+    response_start: f64,
+    response_end: f64,
+    encoded_body_size: f64,
+    decoded_body_size: f64,
+    status: u32,
+}
+
+struct ResourceTiming {
+    origin: std::time::Instant,
+    times: ResourceTimes,
+}
+
+unsafe extern "C" {
+    safe fn Bun__Performance__wantsResourceTimings(global: &JSGlobalObject) -> bool;
+    safe fn Bun__Performance__addFetchTiming(
+        global: &JSGlobalObject,
+        url: &BunString,
+        times: &ResourceTimes,
+    );
+}
+
+impl ResourceTiming {
+    #[inline]
+    fn start(vm: &VirtualMachine) -> Option<Box<Self>> {
+        if !vm.node_timing.is_observed() || !Bun__Performance__wantsResourceTimings(vm.global()) {
+            return None;
+        }
+        let mut timing = Box::new(Self {
+            origin: vm.origin_timer,
+            times: ResourceTimes::default(),
+        });
+        timing.times.start = timing.now();
+        Some(timing)
+    }
+
+    fn now(&self) -> f64 {
+        self.origin.elapsed().as_nanos() as f64 / 1e6
+    }
+
+    fn did_receive_head(&mut self, status: u32) {
+        self.times.response_start = self.now();
+        self.times.status = status;
+    }
+
+    fn did_receive_body(&mut self, len: usize, result: &HTTPClientResult<'_>) {
+        self.times.decoded_body_size += len as f64;
+        self.times.encoded_body_size = match result.body_size {
+            http::BodySize::ContentLength(size) | http::BodySize::TotalReceived(size) => {
+                size as f64
+            }
+            http::BodySize::Unknown => self.times.decoded_body_size,
+        };
+        self.times.response_end = self.now();
+    }
+
+    /// Runs no script.
+    fn publish(&self, global: &JSGlobalObject, url: &[u8]) {
+        if self.times.status != 0 && global.bun_vm().script_allowed() {
+            Bun__Performance__addFetchTiming(global, &BunString::clone_utf8(url), &self.times);
+        }
     }
 }
 
@@ -2796,6 +2880,7 @@ pub(crate) enum ProxyPolicy {
     Env,
     /// `proxy: false`.
     Direct,
+    Settings(Box<http::ProxySettings>),
     /// `href` (borrowing `url_proxy_buffer`), for every hop `NO_PROXY` does not
     /// exempt when it is respected.
     Explicit {

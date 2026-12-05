@@ -95,3 +95,63 @@ test("a request on a socket whose _readableState is null is answered with an emp
   ]);
   expect(exitCode).toBe(0);
 });
+
+test("a replaced socket.write() gets the bytes of each response, in the order of the requests", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      /* js */ `
+        const http = require("node:http");
+        const net = require("node:net");
+        let seen = "";
+        const server = http.createServer((req, res) => {
+          res.sendDate = false;
+          res.on("close", () => console.log("close", req.url, res.writableFinished));
+          if (req.url === "/native") return res.end("native");
+          if (req.url === "/replace") {
+            const write = req.socket.write;
+            req.socket.write = function (chunk) {
+              seen += chunk;
+              return write.apply(this, arguments);
+            };
+            res.writeHead(201, { a: "b" });
+            res.statusCode = 500;
+            return setImmediate(() => res.end("late"));
+          }
+          res.end("last");
+        });
+        server.listen(0, () => {
+          const client = net.connect(server.address().port);
+          let wire = "";
+          const get = (url, more = "") => "GET " + url + " HTTP/1.1\\r\\nHost: a\\r\\n" + more + "\\r\\n";
+          client.write(get("/native") + get("/replace"));
+          client.on("data", chunk => {
+            wire += chunk;
+            if (wire.endsWith("0\\r\\n\\r\\n")) client.write(get("/last", "Connection: close\\r\\n"));
+          });
+          client.on("end", () => {
+            console.log(JSON.stringify(seen));
+            console.log(wire.endsWith("native" + seen));
+            server.close();
+          });
+        });
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout.trim().split("\n")).toEqual([
+    "close /native true",
+    "close /replace true",
+    "close /last true",
+    JSON.stringify(
+      "HTTP/1.1 201 Created\r\na: b\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nlate\r\n0\r\n\r\n" +
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\nlast",
+    ),
+    "true",
+  ]);
+  expect(exitCode).toBe(0);
+});

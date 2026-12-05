@@ -361,6 +361,12 @@ impl<const SSL: bool> HTTPContext<SSL> {
         (socket.ext::<ActiveSocketSlot>()).map(|slot| unsafe { &(*slot).0 })
     }
 
+    #[cfg(not(windows))]
+    pub(crate) fn is_pooled(socket: HTTPSocket<SSL>) -> bool {
+        Self::ext_slot(&socket)
+            .is_some_and(|slot| Self::get_tagged(slot.get()).is::<PooledSocket<SSL>>())
+    }
+
     #[inline]
     fn set_socket_ext(socket: HTTPSocket<SSL>, tagged: ActiveSocket<SSL>) {
         if let Some(slot) = Self::ext_slot(&socket) {

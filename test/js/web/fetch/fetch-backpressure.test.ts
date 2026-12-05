@@ -3071,7 +3071,7 @@ describe.concurrent("S3 receive backpressure", () => {
     );
     expect({ name: err?.name, message: err?.message, completed: bucket.completed() }).toEqual({
       name: "AbortError",
-      message: "The operation was aborted.",
+      message: "This operation was aborted",
       completed: 0,
     });
   });

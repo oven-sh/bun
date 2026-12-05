@@ -4,12 +4,15 @@ const { Agent } = httpAgent;
 const { ClientRequest } = require("node:_http_client");
 const { validateHeaderName, validateHeaderValue, parsers } = require("node:_http_common");
 const { IncomingMessage } = require("node:_http_incoming");
-const { OutgoingMessage } = require("node:_http_outgoing");
+const { OutgoingMessage, isValidHeaderName, isValidHeaderValue } = require("node:_http_outgoing");
 const { Server, ServerResponse, _connectionListener } = require("node:_http_server");
 
 const { METHODS, STATUS_CODES, setMaxHTTPHeaderSize, getMaxHTTPHeaderSize } = require("internal/http");
 
-if (process.env.NODE_DEBUG) require("node:util").debuglog("http");
+if (process.env.NODE_DEBUG) {
+  const { debuglog, debuglogImpl } = require("internal/util/debuglog");
+  debuglogImpl(debuglog("http").enabled, "HTTP");
+}
 
 function createServer(options, callback) {
   return new Server(options, callback);
@@ -39,6 +42,40 @@ function get(url, options, cb) {
   return req;
 }
 
+const mask: (
+  source: ArrayBufferView,
+  key: ArrayBufferView,
+  output: ArrayBufferView,
+  offset: number,
+  length: number,
+) => void = $bindgen("node_http_binding.bind.ts", "websocketMask");
+
+function validateView(value, name) {
+  if (!ArrayBuffer.isView(value)) throw $ERR_INVALID_ARG_TYPE(name, ["Buffer", "TypedArray", "DataView"], value);
+}
+
+function validateMask(key) {
+  validateView(key, "mask");
+  if (key.byteLength !== 4) throw $ERR_INVALID_ARG_VALUE("mask", key, "must be 4 bytes long");
+}
+
+function websocketMask(source, key, output, offset, length) {
+  validateView(source, "source");
+  validateMask(key);
+  validateView(output, "output");
+  const outputLength = output.byteLength;
+  validateInteger(offset, "offset", 0, outputLength);
+  validateInteger(length, "length", 0, source.byteLength);
+  if (length > outputLength - offset) throw $ERR_OUT_OF_RANGE("length", `<= ${outputLength - offset}`, length);
+  mask(source, key, output, offset, length);
+}
+
+function websocketUnmask(buffer, key) {
+  validateView(buffer, "buffer");
+  validateMask(key);
+  mask(buffer, key, buffer, 0, buffer.byteLength);
+}
+
 const http_exports = {
   _connectionListener,
   Agent,
@@ -56,6 +93,8 @@ const http_exports = {
   set maxHeaderSize(value) {
     setMaxHTTPHeaderSize(value);
   },
+  isValidHeaderName,
+  isValidHeaderValue,
   validateHeaderName,
   validateHeaderValue,
   setMaxIdleHTTPParsers(max) {
@@ -63,6 +102,8 @@ const http_exports = {
     parsers.max = max;
   },
   setGlobalProxyFromEnv,
+  websocketMask,
+  websocketUnmask,
   // Assigning http.globalAgent must affect the agent used by http.request
   // (which reads it from the node:_http_agent module), like Node.js.
   get globalAgent() {
@@ -85,7 +126,7 @@ function noopRestore() {}
 // Points the global http and
 // https agents at the proxy servers configured through the given environment
 // variables, returning a function that restores the previous agents.
-// (The fetch() global dispatcher half is not applicable here.)
+// fetch() follows only in an executable that was started as `node`.
 function setGlobalProxyFromEnv(env = process.env) {
   validateObject(env, "proxyEnv");
   const { parseProxyUrl, redactInvalidProxyUrl } = require("internal/http");
@@ -101,6 +142,14 @@ function setGlobalProxyFromEnv(env = process.env) {
   }
   if (httpsProxy !== null && URL.canParse(httpsProxy) === false) {
     throw $ERR_PROXY_INVALID_CONFIG(redactInvalidProxyUrl(httpsProxy));
+  }
+
+  let undici, originalDispatcher;
+  if (require("internal/options").startedAsNode()) {
+    undici = require("../thirdparty/undici");
+    originalDispatcher = undici.getGlobalDispatcher();
+    const noProxy = env.no_proxy || env.NO_PROXY;
+    undici.setGlobalDispatcher(new undici.EnvHttpProxyAgent({ __proto__: null, httpProxy, httpsProxy, noProxy }));
   }
 
   let originalHttpsAgent, originalHttpAgent;
@@ -125,6 +174,7 @@ function setGlobalProxyFromEnv(env = process.env) {
   }
 
   return function restore() {
+    undici?.setGlobalDispatcher(originalDispatcher);
     if (originalHttpAgent !== undefined) {
       httpAgent.globalAgent = originalHttpAgent;
     }

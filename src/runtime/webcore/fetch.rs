@@ -43,6 +43,8 @@ pub(crate) use self::fetch_session::FetchSession;
 pub(crate) mod request_init;
 use self::request_init::{HeadersInit, InitSources, flag};
 
+#[path = "fetch/node_mode.rs"]
+pub(crate) mod node_mode;
 #[path = "fetch/proxy_testing.rs"]
 pub(crate) mod proxy_testing;
 
@@ -256,6 +258,7 @@ fn file_url_unreadable_error(file_blob: &Blob, global_this: &JSGlobalObject) -> 
 
 pub(crate) fn preconnect(cx: &mut JsScope<'_>, url: &BunString) -> JsResult<()> {
     let global_object = cx.global();
+    crate::permission::check(global_object, crate::permission::Scope::Net, b"")?;
 
     let url_str = bun_url::href_from_string(url);
 
@@ -522,6 +525,15 @@ fn fetch_impl(
         url_type = URLType::Blob;
     }
 
+    if url_type == URLType::Remote
+        && let Some(cause) =
+            crate::permission::denied_error(global_this, crate::permission::Scope::Net, url.href)?
+    {
+        let err = global_this.create_type_error_instance(format_args!("fetch failed"));
+        err.put(global_this, b"cause", cause);
+        return Ok(JSPromise::rejected_promise(global_this, err).to_js());
+    }
+
     // **Start with the harmless ones.**
 
     let sources = InitSources {
@@ -590,6 +602,22 @@ fn fetch_impl(
                 fetch_session::SessionHold::from_js(global_this, value).map(Some)
             },
         )?,
+    };
+    let mut dispatcher_proxies = None;
+    let mut follows_dispatcher = false;
+    let session_hold = match session_hold {
+        None if node_mode::is_on() => match node_mode::route(global_this, &sources)? {
+            Some(route) => {
+                dispatcher_proxies = route.proxies;
+                follows_dispatcher = true;
+                Some(fetch_session::SessionHold::from_js(
+                    global_this,
+                    route.session,
+                )?)
+            }
+            None => None,
+        },
+        hold => hold,
     };
     let session = session_hold.as_ref();
 
@@ -754,6 +782,9 @@ fn fetch_impl(
                 unix_socket_path = session.unix().into();
             }
         }
+        if proxy_option.is_some() || request_has_unix {
+            dispatcher_proxies = None;
+        }
         let proxy_option = match (proxy_option, session.and_then(|c| c.proxy())) {
             (None, Some(fetch_session::ProxyOption::Explicit { .. })) if request_has_unix => None,
             (None, Some(from_session)) => Some(from_session.clone()),
@@ -780,6 +811,25 @@ fn fetch_impl(
                 proxy_respects_no_proxy = respect_no_proxy;
             }
         }
+    }
+
+    // A dispatcher's TLS options are for the origin, and a request has one set for both handshakes.
+    if follows_dispatcher
+        && !request_has_tls
+        && match (&proxy, &dispatcher_proxies) {
+            (Some(proxy), _) => proxy.is_https(),
+            (None, Some(settings)) => settings.has_https_proxy(),
+            (None, None) => {
+                !proxy_direct
+                    && unix_socket_path.is_empty()
+                    && http::ProxySettings::from_env(vm.env_loader())
+                        .is_some_and(|settings| settings.has_https_proxy())
+            }
+        }
+    {
+        ssl_config = crate::socket::http_client_defaults(vm);
+        reject_unauthorized = vm.get_tls_reject_unauthorized();
+        session_check_server_identity = false;
     }
 
     let pool = session.map(|c| c.pool()).unwrap_or_default();
@@ -811,10 +861,14 @@ fn fetch_impl(
     //
     // body: BodyInit | null | undefined;
     //
+    let mut body_is_string = false;
     let mut body = sources
         .member(
             |object| match object.fast_get(global_this, jsc::BuiltinName::Body)? {
-                Some(body) => HTTPRequestBody::from_js(&ctx.js_thread(context), body).map(Some),
+                Some(body) => {
+                    body_is_string = body.is_string();
+                    HTTPRequestBody::from_js(&ctx.js_thread(context), body).map(Some)
+                }
                 None => Ok(None),
             },
             |req| {
@@ -861,10 +915,14 @@ fn fetch_impl(
         .unwrap_or_default();
 
     // headers: Headers | undefined;
+    let mut given_headers = JSValue::UNDEFINED;
     let fetch_headers: Option<HeadersInit> = sources
         .member(
             |object| match object.fast_get(global_this, jsc::BuiltinName::Headers)? {
-                Some(headers) => HeadersInit::from_js(global_this, headers).map(Some),
+                Some(headers) => {
+                    given_headers = headers;
+                    HeadersInit::from_js(global_this, headers).map(Some)
+                }
                 None => Ok(None),
             },
             |req| {
@@ -898,6 +956,12 @@ fn fetch_impl(
         None => None,
     };
     drop(fetch_headers);
+    if node_mode::is_on()
+        && given_headers.is_object()
+        && let Some(headers) = &mut headers
+    {
+        node_mode::spell_names_as_given(global_this, headers, given_headers)?;
+    }
 
     if proxy.is_some() && !unix_socket_path.is_empty() {
         let err = ctx.to_type_error(
@@ -1029,6 +1093,13 @@ fn fetch_impl(
             };
             file_path.add_current_drive();
             let temp_file_path: &[u8] = &file_path;
+            if let Some(err) = crate::permission::denied_error(
+                global_this,
+                crate::permission::Scope::FileSystemRead,
+                temp_file_path,
+            )? {
+                return Ok(JSPromise::rejected_promise(global_this, err).to_js());
+            }
 
             url_string = bun_url::file_url_from_string(&StringView::borrow_utf8(temp_file_path));
 
@@ -1181,6 +1252,7 @@ fn fetch_impl(
                     .is_some_and(|env_proxy| env_proxy.is_https());
             if proxy.is_none()
                 && !env_proxy_is_tls
+                && dispatcher_proxies.is_none()
                 && compress.is_none()
                 && http::SendFile::is_eligible(&url)
             {
@@ -1498,6 +1570,14 @@ fn fetch_impl(
         None
     };
     let mut request_headers = headers.take().unwrap_or_default();
+    if node_mode::is_on() {
+        node_mode::add_default_headers(
+            &mut request_headers,
+            url_static.is_https(),
+            body_is_string,
+            disable_decompression,
+        );
+    }
     let fetch_options = FetchOptions {
         method: method.to_ref(&mut request_headers),
         url: url_static,
@@ -1517,8 +1597,11 @@ fn fetch_impl(
                 href,
                 respect_no_proxy: proxy_respects_no_proxy,
             },
-            None if proxy_direct => fetch_tasklet::ProxyPolicy::Direct,
-            None => fetch_tasklet::ProxyPolicy::Env,
+            None => match dispatcher_proxies {
+                Some(settings) => fetch_tasklet::ProxyPolicy::Settings(settings),
+                None if proxy_direct => fetch_tasklet::ProxyPolicy::Direct,
+                None => fetch_tasklet::ProxyPolicy::Env,
+            },
         },
         proxy_headers: proxy_headers.take(),
         url_proxy_buffer: url_proxy_boxed,

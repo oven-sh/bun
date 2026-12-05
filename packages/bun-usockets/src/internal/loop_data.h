@@ -42,6 +42,14 @@ struct us_internal_unresumable_socket_t {
     int code;
 };
 
+/* Written by the thread of the loop, read by any. */
+struct us_loop_metrics_t {
+    /* The ns spent waiting, shifted left by one. During a wait the low bit is set and the time it began at is subtracted, so one load is a consistent reading. */
+    int64_t idle;
+    uint64_t events;
+    uint64_t events_waiting;
+};
+
 struct us_internal_loop_data_t {
     /* Absolute monotonic ns of the next sweep, or -1. Folded into the poll
      * timeout — no timerfd, no EVFILT_TIMER. */
@@ -98,6 +106,8 @@ struct us_internal_loop_data_t {
     /* No later than the earliest staggered connect attempt on this loop, monotonic ns, or -1.
      * Folded into the poll timeout with the sweep. */
     long long connect_next_tick_ns;
+    /* NULL unless somebody can ask for them. */
+    struct us_loop_metrics_t *metrics;
 };
 
 #endif // LOOP_DATA_H

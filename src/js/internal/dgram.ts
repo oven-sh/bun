@@ -18,11 +18,8 @@ const closeFd: (fd: number) => void = $bindgen("udp_socket.bind.ts", "dgramClose
 
 const kStateSymbol = Symbol("state symbol");
 
-// libuv-style error codes for the raw-descriptor surface. This surface is
-// POSIX-only (Windows reports ENOTSUP, like Node's cluster does for shared
-// dgram handles), so the POSIX values are the libuv values.
-const UV_EBADF = -9;
-const UV_EINVAL = -22;
+const UV_EBADF = process.platform === "win32" ? -4083 : -9;
+const UV_EINVAL = process.platform === "win32" ? -4071 : -22;
 
 function uvErrno(err, fallback: number): number {
   return typeof err?.errno === "number" && err.errno < 0 ? err.errno : fallback;
@@ -40,7 +37,7 @@ class UDP {
   #fd = -1;
 
   get fd() {
-    return this.#fd;
+    return process.platform === "win32" ? UV_EBADF : this.#fd;
   }
 
   bind(address: string | null | undefined, port: number | null | undefined, flags: number | null | undefined) {

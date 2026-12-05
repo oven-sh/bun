@@ -157,9 +157,9 @@ describe("net.BlockList and an IPv6 zone id", () => {
     blockList.addRange("fe80::10%eth0", "fe80::20%eth1", "ipv6");
     blockList.addSubnet("fd00::%eth0", 64, "ipv6");
     expect(blockList.rules).toEqual([
+      "Address: IPv6 fe80::9",
       "Subnet: IPv6 fd00::/64",
       "Range: IPv6 fe80::10-fe80::20",
-      "Address: IPv6 fe80::9",
     ]);
     expect(new SocketAddress({ address: "fe80::9%eth0", family: "ipv6" }).address).toBe("fe80::9");
   });
@@ -3638,17 +3638,13 @@ it.concurrent("onread: a callback that throws is an uncaught exception", async (
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stderr).toContain("onread-boom");
-  const lines = stdout.split("\n").filter(Boolean);
   // The throw reaches the uncaught-exception path, not the socket 'error'
-  // handler. Node exits after the first slice; bun reports each throw and
-  // delivers the remaining slices (it does not exit mid-tick on an unhandled
-  // uncaughtException), so whichever slices appear must be the contiguous
-  // prefix of the stream with no gap and no 'socket-error'.
-  expect(lines[0]).toBe("calls:abcd");
-  expect(lines).not.toContain("socket-error");
-  expect(["calls:abcd", "calls:abcd,efgh", "calls:abcd,efgh,ijkl"]).toEqual(expect.arrayContaining(lines));
-  expect(exitCode).toBe(1);
+  // handler, and ends the process after the first slice, as in node.
+  expect({ lines: stdout.split("\n").filter(Boolean), stderr, exitCode }).toEqual({
+    lines: ["calls:abcd"],
+    stderr: expect.stringContaining("onread-boom"),
+    exitCode: 1,
+  });
 });
 
 // Node bounds each kernel read to the onread buffer's size, so a throw that is
@@ -6290,4 +6286,51 @@ describe.concurrent.skipIf(!isWindows)("named pipes", () => {
       expect(await run(prelude + script, pipeName())).toEqual(successResult("up\n"));
     });
   });
+});
+
+it("a SocketAddress is cloneable", () => {
+  const options = { address: "fe::2", family: "ipv6", flowlabel: 3, port: 513 } as const;
+  const clone = structuredClone(new SocketAddress(options));
+  expect(SocketAddress.isSocketAddress(clone)).toBe(true);
+  expect(clone.toJSON()).toEqual(options);
+});
+
+it("a socket reads and writes through a handle of the program's", async () => {
+  const { streamBaseState, kReadBytesOrError } = (process as any).binding("stream_wrap");
+  const { UV_EOF } = (process as any).binding("uv");
+  const calls: string[] = [];
+  const handle: any = {
+    readStart: () => 0,
+    readStop: () => 0,
+    writeUtf8String(req, text) {
+      calls.push(text);
+      req.async = true;
+      setImmediate(() => {
+        const bytes = new TextEncoder().encode(text.toUpperCase());
+        streamBaseState[kReadBytesOrError] = bytes.length;
+        handle.onread(bytes.buffer);
+        req.oncomplete(0);
+      });
+      return 0;
+    },
+    shutdown(req) {
+      calls.push("shutdown");
+      setImmediate(() => {
+        req.oncomplete(0);
+        streamBaseState[kReadBytesOrError] = UV_EOF;
+        handle.onread();
+      });
+      return 0;
+    },
+    close(callback) {
+      calls.push("close");
+      setImmediate(callback);
+    },
+  };
+
+  const socket = new Socket({ handle } as any);
+  let received = "";
+  socket.on("data", chunk => (received += chunk)).end("abc");
+  await once(socket, "close");
+  expect({ received, calls }).toEqual({ received: "ABC", calls: ["abc", "shutdown", "close"] });
 });

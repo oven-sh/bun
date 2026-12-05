@@ -114,6 +114,10 @@ test("https.Server extends tls.Server, not http.Server", () => {
     "Symbol(kClusterFauxListen)",
     "Symbol(kForeignListener)",
     "Symbol(kRealListen)",
+    "Symbol(messaging_deserialize_symbol)",
+    "Symbol(messaging_transfer_list_symbol)",
+    "Symbol(messaging_transfer_symbol)",
+    "_setupWorker",
     "getsockname",
   ]);
 });
@@ -361,14 +365,23 @@ describe.concurrent("a listening https.Server emits the events of a tls.Server",
     async who => {
       const labels: string[] = [];
       const onLine = (line: Buffer) => void labels.push(line.toString("latin1").split(" ")[0]);
-      await using server = https.createServer(validCert, (_req, res) => res.end());
-      if (who === "socket") server.on("connection", socket => socket.on("keylog", onLine));
-      else server.on("keylog", onLine);
+      // 'connection' has the TCP socket. This is where the TLSSocket shows up ahead of the first line.
+      function ALPNCallback(this: tls.TLSSocket) {
+        if (who === "socket") this.on("keylog", onLine);
+        return "http/1.1";
+      }
+      await using server = https.createServer({ ...validCert, ALPNCallback }, (_req, res) => res.end());
+      if (who !== "socket") server.on("keylog", onLine);
       if (who.includes("emit")) {
         const emit = server.emit;
         server.emit = ((...args: any[]) => void emit.apply(server, args as any)) as any;
       }
-      const client = tls.connect({ port: await listen(server), host: "127.0.0.1", ca: validCert.cert });
+      const client = tls.connect({
+        port: await listen(server),
+        host: "127.0.0.1",
+        ca: validCert.cert,
+        ALPNProtocols: ["http/1.1"],
+      });
       client.resume().write("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
       await once(client, "close");
       expect(labels.sort()).toEqual([

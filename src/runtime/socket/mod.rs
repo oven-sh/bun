@@ -34,7 +34,8 @@ pub(crate) mod fd_pipe;
 pub(crate) mod windows_named_pipe;
 
 mod bundled_root_certs;
-mod cert_files;
+pub(crate) mod cert_compression;
+pub(crate) mod cert_files;
 #[cfg(all(unix, not(target_vendor = "apple")))]
 mod system_certs;
 
@@ -59,7 +60,7 @@ pub(crate) use ssl_config::{SSLConfig, http_client_defaults, resolve_reject_unau
 // submodules compile, re-export instead so
 // `socket_body`/`tls_socket_functions`/`uws_handlers` all agree on one type.
 
-pub(crate) use handlers::{Handlers, SocketConfig};
+pub(crate) use handlers::{Handlers, HandlersOwner, SocketConfig};
 pub(crate) use listener::Listener;
 pub(crate) use socket_address::SocketAddress;
 pub(crate) use socket_body::{

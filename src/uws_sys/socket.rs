@@ -545,6 +545,16 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         }
     }
 
+    /// The seconds between keep-alive probes, and how many can go unanswered. 0 leaves one as it is.
+    pub fn set_keep_alive_probes(&self, interval: u32, count: u32) -> bool {
+        match self.socket {
+            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => {
+                s.set_keepalive_probes(interval, count) == 0
+            }
+            _ => false,
+        }
+    }
+
     /// Set the IP type-of-service. Returns 0 on success or a negative errno;
     /// non-TCP sockets (pipes, duplexes, not-yet-connected) report -EBADF (-9)
     /// the way Node's no-handle fallback does.
@@ -602,6 +612,13 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
     pub fn set_first_flight_before_fin(&self) {
         if let InternalSocket::Connected(s) = self.socket {
             s.set_first_flight_before_fin();
+        }
+    }
+
+    /// A short TLS record ends an `on_data`.
+    pub fn set_splits_short_records(&self, splits: bool) {
+        if let InternalSocket::Connected(s) = self.socket {
+            s.set_splits_short_records(splits);
         }
     }
 

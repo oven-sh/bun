@@ -11,7 +11,7 @@ const kHandle = Symbol("handle");
 const kLeaveHttp = Symbol("kLeaveHttp");
 // On a server socket: the stream that 'upgrade' got in its place, while the body of the request is incomplete.
 const kUpgradeStream = Symbol("kUpgradeStream");
-const kRealListen = Symbol("kRealListen");
+const kRealListen = require("internal/net/symbols").kHTTPRealListen;
 const noBodySymbol = Symbol("noBody");
 const tlsSymbol = Symbol("tls");
 const kAbortController = Symbol.for("kAbortController");
@@ -143,7 +143,7 @@ function onDataIncomingMessage(this: any, chunk, isLast, aborted: NodeHTTPRespon
   // inactivity timeout (socket.setTimeout / server.timeout) further out, like
   // Node.js does for reads on the socket.
   const socket = this.socket;
-  if (socket?.timeout) socket._unrefTimer?.();
+  if (socket?.timeout || socket?._parent) socket._unrefTimer?.();
 
   if (chunk && !this._dumped) {
     if (!this.push(chunk)) {
@@ -283,7 +283,19 @@ const getMaxHTTPHeaderSize = $bindgen("node_http_binding.bind.ts", "getMaxHTTPHe
 const RE_CONN_CLOSE = /(?:^|\W)close(?:$|\W)/i;
 const kOutHeaders = Symbol("kOutHeaders");
 const kNeedDrain = Symbol("kNeedDrain");
-const kFinishesWithoutLastWrite = Symbol("kFinishesWithoutLastWrite");
+const kWritableFinished = Symbol("kWritableFinished");
+const kEndCallbacks = Symbol("kEndCallbacks");
+const kFlushError = Symbol("kFlushError");
+
+// As for a Writable: null once the message has finished, or else the error that kept it from being flushed.
+function flushEndCallbacks(msg, err) {
+  if (err === null) msg[kWritableFinished] = true;
+  else msg[kFlushError] = err;
+  const callbacks = msg[kEndCallbacks];
+  if (!callbacks) return;
+  msg[kEndCallbacks] = null;
+  for (let i = 0; i < callbacks.length; i++) callbacks[i](err);
+}
 const kFailHeldWrites = Symbol("kFailHeldWrites");
 const kProxyConfig = Symbol("kProxyConfig");
 const kWaitForProxyTunnel = Symbol("kWaitForProxyTunnel");
@@ -456,13 +468,15 @@ export {
   emitErrorNextTickIfErrorListenerNT,
   eofInProgress,
   fakeSocketSymbol,
+  flushEndCallbacks,
   getMaxHTTPHeaderSize,
   httpServerParts,
   isTlsSymbol,
   kAbortController,
   kCloseCallback,
+  kEndCallbacks,
   kFailHeldWrites,
-  kFinishesWithoutLastWrite,
+  kFlushError,
   kHandle,
   kHeaderSource,
   kInternalSocketData,
@@ -475,6 +489,7 @@ export {
   kRealListen,
   kUpgradeStream,
   kWaitForProxyTunnel,
+  kWritableFinished,
   noBodySymbol,
   onDataIncomingMessage,
   parseProxyConfigFromEnv,

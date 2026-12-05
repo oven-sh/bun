@@ -1,6 +1,4 @@
 use core::cell::Cell;
-#[cfg(windows)]
-use core::ffi::c_void;
 use core::ffi::{c_int, c_uint};
 use core::ptr::NonNull;
 
@@ -52,7 +50,7 @@ pub struct Loop {
 
     /// A `Box<Rc<Port>>`.
     #[cfg(windows)]
-    pub(crate) port: Cell<*mut c_void>,
+    pub(crate) port: Cell<*mut core::ffi::c_void>,
 
     /// Forces `ready_polls` to the next 16-byte boundary, matching the C
     /// `alignas(LIBUS_EXT_ALIGNMENT)` on `us_loop_t::ready_polls`.
@@ -324,6 +322,30 @@ impl Loop {
         c::us_loop_listens_on(self, fd) != 0
     }
 
+    #[cfg(not(windows))]
+    pub fn for_each_socket(&self, mut callback: &mut dyn FnMut(&crate::us_socket_t, OpenSocket)) {
+        unsafe extern "C" fn each(
+            callback: *mut core::ffi::c_void,
+            socket: &crate::us_socket_t,
+            is_readable: c_int,
+            is_writable: c_int,
+        ) {
+            // SAFETY: the pointer below, which is used during the call only.
+            let callback =
+                unsafe { &mut *callback.cast::<&mut dyn FnMut(&crate::us_socket_t, OpenSocket)>() };
+            let open = OpenSocket {
+                kind: socket.kind(),
+                fd: socket.get_fd().native(),
+                address: core::ptr::from_ref(socket) as usize,
+                is_readable: is_readable != 0,
+                is_writable: is_writable != 0,
+            };
+            callback(socket, open);
+        }
+        // SAFETY: `each` takes the context for what it is.
+        unsafe { c::us_loop_for_each_socket(self, (&raw mut callback).cast(), each) };
+    }
+
     pub fn should_enable_date_header_timer(&self) -> bool {
         self.internal_loop_data.should_enable_date_header_timer()
     }
@@ -398,6 +420,17 @@ mod c {
         pub(super) fn us_loop_close_all_groups(loop_: &Loop) -> c_int;
         #[cfg(not(windows))]
         pub(super) safe fn us_loop_listens_on(loop_: &Loop, fd: c_int) -> c_int;
+        #[cfg(not(windows))]
+        pub(super) fn us_loop_for_each_socket(
+            loop_: &Loop,
+            context: *mut core::ffi::c_void,
+            callback: unsafe extern "C" fn(
+                *mut core::ffi::c_void,
+                &crate::us_socket_t,
+                c_int,
+                c_int,
+            ),
+        );
         pub(super) safe fn uws_get_loop() -> *mut ThreadLoop;
         #[cfg(not(windows))]
         pub(super) safe fn uws_try_get_loop() -> *mut ThreadLoop;
@@ -405,6 +438,15 @@ mod c {
         pub(super) fn uws_loop_flush_pending_writes(loop_: &ThreadLoop);
     }
 }
+#[cfg(not(windows))]
+pub struct OpenSocket {
+    pub kind: crate::SocketKind,
+    pub fd: c_int,
+    pub address: usize,
+    pub is_readable: bool,
+    pub is_writable: bool,
+}
+
 pub use c::us_internal_free_closed_sockets;
 // Raw, for callers on another thread that hold only a pointer (e.g. bun_http's
 // `HTTPThread::wakeup`): `Loop` is `!Sync`.

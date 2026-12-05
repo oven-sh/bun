@@ -189,6 +189,8 @@ extern int us_dispatch_server_identity(us_socket_r s, struct ssl_st *ssl);
 extern int us_dispatch_bun_socket_identity(void *bun_socket, struct ssl_st *ssl);
 /* Asks the socket given to us_ssl_set_bun_socket for the SSL_CTX to serve for `hostname` on this handshake only. NULL keeps the default one. abort_handshake: 1 refuses, 2 suspends until us_ssl_sni_resolve. */
 extern struct ssl_ctx_st *us_dispatch_server_name(void *bun_socket, const char *hostname, int *abort_handshake);
+/* `kind` is a US_TLS_CALLBACK_*. Only for an SSL that called us_ssl_enable_tls_callbacks. Returns 1 to suspend the handshake, which only RESUME_SESSION and OCSP_REQUEST can. */
+extern int us_dispatch_tls_callback(void *bun_socket, int kind, const unsigned char *a, unsigned int a_length, const unsigned char *b, unsigned int b_length);
 /* The ALPN protocols a ClientHello offers, as entries of (u8 length, bytes). Only for an SSL that called us_ssl_on_alpn_offer.
  * Returns 0 if the owner refuses them all. */
 extern int us_dispatch_alpn_offer(struct ssl_st *ssl, const unsigned char *protocols, unsigned int length);
@@ -473,6 +475,8 @@ struct us_socket_t {
   unsigned char send_rejected : 1;
   /* us_socket_set_owner_holds_tail */
   unsigned char owner_holds_tail : 1;
+  /* us_socket_set_splits_short_records */
+  unsigned char ssl_splits_short_records : 1;
   union {
     /* Consecutive send() failures with an errno that is neither
      * would-block/transient nor a known peer-gone error (see

@@ -182,7 +182,7 @@ public:
                 auto *s = loopData->getCorkSlot(slot);
                 ourCorkOffset = s->offset;
                 ourCorkBuffer = s->buffer.get();
-                s->offset = 0;
+                s->clear();
             }
 
             backPressure.resize(ourCorkOffset + existingBackpressure + size);

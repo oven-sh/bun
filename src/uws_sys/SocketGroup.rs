@@ -101,6 +101,8 @@ impl core::ops::Deref for InitializedGroup<'_> {
 pub enum ConnectTarget<'a> {
     Host(&'a [u8], c_int, Option<(&'a ZStr, u16)>),
     Unix(&'a [u8]),
+    /// From a socket that is bound already, which the call takes: to an IP address and a port, or to a path.
+    FromBound(LIBUS_SOCKET_DESCRIPTOR, &'a [u8], Option<c_int>),
     Fd {
         fd: LIBUS_SOCKET_DESCRIPTOR,
         ipc: bool,
@@ -273,7 +275,23 @@ impl SocketGroup {
                 }
                 ConnectTarget::Unix(path) => {
                     let (path, len) = (path.as_ptr(), path.len());
-                    us_socket_group_connect_unix(self, kind, ssl_ctx, path, len, options, EXT_SIZE)
+                    let fd = !0;
+                    us_socket_group_connect_unix(
+                        self, kind, ssl_ctx, fd, path, len, options, EXT_SIZE,
+                    )
+                }
+                ConnectTarget::FromBound(fd, path, None) => {
+                    let (path, len) = (path.as_ptr(), path.len());
+                    us_socket_group_connect_unix(
+                        self, kind, ssl_ctx, fd, path, len, options, EXT_SIZE,
+                    )
+                }
+                ConnectTarget::FromBound(fd, ip, Some(port)) => {
+                    let ip_z = ZBox::from_bytes(ip);
+                    let ip = ip_z.as_zstr().as_ptr();
+                    us_socket_group_connect_bound(
+                        self, kind, ssl_ctx, fd, ip, port, options, EXT_SIZE,
+                    )
                 }
                 ConnectTarget::Fd { fd, ipc } => {
                     us_socket_from_fd(self, kind, ssl_ctx, EXT_SIZE, fd, options, ipc as c_int)
@@ -379,10 +397,21 @@ unsafe extern "C" {
         socket_ext_size: c_int,
         is_connecting: *mut c_int,
     ) -> *mut c_void;
+    fn us_socket_group_connect_bound(
+        group: *const SocketGroup,
+        kind: u8,
+        ssl_ctx: Option<&SslCtx>,
+        bound_fd: LIBUS_SOCKET_DESCRIPTOR,
+        ip: *const c_char,
+        port: c_int,
+        options: c_int,
+        socket_ext_size: c_int,
+    ) -> *mut us_socket_t;
     fn us_socket_group_connect_unix(
         group: *const SocketGroup,
         kind: u8,
         ssl_ctx: Option<&SslCtx>,
+        bound_fd: LIBUS_SOCKET_DESCRIPTOR,
         path: *const u8,
         pathlen: usize,
         options: c_int,

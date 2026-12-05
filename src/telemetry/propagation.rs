@@ -105,6 +105,27 @@ pub fn tracestate_members(h: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
         .filter(|(key, _)| !key.is_empty())
 }
 
+/// The grammar of W3C Trace Context. A receiver may discard the whole header for one member outside it.
+pub fn is_tracestate_member(key: &[u8], value: &[u8]) -> bool {
+    let is_name = |name: &[u8], max: usize, may_start_with_digit: bool| {
+        name.len() <= max
+            && name.first().is_some_and(|c| {
+                c.is_ascii_lowercase() || (may_start_with_digit && c.is_ascii_digit())
+            })
+            && name
+                .iter()
+                .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'*' | b'/'))
+    };
+    let is_key = match bun_core::strings::split_once_char(key, b'@') {
+        Some((tenant, system)) => is_name(tenant, 241, true) && is_name(system, 14, false),
+        None => is_name(key, 256, false),
+    };
+    is_key
+        && value.len() <= 256
+        && value.last().is_some_and(|&c| c != b' ')
+        && (value.iter()).all(|c| matches!(c, b' '..=b'~') && !matches!(c, b',' | b'='))
+}
+
 /// `h` without `key`, and with `value` under it in front. The oldest members beyond 32 fall off.
 pub fn tracestate_with(h: &[u8], key: &[u8], value: Option<&[u8]>) -> Vec<u8> {
     let mut out = Vec::with_capacity(h.len() + key.len() + value.map_or(0, <[u8]>::len) + 2);

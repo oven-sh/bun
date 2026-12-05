@@ -88,7 +88,7 @@ declare module "bun" {
     /** Immutable view of a W3C `tracestate` header (`@opentelemetry/api` `TraceState`). */
     interface TraceState {
       get(key: string): string | undefined;
-      /** Returns a new TraceState with `key` set (moved to the front). */
+      /** Returns a new TraceState with `key` set (moved to the front). A key or value that W3C Trace Context does not allow is ignored. */
       set(key: string, value: string): TraceState;
       /** Returns a new TraceState without `key`. */
       unset(key: string): TraceState;

@@ -3,6 +3,7 @@ import {
   context as apiContext,
   propagation as apiPropagation,
   trace as apiTrace,
+  createTraceState,
 } from "@opentelemetry/api";
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir, tls } from "harness";
@@ -1974,8 +1975,7 @@ test("a TraceState with a line break is not sent", async () => {
     fetch: req => (seen.push([req.headers.get("tracestate"), req.headers.get("x-injected")]), new Response()),
   });
   const ids = { traceId: "1".repeat(32), spanId: "2".repeat(16), traceFlags: 1 };
-  const { traceState } = Bun.otel.with({ ...ids, traceState: "a=1" }, () => Bun.otel.activeSpan()!.spanContext());
-  await Bun.otel.with({ ...ids, traceState: traceState!.set("k", "v\r\nX-Injected: 1") }, async () => {
+  await Bun.otel.with({ ...ids, traceState: createTraceState("a=1").set("k", "v\r\nX-Injected: 1") }, async () => {
     await (await fetch(server.url)).text();
     await new Promise(resolve => http.get(server.url, res => res.resume().on("end", resolve)));
   });
@@ -1984,6 +1984,39 @@ test("a TraceState with a line break is not sent", async () => {
     [null, null],
   ]);
   await collect(4);
+});
+
+test("TraceState.set() ignores a member that W3C Trace Context does not allow", () => {
+  const ids = { traceId: "1".repeat(32), spanId: "2".repeat(16), traceFlags: 1 };
+  const { traceState } = Bun.otel.with({ ...ids, traceState: "a=1" }, () => Bun.otel.activeSpan()!.spanContext());
+  const letters = (n: number) => Buffer.alloc(n, "k").toString();
+  const isTaken = (key: string, value: string) => traceState!.set(key, value).serialize() !== "a=1";
+  expect(traceState!.set("k", " v v").serialize()).toBe("k= v v,a=1");
+  expect(["k_-*/9", "1@v", letters(256), `${letters(241)}@${letters(14)}`].filter(key => !isTaken(key, "v"))).toEqual(
+    [],
+  );
+  expect(
+    [
+      "",
+      "K",
+      "1",
+      "k=",
+      "k,",
+      "k ",
+      "é",
+      "@v",
+      "t@",
+      "t@1",
+      "t@v@v",
+      letters(257),
+      `${letters(242)}@v`,
+      `t@${letters(15)}`,
+    ].filter(key => isTaken(key, "v")),
+  ).toEqual([]);
+  expect(isTaken("k", letters(256))).toBe(true);
+  expect(["", "x,y", "x=y", "x ", "x\r\ny", "x\ty", "é", letters(257)].filter(value => isTaken("k", value))).toEqual(
+    [],
+  );
 });
 
 test("a request through a forward proxy: no credentials, the URL it asks for, and its path", async () => {

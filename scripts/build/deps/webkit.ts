@@ -6,7 +6,7 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "autobuild-preview-pr-1091-12da99a5";
+export const WEBKIT_VERSION = "autobuild-preview-pr-1091-2e9d7e7c";
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.
@@ -73,15 +73,6 @@ function prebuiltSuffix(cfg: Config): string {
     if (cfg.fuzzilli) s += "-coverage";
   }
   if (cfg.hardened) s += "-hardened";
-  // A build with the ahead-of-time compiler and the run time of its programs is called "-aot". What ships (release, lto,
-  // lto-hardened) is also built without them, under the name it always had. No other variant is (`variants` in lanes.mjs).
-  const hasTwin = !cfg.debug && !cfg.asan && !/-assertions|-coverage/.test(s) && (!cfg.hardened || cfg.lto);
-  if (cfg.aot) s += "-aot";
-  else if (!hasTwin) {
-    throw new BuildError(`There is no prebuilt WebKit${s} without the ahead-of-time compiler`, {
-      hint: "Build with --aot=on, or with a local WebKit checkout (--webkit=local)",
-    });
-  }
   // config.ts refuses every other combination.
   if (!cfg.webAssembly) s += "-no-webassembly";
   return s;
@@ -1533,7 +1524,7 @@ function aotLateStoresStep(wk: WebKitBuild): string[] {
       join(wk.JSC, "aot", "runtime", "AOTLateStores.txt"),
       ...handwrittenAotFiles(wk.JSC),
       ...readdirSync(bindings)
-        .filter(name => /^Bun(?:AOT|Compiled|WithoutAOT)\w*\.(?:cpp|h)$/.test(name))
+        .filter(name => /^Bun(?:AOT|Compiled)\w*\.(?:cpp|h)$/.test(name))
         .sort()
         .map(name => join(bindings, name)),
     ],
@@ -1829,16 +1820,13 @@ interface JSCSources {
  * JavaScriptCore_SOURCES. aot/ has three lists of its own (AOT_COMPUTE_SOURCES in
  * aot/AOT.cmake), because a bundle is compiled with one set of flags.
  * `--unified-sources=off` compiles each source of aot/ by itself.
- * `--aot=off` compiles of the three lists only what aot/AOT.cmake names for a build without AoT.
  */
 function jscSourceList(wk: WebKitBuild, lists: LibraryLists): JSCSources {
   const listsOf = (framework: string): string[] => lists.paths(`${framework}_UNIFIED_SOURCE_LIST_FILES`);
   const aotOptions = wk.cfg.unifiedSources ? ["--max-bundle-size", `${aotBundleSize}`] : ["--print-all-sources"];
-  const aot = wk.cfg.aot
-    ? unifiedSources(wk, listsOf("JavaScriptCoreAOT"), aotOptions)
-    : lists.paths("JavaScriptCore_AOT_SOURCES_WITHOUT_AOT");
+  const aot = unifiedSources(wk, listsOf("JavaScriptCoreAOT"), aotOptions);
   const compiledForSize = new Map<string, string>();
-  for (const { framework, attribute } of wk.cfg.aot ? aotListsCompiledForSize : []) {
+  for (const { framework, attribute } of aotListsCompiledForSize) {
     const options = ["--bundle-filename-prefix", ...lists.values(`${framework}_UNIFIED_SOURCE_BUNDLE_PREFIX`)];
     for (const path of unifiedSources(wk, listsOf(framework), [...aotOptions, ...options])) {
       compiledForSize.set(path, attribute);
@@ -2234,8 +2222,8 @@ export const webkit: Dependency = {
       }
       // `HARDENING` in lanes.mjs has grown, and the name of a tarball does not say which list it was compiled with.
       const symbols = [
-        ...(cfg.aot && cfg.guardedPages ? ["JSC__AOT__mapsGuardedPages"] : []),
-        ...(cfg.aot && !cfg.executeOnlyStart ? ["JSC__AOT__startsOnlyWhereItsFileCanBeRead"] : []),
+        ...(cfg.guardedPages ? ["JSC__AOT__mapsGuardedPages"] : []),
+        ...(!cfg.executeOnlyStart ? ["JSC__AOT__startsOnlyWhereItsFileCanBeRead"] : []),
       ];
       const requireDefined = symbols.length > 0 ? { lib: wkLib(cfg, "JavaScriptCore"), symbols } : undefined;
       return { libs, includes, files, contentsDecideGraph: true, ...(requireDefined && { requireDefined }) };

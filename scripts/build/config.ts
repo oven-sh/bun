@@ -134,11 +134,6 @@ export interface Config {
    */
   trimmable: boolean;
   /**
-   * The ahead-of-time compiler and what its programs need at run time. Off: JavaScriptCore and Bun's bindings are compiled
-   * with ENABLE_AOT=0, the crate `bun_aot` stays out of the link, and `--aot` answers that this build has no compiler.
-   */
-  aot: boolean;
-  /**
    * Default true. Off compiles JavaScriptCore without its JIT tiers (Baseline, DFG, FTL, WebAssembly's BBQ and OMG plans,
    * RegExp code made at run time): JavaScript, RegExps and WebAssembly that arrive at run time are interpreted. Programs
    * compiled with `--aot` run as before, and one compiled by a Bun with the tiers runs on a Bun without them. B3, Air and
@@ -230,7 +225,7 @@ export interface Config {
    * module stops working, and so do the modules that `bun build --compile --aot` compiles ahead of
    * time: it warns at each one that a program imports, and the executable throws a ReferenceError.
    * Takes a WebKit built from source (`webkit: "local"`) or the one prebuilt without WebAssembly,
-   * which `hardened`, `lto` and `aot` together select.
+   * which `hardened` and `lto` together select.
    */
   webAssembly: boolean;
   /**
@@ -458,7 +453,6 @@ export interface PartialConfig {
   lto?: boolean;
   trimmable?: boolean;
   jit?: boolean;
-  aot?: boolean;
   relr?: boolean;
   pgoGenerate?: string;
   pgoUse?: string;
@@ -1239,7 +1233,6 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     jit || webkit === "local",
     "jit=false requires webkit=local: there is no prebuilt WebKit without the JIT tiers",
   );
-  assert(jit || (partial.aot ?? true), "jit=false requires aot=true");
   assert(jit || (linux && x64), "jit=false requires os=linux and arch=x64");
   assert(jit || !(partial.trimmable ?? false), "jit=false can't be combined with trimmable=true");
   assert(
@@ -1248,8 +1241,8 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     { hint: "Those are the -hardened WebKit prebuilts there are (oven-sh/WebKit's .github/scripts/lanes.mjs)" },
   );
   assert(
-    (partial.webAssembly ?? true) || webkit === "local" || (hardened && lto && (partial.aot ?? true)),
-    "webAssembly=false requires hardened=true, lto=true and aot=true, or webkit=local",
+    (partial.webAssembly ?? true) || webkit === "local" || (hardened && lto),
+    "webAssembly=false requires hardened=true and lto=true, or webkit=local",
     { hint: "That is the one WebKit prebuilt without WebAssembly (oven-sh/WebKit's .github/scripts/lanes.mjs)" },
   );
   assert(
@@ -1501,7 +1494,6 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
       !valgrind &&
       linksWithLld({ darwin, crossTarget }) &&
       host.os !== "windows",
-    aot: partial.aot ?? true,
     relr: partial.relr ?? false,
     pgoGenerate,
     pgoUse,
@@ -1911,7 +1903,6 @@ export function formatConfig(cfg: Config, exe: string): string {
   if (cfg.lto) features.push("lto");
   if (cfg.trimmable) features.push("trimmable");
   if (!cfg.jit) features.push("no-jit");
-  if (!cfg.aot) features.push("no-aot");
   if (cfg.relr) features.push("relr");
   if (cfg.pgoGenerate) features.push("pgo-gen");
   if (cfg.pgoUse) features.push("pgo-use");

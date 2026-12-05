@@ -469,11 +469,6 @@ export const globalFlags: Flag[] = [
     desc: "No stack protector (pin the toolchain-independent default)",
   },
   {
-    flag: "-DENABLE_AOT=0",
-    when: c => !c.aot,
-    desc: "No ahead-of-time compiler and no run time for its programs (wtf/PlatformEnable.h turns it on wherever the FTL is on)",
-  },
-  {
     flag: "-DENABLE_AOT_GUARDED_PAGES=1",
     when: c => c.guardedPages,
     desc: "What a compiled program maps for good lies between two pages without access, each mapping at a random address of its own",
@@ -1418,7 +1413,7 @@ export const linkerFlags: Flag[] = [
     // BunSignalActions.cpp: __wrap_abort puts the crash handler back, so that a
     // failed assertion is reported under a listener for SIGABRT.
     flag: "-Wl,--wrap=abort",
-    when: c => c.aot && (c.linux || c.freebsd) && !c.asan,
+    when: c => (c.linux || c.freebsd) && !c.asan,
     desc: "Report abort() in a compiled program whatever handles SIGABRT",
   },
   {
@@ -1810,12 +1805,9 @@ export function versionScriptPath(cfg: Pick<Config, "cwd" | "freebsd">): string 
   return join(cfg.cwd, "src", cfg.freebsd ? "linker-freebsd.lds" : "linker.lds");
 }
 
-/**
- * Whether BunSignalActions.cpp defines functions of libc: with the ahead-of-time compiler's run time, on glibc and musl.
- * A sanitizer's run time defines them itself.
- */
-export function definesLibcFunctions(cfg: Pick<Config, "aot" | "linux" | "abi" | "asan">): boolean {
-  return cfg.aot && cfg.linux && cfg.abi !== "android" && !cfg.asan;
+/** Whether BunSignalActions.cpp defines functions of libc: on glibc and musl. A sanitizer's run time defines them itself. */
+export function definesLibcFunctions(cfg: Pick<Config, "linux" | "abi" | "asan">): boolean {
+  return cfg.linux && cfg.abi !== "android" && !cfg.asan;
 }
 
 /** A second, anonymous version script: the names in it are exported without a version. */

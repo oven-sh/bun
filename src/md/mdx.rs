@@ -595,7 +595,8 @@ fn replace_expressions<'a>(
                         && let Some((image, has_link)) = brackets.pop()
                     {
                         if (image || !has_link)
-                            && let Some(link) = crate::links::parse_inline_link(source, i + 1, false)
+                            && let Some(link) =
+                                crate::links::parse_inline_link(source, i + 1, false)
                         {
                             if !image && let Some(parent) = brackets.last_mut() {
                                 parent.1 = true;

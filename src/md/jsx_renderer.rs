@@ -160,7 +160,10 @@ impl<'src> JsxRenderer<'src> {
     }
 
     fn write_link_destination(&mut self, mut value: &[u8]) {
-        while let Some(index) = value.iter().position(|&c| !crate::html_renderer::URL_SAFE.has(c)) {
+        while let Some(index) = value
+            .iter()
+            .position(|&c| !crate::html_renderer::URL_SAFE.has(c))
+        {
             self.write(&value[..index]);
             let c = value[index];
             if c == b'&' || c == b'\'' {

@@ -132,7 +132,9 @@ pub(crate) struct InlineLink<'a> {
 }
 
 fn skip_whitespace_and_newlines(text: &[u8], mut pos: usize) -> usize {
-    while pos < text.len() && (helpers::is_blank(text[pos]) || text[pos] == b'\n' || text[pos] == b'\r') {
+    while pos < text.len()
+        && (helpers::is_blank(text[pos]) || text[pos] == b'\n' || text[pos] == b'\r')
+    {
         pos += 1;
     }
     pos
@@ -442,8 +444,13 @@ impl Parser<'_> {
             pos,
             compat::parenthesis_can_be_in_a_title(&self.flags),
         ) {
-            let leave =
-                self.enter_label_span(link.dest, link.title, is_image, Reference::None, base + start)?;
+            let leave = self.enter_label_span(
+                link.dest,
+                link.title,
+                is_image,
+                Reference::None,
+                base + start,
+            )?;
             return Ok(Some(LabelParse {
                 label_start: start + 1,
                 label_end,

@@ -260,6 +260,7 @@ new!(pub XDG_CACHE_HOME: string, "XDG_CACHE_HOME", {});
 new!(pub XDG_CONFIG_HOME: string, "XDG_CONFIG_HOME", {});
 new!(pub XDG_DATA_HOME: string, "XDG_DATA_HOME", {});
 new!(pub ZDOTDIR: string, "ZDOTDIR", {});
+platform_specific_new!(pub ZSH: string, posix = "ZSH", windows = None, {});
 
 pub mod feature_flag {
     use super::*;

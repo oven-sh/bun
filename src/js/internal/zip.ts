@@ -157,6 +157,11 @@ function closeWhenCollected(owner: object, fd: number) {
   unclosedFiles.register(owner, fd, owner);
 }
 
+/** One of node:vfs, which native code cannot read. */
+function isVirtual(fd: number) {
+  return (fd & 0x40000000) !== 0;
+}
+
 function descriptorOf(handle: Handle) {
   if (handle.closing) throw $ERR_INVALID_STATE("cannot read a ZipEntry after its backing ZipFile has been closed");
   return handle.fd;
@@ -429,6 +434,9 @@ class ZipEntry {
       if (member.size + member.compressedSize > kInlineLength) return await member.contentOfBytes(content, verify);
       return member.contentOfBytesSync(content, verify) as Buffer;
     }
+    if (isVirtual(handle.fd)) {
+      return await member.contentOfBytes(await readFully(handle, member.dataOffset, member.compressedSize), verify);
+    }
     const fd = beginRead(handle);
     try {
       return await member.contentOfFile(fd, verify);
@@ -442,6 +450,9 @@ class ZipEntry {
     const verify = options?.verify !== false;
     const handle = this.#handle;
     if (handle === null) return member.contentOfBytesSync(this.#inMemory(), verify);
+    if (isVirtual(handle.fd)) {
+      return member.contentOfBytesSync(readFullySync(handle, member.dataOffset, member.compressedSize), verify);
+    }
     return member.contentOfFileSync(descriptorOf(handle), verify);
   }
 
@@ -452,6 +463,9 @@ class ZipEntry {
   async *#decode(content: Buffer | null, options: ReadOptions | undefined): AsyncGenerator<Buffer> {
     this.#assertWithin(options?.maxSize ?? Infinity);
     const handle = this.#handle!;
+    if (content === null && isVirtual(handle.fd)) {
+      content = await readFully(handle, this.#member.dataOffset, this.#member.compressedSize);
+    }
     const reader = this.#member.reader(content === null, options?.verify !== false);
     try {
       while (!reader.isDone) {
@@ -1497,7 +1511,8 @@ class ZipFile {
     const writable = isToBeWritable(filename, options);
     const fd = await binding.open(filename, (writable ? O_RDWR : O_RDONLY) | kWhateverItIs);
     try {
-      const archive = new ZipFile(kToken, fd, await openIndex(fd), writable);
+      const index = isVirtual(fd) ? readIndex(await binding.readFile(fd)) : await openIndex(fd);
+      const archive = new ZipFile(kToken, fd, index, writable);
       return archive.#opened(writable ? await readInFront(archive.#handle, archive.#directoryOffset) : kEmpty);
     } catch (error) {
       await binding.close(fd);
@@ -1509,7 +1524,8 @@ class ZipFile {
     const writable = isToBeWritable(filename, options);
     const fd = binding.openSync(filename, (writable ? O_RDWR : O_RDONLY) | kWhateverItIs);
     try {
-      const archive = new ZipFile(kToken, fd, openIndexSync(fd), writable);
+      const index = isVirtual(fd) ? readIndex(binding.readFileSync(fd)) : openIndexSync(fd);
+      const archive = new ZipFile(kToken, fd, index, writable);
       return archive.#opened(writable ? readInFrontSync(archive.#handle, archive.#directoryOffset) : kEmpty);
     } catch (error) {
       binding.closeSync(fd);

@@ -21,6 +21,9 @@ pub(crate) struct Context {
     flush: Operation,
     quality: u32,
     has_dictionary: bool,
+    /// What `reset()` gives the next decoder.
+    decoder_dictionary: Vec<u8>,
+    decoder_params: [u32; 2],
 
     encoded: bool,
     needs_input: bool,
@@ -228,6 +231,8 @@ mod _impl {
                 flush: Operation::Process,
                 quality: 0,
                 has_dictionary: false,
+                decoder_dictionary: Vec::new(),
+                decoder_params: [0; 2],
                 encoded: false,
                 needs_input: false,
                 error: None,
@@ -237,17 +242,24 @@ mod _impl {
         fn init(&mut self, dictionary: &[u8]) -> Result<(), Error> {
             // Mirrors node's Init(): free the previous instance and dictionary
             // before building new ones. `init` is JS-reachable twice on one
-            // handle, and ResetStream() lands here with no dictionary.
+            // handle, and `reset()` lands here when the handle has no instance.
             self.state = None;
             self.quality = bun_brotli::MAX_QUALITY.cast_unsigned();
             self.has_dictionary = !dictionary.is_empty();
+            self.decoder_dictionary = Vec::new();
+            self.decoder_params = [0; 2];
             let (state, message) = match self.mode {
                 NodeMode::BROTLI_ENCODE => (
                     Encoder::with_dictionary(dictionary).map(|e| State::Encoder(Box::new(e))),
                     c"Failed to prepare brotli dictionary",
                 ),
                 NodeMode::BROTLI_DECODE => (
-                    Decoder::with_dictionary(dictionary).map(|d| State::Decoder(Box::new(d))),
+                    Decoder::with_dictionary(dictionary).and_then(|d| {
+                        let kept = &mut self.decoder_dictionary;
+                        kept.try_reserve_exact(dictionary.len()).ok()?;
+                        kept.extend_from_slice(dictionary);
+                        Some(State::Decoder(Box::new(d)))
+                    }),
                     c"Failed to attach brotli dictionary",
                 ),
                 _ => unreachable!(),
@@ -264,7 +276,13 @@ mod _impl {
             }
             match &mut self.state {
                 Some(State::Encoder(encoder)) => encoder.set_parameter(key, value),
-                Some(State::Decoder(decoder)) => decoder.set_parameter(key, value),
+                Some(State::Decoder(decoder)) => {
+                    let is_set = decoder.set_parameter(key, value);
+                    if is_set && let Some(kept) = self.decoder_params.get_mut(key as usize) {
+                        *kept = value;
+                    }
+                    is_set
+                }
                 None => unreachable!(),
             }
         }
@@ -335,12 +353,23 @@ mod _impl {
             self.state = None;
         }
 
+        /// https://github.com/nodejs/node/blob/v26.12.1/src/node_zlib.cc#L1579-L1693
         fn reset(&mut self, dropped: Unseen) -> Result<(), Error> {
             self.error.take_if(|_| dropped.error);
-            // Matches node's `BrotliContext::ResetStream()`, which calls `Init()`
-            // with its default (empty) dictionary — a reset drops the dictionary.
-            // `init` frees the previous state and dictionary itself.
-            self.init(&[])
+            match &mut self.state {
+                Some(State::Encoder(encoder)) => encoder.reset_session(),
+                Some(State::Decoder(_)) => {
+                    let params = self.decoder_params;
+                    let dictionary = core::mem::take(&mut self.decoder_dictionary);
+                    self.init(&dictionary)?;
+                    for (key, value) in (0..).zip(params) {
+                        self.set_params(key, value);
+                    }
+                }
+                // Node's `ResetStream()` makes an instance here, too.
+                None => return self.init(&[]),
+            }
+            Ok(())
         }
 
         fn flush_value_is_valid(flush: u32) -> bool {

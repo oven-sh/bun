@@ -930,6 +930,8 @@ impl Archive {
         let path = path_from_js(global, path_arg)?;
 
         let mut options = Options::from_js(global, options.to_js())?;
+        let path = bun_sys::permission::pin(&path).map_or(path, Box::from);
+        crate::permission::check(global, crate::permission::Scope::FileSystemWrite, &path)?;
         let contents = match data_arg.as_class_ref::<Archive>() {
             Some(archive) => archive.contents.with_options(global, &options)?,
             None => {
@@ -991,6 +993,8 @@ impl Archive {
         }
 
         let path = path_from_js(global, path_arg)?;
+        // An archive can hold symbolic links.
+        crate::permission::check_whole_file_system(global)?;
 
         let mut globs = None;
         if !options_arg.is_undefined_or_null() {
@@ -1928,7 +1932,7 @@ fn files_to_js(global: &JSGlobalObject, files: Vec<FileEntry>) -> JsResult<JSVal
         });
 
         let name_js = blob.name.get().to_js(global)?;
-        let blob_js = blob.into_js(global);
+        let blob_js = blob.into_file_js(global);
         map_ref.set(global, name_js, blob_js)?;
     }
     Ok(map)

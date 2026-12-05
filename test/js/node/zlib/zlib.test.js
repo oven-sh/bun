@@ -146,6 +146,12 @@ describe("zlib", () => {
     }
   });
 
+  it("a stream has an own _rejectGarbageAfterEnd only if the option is set", () => {
+    expect(Object.keys(zlib.createGunzip())).not.toContain("_rejectGarbageAfterEnd");
+    expect(Object.keys(zlib.createGunzip({ rejectGarbageAfterEnd: false }))).not.toContain("_rejectGarbageAfterEnd");
+    expect(Object.keys(zlib.createGunzip({ rejectGarbageAfterEnd: true }))).toContain("_rejectGarbageAfterEnd");
+  });
+
   describe('library: "libdeflate"', () => {
     const library = "libdeflate";
 
@@ -2201,6 +2207,44 @@ describe("deflate finds the matches", () => {
       return len;
     }
     expect(await lenAfter(random(3).bytes(20000))).toBeLessThan(1.05 * (await lenAfter("{}")));
+  });
+});
+
+// node ends the process at the throw of an uncaught error that nothing takes.
+// The tick, the immediate and the timer that the callback queued before the
+// throw do not run. Only 'exit' listeners run. The timer ends the process with
+// status 3: a build that goes on after the report fails here and does not wait
+// for the interval.
+describe("a zlib stream callback that throws with no 'uncaughtException' listener ends the process at the throw", () => {
+  const prelude = `
+    process.on("exit", code => console.log("exit", code));
+    function boom(label) {
+      process.nextTick(() => console.log("TICK"));
+      setImmediate(() => console.log("IMMEDIATE"));
+      setTimeout(() => {
+        console.log("TIMER");
+        process.exit(3);
+      }, 0);
+      throw new Error(label);
+    }
+    setInterval(() => {}, 1e9);
+  `;
+  it.concurrent.each([
+    ["data", `const z = require("zlib").createGzip(); z.on("data", () => boom("boom-data")); z.end("hello");`],
+    ["write", `const z = require("zlib").createGzip(); z.resume(); z.write("hello", () => boom("boom-write"));`],
+  ])("%s", async (name, body) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", prelude + body],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "exit 1\n",
+      stderr: expect.stringContaining("boom-" + name),
+      exitCode: 1,
+    });
   });
 });
 

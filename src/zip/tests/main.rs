@@ -5,6 +5,7 @@ mod compress;
 mod contents;
 mod deflate64;
 mod directory;
+mod encryption;
 mod end;
 mod errors;
 mod kernels;

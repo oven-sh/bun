@@ -3,14 +3,15 @@ use std::cell::Cell;
 use std::fmt::Debug;
 
 use bun_zip::{
-    Checksum, Compression, Compressor, Directory, Kind, Member, NewEntry, Problem, Reader, Sizes,
-    ZstdStream,
+    Archive, Checksum, CodePage, Compression, Compressor, Directory, Kind, Member, NewEntry,
+    Problem, Reader, Sizes, ZstdStream,
 };
 use bun_zlib::inflate::free_spare_memory;
 use bun_zlib::one_shot::Level;
 
 use crate::build::*;
 use crate::contents::{contents, each_method, on_any_cpu};
+use crate::encryption::{each_encrypted, no_limit, with_password};
 use crate::writer::{member, new_entry};
 
 thread_local! {
@@ -122,6 +123,30 @@ fn decompressing() {
         };
         on_any_cpu(|| refuse_each_allocation(read_twice));
     }
+}
+
+#[test]
+fn decrypting() {
+    let (text, limit) = (Random(1).text(20_000), no_limit());
+    for (bytes, contents) in each_encrypted(&text) {
+        refuse_each_allocation(|| {
+            let mut reader = with_password(&limit);
+            let read = reader.read_all(&bytes[..], contents, Checksum::Verify, &mut Vec::new());
+            read.map_err(|it| it.problem)
+        });
+    }
+}
+
+#[test]
+fn decoding_names() {
+    let entries: Vec<Raw> = (0x80..0xc0u8).map(|it| Raw::stored([it; 9], "")).collect();
+    let (bytes, page) = (archive(&entries), CodePage::with_number(850).unwrap());
+    refuse_each_allocation(|| {
+        let mut archive = Archive::open(&bytes[..]).map_err(|it| it.problem)?;
+        let decoded = archive.decode_names(&|name, out| page.decode(name, out));
+        decoded.map_err(|it| it.problem)?;
+        (archive.entries()).try_fold(0, |len, entry| Ok(len + entry.header.name()?.len()))
+    });
 }
 
 #[test]

@@ -34,6 +34,7 @@ fn what_an_entry_tells() {
         size_step: 0,
         compressed_size: 5,
         offset: 77,
+        encryption: None,
     };
     assert_eq!(second.contents(), Ok(contents));
 

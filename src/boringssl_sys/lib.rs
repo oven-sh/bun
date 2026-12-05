@@ -4,6 +4,8 @@
 pub mod boringssl;
 pub use boringssl::*;
 
+use core::mem::MaybeUninit;
+
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 
 /// Fill `buf` with cryptographically-secure random bytes via BoringSSL `RAND_bytes`.
@@ -58,6 +60,29 @@ pub fn pbkdf2_hmac(
             out.len(),
             out.as_mut_ptr(),
         ) > 0
+    }
+}
+
+/// Encrypts single blocks, for a mode of operation that BoringSSL does not have.
+pub struct Aes(boringssl::AES_KEY);
+
+impl Aes {
+    /// `None` unless `key` has 16, 24 or 32 bytes.
+    pub fn new(key: &[u8]) -> Option<Self> {
+        let bits = u32::try_from(key.len()).ok()?.checked_mul(8)?;
+        let mut expanded = MaybeUninit::zeroed();
+        // SAFETY: it reads `bits / 8` bytes or none. Zeros are valid integers, where a shorter key leaves them.
+        unsafe {
+            let result = boringssl::AES_set_encrypt_key(key.as_ptr(), bits, expanded.as_mut_ptr());
+            (result == 0).then(|| Self(expanded.assume_init()))
+        }
+    }
+
+    #[inline]
+    pub fn encrypt(&self, block: [u8; 16]) -> [u8; 16] {
+        let mut out = [0; 16];
+        boringssl::AES_encrypt(&block, &mut out, &self.0);
+        out
     }
 }
 

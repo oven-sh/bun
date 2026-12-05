@@ -217,6 +217,13 @@ pub struct HMAC_CTX {
     pub o_ctx: EVP_MD_CTX,
 }
 
+/// `struct aes_key_st`.
+#[repr(C)]
+pub(crate) struct AES_KEY {
+    rd_key: [u32; 60],
+    rounds: c_uint,
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // SHA / RIPEMD context structs (by-value layouts)
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1253,6 +1260,10 @@ unsafe extern "C" {
         key_len: usize,
         out_key: *mut u8,
     ) -> c_int;
+
+    // ── AES ──────────────────────────────────────────────────────────────
+    pub(crate) fn AES_set_encrypt_key(key: *const u8, bits: c_uint, out: *mut AES_KEY) -> c_int;
+    pub(crate) safe fn AES_encrypt(input: &[u8; 16], out: &mut [u8; 16], key: &AES_KEY);
 
     // ── RSA / PEM ────────────────────────────────────────────────────────
     pub fn RSA_free(rsa: *mut RSA);

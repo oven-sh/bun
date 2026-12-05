@@ -13,6 +13,8 @@
 // `#[optimize(size)]` is for what is large, and not where the time goes.
 
 mod archive;
+mod cipher;
+mod code_page;
 mod compress;
 mod contents;
 mod deflate64;
@@ -27,13 +29,15 @@ mod time;
 mod writer;
 
 pub use archive::{Archive, Entry};
+pub use cipher::Encryption;
+pub use code_page::CodePage;
 pub use compress::{Compression, Compressor, PART_LEN, Sum, ZstdStream, size_limit};
-pub use contents::{Checksum, Contents, Progress, Reader};
+pub use contents::{Checksum, Contents, Limit, Progress, Reader};
 pub use error::{Error, Kind, Problem, Result};
 pub use format::method;
 pub use header::{EntryKind, Header};
 pub use source::Source;
-pub use text::{decode as decode_comment, decode_name};
+pub use text::{Decode, decode as decode_comment, decode_name};
 pub use time::{DosTime, Modified};
 pub use writer::{Directory, Member, NewEntry, Sizes};
 

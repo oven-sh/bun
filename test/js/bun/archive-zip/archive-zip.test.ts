@@ -38,6 +38,7 @@ import { freemem, constants as osConstants } from "node:os";
 import { join } from "node:path";
 import { constants, crc32, deflateRawSync, gunzipSync, zstdCompressSync } from "node:zlib";
 import {
+  aesField,
   archiveAt,
   build,
   buildTar,
@@ -56,7 +57,9 @@ import {
   u32,
   u64,
   unicodePath,
+  winZipAes,
   writeWithoutZip64,
+  zipCrypto,
   type Raw,
 } from "./zip";
 
@@ -97,11 +100,11 @@ const failure = (promise: Promise<unknown>) =>
     ({ code, message }) => ({ code, message }),
   );
 
-describe.each(await madeByOthers())("$name", ({ bytes, usualMode, ...has }) => {
+describe.each(await madeByOthers())("$name", ({ bytes, options, usualMode, ...has }) => {
   const { hasModes, hasDirectory, hasLink, hasPreciseTime } = has;
 
   test.concurrent("files()", async () => {
-    const files = await new Bun.Archive(bytes).files();
+    const files = await new Bun.Archive(bytes, options).files();
     expect([...files.keys()].sort()).toEqual(Object.keys(tree).sort());
     for (const [name, file] of files) {
       expect(file.name).toBe(name);
@@ -115,7 +118,7 @@ describe.each(await madeByOthers())("$name", ({ bytes, usualMode, ...has }) => {
   test.concurrent("extract() from a file", async () => {
     using dir = tempDir("zip-others", { "in.zip": bytes });
     const out = join(String(dir), "out");
-    await new Bun.Archive(Bun.file(join(String(dir), "in.zip"))).extract(out);
+    await new Bun.Archive(Bun.file(join(String(dir), "in.zip")), options).extract(out);
     const expected = [...Object.keys(tree), "bin", "nested", "nested/deep", "ünï"];
     if (hasDirectory) expected.push("dir");
     if (hasLink && isPosix) expected.push("link");
@@ -125,7 +128,7 @@ describe.each(await madeByOthers())("$name", ({ bytes, usualMode, ...has }) => {
       if (isPosix) expect(permissions(join(out, name))).toBe((hasModes ? mode : usualMode) & ~umask);
     }
     if (hasLink && isPosix) expect(readlinkSync(join(out, "link"))).toBe("hello.txt");
-    for (const [name, file] of await new Bun.Archive(bytes).files()) {
+    for (const [name, file] of await new Bun.Archive(bytes, options).files()) {
       expect(lstatSync(join(out, name)).mtimeMs).toBe(file.lastModified);
     }
   });
@@ -195,14 +198,35 @@ describe.concurrent("an archive whose numbers are cut to 32 bits, as by macOS", 
   const compressed = Buffer.concat([...Array(257).fill(part), deflateRawSync("")]);
   const sum = 0x44af3ba2;
 
-  test("is taken at its word next to what compresses better than Deflate", async () => {
-    const entries = [
-      { name: "a", method: 8, size: zeros.length, crc32: sum, compressed },
-      { name: "b", method: 93 },
-    ];
-    expect(await failure(new Bun.Archive(build(entries)).files())).toEqual({
+  const cut = { name: "a", method: 8, size: zeros.length, crc32: sum, compressed };
+
+  test("keeps to the limit next to what compresses better than Deflate", async () => {
+    const nextTo = (size: number) => build([cut, ...["b", "c"].map(name => ({ name, method: 93, data: "x", size }))]);
+    const bytes = nextTo((nextTo(1).length * 1032 - 20 * MiB) / 2);
+    expect(await failure(new Bun.Archive(bytes).files())).toEqual({
+      code: "ERR_ZIP_ARCHIVE_TOO_LARGE",
+      message: `ZIP archive structure exceeds the allowed size: the entries add up to more than ${bytes.length * 1032} bytes, the most that is read from an archive of this size without the maxSize option`,
+    });
+  });
+
+  test("keeps to maxSize", async () => {
+    using dir = tempDir("zip-wrapped", {});
+    const maxSize = 20 * MiB;
+    expect(await failure(new Bun.Archive(build([cut]), { maxSize }).extract(String(dir)))).toEqual({
+      code: "ERR_ZIP_ARCHIVE_TOO_LARGE",
+      message: `ZIP archive structure exceeds the allowed size: the entries add up to more than the limit of ${maxSize} bytes`,
+    });
+    expect(listing(String(dir))).toEqual([]);
+  });
+
+  test("is not what has a size that is just wrong", async () => {
+    const size = 5 * MiB - 1;
+    const bytes = build([
+      { name: "a", method: 8, size, compressed: deflateRawSync(Buffer.alloc(size + 1), { level: 0 }) },
+    ]);
+    expect(await failure(new Bun.Archive(bytes, { maxSize: size + 1 }).files())).toEqual({
       code: "ERR_ZIP_ENTRY_CORRUPT",
-      message: `ZIP entry is corrupt: entry "a" inflates beyond its declared size of ${zeros.length} bytes`,
+      message: `ZIP entry is corrupt: entry "a" inflates beyond its declared size of ${size} bytes`,
     });
   });
 
@@ -1933,8 +1957,8 @@ describe.concurrent("an entry that cannot be read", () => {
   const corrupt = ["ERR_ZIP_ENTRY_CORRUPT", "ZIP entry is corrupt: "];
 
   describe.each<[string[], string, Partial<Raw>]>([
-    [unsupported, 'entry "bad" is encrypted', { flags: 1 }],
-    [unsupported, 'entry "bad" is encrypted', { flags: 0x41 }],
+    [["ERR_ZIP_MISSING_PASSWORD", "missing ZIP password: "], 'entry "bad" is encrypted', { flags: 1 }],
+    [unsupported, 'entry "bad" uses another encryption method than ZipCrypto or that of WinZip', { flags: 0x41 }],
     [unsupported, 'entry "bad" is patch data', { flags: 0x20 }],
     [unsupported, 'entry "bad" uses compression method 12', { method: 12 }],
     [invalid, 'local and central file names disagree for entry "bad"', { local: { name: "odd" } }],
@@ -2191,7 +2215,7 @@ describe.concurrent("an entry that cannot be read", () => {
     ["a/", { name: "a/" }, { name: "a", data: "hi", method: 8, size: 0 }],
     ["a/", { name: "a/" }, { name: "a", data: "hi", method: 8, size: 0, crc32: 0 }],
     ["a/", { name: "a/" }, { name: "a", local: { name: "z" } }],
-    ["a/", { name: "a/" }, { name: "a", flags: 1 }],
+    ["a/", { name: "a/" }, { name: "a", flags: 0x41 }],
     ["a", { name: "a", data: "x" }, { name: "a", mode: 0o040755 }],
     ["├⌐", { name: "é" }, { name: "├⌐", local: { name: "é", flags: 0 } }],
     [
@@ -2290,10 +2314,10 @@ describe.concurrent("an entry that cannot be read", () => {
   });
 
   test("has its name escaped in the message", async () => {
-    const archive = new Bun.Archive(build([{ name: 'a"\x1b[31m\n', flags: 0x801 }]));
+    const archive = new Bun.Archive(build([{ name: 'a"\x1b[31m\n', flags: 0x820 }]));
     expect(await failure(archive.files())).toEqual({
       code: unsupported[0],
-      message: `${unsupported[1]}entry "a\\"\\u001B[31m\\n" is encrypted`,
+      message: `${unsupported[1]}entry "a\\"\\u001B[31m\\n" is patch data`,
     });
   });
 });
@@ -2382,7 +2406,7 @@ describe.concurrent("an archive that cannot be read", () => {
     using dir = tempDir("zip-limit", {});
     const expected = {
       code: "ERR_ZIP_ARCHIVE_TOO_LARGE",
-      message: `ZIP archive structure exceeds the allowed size: the entries add up to more than ${limit} bytes, the most that is read from an archive of this size`,
+      message: `ZIP archive structure exceeds the allowed size: the entries add up to more than ${limit} bytes, the most that is read from an archive of this size without the maxSize option`,
     };
     expect(await failure(announcing(limit, 1).files())).toEqual(expected);
     expect(await failure(announcing(limit + 1).extract(String(dir)))).toEqual(expected);
@@ -3199,6 +3223,675 @@ test.concurrent("names in CP437, in UTF-8 without the flag, and in an extra fiel
     ]),
   ).files();
   expect([...files.keys()]).toEqual(["café", "naïve", "名前", "名", "a/b", "stale", "a\u00a0", "back/slash"]);
+});
+
+describe.concurrent("the password option", () => {
+  const password = "pässword";
+  const kinds: [string, (entry: Raw, password?: string | Buffer) => Raw][] = [
+    ["ZipCrypto", (entry, it = password) => zipCrypto(it, entry)],
+    ...[1, 2].flatMap(version =>
+      [1, 2, 3].map((strength): (typeof kinds)[0] => [
+        `AE-${version} with ${64 + 64 * strength} bits`,
+        (entry, it = password) => winZipAes(it, entry, { version, strength }),
+      ]),
+    ),
+  ];
+  const invalid = (name: string) => ({
+    code: "ERR_ZIP_INVALID_PASSWORD",
+    message: `invalid ZIP password: entry "${name}" has another password`,
+  });
+  const corrupt = (why: string) => ({
+    code: "ERR_ZIP_ENTRY_CORRUPT",
+    message: `ZIP entry is corrupt: entry "a" ${why}`,
+  });
+  const read = (entries: Raw[], options: Bun.ZipArchiveReadOptions = { password }, glob?: string) =>
+    texts(new Bun.Archive(build(entries), options), glob);
+
+  describe.each(kinds)("%s", (kind, encrypt) => {
+    test.each([0, 8, 93])("with method %d", async method => {
+      const lengths = [0, 1, 15, 16, 17, 2000];
+      const entries = lengths.map(length => ({ name: `${length}`, data: text.slice(0, length), method }));
+      const expected = Object.fromEntries(entries.map(it => [it.name, it.data]));
+      const bytes = build([{ name: "plain", data: "plain" }, ...entries.map(it => encrypt(it)), { name: "last" }]);
+      using dir = tempDir("zip-password", { "in.zip": bytes });
+      for (const data of [bytes, Bun.file(join(String(dir), "in.zip"))]) {
+        expect(await texts(new Bun.Archive(data, { password }))).toEqual({ plain: "plain", ...expected, last: "" });
+      }
+      expect(await new Bun.Archive(bytes, { password }).extract(join(String(dir), "out"))).toBe(8);
+      expect(readFileSync(join(String(dir), "out/2000"), "utf8")).toBe(text);
+    });
+
+    test("is found missing or wrong before anything is written", async () => {
+      const bytes = build([{ name: "d/" }, { name: "plain" }, encrypt({ name: "d/a", data: text, method: 8 })]);
+      const missing = { code: "ERR_ZIP_MISSING_PASSWORD", message: 'missing ZIP password: entry "d/a" is encrypted' };
+      using dir = tempDir("zip-password", {});
+      for (const [password, expected] of [
+        [undefined, missing],
+        [null, missing],
+        ["", invalid("d/a")],
+        ["password", invalid("d/a")],
+        [Buffer.from("pässword", "latin1"), invalid("d/a")],
+      ] as const) {
+        const archive = new Bun.Archive(bytes, { password } as Bun.ZipArchiveReadOptions);
+        expect(await failure(archive.files())).toEqual(expected);
+        expect(await failure(archive.extract(join(String(dir), "out")))).toEqual(expected);
+        expect(await texts(archive, "plain")).toEqual({ plain: "" });
+      }
+      expect(listing(String(dir))).toEqual([]);
+    });
+
+    test("can be empty, long, or in any buffer", async () => {
+      const bytes = noise(300);
+      const shared = new SharedArrayBuffer(300);
+      new Uint8Array(shared).set(bytes);
+      const padded = Buffer.concat([Buffer.of(1, 2), bytes, Buffer.of(3)]);
+      const entries = [encrypt({ name: "a", data: "a" }, bytes)];
+      for (const password of [
+        bytes,
+        new Uint8Array(bytes).buffer,
+        shared,
+        new Uint16Array(new Uint8Array(bytes).buffer),
+        new DataView(padded.buffer, padded.byteOffset + 2, 300),
+      ]) {
+        expect(await read(entries, { password })).toEqual({ a: "a" });
+      }
+      expect(await read([encrypt({ name: "a", data: "a" }, "")], { password: "" })).toEqual({ a: "a" });
+      expect(await read([encrypt({ name: "a", data: "a" }, "")], { password: new Uint8Array() })).toEqual({ a: "a" });
+    });
+
+    test("with a damaged byte", async () => {
+      const entry = encrypt({ name: "a", data: text });
+      entry.compressed![100] ^= 1;
+      const why = { Z: "is damaged, or has another password", 1: "failed CRC-32 verification" };
+      expect(await failure(read([entry]))).toEqual(corrupt(why[kind[0]] ?? why[kind[3]] ?? "failed authentication"));
+    });
+
+    test("with less than the encryption adds", async () => {
+      const empty = encrypt({ name: "a" });
+      for (const compressed of [empty.compressed!.subarray(1), Buffer.of(0)]) {
+        expect(await failure(read([{ ...empty, compressed }]))).toEqual(
+          corrupt("failed to decompress: unexpected end of file"),
+        );
+      }
+    });
+
+    test("is not needed for an empty file of which zip.js writes nothing", async () => {
+      const nothing = { ...encrypt({ name: "a" }), compressed: Buffer.of() };
+      expect(await read([nothing], {})).toEqual({ a: "" });
+      expect(await failure(read([{ ...nothing, size: 1 }]))).toEqual(corrupt("produced 0 bytes, expected 1"));
+      expect(await failure(read([{ ...nothing, crc32: 1 }]))).toEqual(corrupt("failed CRC-32 verification"));
+    });
+
+    test("is not needed for a directory", async () => {
+      using dir = tempDir("zip-password", {});
+      const nothing = [Buffer.of(), Buffer.from("0300", "hex"), Buffer.from("010000ffff", "hex")];
+      const entries = nothing.map((compressed, i) => encrypt({ name: `${i}/`, method: i && 8, compressed }));
+      entries.push({ ...entries[0], name: "3/", compressed: Buffer.of() });
+      expect(await new Bun.Archive(build(entries)).extract(String(dir))).toBe(4);
+    });
+
+    test("does not make contents of nothing", async () => {
+      using dir = tempDir("zip-password", {});
+      const empty = [{ name: "a\\" }, { name: "b", host: 0, attributes: 0x10 }, { name: "." }, { name: "c" }];
+      const bytes = build([...empty.map(it => encrypt(it)), { name: "c/" }]);
+      expect(await new Bun.Archive(bytes, { password }).extract(String(dir))).toBe(3);
+      expect(listing(String(dir)).map(name => lstatSync(join(String(dir), name)).isDirectory())).toEqual([
+        true,
+        true,
+        true,
+      ]);
+      for (const entry of empty) {
+        const more = encrypt({ ...entry, method: 8, compressed: deflateRawSync("a") });
+        expect(await failure(read([more, { name: "c/" }]))).toMatchObject({ code: "ERR_ZIP_INVALID_ARCHIVE" });
+      }
+    });
+
+    test.skipIf(!isPosix)("for the target of a symlink", async () => {
+      using dir = tempDir("zip-password", {});
+      const inHeader = {
+        host: 0,
+        attributes: 0o120777 * 0x10000,
+        extra: field(0x0d, Buffer.alloc(12), Buffer.from("a")),
+      };
+      const entries = [
+        { name: "a" },
+        encrypt({ name: "link", data: "a", mode: 0o120777 }),
+        encrypt({ name: "other", ...inHeader }),
+      ];
+      expect(await new Bun.Archive(build(entries), { password }).extract(String(dir))).toBe(3);
+      expect(["link", "other"].map(name => readlinkSync(join(String(dir), name)))).toEqual(["a", "a"]);
+    });
+  });
+
+  test.each([kinds[0], kinds[6]])("a file of several pieces, with %s", async (_, encrypt) => {
+    const data = counting(MiB + 300_001);
+    const entries = [0, 8, 93].map(method => encrypt({ name: `${method}`, data, method }));
+    const damaged = { ...entries[0], compressed: Buffer.from(entries[0].compressed!) };
+    damaged.compressed[damaged.compressed.length - 1] ^= 1;
+    using dir = tempDir("zip-password", { "in.zip": build(entries), "damaged.zip": build([damaged]) });
+    const open = (name: string) => new Bun.Archive(Bun.file(join(String(dir), name)), { password });
+    expect(await open("in.zip").extract(join(String(dir), "out"))).toBe(3);
+    for (const [name, file] of await open("in.zip").files()) {
+      expect(data.equals(await file.bytes())).toBe(true);
+      expect(data.equals(readFileSync(join(String(dir), "out", name)))).toBe(true);
+    }
+    expect(await failure(open("damaged.zip").extract(join(String(dir), "damaged")))).toMatchObject({
+      code: "ERR_ZIP_ENTRY_CORRUPT",
+    });
+    expect(listing(join(String(dir), "damaged"))).toEqual([]);
+  });
+
+  test("many files, on several threads", async () => {
+    const one = kinds.map(([, encrypt]) => encrypt({ name: "", data: text, method: 8 }));
+    const entries = Array.from({ length: 70 }, (_, i) => ({ ...one[i % one.length], name: `${i}` }));
+    expect(Object.values(await read(entries))).toEqual(Array(70).fill(text));
+  });
+
+  test("is copied", async () => {
+    const buffer = Buffer.from(password);
+    const archive = new Bun.Archive(build([winZipAes(password, { name: "a", data: "a" })]), { password: buffer });
+    buffer.fill(0);
+    expect(await texts(archive)).toEqual({ a: "a" });
+    expect(await texts(archive)).toEqual({ a: "a" });
+    expect(Bun.inspect(archive)).not.toContain(password);
+  });
+
+  test("leaves the bytes as they are", async () => {
+    using dir = tempDir("zip-password", {});
+    for (const bytes of [build([zipCrypto(password, { name: "a", data: "a" })]), build([{ name: "a", data: "a" }])]) {
+      const archive = new Bun.Archive(bytes, { password });
+      await Bun.write(join(String(dir), "one"), archive);
+      await Bun.Archive.write(join(String(dir), "two"), archive);
+      const written = ["one", "two"].map(name => readFileSync(join(String(dir), name)));
+      expect([...written, Buffer.from(await archive.bytes())]).toEqual([bytes, bytes, bytes]);
+    }
+  });
+
+  test("differs from entry to entry", async () => {
+    const entries = ["a", "a", "a", "a", "b"].map((it, i) => zipCrypto(it, { name: `${it}${i}`, data: it }));
+    expect(await failure(read(entries, { password: "a" }))).toEqual(invalid("b4"));
+    expect(await failure(read(entries, { password: "b" }))).toEqual(invalid("a0"));
+    expect(await read(entries, { password: "b" }, "b*")).toEqual({ b4: "b" });
+  });
+
+  test("of ZipCrypto is checked against the CRC-32 or the time", async () => {
+    const time = 0x5a21;
+    for (const flags of [0, 8]) {
+      const entry = { name: "a", data: "a", time, flags };
+      expect(await read([zipCrypto(password, entry)])).toEqual({ a: "a" });
+      expect(await read([zipCrypto(password, entry, time >> 8)])).toEqual({ a: "a" });
+      expect(await failure(read([zipCrypto(password, entry, time & 0xff)]))).toEqual(invalid("a"));
+    }
+    const touched = build([zipCrypto(password, { name: "a", data: "a", time, flags: 8 }, time >> 8)]);
+    touched.writeUInt16LE(0, touched.indexOf(u32(0x02014b50)) + 12);
+    expect(await texts(new Bun.Archive(touched, { password }))).toEqual({ a: "a" });
+  });
+
+  test("that gets past the check of ZipCrypto", async () => {
+    const lucky = "174";
+    for (const method of [0, 8, 93]) {
+      const first = zipCrypto(password, { name: "a", data: text, method });
+      expect(await failure(read([first], { password: lucky }))).toEqual(corrupt("is damaged, or has another password"));
+      const second = zipCrypto(password, { name: "b", data: "b" });
+      expect(await failure(read([first, first, second], { password: lucky }))).toEqual(invalid("b"));
+    }
+  });
+
+  test("that gets past the check of ZipCrypto leaves the file that is there", async () => {
+    using dir = tempDir("zip-password", { a: "as it was" });
+    const data = counting(MiB + 1);
+    const bytes = build([zipCrypto(password, { name: "a", data })]);
+    expect(await failure(new Bun.Archive(bytes, { password: "106" }).extract(String(dir)))).toEqual(
+      corrupt("is damaged, or has another password"),
+    );
+    expect(readFileSync(join(String(dir), "a"), "utf8")).toBe("as it was");
+    expect(await new Bun.Archive(bytes, { password }).extract(String(dir))).toBe(1);
+    expect(data.equals(readFileSync(join(String(dir), "a")))).toBe(true);
+  });
+
+  test("the authentication code of AES counts whatever the CRC-32 says", async () => {
+    for (const version of [1, 2]) {
+      const entry = winZipAes(password, { name: "a", data: text, method: 8 }, { version });
+      for (const back of [1, 10]) {
+        const compressed = Buffer.from(entry.compressed!);
+        compressed[compressed.length - back] ^= 1;
+        expect(await failure(read([{ ...entry, compressed }]))).toEqual(corrupt("failed authentication"));
+      }
+    }
+  });
+
+  test("the CRC-32 counts for AE-1 only", async () => {
+    const entry = { name: "a", data: "a", crc32: 1 };
+    expect(await read([winZipAes(password, entry)])).toEqual({ a: "a" });
+    expect(await failure(read([winZipAes(password, entry, { version: 1 })]))).toEqual(
+      corrupt("failed CRC-32 verification"),
+    );
+  });
+
+  const aes = winZipAes(password, { name: "a", data: "a" });
+  const unknown = 'unsupported ZIP feature: entry "a" uses another encryption method than ZipCrypto or that of WinZip';
+  const disagree = 'invalid ZIP archive: local and central encryption flags disagree for entry "a"';
+  const sizes = 'invalid ZIP archive: local and central header crc-32 or sizes disagree for entry "a"';
+  test.each<[string, Partial<Raw>, string | undefined]>([
+    ["no field in the local header", { local: { extra: Buffer.of() } }, undefined],
+    ["a field that was never filled in", { local: { extra: aesField(0, 0, 0) } }, undefined],
+    ["the same field twice", { extra: Buffer.concat([aes.extra!, aes.extra!]) }, undefined],
+    ["a long field", { extra: field(0x9901, aes.extra!.subarray(4), Buffer.of(0)) }, undefined],
+    ["no field", { extra: Buffer.of() }, unknown],
+    ["no field in the central header", { extra: Buffer.of(), local: { extra: aes.extra } }, unknown],
+    ["version 0", { extra: aesField(0, 3, 0) }, unknown],
+    ["version 3", { extra: aesField(3, 3, 0) }, unknown],
+    ["version 258", { extra: aesField(258, 3, 0) }, unknown],
+    ["strength 0", { extra: aesField(2, 0, 0) }, unknown],
+    ["strength 4", { extra: aesField(2, 4, 0) }, unknown],
+    ["another vendor", { extra: field(0x9901, u16(2), Buffer.from("EA"), Buffer.of(3), u16(0)) }, unknown],
+    ["a short field", { extra: field(0x9901, aes.extra!.subarray(4, 10)) }, unknown],
+    ["strong encryption", { flags: 0x41 }, unknown],
+    ["masked headers", { flags: 0x2001 }, unknown],
+    ["two methods", { local: { extra: aesField(2, 3, 8) } }, disagree],
+    ["two versions", { local: { extra: aesField(1, 3, 0) } }, disagree],
+    ["two strengths", { local: { extra: aesField(2, 1, 0) } }, disagree],
+    ["two fields", { extra: Buffer.concat([aes.extra!, aesField(2, 3, 8)]) }, disagree],
+    ["no sizes in the local header", { flags: 9, local: { size: 0, compressedSize: 0 } }, undefined],
+    ["other sizes in the local header", { flags: 9, local: { size: 0, compressedSize: 28 } }, sizes],
+    ["no length in the local header", { local: { compressedSize: 0xffffffff } }, sizes],
+    ["no flag", { flags: 0 }, 'unsupported ZIP feature: entry "a" uses compression method 99'],
+    ["bzip2", { extra: aesField(2, 3, 12) }, 'unsupported ZIP feature: entry "a" uses compression method 12'],
+    ["AES in AES", { extra: aesField(2, 3, 99) }, 'unsupported ZIP feature: entry "a" uses compression method 99'],
+    ["patch data", { flags: 0x21 }, 'unsupported ZIP feature: entry "a" is patch data'],
+  ])("AES with %s", async (_, change, message) => {
+    const entries = [{ ...aes, ...change }];
+    if (message === undefined) return expect(await read(entries)).toEqual({ a: "a" });
+    expect(await failure(read(entries))).toMatchObject({ message });
+    expect(await failure(read(entries, {}))).toMatchObject({ message });
+  });
+
+  test("a directory with more than the encryption of nothing has contents", async () => {
+    using dir = tempDir("zip-password", {});
+    const most = winZipAes(password, { name: "a/", compressed: Buffer.alloc(5) });
+    for (const entry of [
+      winZipAes(password, { name: "a/", compressed: Buffer.alloc(6) }),
+      { ...most, flags: 0 },
+      { ...most, extra: Buffer.of() },
+      { ...most, extra: aesField(2, 2, 0) },
+    ]) {
+      expect(await failure(new Bun.Archive(build([entry]), { password }).extract(String(dir)))).toMatchObject({
+        message: 'invalid ZIP archive: entry "a/" has contents, and does not name a file',
+      });
+    }
+  });
+});
+
+describe.concurrent("the encoding option", () => {
+  type Encoding = Bun.ZipArchiveEncoding;
+  const hex = (digits: string) => Buffer.from(digits, "hex");
+  const names = async (entries: Raw[], encoding?: string | null, glob?: string) => [
+    ...(await new Bun.Archive(build(entries), { encoding: encoding as Encoding }).files(glob)).keys(),
+  ];
+  const other = (name: string) => ({
+    code: "ERR_ENCODING_INVALID_ENCODED_DATA",
+    message: `The encoded data was not valid: entry "${name}" has a path in another encoding`,
+  });
+
+  test.each([
+    ["shift_jis sjis cp932 CP932 windows-31j", "93fa967b8cea", "日本語"],
+    ["gbk gb2312 cp936", "d6d0cec4", "中文"],
+    ["gb18030", "8130d330d6d0", "ђ中"],
+    ["big5 cp950", "a4a4a4e5", "中文"],
+    ["euc-kr cp949", "c7d1b1b9beee8141", "한국어갂"],
+    ["euc-jp", "c6fccbdcb8ec", "日本語"],
+    ["cp866 ibm866 866", "8fe0a8a2a5e2", "Привет"],
+    ["koi8-r", "f0d2c9d7c5d4", "Привет"],
+    ["windows-1251 cp1251", "cff0e8e2e5f2", "Привет"],
+    ["latin1 cp1252 cp819", "e99c", "éœ"],
+    ["cp874 windows-874", "e4b7c2", "ไทย"],
+    ["cp1258", "f0e0", "đà"],
+    ["macintosh", "8e", "é"],
+    ["cp437 ibm437 IBM437", "80829bff", "Çé¢\u00a0"],
+    ["cp720", "e3e9ea", "\u0639\u0644\u0645"],
+    ["cp737", "8498a2a2e1", "Εαλλά"],
+    ["cp775", "d0d1e2", "ąčŌ"],
+    ["cp850 ibm850", "80c69b9d", "ÇãøØ"],
+    ["cp852", "bea28886", "żółć"],
+    ["cp855", "80a0d8", "ђап"],
+    ["cp857", "8da79f", "ığş"],
+    ["cp862", "998c858d", "\u05e9\u05dc\u05d5\u05dd"],
+    ["utf-8 utf8", "c3a9", "é"],
+  ])("%s", async (labels, stored, name) => {
+    const entries = [{ name: hex(`${stored}2f61${stored}2e747874`), flags: 0, data: "a" }];
+    for (const label of [...labels.split(" "), ` ${labels.split(" ").at(-1)}\n`]) {
+      expect(await names(entries, label)).toEqual([`${name}/a${name}.txt`]);
+    }
+    using dir = tempDir("zip-encoding", {});
+    await new Bun.Archive(build(entries), { encoding: labels.split(" ")[0] as Encoding }).extract(String(dir));
+    expect(readFileSync(join(String(dir), name, `a${name}.txt`), "utf8")).toBe("a");
+  });
+
+  test("leaves nothing out", async () => {
+    expect(await names([{ name: hex("efbbbf61"), flags: 0 }], "utf-8")).toEqual(["\ufeffa"]);
+    expect(await names([{ name: hex("fffe61"), flags: 0 }], "latin1")).toEqual(["ÿþa"]);
+    expect(await names([{ name: hex("80ff"), flags: 0 }], "x-user-defined")).toEqual(["\uf780\uf7ff"]);
+  });
+
+  test("is not for what the archive has in Unicode", async () => {
+    const entries = [
+      { name: "名前" },
+      { name: hex("82a0"), flags: 0, extra: unicodePath(hex("82a0"), "é") },
+      { name: hex("82a2"), flags: 0, extra: unicodePath("stale", "ü") },
+      { name: hex("82a4") },
+      { name: "ascii", flags: 0 },
+      { name: "日本語", flags: 0, extra: unicodePath("日本語", "") },
+      { name: hex("82a6"), flags: 0, extra: unicodePath(hex("82a6"), "") },
+      { name: hex("c3b1"), flags: 0, extra: unicodePath("stale", "") },
+    ];
+    expect(await names(entries, "shift_jis")).toEqual(["名前", "é", "い", "う", "ascii", "日本語", "え", "ﾃｱ"]);
+  });
+
+  test("is for what could be UTF-8", async () => {
+    const entries = [hex("d1a7cfb0"), hex("cdbcc6ac2f31"), hex("cdbcc6ac2fd5d5")].map(name => ({ name, flags: 0 }));
+    expect(await names(entries, "gbk")).toEqual(["学习", "图片/1", "图片/照"]);
+    for (const none of [undefined, null]) expect(await names(entries, none)).toEqual(["ѧϰ", "ͼƬ/1", "ͼƬ/╒╒"]);
+  });
+
+  test("tells which backslash is half of a character", async () => {
+    const shiftJIS = ["955c", "955c61", "955c5c62", "632f955c", "b1955c5c955c", "8cea5c64"];
+    const entries = shiftJIS.map(name => ({ name: hex(name + "2e78"), flags: 0, host: 0 }));
+    expect(await names(entries, "shift_jis")).toEqual(["表.x", "表a.x", "表/b.x", "c/表.x", "ｱ表/表.x", "語/d.x"]);
+    expect(await names([{ name: hex("612fa05c62"), flags: 0 }], "cp866")).toEqual(["a/а/b"]);
+
+    using dir = tempDir("zip-encoding", {});
+    const ends = ["955c", "835c5c", "8f5c2f"].map(name => ({ name: hex(name), flags: 0, host: 0 }));
+    expect(await names(ends, "shift_jis")).toEqual(["表"]);
+    expect(await new Bun.Archive(build(ends), { encoding: "shift_jis" }).extract(String(dir))).toBe(3);
+    expect(["表", "ソ", "十"].map(name => lstatSync(join(String(dir), name)).isFile())).toEqual([true, false, false]);
+
+    const directory = { name: hex("a05c"), flags: 0, data: "a" };
+    expect(await names([directory])).toHaveLength(1);
+    expect(await failure(names([directory], "cp866"))).toMatchObject({
+      message: 'invalid ZIP archive: entry "а\\\\" has contents, and does not name a file',
+    });
+  });
+
+  test("a glob goes by it", async () => {
+    const entries = ["93fa2f61", "967b2f62"].map(name => ({ name: hex(name), flags: 0 }));
+    expect(await names(entries, "shift_jis", "本/**")).toEqual(["本/b"]);
+    expect(await names(entries, "shift_jis", "!本/**")).toEqual(["日/a"]);
+    const back = [{ name: "b" }, { name: hex("93fa2f2e2e2f61"), flags: 0 }];
+    expect(await names(back, "shift_jis", "b")).toEqual(["b"]);
+    expect(await failure(names(back, "shift_jis", "日/a"))).toMatchObject({ code: "ERR_ZIP_INVALID_ARCHIVE" });
+    const half = [{ name: "a" }, { name: "b" }, { name: hex("835c2e2e2f61"), flags: 0 }];
+    expect(await names(half, "shift_jis", "b")).toEqual(["b"]);
+    expect(await failure(names(half, "shift_jis", "a"))).toMatchObject({ code: "ERR_ZIP_INVALID_ARCHIVE" });
+  });
+
+  test.each([
+    ["shift_jis", "6182", "aé"],
+    ["shift_jis", "822f61", "é/a"],
+    ["gbk", "61ff", "a\u00a0"],
+    ["euc-kr", "c75c", "╟\\\\"],
+    ["utf-8", "82a0", "éá"],
+    ["utf-8", "eda080", "φáÇ"],
+    ["cp857", "d5", "╒"],
+    ["cp720", "80", "Ç"],
+    ["windows-1253", "aa", "¬"],
+  ])("%s does not have %s", async (encoding, stored, shown) => {
+    using dir = tempDir("zip-encoding", {});
+    const entries = [{ name: "a" }, { name: hex(stored), flags: 0 }];
+    expect(await failure(names(entries, encoding))).toEqual(other(shown));
+    expect(await failure(names(entries, encoding, "a"))).toEqual(other(shown));
+    const error = await new Bun.Archive(build(entries), { encoding: encoding as Encoding })
+      .extract(join(String(dir), "out"))
+      .catch(error => error);
+    expect(error).toBeInstanceOf(TypeError);
+    expect(listing(String(dir))).toEqual([]);
+  });
+
+  test("is used in errors", async () => {
+    expect(await failure(names([{ name: hex("93fa"), flags: 0, method: 12 }], "sjis"))).toMatchObject({
+      message: 'unsupported ZIP feature: entry "日" uses compression method 12',
+    });
+  });
+
+  test("paths that it makes the same, and paths that it tells apart", async () => {
+    const shared = { code: "ERR_ZIP_INVALID_ARCHIVE", message: expect.stringContaining("has the path of an entry") };
+    const sun = hex("93fa");
+    for (const second of [
+      { name: "日" },
+      { name: sun, flags: 0, extra: unicodePath(sun, "本") },
+      { name: hex("8c8e"), flags: 0, local: { name: sun } },
+    ]) {
+      expect(await failure(names([{ name: sun, flags: 0 }, second], "sjis"))).toEqual(shared);
+    }
+    const twoCodes = ["81e0", "8790"].map(name => ({ name: hex(name), flags: 0 }));
+    expect(await failure(names(twoCodes, "sjis"))).toEqual(shared);
+    expect(
+      await names(
+        ["9b", "bd"].map(name => ({ name: hex(name), flags: 0 })),
+        "cp850",
+      ),
+    ).toEqual(["ø", "¢"]);
+    const renamed = { name: hex("9b"), flags: 0, extra: unicodePath(hex("9b"), "ø") };
+    expect(await names([renamed, { name: "¢" }], "cp850")).toEqual(["ø", "¢"]);
+    expect(await failure(names([renamed, { name: "¢" }]))).toEqual(shared);
+    for (const sameBytes of [{}, { name: "./é" }, { local: { flags: 0x800 } }, { extra: unicodePath("é", "ü") }]) {
+      expect(await failure(names([{ name: "é" }, { name: "é", flags: 0, ...sameBytes }], "cp437"))).toEqual(shared);
+    }
+  });
+
+  test("what only the local header has in Unicode", async () => {
+    const entry = { name: hex("ef"), flags: 0, local: { extra: unicodePath(hex("ef"), "я") } };
+    expect(await names([entry], "cp866")).toEqual(["я"]);
+    expect(await names([{ name: hex("ef"), flags: 0, local: { name: "я", flags: 0x800 } }], "cp866")).toEqual(["я"]);
+  });
+
+  test("a name that becomes longer than a header has room for", async () => {
+    const [name] = await names([{ name: Buffer.alloc(65535, 0xb1), flags: 0 }], "shift_jis");
+    expect(name).toBe(Buffer.alloc(3 * 65535, "ｱ").toString());
+  });
+
+  describe.skipIf(!isPosix)("the target of a symlink", () => {
+    const [table, study] = [hex("955c"), hex("d1a7cfb0")];
+    const stored = (...parts: (string | Buffer)[]) => Buffer.concat(parts.map(it => Buffer.from(it)));
+    const old = (name: Buffer, path?: string): Raw => ({
+      name,
+      flags: 0,
+      extra: path ? unicodePath(name, path) : Buffer.of(),
+    });
+    async function target(files: Raw[], data: string | Buffer, encoding?: Encoding, link: Partial<Raw> = {}) {
+      using dir = tempDir("zip-encoding", {});
+      const entry = { name: "link", data, flags: 0, mode: 0o120777, ...link };
+      await new Bun.Archive(build([...files, entry]), { encoding }).extract(String(dir));
+      const path = join(String(dir), String(entry.name));
+      return lstatSync(path, { throwIfNoEntry: false }) && [readlinkSync(path), existsSync(path)];
+    }
+
+    test.each<[string, Raw[], string | Buffer, Encoding | undefined, Partial<Raw>?]>([
+      ["表", [old(table)], table, "sjis"],
+      ["学习", [old(study)], study, "gbk"],
+      ["表", [old(table, "表")], table, "sjis"],
+      ["学习", [old(study, "学习")], study, "gbk"],
+      ["学习", [old(study, "学习")], study, undefined],
+      ["表", [{ name: "表" }], "表", "sjis"],
+      ["表", [old(table)], "表", "sjis", { flags: 0x800 }],
+      ["本", [old(table), { name: "本" }], "本", "sjis"],
+      ["日本語", [old(table), { name: "日本語" }], "日本語", "sjis"],
+      ["日本語/a", [old(table), { name: "日本語/a" }], "日本語/a", "sjis"],
+      ["./本//語", [old(table), { name: "本/" }, { name: "本/語" }], "./本//語", "sjis"],
+      ["学习/照", [{ name: stored(study, "/") }, old(hex("d1a7cfb02fd5d5"))], hex("d1a7cfb02fd5d5"), "gbk"],
+      ["学习/照", [old(hex("d1a7cfb02fd5d5"), "学习/照")], hex("d1a7cfb02fd5d5"), "gbk"],
+      ["学习/a", [old(stored(study, "/a"))], stored(study, "/a"), "gbk"],
+      ["表/ﾃｩ", [old(stored(table, "/")), old(stored(table, "/é"))], stored(table, "/é"), "sjis"],
+      ["é", [old(hex("82"))], hex("82"), undefined],
+      ["é", [old(hex("e9"), "é")], hex("e9"), undefined],
+      ["ò＼", [old(stored("d/", table, "a")), old(stored("d/", table, "/"))], table, undefined, { name: "d/link" }],
+      ["ò＼/a", [old(stored(table, "/a"))], stored(table, "/a"), undefined],
+    ])("is spelled like what it leads to: %s", async (expected, ...archive) => {
+      expect(await target(...archive)).toEqual([expected, true]);
+    });
+
+    test("is read like a name otherwise, and need not be in the encoding", async () => {
+      expect(await target([], table, "sjis")).toEqual(["表", false]);
+      expect(await target([], "本", "sjis")).toEqual(["本", false]);
+      expect(await target([], hex("82"), "sjis")).toEqual(["é", false]);
+      expect(await target([], stored("/opt/", hex("82")), "sjis")).toBeUndefined();
+    });
+
+    test("that becomes too long", async () => {
+      const long = old(stored("d/", hex("e9"), "/"), `d/${Buffer.alloc(200, "é")}/`);
+      expect(await target([long], Buffer.alloc(99, hex("e92f")), "latin1")).toBeUndefined();
+    });
+  });
+
+  test("along with a password", async () => {
+    const bytes = build([zipCrypto("a", { name: hex("93fa"), flags: 0, data: "a" })]);
+    expect(await texts(new Bun.Archive(bytes, { password: "a", encoding: "sjis", maxSize: 1 }))).toEqual({ "日": "a" });
+  });
+});
+
+describe.concurrent("the maxSize option", () => {
+  const tooLarge = (limit: number) => ({
+    code: "ERR_ZIP_ARCHIVE_TOO_LARGE",
+    message: `ZIP archive structure exceeds the allowed size: the entries add up to more than the limit of ${limit} bytes`,
+  });
+
+  test("raises the limit", async () => {
+    const size = 64 * MiB + 1;
+    const bytes = build([{ name: "zeros", method: 93, data: Buffer.alloc(size) }]);
+    for (const maxSize of [undefined, null]) {
+      const archive = new Bun.Archive(bytes, { maxSize } as Bun.ZipArchiveReadOptions);
+      expect(await failure(archive.files())).toMatchObject({ code: "ERR_ZIP_ARCHIVE_TOO_LARGE" });
+    }
+    expect(await failure(new Bun.Archive(bytes, { maxSize: size - 1 }).files())).toEqual(tooLarge(size - 1));
+    for (const maxSize of [size, 1e30, Infinity]) {
+      expect((await new Bun.Archive(bytes, { maxSize }).files()).get("zeros")!.size).toBe(size);
+    }
+    using dir = tempDir("zip-max-size", {});
+    expect(await new Bun.Archive(bytes, { maxSize: Infinity }).extract(String(dir))).toBe(1);
+    expect(lstatSync(join(String(dir), "zeros")).size).toBe(size);
+  });
+
+  test("lowers it, for the contents of what is selected", async () => {
+    using dir = tempDir("zip-max-size", {});
+    const out = join(String(dir), "out");
+    const bytes = build([
+      { name: "a/b/c", data: "123" },
+      { name: "d/" },
+      { name: "e", data: "45", method: 8 },
+      { name: "f" },
+    ]);
+    const archive = new Bun.Archive(bytes, { maxSize: 4 });
+    expect(await failure(archive.files())).toEqual(tooLarge(4));
+    expect(await failure(archive.extract(out))).toEqual(tooLarge(4));
+    expect(existsSync(out)).toBe(false);
+    for (const glob of ["a/**", "a/**", "e"]) expect((await archive.files(glob)).size).toBe(1);
+    expect(await new Bun.Archive(bytes, { maxSize: 5 }).extract(out)).toBe(4);
+    expect(await failure(new Bun.Archive(bytes, { maxSize: 0 }).files())).toEqual(tooLarge(0));
+    expect(await texts(new Bun.Archive(bytes, { maxSize: -0 }), "f")).toEqual({ f: "" });
+  });
+
+  test("sizes that add up to more than 64 bits have", async () => {
+    const extra = field(1, u64(Number.MAX_SAFE_INTEGER));
+    const bytes = build(Array(2049).fill({ name: "a", method: 93, data: "x", size: 0xffffffff, extra }));
+    const maxSize = Number.MAX_SAFE_INTEGER;
+    expect(await failure(new Bun.Archive(bytes, { maxSize }).files())).toEqual(tooLarge(maxSize));
+    using dir = tempDir("zip-max-size", {});
+    const archive = new Bun.Archive(bytes, { maxSize: Infinity });
+    for (const reading of [archive.files(), archive.extract(String(dir))].map(failure)) {
+      expect(await reading).toMatchObject({ code: "ERR_ZIP_ENTRY_CORRUPT" });
+    }
+  });
+});
+
+describe.concurrent("the options for reading", () => {
+  const zipped = build([{ name: "a", data: "a" }]);
+  const construct = (options: unknown, data: Bun.ArchiveInput = zipped) => {
+    try {
+      new Bun.Archive(data, options as {});
+    } catch ({ name, code, message }: any) {
+      return { name, code, message };
+    }
+  };
+  const refused = (why: string) => ({ name: "TypeError", code: "ERR_INVALID_ARG_TYPE", message: `Archive: ${why}` });
+
+  test.each([1234, true, {}, [["a"]], new Blob(["a"])])("password: %p", password => {
+    expect(construct({ password })).toEqual(refused("password option must be a string or a buffer"));
+  });
+
+  test.each([932, true, {}, [["sjis"]]])("encoding: %p", encoding => {
+    expect(construct({ encoding })).toEqual(refused("encoding option must be a string"));
+  });
+
+  test.each(
+    ["", "cp", "cp1", "cp0850", "cp8500", "cp+50", "850", "cp860", "ibm949", "klingon"].concat([
+      "utf-16",
+      "utf-16le",
+      "utf-16be",
+      "iso-2022-jp",
+      "iso-2022-kr",
+      "replacement",
+    ]),
+  )("encoding: %p", encoding => {
+    expect(construct({ encoding })).toEqual({
+      name: "RangeError",
+      code: "ERR_ENCODING_NOT_SUPPORTED",
+      message: `Unsupported encoding label "${encoding}"`,
+    });
+  });
+
+  test.each([-1, 0.5, NaN, -Infinity, "1", 1n, true, {}])("maxSize: %p", maxSize => {
+    expect(construct({ maxSize })).toEqual(refused("maxSize option must be an integer of at least 0, or Infinity"));
+  });
+
+  describe.each([{ password: "" }, { encoding: "utf-8" }, { maxSize: 0 }] as const)("%p", option => {
+    const [name] = Object.keys(option);
+    const expected = refused(`${name} option is only for reading an existing zip archive`);
+
+    test("is not for a new archive, or for a tarball", () => {
+      for (const format of [undefined, "tar", "zip"]) {
+        expect(construct({ ...option, format }, { a: "a" })).toEqual(expected);
+      }
+      expect(construct({ ...option, format: "tar" })).toEqual(expected);
+      expect(construct({ ...option, compress: "gzip" })).toEqual(expected);
+      expect(construct({ ...option, ...zip })).toBeUndefined();
+    });
+
+    test("is not for Archive.write()", () => {
+      using dir = tempDir("zip-options", {});
+      for (const data of [{ a: "a" }, zipped, new Bun.Archive(zipped), new Bun.Archive({ a: "a" }, zip)]) {
+        expect(() => Bun.Archive.write(join(String(dir), "out.zip"), data, option as {})).toThrow(expected.message);
+      }
+      expect(listing(String(dir))).toEqual([]);
+    });
+
+    test("is not for what turns out to be a tarball", async () => {
+      using dir = tempDir("zip-options", {});
+      const tar = await new Bun.Archive({ "a.zip": zipped }).bytes();
+      for (const data of [tar, Bun.gzipSync(tar)]) {
+        const archive = new Bun.Archive(data, option);
+        for (const reading of [archive.files(), archive.extract(join(String(dir), "out"))].map(failure)) {
+          expect(await reading).toEqual({
+            code: "ERR_INVALID_ARG_VALUE",
+            message: `The ${name} option is for zip archives, and this is a tarball`,
+          });
+        }
+      }
+      expect(listing(String(dir))).toEqual([]);
+    });
+
+    test("takes an empty Blob for an archive", async () => {
+      const [blob, buffer] = [new Blob([]), new Uint8Array()].map(it => failure(new Bun.Archive(it, option).files()));
+      expect(await blob).toEqual(await buffer);
+    });
+  });
+
+  test.skipIf(!isPosix)("apply to what comes from a pipe", async () => {
+    using dir = tempDir("zip-options", {});
+    const path = join(String(dir), "fifo");
+    mkfifo(path);
+    const reading = texts(new Bun.Archive(Bun.file(path), { password: "a", encoding: "cp850" }));
+    await writeFile(path, build([zipCrypto("a", { name: Buffer.of(0x9b), flags: 0, data: "a" })]));
+    expect(await reading).toEqual({ "ø": "a" });
+  });
 });
 
 test.concurrent.skipIf(!isPosix)(

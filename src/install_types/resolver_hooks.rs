@@ -384,7 +384,6 @@ impl TarballInfo {
 #[derive(Default, Clone, bun_core::EnumTag)]
 #[enum_tag(existing = DependencyVersionTag)]
 #[repr(u8)]
-#[expect(clippy::large_enum_variant, reason = "`Npm` is the common case")]
 pub enum DependencyVersionValue {
     #[default]
     Uninitialized,

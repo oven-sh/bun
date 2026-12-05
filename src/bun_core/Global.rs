@@ -177,9 +177,17 @@ pub fn dump_stack_trace(trace: &[usize], limits: DumpStackTraceOptions) {
     }
 }
 
+#[cfg(not(test))]
+bun_dispatch::declare_linked! {
+    fn __bun_crash_handler_dump_stack_trace(
+        first_address: Option<usize>,
+        limits: DumpStackTraceOptions,
+    );
+}
+
 /// Capture and dump the current call stack. Dispatches to
 /// `bun_crash_handler::dump_current_stack_trace`.
-/// The upward call is routed through a link-time `extern "Rust"`
+/// The upward call is routed through a `declare_linked!`
 /// symbol defined by `bun_crash_handler` so the function pointer lives in
 /// read-only `.text` instead of a writable `AtomicPtr` slot — memory corruption
 /// cannot redirect it. Under `cfg(test)` (this crate's standalone test binary
@@ -187,15 +195,6 @@ pub fn dump_stack_trace(trace: &[usize], limits: DumpStackTraceOptions) {
 pub fn dump_current_stack_trace(first_address: Option<usize>, limits: DumpStackTraceOptions) {
     #[cfg(not(test))]
     {
-        unsafe extern "Rust" {
-            // Defined `#[no_mangle] extern "Rust"` in `bun_crash_handler` and
-            // linked into every binary that depends on this crate; all args
-            // by-value, no unsafe preconditions.
-            safe fn __bun_crash_handler_dump_stack_trace(
-                first_address: Option<usize>,
-                limits: DumpStackTraceOptions,
-            );
-        }
         __bun_crash_handler_dump_stack_trace(first_address, limits)
     }
     #[cfg(test)]

@@ -111,7 +111,7 @@ pub trait TimedConnection: AnyRefCounted {
 
     fn on_connection_timeout(self: RefPtr<Self>) {
         let (kind, ms, stage) = self.timeout();
-        if ms != 0 && !self.is_processing_data() {
+        if ms != 0 {
             self.fail_timeout(kind, format_args!("{}", fmt_conn_timeout(kind, ms, stage)));
         }
     }

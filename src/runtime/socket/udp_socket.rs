@@ -1,5 +1,5 @@
 use core::cell::Cell;
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 use core::net::SocketAddr;
 
 use bun_core::ip_address::IpText;
@@ -71,21 +71,25 @@ fn errno_sys(rc: c_int, tag: bun_sys::Tag) -> Option<bun_sys::Error> {
 use bun_core::ip_address;
 use bun_sys::net::Address;
 
-extern "C" fn on_close(socket: *mut uws::udp::Socket) {
-    let this: &UDPSocket = UDPSocket::from_uws(socket);
+extern "C" fn on_close(socket: &uws::udp::WithUser<UDPSocket>) {
+    let this = socket.user();
     this.abort_handle.leave();
     this.poll_ref.disable();
     this.this_value.with_mut(|r| r.downgrade());
     let _ = this.open.take().map(|open| open.socket.into_raw());
 }
 
-extern "C" fn on_recv_error(socket: *mut uws::udp::Socket, errno: c_int, is_errqueue: c_int) {
+extern "C" fn on_recv_error(
+    socket: &uws::udp::WithUser<UDPSocket>,
+    errno: c_int,
+    is_errqueue: c_int,
+) {
     // Reached on every POSIX platform. `is_errqueue` distinguishes an ICMP
     // errno drained from Linux's MSG_ERRQUEUE from a real recvmmsg failure —
     // which on the BSDs (no error queue) is also how a connected socket's
     // ICMP error (so_error) arrives. node:dgram must drop only the former on
     // unconnected sockets, and the errno namespaces overlap.
-    let this: &UDPSocket = UDPSocket::from_uws(socket);
+    let this = socket.user();
     let _context = this.enter_owners_context();
     let sys_err = bun_sys::Error::from_code_int(errno, bun_sys::Tag::recv);
     let global_this = this.global_this.get();
@@ -105,8 +109,8 @@ extern "C" fn on_recv_error(socket: *mut uws::udp::Socket, errno: c_int, is_errq
     this.call_error_handler(JSValue::ZERO, err_value);
 }
 
-extern "C" fn on_drain(socket: *mut uws::udp::Socket) {
-    let this: &UDPSocket = UDPSocket::from_uws(socket);
+extern "C" fn on_drain(socket: &uws::udp::WithUser<UDPSocket>) {
+    let this = socket.user();
     let _context = this.enter_owners_context();
     let Some(this_value) = this.this_value.get().try_get() else {
         return;
@@ -148,8 +152,8 @@ fn scoped_address(address: &[u8], scope_id: u32) -> BunString {
     BunString::create_format(format_args!("{}%{}", bstr::BStr::new(address), scope_id))
 }
 
-fn on_data(socket: *mut uws::udp::Socket, packets: uws::udp::Packets<'_>) {
-    let udp_socket: &UDPSocket = UDPSocket::from_uws(socket);
+fn on_data(socket: &uws::udp::WithUser<UDPSocket>, packets: uws::udp::Packets<'_>) {
+    let udp_socket = socket.user();
     let _context = udp_socket.enter_owners_context();
     let Some(this_value) = udp_socket.this_value.get().try_get() else {
         return;
@@ -475,22 +479,6 @@ impl UDPSocket {
         Some(self.global_this.get().bun_vm().enter_context(context))
     }
 
-    /// Recover `&UDPSocket` from the uws user-data slot. Centralises the
-    /// `unsafe { &*(*socket).user().cast() }` back-ref deref shared by every
-    /// socket callback above — the user pointer was set to the
-    /// `UDPSocket` in [`udp_socket`] via
-    /// `uws::udp::Socket::create(.., user_data = this_ptr)` and remains live
-    /// until `on_close` (uws guarantees no callback after close). All mutated
-    /// fields are `Cell`/`JsCell`, so a shared borrow is sufficient (R-2).
-    #[inline]
-    fn from_uws<'a>(socket: *mut uws::udp::Socket) -> &'a UDPSocket {
-        // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
-        let user = uws::udp::Socket::opaque_mut(socket).user();
-        // SAFETY: `user` was set to `*mut UDPSocket` at creation; non-null and
-        // live for the callback's duration (back-ref invariant).
-        unsafe { &*user.cast::<UDPSocket>() }
-    }
-
     pub(crate) fn udp_socket(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
         bun_output::scoped_log!(UdpSocket, "udpSocket");
         let cx = &cx.js_thread();
@@ -562,30 +550,29 @@ impl UDPSocket {
         };
 
         let loop_ = uws::Loop::get();
-        let created = if let Some(fd) = config.fd {
-            uws::udp::Socket::create_from_fd(
-                loop_,
-                on_data,
-                on_drain,
-                on_close,
-                on_recv_error,
+        let host_or_fd = match config.fd {
+            Some(fd) => uws::udp::HostOrFd::Fd {
                 fd,
-                config.shared_fd,
-                Some(&mut err),
-                this_ptr.cast::<c_void>(),
-            )
-        } else {
-            uws::udp::Socket::create(
+                shared: config.shared_fd,
+            },
+            None => uws::udp::HostOrFd::Host {
+                host: &hostname_z,
+                port: config.port,
+                options: config.flags | uws::LIBUS_UDP_LINUX_RECVERR,
+            },
+        };
+        // SAFETY: the wrapper is rooted by `this`, then by the strong `this_value` until `on_close`, which
+        // takes `open`, then by the stack. `Drop` closes a socket that is still open at shutdown.
+        let created = unsafe {
+            uws::udp::OwnedSocket::create(
                 loop_,
                 on_data,
                 on_drain,
                 on_close,
                 on_recv_error,
-                &hostname_z,
-                config.port,
-                config.flags | uws::LIBUS_UDP_LINUX_RECVERR,
-                Some(&mut err),
-                this_ptr.cast::<c_void>(),
+                host_or_fd,
+                &mut err,
+                this_ptr,
             )
         };
         drop(hostname_z);
@@ -636,16 +623,14 @@ impl UDPSocket {
             #[cfg(not(windows))]
             _fd: match reservation {
                 Some(reservation) => reservation.take_over(),
-                None => AdoptedFd::created(uws::udp::Socket::opaque_mut(socket.as_ptr()).fd()),
+                None => AdoptedFd::created(socket.fd()),
             },
             socket,
         };
 
         if let Some(connect) = &this.config.get().connect {
             let address_z = connect.address.to_owned_slice_z();
-            // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
-            let ret = uws::udp::Socket::opaque_mut(open.socket.as_ptr())
-                .connect(&address_z, connect.port as u32);
+            let ret = open.socket.connect(&address_z, connect.port);
             if ret != 0 {
                 if let Some(sys_err) = errno_sys(ret, bun_sys::Tag::connect) {
                     return Err(cx.global().throw_value(sys_err.to_js(cx.global())));
@@ -744,16 +729,12 @@ impl UDPSocket {
         &self,
         global_this: &JSGlobalObject,
         enabled: JsLocal<'a>,
-        function: fn(&mut uws::udp::Socket, bool) -> c_int,
+        function: fn(&uws::udp::Socket, bool) -> c_int,
     ) -> JsResult<JsLocal<'a>> {
         let Some(socket) = self.socket() else {
             return Err(global_this.throw_value(bad_fd().to_js(global_this)));
         };
-        // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
-        let res = function(
-            uws::udp::Socket::opaque_mut(socket),
-            enabled.to_js().to_boolean(),
-        );
+        let res = function(socket, enabled.to_js().to_boolean());
 
         if let Some(err) = get_us_error::<true>(res, bun_sys::Tag::setsockopt) {
             return Err(global_this.throw_value(err.to_js(global_this)));
@@ -802,8 +783,7 @@ impl UDPSocket {
         let Some(socket) = self.socket() else {
             return Err(global_this.throw(format_args!("Socket is closed")));
         };
-        // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
-        let res = uws::udp::Socket::opaque_mut(socket).set_membership(&addr, iface, drop);
+        let res = socket.set_membership(&addr, iface, drop);
 
         if let Some(err) = get_us_error::<true>(res, bun_sys::Tag::setsockopt) {
             return Err(global_this.throw_value(err.to_js(global_this)));
@@ -901,13 +881,7 @@ impl UDPSocket {
         let Some(socket) = self.socket() else {
             return Err(global_this.throw(format_args!("Socket is closed")));
         };
-        // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
-        let res = uws::udp::Socket::opaque_mut(socket).set_source_specific_membership(
-            &source_addr,
-            &group_addr,
-            iface,
-            drop,
-        );
+        let res = socket.set_source_specific_membership(&source_addr, &group_addr, iface, drop);
 
         if let Some(err) = get_us_error::<true>(res, bun_sys::Tag::setsockopt) {
             return Err(global_this.throw_value(err.to_js(global_this)));
@@ -975,8 +949,7 @@ impl UDPSocket {
             return Err(global_this.throw(format_args!("Socket is closed")));
         };
 
-        // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
-        let res = uws::udp::Socket::opaque_mut(socket).set_multicast_interface(&addr);
+        let res = socket.set_multicast_interface(&addr);
 
         if let Some(err) = get_us_error::<true>(res, bun_sys::Tag::setsockopt) {
             return Err(global_this.throw_value(err.to_js(global_this)));
@@ -1005,7 +978,7 @@ impl UDPSocket {
         &self,
         global_this: &JSGlobalObject,
         ttl: JSValue,
-        function: fn(&mut uws::udp::Socket, i32) -> c_int,
+        function: fn(&uws::udp::Socket, i32) -> c_int,
     ) -> JsResult<i32> {
         if self.get_closed() {
             return Err(global_this.throw_value(bad_fd().to_js(global_this)));
@@ -1015,8 +988,7 @@ impl UDPSocket {
         let Some(socket) = self.socket() else {
             return Err(global_this.throw(format_args!("Socket is closed")));
         };
-        // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
-        let res = function(uws::udp::Socket::opaque_mut(socket), ttl);
+        let res = function(socket, ttl);
 
         if let Some(err) = get_us_error::<true>(res, bun_sys::Tag::setsockopt) {
             return Err(global_this.throw_value(err.to_js(global_this)));
@@ -1031,7 +1003,7 @@ impl UDPSocket {
         // coerce the port (ToNumber) and address (`toBunString`). That JS can drop
         // the last reference to an earlier payload and force a GC, or detach
         // an earlier ArrayBuffer (`.transfer(n)` frees its backing store
-        // synchronously), leaving borrowed pointers in `payloads[]` dangling
+        // synchronously), leaving borrowed pointers in `datagrams` dangling
         // before `socket.send` reads them.
         //
         // Root every payload JSValue in a MarkedArgumentBuffer for the
@@ -1066,8 +1038,7 @@ impl UDPSocket {
         // Array index getters, `port.valueOf()`, and `address.toString()` can all
         // call back into JS and connect/disconnect/close this socket. If we re-read
         // `self.connect_info` on every iteration, a mid-loop flip changes how
-        // `slice_idx` is computed and which branch writes into `payloads`/`lens`/
-        // `addr_ptrs`, producing out-of-bounds writes (unconnected -> connected) or
+        // `slice_idx` is computed, producing out-of-bounds writes (unconnected -> connected) or
         // uninitialized slots (connected -> disconnected) in the arena buffers.
         let connected = self.connect_info.get().is_some();
 
@@ -1081,9 +1052,6 @@ impl UDPSocket {
 
         let mut payload_vals: Vec<JSValue> = Vec::with_capacity(len);
         payload_vals.resize(len, JSValue::ZERO);
-        let mut payloads: Vec<*const u8> = vec![core::ptr::null(); len];
-        let mut lens: Vec<usize> = vec![0; len];
-        let mut addr_ptrs: Vec<*const c_void> = vec![core::ptr::null(); len];
         // `sockaddr_storage` is POD (`Zeroable + Copy`); zero-init so phase 1/2
         // can index safely (no `set_len` over uninit memory).
         let mut addrs: Vec<sockaddr_storage> = vec![bun_core::ffi::zeroed(); len];
@@ -1131,7 +1099,6 @@ impl UDPSocket {
                 payload_vals[slice_idx] = payload_val;
             }
             if connected {
-                addr_ptrs[slice_idx] = core::ptr::null();
                 i += 1;
                 continue;
             }
@@ -1147,7 +1114,6 @@ impl UDPSocket {
                         global_this.throw_invalid_arguments(format_args!("Invalid address"))
                     );
                 }
-                addr_ptrs[slice_idx] = (&raw const addrs[slice_idx]).cast::<c_void>();
             }
             i += 1;
         }
@@ -1169,7 +1135,8 @@ impl UDPSocket {
         // Collect the strings' UTF-8 bytes into a Vec so they live until
         // `socket.send()` (a ref for 8-bit ASCII strings, a transcode otherwise).
         let mut string_slices: Vec<Utf8Bytes<'static>> = Vec::with_capacity(len);
-        for (slice_idx, val) in payload_vals.iter().enumerate() {
+        let mut datagrams = Vec::with_capacity(len);
+        for (val, addr) in payload_vals.iter().zip(&addrs) {
             // Hoisted so the returned `slice()` borrow lives past the `'brk` block
             // (the underlying buffer is GC-rooted via `payload_vals`; the
             // `ArrayBuffer` struct itself is just a ptr+len view).
@@ -1189,15 +1156,21 @@ impl UDPSocket {
                 string_slices.push(val.to_utf8(global_this)?);
                 break 'brk string_slices.last().unwrap().slice();
             };
-            payloads[slice_idx] = slice.as_ptr();
-            lens[slice_idx] = slice.len();
+            // SAFETY: the bytes are not stored inline in the view or the `Utf8Bytes`. `payload_roots` and
+            // `string_slices` keep them alive, and no script runs until `socket.send` has returned.
+            let slice = unsafe { bun_ptr::detach_lifetime(slice) };
+            datagrams.push(uws::udp::Datagram {
+                payload: slice.into(),
+                address: uws::udp::Peer {
+                    storage: (!connected).then_some(addr),
+                },
+            });
         }
 
         let Some(socket) = self.socket() else {
             return Err(global_this.throw(format_args!("Socket is closed")));
         };
-        // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
-        let res = uws::udp::Socket::opaque_mut(socket).send(&payloads, &lens, &addr_ptrs);
+        let res = socket.send(&datagrams);
         if let Some(err) = get_us_error::<true>(res, bun_sys::Tag::send) {
             return Err(global_this.throw_value(err.to_js(global_this)));
         }
@@ -1235,7 +1208,7 @@ impl UDPSocket {
         // to `socket.send`, so a borrowed pointer cannot be freed out from
         // under us. `payload_arg` itself stays rooted in the callframe.
         let mut addr: sockaddr_storage = bun_core::ffi::zeroed();
-        let addr_ptr: *const c_void = 'brk: {
+        let storage = 'brk: {
             if let Some(dest) = dst {
                 let port = Self::parse_port(global_this, dest.port)?;
                 if !self.parse_addr(global_this, port, dest.address, &mut addr)? {
@@ -1243,9 +1216,9 @@ impl UDPSocket {
                         global_this.throw_invalid_arguments(format_args!("Invalid address"))
                     );
                 }
-                break 'brk (&raw const addr).cast::<c_void>();
+                break 'brk Some(&addr);
             } else {
-                break 'brk core::ptr::null();
+                break 'brk None;
             }
         };
 
@@ -1280,12 +1253,10 @@ impl UDPSocket {
         let Some(socket) = self.socket() else {
             return Err(global_this.throw(format_args!("Socket is closed")));
         };
-        // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
-        let res = uws::udp::Socket::opaque_mut(socket).send(
-            &[payload.as_ptr()],
-            &[payload.len()],
-            &[addr_ptr],
-        );
+        let res = socket.send(&[uws::udp::Datagram {
+            payload: payload.into(),
+            address: uws::udp::Peer { storage },
+        }]);
         drop(payload_str);
         if let Some(err) = get_us_error::<true>(res, bun_sys::Tag::send) {
             return Err(global_this.throw_value(err.to_js(global_this)));
@@ -1415,8 +1386,8 @@ impl UDPSocket {
         self.open.get().is_none()
     }
 
-    fn socket(&self) -> Option<*mut uws::udp::Socket> {
-        Some(self.open.get().as_ref()?.socket.as_ptr())
+    fn socket(&self) -> Option<&uws::udp::Socket> {
+        Some(&self.open.get().as_ref()?.socket)
     }
 
     /// Underlying socket descriptor as a number, or -1 once closed. Backs
@@ -1425,8 +1396,7 @@ impl UDPSocket {
         let Some(socket) = self.socket() else {
             return -1;
         };
-        // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
-        uws::udp::Socket::opaque_mut(socket).fd()
+        socket.fd()
     }
 
     pub(crate) fn get_hostname(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
@@ -1434,8 +1404,7 @@ impl UDPSocket {
     }
 
     pub(crate) fn get_port(&self) -> Option<i32> {
-        // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
-        Some(uws::udp::Socket::opaque_mut(self.socket()?).bound_port())
+        Some(self.socket()?.bound_port())
     }
 
     fn create_sock_addr(
@@ -1453,13 +1422,10 @@ impl UDPSocket {
         let Some(socket) = self.socket() else {
             return Ok(JSValue::UNDEFINED);
         };
-        let mut buf = [0u8; 64];
-        let mut length: i32 = 64;
-        // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
-        let socket = uws::udp::Socket::opaque_mut(socket);
-        socket.bound_ip(buf.as_mut_ptr(), &mut length);
+        let mut buf = [0u8; 16];
+        let length = socket.bound_ip(&mut buf);
 
-        let address_bytes = &buf[..usize::try_from(length).expect("int cast")];
+        let address_bytes = &buf[..length];
         let port = socket.bound_port();
         Self::create_sock_addr(
             cx.global(),
@@ -1475,13 +1441,10 @@ impl UDPSocket {
         let Some(socket) = self.socket() else {
             return Ok(JSValue::UNDEFINED);
         };
-        let mut buf = [0u8; 64];
-        let mut length: i32 = 64;
-        // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
-        uws::udp::Socket::opaque_mut(socket).remote_ip(buf.as_mut_ptr(), &mut length);
+        let mut buf = [0u8; 16];
+        let length = socket.remote_ip(&mut buf);
 
-        let address_bytes = &buf[..usize::try_from(length).expect("int cast")];
-        Self::create_sock_addr(cx.global(), address_bytes, connect_info.port)
+        Self::create_sock_addr(cx.global(), &buf[..length], connect_info.port)
     }
 
     pub(crate) fn get_binary_type(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
@@ -1550,8 +1513,7 @@ pub(crate) fn connect(
 
     let port = u16::try_from(port).unwrap_or(0);
 
-    // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
-    if uws::udp::Socket::opaque_mut(socket).connect(&connect_host, port as u32) == -1 {
+    if socket.connect(&connect_host, port) == -1 {
         return Err(global_this.throw(format_args!("Failed to connect socket")));
     }
     this.connect_info.set(Some(ConnectInfo { port }));
@@ -1573,8 +1535,7 @@ pub(crate) fn disconnect<'a>(heap: &JsHeap<'a>, this: &UDPSocket) -> bindgen::Re
         return Err(heap.error(format_args!("Socket is closed")));
     };
 
-    // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
-    if uws::udp::Socket::opaque_mut(socket).disconnect() == -1 {
+    if socket.disconnect() == -1 {
         return Err(heap.error(format_args!("Failed to disconnect socket")));
     }
     this.connect_info.set(None);
@@ -1591,8 +1552,7 @@ pub(crate) fn buffer_size(this: &UDPSocket, size: i32, is_recv: bool) -> bun_sys
     };
 
     let mut value: c_int = 0;
-    // `Socket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
-    let res = uws::udp::Socket::opaque_mut(socket).buffer_size(is_recv, size, &mut value);
+    let res = socket.buffer_size(is_recv, size, &mut value);
     if let Some(err) = get_us_error::<true>(res, bun_sys::Tag::setsockopt) {
         return Err(err);
     }

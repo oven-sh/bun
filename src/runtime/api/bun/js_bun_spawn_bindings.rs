@@ -326,7 +326,6 @@ fn spawn_maybe_sync(
         // We skip this on Windows due to test failures.
         #[cfg(not(windows))]
         {
-            // Since the event loop is recursively called, we need to check if it's safe to recurse.
             if !StackCheck::init().is_safe_to_recurse() {
                 return Err(cx.global().throw_stack_overflow());
             }

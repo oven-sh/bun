@@ -234,14 +234,12 @@ impl Response {
     }
 
     /// R-2 `JsCell` escape hatch — single-JS-thread invariant. Centralises the
-    /// `unsafe { self.init.get_mut() }` deref so the four call sites
-    /// ([`get_init_headers_mut`], [`header`], [`get_or_create_headers`],
-    /// [`get_content_type`]) read it as a plain `&mut Init`.
+    /// `unsafe { self.init.get_mut() }` deref so the call sites read it as a plain `&mut Init`.
     ///
     /// # Safety (encapsulated)
     /// `Response` is JS-thread-affine (`!Sync`) and `init` is never reborrowed
     /// across re-entrant JS; the returned `&mut Init` is held only for FFI
-    /// out-param writes (`FetchHeaders::fast_get`/`put`) that do not call back
+    /// calls on its headers that do not call back
     /// into Response host-fns, so no overlapping `&mut Init` is live.
     #[inline]
     #[allow(clippy::mut_from_ref)]
@@ -250,18 +248,13 @@ impl Response {
         unsafe { self.init.get_mut() }
     }
 
-    #[inline]
-    pub(crate) fn get_init_headers_mut(&self) -> Option<&mut FetchHeaders> {
-        self.init_mut().headers.as_deref_mut()
-    }
-
     /// Deep-copy this response's init headers (if any) into a fresh `HeadersRef`.
     #[inline]
     pub(crate) fn clone_init_headers(
         &self,
         global: &JSGlobalObject,
     ) -> JsResult<Option<HeadersRef>> {
-        match self.init_mut().headers.as_ref() {
+        match self.get_init_headers() {
             Some(headers) => headers.clone_this(global),
             None => Ok(None),
         }
@@ -496,9 +489,7 @@ impl Response {
     }
 
     pub(crate) fn get_content_type(&self) -> Option<Utf8Bytes<'_>> {
-        // R-2 escape hatch via `init_mut()` — `fast_get` (FFI out-param write)
-        // does not re-enter JS.
-        if let Some(headers) = self.init_mut().headers.as_mut() {
+        if let Some(headers) = self.get_init_headers() {
             if let Some(value) = headers.fast_get(HTTPHeaderName::ContentType) {
                 return Some(value.to_utf8());
             }

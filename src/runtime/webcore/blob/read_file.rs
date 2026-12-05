@@ -5,12 +5,12 @@ use core::mem::MaybeUninit;
 use scopeguard::ScopeGuard;
 
 #[cfg(not(windows))]
+use crate::webcore::blob::MAX_SIZE;
+#[cfg(not(windows))]
 use crate::webcore::blob::fd_job::{self, FdJob, FdOp, Step, Target};
 #[cfg(not(windows))]
 use crate::webcore::blob::store::Data;
-use crate::webcore::blob::{Blob, SizeType};
-#[cfg(not(windows))]
-use crate::webcore::blob::{MAX_SIZE, Store};
+use crate::webcore::blob::{Blob, SizeType, Store};
 use crate::webcore::node_types::PathOrFileDescriptor;
 use bun_core::String as BunString;
 #[cfg(not(windows))]
@@ -20,7 +20,6 @@ use bun_io::fd_wait::{Interest, JobFd};
 #[cfg(not(windows))]
 use bun_jsc as jsc;
 use bun_jsc::{AnyPromise, JSGlobalObject, JSPromiseStrong, JSValue, JsResult, SystemError};
-#[cfg(not(windows))]
 use bun_ptr::RefPtr;
 #[cfg(not(windows))]
 use bun_sys::Fd;
@@ -36,8 +35,8 @@ pub(crate) use super::windows::ReadFile;
 /// Modelled as a trait so each instantiation monomorphizes.
 pub(crate) trait ReadFileToJs {
     fn from_owned(b: &Blob, g: &JSGlobalObject, by: Box<[u8]>) -> JsResult<JSValue>;
-    /// SAFETY: `by` is a view of the store backing `b`.
-    unsafe fn from_store(b: &Blob, g: &JSGlobalObject, by: *mut [u8]) -> JsResult<JSValue>;
+    /// `b` has no store attached, and `store` owns the bytes downloaded from S3.
+    fn from_store(b: &Blob, g: &JSGlobalObject, store: &RefPtr<Store>) -> JsResult<JSValue>;
 }
 
 pub(crate) struct NewReadFileHandler<F: ReadFileToJs> {

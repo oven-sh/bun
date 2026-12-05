@@ -2778,13 +2778,6 @@ inline bool deepEqualsWrapperImpl(JSC::EncodedJSValue a, JSC::EncodedJSValue b, 
 }
 }
 
-// `bun_core::ffi::FfiSlice`
-template<typename T>
-struct FfiSlice {
-    const T* ptr;
-    size_t len;
-};
-
 extern "C" {
 
 bool WebCore__FetchHeaders__isEmpty(WebCore::FetchHeaders* arg0)
@@ -2796,7 +2789,7 @@ WebCore::FetchHeaders* WebCore__FetchHeaders__createEmpty()
 {
     return &WebCore::FetchHeaders::create().leakRef();
 }
-WebCore::FetchHeaders* WebCore__FetchHeaders__cast_(JSC::EncodedJSValue JSValue0, JSC::VM* vm)
+WebCore::FetchHeaders* WebCore__FetchHeaders__cast_(JSC::EncodedJSValue JSValue0)
 {
     return WebCoreCast<WebCore::JSFetchHeaders, WebCore::FetchHeaders>(JSValue0);
 }
@@ -5547,12 +5540,12 @@ extern "C" JSC::EncodedJSValue JSC__VM__terminationException(JSC::VM* vm)
     return JSC::JSValue::encode(JSC::JSValue(vm->ensureTerminationException()));
 }
 
-// The one crossing from the loop-level stop into the exception currency: a nested wait/drain inside a
+// The one crossing from the loop-level stop into the exception currency: a microtask drain inside a
 // host function learned of a stop and must hand a JsError to its caller, so it throws the VM's
 // TerminationException for real -- what VMTraps::handleTraps(NeedTermination) does. Always leaves it
 // pending. The exception object is materialized here (a main-thread VM stopped by SIGINT/forbidExecution
 // never had one), and the request bit set (a gate closed by teardown rather than terminate()).
-// A nested wait cannot run under a DeferTermination scope: JSC re-throws a deferred termination only at
+// It cannot run under a DeferTermination scope: JSC re-throws a deferred termination only at
 // that scope's end, so nothing could be pending here for the caller to unwind with.
 [[ZIG_EXPORT(check_slow)]]
 void JSC__JSGlobalObject__throwTerminationException(JSC::JSGlobalObject* globalObject)
@@ -5561,7 +5554,7 @@ void JSC__JSGlobalObject__throwTerminationException(JSC::JSGlobalObject* globalO
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (vm.hasPendingTerminationException())
         return;
-    ASSERT_WITH_MESSAGE(!vm.traps().isDeferringTermination(), "a nested wait learned of a stop inside a DeferTermination scope; nothing can be thrown here");
+    ASSERT_WITH_MESSAGE(!vm.traps().isDeferringTermination(), "learned of a stop inside a DeferTermination scope; nothing can be thrown here");
     vm.ensureTerminationException();
     if (!vm.hasTerminationRequest())
         vm.setHasTerminationRequest();

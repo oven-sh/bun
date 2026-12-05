@@ -525,7 +525,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         server.vm().event_loop().drain_microtasks()
     }
 
-    /// Runs `on_abort` itself (may free `self`) if a nested event loop run already closed the socket.
+    /// Runs `on_abort` itself (may free `self`) if the handler already closed the socket (`server.stop(true)`).
     pub(crate) fn set_abort_handler(&self) {
         if self.flags.has_abort_handler() {
             return;

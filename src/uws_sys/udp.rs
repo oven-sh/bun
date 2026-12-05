@@ -359,7 +359,6 @@ impl<'a> Packet<'a> {
 
     pub fn payload(self) -> &'a [u8] {
         // SAFETY: `index` is below the count that came with `buf`, so the read wrote `len` bytes there.
-        // The dispatch has taken the buffer from the loop: reads under the callback get another one.
         unsafe {
             let payload = us_udp_packet_buffer_payload(self.buf, self.index);
             let len = us_udp_packet_buffer_payload_length(self.buf, self.index);

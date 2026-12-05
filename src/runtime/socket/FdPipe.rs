@@ -148,7 +148,6 @@ impl Transport for FdPipe {
         self.is_shutdown.set(true);
     }
 
-    /// Touches nothing of `self` after `on_close`, whose handler can turn the event loop and so free `self`.
     fn close(&self) {
         let Some(socket) = self.socket.take() else {
             return;

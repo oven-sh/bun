@@ -1658,8 +1658,8 @@ impl RunTestsTask {
         let this = self;
         // Box drops at end of scope; the Weak drops with it.
         let Some(strong) = this.weak.upgrade() else { return Ok(()) };
-        // Never run tests under JS or while the file loads. `TestCommand::run` drains the queue later.
-        if this.global_this.vm().is_entered() || strong.is_loading.get() {
+        // Never run tests while the file loads. `TestCommand::run` drains the queue later.
+        if strong.is_loading.get() {
             return Ok(());
         }
         if let Err(e) = BunTest::run(&strong, &this.global_this) {

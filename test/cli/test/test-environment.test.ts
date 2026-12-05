@@ -1280,6 +1280,37 @@ describe.concurrent("test environment", () => {
       },
     );
 
+    test("--isolate: also when the closed window finishes closing during the next run of the file", async () => {
+      const shares = sharesClasses("async () => {}");
+      using dir = tempDir("test-environment", {
+        ...shares,
+        "node_modules/happy-dom/index.js": `${shares["node_modules/happy-dom/index.js"]}
+          const { Window } = exports;
+          let finish, aborts = 0;
+          exports.Window = class extends Window {
+            happyDOM = { abort: () => (aborts++ ? undefined : new Promise(resolve => (finish = resolve))) };
+            finishClosing = () => finish?.();
+          };`,
+        "1.test.js": `
+          import { test } from "bun:test";
+          test("closes", async () => {
+            finishClosing();
+            await new Promise(setImmediate);
+            console.log(HTMLElement.prototype.preloads);
+            closeNow();
+          });`,
+      });
+      const { stdout, stderr, exitCode } = await bunTest(
+        String(dir),
+        "--preload=./preload.js",
+        "--rerun-each=2",
+        "--isolate",
+      );
+      expect(stdout).toEqual(["1", "1"]);
+      expect(summary(stderr)).toEqual(["2 pass", "0 fail", "1 error"]);
+      expect(exitCode).toBe(1);
+    });
+
     test.each(["--isolate", "--isolate=modules"])("keep a method that cannot be put back: %s", async flag => {
       using dir = tempDir("test-environment", {
         ...sharesClasses("async () => {}"),

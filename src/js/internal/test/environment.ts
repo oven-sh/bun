@@ -542,10 +542,11 @@ function open(
   if (forgetTestFile) {
     const { close } = environment;
     environment.close = async () => {
+      const isFileDone = !isOpeningAgain;
       try {
         await close();
       } finally {
-        if (!isOpeningAgain) forgetTestFile();
+        if (isFileDone) forgetTestFile();
       }
     };
   }

@@ -1,6 +1,6 @@
 import { heapStats } from "bun:jsc";
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, expectMaxObjectTypeCount, expectRssDeltaBelow } from "harness";
+import { bunEnv, bunExe, expectMaxObjectTypeCount, expectRssDeltaBelow, tempDir } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 async function run(script: string) {
@@ -767,6 +767,23 @@ describe("Bun.otel", () => {
     restore();
     await stopped;
     expect(Bun.otel.enabled).toBe(true);
+  });
+
+  test("a macro is not traced, and neither starts nor stops the tracing of the program", async () => {
+    using dir = tempDir("otel-macro", {
+      "macro.ts": `
+        export async function macro() {
+          const seen = [Bun.otel.enabled, Bun.otel.span("in the macro", span => span.isRecording())];
+          Bun.otel.start({ exporters: [], sampler: "always_off" });
+          await Bun.otel.shutdown();
+          return seen;
+        }`,
+      "page.ts": `import { macro } from "./macro.ts" with { type: "macro" }; export const seen = macro();`,
+    });
+    const { seen } = await Bun.otel.span("load", () => import(`${dir}/page.ts`));
+    expect(seen).toEqual([false, false]);
+    expect(Bun.otel.enabled).toBe(true);
+    expect((await collect()).map(s => s.name)).toEqual(["load"]);
   });
 
   test("wrap() takes a Proxy of a function", async () => {

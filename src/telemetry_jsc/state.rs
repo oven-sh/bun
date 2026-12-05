@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bun_event_loop::EventLoopTimer::{OwnedTimer, State as TimerState, Tag as TimerTag};
 use bun_event_loop::{BoxedTask, ContextId, TaskTag, task_tag};
 use bun_jsc::virtual_machine::{TelemetryFlush as Flush, VirtualMachine};
-use bun_jsc::{JSGlobalObject, JSPromiseStrong, JSValue, JsResult, LoopKind, Strong, VmHandle};
+use bun_jsc::{JSGlobalObject, JSPromiseStrong, JSValue, JsResult, Strong, VmHandle};
 use bun_telemetry::{FlushTarget, Local, OwnerKey, Record, ScopeId, processor};
 
 use crate::exporter::{
@@ -69,12 +69,15 @@ impl VmState {
         }
     }
 
+    /// Not the debugger, whose URL is its password, macros and the like.
+    pub(crate) fn runs_the_program(vm: &VirtualMachine) -> bool {
+        vm.is_main_thread.get() || vm.worker_ref().is_some()
+    }
+
     #[cold]
     #[inline(never)]
     fn create(vm: &'static VirtualMachine) -> Option<&'static VmState> {
-        // The debugger, whose URL is its password, macros and the like.
-        let runs_the_program = vm.is_main_thread.get() || vm.worker_ref().is_some();
-        if vm.is_shutting_down() || !runs_the_program {
+        if vm.is_shutting_down() || !Self::runs_the_program(vm) {
             return None;
         }
         let mut seed = [0u64; 4];
@@ -348,7 +351,7 @@ impl BoxedTask for VmTask {
 impl VmTask {
     /// Dropped if the VM is gone.
     pub(crate) fn post(self, vm: &VmHandle) {
-        let _ = vm.post::<Self>(LoopKind::Regular, Box::new(self));
+        let _ = vm.post::<Self>(Box::new(self));
     }
 
     pub fn run(self) -> JsResult<()> {

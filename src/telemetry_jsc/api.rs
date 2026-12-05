@@ -260,7 +260,9 @@ pub(crate) fn force_flush(cx: &mut JsScope<'_>) -> JsResult<JSValue> {
 }
 
 pub(crate) fn shutdown(cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-    bun_telemetry::shut_down();
+    if VmState::runs_the_program(cx.global().bun_vm()) {
+        bun_telemetry::shut_down();
+    }
     force_flush(cx)
 }
 
@@ -559,8 +561,8 @@ impl TextMapPropagator {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn Bun__Telemetry__isEnabled() -> bool {
-    bun_telemetry::any_enabled()
+extern "C" fn Bun__Telemetry__isEnabled(global: &JSGlobalObject) -> bool {
+    bun_telemetry::any_enabled() && VmState::runs_the_program(global.bun_vm())
 }
 
 #[unsafe(no_mangle)]

@@ -1,3 +1,4 @@
+import { runEventLoopUntil } from "bun:internal-for-testing";
 import { Database } from "bun:sqlite";
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir, tls as tlsCert } from "harness";
@@ -512,23 +513,17 @@ describe("WebSocket", () => {
   });
 
   test("a message that arrives while a handler runs the event loop has a span of its own, and both end at the close", async () => {
-    using dir = tempDir("otel-ws-nested", {
-      "macro.js": `export const second = Promise.withResolvers(); export const wait = () => second.promise;`,
-    });
-    const macro = path.join(String(dir), "macro.js");
-    const { second } = await import(macro);
-    const source = `import { wait } from ${JSON.stringify(macro)} with { type: "macro" }; wait();`;
+    const second = Promise.withResolvers<void>();
     using server = Bun.serve({
       port: 0,
       fetch: (req, srv) => void srv.upgrade(req),
       websocket: {
         message(ws, m) {
           if (m === "second") {
-            second.resolve(0);
+            second.resolve();
           } else {
             client.send("second");
-            // It runs the event loop until the promise of the macro settles.
-            new Bun.Transpiler().transformSync(source);
+            runEventLoopUntil(second.promise);
             ws.terminate();
           }
           Bun.otel.span(`in ${m}`, () => {});

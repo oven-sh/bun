@@ -38,7 +38,7 @@
 #include <JavaScriptCore/AOTPropertyWalk.h>
 #endif
 
-extern "C" bool Bun__Telemetry__isEnabled();
+extern "C" bool Bun__Telemetry__isEnabled(JSC::JSGlobalObject*);
 extern "C" JSC::EncodedJSValue Bun__Telemetry__createRootContext(JSC::JSGlobalObject*);
 extern "C" JSC::EncodedJSValue Bun__Telemetry__createTracerProvider(JSC::JSGlobalObject*);
 extern "C" JSC::EncodedJSValue Bun__Telemetry__createContextManager(JSC::JSGlobalObject*);
@@ -551,9 +551,9 @@ extern "C" EncodedJSValue Bun__Telemetry__rejectionReason(JSPromise* promise)
 
 // ─── Bun.otel ────────────────────────────────────────────────────────────────────────
 
-JSC_DEFINE_CUSTOM_GETTER(jsOtelEnabled, (JSGlobalObject*, EncodedJSValue, PropertyName))
+JSC_DEFINE_CUSTOM_GETTER(jsOtelEnabled, (JSGlobalObject * globalObject, EncodedJSValue, PropertyName))
 {
-    return JSValue::encode(jsBoolean(Bun__Telemetry__isEnabled()));
+    return JSValue::encode(jsBoolean(Bun__Telemetry__isEnabled(globalObject)));
 }
 
 static constexpr unsigned constantAttributes = PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete;

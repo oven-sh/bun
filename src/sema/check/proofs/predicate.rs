@@ -294,6 +294,7 @@ impl<'a> Reader<'a, '_> {
     }
 
     /// An expression, or `x => ..`
+    #[optimize(size)]
     fn argument(&mut self) -> Read {
         let (at, token, count) = (self.at, self.token.clone(), self.count);
         if let Token::Name(name) = token {
@@ -314,6 +315,7 @@ impl<'a> Reader<'a, '_> {
         self.conditional()
     }
 
+    #[optimize(size)]
     fn primary(&mut self) -> Read {
         let token = std::mem::replace(&mut self.token, Token::End);
         self.next()?;

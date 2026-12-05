@@ -32,6 +32,7 @@ pub(super) fn are_there_conditions(files: &Files<'_>) -> bool {
 }
 
 /// Whether the function has to be looked at.
+#[optimize(size)]
 fn says_something(program: &Program, function: &Function) -> bool {
     let has_conditions = |it: &ir::Variable| !it.predicates.is_empty();
     if !function.ensures.is_empty() || function.variables.iter().any(has_conditions) {

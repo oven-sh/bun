@@ -57,6 +57,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         self.mixed(&[&left_value, &right_value])
     }
 
+    #[optimize(size)]
     fn compute(&mut self, e: ExprId) -> Value {
         let hir = self.hir();
         match hir[e].kind {

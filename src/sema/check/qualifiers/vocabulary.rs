@@ -39,6 +39,7 @@ pub(in crate::check) struct Declared {
 }
 
 impl Declared {
+    #[optimize(size)]
     pub(in crate::check) fn read(files: &Files<'_>) -> Option<Declared> {
         let mut found: Option<Declared> = None;
         for &file in files.order {
@@ -69,6 +70,7 @@ impl Declared {
         found
     }
 
+    #[optimize(size)]
     fn declare(&mut self, text: &[u8]) {
         let mut level = 0;
         let mut at = 0;

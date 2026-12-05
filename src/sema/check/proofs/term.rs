@@ -294,6 +294,7 @@ impl Terms {
         result
     }
 
+    #[optimize(size)]
     fn new_is_nan(&mut self, term: Term) -> Term {
         let node = self.node(term);
         let known = match &node.op {
@@ -328,6 +329,7 @@ impl Terms {
         result
     }
 
+    #[optimize(size)]
     fn new_is_integer(&mut self, term: Term) -> Term {
         let node = self.node(term);
         let known = match &node.op {
@@ -809,6 +811,7 @@ impl Terms {
         new
     }
 
+    #[optimize(size)]
     fn rebuilt(&mut self, op: Op, args: &[Term], kind: Kind) -> Term {
         match op {
             Op::Not => self.not(args[0]),

@@ -461,6 +461,7 @@ impl<'p, 's> Checker<'p, 's> {
                 .any(|it| self.holds_origin((file, hir[it].ty)))
     }
 
+    #[optimize(size)]
     fn push_parts(&mut self, place: Place, open: &mut Vec<Place>) {
         let resolved = self.resolved_place(place);
         if resolved != place {

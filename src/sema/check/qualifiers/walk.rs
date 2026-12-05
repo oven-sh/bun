@@ -124,6 +124,7 @@ pub(super) struct Walk<'a, 'v, 'p, 's> {
 }
 
 impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
+    #[optimize(size)]
     pub(super) fn new(
         c: &'a mut Checker<'p, 's>,
         analysis: &'a mut Analysis<'v>,
@@ -878,6 +879,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         }
     }
 
+    #[optimize(size)]
     fn switch(&mut self, subject: ExprId, cases: Span<CaseId>, is_exhaustive: bool) {
         let hir = self.hir();
         let mut entry = self.state.clone();
@@ -995,6 +997,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         }
     }
 
+    #[optimize(size)]
     fn throw(&mut self, value: &Value, at: (u32, u32)) {
         if self.state.is_dead {
             return;
@@ -1068,6 +1071,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// A constructor runs the initializers of the fields first.
+    #[optimize(size)]
     fn instance_fields(&mut self, function: FnId) {
         let (hir, bound) = (self.hir(), self.c.bound(self.file));
         if hir[function].kind != FnKind::Constructor {
@@ -1121,6 +1125,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         (when_true, when_false)
     }
 
+    #[optimize(size)]
     fn branch_on_operand(&mut self, test: ExprId) -> (State, State) {
         match self.hir()[test].kind {
             ExprKind::Unary {

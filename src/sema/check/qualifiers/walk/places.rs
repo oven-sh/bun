@@ -94,6 +94,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// Reports a use of a variable that is `T when C` where `C` isn't known to hold.
+    #[optimize(size)]
     fn check_existence(&mut self, e: ExprId, name: Atom, symbol: Sym) {
         let declarations = self.c.files().decls_of(symbol);
         for &(file, declaration) in declarations.iter() {
@@ -130,6 +131,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// `pat` binds `symbol`, in the file being walked.
+    #[optimize(size)]
     fn declared(&mut self, symbol: Sym, pat: PatId) -> Value {
         let hir = self.hir();
         let parents = &self.c.bound(self.file).pat_parent;
@@ -232,6 +234,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// The variable that `obj.name` is, if `obj` is a namespace.
+    #[optimize(size)]
     fn exported_variable(&mut self, obj: ExprId, name: Atom) -> Option<Sym> {
         let ExprKind::Ident(of) = self.hir()[obj].kind else {
             return None;

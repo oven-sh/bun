@@ -106,6 +106,7 @@ struct Summaries {
 impl<'p, 's> Checker<'p, 's> {
     /// Whether the reference `node` to `Promise` can have a second type argument. It doesn't depend on which other files
     /// are checked.
+    #[optimize(size)]
     pub(super) fn takes_rejection(&self, file: FileId, node: TypeNodeId) -> bool {
         let mut all = self.hir(file).qualifiers_of(node).iter();
         if !all.any(|it| it.kind == hir::QualifierKind::Rejects) {
@@ -125,6 +126,7 @@ impl<'p, 's> Checker<'p, 's> {
         !vocabulary.origins.is_empty() || self.hir(file).qualifiers.iter().any(is_used)
     }
 
+    #[optimize(size)]
     pub(super) fn check_qualifiers(&mut self, file: FileId) {
         let program = self.p;
         let Some(vocabulary) = &program.vocabulary else {

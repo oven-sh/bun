@@ -105,6 +105,7 @@ pub(super) fn split(predicate: &Predicate) -> Vec<Predicate> {
 }
 
 /// `None`: the function isn't understood.
+#[optimize(size)]
 pub(super) fn prove(program: &Program, index: usize) -> Option<Vec<Unproved>> {
     let function = &program.functions[index];
     let body = function.body.as_ref()?;
@@ -538,6 +539,7 @@ impl Prover<'_> {
     }
 
     /// `finally` also runs on the way of a `return` and of an exception.
+    #[optimize(size)]
     fn finalizer_of_exits(
         &mut self,
         of: &Function,
@@ -749,6 +751,7 @@ impl Prover<'_> {
         }
     }
 
+    #[optimize(size)]
     fn guesses(
         &mut self,
         of: &Function,
@@ -937,6 +940,7 @@ impl Prover<'_> {
     // ───────────────────────────── effects ─────────────────────────────
 
     /// Whether code can change something that others can see.
+    #[optimize(size)]
     fn has_effects(
         &self,
         of: &Function,
@@ -1392,6 +1396,7 @@ impl Prover<'_> {
     }
 
     /// What `lambda` gives for an element of `list`.
+    #[optimize(size)]
     fn of_element(
         &mut self,
         of: &Function,
@@ -1750,6 +1755,7 @@ impl Prover<'_> {
 }
 
 /// Whether what `predicate` says about a value stays true.
+#[optimize(size)]
 fn is_about_value(predicate: &Predicate) -> bool {
     let depends = std::cell::Cell::new(false);
     predicate.body.visit(&mut |it| {
@@ -1773,6 +1779,7 @@ fn is_about_value(predicate: &Predicate) -> bool {
 }
 
 /// The variables that get another value after their first one.
+#[optimize(size)]
 fn reassigned(of: &Function) -> Vec<usize> {
     let all = std::cell::RefCell::new(Vec::new());
     let mut see = |e: &Expr| match e {

@@ -332,6 +332,7 @@ impl Solver<'_> {
     }
 
     /// The fact that `a <= b`.
+    #[optimize(size)]
     fn order(&mut self, a: Term, b: Term) -> Option<Fact> {
         let mut sum = Vec::new();
         let mut constant = Fraction::ZERO;
@@ -552,6 +553,7 @@ impl Solver<'_> {
     }
 
     /// The clause that would have prevented `conflict`, and the level at which it says something new.
+    #[optimize(size)]
     fn learn(&self, trail: &Trail, conflict: Vec<Fact>, highest: u32) -> (Vec<Fact>, u32) {
         let level = |fact: Fact| trail.level[fact.unsigned_abs() as usize];
         let mut clause = conflict;
@@ -582,6 +584,7 @@ impl Solver<'_> {
     }
 
     /// A fact that would make a clause hold that doesn't yet. `None`: all do.
+    #[optimize(size)]
     fn guess(&self, trail: &Trail) -> Option<Fact> {
         let mut best: Option<(usize, Fact)> = None;
         for clause in &self.clauses {
@@ -601,6 +604,7 @@ impl Solver<'_> {
     }
 
     /// A clause that the facts about numbers contradict.
+    #[optimize(size)]
     fn contradiction(&mut self, trail: &Trail) -> Option<Vec<Fact>> {
         let mut bounds = Vec::new();
         let mut reasons: Vec<Vec<Fact>> = Vec::new();

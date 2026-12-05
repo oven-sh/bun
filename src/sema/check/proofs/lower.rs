@@ -109,6 +109,7 @@ fn literal(value: Literal) -> ir::Expr {
 }
 
 impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
+    #[optimize(size)]
     pub(super) fn new(c: &'a mut Checker<'p, 's>, main: FileId) -> Self {
         Lowering {
             main,
@@ -469,6 +470,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// `x is T`: if the result is true, the conditions of `T` hold for `x`.
+    #[optimize(size)]
     fn established(&mut self, scope: &mut Scope, ty: TypeNodeId, subject: usize) -> Vec<Predicate> {
         let mut found = Vec::new();
         self.conditions(
@@ -512,6 +514,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// `T refines f on grant`: the result allows no more than `f` does.
+    #[optimize(size)]
     fn refined(&mut self, scope: &mut Scope, ret: TypeNodeId, params: &[String]) -> Vec<Predicate> {
         let hir = self.c.hir(scope.file);
         let mut all = Vec::new();
@@ -566,6 +569,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
 
     /// Whether what a function without a body says about its result is taken as given. The type of a function isn't:
     /// any function can be used where it's asked for.
+    #[optimize(size)]
     fn is_declaration(&self, file: FileId, function: FnId) -> bool {
         let hir = self.c.hir(file);
         if hir[function].kind != FnKind::Decl {
@@ -836,6 +840,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// The statements of a file that aren't in a function.
+    #[optimize(size)]
     pub(super) fn top_level(&mut self, file: FileId) -> Function {
         let mut scope = Scope {
             file,
@@ -916,6 +921,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// `list.length`, `list[0]`, `list.map(..)`
+    #[optimize(size)]
     fn is_only_read(&self, file: FileId, e: ExprId) -> bool {
         let (hir, bound) = (self.c.hir(file), self.c.bound(file));
         let Parent::Expr(parent) = bound.parent_of_expr(e) else {
@@ -1149,6 +1155,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// The places where a function that only takes some values is used like any function of its type.
+    #[optimize(size)]
     pub(super) fn odd_uses(&mut self) -> Vec<(FileId, u32, u32)> {
         let (file, mut all) = (self.main, Vec::new());
         let hir = self.c.hir(file);
@@ -1419,6 +1426,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         self.c.end_of_stmt(file, s)
     }
 
+    #[optimize(size)]
     fn declaration(&mut self, scope: &mut Scope, declaration: VarDeclId, list: &mut Vec<ir::Stmt>) {
         let hir = self.c.hir(scope.file);
         let VarDecl {
@@ -1726,6 +1734,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
     }
 
     /// A `switch` whose cases all end with `break`, `return` or `throw`, as a chain of `if`.
+    #[optimize(size)]
     fn switch(
         &mut self,
         scope: &mut Scope,
@@ -1996,6 +2005,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         translated
     }
 
+    #[optimize(size)]
     fn translated_expr(&mut self, scope: &mut Scope, e: ExprId) -> ir::Expr {
         let hir = self.c.hir(scope.file);
         match hir[e].kind {
@@ -2145,6 +2155,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         }
     }
 
+    #[optimize(size)]
     fn lambda(&mut self, scope: &mut Scope, function: FnId) -> ir::Expr {
         let hir = self.c.hir(scope.file);
         let Func {
@@ -2446,6 +2457,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         ir::Expr::Binary(found, boxed(left), boxed(right))
     }
 
+    #[optimize(size)]
     fn assignment(
         &mut self,
         scope: &mut Scope,
@@ -2538,6 +2550,7 @@ fn step(target: usize, value: ir::Expr, by: f64, gives_old: bool, at: (u32, u32)
     }
 }
 
+#[optimize(size)]
 fn operator(op: BinOp) -> Option<Binary> {
     Some(match op {
         BinOp::Add => Binary::Add,
@@ -2591,6 +2604,7 @@ struct Names<'n, 'a, 'p, 's> {
 }
 
 impl predicate::Scope for Names<'_, '_, '_, '_> {
+    #[optimize(size)]
     fn name(&mut self, name: &str) -> Option<Named> {
         if let Some(at) = self.names.iter().rposition(|it| it.0 == name) {
             let variable = self.names[at].1;

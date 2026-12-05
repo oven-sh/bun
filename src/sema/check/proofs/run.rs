@@ -464,6 +464,7 @@ impl Runner<'_> {
         })
     }
 
+    #[optimize(size)]
     fn apply(
         &mut self,
         of: &Function,
@@ -900,6 +901,7 @@ const MAX_RUNS: usize = 20_000;
 const FUEL_OF_RUN: u32 = 2_000;
 const FUEL: u32 = 3_000_000;
 
+#[optimize(size)]
 pub(super) fn find_counterexample(
     program: &Program,
     function: &Function,
@@ -975,6 +977,7 @@ fn combinations(
 }
 
 /// Returns how much fuel it took.
+#[optimize(size)]
 fn attempt(
     program: &Program,
     function: &Function,

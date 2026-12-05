@@ -286,6 +286,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// `f(...value)` passes an element to each parameter from there on.
+    #[optimize(size)]
     fn pass_spread(
         &mut self,
         passed: &mut SmallVec<[Passed; 4]>,
@@ -370,6 +371,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// `list.push(value)` and the like.
+    #[optimize(size)]
     fn add_to_receiver(&mut self, method: &[u8], callee: ExprId, passed: &[Passed]) {
         let added = match method {
             b"push" | b"unshift" | b"add" => passed,
@@ -411,6 +413,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// `new C()` runs the initializers of the fields, also in a class without a constructor.
+    #[optimize(size)]
     fn run_fields(&mut self, callee: ExprId) {
         let at = self.range(callee);
         let (mut file, mut callee) = (self.file, callee);
@@ -460,6 +463,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// The methods whose types say nothing about rejections and facts.
+    #[optimize(size)]
     fn library_method(
         &mut self,
         method: &[u8],
@@ -735,6 +739,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// Applies what a function does to a call of it. Returns the result.
+    #[optimize(size)]
     fn apply(
         &mut self,
         e: ExprId,
@@ -979,6 +984,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     /// The function with a body that an overload belongs to.
+    #[optimize(size)]
     fn implementation_of(&self, file: FileId, function: FnId) -> Option<(FileId, FnId)> {
         let files = self.c.files();
         let id = files
@@ -997,6 +1003,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         })
     }
 
+    #[optimize(size)]
     fn summarize(&mut self, file: FileId, function: FnId) -> Summary {
         let hir = self.c.hir(file);
         let func = hir[function];

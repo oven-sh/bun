@@ -299,6 +299,8 @@ Why not auto-register in emit functions? Some rules are shared (`cxx` used by bo
 
 **Dep order in `allDeps` matters.** `fetchDeps: ["X"]` means X must come first (its `.ref` stamp node must exist). Link order matters too: static linking resolves left→right, providers after users.
 
+**A step that succeeds prints nothing,** unless it used the network, checked the executable or has a warning. Statistics go behind `VERBOSE=1`.
+
 **`isExecutable` must check `isFile()`.** `X_OK` on a directory means traversable — a `cmake/` dir in PATH would shadow the real cmake binary.
 
 **cmd.exe quoting is partial.** `shell.ts` quote() handles spaces/special chars but NOT `%VAR%` expansion, `^` escape, `&|>` redirection. If an arg contains those, switch to powershell.

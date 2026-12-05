@@ -1,44 +1,24 @@
-use crate::inline::each_child;
+use crate::inline::{B_COLD, B_INLINE, each_child};
 use crate::ir::*;
 use crate::link::*;
 use crate::object::Kind;
+use crate::opt::{self, Input, Outcome, Output, Prologue, Wish};
 use crate::program::Tuning;
 use crate::util::UVec;
 use crate::*;
 use core::ops::Range;
 
-/// The IR of a function.
-pub struct Function<'a> {
-    pub nodes: &'a [Node],
-    pub stmts: &'a [Stmt],
-    pub vars: &'a [Var],
-    pub scopes: &'a [Scope],
-    pub extra: &'a [u32],
-    pub alias: &'a [u32],
-    pub header: FnIr,
-    pub labels: &'a [u32],
-    pub frame_that_is_left: u32,
-    pub symbol_of_memcpy: u32,
-    pub symbol_of_memset: u32,
-    pub features: u32,
-    pub follows_windows: bool,
+#[derive(Copy, Clone)]
+pub(crate) struct Reference {
+    pub(crate) offset: u32,
+    pub(crate) kind: u8,
+    pub(crate) target: u8,
+    pub(crate) symbol: u32,
+    pub(crate) addend: i32,
 }
 
-/// `JSC::AOT::C::Reference`
 #[derive(Copy, Clone)]
-#[repr(C)]
-pub struct Reference {
-    offset: u32,
-    kind: u8,
-    target: u8,
-    symbol: u32,
-    addend: i32,
-}
-
-/// `JSC::AOT::C::Save`
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub struct Save {
+pub(crate) struct Save {
     pub(crate) register: u32,
     pub(crate) offset_from_frame_pointer: i32,
 }
@@ -59,54 +39,28 @@ impl Frame<'_> {
     }
 }
 
-/// What has become of a `Function`.
-pub struct Code {
-    pub bytes: Vec<u8>,
-    pub alignment: u32,
-    pub references: Vec<Reference>,
-    pub offsets_of_labels: Vec<u32>,
-    pub saves: Vec<Save>,
-    pub end_of_frame_setup: u32,
-}
-
-/// An optimizing code generator.
-pub trait Backend: Send {
-    /// None for those that it refuses.
-    fn compile(&mut self, functions: &[Function<'_>], link: &mut Link) -> Vec<Option<Code>>;
-}
-
-/// A function that has been read for the back end.
+/// A function that has been read to be optimized.
 struct Job {
     g: u32,
-    ir: Ir,
-    header: FnIr,
-    labels: Vec<u32>,
+    input: Input,
     /// What `Link::labels` has noted.
     tables: UVec<[u32; 3]>,
-    frame_that_is_left: u32,
-    memcpy_and_memset: [u32; 2],
-    features: u32,
-    follows_windows: bool,
 }
 
-impl Job {
-    fn function(&self) -> Function<'_> {
-        let [symbol_of_memcpy, symbol_of_memset] = self.memcpy_and_memset;
-        Function {
-            nodes: self.ir.nodes.all(),
-            stmts: self.ir.stmts.all(),
-            vars: self.ir.vars.all(),
-            scopes: self.ir.scopes.all(),
-            extra: self.ir.extra.all(),
-            alias: self.ir.alias.all(),
-            header: self.header,
-            labels: &self.labels,
-            frame_that_is_left: self.frame_that_is_left,
-            symbol_of_memcpy,
-            symbol_of_memset,
-            features: self.features,
-            follows_windows: self.follows_windows,
-        }
+/// Functions to optimize, which takes nothing else.
+pub struct Work {
+    /// Those that have been asked for come first.
+    jobs: Vec<Job>,
+    link: Link,
+    kept: opt::Kept,
+    library: opt::Library,
+    outcomes: Vec<Outcome>,
+}
+
+impl Work {
+    pub fn run(&mut self) {
+        let inputs: Vec<&Input> = self.jobs.iter().map(|it| &it.input).collect();
+        self.outcomes = opt::compile_all(&inputs, &self.link, &mut self.kept, &self.library, false);
     }
 }
 
@@ -118,9 +72,15 @@ pub struct Interrupted<'a> {
     pub place: u32,
 }
 
-/// Some passes of the back end take more than linear time.
+/// Some passes take more than linear time.
 const MOST_NODES_OPTIMIZED: u32 = 300_000;
 const MOST_NODES_THAT_WAIT: u32 = 4_000_000;
+/// By the number of calls that lead there.
+const MOST_NODES_OF_CALLEES: [u32; 5] = [300, 200, 120, 80, 0];
+const MOST_NODES_OF_WORK: u32 = 10_000;
+// Values of a counter.
+const NEVER: u64 = 0x7fff_fff0;
+const SOON: u64 = 4096 * Tuning::COST_OF_TURN as u64;
 
 /// Places in a function, beside its entry (0) and the numbers of its loops.
 pub(crate) const NOWHERE: u32 = 0x7f_ffff;
@@ -137,27 +97,53 @@ struct Home {
     addressed: bool,
     is_realigned: bool,
 }
-/// Code that takes over at a place in the middle of a function.
-#[derive(Copy, Clone)]
+/// Code that takes over at a place in a function. Zero as long as there is none.
+#[derive(Copy, Clone, Default)]
 struct Entry {
     func: u32,
     place: u32,
     code: u64,
     labels: u32,
+    /// With calls that are under way, as a value of the counter.
+    patience: u64,
 }
 #[derive(Default)]
 pub(crate) struct State {
     homes: Vec<Home>,
     labels: Vec<u64>,
+    /// Of all that has been asked for.
     entries: Vec<Entry>,
+    /// How many of them have been seen to.
+    taken: usize,
+    handed_in: usize,
     pub(crate) is_optimizing: bool,
+    has_optimized: bool,
+    kept: opt::Kept,
+}
+
+impl State {
+    pub(crate) fn has_work(&self) -> bool {
+        self.taken != self.entries.len()
+    }
+    fn number_of_entry(&self, func: u32, place: u32) -> Option<usize> {
+        self.entries
+            .iter()
+            .rposition(|it| (it.func, it.place) == (func, place))
+    }
 }
 
 impl Link {
+    fn consider(&mut self, g: u32) {
+        let s = &mut self.syms[g];
+        if s.body != 0 && s.fl & G_CONSIDERED == 0 {
+            s.fl |= G_CONSIDERED;
+            self.considered.push(g);
+        }
+    }
     fn aim_call(&mut self, d: &mut Node, caller: u32) {
         d.a = self.aliased(d.a);
+        self.consider(d.a);
         if !self.indirect && self.defines(d.a) {
-            self.want(d.a);
         } else if d.a != caller && self.syms[d.a].fl & G_OPTIMIZED == 0 {
             d.x |= THROUGH_WORD;
         }
@@ -167,26 +153,28 @@ impl Link {
         let s = self.syms[d.a];
         if !self.defines(d.a) && !(self.runs_here() && s.fl & G_IMPORT != 0) {
             d.x = THROUGH_WORD;
-        } else if !self.indirect && (s.addr == 0 || self.place_beside(d.a, d.imm()).is_none()) {
-            self.want(d.a);
+        } else if !self.indirect {
+            self.consider(d.a);
         } else {
-            let mut address = self.final_address(d.a);
-            if address.wrapping_sub(self.base) < BYTES_OF_PROGRAM as u64 {
-                address -= self.base;
-            } else {
-                d.op = CONST;
+            self.consider(d.a);
+            let address = self.final_address(d.a);
+            if address.wrapping_sub(self.base) >= BYTES_OF_PROGRAM as u64 {
+                let address = address.wrapping_add_signed(d.imm());
+                (d.op, d.a, d.b, d.c) = (CONST, 0, address as u32, (address >> 32) as u32);
             }
-            address = address.wrapping_add_signed(d.imm());
-            (d.a, d.b, d.c) = (0, address as u32, (address >> 32) as u32);
         }
     }
     /// The symbol and the addend for a relocation. `last` has the latest word with an address.
-    fn target_of(&mut self, it: &Reference, last: &mut [u32; 2]) -> (u32, i64) {
+    fn target_of(&mut self, it: &Reference, literals: &[u32], last: &mut [u32; 2]) -> (u32, i64) {
         let g = it.symbol;
         let place = match (it.target, self.indirect) {
-            (T_SYMBOL, false) => return (g, it.addend as i64),
-            // Calls go straight to what is optimized.
-            (T_SYMBOL, true) => (self.syms[g].addr - self.base) as u32,
+            (T_LITERAL, _) => literals[g as usize],
+            (T_SYMBOL | T_CODE, false) => {
+                self.want(g);
+                return (g, it.addend as i64);
+            }
+            (T_SYMBOL, true) => (self.final_address(g) - self.base) as u32,
+            (T_CODE, true) => (self.syms[g].addr - self.base) as u32,
             (T_WORD_WITH_CODE, true) => self.call_slot(g),
             (T_WORD_WITH_ADDRESS, true) => {
                 if last[0] != g {
@@ -198,13 +186,15 @@ impl Link {
         };
         (0, place as i64 + it.addend as i64)
     }
-    fn place_code(&mut self, job: Job, code: &Code) -> u32 {
-        let alignment = code.alignment.max(self.syms[job.g].align);
+    fn place_code(&mut self, job: Job, code: &Output) -> u32 {
+        let alignment = self.syms[job.g].align.max(code.alignment);
         let start = self.bump(CODE, code.bytes.len() as u64, alignment as u64);
         if self.error.is_some() {
             return start;
         }
         self.write(start, &code.bytes);
+        let place = |it: &Vec<u8>| self.string(it, it.len().next_power_of_two() as u64);
+        let literals: Vec<u32> = code.literals.iter().map(place).collect();
         let mut last = [0; 2];
         for it in &code.references {
             let kind = match it.kind {
@@ -214,24 +204,40 @@ impl Link {
                 R_OFFSET_IN_PAGE => Kind::OffsetInPage,
                 _ => unreachable!(),
             };
-            let (symbol, addend) = self.target_of(it, &mut last);
+            let (symbol, addend) = self.target_of(it, &literals, &mut last);
             self.relocate_later(start + it.offset, kind, symbol, addend);
         }
-        if code.end_of_frame_setup != 0 {
-            let frame = Frame {
-                code: start..start + code.bytes.len() as u32,
-                prologue: start..start + code.end_of_frame_setup,
-                saves: &code.saves,
-                handler: self.handler_for(&[], job.header.flags & FN_ENTRY_POINT != 0, &|_| 0),
-            };
-            match self.target.arch {
-                Arch::X64 => x64::describe_frame(self, &frame),
-                Arch::Arm64 => arm64::describe_frame(self, &frame, 0),
+        let handler =
+            |l: &mut Link| l.handler_for(&[], job.input.header.flags & FN_ENTRY_POINT != 0, &|_| 0);
+        match &code.prologue {
+            Prologue::None => {}
+            Prologue::X64(info) => {
+                let handler = handler(self);
+                x64::write_unwind_info(
+                    self,
+                    start..start + code.size_of_code,
+                    info.clone(),
+                    &handler,
+                );
+            }
+            Prologue::Arm64 {
+                end,
+                saves,
+                bytes_of_home,
+            } => {
+                let (code, prologue) = (start..start + code.size_of_code, start..start + end);
+                let frame = Frame {
+                    code,
+                    prologue,
+                    saves,
+                    handler: handler(self),
+                };
+                arm64::describe_frame(self, &frame, *bytes_of_home);
             }
         }
         self.labels = job.tables;
         self.write_addresses_of_labels(|label| {
-            let at = job.labels.iter().position(|&x| x == label);
+            let at = job.input.labels.iter().position(|&x| x == label);
             start + at.map_or(0, |i| code.offsets_of_labels[i])
         });
         start
@@ -406,6 +412,14 @@ impl Tu {
     /// Settles how the code gets at what has a name.
     fn aim_references(&mut self, n: u32, caller: u32) {
         let (d, l) = (&mut self.ir.nodes[n], &mut self.g.link);
+        if (d.op == GADDR || (d.op == CALL && d.x & CALL_DIRECT != 0))
+            && l.syms[d.a].fl & (G_FUNC | G_LOCAL) == G_FUNC
+            && !l.defines(d.a)
+        {
+            let (traits, trusts_names) = (&mut self.g.tier.kept.traits, !self.g.options.no_builtin);
+            traits.look_up(d.a, l.name(d.a), l.target, trusts_names);
+            self.f.flags |= traits.makes_strict(d.a) as u32 * FN_STRICT;
+        }
         match d.op {
             GADDR if d.a != 0 && d.x != THROUGH_WORD => l.aim_address(d),
             CALL if d.x & (CALL_DIRECT | THROUGH_WORD) == CALL_DIRECT => l.aim_call(d, caller),
@@ -414,11 +428,11 @@ impl Tu {
         let d = *d;
         each_child!(d, self.ir.extra, |c| self.aim_references(c, caller));
     }
-    fn read_body_for_backend(&mut self, g: u32, body: u32, place: u32) -> Res<Option<Job>> {
+    fn read_body_to_optimize(&mut self, g: u32, body: u32, place: u32) -> Res<Option<Job>> {
         let b = self.g.bodies[body];
         self.begin_body(&b);
         let mut f = self.function_body(b.sym, b.ty, body)?;
-        if f.flags & (FN_TOO_DEEP | FN_NO_TIER | FN_TWICE) != 0
+        if f.flags & (FN_TOO_DEEP | FN_NO_TIER | FN_TRY) != 0
             || f.node1 + f.stmt1 > MOST_NODES_OPTIMIZED
         {
             return Ok(None);
@@ -451,30 +465,35 @@ impl Tu {
                 self.aim_references(s.b, f.func);
             }
         }
-        let features = self.f.features | self.g.features_of_machine;
+        f.flags |= self.f.flags & FN_STRICT;
         Ok(Some(Job {
             g,
-            ir: self.ir.clone(),
-            header: f,
-            labels: self.user_labels.all().to_vec(),
+            input: Input {
+                ir: self.ir.clone(),
+                header: f,
+                labels: self.user_labels.all().to_vec(),
+                place,
+                frame_that_is_left: frame,
+                features: self.f.features | self.g.features_of_machine,
+                wish: match (self.syms[b.sym].fl & SF_NOINLINE, b.state & B_INLINE) {
+                    (0, 0) => Wish::None,
+                    (0, _) => Wish::Hinted,
+                    _ => Wish::Never,
+                },
+                is_cold: b.state & B_COLD != 0,
+                is_root: false,
+            },
             tables: core::mem::take(&mut self.g.link.labels),
-            frame_that_is_left: frame,
-            memcpy_and_memset: [b"memcpy", b"memset"].map(|name| {
-                let g = self.g.link.global(name, true);
-                self.g.link.aliased(g)
-            }),
-            features: features::for_backend(features, self.g.options.target.arch),
-            follows_windows: self.g.options.target.follows_microsoft(),
         }))
     }
-    fn read_for_backend(&mut self, g: u32, place: u32) -> Res<Option<Job>> {
+    fn read_to_optimize(&mut self, g: u32, place: u32) -> Res<Option<Job>> {
         let body = self.g.link.syms[g].body;
         let b = self.g.bodies[body];
         self.turn_into(b.tu);
         let kept = core::mem::replace(&mut self.g.tuning, Tuning::WHEN_OPTIMIZING);
         self.g.tier.is_optimizing = true;
         let outer = self.begin_late(&b)?;
-        let job = self.read_body_for_backend(g, body, place)?;
+        let job = self.read_body_to_optimize(g, body, place)?;
         self.g.link.labels.clear();
         self.end_late(outer);
         self.g.tier.is_optimizing = false;
@@ -482,19 +501,29 @@ impl Tu {
         self.check_linking()?;
         Ok(job)
     }
-    fn hand_to_backend(&mut self, jobs: &[Job]) -> Vec<Option<Code>> {
-        let functions: Vec<Function<'_>> = jobs.iter().map(Job::function).collect();
-        let backend = self.g.backend.as_mut().expect("there is one");
-        backend.compile(&functions, &mut self.g.link)
+    fn library(&mut self) -> opt::Library {
+        let (l, kept) = (&mut self.g.link, &mut self.g.tier.kept);
+        opt::library(l.target, |name, is_needed| {
+            let g = l.global(name, true);
+            let is_usual =
+                !self.g.options.no_builtin && !l.defines(g) && l.syms[g].fl & G_FUNC != 0;
+            if is_usual {
+                kept.traits.look_up(g, name, l.target, true);
+            }
+            (is_usual || is_needed) as u32 * l.aliased(g)
+        })
     }
     /// For what is built ahead of time.
     pub(crate) fn optimize_what_is_used(&mut self) -> Res {
         let (mut next, mut jobs, mut nodes) = (0, Vec::new(), 0);
         loop {
             let l = &mut self.g.link;
-            if next < l.wanted.n() && nodes < MOST_NODES_THAT_WAIT {
-                let g = l.wanted[next];
-                next += 1;
+            let has_more = next < l.wanted.n() || !l.considered.is_empty();
+            if has_more && nodes < MOST_NODES_THAT_WAIT {
+                let g = l.considered.pop().unwrap_or_else(|| {
+                    next += 1;
+                    l.wanted[next - 1]
+                });
                 // A member of an archive may want more.
                 if !l.defines(g) && l.objects.may_define_more() {
                     l.final_address(g);
@@ -503,25 +532,50 @@ impl Tu {
                     continue;
                 }
                 l.syms[g].fl |= G_DEFINED;
-                match self.read_for_backend(g, 0)? {
+                match self.read_to_optimize(g, 0)? {
                     Some(job) => {
-                        nodes += job.header.node1;
+                        nodes += job.input.header.node1;
                         jobs.push(job);
                     }
                     None => self.compile_late(g)?,
                 }
             } else if !jobs.is_empty() {
-                let all = self.hand_to_backend(&jobs);
-                for (job, code) in jobs.drain(..).zip(all) {
+                let is_first = !core::mem::replace(&mut self.g.tier.has_optimized, true);
+                let is_whole = is_first && !has_more;
+                for job in &mut jobs {
+                    let is_needed = l.syms[job.g].fl & G_WANTED != 0 || !job.tables.is_empty();
+                    job.input.is_root = is_needed || has_more;
+                }
+                let library = self.library();
+                let inputs: Vec<&Input> = jobs.iter().map(|it| &it.input).collect();
+                let all = opt::compile_all(
+                    &inputs,
+                    &self.g.link,
+                    &mut self.g.tier.kept,
+                    &library,
+                    is_whole,
+                );
+                let mut refused = Vec::new();
+                for (job, outcome) in jobs.iter().zip(&all) {
+                    if let Outcome::Unused = outcome {
+                        self.g.link.syms[job.g].fl &= !G_DEFINED;
+                    }
+                }
+                for (job, outcome) in jobs.drain(..).zip(all) {
                     let (g, l) = (job.g, &mut self.g.link);
-                    let Some(code) = code else {
-                        self.turn_into(self.g.bodies[self.g.link.syms[g].body].tu);
-                        self.compile_late(g)?;
-                        continue;
-                    };
-                    l.syms[g].addr = l.base + l.place_code(job, &code) as u64;
-                    self.check_linking()?;
-                    self.g.link.note_code_of(g);
+                    match outcome {
+                        Outcome::Code(code) => {
+                            l.syms[g].addr = l.base + l.place_code(job, &code) as u64;
+                            self.check_linking()?;
+                            self.g.link.note_code_of(g);
+                        }
+                        Outcome::Refused => refused.push(g),
+                        Outcome::Unused => {}
+                    }
+                }
+                for g in refused {
+                    self.turn_into(self.g.bodies[self.g.link.syms[g].body].tu);
+                    self.compile_late(g)?;
                 }
                 nodes = 0;
             } else {
@@ -529,89 +583,157 @@ impl Tu {
             }
         }
     }
-    /// Returns the code and the first of its labels.
-    fn optimize(&mut self, g: u32, place: u32) -> Res<(u64, u32)> {
-        let Some(job) = self.read_for_backend(g, place)? else {
-            self.finish_linking()?;
-            return Ok((0, 0));
-        };
-        let code = self
-            .hand_to_backend(core::slice::from_ref(&job))
-            .pop()
-            .flatten();
-        let (l, labels) = (&mut self.g.link, &mut self.g.tier.labels);
-        let result = code.map_or((0, 0), |code| {
-            let (start, first) = (l.base + l.place_code(job, &code) as u64, labels.len());
-            labels.extend(code.offsets_of_labels.iter().map(|&it| start + it as u64));
-            (start, first as u32)
-        });
-        self.finish_linking()?;
-        Ok(result)
+    /// Those that may be inlined, and of which that is not known yet.
+    fn read_callees(&mut self, jobs: &mut Vec<Job>) -> Res {
+        for most in MOST_NODES_OF_CALLEES {
+            for g in core::mem::take(&mut self.g.link.considered) {
+                let s = &mut self.g.link.syms[g];
+                s.fl &= !G_CONSIDERED;
+                // What has never run may have errors, which are not to end the program.
+                if s.fl & G_DEFINED == 0
+                    || self.g.bodies[s.body].size > most
+                    || self.g.tier.kept.has(g)
+                    || jobs.iter().any(|it| it.input.header.func == g)
+                {
+                    continue;
+                }
+                match self.read_to_optimize(g, 0)? {
+                    Some(job) if job.tables.is_empty() => jobs.push(job),
+                    _ => self.g.tier.kept.note_refusal(g),
+                }
+            }
+        }
+        Ok(())
     }
-    fn replace(&mut self, g: u32) -> Res<bool> {
-        let code = self.optimize(g, 0)?.0;
-        if code != 0 {
-            let l = &mut self.g.link;
+    pub(crate) fn take_work(&mut self) -> Res<Option<Work>> {
+        let (mut jobs, mut nodes) = (Vec::new(), 0);
+        while self.g.tier.has_work() && nodes < MOST_NODES_OF_WORK {
+            let Entry { func, place, .. } = self.g.tier.entries[self.g.tier.taken];
+            self.g.tier.taken += 1;
+            if let Some(mut job) = self.read_to_optimize(func, place)? {
+                job.input.is_root = true;
+                nodes += job.input.header.node1;
+                jobs.push(job);
+            }
+        }
+        if !jobs.is_empty() {
+            self.read_callees(&mut jobs)?;
+        }
+        if jobs.is_empty() {
+            self.g.tier.handed_in = self.g.tier.taken;
+        }
+        let library = self.library();
+        self.finish_linking()?;
+        Ok((!jobs.is_empty()).then(|| Work {
+            jobs,
+            link: self.g.link.snapshot(),
+            kept: core::mem::take(&mut self.g.tier.kept),
+            library,
+            outcomes: Vec::new(),
+        }))
+    }
+    pub(crate) fn hand_in(&mut self, work: Work) -> Res {
+        let (l, tier, mut done) = (&mut self.g.link, &mut self.g.tier, Vec::new());
+        (tier.kept, tier.handed_in) = (work.kept, tier.taken);
+        for (job, outcome) in work.jobs.into_iter().zip(work.outcomes) {
+            let Outcome::Code(code) = outcome else {
+                continue;
+            };
+            let (g, place, labels) = (job.g, job.input.place, tier.labels.len() as u32);
+            let patience = self.g.tuning.start_of_counter(&job.input.header) / 32 * 16;
+            let start = l.base + l.place_code(job, &code) as u64;
+            tier.labels
+                .extend(code.offsets_of_labels.iter().map(|&it| start + it as u64));
+            let number = tier.number_of_entry(g, place).expect("has been asked for");
+            tier.entries[number] = Entry {
+                func: g,
+                place,
+                code: start,
+                labels,
+                patience,
+            };
+            done.extend((place == 0).then_some((g, start)));
+        }
+        self.finish_linking()?;
+        let l = &mut self.g.link;
+        for (g, code) in done {
             l.syms[g].fl |= G_OPTIMIZED;
             l.syms[g].addr = code;
             l.publish(g, code);
         }
-        Ok(code != 0)
+        Ok(())
     }
-    pub(crate) fn heat(&mut self, at: Interrupted<'_>) -> Res<u64> {
-        let Interrupted {
-            gprs,
-            resume_at,
-            function: g,
-            place,
-        } = at;
-        let sym = self.g.link.syms[g];
-        let counter = sym.slot + 8;
-        self.g.link.store(counter, i32::MAX as u64);
-        if sym.body == 0 {
-            return Ok(0);
+    /// The code for this place, or else where the counter is to start again.
+    fn entry_for(&mut self, g: u32, mut place: u32, calls: i32) -> Result<Entry, u64> {
+        let tier = &mut self.g.tier;
+        let is_new = !tier.entries.iter().any(|it| it.func == g);
+        match tier.number_of_entry(g, 0) {
+            None if calls != is_new as i32 => place = 0,
+            Some(number) if number >= tier.handed_in => return Err(SOON),
+            // The call may be over before long.
+            Some(number) if place != 0 => match &mut tier.entries[number] {
+                Entry { code: 0, .. } => return Err(NEVER),
+                Entry { patience: 0, .. } => {}
+                it => return Err(core::mem::take(&mut it.patience)),
+            },
+            _ => {}
         }
-        let b = self.g.bodies[sym.body];
-        if place == 0 || place == NOWHERE || b.flags & FN_VLA != 0 {
-            if sym.fl & G_OPTIMIZED == 0 && !self.replace(g)? {
-                return Ok(0);
-            }
-            if place == 0 && b.flags & (FN_256 | FN_512) == 0 {
-                *resume_at = self.g.link.syms[g].addr;
-            }
-            return Ok(0);
-        }
-        let mut entries = self.g.tier.entries.iter();
-        let entry = if let Some(&known) = entries.find(|e| e.func == g && e.place == place) {
-            known
-        } else {
-            let (code, labels) = self.optimize(g, place)?;
-            let entry = Entry {
+        match tier.number_of_entry(g, place) {
+            None => tier.entries.push(Entry {
                 func: g,
                 place,
-                code,
-                labels,
-            };
-            self.g.tier.entries.push(entry);
-            entry
-        };
-        if entry.code == 0 {
-            return Ok(0);
+                ..Entry::default()
+            }),
+            Some(number) if number >= tier.handed_in => {}
+            Some(number) => {
+                return Some(tier.entries[number])
+                    .filter(|it| it.code != 0)
+                    .ok_or(NEVER);
+            }
         }
-        if place == DISPATCH {
+        Err(SOON)
+    }
+    pub(crate) fn heat(&mut self, at: &mut Interrupted<'_>) -> u64 {
+        let sym = self.g.link.syms[at.function];
+        let (counter, b) = (sym.slot + 8, self.g.bodies[sym.body]);
+        let calls = i32::from_le_bytes(self.g.link.read_array(counter)).wrapping_neg()
+            % Tuning::COST_OF_TURN;
+        let place = if at.place == NOWHERE || b.flags & (FN_VLA | FN_TWICE) != 0 {
+            0
+        } else {
+            at.place
+        };
+        let found = if sym.body == 0 {
+            Err(NEVER)
+        } else {
+            self.entry_for(at.function, place, calls)
+        };
+        let entry = match found {
+            Ok(it) => it,
+            Err(start) => {
+                self.g.link.store(counter, start);
+                return 0;
+            }
+        };
+        if place == 0 {
+            if at.place == 0 && b.flags & (FN_256 | FN_512) == 0 {
+                *at.resume_at = entry.code;
+            }
+            self.g.link.store(counter, entry.patience.max(SOON));
+            return 0;
+        } else if place == DISPATCH {
+            let target = &mut at.gprs[self.registers_of_baseline().0 as usize];
             let labels = &self.g.tier.labels;
-            let target = &mut gprs[self.registers_of_baseline().0 as usize];
-            let Some(i) = labels[b.labels[0] as usize..b.labels[1] as usize]
-                .iter()
-                .position(|&a| a == *target)
-            else {
-                return Ok(0);
+            let known = &labels[b.labels[0] as usize..b.labels[1] as usize];
+            let Some(i) = known.iter().position(|&a| a == *target) else {
+                self.g.link.store(counter, NEVER);
+                return 0;
             };
             *target = labels[entry.labels as usize + i];
         }
         // The next to come by, be it at the entry or in a loop, is sent on at once.
         self.g.link.store(counter, 0);
-        *resume_at = self.g.link.base + b.exit as u64;
-        Ok(entry.code)
+        *at.resume_at = self.g.link.base + b.exit as u64;
+        entry.code
     }
 }

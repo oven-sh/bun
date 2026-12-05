@@ -1,7 +1,6 @@
 //! What it takes to run the code that `bun_cc` makes. See ../README.md.
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
-mod backend;
 #[cfg(windows)]
 #[path = "ucrt.rs"]
 pub mod c_library;
@@ -19,7 +18,6 @@ mod stack;
 mod support;
 mod thread_local;
 
-pub use backend::Backend;
 pub use os::append_with_huge_pages;
 pub use program::{Bound, Program, Purpose, System};
 pub use segments::Segments;

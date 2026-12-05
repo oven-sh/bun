@@ -1,7 +1,8 @@
-use crate::backend::Backend;
 use crate::os::{Region, Undisturbed};
 use crate::segments::Segments;
-use crate::stack::{enter, enter_unless_occupied, no_address_space};
+use crate::stack::{
+    enter, enter_unless_occupied, no_address_space, this_process, work_aside, works_aside,
+};
 use crate::{cpu, support};
 use bun_cc::relocatable::Role;
 use bun_cc::{
@@ -9,7 +10,9 @@ use bun_cc::{
 };
 use bun_threading::Guarded;
 use core::ffi::{CStr, c_void};
-use std::sync::Arc;
+use core::ops::Range;
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Weak};
 
 pub trait System: Send + Sync {
     /// False if there is no such file.
@@ -26,7 +29,7 @@ pub trait System: Send + Sync {
 
 struct HostOf<S>(S);
 
-impl<S: core::ops::Deref<Target: System> + Send> Host for HostOf<S> {
+impl<S: core::ops::Deref<Target: System> + Send + Sync> Host for HostOf<S> {
     fn read_file(&self, path: &[u8], into: Sink<'_>) -> bool {
         self.0.read_file(path, into)
     }
@@ -44,6 +47,32 @@ impl<S: core::ops::Deref<Target: System> + Send> Host for HostOf<S> {
     }
 }
 
+struct Shared(Arc<Guarded<Region>>);
+
+impl Memory for Shared {
+    fn base(&self) -> u64 {
+        self.0.lock().base()
+    }
+    fn provide(&mut self, part: Range<u32>) -> bool {
+        self.0.lock().provide(part)
+    }
+    fn read(&self, at: u32, into: &mut [u8]) {
+        self.0.lock().read(at, into);
+    }
+    fn write(&mut self, at: u32, bytes: &[u8]) {
+        self.0.lock().write(at, bytes);
+    }
+    fn store(&mut self, at: u32, word: u64) {
+        self.0.lock().store(at, word);
+    }
+    fn add_functions(&mut self, functions: &[u32]) -> bool {
+        self.0.lock().add_functions(functions)
+    }
+    fn share(&self) -> Box<dyn Memory> {
+        Box::new(Shared(Arc::clone(&self.0)))
+    }
+}
+
 /// Compiled code has its address, at which `cpu` finds the two functions.
 #[repr(C)]
 struct Context {
@@ -52,6 +81,10 @@ struct Context {
     system: Arc<dyn System>,
     /// Only what `enter` runs takes the lock, so that it is free in the child of a `fork`.
     compiler: Guarded<Option<Compiler>>,
+    itself: Weak<Context>,
+    optimizes_meanwhile: bool,
+    /// The process in which a thread is at work, or zero.
+    at_work_in: AtomicU32,
 }
 
 impl Context {
@@ -64,6 +97,38 @@ impl Context {
         let result = enter(|stack_limit| self.with_compiler(|it| work(it, stack_limit)));
         result.unwrap_or_else(|error| self.system.fail(&error))
     }
+
+    /// False if the caller has to do it.
+    fn set_to_work(&self) -> bool {
+        if !works_aside() {
+            return false;
+        }
+        let Some(this_process) = this_process() else {
+            return true;
+        };
+        if self.at_work_in.swap(this_process, Relaxed) == this_process {
+            return true;
+        }
+        let itself = Weak::clone(&self.itself);
+        let has_started = work_aside(move || itself.upgrade().is_some_and(|it| it.work()));
+        self.at_work_in
+            .store(has_started as u32 * this_process, Relaxed);
+        has_started
+    }
+
+    /// False if there is no more to do.
+    fn work(&self) -> bool {
+        if let Some(mut work) = self.enter(|it, stack_limit| it.take_work(stack_limit)) {
+            work.run();
+            self.enter(|it, stack_limit| it.hand_in(work, stack_limit));
+        }
+        self.enter(|it, _| {
+            if !it.has_work() {
+                self.at_work_in.store(0, Relaxed);
+            }
+            Ok(it.has_work())
+        })
+    }
 }
 
 extern "C" fn compile_for_first_call(context: &Context, function: u32) -> u64 {
@@ -71,9 +136,21 @@ extern "C" fn compile_for_first_call(context: &Context, function: u32) -> u64 {
 }
 
 extern "C" fn compile_what_is_hot(context: &Context, saved: &mut cpu::Saved) -> u64 {
-    let at = saved.interrupted();
+    let mut at = saved.interrupted();
     let result = enter_unless_occupied(|stack_limit| {
-        context.with_compiler(|it| it.counter_ran_out(at, stack_limit))
+        context.with_compiler(|it| {
+            let code = it.counter_ran_out(&mut at);
+            if !it.has_work() || (context.optimizes_meanwhile && context.set_to_work()) {
+                return Ok(code);
+            }
+            while it.has_work() {
+                if let Some(mut work) = it.take_work(stack_limit)? {
+                    work.run();
+                    it.hand_in(work, stack_limit)?;
+                }
+            }
+            Ok(it.counter_ran_out(&mut at))
+        })
     });
     result.unwrap_or_else(|error| context.system.fail(&error))
 }
@@ -96,14 +173,13 @@ impl Program {
         system: Arc<dyn System>,
         mut options: Options,
         purpose: Purpose,
-        backend: Option<Backend>,
         sources: &[Source<'_>],
     ) -> Result<Program, Diagnostic> {
         let (same, former) = (Arc::clone(&system), options.clone());
-        match Program::compile_once(same, former, purpose, backend, sources) {
+        match Program::compile_once(same, former, purpose, sources) {
             Err(error) if error.is_about_undefined_symbol() && matches!(purpose, Purpose::Run) => {
                 options.leaves_out_what_is_unused = true;
-                Program::compile_once(system, options, purpose, backend, sources)
+                Program::compile_once(system, options, purpose, sources)
             }
             result => result,
         }
@@ -113,32 +189,35 @@ impl Program {
         system: Arc<dyn System>,
         options: Options,
         purpose: Purpose,
-        backend: Option<Backend>,
         sources: &[Source<'_>],
     ) -> Result<Program, Diagnostic> {
         let host = Box::new(HostOf(Arc::clone(&system)));
-        let context = Arc::new(Context {
+        let has_spare_core = std::thread::available_parallelism().is_ok_and(|it| it.get() > 1);
+        let optimizes_meanwhile = has_spare_core && !options.waits_for_optimizer;
+        let context = Arc::new_cyclic(|itself| Context {
             compile_for_first_call,
             compile_what_is_hot,
             system,
             compiler: Guarded::init(None),
+            itself: Weak::clone(itself),
+            optimizes_meanwhile,
+            at_work_in: AtomicU32::new(0),
         });
         let (mut machine, mut base) = (None, 0);
         if let Purpose::Run = purpose {
             let memory = Region::for_program_that_grows().ok_or_else(no_address_space)?;
             base = memory.base() as usize;
             machine = Some(Machine {
-                memory: Box::new(memory),
+                memory: Box::new(Shared(Arc::new(Guarded::init(memory)))),
                 first_call: cpu::address_for_first_calls(),
                 counter_ran_out: cpu::counter_ran_out as *const () as u64,
                 context: Arc::as_ptr(&context) as u64,
+                optimizes_meanwhile,
             });
         }
         let runs = machine.is_some();
         let interface = enter(|stack_limit| {
-            let backend = backend.map(|it| Box::new(it) as _);
-            let mut compiler =
-                Compiler::compile(host, options, machine, backend, sources, stack_limit)?;
+            let mut compiler = Compiler::compile(host, options, machine, sources, stack_limit)?;
             let interface = if runs {
                 compiler.take_interface()
             } else {

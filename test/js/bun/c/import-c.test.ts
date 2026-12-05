@@ -956,15 +956,146 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stdout: "abc-ba", stderr: "", exitCode: 0 });
   });
 
+  // It ends the process if the code that calls it is not replaced.
+  const caller = `
+    #include <stdlib.h>
+    #include <time.h>
+    __attribute__((noinline)) static void *caller(void) {
+      static time_t end;
+      static unsigned calls;
+      if (calls++ % 65536 == 0 && (end = end ? end : time(0) + 30) < time(0)) _Exit(9);
+      return __builtin_return_address(0);
+    }`;
+
   test("what is hot is compiled again", async () => {
-    const source = `
-      __attribute__((noinline)) static void *caller(void) { return __builtin_return_address(0); }
+    const source = `${caller}
       static long long hot(void) { return (long long)caller() + 1; }
       int main(void) {
         long long first = hot();
-        for (int i = 0; i < 1000000; i++) if (hot() != first) return 5;
+        while (hot() == first);
+        return 5;
       }`;
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test.each([
+    ["a computed goto", "static void *to[] = { &&again, &&out }; again: goto *to[caller() != first]; out:;"],
+    ["a long double", "long double x = 1; while (caller() == first) x = x * 0.5L + 1; if (x > 2) return 1;"],
+    ["an entry in the middle", "if (argc) goto middle; while (caller() == first) { argc++; middle: argc *= 3; }"],
+  ])("a loop with %s is taken over while it runs", async (_, loop) => {
+    const source = `${caller}
+      int main(int argc, char **argv) {
+        void *volatile first = 0;
+        #define caller() (now = caller(), first = first ? first : now, now)
+        void *now;
+        ${loop}
+        return 5;
+      }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test("a function that calls setjmp is compiled again", async () => {
+    const source = `${caller}
+      #include <setjmp.h>
+      __attribute__((noinline)) static long long hot(void) { jmp_buf b; if (setjmp(b)) return 0; return (long long)caller() + 1; }
+      int main(void) {
+        long long first = hot();
+        while (hot() == first);
+        return 5;
+      }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test.skipIf(isWindows)("the child of a fork optimizes what is hot in it", async () => {
+    const source = `${caller}
+      #include <sys/wait.h>
+      #include <unistd.h>
+      #define HOT(name) __attribute__((noinline)) static long long name(void) { return (long long)caller() + 1; }
+      HOT(in_parent) HOT(in_child)
+      int main(void) {
+        long long first = in_parent();
+        for (int i = 1; in_parent() == first; i++) {
+          if (i % 500) continue;
+          int status;
+          if (fork() == 0) {
+            for (first = in_child(); in_child() == first;);
+            _exit(7);
+          }
+          if (wait(&status) < 0 || status != 7 << 8) return 1;
+        }
+        return 5;
+      }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test.skipIf(isWindows)("what gets hot in the child of a vfork is left to the parent", async () => {
+    const source = `${caller}
+      #include <sys/wait.h>
+      #include <unistd.h>
+      __attribute__((noinline)) static long long hot(void) { return (long long)caller() + 1; }
+      int main(void) {
+        long long first = hot();
+        if (vfork() == 0) {
+          for (int i = 0; i < 20000; i++) hot();
+          _exit(0);
+        }
+        wait(0);
+        if (fork() == 0) _exit(0);
+        wait(0);
+        while (hot() == first);
+        return 5;
+      }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test.skipIf(!isLinux).each([
+    ["_Fork", "extern int _Fork(void) __attribute__((weak)); int child = (_Fork ? _Fork : fork)();"],
+    ["syscall", "int child = syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);"],
+    ["clone", "static char stack[1 << 16]; int child = clone(cold, stack + sizeof stack, SIGCHLD, 0);"],
+  ])("the child of %s compiles while the parent reads what is hot", async (_, start) => {
+    const source = `
+      #define _GNU_SOURCE
+      #include <sched.h>
+      #include <signal.h>
+      #include <sys/syscall.h>
+      #include <sys/wait.h>
+      #include <time.h>
+      #include <unistd.h>
+      __attribute__((noinline)) void hot(void) { ${Buffer.alloc(1 << 18, ";")} }
+      __attribute__((noinline)) int cold(void *p) { return 7; }
+      int main(void) {
+        time_t end = time(0) + 30;
+        for (int turn = 0; turn < 10; turn++) {
+          for (int i = 0; i < 1000; i++) hot();
+          ${start}
+          if (child == 0) _exit(cold(0));
+          int status = 0;
+          while (waitpid(child, &status, WNOHANG) == 0) if (time(0) > end) kill(child, SIGKILL);
+          if (status != 7 << 8) return 1;
+        }
+        return 5;
+      }${Buffer.alloc(1 << 20, "\n")}`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test("an address may be a constant", async () => {
+    const files = {
+      "index.js": `
+        const { ptr } = require("bun:ffi");
+        const memory = new Uint8Array(16);
+        require("fs").writeFileSync("base.h", "#define BASE ((unsigned char *)" + ptr(memory) + "ull)");
+        const { fill, through_call, in_member } = require("./fixed.c");
+        console.log(fill(4), through_call(), in_member(1), memory[0]);`,
+      "fixed.c": `
+        #include "base.h"
+        int fill(unsigned long long n) { int before = BASE[0]; for (unsigned long long i = 0; i < n; i++) BASE[i] = 7; return before + BASE[0]; }
+        __attribute__((noinline)) static void set(unsigned long long i) { BASE[i] = 9; }
+        int through_call(void) { int before = BASE[5]; set(5); set(6); return before + BASE[5]; }
+        int in_member(long long i) { BASE[9] = 1; ((struct { char a, b; } *)(BASE + 7 + i))->b = 3; return BASE[9]; }`,
+    };
+    using dir = tempDir("fixed-c", files);
+    const result = await spawn([bunExe(), "index.js"], String(dir), { BUN_DEBUG_C_OPTIMIZE_AFTER: "1" });
+    expect(result).toMatchObject({ stdout: "7 9 3 7", stderr: "", exitCode: 0 });
   });
 
   test.skipIf(!isWindows).each([
@@ -1077,7 +1208,7 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
 // Every fixture prints what is in the file beside it, which is the output of clang's build.
 describe.skipIf(!isSupported).concurrent("programs", () => {
   const fixtures = join(import.meta.dir, "fixtures");
-  const forOthers = isWindows ? ["end-of-threads.c", "process.c"] : ["windows.c"];
+  const forOthers = isWindows ? ["end-of-threads.c", "endless.c", "process.c"] : ["windows.c"];
   const names = readdirSync(fixtures).filter(name => name.endsWith(".c") && !forOthers.includes(name));
   let bundles: ReturnType<typeof tempDir>, large: ReturnType<typeof tempDir>;
   beforeAll(async () => {
@@ -1216,7 +1347,7 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
 
   test("--compile for another processor", async () => {
     using dir = tempDir("cross-c", {
-      "add.c": `#include <stdint.h>\nvoid missing_here(void);\nint32_t add(int32_t a, int32_t b) { return a + b; }\nvoid call(void) { missing_here(); }`,
+      "add.c": `#include <stdint.h>\nvoid missing_here(void);\nstatic int32_t half = 0x1234;\nint32_t whole(void) { return half * 2; }\nvoid call(void) { missing_here(); }`,
       "index.js": `try { require("./add.c"); } catch (error) { console.log(error.message); }`,
     });
     const args = ["--target=bun-" + otherProcessor, "--compile-executable-path=" + bunExe(), "--outfile=out"];
@@ -1226,7 +1357,7 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
     const file = readFileSync(join(String(dir), executable));
     const segments = file.subarray(file.lastIndexOf("\0bun c \0"));
     const code = segments.subarray(segments.readUInt32LE(16), segments.readUInt32LE(20));
-    expect(code.toString("hex")).toContain(!isArm64 ? "0000010bc0035fd6" : isWindows ? "438d040ac3" : "8d0437c3");
+    expect(code.toString("hex")).toContain(isArm64 ? "b868240000" : "008d8452");
     expect(await spawn([executable], String(dir))).toMatchObject({
       stdout: "the compiled C code of this executable is damaged, or for another platform or version of Bun",
       exitCode: 0,

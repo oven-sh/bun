@@ -6,14 +6,14 @@
 
 |                  |            |                                                                                                                          |
 | ---------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `bun_cc`         | `.`        | The compiler. It forbids `unsafe`, and reaches files, memory and the back end through `Host`, `Memory` and `Backend`.    |
+| `bun_cc`         | `.`        | The compiler. It forbids `unsafe`, and reaches files and memory through `Host` and `Memory`.                             |
 | `bun_cc_runtime` | `runtime/` | What runs code: it maps memory, is called by the code that has been compiled, and has the functions that the code needs. |
 
 ## How a file becomes code
 
 ```
 text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of one function ─┬─ x64.rs, arm64.rs ── baseline code
-                                                                                   └─ runtime/backend.rs ── optimized code
+                                                                                   └─ opt/ ── optimized code
 ```
 
 - **Tokens come in batches.** A Highway kernel (`highway_c.cpp`) finds where the tokens of 64 bytes start and end. One table has the identifiers, keywords, punctuators and small numbers.
@@ -27,15 +27,32 @@ text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of
 - **A body can be read at any time.** `Body` (`stmt.rs`) remembers where a function starts and which macros and declarations are visible there. That is what these three are made of:
   - _Compiling at the first call._ Above `MOST_BYTES_COMPILED_AT_ONCE`, in a file and the `.c` files that it names in an `#include`, a body is skipped by pairing up braces. Calls go through a slot, which first leads to the compiler.
   - _Inlining_ (`inline.rs`) reads the callee once and copies its IR into callers. `sroa.rs` then cuts structures into variables.
-  - _Optimizing what is hot_ (`tier.rs`). The baseline counts calls and turns of loops. When the counter runs out, the function is read again, with inlining, and handed to the back end of JavaScriptCore's ahead-of-time compiler (`aot/c` and `aot/machine` in oven-sh/WebKit). A running loop is taken over at its head, an interpreter at its computed `goto`.
+  - _Optimizing what is hot_ (`tier.rs`). The baseline counts calls and turns of loops. When the counter runs out, the function is read again, with the small ones that it calls, and optimized on another thread while the program goes on. A running loop is taken over at its head, an interpreter at its computed `goto`.
 - **JavaScript that is compiled ahead of time calls through entries** (`entries.rs`): host functions that convert the arguments and the result, written in C and compiled with the program.
-- **What is built ahead of time is relocatable** (`relocatable.rs`): the areas of a whole program, and the places that depend on where the areas end up. All functions go to the back end, on as many threads as there are cores, unless the code is for another kind of processor.
+- **What is built ahead of time is relocatable** (`relocatable.rs`): the areas of a whole program, and the places that depend on where the areas end up. All functions are optimized together, on as many threads as there are cores.
 - **An executable has segments** (`segments.rs`): the areas of all its programs become constants, code, data and zeros, which `bun_exe_format` describes to the system like the rest of the file. The code has no addresses in it. What has, and the slots of what is imported, are filled in when the file is imported, and then protected unless the program may write there. On Linux the segments are mapped once more at a random address if the executable has a fixed one (`c_segments.rs` in `bun_runtime`). Without `--compile` the relocatable program is an asset, which is placed and copied when it is loaded.
 - **For `bun compile` a C file is a CommonJS module** (`DataModule::CompiledC`). It counts as a native addon only if the code has a way to the engine (`functions_kept_from_engine`).
 
 Everything is an index: a token holds a place in the one buffer that has the text of all files, a node the number of another. `Tu` is a translation unit, and `Tu::g` what they share, which the unit holds whose turn it is.
 
-One thread at a time is in the compiler, on a stack that the runtime gives it. What calls itself for nested text looks at how much of the stack is left. What walks the IR does not have to, since `function_body` has looked at the depth.
+One thread at a time is in the compiler, on a stack that the runtime gives it. `Work` is what the optimizer does outside of it, with a copy of what it needs to know. What calls itself for nested text looks at how much of the stack is left. What walks the IR does not have to, since `function_body` has looked at the depth.
+
+## The optimizer
+
+```
+IR ── build, rename ── Func ── the passes in mod.rs ── lower ── place, x86_64/select, arm64/select ── Code ── alloc/ ── layout, emit
+```
+
+- **`Func` is in SSA form** (`func.rs`). What has an effect or may trap stands in a block. All else floats: it exists once, is simplified when it is made (`fold.rs`, `known.rs`), and gets its place when instructions are selected (`place.rs`). That takes the place of passes for common subexpressions, invariants of loops and sinking.
+- **`sweep.rs` walks the tree of dominators** with the facts that branches establish (`facts.rs`), and finds the ways that can be shortened (`thread.rs`). A pass that copies blocks writes variables (`GET`, `SET`), which `rename.rs` and `repair.rs` turn into values again.
+- **Memory** is told apart by where an address comes from (`alias.rs`), never by types. `scalars.rs`, `loads.rs` and `stores.rs` build on that.
+- **All functions are looked at together** (`program.rs`): what each one reads, writes and keeps (`traits.rs`, and `library.rs` for the C library), which variables nobody writes, and what all callers pass. Callees are improved ahead of the callers into which they are inlined. The result does not depend on the number of threads.
+- **Registers** (`alloc/`) are chosen greedily, with eviction and splitting by regions. The stack of the x87 counts as six registers.
+- **It counts on** signed integers not overflowing (unless `-fwrapv` or `optimize("wrapv")` is given) and on pointers staying within their object.
+- **Floating-point arithmetic stays where it is** in functions that call what `<fenv.h>` declares, and with `FENV_ACCESS` or `-frounding-math`.
+- **A function that it cannot handle is left to the baseline.**
+
+With debug assertions, `verify.rs` checks the `Func` between passes and `alloc/check.rs` the registers.
 
 ## Windows
 
@@ -46,7 +63,7 @@ One thread at a time is in the compiler, on a stack that the runtime gives it. W
 
 ## What stays in the baseline
 
-Functions that have `__try`, `asm goto` or assembly that counts on the frame, call `setjmp`, compute with a `long double` that is wider than `double`, are very large, take variable arguments on ARM64 Windows, pass a structure of more than 256 bytes, have a `case` range of more than 512 values, or let the address of a label go anywhere but from a static table to `goto`.
+Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__try`, `asm goto`, assembly that counts on the frame or global register variables, return a `_Complex long double` on the x87, are very large, or let the address of a label go anywhere but from a static table to `goto`. A loop that is running in a function that calls `setjmp` or has an array of variable length is not taken over.
 
 ## What is missing
 
@@ -56,13 +73,14 @@ Functions that have `__try`, `asm goto` or assembly that counts on the frame, ca
 - More than one file and flags (`flags.rs`) but for `cc()`.
 - In assembly: SVE and SME, `__asm { }`, addresses in 32 bits, and `.cfi_*`, which is ignored.
 - In object files and assembly: thread-local variables, indirect functions, and exceptions on macOS.
-- Optimized code for another kind of processor, optimizing in the background, debug information, and unwind information but on Windows.
+- In the optimizer: vectorizing and unrolling of loops.
+- Debug information, and unwind information but on Windows.
 
 ## Debt
 
-- The back end reads the IR in place and trusts it. A mistake in `bun_cc` cannot damage memory there, but it can in the back end, as it can in the code that comes out.
 - An index that is out of bounds is a panic, which ends the process.
-- A signal handler that is compiled or optimized while it runs has the compiler allocate memory, which the code that was interrupted may be doing too.
+- A signal handler that is compiled or becomes hot while it runs has the compiler allocate memory, which the code that was interrupted may be doing too.
+- The child of a system call that forks, if it is made in assembly, cannot compile if the thread that optimizes has been in the compiler.
 - On Apple's processors a thread cannot run such code while it writes some, and a signal may find a thread of JavaScriptCore doing that.
 - A program that is compiled while it runs reserves 1.5 GB of address space, and its code is writable.
 - `dl_iterate_phdr` does not know where the segments of an executable have moved, and libraries do not see the symbols of a program.
@@ -74,6 +92,15 @@ Functions that have `__try`, `asm goto` or assembly that counts on the frame, ca
 Through `bun`, as in `test/js/bun/c`:
 
 - `bun file.c` runs the baseline, and what is hot in optimized code.
-- `BUN_DEBUG_C_OPTIMIZE_AFTER=1` optimizes a function at its first call, and a number above 15 at a turn of a loop.
+- `BUN_DEBUG_C_OPTIMIZE_AFTER=1` optimizes a function at its first call, and a number above 15 at a turn of a loop. The program waits for it.
 - A megabyte of line feeds at the end of a file has it compiled function by function.
 - `bun build --target=bun file.c` makes an asset, and `--compile` segments.
+
+With debug assertions, `BUN_DEBUG_C_OPTIMIZER` takes any number of these words:
+
+|                        |                                                                                                      |
+| ---------------------- | ---------------------------------------------------------------------------------------------------- |
+| `show=function[:pass]` | Prints the function behind the pass, or behind all. `*` stands for all, `(loop)` for a running loop. |
+| `skip=pass`            | Leaves out a pass that `mod.rs` calls `optional`.                                                    |
+| `only=function`        | Leaves all others to the baseline.                                                                   |
+| `limit=number`         | Makes no more changes than that, and names the last one. On a single core it finds the one at fault. |

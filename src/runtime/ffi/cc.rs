@@ -40,7 +40,7 @@ mod platform {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod platform {
     use super::Request;
-    use crate::ffi::c_process::{self, Bun__FFI__offsets, Engine};
+    use crate::ffi::c_process::{self, Bun__FFI__offsets};
     use crate::ffi::ffi_body::{Function, throw_if_disabled};
     use crate::removed_feature::throw_for_removed_feature;
     use bstr::BStr;
@@ -187,7 +187,6 @@ mod platform {
             Arc::clone(&symbols) as _,
             options,
             Purpose::Relocate,
-            None,
             &sources,
         )?;
         Bound::from_relocatable(&*symbols, &program.into_relocatable(Role::Library), b"")
@@ -243,9 +242,8 @@ mod platform {
                 contents: embedded(path),
             })
             .collect();
-        let backend = c_process::backend(Engine::Runs);
         let process = Arc::new(Process::new(c_process::symbol));
-        let program = compiler::compile(process, options, Purpose::Run, backend, &sources)
+        let program = compiler::compile(process, options, Purpose::Run, &sources)
             .map_err(|error| throw(global, &error))?;
 
         for function in functions.iter_mut() {

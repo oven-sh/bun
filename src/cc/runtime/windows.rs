@@ -178,16 +178,16 @@ impl Region {
     }
 }
 
-impl bun_cc::Memory for Region {
-    fn base(&self) -> u64 {
+impl Region {
+    pub(crate) fn base(&self) -> u64 {
         self.reservation.0 as u64
     }
 
-    fn provide(&mut self, part: Range<u32>) -> bool {
+    pub(crate) fn provide(&mut self, part: Range<u32>) -> bool {
         self.commit(part.start as usize, part.len())
     }
 
-    fn read(&self, at: u32, into: &mut [u8]) {
+    pub(crate) fn read(&self, at: u32, into: &mut [u8]) {
         let from = self.part(at as usize, into.len());
         if !units_of(at as usize, into.len()).all(|unit| self.is_committed[unit]) {
             return into.fill(0);
@@ -196,7 +196,7 @@ impl bun_cc::Memory for Region {
         unsafe { from.copy_to_nonoverlapping(into.as_mut_ptr(), into.len()) };
     }
 
-    fn write(&mut self, at: u32, bytes: &[u8]) {
+    pub(crate) fn write(&mut self, at: u32, bytes: &[u8]) {
         let to = self.part(at as usize, bytes.len());
         if self.commit(at as usize, bytes.len()) {
             // SAFETY: the range lies in this region, which can be written for as long as the compiler has it.
@@ -207,14 +207,14 @@ impl bun_cc::Memory for Region {
         }
     }
 
-    fn store(&mut self, at: u32, word: u64) {
+    pub(crate) fn store(&mut self, at: u32, word: u64) {
         assert!(at.is_multiple_of(8) && self.is_committed[at as usize / BYTES_OF_UNIT]);
         // SAFETY: as above, and the word is aligned.
         unsafe { AtomicU64::from_ptr(self.part(at as usize, 8).cast()) }
             .store(word, Ordering::Release);
     }
 
-    fn add_functions(&mut self, functions: &[u32]) -> bool {
+    pub(crate) fn add_functions(&mut self, functions: &[u32]) -> bool {
         self.functions.add(functions)
     }
 }
@@ -338,6 +338,9 @@ pub(crate) struct Undisturbed(u32);
 impl Undisturbed {
     pub(crate) fn begin() -> Undisturbed {
         Undisturbed(GetLastError())
+    }
+    pub(crate) fn keep_latest_error(&mut self) {
+        self.0 = GetLastError();
     }
 }
 

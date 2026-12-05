@@ -12,3 +12,4 @@ workspace = true
 [dependencies]
 bstr.workspace = true
 bun_highway.workspace = true
+bun_threading.workspace = true

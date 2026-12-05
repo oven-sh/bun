@@ -186,8 +186,7 @@ mod platform {
     use super::*;
     use crate::ffi::abi_type::ABIType;
     use crate::ffi::c_process::{
-        self, Alone, Arguments, Engine, MOST_PARAMETERS, NapiModule, arguments_for, before_exit,
-        symbol,
+        self, Alone, Arguments, MOST_PARAMETERS, NapiModule, arguments_for, before_exit, symbol,
     };
     use crate::ffi::c_segments::{self, copy_ahead};
     use crate::ffi::ffi_body::{
@@ -319,7 +318,6 @@ mod platform {
     fn find_or_compile(
         path: &[u8],
         contents: Option<&[u8]>,
-        engine: Engine,
         watch: &mut dyn FnMut(&[u8]),
     ) -> Result<&'static Loaded, Box<bun_ast::Msg>> {
         let read;
@@ -380,8 +378,7 @@ mod platform {
             bound.map(|bound| Code::Bound(bound, bytes.into()))
         } else {
             let (process, options) = (Arc::new(Process::new(symbol)), Options::new(Target::HOST));
-            let backend = c_process::backend(engine);
-            compile(process, options, Purpose::Run, backend, &[source]).map(Code::Program)
+            compile(process, options, Purpose::Run, &[source]).map(Code::Program)
         };
         let code = code.map_err(|error| {
             watch(&error.path);
@@ -616,7 +613,7 @@ mod platform {
                 bun_jsc::call_check_slow(global, || Bun__FFI__throwIfOnlyStaticCodeRuns(global))?;
             }
         }
-        find_or_compile(path, contents, Engine::Runs, watch).map_err(|error| report(log, *error))
+        find_or_compile(path, contents, watch).map_err(|error| report(log, *error))
     }
 
     #[inline(never)]
@@ -738,8 +735,8 @@ mod platform {
             return Ok(());
         }
         c_process::remember_descriptors();
-        let loaded = find_or_compile(path, embedded, Engine::StartsWhenNeeded, &mut |_| {})
-            .map_err(|error| report(log, *error))?;
+        let loaded =
+            find_or_compile(path, embedded, &mut |_| {}).map_err(|error| report(log, *error))?;
         let Some(main) = loaded.code.entry_point() else {
             if embedded.is_some() {
                 return Ok(());

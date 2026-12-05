@@ -2,7 +2,6 @@
 
 use bun_bundler::c::compiler::Find;
 use bun_cc::{Export, Interface};
-use bun_cc_runtime::Backend;
 use bun_core::Mutex;
 use bun_jsc::JSType;
 use core::cell::Cell;
@@ -49,8 +48,6 @@ thread_local! {
 
 unsafe extern "C" {
     safe fn Bun__onExit();
-    fn Bun__C__optimize(input: *const c_void);
-    safe fn Bun__C__hashOfDeclarations() -> u32;
     pub(super) safe fn Bun__FFI__offsets() -> Offsets;
     fn Bun__FFI__callSlowly();
     fn Bun__FFI__valueOfResult();
@@ -84,38 +81,6 @@ fn __bun_runtime_engine_for_c() -> bun_cc::Engine {
         types_of_views: [JSType::MIN_TYPED_ARRAY.0, JSType::MAX_TYPED_ARRAY.0],
         most_parameters: MOST_PARAMETERS,
     }
-}
-
-unsafe extern "C" fn initialize_and_optimize(input: *const c_void) {
-    static INITIALIZED: Once = Once::new();
-    INITIALIZED.call_once(|| bun_jsc::initialize(Default::default()));
-    // SAFETY: passed on from the compiler.
-    unsafe { Bun__C__optimize(input) }
-}
-
-#[derive(Copy, Clone)]
-pub(super) enum Engine {
-    Runs,
-    StartsWhenNeeded,
-}
-
-#[inline(never)]
-fn backend_of(engine: Engine) -> Option<Backend> {
-    let optimize = match engine {
-        Engine::Runs => Bun__C__optimize,
-        Engine::StartsWhenNeeded => initialize_and_optimize,
-    };
-    // SAFETY: these are the two functions of `JSC::AOT::C`.
-    unsafe { Backend::new(optimize, Bun__C__hashOfDeclarations()) }
-}
-
-pub(super) fn backend(engine: Engine) -> Option<Backend> {
-    bun_removable_features::call_removable!(Jit, ReturnDefault, backend_of, engine)
-}
-
-#[bun_core::define_linked(bun_bundler)]
-fn __bun_runtime_backend_for_c() -> Option<Backend> {
-    backend(Engine::StartsWhenNeeded)
 }
 
 fn call_last_first(handlers: &Mutex<Vec<Handler>>, is_due: &dyn Fn(usize) -> bool) {

@@ -1,3 +1,4 @@
+use crate::a64::*;
 use crate::abi::parts;
 use crate::asm::{Bound, HAS_TO_BE_CONSTANT, Manner};
 use crate::float::{Format, LongDouble};
@@ -90,167 +91,12 @@ pub(crate) fn describe_frame(link: &mut Link, frame: &Frame<'_>, bytes_of_home: 
 pub(crate) const REACH_OF_CALL: u32 = 128 << 20;
 const PLACED: u32 = 1 << 31;
 
-const EQ: u8 = 0;
-const NE: u8 = 1;
-const LO: u8 = 3;
-const MI: u8 = 4;
-const VS: u8 = 6;
-const HI: u8 = 8;
-const LT: u8 = 11;
-const GT: u8 = 12;
-static CC: [u8; 10] = [EQ, NE, LT, LT ^ 1, GT ^ 1, GT, LO, LO ^ 1, HI ^ 1, HI];
-static CC_OF_FLOATS: [u8; 6] = [EQ, NE, MI, LT ^ 1, HI ^ 1, GT];
-
-const WIDE: u32 = 1 << 31;
-const SETS_FLAGS: u32 = 1 << 29;
-const ADD_IMM: u32 = 0x1100_0000;
-const SUB_IMM: u32 = 0x5100_0000;
-const ADD_REG: u32 = 0x0b00_0000;
-const SUB_REG: u32 = 0x4b00_0000;
-const AND_REG: u32 = 0x0a00_0000;
-const ORR_REG: u32 = 0x2a00_0000;
-const EOR_REG: u32 = 0x4a00_0000;
-const ANDS_REG: u32 = 0x6a00_0000;
-/// From a logical instruction to the one that takes an immediate.
-const TO_IMM: u32 = 0x1800_0000;
-/// An addition extends its second operand, and a logical instruction inverts it.
-const EXTENDS: u32 = 1 << 21;
-const INVERTS: u32 = 1 << 21;
-const UXTW: u32 = 2 << 13;
-const UXTX: u32 = 3 << 13;
-const SXTW: u32 = 6 << 13;
-const SCALES: u32 = 1 << 12;
-const MOVN: u32 = 0x1280_0000;
-const MOVZ: u32 = 0x5280_0000;
-const MOVK: u32 = 0x7280_0000;
-const SBFM: u32 = 0x1300_0000;
-const UBFM: u32 = 0x5300_0000;
-const EXTR: u32 = 0x1380_0000;
-const UDIV_REG: u32 = 0x1ac0_0800;
-const SDIV_REG: u32 = 0x1ac0_0c00;
-const LSLV: u32 = 0x1ac0_2000;
-const RBIT: u32 = 0x5ac0_0000;
-const CLZ_REG: u32 = 0x5ac0_1000;
-const MADD: u32 = 0x1b00_0000;
-const SMADDL: u32 = 0x9b20_0000;
-const UMADDL: u32 = 0x9ba0_0000;
-const SUBTRACTS_PRODUCT: u32 = 1 << 15;
-const CSEL: u32 = 0x1a80_0000;
-const CSINC: u32 = 0x1a80_0400;
-const CSINV: u32 = 0x5a80_0000;
-const B: u32 = 0x1400_0000;
-const BL: u32 = 0x9400_0000;
-const B_COND: u32 = 0x5400_0000;
-const CBZ: u32 = 0x3400_0000;
-const TBZ: u32 = 0x3600_0000;
-const IF_NOT_ZERO: u32 = 1 << 24;
-const BR: u32 = 0xd61f_0000;
-const BLR: u32 = 0xd63f_0000;
-const RET: u32 = 0xd65f_03c0;
-const ADR: u32 = 0x1000_0000;
-const ADRP: u32 = 0x9000_0000;
-const LOADS_IT: u32 = 1 << 22;
-const STP_X: u32 = 0xa900_0000;
-const STP_D: u32 = 0x6d00_0000;
-const STP_Q: u32 = 0xad00_0000;
-const MOVES_BASE_FIRST: u32 = 1 << 23;
-const LDP_X_AND_MOVE_BASE: u32 = 0xa8c0_0000;
-const LDAR: u32 = 0x08df_fc00;
-const STLR: u32 = 0x089f_fc00;
-const LDAXR: u32 = 0x085f_fc00;
-const STLXR: u32 = 0x0800_fc00;
-const FMOV: u32 = 0x1e20_4000;
-const FMOV_TO_GPR: u32 = 0x1e26_0000;
-const FMOV_FROM_GPR: u32 = 0x1e27_0000;
-static LOADS: [u32; 10] = [
-    0x39c0_0000,
-    0x3940_0000,
-    0x79c0_0000,
-    0x7940_0000,
-    0xb940_0000,
-    0xf940_0000,
-    0xbd40_0000,
-    0xfd40_0000,
-    0x3dc0_0000,
-    0x3dc0_0000,
-];
-static LOADS_TO_64_BITS: [u32; 5] = [
-    0x3980_0000,
-    0x3940_0000,
-    0x7980_0000,
-    0x7940_0000,
-    0xb980_0000,
-];
-static STORES: [u32; 10] = [
-    0x3900_0000,
-    0x3900_0000,
-    0x7900_0000,
-    0x7900_0000,
-    0xb900_0000,
-    0xf900_0000,
-    0xbd00_0000,
-    0xfd00_0000,
-    0x3d80_0000,
-    0x3d80_0000,
-];
-/// By the logarithm of the size.
-static STORES_OF_VECTORS: [u32; 5] = [
-    0x3d00_0000,
-    0x7d00_0000,
-    0xbd00_0000,
-    0xfd00_0000,
-    0x3d80_0000,
-];
-static LOG_OF_SIZE: [u8; 10] = [0, 0, 1, 1, 2, 3, 2, 3, 4, 4];
-
-#[inline(always)]
-fn wide(ty: u8) -> u32 {
-    ((ty == I64) as u32) << 31
-}
-#[inline(always)]
-fn bits_of(ty: u8) -> u32 {
-    if ty == I64 { 64 } else { 32 }
-}
-#[inline(always)]
-fn double(ty: u8) -> u32 {
-    ((ty == F64) as u32) << 22
-}
 #[inline(always)]
 fn bit(r: u8) -> u64 {
     1 << (r & 63)
 }
-#[inline(always)]
-fn rrr(ins: u32, d: u8, n: u8, m: u8) -> u32 {
-    ins | (m as u32 & 31) << 16 | (n as u32 & 31) << 5 | d as u32 & 31
-}
 fn arg_reg(place: u32) -> u8 {
     place as u8 + if place < A_FPR { X0 } else { V0 }
-}
-fn alu_code(op: u8) -> u32 {
-    match op {
-        ADD => ADD_REG,
-        SUB => SUB_REG,
-        AND => AND_REG,
-        OR => ORR_REG,
-        _ => EOR_REG,
-    }
-}
-/// The immediate of a logical instruction: a run of ones that is rotated and repeated.
-pub(crate) fn bitmask(ty: u8, v: i64) -> Option<u32> {
-    let v = if ty == I64 {
-        v as u64
-    } else {
-        v as u32 as u64 * 0x1_0000_0001
-    };
-    let rotation = (v & v.wrapping_add(1)).trailing_zeros();
-    let normal = v.rotate_right(rotation);
-    let ones = normal.trailing_ones();
-    let size = normal.leading_zeros() + ones;
-    (v != 0 && v != u64::MAX && v.rotate_right(size) == v).then(|| {
-        let immr = rotation.wrapping_neg() & (size - 1);
-        let imms = ((size << 1).wrapping_neg() | (ones - 1)) & 63;
-        size >> 6 << 22 | immr << 16 | imms << 10
-    })
 }
 fn adrp(d: u8, at: u32, target: i64) -> u32 {
     let pages = ((target >> 12) - (at >> 12) as i64) as u32;
@@ -263,20 +109,6 @@ fn address_in(d: u8, at: u32, target: u32) -> [u32; 2] {
 fn word_in(d: u8, at: u32, slot: u32) -> [u32; 2] {
     let load = rrr(LOADS[I64 as usize] | (slot & 0xfff) >> 3 << 10, d, d, 0);
     [adrp(d, at, slot as i64), load]
-}
-/// None if the branch does not get that far.
-#[inline(always)]
-fn aimed(ins: u32, at: u32, target: u32) -> Option<u32> {
-    let (bits, shift) = if ins & 0x7c00_0000 == B {
-        (26, 0)
-    } else if ins & 0x7e00_0000 == TBZ {
-        (14, 5)
-    } else {
-        (19, 5)
-    };
-    let words = target.wrapping_sub(at) as i32 >> 2;
-    let kept = words << (32 - bits);
-    (kept >> (32 - bits) == words).then_some(ins | kept as u32 >> (32 - bits) << shift)
 }
 fn write_code(l: &mut Link, at: u32, code: &[u32]) {
     for (i, ins) in code.iter().enumerate() {
@@ -291,10 +123,10 @@ pub(crate) fn write_stub(l: &mut Link, slot: u32, g: u32) -> u32 {
     let code = [
         page,
         load,
-        rrr(BR, 0, X16, 0),
+        rrr(BR_REG, 0, X16, 0),
         MOVZ | (g & 0xffff) << 5 | X17 as u32,
         MOVK | 1 << 21 | g >> 16 << 5 | X17 as u32,
-        aimed(B, at + 20, l.first_call).expect("lies in the same area"),
+        aimed(B_IMM, at + 20, l.first_call).expect("lies in the same area"),
     ];
     write_code(l, at, &code);
     l.write(slot, &(l.base + at as u64 + 12).to_le_bytes());
@@ -303,7 +135,7 @@ pub(crate) fn write_stub(l: &mut Link, slot: u32, g: u32) -> u32 {
 pub(crate) fn write_jump_through(l: &mut Link, area: usize, slot: u32) -> u32 {
     let at = l.bump(area, 12, 4);
     let [page, load] = word_in(X16, at, slot);
-    write_code(l, at, &[page, load, rrr(BR, 0, X16, 0)]);
+    write_code(l, at, &[page, load, rrr(BR_REG, 0, X16, 0)]);
     l.note_distance(at, Depends::Page21, slot);
     at
 }
@@ -522,29 +354,7 @@ impl<'a> Gen<'a> {
         }
     }
     fn mov_imm(&mut self, ty: u8, d: u8, v: i64) {
-        let ty = if v as u32 as i64 == v { I32 } else { ty };
-        let (w, halves) = (wide(ty), bits_of(ty) / 16);
-        let half = |i: u32| (v >> (i * 16)) as u32 & 0xffff;
-        let count = |of: u32| (0..halves).filter(|&i| half(i) == of).count() as u32;
-        let (zeros, ones) = (count(0), count(0xffff));
-        if zeros.max(ones) + 1 < halves
-            && let Some(mask) = bitmask(ty, v)
-        {
-            return self.rr(w | (ORR_REG ^ TO_IMM) | mask, d, ZR);
-        }
-        let (rest, mut ins) = if ones > zeros {
-            (0xffff, MOVN)
-        } else {
-            (0, MOVZ)
-        };
-        for i in (0..halves).filter(|&i| half(i) != rest) {
-            let imm = half(i) ^ if ins == MOVN { rest } else { 0 };
-            self.ins(w | ins | i << 21 | imm << 5 | d as u32);
-            ins = MOVK;
-        }
-        if ins != MOVK {
-            self.ins(w | ins | d as u32);
-        }
+        set_to_number(ty, d, v, |it| self.ins(it));
     }
     fn add_imm(&mut self, ty: u8, d: u8, n: u8, c: i64) {
         let c = if ty == I64 { c } else { c as i32 as i64 };
@@ -623,7 +433,6 @@ impl<'a> Gen<'a> {
         mem(X16, low)
     }
     fn access(&mut self, ins: u32, log: u8, r: u8, m: Mem) {
-        const NOT_SCALED: u32 = !(1 << 24);
         let m = self.within_reach(m, log);
         let scaled = (m.disp as u32).rotate_right(log as u32);
         if m.index != NONE {
@@ -678,9 +487,9 @@ impl<'a> Gen<'a> {
     }
     /// Returns what is to be aimed.
     fn forward(&mut self, mut ins: u32) -> u32 {
-        if self.reach == Reach::Anywhere && ins != B {
+        if self.reach == Reach::Anywhere && ins != B_IMM {
             self.skip_unless(ins);
-            ins = B;
+            ins = B_IMM;
         }
         self.ins(ins);
         self.here() - 4
@@ -690,7 +499,7 @@ impl<'a> Gen<'a> {
         if let Some(ins) = aimed(ins, at, target) {
             return self.set_word(at, ins);
         }
-        if ins != B {
+        if ins != B_IMM {
             self.reach_further(if ins & 0x7e00_0000 == TBZ {
                 Reach::Within1Mb
             } else {
@@ -714,7 +523,7 @@ impl<'a> Gen<'a> {
             return self.ins(ins);
         }
         self.skip_unless(ins);
-        self.ins(aimed(B, self.here(), state & !PLACED).unwrap_or(0));
+        self.ins(aimed(B_IMM, self.here(), state & !PLACED).unwrap_or(0));
     }
     fn jump_if(&mut self, cc: u8, l: u32) {
         self.jump(B_COND | cc as u32, l);
@@ -1605,7 +1414,6 @@ impl<'a> Gen<'a> {
     }
     #[cold]
     fn assembly(&mut self, n: u32) {
-        const NO_OPERATION: u32 = 0xd503_201f;
         let d = self.n(n);
         while !self
             .here()
@@ -1671,7 +1479,6 @@ impl<'a> Gen<'a> {
     }
     #[inline(never)]
     fn compare_float(&mut self, d: &Node, ty: u8) -> u8 {
-        const FCMP: u32 = 0x1e20_2000;
         let (cc, negates) = (d.x & 15, d.x >> 4);
         if ty == F80 {
             self.pass_pair(d.a, d.b, V0);
@@ -2387,7 +2194,7 @@ impl<'a> Gen<'a> {
                 };
                 self.access(LOADS_TO_64_BITS[I32 as usize], 2, X17, entry);
                 self.rrr(WIDE | ADD_REG, X16, X16, X17);
-                self.rr(BR, 0, X16);
+                self.rr(BR_REG, 0, X16);
                 for i in a..b {
                     let l = self.resolve(self.case(at, i).2);
                     self.s.labels[l] = self.s.labels[l].max(1);
@@ -2412,7 +2219,7 @@ impl<'a> Gen<'a> {
                 self.jump_if(above ^ 1, l);
             }
         }
-        self.jump(B, s.c);
+        self.jump(B_IMM, s.c);
     }
     fn give_back(&mut self, s: &Stmt) {
         let (x, y) = (self.n(s.a), self.n(s.b));
@@ -2585,7 +2392,7 @@ impl<'a> Gen<'a> {
                 self.add_imm(I64, SP, SP, bytes as i64);
             }
         }
-        self.ins(RET);
+        self.ins(RET_LR);
     }
     fn receive(&mut self, f: &FnIr) {
         let (mut waiting, mut parameter_in) = (0, [0; 40]);
@@ -2679,7 +2486,7 @@ impl<'a> Gen<'a> {
                 self.saved |= class & u64::MAX.unbounded_shr(unused);
             }
         }
-        if self.tuning.counts && f.flags & (FN_TWICE | FN_NO_TIER) == 0 {
+        if self.tuning.counts && f.flags & (FN_TRY | FN_NO_TIER) == 0 {
             self.counter = self.link.call_slot(f.func) + 8;
             self.link
                 .store(self.counter, self.tuning.start_of_counter(f));
@@ -2801,7 +2608,10 @@ impl<'a> Gen<'a> {
                         self.begin_handler(&s);
                     }
                     if s.x == 1 && self.counter != 0 {
-                        self.count(1, if s.c != 0 { s.c } else { crate::tier::NOWHERE });
+                        self.count(
+                            Tuning::COST_OF_TURN,
+                            if s.c != 0 { s.c } else { crate::tier::NOWHERE },
+                        );
                     }
                 }
                 continue;
@@ -2832,7 +2642,7 @@ impl<'a> Gen<'a> {
                 }
                 S_JMP => {
                     if i != behind_needless_jump && !falls_into(stmts, i, self.resolve(s.b)) {
-                        self.jump(B, s.b);
+                        self.jump(B_IMM, s.b);
                         self.live = false;
                     }
                 }
@@ -2849,7 +2659,7 @@ impl<'a> Gen<'a> {
                         self.load(I64, X16, mem(FP, self.vars[s.b].off));
                         self.add_imm(I64, SP, X16, 0);
                         self.pair(LDP_X_AND_MOVE_BASE, 3, FP, LR, mem(SP, 16));
-                        self.ins(RET);
+                        self.ins(RET_LR);
                         self.live = false;
                     }
                     let is_nothing = |s: &Stmt| matches!(s.op, S_SCOPE | S_NOP | S_RET);
@@ -2857,9 +2667,9 @@ impl<'a> Gen<'a> {
                         break;
                     }
                     if self.live && self.framed {
-                        self.jump(B, exit);
+                        self.jump(B_IMM, exit);
                     } else if self.live {
-                        self.ins(RET);
+                        self.ins(RET_LR);
                     }
                     self.live = false;
                 }
@@ -2873,11 +2683,11 @@ impl<'a> Gen<'a> {
                     let mut r = REGISTER_OF_TARGET;
                     if self.counter != 0 {
                         self.into(s.a, r);
-                        self.count(1, crate::tier::DISPATCH);
+                        self.count(Tuning::COST_OF_TURN, crate::tier::DISPATCH);
                     } else {
                         r = self.val(s.a, NONE);
                     }
-                    self.rr(BR, 0, r);
+                    self.rr(BR_REG, 0, r);
                     self.release(r);
                     self.live = false;
                 }
@@ -2910,10 +2720,10 @@ impl<'a> Gen<'a> {
             for ins in address_in(X16, self.here(), self.link.counter_ran_out) {
                 self.ins(ins);
             }
-            self.rr(BR, 0, X16);
+            self.rr(BR_REG, 0, X16);
             self.ins(id);
             self.ins(f.func);
-            self.ins(aimed(B, self.here(), at + 4).unwrap_or(0));
+            self.ins(aimed(B_IMM, self.here(), at + 4).unwrap_or(0));
         }
         for i in 0..self.s.tables.n() {
             let [at, cases, a, b, default] = self.s.tables[i];

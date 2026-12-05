@@ -102,13 +102,13 @@ On Windows Bun compiles the dialect of Microsoft's compiler: `_MSC_VER` is defin
 
 ### When the code is compiled
 
-Bun compiles the file when it is imported, loads it like a CommonJS module, and optimizes the functions that turn out to be hot while they run. The functions of a file of more than 1 MB are compiled when they are first called. An error in such a function ends the process at that time.
+Bun compiles the file when it is imported, loads it like a CommonJS module, and optimizes the functions that turn out to be hot on another thread while they run. The functions of a file of more than 1 MB are compiled when they are first called. An error in such a function ends the process at that time.
 
 `--no-ffi-cc` and `--no-addons` turn this off.
 
 `bun main.c` runs the `main` function of a file.
 
-`bun build --compile` and [`bun compile`](/compiler/aot) compile C files ahead of time, so the executable needs neither the source nor the headers. The machine code and the constants are read-only parts of the executable, like its own. The code is optimized, unless `--target` names another kind of processor than the one that Bun runs on. Assembly and object files have to be position-independent.
+`bun build --compile` and [`bun compile`](/compiler/aot) compile C files ahead of time, so the executable needs neither the source nor the headers. The machine code and the constants are read-only parts of the executable, like its own. All of the code is optimized, for any `--target`. Assembly and object files have to be position-independent.
 
 ```sh terminal icon="terminal"
 bun compile --trim main.c
@@ -304,6 +304,9 @@ type Flags = string | string[];
 | `-std=`, `-ansi`, `-funsigned-char`, `-fsigned-char`, `-fms-extensions` | The dialect                          |
 | `-fshort-enums`, `-fshort-wchar`, `-fpack-struct`, `-mms-bitfields`     | The layout of types                  |
 | `-fcommon`, `-fgnu89-inline`, `-fno-builtin`                            | What definitions and calls stand for |
+| `-fwrapv`, `-fno-strict-overflow`                                       | Signed integers wrap around          |
+| `-frounding-math`                                                       | The rounding mode may change         |
+| `-O0`                                                                   | Do not optimize                      |
 
 Other `-f`, `-W`, `-O`, `-g` and `-m` flags are accepted and ignored.
 

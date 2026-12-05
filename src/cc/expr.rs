@@ -1,4 +1,5 @@
 use crate::abi::*;
+use crate::features::WRAPS;
 use crate::float::{Literal, LongDouble};
 use crate::ir::{self, *};
 use crate::lex::{self, *};
@@ -526,6 +527,29 @@ impl Tu {
         let fl = self.fl2(a, b) | trap;
         self.mk(op, ty, fl, 0, a, b, 0)
     }
+    /// `x` tells the optimizer more.
+    #[inline(always)]
+    pub(crate) fn bin_with(&mut self, op: u8, ty: u8, x: u8, a: u32, b: u32) -> u32 {
+        let first = self.ir.nodes.n();
+        let n = self.bin(op, ty, a, b);
+        if self.g.tier.is_optimizing && n >= first {
+            self.describe_arithmetic(n, x, a, b);
+        }
+        n
+    }
+    fn describe_arithmetic(&mut self, n: u32, x: u8, a: u32, b: u32) {
+        let (d, least) = (*self.nd(n), |ty| {
+            if ty == I32 { i32::MIN as i64 } else { i64::MIN }
+        });
+        let is_least = |it: u32| self.is_const(it) && self.nd(it).imm() == least(d.ty);
+        if matches!(d.op, ADD | SUB | MUL | ir::SHL) && !is_least(a) && !is_least(b) {
+            self.ir.nodes[n].x = match d.a {
+                it if it == a => x,
+                it if it == b => x & EXACT,
+                _ => 0,
+            };
+        }
+    }
     /// The one of two shifts whose direction and distance are to be kept.
     #[cold]
     fn rotation_by_variable(&self, x: Node, y: Node, bits: i64) -> Option<Node> {
@@ -607,6 +631,31 @@ impl Tu {
         let fl = self.fl2(dst, from);
         let fl = fl & 15 | F_SIDE | F_TRAP | call | (fl & 0xf0).max(0x30);
         self.mk(COPY, VOID, fl, 0, dst, from, size as u32)
+    }
+    /// The optimizer does not know what the address is.
+    fn disguised(&mut self, address: u32) -> u32 {
+        self.escapes(address);
+        let fl = self.nd(address).fl & !F_VOL | F_SIDE | 0x10;
+        self.mk(ASM, I64, fl, 0, address, 0, 0)
+    }
+    fn copy_here_and_now(&mut self, to: u32, from: u32, size: i64) -> u32 {
+        let copy = self.copy(to, from, size);
+        let fence = self.mk(FENCE, VOID, F_SIDE, 0, 0, 0, 0);
+        self.comma(copy, fence)
+    }
+    #[cold]
+    fn load_volatile_aggregate(&mut self, e: Ex) -> Ex {
+        let size = self.t(e.ty).size;
+        if size <= 0 || self.in_static != 0 {
+            return e;
+        }
+        let (room, from) = (self.temp_agg(e.ty), self.disguised(e.n));
+        let (to, again) = (self.laddr(room, 0), self.laddr(room, 0));
+        let copy = self.copy_here_and_now(to, from, size);
+        Ex {
+            fl: X_TEMP,
+            ..memx(self.comma(copy, again), e.ty & !Q_VOL)
+        }
     }
     pub(crate) fn zero(&mut self, dst: u32, size: i64) -> u32 {
         let call = if size > 128 { self.note_call() } else { 0 };
@@ -736,6 +785,9 @@ impl Tu {
                 KVOID => {
                     let z = self.iconst(I32, 0);
                     rvx(self.comma(e.n, z), T_VOID)
+                }
+                _ if e.fl & X_TEMP == 0 && self.depth != 0 && self.has_volatile_parts(e.ty) => {
+                    self.load_volatile_aggregate(e)
                 }
                 _ => e,
             });
@@ -1217,7 +1269,7 @@ impl Tu {
         } else {
             i
         };
-        Ok(rvx(self.bin(op, I64, p.n, off), p.ty))
+        Ok(rvx(self.bin_with(op, I64, POINTS, p.n, off), p.ty))
     }
     /// Arithmetic on a bit-field wider than an int wraps at its width.
     #[cold]
@@ -1352,7 +1404,8 @@ impl Tu {
         if vt >= F32 && op >= MOD {
             return self.err("invalid operands");
         }
-        let res = rvx(self.bin(op, vt, a, b), ty);
+        let x = (!u && self.f.features & WRAPS == 0) as u8 * EXACT;
+        let res = rvx(self.bin_with(op, vt, x, a, b), ty);
         if (l.fl | r.fl) & X_BITFIELD != 0 && vt == I64 {
             let w = |e: Ex, s: &Self| {
                 if e.fl & X_BITFIELD != 0 {
@@ -1780,7 +1833,12 @@ impl Tu {
         }
         let r = self.cast(r, l.ty)?;
         let (first, again) = self.twice(l.n);
-        let c = self.copy(first, r.n, size);
+        let c = if self.has_volatile_parts(l.ty) {
+            let to = self.disguised(first);
+            self.copy_here_and_now(to, r.n, size)
+        } else {
+            self.copy(first, r.n, size)
+        };
         Ok(Ex {
             fl: X_TEMP,
             ..memx(self.comma(c, again), l.ty)
@@ -1829,6 +1887,12 @@ impl Tu {
                 CARET => XOR,
                 _ => OR,
             };
+            let is_signed = t.mt >= I32 && !self.is_unsigned(ty) && !self.is_unsigned(r.ty);
+            let x = match t.kind {
+                KPTR => POINTS,
+                _ if op <= SUB && is_signed && self.t(r.ty).size <= t.size => EXACT,
+                _ => 0,
+            } & !((self.f.features & WRAPS != 0) as u8 * EXACT);
             if t.fl & TF_ATOMIC != 0 {
                 let (ty, (v1, v2)) = (self.without_atomic(ty), self.twice(v));
                 let old = self.mk2(ATOMIC, vt, F_SIDE | 0x30, t.mt, l.n, v1, op as u32);
@@ -1846,7 +1910,7 @@ impl Tu {
                     t.mt,
                     l.n,
                     v,
-                    op as u32,
+                    op as u32 | (x as u32) << 8,
                 ),
                 ty,
             ));
@@ -2468,7 +2532,12 @@ impl Tu {
                     let m = self.identifier()?;
                     let m = self.find_member(e.ty, m)?;
                     self.next()?;
-                    e = member_at(self.add_off(e.n, m.off as i64), m.ty | e.ty & 3, m);
+                    let mut at = self.add_off(e.n, m.off as i64);
+                    if m.off > u16::MAX as u32 {
+                        let off = self.iconst(I64, m.off as i64);
+                        at = self.bin_with(ADD, I64, POINTS, e.n, off);
+                    }
+                    e = member_at(at, m.ty | e.ty & 3, m);
                 }
                 LP => e = self.call(e)?,
                 LB if e.k != E_COND && self.is_vector(e.ty) => e = self.subscript_of_vector(e)?,

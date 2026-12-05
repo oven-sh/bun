@@ -64,12 +64,42 @@ static result_t work(void *unused) {
   return 0;
 }
 
+// Two threads take turns.
+struct turn { int number, pad; };
+static volatile struct turn whole;
+static struct { volatile int number; } with_member;
+static int plain;
+#ifdef __aarch64__
+#define BARRIER(x) __asm__ volatile("dmb ish" : "+r"(x) : : "memory")
+#else
+#define BARRIER(x) __asm__ volatile("mfence" : "+r"(x) : : "memory")
+#endif
+static void take_turns(int first) {
+  long long any = 0;
+  for (int i = first; i < 6; i += 2) {
+    for (struct turn seen = whole; seen.number != i; seen = whole) {}
+    whole = (struct turn){i + 1};
+  }
+  for (int i = first; i < 6; i += 2) {
+    for (__typeof__(with_member) seen = with_member; *(int *)&seen != i; seen = with_member) {}
+    with_member = (__typeof__(with_member)){i + 1};
+  }
+  for (int i = first; i < 6; i += 2) {
+    while (plain != i) BARRIER(any);
+    plain = i + 1;
+    BARRIER(any);
+  }
+}
+static result_t take_odd_turns(void *unused) { take_turns(1); return 0; }
+
 static void print(u128 value) { printf("%llx %llx\n", (unsigned long long)(value >> 64), (unsigned long long)value); }
 
 int main(void) {
   thread_t thread[THREADS];
   for (int i = 0; i < THREADS; i++) START(work);
   for (int i = 0; i < THREADS; i++) JOIN();
+  int i = 0;
+  START(take_odd_turns), take_turns(0), JOIN();
   print(wide), print(plain_wide);
   struct three t = three;
   struct tagged g = tagged;

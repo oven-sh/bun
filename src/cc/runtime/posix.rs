@@ -278,16 +278,16 @@ fn let_this_thread_write_code(_writes: bool) {
     };
 }
 
-impl bun_cc::Memory for Region {
-    fn base(&self) -> u64 {
+impl Region {
+    pub(crate) fn base(&self) -> u64 {
         self.ptr as u64
     }
 
-    fn provide(&mut self, part: Range<u32>) -> bool {
+    pub(crate) fn provide(&mut self, part: Range<u32>) -> bool {
         self.make_accessible(part.start as usize, part.len())
     }
 
-    fn read(&self, at: u32, into: &mut [u8]) {
+    pub(crate) fn read(&self, at: u32, into: &mut [u8]) {
         let from = self.part(at as usize, into.len());
         if self
             .first_inaccessible_unit(at as usize, into.len())
@@ -299,7 +299,7 @@ impl bun_cc::Memory for Region {
         unsafe { from.copy_to_nonoverlapping(into.as_mut_ptr(), into.len()) };
     }
 
-    fn write(&mut self, at: u32, bytes: &[u8]) {
+    pub(crate) fn write(&mut self, at: u32, bytes: &[u8]) {
         if !self.make_accessible(at as usize, bytes.len()) {
             return;
         }
@@ -320,11 +320,11 @@ impl bun_cc::Memory for Region {
         }
     }
 
-    fn add_functions(&mut self, _: &[u32]) -> bool {
+    pub(crate) fn add_functions(&mut self, _: &[u32]) -> bool {
         false
     }
 
-    fn store(&mut self, at: u32, word: u64) {
+    pub(crate) fn store(&mut self, at: u32, word: u64) {
         assert!(at.is_multiple_of(8));
         // SAFETY: as above, and the word is aligned.
         unsafe { AtomicU64::from_ptr(self.part(at as usize, 8).cast()) }.store(word, Release);
@@ -410,6 +410,13 @@ impl Undisturbed {
             libc::pthread_sigmask(libc::SIG_BLOCK, all.as_ptr(), mask.as_mut_ptr());
             Undisturbed { errno, mask }
         }
+    }
+}
+
+impl Undisturbed {
+    pub(crate) fn keep_latest_error(&mut self) {
+        // SAFETY: it is this thread's.
+        self.errno = unsafe { *errno_location() };
     }
 }
 

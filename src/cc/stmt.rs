@@ -1,6 +1,7 @@
 use crate::abi::*;
 use crate::decl::*;
 use crate::expr::*;
+use crate::inline::{B_COLD, B_INLINE};
 use crate::ir::*;
 use crate::lex::*;
 use crate::link::*;
@@ -704,7 +705,7 @@ impl Tu {
             self.jmp(entry);
         }
         self.loop_head(top, entry);
-        self.f.flags |= FN_LOOPS;
+        self.f.flags |= FN_LOOPS | ((only.op == S_JMP) as u32 * FN_MAY_NOT_END);
         let nlabels = self.f.nlabels;
         self.loop_body(end, cont)?;
         self.ir.back[top] = (nlabels != self.f.nlabels) as u8;
@@ -986,6 +987,7 @@ impl Tu {
         let e = self.label_entry(name)?;
         let l = self.labels[e];
         self.ir.back[l.label] |= (l.depth != u32::MAX) as u8;
+        self.f.flags |= (l.depth != u32::MAX) as u32 * FN_MAY_NOT_END;
         if self.unwind.n() == self.f.unwind_base {
             self.jmp(l.label);
         } else if l.depth != u32::MAX {
@@ -1099,10 +1101,13 @@ impl Tu {
                 self.place(cont);
                 self.expect(K_WHILE)?;
                 self.expect(LP)?;
-                if self.condition(true, top)? == Some(false) {
-                    self.ir.stmts[slot].op = S_NOP;
-                } else {
-                    self.f.flags |= FN_LOOPS;
+                match self.condition(true, top)? {
+                    Some(false) => self.ir.stmts[slot].op = S_NOP,
+                    _ => {
+                        let last = self.ir.last_but_for_scopes();
+                        let always_repeats = last.is_some_and(|it| it.op == S_JMP);
+                        self.f.flags |= FN_LOOPS | (always_repeats as u32 * FN_MAY_NOT_END);
+                    }
                 }
                 self.f.weight = weight;
                 self.expect(RP)?;
@@ -1252,6 +1257,8 @@ impl Tu {
         };
         if sym != 0 {
             self.f.features = self.features_for(sym);
+            self.f.flags |= ((self.f.features & features::UNOPTIMIZED != 0) as u32 * FN_NO_TIER)
+                | ((self.f.features & features::STRICT != 0) as u32 * FN_STRICT);
         }
         self.f.name = self.syms[sym].ident;
         self.f.ret = ft.base;
@@ -1452,6 +1459,11 @@ impl Tu {
         Ok(())
     }
     pub(crate) fn function_definition(&mut self, sym: u32, ty: Ty, storage: u8, at: &Attr) -> Res {
+        self.with_pragmas_in_body(sym, |tu| tu.define_function(sym, ty, storage, at))?;
+        self.next()
+    }
+    /// Up to the `}`.
+    fn define_function(&mut self, sym: u32, ty: Ty, storage: u8, at: &Attr) -> Res {
         if at.fl & A_NAKED != 0 {
             self.f.flags |= FN_NAKED | FN_NO_TIER;
             self.syms[sym].fl |= SF_NOINLINE;
@@ -1473,7 +1485,7 @@ impl Tu {
             if gnu && s.fl & SF_ALWAYS_INLINE == 0 {
                 self.skip_body(sym, ty)?;
                 self.g.bodies.pop();
-                return self.next();
+                return Ok(());
             }
             self.syms[sym].fl |= SF_INLINE_ONLY;
         } else if s.fl & SF_INLINE_ONLY != 0 {
@@ -1497,8 +1509,10 @@ impl Tu {
             || self.g.lazy;
         // Assembly among the parameters is there for one function, and for the baseline.
         let is_repeatable = self.f.flags & FN_ASM == 0;
+        let state = (inline as u8 * B_INLINE) | ((at.fl & A_COLD != 0) as u8 * B_COLD);
         if on_demand && is_repeatable && at.fl & A_NAKED == 0 {
             let b = self.skip_body(sym, ty)?;
+            self.g.bodies[b].state = state;
             self.g.bodies[b].head = self.keep_head();
             self.syms[sym].body = b;
             if s.v != 0 || self.syms[sym].fl & SF_STATIC == 0 {
@@ -1532,16 +1546,23 @@ impl Tu {
             let mut b = self.body_here(sym, ty);
             b.p = self.place_of(self.tok) + 1;
             b.head = self.keep_head();
+            b.state = state;
             let body = self.g.bodies.add(b);
             let g = self.gsym_of(sym);
             self.compile(g, sym, ty, body)?;
             self.g.bodies[body].bytes = self.place_of(self.tok).wrapping_sub(b.p) as u32;
             self.g.link.syms[self.syms[sym].v].body = body;
+        } else if o.counts && is_repeatable && at.fl & A_NAKED == 0 {
+            let (b, g) = (self.skip_body(sym, ty)?, self.gsym_of(sym));
+            self.g.bodies[b].state = state;
+            self.g.bodies[b].head = self.keep_head();
+            self.g.link.syms[g].body = b;
+            self.compile_late(g)?;
         } else {
             let g = self.gsym_of(sym);
             self.compile(g, sym, ty, 0)?;
         }
-        self.next()
+        Ok(())
     }
     /// By a declaration behind it.
     pub(crate) fn make_inline_definition_external(&mut self, sym: u32) {

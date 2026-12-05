@@ -92,7 +92,7 @@ pub mod compiler {
     use bun_cc::relocatable::{Role, is_compiled, is_for, role_of, set_role};
     use bun_cc::segments::{Outline, damaged};
     use bun_cc::{Arch, Diagnostic, Engine, Installed, Options, Sink, Source, Target};
-    use bun_cc_runtime::{Backend, Program, Purpose, System, append_with_huge_pages};
+    use bun_cc_runtime::{Program, Purpose, System, append_with_huge_pages};
     use bun_core::env::{Architecture, OperatingSystem};
     use bun_core::{Mutex, ZStr, env_var, strings};
     use bun_options_types::compile_target::{CompileTarget, Libc};
@@ -400,7 +400,6 @@ pub mod compiler {
         system: Arc<dyn System>,
         options: Options,
         purpose: Purpose,
-        backend: Option<Backend>,
         sources: &[Source<'_>],
     ) -> Result<Program, Diagnostic> {
         bun_removable_features::call_removable_or!(
@@ -414,7 +413,6 @@ pub mod compiler {
             system,
             options,
             purpose,
-            backend,
             sources
         )
     }
@@ -424,7 +422,6 @@ pub mod compiler {
         system: Arc<dyn System>,
         mut options: Options,
         purpose: Purpose,
-        backend: Option<Backend>,
         sources: &[Source<'_>],
     ) -> Result<Program, Diagnostic> {
         let (target, sysroot) = (options.target, options.sysroot.as_deref());
@@ -435,11 +432,17 @@ pub mod compiler {
         (options.system_library_dirs).extend(listed(env_var::LIB::platform_get()));
         options.system_framework_dirs = target.directories_of_frameworks(sdk, bun_sys::exists);
         options.optimizes_after = env_var::BUN_DEBUG_C_OPTIMIZE_AFTER::get().map(|it| it as u32);
-        Program::compile(system, options, purpose, backend, sources)
+        options.waits_for_optimizer = options.optimizes_after.is_some();
+        #[cfg(debug_assertions)]
+        if let Some(words) = env_var::BUN_DEBUG_C_OPTIMIZER::get() {
+            bun_cc::debug_optimizer(words, |text| {
+                drop(bun_sys::File::borrow(&bun_sys::Fd::stderr()).write_all(text.as_bytes()));
+            });
+        }
+        Program::compile(system, options, purpose, sources)
     }
 
     bun_core::declare_linked! {
-        fn __bun_runtime_backend_for_c() -> Option<Backend>;
         fn __bun_runtime_engine_for_c() -> Engine;
     }
 
@@ -529,7 +532,6 @@ pub mod compiler {
             Arc::new(Build),
             for_c,
             Purpose::Relocate,
-            __bun_runtime_backend_for_c(),
             &[Source { path, contents }],
         ) {
             Ok(program) => {

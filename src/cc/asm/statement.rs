@@ -53,6 +53,12 @@ pub(super) struct Operand {
     pub(super) first: Option<Ex>,
 }
 
+/// Parts of the names of what gets at it.
+const STATE_OF_FLOATING_POINT_UNIT: [&[u8]; 12] = [
+    b"mxcsr", b"fldcw", b"fldenv", b"stsw", b"stenv", b"clex", b"rstor", b"save", b"ninit",
+    b"finit", b"fpcr", b"fpsr",
+];
+
 #[derive(Default)]
 pub(super) struct Parsed {
     pub(super) text: Vec<u8>,
@@ -308,6 +314,9 @@ impl Tu {
             let (own_origin, slot) = (self.place_in_text(), self.stmt(S_NOP, 0, 0, 0));
             self.expr_scope();
             let it = self.read_asm()?;
+            let text = it.text.to_ascii_lowercase();
+            let names = |word: &&[u8]| bun_highway::memmem(&text, word).is_some();
+            self.f.flags |= STATE_OF_FLOATING_POINT_UNIT.iter().any(names) as u32 * FN_STRICT;
             if it.operands.is_empty()
                 && it.labels.is_empty()
                 && it.clobbered == 0

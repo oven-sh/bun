@@ -65,7 +65,9 @@ int own_name(void) { return 5; }
 int named_first(void), named_later(void), other_name(void), renamed(const char *);
 #pragma weak named_later
 __attribute__((aligned(256))) static int aligned(void) { return 1; }
-static u64 names(void) { return !named_first + !named_later * 2 + other_name() * 4 + renamed("7") * 256 + (u64)aligned % 256; }
+extern char declared_aligned __attribute__((aligned(256)));
+char ahead_of_it = 1, declared_aligned = 1;
+static u64 names(void) { return (u64)&declared_aligned % 256 + !named_first + !named_later * 2 + other_name() * 4 + renamed("7") * 256 + (u64)aligned % 256; }
 
 #line 0100 "parser.y"
 static u64 lines(void) { return __LINE__ + strlen(__FILE__) * 1000; }

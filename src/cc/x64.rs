@@ -80,17 +80,10 @@ impl Rules {
 }
 /// Writes an `UNWIND_INFO`. The prologue begins with `push rbp; mov rbp, rsp`.
 pub(crate) fn describe_frame(link: &mut Link, frame: &Frame<'_>) {
-    const PUSH_NONVOL: u8 = 0;
-    const ALLOC_LARGE: u8 = 1;
-    const SET_FPREG: u8 = 3;
-    const SAVE_NONVOL: u8 = 4;
-    const SAVE_XMM128: u8 = 8;
-    const HAS_HANDLER: u8 = 3 << 3;
     let Range { start, end } = frame.prologue;
     let [first, end] = [start, end].map(|at| (at - frame.code.start) as u8);
-    let (saved, has_handler) = (frame.bytes_saved(), !frame.handler.is_empty());
-    let flags = if has_handler { HAS_HANDLER } else { 0 };
-    let mut info = vec![1 | flags, end, 0, RBP | saved as u8];
+    let saved = frame.bytes_saved();
+    let mut info = vec![1, end, 0, RBP | saved as u8];
     for it in frame.saves {
         let (r, at) = (it.register as u8, saved + it.offset_from_frame_pointer);
         let (step, unit) = match r {
@@ -104,14 +97,32 @@ pub(crate) fn describe_frame(link: &mut Link, frame: &Frame<'_>) {
         info.extend([first + 4, ALLOC_LARGE, saved as u8 / 8, 0]);
     }
     info.extend([first + 1, PUSH_NONVOL | RBP << 4]);
+    write_unwind_info(link, frame.code.clone(), info, &frame.handler);
+}
+// The steps of a prologue.
+pub(crate) const PUSH_NONVOL: u8 = 0;
+pub(crate) const ALLOC_LARGE: u8 = 1;
+pub(crate) const ALLOC_SMALL: u8 = 2;
+pub(crate) const SET_FPREG: u8 = 3;
+const SAVE_NONVOL: u8 = 4;
+pub(crate) const SAVE_XMM128: u8 = 8;
+pub(crate) const SAVE_XMM128_FAR: u8 = 9;
+/// Counts the steps.
+pub(crate) fn write_unwind_info(
+    link: &mut Link,
+    code: Range<u32>,
+    mut info: Vec<u8>,
+    handler: &[u8],
+) {
+    const HAS_HANDLER: u8 = 3 << 3;
+    info[0] |= !handler.is_empty() as u8 * HAS_HANDLER;
     info[2] = (info.len() / 2 - 2) as u8;
     info.resize(info.len().next_multiple_of(4), 0);
-    info.extend(&frame.handler);
-    let size = (info.len() - frame.handler.len()) as u32;
+    let size = info.len() as u32;
+    info.extend(handler);
     let info = link.string(&info, 4);
-    link.note_handler(info + size, &frame.handler);
-    link.functions
-        .extend([frame.code.start, frame.code.end, info]);
+    link.note_handler(info + size, handler);
+    link.functions.extend([code.start, code.end, info]);
 }
 const PAGE: i32 = 4096;
 const PLACED: u32 = 1 << 31;
@@ -3115,7 +3126,7 @@ impl<'a> Gen<'a> {
             self.saved += 1;
             used &= used - 1;
         }
-        if self.tuning.counts && f.flags & (FN_TWICE | FN_NO_TIER) == 0 {
+        if self.tuning.counts && f.flags & (FN_TRY | FN_NO_TIER) == 0 {
             self.counter = self.link.call_slot(f.func) + 8;
             self.link
                 .store(self.counter, self.tuning.start_of_counter(f));
@@ -3275,7 +3286,10 @@ impl<'a> Gen<'a> {
                         self.begin_handler(&s);
                     }
                     if s.x == 1 && self.counter != 0 {
-                        self.count(1, if s.c != 0 { s.c } else { crate::tier::NOWHERE });
+                        self.count(
+                            Tuning::COST_OF_TURN,
+                            if s.c != 0 { s.c } else { crate::tier::NOWHERE },
+                        );
                     }
                 }
                 continue;
@@ -3374,7 +3388,7 @@ impl<'a> Gen<'a> {
                 }
                 S_IJMP if self.counter != 0 => {
                     self.into(s.a, RAX);
-                    self.count(1, crate::tier::DISPATCH);
+                    self.count(Tuning::COST_OF_TURN, crate::tier::DISPATCH);
                     self.rm(0xff, 0, 4, reg(RAX));
                     self.free = self.pool;
                     self.live = false;

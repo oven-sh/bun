@@ -28,10 +28,9 @@ pub(crate) const MEANS_INSERT: u32 = 4 << 8;
 pub(crate) const MEANS_JOIN: u32 = 5 << 8;
 pub(crate) const SHIFT_OF_SIZE: u32 = 12;
 
-/// `JSC::AOT::C::Bound`
+/// Where an operand lies.
 #[derive(Copy, Clone, Default, PartialEq, Eq)]
-#[repr(C)]
-pub struct Bound {
+pub(crate) struct Bound {
     pub(crate) kind: u8,
     pub(crate) ty: u8,
     /// Or the base.
@@ -44,8 +43,7 @@ pub struct Bound {
 
 /// What the code generator tells about itself.
 #[derive(Copy, Clone, PartialEq, Eq)]
-#[repr(C)]
-pub struct Manner {
+pub(crate) struct Manner {
     pub(crate) has_vex: bool,
     pub(crate) scratch_vector: u8,
     pub(crate) scratch_integer: u8,
@@ -59,12 +57,16 @@ struct Encoded {
     distance_at: u32,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Patterns {
     pub(crate) words: UVec<u32>,
     texts: Vec<u8>,
     /// The hash of what has been asked for, where that lies in `texts`, and the pattern.
     known: Vec<[u32; 4]>,
+}
+
+#[derive(Default)]
+pub(crate) struct Encoder {
     assembler: Option<Box<Assembler>>,
     filled: Vec<u8>,
     encoded: Vec<Encoded>,
@@ -94,6 +96,10 @@ impl Patterns {
     /// Results come first.
     pub(crate) fn how(&self, it: Pattern, i: u32) -> u32 {
         self.words[it.at + WORDS_OF_PATTERN + i]
+    }
+
+    pub(crate) fn clobbered(&self, it: Pattern) -> u64 {
+        self.words[it.at + 4] as u64 | (self.words[it.at + 5] as u64) << 32
     }
 
     pub(super) fn add(
@@ -188,12 +194,12 @@ impl Patterns {
                 }
                 (b'%', [scratch @ (b'S' | b'R'), behind @ ..]) => {
                     rest = behind;
-                    effects |= P_TAKES_SCRATCH;
+                    effects |= (*scratch == b'R') as u32 * P_TAKES_INTEGER;
                     (SCRATCH_VECTOR + (*scratch == b'R') as u8, 0)
                 }
                 (b'%', [modifier, scratch @ (b'S' | b'R'), behind @ ..]) => {
                     rest = behind;
-                    effects |= P_TAKES_SCRATCH;
+                    effects |= (*scratch == b'R') as u32 * P_TAKES_INTEGER;
                     (SCRATCH_VECTOR + (*scratch == b'R') as u8, *modifier)
                 }
                 (b'%', [digit @ b'0'..=b'9', behind @ ..]) => {
@@ -221,9 +227,18 @@ impl Patterns {
         (self.known).insert(first, [key, start, self.texts.len() as u32, at]);
         Some(at)
     }
+}
 
-    fn fill(&mut self, pattern: u32, bound: &[Bound], manner: Manner, arch: Arch) -> Option<()> {
-        let mut rest = &self.texts[self.words[pattern] as usize..self.words[pattern + 1] as usize];
+impl Encoder {
+    fn fill(
+        &mut self,
+        Patterns { words, texts, .. }: &Patterns,
+        pattern: u32,
+        bound: &[Bound],
+        manner: Manner,
+        arch: Arch,
+    ) -> Option<()> {
+        let mut rest = &texts[words[pattern] as usize..words[pattern + 1] as usize];
         let first_vector = match arch {
             Arch::X64 => crate::x64::FIRST_FPR,
             Arch::Arm64 => crate::arm64::FIRST_FPR,
@@ -237,7 +252,7 @@ impl Patterns {
                 arch,
             )
         };
-        let hows = self.words.all()[(pattern + WORDS_OF_PATTERN) as usize..].iter();
+        let hows = words.all()[(pattern + WORDS_OF_PATTERN) as usize..].iter();
         let mut skips =
             (hows.zip(bound)).any(|(how, it)| how & H_OR_REGISTER != 0 && it.kind == B_REGISTER);
         let mut lacks_vex = false;
@@ -345,8 +360,10 @@ impl Patterns {
         i
     }
 
-    pub(super) fn encode(
+    /// The code, and where the distance from its end to what is `B_NEAR` is to be added.
+    pub(crate) fn encode(
         &mut self,
+        patterns: &Patterns,
         pattern: u32,
         bound: &[Bound],
         manner: Manner,
@@ -362,7 +379,7 @@ impl Patterns {
         }
         let entry = self.entry_for(pattern, bound, manner);
         if self.table[entry] == 0 {
-            self.fill(pattern, bound, manner, target.arch)
+            self.fill(patterns, pattern, bound, manner, target.arch)
                 .ok_or("an operand does not go with its modifier")?;
             let start = self.bytes.len();
             let (all, is_near) = (self.filled.len(), bound.iter().any(|it| it.kind == B_NEAR));
@@ -423,17 +440,12 @@ impl Assembler {
 }
 
 impl Link {
-    /// The code, and where the distance from its end to what is `B_NEAR` is to be added.
-    pub fn encode(
+    pub(crate) fn encode(
         &mut self,
         pattern: u32,
         bound: &[Bound],
         manner: Manner,
     ) -> Result<(&[u8], u32), Diagnostic> {
-        Ok((self.patterns).encode(pattern, bound, manner, self.target)?)
-    }
-
-    pub fn patterns(&self) -> &[u32] {
-        self.patterns.words.all()
+        Ok((self.encoder).encode(&self.patterns, pattern, bound, manner, self.target)?)
     }
 }

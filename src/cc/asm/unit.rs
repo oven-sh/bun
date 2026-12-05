@@ -106,7 +106,9 @@ impl Tu {
             let declared = self.declared_at_file_scope(&symbol.name);
             match (symbol.place, declared) {
                 (Place::Undefined, Some(s)) if self.syms[s].fl & SF_STATIC != 0 => {
-                    symbol.place = Place::InProgram(self.gsym_of(s), 0);
+                    let g = self.gsym_of(s);
+                    self.g.link.syms[g].fl |= crate::link::G_POINTED_TO;
+                    symbol.place = Place::InProgram(g, 0);
                 }
                 (Place::Undefined, None) if symbol.binding != Binding::Weak => {
                     let g = self.g.link.local_or_global(&symbol.name, self.index);
@@ -210,7 +212,9 @@ impl Tu {
         for (name, g) in core::mem::take(&mut self.asm.undeclared) {
             let declared = self.declared_at_file_scope(&name);
             if let Some(s) = declared.filter(|&s| self.syms[s].fl & SF_STATIC != 0) {
-                self.g.link.syms[g].alias = self.gsym_of(s);
+                let to = self.gsym_of(s);
+                self.g.link.syms[g].alias = to;
+                self.g.link.syms[to].fl |= crate::link::G_POINTED_TO;
             }
         }
         let Some(mut it) = self.asm.outside.take() else {

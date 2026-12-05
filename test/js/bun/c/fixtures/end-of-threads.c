@@ -16,6 +16,8 @@ static void at_exit(void) { printf("exit %d\n", own); }
 static void leave(void) { pthread_exit((void *)7); }
 static void *first(void *unused) { own = 6; pthread_setspecific(key, &key); leave(); return 0; }
 static void *last(void *unused) { pthread_mutex_lock(&gate); printf("last %ld\n", hot(1)); return 0; }
+static int left;
+static void *leaves_something(void *unused) { left = 42; pthread_exit(&left); }
 static void *nothing(void *unused) { own++; return 0; }
 // Ahead of LeakSanitizer, which misses the stack of the main thread.
 static void end_child(void) { _exit(0); }
@@ -34,6 +36,10 @@ int main(void) {
   pthread_create(&thread, 0, first, 0);
   pthread_join(thread, &result);
   printf("%ld %ld\n", (long)result, hot(0));
+  pthread_create(&thread, 0, leaves_something, 0);
+  pthread_join(thread, &result);
+  status = left, ++*(int *)result;
+  printf("%d %d\n", status, left);
 
 #ifdef SYS_clone
   long child = syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);

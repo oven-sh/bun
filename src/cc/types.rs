@@ -31,6 +31,8 @@ pub(crate) const TF_ATOMIC: u8 = 8;
 pub(crate) const TF_ENUM: u8 = 16;
 /// Of a pointer.
 pub(crate) const TF_NULLPTR: u8 = 2;
+/// Of a structure or a union.
+pub(crate) const TF_HAS_VOLATILE: u8 = 2;
 /// Of a pointer.
 pub(crate) const TF_BLOCK: u8 = 32;
 pub(crate) const TF_TRANSPARENT: u8 = 64;

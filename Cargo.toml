@@ -576,6 +576,10 @@ opt-level = 3
 [profile.dev.package.bun_icu]
 opt-level = 3
 
+# Unoptimized, it takes seconds to optimize a page of C.
+[profile.dev.package.bun_cc]
+opt-level = 1
+
 # It stands in for vector code that every test program runs over each byte it parses.
 [profile.dev.package.bun_sema_standalone]
 opt-level = 3

@@ -11,14 +11,14 @@ use core::num::NonZeroU16;
 
 pub(crate) const ATTR0: u8 = 54;
 macro_rules! attrs { ($($($n:ident)? $s:literal),* $(,)?) => {
-    $($(const $n: u8 = ATTR0 + crate::util::index_of(ATTRIBUTES, $s) as u8 / 2;)?)*
+    $($(pub(crate) const $n: u8 = ATTR0 + crate::util::index_of(ATTRIBUTES, $s) as u8 / 2;)?)*
     pub(crate) const ATTRIBUTES: &[&str] = &[$($s, concat!("__", $s, "__")),*];
 } }
 attrs! {
     AT_ALIGNED "aligned", AT_PACKED "packed", AT_NORETURN "noreturn", AT_ALWAYS_INLINE "always_inline", AT_NOINLINE "noinline", AT_NOIPA "noipa", AT_WEAK "weak", AT_ALIAS "alias", AT_WEAKREF "weakref",
     AT_CONSTRUCTOR "constructor", AT_DESTRUCTOR "destructor", AT_CLEANUP "cleanup", AT_MODE "mode", AT_VECTOR_SIZE "vector_size", AT_EXT_VECTOR "ext_vector_type",
-    AT_NEON_VECTOR "neon_vector_type", AT_NEON_POLYVECTOR "neon_polyvector_type", AT_TARGET "target", AT_TRANSPARENT "transparent_union",
-    AT_TWICE "returns_twice", AT_GNU_INLINE "gnu_inline", "unused", AT_USED "used", "fallthrough", "format", "cold", "hot",
+    AT_NEON_VECTOR "neon_vector_type", AT_NEON_POLYVECTOR "neon_polyvector_type", AT_TARGET "target", AT_OPTIMIZE "optimize", AT_OPTNONE "optnone", AT_TRANSPARENT "transparent_union",
+    AT_TWICE "returns_twice", AT_GNU_INLINE "gnu_inline", "unused", AT_USED "used", "fallthrough", "format", AT_COLD "cold", "hot",
     "may_alias", "visibility", "deprecated", "pure", "nonnull", "warn_unused_result", AT_MS_STRUCT "ms_struct", AT_GCC_STRUCT "gcc_struct", AT_SSO "scalar_storage_order",
     AT_ALIGN "align", AT_THREAD "thread", AT_SELECTANY "selectany", AT_NAKED "naked", AT_PTR32 "ptr32", AT_NEEDS_AVX "needs_avx", AT_ALLOCATE "allocate", AT_SECTION "section", AT_MS_ABI "ms_abi", AT_SYSV_ABI "sysv_abi",
 }
@@ -52,6 +52,7 @@ const A_NEEDS_AVX: u32 = 1 << 21;
 const A_SPREADS: u32 = 1 << 22;
 pub(crate) const A_CONSTEXPR: u32 = 1 << 23;
 const A_WEAKREF: u32 = 1 << 24;
+pub(crate) const A_COLD: u32 = 1 << 25;
 /// In `mode`, beside the number of bytes.
 const MODE_OF_FLOAT: u8 = 32;
 const MODE_OF_VECTOR: u8 = 64;
@@ -271,7 +272,11 @@ impl Tu {
             AT_PACKED => at.fl |= A_PACKED,
             AT_NORETURN => at.fl |= A_NORETURN,
             AT_ALWAYS_INLINE => at.fl |= A_ALWAYS_INLINE,
-            AT_NOINLINE | AT_NOIPA => at.fl |= A_NOINLINE,
+            AT_NOINLINE => at.fl |= A_NOINLINE,
+            AT_NOIPA | AT_OPTNONE => {
+                at.fl |= A_NOINLINE;
+                self.add_to_target(at, if sp == AT_NOIPA { b"noipa" } else { b"O0" });
+            }
             AT_WEAK | AT_SELECTANY => at.fl |= A_WEAK,
             AT_THREAD => at.fl |= A_THREAD,
             AT_PTR32 => at.fl |= A_PTR32,
@@ -291,6 +296,7 @@ impl Tu {
             AT_TWICE => at.fl |= A_TWICE,
             AT_GNU_INLINE => at.fl |= A_GNU_INLINE,
             AT_USED => at.fl |= A_USED,
+            AT_COLD => at.fl |= A_COLD,
             AT_ALIAS => {
                 self.expect(LP)?;
                 at.alias = self.string_ident()?;
@@ -364,14 +370,18 @@ impl Tu {
                 self.expect(RP)?;
             }
             AT_NEEDS_AVX => at.fl |= A_NEEDS_AVX,
-            AT_TARGET => {
+            AT_TARGET | AT_OPTIMIZE => {
                 self.expect(LP)?;
                 let mut names = Vec::new();
-                while self.tok.k() == STR {
-                    self.string_bytes(&mut names)?;
+                while self.tok.k() != RP {
+                    if self.tok.k() == STR {
+                        self.string_bytes(&mut names)?;
+                    } else {
+                        names.extend(format!("O{} ", self.const_int()?).bytes());
+                    }
                     self.eat(lex::COMMA)?;
                 }
-                at.target = self.intern_str(&names);
+                self.add_to_target(at, &names);
                 self.expect(RP)?;
             }
             AT_MS_STRUCT => at.fl |= A_MS_STRUCT,
@@ -388,6 +398,14 @@ impl Tu {
             self.skip_parens()?;
         }
         Ok(())
+    }
+    fn add_to_target(&mut self, at: &mut Attr, names: &[u8]) {
+        let former = if at.target != 0 {
+            self.name(at.target)
+        } else {
+            b""
+        };
+        at.target = self.intern_str(&[former, b" ", names].concat());
     }
     /// To what a pointer points to, an array consists of or a function returns.
     #[cold]
@@ -774,7 +792,9 @@ impl Tu {
             }
         }
         let nall = self.members.n() - first;
+        let has_volatile = (first..first + n).any(|i| self.has_volatile_parts(self.members[i].ty));
         let t = self.tm(ty);
+        t.fl |= has_volatile as u8 * TF_HAS_VOLATILE;
         t.size = size as i64;
         t.align = layout.align as u32;
         t.align_of_members = layout.align_of_members.min(16) as u8;
@@ -1559,20 +1579,25 @@ impl Tu {
         }
         qualifiers
     }
+    pub(crate) fn has_volatile_parts(&self, mut ty: Ty) -> bool {
+        while ty & Q_VOL == 0 && self.kind(ty) == KARRAY {
+            ty = self.t(ty).base;
+        }
+        ty & Q_VOL != 0 || (self.is_record(ty) && self.t(ty).fl & TF_HAS_VOLATILE != 0)
+    }
     /// Storage for an object that lives as long as the program.
     fn define_object(&mut self, s: u32, at: &Attr, initializer: Initializer) -> Res {
         let first_unused = self.g.link.syms.n();
         let g = self.gsym_of(s);
         let ty = self.syms[s].ty;
         let t = *self.t(ty);
-        let align =
-            t.align
-                .max(at.align)
-                .max(if t.kind == KARRAY && (t.size >= 16 || t.size < 0) {
-                    16
-                } else {
-                    1
-                });
+        let align = t.align.max(at.align).max(self.g.link.syms[g].align).max(
+            if t.kind == KARRAY && (t.size >= 16 || t.size < 0) {
+                16
+            } else {
+                1
+            },
+        );
         let constants = self.constants_in(ty).filter(|_| at.section.is_none());
         if !matches!(initializer, Initializer::Absent) {
             let l = &mut self.g.link;
@@ -1598,6 +1623,9 @@ impl Tu {
                 && self.qualifiers_of_elements(ty) == Q_CONST
                 && noted == self.g.link.noted();
             self.g.link.syms[g].fl |= G_INIT | if is_constant { G_CONSTANT } else { 0 };
+            if noted != self.g.link.noted() {
+                self.g.link.syms[g].fl |= G_HOLDS_ADDRESSES;
+            }
         } else if t.size < 0 || (self.depth == 0 && self.has_flexible_member(ty)) {
             if self.depth != 0 {
                 return self.err("variable has incomplete type");
@@ -1621,6 +1649,9 @@ impl Tu {
         }
         let s = &mut self.g.link.syms[g];
         s.align = s.align.max(at.align);
+        if at.fl & A_USED != 0 || at.section.is_some() {
+            s.fl |= G_POINTED_TO;
+        }
         Ok(())
     }
     pub(crate) fn weaken(&mut self, name: u32) {
@@ -1672,6 +1703,8 @@ impl Tu {
         let fl = d.fl & !SF_WEAK | SF_STATIC;
         let sym = self.syms.add(Sym { fl, v: 0, ..d });
         let stand_in = self.gsym_of(sym);
+        self.g.link.syms[stand_in].align = self.g.link.syms[of].align;
+        self.pass_features_on(s, sym);
         self.g.link.provisional.push(Provisional {
             of,
             stand_in,
@@ -1687,7 +1720,9 @@ impl Tu {
             let [known, len, next] = self.g.statics[self.f.next_static];
             self.f.next_static = next;
             if known == 0 {
-                return self.define_object(s, at, initializer);
+                self.define_object(s, at, initializer)?;
+                self.g.link.syms[self.syms[s].v].fl |= G_LABELS;
+                return Ok(());
             }
             self.syms[s].v = known;
             let t = *self.t(self.syms[s].ty);
@@ -1823,6 +1858,7 @@ impl Tu {
                         let name = self.idents[at.asm_name].name(&self.long_names);
                         let label = l.symbol_of_unit(name, self.index);
                         l.syms[label].alias = g;
+                        l.syms[g].fl |= G_POINTED_TO;
                     }
                 }
                 self.asm.note_if_naked(sym, &mut at);
@@ -1885,6 +1921,10 @@ impl Tu {
                         let stand_in = self.stand_in_if_weak(sym);
                         self.define_object(stand_in, &at, initializer)?;
                         self.syms[sym].ty = self.syms[stand_in].ty;
+                    } else if at.align != 0 {
+                        let g = self.gsym_of(sym);
+                        let it = &mut self.g.link.syms[g];
+                        it.align = it.align.max(at.align);
                     }
                 }
             }

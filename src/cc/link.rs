@@ -21,6 +21,12 @@ pub(crate) const G_OF_OBJECT: u16 = 2048;
 /// To a definition in another object file.
 pub(crate) const G_YIELDS: u16 = 4096;
 
+/// By data, or by code that has not been optimized.
+pub(crate) const G_POINTED_TO: u16 = 8192;
+/// It has been read, for it may be needed.
+pub(crate) const G_CONSIDERED: u16 = 16384;
+pub(crate) const G_HOLDS_ADDRESSES: u16 = 32768;
+
 #[derive(Copy, Clone)]
 pub(crate) struct GSym {
     name: u32,
@@ -184,7 +190,7 @@ pub(crate) struct Provisional {
 }
 
 #[derive(Default)]
-pub struct Link {
+pub(crate) struct Link {
     pub(crate) host: Box<dyn Host>,
     pub(crate) target: Target,
     memory: Option<Box<dyn Memory>>,
@@ -210,6 +216,8 @@ pub struct Link {
     pub(crate) pending: UVec<[u32; 2]>,
     pub(crate) labels: UVec<[u32; 3]>,
     pub(crate) wanted: UVec<u32>,
+    /// Functions that are needed unless they are inlined.
+    pub(crate) considered: Vec<u32>,
     pub(crate) stubbed: UVec<u32>,
     thread_locals: Vec<[u32; 2]>,
     thread_locals_with_size: usize,
@@ -234,6 +242,7 @@ pub struct Link {
     pub(crate) objects: object::State,
     pub(crate) statements: Vec<asm::Statement>,
     pub(crate) patterns: asm::Patterns,
+    pub(crate) encoder: asm::Encoder,
     /// Of the function that is being generated: the node, and where its code lies.
     pub(crate) statements_placed: Vec<[u32; 2]>,
     pub(crate) search: library::Search,
@@ -299,6 +308,25 @@ impl Link {
         l.syms[0].fl = G_DEFINED;
         l
     }
+    /// What there is to know about a program that runs. All has been written to its memory.
+    pub(crate) fn snapshot(&self) -> Link {
+        Link {
+            target: self.target,
+            memory: self.memory.as_ref().map(|it| it.share()),
+            base: self.base,
+            top: self.top,
+            pieces: self.top.map(|at| Piece {
+                at,
+                bytes: Vec::new(),
+            }),
+            #[cfg(debug_assertions)]
+            names: self.names.clone(),
+            syms: self.syms.clone(),
+            patterns: self.patterns.clone(),
+            indirect: self.indirect,
+            ..Link::default()
+        }
+    }
     #[cold]
     pub(crate) fn fail(&mut self, message: String) {
         self.error.get_or_insert(message);
@@ -340,8 +368,17 @@ impl Link {
             memory.write(at, bytes);
         }
     }
-    pub(crate) fn read(&mut self, at: u32, into: &mut [u8]) {
-        if let Some(piece) = self.piece(at) {
+    pub(crate) fn read(&self, at: u32, into: &mut [u8]) {
+        let piece = match area_of(at) {
+            BSS => (self
+                .large
+                .iter()
+                .rev()
+                .find(|it| (it.0.at..it.1).contains(&at)))
+            .map(|it| &it.0),
+            area => Some(&self.pieces[area]).filter(|piece| at >= piece.at),
+        };
+        if let Some(piece) = piece {
             let known = piece
                 .bytes
                 .get((at - piece.at) as usize..)
@@ -355,7 +392,7 @@ impl Link {
             into.fill(0);
         }
     }
-    pub(crate) fn read_array<const N: usize>(&mut self, at: u32) -> [u8; N] {
+    pub(crate) fn read_array<const N: usize>(&self, at: u32) -> [u8; N] {
         let mut bytes = [0; N];
         self.read(at, &mut bytes);
         bytes
@@ -491,7 +528,7 @@ impl Link {
     pub(crate) fn symbol_at(&mut self, place: u32) -> u32 {
         let g = self.local(b"", false);
         self.syms[g].addr = self.base + place as u64;
-        self.syms[g].fl |= G_DEFINED;
+        self.syms[g].fl |= G_DEFINED | G_POINTED_TO;
         g
     }
     fn area_unless_it_runs_here(&self, area: usize, otherwise: usize) -> usize {
@@ -777,6 +814,7 @@ impl Link {
             return self.fail(format!("\"{}\" is an alias of itself", lossy(self.name(g))));
         }
         self.syms[g].alias = to;
+        self.syms[to].fl |= G_POINTED_TO;
         self.want(g);
         self.want(to);
     }
@@ -842,6 +880,7 @@ impl Link {
         at
     }
     pub(crate) fn pointer(&mut self, at: u32, g: u32, addend: i64) {
+        self.syms[g].fl |= G_POINTED_TO;
         let s = self.syms[g];
         let known = s.addr != 0
             && s.fl & G_IMPORT == 0

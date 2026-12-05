@@ -88,6 +88,8 @@ new!(pub BUN_AOT_ORDER_OUT: string, "BUN_AOT_ORDER_OUT", {});
 new!(pub BUN_AOT_WRITES_PROGRAM_ALONE: boolean, "BUN_AOT_WRITES_PROGRAM_ALONE", { default: false });
 new!(pub BUN_DEBUG: string, "BUN_DEBUG", {});
 new!(pub BUN_DEBUG_ALL: boolean, "BUN_DEBUG_ALL", {});
+#[cfg(debug_assertions)]
+new!(pub BUN_DEBUG_C_OPTIMIZER: string, "BUN_DEBUG_C_OPTIMIZER", {});
 // Testing hook: a C function is optimized after this many turns of its loops. A call counts as 15.
 new!(pub BUN_DEBUG_C_OPTIMIZE_AFTER: unsigned, "BUN_DEBUG_C_OPTIMIZE_AFTER", { deser: { error_handling: NotSet } });
 new!(pub BUN_DEBUG_CSS_ORDER: boolean, "BUN_DEBUG_CSS_ORDER", { default: false });

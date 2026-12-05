@@ -427,6 +427,7 @@ version = "0.0.0"
 dependencies = [
  "bstr",
  "bun_highway",
+ "bun_threading",
 ]
 
 [[package]]

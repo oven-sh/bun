@@ -3,7 +3,7 @@ use super::directive::parse_float;
 use super::expr::{Part, Value, parse_number};
 use super::text::{Lower, Text};
 use super::{Assembler, Blank, Field, Forms, Place, Res, entries_of};
-use crate::arm64::bitmask;
+use crate::a64::bitmask;
 use crate::ir::{I32, I64};
 use crate::object::Kind;
 use crate::util::lossy;

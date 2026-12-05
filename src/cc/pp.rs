@@ -1706,7 +1706,8 @@ impl Tu {
                         self.add_macro(id, m.kind, m.src);
                     }
                 }
-                sp @ (S_GCC | S_CLANG) => self.pragma_for_features(sp == S_GCC),
+                sp @ (S_GCC | S_CLANG) => self.pragma_for_features(sp == S_GCC, b""),
+                crate::decl::AT_OPTIMIZE => self.pragma_for_features(false, b"optimize "),
                 S_PACK => {
                     self.lex_d();
                     let mut t = self.lex_d();
@@ -1758,6 +1759,10 @@ impl Tu {
                             _ => {}
                         }
                     }
+                }
+                _ if self.name(t.v()) == b"STDC" => self.pragma_for_features(false, b""),
+                _ if matches!(self.name(t.v()), b"fenv_access" | b"float_control") => {
+                    self.pragma_for_features(false, &[self.name(t.v()), b" "].concat());
                 }
                 _ if self.name(t.v()) == b"weak" => {
                     let [name, equals, other] = [(); 3].map(|()| self.lex_d());

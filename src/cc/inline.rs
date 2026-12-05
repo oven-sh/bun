@@ -21,6 +21,8 @@ const MOST_TEMPLATES_BEING_READ: u32 = 64;
 pub(crate) const B_BUSY: u8 = 1;
 pub(crate) const B_REFUSED: u8 = 2;
 pub(crate) const B_READ: u8 = 4;
+pub(crate) const B_INLINE: u8 = 8;
+pub(crate) const B_COLD: u8 = 16;
 
 /// For the operands in the order of their evaluation. The body may change all but `$d`.
 macro_rules! each_child {
@@ -239,6 +241,10 @@ impl Tu {
             o.inline
         };
         let may_have_to = fl & SF_ALWAYS_INLINE != 0 && self.may_need_constants();
+        let before = self.f.flags;
+        if fl & SF_ALWAYS_INLINE != 0 && o.counts {
+            self.f.flags |= FN_PUTS_OFF;
+        }
         if fl & SF_NOINLINE != 0
             || (missing != 0 && fl & SF_ALWAYS_INLINE == 0)
             || (!may_have_to && (b.bytes > limit.saturating_mul(24) || b.size > limit))
@@ -257,10 +263,14 @@ impl Tu {
             };
         let first = (self.g.templates).get((b.templates[0] as usize).wrapping_sub(1));
         let flags = first.map_or(0, |it| it.f.flags);
-        Ok(self.template_of(body)?.filter(|t| {
+        let template = self.template_of(body)?.filter(|t| {
             (t.f.flags | flags) & FN_NEEDS_CONSTANTS != 0
                 || (t.size <= limit && t.f.flags & unwelcome == 0)
-        }))
+        });
+        if template.is_some() {
+            self.f.flags &= before | !FN_PUTS_OFF;
+        }
+        Ok(template)
     }
     pub(crate) extern "C" fn inline_call(&mut self, t: &Template, fty: Ty) -> Res<Ex> {
         let ft = *self.t(fty);
@@ -414,7 +424,9 @@ impl Tu {
             self.stmt(S_SCOPE, 0, outer, 0);
             if rmt < AGG { self.var_node(result) } else { 0 }
         };
-        self.f.flags |= t.f.flags & (FN_LOOPS | FN_ASM | FN_NO_TIER) | FN_INLINED;
+        const PASSED_ON: u32 =
+            FN_LOOPS | FN_ASM | FN_NO_TIER | FN_PUTS_OFF | FN_STRICT | FN_MAY_NOT_END;
+        self.f.flags |= t.f.flags & PASSED_ON | FN_INLINED;
         self.f.folds += 1;
         self.subst.truncate(map);
         if rmt == AGG {
@@ -633,7 +645,7 @@ impl Tu {
             STORE | RMW | ADD..=UMULHI | CMP | ir::COMMA | COPY | ATOMIC | OPAQUE => {
                 let (a, b) = (self.clone_node(c, d.a), self.clone_node(c, d.b));
                 match d.op {
-                    ADD..=UMULHI => self.bin(d.op, d.ty, a, b),
+                    ADD..=UMULHI => self.bin_with(d.op, d.ty, d.x, a, b),
                     CMP if d.x & C_NEG == 0 => self.cmp(d.x, a, b),
                     CMP => {
                         let opposite = self.cmp(d.x ^ C_NEG, a, b);

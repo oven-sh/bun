@@ -191,6 +191,70 @@ unsafe extern "C" fn thrd_exit(result: c_int) -> ! {
     unsafe { pthread_exit(result as usize) }
 }
 
+/// They copy the process without telling `pthread_atfork`.
+#[cfg(target_os = "linux")]
+mod unannounced {
+    use super::*;
+    use crate::stack::stop_working_aside;
+
+    pub(super) static FORK: AtomicUsize = AtomicUsize::new(0);
+
+    /// As many arguments as any of them takes.
+    type Function = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize) -> usize;
+
+    pub(super) unsafe extern "C" fn fork() -> c_int {
+        stop_working_aside();
+        // SAFETY: `replacement_of` has stored the function of this name.
+        unsafe {
+            core::mem::transmute::<usize, unsafe extern "C" fn() -> c_int>(FORK.load(SeqCst))()
+        }
+    }
+
+    pub(super) unsafe extern "C" fn clone(
+        start: usize,
+        stack: usize,
+        flags: usize,
+        argument: usize,
+        a: usize,
+        b: usize,
+        c: usize,
+    ) -> usize {
+        if flags & libc::CLONE_VM as usize == 0 {
+            stop_working_aside();
+        }
+        // SAFETY: integers are passed alike, whether they are named or not.
+        unsafe {
+            core::mem::transmute::<*const (), Function>(libc::clone as *const ())(
+                start, stack, flags, argument, a, b, c,
+            )
+        }
+    }
+
+    pub(super) unsafe extern "C" fn syscall(
+        number: usize,
+        a: usize,
+        b: usize,
+        c: usize,
+        d: usize,
+        e: usize,
+        f: usize,
+    ) -> usize {
+        match number as libc::c_long {
+            libc::SYS_clone if a & libc::CLONE_VM as usize != 0 => {}
+            libc::SYS_clone | libc::SYS_clone3 => stop_working_aside(),
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_fork => stop_working_aside(),
+            _ => {}
+        }
+        // SAFETY: as above.
+        unsafe {
+            core::mem::transmute::<*const (), Function>(libc::syscall as *const ())(
+                number, a, b, c, d, e, f,
+            )
+        }
+    }
+}
+
 pub(crate) fn replacement_of(symbol: crate::support::Lookup<'_>, name: &[u8]) -> *const () {
     let (original, kept, replacement): (&CStr, _, _) = match name {
         b"pthread_create" => (
@@ -201,6 +265,14 @@ pub(crate) fn replacement_of(symbol: crate::support::Lookup<'_>, name: &[u8]) ->
         b"thrd_create" => (c"thrd_create", &THRD_CREATE, thrd_create as *const ()),
         b"pthread_exit" => (c"pthread_exit", &PTHREAD_EXIT, pthread_exit as *const ()),
         b"thrd_exit" => (c"pthread_exit", &PTHREAD_EXIT, thrd_exit as *const ()),
+        #[cfg(target_os = "linux")]
+        b"_Fork" => (c"_Fork", &unannounced::FORK, unannounced::fork as *const ()),
+        #[cfg(target_os = "linux")]
+        b"clone" if symbol(c"clone") == libc::clone as _ => return unannounced::clone as *const (),
+        #[cfg(target_os = "linux")]
+        b"syscall" if symbol(c"syscall") == libc::syscall as _ => {
+            return unannounced::syscall as *const ();
+        }
         _ => return core::ptr::null(),
     };
     match symbol(original) as usize {

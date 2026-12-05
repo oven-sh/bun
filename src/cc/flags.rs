@@ -1,4 +1,5 @@
 //! The command line of a C compiler.
+use crate::features::{Features, STRICT, WRAPS};
 use crate::program::{Diagnostic, Library, Options};
 use crate::target::Target;
 use crate::util::lossy;
@@ -124,7 +125,8 @@ impl Options {
                     for_linker.extend(words(&spaced.collect::<Vec<_>>()));
                 }
                 [b'-', b'm', flag @ ..] => self.take_flag_for_machine(flag),
-                [b'-', b'W' | b'O' | b'g', ..] | [b'-', b'b', b't', ..] => {}
+                [b'-', b'O', level @ ..] => self.never_optimizes = level == b"0",
+                [b'-', b'W' | b'g', ..] | [b'-', b'b', b't', ..] => {}
                 [b'-', b'I', it @ ..] => self.include_dirs.push(value(it)?),
                 [b'-', b'F', it @ ..] => self.framework_dirs.push(value(it)?),
                 [b'-', b'L', it @ ..] => self.library_dirs.push(value(it)?),
@@ -190,6 +192,13 @@ impl Options {
             b"common" => self.common = is_on,
             b"freestanding" => self.no_builtin = is_on,
             b"gnu89-inline" => self.gnu89_inline = is_on,
+            name @ (b"wrapv" | b"strict-overflow") => {
+                self.features &= !WRAPS;
+                self.features |= (is_on == (name == b"wrapv")) as Features * WRAPS;
+            }
+            b"rounding-math" => {
+                self.features = self.features & !STRICT | (is_on as Features * STRICT)
+            }
             b"math-errno" => self.no_math_errno = !is_on,
             b"ms-extensions" => self.ms_extensions = is_on,
             b"pack-struct" => self.pack = is_on as u8,

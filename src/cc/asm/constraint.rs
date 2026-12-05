@@ -1,7 +1,7 @@
 //! What the operands of a statement may be.
 use super::expr::parse_number;
 use super::{arm64, x64};
-use crate::arm64::bitmask;
+use crate::a64::bitmask;
 use crate::ir::{I32, I64};
 use crate::target::{Arch, System, Target};
 

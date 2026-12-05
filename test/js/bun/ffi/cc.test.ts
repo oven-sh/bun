@@ -1256,6 +1256,23 @@ describe.skipIf(!compiler || !archiver)("what another compiler has made", () => 
         __attribute__((weak)) int absent(void);
         int calls_weak(void) { return absent ? absent() : getpid(); }`,
       "unused.c": "int nowhere(void); int unused(void) { return nowhere(); }",
+      "names.c": `
+        static int *kept, calls;
+        void write(int *p) { kept = p; }
+        void change(void) { *kept = 9; }
+        int round(void) { return ++calls; }
+        void trunc(char *p) { *p = 3; }`,
+      "named.c": `
+        #pragma comment(lib, "some")
+        void write(int *), change(void), trunc(char *);
+        int round(void);
+        int f(void) {
+          int x = 1, first = round();
+          char c = 0;
+          write(&x), x = 2, change(), trunc(&c);
+          return x * 100 + (round() - first) * 10 + c;
+        }`,
+      "named.js": `import { f } from "./named.c"; console.log(f());`,
       "source.c": `
         int from_a(void), of_source = 4;
         int from_source(int x) { return x; }
@@ -1300,11 +1317,11 @@ describe.skipIf(!compiler || !archiver)("what another compiler has made", () => 
       expect(await proc.exited).toBe(0);
     };
     await Promise.all([
-      ...["a", "b", "unused"].map(name => run(compiler!, "-O1", "-c", name + ".c", "-o", name + ".o")),
+      ...["a", "b", "unused", "names"].map(name => run(compiler!, "-O1", "-w", "-c", name + ".c", "-o", name + ".o")),
       run(compiler!, "-O1", "-fstack-protector-all", "-c", "helpers.c", "-o", "helpers.o"),
       ...["statics", "throws"].map(name => ofCpp && run(ofCpp, "-O1", "-c", name + ".cpp", "-o", name + ".o")),
     ]);
-    await run(archiver!, "rcs", "libsome.a", "a.o", "b.o", "unused.o");
+    await run(archiver!, "rcs", "libsome.a", "a.o", "b.o", "unused.o", "names.o");
   });
   afterAll(() => files[Symbol.dispose]());
 
@@ -1371,15 +1388,18 @@ describe.skipIf(!compiler || !archiver)("what another compiler has made", () => 
     close();
   });
 
-  it("becomes a part of the bundle", async () => {
+  it.each([
+    ["pragma.js", "102345110\n"],
+    ["named.js", "913\n"],
+  ])("becomes a part of the bundle of %s", async (name, expected) => {
     const { outputs } = await Bun.build({
-      entrypoints: [path.join(dir, "pragma.js")],
+      entrypoints: [path.join(dir, name)],
       outdir: path.join(dir, "out"),
       target: "bun",
     });
     await using proc = Bun.spawn({ cmd: [bunExe(), outputs[0].path], env: bunEnv, stderr: "inherit" });
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout).toBe("102345110\n");
+    expect(stdout).toBe(expected);
     expect(exitCode).toBe(0);
   });
 

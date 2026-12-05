@@ -1,0 +1,553 @@
+//! Where what floats is computed, and the part of selecting instructions that is the same for all processors.
+use super::World;
+use super::cfg::{Cfg, Estimate, Lists};
+use super::func::*;
+use super::mir::{self, Code, MBlock, MInst, Operand, R};
+use crate::ir::*;
+
+pub(super) trait Select {
+    /// The values that have to be in registers for it to be computed in this block.
+    fn needs(s: &Selector<'_>, v: V, b: B, out: &mut Vec<V>);
+    /// Finds out which instructions become a part of others.
+    fn fuse(s: &mut Selector<'_>, b: B);
+    /// Of a load that floats and is used once.
+    fn can_be_fused(s: &Selector<'_>, load: V) -> bool;
+    fn emit(s: &mut Selector<'_>, v: V);
+    /// Takes the arguments from their registers.
+    fn enter(s: &mut Selector<'_>);
+    /// It is as cheap to compute as to copy.
+    fn is_trivial(s: &Selector<'_>, v: V) -> bool;
+}
+
+// In `marks`.
+/// The instruction that uses it does it as well.
+pub(super) const FUSED: u8 = 1;
+/// Of 32 bits, above which its register has zeros.
+pub(super) const ZEROED: u8 = 2;
+/// Not only as an address.
+pub(super) const IS_COMPUTED: u8 = 4;
+const EARLY: u8 = 8;
+/// In the innermost loop in which it changes.
+const USED_IN_OWN_LOOP: u8 = 16;
+
+pub(super) struct Selector<'a> {
+    pub(super) f: &'a Func,
+    pub(super) c: &'a Cfg,
+    pub(super) world: &'a World<'a>,
+    pub(super) code: Code,
+    pub(super) often: Vec<f32>,
+    pub(super) marks: Vec<u8>,
+    /// The first block in which all operands are there.
+    pub(super) earliest: Vec<B>,
+    /// The innermost loop that has all uses, or else the number of loops.
+    used_in: Vec<u32>,
+    /// Of what is used once.
+    pub(super) user_of: Vec<V>,
+    /// In the earliest block, from 1 on: of the instruction, or of the last one that it takes to compute the value.
+    pub(super) position: Vec<u32>,
+    register_of: Vec<R>,
+    planned_in: Vec<B>,
+    /// With the register that it has had.
+    placed: Vec<(V, R)>,
+    pub(super) at: B,
+    pub(super) is_supported: bool,
+    emit: fn(&mut Selector<'_>, V),
+    needs: fn(&Selector<'_>, V, B, &mut Vec<V>),
+}
+
+impl Selector<'_> {
+    pub(super) fn is_fused(&self, v: V) -> bool {
+        self.marks[v as usize] & FUSED != 0
+    }
+    pub(super) fn is_zeroed(&self, v: V) -> bool {
+        self.marks[v as usize] & ZEROED != 0
+    }
+    /// It has the same value in all turns of the loop in which the block lies.
+    pub(super) fn is_invariant(&self, v: V, b: B) -> bool {
+        let l = self.c.loop_of[b as usize];
+        l != NONE && !self.c.is_in(self.earliest[v as usize], l)
+    }
+    /// It is going to be computed in this block.
+    pub(super) fn is_due(&self, v: V) -> bool {
+        self.planned_in[v as usize] == self.at && self.register_of[v as usize] == 0
+    }
+    pub(super) fn number_of_table(&mut self, switch: V) -> u32 {
+        let (f, tables) = (self.f, &mut self.code.tables);
+        let known = tables.iter().position(|it| it.0 == switch);
+        known.unwrap_or_else(|| {
+            let (d, succs) = (f.at(switch), &f.block(f.block_of[switch]).succs);
+            let ranges = (0..d.c).map(|i| f.range(d, i));
+            let entries = ranges.flat_map(|(first, last, to)| (first..=last).map(move |_| to));
+            let blocks = entries.map(|to| self.c.entered[succs[to as usize] as usize]);
+            tables.push((switch, blocks.collect()));
+            tables.len() - 1
+        }) as u32
+    }
+    /// Computes it, unless that has been done.
+    pub(super) fn register(&mut self, v: V) -> R {
+        if self.register_of[v as usize] == 0 {
+            self.compute(v);
+        }
+        self.register_of[v as usize]
+    }
+    fn compute_all(&mut self, values: &[V]) {
+        for &v in values {
+            self.register(v);
+        }
+    }
+    fn compute(&mut self, v: V) {
+        let (mut stack, mut needed) = (vec![v], Vec::new());
+        while let Some(&top) = stack.last() {
+            needed.clear();
+            (self.needs)(self, top, self.at, &mut needed);
+            let count = stack.len();
+            let missing = needed
+                .iter()
+                .rev()
+                .filter(|&&it| self.register_of[it as usize] == 0);
+            stack.extend(missing);
+            if stack.len() == count {
+                stack.pop();
+                if self.register_of[top as usize] == 0 {
+                    debug_assert!(self.f.at(top).floats() || self.is_fused(top), "{top}");
+                    (self.emit)(self, top);
+                }
+            }
+        }
+    }
+    pub(super) fn result(&mut self, v: V) -> R {
+        let r = self.code.new_register(self.f.ty(v));
+        self.bind(v, r);
+        r
+    }
+    pub(super) fn bind(&mut self, v: V, r: R) {
+        let former = core::mem::replace(&mut self.register_of[v as usize], r);
+        self.placed.push((v, former));
+    }
+    pub(super) fn add(&mut self, mut d: MInst, operands: &[Operand]) -> u32 {
+        (d.first, d.count) = (self.code.operands.len() as u32, operands.len() as u16);
+        self.is_supported &= operands.len() <= 0xffff;
+        self.code.operands.extend(operands);
+        self.code.insts.push(d);
+        self.code.insts.len() as u32 - 1
+    }
+    /// `saved` has the registers that callees save, among `all`.
+    pub(super) fn note_call(
+        &mut self,
+        at: u32,
+        returns_twice: bool,
+        bytes_of_arguments: u32,
+        [all, saved]: [u64; 2],
+    ) {
+        let saves = !returns_twice || self.f.flags & FN_SAVE_ALL == 0;
+        self.code
+            .clobbers
+            .push((at, [0, all & !(saves as u64 * saved)]));
+        self.code
+            .calls_that_return_twice
+            .extend(returns_twice.then_some(at));
+        self.code.calls = true;
+        self.code.bytes_of_arguments = self.code.bytes_of_arguments.max(bytes_of_arguments);
+    }
+    /// The parts of the result of a call or an instruction, which follow it.
+    pub(super) fn parts_of(&self, v: V) -> impl Iterator<Item = V> + use<'_> {
+        let rest = self
+            .f
+            .block(self.at)
+            .insts
+            .iter()
+            .skip_while(move |&&it| it != v)
+            .skip(1);
+        rest.copied().take_while(|&it| self.f.at(it).op == PART)
+    }
+
+    fn common_loop(&self, mut a: u32, mut b: u32) -> u32 {
+        let outside = self.c.loops.len() as u32;
+        while a != b {
+            let inner = if a < b { &mut a } else { &mut b };
+            *inner = self.c.loops[*inner as usize].parent.min(outside);
+        }
+        a
+    }
+    fn survey(&mut self) {
+        let (f, c) = (self.f, self.c);
+        for &b in &c.order {
+            for (&v, i) in f.block(b).insts.iter().zip(1..) {
+                (self.earliest[v as usize], self.position[v as usize]) = (b, i);
+            }
+            (f.block(b).phis.iter()).for_each(|&v| self.earliest[v as usize] = b);
+        }
+        for v in (1..f.insts.n()).filter(|&v| f.uses[v] != 0 && f.at(v).floats()) {
+            let place = |it: V| (self.earliest[it as usize], self.position[it as usize]);
+            let last = f
+                .operands(v)
+                .map(place)
+                .max_by_key(|&(b, i)| (c.height[b as usize], i));
+            (self.earliest[v as usize], self.position[v as usize]) = last.unwrap_or((0, 0));
+        }
+        let outside = c.loops.len() as u32;
+        let note = |s: &mut Self, v: V, user: V, l: u32, marks: u8| {
+            s.user_of[v as usize] = user;
+            let known = s.used_in[v as usize];
+            s.used_in[v as usize] = if known == NONE {
+                l
+            } else {
+                s.common_loop(known, l)
+            };
+            let own = c.loop_of[s.earliest[v as usize] as usize].min(outside);
+            s.marks[v as usize] |=
+                marks | ((s.common_loop(own, l) == own) as u8 * USED_IN_OWN_LOOP);
+        };
+        for &b in &c.order {
+            let l = c.loop_of[b as usize].min(outside);
+            for &v in &f.block(b).insts {
+                let is_access = matches!(f.at(v).op, LOAD | STORE | PREFETCH);
+                for (i, it) in f.operands(v).enumerate() {
+                    note(
+                        self,
+                        it,
+                        v,
+                        l,
+                        if is_access && i == 0 { 0 } else { IS_COMPUTED },
+                    );
+                }
+            }
+            for &phi in &f.block(b).phis {
+                for (&it, &p) in f.operands_of_phi(phi).iter().zip(&f.block(b).preds) {
+                    note(
+                        self,
+                        it,
+                        phi,
+                        c.loop_of[p as usize].min(outside),
+                        IS_COMPUTED,
+                    );
+                }
+            }
+        }
+        for v in (1..f.insts.n())
+            .rev()
+            .filter(|&v| f.uses[v] != 0 && f.at(v).floats())
+        {
+            let d = f.at(v);
+            let is_offset = d.op == ADD && f.at(d.b).op == CONST;
+            let marks = match d.op {
+                LOAD => 0,
+                _ if is_offset => self.marks[v as usize] & IS_COMPUTED,
+                _ => IS_COMPUTED,
+            };
+            let l = match self.marks[v as usize] & USED_IN_OWN_LOOP {
+                0 => self.used_in[v as usize],
+                _ => self.used_in[v as usize].min(c.loop_of[self.earliest[v as usize] as usize]),
+            };
+            for it in f.operands(v) {
+                let is_scaled = d.op == ADD && f.as_op(it, SHL).is_some_and(|it| it.1 <= 3);
+                note(self, it, v, l, if is_scaled { 0 } else { marks });
+            }
+        }
+    }
+    /// What a phi gets is computed ahead of the branch back, if what it is made of is of no use behind the loop.
+    fn place_for_phi(&self, v: V, pred: B, to: B) -> B {
+        let (f, c) = (self.f, self.c);
+        let [above] = f.block(pred).preds[..] else {
+            return pred;
+        };
+        let l = c.loop_of[to as usize];
+        let ends_here = |it: V| {
+            let d = f.at(it);
+            d.op != PHI || f.block_of[it] != to || self.used_in[it as usize] <= l
+        };
+        let is_way_back = c.dominates(to, pred) && f.is_empty(pred) && f.end(above).op == BR;
+        match is_way_back && c.loop_of[above as usize] == l && f.operands(v).all(ends_here) {
+            true => above,
+            false => pred,
+        }
+    }
+    /// As late as possible, or ahead of a loop if it runs less often there.
+    fn out_of_loops(&self, v: V, latest: B) -> B {
+        let (c, earliest) = (self.c, self.earliest[v as usize]);
+        let (mut best, mut l) = (latest, c.loop_of[latest as usize]);
+        while let Some(it) = c.loops.get(l as usize)
+            && !c.is_in(earliest, l)
+        {
+            let ahead = c.idom[it.header as usize];
+            if self.often[ahead as usize] * 2.0 < self.often[best as usize] {
+                best = ahead;
+            }
+            l = it.parent;
+        }
+        best
+    }
+    /// For blocks in the order of `walk`, of which none dominates another. Returns how often it is computed.
+    fn spread(&self, v: V, blocks: &[B], out: &mut Vec<B>, depth: u32) -> f32 {
+        let c = self.c;
+        let above = c.common_dominator(blocks[0], blocks[blocks.len() - 1]);
+        let once = self.out_of_loops(v, above);
+        let cost = self.often[once as usize];
+        if blocks.len() == 1 || depth == 0 {
+            out.push(once);
+            return cost;
+        }
+        let (count, mut sum, mut rest) = (out.len(), 0.0, blocks);
+        while let [first, ..] = *rest {
+            let mut child = first;
+            while c.idom[child as usize] != above {
+                child = c.idom[child as usize];
+            }
+            let (group, others) = rest.split_at(rest.partition_point(|&b| c.dominates(child, b)));
+            sum += self.spread(v, group, out, depth - 1);
+            rest = others;
+        }
+        if sum < cost * 0.9 {
+            return sum;
+        }
+        out.truncate(count);
+        out.push(once);
+        cost
+    }
+    fn plan<T: Select>(&mut self) -> Lists {
+        let (f, c) = (self.f, self.c);
+        let (mut last, mut needs) = (vec![0u32; f.insts.len()], vec![[0u32; 2]]);
+        let note = |last: &mut [u32], needs: &mut Vec<[u32; 2]>, v: V, b: B| {
+            let before = last[v as usize];
+            if f.at(v).floats() && (before == 0 || needs[before as usize][0] != b) {
+                last[v as usize] = needs.len() as u32;
+                needs.push([b, before]);
+            }
+        };
+        let mut needed = Vec::new();
+        for &b in &c.order {
+            for &v in &f.block(b).insts {
+                needed.clear();
+                T::needs(self, v, b, &mut needed);
+                needed
+                    .iter()
+                    .for_each(|&it| note(&mut last, &mut needs, it, b));
+            }
+            for &phi in &f.block(b).phis {
+                for (&it, &p) in f.operands_of_phi(phi).iter().zip(&f.block(b).preds) {
+                    note(&mut last, &mut needs, it, self.place_for_phi(it, p, b));
+                }
+            }
+        }
+        let (mut blocks, mut chosen, mut plan) = (Vec::new(), Vec::new(), Vec::new());
+        for v in (1..f.insts.n()).rev().filter(|&v| f.uses[v] != 0) {
+            let mut at = last[v as usize];
+            if at == 0 {
+                continue;
+            }
+            blocks.clear();
+            while at != 0 {
+                blocks.push(needs[at as usize][0]);
+                at = needs[at as usize][1];
+            }
+            chosen.clear();
+            if f.operands(v)
+                .any(|it| self.is_fused(it) && !f.at(it).floats())
+            {
+                chosen.push(self.earliest[v as usize]);
+            } else if T::is_trivial(self, v) {
+                let ahead = |&b: &B| Some(self.out_of_loops(v, b)).filter(|&it| it != b);
+                chosen.extend(blocks.iter().filter_map(ahead));
+                chosen.sort_unstable_by_key(|&b| c.entered[b as usize]);
+                chosen.dedup();
+                let loops: Vec<u32> = (chosen.iter())
+                    .map(|&b| c.loop_of[f.block(b).succs[0] as usize])
+                    .collect();
+                blocks.retain(|&b| !loops.iter().any(|&l| c.is_in(b, l)));
+                chosen.extend(&blocks);
+                chosen.sort_unstable_by_key(|&b| c.entered[b as usize]);
+                chosen.dedup();
+            } else {
+                blocks.sort_unstable_by_key(|&b| c.entered[b as usize]);
+                blocks.dedup_by(|b, above| c.dominates(*above, *b));
+                self.spread(v, &blocks, &mut chosen, 32);
+            }
+            for &b in &chosen {
+                plan.push([b, v]);
+                needed.clear();
+                T::needs(self, v, b, &mut needed);
+                needed
+                    .iter()
+                    .for_each(|&it| note(&mut last, &mut needs, it, b));
+            }
+        }
+        plan.reverse();
+        Lists::of(f.blocks.len(), &plan)
+    }
+    fn find_zeroed(&mut self, is_zeroed: impl Fn(&Self, V) -> bool) {
+        let f = self.f;
+        let phis = || self.c.order.iter().flat_map(|&b| &f.block(b).phis);
+        let phis: Vec<V> = phis().copied().filter(|&it| f.ty(it) == I32).collect();
+        for v in (1..f.insts.n()).filter(|&v| f.ty(v) == I32) {
+            self.marks[v as usize] |= (f.at(v).op == PHI || is_zeroed(self, v)) as u8 * ZEROED;
+        }
+        let mut has_changed = true;
+        while core::mem::take(&mut has_changed) {
+            for &phi in &phis {
+                let mut operands = f.operands_of_phi(phi).iter();
+                if self.is_zeroed(phi) && !operands.all(|&it| it == 0 || self.is_zeroed(it)) {
+                    self.marks[phi as usize] &= !ZEROED;
+                    has_changed = true;
+                }
+            }
+        }
+    }
+
+    fn copy_to_phis(&mut self, from: B, to: B) {
+        let (f, mut operands) = (self.f, Vec::new());
+        if f.block(to).phis.is_empty() {
+            return;
+        }
+        let index = f.index_of_pred(to, from);
+        for &phi in &f.block(to).phis {
+            let (v, ty) = (f.incoming(phi, index), f.ty(phi));
+            #[cfg(debug_assertions)]
+            if v == 0 {
+                let block = &mut self.code.blocks[self.c.entered[from as usize] as usize];
+                block.undefined.push(self.register_of[phi as usize]);
+            }
+            if v != 0 && v != phi {
+                let how = [mir::DEF | mir::OR_MEMORY, mir::USE | mir::OR_MEMORY];
+                let r = [self.register_of[phi as usize], self.register(v)];
+                operands.extend([0, 1].map(|i| Operand {
+                    r: r[i],
+                    how: how[i],
+                    fixed: 0,
+                    ty,
+                }));
+            }
+        }
+        self.add(MInst::new(mir::COPIES, VOID, 0, 0), &operands);
+    }
+    fn block<T: Select>(&mut self, b: B, planned: &[V]) {
+        let f = self.f;
+        self.at = b;
+        let insts = &f.block(b).insts;
+        // What ends the life of an operand comes as soon as possible, all else when it is needed.
+        let (mut early, mut needed) = (Vec::new(), Vec::new());
+        for &v in planned {
+            self.planned_in[v as usize] = b;
+            needed.clear();
+            T::needs(self, v, b, &mut needed);
+            let is_here = |&it: &V| match f.at(it).floats() {
+                true => self.marks[it as usize] & EARLY != 0,
+                false => f.block_of[it] == b && f.at(it).op != PHI,
+            };
+            if f.operands(v)
+                .any(|it| self.is_fused(it) && !f.at(it).floats())
+                || needed.iter().any(|it| f.uses[*it] == 1 && is_here(it))
+            {
+                self.marks[v as usize] |= EARLY;
+                early.push((self.position[v as usize], v));
+            }
+        }
+        early.sort_by_key(|it| it.0);
+        let (mut early, first) = (early.into_iter().peekable(), self.code.insts.len() as u32);
+        let planned_again = planned.iter().filter(|&&v| T::is_trivial(self, v));
+        for v in planned_again.copied().collect::<Vec<V>>() {
+            self.bind(v, 0);
+        }
+        self.add(MInst::new(mir::LABEL, VOID, 0, 0), &[]);
+        if b == 0 {
+            T::enter(self);
+        }
+        let (&end, rest) = insts.split_last().expect("has an end");
+        for (&v, i) in rest.iter().zip(1..) {
+            if !self.is_fused(v) && self.register_of[v as usize] == 0 {
+                needed.clear();
+                T::needs(self, v, b, &mut needed);
+                self.compute_all(&needed);
+                T::emit(self, v);
+            }
+            while let Some((_, v)) = early.next_if(|it| it.0 <= i) {
+                self.marks[v as usize] &= !EARLY;
+                self.register(v);
+            }
+        }
+        needed.clear();
+        T::needs(self, end, b, &mut needed);
+        let condition = f.at(f.at(end).a * (f.at(end).op == BR) as u32);
+        if condition.op == CMP && !matches!(f.constant(condition.b), Some(-1..=1)) {
+            self.compute_all(&needed);
+        }
+        for &v in planned.iter().filter(|it| !needed.contains(it)) {
+            self.register(v);
+        }
+        self.compute_all(&needed);
+        if let [to] = f.block(b).succs[..] {
+            self.copy_to_phis(b, to);
+        }
+        T::emit(self, end);
+        let it = &mut self.code.blocks[self.c.entered[b as usize] as usize];
+        (it.first, it.end) = (first, self.code.insts.len() as u32);
+    }
+}
+
+/// Uses have just been counted.
+pub(super) fn select<T: Select>(
+    f: &Func,
+    c: &Cfg,
+    world: &World<'_>,
+    is_zeroed: impl Fn(&Selector<'_>, V) -> bool,
+) -> Option<Code> {
+    let (count, mut estimate) = (f.insts.len(), Estimate::of(f, c));
+    let mut s = Selector {
+        f,
+        c,
+        world,
+        code: Code::default(),
+        often: core::mem::take(&mut estimate.often),
+        marks: vec![0; count],
+        earliest: vec![0; count],
+        used_in: vec![NONE; count],
+        user_of: vec![0; count],
+        position: vec![0; count],
+        register_of: vec![0; count],
+        planned_in: vec![NONE; count],
+        placed: Vec::new(),
+        at: 0,
+        is_supported: true,
+        emit: T::emit,
+        needs: T::needs,
+    };
+    s.code.new_register(VOID);
+    s.survey();
+    s.find_zeroed(is_zeroed);
+    for &b in &c.walk {
+        T::fuse(&mut s, b);
+        let (it, number) = (f.block(b), |&b: &B| c.entered[b as usize]);
+        let phis = it.phis.iter().map(|&phi| s.result(phi)).collect();
+        s.code.blocks.push(MBlock {
+            succs: it.succs.iter().map(number).collect(),
+            preds: it.preds.iter().map(number).collect(),
+            chances: estimate.chances_of_successors(b)[..it.succs.len()].to_vec(),
+            often: s.often[b as usize],
+            label: it.label,
+            is_cold: it.is_cold,
+            phis,
+            ..MBlock::default()
+        });
+    }
+    s.placed.clear();
+    for v in (1..f.insts.n()).filter(|&v| f.at(v).op == LOAD && f.at(v).floats() && f.uses[v] == 1)
+    {
+        let l = s.used_in[v as usize];
+        let is_invariant = (l as usize) < c.loops.len() && !c.is_in(s.earliest[v as usize], l);
+        s.marks[v as usize] |= (!is_invariant && T::can_be_fused(&s, v)) as u8 * FUSED;
+    }
+    let plan = s.plan::<T>();
+    let mut above = Vec::new();
+    for &b in &c.walk {
+        while let Some(&(other, count)) = above.last()
+            && !c.dominates(other, b)
+        {
+            above.pop();
+            for (v, former) in s.placed.drain(count..).rev() {
+                s.register_of[v as usize] = former;
+            }
+        }
+        above.push((b, s.placed.len()));
+        s.block::<T>(b, plan.at(b));
+    }
+    s.is_supported.then_some(s.code)
+}

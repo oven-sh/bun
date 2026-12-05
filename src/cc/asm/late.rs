@@ -32,7 +32,7 @@ impl Tu {
             self.f.flags |= FN_NO_TIER;
             return 0;
         }
-        let effects = P_TAKES_SCRATCH | P_STAYS | P_READS | P_WRITES;
+        let effects = P_IS_STATEMENT | P_STAYS | P_READS | P_WRITES;
         let pattern = (self.g.link.patterns).add(text, effects, 0, [&[], &[]]);
         self.instruction_from(pattern, VOID, self.args.n())
     }
@@ -188,7 +188,7 @@ impl Tu {
             });
         }
 
-        let mut effects = P_TAKES_SCRATCH;
+        let mut effects = P_IS_STATEMENT;
         if it.is_volatile || !it.operands.iter().any(|it| it.is_output) {
             effects |= P_STAYS;
         }

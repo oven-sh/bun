@@ -21,7 +21,33 @@ pub(crate) const F16C: Features = 64;
 pub(crate) const AVX512FP16: Features = 128;
 pub(crate) const FMA: Features = 256;
 pub(crate) const SSE4_1: Features = 512;
+pub(crate) const BMI: Features = bit_of(OF_X64, "bmi");
+pub(crate) const BMI2: Features = bit_of(OF_X64, "bmi2");
+pub(crate) const LZCNT: Features = bit_of(OF_X64, "lzcnt");
+pub(crate) const SHA: Features = bit_of(OF_X64, "sha");
+pub(crate) const GFNI: Features = bit_of(OF_X64, "gfni");
 pub(crate) const FP16: Features = 1;
+// What a function asks of the compiler goes the same ways.
+pub(crate) const UNOPTIMIZED: Features = 1 << 127;
+pub(crate) const WRAPS: Features = 1 << 126;
+/// Neither it nor its callers make use of what the other does.
+pub(crate) const OPAQUE: Features = 1 << 125;
+/// It may look at the state of the unit for floating point numbers, or change it.
+pub(crate) const STRICT: Features = 1 << 124;
+pub(crate) const LSE: Features = bit_of(OF_ARM64, "lse");
+
+const fn bit_of(lines: &[&str], name: &str) -> Features {
+    let mut i = 0;
+    loop {
+        let line = lines[i].as_bytes();
+        if let Some((first, [] | [b' ', ..])) = line.split_at_checked(name.len())
+            && first.eq_ignore_ascii_case(name.as_bytes())
+        {
+            return 1 << i;
+        }
+        i += 1;
+    }
+}
 
 /// Each with what it implies. The macro has the name in capitals.
 const OF_X64: &[&str] = &[
@@ -187,6 +213,14 @@ pub(crate) fn changed_by(list: &[u8], mut features: Features, arch: Arch) -> Fea
         if core::mem::replace(&mut is_tuning, word == b"tune") {
             continue;
         }
+        match (word.strip_prefix(b"-f")).unwrap_or(word) {
+            b"O0" | b"-O0" | b"0" => features |= UNOPTIMIZED,
+            [b'O', ..] | [b'-', b'O', ..] => features &= !UNOPTIMIZED,
+            b"wrapv" | b"no-strict-overflow" => features |= WRAPS,
+            b"rounding-math" => features |= STRICT,
+            b"noipa" => features |= OPAQUE,
+            _ => {}
+        }
         let Some(name) = without else {
             features |= named(word, arch);
             continue;
@@ -225,15 +259,6 @@ fn macros_for(features: Features, arch: Arch) -> impl Iterator<Item = Vec<u8>> {
                 .collect(),
         }
     })
-}
-
-/// A bit for each of `FEATURES_OF_BACKEND`.
-pub(crate) fn for_backend(features: Features, arch: Arch) -> u32 {
-    static ALL: OnceLock<[[Features; 10]; 2]> = OnceLock::new();
-    let of = |arch| crate::ir::FEATURES_OF_BACKEND.map(|it| named(it, arch));
-    let all = ALL.get_or_init(|| [of(Arch::X64), of(Arch::Arm64)])[(arch == Arch::Arm64) as usize];
-    let has = all.map(|it| it != 0 && it & !features == 0);
-    has.iter().rev().fold(0, |bits, &it| bits << 1 | it as u32)
 }
 
 /// What Bun itself cannot do without.
@@ -292,6 +317,7 @@ pub(crate) struct State {
     /// For what is declared from here on.
     pub(crate) now: Features,
     pushed: Vec<Features>,
+    has_become_strict: bool,
     of_functions: Vec<(u32, Features)>,
 }
 
@@ -321,6 +347,30 @@ impl Tu {
         };
         let features = changed_by(list, self.features_for(sym), self.g.options.target.arch);
         (self.features.of_functions).push((sym, features | self.features.now));
+    }
+
+    pub(crate) fn pass_features_on(&mut self, from: u32, to: u32) {
+        let features = self.features_for(from);
+        if features != self.g.options.features {
+            self.features.of_functions.push((to, features));
+        }
+    }
+
+    /// What a pragma says about that in the body of a function ends with it.
+    pub(crate) fn with_pragmas_in_body(
+        &mut self,
+        sym: u32,
+        read: impl FnOnce(&mut Tu) -> Res,
+    ) -> Res {
+        let before = self.features.now & STRICT;
+        self.features.has_become_strict = false;
+        read(self)?;
+        if self.features.has_become_strict {
+            let features = self.features_for(sym) | STRICT;
+            self.features.of_functions.push((sym, features));
+        }
+        self.features.now = self.features.now & !STRICT | before;
+        Ok(())
     }
 
     pub(crate) fn cpu_supports(&mut self) -> Res<Ex> {
@@ -378,20 +428,26 @@ impl Tu {
         }
     }
 
-    /// Behind `#pragma GCC` or `#pragma clang`.
+    /// Behind `#pragma GCC` or `#pragma clang`, or what has been read of the rest.
     #[cold]
-    pub(crate) fn pragma_for_features(&mut self, is_of_gcc: bool) {
-        let (mut names, mut list) = (Vec::new(), Vec::new());
+    pub(crate) fn pragma_for_features(&mut self, is_of_gcc: bool, so_far: &[u8]) {
+        let (mut names, mut list) = (so_far.to_vec(), Vec::new());
         loop {
             let t = self.lex_d();
             match t.k() {
                 EOL => break,
                 STR => list.extend([&self.unquoted(t)[..], b","].concat()),
+                NUM => list.extend([b"O", self.spell(t), b","].concat()),
                 KW0.. | IDENT => names.extend([self.spell(t), b" "].concat()),
                 _ => {}
             }
         }
         let (now, arch) = (self.features.now, self.g.options.target.arch);
+        let makes_strict = names.eq_ignore_ascii_case(b"fenv_access on ")
+            || names.starts_with(b"float_control except on ")
+            || names.starts_with(b"FENV_ROUND ")
+            || names == b"fp exceptions strict ";
+        self.f.flags |= makes_strict as u32 * crate::ir::FN_STRICT;
         if self.mac_limit != u32::MAX {
             return;
         }
@@ -400,10 +456,19 @@ impl Tu {
         }
         if names == b"pop_options " || names == b"attribute pop " {
             let former = self.features.pushed.pop();
-            self.change_features(former.unwrap_or(now), is_of_gcc);
+            self.change_features(former.unwrap_or(now) & !STRICT | now & STRICT, is_of_gcc);
         } else if names == b"reset_options " {
-            self.change_features(self.g.options.features, is_of_gcc);
-        } else if words(&names).any(|it| matches!(it, b"target" | b"__target__")) {
+            self.change_features(self.g.options.features & !STRICT | now & STRICT, is_of_gcc);
+        } else if makes_strict {
+            self.features.now |= STRICT;
+            self.features.has_become_strict = true;
+        } else if names.to_ascii_lowercase().starts_with(b"fenv_access ") {
+            self.features.now &= !STRICT;
+        } else if names == b"optimize on " {
+            self.features.now &= !UNOPTIMIZED;
+        } else if names == b"optimize off " || words(&names).any(|it| it == b"optnone") {
+            self.features.now |= UNOPTIMIZED;
+        } else if words(&names).any(|it| matches!(it, b"target" | b"__target__" | b"optimize")) {
             self.change_features(changed_by(&list, now, arch), is_of_gcc);
         }
     }

@@ -1,12 +1,18 @@
-use crate::abi::{ABI_FLOATS, ABI_X87};
-use crate::asm::{Bound, Manner};
 use crate::util::*;
 
 macro_rules! consts { ($e:ident: $($n:ident),* $(,)?) => {
     #[allow(non_camel_case_types, clippy::upper_case_acronyms)] #[repr(u8)] enum $e { $($n),* }
     $(pub(crate) const $n: u8 = $e::$n as u8;)*
-    impl $e { const NAMES: &str = concat!($(stringify!($n), ","),*); }
 } }
+/// They go on from a number.
+macro_rules! numbered { ($names:ident from $first:expr; $v:vis $n:ident $(, $more:ident)* $(,)?) => {
+    #[allow(non_camel_case_types, clippy::upper_case_acronyms)] #[repr(u8)] enum Numbered { $n = $first, $($more),* }
+    $v const $n: u8 = Numbered::$n as u8;
+    $($v const $more: u8 = Numbered::$more as u8;)*
+    #[cfg(debug_assertions)]
+    pub(crate) const $names: &[&str] = &[stringify!($n), $(stringify!($more)),*];
+} }
+pub(crate) use numbered;
 // How a value lies in memory. From I32 on these are also the types of values. F80 is `long double`, which has 128 bits on ARM64.
 consts! { Mt: I8, U8, I16, U16, I32, I64, F32, F64, F80, V128, V256, V512, AGG, VOID }
 pub(crate) static MT_SIZE: [u8; 14] = [1, 1, 2, 2, 4, 8, 4, 8, 16, 16, 32, 64, 0, 0];
@@ -14,7 +20,7 @@ pub(crate) static MT_SIZE: [u8; 14] = [1, 1, 2, 2, 4, 8, 4, 8, 16, 16, 32, 64, 0
 pub(crate) fn vt_of(mt: u8) -> u8 {
     mt.max(I32)
 }
-consts! { Op:
+numbered! { NAMES_OF_OPS from 0; pub(crate)
     NOP, CONST, FCONST, VAR, LADDR, GADDR, LABELADDR, LOAD, STORE, SETVAR, POSTSET, RMW,
     ADD, SUB, MUL, DIV, UDIV, MOD, UMOD, AND, OR, XOR, SHL, SHR, SAR, ROL, ROR, MULHI, UMULHI,
     NEG, NOT, FABS, SQRT, CLZ, CTZ, POPCNT, BSWAP, CMP, EXT, SEXT, ZEXT, TRUNC, I2F, U2F, F2I, F2U, F2F, BITCAST,
@@ -37,6 +43,11 @@ pub(crate) const ALIGNED: u32 = 2;
 /// In `x` of `ASM`. `a` is the statement. In `extra` at `b`: the number of labels, `c` operands and the labels.
 pub(crate) const HAS_CODE: u8 = 1;
 pub(crate) const INHERITED: u8 = 7;
+// In `x` of arithmetic, and in the second byte of `c` of `RMW`.
+/// The result, taken for signed, is exact.
+pub(crate) const EXACT: u8 = 1;
+/// `a` is a pointer, whose object the result does not leave.
+pub(crate) const POINTS: u8 = 2;
 
 // `INSN` has its pattern in `a`. In `extra` at `b`: `c` operands, and the variables for all results but the first.
 /// Where the text starts and ends, the effects, the number of results (and in the upper half that of operands) and the registers that are lost. What follows says how each result and each operand is passed.
@@ -45,9 +56,12 @@ pub(crate) const P_READS: u32 = 1;
 pub(crate) const P_WRITES: u32 = 2;
 pub(crate) const P_STAYS: u32 = 4;
 pub(crate) const P_COMMUTES: u32 = 8;
-pub(crate) const P_TAKES_SCRATCH: u32 = 16;
+/// The program has written it.
+pub(crate) const P_IS_STATEMENT: u32 = 16;
 /// There is no code.
 pub(crate) const P_KEEPS_BITS: u32 = 32;
+/// It needs a general register of its own.
+pub(crate) const P_TAKES_INTEGER: u32 = 64;
 /// In place of the number of a register.
 pub(crate) const H_ANY: u32 = 255;
 pub(crate) const H_NUMBER: u32 = 1 << 8;
@@ -65,7 +79,7 @@ pub(crate) const MOST_OPERANDS_OF_INSN: usize = 7;
 
 #[derive(Copy, Clone)]
 #[repr(C)]
-pub struct Node {
+pub(crate) struct Node {
     pub(crate) op: u8,
     pub(crate) ty: u8,
     pub(crate) fl: u8, // the upper half: how many registers it takes
@@ -86,7 +100,7 @@ impl Node {
 }
 #[derive(Copy, Clone)]
 #[repr(C)]
-pub struct Stmt {
+pub(crate) struct Stmt {
     pub(crate) op: u8,
     pub(crate) x: u8, // branch: 1 likely taken, 2 unlikely; label: 1 heads a loop, 2 stays, or as below
     pub(crate) pad: u16,
@@ -131,7 +145,7 @@ pub(crate) const V_SHORT: u8 = 128; // does not live across a call
 pub(crate) const NOREG: u8 = 255;
 #[derive(Copy, Clone)]
 #[repr(C)]
-pub struct Var {
+pub(crate) struct Var {
     pub(crate) mt: u8,
     pub(crate) fl: u8,
     pub(crate) reg: u8,
@@ -146,7 +160,7 @@ pub struct Var {
 }
 #[derive(Copy, Clone)]
 #[repr(C)]
-pub struct Scope {
+pub(crate) struct Scope {
     pub(crate) parent: u32,
     pub(crate) calls: u32,
     pub(crate) own: u64,
@@ -201,10 +215,13 @@ pub(crate) const FN_NEEDS_CONSTANTS: u32 = 1 << 15; // for arguments
 pub(crate) const FN_VEX: u32 = 1 << 16; // the processor has AVX
 pub(crate) const FN_256: u32 = 1 << 17; // holds vectors of so many bits
 pub(crate) const FN_512: u32 = 1 << 18;
+pub(crate) const FN_PUTS_OFF: u32 = 1 << 20; // calls what has to be inlined
+pub(crate) const FN_MAY_NOT_END: u32 = 1 << 21; // has a loop of which C does not say that it does
+pub(crate) const FN_STRICT: u32 = 1 << 19; // looks at the state of the unit for floating point numbers
 
 #[derive(Copy, Clone, Default)]
 #[repr(C)]
-pub struct FnIr {
+pub(crate) struct FnIr {
     pub(crate) stmt1: u32,
     pub(crate) var1: u32,
     pub(crate) scope0: u32,
@@ -221,98 +238,7 @@ pub struct FnIr {
 }
 
 consts! { Rk: R_NEAR32, R_BRANCH26, R_PAGE21, R_OFFSET_IN_PAGE }
-consts! { Rt: T_SYMBOL, T_WORD_WITH_ADDRESS, T_WORD_WITH_CODE }
-/// What the optimizing code generator makes use of, by our names.
-pub(crate) const FEATURES_OF_BACKEND: [&[u8]; 10] = [
-    b"avx", b"avx2", b"lzcnt", b"bmi", b"f16c", b"lse", b"fp16", b"frintts", b"sha3", b"dotprod",
-];
-
-/// As `JSC::AOT::C::hashOfDeclarations()` computes it.
-pub fn hash_of_declarations(sizes_of_output_and_input: [usize; 2]) -> u32 {
-    let lists = [
-        (Mt::NAMES, 0),
-        (Op::NAMES, 0),
-        (Cc::NAMES, "C_".len()),
-        (St::NAMES, "S_".len()),
-        (Bk::NAMES, "B_".len()),
-        (Rk::NAMES, "R_".len()),
-        (Rt::NAMES, "T_".len()),
-    ];
-    let names = lists.into_iter().flat_map(|(list, prefix)| {
-        list.as_bytes()
-            .split_inclusive(|c| !c.is_ascii_alphanumeric() && *c != b'_')
-            .flat_map(move |name| &name[prefix..])
-            .filter(|c| c.is_ascii_alphanumeric() || **c == b',')
-    });
-    let features = FEATURES_OF_BACKEND.map(|it| [it, b","].concat()).concat();
-    let sizes = [
-        size_of::<Node>(),
-        size_of::<Stmt>(),
-        size_of::<Var>(),
-        size_of::<Scope>(),
-        size_of::<FnIr>(),
-        size_of::<Bound>(),
-        size_of::<Manner>(),
-        size_of::<crate::tier::Reference>(),
-        size_of::<crate::tier::Save>(),
-    ];
-    let bits = [
-        F_VOL,
-        F_POST,
-        C_NEG,
-        CALL_VARARG,
-        CALL_TWICE,
-        CALL_NORETURN,
-        CALL_MULTI,
-        CALL_DIRECT,
-        CALL_PAIR,
-        THROUGH_WORD,
-        V_ADDR,
-        V_VOLATILE,
-        V_SAME,
-    ];
-    let words = [
-        ORDERED,
-        ALIGNED,
-        WORDS_OF_PATTERN,
-        P_READS,
-        P_WRITES,
-        P_STAYS,
-        P_COMMUTES,
-        P_TAKES_SCRATCH,
-        P_KEEPS_BITS,
-        H_ANY,
-        H_NUMBER,
-        H_OR_REGISTER,
-        H_MEMORY,
-        H_OR_MEMORY,
-        H_APART,
-        H_CONTINUES,
-        H_UNLESS_VEX,
-        ABI_FLOATS as u32,
-        ABI_X87 as u32,
-        A_FPR,
-        A_STACK,
-        A_COPY,
-        A_BYTE,
-        FN_VARARG,
-        FN_ALLOCA,
-        FN_FRAME,
-        FN_ENTRY_POINT,
-        FN_VEX,
-        FN_256,
-        FN_512,
-    ];
-    (names.chain(&features))
-        .map(|&c| (c | 0x20) as u32)
-        .chain(sizes.map(|size| size as u32))
-        .chain(sizes_of_output_and_input.map(|size| size as u32))
-        .chain(bits.map(u32::from))
-        .chain(words)
-        .fold(2166136261, |hash, value| {
-            (hash ^ value).wrapping_mul(16777619)
-        })
-}
+consts! { Rt: T_SYMBOL, T_CODE, T_WORD_WITH_ADDRESS, T_WORD_WITH_CODE, T_LITERAL }
 
 #[inline(always)]
 pub(crate) fn resolve(alias: &UVec<u32>, mut l: u32) -> u32 {
@@ -388,6 +314,11 @@ impl Ir {
         };
         ir.reset();
         ir
+    }
+    pub(crate) fn symbols_named(&self) -> impl Iterator<Item = u32> {
+        let nodes = self.nodes.all().iter();
+        let named = nodes.filter(|d| d.op == GADDR || (d.op == CALL && d.x & CALL_DIRECT != 0));
+        named.map(|d| d.a)
     }
     /// Each `&&` of a chain adds a link.
     pub(crate) fn shorten_chains_of_labels(&mut self) {

@@ -462,7 +462,7 @@ impl Tu {
                             let t = self.new_var(d.ty, 8, 8);
                             (first, old) = (self.set_var(t, old), self.var_node(t));
                         }
-                        let v = self.bin(d.c as u8, d.ty, old, d.b);
+                        let v = self.bin_with(d.c as u8, d.ty, (d.c >> 8) as u8, old, d.b);
                         let w = self.write(c, off, d.x, v);
                         let w = if post { self.comma(w, old) } else { w };
                         self.comma(first, w)

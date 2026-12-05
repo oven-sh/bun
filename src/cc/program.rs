@@ -3,11 +3,12 @@ use crate::entries::Engine;
 use crate::features::{self, Features};
 use crate::ir::{AGG, F64, FN_ASM, FnIr, I8, I32, Ir, labels_of_asm};
 use crate::lex::{Text, tidy};
-use crate::link::{BYTES_OF_PROGRAM, G_FUNC, G_OF_OBJECT, Link, hash};
+use crate::link::{BYTES_OF_PROGRAM, G_FUNC, G_OF_OBJECT, G_POINTED_TO, Link, hash};
 use crate::object::{Place, Surroundings};
 use crate::pp::{File, OWN_HEADERS};
 use crate::target::{Arch, System, Target};
-use crate::tier::{Backend, Interrupted};
+use crate::tier::Interrupted;
+use crate::tier::Work;
 use crate::types::*;
 use crate::unit::{MOST_BYTES_OF_TEXT, Tu};
 use crate::util::{UVec, lossy};
@@ -52,7 +53,7 @@ pub struct Source<'a> {
     pub contents: Option<&'a [u8]>,
 }
 
-pub trait Host: Send {
+pub trait Host: Send + Sync {
     /// False if there is no such file.
     fn read_file(&self, path: &[u8], into: Sink<'_>) -> bool;
     fn is_same_file(&self, path: &[u8], other: &[u8]) -> bool;
@@ -64,7 +65,7 @@ pub trait Host: Send {
 }
 
 /// `BYTES_OF_PROGRAM` bytes in which the program runs. They are zero at first.
-pub trait Memory: Send {
+pub trait Memory: Send + Sync {
     fn base(&self) -> u64;
     /// All that lies in there is about to be used. False if there is not enough.
     fn provide(&mut self, part: core::ops::Range<u32>) -> bool;
@@ -74,6 +75,8 @@ pub trait Memory: Send {
     fn store(&mut self, at: u32, word: u64);
     /// The words of `RUNTIME_FUNCTION`s, for code that lies behind all so far. False if there is not enough memory.
     fn add_functions(&mut self, functions: &[u32]) -> bool;
+    /// The same memory, for another thread.
+    fn share(&self) -> Box<dyn Memory>;
 }
 
 /// What a program needs that runs where it is compiled.
@@ -85,6 +88,8 @@ pub struct Machine {
     pub counter_ran_out: u64,
     /// What both are given.
     pub context: u64,
+    /// The program does not wait for `Work` to be done.
+    pub optimizes_meanwhile: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -111,12 +116,14 @@ pub(crate) struct Tuning {
     pub(crate) inline_always: u32,
     pub(crate) counts: bool,
     optimizes_after: Option<u32>,
+    turns_per_node: u32,
 }
 
 impl Tuning {
-    /// What a call takes from the counter. A turn of a loop takes one.
-    pub(crate) const COST_OF_CALL: i32 = 15;
-    pub(crate) const WHEN_OPTIMIZING: Tuning = Tuning::inlining(150, 100_000);
+    /// What a turn of a loop takes from the counter, whose lowest bits count nothing but calls.
+    pub(crate) const COST_OF_TURN: i32 = 16;
+    pub(crate) const COST_OF_CALL: i32 = 15 * Tuning::COST_OF_TURN + 1;
+    pub(crate) const WHEN_OPTIMIZING: Tuning = Tuning::inlining(0, 100_000);
     const WHEN_IT_RUNS_ELSEWHERE: Tuning = Tuning::inlining(40, 400);
 
     const fn inlining(inline: u32, inline_always: u32) -> Tuning {
@@ -125,12 +132,17 @@ impl Tuning {
             inline_always,
             counts: false,
             optimizes_after: None,
+            turns_per_node: 0,
         }
     }
 
     pub(crate) fn start_of_counter(&self, f: &FnIr) -> u64 {
-        let by_size = || (f.node1 + f.stmt1).saturating_mul(200);
-        self.optimizes_after.unwrap_or_else(by_size).min(1 << 30) as u64
+        let by_size = || match f.flags & crate::ir::FN_PUTS_OFF {
+            0 => (f.node1 + f.stmt1).saturating_mul(self.turns_per_node),
+            _ => 20,
+        };
+        self.optimizes_after.unwrap_or_else(by_size).min(1 << 26) as u64
+            * Tuning::COST_OF_TURN as u64
     }
 }
 
@@ -167,12 +179,14 @@ pub struct Options {
     pub(crate) prefers_archives: bool,
     pub(crate) short_enums: bool,
     pub(crate) short_wchar: bool,
+    pub(crate) never_optimizes: bool,
     /// In place of the system's root, or of the SDK of macOS.
     pub sysroot: Option<Vec<u8>>,
     /// For `address_of`. The caller is told of every error, so nothing is left for later.
     pub asked_for: Vec<Vec<u8>>,
     /// Where the counter of every function starts, whatever its size.
     pub optimizes_after: Option<u32>,
+    pub waits_for_optimizer: bool,
     /// Among the `static` functions. That takes longer.
     pub leaves_out_what_is_unused: bool,
     /// For `Export::entry`.
@@ -265,7 +279,6 @@ impl Interface {
 pub(crate) struct Global {
     pub(crate) options: Options,
     pub(crate) tuning: Tuning,
-    pub(crate) backend: Option<Box<dyn Backend>>,
     pub(crate) lazy: bool,
     /// Keeps the tokens of a skipped body instead of pairing up braces in the text.
     pub(crate) captures_bodies: bool,
@@ -332,9 +345,15 @@ pub(crate) struct Generators {
 
 impl Global {
     pub(crate) fn optimizes_ahead(&self) -> bool {
-        self.backend.is_some() && !self.link.runs_here()
+        !self.options.never_optimizes && !self.link.runs_here()
     }
     pub(crate) fn generate(&mut self, ir: &mut Ir, f: &FnIr) {
+        if self.optimizes_ahead() {
+            for g in ir.symbols_named() {
+                let g = self.link.aliased(g);
+                self.link.syms[g].fl |= G_POINTED_TO;
+            }
+        }
         let (link, tuning) = (&mut self.link, &self.tuning);
         match self.options.target.arch {
             Arch::X64 => self.generators.x64.generate(ir, f, link, tuning),
@@ -438,19 +457,22 @@ impl Compiler {
         host: Box<dyn Host>,
         options: Options,
         machine: Option<Machine>,
-        backend: Option<Box<dyn Backend>>,
         sources: &[Source<'_>],
         stack_limit: usize,
     ) -> Result<Compiler, Diagnostic> {
         let (mut memory, mut ways) = (None, None);
         if let Some(it) = machine {
             memory = Some(it.memory);
-            ways = Some((it.context, it.first_call, it.counter_ran_out));
+            ways = Some((
+                it.context,
+                it.first_call,
+                it.counter_ran_out,
+                it.optimizes_meanwhile,
+            ));
         }
         let mut g = Global {
             features_of_machine: ways.map_or(0, |_| features::of_this_machine()),
             link: Link::new(host, options.target, memory),
-            backend: backend.filter(|_| options.target.suits_backend()),
             options,
             stack_limit,
             text: Text::new(),
@@ -521,10 +543,11 @@ impl Compiler {
                 return Err(format!("could not load the library \"{}\"", lossy(name)).into());
             }
         }
-        if let Some((context, first_call, counter_ran_out)) = ways {
+        if let Some((context, first_call, counter_ran_out, optimizes_meanwhile)) = ways {
             g.lazy = g.bytes_read > MOST_BYTES_COMPILED_AT_ONCE && g.options.asked_for.is_empty();
-            g.tuning.counts = g.backend.is_some();
+            g.tuning.counts = !g.options.never_optimizes;
             g.tuning.optimizes_after = g.options.optimizes_after;
+            g.tuning.turns_per_node = if optimizes_meanwhile { 100 } else { 400 };
             if g.lazy || g.tuning.counts {
                 g.link.indirect = true;
                 g.link.first_call = g.link.way_into_compiler(context, first_call);
@@ -574,13 +597,24 @@ impl Compiler {
     }
 
     /// Returns the address of the code that runs the rest of the call, or zero.
-    pub fn counter_ran_out(
-        &mut self,
-        at: Interrupted<'_>,
-        stack_limit: usize,
-    ) -> Result<u64, Diagnostic> {
+    pub fn counter_ran_out(&mut self, at: &mut Interrupted<'_>) -> u64 {
+        self.tu.heat(at)
+    }
+
+    pub fn has_work(&self) -> bool {
+        self.tu.g.tier.has_work()
+    }
+
+    /// It has to be handed in before there is more.
+    pub fn take_work(&mut self, stack_limit: usize) -> Result<Option<Work>, Diagnostic> {
         self.tu.g.stack_limit = stack_limit;
-        let result = self.tu.heat(at);
+        let result = self.tu.take_work();
+        self.tu.report(result)
+    }
+
+    pub fn hand_in(&mut self, work: Work, stack_limit: usize) -> Result<(), Diagnostic> {
+        self.tu.g.stack_limit = stack_limit;
+        let result = self.tu.hand_in(work);
         self.tu.report(result)
     }
 

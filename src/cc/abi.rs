@@ -43,6 +43,11 @@ pub(crate) fn parts(abi: u8) -> impl Iterator<Item = (u32, u8)> + Clone {
     })
 }
 
+pub(crate) fn parts_of_result(abi: u8) -> impl Iterator<Item = (u32, u8)> {
+    let on_x87 = (ABI_X87..=abi).map(|it| ((it - ABI_X87) as u32 * 16, F80));
+    parts(abi).chain(on_x87)
+}
+
 fn merge(a: u8, b: u8) -> u8 {
     match (a, b) {
         _ if a == b => a,

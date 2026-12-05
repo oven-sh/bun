@@ -23,9 +23,9 @@ use crate::generated_bindgen::telemetry::{
 use crate::state::VmState;
 use crate::{engine, values};
 
-unsafe extern "Rust" {
+bun_core::declare_linked! {
     /// `os.hostname()` and `os.release()`. Defined in `bun_runtime::jsc_hooks`.
-    safe fn __bun_os_hostname_and_release() -> (BunString, BunString);
+    fn __bun_os_hostname_and_release() -> (BunString, BunString);
 }
 
 /// Whether the exporters of the environment are in place. Of the threads that start at once, one adds them.

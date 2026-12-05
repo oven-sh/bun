@@ -1292,7 +1292,7 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     flush_telemetry: bun_telemetry_jsc::flush,
 };
 
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_telemetry_jsc)]
 fn __bun_os_hostname_and_release() -> (bun_core::String, bun_core::String) {
     (
         crate::node::os::hostname_string(),

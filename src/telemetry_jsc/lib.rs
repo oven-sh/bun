@@ -32,3 +32,5 @@ pub use outcome::{Aborted, Failed, Outcome, PendingException, Thrown};
 pub use promise::PromiseSpan;
 pub use span::Span;
 pub use state::{VmState, VmTask, flush};
+
+pub enum LinkedSignatures {}

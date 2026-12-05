@@ -359,7 +359,15 @@ const errors: ErrorCodeMapping = [
   ["ERR_REDIS_SERVER_ERROR", Error, "RedisError"],
   ["ERR_FFI_CC_DISABLED", Error],
   ["HPE_INVALID_URL", Error],
+  ["ERR_HTTP_SOCKET_ENCODING", Error],
   ["ERR_HTTP2_TOO_MANY_ORIGINS", Error],
   ["ERR_PATCH_DOES_NOT_APPLY", Error],
+  ["ERR_ZIP_ARCHIVE_TOO_LARGE", RangeError],
+  ["ERR_ZIP_ENTRY_CORRUPT", Error],
+  ["ERR_ZIP_ENTRY_NOT_FOUND", Error],
+  ["ERR_ZIP_ENTRY_TOO_LARGE", RangeError],
+  ["ERR_ZIP_INVALID_ARCHIVE", Error],
+  ["ERR_ZIP_NOT_WRITABLE", TypeError],
+  ["ERR_ZIP_UNSUPPORTED_FEATURE", Error],
 ];
 export default errors;

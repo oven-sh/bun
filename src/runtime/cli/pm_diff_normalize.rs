@@ -564,6 +564,7 @@ fn print_js<'a>(
         require_ref: Some(ast.require_ref),
         import_meta_ref: ast.import_meta_ref,
         source_map_handler: Some(&chunk),
+        internal_source_map: true,
         mangled_props: None,
         ..Default::default()
     };
@@ -600,31 +601,21 @@ impl Printed {
                     None => (line, col),
                 }
             };
-            if let Ok(parsed) = bun_sourcemap::mapping::parse(
-                chunk.buffer.list.as_slice(),
-                None,
-                1,
-                bun_sourcemap::mapping::ParseOptions {
-                    allow_names: false,
-                    sort: true,
-                },
-            ) {
-                let (from, to) = (parsed.mappings.original(), parsed.mappings.generated());
-                map.reserve(to.len());
-                for (g, o) in to.iter().zip(from) {
-                    if g.lines.zero_based() >= 0 && o.lines.zero_based() >= 0 {
-                        let (gen_line, gen_col) =
-                            place(&printed, g.lines.zero_based(), g.columns.zero_based());
-                        let (orig_line, orig_col) =
-                            place(&original, o.lines.zero_based(), o.columns.zero_based());
-                        map.push(MapPoint {
-                            gen_line,
-                            gen_col,
-                            orig_line,
-                            orig_col,
-                        });
-                    }
-                }
+            if let Some(points) = bun_sourcemap::InternalSourceMap::new(&chunk.buffer.list) {
+                map.reserve(points.mapping_count());
+                points.for_each(|point| {
+                    let (g, o) = (point.generated, point.original);
+                    let (gen_line, gen_col) =
+                        place(&printed, g.lines.zero_based(), g.columns.zero_based());
+                    let (orig_line, orig_col) =
+                        place(&original, o.lines.zero_based(), o.columns.zero_based());
+                    map.push(MapPoint {
+                        gen_line,
+                        gen_col,
+                        orig_line,
+                        orig_col,
+                    });
+                });
             }
         }
         // The printer leaves the hashbang to its caller. The hashbang decides what runs the file, so it

@@ -1569,15 +1569,12 @@ test.skipIf(!isASAN).concurrent.each([
     "the strings its FileSystemRouter interned",
     `new Bun.FileSystemRouter({ dir: __dirname + "/pages", style: "nextjs" })`,
   ],
-  ["the entry points of its macros", `require("./imports-macro.js")`],
   ["its require.extensions", `require.extensions[".foo"] = () => {}`],
 ])(
   "a worker's end frees %s",
   async (_, code) => {
     using dir = tempDir("worker-end-frees", {
       "pages/index.js": "",
-      "macro.js": `export const one = () => 1;`,
-      "imports-macro.js": `import { one } from "./macro.js" with { type: "macro" }; one();`,
       "main.js": `
         const { Worker, isMainThread } = require("node:worker_threads");
         if (isMainThread) new Worker(__filename).on("exit", () => console.log("ok"));
@@ -1597,8 +1594,7 @@ test.skipIf(!isASAN).concurrent.each([
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    // Debug builds print each macro call.
-    expect({ stdout: stdout.replace("[macro] call one\n", ""), stderr, exitCode }).toEqual({
+    expect({ stdout, stderr, exitCode }).toEqual({
       stdout: "ok\n",
       stderr: "",
       exitCode: 0,

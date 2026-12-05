@@ -37,6 +37,11 @@ private:
     static void preCb(us_loop_t *loop) {
         LoopData *loopData = (LoopData *) us_loop_ext(loop);
 
+        for (LoopData::Read *read = loopData->reading; read && !read->isHeld; read = read->outer) {
+            read->isHeld = true;
+            read->hold(read->socket);
+        }
+
         postCb(loop);
 
         /* Drain any leftover corks. Two slots max. */
@@ -94,6 +99,19 @@ public:
     static Loop *get() {
         if (!getLazyLoop()) {
             getLazyLoop() = create();
+        }
+
+        return getLazyLoop();
+    }
+
+    /* Like get(), but null with errno set if the loop cannot be created. */
+    static Loop *tryGet() {
+        if (!getLazyLoop()) {
+            Loop *loop = (Loop *) us_create_loop(preCb, postCb, sizeof(LoopData));
+            if (!loop) {
+                return nullptr;
+            }
+            getLazyLoop() = loop->init();
         }
 
         return getLazyLoop();

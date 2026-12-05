@@ -184,6 +184,7 @@ struct Case {
     window_bits: i32,
     ignores_adler32: bool,
     ends_with_flush: bool,
+    is_strict: bool,
     is_raced: bool,
     changes_threads: bool,
     refuses: bool,
@@ -219,6 +220,9 @@ impl<'a> Job<'a> {
         let mut reference = zlib::Inflater::new(case.window_bits).unwrap();
         if case.ignores_adler32 {
             reference.ignore_checksums();
+        }
+        if case.is_strict {
+            inflater.keep_to_window();
         }
         for piece in streams
             .first()
@@ -412,9 +416,11 @@ impl<'a> Job<'a> {
     ) {
         EXPECTED.with_borrow_mut(|expected| {
             let flush = if stops_at_block { zlib::BLOCK } else { 0 };
-            let (code, len) =
-                self.reference
-                    .inflate(&mut input, &mut expected[..room.min(MAX_OUTPUT)], flush);
+            let space = &mut expected[..room.min(MAX_OUTPUT)];
+            let (code, len) = match self.case.is_strict {
+                true => self.reference.inflate_strictly(&mut input, space, flush),
+                false => self.reference.inflate(&mut input, space, flush),
+            };
             if let Err(Error::Alloc(_)) = result {
                 return assert!(expected[..len].starts_with(out));
             }
@@ -601,6 +607,8 @@ fn case(mut choices: Choices<'_>) -> Option<Case> {
         window_bits,
         ignores_adler32,
         ends_with_flush,
+        // zlib only goes by its header.
+        is_strict: matches!(window_bits, 0..=16 | 31 | 32 | 47) && options.flag(),
         is_raced,
         changes_threads,
         refuses,

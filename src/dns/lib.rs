@@ -4,6 +4,7 @@ use core::ffi::c_int;
 use core::net::SocketAddr;
 #[cfg(not(windows))]
 use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use bun_core::String as BunString;
 #[cfg(not(windows))]
@@ -598,11 +599,29 @@ impl Order {
 
     pub fn from_string_or_die(order: &[u8]) -> Order {
         Self::from_string(order).unwrap_or_else(|| {
-            bun_core::pretty_errorln!("<r><red>error<r><d>:<r> Invalid DNS result order.");
+            bun_core::pretty_errorln!(
+                "<r><red>error<r><d>:<r> Invalid --dns-result-order: {}. Must be \"verbatim\", \"ipv4first\" or \"ipv6first\"",
+                bun_core::fmt::quote(order)
+            );
             bun_core::Global::exit(1)
         })
     }
+
+    /// The address family `fetch()` and `Bun.connect()` dial first. Process-wide, like the DNS cache they share, and set only by the CLI flag and the main thread.
+    pub fn for_connect() -> Order {
+        match CONNECT_ORDER.load(Ordering::SeqCst) {
+            4 => Order::Ipv4first,
+            6 => Order::Ipv6first,
+            _ => Order::Verbatim,
+        }
+    }
+
+    pub fn set_for_connect(order: Order) {
+        CONNECT_ORDER.store(order as u8, Ordering::SeqCst);
+    }
 }
+
+static CONNECT_ORDER: AtomicU8 = AtomicU8::new(Order::Verbatim as u8);
 
 /// A numeric address, or a host name within the RFC 1035 limits made of the bytes
 /// `bun_dns_client` allows in one or of non-ASCII bytes (UTF-8 mDNS names).

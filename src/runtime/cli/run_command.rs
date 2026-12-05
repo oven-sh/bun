@@ -342,7 +342,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 Err(err) => {
                     if !silent {
                         pretty_errorln!(
-                            "<r><red>error<r>: Failed to run script <b>{}<r> due to error <b>{}<r>",
+                            "<r><red>error<r>: Failed to run script <b>{}<r>: <b>{}<r>",
                             bstr::BStr::new(name),
                             bstr::BStr::new(err.name()),
                         );
@@ -419,7 +419,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             Err(err) => {
                 if !silent {
                     pretty_errorln!(
-                        "<r><red>error<r>: Failed to run script <b>{}<r> due to error <b>{}<r>",
+                        "<r><red>error<r>: Failed to run script <b>{}<r>: <b>{}<r>",
                         bstr::BStr::new(name),
                         bstr::BStr::new(err.name()),
                     );
@@ -430,7 +430,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             Ok(Err(err)) => {
                 if !silent {
                     pretty_errorln!(
-                        "<r><red>error<r>: Failed to run script <b>{}<r> due to error:\n{}",
+                        "<r><red>error<r>: Failed to run script <b>{}<r>:\n{}",
                         bstr::BStr::new(name),
                         err,
                     );
@@ -510,7 +510,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             SpawnStatus::Err(ref err) => {
                 if !silent {
                     pretty_errorln!(
-                        "<r><red>error<r>: Failed to run script <b>{}<r> due to error:\n{}",
+                        "<r><red>error<r>: Failed to run script <b>{}<r>:\n{}",
                         bstr::BStr::new(name),
                         err,
                     );
@@ -621,11 +621,11 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                     // threaded CLI startup), process-lifetime.
                     let _ = unsafe { ctx.log() }.print(Output::error_writer());
                     pretty_errorln!(
-                        "<r><red>error<r><d>:<r> <b>{}<r> loading directory {}",
-                        bstr::BStr::new(err.name()),
+                        "<r><red>error<r><d>:<r> could not read the directory {}: <b>{}<r>",
                         bun_core::fmt::QuotedFormatter {
                             text: top_level_dir
                         },
+                        bstr::BStr::new(err.name()),
                     );
                     Output::flush();
                     return Err(err.into());
@@ -633,7 +633,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 Ok(None) => {
                     // SAFETY: see `Err` arm above.
                     let _ = unsafe { ctx.log() }.print(Output::error_writer());
-                    pretty_errorln!("error loading current directory");
+                    pretty_errorln!("<r><red>error<r><d>:<r> could not read the current directory");
                     Output::flush();
                     return Err(crate::Error::CouldntReadCurrentDirectory);
                 }
@@ -856,7 +856,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 {
                     continue;
                 }
-                bun_http::async_http::preconnect(url_str.into());
+                bun_http::async_http::preconnect(url_str.into(), None);
             }
         })
     }
@@ -876,7 +876,6 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
     ) -> crate::Result<crate::shell::ExitCode> {
         // Dummy transpiler so we can load .env.
         let mut args = ctx.args.clone();
-        args.write = Some(false);
         args.target = Some(api::Target::Bun);
         let mut bundle = Transpiler::init(cli_arena(), ctx.log, args, None)?;
         bundle.run_env_loader(bundle.options.env.disable_default_env_files)?;
@@ -1717,7 +1716,7 @@ fn entry_point_load_failed(vm: &VirtualMachine, err: &crate::Error) -> ! {
         log_clear_msgs(vm);
     } else {
         pretty_errorln!(
-            "Error occurred loading entry point: {}",
+            "<r><red>error<r><d>:<r> could not load the entry point: {}",
             bstr::BStr::new(err.name()),
         );
         Output::flush();
@@ -1782,7 +1781,7 @@ impl RunCommand {
         let _ = unsafe { ctx.log() }.print(Output::error_writer());
 
         pretty_errorln!(
-            "<r><red>error<r>: Failed to run <b>{}<r> due to error <b>{}<r>",
+            "<r><red>error<r>: Failed to run <b>{}<r>: <b>{}<r>",
             bstr::BStr::new(display_name),
             bstr::BStr::new(err.name()),
         );
@@ -2024,7 +2023,7 @@ impl RunCommand {
     fn run_binary_generic_error(executable: &[u8], silent: bool, err: &sys::Error) -> ! {
         if !silent {
             pretty_errorln!(
-                "<r><red>error<r>: Failed to run \"<b>{}<r>\" due to:\n{}",
+                "<r><red>error<r>: Failed to run \"<b>{}<r>\":\n{}",
                 bstr::BStr::new(Self::basename_or_bun(executable)),
                 err.with_path(executable),
             );
@@ -2109,7 +2108,7 @@ impl RunCommand {
                                 Err(err2) => match err2.get_errno() {
                                     sys::E::ENOENT | sys::E::EPERM | sys::E::ENOTDIR => {
                                         pretty_errorln!(
-                                            "<r><red>error<r>: Failed to run \"<b>{}<r>\" due to error:\n{}",
+                                            "<r><red>error<r>: Failed to run \"<b>{}<r>\":\n{}",
                                             bstr::BStr::new(Self::basename_or_bun(executable)),
                                             err2,
                                         );
@@ -2121,7 +2120,7 @@ impl RunCommand {
                         }
 
                         pretty_errorln!(
-                            "<r><red>error<r>: Failed to run \"<b>{}<r>\" due to <r><red>{}<r>",
+                            "<r><red>error<r>: Failed to run \"<b>{}<r>\": <r><red>{}<r>",
                             bstr::BStr::new(Self::basename_or_bun(executable)),
                             bstr::BStr::new(err.name()),
                         );
@@ -2147,7 +2146,7 @@ impl RunCommand {
                         let signal = bun_sys::SignalCode(raw_signal);
                         if signal != bun_sys::SignalCode::SIGINT && !silent {
                             pretty_errorln!(
-                                "<r><red>error<r>: Failed to run \"<b>{}<r>\" due to signal <b>{}<r>",
+                                "<r><red>error<r>: \"<b>{}<r>\" was terminated by signal <b>{}<r>",
                                 bstr::BStr::new(Self::basename_or_bun(executable)),
                                 signal.fmt(Output::enable_ansi_colors_stderr()),
                             );
@@ -2236,7 +2235,7 @@ impl RunCommand {
                                     );
                                 } else {
                                     pretty_errorln!(
-                                        "<r><red>error<r>: Failed to run \"<b>{}<r>\" due to exit code <b>{}<r>",
+                                        "<r><red>error<r>: \"<b>{}<r>\" exited with code <b>{}<r>",
                                         bstr::BStr::new(Self::basename_or_bun(executable)),
                                         code,
                                     );

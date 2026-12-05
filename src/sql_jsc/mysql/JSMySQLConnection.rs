@@ -866,7 +866,6 @@ unsafe impl<const SSL: bool> uws::SocketOwner<SSL> for JSMySQLConnection {
         uws::SocketKind::Mysql
     };
     const HAS_ON_TIMEOUT: bool = false;
-    const HAS_ON_LONG_TIMEOUT: bool = false;
 
     type Handle = AnySocket<'static>;
     fn socket(&self) -> &AnySocketCell {
@@ -914,7 +913,7 @@ unsafe impl<const SSL: bool> uws::SocketOwner<SSL> for JSMySQLConnection {
         if let Some(callback) = self.check_server_identity_callback() {
             let hostname = self.tls_config.server_name_bytes();
             if let Err(reason) =
-                server_identity::check(&self.global_object, callback, ssl, hostname)
+                server_identity::check(&self.global_object, callback, socket, ssl, hostname)
             {
                 return self.fail_with_js_value(reason);
             }

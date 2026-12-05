@@ -51,11 +51,9 @@ const {
   ErrnoException,
   ExceptionWithHostPort,
   builtinChannel,
-  domainOf,
   domains,
   kEmptyObject,
   reportUncaughtException,
-  setDomainOf,
 } = require("internal/shared");
 const {
   validateObject,
@@ -192,6 +190,7 @@ function isBlockList(value: unknown): value is $Node.BlockList {
   return BlockList.isBlockList(value);
 }
 
+// The first to load it sets the worker up.
 function loadClusterOfWorker() {
   // Object lists a member from when it is first read. node:cluster, which the primary has no need to load here, reads these two when it loads.
   const { values: _ObjectValues, keys: _ObjectKeys } = Object;
@@ -402,8 +401,9 @@ function newHandle(type: string, lookup: LookupFunction | undefined) {
   return handle;
 }
 
-// Runs no listener, and throws unless the socket owns `fd` now.
+// Emits nothing, and throws unless the socket owns `fd` now.
 function handleOpen(this: UDPHandle, fd: number) {
+  loadClusterOfWorker();
   openDescriptor(this[kOwnerSymbol]!, fd);
   if (!this.socket) throw new ErrnoException(UV_ECANCELED, "open");
 }
@@ -554,9 +554,24 @@ function handleGetSendQueueCount(this: UDPHandle) {
   return this.queueCount;
 }
 
-// In Node.js a domain gets what is thrown because it follows the async context, which node:domain does not do here.
-function bindToDomain<F extends (...args: any[]) => void>(self: $Node.DgramSocket, fn: F): F {
-  return (domainOf(self)?.bind(fn) as F | undefined) ?? fn;
+// node:domain does not follow the async context here. 'error' is the only way for this to reach a domain.
+function reportThrownByListener(self: $Node.DgramSocket, err: unknown) {
+  if (!domains.module || self.listenerCount("error") === 0) return reportUncaughtException(err);
+  try {
+    self.emit("error", err);
+  } catch (thrown) {
+    reportUncaughtException(thrown);
+  }
+}
+
+function emitBindError(self: $Node.DgramSocket, err: unknown, domain: $Node.Domain | null | undefined) {
+  if (typeof domain?.intercept !== "function" || self.listenerCount("error") > 0) return self.emit("error", err);
+  domain.add(self);
+  try {
+    self.emit("error", err);
+  } finally {
+    domain.remove(self);
+  }
 }
 
 function onMessage(nread: number, handle: UDPHandle, buf?: Buffer, rinfo?: RemoteInfo) {
@@ -574,8 +589,6 @@ const udpSocketChannel = builtinChannel("udp.socket");
 
 function Socket(this: $Node.DgramSocket, type: string | DgramOptions, listener?: MessageListener) {
   EventEmitter.$call(this);
-  const domain = domains.module?.active;
-  if (typeof domain?.intercept === "function") setDomainOf(this, domain);
   let lookup;
   let recvBufferSize;
   let sendBufferSize;
@@ -717,18 +730,18 @@ Socket.prototype.bind = function (this: $Node.DgramSocket, port_, address_ /* , 
 
   state.bindState = BIND_STATE_BINDING;
 
+  // The domain of the caller, from when that cannot catch any more.
+  let domain: $Node.Domain | null | undefined;
   const cb: unknown = arguments.length && arguments[arguments.length - 1];
+  const removeListeners = () => {
+    this.removeListener(EventEmitter.errorMonitor, removeListeners);
+    this.removeListener("listening", onListening);
+  };
+  const onListening = () => {
+    removeListeners();
+    (cb as (this: $Node.DgramSocket) => void).$call(this);
+  };
   if (typeof cb === "function") {
-    function removeListeners(this: $Node.DgramSocket) {
-      this.removeListener(EventEmitter.errorMonitor, removeListeners);
-      this.removeListener("listening", onListening);
-    }
-
-    function onListening(this: $Node.DgramSocket) {
-      removeListeners.$call(this);
-      (cb as (this: $Node.DgramSocket) => void).$call(this);
-    }
-
     this.on(EventEmitter.errorMonitor, removeListeners);
     this.on("listening", onListening);
   }
@@ -752,11 +765,19 @@ Socket.prototype.bind = function (this: $Node.DgramSocket, port_, address_ /* , 
     if (loadClusterOfWorker()?.isWorker && !exclusive) {
       bindServerHandle(this, { address: null, port: null, addressType: this.type, fd, flags: null }, err => {
         state.bindState = BIND_STATE_UNBOUND;
-        this.emit("error", new ErrnoException(err, "open"));
+        emitBindError(this, new ErrnoException(err, "open"), domain);
       });
+      domain = domains.module?.active;
       return this;
     }
-    openDescriptor(this, fd);
+    try {
+      openDescriptor(this, fd);
+    } catch (err) {
+      // Node stays in BIND_STATE_BINDING, where send() and then close() wait for good.
+      state.bindState = BIND_STATE_UNBOUND;
+      removeListeners();
+      throw err;
+    }
     startListening(this);
     return this;
   }
@@ -777,12 +798,12 @@ Socket.prototype.bind = function (this: $Node.DgramSocket, port_, address_ /* , 
   }
 
   // Resolve address first
-  const afterDns: LookupCallback = (err, answer) => {
+  state.handle!.lookup!(address, (err, answer) => {
     if (!state.handle) return; // Handle has been closed in the mean time
 
     if (err) {
       state.bindState = BIND_STATE_UNBOUND;
-      this.emit("error", err);
+      emitBindError(this, err, domain);
       return;
     }
 
@@ -793,7 +814,7 @@ Socket.prototype.bind = function (this: $Node.DgramSocket, port_, address_ /* , 
     const onError = (err: number) => {
       const ex = new ExceptionWithHostPort(err, "bind", ip, port);
       state.bindState = BIND_STATE_UNBOUND;
-      this.emit("error", ex);
+      emitBindError(this, ex, domain);
     };
 
     // Node converts with ToUint32 and keeps 16 bits, so it binds 4464 for 70000. That is refused here.
@@ -825,14 +846,15 @@ Socket.prototype.bind = function (this: $Node.DgramSocket, port_, address_ /* , 
 
     const bindErr = openSocket(this, { hostname: ip, port: portNumber | 0, flags: bindFlags(state) });
     if (bindErr) return onError(bindErr);
-    startListening(this);
-  };
-  state.handle!.lookup!(address, bindToDomain(this, afterDns));
+    startListening(this, domain);
+  });
 
+  domain = domains.module?.active;
   return this;
 };
 
 Socket.prototype.bindSync = function (this: $Node.DgramSocket, options = kEmptyObject) {
+  loadClusterOfWorker();
   healthCheck(this);
   validateObject(options, "options");
   const state = this[kStateSymbol];
@@ -882,7 +904,7 @@ function bindFlags(state: DgramState) {
 // Node's bindServerHandle()/replaceHandle() pair.
 function bindServerHandle(self: $Node.DgramSocket, options: object, errCb: (err: number) => void) {
   const state = self[kStateSymbol];
-  const onServer = (err: number, handle: SharedHandle | null) => {
+  loadClusterOfWorker()!._getServer(self, options, (err: number, handle: SharedHandle | null) => {
     if (err) {
       // Do not call the callback if the socket was closed in the mean time.
       if (state.handle) errCb(err);
@@ -918,8 +940,7 @@ function bindServerHandle(self: $Node.DgramSocket, options: object, errCb: (err:
     state.sharedHandle = handle!;
     handle!.adopted = true;
     startListening(self);
-  };
-  loadClusterOfWorker()!._getServer(self, options, bindToDomain(self, onServer));
+  });
 }
 
 // Binds a new socket or adopts a descriptor: 0 or a negative uv errno.
@@ -942,9 +963,9 @@ function openSocket(
         // The family is the packet's: bind({ fd }) can adopt a descriptor of the other family than `type`.
         const rinfo = { address, family: flags.ipv6 ? "IPv6" : "IPv4", port, size: data.length };
         try {
-          bindToDomain(self, onMessage)(rinfo.size, handle, data, rinfo);
+          onMessage(rinfo.size, handle, data, rinfo);
         } catch (err) {
-          reportUncaughtException(err);
+          reportThrownByListener(self, err);
         }
       },
       drain: () => {
@@ -992,13 +1013,13 @@ function startReceiving(self: $Node.DgramSocket) {
   if (sendBufferSize) bufferSize(self, sendBufferSize, SEND_BUFFER);
 }
 
-function startListening(self: $Node.DgramSocket) {
+function startListening(self: $Node.DgramSocket, domain?: $Node.Domain | null) {
   if (!self[kStateSymbol].handle!.socket) return;
   try {
     startReceiving(self);
   } catch (err) {
     // Node throws where nothing can catch it, and close() then waits for 'listening'.
-    self.emit("error", err);
+    emitBindError(self, err, domain);
     return;
   }
   self.emit("listening");
@@ -1400,17 +1421,20 @@ Socket.prototype[SymbolAsyncDispose] = async function (this: $Node.DgramSocket) 
     return;
   }
   const promise = $newPromise();
-  this.close(FunctionPrototypeBind.$call(onAsyncDisposeClosed, undefined, promise));
+  this.close(createAsyncDisposeClosedCallback(promise));
 
   return promise;
 };
 
-function onAsyncDisposeClosed(promise: Promise<unknown>, err?: unknown) {
-  if (err) {
-    $rejectPromiseWithFirstResolvingFunctionCallCheck(promise, err);
-  } else {
-    $resolvePromiseWithFirstResolvingFunctionCallCheck(promise, undefined);
-  }
+// A closure, not bind(). A patched Function.prototype.bind would receive a function that settles any argument without a type check.
+function createAsyncDisposeClosedCallback(promise: Promise<unknown>) {
+  return (err?: unknown) => {
+    if (err) {
+      $rejectPromiseWithFirstResolvingFunctionCallCheck(promise, err);
+    } else {
+      $resolvePromiseWithFirstResolvingFunctionCallCheck(promise, undefined);
+    }
+  };
 }
 
 function socketCloseNT(self: $Node.DgramSocket) {

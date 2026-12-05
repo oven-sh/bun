@@ -3,7 +3,7 @@
 
 import { udpSocket, type udp } from "bun";
 import { describe, expect, test } from "bun:test";
-import { isWindows } from "harness";
+import { isLinux, isWindows } from "harness";
 
 describe("udpSocket() receive flags", () => {
   test("data callback receives flags object with truncated=false for normal packets", async () => {
@@ -39,12 +39,8 @@ describe("udpSocket() receive flags", () => {
 describe("udpSocket() and a closed port", () => {
   const hostname = "127.0.0.1";
 
-  async function closedPort() {
-    const socket = await udpSocket({ hostname });
-    const { port } = socket;
-    socket.close();
-    return port;
-  }
+  // bind(0) does not hand this one out.
+  const closed = 1;
 
   async function receiver(onData?: (socket: udp.Socket<"buffer">) => void) {
     const events: string[] = [];
@@ -54,8 +50,8 @@ describe("udpSocket() and a closed port", () => {
       socket: {
         data(socket, data) {
           events.push(data.toString());
-          onData?.(socket);
           wake();
+          onData?.(socket);
         },
         error: (err: any) => void events.push(err.code),
       },
@@ -66,26 +62,27 @@ describe("udpSocket() and a closed port", () => {
     return { port: socket.port, events, until, [Symbol.dispose]: () => socket.close() };
   }
 
-  // SIO_UDP_CONNRESET is off on Windows.
-  test.skipIf(isWindows)("a connected socket gets ECONNREFUSED and stays open", async () => {
+  // SIO_UDP_CONNRESET is off on Windows. macOS has no queue of errors, so the next datagram of a batch takes it.
+  test.skipIf(isWindows).each([
+    ["send", (socket: udp.ConnectedSocket<"buffer">) => socket.send("a")],
+    ["sendMany", (socket: udp.ConnectedSocket<"buffer">) => socket.sendMany(isLinux ? ["a", "b", "c"] : ["a"]) > 0],
+  ])("a connected socket gets ECONNREFUSED after %s() and stays open", async (_, send) => {
     const codes: string[] = [];
-    const peer = await udpSocket({ hostname });
     using socket = await udpSocket({
-      connect: { hostname, port: peer.port },
+      connect: { hostname, port: closed },
       socket: { error: (err: any) => void codes.push(err.code) },
     });
-    peer.close();
-    // macOS limits the rate of these replies, and send() can be first to see one.
+    // macOS limits the rate of these replies, and the next call can be first to see one.
     let sentAfterError = false;
-    for (let i = 0; i < 300 && codes.length < 2; i++) {
+    for (let i = 0; i < 300 && !(sentAfterError && codes.length >= 2); i++) {
       try {
-        if (socket.send("a") && codes.length) sentAfterError = true;
+        if (send(socket) && codes.length) sentAfterError = true;
       } catch (err: any) {
         if (err.code !== "ECONNREFUSED") throw err;
       }
       await Bun.sleep(10);
     }
-    expect({ codes, sentAfterError, closed: socket.closed }).toEqual({
+    expect({ codes: codes.slice(0, 2), sentAfterError, closed: socket.closed }).toEqual({
       codes: ["ECONNREFUSED", "ECONNREFUSED"],
       sentAfterError: true,
       closed: false,
@@ -95,7 +92,6 @@ describe("udpSocket() and a closed port", () => {
   test("an unconnected socket sends the next datagram", async () => {
     using target = await receiver();
     const socket = await udpSocket({ hostname });
-    const closed = await closedPort();
     try {
       expect([
         socket.send("a", closed, hostname),
@@ -112,7 +108,6 @@ describe("udpSocket() and a closed port", () => {
   test("an unconnected socket gets no error", async () => {
     using target = await receiver(socket => socket.send("reply", closed, hostname));
     const socket = await udpSocket({ hostname });
-    const closed = await closedPort();
     try {
       for (const message of ["a", "b"]) {
         socket.send(message, target.port, hostname);

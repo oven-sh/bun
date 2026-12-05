@@ -2,25 +2,24 @@
 """Proves properties of C++ and Rust functions in LLVM IR. See README.md."""
 
 import argparse
-import importlib
-import pkgutil
 import re
 import signal
 import sys
 import time
 from ctypes import ArgumentError
 from dataclasses import replace
-from itertools import combinations
+from inspect import getsource
+from itertools import chain, combinations
 
-from z3 import Not, Or, ULE, ULT, Z3Exception
+from z3 import And, Not, Or, ULE, ULT, Z3Exception
 
-import kernels
 import prove
 from prove import parallel, report
-from prover import solve
+from prover import proved, solve
 from prover.build import ROOT
 from prover.ir import difftest, replay
 from prover.ir.engine import Run, line_of, location
+from prover.ir.memory import Cells
 from prover.ir.mutants import mutants
 from prover.solve import SECONDS_MAX, check
 
@@ -33,18 +32,17 @@ def is_ours(place):
 
 
 class Proof(prove.Proof):
-    # Instances and targets have most obligations in common.
-    lemmas = {}
+    meaning = getsource(Cells.read) + getsource(Run.congruences)
 
     def __init__(self, kernel):
         self.run = getattr(kernel, "Run", Run)(kernel)
 
-    def check(self, conditions):
+    def check(self, conditions, seconds):
         """With arrays."""
-        result, values = check(conditions)
+        result, values = check(conditions, seconds)
         while result == "sat" and (more := self.run.congruences(values)):
             conditions = [*conditions, *more.values()]
-            result, values = check(conditions)
+            result, values = check(conditions, seconds)
         return result
 
     def decide(self, obligation):
@@ -73,18 +71,33 @@ class Proof(prove.Proof):
         simple += [ULT(b - a, 1 << 38) for a, b in ends] + layout[: len(ends)]
 
         def is_possible(path):
-            result = self.check([*path.facts.values(), *simple])
-            return self.check([*path.facts.values(), *layout]) if result == "unsat" else result
+            result = self.check([*path.facts.values(), *simple], seconds)
+            return self.check([*path.facts.values(), *layout], seconds) if result == "unsat" else result
 
-        pending, live = sorted(run.paths, key=lambda it: len(it.facts)), set()
-        while pending := [it for it in pending if it.seen & wanted - reached or it.node not in live]:
-            batch = {it.node: it for it in pending if it.node not in live}
-            batch = batch or {min(it.seen & wanted - reached, key=hash): it for it in reversed(pending)}
-            for path, result in parallel(is_possible, [*batch.values()]):
-                pending.remove(path)
-                if result == "sat":
-                    reached |= path.seen
-                    live.add(path.node)
+        key = lambda result, path, layout=And(layout): proved.claim(result + self.meaning, layout, path.facts)
+        known = {a: [it for it in run.paths if proved.has(key(a, it))] for a in ("sat", "unsat", "unknown")}
+        reached, live = reached.union(*(it.seen for it in known["sat"])), {it.node for it in known["sat"]}
+        unknown, known = known["unknown"], set().union(*known.values())
+        pending = sorted((it for it in run.paths if it not in known), key=lambda it: len(it.facts))
+        is_news = lambda it: it.seen & wanted - reached or it.node not in live
+        # What is hard tends to lead to dead code.
+        for seconds in chain([20], (SECONDS_MAX for _ in solve.efforts())):
+            while pending := list(filter(is_news, pending)):
+                batch = {it.node: it for it in pending if it.node not in live}
+                batch = batch or {min(it.seen & wanted - reached, key=hash): it for it in reversed(pending)}
+                for path, result in parallel(is_possible, [*batch.values()]):
+                    pending.remove(path)
+                    proved.add(key(result, path))
+                    unknown += [path] * (result == "unknown")
+                    if result == "sat":
+                        reached |= path.seen
+                        live.add(path.node)
+            problems = list(self.unreached(reached, live))
+            pending, unknown = unknown * bool(problems), []
+        yield from (f"unknown: {it}" if any(map(is_news, pending)) else it for it in problems)
+
+    def unreached(self, reached, live):
+        run = self.run
         # Not all cases that stay apart have to come by.
         place = lambda it: it.name.split(">" if run.kernel.covers_lines else None)[-1]
         passed = set(map(place, live))
@@ -135,16 +148,19 @@ def replays(kernel, inputs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kernel", nargs="?", default="", help="a pattern for the names of the kernels")
+    parser.add_argument("--module", help="of kernels/, not to compile the code for all others")
     parser.add_argument("--only", help="part of the names of obligations, to see counterexamples")
     parser.add_argument("--mutants", nargs="?", const="", help="try those whose description matches")
     parser.add_argument("--sample", type=int, help="so many mutants or replays")
     options, is_ok, code, machine_code = parser.parse_args(), True, set(), set()
-    for module in pkgutil.iter_modules(kernels.__path__):
-        module = importlib.import_module(f"kernels.{module.name}")
+    for module in prove.specifications(options.module):
         for name, kernel in module.functions() if hasattr(module, "functions") else ():
             if not re.search(options.kernel, name := f"{module.__name__[8:]}:{name}"):
                 continue
-            start, proof = time.time(), Proof(kernel())
+            start, proof = time.time(), prove.explored(name, Proof, kernel())
+            if not proof:
+                is_ok = False
+                continue
             run, count = proof.run, sum(len(function.blocks[label]) for function, label in proof.blocks)
             print(f"{name}: {count} instructions, {len(run.nodes)} cuts ({time.time() - start:.0f} s)", flush=True)
             is_ok &= report(f"{'some of ' * bool(options.only)}{len(run.obligations)} obligations", proof.failures(options.only or ""))
@@ -163,8 +179,8 @@ def main():
         used = [it for where, it in code if where is module]
         title = f"the instructions of {module.path.name} act as in LLVM and on {module.target}"
         is_ok &= report(title, difftest.differences(module, used, parallel))
-    sys.exit(not is_ok)
+    return is_ok
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(not main())

@@ -1,10 +1,45 @@
 import { afterAll, beforeAll, describe, expect, it, jest, test } from "bun:test";
 import { bunEnv, bunExe, isIPv6, isLinux, isMacOS, isWindows } from "harness";
 import * as dgram from "node:dgram";
-import domains, { create as createDomain } from "node:domain";
+import { create as createDomain } from "node:domain";
 import { once } from "node:events";
 import { BlockList } from "node:net";
 import { networkInterfaces } from "node:os";
+
+test("Symbol.asyncDispose doesn't pass a promise-settling internal to a patched Function.prototype.bind", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      // Record every function bind() is called on without calling any of them.
+      const original = Function.prototype.bind;
+      const handed = [];
+      Function.prototype.bind = function (...args) {
+        handed.push(this);
+        return Reflect.apply(original, this, args);
+      };
+      const settlesAPromise = fn => /(resolve|reject|fulfill)Promise/.test(Function.prototype.toString.call(fn));
+      const dgram = await import("node:dgram");
+      const socket = dgram.createSocket("udp4");
+      socket.connect(1, "127.0.0.1");
+      await socket[Symbol.asyncDispose]();
+      function own() {}
+      own.bind();
+      console.log(JSON.stringify({ recordsOwn: handed.includes(own), settlers: handed.filter(settlesAPromise).map(fn => fn.name) }));
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ out: JSON.parse(stdout.trim() || "null"), stderr: exitCode === 0 ? "" : stderr, exitCode }).toEqual({
+    out: { recordsOwn: true, settlers: [] },
+    stderr: "",
+    exitCode: 0,
+  });
+});
 
 // close() from inside a 'message' handler must stop delivery of the remaining
 // datagrams in the current recvmmsg batch. Node guarantees no 'message' fires
@@ -327,88 +362,126 @@ describe("dgram.Socket", () => {
     });
   });
 
-  describe.each([
-    [
-      "added to",
-      (domain, options = "udp4") => {
-        const socket = dgram.createSocket(options);
-        domain.add(socket);
-        return socket;
-      },
-    ],
-    ["created in", (domain, options = "udp4") => domain.run(dgram.createSocket, options)],
-    [
-      "given by domain.active",
-      (domain, options = "udp4") => {
-        domains.active = domain;
-        const socket = dgram.createSocket(options);
-        domains.active = null;
-        return socket;
-      },
-    ],
-  ])("the domain that a socket is %s", (_, create) => {
-    test.each(["message", "listening"])("gets what a '%s' listener throws", async event => {
-      const domain = createDomain();
-      await using socket = create(domain);
-      socket.on("error", () => domain.emit("error", new Error("from the socket")));
-      socket.bind(0, "127.0.0.1", () => socket.send("x", socket.address().port, "127.0.0.1"));
-      socket.on(event, () => {
-        throw new Error("from the listener");
-      });
-      const { promise, resolve } = Promise.withResolvers();
-      domain.on("error", err => resolve([err.message, process.domain === domain]));
-      expect(await promise).toEqual(["from the listener", false]);
+  test.each([
+    ["is added to it", (domain, socket) => domain.add(socket)],
+    ["hands it 'error'", (domain, socket) => socket.on("error", domain.intercept())],
+  ])("a domain gets what a 'message' listener throws if the socket %s", async (_, attach) => {
+    const domain = createDomain();
+    await using socket = await bound();
+    attach(domain, socket);
+    socket.on("message", () => {
+      throw new Error("from the listener");
     });
-
-    test.each([
-      ["EINVAL", "udp4", "::1"],
-      ["ERR_SOCKET_BUFFER_SIZE", { type: "udp4", recvBufferSize: 2 ** 31 }, "127.0.0.1"],
-    ])("gets %s from bind()", async (code, options, address) => {
-      const domain = createDomain();
-      await using socket = create(domain, options);
-      domain.run(() => socket.bind(0, address, () => {}));
-      expect((await once(domain, "error"))[0].code).toBe(code);
-    });
+    socket.send("x", socket.address().port, "127.0.0.1");
+    expect((await once(domain, "error"))[0].message).toBe("from the listener");
   });
 
-  test("a domain gets nothing after remove()", async () => {
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `const domain = require("node:domain").create().on("error", () => console.log("domain"));
-        const socket = domain.run(require("node:dgram").createSocket, "udp4");
-        domain.remove(socket);
-        process.on("exit", () => console.log("exit"));
-        socket.bind(0, "::1");`,
-      ],
-      env: bunEnv,
-      stderr: "pipe",
-    });
-    const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout, exitCode }).toEqual({ stdout: "exit\n", exitCode: 1 });
-  });
-
-  test.each([`"example.org"`, `function app() {}`])(
-    "the program can keep %s in a property named domain",
-    async value => {
+  test.concurrent(
+    "a domain leaves alone what a 'message' listener throws if the socket has no part in it",
+    async () => {
       await using proc = Bun.spawn({
         cmd: [
           bunExe(),
           "-e",
           `require("node:domain").create();
-        require("node:domain").active = process.domain = ${value};
-        const socket = require("node:dgram").createSocket("udp4", message => (console.log(String(message)), socket.close()));
-        socket.domain = ${value};
+        process.on("uncaughtException", err => (console.log(err), socket.close()));
+        const socket = require("node:dgram").createSocket("udp4", () => { throw "text"; });
         socket.bind(0, "127.0.0.1", () => socket.send("x", socket.address().port, "127.0.0.1"));`,
         ],
         env: bunEnv,
         stderr: "pipe",
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "x\n", stderr: "", exitCode: 0 });
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "text\n", stderr: "", exitCode: 0 });
     },
   );
+
+  describe.each([
+    ["run()", (domain, fn) => domain.run(fn)],
+    ["enter()", (domain, fn) => (domain.enter(), fn(), domain.exit())],
+  ])("the domain that bind() is called in by %s", (_, callIn) => {
+    const refuse = Object.assign(new Error("refused"), { code: "EREFUSED" });
+    test.each([
+      ["EINVAL", "udp4", "::1"],
+      ["ERR_SOCKET_BUFFER_SIZE", { type: "udp4", recvBufferSize: 2 ** 31 }, "127.0.0.1"],
+      ["EREFUSED", { type: "udp4", lookup: (host, _, callback) => setImmediate(callback, refuse) }, "x"],
+    ])("gets %s", async (code, options, address) => {
+      const domain = createDomain();
+      await using socket = dgram.createSocket(options);
+      callIn(domain, () => socket.bind(0, address, () => {}));
+      const [err] = await once(domain, "error");
+      expect([err.code, err.domain === domain, err.domainThrown || err.domainEmitter === socket]).toEqual([
+        code,
+        true,
+        true,
+      ]);
+      expect(socket.listenerCount("error")).toBe(0);
+    });
+
+    test("leaves the error to a listener", async () => {
+      const handler = jest.fn();
+      await using socket = dgram.createSocket("udp4");
+      callIn(createDomain().on("error", handler), () => socket.bind(0, "::1"));
+      expect((await once(socket, "error"))[0].code).toBe("EINVAL");
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    test("leaves the error to the caller", async () => {
+      await using socket = dgram.createSocket({ type: "udp4", lookup: (host, _, callback) => callback(null, host) });
+      let thrown;
+      callIn(
+        createDomain().on("error", () => {}),
+        () => (thrown = outcome(() => socket.bind(0, "::1"))),
+      );
+      expect(thrown).toEqual(uvError("bind", "EINVAL", "::1"));
+    });
+  });
+
+  test.concurrent.each([
+    `domain.add(socket); socket.bind(0, "::1")`,
+    `domain.run(() => socket.bind(0, "::1"))`,
+    `domain.run(() => dgram.createSocket({ type: "udp4", lookup: (host, _, cb) => cb(null, host) }).bind(0, "::1"))`,
+  ])("a domain does not get what its handler throws: %s", async script => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const dgram = require("node:dgram");
+        const domain = require("node:domain").create().on("error", err => {
+          console.log("domain:", err.message);
+          throw new Error("from the handler");
+        });
+        process.on("uncaughtException", err => console.log("uncaught:", err.message));
+        const socket = dgram.createSocket("udp4");
+        setImmediate(() => { ${script}; });`,
+      ],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: `domain: bind EINVAL ::1\nuncaught: from the handler\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.concurrent.each([`"example.org"`, `function app() {}`])("the active domain can be %s", async value => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `require("node:domain").create();
+        require("node:domain").active = process.domain = ${value};
+        process.on("uncaughtException", err => console.log(err.message));
+        require("node:dgram").createSocket("udp4").bind(0, "::1");`,
+      ],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "bind EINVAL ::1\n", stderr: "", exitCode: 0 });
+  });
 
   test("a buffer size that cannot be set is thrown", async () => {
     await using socket = dgram.createSocket({

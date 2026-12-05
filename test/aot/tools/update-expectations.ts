@@ -48,7 +48,7 @@ function changedSince(before: Map<string, number | bigint>) {
 }
 
 if (!testaot) {
-  console.error("there is no testaot: set $TESTAOT, or put it beside the Bun that runs this");
+  console.error("testaot not found: set $TESTAOT, or put testaot next to the Bun that runs this");
   process.exit(2);
 }
 const before = hashFiles();

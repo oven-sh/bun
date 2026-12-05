@@ -212,7 +212,7 @@ test.each([
       const { executable, said } = await build(program, form);
       expect({ form, held: dataHeldBy(executable) }).toEqual({ form, held: [...held] });
       expect(said).toContain(`TS100088: `);
-      expect(said).toContain(`These aren't code: ${held.join(", ")}\n`);
+      expect(said).toContain(`These files aren't code: ${held.join(", ")}\n`);
       for (const name of names) {
         const plain = await plainAnswer(program, name);
         expect(plain).toStartWith("made-up mark of tool: ");
@@ -249,7 +249,7 @@ test.each([
     const brought = [...held, "main.cjs", "part.cjs", "src/above.cjs", "src/part.cjs"];
     const sizes = brought.map(file => statSync(join(directory, program, "tool", file)).size);
     const warning = said.split("\n").find(line => line.includes("TS100179: "));
-    expect(warning).toContain(`\`type: "${type}"\` reads files of any kind: ${names}. Write the folder`);
+    expect(warning).toContain(`\`type: "${type}"\` accepts files of any kind: ${names}. Include the folder`);
     expect(warning).toContain(`The executable embeds ${brought.length} files (`);
     const [, size, unit] = /files \(([\d.]+) (bytes|KB)\) for this path\./.exec(warning!)!;
     const total = Number(size) * (unit === "KB" ? 1000 : 1);
@@ -323,7 +323,7 @@ test("a start that names nothing, written in an installed package: the code and 
     const { executable, said } = await build(program, form);
     const held = ["node_modules/installed/rows/table.json", "node_modules/installed/table.json"];
     expect({ form, held: dataHeldBy(executable) }).toEqual({ form, held });
-    expect(said).toContain(`These aren't code: node_modules/installed/package.json, ${held.join(", ")}\n`);
+    expect(said).toContain(`These files aren't code: node_modules/installed/package.json, ${held.join(", ")}\n`);
     expect(said).not.toContain("TS100089");
     for (const name of ["table", "rows/table.json"]) {
       const plain = await plainAnswer(program, name);

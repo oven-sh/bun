@@ -37,9 +37,8 @@ var domain = {} as DomainModule;
 domain.createDomain = domain.create = function () {
   if (!EventEmitter) {
     EventEmitter = require("node:events");
+    require("internal/shared").domains.module = domain;
   }
-  const { domains, setDomainOf } = require("internal/shared");
-  domains.module = domain;
   var d = new EventEmitter!() as $Node.Domain;
 
   function emitError(this: unknown, e?: unknown) {
@@ -60,11 +59,9 @@ domain.createDomain = domain.create = function () {
 
   d.add = function (emitter: $Node.EventEmitter) {
     emitter.on("error", emitError);
-    setDomainOf(emitter, d);
   };
   d.remove = function (emitter: $Node.EventEmitter) {
     emitter.removeListener("error", emitError);
-    setDomainOf(emitter, null);
   };
   d.bind = function (fn: AnyFunction) {
     return function () {

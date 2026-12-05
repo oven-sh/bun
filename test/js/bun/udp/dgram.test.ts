@@ -3,6 +3,7 @@ import { exposedInternals } from "bun:internal-for-testing";
 import { describe, expect, jest, spyOn, test } from "bun:test";
 import { createSocket, type Socket, type SocketOptions } from "dgram";
 import { once } from "node:events";
+import { open } from "node:fs/promises";
 import { Worker } from "node:worker_threads";
 
 import {
@@ -260,8 +261,8 @@ describe.skipIf(isWindows)("cluster", () => {
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "", stderr: "", exitCode: 0 });
   });
 
-  // Multi-worker traffic + close: exercises the DGRAM_FDS Owned/Adopted state
-  // machine and SharedHandle teardown. A regression removing the double-close
+  // Multi-worker traffic + close: every worker adopts the primary's descriptor,
+  // and SharedHandle closes it once. A regression removing the double-close
   // guard would EBADF an IPC pipe and hang this fixture.
   test("multi-worker shared socket adopts and tears down cleanly", async () => {
     // Assert the success line, not just exit 0: the fixture has bail-out paths
@@ -275,7 +276,7 @@ describe.skipIf(isWindows)("cluster", () => {
     expect(exitCode).toBe(0);
   }, 40_000);
 
-  test.each([["udp4", "127.0.0.1", "127.0.0.1"], ...(isIPv6() ? [["udp6", "::1%lo", "::1"]] : [])])(
+  test.concurrent.each([["udp4", "127.0.0.1", "127.0.0.1"], ...(isIPv6() ? [["udp6", "::1%lo", "::1"]] : [])])(
     "a worker binds %s to %s and a port that is a string",
     async (type, address, expected) => {
       using dir = tempDir("dgram-cluster-port", {
@@ -469,6 +470,22 @@ test.skipIf(isWindows)("bind({ fd }) is listening when it returns", async () => 
   expect(socket.address().address).toBe("127.0.0.1");
 });
 
+// Unlike in Node.js.
+test.skipIf(isWindows).each(["EEXIST", "ERR_INVALID_FD_TYPE"])(
+  "bind() can follow a bind({ fd }) that threw %s",
+  async code => {
+    await using holder = createSocket("udp4");
+    await using file = await open(import.meta.path);
+    const fd = code === "EEXIST" ? await adopt(holder) : file.fd;
+
+    await using socket = createSocket("udp4");
+    const callback = jest.fn();
+    expect(() => socket.bind({ fd }, callback)).toThrowWithCode(Error, code);
+    await once(socket.bind(0, "127.0.0.1"), "listening");
+    expect(callback).not.toHaveBeenCalled();
+  },
+);
+
 // The same guard lives in the native layer so `Bun.udpSocket({ fd })` cannot
 // adopt (and later double-close) a descriptor a live socket already owns.
 test.skipIf(isWindows)("Bun.udpSocket({ fd }) rejects a descriptor a live socket already adopted", async () => {
@@ -484,6 +501,75 @@ test.skipIf(isWindows)("Bun.udpSocket({ fd }) rejects a descriptor a live socket
 
   socket.close();
   wrap.close();
+});
+
+describe("a failed bind() reports the error Node reports", () => {
+  const uv = (process as any).binding("uv");
+
+  async function listening() {
+    const socket = createSocket("udp4");
+    const { promise, resolve } = Promise.withResolvers<void>();
+    socket.bind(0, "127.0.0.1", resolve);
+    await promise;
+    return socket;
+  }
+
+  // Emitted for an address, thrown for a descriptor.
+  async function bindError(...args: any[]) {
+    const socket = createSocket("udp4");
+    const { promise, resolve } = Promise.withResolvers<any>();
+    socket.on("error", resolve);
+    socket.on("listening", () => resolve(undefined));
+    try {
+      (socket.bind as any)(...args);
+    } catch (err) {
+      resolve(err);
+    }
+    const err = await promise;
+    socket.close();
+    expect(err).toBeInstanceOf(Error);
+    const { errno, code, syscall, address, port, message } = err;
+    return { errno, code, syscall, address, port, message };
+  }
+
+  test("port in use", async () => {
+    const holder = await listening();
+    const { port } = holder.address();
+    const error = await bindError(port, "127.0.0.1").finally(() => holder.close());
+    expect(error).toEqual({
+      errno: isLinux ? -98 : uv.UV_EADDRINUSE,
+      code: "EADDRINUSE",
+      syscall: "bind",
+      address: "127.0.0.1",
+      port,
+      message: `bind EADDRINUSE 127.0.0.1:${port}`,
+    });
+  });
+
+  test("address not local", async () => {
+    expect(await bindError(0, "192.0.2.1")).toEqual({
+      errno: isLinux ? -99 : uv.UV_EADDRNOTAVAIL,
+      code: "EADDRNOTAVAIL",
+      syscall: "bind",
+      address: "192.0.2.1",
+      port: undefined,
+      message: "bind EADDRNOTAVAIL 192.0.2.1",
+    });
+  });
+
+  test.skipIf(isWindows)("descriptor of a live socket", async () => {
+    const holder = await listening();
+    const state = Object.getOwnPropertySymbols(holder).find(symbol => symbol.description === "state symbol")!;
+    const error = await bindError({ fd: holder[state].handle.fd }).finally(() => holder.close());
+    expect(error).toEqual({
+      errno: isLinux ? -17 : uv.UV_EEXIST,
+      code: "EEXIST",
+      syscall: "open",
+      address: undefined,
+      port: undefined,
+      message: "open EEXIST",
+    });
+  });
 });
 
 // Node throws an ErrnoException from the option setters of an unbound socket;

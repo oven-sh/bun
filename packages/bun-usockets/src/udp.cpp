@@ -56,12 +56,13 @@ int us_udp_socket_send(struct us_udp_socket_t *s, void** payloads, size_t* lengt
         if (sent < 0) {
             /* Linux sendmmsg reports EAGAIN as -1 (per-msg-loop platforms
              * report it as sent==0): re-arm writable so on_drain fires and
-             * report how many earlier batches went out. */
-            if (bsd_would_block()) {
+             * report how many earlier batches went out. The same goes for
+             * an error behind those: the caller meets it when it sends on. */
+            if (total_sent > 0 || bsd_would_block()) {
                 us_poll_change((struct us_poll_t *) s, s->loop, LIBUS_SOCKET_READABLE | LIBUS_SOCKET_WRITABLE);
                 return total_sent;
             }
-            return total_sent > 0 ? total_sent : sent;
+            return sent;
         }
         total_sent += sent;
         if (sent < count) {
@@ -227,6 +228,10 @@ struct us_udp_socket_t *us_create_udp_socket(
     int *err,
     void *user
 ) {
+
+    /* IP_RECVERR is only useful when there is an on_recv_error handler to
+     * drain the error queue; without one it only poisons subsequent sends. */
+    if (!recv_error_cb) flags &= ~LIBUS_UDP_LINUX_RECVERR;
     us_fd_t fd = bsd_create_udp_socket(host, port, flags, err);
     if (!fd) {
         return 0;

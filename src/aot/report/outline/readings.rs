@@ -51,12 +51,15 @@ pub(in crate::report) enum Pace {
 pub(in crate::report) struct Paces {
     in_loop: Pace,
     out_of_loops: Pace,
+    /// An inner loop steps to another value, and an outer one starts it again.
+    pub steps_through_again: bool,
 }
 
 impl Paces {
     const UNKNOWN: Paces = Paces {
         in_loop: Pace::Unknown,
         out_of_loops: Pace::Unknown,
+        steps_through_again: false,
     };
 
     pub(in crate::report) fn at_depth(self, loop_depth: u32) -> Pace {
@@ -225,6 +228,7 @@ impl Tracer<'_, '_, '_> {
                 true => each_pass,
                 false => without_loops,
             }),
+            steps_through_again: repeats_for_sure,
         }
     }
 

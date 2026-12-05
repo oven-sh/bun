@@ -133,6 +133,7 @@ extern "C" fn on_drain(socket: *mut uws::udp::Socket) {
     }
 }
 
+/// The zone is the interface's name where the platform has one for the index.
 fn ip_with_zone(address: SocketAddr) -> BunString {
     let ip = IpText::new(address.ip());
     let id = match address {
@@ -276,7 +277,9 @@ impl UDPSocketConfig {
         this_value: JSValue,
     ) -> JsResult<Self> {
         if options.is_empty_or_undefined_or_null() || !options.is_object() {
-            return Err(global_this.throw_invalid_arguments(format_args!("Expected an object")));
+            return Err(global_this.throw_invalid_arguments(format_args!(
+                "Bun.udpSocket() expects an options object"
+            )));
         }
 
         let port: u16 = 'brk: {
@@ -503,7 +506,7 @@ impl UDPSocket {
         })
     }
 
-    /// `errno_to_js` is handed the system's number for a socket that cannot be created or bound.
+    /// `errno_to_js` is handed the system's number, of either sign, for a socket that cannot be created or bound.
     fn create(
         cx: &mut JsScope<'_>,
         options: JsLocal<'_>,
@@ -592,6 +595,11 @@ impl UDPSocket {
                 this_ptr.cast::<c_void>(),
             )
         } else {
+            // Only for a socket with one peer. node:dgram connects later, and like Node.js goes without.
+            let recv_err = match config.connect {
+                Some(_) => uws::LIBUS_UDP_LINUX_RECVERR,
+                None => 0,
+            };
             uws::udp::Socket::create(
                 loop_,
                 on_data,
@@ -600,7 +608,7 @@ impl UDPSocket {
                 on_recv_error,
                 &hostname_z,
                 config.port,
-                config.flags,
+                config.flags | recv_err,
                 Some(&mut err),
                 this_ptr.cast::<c_void>(),
             )
@@ -628,7 +636,7 @@ impl UDPSocket {
                     ))
                 };
                 let sys_err = SystemError {
-                    errno: errno_to_js(err),
+                    errno: errno_to_js(if is_fd { -err } else { err }),
                     code: BunString::static_(code),
                     message,
                     syscall: BunString::static_(syscall),
@@ -1861,9 +1869,7 @@ fn dgram_not_supported() -> bun_sys::Error {
     bun_sys::Error::from_code_int(SystemErrno::ENOTSUP as c_int, bun_sys::Tag::open)
 }
 
-/// `(fd)` → whether a live `UDPSocket` already owns this descriptor. Backs
-/// node:dgram's synchronous EEXIST check on `bind({ fd })` so it does not have
-/// to keep a second, per-VM copy of DGRAM_FDS.
+/// `(fd)` → whether a live `UDPSocket` already owns this descriptor.
 pub(crate) fn dgram_is_fd_adopted(fd: i32) -> bool {
     #[cfg(not(windows))]
     {
@@ -1871,8 +1877,7 @@ pub(crate) fn dgram_is_fd_adopted(fd: i32) -> bool {
     }
     #[cfg(windows)]
     {
-        // The registry is POSIX-only; on Windows the async adoption path
-        // reports EEXIST itself and Node skips the sync-throw test.
+        // The registry is POSIX-only.
         let _ = fd;
         false
     }

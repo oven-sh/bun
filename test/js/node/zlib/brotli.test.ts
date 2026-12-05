@@ -194,11 +194,11 @@ it("compresses short inputs", () => {
   const lengths = [0, 1, 2, 3, 4, 15, 16, 17, 64, 200, 1000, 3000];
   const row = quality => lengths.map(length => roundTrip(text.subarray(0, length), { [QUALITY]: quality }));
   expect(qualities.map(quality => row(quality).join())).toEqual([
-    "1 630906a9,5 0f938b84,6 9ac8a024,7 086a4429,8 e1a03a32,19 37882ea1,20 0d83f0a8,21 638e8cfe,68 a377100b,204 09b45c05,641 4b3bf569,1417 a1599778",
-    "1 630906a9,5 0f938b84,6 9ac8a024,7 086a4429,8 e1a03a32,19 37882ea1,20 0d83f0a8,21 638e8cfe,68 a377100b,170 58abd1d7,514 2697c2c5,1258 813afecc",
-    "1 630906a9,5 0f938b84,6 9ac8a024,7 086a4429,8 e1a03a32,19 37882ea1,20 0d83f0a8,21 638e8cfe,68 a377100b,170 58abd1d7,514 2697c2c5,1122 df0c1400",
-    "1 630906a9,5 0f938b84,6 9ac8a024,7 086a4429,8 e1a03a32,15 1aec7020,15 30eda504,16 eccc31e3,61 6f7b02cf,126 003c12e9,506 475720d7,1122 df0c1400",
-    "1 630906a9,5 0f938b84,6 9ac8a024,7 086a4429,8 e1a03a32,15 1aec7020,15 30eda504,16 eccc31e3,61 6f7b02cf,126 003c12e9,445 8944ee39,1122 df0c1400",
+    "1 630906a9,5 0f938b84,6 9ac8a024,7 086a4429,8 e1a03a32,19 37882ea1,20 0d83f0a8,21 638e8cfe,68 a377100b,185 3b94175c,645 0c007204,1479 2bf09427",
+    "1 630906a9,5 0f938b84,6 9ac8a024,7 086a4429,8 e1a03a32,19 37882ea1,20 0d83f0a8,21 638e8cfe,68 a377100b,185 3b94175c,623 4bd7a5ba,1415 9d7d06f7",
+    "1 630906a9,5 0f938b84,6 9ac8a024,7 086a4429,8 e1a03a32,19 37882ea1,20 0d83f0a8,21 638e8cfe,68 a377100b,170 58abd1d7,515 d8dd36d6,1129 432274c0",
+    "1 630906a9,5 0f938b84,6 9ac8a024,7 086a4429,8 e1a03a32,15 1aec7020,15 30eda504,16 eccc31e3,61 6f7b02cf,126 003c12e9,510 2002f379,1129 432274c0",
+    "1 630906a9,5 0f938b84,6 9ac8a024,7 086a4429,8 e1a03a32,15 1aec7020,15 30eda504,16 eccc31e3,61 6f7b02cf,126 003c12e9,447 fa944089,1129 432274c0",
     "1 630906a9,5 0f938b84,6 9ac8a024,7 086a4429,8 e1a03a32,15 1aec7020,15 30eda504,16 eccc31e3,61 c94ddd50,126 003c12e9,444 cd89aa05,1051 f44a2c0d",
     "1 630906a9,5 0f938b84,6 9ac8a024,7 086a4429,8 e1a03a32,15 1aec7020,15 30eda504,16 eccc31e3,61 c94ddd50,126 003c12e9,444 cd89aa05,1051 f44a2c0d",
     "1 630906a9,5 0f938b84,6 9ac8a024,7 086a4429,8 e1a03a32,15 1aec7020,15 30eda504,16 eccc31e3,61 c94ddd50,126 003c12e9,444 cd89aa05,1051 f44a2c0d",
@@ -211,11 +211,11 @@ it("compresses short inputs", () => {
 
 it("compresses with the default window", () => {
   expect(qualities.map(quality => roundTrip(mixed, { [QUALITY]: quality }))).toEqual([
-    "31280 af6a4de2",
-    "28640 364f5962",
-    "26171 ab2af3f4",
-    "26168 1bf87c3a",
-    "25661 90678be7",
+    "35613 f818a4ff",
+    "34693 6268c0ab",
+    "26660 09070c9f",
+    "26658 398fd3c9",
+    "26121 daa8d516",
     "25265 3e93e3a5",
     "25265 3e93e3a5",
     "25253 f3b7acd1",
@@ -228,11 +228,11 @@ it("compresses with the default window", () => {
 
 it("compresses with a window of 10 bits", () => {
   expect(qualities.map(quality => roundTrip(mixed, { [QUALITY]: quality, [LGWIN]: 10 }))).toEqual([
-    "55231 fc71d46d",
-    "50361 05adb89d",
-    "36709 2b08a906",
-    "36703 689a620b",
-    "35490 fef731d4",
+    "46582 bea50de7",
+    "45595 0a973dc7",
+    "36836 5be4d23b",
+    "36830 ceacd4da",
+    "35511 dd2e1fd0",
     "35042 ecd94ec4",
     "35042 ecd94ec4",
     "34981 709858d4",
@@ -245,8 +245,8 @@ it("compresses with a window of 10 bits", () => {
 
 it("stores what does not compress", () => {
   expect(qualities.map(quality => roundTrip(noise, { [QUALITY]: quality }))).toEqual([
-    "65540 64d0bad2",
-    "65540 64d0bad2",
+    "65543 42bc25c0",
+    "65543 42bc25c0",
     "65543 e3080259",
     "65543 e3080259",
     "65543 e3080259",
@@ -263,7 +263,7 @@ it("stores what does not compress", () => {
 it("compresses with the hint of a large input", () => {
   const params = quality => ({ [QUALITY]: quality, [SIZE_HINT]: 1 << 20 });
   expect([4, 5, 6, 7, 9].map(quality => roundTrip(mixed, params(quality)))).toEqual([
-    "25661 90678be7",
+    "26121 daa8d516",
     "25265 3e93e3a5",
     "25265 3e93e3a5",
     "25253 f3b7acd1",
@@ -274,9 +274,9 @@ it("compresses with the hint of a large input", () => {
 it("compresses with a large window", () => {
   const params = quality => ({ [QUALITY]: quality, [SIZE_HINT]: 1 << 20, [LARGE_WINDOW]: 1, [LGWIN]: 25 });
   expect([2, 3, 4, 5, 6, 9, 10].map(quality => roundTrip(mixed, params(quality)))).toEqual([
-    "26171 18b38f54",
-    "26171 df300f1d",
-    "25664 b17982f8",
+    "26660 14111427",
+    "26661 7b13c750",
+    "26124 9467da80",
     "25268 08ad5737",
     "25268 08ad5737",
     "25199 5f231392",
@@ -287,11 +287,11 @@ it("compresses with a large window", () => {
 it("compresses with a dictionary", () => {
   const [dictionary, input] = [text.subarray(0, 15000), mixed.subarray(10000, 45000)];
   expect(qualities.map(quality => roundTrip(input, { [QUALITY]: quality }, dictionary))).toEqual([
-    "18168 26faaac6",
-    "17488 2de29d71",
-    "13660 a4229f6b",
-    "13644 dca70031",
-    "13639 9c4e4400",
+    "17932 d20d46f7",
+    "17369 6a4fe203",
+    "14004 92b0b080",
+    "13987 327d3cc9",
+    "13944 6fc78599",
     "13641 b7cd5b56",
     "13641 b7cd5b56",
     "13564 daf789f5",
@@ -323,12 +323,12 @@ it("compresses about 2 and 4 KiB", () => {
     [2, 3, 4].map(quality => roundTrip(text.subarray(0, length), { [QUALITY]: quality })).join(),
   );
   expect(answers).toEqual([
-    "848 3e928a75,827 b022b318,758 6848c77f",
-    "848 8f0aa8b2,827 2984044d,827 2984044d",
-    "847 7fa05e5f,827 ddb4cbb0,827 ddb4cbb0",
-    "1434 7ec9d458,1434 7ec9d458,1434 7ec9d458",
-    "1434 79f74136,1434 79f74136,1434 79f74136",
-    "1434 63bdeeb8,1434 63bdeeb8,1434 63bdeeb8",
+    "851 126daab7,833 195bf52c,766 a0db2344",
+    "851 39807beb,833 ab0badd0,833 ab0badd0",
+    "852 51ace368,833 df0347db,833 df0347db",
+    "1441 5aefd290,1441 5aefd290,1441 5aefd290",
+    "1441 e9d26a74,1441 e9d26a74,1441 e9d26a74",
+    "1441 e41da931,1441 e41da931,1441 e41da931",
   ]);
 });
 
@@ -369,7 +369,7 @@ it.each([
   [
     { [QUALITY]: 4 },
     "00010000000000000000000000000000000000000000000000000000000000000001000000ff000001000000000000",
-    "22 7b453f99",
+    "24 e626c281",
   ],
   [{ [QUALITY]: 5 }, "00000000000000000000000000283d0000000000", "14 559d7e60"],
   [{ [QUALITY]: 5, [SIZE_HINT]: 1 << 20 }, "ffffffffff213fffffffffff00000000", "20 e043ea45"],
@@ -582,14 +582,14 @@ it("follows the other parameters", () => {
   }
   answers["block 17"] = [4, 7].map(quality => roundTrip(mixed, { [QUALITY]: quality, [LGBLOCK]: 17 })).join();
   expect(answers).toEqual({
-    "block 17": "25661 90678be7,25253 f3b7acd1",
-    "font": "6615 15d117d1,6608 0cadc3a3,5766 095986f8",
-    "no contexts": "7580 cf003f20,7548 30a7ae21,6635 db49d93d",
-    "postfix 1, direct 3": "6614 5756e6e9,6607 b1a98be1,5769 9c561bac",
-    "postfix 3, direct 120": "6635 76ca10f1,6628 5208f864,5784 cad74027",
-    "window 17": "6615 6bde2059,6608 9da312e0",
-    "window 40": "6614 27a53be7,6607 92527d38",
-    "window 5": "7569 375df55b,6664 e8dbfed5",
+    "block 17": "26121 daa8d516,25253 f3b7acd1",
+    "font": "6660 7ab03213,6608 0cadc3a3,5766 095986f8",
+    "no contexts": "7656 b6d1b30f,7548 30a7ae21,6635 db49d93d",
+    "postfix 1, direct 3": "6658 24055c3f,6607 b1a98be1,5769 9c561bac",
+    "postfix 3, direct 120": "6689 23d96edb,6628 5208f864,5784 cad74027",
+    "window 17": "6659 60e2d5d2,6608 9da312e0",
+    "window 40": "6658 3f3ab435,6607 92527d38",
+    "window 5": "7590 49148e46,6664 e8dbfed5",
   });
 });
 
@@ -626,9 +626,9 @@ describe("lengths", () => {
       Buffer.concat([Buffer.alloc(1000 + length), unique.subarray(0, length)]),
     );
     expect([0, 1, 2].map(quality => roundTrips(inputs, { [QUALITY]: quality }))).toEqual([
-      "140416 e3f28b1d",
-      "120140 4d180f53",
-      "114470 db4cfe24",
+      "120793 c06f45b7",
+      "120793 c06f45b7",
+      "114498 226837c9",
     ]);
   });
 
@@ -637,8 +637,8 @@ describe("lengths", () => {
       Buffer.alloc(length, text),
     );
     expect([0, 1].map(quality => roundTrips(inputs, { [QUALITY]: quality }))).toEqual([
-      "141168 eecb820e",
-      "131321 4d0eeee8",
+      "158082 12c75de2",
+      "148426 eff98f38",
     ]);
   });
 
@@ -653,8 +653,8 @@ describe("lengths", () => {
     const record = i => Buffer.concat([noise.subarray(0, 20), unique.subarray(i * 4, i * 4 + 4)]);
     const inputs = around(2, 126, 130).map(length => Buffer.concat(Array.from({ length }, (_, i) => record(i))));
     expect([0, 1, 2, 3, 4].map(quality => roundTrips(inputs, { [QUALITY]: quality }))).toEqual([
-      "6745 4c165e65",
-      "4053 ca33027d",
+      "4119 e969843f",
+      "4103 50de415b",
       "3865 6f89e049",
       "3865 6f89e049",
       "3865 6f89e049",
@@ -666,13 +666,13 @@ describe("lengths", () => {
       [3000, 6209, 6210, 6250, 20000].map(length => Buffer.concat([Buffer.alloc(zeros), noise.subarray(0, length)])),
     );
     expect(inputs.map(input => roundTrip(input, { [QUALITY]: 0 })).join()).toBe(
-      "3110 2ad34680,6301 d5e37a0f,6338 3147b62c,6378 b292f6aa,20128 56d62187,3110 88cba62a,6301 09bc4db3,6302 26f27a80,6379 7fbd3774,20129 d8011453,3110 b378eba4,6301 eabb1a45,6302 c4d9eda4,6344 81ab6c1c,20130 9a8cf559,3442 b5e4e95a,6360 724805d0,6391 d871e7c0,6431 5532a496,20181 da5d3ac0",
+      "3098 3d17a319,6337 075f4618,6338 3147b62c,6378 b292f6aa,20014 471ad086,3098 0cafd880,6338 4d25885a,6339 d772d1f7,6379 7fbd3774,20014 f8d92aff,3098 75e5733e,6339 ab10ef81,6340 0989ac67,6380 eea1dc35,20014 4db8c869,3124 7f8e4878,6335 8fc4e808,6336 743782f2,6367 aee1f3a7,20017 f4aca6a7",
     );
   });
 
   it.each([
-    [10, 4096, "43492 0cc1e901"],
-    [22, 12287, "129906 e1a1828a"],
+    [10, 4096, "43937 a7a257ff"],
+    [22, 12287, "131051 7b385237"],
   ])("ends a meta-block in a window of %d bits after %d symbols at quality 2", (size, limit, expected) => {
     const inputs = short.slice(38, 50).map(length => {
       const input = Buffer.concat([Buffer.alloc(16384), text.subarray(0, 300)]);
@@ -713,9 +713,9 @@ describe("lengths", () => {
       ...lengths.map((length, i) => Buffer.alloc(length, i % 50)),
     ]);
     expect([0, 1, 2, 5, 10].map(quality => roundTrip(input, { [QUALITY]: quality }))).toEqual([
-      "29966 77ba463f",
-      "27712 45bff5e8",
-      "29606 60e501e0",
+      "29906 36db5c6b",
+      "28565 0e1fae5a",
+      "33429 0fbe4853",
       "21463 345c7ce2",
       "13973 560a1064",
     ]);
@@ -725,7 +725,7 @@ describe("lengths", () => {
     const inputs = [...around(2 ** 16, 3 * 2 ** 15, 2 ** 20), 1250000].map(length => Buffer.alloc(length, text));
     const row = quality => inputs.map(input => roundTrip(input, { [QUALITY]: quality })).join();
     expect([0, 5].map(row)).toEqual([
-      "10982 dd133af6,10982 ce1036b0,10982 61536006,10982 08c636fc,10976 a16d7472,10976 b785038d,10978 032115e7,10979 5e10c5f4,42184 8f895f98,42184 ed5e4cbc,42350 7927a4c8,42350 39f56438,44238 5794a09d",
+      "12640 ce2c1817,12640 8a9261f8,12643 fe960b61,12643 b8d5627e,12643 ae6ac5b9,12643 ac22d9df,12643 2fe8823e,12643 69abeb21,12643 ab2f0c5d,12643 a967103b,12643 04f213fa,12643 6c46ad19,12643 122fb550",
       "8504 fd136bf3,8550 669a98eb,8550 4f086092,8550 14cb18c4,8550 366b6c23,8550 69d213d8,8550 f0c71a4d,8550 ab04621b,8749 7684f8c3,8749 1533eb89,8749 9c2d3f7f,8749 3710fd0b,8749 23eeff85",
     ]);
   });
@@ -787,7 +787,7 @@ it("extends a copy with a short distance code into the next block of input", () 
     }
     return input;
   });
-  expect(roundTrips(inputs, { [QUALITY]: 3 })).toBe("49100 692b14f2");
+  expect(roundTrips(inputs, { [QUALITY]: 3 })).toBe("49934 7631be57");
 });
 
 it("extends a copy from a dictionary into the next block of input", () => {
@@ -796,24 +796,24 @@ it("extends a copy from a dictionary into the next block of input", () => {
 });
 
 it.each([
-  [0, "one kind of literal after many", [Buffer.alloc(98304, text), Buffer.alloc(1000, 255)], "11056 cc3117fe"],
+  [0, "one kind of literal after many", [Buffer.alloc(98304, text), Buffer.alloc(1000, 255)], "12667 da8f7ec3"],
   [
     0,
     "a block to store after 10 KiB of output",
     [Buffer.alloc(98304, text), noise.subarray(0, 9000), Buffer.alloc(200)],
-    "20050 00768a47",
+    "21846 bfbaf389",
   ],
   [
     0,
     "a match at the end of the first block",
     [noise.subarray(0, 16), Buffer.alloc(98280), "abc", noise.subarray(1, 16), Buffer.alloc(40)],
-    "113 4abdbd71",
+    "77 44ab4967",
   ],
   [
     0,
     "five bytes that differ in the last bit",
     ["0123456789abcdefghij0123456789?bcde", [0xe6], Buffer.alloc(200)],
-    "104 6c0d0d87",
+    "51 c8abc2de",
   ],
   [
     0,
@@ -824,16 +824,16 @@ it.each([
       "0123456789abcdefghijklmnopqrstQWERTYUIOPAS",
       Buffer.alloc(30, "a"),
     ],
-    "11063 ea19460d",
+    "12768 c551a5f8",
   ],
-  [1, "a copy that ends after five bytes", [Buffer.alloc(5), Buffer.alloc(200, noise.subarray(0, 20))], "43 f2091f30"],
+  [1, "a copy that ends after five bytes", [Buffer.alloc(5), Buffer.alloc(200, noise.subarray(0, 20))], "59 84a70479"],
   [
     2,
     "a word after many literals",
     ["ta", noise.subarray(0, 510), "throughout the", Buffer.alloc(900)],
     "557 39d7d6d4",
   ],
-  [2, "a long copy after many literals", [noise.subarray(0, 23000), Buffer.alloc(3000)], "23128 6116d55e"],
+  [2, "a long copy after many literals", [noise.subarray(0, 23000), Buffer.alloc(3000)], "23175 b460de62"],
   [
     4,
     "more than 64 KiB of literals",
@@ -936,19 +936,19 @@ it("stores some blocks and compresses others at quality 1", () => {
   const block = (kind, i) => (kind === "s" ? random.subarray(i << 17, (i + 1) << 17) : Buffer.alloc(1 << 17, text));
   const compress = kinds => `${kinds}: ${roundTrip(Buffer.concat(Array.from(kinds, block)), { [QUALITY]: 1 })}`;
   expect(["s", "ss", "sss", "sc", "ssc", "scs", "css", "csc"].map(compress)).toEqual([
-    "s: 131077 3741cc0d",
-    "ss: 262149 53c9b22e",
-    "sss: 393221 58cad9fb",
-    "sc: 141571 846a1d5d",
-    "ssc: 272646 30a8988e",
-    "scs: 272646 7f434bb8",
-    "css: 272646 349d5bf4",
-    "csc: 152071 da863d26",
+    "s: 131082 73f85d83",
+    "ss: 262163 1ff18045",
+    "sss: 393241 1544387f",
+    "sc: 145802 dd59817e",
+    "ssc: 277626 dc1c2f81",
+    "scs: 276883 7ff974d8",
+    "css: 273905 369808eb",
+    "csc: 157464 d72d1e4f",
   ]);
 });
 
 it.each([
-  [1, 65500, [1311, 1312], "65508 6e1a1e06,64224 092c8548"],
+  [1, 65500, [1311, 1312], "64210 faf7c1f4,64209 752d8c7c"],
   [5, 40000, [400, 401], "39618 bc9a4868,39617 7f3f9951"],
 ])("stores a block with just too many literals at quality %d", (quality, size, ones, expected) => {
   const inputs = ones.map(count => Buffer.from(noise.subarray(0, size)).fill(1, 0, count));
@@ -961,7 +961,7 @@ it.each([
 
 it("stores what repeats too late for quality 0", () => {
   const input = Buffer.concat([noise.subarray(0, 30000), noise.subarray(0, 30000)]);
-  expect(roundTrip(input, { [QUALITY]: 0 })).toBe("30075 16afea95");
+  expect(roundTrip(input, { [QUALITY]: 0 })).toBe("30244 525f9444");
 });
 
 const nearlyOutOfReach = once(() => Buffer.alloc(2 ** 26 - 4 - 257).fill(noise, 0, 400));
@@ -1071,10 +1071,10 @@ it("reaches as far back as the window allows", () => {
     return roundTrips(inputs, { [QUALITY]: quality, [LGWIN]: size });
   });
   expect(answers).toEqual([
-    "18954 68b241e5",
-    "15899 cb3f6c0e",
-    "12203 ad7741fb",
-    "12203 ad7741fb",
+    "12532 3efd3f03",
+    "12496 b6ab284a",
+    "12406 c4ea10e6",
+    "12406 c4ea10e6",
     "12203 ad7741fb",
     "12203 ad7741fb",
     "12203 ad7741fb",
@@ -1089,7 +1089,7 @@ it("reaches as far back as the window allows", () => {
 it("copies 2118 bytes from 250000 bytes back at quality 0", () => {
   const far = Buffer.concat([noise.subarray(0, 8), text.subarray(0, 2110).toReversed()]);
   const input = Buffer.concat([far, Buffer.alloc(250000 - far.length, text), far, noise.subarray(100, 120)]);
-  expect(roundTrip(input, { [QUALITY]: 0 })).toBe("12053 31c6890d");
+  expect(roundTrip(input, { [QUALITY]: 0 })).toBe("13817 cf301dce");
 });
 
 it("limits the length of prefix codes", () => {
@@ -1121,10 +1121,79 @@ it("limits the length of prefix codes", () => {
       { [QUALITY]: quality },
     );
   expect([0, 1, 2].map(quality => inputs.map(input => twice(input, quality)).join())).toEqual([
-    "54747 0e42aabd,92658 5c2251f6,153076 1b8667ff",
-    "50813 44c45294,88749 b74adfa0,147413 aeb53f23",
-    "25014 330224a1,42430 f9825e33,70582 21b985de",
+    "55422 68d07c32,89523 dc94cbc3,148032 537db09f",
+    "55422 68d07c32,89523 dc94cbc3,148032 537db09f",
+    "25076 670b6617,42695 0b9920d9,70925 0da5027f",
   ]);
+});
+
+describe.each([0, 1])("quality %d", quality => {
+  it.each([12, 16, 22])("writes the same if the end comes later, with a window of %d bits", async bits => {
+    const options = { params: { [QUALITY]: quality, [LGWIN]: bits } };
+    for (const size of [1, 100, 4096, 5000, 65536, 65537, 2 ** 18 + 100]) {
+      const input = Buffer.alloc(size, mixed);
+      const streamed = Buffer.concat(await zlib.createBrotliCompress(options).end(input).toArray());
+      expect(digest(streamed)).toBe(digest(zlib.brotliCompressSync(input, options)));
+    }
+  });
+
+  it("has the settings for short input again after a long write", () => {
+    const parts = [Buffer.alloc(250000, text), text.subarray(0, 4000)];
+    const size = (...some) =>
+      drive(
+        bare(ENCODE, { [QUALITY]: quality }),
+        some.map(it => [FLUSH, it]),
+        1 << 18,
+      ).length;
+    expect(size(...parts)).toBeLessThan(parts.reduce((sum, it) => sum + size(it), 5));
+  });
+
+  it.each([10, 13, 14, 16, 17])("stays in the window of %d bits of a stream that it continues", bits => {
+    const unit = bytesOf(2 ** bits + 100, i => noise[i % 65521] ^ (i / 65521));
+    const input = Buffer.concat([unit, unit]);
+    const first = drive(bare(ENCODE, { [QUALITY]: 5, [LGWIN]: bits }), [[FLUSH, text]], 1 << 16);
+    const params = { [QUALITY]: quality, [LGWIN]: bits, [STREAM_OFFSET]: text.length };
+    for (const steps of [
+      [[FINISH, input]],
+      [
+        [PROCESS, input],
+        [FINISH, Buffer.alloc(0)],
+      ],
+    ]) {
+      const back = decompress(Buffer.concat([first, drive(bare(ENCODE, params), steps, 1 << 16)]));
+      expect(back).toEqual(Buffer.concat([text, input]));
+    }
+  });
+
+  it.each([1, 50, 5000, 65536, 70000])("does not wait for more than %d bytes", size => {
+    const steps = [0, size].map(at => [PROCESS, mixed.subarray(at, at + size)]);
+    const [open, whole] = [steps, [...steps, [FINISH, Buffer.alloc(0)]]].map(it =>
+      drive(bare(ENCODE, { [QUALITY]: quality }), it, 1 << 12),
+    );
+    expect(whole.length - open.length).toBeWithin(1, 3);
+    expect(decompress(whole).equals(mixed.subarray(0, 2 * size))).toBe(true);
+  });
+
+  it.each([
+    ["shrinks a little", 0.96, bytesOf(60000, i => noise.readUInt16LE(i) % 180)],
+    [
+      "has short runs",
+      0.25,
+      Buffer.concat(Array.from(noise.subarray(0, 900), (it, i) => Buffer.alloc(5 + (it % 26), i * 7))),
+    ],
+    [
+      "has short periods",
+      0.4,
+      Buffer.concat(
+        noise
+          .toString("base64", 0, 900)
+          .match(/.../g)
+          .map(it => Buffer.from(it.repeat(6))),
+      ),
+    ],
+  ])("compresses what %s", (_, ratio, input) => {
+    expect(parseInt(roundTrip(input, { [QUALITY]: quality }))).toBeLessThan(ratio * input.length);
+  });
 });
 
 describe("literals that are equally frequent", () => {
@@ -1144,12 +1213,12 @@ describe("literals that are equally frequent", () => {
     const all = runs(counts);
     let end = 0;
     const inputs = counts.map(count => all.subarray(0, (end += count)));
-    expect(roundTrips(inputs, { [QUALITY]: 0 })).toBe("120838 8f1bbdc4");
+    expect(roundTrips(inputs, { [QUALITY]: 0 })).toBe("50481 710ab817");
   });
 
   it.each([
-    [[4, 10, 23], "5117 042ab525"],
-    [[10, 23, 57, 132], "6124 a1205831"],
+    [[4, 10, 23], "1859 382c1f0b"],
+    [[10, 23, 57, 132], "1810 8a8a681e"],
   ])("get their lengths if they are in order at sums of %j", (gaps, expected) => {
     const isSum = [true];
     for (let i = 1; i < 256; i++) isSum[i] = gaps.some(gap => isSum[i - gap]);
@@ -1161,21 +1230,21 @@ describe("literals that are equally frequent", () => {
     const inputs = [16400, 32743, 32744, 32745, 32746, 32747].map(count =>
       runs([count, ...Array(16 + (count % 5)).fill(1)]),
     );
-    expect(roundTrips(inputs, { [QUALITY]: 0 })).toBe("554 5d50caa8");
+    expect(roundTrips(inputs, { [QUALITY]: 0 })).toBe("277 ce62e5c2");
   });
 
   it("get their lengths next to one that is every other byte", () => {
     const others = shuffled(runs(Array.from(noise.subarray(0, 255), byte => 60 + 40 * (byte % 5))));
     const input = Buffer.from(new Uint16Array(others).buffer);
     expect([1, 3].map(quality => roundTrip(input, { [QUALITY]: quality }))).toEqual([
-      "45156 81a0d1b5",
-      "44610 41ed3a00",
+      "45542 818fbde2",
+      "44964 16094e81",
     ]);
   });
 
   it("get their lengths next to one that occurs more than 65536 times", () => {
     const input = Buffer.from(new Uint16Array(Buffer.alloc(70000, noise)).buffer);
-    expect(roundTrip(input, { [QUALITY]: 4, [LGWIN]: 10, [LGBLOCK]: 21 })).toBe("82838 1eaef64c");
+    expect(roundTrip(input, { [QUALITY]: 4, [LGWIN]: 10, [LGBLOCK]: 21 })).toBe("83437 4501513d");
   });
 
   it("are left alone if they are the last seven", () => {
@@ -1198,8 +1267,8 @@ it("has long copies after each few literals", () => {
   ]);
   const input = Buffer.concat(records.flat());
   expect([0, 1, 2, 3, 5].map(quality => roundTrip(input, { [QUALITY]: quality }))).toEqual([
-    "1406 125687ca",
-    "1190 86c01120",
+    "976 5309c27e",
+    "976 5309c27e",
     "950 ae368797",
     "950 ae368797",
     "950 ae368797",
@@ -1223,7 +1292,7 @@ it("has many literals and a long copy after about a thousand symbols", () => {
     ]),
   );
   expect([0, 2].map(quality => roundTrips(inputs, { [QUALITY]: quality }))).toEqual([
-    "26548 688acc02",
+    "20641 1aee0749",
     "19684 49676f67",
   ]);
 });
@@ -1255,7 +1324,7 @@ it("stores what hardly compresses", () => {
   });
   expect(
     [inputs.slice(22), inputs.slice(5, 9)].map((some, quality) => roundTrips(some, { [QUALITY]: quality })),
-  ).toEqual(["260620 28ccdd23", "261148 d3bd11e1"]);
+  ).toEqual(["262172 a9364720", "262172 47c05456"]);
 });
 
 it("goes by its matches and every 13th byte whether to compress", () => {
@@ -1421,7 +1490,7 @@ it.each([
 });
 
 it.each([
-  [4, 260, 512, 15, "120396 cf001d97"],
+  [4, 260, 512, 15, "130452 fbc4c1a2"],
   [10, 280, 120, 15, "28753 0b8097a8"],
   [10, 67, 200, 15, "8573 77087cbf"],
   [10, 64, 608, 31, "27173 3682f570"],
@@ -1733,7 +1802,7 @@ it("finds a far chunk again after a similar one at quality 3 in a large window",
   const digits = Buffer.from(noise.hexSlice());
   const parts = [chunk, digits.subarray(0, 32768), similar, digits.subarray(65536, 98304), Buffer.alloc(1000), chunk];
   const input = Buffer.concat([...parts, Buffer.alloc(40)]);
-  expect(roundTrip(input, { [QUALITY]: 3, [LARGE_WINDOW]: 1, [LGWIN]: 25 })).toBe("33999 c384e73d");
+  expect(roundTrip(input, { [QUALITY]: 3, [LARGE_WINDOW]: 1, [LGWIN]: 25 })).toBe("33736 c4708609");
 });
 
 it("reaches more than 16 MiB back", () => {
@@ -1811,10 +1880,10 @@ it("flushes and emits metadata", () => {
     return digest(compressed);
   });
   expect(answers).toEqual([
-    "42022 bb038424",
-    "38158 119d842e",
-    "26154 c35dcd38",
-    "25757 ce210525",
+    "40222 b0eed50f",
+    "39239 a8fa6bb9",
+    "29554 03910964",
+    "28773 5ad23f86",
     "24953 e7c6d890",
     "24906 b51979a8",
     "23910 910c2368",
@@ -1850,7 +1919,7 @@ it("continues another stream", () => {
     expect(zlib.brotliDecompressSync(Buffer.concat([first, second]))).toEqual(text.subarray(0, 9000));
     return digest(second);
   });
-  expect(answers).toEqual(["1387 20abd2c0", "1343 eccd2070", "1343 eccd2070", "1238 1a964749"]);
+  expect(answers).toEqual(["1399 6e46e979", "1343 eccd2070", "1343 eccd2070", "1238 1a964749"]);
 });
 
 it("continues a stream of quality 1, which has a larger window than was asked for", () => {
@@ -1870,7 +1939,7 @@ it.skipIf(isShortOfMemory)("writes more than 56 bits between two literals", () =
     Buffer.from("!"),
   ]);
   const params = { [QUALITY]: 4, [LARGE_WINDOW]: 1, [LGWIN]: 30, [STREAM_OFFSET]: 2 ** 30 };
-  expect(digest(zlib.brotliCompressSync(input, { params }))).toBe("4988 9deec83a");
+  expect(digest(zlib.brotliCompressSync(input, { params }))).toBe("5099 ebdebf17");
 });
 
 it.each([2, 5, 9, 11])("does not count on the distances of the stream it continues at quality %d", quality => {
@@ -1928,7 +1997,7 @@ it("takes the size of the input that follows metadata for a hint", () => {
     [METADATA, text.subarray(0, 3)],
     [FINISH, Buffer.alloc(1 << 20, text)],
   ];
-  expect(digest(drive(zlib.createBrotliCompress({ params: { [QUALITY]: 4 } }), steps, 1 << 16))).toBe("9552 343ea539");
+  expect(digest(drive(zlib.createBrotliCompress({ params: { [QUALITY]: 4 } }), steps, 1 << 16))).toBe("9601 44fc15ad");
 });
 
 it("emits metadata in several steps", () => {
@@ -2210,7 +2279,7 @@ it("finds the words of the static dictionary", () => {
   expect([
     ...[2, 4].map(quality => roundTrip(withSpaces, { [QUALITY]: quality, [LGWIN]: 10 })),
     ...[5, 10].map(quality => roundTrip(allWords(), { [QUALITY]: quality, [LGWIN]: 10 })),
-  ]).toEqual(["75532 b6209c0f", "52263 35edc8ab", "53114 63312b3e", "23221 769610c5"]);
+  ]).toEqual(["77586 06b94c2c", "53762 cad5a78a", "53114 63312b3e", "23221 769610c5"]);
 });
 
 it.each([
@@ -2241,7 +2310,7 @@ it("finds words right before a flush", () => {
   const chunks = Array.from(window(transformedWords().subarray(0, 12000), 19));
   const steps = [...chunks.map(chunk => [FLUSH, Buffer.concat([Buffer.alloc(80), chunk])]), [FINISH, Buffer.alloc(0)]];
   expect([2, 5].map(quality => roundTripInSteps(steps, { [QUALITY]: quality }))).toEqual([
-    "20114 fa967924",
+    "20141 9b3dcd2d",
     "18737 4f6917f9",
   ]);
 });
@@ -2268,11 +2337,11 @@ it("takes the more recent of two distances that both match up to the end", () =>
 
 it("finds a word for every transform", () => {
   expect(qualities.map(quality => roundTrip(transformedWords(), { [QUALITY]: quality }))).toEqual([
-    "17351 2df44e89",
-    "16968 f8acc7a0",
-    "16201 ad27437f",
-    "16201 ad27437f",
-    "16201 ad27437f",
+    "17941 51ec941e",
+    "17467 9cd37f46",
+    "16300 3a915871",
+    "16300 3a915871",
+    "16260 21b8b737",
     "12180 078d1f81",
     "12180 078d1f81",
     "12180 078d1f81",
@@ -2347,16 +2416,16 @@ describe("patchwork", () => {
 
   // Each seed leads to a decision of the encoder that no other test depends on.
   it.each([
-    [0, "12 159942 eed5d9d1,3240 37762 7a379a87,5071 80840 8eb31fde,8745 191 379cc8a7"],
-    [1, "769 78 985c5eb1,1561 340 54dfc55e"],
-    [2, "566 66055 348cae62,2822 89229 428b9f3c,4480 933 561fd28a,4834 3069 bfa715ee"],
+    [0, "12 183693 10bd8dad,3240 42280 50114689,5071 74198 6de7140c,8745 144 51990a62"],
+    [1, "769 87 42f41905,1561 336 41594eac"],
+    [2, "566 66473 c6500d08,2822 97101 494719d4,4480 935 02357d6c,4834 3092 7a080767"],
     [
       3,
-      "29 73 e7b2554f,423 20302 3284c673,507 143744 272f8768,543 873 e5845b25,1071 1023 a0176c05,3138 1203 fd8df8d8,6413 1448 f812d2d8,7203 20497 f6bfca5d,8593 12016 f112b26b",
+      "29 72 5aac87a1,423 19842 ebe79275,507 144499 8fa7fb66,543 875 eec0b0a7,1071 1018 73f9198b,3138 1205 1d64ee6e,6413 1462 6d2f3eac,7203 21966 efa8c513,8593 12526 6da9ab7e",
     ],
     [
       4,
-      "676 96192 d40113d5,3027 3095 d5806ad6,6793 2859 037aab5b,8350 1571 224f246b,8739 2464 72bd4260,9467 13696 2e983d31,10116 21 ee827abb",
+      "676 96210 170a7f96,3027 3089 a9d26974,6793 2859 037aab5b,8350 1575 4423a0f5,8739 2464 8d02b371,9467 13912 4a362cf2,10116 21 ee827abb",
     ],
     [
       5,
@@ -2674,7 +2743,7 @@ it("has a context mode for each block of a long insert", () => {
 it("decodes more than 64 KiB of short commands after the window is full", () => {
   const input = Buffer.concat([Buffer.alloc(1 << 18), noise, noise.toReversed()]);
   for (let at = 0; at < input.length; at += 64) input.fill(0, at, at + 12);
-  expect(roundTrip(input, { [QUALITY]: 1, [LGWIN]: 18 })).toBe("110437 e35598cb");
+  expect(roundTrip(input, { [QUALITY]: 1, [LGWIN]: 18 })).toBe("112497 fc1fa15a");
 });
 
 it.each([

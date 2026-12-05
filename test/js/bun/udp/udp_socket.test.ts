@@ -709,6 +709,43 @@ describe("udpSocket()", () => {
     expect(exitCode).toBe(0);
   });
 
+  // In its own process, so a failure can't hold up the test's own timeout.
+  test("setImmediate() runs between batches of datagrams", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const first = Promise.withResolvers();
+        let stopped = false;
+        // Every datagram is answered with one to the same socket, so a read never finds it empty.
+        const socket = await Bun.udpSocket({
+          hostname: "127.0.0.1",
+          socket: {
+            data(socket) {
+              first.resolve();
+              if (!stopped) socket.send("x", socket.port, "127.0.0.1");
+            },
+          },
+        });
+        for (let i = 0; i < 64; i++) socket.send("x", socket.port, "127.0.0.1");
+        await first.promise;
+        await new Promise(resolve => setImmediate(resolve));
+        stopped = true;
+        socket.close();
+        console.log("setImmediate ran");
+      `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+      timeout: 10_000,
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout.trim()).toBe("setImmediate ran");
+    expect(exitCode).toBe(0);
+  }, 20_000);
+
   // sendMany() iterates the input array and may run user JS (array index
   // getters, port `valueOf()`, address `toString()`). That user JS can
   // connect or disconnect the socket; sendMany must snapshot the connection
@@ -840,24 +877,19 @@ test("sendMany() sends every packet of a larger-than-one-batch call", async () =
   }
 });
 
-test("reading takes turns with the event loop", async () => {
-  const { promise, resolve, reject } = Promise.withResolvers<void>();
-  let received = 0;
-  let receivedInFirstTurn = Infinity;
-  using socket = await udpSocket({
-    hostname: "127.0.0.1",
-    socket: {
-      data(socket, data, port, address) {
-        if (received++ === 0) setImmediate(() => (receivedInFirstTurn = received));
-        if (received === 300) resolve();
-        else socket.send(data, port, address);
-      },
-      error: reject as any,
-    },
-  });
-  socket.send("a", socket.port, "127.0.0.1");
-  await promise;
-  expect(receivedInFirstTurn).toBeLessThan(300);
+// The range has the size of a batch. Elsewhere the loopback interface can refuse a datagram of such a burst.
+test.skipIf(!isLinux)("drain follows sendMany() wherever it stops short", async () => {
+  let drained = Promise.withResolvers<void>();
+  using peer = await udpSocket({ hostname: "127.0.0.1" });
+  using socket = await udpSocket({ socket: { drain: () => drained.resolve() } });
+  await drained.promise;
+  const tooLong = [Buffer.alloc(65530), peer.port, "127.0.0.1"];
+  for (let count = 200; count < 210; count++) {
+    drained = Promise.withResolvers();
+    expect(socket.sendMany([...Array(count).fill(["a", peer.port, "127.0.0.1"]).flat(), ...tooLong])).toBe(count);
+    await drained.promise;
+    expect(() => socket.sendMany(tooLong)).toThrowWithCode(Error, "EMSGSIZE");
+  }
 });
 
 test.skipIf(!isIPv6())("hostname can have a zone that the address has no use for", async () => {

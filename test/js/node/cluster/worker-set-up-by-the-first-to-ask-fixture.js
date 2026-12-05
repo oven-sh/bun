@@ -2,9 +2,9 @@ const kind = process.env.WORKER_KIND;
 if (kind === undefined) {
   const cluster = require("node:cluster");
   const lines = [];
-  // A worker cannot share a dgram socket on Windows: ENOTSUP, as in Node.js.
-  const kinds = ["requires-cluster", "net-only", "http-only", "net-then-cluster", "never-listens", "dgram-only", "dgram-exclusive", "dgram-not-a-worker"].filter(
-    k => k !== "dgram-only" || process.platform !== "win32",
+  // A worker cannot share or receive a dgram socket on Windows: ENOTSUP, as in Node.js.
+  const kinds = ["requires-cluster", "net-only", "http-only", "net-then-cluster", "never-listens", "dgram-only", "dgram-exclusive", "dgram-not-a-worker", "dgram-bind-sync", "dgram-received"].filter(
+    k => (k !== "dgram-only" && k !== "dgram-received") || process.platform !== "win32",
   );
   let left = kinds.length;
   const unfinished = new Map();
@@ -18,6 +18,10 @@ if (kind === undefined) {
     worker.on("online", () => seen.push("online"));
     worker.on("listening", address => seen.push(`listening ${typeof address.port} ${address.addressType}`));
     unfinished.set(k, seen);
+    if (k === "dgram-received") {
+      const socket = require("node:dgram").createSocket("udp4");
+      socket.bind(0, "127.0.0.1", () => worker.send("socket", socket, () => socket.close()));
+    }
     // A worker sends one message and exits when it is told that the message has come.
     worker.on("message", message => {
       seen.push(`message ${JSON.stringify(message)}`);
@@ -56,6 +60,11 @@ if (kind === undefined) {
   } else if (kind === "dgram-exclusive") {
     const socket = require("node:dgram").createSocket("udp4");
     socket.bind({ port: 0, address: "127.0.0.1", exclusive: true }, () => report(`after ${"NODE_UNIQUE_ID" in process.env} ${typeof socket.address().port}`));
+  } else if (kind === "dgram-bind-sync") {
+    const { port } = require("node:dgram").createSocket("udp4").bindSync({ address: "127.0.0.1" });
+    report(`after ${"NODE_UNIQUE_ID" in process.env} ${typeof port}`);
+  } else if (kind === "dgram-received") {
+    process.once("message", (_, socket) => report(`after ${"NODE_UNIQUE_ID" in process.env} ${typeof socket.address().port}`));
   } else if (kind === "dgram-not-a-worker") {
     require("node:cluster").isWorker = false;
     const socket = require("node:dgram").createSocket("udp4");

@@ -1260,13 +1260,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     p.log().add_error(
                         Some(p.source),
                         path.loc,
-                        b"cannot use macro in export statement",
+                        b"An \"export * from\" statement cannot import a macro",
                     );
                 } else if path.import_tag != ImportRecordTag::None {
                     p.log().add_error(
                         Some(p.source),
                         loc,
-                        b"cannot use export statement with \"type\" attribute",
+                        b"An \"export * from\" statement cannot have a \"type\" import attribute",
                     );
                 }
 
@@ -1315,13 +1315,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         p.log().add_error(
                             Some(p.source),
                             loc,
-                            b"export from cannot be used with \"type\": \"macro\"",
+                            b"An \"export {...} from\" statement cannot import a macro",
                         );
                     } else if parsed_path.import_tag != ImportRecordTag::None {
                         p.log().add_error(
                             Some(p.source),
                             loc,
-                            b"export from cannot be used with \"type\" attribute",
+                            b"An \"export {...} from\" statement cannot have a \"type\" import attribute",
                         );
                     }
 

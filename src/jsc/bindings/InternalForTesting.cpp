@@ -25,6 +25,10 @@
 #endif
 #include <JavaScriptCore/HeapProfiler.h>
 #include <JavaScriptCore/ObjectConstructor.h>
+#if ENABLE(WEBASSEMBLY)
+#include <JavaScriptCore/JSWebAssemblyModule.h>
+#include <JavaScriptCore/WasmModule.h>
+#endif
 #if ENABLE(AOT)
 #include "BunAOTCompile.h"
 #include <JavaScriptCore/AOTBuiltinModules.h>
@@ -406,6 +410,40 @@ static void* spawnThreadsForTestingLoop(void* arg)
     return reinterpret_cast<void*>(result);
 }
 #endif
+
+// (module, other): see wasmModuleSharing in internal-for-testing.ts.
+JSC_DEFINE_HOST_FUNCTION(jsFunction_wasmModuleSharing, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+#if ENABLE(WEBASSEMBLY)
+    auto& vm = globalObject->vm();
+    auto put = [&](JSC::JSObject* object, ASCIILiteral name, JSValue value) {
+        object->putDirect(vm, JSC::Identifier::fromString(vm, name), value);
+    };
+    auto statistics = JSC::Wasm::Module::sharingStatistics();
+    JSC::JSObject* result = JSC::constructEmptyObject(globalObject);
+    put(result, "enabled"_s, jsBoolean(statistics.isEnabled));
+    put(result, "sharedModules"_s, jsNumber(statistics.sharedModules));
+    put(result, "recentModules"_s, jsNumber(statistics.recentModules));
+    put(result, "recentSourceBytes"_s, jsNumber(statistics.recentSourceBytes));
+    put(result, "bytesKeptForComparing"_s, jsNumber(statistics.bytesKeptForComparing));
+    auto* module = dynamicDowncast<JSC::JSWebAssemblyModule>(callFrame->argument(0));
+    if (!module)
+        return JSValue::encode(result);
+    auto* other = dynamicDowncast<JSC::JSWebAssemblyModule>(callFrame->argument(1));
+    JSC::Wasm::Module& native = module->module();
+    auto inFlight = native.tierUpsInFlight();
+    auto source = native.sharedSource();
+    put(result, "sharedSourceSize"_s, jsNumber(source.size));
+    put(result, "sharedSourceSizeKept"_s, jsNumber(source.sizeKept));
+    put(result, "isSameAsOther"_s, jsBoolean(other && &other->module() == &native));
+    put(result, "tierUpsInFlight"_s, jsNumber(inFlight.bbq + inFlight.omg + inFlight.osrEntry));
+    return JSValue::encode(result);
+#else
+    UNUSED_PARAM(globalObject);
+    UNUSED_PARAM(callFrame);
+    return JSValue::encode(jsUndefined());
+#endif
+}
 
 // (iterations, fd, parallelism, detach): see spawnThreadsForTesting in internal-for-testing.ts.
 JSC_DEFINE_HOST_FUNCTION(jsFunction_spawnThreadsForTesting, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))

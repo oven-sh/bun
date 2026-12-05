@@ -511,6 +511,7 @@ unsafe extern "C" {
     safe fn Bun__Process__resetArgv(global: &JSGlobalObject);
     safe fn Bun__TestFile__leaveModuleGraph(global: &JSGlobalObject);
     safe fn Zig__GlobalObject__retireDerivedRealmsForTestIsolation(global: &JSGlobalObject);
+    safe fn Bun__keepRecentWasmModulesForTestIsolation();
     safe fn Zig__GlobalObject__destructOnExit(global: &JSGlobalObject);
     safe fn WebWorker__teardownJSCVM(global: &JSGlobalObject);
 }
@@ -5247,6 +5248,14 @@ impl VirtualMachine {
     pub fn release_at_retirement(&self, release: Box<dyn FnOnce()>) {
         let at_retirement = &self.test_isolation_state.at_retirement;
         at_retirement.with_mut(|it| it.push(release));
+    }
+
+    /// `bun test --isolate`: each test file loads its modules again.
+    pub fn set_test_isolation_enabled(&self, enabled: bool) {
+        self.test_isolation_enabled.set(enabled);
+        if enabled {
+            Bun__keepRecentWasmModulesForTestIsolation();
+        }
     }
 
     /// Replaces the global object between test files so each file runs in a fresh realm.

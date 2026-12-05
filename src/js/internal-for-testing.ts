@@ -705,6 +705,37 @@ export function getWebStreamState(stream: ReadableStream | WritableStream): {
   }
 }
 
+/**
+ * JavaScriptCore's sharing of compiled WebAssembly modules (`BUN_JSC_useWasmModuleSharing`). The same bytes give the
+ * same native module, and the code compiled for it, while one is alive, in any realm or Worker of the process. In
+ * `bun test --isolate` that is from the first compile, and the native modules that were used last stay alive. Elsewhere
+ * it is from the second time the process compiles the bytes. `undefined` in a build without WebAssembly.
+ * - `enabled`: false without the JIT tiers whose code is what a shared native module saves.
+ * - `sharedModules`: the native modules of the process that the next caller with the same bytes gets.
+ * - `recentModules`, `recentSourceBytes`: the ones that are kept alive because they were used last, and their size.
+ * - `bytesKeptForComparing`: what the shared native modules keep of their source for no other purpose.
+ * - `sharedSourceSize`: the size of the bytes `module` was compiled from. 0 if its native module is not shared.
+ * - `sharedSourceSizeKept`: how many of them its native module keeps to compare with.
+ * - `isSameAsOther`: `other` has the same native module.
+ * - `tierUpsInFlight`: the compiles above the interpreter that functions of the native module wait for.
+ */
+export const wasmModuleSharing: (
+  module?: WebAssembly.Module,
+  other?: WebAssembly.Module,
+) =>
+  | {
+      enabled: boolean;
+      sharedModules: number;
+      recentModules: number;
+      recentSourceBytes: number;
+      bytesKeptForComparing: number;
+      sharedSourceSize?: number;
+      sharedSourceSizeKept?: number;
+      isSameAsOther?: boolean;
+      tierUpsInFlight?: number;
+    }
+  | undefined = $newCppFunction("InternalForTesting.cpp", "jsFunction_wasmModuleSharing", 2);
+
 export const arrayBufferViewHasBuffer = $newCppFunction(
   "InternalForTesting.cpp",
   "jsFunction_arrayBufferViewHasBuffer",

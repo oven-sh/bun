@@ -2802,7 +2802,7 @@ impl TestCommand {
         VirtualMachine::set_is_main_thread_vm(true);
 
         if ctx.test_options.isolate {
-            vm.test_isolation_enabled.set(true);
+            vm.set_test_isolation_enabled(true);
             vm.auto_killer.enabled.set(true);
         }
         vm.test_isolation_state

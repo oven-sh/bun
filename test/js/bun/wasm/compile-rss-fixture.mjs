@@ -118,7 +118,12 @@ for (let turnsAtBase = 0; turnsAtBase < 4 && performance.now() < baseDeadline; t
   base = Math.min(base, now);
 }
 // Each compile can add to what the unfixed thread keeps. The fixed build returns to the baseline either way.
+// Bytes that were compiled before are not compiled again while their module is alive, so each compile has an export
+// with another name.
+const exportName = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).indexOf(Buffer.from([7, 5, 1, 1, 0x66, 0, 0])) + 4;
+if (exportName < 4) throw new Error("expected an export section with one export named f");
 for (let i = 0; i < 12; i++) {
+  bytes[exportName] = 0x66 + i;
   let mod = await WebAssembly.compile(bytes);
   mod = null;
 }

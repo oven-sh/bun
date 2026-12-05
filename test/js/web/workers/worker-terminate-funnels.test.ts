@@ -19,7 +19,7 @@ const FAMILIES: Record<string, number> = {
   pool: 20,
   subprocess: 9,
   dns: 7,
-  loader: 15,
+  loader: 17,
   counted: 4,
 };
 

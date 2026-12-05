@@ -405,6 +405,83 @@ describe.concurrent("bun test --isolate", () => {
     expect(exitCode).toBe(0);
   });
 
+  // https://github.com/oven-sh/bun/issues/50055
+  // JavaScriptCore gives the same bytes the native module that is already compiled, with the code of its JIT tiers,
+  // while that native module is alive. Each file loads its modules again, so the runner has JavaScriptCore keep the
+  // native modules that were used last alive, and share a native module from its first compile.
+  test.each(isolateFlags)("with %s, WebAssembly that a file before compiled is not compiled again", async isolate => {
+    const compiles = (name: string) => `
+      import { wasmModuleSharing } from "bun:internal-for-testing";
+      import { module } from "./wasm.js";
+      test("${name}", () => {
+        const { enabled, sharedSourceSize, recentModules } = wasmModuleSharing(module);
+        console.log("${name}", JSON.stringify({ enabled, shared: sharedSourceSize > 0, recentModules }));
+      });
+    `;
+    // The collector runs while nothing that the files made keeps the native module alive.
+    const collects = (name: string) => `test("${name}", () => { Bun.gc(true); });`;
+    using dir = tempDir("isolate-wasm", {
+      // Like a package that compiles its module when it is imported: (func (export "f") (result i32) (i32.const 7))
+      "wasm.js": `
+        export const module = new WebAssembly.Module(new Uint8Array([
+          0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 5, 1, 0x60, 0, 1, 0x7f, 3, 2, 1, 0, 7, 5, 1, 1, 0x66, 0, 0, 10, 6, 1, 4, 0, 0x41, 7, 0x0b,
+        ]));
+      `,
+      "a.test.js": compiles("a"),
+      "b.test.js": collects("b"),
+      "c.test.js": collects("c"),
+      "d.test.js": compiles("d"),
+      "e.test.js": collects("e"),
+      "f.test.js": compiles("f"),
+    });
+    const names = ["a", "b", "c", "d", "e", "f"].map(name => `./${name}.test.js`);
+    // JavaScriptCore reports each module that it validates and compiles for the interpreter.
+    const run = async (env: Record<string, string>) => {
+      const { stdout, stderr, exitCode } = await runTests(String(dir), [isolate], names, {
+        ...bunEnv,
+        BUN_JSC_reportCompileTimes: "1",
+        ...env,
+      });
+      expect(stderr).toContain(" 6 pass\n 0 fail\n");
+      expect(exitCode).toBe(0);
+      return {
+        files: stdout.split("\n").filter(line => /^[adf] /.test(line)),
+        compiles: stderr.split("to validate module").length - 1,
+      };
+    };
+
+    const shared = await run({});
+    // Without a JIT tier for WebAssembly there is no compiled code to share, and nothing is.
+    const enabled = shared.files[0] === 'a {"enabled":true,"shared":true,"recentModules":1}';
+    const line = (name: string, isShared: boolean) =>
+      `${name} ${JSON.stringify({ enabled: isShared, shared: isShared, recentModules: +isShared })}`;
+    expect(shared).toEqual({
+      files: ["a", "d", "f"].map(name => line(name, enabled)),
+      compiles: enabled ? 1 : 3,
+    });
+    expect(await run({ BUN_JSC_useWasmModuleSharing: "0" })).toEqual({
+      files: ["a", "d", "f"].map(name => line(name, false)),
+      compiles: 3,
+    });
+  });
+
+  test("without --isolate, WebAssembly modules are not kept alive for later files", async () => {
+    using dir = tempDir("no-isolate-wasm", {
+      "a.test.js": `
+        import { wasmModuleSharing } from "bun:internal-for-testing";
+        test("a", () => {
+          const bytes = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
+          const modules = [new WebAssembly.Module(bytes), new WebAssembly.Module(bytes)];
+          const { enabled, sharedSourceSize, recentModules } = wasmModuleSharing(modules[1]);
+          console.log(JSON.stringify({ first: wasmModuleSharing(modules[0]).sharedSourceSize, second: sharedSourceSize === (enabled ? 8 : 0), recentModules }));
+        });
+      `,
+    });
+    const { stdout, exitCode } = await runTests(String(dir), [], ["./a.test.js"]);
+    expect(stdout).toContain('{"first":0,"second":true,"recentModules":0}\n');
+    expect(exitCode).toBe(0);
+  });
+
   // The cached module record carries each name as Latin-1 or UTF-16; the second file links from that record.
   test("with --isolate, cached module records keep short, Latin-1 and UTF-16 names", async () => {
     using dir = tempDir("isolate-module-names", {

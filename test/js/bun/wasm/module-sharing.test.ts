@@ -1,0 +1,307 @@
+import { expect, test } from "bun:test";
+import { wasmModuleSharing } from "bun:internal-for-testing";
+import { bunEnv, bunExe, tempDir } from "harness";
+import vm from "node:vm";
+
+// JavaScriptCore gives the same native module, and the code that its JIT tiers compiled for it, to everyone who
+// compiles the same bytes while that native module is alive (BUN_JSC_useWasmModuleSharing). The first time the
+// process sees some bytes it keeps nothing of them. From the second time on the native module can tell its bytes and
+// the next caller finds it. The sharing is per process, so every test here has bytes of its own (another export name).
+
+// False where WebAssembly has no JIT tier: there is no compiled code to share.
+const { enabled } = wasmModuleSharing()!;
+
+const leb = (n: number) => {
+  const bytes: number[] = [];
+  do {
+    bytes.push((n & 0x7f) | (n > 0x7f ? 0x80 : 0));
+    n >>>= 7;
+  } while (n);
+  return bytes;
+};
+const section = (id: number, body: number[]) => [id, ...leb(body.length), ...body];
+const name = (text: string) => [...leb(text.length), ...Buffer.from(text)];
+
+// (func (export `exportName`) (result i32) (i32.const `result`)), and a custom section behind the code.
+function moduleBytes(exportName: string, result = 7, trailer = "") {
+  return new Uint8Array([
+    ...[0, 0x61, 0x73, 0x6d, 1, 0, 0, 0],
+    ...section(1, [1, 0x60, 0, 1, 0x7f]),
+    ...section(3, [1, 0]),
+    ...section(7, [1, ...name(exportName), 0, 0]),
+    ...section(10, [1, 4, 0, 0x41, result, 0x0b]),
+    ...section(0, [...name("trailer"), ...Buffer.from(trailer)]),
+  ]);
+}
+
+const run = (module: WebAssembly.Module) =>
+  (Object.values(new WebAssembly.Instance(module).exports)[0] as () => number)();
+const isSame = (a: WebAssembly.Module, b: WebAssembly.Module) => wasmModuleSharing(a, b)!.isSameAsOther;
+const sharedSourceSize = (module: WebAssembly.Module) => wasmModuleSharing(module)!.sharedSourceSize;
+const response = (bytes: Uint8Array) => new Response(bytes, { headers: { "content-type": "application/wasm" } });
+
+const loaders: Record<string, (bytes: Uint8Array) => WebAssembly.Module | Promise<WebAssembly.Module>> = {
+  "new WebAssembly.Module": bytes => new WebAssembly.Module(bytes),
+  "WebAssembly.compile": bytes => WebAssembly.compile(bytes),
+  "WebAssembly.instantiate": async bytes => (await WebAssembly.instantiate(bytes)).module,
+  "WebAssembly.compileStreaming": bytes => WebAssembly.compileStreaming(response(bytes)),
+  "WebAssembly.instantiateStreaming": async bytes => (await WebAssembly.instantiateStreaming(response(bytes))).module,
+  "new WebAssembly.Module in another realm": bytes => vm.runInNewContext("new WebAssembly.Module(bytes)", { bytes }),
+};
+
+test.each(Object.keys(loaders))("%s: the third load of some bytes gets the native module of the second", async how => {
+  const load = loaders[how];
+  const bytes = moduleBytes(how);
+  const first = await load(bytes);
+  const second = await load(bytes);
+  const third = await load(bytes);
+  expect({
+    first: sharedSourceSize(first),
+    second: sharedSourceSize(second),
+    firstIsSecond: isSame(first, second),
+    thirdIsSecond: isSame(third, second),
+  }).toEqual({ first: 0, second: enabled ? bytes.length : 0, firstIsSecond: false, thirdIsSecond: enabled });
+  // What JavaScript sees is as before: an object for each call.
+  expect(third).not.toBe(second);
+  expect(WebAssembly.Module.exports(third)).toEqual([{ name: how, kind: "function" }]);
+  expect([run(first), run(second), run(third)]).toEqual([7, 7, 7]);
+});
+
+test("each way to compile finds the native module that another one made", async () => {
+  const bytes = moduleBytes("found by all");
+  new WebAssembly.Module(bytes);
+  const shared = new WebAssembly.Module(bytes);
+  const found: Record<string, boolean | undefined> = {};
+  for (const how in loaders) found[how] = isSame(await loaders[how](bytes), shared);
+  expect(found).toEqual(Object.fromEntries(Object.keys(loaders).map(how => [how, enabled])));
+  expect(WebAssembly.validate(bytes)).toBe(true);
+});
+
+test("WebAssembly.validate does not count as a time the bytes were compiled", () => {
+  const bytes = moduleBytes("validated");
+  for (let i = 0; i < 3; i++) expect(WebAssembly.validate(bytes)).toBe(true);
+  expect(sharedSourceSize(new WebAssembly.Module(bytes))).toBe(0);
+});
+
+test("bytes that differ give native modules that differ", () => {
+  // All four have the same sections before the code and a code section of the same size.
+  const variants = [
+    moduleBytes("variant", 7),
+    moduleBytes("variant", 9),
+    moduleBytes("variant", 7, "x"),
+    moduleBytes("variant", 7, "y"),
+  ];
+  const modules = variants.map(bytes => [new WebAssembly.Module(bytes), new WebAssembly.Module(bytes)]);
+  expect(modules.map(([, second]) => run(second))).toEqual([7, 9, 7, 7]);
+  for (let i = 0; i < variants.length; i++) {
+    const again = new WebAssembly.Module(variants[i]);
+    expect(modules.map(([, second]) => isSame(again, second))).toEqual(variants.map((_, j) => enabled && i === j));
+  }
+});
+
+test("a buffer that changed since it was compiled is compiled again", () => {
+  const bytes = moduleBytes("changed", 7);
+  new WebAssembly.Module(bytes);
+  const before = new WebAssembly.Module(bytes);
+  bytes[bytes.lastIndexOf(0x41) + 1] = 9;
+  const after = new WebAssembly.Module(bytes);
+  expect({ same: isSame(after, before), before: run(before), after: run(after) }).toEqual({
+    same: false,
+    before: 7,
+    after: 9,
+  });
+});
+
+// A module that is compiled with options is changed after it is made, so it is never one that another caller gets.
+test("a module that is compiled with options is not shared", async () => {
+  // (import "wasm:js-string" "length" (func (param externref) (result i32)))
+  // (func (export `exportName`) (param externref) (result i32) (call 0 (local.get 0)))
+  const withImport = (exportName: string) =>
+    new Uint8Array([
+      ...[0, 0x61, 0x73, 0x6d, 1, 0, 0, 0],
+      ...section(1, [1, 0x60, 1, 0x6f, 1, 0x7f]),
+      ...section(2, [1, ...name("wasm:js-string"), ...name("length"), 0, 0]),
+      ...section(3, [1, 0]),
+      ...section(7, [1, ...name(exportName), 0, 1]),
+      ...section(10, [1, 6, 0, 0x20, 0, 0x10, 0, 0x0b]),
+    ]);
+  const options = { builtins: ["js-string"] };
+  const imports = { "wasm:js-string": { length: () => -1 } };
+  // With the builtin, the import is the length of the string. Without, it is the function of the import object.
+  const length = (module: WebAssembly.Module, withBuiltin: boolean) =>
+    (Object.values(new WebAssembly.Instance(module, withBuiltin ? {} : imports).exports)[0] as Function)("four");
+  const withOptions: typeof loaders = {
+    "new WebAssembly.Module": bytes => new WebAssembly.Module(bytes, options),
+    "WebAssembly.compile": bytes => WebAssembly.compile(bytes, options),
+    "WebAssembly.instantiate": async bytes => (await WebAssembly.instantiate(bytes, {}, options)).module,
+    "WebAssembly.compileStreaming": bytes => WebAssembly.compileStreaming(response(bytes), options),
+    "WebAssembly.instantiateStreaming": async bytes =>
+      (await WebAssembly.instantiateStreaming(response(bytes), {}, options)).module,
+  };
+  for (const how in withOptions) {
+    const bytes = withImport(how);
+    const modules: WebAssembly.Module[] = [];
+    for (let i = 0; i < 3; i++) modules.push(await withOptions[how](bytes));
+    // The same bytes without options, while those are alive, and with options again after that.
+    new WebAssembly.Module(bytes);
+    const plain = new WebAssembly.Module(bytes);
+    const plainAgain = new WebAssembly.Module(bytes);
+    modules.push(await withOptions[how](bytes));
+    expect({
+      how,
+      shared: modules.map(sharedSourceSize),
+      same: modules.map((module, i) => modules.some((other, j) => i !== j && isSame(module, other))),
+      sameAsPlain: modules.map(module => isSame(module, plain)),
+      length: modules.map(module => length(module, true)),
+      plainIsShared: isSame(plainAgain, plain),
+      plainLength: length(plain, false),
+    }).toEqual({
+      how,
+      shared: [0, 0, 0, 0],
+      same: [false, false, false, false],
+      sameAsPlain: [false, false, false, false],
+      length: [4, 4, 4, 4],
+      plainIsShared: enabled,
+      plainLength: -1,
+    });
+  }
+});
+
+test("a Worker gets the native module that the main thread compiled", async () => {
+  const bytes = moduleBytes("worker");
+  new WebAssembly.Module(bytes);
+  const shared = new WebAssembly.Module(bytes);
+  const worker = new Worker(
+    URL.createObjectURL(new Blob(["onmessage = event => postMessage(new WebAssembly.Module(event.data));"])),
+  );
+  try {
+    const { promise, resolve, reject } = Promise.withResolvers<WebAssembly.Module>();
+    worker.onmessage = event => resolve(event.data);
+    worker.onerror = event => reject(event);
+    worker.postMessage(bytes);
+    expect(isSame(await promise, shared)).toBe(enabled);
+  } finally {
+    worker.terminate();
+  }
+});
+
+test.skipIf(!enabled)("the sharing keeps no native module alive", async () => {
+  const count = 64;
+  const before = wasmModuleSharing()!.sharedModules;
+  for (let i = 0; i < count; i++) {
+    const bytes = moduleBytes("collected " + i);
+    new WebAssembly.Module(bytes);
+    expect(sharedSourceSize(new WebAssembly.Module(bytes))).toBe(bytes.length);
+  }
+  // The native module dies when the collector sweeps the last WebAssembly.Module of it.
+  const deadline = performance.now() + 10_000;
+  while (wasmModuleSharing()!.sharedModules > before + count / 2 && performance.now() < deadline) {
+    Bun.gc(true);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  expect(wasmModuleSharing()!.sharedModules).toBeLessThanOrEqual(before + count / 2);
+  // `bun test --isolate` is what asks for more than that.
+  expect(wasmModuleSharing()!.recentModules).toBe(0);
+});
+
+test("BUN_JSC_useWasmModuleSharing=0 turns the sharing off", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const { wasmModuleSharing } = require("bun:internal-for-testing");
+        const bytes = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
+        const modules = [new WebAssembly.Module(bytes), new WebAssembly.Module(bytes), new WebAssembly.Module(bytes)];
+        console.log(JSON.stringify({
+          enabled: wasmModuleSharing().enabled,
+          same: wasmModuleSharing(modules[2], modules[1]).isSameAsOther,
+          shared: wasmModuleSharing().sharedModules,
+        }));
+      `,
+    ],
+    env: { ...bunEnv, BUN_JSC_useWasmModuleSharing: "0" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toEqual({ enabled: false, same: false, shared: 0 });
+  expect(exitCode).toBe(0);
+});
+
+// A native module can run in two threads: one that was posted to a Worker, or one that both compiled from the same
+// bytes. A function asks for its compile in the next tier once, and nobody asks again while that compile is pending.
+// The compiles a thread asked for are cancelled when the thread ends.
+test.skipIf(!enabled)(
+  "a Worker that ends does not leave functions of a shared native module waiting for a cancelled compile",
+  async () => {
+    using dir = tempDir("wasm-module-sharing", {
+      "main.mjs": `
+      import { wasmModuleSharing } from "bun:internal-for-testing";
+      const leb = n => { const b = []; do { b.push((n & 0x7f) | (n > 0x7f ? 0x80 : 0)); n >>>= 7; } while (n); return b; };
+      const section = (id, body) => [id, ...leb(body.length), ...body];
+      // Functions that are quick to ask for their compile and slow to compile: a loop of 300 turns, then 1500 additions.
+      //   (func (result i32) (local i32)
+      //     (loop (br_if 0 (i32.lt_u (local.tee 0 (i32.add (local.get 0) (i32.const 1))) (i32.const 300))))
+      //     (local.set 0 (i32.add (local.get 0) (i32.const 1))) ... 1500 times
+      //     (local.get 0))
+      const count = 48, additions = 1500;
+      const body = new Uint8Array(19 + additions * 7 + 3);
+      body.set([1, 1, 0x7f, 0x03, 0x40, 0x20, 0, 0x41, 1, 0x6a, 0x22, 0, 0x41, 0xac, 0x02, 0x49, 0x0d, 0, 0x0b]);
+      for (let i = 0; i < additions; i++) body.set([0x20, 0, 0x41, 1, 0x6a, 0x21, 0], 19 + i * 7);
+      body.set([0x20, 0, 0x0b], 19 + additions * 7);
+      const entry = [...leb(body.length), ...body];
+      const code = new Uint8Array(leb(count).length + count * entry.length);
+      code.set(leb(count));
+      for (let i = 0; i < count; i++) code.set(entry, code.length - (count - i) * entry.length);
+      const start = [
+        0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...section(1, [1, 0x60, 0, 1, 0x7f]),
+        ...section(3, [...leb(count), ...Array(count).fill(0)]),
+        ...section(7, [...leb(count), ...Array.from({ length: count }, (_, i) => [("f" + i).length, ...Buffer.from("f" + i), 0, ...leb(i)]).flat()]),
+        10, ...leb(code.length),
+      ];
+      const bytes = new Uint8Array(start.length + code.length);
+      bytes.set(start);
+      bytes.set(code, start.length);
+      const module = new WebAssembly.Module(bytes);
+      const worker = new Worker(new URL("./worker.mjs", import.meta.url));
+      const asked = await new Promise(resolve => {
+        worker.onmessage = event => resolve(event.data);
+        worker.postMessage(module);
+      });
+      await new Promise(resolve => worker.addEventListener("close", resolve));
+      // The compiles that were running when the Worker ended finish on their own.
+      let waiting;
+      const deadline = performance.now() + 10_000;
+      while ((waiting = wasmModuleSharing(module).tierUpsInFlight) && performance.now() < deadline)
+        await new Promise(resolve => setImmediate(resolve));
+      console.log(JSON.stringify({ askedForCompiles: asked > 0, waiting }));
+    `,
+      "worker.mjs": `
+      import { wasmModuleSharing } from "bun:internal-for-testing";
+      onmessage = event => {
+        const { exports } = new WebAssembly.Instance(event.data);
+        for (const f of Object.values(exports)) f();
+        postMessage(wasmModuleSharing(event.data).tierUpsInFlight);
+        process.exit(0);
+      };
+    `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.mjs"],
+      // One compiler thread: the Worker asks for compiles faster than they are done.
+      env: { ...bunEnv, BUN_JSC_numberOfWasmCompilerThreads: "1" },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual({ askedForCompiles: true, waiting: 0 });
+    expect(exitCode).toBe(0);
+  },
+  // The child compiles 48 large functions on one thread, which a debug build does in seconds.
+  30_000,
+);

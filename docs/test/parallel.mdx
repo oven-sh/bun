@@ -98,7 +98,11 @@ Without `--isolate` (the default), all files share one global and one module reg
 bun test --isolate=modules
 ```
 
-Keeps one global object for the whole run and gives each file its own copy of every module. JIT-compiled code belongs to a global object, so with `--isolate` every file starts over in the interpreter. With `--isolate=modules`, a file reuses the code that was compiled for earlier files.
+Keeps one global object for the whole run and gives each file its own copy of every module. JIT-compiled JavaScript belongs to a global object, so with `--isolate` every file starts over in the interpreter. With `--isolate=modules`, a file reuses the code that was compiled for earlier files.
+
+Compiled WebAssembly doesn't belong to a global object. In both modes, a file that compiles bytes an earlier file already compiled gets that compiled module, with its JIT-compiled code, instead of compiling the bytes again. Bun keeps the most recently used modules alive for this, up to 64 MB of `.wasm` in total per process. Each `--parallel` worker is its own process and compiles a module once.
+
+A module compiled with an options argument (`{ builtins: [...] }`) is never reused. Because the compiled code carries over, a function can run in a faster JIT tier in a later file than it did in the first one, so anything that depends on the tier, such as how deep a recursion goes before the stack overflows, can differ between files. Set `BUN_JSC_useWasmModuleSharing=0` to compile every module from scratch.
 
 |                                                                      | `--isolate`  | `--isolate=modules` |
 | -------------------------------------------------------------------- | ------------ | ------------------- |
@@ -108,7 +112,8 @@ Keeps one global object for the whole run and gives each file its own copy of ev
 | `globalThis`, built-ins (`Array.prototype`, `console`, `Date.now`)   | new per file | changes are undone  |
 | `process.env`, `process.cwd()`, listeners on `process`               | restored     | restored            |
 | Built-in modules (`node:fs`, `bun:sqlite`)                           | new per file | shared              |
-| JIT-compiled code                                                    | discarded    | kept                |
+| JIT-compiled JavaScript                                              | discarded    | kept                |
+| Compiled WebAssembly, for the same bytes                             | reused       | reused              |
 
 Use it with `--parallel` too: `bun test --parallel --isolate=modules`.
 

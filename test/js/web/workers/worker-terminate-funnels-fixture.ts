@@ -611,7 +611,14 @@ const FAMILIES: Record<string, Entry[]> = {
       `,
     },
     {
+      // An empty module with a custom section of random bytes: each is compiled on a compiler thread.
       name: "WebAssembly.instantiate settle",
+      phases: ["inside", "after"],
+      worker: `const bytes = () => new Uint8Array([0,97,115,109,1,0,0,0,0,9,0,...new Uint8Array(new Float64Array([Math.random()]).buffer)]); WebAssembly.instantiate(bytes()).then(() => hit(() => WebAssembly.instantiate(bytes())));`,
+    },
+    {
+      // Bytes that are compiled again while their module is alive get that module, and no compiler thread.
+      name: "WebAssembly.instantiate settle, of bytes that were compiled before",
       phases: ["inside", "after"],
       worker: `const bytes = new Uint8Array([0,97,115,109,1,0,0,0]); WebAssembly.instantiate(bytes).then(() => hit(() => WebAssembly.instantiate(bytes)));`,
     },

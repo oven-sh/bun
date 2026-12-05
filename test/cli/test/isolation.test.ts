@@ -450,18 +450,21 @@ describe.concurrent("bun test --isolate", () => {
       };
     };
 
-    const shared = await run({});
-    // Without a JIT tier for WebAssembly there is no compiled code to share, and nothing is.
-    const enabled = shared.files[0] === 'a {"enabled":true,"shared":true,"recentModules":1}';
     const line = (name: string, isShared: boolean) =>
       `${name} ${JSON.stringify({ enabled: isShared, shared: isShared, recentModules: +isShared })}`;
+    // Each of the three files compiles the module. A run under `--aot` validates it once more, when it compiles the
+    // files ahead of time.
+    const unshared = await run({ BUN_JSC_useWasmModuleSharing: "0" });
+    expect(unshared.files).toEqual(["a", "d", "f"].map(name => line(name, false)));
+    expect(unshared.compiles).toBeGreaterThanOrEqual(3);
+
+    const shared = await run({});
+    // Where nothing is shared, the run is as the one above: without a JIT tier for WebAssembly there is no compiled
+    // code to share, and a run under `--aot` looks for the module's code in what it compiled ahead of time.
+    const enabled = shared.files[0] === line("a", true);
     expect(shared).toEqual({
       files: ["a", "d", "f"].map(name => line(name, enabled)),
-      compiles: enabled ? 1 : 3,
-    });
-    expect(await run({ BUN_JSC_useWasmModuleSharing: "0" })).toEqual({
-      files: ["a", "d", "f"].map(name => line(name, false)),
-      compiles: 3,
+      compiles: enabled ? unshared.compiles - 2 : unshared.compiles,
     });
   });
 

@@ -149,9 +149,9 @@ or from the root `package.json`, next to the workspace globs:
 
 (entries are workspace paths or package names)
 
-Bun then puts every package that workspace needs, directly or through other workspaces, in its own `node_modules`, so that folder is a complete tree. Those packages are real copies, not hardlinks to the cache, so a tool that rewrites them can't change the cache or other projects. The other workspaces still hoist to the root.
+Bun then puts every package that workspace needs, directly, transitively or through other workspaces, in its own `node_modules`, so that folder is a complete tree. Those packages are real copies, not hardlinks to the cache, so a tool that rewrites them can't change the cache or other projects. The other workspaces still hoist to the root.
 
-The lockfile doesn't record the setting. Bun reads it from `package.json` on every install, `--frozen-lockfile` included. It has no effect with the isolated linker, where every package already sees only its own dependencies.
+The lockfile doesn't record the setting. Bun reads it from `package.json` on every install, `--frozen-lockfile` included. It has no effect with the isolated linker, where every package already gets a folder of its own dependencies.
 
 ## Share versions with Catalogs
 

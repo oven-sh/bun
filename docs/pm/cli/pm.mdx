@@ -258,10 +258,11 @@ Requires both `bun.lock` and `node_modules`. Bun skips packages that are in the 
 
 ## diff
 
-Show what changed between two versions of a package before you update it. Bun lists each changed file, then a summary of the changes a reviewer looks at first, such as a new `postinstall` script. Each side can be a registry spec, a local folder or a `.tgz`.
+Show what changed between two versions of a package before you update it. Bun prints a diff of each changed file, then a summary of the changes a reviewer looks at first, such as a new `postinstall` script. Each side can be a registry spec, a local folder or a `.tgz`.
 
 ```bash terminal icon="terminal"
 bun pm diff react                     # the version in bun.lock → latest
+bun pm diff react 19.0.0              # the version in bun.lock → 19.0.0
 bun pm diff react@18.2.0 19.0.0       # two published versions
 bun pm diff react@18.2.0..19.0.0      # same thing
 bun pm diff ./vendored-pkg pkg@2.1.0  # a folder against a published version
@@ -289,7 +290,7 @@ is-number@6.0.0 → is-number@7.0.0
 
 With one package name, Bun compares the version in `bun.lock` with `latest`, so `bun pm diff <pkg>` shows what an update would pull in. In a workspace, that's the version the workspace's own dependency resolved to. An alias such as `"legacy": "npm:pkg@1"` names the package behind it.
 
-A local folder with a `package.json` is compared as `bun pm pack` would publish it: the `files` field, `.npmignore` and `.gitignore` apply, so `node_modules` and build output are left out.
+A local folder with a `package.json` is compared as `bun pm pack` would publish it: the `files` field, `.npmignore` and `.gitignore` apply, so files that wouldn't ship, such as `node_modules`, are left out.
 
 Registry, scope and auth settings come from `bunfig.toml` and `.npmrc`, as for `bun install`. Outside a project, only registry specs and absolute or `./` paths work.
 
@@ -306,9 +307,9 @@ bun pm diff react-dom@18.2.0 18.3.1 '*.min.js'
 
 The summary at the end lists the changes worth a second look:
 
-- new `install` and `postinstall` scripts, and changed dependencies, entry points and `engines`
-- files that start to import `child_process`, `fs`, `net`, `http` or `vm`, and new package imports
-- more calls to `eval()`, `new Function()`, `process.env` or `fetch()`
+- new or changed lifecycle scripts, such as `postinstall`, and changes to dependencies, entry points, `engines` and other fields
+- files that start to import Node built-ins such as `child_process`, `fs`, `net`, `http` or `vm`, and new package imports
+- more uses of `eval()`, `new Function()`, `process.env` and network APIs such as `fetch()`
 - files that became executable, or text files that became binary
 - new terminal escape sequences, bidirectional-text controls and invisible characters
 
@@ -316,7 +317,7 @@ For a published version, `bun install` takes the dependencies, `bin`, `os` and `
 
 ### On a terminal
 
-Bun compares JavaScript, TypeScript, JSON and CSS by what the code means, and shows the lines as they are written:
+Bun compares JavaScript, TypeScript, JSON and CSS by what the code means. It shows JavaScript and TypeScript lines as they are written, and JSON and CSS reformatted, marked `normalized`:
 
 - A file with only reformatting, equivalent spellings (`'a'` and `"a"`, `1 + 1` and `2`) or a local renamed everywhere reads `formatting only`. In a file with other changes too, its header counts those lines as `folded`.
 - Comments, type annotations and changes to control flow are changes.
@@ -324,7 +325,7 @@ Bun compares JavaScript, TypeScript, JSON and CSS by what the code means, and sh
 - Minified files are printed one statement per line, so a `.min.js` diff shows only the lines that changed.
 - Escape sequences, control characters and invisible characters in a package are drawn as symbols such as `␛` and `‹U+202E›`, so a package can't take over your terminal.
 
-`--raw` compares the bytes as written.
+`--raw` compares the bytes as written. `-w` only hides spacing that can't change what runs, such as in a `.md` or `.d.ts` file: spacing in a Python, YAML or shell script is still shown. With `--raw`, `-w` hides spacing in every file.
 
 When the output is piped, or with `NO_COLOR`, it is a plain unified patch: `bun pm diff a b > changes.patch` applies with `git apply` or `patch -p1`. Binary files and source maps are listed under a `diff --bun` header, which both tools skip.
 

@@ -19,17 +19,12 @@ use windows::kernel32::{
     GetConsoleScreenBufferInfo, SetConsoleCursorPosition,
 };
 
-// Progress's terminal handle is the canonical `output::File` (vtable-backed
-// stderr/File from `OutputSinkVTable`). The duplicate `ProgressTerminalVTable`
-// from B-0 round 1 is removed; tty/ansi/winsize route through the new
-// `OutputSinkVTable` slots so `bun_core` stays T0 (no `bun_sys` dep).
 pub use crate::output::File;
-use crate::output::output_sink;
 
 impl File {
     /// Whether ANSI escape codes are supported — on unix this is `isatty()`;
     /// on Windows it requires `ENABLE_VIRTUAL_TERMINAL_PROCESSING` (set by
-    /// `Output.Source.init`). We route through the sink so the platform check
+    /// `Output.Source.init`). We route through `__bun_sys_isatty` so the platform check
     /// lives in `bun_sys`.
     #[inline]
     pub(crate) fn supports_ansi_escape_codes(self) -> bool {
@@ -49,13 +44,13 @@ impl File {
         }
         #[cfg(not(windows))]
         {
-            output_sink().is_terminal(self.fd())
+            crate::__bun_sys_isatty(self.fd())
         }
     }
     #[inline]
     #[cfg(windows)]
     pub(crate) fn is_tty(self) -> bool {
-        output_sink().is_terminal(self.fd())
+        crate::__bun_sys_isatty(self.fd())
     }
     /// Windows console HANDLE for the legacy `SetConsoleCursorPosition` path.
     #[cfg(windows)]
@@ -65,7 +60,7 @@ impl File {
     }
     #[inline]
     pub fn winsize(self) -> Option<crate::Winsize> {
-        output_sink().tty_winsize(self.fd())
+        crate::__bun_sys_tty_winsize(self.fd())
     }
 }
 

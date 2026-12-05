@@ -305,10 +305,12 @@ impl Vm for ThreadVm {
             let mut call = Call { content, serve };
             state.call.set(Some(NonNull::from(&mut call).cast()));
             let _call_guard = CallGuard(state, global);
-            let _scope = vm.enter_event_loop_scope();
             let kind = JSValue::js_number_from_int32(kind as i32);
-            let result = (state.handle.get().call(global, JSValue::UNDEFINED, &[kind]))
-                .map_err(|error| message_of(global, global.take_exception(error)))?;
+            let result = {
+                let _scope = vm.enter_event_loop_scope();
+                (state.handle.get().call(global, JSValue::UNDEFINED, &[kind]))
+                    .map_err(|error| message_of(global, global.take_exception(error)))?
+            };
             let mut returned = result;
             if let Some(promise) = result.as_any_promise() {
                 // Like `wait_for_promise`, but gives up on a promise that nothing can settle anymore. Node.js exits in

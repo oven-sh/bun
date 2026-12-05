@@ -46,7 +46,7 @@ pub use compiled_frames::{DecodedReport, ShortBuildId, keep_own_segments, report
 pub use stopped_builds::{BuildDescribers, DescribeBuild, report_stopped_builds};
 
 /// Link-time target for `bun_alloc::out_of_memory()` — declared
-/// `extern "Rust"` in `bun_alloc` (which is below this crate in the dep graph)
+/// with `declare_linked!` in `bun_alloc` (which is below this crate in the dep graph)
 /// and defined here.
 /// `pub(crate)` so external callers route through the T0 `bun_alloc` entry
 /// rather than bypassing it.
@@ -59,19 +59,19 @@ fn out_of_memory() -> ! {
     )
 }
 
-/// `extern "Rust"` symbol resolved by `bun_alloc::out_of_memory()` at link
+/// `declare_linked!` symbol resolved by `bun_alloc::out_of_memory()` at link
 /// time. Lives in `.text` (read-only) so memory corruption cannot redirect it.
 #[doc(hidden)]
-#[unsafe(no_mangle)]
-extern "Rust" fn __bun_crash_handler_out_of_memory() -> ! {
+#[bun_core::define_linked(bun_alloc)]
+fn __bun_crash_handler_out_of_memory() -> ! {
     out_of_memory()
 }
 
-/// `extern "Rust"` symbol resolved by `bun_core::dump_current_stack_trace()`
+/// `declare_linked!` symbol resolved by `bun_core::dump_current_stack_trace()`
 /// at link time. Lives in `.text` (read-only).
 #[doc(hidden)]
-#[unsafe(no_mangle)]
-extern "Rust" fn __bun_crash_handler_dump_stack_trace(
+#[bun_core::define_linked(bun_core)]
+fn __bun_crash_handler_dump_stack_trace(
     first_address: Option<usize>,
     limits: bun_core::DumpStackTraceOptions,
 ) {
@@ -543,7 +543,7 @@ mod draft {
     // to the bun_core (T0) copies. Re-export so `bun_crash_handler::{is_panicking,
     // sleep_forever_if_another_thread_is_crashing}` keeps resolving for any
     // out-of-tree callers. `dump_current_stack_trace` is intentionally NOT deduped:
-    // the bun_core version is an `extern "Rust"` dispatch shim, this crate's is the
+    // the bun_core version is a `declare_linked!` dispatch shim, this crate's is the
     // real impl (linked via `__bun_crash_handler_dump_stack_trace`).
     pub use bun_core::{is_panicking, sleep_forever_if_another_thread_is_crashing};
 
@@ -1862,8 +1862,7 @@ mod draft {
             }
             REPORTS_ABORTS.store(true, Ordering::Relaxed);
             bun_sys::windows::set_abort_handler(Some(handle_abort_windows));
-            // SAFETY: the reporter has the signature that the engine calls and is never unloaded.
-            unsafe { WTFSetAbortReporter(Some(report_abort_windows)) };
+            WTFSetAbortReporter(Some(report_abort_windows));
         }
     }
 
@@ -1873,7 +1872,7 @@ mod draft {
     fn install_hooks() {
         bun_core::CRASH_HANDLER_INSTALLED.store(true, Ordering::Relaxed);
         // T0 `bun_alloc::out_of_memory()` and `bun_core::dump_current_stack_trace()`
-        // reach this crate via link-time `extern "Rust"` symbols
+        // reach this crate via `declare_linked!` symbols
         // (`__bun_crash_handler_out_of_memory` / `__bun_crash_handler_dump_stack_trace`)
         // — no runtime registration needed.
         //
@@ -2093,12 +2092,10 @@ mod draft {
             }
             // SAFETY: no memory-safety preconditions; clears the top-level
             // filter back to the OS default.
-            unsafe {
-                bun_sys::windows::kernel32::SetUnhandledExceptionFilter(None);
-                if REPORTS_ABORTS.swap(false, Ordering::Relaxed) {
-                    bun_sys::windows::set_abort_handler(None);
-                    WTFSetAbortReporter(None);
-                }
+            unsafe { bun_sys::windows::kernel32::SetUnhandledExceptionFilter(None) };
+            if REPORTS_ABORTS.swap(false, Ordering::Relaxed) {
+                bun_sys::windows::set_abort_handler(None);
+                WTFSetAbortReporter(None);
             }
             return;
         }
@@ -2257,7 +2254,7 @@ mod draft {
 
     #[cfg(windows)]
     unsafe extern "C" {
-        fn WTFSetAbortReporter(reporter: Option<extern "C" fn()>);
+        safe fn WTFSetAbortReporter(reporter: Option<extern "C" fn()>);
     }
 
     /// An assertion of the engine that fails calls this in front of `abort()`: between the C runtime's reset and the

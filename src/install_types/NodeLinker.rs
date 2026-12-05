@@ -67,50 +67,19 @@ pub mod npm {
 // `ini` (T3) constructs PnpmMatcher from .npmrc `public-hoist-pattern` /
 // `hoist-pattern`. Moved down from `bun_install` so the npmrc loader does not
 // depend on the full package manager.
-//
-// Calling `bun_jsc::RegularExpression` (tier-6) directly would invert the
-// layering; that edge is broken with link-time `extern "Rust"`
-// (`__bun_regex_*`) defined `#[no_mangle]` in `bun_jsc::regular_expression`.
 // ══════════════════════════════════════════════════════════════════════════
 
 use core::cell::OnceCell;
-use core::ptr::NonNull;
 
 use bun_alloc::Arena;
 use bun_ast as ast;
 use bun_core::escape_reg_exp::escape_reg_exp_for_package_name_matching;
 use bun_core::{String as BunString, StringView, strings};
 
-// LAYERING: `bun_jsc::RegularExpression` (Yarr FFI) lives in a higher tier.
-// The bodies are defined `#[no_mangle]` in
-// `bun_jsc::regular_expression`; declared here as `extern "Rust"` and
-// resolved at link time.
-unsafe extern "Rust" {
-    /// Compile `pattern` with no flags. `None` ⇔ the pattern does not compile.
-    /// Initializes JSC first (idempotent), so it must only run from
-    /// [`RegularExpression::matches`]; see the type's docs.
-    safe fn __bun_regex_compile(pattern: &BunString) -> Option<NonNull<()>>;
-    fn __bun_regex_matches(regex: NonNull<()>, input: &BunString) -> bool;
-    fn __bun_regex_drop(regex: NonNull<()>);
-}
-
-/// Owned, type-erased compiled JSC regex; drops through the vtable.
-// FORWARD_DECL(b0): bun_jsc::RegularExpression — stored as raw NonNull<()>
-// (NOT Box<ZST>: a zero-sized opaque Box is a dangling sentinel that would
-// leak the real JSC allocation and skip its destructor).
-struct CompiledRegularExpression(NonNull<()>);
-
-impl Drop for CompiledRegularExpression {
-    fn drop(&mut self) {
-        // SAFETY: self.0 was produced by `__bun_regex_compile`; runs JSC destructor + free.
-        unsafe { __bun_regex_drop(self.0) }
-    }
-}
-
 /// A package-name pattern, compiled on first use.
 ///
 /// Matchers are built while bunfig.toml / .npmrc load, before the command
-/// initializes JSC. `__bun_regex_compile` initializes JSC, and the first
+/// initializes JSC. Compiling initializes JSC, and the first
 /// `jsc::initialize` of the process fixes JSC's options, so compiling here
 /// would drop the options the command passes later (`bun -p` needs eval mode
 /// to keep the script's completion value, `bun test --isolate` its JIT
@@ -122,21 +91,17 @@ pub struct RegularExpression {
     /// `None` if the pattern failed to compile; it then never matches. The
     /// escaping in [`create_matcher`] leaves Yarr's pattern size limit as the
     /// only way to fail.
-    compiled: OnceCell<Option<CompiledRegularExpression>>,
+    compiled: OnceCell<Option<bun_yarr::OwnedRegularExpression>>,
 }
 
 impl RegularExpression {
     fn matches(&self, input: &BunString) -> bool {
         let compiled = self.compiled.get_or_init(|| {
-            __bun_regex_compile(&StringView::borrow_utf8(&self.source))
-                .map(CompiledRegularExpression)
+            let pattern = StringView::borrow_utf8(&self.source);
+            bun_yarr::__bun_yarr_initialize();
+            bun_yarr::RegularExpression::init(&pattern, bun_yarr::Flags::None)
         });
-        match compiled {
-            // SAFETY: `regex.0` was produced by `__bun_regex_compile` and stays
-            // live until `regex` drops.
-            Some(regex) => unsafe { __bun_regex_matches(regex.0, input) },
-            None => false,
-        }
+        compiled.as_ref().is_some_and(|regex| regex.matches(input))
     }
 }
 

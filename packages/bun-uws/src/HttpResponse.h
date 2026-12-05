@@ -610,31 +610,12 @@ public:
             return;
         }
         httpResponseData->readPauseReasons &= ~reason;
-        if (httpResponseData->readPauseReasons & ~HttpResponseData<SSL>::READ_PAUSE_NESTED_TICK) {
+        if (httpResponseData->readPauseReasons) {
             return;
         }
-        if (!httpResponseData->readPauseReasons) {
-            Super::resume();
-        }
+        Super::resume();
         this->resetTimeout();
         setParked(false);
-    }
-
-    /* READ_PAUSE_NESTED_TICK, which leaves the timer and the writes as they are. */
-    void holdReads() {
-        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
-        if (!httpResponseData->isParserDetached()) {
-            us_socket_hold_reads((us_socket_t *) this);
-            httpResponseData->readPauseReasons |= HttpResponseData<SSL>::READ_PAUSE_NESTED_TICK;
-        }
-    }
-
-    void releaseReads() {
-        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
-        httpResponseData->readPauseReasons &= ~HttpResponseData<SSL>::READ_PAUSE_NESTED_TICK;
-        if (!httpResponseData->readPauseReasons) {
-            us_socket_release_reads((us_socket_t *) this);
-        }
     }
 
     /* node:http: unsent response bytes hold the reads, however many responses wait behind them (Node's socketOnDrain). */
@@ -941,8 +922,6 @@ public:
 
      /* Corks the response if possible. Leaves already corked socket be. */
     HttpResponse *cork(MoveOnlyFunction<void()> &&handler) {
-        auto hold = Super::holdClosedSockets();
-
         if (!Super::isCorked()) {
             LoopData *loopData = Super::getLoopData();
             Super::cork();
@@ -950,7 +929,7 @@ public:
 
             /* If we're no longer in a cork slot, either: (a) the handler wrote
              * large data that triggered an internal uncork, (b) our empty slot
-             * was stolen by another request during an await, or (c) we were
+             * was taken by a write to another socket, or (c) we were
              * upgraded to a WebSocket (upgrade() uncorked it). In all cases
              * our data (if any) was already flushed; nothing to do. After an
              * upgrade HttpResponseData is already destructed, so don't read it. */

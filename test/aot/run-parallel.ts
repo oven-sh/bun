@@ -1145,7 +1145,8 @@ async function measureGrowthOfBuild(
       start(
         countsInstructions ? ["perf", "stat", "-x,", "-e", "instructions:u", "-o", counted, "--", ...cmd] : cmd,
         folder,
-        environmentOfBuilds,
+        // What is freed goes back to the system on a timer: when that comes moves the peak by 30 MB.
+        { ...environmentOfBuilds, MIMALLOC_PURGE_DELAY: "0" },
         timeLimit(cmd, 8),
       ),
     );
@@ -1185,7 +1186,9 @@ async function measureGrowthOfBuild(
   let isReadable = process.platform === "linux";
   for (let turn = 0; turn < readingsOfPeak && isReadable; turn++) {
     for (const [index, { size, cmd, output }] of [built[0], built[2]].entries()) {
-      const told = await withSlot(() => startWatched(cmd, folder, environmentOfBuilds, timeLimit(cmd, 8)));
+      const told = await withSlot(() =>
+        startWatched(cmd, folder, { ...environmentOfBuilds, MIMALLOC_PURGE_DELAY: "0" }, timeLimit(cmd, 8)),
+      );
       const peak = mostResidentTold(told.output, output);
       if (peak === undefined)
         return {

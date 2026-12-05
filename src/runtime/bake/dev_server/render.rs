@@ -156,7 +156,6 @@ impl DevServer {
         // TODO: lazy structure caching since we are making these objects a lot
         let global = self.vm().global();
         let params_js_value = {
-            let mut params: router::MatchedParams = Default::default();
             let url_bunstr = match &req {
                 // SAFETY: r is a uws Request ptr valid for the duration of the handler callback
                 SavedRequestUnion::Stack(r) => bun_core::StringView::borrow_utf8((**r).url()),
@@ -165,6 +164,7 @@ impl DevServer {
             let url = url_bunstr.to_utf8();
             // Extract pathname from URL (remove protocol, host, query, hash)
             let pathname = extract_pathname_from_url(url.slice());
+            let mut params: router::MatchedParams = Default::default();
             if self.router.match_slow(pathname, &mut params).is_some() {
                 params.to_js(global)?
             } else {

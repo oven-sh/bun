@@ -25,21 +25,6 @@ use crate::Mutex;
 // MOVE_DOWN: io::Writer → bun_core (move-in pass) — re-exported as crate::io::Writer.
 use crate::io;
 
-// ──────────────────────────────────────────────────────────────────────────
-// Output sink (CYCLEBREAK §Debug-hook / §Dispatch cold path)
-//
-// `bun_sys::{File, create_file}` are higher-tier I/O primitives that `bun_core`
-// cannot name. The `bun_dispatch::link_interface!` `OutputSink[Sys]` (declared
-// at crate root) provides the seam; `bun_sys` supplies the `Sys` arm.
-// ──────────────────────────────────────────────────────────────────────────
-
-pub(crate) use crate::OutputSink;
-
-#[inline]
-pub(crate) fn output_sink() -> OutputSink {
-    OutputSink::SYS
-}
-
 /// Opaque file handle. Replaces `bun_sys::File` in this crate.
 /// repr matches `bun_sys::File` (transparent over a single Fd).
 #[derive(Clone, Copy)]
@@ -55,15 +40,14 @@ impl File {
     pub(crate) fn handle(self) -> Fd {
         self.0
     }
-    /// The process's stderr, via the sink (T0-safe).
     #[inline]
     pub fn stderr() -> Self {
-        output_sink().stderr()
+        File(Fd::stderr())
     }
     /// Write all bytes (best-effort: errors are swallowed). Progress.rs uses this.
     #[inline]
     pub(crate) fn write_all(self, bytes: &[u8]) -> crate::CrateResult<()> {
-        let _ = output_sink().write_all_quiet(self.0, bytes);
+        let _ = crate::__bun_sys_write_all_to_stdio(self.0, bytes);
         Ok(())
     }
     #[inline]
@@ -1219,7 +1203,7 @@ impl ScopedLogger {
 
         let fd = scoped_fd();
         let _lock = scoped_debug_writer::WRITE_LOCK.lock();
-        if !output_sink().write_all_quiet(fd, line.as_bytes()) {
+        if crate::__bun_sys_write_all_to_stdio(fd, line.as_bytes()).is_err() {
             // Write failure → disable scope.
             self.really_disable.store(true, Ordering::Relaxed);
         }
@@ -2318,7 +2302,7 @@ fn init_scoped_debug_writer_at_startup() {
 
             let path_fmt = strings::replace_owned(path, b"{pid}", &pid);
 
-            let fd: Fd = match output_sink().create_file(Fd::cwd(), &path_fmt) {
+            let fd: Fd = match crate::__bun_sys_create_file(Fd::cwd(), &path_fmt) {
                 Ok(fd) => fd,
                 Err(open_err) => panic(format_args!(
                     "Failed to open file for debug output: {} ({})",
@@ -2366,7 +2350,7 @@ pub fn err_fmt(formatter: impl fmt::Display) {
 // Stdin readers (CYCLEBREAK §Dispatch cold path)
 //
 // The concrete `File.Reader` lives in bun_sys; bun_core routes
-// the underlying `read(2)` through the [`OutputSinkVTable::read`] slot so the
+// the underlying `read(2)` through `__bun_sys_read` so the
 // `prompt`/`init`/`publish` callers can read stdin without naming bun_sys.
 // ──────────────────────────────────────────────────────────────────────────
 
@@ -2419,7 +2403,7 @@ impl BufferedStdin {
             let remaining = dest.len() - written;
             if remaining >= self.buf.len() {
                 // Large dest tail: bypass the buffer.
-                let n = output_sink().read(self.fd, &mut dest[written..])?;
+                let n = crate::__bun_sys_read(self.fd, &mut dest[written..])?;
                 if n == 0 {
                     return Ok(written);
                 }
@@ -2429,7 +2413,7 @@ impl BufferedStdin {
                 }
                 continue;
             }
-            self.end = output_sink().read(self.fd, &mut self.buf)?;
+            self.end = crate::__bun_sys_read(self.fd, &mut self.buf)?;
             self.start = 0;
             if self.end == 0 {
                 return Ok(written);
@@ -2485,7 +2469,7 @@ impl StdinReader {
     #[inline]
     pub fn take_byte(&mut self) -> crate::CrateResult<u8> {
         let mut one = [0u8; 1];
-        match output_sink().read(self.fd, &mut one)? {
+        match crate::__bun_sys_read(self.fd, &mut one)? {
             0 => Err(crate::CrateError::EndOfStream),
             _ => Ok(one[0]),
         }

@@ -570,7 +570,13 @@ fn end_of_another_archive_that_nobody_follows() {
         rest.iter().take_while(|&&it| it == 0).count()
     };
     let (usual, classic) = (Raw::stored("a", ""), end(1, 1000, (1 << 20) - 1022, b""));
-    for data in [archive64(&[Raw::stored("inner", "")], b""), classic.clone()] {
+    let apart = end(1, 46, 5, b"");
+    for data in [
+        archive64(&[Raw::stored("inner", "")], b""),
+        classic.clone(),
+        apart.clone(),
+        end(0, 0, 5, b""),
+    ] {
         assert_eq!(padding(&usual, 0, false, b"", &data), 0);
         assert_eq!(padding(&usual, 1, false, b"", &data), FAR);
         assert_eq!(padding(&usual, 0, true, b"", &data), FAR);
@@ -582,6 +588,11 @@ fn end_of_another_archive_that_nobody_follows() {
         };
         assert_eq!(padding(&with_field(41), 0, false, b"", &data), 0);
         assert_eq!(padding(&with_field(42), 0, false, b"", &data), FAR);
+        let named = |len| Raw::stored(vec![0x82; len], "");
+        let with_path = |len| named(len).both(|it| it.extra = unicode_path(&it.name, b"a"));
+        assert_eq!(padding(&named(300), 0, false, b"", &data), 0);
+        assert_eq!(padding(&with_path(35), 0, false, b"", &data), 0);
+        assert_eq!(padding(&with_path(36), 0, false, b"", &data), FAR);
     }
     let into_the_directory = patched(&classic, 2, 1u16);
     assert_eq!(padding(&usual, 0, false, b"", &into_the_directory), FAR);
@@ -590,7 +601,6 @@ fn end_of_another_archive_that_nobody_follows() {
         let entry = Raw::stored(name, "").with(|it| it.comment = comment.to_vec());
         entry.both(|it| it.flags = flags)
     };
-    let apart = end(1, 46, 5, b"");
     for (first, expected) in [
         (flagged("ö\t\n\r \x7f".as_bytes(), b"-", UTF8), 0),
         (flagged(b"\x1f\xff", b"\x1f\xff", 0), 0),
@@ -617,17 +627,17 @@ fn end_of_another_archive_that_nobody_follows() {
 fn end_of_another_archive() {
     const FAR: usize = Directory::LOOKBEHIND;
     let text = bytes![END, " is followed by text here"];
-    let padding = |entry: Raw, start: u64, known: usize| {
+    let padding_with = |text: &[u8], entry: Raw, start: u64, known: usize| {
         let (front, header) = halves(&[entry], 0);
         let (mut directory, offset) = (Directory::default(), start + front.len() as u64);
         directory.add(&member(&header), start).unwrap();
         let in_front = &front[front.len().saturating_sub(known)..];
-        let rest = directory.finish(offset, in_front, &text)?.to_vec();
+        let rest = directory.finish(offset, in_front, text)?.to_vec();
         if start < 1000 && known == usize::MAX {
             let all = bytes![vec![0; start as usize], front, rest];
             assert_eq!(Archive::open(&all[..]).unwrap().comment(), text);
         }
-        assert_eq!(directory.finish(offset, in_front, &text), Ok(&rest[..]));
+        assert_eq!(directory.finish(offset, in_front, text), Ok(&rest[..]));
         let padding = rest.iter().take_while(|&&it| it == 0).count();
         directory.add(&member(&header), start).unwrap();
         let more = directory.finish(1 << 20, b"", b"").unwrap();
@@ -635,14 +645,18 @@ fn end_of_another_archive() {
         assert!(more.len() <= directory.memory_cost());
         Ok(padding)
     };
+    let padding = |entry, start, known| padding_with(&text, entry, start, known);
     let inner = [Raw::stored("inner", "")];
     for start in [0, 100, 1 << 29] {
-        for nested in [archive(&inner), archive(&[])] {
-            assert_eq!(padding(Raw::stored("a", nested), start, usize::MAX), Ok(0));
+        let if_unknown = if start == 0 { 0 } else { FAR };
+        for (nested, expected) in [
+            (archive(&inner), if_unknown),
+            (archive(&[]), FAR),
+            (archive64(&inner, b""), FAR),
+        ] {
+            let padding = padding(Raw::stored("a", nested), start, usize::MAX);
+            assert_eq!(padding, Ok(expected));
         }
-        let points_at_unknown = Raw::stored("a", archive64(&inner, b""));
-        let expected = if start == 0 { 0 } else { FAR };
-        assert_eq!(padding(points_at_unknown, start, usize::MAX), Ok(expected));
 
         let at = start as usize + 31;
         let (front, directory) = halves(&inner, at);
@@ -665,8 +679,8 @@ fn end_of_another_archive() {
             (&elsewhere, len + 22, 0),
             (&elsewhere, len + 21, FAR),
             (&wide, usize::MAX, FAR),
-            (&reaching(&[0, 81]), usize::MAX, 0),
-            (&reaching(&[0, 76]), usize::MAX, 0),
+            (&reaching(&[0, 81]), usize::MAX, if_unknown),
+            (&reaching(&[0, 76]), usize::MAX, if_unknown),
             (&reaching(&[0, 76, 81]), usize::MAX, FAR),
         ] {
             assert_eq!(padding(Raw::stored("a", data), start, known), Ok(expected));
@@ -681,8 +695,11 @@ fn end_of_another_archive() {
             (4, Ok(2 * FAR)),
             (6, Err(Problem::AmbiguousEnd)),
         ] {
-            let entry = commented(ends(count).collect());
-            assert_eq!(padding(entry, start, usize::MAX), expected);
+            let entry = || commented(ends(count).collect());
+            let refused = Err(Problem::AmbiguousEnd);
+            assert_eq!(padding(entry(), start, usize::MAX), refused);
+            let expected = if start == 0 { expected } else { refused };
+            assert_eq!(padding_with(b"", entry(), start, usize::MAX), expected);
         }
     }
 

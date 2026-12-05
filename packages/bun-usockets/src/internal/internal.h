@@ -277,11 +277,6 @@ int us_internal_loop_prepare_wait(us_loop_r loop);
 /* Must not allocate or free: the thread's heaps may be handed off to mimalloc's scavenger. */
 void us_internal_loop_wait(us_loop_r loop, const struct timespec *timeout, uint64_t now_ns, int will_idle);
 void us_internal_loop_dispatch(us_loop_r loop);
-#ifndef LIBUS_USE_IOCP
-/* A poll callback re-entered the loop (expect().rejects -> waitForPromise) before the outer tick dispatched its whole batch. Polling now
- * would overwrite the rest of it, and a one-shot poll in it would never fire again. Nonzero if there was a rest. */
-int us_internal_loop_dispatch_rest_of_batch(us_loop_r loop);
-#endif
 
 /* SSL loop data */
 void us_internal_init_loop_ssl_data(us_loop_r loop);
@@ -522,7 +517,7 @@ static inline int us_internal_socket_can_raw_write(struct us_socket_t *s) {
 }
 
 /* us_socket_adopt relocates a socket whose ext grows and retires the old block
- * (is_closed + adopted, prev -> replacement; freed by the outermost tick's
+ * (is_closed + adopted, prev -> replacement; freed by
  * us_internal_free_closed_sockets, so it is still readable mid-dispatch). A
  * callback may adopt more than once before returning, retiring each block in
  * turn, so walk the whole chain rather than one link: one link can land on a

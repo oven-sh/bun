@@ -103,24 +103,45 @@ pub fn vm_queue_task_after_yield(this: &VirtualMachine, task: crate::cpp_task::C
 }
 
 // HOST_EXPORT(Bun__handleRejectedPromise, c)
-/// `rejection_owner`: the `Bun.ModuleGraph` whose code rejected the promise
-/// (decided by promiseRejectionTracker when it happened), or null.
+/// GlobalObject::handleRejectedPromises, in the async context the promise was rejected in: only
+/// the handlers. `rejection_owner`: the `Bun.ModuleGraph` whose code rejected the promise (decided
+/// from that context), or null. Returns what to give [`finish_rejected_promise`].
 pub fn handle_rejected_promise(
     global: &JSGlobalObject,
     promise: &JSPromise,
     rejection_owner: JSValue,
-) {
+) -> crate::virtual_machine::AfterRejectionHandlers {
     crate::mark_binding!();
 
     let result = promise.result(global.vm());
-    let jsc_vm = global.bun_vm();
 
     // this seems to happen in some cases when GC is running
     if result.is_empty() {
-        return;
+        return crate::virtual_machine::AfterRejectionHandlers::Nothing;
     }
 
-    jsc_vm.unhandled_rejection_owned(global, result, promise.to_js(), rejection_owner);
+    global.bun_vm().call_unhandled_rejection_handlers(
+        global,
+        result,
+        promise.to_js(),
+        rejection_owner,
+    )
+}
+
+// HOST_EXPORT(Bun__finishRejectedPromise, c)
+/// GlobalObject::handleRejectedPromises, back in the async context it was called in.
+pub fn finish_rejected_promise(
+    global: &JSGlobalObject,
+    promise: &JSPromise,
+    what_is_left: crate::virtual_machine::AfterRejectionHandlers,
+) {
+    crate::mark_binding!();
+
+    let jsc_vm = global.bun_vm();
+    let result = promise.result(global.vm());
+    if !result.is_empty() {
+        jsc_vm.finish_unhandled_rejection(global, result, what_is_left);
+    }
     jsc_vm.auto_garbage_collect();
 }
 

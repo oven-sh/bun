@@ -647,7 +647,12 @@ const nativeCalls = [
       { file: inBindings("webcore/MessagePort.cpp") },
     ],
     callers: [
-      { file: "src/jsc/VirtualMachine.rs", caller: "unhandled_rejection_owned", times: 4, onBehalfOf: promises },
+      {
+        file: "src/jsc/VirtualMachine.rs",
+        caller: "call_unhandled_rejection_handlers",
+        times: 4,
+        onBehalfOf: promises,
+      },
       {
         file: inBindings("BunProcess.cpp"),
         caller: "Bun__promises__emitUnhandledRejectionWarning",

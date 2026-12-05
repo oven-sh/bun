@@ -187,11 +187,15 @@ static JSModuleGraph* graphGivenErrorsOf(JSModuleGraph* graph)
     return graph;
 }
 
+static JSModuleGraph* moduleGraphOfFrame(Zig::GlobalObject*, JSValue asyncContext, JSObject** enteredWith);
+
 // An error belongs to the graph whose context it happened in: the one that is current when the
 // promise is rejected.
-JSModuleGraph* moduleGraphRejecting(Zig::GlobalObject* globalObject)
+JSModuleGraph* moduleGraphRejecting(Zig::GlobalObject* globalObject, JSValue asyncContext)
 {
-    return graphGivenErrorsOf(currentModuleGraph(globalObject));
+    if (!globalObject->hasModuleGraphs())
+        return nullptr;
+    return graphGivenErrorsOf(moduleGraphOfFrame(globalObject, asyncContext, nullptr));
 }
 
 // ─── onError ─────────────────────────────────────────────────────────────────────────
@@ -220,6 +224,7 @@ static bool deliverToOnError(Zig::GlobalObject* globalObject, JSModuleGraph* gra
         // to the handler's owner and does not come back here (an onError that re-enters its graph with
         // `run()` and throws there would otherwise be handed its own throw, without end).
         thrown->setAsyncContext(vm, globalObject->m_asyncContextData.get()->getInternalField(0));
+        OutsideRejectionHandlersScope outsideRejection(globalObject);
         Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, thrown);
     }
     return true;
@@ -229,19 +234,18 @@ static bool deliverToOnError(Zig::GlobalObject* globalObject, JSModuleGraph* gra
 // `Bun.cron()` tick's, a module's that failed to load): whose it is, as the tracker would decide now.
 extern "C" EncodedJSValue Bun__ModuleGraph__rejecting(JSGlobalObject* lexicalGlobalObject)
 {
-    JSModuleGraph* graph = moduleGraphRejecting(defaultGlobalObject(lexicalGlobalObject));
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    JSModuleGraph* graph = moduleGraphRejecting(globalObject, globalObject->m_asyncContextData.get()->getInternalField(0));
     return JSValue::encode(graph ? JSValue(graph) : jsNull());
 }
 
 // VirtualMachine::unhandled_rejection, first: `owner` is what moduleGraphRejecting decided
-// when the promise was rejected. Returns whether a graph's onError took it.
+// from the context the promise was rejected in. Returns whether a graph's onError took it.
 extern "C" bool Bun__ModuleGraph__handleUnhandledRejection(JSGlobalObject* lexicalGlobalObject, EncodedJSValue reason, EncodedJSValue owner)
 {
     auto* graph = dynamicDowncast<JSModuleGraph>(JSValue::decode(owner));
     return graph && deliverToOnError(defaultGlobalObject(lexicalGlobalObject), graph, JSValue::decode(reason), "unhandledRejection"_s);
 }
-
-static JSModuleGraph* moduleGraphOfFrame(Zig::GlobalObject*, JSValue asyncContext, JSObject** enteredWith);
 
 // VirtualMachine::uncaught_exception, first. An exception is the graph's whose context it was thrown
 // in (the engine notes it on the Exception: by the time it is reported, whoever entered that context

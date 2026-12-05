@@ -98,6 +98,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             ExprKind::Object(props) => {
                 let (mut named, mut rest) = (Vec::new(), Value::default());
                 let mut spread = Value::default();
+                let mut folded = Value::default();
                 for prop in props.iter() {
                     let hir::Prop {
                         kind, key, value, ..
@@ -116,6 +117,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                             }
                             rest.join(&part.unnamed_parts());
                             spread.join(&part.without_parts());
+                            folded.join(&part.folded_parts());
                             named.extend(part.known_properties());
                         }
                         Some(name) => named.push((name, part)),
@@ -123,6 +125,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                     }
                 }
                 let mut object = Value::of_parts(named, rest);
+                object.join(&folded);
                 object.origins |= spread.origins;
                 join_sources(&mut object.sources, &spread.sources);
                 object

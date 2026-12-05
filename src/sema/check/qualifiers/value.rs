@@ -5,11 +5,12 @@ use crate::atom::Atom;
 use smallvec::SmallVec;
 use std::rc::Rc;
 
-/// Parts of parts are kept apart down to this depth. Those below it are one value.
+/// Parts of parts are told apart down to this depth.
 const MAX_DEPTH: u8 = 4;
 
-/// The same for the number of values in one.
-const MAX_SIZE: u32 = 64;
+/// The same for the number of values in one, in which one that has sources or parts counts as `STRUCTURED`.
+const MAX_SIZE: u32 = 512;
+const STRUCTURED: u32 = 16;
 
 /// The sources after these aren't followed.
 const MAX_SOURCES: usize = 12;
@@ -77,13 +78,17 @@ pub(super) struct Value {
 
 #[derive(Clone, Default, PartialEq, Debug)]
 struct Parts {
+    /// 0: there is only `folded`.
     depth: u8,
-    /// The number of values in it.
+    /// Up to `MAX_SIZE`.
     size: u32,
     /// Sorted.
     named: Vec<(u32, Value)>,
     /// The elements, and the properties that aren't in `named`.
     rest: Value,
+    /// What is too deep or too much to be told apart. Reading a property by its name doesn't lead to it: it would be
+    /// reported for other properties too.
+    folded: Value,
 }
 
 /// What a promise leads to.
@@ -141,11 +146,14 @@ impl Value {
 
     fn size(&self) -> u32 {
         let promised = self.promise.as_ref().map_or(0, |it| it.value.size());
-        1 + promised + self.parts.as_ref().map_or(0, |it| it.size)
+        let is_plain = self.sources.is_empty() && self.parts.is_none() && self.promise.is_none();
+        let own = if is_plain { 1 } else { STRUCTURED };
+        own + promised + self.parts.as_ref().map_or(0, |it| it.size)
     }
 
     fn depth(&self) -> u8 {
-        self.parts.as_ref().map_or(0, |it| it.depth)
+        let promised = self.promise.as_ref().map_or(0, |it| it.value.depth());
+        promised.max(self.parts.as_ref().map_or(0, |it| it.depth))
     }
 
     pub(super) fn is_unknown(&self) -> bool {
@@ -211,8 +219,7 @@ impl Value {
     pub(super) fn whole(&self) -> Value {
         let mut all = self.without_parts();
         if let Some(parts) = &self.parts {
-            all.join(&parts.rest.whole());
-            parts.named.iter().for_each(|it| all.join(&it.1.whole()));
+            all.join(&parts.whole());
         }
         if let Some(promise) = &self.promise {
             all.join(&promise.value.whole());
@@ -224,6 +231,46 @@ impl Value {
     pub(super) fn unnamed_parts(&self) -> Value {
         let parts = self.parts.as_ref();
         parts.map_or_else(Value::default, |it| it.rest.clone())
+    }
+
+    /// An object that holds `value` somewhere.
+    fn of_folded(value: &Value) -> Value {
+        let parts = Parts {
+            folded: value.whole(),
+            ..Parts::default()
+        };
+        match parts.folded.is_unknown() {
+            true => Value::default(),
+            false => parts.into_value(Value::default()),
+        }
+    }
+
+    /// What it holds that isn't told apart.
+    pub(super) fn folded_parts(&self) -> Value {
+        let parts = self.parts.as_ref();
+        parts.map_or_else(Value::default, |it| Value::of_folded(&it.folded))
+    }
+
+    /// The parts below `depth` aren't told apart.
+    fn limited(&self, depth: u8) -> Value {
+        if self.depth() <= depth {
+            return self.clone();
+        }
+        let parts = self.parts.as_ref().map(|it| match it.depth > depth {
+            true => Rc::new(it.limited(depth)),
+            false => Rc::clone(it),
+        });
+        let promise = self.promise.as_ref().map(|it| {
+            Rc::new(Promise {
+                value: it.value.limited(depth),
+                ..(**it).clone()
+            })
+        });
+        Value {
+            parts,
+            promise,
+            ..self.clone()
+        }
     }
 
     fn enter(&mut self, step: Atom) {
@@ -256,6 +303,7 @@ impl Value {
             },
             None => {
                 own.join(&parts.rest);
+                own.join(&Value::of_folded(&parts.folded));
                 parts.named.iter().for_each(|it| own.join(&it.1));
             }
         }
@@ -295,6 +343,7 @@ impl Value {
         {
             self.add_element(&parts.rest);
         }
+        self.join(&declared.folded_parts());
         self
     }
 
@@ -376,6 +425,7 @@ impl Value {
                 named.collect(),
                 parts.rest.with_passed(passed),
             ));
+            all.join(&Value::of_folded(&parts.folded.with_passed(passed)));
         }
         if let Some(promise) = &self.promise {
             all.join(&Value::of_promise(Promise {
@@ -390,30 +440,59 @@ impl Value {
 impl Parts {
     fn into_value(self, own: Value) -> Value {
         let mut parts = self;
-        let sizes = parts.named.iter().map(|it| it.1.size());
-        parts.size = sizes.sum::<u32>() + parts.rest.size();
-        let is_large = parts.depth > MAX_DEPTH || parts.size > MAX_SIZE;
-        let value = Value {
+        parts.measure();
+        if parts.depth > MAX_DEPTH {
+            parts = parts.limited(MAX_DEPTH);
+        }
+        while parts.size > MAX_SIZE && parts.depth > 1 {
+            parts = parts.limited(parts.depth - 1);
+        }
+        if parts.size > MAX_SIZE {
+            parts = Parts {
+                depth: 1,
+                folded: parts.whole(),
+                rest: parts.rest,
+                ..Parts::default()
+            };
+            parts.measure();
+        }
+        Value {
             parts: Some(Rc::new(parts)),
             ..own
-        };
-        match is_large {
-            true => {
-                // What it holds is no longer told from the object, which isn't opaque itself.
-                let rest = value.whole();
-                let parts = Parts {
-                    depth: 1,
-                    size: 1,
-                    named: Vec::new(),
-                    rest,
-                };
-                Value {
-                    parts: Some(Rc::new(parts)),
-                    ..value
-                }
-            }
-            false => value,
         }
+    }
+
+    fn measure(&mut self) {
+        let named = self.named.iter().map(|it| it.1.size());
+        let folded = u32::from(!self.folded.is_unknown());
+        self.size = named.sum::<u32>() + self.rest.size() + folded;
+    }
+
+    fn whole(&self) -> Value {
+        let mut all = self.folded.clone();
+        all.join(&self.rest.whole());
+        self.named.iter().for_each(|it| all.join(&it.1.whole()));
+        all
+    }
+
+    fn limited(&self, depth: u8) -> Parts {
+        let mut parts = match depth {
+            0 => Parts {
+                folded: self.whole(),
+                ..Parts::default()
+            },
+            _ => Parts {
+                depth,
+                named: (self.named.iter())
+                    .map(|it| (it.0, it.1.limited(depth - 1)))
+                    .collect(),
+                rest: self.rest.limited(depth - 1),
+                folded: self.folded.clone(),
+                ..Parts::default()
+            },
+        };
+        parts.measure();
+        parts
     }
 
     fn bounded(self) -> Option<Rc<Parts>> {
@@ -439,6 +518,7 @@ impl Parts {
             }
         }
         both.rest.join(&theirs.rest);
+        both.folded.join(&theirs.folded);
         both.depth = both.depth.max(theirs.depth);
         both
     }

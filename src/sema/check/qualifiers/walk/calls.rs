@@ -331,7 +331,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             }
             for decision in &summary.decisions {
                 let condition = self.state.condition.clone();
-                self.decide(at, decision, &condition);
+                self.decide(at, &name, decision, &condition);
             }
             if let Some(thrown) = &summary.thrown {
                 self.throw(&thrown.with_passed(&|_| Value::default()), at);
@@ -743,7 +743,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             for &source in &decision.sources {
                 condition.join(&from(source).whole());
             }
-            self.decide(self.range(e), decision, &condition);
+            self.decide(self.range(e), &name, decision, &condition);
         }
         if let Some(thrown) = &summary.thrown {
             self.throw(&thrown.with_passed(&from), self.range(e));
@@ -755,18 +755,23 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         result
     }
 
-    /// A call that `condition` decides about.
-    fn decide(&mut self, at: (u32, u32), decision: &Decision, condition: &Value) {
+    /// A call of `called` that `condition` decides about.
+    fn decide(&mut self, at: (u32, u32), called: &[u8], decision: &Decision, condition: &Value) {
         let Decision {
             function, least, ..
         } = decision;
+        let function: &[u8] = match function.is_empty() {
+            true => called,
+            false => function,
+        };
         let decisions = &mut self.summary.decisions;
         let mut known = decisions.iter_mut();
-        match known.find(|it| it.least == *least && it.function == *function) {
+        match known.find(|it| it.least == *least && *it.function == *function) {
             Some(known) => join_sources(&mut known.sources, &condition.sources),
             None => decisions.push(Decision {
+                function: function.into(),
+                least: *least,
                 sources: condition.sources.clone(),
-                ..decision.clone()
             }),
         }
         let vocabulary = self.analysis.vocabulary;

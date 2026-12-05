@@ -143,11 +143,14 @@ declare const isInteractive: boolean;
 const message = readQueue();
 if (message.from === "root") allow();
 if (isInteractive) allow();
+const allowArrow = (): void by user => {};
+if (message.from === "root") allowArrow();
 `,
     });
     expect(result).toEqual({
       errors: [
         "a.ts(8,30): error TS100801: The call of 'allow' is decided by a value from 'plugin', and it takes 'user' or more trusted.",
+        "a.ts(11,30): error TS100801: The call of 'allowArrow' is decided by a value from 'plugin', and it takes 'user' or more trusted.",
       ],
       exitCode: 1,
     });
@@ -395,6 +398,7 @@ async function expectMarkedLines(source: string, extra: Record<string, string> =
   expect(errors.filter(error => !/: error TS1008\d\d: /.test(error))).toEqual([]);
 }
 
+const literals = (count: number) => Array.from({ length: count }, (_, i) => `k${i}: "x"`).join(", ");
 const declarations = `
 declare function getCwd(): string by repo;
 declare function git(cwd: string by user): void;
@@ -604,6 +608,40 @@ function again(message: Message, times: number): void by user {
 }
 again(readQueue(), 2); // error
 again({ from: "me" }, 2);`,
+    "an object that is too deep or too large to follow": `
+declare function use(all: object by user): void;
+const deep = { a: { b: { c: { d: { e: getCwd() } }, name: "x" } }, name: "x" };
+git(deep.name);
+git(deep.a.b.name);
+use(deep.a.b.c.d); // error
+use(deep); // error
+use({ ...deep }); // error
+const wide = { ${literals(100)}, cwd: getCwd() };
+git(wide.k1);
+git(wide.cwd); // error
+const large = { ${literals(600)}, cwd: getCwd(), a: {} };
+git(large.k1);
+use(large); // error
+use({ ...large }); // error
+function passOn(all: string) {
+  return { ${literals(600)}, a: {}, all };
+}
+git(passOn(getCwd()).k1);
+use(passOn(getCwd())); // error
+interface Large { ${literals(600).replaceAll('"x"', "string by repo").replaceAll(",", ";")} }
+declare function readLarge(): Large;
+use(readLarge()); // error
+async function load() {
+  return { ${literals(600)} };
+}
+const context = { cwd: getCwd(), name: "x", config: load() };
+git(context.cwd); // error
+git(context.name);
+const rows = [${Array(8)
+      .fill(`{ ${literals(90)}, cwd: getCwd() }`)
+      .join(", ")}];
+for (const row of rows) git(row.k1);
+use(rows[0]); // error`,
     "a variable that another function assigns to": `
 function byCallback() {
   let p = "/tmp";

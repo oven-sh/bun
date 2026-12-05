@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
 import { wasmModuleSharing } from "bun:internal-for-testing";
+import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import vm from "node:vm";
 

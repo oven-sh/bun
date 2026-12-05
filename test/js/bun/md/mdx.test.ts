@@ -689,6 +689,50 @@ title: Integration
     expect(exitCode).toBe(0);
   });
 
+  test("TypeScript in module blocks runs and bundles", async () => {
+    using dir = tempDir("mdx-typescript", {
+      "entry.tsx": `
+        import { renderToStaticMarkup } from "react-dom/server";
+        import Page, { total } from "./page.mdx";
+        console.log(total, renderToStaticMarkup(<Page />));
+      `,
+      "page.mdx": [
+        'import type { Missing } from "./missing";',
+        'import { unused } from "./side";',
+        "export const total: number = 1 + 1;",
+        "export function label<T extends string>(value: T): T {",
+        "  return value;",
+        "}",
+        "",
+        "# Total {label(String(total))}",
+      ].join("\n"),
+      // TypeScript drops an import that nothing uses, so this never runs.
+      "side.ts": 'console.log("side effect"); export const unused = 1;',
+    });
+    linkNodeModules(String(dir));
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "entry.tsx"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), stderr }).toEqual({ stdout: "2 <h1>Total 2</h1>", stderr: "" });
+    expect(exitCode).toBe(0);
+
+    const result = await Bun.build({
+      entrypoints: [path.join(String(dir), "entry.tsx")],
+      target: "bun",
+      external: ["react", "react-dom"],
+    });
+    expect(result.logs).toEqual([]);
+    expect(result.success).toBe(true);
+    const bundled = await result.outputs[0].text();
+    expect(bundled).not.toContain("./missing");
+    expect(bundled).not.toContain("side effect");
+  });
+
   test("import/export heavy mdx entrypoint runtime test", async () => {
     using dir = tempDir("mdx-heavy", {
       "entry.tsx": `

@@ -18,8 +18,6 @@ import { locksEnvironment } from "./aot/hardened";
 import { ownTemporaryFolder } from "./aot/harness/temporary-folders";
 import { temporaryFolderThatInstalls } from "./aot/harness/without-installing-packages";
 
-export const BREAKING_CHANGES_BUN_1_2 = false;
-
 export const isMacOS = process.platform === "darwin";
 export const isLinux = process.platform === "linux";
 export const isFreeBSD = process.platform === "freebsd";
@@ -54,7 +52,6 @@ export const libcFamily: "glibc" | "musl" =
 export const isMusl = isLinux && libcFamily === "musl";
 export const isGlibc = isLinux && libcFamily === "glibc";
 export const isBuildKite = process.env.BUILDKITE === "true";
-export const isVerbose = process.env.DEBUG === "1";
 
 // Use these to mark a test as flaky or broken.
 // This will help us keep track of these tests.
@@ -813,6 +810,68 @@ export function substDrive(dir: string): Disposable & { root: string } {
     }
   }
   throw new Error("no free drive letter for subst");
+}
+
+const withoutProcFd = ["unshare", "-Urm", "sh", "-c", 'mount -t tmpfs none /proc/$$/fd && exec "$@"', "sh"];
+
+/** Whether `dirWithoutFdPaths` works here. */
+export function canHideFdPaths(): boolean {
+  // diskpart needs elevation, as does `net session`.
+  const cmd = isWindows ? ["net", "session"] : [...withoutProcFd, "true"];
+  return (
+    (isWindows || (isLinux && Bun.which("unshare") !== null)) &&
+    Bun.spawnSync({ cmd, stdio: ["ignore", "ignore", "ignore"] }).exitCode === 0
+  );
+}
+
+/**
+ * A place where the system can't say which path an open file has. On Linux, what runs behind `cmd` has an empty
+ * `/proc/self/fd`. On Windows, `dir` is a junction into a volume that has neither a drive letter nor a mount folder,
+ * which takes a few seconds to make and to remove.
+ */
+export function dirWithoutFdPaths(): Disposable & { dir: string; cmd: string[] } {
+  using stack = new DisposableStack();
+  let dir = String(stack.use(tempDir("no-fd-paths", {})));
+  if (isWindows) {
+    const run = (...cmd: string[]) => Bun.spawnSync({ cmd, stdio: ["ignore", "pipe", "pipe"] });
+    const script = join(dir, "diskpart.txt");
+    const diskpart = (...lines: string[]) => {
+      fs.writeFileSync(script, lines.join("\r\n") + "\r\n");
+      const deadline = Date.now() + 30_000;
+      let result;
+      // 11: nothing ran, because the Virtual Disk service is stopping after another diskpart.
+      do result = run("diskpart", "/s", script);
+      while (result.exitCode === 11 && Date.now() < deadline);
+      if (result.exitCode !== 0) throw new Error(`diskpart exited with ${result.exitCode}: ${result.stdout}`);
+    };
+    const vdisk = `vdisk file="${join(dir, "disk.vhd")}"`;
+    const label = basename(dir);
+    stack.defer(() => diskpart(`select ${vdisk}`, "detach vdisk"));
+    diskpart(
+      `create ${vdisk} maximum=256 type=expandable`,
+      `select ${vdisk}`,
+      "attach vdisk",
+      "create partition primary",
+      `format fs=ntfs label="${label}" quick`,
+    );
+    // `*** NO MOUNT POINTS ***`, in the language of the system.
+    const volume = Array.from(
+      `${run("mountvol").stdout}`.matchAll(/(\\\\\?\\Volume\{.{36}\}\\)\s+\*\*\*/g),
+      match => match[1],
+    ).find(volume => run("fsutil", "fsinfo", "volumeinfo", volume).stdout.includes(label));
+    if (!volume) throw new Error("the new volume is missing or has a name");
+    // Not to the root: Windows can take such a junction for a mount folder.
+    const junction = join(dir, "volume");
+    fs.mkdirSync(volume + "folder");
+    // `fs.symlinkSync` only makes junctions to drive letters.
+    if (run("cmd.exe", "/d", "/c", "mklink", "/J", junction, volume + "folder").exitCode !== 0) {
+      throw new Error("mklink failed");
+    }
+    stack.defer(() => fs.rmdirSync(junction));
+    dir = junction;
+  }
+  const kept = stack.move();
+  return { dir, cmd: isWindows ? [] : withoutProcFd, [Symbol.dispose]: () => kept.dispose() };
 }
 
 export function tempDirWithFilesAnon(filesOrAbsolutePathToCopyFolderFrom: DirectoryTree | string): string {

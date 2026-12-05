@@ -56,11 +56,11 @@ for (const [name, files] of Object.entries(projects)) {
     const answer = async (env: Record<string, string | undefined>, ...flags: string[]) => {
       const { stdout, stderr, exitCode } = await run([bunExe(), "test", "--isolate", ...flags], String(dir), env);
       const lines = (stdout + "\n" + stderr).split("\n");
-      const kept = lines.filter(line => /^SAID |^error: ENOENT|^ *\d+ (pass|fail|error)s?$/.test(line));
+      const kept = lines.filter(line => /^SAID |^error: Could not read|^ *\d+ (pass|fail|error)s?$/.test(line));
       return { lines: kept.map(line => line.trim()).sort(), exitCode };
     };
     const plain = await answer(bunEnv);
-    expect(plain.lines.join("\n")).toContain('ENOENT reading "bun:main"');
+    expect(plain.lines.join("\n")).toContain('Could not read "bun:main": No such file or directory (ENOENT)');
     for (const [form, words] of Object.entries(forms))
       expect({ form, ...(await answer({ ...bunEnv, BUN_DEBUG_TEST_AOT_WORDS: words }, "--aot")) }).toEqual({
         form,

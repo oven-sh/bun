@@ -9,7 +9,6 @@ use bun_paths::portable::from_portable_rooted;
 use bun_paths::{Path, from_portable};
 use bun_ptr::Unique;
 use bun_semver::{self as Semver, String as SemverString};
-use bun_sys::Fd;
 use bun_threading::thread_pool as ThreadPool;
 use std::borrow::Cow;
 
@@ -382,11 +381,11 @@ fn enqueue_git_for_checkout(
     let url = this.lockfile.str(&repository.repo);
     let clone_id = Task::Id::for_git_clone(url);
     let checkout_id = Task::Id::for_git_checkout(url, this.lockfile.str(&repository.resolved));
-    let repo_fd = this.git_repositories.get(&clone_id).copied();
-    let is_required = repo_fd.is_some() || this.is_package_required(dependency_id, package_id);
+    let is_cloned = this.git_repositories.contains_key(&clone_id);
+    let is_required = is_cloned || this.is_package_required(dependency_id, package_id);
     // --offline: decide before any queue registration, so an optional miss leaves
     // nothing behind and a later required edge still reaches the report
-    if repo_fd.is_none()
+    if !is_cloned
         && offline_git_miss(
             this,
             clone_id,
@@ -400,12 +399,11 @@ fn enqueue_git_for_checkout(
         return Ok(());
     }
 
-    if let Some(repo_fd) = repo_fd {
+    if is_cloned {
         let resolved = stored_string(this.lockfile.str(&repository.resolved));
         let task = enqueue_git_checkout(
             this,
             checkout_id,
-            repo_fd,
             Task::Subject::Package {
                 id: package_id,
                 reached_by: dependency_id,
@@ -2192,7 +2190,7 @@ fn bind_row_without_manifest(
             let url = this.lockfile.str(&dep.repo);
             let clone_id = Task::Id::for_git_clone(url);
 
-            if let Some(repo_fd) = this.git_repositories.get(&clone_id).copied() {
+            if this.git_repositories.contains_key(&clone_id) {
                 let needs_ctx = this.lockfile.awaits_resolve(id);
 
                 // Waits on a `git log` task; `run_tasks` fills `git_commits` and re-enters here.
@@ -2245,7 +2243,6 @@ fn bind_row_without_manifest(
                 let task = enqueue_git_checkout(
                     this,
                     checkout_id,
-                    repo_fd,
                     Task::Subject::Dependency(id),
                     alias,
                     &res,
@@ -2778,7 +2775,6 @@ fn enqueue_git_clone(
             name: stored_string(this.lockfile.str(&name)),
             url: stored_string(this.lockfile.str(&repository.repo)),
         },
-        repo: Fd::invalid(),
     };
     Task::Task::create(this, task_id, job)
 }
@@ -2805,7 +2801,6 @@ fn enqueue_git_commit(
 pub fn enqueue_git_checkout(
     this: &mut PackageManager,
     task_id: Task::Id,
-    dir: Fd,
     subject: Task::Subject,
     name: SemverString,
     resolution: &Resolution,
@@ -2830,7 +2825,6 @@ pub fn enqueue_git_checkout(
     });
     let job = Task::Job::GitCheckout {
         request: Task::GitCheckoutRequest {
-            repo_dir: dir,
             resolution: *resolution,
             subject,
             name: stored_string(this.lockfile.str(&name)),

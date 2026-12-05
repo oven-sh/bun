@@ -825,7 +825,7 @@ impl InitCommand {
             );
             if let Err(err) = print_result {
                 bun_core::pretty_errorln!(
-                    "package.json failed to write due to error {}",
+                    "<r><red>error<r><d>:<r> could not write package.json: {}",
                     err.name(),
                 );
                 package_json_file = None;
@@ -834,7 +834,7 @@ impl InitCommand {
             let written = package_json_writer.ctx.get_written();
             if let Err(err) = file.write_all(written) {
                 bun_core::pretty_errorln!(
-                    "package.json failed to write due to error {}",
+                    "<r><red>error<r><d>:<r> could not write package.json: {}",
                     bstr::BStr::new(err.name()),
                 );
                 package_json_file = None;
@@ -844,7 +844,7 @@ impl InitCommand {
                 bun_sys::ftruncate(file.fd(), i64::try_from(written.len()).expect("int cast"))
             {
                 bun_core::pretty_errorln!(
-                    "package.json failed to write due to error {}",
+                    "<r><red>error<r><d>:<r> could not write package.json: {}",
                     bstr::BStr::new(err.name()),
                 );
                 package_json_file = None;

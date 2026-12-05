@@ -1,9 +1,12 @@
 //! Plain versions of the kernels in src/jsc/bindings/highway_inflate.cpp.
 
+use core::array::from_fn;
 use core::cell::Cell;
+use core::iter::repeat_n;
 use core::mem::MaybeUninit;
 use core::slice::{from_raw_parts, from_raw_parts_mut};
 
+use bun_deflate::format::{PRECODE_ORDER, Slot, repeat_slot};
 use bun_highway::inflate::kind::{END, LENGTH, LITERALS, MASK, STOP};
 use bun_highway::inflate::{Distances, LANES, Lists, Litlens, ROWS};
 
@@ -21,6 +24,23 @@ thread_local! {
 #[unsafe(no_mangle)]
 extern "C" fn highway_inflate_is_supported() -> bool {
     IS_SUPPORTED.get()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn highway_inflate_precode(lens: u64, to: &mut MaybeUninit<[[u8; 128]; 4]>) -> bool {
+    let mut codes: [_; 19] = from_fn(|at| ((lens >> (3 * at)) as u8 % 8, PRECODE_ORDER[at]));
+    codes.sort_unstable();
+    let entries = (codes.iter()).flat_map(|it| repeat_n(it, (128 >> it.0) % 128));
+    let columns = to.write([[0; _]; _]);
+    for (index, &(len, symbol)) in (0u8..128).zip(entries.clone()) {
+        let Slot { base, extra_bits } = repeat_slot(symbol.into());
+        let repeated = if symbol > 16 { 0 } else { symbol };
+        let row = [len + extra_bits as u8, len, base as u8, repeated];
+        for (column, it) in columns.iter_mut().zip(row) {
+            column[usize::from(index.reverse_bits() / 2)] = it;
+        }
+    }
+    entries.count() == 128
 }
 
 /// The root, and the table for what is longer.

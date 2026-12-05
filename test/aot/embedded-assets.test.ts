@@ -1149,7 +1149,7 @@ console.log("imported, it answers as a file that is left out", (await load("clie
   }, 120_000);
 
   // Whoever may open every file sees no difference.
-  test.skipIf(!!without("an unprivileged user") || isWindows)(
+  test.skipIf(!!without("non-root user") || isWindows)(
     "a read of a file that cannot be opened keeps its warning",
     async () => {
       using dir = tempDir("aot-package-files-that-cannot-be-opened", {

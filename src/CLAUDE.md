@@ -196,7 +196,7 @@ source lint bans the `core::arch` intrinsics. A new kernel goes in
 or in a module of that crate if it brings types or code of its own (`webp.rs`, `checksums.rs`).
 The one exception is the assembly of the Brotli and zstd decoders in that crate: serial loops for
 which the compiler runs out of registers, each behind a CPU check, with a portable fallback. After a
-change to a compression kernel, run its proofs (`scripts/prove-kernels/README.md`).
+change to a compression kernel, run `scripts/prove-kernels/update.py`. A source lint fails until then.
 
 ```rust
 use bun_core::strings;

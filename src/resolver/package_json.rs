@@ -1973,7 +1973,7 @@ impl<'a> ESModule<'a> {
                             let result = &resolve_target_buf.0[0..len];
                             if let Some(log) = this.debug_logs.as_deref_mut() {
                                 log.add_note_fmt(format_args!(
-                                    "Subsituted \"{}\" for \"*\" in \".{}\" to get \".{}\" ",
+                                    "Substituted \"{}\" for \"*\" in \".{}\" to get \".{}\" ",
                                     bstr::BStr::new(subpath),
                                     bstr::BStr::new(str),
                                     bstr::BStr::new(result)

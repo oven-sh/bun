@@ -283,6 +283,19 @@ impl<B: PathBackend, S: PathStyle> GenericPath<B, S> {
     }
 }
 
+impl Path {
+    /// [`Self::resolve`], but keeps `..` on POSIX, which follows a link before it goes up.
+    pub fn resolve_as_os(base: &[u8], path: &[u8]) -> Path {
+        if cfg!(windows) || !crate::portable::has_dot_dot(path) {
+            Path::resolve(&[base, path])
+        } else if crate::is_absolute(path) {
+            Path::from(path)
+        } else {
+            Path::from_parts(&[base, path])
+        }
+    }
+}
+
 impl<B: PathBackend<Unit = u8>> GenericPath<B> {
     /// See [`crate::to_portable`]. Later edits write this platform's separator again.
     #[inline(always)]

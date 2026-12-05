@@ -17,11 +17,11 @@ use crate::memory::{self, Result};
 type CountByLength = [u32; MAX_CODE_LENGTH + 1];
 
 /// Hands out the codes of a canonical code, to the symbols in ascending order.
-pub(super) struct NextCodes([u16; MAX_CODE_LENGTH + 1]);
+struct NextCodes([u16; MAX_CODE_LENGTH + 1]);
 
 impl NextCodes {
     #[inline(always)]
-    const fn new(counts: &CountByLength) -> Self {
+    fn new(counts: &CountByLength) -> Self {
         let mut next = [0; _];
         let mut length = 2;
         while length <= MAX_CODE_LENGTH {
@@ -33,7 +33,7 @@ impl NextCodes {
 
     /// `length` is not zero.
     #[inline(always)]
-    pub(super) const fn take(&mut self, length: u8) -> Code {
+    fn take(&mut self, length: u8) -> Code {
         let next = &mut self.0[length as usize % (MAX_CODE_LENGTH + 1)];
         let [low, high] = next.to_le_bytes();
         *next = next.wrapping_add(1);
@@ -42,49 +42,18 @@ impl NextCodes {
     }
 }
 
-/// Prepends the canonical code for `lengths`.
-pub(super) const fn assign_codes(lengths: &[u8], codes: &mut [Code]) {
-    let mut counts = [0; _];
-    let mut i = 0;
-    while i < lengths.len() {
-        if lengths[i] != 0 {
-            counts[lengths[i] as usize % counts.len()] += 1;
-        }
-        i += 1;
-    }
-    let mut next = NextCodes::new(&counts);
-    i = 0;
-    while i < lengths.len() {
-        if lengths[i] != 0 {
-            codes[i].prepend(next.take(lengths[i]));
-        }
-        i += 1;
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Ties {
-    HigherSymbolFirst,
-    /// Wherever a Shell sort leaves them.
-    Unordered,
-}
-
 /// The code lengths of an alphabet, and zeros after them.
-pub(super) struct Lengths {
+struct Lengths {
     padded: [u8; COMMAND_SYMBOLS + 1],
     symbols: usize,
 }
 
 impl Lengths {
-    pub(super) fn zeros(symbols: usize) -> Self {
+    fn zeros(symbols: usize) -> Self {
         Self {
             padded: [0; _],
             symbols,
         }
-    }
-
-    pub(super) fn all_mut(&mut self) -> &mut [u8] {
-        &mut self.padded[..self.symbols]
     }
 
     fn run_ends(&self) -> SymbolSet {
@@ -206,24 +175,11 @@ impl TreeBuilder {
         })
     }
 
-    /// Sets the lengths of the symbols that `histogram` has, and leaves the others alone.
-    pub(super) fn set_lengths(
-        &mut self,
-        histogram: &[u32],
-        limit: usize,
-        lengths: &mut [u8],
-    ) -> NextCodes {
-        let used = SymbolSet::matching(histogram, |count| count != 0);
-        let ties = Ties::HigherSymbolFirst;
-        NextCodes::new(&self.set_lengths_with(histogram, &used, limit, ties, lengths))
-    }
-
-    fn set_lengths_with(
+    fn set_lengths(
         &mut self,
         histogram: &[u32],
         used: &SymbolSet,
         limit: usize,
-        ties: Ties,
         lengths: &mut [u8],
     ) -> CountByLength {
         let leaf_count = used.len();
@@ -235,7 +191,7 @@ impl TreeBuilder {
                 let count = histogram[symbol].max(min_count);
                 *leaf = (u64::from(count) << 32) | u64::from(!(symbol as u16));
             }
-            sort(scratch, leaf_count, ties, leaves);
+            sort(scratch, leaf_count, leaves);
         };
         set_leaves(leaves, parents, 1);
         let mut min_count = 1;
@@ -269,7 +225,6 @@ impl TreeBuilder {
         &mut self,
         histogram: &[u32],
         Alphabet { size, symbol_bits }: Alphabet,
-        (limit, ties): (usize, Ties),
         lengths: &mut Lengths,
         codes: &mut [Code],
         writer: &mut BitWriter,
@@ -284,7 +239,7 @@ impl TreeBuilder {
             write_single_symbol(first[0], symbol_bits, writer);
             return true;
         }
-        let counts = self.set_lengths_with(histogram, &used, limit, ties, &mut lengths.padded);
+        let counts = self.set_lengths(histogram, &used, MAX_CODE_LENGTH, &mut lengths.padded);
         let mut next = NextCodes::new(&counts);
         for symbol in &used {
             codes[symbol].prepend(next.take(lengths.padded[symbol]));
@@ -303,61 +258,19 @@ impl TreeBuilder {
         codes: &mut [Code],
         writer: &mut BitWriter,
     ) {
-        let shape = (MAX_CODE_LENGTH, Ties::HigherSymbolFirst);
         let mut lengths = Lengths::zeros(alphabet.size as usize);
-        if !self.build_and_write_simple(histogram, alphabet, shape, &mut lengths, codes, writer) {
+        if !self.build_and_write_simple(histogram, alphabet, &mut lengths, codes, writer) {
             self.write_complex(&lengths, writer);
         }
     }
 
-    /// With a fixed code for the code lengths.
-    pub(super) fn build_and_write_fast(
-        &mut self,
-        histogram: &[u32],
-        alphabet: Alphabet,
-        codes: &mut [Code],
-        writer: &mut BitWriter,
-    ) {
-        // https://github.com/google/brotli/blob/db24a98aed38a16de78cc05ca15cdd8dc2a0d92d/c/enc/entropy_encode_static.h#L86
-        static LENGTH_CODES: [Code; Tokens::SYMBOLS] = {
-            let mut codes = Tokens::ROOM;
-            assign_codes(
-                &[4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 0, 4, 4],
-                &mut codes,
-            );
-            codes
-        };
-        let shape = (14, Ties::Unordered);
-        let mut lengths = Lengths::zeros(alphabet.size as usize);
-        if self.build_and_write_simple(histogram, alphabet, shape, &mut lengths, codes, writer) {
-            return;
-        }
-        // How the stream describes `LENGTH_CODES`.
-        writer.write(40, 0xFF_5555_5554);
-        let mut tokens = Tokens::new();
-        let mut previous = INITIAL_REPEATED_CODE_LENGTH;
-        for (length, mut repeats) in lengths.runs(&lengths.run_ends()) {
-            if length == 0 {
-                tokens.push_zeros(repeats);
-                continue;
-            }
-            if previous != length {
-                tokens.push_single(length, 1);
-                repeats -= 1;
-            }
-            tokens.push_run(length, repeats, REPEAT_PREVIOUS_CODE_LENGTH);
-            previous = length;
-        }
-        tokens.write(&LENGTH_CODES, writer);
-    }
-
-    pub(super) fn write_complex(&mut self, lengths: &Lengths, writer: &mut BitWriter) {
+    fn write_complex(&mut self, lengths: &Lengths, writer: &mut BitWriter) {
         let tokens = tokenize(lengths);
         let histogram = tokens.histogram();
         let used = SymbolSet::matching(&histogram, |count| count != 0);
         let mut token_lengths = [0; CODE_LENGTH_CODES];
-        let (limit, ties) = (MAX_CODE_LENGTH_CODE_LENGTH, Ties::HigherSymbolFirst);
-        let counts = self.set_lengths_with(&histogram, &used, limit, ties, &mut token_lengths);
+        let limit = MAX_CODE_LENGTH_CODE_LENGTH;
+        let counts = self.set_lengths(&histogram, &used, limit, &mut token_lengths);
         write_token_lengths(used.len(), &token_lengths, writer);
         let mut token_codes = Tokens::ROOM;
         if used.len() > 1 {
@@ -372,36 +285,13 @@ impl TreeBuilder {
 
 /// The higher symbols come first in `unsorted`.
 #[inline(always)]
-fn sort(unsorted: &[u64], count: usize, ties: Ties, sorted: &mut [u64]) {
-    const MIN_FOR_GAPS: usize = 13;
-    /// Without gaps, the kernel compares each leaf with each.
+fn sort(unsorted: &[u64], count: usize, sorted: &mut [u64]) {
+    /// The kernel compares each leaf with each.
     const MAX_FOR_KERNEL: usize = 128;
-    let has_gaps = matches!(ties, Ties::Unordered) && count >= MIN_FOR_GAPS;
-    if (has_gaps || count <= MAX_FOR_KERNEL) && sort_leaves(unsorted, count, has_gaps, sorted) {
-        return;
-    }
-    let sorted = &mut sorted[..count];
-    sorted.copy_from_slice(&unsorted[..count]);
-    if has_gaps {
-        shell_sort(sorted);
-    } else {
+    if count > MAX_FOR_KERNEL || !sort_leaves(unsorted, count, sorted) {
+        let sorted = &mut sorted[..count];
+        sorted.copy_from_slice(&unsorted[..count]);
         sorted.sort_unstable();
-    }
-}
-
-fn shell_sort(leaves: &mut [u64]) {
-    for gap in [132, 57, 23, 10, 4, 1] {
-        for i in gap..leaves.len() {
-            let leaf = leaves[i];
-            let mut j = i;
-            while let Some(&before) = leaves.get(j.wrapping_sub(gap))
-                && leaf | u64::from(u32::MAX) < before
-            {
-                leaves[j] = before;
-                j -= gap;
-            }
-            leaves[j] = leaf;
-        }
     }
 }
 

@@ -117,6 +117,80 @@ describe.concurrent("bun test --isolate", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("with --isolate, a file's tls.DEFAULT_CIPHERS and default CA list are undone before the next file", async () => {
+    using dir = tempDir("isolate-tls-defaults", {
+      "ca.pem": tls.cert,
+      "a-defaults.test.ts": `
+        import { test } from "bun:test";
+        import tls from "node:tls";
+        test("replace the TLS defaults", () => {
+          tls.DEFAULT_CIPHERS = "ECDHE-RSA-AES256-GCM-SHA384";
+          tls.setDefaultCACertificates([]);
+        });
+      `,
+      "b-fetch.test.ts": `
+        import { test, expect } from "bun:test";
+        import { once } from "node:events";
+        import tls from "node:tls";
+        test("fetch uses the stock defaults", async () => {
+          // The server prefers a cipher the previous file's list leaves out, and only NODE_EXTRA_CA_CERTS trusts it.
+          const ciphers = "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384";
+          const server = tls.createServer({ ...JSON.parse(process.env.SERVER_CERT), maxVersion: "TLSv1.2", ciphers }, socket => {
+            const { name } = socket.getCipher();
+            socket.end("HTTP/1.1 200 OK\\r\\nContent-Length: " + name.length + "\\r\\nConnection: close\\r\\n\\r\\n" + name);
+          });
+          await once(server.listen(0, "127.0.0.1"), "listening");
+          try {
+            const response = await fetch("https://127.0.0.1:" + server.address().port);
+            expect(await response.text()).toBe("ECDHE-RSA-AES128-GCM-SHA256");
+            expect(tls.DEFAULT_CIPHERS).toContain("ECDHE-RSA-AES128-GCM-SHA256");
+          } finally {
+            server.close();
+          }
+        });
+      `,
+    });
+    const { stderr, exitCode } = await runTests(
+      String(dir),
+      ["--isolate"],
+      ["./a-defaults.test.ts", "./b-fetch.test.ts"],
+      { ...bunEnv, SERVER_CERT: JSON.stringify(tls), NODE_EXTRA_CA_CERTS: join(String(dir), "ca.pem") },
+    );
+    expect(normalizeBunSnapshot(stderr, dir)).toContain("2 pass");
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    [["--isolate"], "ipv4first", "verbatim", [6, 4]],
+    [["--isolate", "--dns-result-order=ipv4first"], "ipv6first", "ipv4first", [4, 6]],
+    [["--parallel=2", "--dns-result-order=ipv4first"], "ipv6first", "ipv4first", [4, 6]],
+  ])(
+    "with %j, a file's dns.setDefaultResultOrder() is undone before the next file",
+    async (flags, set, order, dialed) => {
+      using dir = tempDir("isolate-dns-order", {
+        "a-order.test.ts": `
+        import { test } from "bun:test";
+        import dns from "node:dns";
+        test("replace the order", () => dns.setDefaultResultOrder("${set}"));
+      `,
+        "b-order.test.ts": `
+        import { test, expect } from "bun:test";
+        import { dnsCacheSeed } from "bun:internal-for-testing";
+        import dns from "node:dns";
+        test("node:dns and fetch() have the order of the command line", () => {
+          expect([dns.getDefaultResultOrder(), dnsCacheSeed("order.test", ["::1", "127.0.0.1"])]).toEqual(${JSON.stringify([order, dialed])});
+        });
+      `,
+      });
+      const { stderr, exitCode } = await runTests(String(dir), flags, ["./a-order.test.ts", "./b-order.test.ts"], {
+        ...bunEnv,
+        BUN_TEST_PARALLEL_SCALE_MS: "60000",
+      });
+      expect(normalizeBunSnapshot(stderr, dir)).toContain("2 pass");
+      expect(exitCode).toBe(0);
+    },
+  );
+
   // TZ, NODE_TLS_REJECT_UNAUTHORIZED, BUN_CONFIG_VERBOSE_FETCH and the proxy
   // keys have process.env setters with a native side effect outside the global
   // (the WTF time zone override, per-VM caches, the env map the next
@@ -3588,6 +3662,52 @@ describe.concurrent("mocks and spies do not outlive their test file", () => {
       });
       const { stderr, exitCode } = await runTests(String(dir), [], ["./a.test.ts", "./b.test.ts"]);
       expect({ results: results(stderr), exitCode }).toEqual({ results: ["(pass) a", "(pass) b"], exitCode: 0 });
+    });
+  });
+});
+
+describe.concurrent.each([[[]], ...isolateFlags.map(flag => [[flag]])])("bun test %j", flags => {
+  test.each([
+    { WAY: "task", DISPOSES: "1" },
+    { WAY: "task", DISPOSES: "" },
+    { WAY: "exit", DISPOSES: "1" },
+    { WAY: "exit", DISPOSES: "" },
+  ])("what follows a test that ends in a callback of a Bun.ModuleGraph is the file's, and is next: %j", async env => {
+    using dir = tempDir("ends-in-a-graph", {
+      "calls-later.mjs": `
+        export const ways = {
+          task: callback => void Bun.password.hash("a", { algorithm: "bcrypt", cost: 4 }).then(callback),
+          exit: callback => void Bun.spawn({ cmd: [process.execPath, "--version"], stdout: "ignore", onExit: callback }),
+        };
+      `,
+      "a.test.js": `
+        import { expect, test } from "bun:test";
+        const file = Bun.ModuleGraph.current;
+        const say = what => console.log(what, Bun.ModuleGraph.current === file ? "in the file's context" : "in the graph's");
+        const graph = new Bun.ModuleGraph();
+        test("ends", async () => {
+          const { ways } = await graph.import(import.meta.dir + "/calls-later.mjs");
+          await new Promise(resolve => graph.run(ways[process.env.WAY], resolve));
+          if (process.env.DISPOSES) graph.dispose();
+          setTimeout(say, 1, "timer that is due");
+          Bun.sleepSync(2);
+        });
+        test("follows", () => {
+          say("test");
+          return {
+            then(resolve) {
+              expect(() => say("then")).not.toThrow();
+              setTimeout(resolve, 1);
+              graph.dispose();
+            },
+          };
+        });
+      `,
+    });
+    const { stdout, exitCode } = await runTests(String(dir), flags, ["./a.test.js"], { ...bunEnv, ...env });
+    expect({ said: stdout.trim().split("\n").slice(1), exitCode }).toEqual({
+      said: ["test", "then", "timer that is due"].map(what => what + " in the file's context"),
+      exitCode: 0,
     });
   });
 });

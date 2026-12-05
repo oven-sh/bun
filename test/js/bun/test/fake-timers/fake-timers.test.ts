@@ -865,7 +865,8 @@ describe("Date.now() mocking", () => {
     vi.useRealTimers();
 
     const realNow = Date.now();
-    expect(initialFakeTime).toBeWithin(realBefore, realNow + 1);
+    expect(initialFakeTime).toBeGreaterThanOrEqual(realBefore);
+    expect(initialFakeTime).toBeLessThanOrEqual(realNow);
     expect(realNow - realBefore).toBeLessThanOrEqual(Math.ceil((Bun.nanoseconds() - start) / 1e6) + 1);
   });
 

@@ -32,6 +32,19 @@ public:
     // Alias of call.
     static JSC::JSValue profiledCall(JSC::JSGlobalObject*, JSC::JSValue functionObject, JSC::JSValue thisValue, const JSC::ArgList&);
 
+    // Puts `previous` back after a call. If the call threw, the exception keeps the context that is left.
+    static ALWAYS_INLINE void leave(JSC::JSGlobalObject* globalObject, JSC::JSValue previous)
+    {
+        auto& vm = globalObject->vm();
+        if (auto* exception = vm.exceptionForInspection()) [[unlikely]]
+            noteContextLeftBy(globalObject, exception);
+        globalObject->m_asyncContextData->putInternalField(vm, 0, previous);
+    }
+    static void noteContextLeftBy(JSC::JSGlobalObject*, JSC::Exception*);
+    // Where Node reports the exception: in the callback's context, out of every run() inside it. Empty if leave() did not see it.
+    static JSC::JSValue contextLeftBy(JSC::Exception*);
+    static JSC::JSValue contextOfFirstThrow(JSC::Exception*);
+
     DECLARE_INFO;
     DECLARE_VISIT_CHILDREN;
 

@@ -862,14 +862,8 @@ function parserOnIncomingClient(res, shouldKeepAlive) {
   req.res = res;
   res.req = req;
 
-  // Bind the response to the domain that was active when the request was
-  // created, so unhandled 'error' events on the response are routed to
-  // domain.on('error') like in node.
   const reqDomain = req.domain;
-  if (reqDomain != null && typeof reqDomain.add === "function" && res.domain == null) {
-    res.domain = reqDomain;
-    reqDomain.add(res);
-  }
+  if (reqDomain != null && res.domain == null) res.domain = reqDomain;
 
   // Add our listener first, so that we guarantee socket cleanup
   res.on("end", responseOnEnd);

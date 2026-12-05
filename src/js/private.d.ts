@@ -152,6 +152,8 @@ declare namespace NodeJS {
     _eval?: string;
     /** Set by `node:domain` while a domain is active. */
     domain?: $Node.Domain | null;
+    /** Set by `cls-hooked`. */
+    namespaces: Record<string, any>;
     // Bun::Process (src/jsc/bindings/BunProcess.cpp): what builtins use of the `process` that native code hands them.
     on(event: string | symbol, listener: (...args: any[]) => void): this;
     nextTick(callback: Function, ...args: unknown[]): void;
@@ -1410,6 +1412,7 @@ interface $BunModules {
   "bun:ffi": $ModuleValue<typeof import("./bun/ffi")>;
   "bun:sql": $ModuleValue<typeof import("./bun/sql")>;
   "bun:sqlite": $ModuleValue<typeof import("./bun/sqlite")>;
+  "cls-hooked": $ModuleValue<typeof import("./thirdparty/cls-hooked")>;
   "internal/abort_listener": $ModuleValue<typeof import("./internal/abort_listener")>;
   "internal/assert/assertion_error": $ModuleValue<typeof import("./internal/assert/assertion_error")>;
   "internal/assert/calltracker": $ModuleValue<typeof import("./internal/assert/calltracker")>;
@@ -1418,6 +1421,7 @@ interface $BunModules {
   "internal/async_context_frame": $ModuleValue<typeof import("./internal/async_context_frame")>;
   "internal/async_hooks": $ModuleValue<typeof import("./internal/async_hooks")>;
   "internal/async_hooks_tick": $ModuleValue<typeof import("./internal/async_hooks_tick")>;
+  "internal/async_scope_stack": $ModuleValue<typeof import("./internal/async_scope_stack")>;
   "internal/bake": $ModuleValue<typeof import("./internal/bake")>;
   "internal/cluster/RoundRobinHandle": $ModuleValue<typeof import("./internal/cluster/RoundRobinHandle")>;
   "internal/cluster/SharedHandle": $ModuleValue<typeof import("./internal/cluster/SharedHandle")>;

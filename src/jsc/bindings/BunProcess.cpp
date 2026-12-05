@@ -966,6 +966,12 @@ JSC_DEFINE_HOST_FUNCTION(Process_setUncaughtExceptionCaptureCallback, (JSC::JSGl
     return JSC::JSValue::encode(jsUndefined());
 }
 
+JSC_DEFINE_HOST_FUNCTION(jsFunctionSetDomainErrorHandler, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    defaultGlobalObject(globalObject)->processObject()->setDomainErrorHandler(callFrame->argument(0).getObject());
+    return JSC::JSValue::encode(jsUndefined());
+}
+
 JSC_DEFINE_HOST_FUNCTION(Process_hasUncaughtExceptionCaptureCallback, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto* zigGlobal = defaultGlobalObject(globalObject);
@@ -1329,7 +1335,78 @@ extern "C" bool Bun__onSignalForJS(int signalNumber, Zig::GlobalObject* globalOb
 
 extern "C" void Bun__logUnhandledException(JSC::EncodedJSValue exception);
 
-extern "C" int Bun__handleUncaughtException(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSValue exception, int isRejection)
+// Handlers run in the async context the error comes from (empty: the current one). The process's are the realm's: they run as it,
+// whichever Bun.ModuleGraph's error this is.
+class ReportedErrorScope {
+    WTF_MAKE_NONCOPYABLE(ReportedErrorScope);
+    WTF_FORBID_HEAP_ALLOCATION;
+
+public:
+    ReportedErrorScope(Zig::GlobalObject* globalObject, JSValue asyncContext)
+        : m_globalObject(globalObject)
+        , m_previous(globalObject->m_asyncContextData->getInternalField(0))
+    {
+        if (asyncContext)
+            globalObject->m_asyncContextData->putInternalField(globalObject->vm(), 0, asyncContext);
+        m_graph = currentModuleGraph(globalObject);
+        m_inRealmsContext.emplace(globalObject, nullptr);
+    }
+
+    ~ReportedErrorScope()
+    {
+        m_inRealmsContext.reset();
+        m_globalObject->m_asyncContextData->putInternalField(m_globalObject->vm(), 0, m_previous);
+    }
+
+    bool deliverToDomain(JSValue error, bool isRejection, bool ofModuleGraph = false)
+    {
+        JSObject* handler = m_globalObject->processObject()->domainErrorHandler();
+        if (!handler || (m_graph ? m_graph->context().isStopped() : ofModuleGraph))
+            return false;
+        auto& vm = m_globalObject->vm();
+        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+        std::optional<ErrorHandlerContextScope> inGraphsContext;
+        if (m_graph)
+            inGraphsContext.emplace(m_globalObject, m_graph);
+        MarkedArgumentBuffer args;
+        args.append(error);
+        args.append(jsBoolean(isRejection));
+        args.append(ofModuleGraph ? JSValue(m_graph) : jsUndefined());
+        JSValue delivered = call(m_globalObject, handler, getCallData(handler), jsUndefined(), args);
+        if (auto* thrown = scope.exception()) [[unlikely]] {
+            if (scope.tryClearException())
+                Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(m_globalObject, thrown);
+            return true;
+        }
+        return delivered.isTrue();
+    }
+
+private:
+    Zig::GlobalObject* m_globalObject;
+    JSValue m_previous;
+    JSModuleGraph* m_graph;
+    std::optional<ErrorHandlerContextScope> m_inRealmsContext;
+};
+
+static std::pair<JSValue, JSValue> valueAndAsyncContextOf(JSValue thrown)
+{
+    if (auto* exception = dynamicDowncast<JSC::Exception>(thrown))
+        return { exception->value(), AsyncContextFrame::contextLeftBy(exception) };
+    return { thrown, JSValue() };
+}
+
+// Ahead of a Bun.ModuleGraph's onError and of `bun test`, which take an error away from the process's handlers.
+extern "C" bool Bun__handleErrorInDomain(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSValue thrown, bool isRejection, JSC::JSValue rejectedIn, bool ofModuleGraph)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    if (!thrown || !globalObject->hasProcessObject() || !globalObject->processObject()->domainErrorHandler() || globalObject->vm().hasPendingTerminationException())
+        return false;
+    auto [error, thrownIn] = valueAndAsyncContextOf(thrown);
+    return ReportedErrorScope(globalObject, rejectedIn ? rejectedIn : thrownIn).deliverToDomain(error, isRejection, ofModuleGraph);
+}
+
+// `rejectedIn`: not empty under --unhandled-rejections=strict and throw, where Bun__handleUnhandledRejection asks the domain.
+extern "C" int Bun__handleUncaughtException(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSValue thrown, int isRejection, JSC::JSValue rejectedIn)
 {
     // The exception can come from a node:vm context, which doesn't have its own process object.
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -1338,8 +1415,8 @@ extern "C" int Bun__handleUncaughtException(JSC::JSGlobalObject* lexicalGlobalOb
     auto& vm = JSC::getVM(globalObject);
     if (vm.hasPendingTerminationException()) [[unlikely]]
         return true;
-    // The process's handlers are the realm's: they run as it, whichever Bun.ModuleGraph's error this is.
-    Bun::ErrorHandlerContextScope inRealmsContext(globalObject, nullptr);
+    auto [exception, thrownIn] = valueAndAsyncContextOf(thrown);
+    ReportedErrorScope reported(globalObject, rejectedIn ? rejectedIn : thrownIn);
 
     // Node exits with code 6 (InvalidFatalExceptionMonkeyPatching) when process._fatalException
     // is replaced with a non-callable. Top exception scope: no caller declares a ThrowScope
@@ -1373,6 +1450,9 @@ extern "C" int Bun__handleUncaughtException(JSC::JSGlobalObject* lexicalGlobalOb
         wrapped.emit(uncaughtExceptionMonitor, args);
         RETURN_IF_EXCEPTION(monitorScope, true);
     }
+
+    if (!rejectedIn && reported.deliverToDomain(exception, false))
+        return true;
 
     auto uncaughtExceptionIdent = Identifier::fromString(JSC::getVM(globalObject), "uncaughtException"_s);
 
@@ -1486,7 +1566,7 @@ extern "C" void Bun__promises__emitUnhandledRejectionWarning(JSC::JSGlobalObject
     CLEAR_IF_EXCEPTION(scope);
 }
 
-extern "C" int Bun__handleUnhandledRejection(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSValue reason, JSC::JSValue promise)
+extern "C" int Bun__handleUnhandledRejection(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSValue reason, JSC::JSValue promise, JSC::JSValue rejectedIn)
 {
     if (!lexicalGlobalObject->inherits(Zig::GlobalObject::info()))
         return false;
@@ -1495,8 +1575,9 @@ extern "C" int Bun__handleUnhandledRejection(JSC::JSGlobalObject* lexicalGlobalO
     if (vm.hasPendingTerminationException()) [[unlikely]]
         return true;
     auto* process = globalObject->processObject();
-    // As in Bun__handleUncaughtException.
-    Bun::ErrorHandlerContextScope inRealmsContext(globalObject, nullptr);
+    ReportedErrorScope reported(globalObject, rejectedIn);
+    if (reported.deliverToDomain(reason, true))
+        return true;
 
     auto eventType = Identifier::fromString(vm, "unhandledRejection"_s);
     auto& wrapped = process->wrapped();
@@ -4875,6 +4956,7 @@ void Process::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     ASSERT_GC_OBJECT_INHERITS(thisObject, info());
     Base::visitChildren(thisObject, visitor);
     visitor.append(thisObject->m_uncaughtExceptionCaptureCallback);
+    visitor.append(thisObject->m_domainErrorHandler);
     visitor.append(thisObject->m_nextTickFunction);
     visitor.append(thisObject->m_cachedCwd);
     visitor.append(thisObject->m_onWarning);
@@ -5576,7 +5658,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionFatalException, (JSC::JSGlobalObject * 
     // machinery and returns whether a handler claimed the error. fromPromise selects
     // origin 'unhandledRejection' vs 'uncaughtException'.
     int isRejection = callFrame->argument(1).toBoolean(globalObject) ? 1 : 0;
-    return JSValue::encode(jsBoolean(Bun__handleUncaughtException(globalObject, callFrame->argument(0), isRejection) > 0));
+    return JSValue::encode(jsBoolean(Bun__handleUncaughtException(globalObject, callFrame->argument(0), isRejection, JSValue()) > 0));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionDrainMicrotaskQueue, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))

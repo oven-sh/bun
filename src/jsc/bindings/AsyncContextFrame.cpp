@@ -68,6 +68,34 @@ JSValue AsyncContextFrame::withGraphContextIfNeeded(JSGlobalObject* globalObject
     return AsyncContextFrame::create(JSC::getVM(globalObject), zigGlobalObject->AsyncContextFrameStructure(), callback, graphFrame);
 }
 
+// Both contexts share the exception's one slot: a frame whose `callback` is what the engine put there.
+void AsyncContextFrame::noteContextLeftBy(JSGlobalObject* globalObject, JSC::Exception* exception)
+{
+    auto& vm = globalObject->vm();
+    if (vm.isTerminationException(exception))
+        return;
+    JSValue left = globalObject->m_asyncContextData->getInternalField(0);
+    exception->setAsyncContext(vm, create(vm, defaultGlobalObject(globalObject)->AsyncContextFrameStructure(), contextOfFirstThrow(exception), left));
+}
+
+static AsyncContextFrame* contextsOf(JSC::Exception* exception)
+{
+    JSValue noted = exception->asyncContext();
+    return noted ? dynamicDowncast<AsyncContextFrame>(noted) : nullptr;
+}
+
+JSValue AsyncContextFrame::contextLeftBy(JSC::Exception* exception)
+{
+    auto* contexts = contextsOf(exception);
+    return contexts ? contexts->context.get() : JSValue();
+}
+
+JSValue AsyncContextFrame::contextOfFirstThrow(JSC::Exception* exception)
+{
+    auto* contexts = contextsOf(exception);
+    return contexts ? contexts->callback.get() : exception->asyncContext();
+}
+
 static void setCurrentAsyncContext(JSGlobalObject* globalObject, JSValue asyncContext)
 {
     globalObject->m_asyncContextData.get()->putInternalField(globalObject->vm(), 0, asyncContext);
@@ -176,7 +204,7 @@ extern "C" bool AsyncContextFrame__isOfStoppedGraph(JSGlobalObject* globalObject
     }                                                                                                                      \
     auto result = JSC::profiledCall(__VA_ARGS__);                                                                          \
     if (asyncContextData) {                                                                                                \
-        asyncContextData->putInternalField(vm, 0, restoreAsyncContext);                                                    \
+        AsyncContextFrame::leave(global, restoreAsyncContext);                                                             \
     }                                                                                                                      \
     return result;
 

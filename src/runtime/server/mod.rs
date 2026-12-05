@@ -790,8 +790,8 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         let mut needs_to_drain = true;
 
         let http_result = 'brk: {
-            if let Some(err) = result.to_error() {
-                break 'brk HttpResult::Exception(err);
+            if result.to_error().is_some() {
+                break 'brk HttpResult::Exception(result);
             }
 
             if let Some(promise) = result.as_any_promise() {
@@ -852,13 +852,12 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         };
 
         match &http_result {
-            HttpResult::Exception(err) | HttpResult::Rejection(err) => {
-                let _ = self.vm().uncaught_exception(
-                    global,
-                    *err,
-                    matches!(http_result, HttpResult::Rejection(_)),
-                );
-
+            HttpResult::Exception(thrown) => {
+                let _ = self.vm().uncaught_exception_value(global, *thrown);
+                nhr.on_dispatch_threw();
+            }
+            HttpResult::Rejection(err) => {
+                let _ = self.vm().uncaught_exception(global, *err, true);
                 nhr.on_dispatch_threw();
             }
             HttpResult::Success | HttpResult::Pending => {}

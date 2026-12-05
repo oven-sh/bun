@@ -109,6 +109,7 @@ pub fn handle_rejected_promise(
     global: &JSGlobalObject,
     promise: &JSPromise,
     rejection_owner: JSValue,
+    async_context: JSValue,
 ) {
     crate::mark_binding!();
 
@@ -120,7 +121,13 @@ pub fn handle_rejected_promise(
         return;
     }
 
-    jsc_vm.unhandled_rejection_owned(global, result, promise.to_js(), rejection_owner);
+    jsc_vm.unhandled_rejection_owned(
+        global,
+        result,
+        promise.to_js(),
+        rejection_owner,
+        async_context,
+    );
     jsc_vm.auto_garbage_collect();
 }
 

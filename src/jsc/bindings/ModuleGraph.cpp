@@ -8,6 +8,7 @@
 #include "isBuiltinModule.h"
 #include "JSCommonJSModule.h"
 #include "JSDOMExceptionHandling.h"
+#include "AsyncContextFrame.h"
 #include "NodeAsyncHooks.h"
 #include "NodeValidator.h"
 #include "PathInlines.h"
@@ -255,7 +256,7 @@ extern "C" bool Bun__ModuleGraph__handleUncaughtException(JSGlobalObject* lexica
     JSValue asyncContext;
     if (auto* exception = error.isCell() ? dynamicDowncast<JSC::Exception>(error.asCell()) : nullptr) {
         error = exception->value();
-        asyncContext = exception->asyncContext();
+        asyncContext = AsyncContextFrame::contextOfFirstThrow(exception);
     }
     if (!asyncContext)
         asyncContext = globalObject->m_asyncContextData.get()->getInternalField(0);

@@ -1629,7 +1629,7 @@ test("exit() and nested run() release the shadowed outer store", async () => {
 // node runs 'uncaughtException' handlers inside the async context the failing callback was STARTED in:
 // not whatever was current where the exception is finally reported, and not a context the callback
 // entered itself before it threw.
-test("an uncaughtException handler reads the store the callback that threw was started in", async () => {
+test("an uncaughtException or unhandledRejection handler reads the store the callback that threw was started in", async () => {
   await using proc = Bun.spawn({
     cmd: [
       bunExe(),
@@ -1647,12 +1647,20 @@ test("an uncaughtException handler reads the store the callback that threw was s
           setImmediate: boom => setImmediate(boom),
           "fs.readFile callback": boom => fs.readFile(__filename, boom),
           "an EventEmitter listener, emitted from a timer": boom => { const e = new EventEmitter(); e.on("x", boom); setTimeout(() => e.emit("x"), 1); },
+          "crypto.randomBytes callback": boom => require("node:crypto").randomBytes(1, boom),
+          "zlib 'data' listener": boom => require("node:zlib").createGzip().once("data", boom).write("a"),
+          "http 'request' listener": boom => {
+            const server = require("node:http").createServer(boom);
+            server.listen(0, "127.0.0.1", () => fetch("http://127.0.0.1:" + server.address().port).catch(() => {}));
+          },
+          "then() callback": boom => { Promise.resolve().then(boom); },
+          "after await": async boom => { await null; boom(); },
         };
         const names = [];
         for (const name of Object.keys(sources)) names.push(name + ": throws", name + ": throws inside its own run()");
         // A timer made with no store at all, whose callback enters one and throws there.
         names.push("setTimeout with no store: throws inside its own run()");
-        process.on("uncaughtException", error => {
+        for (const event of ["uncaughtException", "unhandledRejection"]) process.on(event, error => {
           seen[error.message] = String(als.getStore());
           if (Object.keys(seen).length === names.length) {
             console.log(JSON.stringify(seen));
@@ -1678,6 +1686,11 @@ test("an uncaughtException handler reads the store the callback that threw was s
     "setImmediate",
     "fs.readFile callback",
     "an EventEmitter listener, emitted from a timer",
+    "crypto.randomBytes callback",
+    "zlib 'data' listener",
+    "http 'request' listener",
+    "then() callback",
+    "after await",
   ]) {
     expected[name + ": throws"] = "outer";
     expected[name + ": throws inside its own run()"] = "outer";

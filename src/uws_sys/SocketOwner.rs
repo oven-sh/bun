@@ -227,6 +227,11 @@ impl<'a, O: SocketOwner<SSL>, const SSL: bool> SocketWithOwner<'a, O, SSL> {
 pub struct UnownedSocket<'a>(&'a us_socket_t);
 
 impl<'a> UnownedSocket<'a> {
+    /// SAFETY: its ext holds no ref.
+    pub(crate) unsafe fn new(socket: &'a us_socket_t) -> Self {
+        Self(socket)
+    }
+
     /// `None` leaves a socket that is still connecting as it is.
     #[must_use]
     pub fn take_from<O: SocketOwner<SSL>, const SSL: bool>(

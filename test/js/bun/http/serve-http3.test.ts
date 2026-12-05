@@ -1923,7 +1923,7 @@ describe.concurrent("Bun.serve HTTP/3 lifecycle", () => {
 
 describe.concurrent("Bun.serve HTTP/3 production", () => {
   // RFC 9110 §6.6.1: an origin server with a clock MUST send Date.
-  // H1 writes it via HttpResponse::writeMark(); H3 must too.
+  // H1 writes it via end_head(); H3 must too.
   test("Date header is sent on every response shape", async () => {
     await withServer(async port => {
       // Cover every Http3Response header-send path: internalEnd (string/buffer
@@ -1998,8 +1998,8 @@ describe.concurrent("Bun.serve HTTP/3 production", () => {
     });
   });
 
-  // Expect: 100-continue is handled at the uWS layer for both transports
-  // (HttpContext.h / Http3Context.h call writeContinue before routing); a
+  // Expect: 100-continue is answered before the handler runs for both
+  // transports (src/uws_sys/http1/mod.rs, h3.rs); a
   // curl --expect100-timeout assertion was flaky enough to drop here.
 });
 

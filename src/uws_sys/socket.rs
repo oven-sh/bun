@@ -140,29 +140,20 @@ impl<'a> InternalSocket<'a> {
 mod uws_http {
     use super::us_socket_t;
     unsafe extern "C" {
-        fn Bun__NodeHTTPServerSocket__write(
-            s: &us_socket_t,
-            ssl: bool,
-            data: *const u8,
-            len: usize,
-        );
-        pub(super) safe fn Bun__NodeHTTPServerSocket__shutdown(s: &us_socket_t, ssl: bool);
-        pub(super) safe fn Bun__NodeHTTPServerSocket__close(s: &us_socket_t, ssl: bool, code: i32);
-        pub(super) safe fn Bun__NodeHTTPServerSocket__setReadsPaused(
-            s: &us_socket_t,
-            ssl: bool,
-            paused: bool,
-        );
-        pub(super) safe fn Bun__NodeHTTPServerSocket__hasUnsentBytes(
-            s: &us_socket_t,
-            ssl: bool,
-        ) -> bool;
+        fn Bun__NodeHTTPServerSocket__write(s: &us_socket_t, data: *const u8, len: usize);
+        pub(super) safe fn Bun__NodeHTTPServerSocket__shutdown(s: &us_socket_t);
+        pub(super) safe fn Bun__NodeHTTPServerSocket__close(s: &us_socket_t, code: i32);
+        pub(super) safe fn Bun__NodeHTTPServerSocket__setReadsPaused(s: &us_socket_t, paused: bool);
     }
-    pub(super) fn write(s: &us_socket_t, ssl: bool, data: &[u8]) -> i32 {
+    pub(super) fn write(s: &us_socket_t, data: &[u8]) -> i32 {
         let taken = data.len().min(i32::MAX as usize);
         // SAFETY: `s` is the socket of an `InternalSocket::UwsHttp`, and `data` is valid for `taken` bytes.
-        unsafe { Bun__NodeHTTPServerSocket__write(s, ssl, data.as_ptr(), taken) };
+        unsafe { Bun__NodeHTTPServerSocket__write(s, data.as_ptr(), taken) };
         taken as i32
+    }
+    pub(super) fn has_unsent_bytes(s: &us_socket_t) -> bool {
+        // SAFETY: `s` is the socket of an `InternalSocket::UwsHttp`.
+        !unsafe { crate::uws_res::of(s) }.has_fully_drained()
     }
 }
 
@@ -234,7 +225,7 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
     /// Write that also reports a fatal write error as a positive errno (0 = none).
     pub fn write_check_error(&self, data: &[u8]) -> (i32, i32) {
         if let InternalSocket::UwsHttp(s) = self.socket {
-            return (uws_http::write(s, IS_SSL, data), 0);
+            return (uws_http::write(s, data), 0);
         }
         on_socket!(self.socket;
             connected s => s.write_check_error(data),
@@ -277,7 +268,7 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
     /// Returns true if bytes that `write` already counted as written still wait in user space for the kernel: TLS records, or all that uWS buffers for a node:http connection.
     pub fn ssl_spill_pending(&self) -> bool {
         if let InternalSocket::UwsHttp(s) = self.socket {
-            return uws_http::Bun__NodeHTTPServerSocket__hasUnsentBytes(s, IS_SSL);
+            return uws_http::has_unsent_bytes(s);
         }
         self.ssl_spill_len() > 0
     }
@@ -348,7 +339,7 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
 
     pub fn close(&self, code: CloseCode) {
         if let InternalSocket::UwsHttp(s) = self.socket {
-            return uws_http::Bun__NodeHTTPServerSocket__close(s, IS_SSL, code as i32);
+            return uws_http::Bun__NodeHTTPServerSocket__close(s, code as i32);
         }
         on_socket!(self.socket;
             connected s => s.close(code),
@@ -394,7 +385,7 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
 
     pub fn shutdown(&self) {
         if let InternalSocket::UwsHttp(s) = self.socket {
-            return uws_http::Bun__NodeHTTPServerSocket__shutdown(s, IS_SSL);
+            return uws_http::Bun__NodeHTTPServerSocket__shutdown(s);
         }
         on_socket!(self.socket;
             connected s => s.shutdown(),
@@ -417,7 +408,7 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
 
     pub fn write(&self, data: &[u8]) -> i32 {
         if let InternalSocket::UwsHttp(s) = self.socket {
-            return uws_http::write(s, IS_SSL, data);
+            return uws_http::write(s, data);
         }
         on_socket!(self.socket;
             connected s => s.write(data),
@@ -502,7 +493,7 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
     /// would only make the next real `pause()` a no-op.
     pub fn pause_stream(&self) -> bool {
         if let InternalSocket::UwsHttp(s) = self.socket {
-            uws_http::Bun__NodeHTTPServerSocket__setReadsPaused(s, IS_SSL, true);
+            uws_http::Bun__NodeHTTPServerSocket__setReadsPaused(s, true);
             return true;
         }
         on_socket!(self.socket;
@@ -515,7 +506,7 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
 
     pub fn resume_stream(&self) -> bool {
         if let InternalSocket::UwsHttp(s) = self.socket {
-            uws_http::Bun__NodeHTTPServerSocket__setReadsPaused(s, IS_SSL, false);
+            uws_http::Bun__NodeHTTPServerSocket__setReadsPaused(s, false);
             return true;
         }
         on_socket!(self.socket;

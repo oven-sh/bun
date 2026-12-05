@@ -193,23 +193,8 @@ pub(crate) enum BodyReadState {
 }
 
 unsafe extern "C" {
-    // `socket` is the opaque uSockets handle from `AnyResponse::socket()`. Module-private: every caller passes a live one.
-    safe fn Bun__NodeHTTP__setResponseTrailers(
-        is_ssl: bool,
-        socket: *mut c_void,
-        trailers: *const u8,
-        length: usize,
-    );
     // False unless `response` has waited longest for the connection.
-    safe fn Bun__NodeHTTP__startResponse(
-        is_ssl: bool,
-        socket: *mut c_void,
-        response: JSValue,
-    ) -> bool;
-    safe fn Bun__NodeHTTP__onRequestParked(ssl: core::ffi::c_int, socket: *mut c_void);
-    // False when no read of this socket is being parsed.
-    safe fn Bun__NodeHTTP__notifyWhenReadParsed(ssl: core::ffi::c_int, socket: *mut c_void)
-    -> bool;
+    safe fn Bun__NodeHTTP__startResponse(socket: &uws::uws_res, response: JSValue) -> bool;
 
     // Builds req.rawHeaders' flat [name, value, ...] JSArray from the header
     // bytes captured at dispatch ([u32 nameLen][u32 valueLen][name][value]...).
@@ -226,16 +211,15 @@ unsafe extern "C" {
     ) -> JSValue;
 
     // `&JSGlobalObject` encodes non-null/aligned; `status_message` is the
-    // ptr/len of a Rust `&[u8]` and `response` is a live `uws::Response<SSL>*`
-    // from the matched `AnyResponse` arm. Module-private with one call site.
-    safe fn NodeHTTPServer__writeHead_http(
+    // ptr/len of a Rust `&[u8]` and `response` is live. Module-private with one call site.
+    safe fn NodeHTTPServer__writeHead(
         global_object: &JSGlobalObject,
         status_message: *const u8,
         status_message_length: usize,
         headers_object_value: JSValue,
         auto_header_bits: u32,
         keep_alive_timeout_secs: u32,
-        response: *mut c_void,
+        response: &uws::uws_res,
     );
 
     safe fn NodeHTTPServer__renderHead(
@@ -249,8 +233,7 @@ unsafe extern "C" {
         reserve: extern "C" fn(bytes: *mut c_void, len: usize) -> *mut u8,
     ) -> u32;
     safe fn NodeHTTPServer__sendHead(
-        is_ssl: bool,
-        response: *mut c_void,
+        response: &uws::uws_res,
         head: *const u8,
         length: usize,
         state: u32,
@@ -262,8 +245,7 @@ unsafe extern "C" {
         length: &mut usize,
     ) -> bool;
     safe fn NodeHTTPServer__writeWholeResponse(
-        is_ssl: bool,
-        response: *mut c_void,
+        response: &uws::uws_res,
         status: *const u8,
         status_len: usize,
         headers: JSValue,
@@ -272,20 +254,6 @@ unsafe extern "C" {
         body: *const u8,
         body_len: usize,
     ) -> bool;
-    safe fn NodeHTTPServer__finishWholeResponse(
-        is_ssl: bool,
-        response: *mut c_void,
-        body_len: usize,
-    ) -> bool;
-    safe fn NodeHTTPServer__writeHead_https(
-        global_object: &JSGlobalObject,
-        status_message: *const u8,
-        status_message_length: usize,
-        headers_object_value: JSValue,
-        auto_header_bits: u32,
-        keep_alive_timeout_secs: u32,
-        response: *mut c_void,
-    );
 }
 
 /// `globalObject.ERR(.CODE, msg, .{}).throw()` — the actual error-construction
@@ -329,10 +297,8 @@ fn err_throw_content_length_mismatch(
         .throw()
 }
 
-/// AnyResponse `is_ssl()` shim (upstream lacks this accessor).
-#[inline]
-fn any_response_is_ssl(r: &uws::AnyResponse) -> bool {
-    matches!(r, uws::AnyResponse::SSL(_))
+fn http1<'a>(r: uws::AnyResponse) -> &'a uws::uws_res {
+    r.http1().expect("node:http responses are always HTTP/1")
 }
 
 // uSockets callback adapters: AnyResponse::on_data/on_timeout/on_writable expect
@@ -421,7 +387,7 @@ impl PendingPinnedWrite {
 }
 
 /// Writes larger than this take the pinned zero-copy path; below it the cork
-/// buffer (`LoopData::CORK_COPY_MAX` = 16KB) already handles the copy.
+/// buffer (`MAX_CORKED_WRITE_LEN` = 16KB) already handles the copy.
 const PINNED_WRITE_THRESHOLD: usize = 16 * 1024;
 
 impl NodeHTTPResponse {
@@ -565,10 +531,7 @@ impl NodeHTTPResponse {
         if parked {
             self.body_read_ref.unref(VirtualMachine::get());
             if let Some(raw) = self.reader() {
-                Bun__NodeHTTP__onRequestParked(
-                    any_response_is_ssl(&raw) as core::ffi::c_int,
-                    raw.socket().cast(),
-                );
+                http1(raw).park();
             }
         } else if pending {
             self.body_read_ref.r#ref(VirtualMachine::get());
@@ -1169,11 +1132,7 @@ impl NodeHTTPResponse {
         if !state.is_response_pending() || state.is_http_status_called() {
             return None;
         }
-        let (is_ssl, response): (bool, *mut c_void) = match raw_response {
-            uws::AnyResponse::TCP(tcp) => (false, tcp.cast::<c_void>()),
-            uws::AnyResponse::SSL(ssl) => (true, ssl.cast::<c_void>()),
-            uws::AnyResponse::H3(_) | uws::AnyResponse::H2(_) => return None,
-        };
+        let response = raw_response.http1()?;
 
         let bytes_written = self.bytes_written.get().saturating_add(bytes.len());
         if strict_content_length
@@ -1183,7 +1142,6 @@ impl NodeHTTPResponse {
         }
 
         if !NodeHTTPServer__writeWholeResponse(
-            is_ssl,
             response,
             status.as_ptr(),
             status.len(),
@@ -1202,7 +1160,7 @@ impl NodeHTTPResponse {
             js::on_aborted_set_cached(this_value, global_object, JSValue::ZERO);
         }
         self.update_flags(|f| f.insert(Flags::ENDED));
-        let is_draining = NodeHTTPServer__finishWholeResponse(is_ssl, response, bytes.len());
+        let is_draining = response.finish_corked_response(bytes.len());
         if is_draining && !self.flags.get().contains(Flags::SOCKET_CLOSED) {
             if let Some(raw_response) = self.writer() {
                 raw_response.on_writable(on_drain_shim, self.as_ctx_ptr());
@@ -1224,14 +1182,8 @@ impl NodeHTTPResponse {
         keep_alive_timeout_secs: u32,
     ) -> JsResult<()> {
         scoped_log!(NodeHTTPResponse, "sendHead({})", BStr::new(status));
-        type WriteHead =
-            extern "C" fn(&JSGlobalObject, *const u8, usize, JSValue, u32, u32, *mut c_void);
-        let (write_head, response): (WriteHead, *mut c_void) = match self.writer() {
-            Some(uws::AnyResponse::TCP(tcp)) => (NodeHTTPServer__writeHead_http, tcp.cast()),
-            Some(uws::AnyResponse::SSL(ssl)) => (NodeHTTPServer__writeHead_https, ssl.cast()),
-            Some(uws::AnyResponse::H3(_) | uws::AnyResponse::H2(_)) => {
-                bun_core::Output::panic(format_args!("node:http responses are always HTTP/1"));
-            }
+        let response = match self.writer() {
+            Some(response) => http1(response),
             None if self.holds() => {
                 extern "C" fn reserve(bytes: *mut c_void, len: usize) -> *mut u8 {
                     // SAFETY: the `bytes` below, which nothing else uses during the call.
@@ -1258,7 +1210,7 @@ impl NodeHTTPResponse {
             None => return Ok(()),
         };
         bun_jsc::from_js_host_call_generic(global_object, || {
-            write_head(
+            NodeHTTPServer__writeHead(
                 global_object,
                 status.as_ptr(),
                 status.len(),
@@ -1321,20 +1273,11 @@ impl NodeHTTPResponse {
         }
         let bytes = latin1_of(trailers);
         if let Some(raw_response) = self.writer() {
-            set_response_trailers(raw_response, &bytes);
+            http1(raw_response).set_trailers(&bytes);
         } else if self.holds() {
             self.hold(Held::Trailers(bytes.into()));
         }
     }
-}
-
-fn set_response_trailers(raw_response: uws::AnyResponse, trailers: &[u8]) {
-    Bun__NodeHTTP__setResponseTrailers(
-        any_response_is_ssl(&raw_response),
-        raw_response.socket().cast(),
-        trailers.as_ptr(),
-        trailers.len(),
-    );
 }
 
 fn latin1_of(string: &bun_core::String) -> Cow<'_, [u8]> {
@@ -1461,10 +1404,7 @@ impl NodeHTTPResponse {
         if flags.contains(Flags::SOCKET_CLOSED) {
             return false;
         }
-        Bun__NodeHTTP__notifyWhenReadParsed(
-            any_response_is_ssl(&raw) as core::ffi::c_int,
-            raw.socket().cast(),
-        )
+        http1(raw).notify_when_read_parsed()
     }
 
     #[uws::uws_callback(export = "Bun__NodeHTTPResponse_setClosed", no_catch)]
@@ -1483,11 +1423,7 @@ impl NodeHTTPResponse {
             return Ok(false);
         };
         let js_this = self.this_value.get();
-        if !Bun__NodeHTTP__startResponse(
-            any_response_is_ssl(&raw_response),
-            raw_response.socket().cast(),
-            js_this,
-        ) {
+        if !Bun__NodeHTTP__startResponse(http1(raw_response), js_this) {
             return Ok(false);
         }
         self.update_flags(|f| {
@@ -1508,14 +1444,13 @@ impl NodeHTTPResponse {
                 match part {
                     Held::Informational(bytes) => raw_response.write_informational(&bytes),
                     Held::Head { bytes, state } => NodeHTTPServer__sendHead(
-                        any_response_is_ssl(&raw_response),
-                        raw_response.socket().cast(),
+                        http1(raw_response),
                         bytes.as_ptr(),
                         bytes.len(),
                         state,
                     ),
                     Held::FlushHeaders => raw_response.flush_headers(false),
-                    Held::Trailers(bytes) => set_response_trailers(raw_response, &bytes),
+                    Held::Trailers(bytes) => http1(raw_response).set_trailers(&bytes),
                     Held::Write(bytes) => {
                         self.spill_pending_pinned_write(global_object);
                         let chunk = Chunk {
@@ -2047,7 +1982,7 @@ impl NodeHTTPResponse {
         // Partial pinned progress: return false so onWritable's close gate
         // waits (bufferedAmount does not count the pinned tail). Zero progress
         // after the peer's FIN is handed to the buffered path (spill) so the
-        // sibling `flushed == 0 && RECEIVED_FIN` close in HttpContext::
+        // sibling `sent == 0 && has_received_fin()` close in http1::events'
         // onWritable decides; without FIN (SSL WANT_READ, ENOBUFS) retries.
         let pinned_before = self.pending_pinned_write.get().remaining.len();
         if self.drain_pending_pinned_write(response) {
@@ -2064,8 +1999,7 @@ impl NodeHTTPResponse {
             return false;
         }
 
-        // Drained: disarm so onEnd's `onWritable != nullptr` probe does not see
-        // a stale shim (callOnWritable would restore it); writes re-arm.
+        // Drained: disarm so `on_node_end` does not see a stale shim; writes re-arm.
         response.clear_on_writable();
         response.corked(|| self.on_drain_corked(offset));
         // return true means we may have something to drain
@@ -2765,7 +2699,7 @@ pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
     let request_ref = bun_opaque::opaque_deref(request.cast_const());
 
     let vm = VirtualMachine::get();
-    let method = HttpMethod::which(request_ref.method()).unwrap_or(HttpMethod::OPTIONS);
+    let method = request_ref.method();
     // Like llhttp, the framing decides, not the method. CONNECT has no body: no byte after its head is parsed.
     if method != HttpMethod::CONNECT {
         *has_body =

@@ -126,7 +126,7 @@ test.skipIf(!isASAN || isWindows)(
   30_000,
 );
 
-// `leak:uws_create_app` in leaksan.supp hides the server, so these children run without that entry.
+// An entry in leaksan.supp hides the server, so these children run without it.
 // They start the server after a tick to keep JSModuleLoader::evaluateNonVirtual (also suppressed)
 // off the allocation stacks, and pin it on globalThis so only the teardown can finalize it.
 describe.skipIf(!isASAN || isWindows)("VM teardown frees", () => {
@@ -156,10 +156,12 @@ describe.skipIf(!isASAN || isWindows)("VM teardown frees", () => {
   ])(
     "%s",
     async (_, script) => {
-      const suppressions = (await Bun.file(join(import.meta.dirname, "../../../leaksan.supp")).text())
+      const entry = "leak:bun_uws_sys::app::OwnedApp<*>::new";
+      const entries = (await Bun.file(join(import.meta.dirname, "../../../leaksan.supp")).text())
         .split("\n")
-        .filter(line => line.trim() !== "leak:uws_create_app")
-        .join("\n");
+        .map(line => line.trim());
+      expect(entries).toContain(entry);
+      const suppressions = entries.filter(line => line !== entry).join("\n");
       using dir = tempDir("serve-teardown-leak", { "leaksan.supp": suppressions });
       await using proc = Bun.spawn({
         cmd: [bunExe(), "-e", script],

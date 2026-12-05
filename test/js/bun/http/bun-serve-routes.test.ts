@@ -1046,6 +1046,74 @@ it("route precedence for mix of method-specific routes and any routes", async ()
   );
 });
 
+describe.each(["http1.1", "http2", "http3"] as const)("over %s", protocol => {
+  const say = (name: string) => (req: BunRequest) =>
+    new Response(null, { headers: { "x-route": [name, req.method, ...Object.values(req.params ?? {})].join(" ") } });
+
+  const options = { port: 0, hostname: "127.0.0.1", tls, http2: true, http3: true };
+
+  async function routesOf(routes: ServeOptions["routes"], requests: string[]) {
+    await using server = Bun.serve({ ...options, routes, fetch: say("fetch") as any });
+    const found: Record<string, string | null> = {};
+    for (const request of requests) {
+      const [method, path] = request.split(" ");
+      const response = await fetch(new URL(path, server.url), { method, protocol, tls: { rejectUnauthorized: false } });
+      found[request] = response.headers.get("x-route");
+    }
+    return found;
+  }
+
+  it("a /* without its file passes the request on to the next wildcard", async () => {
+    const missing = () => Bun.file(import.meta.dir + "/missing");
+    const all = () => new Response(null, { headers: { "x-route": "all" } });
+    for (const star of [missing(), { GET: missing() }, { GET: missing(), POST: missing() }]) {
+      expect(await routesOf({ "/*": star, "/**": all() }, ["GET /a", "HEAD /a", "POST /a"])).toEqual({
+        "GET /a": "all",
+        "HEAD /a": "all",
+        "POST /a": "all",
+      });
+    }
+  });
+
+  it("a route that cannot match does not put fetch() before a wildcard", async () => {
+    expect(await routesOf({ "/*/a": say("never"), "/**": say("all") }, ["GET /b/a"])).toEqual({
+      "GET /b/a": "all GET",
+    });
+  });
+
+  it("fetch() goes after a wildcard even if it replaces /*", async () => {
+    const all = new Response(null, { headers: { "x-route": "all" } });
+    expect(await routesOf({ "/**": all, "/*": false }, ["GET /a"])).toEqual({ "GET /a": "all" });
+  });
+
+  it("a handler can replace the routes", async () => {
+    await using server = Bun.serve({
+      ...options,
+      routes: {
+        "/:a": req => {
+          server.reload({ routes: { "/x/:b": req => new Response("second " + req.params.b) } });
+          return new Response("first " + req.params.a);
+        },
+      },
+    });
+    const text = (path: string) =>
+      fetch(new URL(path, server.url), { protocol, tls: { rejectUnauthorized: false } }).then(r => r.text());
+    expect([await text("/1"), await text("/x/2"), await text("/3")]).toEqual(["first 1", "second 2", ""]);
+  });
+});
+
+it.each([
+  ["the one for upgrades", { websocket: { message() {} } }],
+  ["one whose file is missing", { routes: { "/": Bun.file(import.meta.dir + "/missing") } }],
+])("100 Continue is sent once if a route passes the request on: %s", async (_, options) => {
+  await using server = Bun.serve({ port: 0, hostname: "127.0.0.1", ...options, fetch: () => new Response("ok") });
+  const socket = net.connect(server.port!, "127.0.0.1");
+  socket.write("GET / HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n");
+  let received = "";
+  for await (const chunk of socket) received += chunk;
+  expect(received.match(/^HTTP.*/gm)).toEqual(["HTTP/1.1 100 Continue", "HTTP/1.1 200 OK"]);
+});
+
 it("answers an absolute-form request target the same when a read ends right behind it", async () => {
   await using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("ok") });
   const socket = net.connect(server.port!, "127.0.0.1").setEncoding("latin1");

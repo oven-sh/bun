@@ -1,5 +1,5 @@
 use core::cell::{Cell, OnceCell, RefCell};
-use core::ffi::{c_int, c_void};
+use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::io::Write as _;
 
@@ -25,7 +25,7 @@ use bun_collections::HashMap;
 use bun_core::{EncodedSlice, String as BunString, StringView, Utf8Bytes, strings};
 use bun_core::{Output, fmt as bun_fmt};
 use bun_http::header_has_token;
-use bun_http::{self as http, Method, MimeType};
+use bun_http::{Method, MimeType};
 use bun_http_jsc::method_jsc;
 use bun_http_types::Method::OwnedMethod;
 use bun_jsc::Debugger::DebuggerId;
@@ -1024,22 +1024,14 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             Self::js_gc_on_client_error_set,
         );
         self.on_clienterror.set(on_clienterror);
-        extern "C" fn thunk<const SSL: bool, const DEBUG: bool>(
+        fn thunk<const SSL: bool, const DEBUG: bool>(
             user_data: *mut c_void,
-            _ssl: c_int,
             socket: &uws_sys::us_socket_t,
             error_code: u8,
-            raw_packet: *mut u8,
-            raw_packet_len: c_int,
+            packet: &[u8],
         ) {
             // SAFETY: `user_data` is the server registered below, which outlives its connections. Shared, because the callback re-enters JS.
             let this = unsafe { &*user_data.cast::<NewServer<SSL, DEBUG>>() };
-            let packet: &[u8] = if raw_packet_len > 0 {
-                // SAFETY: uWS guarantees `raw_packet` points to `raw_packet_len` readable bytes when `raw_packet_len > 0`.
-                unsafe { bun_core::ffi::slice(raw_packet, raw_packet_len as usize) }
-            } else {
-                &[]
-            };
             crate::dispatch::fold(this.on_client_error_callback(socket, error_code, packet));
         }
         bun_opaque::opaque_deref_mut(app)
@@ -1065,7 +1057,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             let node_socket = jsc::from_js_host_call(&global, || {
                 Bun__getOrCreateNodeHTTPServerSocket(
                     is_ssl,
-                    socket.as_mut_ptr().cast::<c_void>(),
+                    socket,
                     &global,
                     self.node_socket_config_ptr(),
                 )
@@ -1087,7 +1079,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     }
 
     /// node:http: makes the connection's socket handle at TCP accept. node:net's `open` handler emits 'connection'.
-    fn on_accept(&self, socket: *mut c_void) -> JsResult<()> {
+    fn on_accept(&self, socket: &uws_sys::us_socket_t) -> JsResult<()> {
         if self.js_value_for_dispatch().is_none() {
             return Ok(());
         }
@@ -1379,8 +1371,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             if options.headers.is_some() || cookies_to_write.is_some() {
                 resp.write_status(b"101 Switching Protocols");
                 if let Some(headers) = options.headers() {
-                    headers
-                        .to_uws_response_for_websocket_upgrade(SSL, resp.socket().cast::<c_void>());
+                    headers.to_uws_response_for_websocket_upgrade(resp.socket().cast::<c_void>());
                 }
                 if let Some(c) = &cookies_to_write
                     && let Err(err) = c.write(
@@ -1496,12 +1487,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         // `set_routes` stop routing through the node:http path.
         //
         // Never the other direction: a server that was not created as a
-        // node:http server cannot become one through reload(). listen()
-        // already sized every future connection's socket ext block for this
-        // server's kind (HttpResponseData vs the bigger NodeHttpResponseData)
-        // and set_routes would swap the context onto the node:http handler
-        // instantiation under those already-sized allocations, so the node
-        // request path would construct and index past them.
+        // node:http server cannot become one through reload().
         if self.config.get().is_node_http_server
             && self.config.get().on_node_http_request != new_config.on_node_http_request
         {
@@ -1986,15 +1972,12 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     where
         uws::AnyResponse: From<*mut R>,
     {
+        let resp = uws::AnyResponse::from(std::ptr::from_mut(resp));
         if self.config.get().on_request.is_empty() {
-            return Self::on_mux_404(self, req, resp);
+            resp.write_status(b"404 Not Found");
+            return resp.end_without_body(false);
         }
-        Self::on_request::<true>(
-            self.as_ctx_ptr(),
-            uws::AnyRequest::H3(req),
-            uws::AnyResponse::from(std::ptr::from_mut(resp)),
-            None,
-        );
+        Self::on_request::<true>(self.as_ctx_ptr(), uws::AnyRequest::H3(req), resp, None);
     }
 
     pub(super) fn on_mux_user_route_request<R>(
@@ -2010,15 +1993,6 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             uws::AnyResponse::from(std::ptr::from_mut(resp)),
             None,
         );
-    }
-
-    pub(super) fn on_mux_404<R>(_this: &Self, _req: &mut uws::H3::Request, resp: &mut R)
-    where
-        uws::AnyResponse: From<*mut R>,
-    {
-        let resp = uws::AnyResponse::from(std::ptr::from_mut(resp));
-        resp.write_status(b"404 Not Found");
-        resp.end_without_body(false);
     }
 
     pub(crate) fn do_ref<'a>(&self, this_value: JsWrapper<'a, Self>) -> JsWrapper<'a, Self> {
@@ -2088,13 +2062,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             return;
         };
 
-        let Some((request, ctx)) = Self::prepare_js_request_context::<MUX>(
-            this,
-            req,
-            resp,
-            user_route.route.method.specific(),
-            upgrade_ctx,
-        ) else {
+        let Some((request, ctx)) =
+            Self::prepare_js_request_context::<MUX>(this, req, resp, upgrade_ctx)
+        else {
             return;
         };
 
@@ -2104,21 +2074,16 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         let global = server.global_this();
         let route_list =
             Self::js_route_list_get_cached(server_js).expect("routeList cached value missing");
-        let call_route = if MUX {
-            Bun__ServerRouteList__callRouteH3
-        } else {
-            Bun__ServerRouteList__callRoute
-        };
         let (request, response_value) =
             DispatchedRequest::call_route(request, global, |request, js_request| {
-                call_route(
+                Bun__ServerRouteList__callRoute(
                     global,
                     user_route.id,
                     request,
                     server_js,
                     route_list,
                     js_request,
-                    req.as_ptr(),
+                    std::ptr::from_ref(req.parameters()).cast::<c_void>(),
                 )
             });
 
@@ -2140,7 +2105,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         };
 
         let Some((request, ctx)) =
-            Self::prepare_js_request_context::<MUX>(this, req, resp, None, upgrade_ctx)
+            Self::prepare_js_request_context::<MUX>(this, req, resp, upgrade_ctx)
         else {
             return;
         };
@@ -2192,7 +2157,6 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         this: *mut Self,
         mut req: uws::AnyRequest,
         resp: uws::AnyResponse,
-        method: Option<http::Method>,
         upgrade_ctx: Option<&WebSocketUpgradeContext>,
     ) -> Option<(RefPtr<Request>, Dispatch<SSL, DEBUG, MUX>)> {
         debug_assert!(match resp {
@@ -2205,18 +2169,15 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         let server = unsafe { &*this };
         debug_assert!(!server.vm().jsc_vm().is_entered());
 
-        let method = method.or_else(|| http::Method::which(req.method()));
-
-        let request_body_length: Option<usize> =
-            if method.unwrap_or(http::Method::OPTIONS).has_request_body() {
-                // uWS enforces `maxRequestBodySize` from here on. It has answered 413 if the Content-Length is already over it.
-                if !resp.accept_request_body() {
-                    return None;
-                }
-                Some(req.content_length().unwrap_or(0) as usize)
-            } else {
-                None
-            };
+        let request_body_length: Option<usize> = if req.method().has_request_body() {
+            // uWS enforces `maxRequestBodySize` from here on. It has answered 413 if the Content-Length is already over it.
+            if !resp.accept_request_body() {
+                return None;
+            }
+            Some(req.content_length().unwrap_or(0) as usize)
+        } else {
+            None
+        };
 
         if !MUX {
             // Earlier responses of this read leave before JavaScript runs, and this one is sent when it completes.
@@ -2235,13 +2196,8 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
         // SAFETY: the pool is the VM's and outlives the server.
         let slot = unsafe { &*server.request_pool_for::<MUX>() }.claim();
-        let ctx_ptr = ServerRequestContext::<SSL, DEBUG, MUX>::create(
-            slot,
-            server,
-            req.as_ptr(),
-            resp,
-            method.unwrap_or(http::Method::GET),
-        );
+        let ctx_ptr =
+            ServerRequestContext::<SSL, DEBUG, MUX>::create(slot, server, req.as_ptr(), resp);
         // SAFETY: `create` just made it, and it holds its base ref.
         let ctx = Dispatch::new(unsafe { ctx_ptr.as_ref() });
         if let Some(upgrade_ctx) = upgrade_ctx {
@@ -2334,14 +2290,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         req: &mut uws::Request,
         resp: &mut uws_sys::NewAppResponse<SSL>,
     ) {
-        if cfg!(debug_assertions) {
-            // NOTE: scoped_log! expands each arg twice (ANSI/no-ANSI branches);
-            // copy to owned buffers so the two `&req` borrows in the expansion
-            // don't overlap with the returned slice lifetimes.
-            let m = req.method().to_vec();
-            let u = req.url().to_vec();
-            httplog!("{} - {}", BStr::new(&m), BStr::new(&u));
-        }
+        httplog!("{:?} - {}", req.method(), BStr::new(req.url()));
 
         let authorized = 'brk: {
             let Some(dev_server) = self.dev_server.get().as_deref() else {
@@ -2433,23 +2382,16 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         };
         let handlers =
             crate::socket::Handlers::from_js(global, table, crate::socket::SocketMode::Server)?;
-        extern "C" fn on_filter<const SSL: bool, const DEBUG: bool>(
-            socket: *mut uws_sys::us_socket_t,
-            event: i32,
+        fn on_accept<const SSL: bool, const DEBUG: bool>(
             user_data: *mut c_void,
+            socket: &uws_sys::us_socket_t,
         ) {
-            // `2` is the accept, before a TLS handshake. Plain TCP waits for `1`: uWS counts the connection as idle from there, so a listener's `server.close()` closes it.
-            if event == if SSL { 2 } else { 1 } {
-                // SAFETY: `user_data` is the server registered below, which outlives its connections. Shared, because the handler re-enters JS.
-                let this = unsafe { &*user_data.cast::<NewServer<SSL, DEBUG>>() };
-                crate::dispatch::fold(this.on_accept(socket.cast::<c_void>()));
-            }
+            // SAFETY: `user_data` is the server registered below, which outlives its connections. Shared, because the handler re-enters JS.
+            let this = unsafe { &*user_data.cast::<NewServer<SSL, DEBUG>>() };
+            crate::dispatch::fold(this.on_accept(socket));
         }
-        // Once per native server: `bun --hot` gets here again, and the filter reads the config at call time.
-        if self.node_socket_config.get().is_none() {
-            bun_opaque::opaque_deref_mut(app)
-                .filter(on_filter::<SSL, DEBUG>, self.as_ctx_ptr().cast::<c_void>());
-        }
+        bun_opaque::opaque_deref_mut(app)
+            .on_accept(on_accept::<SSL, DEBUG>, self.as_ctx_ptr().cast::<c_void>());
         Self::js_gc_socket_handlers_set(server_js, global, handlers.cell());
         Self::js_gc_socket_data_set(server_js, global, data);
         self.node_socket_config.set(Some(Box::new(
@@ -2483,7 +2425,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 // Pointee types lack #[repr(C)] but are only passed by pointer.
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    // NodeHTTPServer__onRequest_{http,https} live in `mod.rs::ffi` (sole user
+    // NodeHTTPServer__onRequest lives in `mod.rs::ffi` (sole user
     // is `on_node_http_request`); duplicate decls here caused
     // clashing_extern_declarations.
 
@@ -2494,13 +2436,13 @@ unsafe extern "C" {
     // if the connection has not produced a parsed request yet.
     safe fn Bun__getOrCreateNodeHTTPServerSocket(
         is_ssl: bool,
-        socket: *mut c_void,
+        socket: &uws_sys::us_socket_t,
         global: &JSGlobalObject,
         socket_handlers: *const c_void,
     ) -> JSValue;
 
     // `&JSGlobalObject` / `&mut JSValue` discharge the deref'd-param
-    // preconditions; `request_ptr`/`req` are opaque handles that C++ stores or
+    // preconditions; `parameters` is an opaque handle that C++
     // forwards (module-private — sole callers pass live pointers).
     safe fn Bun__ServerRouteList__callRoute(
         global: &JSGlobalObject,
@@ -2509,17 +2451,7 @@ unsafe extern "C" {
         server_object: JSValue,
         route_list_object: JSValue,
         request_object: &mut JSValue,
-        req: *mut c_void, // *uws.Request
-    ) -> JSValue;
-
-    safe fn Bun__ServerRouteList__callRouteH3(
-        global: &JSGlobalObject,
-        index: u32,
-        request: RefPtr<Request>,
-        server_object: JSValue,
-        route_list_object: JSValue,
-        request_object: &mut JSValue,
-        req: *mut c_void,
+        parameters: *const c_void,
     ) -> JSValue;
 
     // `global` is the live VM global; `callbacks`/`paths` are the ptr/len of

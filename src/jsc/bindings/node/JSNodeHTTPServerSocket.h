@@ -18,11 +18,6 @@ size_t Bun__NodeHTTPResponse_bytesWritten(void* zigResponse);
 void Bun__NodeHTTPSocket__addBytesWritten(void* handle, bool ssl, uint64_t bytes);
 }
 
-namespace uWS {
-template<bool SSL, bool IsNodeHttp>
-struct HttpResponseData;
-}
-
 namespace Bun {
 
 using Bindgen::Generated::JSNodeHTTPResponse;
@@ -62,7 +57,7 @@ public:
      * (ms; 0 disables a check). Reports a given message at most once. */
     bool isRequestTimedOut(uint64_t headersTimeoutMs, uint64_t requestTimeoutMs);
 
-    /* HTTP/1.1 pipelining: the response of a request that was parsed while an earlier response was owed waits here, in arrival order. `requestState` is for HttpResponseData::beginResponse(). */
+    /* HTTP/1.1 pipelining: the response of a request that was parsed while an earlier response was owed waits here, in arrival order. `requestState` is from HttpResponse::stateForRequest(). */
     void appendPipelinedResponse(JSC::VM& vm, JSNodeHTTPResponse* response, uint32_t requestState);
     /* Makes the response that has waited longest the current one. Returns false if that isn't `response`. */
     bool startResponse(JSC::VM& vm, JSNodeHTTPResponse* response);
@@ -96,7 +91,7 @@ public:
     bool finSent() const;
     bool mayCloseLate() const;
 
-    /* Closes the connection if uWS counts it as idle (HttpResponse::closeIfIdle). Returns whether it closed it. */
+    /* Closes the connection if uWS counts it as idle. Returns whether it closed it. */
     bool closeIfIdle();
 
     /* An accepted Upgrade request has a body. It's parsed and delivered through the request, and the connection leaves HTTP behind its last chunk. */

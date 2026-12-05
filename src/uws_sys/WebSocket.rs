@@ -17,12 +17,13 @@ use bun_websocket::handshake;
 use bun_websocket::reader::{Failure, Message, Reader, parse_close};
 use bun_websocket::topics::{self, SubscriberId, Topics};
 
+use crate::async_socket::{Appended, AsyncSocket, MAX_CORKED_WRITE_LEN};
+use crate::http1::{VACATED_LEN, VACATED_OFFSET, node};
 use crate::response::Response;
 use crate::socket_group::VTable;
-use crate::us_socket::c::us_socket_adopt;
+use crate::thunk::OpaqueHandle;
 use crate::{
-    CloseCode, Loop, Opcode, Request, SendStatus, SocketGroup, SocketKind, UsIoVec, us_socket_t,
-    uws_res,
+    CloseCode, Loop, Opcode, Request, SendStatus, SocketGroup, SocketKind, us_socket_t, uws_res,
 };
 
 pub const SHARED_COMPRESSOR: i32 = 1;
@@ -30,8 +31,6 @@ pub const SHARED_DECOMPRESSOR: i32 = 1 << 8;
 pub const DEDICATED_COMPRESSOR_3KB: i32 = 9 << 4 | 1;
 const COMPRESSOR_MASK: i32 = 0x00ff;
 
-/// `LoopData::CORK_COPY_MAX`
-const LONG_MESSAGE_LEN: usize = 16 * 1024;
 const TIMEOUT_REASON: &[u8] = b"WebSocket timed out from inactivity";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -154,32 +153,38 @@ pub trait WebSocketUpgradeServer<const SSL: bool>: Sized + 'static {
     );
 }
 
-pub(crate) extern "C" fn on_upgrade<Server: WebSocketUpgradeServer<SSL>, const SSL: bool>(
+#[derive(Clone, Copy)]
+pub(crate) struct UpgradeRoute {
+    handler: fn(Self, *mut uws_res, &mut Request),
     server: *mut c_void,
-    res: *mut uws_res,
-    req: &mut Request,
-    context: *const c_void,
+    context: BackRef<WebSocketUpgradeContext>,
     id: usize,
-) {
-    if prepare_upgrade(req) {
-        // SAFETY: `App::<SSL>::ws` registered `server` and `context`, which lasts as long as the
-        // app, and uWS passes a response of that app.
-        unsafe {
-            Server::on_websocket_upgrade(server.cast(), &mut *res.cast(), req, &*context.cast(), id)
-        }
-    }
 }
 
-/// False if the request is for the next route.
-fn prepare_upgrade(req: &mut Request) -> bool {
-    if req.header(b"sec-websocket-key").unwrap_or_default().len() != 24 {
-        req.set_yield(true);
-        return false;
+impl UpgradeRoute {
+    pub(crate) fn new<Server: WebSocketUpgradeServer<SSL>, const SSL: bool>(
+        server: *mut c_void,
+        context: BackRef<WebSocketUpgradeContext>,
+        id: usize,
+    ) -> Self {
+        Self {
+            // SAFETY: as it was passed to `App::ws`.
+            handler: |this, res, req| unsafe {
+                let res = Response::as_handle(res.cast());
+                Server::on_websocket_upgrade(this.server.cast(), res, req, &this.context, this.id)
+            },
+            server,
+            context,
+            id,
+        }
     }
-    if handshake::has_broken_compression(req.header(b"user-agent").unwrap_or_default()) {
-        req.parsed().clear_field(b"sec-websocket-extensions");
+
+    pub(crate) fn run(self, res: *mut uws_res, req: &mut Request) {
+        if handshake::has_broken_compression(req.header(b"user-agent").unwrap_or_default()) {
+            req.parsed().clear_field(b"sec-websocket-extensions");
+        }
+        (self.handler)(self, res, req);
     }
-    true
 }
 
 #[derive(Clone, Copy)]
@@ -210,7 +215,8 @@ pub struct WebSockets {
 impl Drop for WebSockets {
     fn drop(&mut self) {
         if !self.contexts.get_mut().is_empty() {
-            c::uws_loop_remove_tick_handler(ptr::from_mut(self).cast());
+            (Loop::get().data().topic_drains.borrow_mut())
+                .retain(|(other, _)| !ptr::eq(other.get(), self));
         }
     }
 }
@@ -231,15 +237,10 @@ impl WebSockets {
         behavior: WebSocketBehavior,
         emit: fn(AnyWebSocket, Event<'_>),
     ) -> BackRef<WebSocketUpgradeContext> {
-        extern "C" fn drain(this: *const c_void) {
-            // SAFETY: `drop` removes the handler.
-            let this = unsafe { &*this.cast::<WebSockets>() };
-            this.topics.borrow_mut().drain_all();
-        }
-
         let mut contexts = self.contexts.borrow_mut();
         if contexts.is_empty() {
-            c::uws_loop_add_tick_handler(ptr::from_ref(self).cast(), drain);
+            let drain = |this: &Self| this.topics.borrow_mut().drain_all();
+            (Loop::get().data().topic_drains.borrow_mut()).push((BackRef::new(self), drain));
         }
         let index = contexts.iter().position(|context| {
             context.key == key && (!key.is_null() || context.behavior.get() == behavior)
@@ -270,8 +271,8 @@ impl WebSockets {
     }
 
     fn shared(&self) -> &SharedDeflate {
-        // SAFETY: the loop owns it, and outlives its sockets.
-        (self.shared).get_or_init(|| unsafe { &*c::uws_loop_shared_deflate().cast() })
+        let of_loop = || &**(Loop::get().data().shared_deflate).get_or_init(SharedDeflate::new);
+        self.shared.get_or_init(of_loop)
     }
 
     pub fn num_subscribers(&self, topic: &[u8]) -> u32 {
@@ -304,7 +305,7 @@ impl WebSockets {
         let Some(topic) = topics.find(topic) else {
             return SendStatus::Dropped;
         };
-        if message.len() < LONG_MESSAGE_LEN {
+        if message.len() < MAX_CORKED_WRITE_LEN {
             if !topics.publish(topic, sender, message, opcode, compress) {
                 return SendStatus::Dropped;
             }
@@ -330,31 +331,22 @@ impl WebSockets {
         }
         worst.unwrap_or(SendStatus::Dropped)
     }
-}
 
-/// `TemplatedApp::close` keeps the closed sockets.
-#[unsafe(no_mangle)]
-extern "C" fn Bun__WebSockets__close(this: &WebSockets, thread_ends: c_int) {
-    for index in 0.. {
-        let Some(context) = this.contexts.borrow().get(index).cloned() else {
-            break;
-        };
-        // A close handler can close the others.
-        let mut sockets = Vec::new();
-        let mut socket = context.group.head_sockets.get();
-        while !socket.is_null() {
-            sockets.push(AnyWebSocket(socket));
-            socket = c::uws_socket_next(AnyWebSocket(socket).socket());
-        }
-        for ws in sockets {
-            if !ws.socket().is_closed() {
-                ws.end(1001, b"Server closed");
+    pub(crate) fn close(&self, thread_ends: bool) {
+        for index in 0.. {
+            let Some(context) = self.contexts.borrow().get(index).cloned() else {
+                break;
+            };
+            // A close handler can close the others.
+            for socket in context.group.sockets() {
+                if !socket.is_closed() {
+                    AnyWebSocket(socket.as_mut_ptr()).end(1001, b"Server closed");
+                }
             }
-        }
-        if thread_ends == 0 {
-            context.group.close_all();
-        } else {
-            context.group.close_all_as_thread_ends();
+            match thread_ends {
+                true => context.group.close_all_as_thread_ends(),
+                false => context.group.close_all(),
+            }
         }
     }
 }
@@ -369,20 +361,20 @@ pub struct WebSocketUpgradeContext {
     app: BackRef<WebSockets>,
 }
 
-impl<const SSL: bool> Response<SSL> {
+impl uws_res {
     pub fn upgrade(
-        &mut self,
+        &self,
         data: *mut c_void,
         sec_web_socket_key: &[u8],
         sec_web_socket_protocol: &[u8],
         sec_web_socket_extensions: &[u8],
         ctx: &WebSocketUpgradeContext,
     ) -> bool {
-        if !self.can_upgrade() {
+        if self.has_ended() {
             return false;
         }
         // The 101 and what the open handler sends go out in one write.
-        c::uws_socket_cork(self.downcast_socket());
+        self.socket().cork();
 
         let mut key = [0; 24];
         let key_len = sec_web_socket_key.len().min(key.len());
@@ -417,29 +409,23 @@ impl<const SSL: bool> Response<SSL> {
             self.write_header(b"Sec-WebSocket-Extensions", &response);
             deflate_params = Some(params);
         }
-        c::uws_res_end_upgrade_headers(SSL.into(), self.downcast_socket());
+        self.end_head_of_upgrade();
         // TLS refused the 101. The next writable event closes the connection.
-        if !self.can_upgrade() {
+        if self.has_ended() {
             return false;
         }
 
-        let socket = self.downcast_socket();
-        let mut len = 0;
-        let parked = c::uws_res_parked_bytes(SSL.into(), socket, &mut len);
-        // SAFETY: an open HTTP socket, which holds those bytes until it vacates the room for the state.
-        let (ws, mut early_frames) = unsafe {
-            let early_frames = bun_core::ffi::slice(parked, len).to_vec();
-            c::uws_res_destroy_for_upgrade(SSL.into(), socket);
-            let ws = ctx.take_socket(socket, SSL, data, deflate_params);
-            (ws, early_frames)
-        };
+        let (socket, is_ssl) = (self.raw(), self.is_ssl());
+        let mut early_frames = self.vacate_for_web_socket();
+        // SAFETY: it is open, and was just vacated.
+        let ws = unsafe { ctx.take_socket(socket, is_ssl, data, deflate_params) };
         // Every reason for a pause belonged to the HTTP connection.
         ws.socket().resume();
         ws.cork_always(|| {
             ws.emit(Event::Open);
             // From a client that didn't wait for the 101 (RFC 6455 4.1).
-            if len != 0 && !ws.has_stopped_reading() {
-                on_data(socket, early_frames.as_mut_ptr(), len as c_int);
+            if !early_frames.is_empty() && !ws.has_stopped_reading() {
+                read(socket, &mut early_frames);
             }
         });
         true
@@ -450,17 +436,19 @@ impl WebSocketUpgradeContext {
     /// For a caller that negotiates by itself: `handshake` is the complete response head.
     ///
     /// # Safety
-    /// `socket` is neither closed nor shut down, an app accepted it, and its ext holds only a new `UpgradedSocketData`.
+    /// `socket` is neither closed nor shut down and is from `uws_res::leave_http`. Its ext holds only the ref on `handle`, which hears of the close.
     pub unsafe fn adopt(
         &self,
         socket: &us_socket_t,
         ssl: bool,
+        handle: *mut c_void,
         user_data: *mut c_void,
         deflate_params: Option<Params>,
         handshake: &[u8],
     ) {
         // SAFETY: forwarded.
         let ws = unsafe { self.take_socket(socket, ssl, user_data, deflate_params) };
+        ws.writer().data().node_socket.set(handle);
         ws.cork_always(|| {
             ws.write(handshake);
             ws.emit(Event::Open);
@@ -468,7 +456,7 @@ impl WebSocketUpgradeContext {
     }
 
     /// # Safety
-    /// See `adopt`.
+    /// `socket` is neither closed nor shut down, and its HTTP connection has vacated.
     unsafe fn take_socket(
         &self,
         socket: &us_socket_t,
@@ -476,19 +464,19 @@ impl WebSocketUpgradeContext {
         user_data: *mut c_void,
         deflate_params: Option<Params>,
     ) -> AnyWebSocket {
+        assert!(!socket.is_closed() && !socket.is_shutdown());
         let state = State::new(user_data, deflate_params, self.behavior.get().compression);
         let ws = AnyWebSocket(socket.as_mut_ptr());
-        let group = self.group.initialized().unwrap();
+        let group = self.group.initialized().expect("by `WebSockets::context`");
         let kind = if ssl {
             SocketKind::UwsWsTls
         } else {
             SocketKind::UwsWs
         };
-        // SAFETY: the block of an HTTP socket has room for the state, and stays in place.
+        // SAFETY: there is room, and `VTABLE` finds it written.
         unsafe {
             ws.state_ptr().write(state);
-            let adopted = us_socket_adopt(socket, group, kind as u8, -1, -1);
-            assert!(!adopted.is_null());
+            socket.move_to(group, kind);
         }
         // Until the socket is closed, which can be long after the close event.
         #[cfg(windows)]
@@ -499,27 +487,25 @@ impl WebSocketUpgradeContext {
 }
 
 /// For all the servers of a loop.
-struct SharedDeflate {
+pub(crate) struct SharedDeflate {
     compressor: RefCell<Compressor>,
     decompressor: RefCell<Decompressor>,
     compressed: RefCell<Vec<u8>>,
     decompressed: Cell<Vec<u8>>,
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn Bun__SharedDeflate__create() -> Box<SharedDeflate> {
-    Box::new(SharedDeflate {
-        compressor: RefCell::new(Compressor::shared()),
-        decompressor: RefCell::new(Decompressor::shared()),
-        compressed: RefCell::default(),
-        decompressed: Cell::default(),
-    })
+impl SharedDeflate {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            compressor: RefCell::new(Compressor::shared()),
+            decompressor: RefCell::new(Decompressor::shared()),
+            compressed: RefCell::default(),
+            decompressed: Cell::default(),
+        })
+    }
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn Bun__SharedDeflate__destroy(_: Box<SharedDeflate>) {}
-
-/// Behind `UpgradedSocketData` (HttpResponse.h). Never dropped: `on_close` empties it, under calls that still read it.
+/// Never dropped: `on_close` empties it, under calls that still read it.
 struct State {
     user_data: *mut c_void,
     reader: RefCell<Reader>,
@@ -557,8 +543,7 @@ impl State {
     }
 }
 
-const STATE_OFFSET: usize = 56;
-const _: () = assert!(size_of::<State>() <= 128 && align_of::<State>() <= 8);
+const _: () = assert!(size_of::<State>() <= VACATED_LEN && align_of::<State>() <= 8);
 
 #[derive(Clone, Copy)]
 pub struct AnyWebSocket(*mut us_socket_t);
@@ -579,10 +564,13 @@ impl AnyWebSocket {
         unsafe { &*self.0 }
     }
 
+    fn writer<'a>(self) -> &'a AsyncSocket {
+        AsyncSocket::opaque_ref(self.0.cast())
+    }
+
     fn state_ptr(self) -> *mut State {
-        self.socket()
-            .ext_ptr::<u8>()
-            .wrapping_add(STATE_OFFSET)
+        (self.socket().ext_ptr::<u8>())
+            .wrapping_add(VACATED_OFFSET)
             .cast()
     }
 
@@ -618,11 +606,11 @@ impl AnyWebSocket {
     }
 
     pub fn memory_cost(self) -> usize {
-        c::uws_socket_buffer_capacity(self.socket())
+        self.writer().buffer_capacity()
     }
 
     pub fn get_buffered_amount(self) -> usize {
-        c::uws_socket_buffered_amount(self.socket())
+        self.writer().buffered_amount()
     }
 
     pub fn get_remote_address(self, buf: &mut [u8]) -> Option<&[u8]> {
@@ -631,16 +619,16 @@ impl AnyWebSocket {
 
     /// Run `f` while the socket is corked.
     pub fn cork<R>(self, f: impl FnOnce() -> R) -> R {
-        if c::uws_socket_is_corked(self.socket()) {
+        if self.writer().is_corked() {
             return f();
         }
         self.cork_always(f)
     }
 
     fn cork_always<R>(self, f: impl FnOnce() -> R) -> R {
-        c::uws_socket_cork(self.socket());
+        self.writer().cork();
         let result = f();
-        c::uws_socket_uncork(self.socket());
+        self.writer().uncork();
         result
     }
 
@@ -662,7 +650,7 @@ impl AnyWebSocket {
     }
 
     pub fn is_paused(self) -> bool {
-        c::uws_socket_is_paused(self.socket())
+        self.socket().is_paused()
     }
 
     fn has_stopped_reading(self) -> bool {
@@ -693,11 +681,11 @@ impl AnyWebSocket {
         }
         if let Some(subscriber) = self.state().subscriber.get() {
             self.topics().borrow_mut().drain(subscriber);
-        } else if message.len() >= LONG_MESSAGE_LEN
+        } else if message.len() >= MAX_CORKED_WRITE_LEN
             && !compress
             && self.socket().kind() == SocketKind::UwsWs
             && self.get_buffered_amount() == 0
-            && !c::uws_socket_has_corked_bytes(self.socket())
+            && !self.writer().has_corked_bytes()
         {
             return self.write_frame_directly(message, opcode, fin);
         }
@@ -747,16 +735,19 @@ impl AnyWebSocket {
 
     fn write_frame(self, payload: &[u8], opcode: Opcode, flags: Flags) -> SendStatus {
         let len = WebsocketHeader::frame_size(payload.len(), false);
-        let mut attribute = 0;
-        let buffer = c::uws_socket_send_buffer(self.socket(), len, &mut attribute);
-        // SAFETY: room for `len` bytes, until the next call on a socket.
-        let buffer = unsafe { core::slice::from_raw_parts_mut(buffer, len) };
-        let (_, rest) = write_unmasked_head(buffer, opcode, payload.len(), flags);
-        rest.write_copy_of_slice(payload);
-        self.after_write(match attribute {
-            c::NEEDS_DRAIN => self.write(b""),
-            c::NEEDS_UNCORK => c::uws_socket_uncork(self.socket()),
-            _ => false,
+        let appended = self.writer().append(len, |mut out| {
+            let mut head = [MaybeUninit::uninit(); 10];
+            match write_unmasked_head(&mut head, opcode, payload.len(), flags).0 {
+                // Without a call of `memcpy`.
+                &[first, len] => out.append(&[first, len]),
+                head => out.append(head),
+            }
+            out.append(payload);
+        });
+        self.after_write(match appended {
+            Appended::ToCork => false,
+            Appended::ToNewCork => self.writer().uncork().has_backpressure,
+            Appended::ToBuffer => self.write(b""),
         })
     }
 
@@ -772,9 +763,9 @@ impl AnyWebSocket {
                 &head[written.min(head.len())..],
                 &payload[written.saturating_sub(head.len())..],
             ] {
-                c::uws_socket_buffer(self.socket(), &UsIoVec::new(rest));
+                self.writer().buffer(rest);
             }
-            c::uws_socket_uncork_without_sending(self.socket());
+            self.writer().uncork_without_sending();
         }
         self.after_write(has_backpressure)
     }
@@ -792,7 +783,7 @@ impl AnyWebSocket {
 
     /// After what is buffered. True if something still is.
     fn write(self, bytes: &[u8]) -> bool {
-        c::uws_socket_write(self.socket(), &UsIoVec::new(bytes))
+        self.writer().write(bytes).has_backpressure
     }
 
     /// Without a closing handshake.
@@ -801,7 +792,7 @@ impl AnyWebSocket {
             return;
         }
         self.drain_topics();
-        c::uws_socket_uncork(self.socket());
+        self.writer().uncork();
         // Callers rely on the close handler having run.
         self.socket().close(CloseCode::fast_shutdown);
         if !self.socket().is_closed() {
@@ -838,7 +829,7 @@ impl AnyWebSocket {
             };
             self.write_frame(&payload[..len], Opcode::Close, Flags::Final);
         }
-        c::uws_socket_uncork(self.socket());
+        self.writer().uncork();
     }
 
     /// The Close frame, then the FIN. False if that has begun before.
@@ -1055,13 +1046,19 @@ static VTABLE: VTable = VTable {
 };
 
 extern "C" fn on_data(socket: &us_socket_t, data: *mut u8, len: c_int) -> *mut us_socket_t {
+    // SAFETY: the loop lends what it read for the call.
+    read(socket, unsafe {
+        core::slice::from_raw_parts_mut(data, len as usize)
+    });
+    socket.as_mut_ptr()
+}
+
+fn read(socket: &us_socket_t, data: &mut [u8]) {
     let socket = socket.as_mut_ptr();
     let ws = AnyWebSocket(socket);
     let state = ws.state();
-    // SAFETY: the loop lends what it read for the call.
-    let data = unsafe { core::slice::from_raw_parts_mut(data, len as usize) };
     if state.is_shutting_down() {
-        return socket;
+        return;
     }
     // The rest of a TLS read arrives after a pause too.
     if !ws.is_paused() {
@@ -1069,7 +1066,7 @@ extern "C" fn on_data(socket: &us_socket_t, data: *mut u8, len: c_int) -> *mut u
     }
     state.has_timed_out.set(false);
 
-    c::uws_socket_cork(ws.socket());
+    ws.writer().cork();
     if let Err(failure) = ws.read(data) {
         state.reader.borrow_mut().release();
         match failure {
@@ -1077,8 +1074,7 @@ extern "C" fn on_data(socket: &us_socket_t, data: *mut u8, len: c_int) -> *mut u
             _ => ws.fail(failure),
         }
     }
-    c::uws_socket_uncork(ws.socket());
-    socket
+    ws.writer().uncork();
 }
 
 extern "C" fn on_writable(socket: &us_socket_t) -> *mut us_socket_t {
@@ -1117,7 +1113,8 @@ extern "C" fn on_close(socket: &us_socket_t, _: c_int, reason: *mut c_void) -> *
     let state = ws.state();
     #[cfg(windows)]
     Loop::get().unref();
-    c::uws_socket_on_upgraded_close(ws.socket());
+    ws.writer().uncork_without_sending();
+    node::on_web_socket_closed(ws.writer());
     if !state.is_shutting_down() {
         ws.leave_topics();
         let reason = if reason.is_null() {
@@ -1131,7 +1128,7 @@ extern "C" fn on_close(socket: &us_socket_t, _: c_int, reason: *mut c_void) -> *
     state.reader.borrow_mut().release();
     state.compressor.take();
     state.decompressor.take();
-    c::uws_socket_clear_buffer(ws.socket());
+    ws.writer().clear_buffer();
     socket
 }
 
@@ -1157,49 +1154,7 @@ extern "C" fn on_timeout(socket: &us_socket_t) -> *mut us_socket_t {
 extern "C" fn on_end(socket: &us_socket_t) -> *mut us_socket_t {
     let socket = socket.as_mut_ptr();
     let ws = AnyWebSocket(socket);
-    c::uws_socket_uncork_without_sending(ws.socket());
+    ws.writer().uncork_without_sending();
     ws.socket().close(CloseCode::normal);
     socket
-}
-
-mod c {
-    use super::*;
-
-    /// `uWS::SendBufferAttribute`
-    pub(super) const NEEDS_DRAIN: c_int = 1;
-    pub(super) const NEEDS_UNCORK: c_int = 2;
-
-    unsafe extern "C" {
-        pub(super) safe fn uws_loop_add_tick_handler(
-            key: *const c_void,
-            handler: extern "C" fn(*const c_void),
-        );
-        pub(super) safe fn uws_loop_remove_tick_handler(key: *const c_void);
-        pub(super) safe fn uws_loop_shared_deflate() -> *const c_void;
-        pub(super) fn uws_res_destroy_for_upgrade(ssl: c_int, socket: &us_socket_t);
-        pub(super) safe fn uws_res_end_upgrade_headers(ssl: c_int, socket: &us_socket_t);
-        pub(super) safe fn uws_res_parked_bytes(
-            ssl: c_int,
-            socket: &us_socket_t,
-            len: &mut usize,
-        ) -> *const u8;
-        pub(super) safe fn uws_socket_on_upgraded_close(socket: &us_socket_t);
-        pub(super) safe fn uws_socket_next(socket: &us_socket_t) -> *mut us_socket_t;
-        pub(super) safe fn uws_socket_is_paused(socket: &us_socket_t) -> bool;
-        pub(super) safe fn uws_socket_cork(socket: &us_socket_t);
-        pub(super) safe fn uws_socket_uncork(socket: &us_socket_t) -> bool;
-        pub(super) safe fn uws_socket_uncork_without_sending(socket: &us_socket_t);
-        pub(super) safe fn uws_socket_is_corked(socket: &us_socket_t) -> bool;
-        pub(super) safe fn uws_socket_has_corked_bytes(socket: &us_socket_t) -> bool;
-        pub(super) safe fn uws_socket_send_buffer(
-            socket: &us_socket_t,
-            len: usize,
-            attribute: &mut c_int,
-        ) -> *mut MaybeUninit<u8>;
-        pub(super) safe fn uws_socket_write(socket: &us_socket_t, bytes: &UsIoVec<'_>) -> bool;
-        pub(super) safe fn uws_socket_buffer(socket: &us_socket_t, bytes: &UsIoVec<'_>);
-        pub(super) safe fn uws_socket_buffered_amount(socket: &us_socket_t) -> usize;
-        pub(super) safe fn uws_socket_buffer_capacity(socket: &us_socket_t) -> usize;
-        pub(super) safe fn uws_socket_clear_buffer(socket: &us_socket_t);
-    }
 }

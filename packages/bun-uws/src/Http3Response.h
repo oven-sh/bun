@@ -2,18 +2,25 @@
 #define UWS_H3RESPONSE_H
 
 #include "quic.h"
-#include "Http3ContextData.h"
 #include "Http3ResponseData.h"
-#include "HttpResponseData.h"
 #include "Utilities.h"
 
 #include <charconv>
-#include <optional>
 #include <string_view>
+#include <utility>
 
 namespace uWS {
 
-/* API mirror of HttpResponse<SSL>. Http3Response is a zero-member overlay on
+struct Http3ContextData {
+    /* Routes in src/uws_sys/h3.rs, which OwnedApp owns. */
+    const void *routes;
+    uint64_t maxRequestBodySize;
+    /* H3App::onReleased */
+    void (*onReleased)(void *user) = nullptr;
+    void *onReleasedUser = nullptr;
+};
+
+/* Http3Response is a zero-member overlay on
  * us_quic_stream_t; per-stream state lives in Http3ResponseData stored in the
  * stream's ext. */
 struct Http3Response {
@@ -59,9 +66,10 @@ struct Http3Response {
     void writeMark() {
         Http3ResponseData *d = getHttpResponseData();
         if (d->state & Http3ResponseData::HTTP_WROTE_DATE_HEADER) return;
-        LoopData *ld = (LoopData *) us_loop_ext(
+        /* The start of LoopData in src/uws_sys/Loop.rs. */
+        const char *date = (const char *) us_loop_ext(
             (us_loop_t *) us_quic_socket_context_loop(us_quic_stream_context((us_quic_stream_t *) this)));
-        writeHeader("date", std::string_view{ld->date, 29});
+        writeHeader("date", std::string_view{date, 29});
     }
 
     /* RFC 9114 §4.1: a 1xx response is its own HEADERS frame with no body and
@@ -69,6 +77,17 @@ struct Http3Response {
     Http3Response *writeContinue() {
         us_quic_stream_send_informational((us_quic_stream_t *) this, "100");
         return this;
+    }
+
+    /* RFC 9110 §10.1.1: no 100 Continue when the head already decides the final status. */
+    void beginRequestBody(uint64_t contentLength, bool expectsContinue) {
+        Http3ResponseData *d = getHttpResponseData();
+        d->declaredContentLength = contentLength;
+        if (contentLength != NO_CONTENT_LENGTH && contentLength > maxRequestBodySize()) {
+            d->state |= Http3ResponseData::HTTP_REQUEST_BODY_TOO_LARGE;
+        } else if (expectsContinue) {
+            writeContinue();
+        }
     }
 
     void flushHeaders(bool /*immediately*/ = false) {
@@ -129,7 +148,7 @@ struct Http3Response {
         markDone(d);
     }
 
-    /* See HttpResponse. A refusal ends this stream and leaves the connection's other streams alone. */
+    /* A refusal ends this stream and leaves the connection's other streams alone. */
     bool acceptRequestBody() {
         Http3ResponseData *d = getHttpResponseData();
         if (d->state & Http3ResponseData::HTTP_REQUEST_BODY_TOO_LARGE) {
@@ -137,7 +156,7 @@ struct Http3Response {
             endWithoutBody();
             return false;
         }
-        d->requestBodyBudget = ((Http3ContextData *) us_quic_socket_context_ext(us_quic_stream_context((us_quic_stream_t *) this)))->maxRequestBodySize;
+        d->requestBodyBudget = maxRequestBodySize();
         return true;
     }
 
@@ -176,7 +195,7 @@ struct Http3Response {
     Http3Response *pause() { us_quic_stream_hold_window((us_quic_stream_t *) this, 1); return this; }
     Http3Response *resume() { us_quic_stream_hold_window((us_quic_stream_t *) this, 0); return this; }
 
-    Http3Response *cork(MoveOnlyFunction<void()> &&fn) { fn(); return this; }
+    Http3Response *cork(auto &&fn) { fn(); return this; }
 
     Http3Response *onWritable(void *userData, Http3ResponseData::OnWritableCallback h) {
         Http3ResponseData *d = getHttpResponseData();
@@ -204,9 +223,8 @@ struct Http3Response {
         if (h) d->userData = userData;
     }
     Http3Response *clearOnWritableAndAborted() {
-        /* Unlike HttpResponse<SSL>, leave onAborted armed — the QUIC stream is
-         * freed after FIN and on_stream_close needs it to notify the holder.
-         * Name kept for parity with the H1 C wrapper. */
+        /* Unlike HTTP/1, leave onAborted armed — the QUIC stream is
+         * freed after FIN and on_stream_close needs it to notify the holder. */
         Http3ResponseData *d = getHttpResponseData();
         d->onWritable = nullptr; return this;
     }
@@ -243,6 +261,10 @@ struct Http3Response {
     }
 
 private:
+    uint64_t maxRequestBodySize() {
+        return ((Http3ContextData *) us_quic_socket_context_ext(us_quic_stream_context((us_quic_stream_t *) this)))->maxRequestBodySize;
+    }
+
     void appendHeader(Http3ResponseData *d, std::string_view name, std::string_view value) {
         d->appendHeader(name.data(), (unsigned) name.size(), value.data(), (unsigned) value.size());
     }

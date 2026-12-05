@@ -1,6 +1,6 @@
 import { drainMicrotasks } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir, tls as tlsCert } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir, tls as tlsCert } from "harness";
 import { once } from "node:events";
 import net from "node:net";
 import { Duplex } from "node:stream";
@@ -643,5 +643,199 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
     raw2.close();
     proc.stdin.end();
     await proc.exited;
+  });
+});
+
+describe("Bun.serve http2 responses", () => {
+  // On its own: what another test closes meanwhile would be reused first.
+  test("requestIP() is null once the connection has closed", async () => {
+    const options = { hostname: "127.0.0.1", socket: { data() {} } };
+    using other = Bun.listen({ ...options, port: 0 });
+    let address: unknown;
+    const sockets: Promise<Bun.Socket>[] = [];
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      http2: true,
+      fetch(req, server) {
+        server.stop(true);
+        // They get the descriptors that were just closed.
+        for (let i = 0; i < 4; i++) sockets.push(Bun.connect({ ...options, port: other.port }));
+        address = server.requestIP(req);
+        return new Response();
+      },
+    });
+    const raw = await RawH2.connect(server.port!, false);
+    raw.headers(1, baseHeaders("/"));
+    await raw.waitForClose();
+    for (const socket of await Promise.all(sockets)) socket.terminate();
+    expect(address).toBeNull();
+  });
+
+  function spawnServer(setup: string, fetch: string, secure = false) {
+    return Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `${setup}
+        const options = { port: 0, hostname: "127.0.0.1", http2: true, idleTimeout: 0 };
+        console.log(Bun.serve({ ...options, tls: ${secure ? JSON.stringify(tlsCert) : undefined}, fetch(req, server) { ${fetch} } }).port);`,
+      ],
+      // One timer less to wake the event loop by chance.
+      env: { ...bunEnv, BUN_GC_TIMER_DISABLE: "1", BUN_FEATURE_FLAG_NO_ORPHANS: "1" },
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+  }
+
+  async function portOf(proc: ReturnType<typeof spawnServer>) {
+    let line = "";
+    for await (const chunk of proc.stdout) {
+      line += new TextDecoder().decode(chunk);
+      if (line.includes("\n")) return Number(line);
+    }
+    throw new Error("server exited before printing its port");
+  }
+
+  // On Windows the exit resets the connection, which can discard what the client has not read yet.
+  test.concurrent.skipIf(isWindows)("chunks for open streams are sent before process.exit()", async () => {
+    await using proc = spawnServer(
+      `const streams = [];
+      const pull = c => (streams.push(c), c.write("first"), new Promise(() => {}));`,
+      `if (req.method === "GET") return new Response(new ReadableStream({ type: "direct", pull }));
+      setImmediate(() => (streams.forEach(c => c.write("second")), process.exit()));
+      return new Response();`,
+    );
+    const raw = await RawH2.connect(await portOf(proc), false);
+    const ids = [1, 3, 5];
+    const chunksOf = (id: number) =>
+      raw.frames.filter(f => f.type === T.DATA && f.streamId === id).map(f => String(f.payload));
+    for (const id of ids) raw.headers(id, baseHeaders("/"));
+    await Promise.all(ids.map(id => raw.waitFor(f => f.type === T.DATA && f.streamId === id)));
+    raw.headers(7, baseHeaders("/", "POST"));
+    await raw.waitForClose();
+    expect(ids.map(chunksOf)).toEqual(ids.map(() => ["first", "second"]));
+    expect(await proc.exited).toBe(0);
+  });
+
+  /** The largest windows and frames of 256 KiB, so that it has nothing to send while it reads. */
+  async function connectWithWideWindows(proc: ReturnType<typeof spawnServer>) {
+    const settings = Buffer.from([0, 4, 0x7f, 0xff, 0xff, 0xff, 0, 5, 0, 4, 0, 0]);
+    const raw = await RawH2.connect(await portOf(proc), false, { settings });
+    raw.write(frame(T.WINDOW_UPDATE, 0, 0, Buffer.from([0x7f, 0xff, 0, 0])));
+    return raw;
+  }
+
+  test.concurrent("a response that ends with its request unread does not hold back later ones", async () => {
+    await using proc = spawnServer(
+      `const both = Promise.withResolvers();
+      let count = 0;`,
+      `if (++count === 2) setImmediate(both.resolve);
+      if (count > 2) return Bun.sleep(1).then(() => new Response("later"));
+      const size = count === 1 ? 300 * 1024 : 900 * 1024;
+      return both.promise.then(() => new Response(new Uint8Array(size)));`,
+    );
+    const raw = await connectWithWideWindows(proc);
+    raw.headers(1, baseHeaders("/", "POST"), F.END_HEADERS);
+    raw.headers(3, baseHeaders("/"));
+    const lengths = [(await raw.body(1)).length, (await raw.body(3)).length];
+    raw.headers(5, baseHeaders("/"));
+    const later = String(await raw.body(5));
+    raw.close();
+    expect({ lengths, later }).toEqual({ lengths: [300 * 1024, 900 * 1024], later: "later" });
+  });
+
+  test.concurrent.each([false, true])(
+    "a response is sent when another one ends with its request unread (TLS: %p)",
+    async secure => {
+      await using proc = spawnServer(
+        `const waiting = Promise.withResolvers();`,
+        `if (req.method === "GET") return waiting.promise.then(() => new Response());
+      req.text().catch(waiting.resolve);
+      return new Response((async function* () { yield "bye"; })());`,
+        secure,
+      );
+      const raw = await RawH2.connect(await portOf(proc), secure, { settings: Buffer.from([0, 4, 0, 0, 0, 0]) });
+      raw.headers(1, baseHeaders("/"));
+      raw.headers(3, baseHeaders("/", "POST"), F.END_HEADERS);
+      await raw.waitFor(f => f.type === T.HEADERS && f.streamId === 3);
+      raw.write(frame(T.WINDOW_UPDATE, 0, 3, Buffer.from([0, 0, 0, 3])));
+      const { flags } = await raw.waitFor(f => f.type === T.HEADERS && f.streamId === 1);
+      const body = String(await raw.body(3));
+      raw.close();
+      expect({ flags, body }).toEqual({ flags: F.END_HEADERS | F.END_STREAM, body: "bye" });
+    },
+  );
+
+  test.concurrent.each([false, true])("and it arrives whole after stop() (TLS: %p)", async secure => {
+    const size = 100_000;
+    await using proc = spawnServer(
+      `const waiting = Promise.withResolvers();`,
+      `if (req.method === "GET") return waiting.promise.then(() => new Response(new Uint8Array(${size})));
+      server.stop();
+      req.text().catch(waiting.resolve);
+      return new Response((async function* () { yield "bye"; })());`,
+      secure,
+    );
+    const raw = await RawH2.connect(await portOf(proc), secure, { settings: Buffer.from([0, 4, 0, 0, 0, 0]) });
+    raw.headers(1, baseHeaders("/"));
+    raw.headers(3, baseHeaders("/", "POST"), F.END_HEADERS);
+    await raw.waitFor(f => f.type === T.HEADERS && f.streamId === 3);
+    const plenty = Buffer.from([0, 0x10, 0, 0]);
+    raw.write(Buffer.concat([0, 1, 3].map(id => frame(T.WINDOW_UPDATE, 0, id, plenty))));
+    await raw.waitFor(f => f.type === T.DATA && f.streamId === 1);
+    // The rest of the upload was on its way.
+    raw.write(frame(T.DATA, 0, 3, Buffer.from("late")));
+    expect((await raw.body(1)).length).toBe(size);
+    raw.close();
+    expect(await proc.exited).toBe(0);
+  });
+
+  test.concurrent.each([false, true])("a file arrives whole when its last read runs stop() (TLS: %p)", async secure => {
+    // More than one read, and more than the connection queues at a time.
+    const size = 400_000;
+    using dir = tempDir("serve-http2-stop", { file: Buffer.alloc(size) });
+    await using proc = spawnServer(
+      "",
+      `if (req.method === "POST") return new Response(Bun.file(${JSON.stringify(`${dir}/file`)}));
+      async function pull(c) {
+        c.write("bye");
+        await c.end();
+        server.stop();
+      }
+      return new Response(new ReadableStream({ type: "direct", pull }));`,
+      secure,
+    );
+    const raw = await RawH2.connect(await portOf(proc), secure, { settings: Buffer.from([0, 4, 0, 0, 0, 0]) });
+    // The end of a response whose request is unread runs the microtasks.
+    raw.headers(1, baseHeaders("/", "POST"), F.END_HEADERS);
+    raw.headers(3, baseHeaders("/"));
+    await raw.waitFor(f => f.type === T.HEADERS && f.streamId === 3);
+    const plenty = Buffer.from([0, 0x10, 0, 0]);
+    raw.write(Buffer.concat([0, 1, 3].map(id => frame(T.WINDOW_UPDATE, 0, id, plenty))));
+    expect([(await raw.body(1)).length, String(await raw.body(3))]).toEqual([size, "bye"]);
+    raw.close();
+    expect(await proc.exited).toBe(0);
+  });
+
+  test.concurrent("a body goes on when another response ends with its request unread", async () => {
+    await using proc = spawnServer(
+      `const both = Promise.withResolvers();
+      let count = 0;`,
+      `if (++count === 2) setImmediate(both.resolve);
+      const chunks = count === 1 ? [..."abcd"].map(fill => Buffer.alloc(256 * 1024, fill)) : ["e"];
+      async function pull(c) {
+        await both.promise;
+        for (const chunk of chunks) await c.write(chunk);
+        c.close();
+      }
+      return new Response(new ReadableStream({ type: "direct", pull }));`,
+    );
+    const raw = await connectWithWideWindows(proc);
+    raw.headers(1, baseHeaders("/"));
+    raw.headers(3, baseHeaders("/", "POST"), F.END_HEADERS);
+    const bodies = [sha256(await raw.body(1)), String(await raw.body(3))];
+    raw.close();
+    expect(bodies).toEqual([sha256(Buffer.concat([..."abcd"].map(fill => Buffer.alloc(256 * 1024, fill)))), "e"]);
   });
 });

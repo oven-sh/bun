@@ -18,7 +18,7 @@ use crate::{
     NewSocketHandler, OwnedListenSocket, SocketKind, SslCtx, us_bun_verify_error_t, us_socket_t,
 };
 
-/// The size of the ext of every socket that Rust opens, accepts or adopts.
+/// The size of the ext of every socket but those that an `App` accepts.
 pub(crate) const EXT_SIZE: c_int = size_of::<*mut c_void>() as c_int;
 
 #[repr(C)]
@@ -29,7 +29,7 @@ pub struct SocketGroup {
     /// because the C ABI slot is heterogenous (Listener / uWS App / RareData /
     /// null); never read this field directly — go through `owner::<T>()`.
     ext: Cell<*mut c_void>,
-    pub(crate) head_sockets: Cell<*mut us_socket_t>,
+    head_sockets: Cell<*mut us_socket_t>,
     head_connecting_sockets: Cell<*mut ConnectingSocket>,
     head_listen_sockets: Cell<*mut ListenSocket>,
     iterator: Cell<*mut us_socket_t>,
@@ -109,12 +109,18 @@ pub enum ConnectTarget<'a> {
 
 #[derive(Clone, Copy)]
 pub enum ListenTarget<'a> {
-    Host(&'a ZStr, c_int),
+    Host(Option<&'a ZStr>, c_int),
     Unix(&'a [u8]),
     Fd {
         fd: LIBUS_SOCKET_DESCRIPTOR,
         backlog: c_int,
     },
+}
+
+/// SAFETY: `head` is null or that of a list of open sockets, none of which closes under the iteration.
+unsafe fn list_of_sockets<'a>(head: *mut us_socket_t) -> impl Iterator<Item = &'a us_socket_t> {
+    // SAFETY: fn contract.
+    core::iter::successors(unsafe { head.as_ref() }, |socket| uws_socket_next(socket))
 }
 
 impl SocketGroup {
@@ -136,6 +142,10 @@ impl SocketGroup {
 
     pub fn initialized(&self) -> Option<InitializedGroup<'_>> {
         (!self.loop_.get().is_null()).then_some(InitializedGroup(self))
+    }
+
+    pub(crate) fn loop_ptr(&self) -> *mut Loop {
+        self.loop_.get()
     }
 
     pub fn vtable(&self) -> Option<&'static VTable> {
@@ -163,6 +173,23 @@ impl SocketGroup {
         // SAFETY: fn contract.
         unsafe { us_socket_group_deinit(self) };
         self.loop_.set(ptr::null_mut());
+    }
+
+    /// A copy, because closing a socket links it into another list.
+    pub(crate) fn sockets(&self) -> Vec<&us_socket_t> {
+        // SAFETY: nothing else runs meanwhile.
+        unsafe { list_of_sockets(self.head_sockets.get()) }.collect()
+    }
+
+    /// They are not among [`Self::sockets`].
+    pub(crate) fn low_priority_sockets(&self) -> Vec<&us_socket_t> {
+        if self.low_prio_count.get() == 0 {
+            return Vec::new();
+        }
+        // SAFETY: a group that has sockets has a loop. Nothing else runs meanwhile.
+        unsafe { list_of_sockets((*self.loop_ptr()).internal_loop_data.low_prio_head()) }
+            .filter(|socket| ptr::eq(socket.raw_group(), self))
+            .collect()
     }
 
     /// All but the listen sockets.
@@ -295,24 +322,38 @@ impl InitializedGroup<'_> {
         err: &mut c_int,
         dns_err: &mut c_int,
     ) -> Option<OwnedListenSocket> {
-        let (group, kind) = (self.0, kind as u8);
+        // SAFETY: fn contract.
+        unsafe { self.listen_with_ext::<*mut c_void>(kind, ssl_ctx, target, options, err, dns_err) }
+    }
+
+    /// SAFETY: the handlers of `kind` read the owner of `self`, and an ext of at most an `E` once they have written it.
+    pub(crate) unsafe fn listen_with_ext<E>(
+        self,
+        kind: SocketKind,
+        ssl_ctx: Option<&SslCtx>,
+        target: ListenTarget<'_>,
+        options: c_int,
+        err: &mut c_int,
+        dns_err: &mut c_int,
+    ) -> Option<OwnedListenSocket> {
+        let (group, kind, ext_size) = (self.0, kind as u8, size_of::<E>() as c_int);
         // SAFETY: fn contract.
         unsafe {
             match target {
                 ListenTarget::Host(host, port) => {
-                    let host = host.as_ptr();
+                    let host = host.map_or(ptr::null(), ZStr::as_ptr);
                     us_socket_group_listen(
-                        group, kind, ssl_ctx, host, port, options, EXT_SIZE, err, dns_err,
+                        group, kind, ssl_ctx, host, port, options, ext_size, err, dns_err,
                     )
                 }
                 ListenTarget::Unix(path) => {
                     let (path, len) = (path.as_ptr(), path.len());
                     us_socket_group_listen_unix(
-                        group, kind, ssl_ctx, path, len, options, EXT_SIZE, err,
+                        group, kind, ssl_ctx, path, len, options, ext_size, err,
                     )
                 }
                 ListenTarget::Fd { fd, backlog } => us_socket_group_listen_fd(
-                    group, kind, ssl_ctx, fd, backlog, options, EXT_SIZE, err,
+                    group, kind, ssl_ctx, fd, backlog, options, ext_size, err,
                 ),
             }
         }
@@ -327,6 +368,7 @@ unsafe extern "C" {
         ext: *mut c_void,
     );
     fn us_socket_group_deinit(group: *const SocketGroup);
+    safe fn uws_socket_next(socket: &us_socket_t) -> Option<&us_socket_t>;
     /// SAFETY: the owners of the listen sockets drop them before the tick ends.
     pub fn us_socket_group_close_all(group: *const SocketGroup);
     fn us_socket_group_close_all_ex(

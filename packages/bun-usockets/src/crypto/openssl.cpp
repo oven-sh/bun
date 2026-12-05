@@ -2835,7 +2835,7 @@ void *us_internal_ssl_get_native_handle(struct us_socket_t *s) {
 
 /* Ciphertext bytes already sealed for `s` and counted as written by
  * us_internal_ssl_write, still waiting on a writable event to reach the
- * kernel. uWS's AsyncSocket::hasFullyDrained() checks this so the HTTP
+ * kernel. AsyncSocket::has_fully_drained() checks this so the HTTP
  * close-after-drain gates do not fire while the last batch is still in
  * userspace. */
 unsigned int us_internal_ssl_spill_pending(struct us_socket_t *s) {

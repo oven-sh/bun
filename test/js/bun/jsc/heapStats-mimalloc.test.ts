@@ -268,16 +268,15 @@ describe("heapStats() mimalloc integration", () => {
   test.skipIf(!isLinux || isASAN)(
     "a server that gets a request now and then does not fault its buffers in again for every request",
     async () => {
-      // Not `-e`, which has no thread to finish a collection that outlasts its pause.
-      using dir = tempDir("heap-stats-server", {
-        "server.js": `
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
           const server = Bun.serve({ port: 0, fetch: async req => new Response(await req.arrayBuffer()) });
           console.log(server.port);
-        `,
-      });
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "server.js"],
-        cwd: String(dir),
+          `,
+        ],
         // An epoch of the sweep lasts 10 ms here instead of 100, so that the 50 ms between two requests are what half a
         // second is by default: the two epochs for which free blocks stay in any case are long over. And the collector
         // looks every 100 ms instead of every second: until it has freed the buffers of the first requests, every

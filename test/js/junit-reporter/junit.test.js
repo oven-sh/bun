@@ -423,8 +423,7 @@ describe("junit reporter", () => {
     const junitPath = `${tmpDir}/junit.xml`;
     await using proc = spawn([bunExe(), "test", "--reporter=junit", "--reporter-outfile", junitPath], {
       cwd: String(tmpDir),
-      // The attempts that end by themselves have the limit too, and a collection can wait longer for its threads.
-      env: { ...bunEnv, BUN_GC_TIMER_DISABLE: "1", BUN_GARBAGE_COLLECTOR_LEVEL: "0" },
+      env: bunEnv,
       stdout: "ignore",
       stderr: "ignore",
     });

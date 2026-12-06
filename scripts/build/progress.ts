@@ -66,9 +66,10 @@ export class Progress {
     }
   }
 
-  started(command: Command, takesTerminal: boolean): void {
-    if (takesTerminal) {
-      this.print(this.line(command) + "\n");
+  /** A command of the `console` pool is named now, and has the terminal if there is one. */
+  started(command: Command, isConsole: boolean): void {
+    if (isConsole) this.print(this.line(command) + "\n");
+    if (isConsole && this.isTerminal) {
       this.hideStatus();
       this.held = "";
     }
@@ -76,17 +77,17 @@ export class Progress {
     this.showStatus();
   }
 
-  finished(command: Command, tookTerminal: boolean, output: string, failure?: string): void {
+  finished(command: Command, isConsole: boolean, output: string, failure?: string): void {
     this.done++;
     let text = "";
-    if (tookTerminal) {
+    if (isConsole) {
       text = this.held ?? "";
       this.held = undefined;
     }
     const said = failure !== undefined || output !== "";
     const named = said || (this.isTerminal ? this.options.verbose : !this.options.quiet);
-    if (named && !tookTerminal) text += this.line(command) + "\n";
-    this.latest = named || tookTerminal ? undefined : command;
+    if (named && !isConsole) text += this.line(command) + "\n";
+    this.latest = named || isConsole ? undefined : command;
     if (failure !== undefined) {
       text = `${this.unsaid ?? ""}${text}\x1b[31mFAILED:\x1b[0m ${failure}\n`;
       this.unsaid = undefined;
@@ -103,9 +104,16 @@ export class Progress {
   }
 
   /** A command that was stopped. Whoever reads the log of a build that timed out is looking for this one. */
-  abandoned(command: Command, tookTerminal: boolean, output: string): void {
+  abandoned(command: Command, isConsole: boolean, output: string): void {
     if (!this.isTerminal) this.print(`stopped: ${command.description}\n${output}`);
-    if (tookTerminal) this.giveTerminalBack();
+    if (isConsole) this.giveTerminalBack();
+  }
+
+  /** Write what `quiet` has kept back. */
+  speakUp(): void {
+    const text = this.unsaid;
+    this.unsaid = undefined;
+    if (text) this.print(text);
   }
 
   stopped(why: string): void {

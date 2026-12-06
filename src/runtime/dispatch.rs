@@ -105,6 +105,7 @@ use crate::socket::DeferredWriteCompletion;
 use crate::webcore::fetch::fetch_tasklet::FetchTasklet;
 use crate::webcore::file_reader::{FileReader, Source as FileReaderSource};
 use crate::webcore::file_sink::FileSink;
+use crate::webcore::readable_stream::NativeRef;
 use crate::webcore::s3::download_stream::S3HttpDownloadStreamingTask;
 use crate::webcore::s3::multipart::WriterCollected as S3UploadWriterCollected;
 use crate::webcore::s3::simple_request::{RefusedRequest as S3RefusedRequest, S3HttpSimpleTask};
@@ -816,7 +817,7 @@ unsafe fn __bun_run_io(owner: Owner, event: IoEvent) {
         PollTag::FileReader => {
             // SAFETY: fn contract.
             let this = unsafe { RefPtr::init_ref(owner.ptr().cast::<FileReaderSource>()) };
-            FileReader::read(&this, Some(event));
+            FileReader::read(&NativeRef::new(this), Some(event));
         }
         PollTag::FileResponseStream => io_arm!(
             [Serve],
@@ -885,7 +886,7 @@ unsafe fn __bun_run_io(owner: Owner, event: IoEvent) {
         }
         PollTag::ShellPipeReader => {
             io_arm!([Shell], clone_rc, ShellPipeReader, |this, _, event| {
-                this.read(Some(event))
+                this.on_io(event)
             })
         }
         #[cfg(not(windows))]

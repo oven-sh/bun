@@ -125,8 +125,8 @@ impl Body {
                         .print_as::<W, ENABLE_ANSI_COLORS>(
                             jsc::FormatAs::Object,
                             writer,
-                            stream.value,
-                            stream.value.js_type(),
+                            stream.value(),
+                            stream.value().js_type(),
                         )
                         .map_err(|_| core::fmt::Error)?;
                 }
@@ -159,8 +159,14 @@ pub struct PendingValue {
     /// their `promise`/`on_receive_value` first and touch nothing afterwards.
     pub(crate) on_start_buffering: Option<fn(ctx: NonNull<c_void>)>,
     pub(crate) on_start_streaming: Option<fn(ctx: NonNull<c_void>) -> DrainResult>,
-    pub(crate) on_readable_stream_available:
-        Option<fn(ctx: NonNull<c_void>, global_this: &JSGlobalObject, readable: ReadableStream)>,
+    pub(crate) on_readable_stream_available: Option<
+        fn(
+            ctx: NonNull<c_void>,
+            global_this: &JSGlobalObject,
+            readable: ReadableStream,
+            source: &bun_jsc::WrapperGuard<'_, webcore::byte_stream::Source>,
+        ),
+    >,
     /// Upstream producer to notify on cancel/drain/consumer-attach; forwarded
     /// to the `NewSource` when the locked body is realised as a native stream.
     pub producer: streams::SourceHandle,
@@ -244,12 +250,9 @@ impl PendingValue {
         cx: &'a bun_jsc::JsThread<'_>,
         drain_result: DrainResult,
     ) -> bun_jsc::WrapperGuard<'a, webcore::byte_stream::Source> {
-        let source = bun_ptr::RefPtr::new(webcore::byte_stream::Source {
-            context: ByteStream::from_drain_result(drain_result),
-            producer: core::cell::Cell::new(self.producer),
-            global_this: core::cell::Cell::new(Some(cx.global().into())),
-            ..Default::default()
-        });
+        let context = ByteStream::from_drain_result(drain_result);
+        let source = webcore::byte_stream::Source::new(cx.global(), context);
+        source.producer.set(self.producer);
         webcore::byte_stream::Source::wrap(source, cx)
     }
 
@@ -264,9 +267,7 @@ impl PendingValue {
     /// If the size is unknown will be 0
     fn size_hint(&self) -> blob::SizeType {
         if let Some(readable) = self.readable.get() {
-            // BACKREF: see `Source::bytes()` — payload live while the
-            // ReadableStream JS wrapper (rooted via `self.readable`) is alive.
-            if let Some(bytes) = readable.ptr.bytes() {
+            if let Some(bytes) = readable.source().bytes() {
                 return bytes.size_hint.get();
             }
         }
@@ -289,7 +290,7 @@ impl PendingValue {
         let mut stream = cached.or_else(|| self.readable.get())?;
         // Two Blobs over a pipe, a tty, or any fd would compete for its bytes,
         // so a stream over such a file stays teed.
-        if let Some(reader) = stream.ptr.file() {
+        if let webcore::readable_stream::Source::File(reader) = stream.source().get() {
             let webcore::file_reader::Lazy::Blob(store) = reader.lazy.get() else {
                 return None;
             };
@@ -682,7 +683,7 @@ impl Value {
         let file_backed = locked
             .readable
             .get()
-            .is_some_and(|r| matches!(r.ptr, webcore::readable_stream::Source::File(_)));
+            .is_some_and(|r| matches!(r.source().get(), webcore::readable_stream::Source::File(_)));
         if !file_backed {
             self.to_blob_if_possible();
         }
@@ -740,7 +741,7 @@ impl Value {
             Value::Null => return Ok(JSValue::NULL),
             Value::Locked(locked) => {
                 if let Some(readable) = locked.readable.get() {
-                    return Ok(readable.value);
+                    return Ok(readable.value());
                 }
                 return self.locked_to_native_stream(cx, false);
             }
@@ -842,20 +843,12 @@ impl Value {
         }
 
         let reader = locked.new_source(cx, drain_result);
-        let stream_value = if text_mode {
-            ReadableStream::from_native_text(cx.global(), reader.to_js())?
-        } else {
-            ReadableStream::from_native(cx.global(), reader.to_js())?
-        };
-        ReadableStream::set_body_facts(stream_value, locked.facts);
-        let readable = ReadableStream {
-            ptr: webcore::readable_stream::Source::Bytes(reader.as_ptr().cast()),
-            value: stream_value,
-        };
+        let readable = ReadableStream::from_byte_stream(cx.global(), &reader, text_mode)?;
+        ReadableStream::set_body_facts(readable.value(), locked.facts);
         locked.readable = webcore::readable_stream::Strong::init(readable, cx.global());
 
         if let Some(on_readable_stream_available) = locked.on_readable_stream_available.take() {
-            on_readable_stream_available(locked.task.unwrap(), cx.global(), readable);
+            on_readable_stream_available(locked.task.unwrap(), cx.global(), readable, &reader);
         }
         locked.detach_producer();
 
@@ -866,7 +859,7 @@ impl Value {
             *self = Value::Used;
         }
 
-        Ok(stream_value)
+        Ok(readable.value())
     }
 
     pub fn from_js(global_this: &JSGlobalObject, value: JSValue) -> JsResult<Value> {
@@ -987,17 +980,10 @@ impl Value {
                 // Feed the already-created stream (instead of closing it empty)
                 // only when it is the sole consumer of this pending body.
                 let sole_consumer = locked.promise.is_none() && locked.on_receive_value.is_none();
-                let fed = sole_consumer
-                    .then(|| readable.ptr.bytes())
-                    .flatten()
-                    .map(|bytes| {
-                        // BACKREF: `Source::bytes()` payload is live for the
-                        // ReadableStream JS wrapper's lifetime.
-                        let blob = new.use_as_any_blob_allow_non_utf8_string();
-                        bytes.on_data(streams::Result::TemporaryAndDone(blob.slice()));
-                    });
-
-                if fed.is_some() {
+                if sole_consumer && let Some(bytes) = readable.source().bytes() {
+                    bytes.on_data(streams::Result::TemporaryAndDone(
+                        new.use_as_any_blob_allow_non_utf8_string().slice(),
+                    ));
                     *new = Value::Used;
                 } else {
                     readable.done();
@@ -1030,7 +1016,6 @@ impl Value {
             Value::Blob(b) => {
                 let new_blob = core::mem::take(b);
                 *self = Value::Used;
-                debug_assert!(!new_blob.is_heap_allocated()); // owned by Body
                 new_blob
             }
             Value::InternalBlob(ib) => {
@@ -1121,9 +1106,7 @@ impl Value {
             // The Promise version goes before the ReadableStream version incase the Promise version is used too.
             // Avoid creating unnecessary duplicate JSValue.
             if let Some(readable) = locked.readable.get() {
-                // BACKREF: see `Source::bytes()` — payload live for the
-                // lifetime of the ReadableStream JS wrapper.
-                if let Some(bytes) = readable.ptr.bytes() {
+                if let Some(bytes) = readable.source().bytes() {
                     bytes.on_data(streams::Result::Err(err_ref.to_stream_error(global)));
                 } else {
                     // e.g. a `clone()` tee branch; a cancel would end its reads with `{ done: true }`.
@@ -1155,8 +1138,10 @@ impl Value {
         if let Some(readable) = owned_readable.or_else(|| locked.readable.get()) {
             // The copy of a body that is being read is a used body. A locked stream that script made throws from its tee().
             let unusable = readable.is_disturbed(cx.global())
-                || (!matches!(readable.ptr, webcore::readable_stream::Source::JavaScript)
-                    && readable.is_locked(cx.global()));
+                || (!matches!(
+                    readable.source().get(),
+                    webcore::readable_stream::Source::JavaScript
+                ) && readable.is_locked(cx.global()));
             return Ok((!unusable).then_some(readable));
         }
 
@@ -1228,9 +1213,6 @@ impl Value {
 // https://github.com/WebKit/webkit/blob/main/Source/WebCore/Modules/fetch/FetchBody.cpp#L45
 pub(crate) fn extract(global_this: &JSGlobalObject, value: JSValue) -> JsResult<Body> {
     let body_value = Value::from_js(global_this, value)?;
-    if let Value::Blob(b) = &body_value {
-        debug_assert!(!b.is_heap_allocated()); // owned by Body
-    }
     Ok(Body::new(body_value))
 }
 
@@ -1299,8 +1281,8 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         if let Some(js_value) = self.js_ref() {
             if let Value::Locked(locked) = self.get_body_value() {
                 if let Some(stream) = locked.readable.get() {
-                    stream.value.ensure_still_alive();
-                    Self::stream_set_cached(js_value, global_object, stream.value);
+                    stream.value().ensure_still_alive();
+                    Self::stream_set_cached(js_value, global_object, stream.value());
                     locked.readable.downgrade(global_object);
                 }
             }
@@ -1315,7 +1297,7 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         match self.get_body_value() {
             Value::Locked(locked) => {
                 if let Some(readable) = locked.readable.get() {
-                    Self::body_set_cached(this_value, global_this, readable.value);
+                    Self::body_set_cached(this_value, global_this, readable.value());
                 }
             }
             _ => {
@@ -1395,12 +1377,12 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         };
         // Don't root this promise: the stream keeps it alive (#13678).
         let promise = match &mut locked.action {
-            Action::GetJSON => global_this.readable_stream_to_json(readable.value),
-            Action::GetArrayBuffer => global_this.readable_stream_to_array_buffer(readable.value),
-            Action::GetBytes => global_this.readable_stream_to_bytes(readable.value),
-            Action::GetText => global_this.readable_stream_to_text(readable.value),
+            Action::GetJSON => global_this.readable_stream_to_json(readable.value()),
+            Action::GetArrayBuffer => global_this.readable_stream_to_array_buffer(readable.value()),
+            Action::GetBytes => global_this.readable_stream_to_bytes(readable.value()),
+            Action::GetText => global_this.readable_stream_to_text(readable.value()),
             Action::GetBlob => global_this.readable_stream_to_body_blob(
-                readable.value,
+                readable.value(),
                 bun_string_jsc::create_utf8_for_js(global_this, locked.content_type().given())?,
             ),
             Action::GetFormData(encoding) => {
@@ -1410,7 +1392,7 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
                     }
                     webcore::form_data::Encoding::URLEncoded => JSValue::UNDEFINED,
                 };
-                global_this.readable_stream_to_form_data(readable.value, boundary)
+                global_this.readable_stream_to_form_data(readable.value(), boundary)
             }
             Action::None => unreachable!(),
         };
@@ -1538,7 +1520,7 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         }
         if matches!(body, Value::Locked(_)) {
             if let Some(readable) = self.get_body_readable_stream() {
-                return Ok(readable.value);
+                return Ok(readable.value());
             }
         }
         let stream = self.get_body_value().to_readable_stream(&cx)?;
@@ -1561,7 +1543,7 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         // on that existing stream.
         if matches!(self.get_body_value(), Value::Locked(_)) {
             if let Some(readable) = self.get_body_readable_stream() {
-                let text = ReadableStream::text_decode_from(global_this, readable.value)?;
+                let text = ReadableStream::text_decode_from(global_this, readable.value())?;
                 self.detach_readable_stream(global_this);
                 *self.get_body_value() = Value::Used;
                 return Ok(text);

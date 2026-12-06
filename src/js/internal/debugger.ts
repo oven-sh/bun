@@ -253,8 +253,9 @@ export default function (
   }
 
   // If the user types --inspect, we print the URL to the console.
-  // If the user is using an editor extension, don't print anything.
-  if (!isAutomatic) {
+  // If the user is using an editor extension, don't print anything: it set BUN_INSPECT to a URL that it chose.
+  // A path that Bun made is in no URL that anybody has, so that URL is printed for BUN_INSPECT too.
+  if (!isAutomatic || debug.hasRandomPath) {
     const debugUrl = debug.url;
     if (debugUrl) {
       const { protocol, href, host, pathname } = debugUrl;
@@ -313,6 +314,8 @@ function unescapeUnixSocketUrl(href: string) {
 
 class Debugger {
   #url?: URL;
+  // The address had no path, so the path is one that `parseUrl` made.
+  #hasRandomPath = false;
   #createBackend: (refEventLoop: boolean, receive: (...messages: string[]) => void) => Backend;
   // node:inspector mode: connections speak the V8 Chrome DevTools Protocol and
   // /json discovery endpoints are served.
@@ -368,12 +371,18 @@ class Debugger {
       return;
     }
 
-    this.#url = parseUrl(url);
+    const listenAt = parseUrl(url);
+    this.#url = listenAt.url;
+    this.#hasRandomPath = listenAt.hasRandomPath;
     this.#listen();
   }
 
   get url(): URL | undefined {
     return this.#url;
+  }
+
+  get hasRandomPath(): boolean {
+    return this.#hasRandomPath;
   }
 
   // Stops the node:inspector server and terminates its connections
@@ -803,11 +812,12 @@ function bufferedWriter(writer: Writer): Writer {
 const defaultHostname = "localhost";
 const defaultPort = 6499;
 
-function parseUrl(input: string): URL {
+function parseUrl(input: string): { url: URL; hasRandomPath: boolean } {
   if (input.startsWith("ws://") || input.startsWith("ws+unix://")) {
-    return new URL(input);
+    return { url: new URL(input), hasRandomPath: false };
   }
-  const url = new URL(`ws://${defaultHostname}:${defaultPort}/${randomId()}`);
+  const randomPath = `/${randomId()}`;
+  const url = new URL(`ws://${defaultHostname}:${defaultPort}${randomPath}`);
   for (const part of input.split(/(\[[a-z0-9:]+\])|:/).filter(Boolean)) {
     if (/^\d+$/.test(part)) {
       url.port = part;
@@ -831,7 +841,7 @@ function parseUrl(input: string): URL {
       url.pathname = `/${pathnames.join("/")}`;
     }
   }
-  return url;
+  return { url, hasRandomPath: url.pathname === randomPath };
 }
 
 // Browsers always send an `Origin` header on WebSocket handshakes, so rejecting

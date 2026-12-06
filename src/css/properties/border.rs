@@ -458,7 +458,7 @@ impl BorderShorthand {
 
 bitflags::bitflags! {
     #[derive(Default, Clone, Copy)]
-    struct BorderProperty: u32 {
+    pub(crate) struct BorderProperty: u32 {
         const TOP_COLOR          = 1 << 0;
         const BOTTOM_COLOR       = 1 << 1;
         const LEFT_COLOR         = 1 << 2;
@@ -534,7 +534,7 @@ bitflags::bitflags! {
 }
 
 impl BorderProperty {
-    fn try_from_property_id(property_id: PropertyIdTag) -> Option<Self> {
+    pub(crate) fn try_from_property_id(property_id: PropertyIdTag) -> Option<Self> {
         // An explicit match over every PropertyIdTag whose name starts
         // with "border" and has a matching const above — keep in sync when new
         // Border* PropertyIdTag variants are added.
@@ -1457,7 +1457,11 @@ mod border_handler_body {
                     if is_border_property(val.property_id.tag()) {
                         self.flush(dest, context);
                         if val.property_id.tag() == PropertyIdTag::Border {
-                            self.border_image_handler.reset();
+                            if val.is_always_valid() {
+                                self.border_image_handler.reset();
+                            } else {
+                                self.border_image_handler.flush(dest, context);
+                            }
                         }
                         self.flush_unparsed(val, dest, context);
                     } else {
@@ -1639,7 +1643,7 @@ mod border_handler_body {
             let logical_supported = !context.should_compile_logical(Feature::LogicalBorders);
             if logical_supported {
                 let mut up = unparsed.deep_clone(arena);
-                context.add_unparsed_fallbacks(arena, &mut up);
+                context.add_unparsed_fallbacks(arena, &mut up, dest.len());
                 self.flushed_properties
                     .insert(BorderProperty::try_from_property_id(up.property_id.tag()).unwrap());
                 dest.push(Property::Unparsed(up));
@@ -1649,7 +1653,7 @@ mod border_handler_body {
             macro_rules! prop {
                 ($id:ident) => {{
                     let mut up = unparsed.with_property_id(arena, PropertyId::$id);
-                    context.add_unparsed_fallbacks(arena, &mut up);
+                    context.add_unparsed_fallbacks(arena, &mut up, dest.len());
                     self.flushed_properties
                         .insert(BorderProperty::try_from_property_id(PropertyIdTag::$id).unwrap());
                     dest.push(Property::Unparsed(up));
@@ -1696,7 +1700,7 @@ mod border_handler_body {
                 PropertyIdTag::BorderBlockEndStyle => prop!(BorderBottomStyle),
                 _ => {
                     let mut up = unparsed.deep_clone(arena);
-                    context.add_unparsed_fallbacks(arena, &mut up);
+                    context.add_unparsed_fallbacks(arena, &mut up, dest.len());
                     self.flushed_properties.insert(
                         BorderProperty::try_from_property_id(up.property_id.tag()).unwrap(),
                     );

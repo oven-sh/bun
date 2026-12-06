@@ -27,7 +27,6 @@ use css_values::time::Time;
 use css_values::url::Url;
 
 use crate::properties::animation::AnimationName;
-use crate::rules::supports::SupportsCondition;
 
 use bun_core::strings;
 use bun_wyhash::Wyhash;
@@ -575,27 +574,18 @@ impl<'bump> TokenList<'bump> {
         &mut self,
         bump: &'bump Arena,
         targets: &css::targets::Targets,
-    ) -> css::SmallList<Fallbacks<'bump>, 2> {
+    ) -> ColorFallbacks<'bump> {
         // Get the full list of possible fallbacks, and remove the lowest one, which will replace
         // the original declaration. The remaining fallbacks need to be added as @supports rules.
         let mut fallbacks = self.get_necessary_fallbacks(targets);
         let lowest_fallback = fallbacks.lowest();
         fallbacks.remove(lowest_fallback);
 
-        let mut res = css::SmallList::<Fallbacks, 2>::default();
-        if fallbacks.contains(ColorFallbackKind::P3) {
-            res.append((
-                ColorFallbackKind::P3.supports_condition(),
-                self.get_fallback(bump, ColorFallbackKind::P3),
-            ));
-        }
-
-        if fallbacks.contains(ColorFallbackKind::LAB) {
-            res.append((
-                ColorFallbackKind::LAB.supports_condition(),
-                self.get_fallback(bump, ColorFallbackKind::LAB),
-            ));
-        }
+        let res = [ColorFallbackKind::P3, ColorFallbackKind::LAB].map(|kind| {
+            fallbacks
+                .contains(kind)
+                .then(|| self.get_fallback(bump, kind))
+        });
 
         if !lowest_fallback.is_empty() {
             for token_or_value in self.v.iter_mut() {
@@ -681,7 +671,8 @@ impl<'bump> TokenList<'bump> {
 
 pub type TokenListFns<'bump> = TokenList<'bump>;
 
-pub(crate) type Fallbacks<'bump> = (SupportsCondition<'bump>, TokenList<'bump>);
+/// The value for browsers with P3, then for browsers with `lab()`.
+pub(crate) type ColorFallbacks<'bump> = [Option<TokenList<'bump>>; 2];
 
 /// A color value with an unresolved alpha value (e.g. a variable).
 /// These can be converted from the modern slash syntax to older comma syntax.
@@ -1345,6 +1336,19 @@ pub struct UnparsedProperty<'bump> {
 }
 
 impl<'bump> UnparsedProperty<'bump> {
+    /// A browser drops a value that it cannot parse, and uses the declaration before it.
+    pub(crate) fn is_always_valid(&self) -> bool {
+        use css::css_properties::PropertyId;
+        self.value.has_var_or_env()
+            || self
+                .value
+                .is_any_keyword(&[b"initial", b"inherit", b"unset"])
+            || (matches!(
+                self.property_id,
+                PropertyId::TextShadow | PropertyId::BoxShadow(_)
+            ) && self.value.is_any_keyword(&[b"none"]))
+    }
+
     pub(crate) fn parse(
         property_id: css::properties::PropertyId<'bump>,
         input: &mut Parser<'_, 'bump>,

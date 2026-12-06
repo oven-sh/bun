@@ -9001,7 +9001,7 @@ describe("a relative color reads the hue of its origin in 0..360", () => {
   minify_test(".a{color:oklch(from oklch(50% .1 -.000001) l c calc(h/2))}", ".a{color:oklch(50% .1 0)}");
 });
 
-describe("color and text-shadow keep the declaration before a value that a browser may drop", () => {
+describe("the declaration before a value that a browser may drop is kept", () => {
   describe.each([
     "color:red;color:foo",
     "color:red;color:none",
@@ -9013,6 +9013,7 @@ describe("color and text-shadow keep the declaration before a value that a brows
     "color:foo(1);color:bar(1)",
     "color:var(--x);color:foo(1)",
     "text-shadow:0 0 red;text-shadow:0 0 foo(1)",
+    "border-image-slice:2;border:1px solid foo(1)",
   ])("%s", declarations => {
     minify_test(`.a{${declarations}}`, `.a{${declarations}}`);
   });
@@ -9021,6 +9022,17 @@ describe("color and text-shadow keep the declaration before a value that a brows
   minify_test(".a{color:red}.a{color:foo(1)}", ".a{color:red;color:foo(1)}");
   minify_test(".a{color:foo(1)}.a{color:foo(1)}", ".a{color:foo(1)}");
   minify_test(".a{color:foo(1);color:red}", ".a{color:red}");
+  minify_test(".a{color:red;color:blue\\9;color:green}", ".a{color:green}");
+  minify_test(".a{color:red;color:foo(1);color:bar(1);color:var(--x)}", ".a{color:var(--x)}");
+  minify_test(".a{color:red;color:foo(1);color:green;color:bar(1)}", ".a{color:green;color:bar(1)}");
+  minify_test(".a{color:red;color:foo(1);color:foo(1)}", ".a{color:red;color:foo(1)}");
+  minify_test(".a{color:red;color:foo(1)}.a{color:red;color:foo(1)}", ".a{color:red;color:foo(1)}");
+  minify_test(".a{color:red!important;color:foo(1)!important;color:green!important}", ".a{color:green!important}");
+  minify_test(".a{color:red;color:foo(1);all:unset;color:green}", ".a{color:red;color:foo(1);all:unset;color:green}");
+  minify_test(
+    ".a{text-shadow:none;color:red;--a:1;color:foo(1);text-shadow:foo(1);--b:2;color:green;text-shadow:0 0 red}",
+    ".a{--a:1;color:green;text-shadow:0 0 red;--b:2}",
+  );
   minify_test(".a{color:red;color:inherit}", ".a{color:inherit}");
   minify_test(".a{color:red;color:INITIAL}", ".a{color:INITIAL}");
   minify_test(".a{color:red;color:unset}", ".a{color:unset}");
@@ -9033,6 +9045,49 @@ describe("color and text-shadow keep the declaration before a value that a brows
   minify_test(".a{color:red;color:light-dark(red,var(--x))}", ".a{color:light-dark(red,var(--x))}");
   minify_test(".a{text-shadow:0 0 red;text-shadow:0 0 var(--x)}", ".a{text-shadow:0 0 var(--x)}");
   minify_test(".a{text-shadow:0 0 red;text-shadow:none}", ".a{text-shadow:none}");
+  minify_test(".a{border-image-slice:2;border:var(--x)}", ".a{border:var(--x)}");
+});
+
+describe("no declaration moves across `all`", () => {
+  describe.each([
+    "background:red",
+    "border:0",
+    "border-image:none",
+    "border-radius:1px",
+    "flex:1",
+    "align-items:center",
+    "width:1px",
+    "margin:0",
+    "padding:0",
+    "scroll-margin:0",
+    "transition:color 1s",
+    "font:12px serif",
+    "inset:0",
+    "transform:none",
+    "box-shadow:0 0 red",
+  ])("%s", declaration => {
+    minify_test(`.a{${declaration};all:unset}`, `.a{${declaration};all:unset}`);
+    minify_test(`.a{all:unset;${declaration}}`, `.a{all:unset;${declaration}}`);
+  });
+
+  describe.each(["all:initial", "all:inherit", "all:revert", "all:revert-layer", "all:var(--x)", "ALL:UNSET"])(
+    "%s",
+    all => {
+      minify_test(`.a{margin:0;${all}}`, `.a{margin:0;${all}}`);
+    },
+  );
+
+  minify_test(".a{color:red;all:unset;color:#00f}", ".a{color:red;all:unset;color:#00f}");
+  minify_test(".a{text-shadow:none;all:unset;text-shadow:none}", ".a{text-shadow:none;all:unset;text-shadow:none}");
+  minify_test(
+    ".a{margin-top:0;all:unset;margin-bottom:0;margin-left:0;margin-right:0}",
+    ".a{margin-top:0;all:unset;margin-bottom:0;margin-left:0;margin-right:0}",
+  );
+  minify_test(".a{margin:0}.a{all:unset}", ".a{margin:0;all:unset}");
+  minify_test(".a{margin:0;\\61ll:unset}", ".a{margin:0;all:unset}");
+  minify_test(".a{margin:0!important;all:unset!important}", ".a{margin:0!important;all:unset!important}");
+  minify_test(".a{margin:0!important;all:unset}", ".a{all:unset;margin:0!important}");
+  minify_test(".a{margin-top:0;--all:unset;margin:1px}", ".a{--all:unset;margin:1px}");
 });
 
 describe("url(), var() and env() in any letter case", () => {
@@ -9642,6 +9697,34 @@ describe("rules", () => {
           ".x{color:var(--c,lab(50% 20 30))!important;color:red}",
           ".x{color:red;color:var(--c,#a16945)!important}" + lab("color:var(--c,lab(50% 20 30))!important"),
         ],
+        [".x{color:var(--c,lab(50% 20 30));color:lab(40% 0 0)}", ".x{color:var(--c,#a16945);color:lab(40% 0 0)}"],
+        [".x{color:lab(50% 20 30);color:red}", ".x{color:red}"],
+        [
+          ".x{color:red;color:foo(1);background:var(--c,lab(50% 20 30));color:green}",
+          ".x{color:green;background:var(--c,#a16945)}" + lab("background:var(--c,lab(50% 20 30))"),
+        ],
+        ...[
+          "text-shadow:0 0 C;text-shadow:0 0 lab(40% 0 0)",
+          "box-shadow:0 0 C;box-shadow:0 0 red",
+          "box-shadow:0 0 C;box-shadow:none",
+          "-webkit-box-shadow:0 0 C;box-shadow:0 0 red",
+          "background-color:C;background-color:red",
+          "background-color:C;background:red",
+          "background-color:C;background:var(--d)",
+          "background:C;background:red",
+          "background:C;background:revert",
+          "background-image:linear-gradient(C,red);background-image:none",
+          "border:1px solid C;border:0",
+          "border-top:1px solid C;border:0",
+          "border-top-color:C;border-color:red",
+          "border-block-color:C;border-block-start-color:var(--d);border-block-end-color:var(--e)",
+          "border-image:linear-gradient(C,red)1;border:0",
+          "border-image-source:linear-gradient(C,red);border-image:none",
+          "color:C;background:C;border:1px solid C;all:unset",
+        ].map(declarations => [
+          `.x{${declarations.replaceAll("C", "var(--c,lab(50% 20 30))")}}`,
+          `.x{${declarations.replaceAll("C", "var(--c,#a16945)")}}`,
+        ]),
         // `.a` is minified again while the copies of `.x` wait.
         [
           ".a{color:red}.a{color:blue}.x{color:var(--c,lab(50% 20 30))}",
@@ -9654,6 +9737,86 @@ describe("rules", () => {
         ".x{box-shadow:0 2px calc(var(--depth)*3px) -2px #0003;box-shadow:0 20px 25px -5px rgb(0 0 0/calc(var(--depth)*.1));}",
         chrome80,
       );
+    });
+
+    describe("@supports copies repeat the later declarations that they would override", () => {
+      const row = (declarations: string, repeated = declarations) => [
+        `.x{${declarations.replaceAll("C", "var(--c,lab(50% 20 30))")}}`,
+        `.x{${declarations.replaceAll("C", "var(--c,#a16945)")}}` +
+          `@supports (color:lab(0% 0 0)){.x{${repeated.replaceAll("C", "var(--c,lab(50% 20 30))")}}}`,
+      ];
+      rows(chrome80, [
+        row("background:linear-gradient(C,red);-webkit-background-clip:text;background-clip:text"),
+        row("background:C;background-size:cover"),
+        row("background:C;background-color:var(--d)"),
+        row("background:C;background-blend-mode:multiply"),
+        row("background:C;-webkit-background-size:cover"),
+        row("background:C!important;background-size:cover!important"),
+        row("border:1px solid C;border-top:0"),
+        row("border:1px solid C;border-width:2px"),
+        row("border:1px solid C;border-image-source:var(--d)"),
+        row("border:1px solid C;-webkit-border-start:0"),
+        row("border-color:C;border-top-color:red"),
+        row("border-color:C;border-inline-start-color:red"),
+        row("border-inline-start-color:C;border-left-color:red"),
+        row("border-image:linear-gradient(C,red)1;border-image-slice:2"),
+        // `border-color` is repeated, so what overrides it is too.
+        row("border-top:1px solid C;border-color:var(--d);border-left-color:red"),
+        // A browser may drop these.
+        row("color:C;color:foo(1)"),
+        row("background-color:C;background-color:foo(1)"),
+        row("box-shadow:0 0 C;-moz-box-shadow:var(--d)"),
+
+        row("background-size:var(--d);background:C", "background:C"),
+        row("background-color:C;background-size:cover", "background-color:C"),
+        row("background-color:C;background-blend-mode:multiply", "background-color:C"),
+        row("border:1px solid C;border-radius:4px", "border:1px solid C"),
+        row("border:1px solid C;border-collapse:collapse", "border:1px solid C"),
+        row("border-color:C;border-style:solid;border-width:2px", "border-color:C"),
+        row("border-top-color:C;border-left-color:red", "border-top-color:C"),
+        row("color:C;--color:red;top:0", "color:C"),
+        row("background:C;background-size:cover!important", "background:C"),
+        row("background:C;all:unset;color:C", "color:C"),
+        row("background:C;all:foo", "background:C"),
+        row("all:unset;background:C;background-size:cover", "background:C;background-size:cover"),
+      ]);
+
+      const p3 = (declarations: string) => `@supports (color:color(display-p3 0 0 0)){.x{${declarations}}}`;
+      const lab = (declarations: string) => `@supports (color:lab(0% 0 0)){.x{${declarations}}}`;
+      rows(chrome80, [
+        [
+          ".x{border:1px solid var(--c,lab(50% 20 30));border-top-color:var(--d,color(display-p3 0 1 0))}",
+          ".x{border:1px solid var(--c,#a16945);border-top-color:var(--d,#00f942)}" +
+            p3("border-top-color:var(--d,color(display-p3 0 1 0))") +
+            lab("border:1px solid var(--c,lab(50% 20 30));border-top-color:var(--d,color(display-p3 0 1 0))"),
+        ],
+        [
+          ".x{border:1px solid var(--d,color(display-p3 0 1 0));border-top-color:var(--c,lab(50% 20 30))}",
+          ".x{border:1px solid var(--d,#00f942);border-top-color:var(--c,#a16945)}" +
+            p3("border:1px solid var(--d,color(display-p3 0 1 0));border-top-color:var(--c,#a16945)") +
+            lab("border-top-color:var(--c,lab(50% 20 30))"),
+        ],
+      ]);
+    });
+
+    describe("do not outlive a later `all`", () => {
+      rows(firefox60, [
+        ...["initial", "inherit", "unset", "revert", "revert-layer", "revert-rule", "var(--x)"].map(value => [
+          `.a{inset-inline-start:2px;all: ${value} }`,
+          `.a{all:${value}}`,
+        ]),
+        [".a{inset-inline-start:2px;all:foo}", ".a{all:foo}.a:dir(ltr){left:2px}.a:dir(rtl){right:2px}"],
+        [
+          ".a{inset-inline-start:2px;all:unset;inset-inline-end:4px}",
+          ".a{all:unset}.a:dir(ltr){right:4px}.a:dir(rtl){left:4px}",
+        ],
+        [
+          ".a{inset-inline-start:2px!important;all:unset}",
+          ".a{all:unset}.a:dir(ltr){left:2px!important}.a:dir(rtl){right:2px!important}",
+        ],
+        // The merged rule is minified again while the `:dir()` rules wait.
+        [".a{all:unset}.a{inset-inline-start:2px}", ".a{all:unset}.a:dir(ltr){left:2px}.a:dir(rtl){right:2px}"],
+      ]);
     });
 
     describe("no color fallback for what the enclosing @supports tests", () => {
@@ -9682,6 +9845,15 @@ describe("rules", () => {
         expect(first).toBe(
           ".a{color:var(--a,#a16945)}@supports (color:lab(0% 0 0)){.a{color:var(--a,lab(50% 20 30))}}",
         );
+        expect(cssInternals.minifyTest(first, "", chrome80)).toBe(first);
+      });
+      test("output with repeated declarations that is minified again does not grow", () => {
+        const first = cssInternals.minifyTest(
+          ".a{border:1px solid var(--a,lab(50% 20 30));border-top-color:var(--b,color(display-p3 0 1 0))}",
+          "",
+          chrome80,
+        );
+        expect(first).toEndWith("lab(50% 20 30));border-top-color:var(--b,color(display-p3 0 1 0))}}");
         expect(cssInternals.minifyTest(first, "", chrome80)).toBe(first);
       });
     });

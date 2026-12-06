@@ -7,8 +7,9 @@ use bun_alloc::ArenaVecExt as _;
 /// *NOTE* The struct field names must match their corresponding variants in `Property`!
 #[derive(Default)]
 pub struct FallbackHandler {
-    pub(crate) color: Option<usize>,
-    pub(crate) text_shadow: Option<usize>,
+    color: Written,
+    text_shadow: Written,
+    overridden: Vec<usize>,
     // The remaining fallback fields are not implemented yet.
     // filter: Option<usize>,
     // backdrop_filter: Option<usize>,
@@ -18,13 +19,17 @@ pub struct FallbackHandler {
     // caret: Option<usize>,
 }
 
-/// A browser drops a value that it cannot parse, and uses the declaration before it.
-fn is_always_valid(unparsed: &UnparsedProperty) -> bool {
-    let value = &unparsed.value;
-    value.has_var_or_env()
-        || value.is_any_keyword(&[b"initial", b"inherit", b"unset"])
-        || (unparsed.property_id.tag() == PropertyIdTag::TextShadow
-            && value.is_any_keyword(&[b"none"]))
+/// The indices of the declarations of one property.
+#[derive(Default)]
+struct Written {
+    last: Option<usize>,
+    fallbacks: Vec<usize>,
+}
+
+impl Written {
+    fn push(&mut self, index: usize) {
+        self.fallbacks.extend(self.last.replace(index));
+    }
 }
 
 impl FallbackHandler {
@@ -37,6 +42,7 @@ impl FallbackHandler {
         // Each (field, Property variant, has_vendor_prefix) pair is expanded via macro.
 
         let arena = dest.bump();
+        let overridden = &mut self.overridden;
 
         // Each (field, Property variant) pair is expanded via a macro that
         // takes per-type closures for `DeepClone`/`IsCompatible`/`get_fallbacks`,
@@ -52,19 +58,22 @@ impl FallbackHandler {
                 if let Property::$Variant(payload) = property {
                     let mut val = ($dc)(payload, arena);
 
-                    if $self_field.is_none() {
+                    if $self_field.last.is_none() {
+                        let start = dest.len();
                         // `has_fallbacks` is only consulted in the vendor-prefixed branch.
                         ($fb)(&mut val, arena, &context.targets, dest);
+                        $self_field.fallbacks.extend(start..dest.len());
                     }
 
-                    if $self_field.is_none()
+                    if $self_field.last.is_none()
                         || (context.targets.browsers.is_some()
                             && !($ic)(&val, &context.targets.browsers.unwrap()))
                     {
-                        *$self_field = Some(dest.len());
+                        $self_field.push(dest.len());
                         dest.push(Property::$Variant(val));
-                    } else if let Some(index) = *$self_field {
-                        context.remove_conditional_property(property.property_id());
+                    } else if let Some(index) = $self_field.last {
+                        overridden.append(&mut $self_field.fallbacks);
+                        context.move_unparsed_fallbacks(dest.len(), index);
                         dest[index] = Property::$Variant(val);
                     } else {
                         // val dropped — Drop handles cleanup
@@ -78,9 +87,8 @@ impl FallbackHandler {
 
         // Reshaped for borrowck — pre-borrow each self.<field> as &mut so the
         // macro body can both read and assign it without re-borrowing `self`.
-        let this = &mut *self;
-        let color = &mut this.color;
-        let text_shadow = &mut this.text_shadow;
+        let color = &mut self.color;
+        let text_shadow = &mut self.text_shadow;
 
         // PropertyIdTag::Color has no vendor prefix.
         handle_unprefixed!(
@@ -121,7 +129,7 @@ impl FallbackHandler {
 
         if let Property::Unparsed(val) = property {
             let val: &UnparsedProperty = val;
-            let (mut unparsed, index): (UnparsedProperty, &mut Option<usize>) = 'unparsed_and_index: {
+            let (mut unparsed, written): (UnparsedProperty, &mut Written) = 'unparsed_and_index: {
                 macro_rules! match_unparsed_unprefixed {
                     ($self_field:ident, $Variant:ident) => {
                         if val.property_id.tag() == PropertyIdTag::$Variant {
@@ -139,13 +147,20 @@ impl FallbackHandler {
                 return false;
             };
 
-            context.add_unparsed_fallbacks(arena, &mut unparsed);
-            let is_always_valid = is_always_valid(&unparsed);
+            context.add_unparsed_fallbacks(arena, &mut unparsed, dest.len());
+            let is_always_valid = unparsed.is_always_valid();
             let unparsed = Property::Unparsed(unparsed);
-            if let Some(i) = index.filter(|&i| is_always_valid || dest[i].eql(&unparsed)) {
+            if is_always_valid {
+                overridden.append(&mut written.fallbacks);
+            }
+            if let Some(i) = written
+                .last
+                .filter(|&i| is_always_valid || dest[i].eql(&unparsed))
+            {
+                context.move_unparsed_fallbacks(dest.len(), i);
                 dest[i] = unparsed;
             } else {
-                *index = Some(dest.len());
+                written.push(dest.len());
                 dest.push(unparsed);
             }
 
@@ -160,7 +175,18 @@ impl FallbackHandler {
         _dest: &mut css::DeclarationList,
         _context: &mut css::PropertyHandlerContext,
     ) {
-        self.color = None;
-        self.text_shadow = None;
+        self.color = Written::default();
+        self.text_shadow = Written::default();
+    }
+
+    /// Runs last, because it moves the declarations to other indices.
+    pub(crate) fn remove_overridden(&mut self, declarations: &mut css::DeclarationList) {
+        if self.overridden.is_empty() {
+            return;
+        }
+        self.overridden.sort_unstable();
+        let mut overridden = self.overridden.drain(..).peekable();
+        let mut indices = 0..;
+        declarations.retain(|_| overridden.next_if_eq(&indices.next().unwrap()).is_none());
     }
 }

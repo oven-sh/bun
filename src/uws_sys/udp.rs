@@ -5,6 +5,7 @@ use core::ops::Range;
 use bun_core::ffi::FfiSlice;
 use bun_core::{CStrRef, ZStr, cast_fn_ptr};
 
+use crate::app::ListenError;
 use crate::{LIBUS_SOCKET_DESCRIPTOR, Loop, thunk};
 // `sockaddr_storage` is not in `libc` on Windows; route through the leaf
 // ws2_32 shim there. Both definitions are 128-byte 8-aligned POD.
@@ -79,13 +80,13 @@ impl OwnedSocket {
         close_cb: EventCb<U>,
         recv_error_cb: RecvErrorCb<U>,
         host_or_fd: HostOrFd<'_>,
-        err: &mut c_int,
         user: *const U,
-    ) -> Option<Self> {
+    ) -> Result<Self, ListenError> {
         let user = user.cast_mut().cast();
-        // SAFETY: the casts only erase `U`. C reads `host` and writes `err` during the call.
+        let mut failure = ListenError::default();
+        // SAFETY: the casts only erase `U`. C reads `host` and writes `failure` during the call.
         // `user` is the caller's contract.
-        unsafe {
+        let socket = unsafe {
             let data_cb = cast_fn_ptr::<DataCb<U>, DataCb<c_void>>(on_data::<U, H>);
             let drain_cb = cast_fn_ptr::<EventCb<U>, EventCb<c_void>>(drain_cb);
             let close_cb = cast_fn_ptr::<EventCb<U>, EventCb<c_void>>(close_cb);
@@ -104,7 +105,8 @@ impl OwnedSocket {
                     host.as_ptr(),
                     port,
                     options,
-                    err,
+                    &raw mut failure.error,
+                    &raw mut failure.dns_error,
                     user,
                 ),
                 HostOrFd::Fd { fd, shared } => us_create_udp_socket_from_fd(
@@ -115,11 +117,12 @@ impl OwnedSocket {
                     recv_error_cb,
                     fd as LIBUS_SOCKET_DESCRIPTOR,
                     shared as c_int,
-                    err,
+                    &raw mut failure.error,
                     user,
                 ),
             }
-        }
+        };
+        socket.ok_or(failure)
     }
 
     /// For the close callback, where uSockets is already closing the socket.
@@ -230,7 +233,8 @@ unsafe extern "C" {
         host: *const c_char,
         port: c_ushort,
         options: c_int,
-        err: *mut c_int,
+        error: *mut c_int,
+        dns_error: *mut c_int,
         user_data: *mut c_void,
     ) -> Option<OwnedSocket>;
     safe fn us_udp_socket_connect(socket: &Socket, hostname: CStrRef<'_>, port: c_ushort) -> c_int;

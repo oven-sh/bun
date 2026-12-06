@@ -3,9 +3,10 @@
 //! of transport.
 
 use core::ffi::{c_char, c_int, c_void};
-use core::ptr;
+use core::ptr::{self, NonNull};
 
 use crate::SocketAddress;
+use crate::app::ListenError;
 use crate::response::{State, WriteResult};
 use crate::socket_context::BunSocketContextOptions;
 use crate::thunk;
@@ -539,36 +540,24 @@ impl App {
         Self::route_ref::<U, H>(RouteKind::Any, self, p, owner);
     }
 
-    pub fn listen_with_config<UD, H>(&mut self, ud: *mut UD, _handler: H, config: &ListenConfig)
-    where
-        H: Fn(&UD, Option<&mut ListenSocket>) + Copy + 'static,
-    {
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
-        extern "C" fn cb<UD, H>(ls: *mut ListenSocket, p: *mut c_void)
-        where
-            H: Fn(&UD, Option<&mut ListenSocket>) + Copy + 'static,
-        {
-            // SAFETY: uWS callback contract — `p` is the registered `*mut UD`;
-            // `ls` (when non-null) is a live listen-socket for this call.
-            unsafe {
-                let Some(ud) = p.cast::<UD>().as_ref() else {
-                    return;
-                };
-                thunk::zst::<H>()(ud, ls.as_mut());
-            }
-        }
-        // SAFETY: self is a live FFI handle; config fields valid; trampoline is `extern "C"`
-        unsafe {
+    /// The listener lives until it is closed or the app is destroyed.
+    pub fn listen_with_config(
+        &mut self,
+        config: &ListenConfig,
+    ) -> Result<NonNull<ListenSocket>, ListenError> {
+        let mut failure = ListenError::default();
+        // SAFETY: self is a live FFI handle; config.host (if non-null) is NUL-terminated and outlives the call.
+        let socket = unsafe {
             c::uws_h3_app_listen_with_config(
                 self,
                 config.host,
                 config.port,
                 config.options,
-                Some(cb::<UD, H>),
-                ud.cast(),
+                &raw mut failure.error,
+                &raw mut failure.dns_error,
             )
-        }
+        };
+        socket.ok_or(failure)
     }
 }
 
@@ -592,7 +581,6 @@ mod c {
 
     pub(super) type Handler =
         Option<unsafe extern "C" fn(&mut Response, &mut Request, *mut c_void)>;
-    pub(super) type ListenHandler = Option<unsafe extern "C" fn(*mut ListenSocket, *mut c_void)>;
 
     // Opaque handles in this module are `#[repr(C)]` with `UnsafeCell<[u8; 0]>`,
     // so `&T`/`&mut T` are ABI-identical to a non-null pointer. Shims whose
@@ -693,9 +681,9 @@ mod c {
             host: *const c_char,
             port: u16,
             options: i32,
-            h: ListenHandler,
-            ud: *mut c_void,
-        );
+            error: *mut c_int,
+            dns_error: *mut c_int,
+        ) -> Option<NonNull<ListenSocket>>;
         pub(super) safe fn uws_h3_listen_socket_port(ls: &mut ListenSocket) -> i32;
         pub(super) fn uws_h3_listen_socket_local_address(
             ls: *mut ListenSocket,

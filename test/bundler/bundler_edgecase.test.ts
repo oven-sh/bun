@@ -1752,6 +1752,158 @@ describe("bundler", () => {
       api.expectFile("/out.js").not.toContain(`= (a, b) => a + b`);
     },
   });
+  // #50035: a file that a `paths` alias finds under packages=external is
+  // compiled with the settings of its own tsconfig.json, like a file that a
+  // relative import finds. The api backend is required: the CLI merges the
+  // tsconfig.json of the cwd into the JSX options of every file.
+  itBundled("edgecase/PackageExternalTSConfigPathsUsesJsxImportSource#50035", {
+    backend: "api",
+    files: {
+      "/src/entry.tsx": /* tsx */ `
+        import A from "@x/a";
+        import B from "./x/b";
+        import C from "@x/c";
+        import C2 from "./x/c";
+        export default [A, B, C, C2];
+      `,
+      "/src/x/a.tsx": `export default () => <b />;`,
+      "/src/x/b.tsx": `export default () => <b />;`,
+      "/src/x/c.tsx": `export default () => <b />;`,
+      "/tsconfig.json": /* json */ `
+        {
+          "compilerOptions": {
+            "jsx": "react-jsx",
+            "jsxImportSource": "jsx-async-runtime",
+            "paths": { "@x/*": ["./src/x/*"] }
+          }
+        }
+      `,
+    },
+    entryPoints: ["/src/entry.tsx"],
+    packages: "external",
+    target: "node",
+    onAfterBundle(api) {
+      const imports = api.readFile("/out.js").match(/from "[^"]+"/g);
+      const own = expect.stringMatching(/^from "jsx-async-runtime\/jsx-(dev-)?runtime"$/);
+      expect(imports).toEqual([own, own, own]);
+    },
+  });
+  itBundled("edgecase/PackageExternalTSConfigPathsUsesNestedTSConfig", {
+    backend: "api",
+    files: {
+      "/app/entry.tsx": /* tsx */ `
+        import Aliased from "@ui/aliased";
+        import Relative from "../packages/ui/relative";
+        export default [Aliased, Relative, <i />];
+      `,
+      "/app/tsconfig.json": /* json */ `
+        {
+          "compilerOptions": {
+            "jsx": "react-jsx",
+            "jsxImportSource": "app-runtime",
+            "paths": { "@ui/*": ["../packages/ui/*"] }
+          }
+        }
+      `,
+      "/packages/ui/aliased.tsx": `export default () => <b />;`,
+      "/packages/ui/relative.tsx": `export default () => <b />;`,
+      "/packages/ui/tsconfig.json": /* json */ `
+        { "compilerOptions": { "jsx": "react-jsx", "jsxImportSource": "ui-runtime" } }
+      `,
+    },
+    entryPoints: ["/app/entry.tsx"],
+    packages: "external",
+    target: "node",
+    onAfterBundle(api) {
+      const imports = api.readFile("/out.js").match(/from "[^"]+"/g);
+      expect(imports).toEqual([
+        expect.stringMatching(/^from "ui-runtime\/jsx-(dev-)?runtime"$/),
+        expect.stringMatching(/^from "ui-runtime\/jsx-(dev-)?runtime"$/),
+        expect.stringMatching(/^from "app-runtime\/jsx-(dev-)?runtime"$/),
+      ]);
+    },
+  });
+  itBundled("edgecase/PackageExternalTSConfigPathsUsesDecoratorSettings", {
+    backend: "api",
+    files: {
+      "/src/entry.ts": /* ts */ `
+        import "./reflect";
+        import { Aliased } from "@lib/aliased";
+        import { Relative } from "./lib/relative";
+        console.log(Aliased.log, Relative.log, globalThis.metadata.join());
+      `,
+      "/src/reflect.ts": /* ts */ `
+        globalThis.metadata = [];
+        Reflect.metadata = (key, value) => target => void globalThis.metadata.push(target.constructor.name + " " + key + " " + value.name);
+      `,
+      "/src/lib/aliased.ts": /* ts */ `
+        function dec(target: any, key: string) { target.constructor.log = typeof key; }
+        export class Aliased { static log = ""; @dec x: number = 1; }
+      `,
+      "/src/lib/relative.ts": /* ts */ `
+        function dec(target: any, key: string) { target.constructor.log = typeof key; }
+        export class Relative { static log = ""; @dec x: number = 1; }
+      `,
+      "/tsconfig.json": /* json */ `
+        {
+          "compilerOptions": {
+            "experimentalDecorators": true,
+            "emitDecoratorMetadata": true,
+            "paths": { "@lib/*": ["./src/lib/*"] }
+          }
+        }
+      `,
+    },
+    entryPoints: ["/src/entry.ts"],
+    packages: "external",
+    target: "node",
+    // A standard decorator gets a context object as its second argument, not the key.
+    run: { stdout: "string string Aliased design:type Number,Relative design:type Number" },
+  });
+  itBundled("edgecase/PackageExternalTSConfigPathsReadsModuleType", {
+    backend: "api",
+    files: {
+      "/src/entry.ts": /* ts */ `
+        import aliased from "@lib/aliased";
+        import relative from "./lib/relative";
+        console.log(aliased, relative);
+      `,
+      "/src/lib/package.json": /* json */ `{ "name": "lib", "type": "module" }`,
+      "/src/lib/aliased.js": `import dep from "./dep-aliased.cjs"; export default typeof dep;`,
+      "/src/lib/relative.js": `import dep from "./dep-relative.cjs"; export default typeof dep;`,
+      "/src/lib/dep-aliased.cjs": `exports.__esModule = true; exports.default = "value";`,
+      "/src/lib/dep-relative.cjs": `exports.__esModule = true; exports.default = "value";`,
+      "/tsconfig.json": /* json */ `
+        { "compilerOptions": { "paths": { "@lib/*": ["./src/lib/*"] } } }
+      `,
+    },
+    entryPoints: ["/src/entry.ts"],
+    packages: "external",
+    target: "node",
+    // In a file that "type": "module" covers, the default import of a CommonJS file is its exports object.
+    run: { stdout: "object object" },
+  });
+  itBundled("edgecase/PackageExternalTSConfigPathsReadsPackageName", {
+    backend: "api",
+    files: {
+      "/src/entry.ts": /* ts */ `
+        import { a } from "@acme/ui";
+        console.log(a);
+      `,
+      "/packages/ui/package.json": /* json */ `{ "name": "@acme/ui" }`,
+      "/packages/ui/index.ts": `export { a } from "./a"; export { b } from "./b";`,
+      "/packages/ui/a.ts": `export const a = "a";`,
+      "/packages/ui/b.ts": `console.log("b"); export const b = "b";`,
+      "/tsconfig.json": /* json */ `
+        { "compilerOptions": { "paths": { "@acme/ui": ["./packages/ui/index.ts"] } } }
+      `,
+    },
+    entryPoints: ["/src/entry.ts"],
+    packages: "external",
+    target: "node",
+    optimizeImports: ["@acme/ui"],
+    run: { stdout: "a" },
+  });
   itBundled("edgecase/EntrypointWithoutPrefixSlashOrDotIsNotConsideredExternal#12734", {
     files: {
       "/src/entry.ts": /* ts */ `

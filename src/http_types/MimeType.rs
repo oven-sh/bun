@@ -1748,9 +1748,25 @@ pub fn parameter<'a>(input: &'a [u8], name: &[u8]) -> Option<Cow<'a, [u8]>> {
         .map(|(_, value)| value.unescaped())
 }
 
-/// https://mimesniff.spec.whatwg.org/#parse-a-mime-type then serialize; `None` for an invalid `type/subtype`.
-pub fn serialize_mime_type(input: &[u8]) -> Option<Vec<u8>> {
-    let input = strings::trim(input, HTTP_WHITESPACE);
+/// What follows `essence` in `mime_type` if https://mimesniff.spec.whatwg.org/#parse-a-mime-type gives it that essence.
+#[inline]
+pub fn parameters_if_essence<'a>(mime_type: &'a [u8], essence: &[u8]) -> Option<&'a [u8]> {
+    debug_assert!(
+        strings::split_once_char(essence, b'/')
+            .is_some_and(|(type_, subtype)| is_token(type_) && is_token(subtype))
+    );
+    let mime_type = strings::trim_left(mime_type, HTTP_WHITESPACE);
+    if !strings::starts_with_case_insensitive_ascii(mime_type, essence) {
+        return None;
+    }
+    let rest = strings::trim_left(&mime_type[essence.len()..], HTTP_WHITESPACE);
+    matches!(rest.first(), None | Some(b';')).then_some(rest)
+}
+
+/// https://mimesniff.spec.whatwg.org/#parse-a-mime-type up to the parameters: the type, the subtype, where they start.
+#[inline(always)]
+fn type_and_subtype(input: &[u8]) -> Option<(&[u8], &[u8], usize)> {
+    debug_assert_eq!(strings::trim(input, HTTP_WHITESPACE).len(), input.len());
     let slash = strings::index_of_char_usize(input, b'/')?;
     let type_ = &input[..slash];
     if !is_token(type_) {
@@ -1766,6 +1782,45 @@ pub fn serialize_mime_type(input: &[u8]) -> Option<Vec<u8>> {
     if !is_token(subtype) {
         return None;
     }
+    Some((type_, subtype, pos))
+}
+
+/// https://fetch.spec.whatwg.org/#header-value-get-decode-and-split: where the first value of `input` ends.
+fn list_value_end(input: &[u8]) -> usize {
+    let mut pos = 0;
+    while let Some(i) = strings::index_of_any(&input[pos..], b"\",") {
+        pos += i;
+        if input[pos] == b',' {
+            return pos;
+        }
+        pos = input.len() - collect_quoted_string(&input[pos + 1..]).1.len();
+    }
+    input.len()
+}
+
+/// The value https://fetch.spec.whatwg.org/#concept-header-extract-mime-type goes by. No `charset` is carried over.
+pub fn last_in_list(input: &[u8]) -> Option<&[u8]> {
+    let mut last = None;
+    let mut rest = input;
+    loop {
+        let end = list_value_end(rest);
+        let value = strings::trim(&rest[..end], HTTP_WHITESPACE);
+        if type_and_subtype(value)
+            .is_some_and(|(type_, subtype, _)| !(type_ == b"*" && subtype == b"*"))
+        {
+            last = Some(value);
+        }
+        if end == rest.len() {
+            return last;
+        }
+        rest = &rest[end + 1..];
+    }
+}
+
+/// https://mimesniff.spec.whatwg.org/#parse-a-mime-type then serialize; `None` for an invalid `type/subtype`.
+pub fn serialize_mime_type(input: &[u8]) -> Option<Vec<u8>> {
+    let input = strings::trim(input, HTTP_WHITESPACE);
+    let (type_, subtype, pos) = type_and_subtype(input)?;
 
     let mut out = Vec::with_capacity(input.len());
     out.extend(type_.iter().map(u8::to_ascii_lowercase));
@@ -1810,7 +1865,10 @@ pub fn serialize_mime_type(input: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parameter, serialize_mime_type};
+    use super::{
+        HTTP_WHITESPACE, last_in_list, parameter, parameters_if_essence, serialize_mime_type,
+        type_and_subtype,
+    };
     use bun_core::strings;
 
     #[bun_core::define_linked(bun_alloc)]
@@ -1909,12 +1967,8 @@ mod tests {
         rows
     }
 
-    #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "takes a minute there, and the tests below run the same code"
-    )]
-    fn serialize_mime_type_gives_what_wpt_expects() {
+    /// The rows of the two vendored WPT tables of MIME types.
+    fn wpt_mime_type_rows() -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
         let rows: Vec<_> = [
             include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -1930,7 +1984,16 @@ mod tests {
         .collect();
         // Two rows of mime-whatwg.js have a code point above U+00FF.
         assert_eq!(rows.len(), 71 + 881 - 2);
-        for (input, output) in rows {
+        rows
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "takes a minute there, and the tests below run the same code"
+    )]
+    fn serialize_mime_type_gives_what_wpt_expects() {
+        for (input, output) in wpt_mime_type_rows() {
             assert_eq!(
                 serialize_mime_type(&input),
                 output,
@@ -2036,6 +2099,101 @@ mod tests {
                 "{}",
                 input.escape_ascii()
             );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "takes minutes there")]
+    fn parameters_if_essence_is_what_the_parser_answers() {
+        const ESSENCES: [&[u8]; 2] = [b"multipart/form-data", b"application/x-www-form-urlencoded"];
+        // With one of these after it, a form type is the whole type and subtype.
+        const ENDS: [&[u8]; 6] = [b"", b";", b" ;", b"\t;x=y", b"\n", b"\r"];
+        const CONTINUES: [&[u8]; 6] = [b" x", b"x", b"/x", b",", b"\x0b", b"\x0c"];
+        const STARTS: [&[u8]; 5] = [b"", b" ", b"\t", b"\n", b"\r"];
+
+        fn by_parser<'a>(mime_type: &'a [u8], essence: &[u8]) -> Option<&'a [u8]> {
+            let mime_type = strings::trim(mime_type, HTTP_WHITESPACE);
+            let (type_, subtype, parameters) = type_and_subtype(mime_type)?;
+            [type_, b"/", subtype]
+                .concat()
+                .eq_ignore_ascii_case(essence)
+                .then(|| &mime_type[parameters..])
+        }
+
+        let mut given = 0;
+        let mut check = |mime_type: &[u8]| {
+            for essence in ESSENCES {
+                let parameters = parameters_if_essence(mime_type, essence)
+                    .map(|rest| strings::trim_right(rest, HTTP_WHITESPACE));
+                assert_eq!(
+                    parameters,
+                    by_parser(mime_type, essence),
+                    "{}",
+                    mime_type.escape_ascii()
+                );
+                given += usize::from(parameters.is_some());
+            }
+        };
+        let rows = wpt_mime_type_rows();
+        for (input, _) in &rows {
+            check(input);
+            // The row with a form type where its type and subtype are: they end at its first `;`.
+            let parameters =
+                &input[strings::index_of_char_usize(input, b';').unwrap_or(input.len())..];
+            for essence in ESSENCES {
+                for name in [essence.to_vec(), essence.to_ascii_uppercase()] {
+                    for before in STARTS {
+                        for after in ENDS.iter().chain(&CONTINUES) {
+                            check(&[before, &name[..], after, parameters].concat());
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            given,
+            rows.len() * ESSENCES.len() * 2 * STARTS.len() * ENDS.len()
+        );
+    }
+
+    #[test]
+    fn last_in_list_is_the_last_mime_type() {
+        let rows: [(&[u8], Option<&[u8]>); 18] = [
+            (b"text/plain", Some(b"text/plain")),
+            (
+                b"text/plain, multipart/form-data; boundary=abc",
+                Some(b"multipart/form-data; boundary=abc"),
+            ),
+            (
+                b"multipart/form-data; boundary=abc ,\ttext/plain ",
+                Some(b"text/plain"),
+            ),
+            // A value that is no MIME type, or is `*/*`, does not count, before or after one that does.
+            (b"text/plain, */*, not a type,", Some(b"text/plain")),
+            (b"not a type, text/plain", Some(b"text/plain")),
+            (b"*/*, a/b", Some(b"a/b")),
+            // Only `*/*` is passed over: `*` as the type alone, or as the subtype alone, is a MIME type.
+            (b"a/b, c/*", Some(b"c/*")),
+            (b"a/b, */c", Some(b"*/c")),
+            // CR and LF are HTTP whitespace around a value too.
+            (b"a/b,\rc/d\r", Some(b"c/d")),
+            (b"a/b,\nc/d\n", Some(b"c/d")),
+            (b"multipart/form-data x; boundary=abc", None),
+            (b"*/*", None),
+            (b"", None),
+            // A `,` in a quoted string does not end a value. A `"` anywhere starts one, and a `\` in it takes a byte.
+            (
+                br#"text/plain; a="b,c/d""#,
+                Some(br#"text/plain; a="b,c/d""#),
+            ),
+            (br#"a/b; c="\",d/e", f/g"#, Some(b"f/g")),
+            (br#"a/b; c=d"e, f/g", h/i"#, Some(b"h/i")),
+            // A quoted string with no closing quote runs to the end.
+            (br#"a/b; c="d, e/f"#, Some(br#"a/b; c="d, e/f"#)),
+            (br#"a/b, c/d; e="f, g/h"#, Some(br#"c/d; e="f, g/h"#)),
+        ];
+        for (input, value) in rows {
+            assert_eq!(last_in_list(input), value, "{}", input.escape_ascii());
         }
     }
 }

@@ -26,6 +26,7 @@
 #include "URLDecomposition.h"
 
 #include "NodeURLHelpers.h"
+#include "StringSizeLimit.h"
 #include <wtf/text/StringToIntegerConversion.h>
 
 namespace WebCore {
@@ -40,7 +41,7 @@ static bool hasAcceptableHost(const WTF::URL& url)
 
 String URLDecomposition::origin() const
 {
-    auto fullURL = this->fullURL();
+    auto& fullURL = this->fullURLIgnoringSearchParams();
 
     if (fullURL.protocolIsInHTTPFamily() or fullURL.protocolIsInFTPFamily() or fullURL.protocolIs("ws"_s) or fullURL.protocolIs("wss"_s))
         return fullURL.protocolHostAndPort();
@@ -57,50 +58,59 @@ String URLDecomposition::origin() const
 
 String URLDecomposition::protocol() const
 {
-    auto fullURL = this->fullURL();
+    auto& fullURL = this->fullURLIgnoringSearchParams();
     if (fullURL.protocolIsJavaScript())
         return "javascript:"_s;
     return makeString(fullURL.protocol(), ':');
 }
 
-void URLDecomposition::setProtocol(StringView value)
+ExceptionOr<void> URLDecomposition::setProtocol(StringView value)
 {
-    URL copy = fullURL();
+    auto currentURL = this->fullURL();
+    if (currentURL.hasException())
+        return currentURL.releaseException();
+    URL copy = currentURL.releaseReturnValue();
     copy.setProtocol(value);
-    setFullURL(copy);
+    return setFullURL(copy);
 }
 
 String URLDecomposition::username() const
 {
-    return fullURL().encodedUser().toString();
+    return fullURLIgnoringSearchParams().encodedUser().toString();
 }
 
-void URLDecomposition::setUsername(StringView user)
+ExceptionOr<void> URLDecomposition::setUsername(StringView user)
 {
-    auto fullURL = this->fullURL();
+    auto currentURL = this->fullURL();
+    if (currentURL.hasException())
+        return currentURL.releaseException();
+    auto fullURL = currentURL.releaseReturnValue();
     if (fullURL.host().isEmpty() || fullURL.protocolIsFile())
-        return;
+        return {};
     fullURL.setUser(user);
-    setFullURL(fullURL);
+    return setFullURL(fullURL);
 }
 
 String URLDecomposition::password() const
 {
-    return fullURL().encodedPassword().toString();
+    return fullURLIgnoringSearchParams().encodedPassword().toString();
 }
 
-void URLDecomposition::setPassword(StringView password)
+ExceptionOr<void> URLDecomposition::setPassword(StringView password)
 {
-    auto fullURL = this->fullURL();
+    auto currentURL = this->fullURL();
+    if (currentURL.hasException())
+        return currentURL.releaseException();
+    auto fullURL = currentURL.releaseReturnValue();
     if (fullURL.host().isEmpty() || fullURL.protocolIsFile())
-        return;
+        return {};
     fullURL.setPassword(password);
-    setFullURL(fullURL);
+    return setFullURL(fullURL);
 }
 
 String URLDecomposition::host() const
 {
-    return fullURL().hostAndPort();
+    return fullURLIgnoringSearchParams().hostAndPort();
 }
 
 static unsigned countASCIIDigits(StringView string)
@@ -113,18 +123,21 @@ static unsigned countASCIIDigits(StringView string)
     return length;
 }
 
-void URLDecomposition::setHost(StringView value)
+ExceptionOr<void> URLDecomposition::setHost(StringView value)
 {
-    auto fullURL = this->fullURL();
+    auto currentURL = this->fullURL();
+    if (currentURL.hasException())
+        return currentURL.releaseException();
+    auto fullURL = currentURL.releaseReturnValue();
     if (value.isEmpty() && !fullURL.protocolIsFile() && fullURL.hasSpecialScheme())
-        return;
+        return {};
 
     size_t separator = value.reverseFind(':');
     if (!separator)
-        return;
+        return {};
 
     if (fullURL.hasOpaquePath())
-        return;
+        return {};
 
     // No port if no colon or rightmost colon is within the IPv6 section.
     size_t ipv6Separator = value.reverseFind(']');
@@ -133,7 +146,7 @@ void URLDecomposition::setHost(StringView value)
     else {
         // Multiple colons are acceptable only in case of IPv6.
         if (value.find(':') != separator && ipv6Separator == notFound)
-            return;
+            return {};
         unsigned portLength = countASCIIDigits(value.substring(separator + 1));
         if (!portLength) {
             fullURL.setHost(value.left(separator));
@@ -146,29 +159,34 @@ void URLDecomposition::setHost(StringView value)
         }
     }
     if (fullURL.isValid() && hasAcceptableHost(fullURL))
-        setFullURL(fullURL);
+        return setFullURL(fullURL);
+    return {};
 }
 
 String URLDecomposition::hostname() const
 {
-    return fullURL().host().toString();
+    return fullURLIgnoringSearchParams().host().toString();
 }
 
-void URLDecomposition::setHostname(StringView host)
+ExceptionOr<void> URLDecomposition::setHostname(StringView host)
 {
-    auto fullURL = this->fullURL();
+    auto currentURL = this->fullURL();
+    if (currentURL.hasException())
+        return currentURL.releaseException();
+    auto fullURL = currentURL.releaseReturnValue();
     if (host.isEmpty() && !fullURL.protocolIsFile() && fullURL.hasSpecialScheme())
-        return;
+        return {};
     if (fullURL.hasOpaquePath())
-        return;
+        return {};
     fullURL.setHost(host);
     if (fullURL.isValid() && hasAcceptableHost(fullURL))
-        setFullURL(fullURL);
+        return setFullURL(fullURL);
+    return {};
 }
 
 String URLDecomposition::port() const
 {
-    auto port = fullURL().port();
+    auto port = fullURLIgnoringSearchParams().port();
     if (!port)
         return emptyString();
     return String::number(*port);
@@ -201,65 +219,95 @@ std::optional<std::optional<uint16_t>> URLDecomposition::parsePort(StringView st
     return { { static_cast<uint16_t>(port) } };
 }
 
-void URLDecomposition::setPort(StringView value)
+ExceptionOr<void> URLDecomposition::setPort(StringView value)
 {
-    auto fullURL = this->fullURL();
+    auto currentURL = this->fullURL();
+    if (currentURL.hasException())
+        return currentURL.releaseException();
+    auto fullURL = currentURL.releaseReturnValue();
     if (fullURL.host().isEmpty() || fullURL.protocolIsFile())
-        return;
+        return {};
     auto port = parsePort(value, fullURL.protocol());
     if (!port)
-        return;
+        return {};
     fullURL.setPort(*port);
-    setFullURL(fullURL);
+    return setFullURL(fullURL);
 }
 
 String URLDecomposition::pathname() const
 {
-    return fullURL().path().toString();
+    return fullURLIgnoringSearchParams().path().toString();
 }
 
-void URLDecomposition::setPathname(StringView value)
+ExceptionOr<void> URLDecomposition::setPathname(StringView value)
 {
-    auto fullURL = this->fullURL();
+    auto currentURL = this->fullURL();
+    if (currentURL.hasException())
+        return currentURL.releaseException();
+    auto fullURL = currentURL.releaseReturnValue();
     if (fullURL.hasOpaquePath())
-        return;
+        return {};
     fullURL.setPath(value);
-    setFullURL(fullURL);
+    return setFullURL(fullURL);
 }
 
-String URLDecomposition::search() const
+ExceptionOr<String> URLDecomposition::search() const
 {
-    auto fullURL = this->fullURL();
-    return fullURL.query().isEmpty() ? emptyString() : fullURL.queryWithLeadingQuestionMark().toString();
+    auto currentURL = this->fullURL();
+    if (currentURL.hasException())
+        return currentURL.releaseException();
+    auto& fullURL = currentURL.returnValue();
+    return fullURL.query().isEmpty() ? String { emptyString() } : fullURL.queryWithLeadingQuestionMark().toString();
 }
 
-void URLDecomposition::setSearch(const String& value)
+// makeStringByReplacingAll() aborts if its result is too long for a String.
+static bool fitsInStringWithNumberSignsEscaped(const String& value)
 {
-    auto fullURL = this->fullURL();
+    if (!Bun::exceedsStringLimit(static_cast<size_t>(value.length()) * 3)) [[likely]]
+        return true;
+    auto countNumberSigns = [](auto characters) {
+        size_t count = 0;
+        for (auto character : characters)
+            count += character == '#';
+        return count;
+    };
+    size_t numberSigns = value.is8Bit() ? countNumberSigns(value.span8()) : countNumberSigns(value.span16());
+    return !Bun::exceedsStringLimit(value.length() + 2 * numberSigns);
+}
+
+// The new query replaces the one the searchParams have, so this does not serialize them first.
+ExceptionOr<void> URLDecomposition::setSearch(const String& value)
+{
+    URL fullURL = this->fullURLIgnoringSearchParams();
     if (value.isEmpty()) {
         // If the given value is the empty string, set url's query to null.
         fullURL.setQuery({});
     } else {
         // Make sure that '#' in the query does not leak to the hash.
+        if (!fitsInStringWithNumberSignsEscaped(value)) [[unlikely]]
+            return Exception { OutOfMemoryError };
         fullURL.setQuery(makeStringByReplacingAll(value, '#', "%23"_s));
     }
-    setFullURL(fullURL);
+    return setFullURL(fullURL);
 }
 
 String URLDecomposition::hash() const
 {
-    auto fullURL = this->fullURL();
+    auto& fullURL = this->fullURLIgnoringSearchParams();
     return fullURL.fragmentIdentifier().isEmpty() ? emptyString() : fullURL.fragmentIdentifierWithLeadingNumberSign().toString();
 }
 
-void URLDecomposition::setHash(StringView value)
+ExceptionOr<void> URLDecomposition::setHash(StringView value)
 {
-    auto fullURL = this->fullURL();
+    auto currentURL = this->fullURL();
+    if (currentURL.hasException())
+        return currentURL.releaseException();
+    auto fullURL = currentURL.releaseReturnValue();
     if (value.isEmpty())
         fullURL.removeFragmentIdentifier();
     else
         fullURL.setFragmentIdentifier(value.startsWith('#') ? value.substring(1) : value);
-    setFullURL(fullURL);
+    return setFullURL(fullURL);
 }
 
 }

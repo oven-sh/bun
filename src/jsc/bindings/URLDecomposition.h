@@ -27,6 +27,7 @@
 
 #include "root.h"
 
+#include "ExceptionOr.h"
 #include <wtf/URL.h>
 
 #include <wtf/Forward.h>
@@ -42,38 +43,41 @@ public:
     String origin() const;
 
     WEBCORE_EXPORT String protocol() const;
-    void setProtocol(StringView);
+    ExceptionOr<void> setProtocol(StringView);
 
     String username() const;
-    void setUsername(StringView);
+    ExceptionOr<void> setUsername(StringView);
 
     String password() const;
-    void setPassword(StringView);
+    ExceptionOr<void> setPassword(StringView);
 
     WEBCORE_EXPORT String host() const;
-    void setHost(StringView);
+    ExceptionOr<void> setHost(StringView);
 
     WEBCORE_EXPORT String hostname() const;
-    void setHostname(StringView);
+    ExceptionOr<void> setHostname(StringView);
 
     WEBCORE_EXPORT String port() const;
-    void setPort(StringView);
+    ExceptionOr<void> setPort(StringView);
 
     WEBCORE_EXPORT String pathname() const;
-    void setPathname(StringView);
+    ExceptionOr<void> setPathname(StringView);
 
-    WEBCORE_EXPORT String search() const;
-    void setSearch(const String&);
+    WEBCORE_EXPORT ExceptionOr<String> search() const;
+    ExceptionOr<void> setSearch(const String&);
 
     WEBCORE_EXPORT String hash() const;
-    void setHash(StringView);
+    ExceptionOr<void> setHash(StringView);
 
 protected:
     virtual ~URLDecomposition() = default;
 
 private:
-    virtual URL fullURL() const = 0;
-    virtual void setFullURL(const URL&) = 0;
+    // Its query can be behind the searchParams of a DOMURL. For the getters of the other parts.
+    virtual const URL& fullURLIgnoringSearchParams() const = 0;
+    // Fails if the URL does not fit in a String with the query of the searchParams.
+    virtual ExceptionOr<URL> fullURL() const = 0;
+    virtual ExceptionOr<void> setFullURL(const URL&) = 0;
 };
 
 } // namespace WebCore

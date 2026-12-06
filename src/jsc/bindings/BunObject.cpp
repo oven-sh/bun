@@ -968,7 +968,7 @@ JSC_DEFINE_HOST_FUNCTION(functionFileURLToPath, (JSC::JSGlobalObject * globalObj
             return {};
         }
     } else {
-        url = domURL->href();
+        url = domURL->urlIgnoringSearchParams();
     }
 
     /// cannot turn non-`file://` URLs into file paths

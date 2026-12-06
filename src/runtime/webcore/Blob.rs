@@ -178,7 +178,7 @@ pub(crate) trait BlobExt {
     fn from_url_search_params(
         global_this: &JSGlobalObject,
         search_params: &jsc::URLSearchParams,
-    ) -> Blob
+    ) -> JsResult<Blob>
     where
         Self: Sized;
     /// Returns the error instead of throwing it if a file-backed entry can't be read.
@@ -574,9 +574,11 @@ impl BlobExt for Blob {
     fn from_url_search_params(
         global_this: &JSGlobalObject,
         search_params: &jsc::URLSearchParams,
-    ) -> Blob {
+    ) -> JsResult<Blob> {
         let mut converter = URLSearchParamsConverter { buf: Vec::new() };
-        search_params.to_string(&mut converter, URLSearchParamsConverter::convert);
+        if !search_params.to_string(&mut converter, URLSearchParamsConverter::convert) {
+            return Err(global_this.throw_out_of_memory());
+        }
         let store = RefPtr::new(Store::new(
             store::Data::Bytes(store::Bytes::init(converter.buf)),
             bun_http_types::MimeType::Compact::from(
@@ -593,7 +595,7 @@ impl BlobExt for Blob {
         let blob = Blob::init_with_store(store, global_this);
         blob.content_type.set(content_type);
         blob.content_type_was_set.set(true);
-        blob
+        Ok(blob)
     }
 
     fn from_dom_form_data(

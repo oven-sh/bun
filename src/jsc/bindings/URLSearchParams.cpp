@@ -29,6 +29,7 @@
 #include <wtf/SIMDUTF.h>
 #include "helpers.h"
 #include "JSURLSearchParams.h"
+#include "StringSizeLimit.h"
 #include "VectorSizeLimit.h"
 
 namespace WebCore {
@@ -41,11 +42,16 @@ extern "C" WebCore::URLSearchParams* URLSearchParams__fromJS(JSC::EncodedJSValue
 // callback accepting a void* and a const EncodedSlice*, returning void
 typedef void (*URLSearchParams__toStringCallback)(void* ctx, const EncodedSlice* str);
 
-extern "C" void URLSearchParams__toString(WebCore::URLSearchParams* urlSearchParams, void* ctx, URLSearchParams__toStringCallback callback)
+// Returns false without a call of the callback if the pairs are too long for a String.
+extern "C" bool URLSearchParams__toString(WebCore::URLSearchParams* urlSearchParams, void* ctx, URLSearchParams__toStringCallback callback)
 {
-    String str = urlSearchParams->toString();
+    auto result = urlSearchParams->toString();
+    if (result.hasException()) [[unlikely]]
+        return false;
+    String str = result.releaseReturnValue();
     auto slice = Zig::toEncodedSlice(str);
     callback(ctx, &slice);
+    return true;
 }
 
 static bool canDecodeURLEncodedPart(StringView part)
@@ -81,6 +87,140 @@ ExceptionOr<Vector<KeyValuePair<String, String>>> URLSearchParams::parseURLEncod
         }
     }
     return WTF::move(pairs);
+}
+
+// https://url.spec.whatwg.org/#concept-urlencoded-byte-serializer: what a byte is written as. 0 stands for "%XX".
+static constexpr auto urlEncodedByte = [] {
+    std::array<Latin1Character, 256> table {};
+    for (unsigned byte = 0; byte < 256; ++byte) {
+        if (byte == '*' || byte == '-' || byte == '.' || byte == '_' || (byte >= '0' && byte <= '9') || (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z'))
+            table[byte] = byte;
+    }
+    table[' '] = '+';
+    return table;
+}();
+
+// How long a Latin-1 character is once serialized. One from 0x80 up is two UTF-8 bytes.
+static constexpr auto urlEncodedLength = [] {
+    std::array<uint8_t, 256> table {};
+    for (unsigned character = 0; character < 0x80; ++character)
+        table[character] = urlEncodedByte[character] ? 1 : 3;
+    for (unsigned character = 0x80; character < 256; ++character)
+        table[character] = 6;
+    return table;
+}();
+
+static size_t urlEncodedLengthOf(std::span<const Latin1Character> characters)
+{
+    size_t length = 0;
+    for (auto character : characters)
+        length += urlEncodedLength[character];
+    return length;
+}
+
+// A lone surrogate is U+FFFD, as in a USVString.
+static size_t urlEncodedLengthOf(std::span<const char16_t> characters)
+{
+    size_t length = 0;
+    for (size_t i = 0; i < characters.size(); ++i) {
+        char16_t character = characters[i];
+        if (character < 0x80) [[likely]]
+            length += urlEncodedLength[character];
+        else if (character < 0x800)
+            length += 6;
+        else if (U16_IS_LEAD(character) && i + 1 < characters.size() && U16_IS_TRAIL(characters[i + 1])) {
+            length += 12;
+            ++i;
+        } else
+            length += 9;
+    }
+    return length;
+}
+
+static size_t urlEncodedLengthOf(const String& string)
+{
+    return string.is8Bit() ? urlEncodedLengthOf(string.span8()) : urlEncodedLengthOf(string.span16());
+}
+
+static Latin1Character* writePercentEncoded(Latin1Character* output, uint8_t byte)
+{
+    *output++ = '%';
+    *output++ = "0123456789ABCDEF"[byte >> 4];
+    *output++ = "0123456789ABCDEF"[byte & 0xF];
+    return output;
+}
+
+static Latin1Character* writeURLEncoded(Latin1Character* output, std::span<const Latin1Character> characters)
+{
+    for (auto character : characters) {
+        if (auto byte = urlEncodedByte[character]) [[likely]]
+            *output++ = byte;
+        else if (character < 0x80)
+            output = writePercentEncoded(output, character);
+        else {
+            output = writePercentEncoded(output, 0xC0 | (character >> 6));
+            output = writePercentEncoded(output, 0x80 | (character & 0x3F));
+        }
+    }
+    return output;
+}
+
+static Latin1Character* writeURLEncoded(Latin1Character* output, std::span<const char16_t> characters)
+{
+    for (size_t i = 0; i < characters.size(); ++i) {
+        char32_t character = characters[i];
+        if (character < 0x80) [[likely]] {
+            if (auto byte = urlEncodedByte[character]) [[likely]]
+                *output++ = byte;
+            else
+                output = writePercentEncoded(output, character);
+            continue;
+        }
+        if (U16_IS_SURROGATE(character)) {
+            if (U16_IS_SURROGATE_LEAD(character) && i + 1 < characters.size() && U16_IS_TRAIL(characters[i + 1]))
+                character = U16_GET_SUPPLEMENTARY(character, characters[++i]);
+            else
+                character = 0xFFFD;
+        }
+        std::array<uint8_t, U8_MAX_LENGTH> utf8;
+        size_t utf8Length = 0;
+        U8_APPEND_UNSAFE(utf8, utf8Length, character);
+        for (size_t j = 0; j < utf8Length; ++j)
+            output = writePercentEncoded(output, utf8[j]);
+    }
+    return output;
+}
+
+static Latin1Character* writeURLEncoded(Latin1Character* output, const String& string)
+{
+    return string.is8Bit() ? writeURLEncoded(output, string.span8()) : writeURLEncoded(output, string.span16());
+}
+
+// The first pass finds the length, so the result is one allocation, and only if it fits.
+ExceptionOr<String> URLSearchParams::serializeURLEncodedForm(const Vector<KeyValuePair<String, String>>& pairs)
+{
+    if (pairs.isEmpty())
+        return String();
+    // An '=' in each pair and an '&' between pairs.
+    size_t length = 2 * pairs.size() - 1;
+    for (auto& pair : pairs)
+        length += urlEncodedLengthOf(pair.key) + urlEncodedLengthOf(pair.value);
+    if (Bun::exceedsStringLimit(length)) [[unlikely]]
+        return Exception { OutOfMemoryError };
+    std::span<Latin1Character> buffer;
+    auto serialized = String::tryCreateUninitialized(length, buffer);
+    if (serialized.isNull()) [[unlikely]]
+        return Exception { OutOfMemoryError };
+    auto* output = buffer.data();
+    for (auto& pair : pairs) {
+        if (output != buffer.data())
+            *output++ = '&';
+        output = writeURLEncoded(output, pair.key);
+        *output++ = '=';
+        output = writeURLEncoded(output, pair.value);
+    }
+    ASSERT(output == buffer.data() + buffer.size());
+    return WTF::move(serialized);
 }
 
 static ExceptionOr<Vector<KeyValuePair<String, String>>> parseSearch(const String& search)
@@ -203,9 +343,9 @@ void URLSearchParams::remove(const StringView name, const String& value)
     needsSorting = true;
 }
 
-String URLSearchParams::toString() const
+ExceptionOr<String> URLSearchParams::toString() const
 {
-    return WTF::URLParser::serialize(m_pairs);
+    return serializeURLEncodedForm(m_pairs);
 }
 
 void URLSearchParams::updateURL()
@@ -218,7 +358,7 @@ ExceptionOr<void> URLSearchParams::updateFromAssociatedURL()
 {
     ASSERT(m_associatedURL);
     m_pairs.clear();
-    auto pairs = parseSearch(m_associatedURL->search());
+    auto pairs = parseURLEncodedForm(m_associatedURL->urlIgnoringSearchParams().query());
     if (pairs.hasException())
         return pairs.releaseException();
     m_pairs = pairs.releaseReturnValue();

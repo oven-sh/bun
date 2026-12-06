@@ -132,7 +132,7 @@ template<> EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSDOMURLDOMConstructor::const
     if (argument0.value().isString()) {
         // An already-canonical URL parses to the argument's own StringImpl; hand that JSString back from href.
         JSString* input = asString(argument0.value());
-        if (input->tryGetValueImpl() == jsDOMURL->wrapped().href().string().impl())
+        if (input->tryGetValueImpl() == jsDOMURL->wrapped().urlIgnoringSearchParams().string().impl())
             jsDOMURL->m_href.set(vm, jsDOMURL, input);
     }
     return JSValue::encode(jsValue);
@@ -189,10 +189,17 @@ JSValue JSDOMURL::getConstructor(VM& vm, const JSGlobalObject* globalObject)
     return getDOMConstructor<JSDOMURLDOMConstructor, DOMConstructorID::DOMURL>(vm, *uncheckedDowncast<const JSDOMGlobalObject>(globalObject));
 }
 
+// Returns nullptr with an exception if the searchParams changed and the URL does not fit in a String with their query.
 JSString* JSDOMURL::href(JSGlobalObject& lexicalGlobalObject) const
 {
     auto& vm = JSC::getVM(&lexicalGlobalObject);
-    const String& href = wrapped().href().string();
+    auto url = wrapped().href();
+    if (url.hasException()) [[unlikely]] {
+        auto throwScope = DECLARE_THROW_SCOPE(vm);
+        propagateException(lexicalGlobalObject, throwScope, url.releaseException());
+        return nullptr;
+    }
+    const String& href = url.returnValue().string();
     if (JSString* cached = m_href.get(); cached && cached->tryGetValueImpl() == href.impl()) [[likely]]
         return cached;
     JSString* string = JSC::jsString(vm, href);
@@ -591,20 +598,17 @@ DEFINE_URL_CONTEXT_HAS_GETTER(HasHash, "hash_start")
 
 // Node's URLContext (lib/internal/url.js): ada's uint32 component offsets into
 // the href, reconstructed so util.inspect(url, { showHidden: true }) matches.
-static JSObject* jsDOMURLMakeURLContext(JSGlobalObject* lexicalGlobalObject, DOMURL& impl)
+static JSObject* jsDOMURLMakeURLContext(JSGlobalObject* lexicalGlobalObject, DOMURL& impl, const String& href)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     constexpr uint32_t kOmittedComponent = kURLContextOmittedComponent;
 
-    const String href = impl.href().string();
     const String protocol = impl.protocol();
     const String username = impl.username();
     const String password = impl.password();
     const String hostname = impl.hostname();
     const String portStr = impl.port();
     const String pathname = impl.pathname();
-    const String search = impl.search();
-    const String hash = impl.hash();
 
     unsigned protocolEnd = protocol.length();
     bool hasSlashes = StringView(href).substring(protocolEnd).startsWith("//"_s);
@@ -676,8 +680,15 @@ JSC_DEFINE_HOST_FUNCTION(jsDOMURLPrototypeFunction_inspectCustom, (JSGlobalObjec
         return JSValue::encode(thisValue);
 
     auto& impl = thisObject->wrapped();
+    auto url = impl.href();
+    if (url.hasException()) [[unlikely]] {
+        propagateException(*lexicalGlobalObject, scope, url.releaseException());
+        return {};
+    }
+    const String href = url.returnValue().string();
+    const String search = url.returnValue().query().isEmpty() ? emptyString() : url.returnValue().queryWithLeadingQuestionMark().toString();
     JSObject* data = constructEmptyObject(lexicalGlobalObject);
-    Bun::putDirectNamed(vm, data, "href"_s, jsString(vm, impl.href().string()));
+    Bun::putDirectNamed(vm, data, "href"_s, jsString(vm, href));
     Bun::putDirectNamed(vm, data, "origin"_s, jsString(vm, impl.origin()));
     Bun::putDirectNamed(vm, data, "protocol"_s, jsString(vm, impl.protocol()));
     Bun::putDirectNamed(vm, data, "username"_s, jsString(vm, impl.username()));
@@ -686,7 +697,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDOMURLPrototypeFunction_inspectCustom, (JSGlobalObjec
     Bun::putDirectNamed(vm, data, "hostname"_s, jsString(vm, impl.hostname()));
     Bun::putDirectNamed(vm, data, "port"_s, jsString(vm, impl.port()));
     Bun::putDirectNamed(vm, data, "pathname"_s, jsString(vm, impl.pathname()));
-    Bun::putDirectNamed(vm, data, "search"_s, jsString(vm, impl.search()));
+    Bun::putDirectNamed(vm, data, "search"_s, jsString(vm, search));
 
     JSValue searchParams = jsDOMURL_searchParamsGetter(*lexicalGlobalObject, *thisObject);
     RETURN_IF_EXCEPTION(scope, {});
@@ -700,7 +711,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDOMURLPrototypeFunction_inspectCustom, (JSGlobalObjec
         RETURN_IF_EXCEPTION(scope, {});
         if (showHidden.toBoolean(lexicalGlobalObject)) {
             auto* contextSymbol = JSC::Symbol::createWithDescription(vm, "context"_s);
-            data->putDirect(vm, Identifier::fromUid(contextSymbol->privateName()), jsDOMURLMakeURLContext(lexicalGlobalObject, impl), 0);
+            data->putDirect(vm, Identifier::fromUid(contextSymbol->privateName()), jsDOMURLMakeURLContext(lexicalGlobalObject, impl, href), 0);
         }
     }
 

@@ -765,7 +765,13 @@ static bool compareBranch(JSC::JSGlobalObject* globalObject, JSC::MarkedArgument
             return false;
         auto& actualURL = uncheckedDowncast<WebCore::JSDOMURL>(actual.asCell())->wrapped();
         auto& expectedURL = uncheckedDowncast<WebCore::JSDOMURL>(expected.asCell())->wrapped();
-        if (actualURL.href() != expectedURL.href())
+        auto actualHref = actualURL.href();
+        auto expectedHref = expectedURL.href();
+        if (actualHref.hasException() || expectedHref.hasException()) [[unlikely]] {
+            WebCore::propagateException(*globalObject, scope, actualHref.hasException() ? actualHref.releaseException() : expectedHref.releaseException());
+            return false;
+        }
+        if (actualHref.returnValue() != expectedHref.returnValue())
             return false;
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
     }

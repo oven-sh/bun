@@ -1,6 +1,7 @@
 import { setSyntheticAllocationLimitForTesting } from "bun:internal-for-testing";
-import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { describe, expect, it, test } from "bun:test";
+import { bunEnv, bunExe, isASAN, isDebug } from "harness";
+import os from "node:os";
 
 describe("URLSearchParams", () => {
   it("does not crash when calling .toJSON() on a URLSearchParams object with a large number of properties", () => {
@@ -360,4 +361,163 @@ it("throws when the pair list can't grow", async () => {
     stderr: "",
     exitCode: 0,
   });
+});
+
+// toString() percent-encodes, so its result can be longer than a string can be (2 ** 31 - 1 characters) when every name and
+// value fits. That used to abort the process. It throws the RangeError that JSC throws for a string that is too long.
+describe("pairs that are too long for a string when serialized", () => {
+  const MiB = 1024 * 1024;
+  const outOfMemory = { name: "RangeError", message: "Out of memory" };
+  // A string of one Latin-1 character. The default is U+00E9, which is six characters ("%C3%A9") when serialized.
+  const repeated = (count: number, character = "\u00e9") => Buffer.alloc(count, character, "latin1").toString("latin1");
+  // A little over 1 Mi characters when serialized.
+  const tooLong = repeated(176_000);
+
+  // 1 MiB stands in for 2 ** 31 - 1. The limit is process-wide, so each test puts it back.
+  function withStringLimit(limit: number, fn: () => void) {
+    const previous = setSyntheticAllocationLimitForTesting(limit);
+    try {
+      fn();
+    } finally {
+      setSyntheticAllocationLimitForTesting(previous);
+    }
+  }
+
+  // The error, or the length of what was returned. Never the value: under the limit the test runner cannot print it.
+  function outcome(fn: () => { length: number } | undefined | void) {
+    try {
+      return fn()?.length;
+    } catch (e: any) {
+      return { name: e.name, message: e.message };
+    }
+  }
+
+  it("toString() throws a RangeError", () => {
+    withStringLimit(MiB, () => {
+      const params = new URLSearchParams();
+      params.set("a", tooLong);
+      // U+4E2D is nine characters ("%E4%B8%AD") when serialized: 30 values of 4000 are 1.08 M.
+      const twoByteValue = Buffer.alloc(2 * 4_000, "\u4e2d", "utf16le").toString("utf16le");
+      const manyPairs = new URLSearchParams(Array.from({ length: 30 }, (_, i) => ["k" + i, twoByteValue]));
+      expect({
+        toString: outcome(() => params.toString()),
+        string: outcome(() => String(params)),
+        template: outcome(() => `${params}`),
+        concatenation: outcome(() => params + ""),
+        twoByteStrings: outcome(() => manyPairs.toString()),
+        size: params.size,
+        value: params.get("a") === tooLong,
+      }).toEqual({
+        toString: outOfMemory,
+        string: outOfMemory,
+        template: outOfMemory,
+        concatenation: outOfMemory,
+        twoByteStrings: outOfMemory,
+        size: 1,
+        value: true,
+      });
+    });
+  });
+
+  it("toString() returns a string of exactly the limit", () => {
+    withStringLimit(MiB, () => {
+      const params = new URLSearchParams();
+      params.set("a", repeated(MiB - 2, "x"));
+      const atTheLimit = outcome(() => params.toString());
+      params.set("a", repeated(MiB - 1, "x"));
+      const oneMore = outcome(() => params.toString());
+      // Under this limit the decoder takes at most 512 Ki bytes, so the value that goes back through it is shorter.
+      params.set("a", repeated(80_000));
+      const encoded = params.toString();
+      expect({
+        atTheLimit,
+        oneMore,
+        encodedLength: encoded.length,
+        encodedStart: encoded.slice(0, 14),
+        roundTrip: new URLSearchParams(encoded).get("a") === repeated(80_000),
+      }).toEqual({
+        atTheLimit: MiB,
+        oneMore: outOfMemory,
+        encodedLength: 2 + 480_000,
+        encodedStart: "a=%C3%A9%C3%A9",
+        roundTrip: true,
+      });
+    });
+  });
+
+  it("a Response or Request body made from the pairs throws a RangeError", () => {
+    withStringLimit(MiB, () => {
+      const params = new URLSearchParams();
+      params.set("a", tooLong);
+      expect({
+        response: outcome(() => void new Response(params)),
+        request: outcome(() => void new Request("http://example.com/", { method: "POST", body: params })),
+      }).toEqual({ response: outOfMemory, request: outOfMemory });
+    });
+  });
+
+  it("serializes each byte of the UTF-8 form as the URL Standard says", async () => {
+    // https://url.spec.whatwg.org/#concept-urlencoded-byte-serializer
+    const reference = (string: string) =>
+      Array.from(Buffer.from(string, "utf8"), byte => {
+        if (byte === 0x20) return "+";
+        const character = String.fromCharCode(byte);
+        return /[A-Za-z0-9*._-]/.test(character) ? character : "%" + byte.toString(16).toUpperCase().padStart(2, "0");
+      }).join("");
+    const ascii = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)).join("");
+    const latin1 = Array.from({ length: 256 }, (_, i) => String.fromCharCode(i)).join("");
+    // Two and three UTF-8 bytes, a surrogate pair, and ASCII that is held in a two-byte string.
+    const twoByte = "\u07ff\u0800\u4e2d\uffff\u{10000}\u{1f600}\u{10ffff} a*b-c.d_e~f";
+    const strings = ["", "a", " ", "+", "a b&c=d", ascii, latin1, twoByte, ascii + twoByte];
+    const params = new URLSearchParams();
+    for (const name of strings) for (const value of strings) params.append(name, value);
+    expect(params.toString()).toBe(
+      strings.flatMap(name => strings.map(value => reference(name) + "=" + reference(value))).join("&"),
+    );
+    // A lone surrogate is U+FFFD before it is a name or a value.
+    expect(new URLSearchParams([["\ud800", "\udc00x"]]).toString()).toBe("%EF%BF%BD=%EF%BF%BDx");
+    expect(new URLSearchParams().toString()).toBe("");
+    expect(new URLSearchParams([["", ""]]).toString()).toBe("=");
+  });
+
+  // A string of 2 ** 30 Latin-1 characters used to abort even when all of them are ASCII and the result fits. The child
+  // commits about 6 GB, and a debug or ASAN build needs minutes for it.
+  const memory = Math.min(os.totalmem(), process.constrainedMemory() || Infinity);
+  test.skipIf(isDebug || isASAN || memory < 16 * 1024 ** 3)(
+    "at the real limit",
+    async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+          const outcome = fn => { try { return fn()?.length; } catch (e) { return e.name + ": " + e.message; } };
+          const params = new URLSearchParams();
+          params.set("a", Buffer.alloc(2 ** 29, 0xe9).toString("latin1"));
+          const encoded = outcome(() => params.toString());
+          const response = outcome(() => void new Response(params));
+          params.set("a", Buffer.alloc(2 ** 30, "x").toString("latin1"));
+          const ascii = outcome(() => params.toString());
+          console.log(JSON.stringify({ encoded, response, ascii }));
+          `,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode, signalCode: proc.signalCode }).toEqual({
+        stdout:
+          JSON.stringify({
+            encoded: "RangeError: Out of memory",
+            response: "RangeError: Out of memory",
+            ascii: 2 + 2 ** 30,
+          }) + "\n",
+        stderr: "",
+        exitCode: 0,
+        signalCode: null,
+      });
+    },
+    120_000,
+  );
 });

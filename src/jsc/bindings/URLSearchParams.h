@@ -45,6 +45,8 @@ public:
 
     // Use this instead of WTF::URLParser::parseURLEncodedForm, which aborts if a name, a value or the list of pairs is too big for a Vector.
     static ExceptionOr<Vector<KeyValuePair<String, String>>> parseURLEncodedForm(StringView);
+    // Use this instead of WTF::URLParser::serialize, which aborts if the result is too big for a String.
+    static ExceptionOr<String> serializeURLEncodedForm(const Vector<KeyValuePair<String, String>>&);
 
     ExceptionOr<void> append(const String& name, const String& value);
     void remove(const StringView name, const String& value = {});
@@ -52,8 +54,9 @@ public:
     Vector<String> getAll(const StringView name) const;
     bool has(const StringView name, const String& value = {}) const;
     ExceptionOr<void> set(const String& name, const String& value);
-    String toString() const;
+    ExceptionOr<String> toString() const;
     ExceptionOr<void> updateFromAssociatedURL();
+    void setPairs(Vector<KeyValuePair<String, String>>&& pairs) { m_pairs = WTF::move(pairs); }
     void sort();
     size_t size() const { return m_pairs.size(); }
     size_t memoryCost() const;

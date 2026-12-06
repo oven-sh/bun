@@ -298,7 +298,7 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
             const before = countHandles();
             for (let i = 0; i < 6; i++) await round();
             // Each of the two pool threads keeps a Thread and an Event from its first call to Winsock, and an Event
-            // from its first read. The collector of this thread starts when it is needed.
+            // from its first read. The threads of the engine start when they are needed, and end after 10 s without work.
             const allowed = { Thread: 3, Event: 4 };
             const leaks = () =>
               Object.entries(countHandles())
@@ -315,7 +315,7 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
         cmd: [bunExe(), join(String(dir), "main.js")],
         // The console host inherits it, and on Windows Server 2019 can stay after its terminal is closed.
         cwd: name === "subprocess in a terminal" ? import.meta.dir : String(dir),
-        // Few threads that start on their own: they hold handles too.
+        // Fewer pool threads than rounds: they hold handles too.
         env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
         stdin: "pipe",
         stdout: "pipe",

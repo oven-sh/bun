@@ -172,11 +172,13 @@ impl<'a> Objects<'a> {
     /// C does not allow it, but that is how pointers follow what has moved.
     fn leads_elsewhere(&self, f: &Func, distance: V) -> bool {
         let d = f.at(distance);
-        let is_object = |v: V| f.is_local(v) || f.at(v).op == GADDR;
-        d.op == SUB && {
-            let (to, from) = (self.root(f, d.a), self.root(f, d.b));
-            to != from && (is_object(to) || is_object(from))
-        }
+        d.op == SUB
+            && self.root(f, d.a) != self.root(f, d.b)
+            && (self.leads_to_object(f, d.a) || self.leads_to_object(f, d.b))
+    }
+    pub(super) fn leads_to_object(&self, f: &Func, v: V) -> bool {
+        let root = self.root(f, v);
+        f.is_local(root) || f.at(root).op == GADDR
     }
     pub(super) fn root(&self, f: &Func, v: V) -> V {
         match self.roots.get(v as usize) {

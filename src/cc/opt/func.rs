@@ -11,10 +11,11 @@ pub(super) type B = u32;
 pub(super) const NONE: u32 = u32::MAX;
 
 // `SLOT`: the address of `a`. `OUT`: of the arguments on the stack. `TABLE`: of that of the switch `a`. `PARAM`: what has come at the place `a` in the type `x`. `PART`: the result `b` of `a`.
+// `LANE`: the part of 16 bytes that has the number `b`, which is not zero, among those of the type `x`, which has no sign.
 // `GET`, `SET`: of the variable `a`. `ORDER`: what the function `x` of the library makes of two numbers. `PHI`: operands at `a`, room for `b`.
 // `BR`: to the first successor unless `a` is zero. `SWITCH`: `c` ranges at `b`, or else to the first successor. `RET`: `c` values at `b`.
 numbered! { NAMES_OF_MORE_OPS from OPAQUE + 1; pub(super)
-    SLOT, OUT, TABLE, HIGHEST_BIT, ROUND, FMIN, FMAX, ORDER, VCONST, PHI, PARAM, PART, GET, SET, ASSUME,
+    SLOT, OUT, TABLE, HIGHEST_BIT, LANE, ROUND, FMIN, FMAX, ORDER, VCONST, PHI, PARAM, PART, GET, SET, ASSUME,
     JMP, BR, SWITCH, RET, IJMP, STOP,
 }
 
@@ -53,6 +54,8 @@ pub(super) const HAS_OTHER_TYPES: u8 = 64;
 pub(super) const ROTATED: u8 = 1;
 /// The loop takes the turns that are left by another, which takes several at once.
 pub(super) const HAS_BEEN_WIDENED: u8 = 2;
+/// It reads again what the turn before has read, which suits vectors better.
+pub(super) const READS_AGAIN: u8 = 4;
 
 /// Nothing lies below.
 pub(super) const LOWEST_ADDRESS: i64 = 1 << 16;
@@ -147,6 +150,7 @@ static FLOATS: [bool; 256] = {
         OUT,
         TABLE,
         HIGHEST_BIT,
+        LANE,
         ROUND,
         FMIN,
         FMAX,
@@ -170,6 +174,7 @@ static ARITY: [u8; 256] = {
     let one = [
         LOAD,
         HIGHEST_BIT,
+        LANE,
         ROUND,
         ZERO,
         ALLOCA,
@@ -319,6 +324,8 @@ pub(super) struct Func {
     pub(super) has_had_news: bool,
     /// For shortcuts.
     pub(super) has_been_searched: bool,
+    /// No more operations are going to be joined.
+    pub(super) has_had_vectors: bool,
     table: Vec<V>,
     interned: u32,
     pub(super) flags: u32,
@@ -523,7 +530,7 @@ impl Func {
     pub(super) fn mark_current(&mut self, v: V) {
         self.epoch_of[v] = self.epoch;
     }
-    fn with_words(&mut self, mut d: Inst, operands: &[V]) -> Inst {
+    pub(super) fn with_words(&mut self, mut d: Inst, operands: &[V]) -> Inst {
         if operands != self.extra.slice(d.b, d.b + d.c) {
             d.b = self.extra.n();
             self.extra.extend(operands);

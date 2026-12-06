@@ -85,6 +85,53 @@ fn instruction_of_x64_for_one(order: &Order) -> Option<String> {
     }
 }
 
+/// What one instruction brings together from two operands, and the order into which that has to be put.
+fn in_two_steps(order: &Order, arch: Arch) -> Option<(Vec<i32>, Vec<i32>)> {
+    let by_turns = |size: i32, start: i32| {
+        (0..16).map(move |i| start + i / (size * 2) * size + i % size + ((i / size) & 1) * 16)
+    };
+    let mut candidates: Vec<Vec<i32>> = Vec::new();
+    for size in [8, 4, 2, 1] {
+        candidates.extend([0, 8].map(|start| by_turns(size, start).collect()));
+    }
+    if arch == Arch::X64 {
+        candidates.push(
+            (0..16)
+                .map(|i| i + order.iter().any(|&it| it / 2 == i / 2 + 8) as i32 * 16)
+                .collect(),
+        );
+        let (units, mut pairs) = (
+            in_units(order, 4).unwrap_or_default(),
+            [Vec::new(), Vec::new()],
+        );
+        for &it in units.iter().filter(|&&it| it >= 0) {
+            if !pairs[it as usize / 4].contains(&it) {
+                pairs[it as usize / 4].push(it);
+            }
+        }
+        if let ([a, ..], [b, ..]) = (&pairs[0][..], &pairs[1][..]) {
+            let four = [
+                *a,
+                pairs[0][pairs[0].len() - 1],
+                *b,
+                pairs[1][pairs[1].len() - 1],
+            ];
+            candidates.push((0..16).map(|i| four[i as usize / 4] * 4 + i % 4).collect());
+        }
+    }
+    candidates.into_iter().find_map(|first| {
+        let place = |&it: &i32| {
+            if it < 0 {
+                Some(it)
+            } else {
+                Some(first.iter().position(|&other| other == it)? as i32)
+            }
+        };
+        let then = order.iter().map(place).collect::<Option<Vec<i32>>>()?;
+        Some((first, then))
+    })
+}
+
 impl dyn Registers + '_ {
     pub(crate) fn shuffle_16_bytes(&mut self, operands: &[u32], order: &Order) -> u32 {
         let one = match *operands {
@@ -97,6 +144,11 @@ impl dyn Registers + '_ {
         };
         if let Some(n) = one {
             return n;
+        } else if let [_, _] = operands
+            && let Some((first, then)) = in_two_steps(order, self.arch())
+        {
+            let both = self.shuffle_16_bytes(operands, &first);
+            return self.shuffle_16_bytes(&[both], &then);
         }
         let mut all = 0;
         for (i, &it) in (0..).zip(operands) {
@@ -125,8 +177,18 @@ impl dyn Registers + '_ {
             let name = instruction_of_x64_for_one(order)?;
             return Some(self.sse1(&name, self.type_of(a), a));
         };
-        let name = instruction_of_x64(order)?;
-        Some(self.sse(&name, false, a, b))
+        if let Some(name) = instruction_of_x64(order) {
+            return Some(self.sse(&name, false, a, b));
+        }
+        let units = (0..).zip(in_units(order, 4)?);
+        let [(to, from @ 4..)] = units
+            .filter(|&(i, it)| it >= 0 && it != i)
+            .collect::<Vec<_>>()[..]
+        else {
+            return None;
+        };
+        let text = format!("=0r ~insertps ${},%2,[%1,]%0", (from & 3) << 6 | to << 4);
+        Some(self.insn(V128, &text, &[a, b]))
     }
 
     fn shuffle_on_arm64(&mut self, a: u32, b: Option<u32>, order: &Order) -> Option<u32> {

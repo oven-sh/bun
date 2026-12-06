@@ -248,6 +248,7 @@ impl Func {
             GADDR if d.x & MAY_BE_NULL != 0 => Known::between(0, 1 << 60),
             GADDR | FRAMEADDR | ALLOCA | LABELADDR => Known::between(4096, 1 << 60),
             SELECT => self.known_of_choice(d),
+            LANE => known_of_type(d.x),
             HIGHEST_BIT => Known::between(0, bits_of(self.ty(d.a)) as i64 - 1),
             ADD..=NEG | NOT | CLZ..=TRUNC => {
                 let y = if d.arity() == 2 { d.b } else { d.a };

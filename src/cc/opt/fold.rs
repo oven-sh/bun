@@ -157,6 +157,7 @@ impl Func {
             CMP => self.cmp(d.x, d.a, d.b),
             NEG..=BITCAST => self.un(d.op, d.ty, d.x, d.a),
             SELECT => self.select(d.a, d.b, d.c),
+            LANE => self.lane(d.a, d.x, d.b),
             INSN if let Some(same) =
                 self.what_zero_leaves(d.ty, d.x as u32, self.extra.slice(d.b, d.b + d.c)) =>
             {
@@ -207,6 +208,7 @@ impl Func {
             }
             SEXT if wanted >> 32 == 0 => return self.un(ZEXT, I64, 0, d.a),
             SAR if let Some(s) = self.constant(d.b)
+                && self.is_only_use(v)
                 && wanted.leading_zeros() - (64 - bits_of(d.ty))
                     >= s as u32 & (bits_of(d.ty) - 1) =>
             {
@@ -221,6 +223,7 @@ impl Func {
             ADD | SUB | MUL | NEG => up_to_top,
             AND | OR | XOR | NOT | SELECT => wanted,
             SHL if let Some(s) = self.constant(d.b) => wanted >> (s as u32 & (bits_of(d.ty) - 1)),
+            SHR if let Some(s) = self.constant(d.b) => wanted << (s as u32 & (bits_of(d.ty) - 1)),
             _ => return v,
         };
         let mut new = d;
@@ -229,7 +232,7 @@ impl Func {
             new.c = self.narrowed(d.c, of_operands, depth - 1);
         } else {
             new.a = self.narrowed(d.a, of_operands, depth - 1);
-            if d.arity() == 2 && d.op != SHL {
+            if d.arity() == 2 && !matches!(d.op, SHL | SHR) {
                 new.b = self.narrowed(d.b, of_operands, depth - 1);
             }
         }

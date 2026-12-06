@@ -196,13 +196,24 @@ impl Plan<'_> {
                 end <= step.abs() && step.abs() <= most && if step > 0 { at_start } else { at_end }
             }
         };
-        if !is_whole {
+        let is_piece = !is_whole
+            && matches!(end, 4 | 8 | 16)
+            && members.len() > 1
+            && match lowest.is_store() {
+                true => {
+                    all().try_fold(0, |at, it| (offset(f, it) == at).then_some(at + it.size))
+                        == Some(end)
+                }
+                false => at_start && at_end,
+            };
+        if !is_whole && !is_piece {
             for &it in &members {
                 self.accesses[it as usize].manner = Manner::OneByOne;
             }
             return Some(());
         }
-        self.reads_ahead |= !lowest.is_store() && !(end == step.abs() && at_start && at_end);
+        self.reads_ahead |=
+            is_whole && !lowest.is_store() && !(end == step.abs() && at_start && at_end);
         let place = if last.is_store() {
             all().map(|it| it.place).max()?
         } else {
@@ -213,9 +224,13 @@ impl Plan<'_> {
             (it.manner, it.place, it.is_harmless) =
                 (Manner::InGroup(self.groups.len() as u32), place, true);
         }
-        let start = f.plus(lowest.at.start, if step > 0 { 0 } else { end + step });
+        let start = f.plus(
+            lowest.at.start,
+            if step > 0 || is_piece { 0 } else { end + step },
+        );
         self.groups.push(Group {
             at: Affine { start, step },
+            bytes: if is_piece { end } else { step.abs() } as u32,
             members,
         });
         Some(())

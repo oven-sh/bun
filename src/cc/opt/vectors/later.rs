@@ -18,9 +18,9 @@ struct Split {
     lanes: V,
 }
 
-impl Maker<'_> {
-    fn as_sum(&self, v: V) -> Option<Sum> {
-        let f = &*self.f;
+impl Func {
+    fn as_sum_of_lanes(&self, v: V, patterns: &Patterns) -> Option<Sum> {
+        let f = self;
         let (mut at, wanted) = (v, size_of(f.ty(v)));
         while matches!(f.at(at).op, BITCAST | TRUNC) && f.uses[at] <= 1 {
             at = f.at(at).a;
@@ -29,12 +29,21 @@ impl Maker<'_> {
         if d.op != INSN || d.a & OF_OPTIMIZER == 0 || f.uses[at] > 1 {
             return None;
         }
-        let effects = self.patterns.at(d.a).effects;
+        let effects = patterns.at(d.a).effects;
         let size = 1 << (effects >> SHIFT_OF_SIZE);
         (effects & MEANING == MEANS_SUM && size >= wanted).then(|| Sum {
             of: f.extra[d.b],
             size,
         })
+    }
+    pub(super) fn is_sum_of_lanes(&self, v: V, patterns: &Patterns) -> bool {
+        self.as_sum_of_lanes(v, patterns).is_some()
+    }
+}
+
+impl Maker<'_> {
+    fn as_sum(&self, v: V) -> Option<Sum> {
+        self.f.as_sum_of_lanes(v, self.patterns)
     }
     /// In the first lane.
     pub(super) fn sum_of_lanes(&mut self, of: V, size: u32) -> V {
@@ -190,14 +199,7 @@ impl Maker<'_> {
 /// Uses have been counted. A sweep has to follow.
 pub(in crate::opt) fn add_lanes_later(f: &mut Func, c: &Cfg, patterns: &mut Patterns) -> bool {
     let users = f.users(c);
-    let mut m = Maker {
-        features: f.features,
-        takes_avx2: 0,
-        rank: 0,
-        cost: 0,
-        f,
-        patterns,
-    };
+    let mut m = Maker::of(f, patterns);
     if m.join_in_sums(&users) {
         return true;
     }

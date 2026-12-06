@@ -128,7 +128,11 @@ impl Loads<'_> {
                     let bytes = self.f.bytes_of(d.x);
                     match within(self.f, d.a, bytes) {
                         Ok(at)
-                            if d.x <= F64 || (at == 0 && (mt >= I32 || bytes as i64 == size)) =>
+                            if d.x <= F64
+                                || (at == 0 && (mt >= I32 || bytes as i64 == size))
+                                || ((d.op, d.x) == (STORE, V128)
+                                    && mt <= F64
+                                    && at % size == 0) =>
                         {
                             let whole = self.f.find(if d.op == LOAD { v } else { d.b });
                             return Found::Value(self.f.part_of(whole, at as u32, mt));
@@ -262,6 +266,11 @@ impl Loads<'_> {
         {
             return None;
         }
+        if self.suits_vectors(b, &load) {
+            let head = self.c.loops[self.c.loop_of[b as usize] as usize].header;
+            self.f.block_mut(head).done |= READS_AGAIN;
+            return None;
+        }
         let mut work: Vec<B> = self
             .seen
             .iter()
@@ -305,6 +314,42 @@ impl Loads<'_> {
         }
         self.replaced.push([v, var]);
         None
+    }
+    /// The turn before has read it by another address, in a loop that counts its turns.
+    fn suits_vectors(&mut self, b: B, load: &Inst) -> bool {
+        let (c, l) = (self.c, self.c.loop_of[b as usize]);
+        let is_neighbour = |d: &Inst| {
+            d.op == LOAD && self.f.base_and_offset(d.a).0 == self.f.base_and_offset(load.a).0
+        };
+        let is_read_ahead = |it: &(B, V, AtEnd)| {
+            matches!(it.2, AtEnd::Value(v) if is_neighbour(self.f.at(v)))
+                && it.1 != load.a
+                && c.is_in(it.0, l)
+        };
+        if self.f.has_had_vectors || l == NONE || !self.seen.iter().any(is_read_ahead) {
+            return false;
+        }
+        let (f, it) = (&*self.f, &c.loops[l as usize]);
+        let mut ways_out = it
+            .blocks
+            .iter()
+            .filter(|&&b| f.block(b).succs.iter().any(|&to| !c.is_in(to, l)));
+        let (Some(&test), None) = (ways_out.next(), ways_out.next()) else {
+            return false;
+        };
+        let (test, is_innermost) = (
+            *f.at(f.end(test).a * (f.end(test).op == BR) as u32),
+            it.blocks.iter().all(|&b| c.loop_of[b as usize] == l),
+        );
+        let counts = |v: V| {
+            let base = f.base_and_offset(v).0;
+            f.at(base).op == PHI && f.block_of[base] == it.header
+        };
+        if test.op != CMP || !is_innermost || !(counts(test.a) || counts(test.b)) {
+            return false;
+        }
+        let bound = if counts(test.a) { test.b } else { test.a };
+        !c.is_in(self.home(bound), l)
     }
     /// At the ends of the predecessors of the block in which ways meet, if that is cheaper.
     fn read_where_it_is_missing(&mut self, b: B, at: usize, load: &Inst) -> bool {

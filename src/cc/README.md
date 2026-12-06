@@ -47,6 +47,7 @@ IR ── build, rename ── Func ── the passes in mod.rs ── lower ─
 - **`sweep.rs` walks the tree of dominators** with the facts that branches establish (`facts.rs`), and finds the ways that can be shortened (`thread.rs`). A pass that copies blocks writes variables (`GET`, `SET`), which `rename.rs` and `repair.rs` turn into values again.
 - **Memory** is told apart by where an address comes from (`alias.rs`), never by types. `scalars.rs`, `loads.rs` and `stores.rs` build on that.
 - **Loops take several turns at once** (`vectors/`). `flat.rs` makes choices of the branches, `steps.rs` and `memory.rs` find out what has to be checked ahead of the loop, and `stage.rs` builds the new one of patterns. The old loop stays, for the turns that are left. No store is made that the program does not make, and floating-point arithmetic keeps its order. `unroll.rs` does away with loops that take few turns.
+- **Operations that are written out one by one are done at once** (`vectors/rows.rs`). It starts from stores that lie side by side, long sums and the variables of a loop. `bundles.rs` finds the values that go into one register, and `picks.rs` gets them there. A bundle is a value like any other to the code that builds the vectors of loops. The change is made if the scalars that die cost more than what is new. `bytes.rs` does the same for numbers that are put together from bytes or taken apart.
 - **What is built ahead of time for x64 has such loops twice**, for SSE4.2 and for AVX2. The address of `__bun_cc_if_avx2` tells which runs. A block knows whether it `has_avx2`, and nothing that needs it leaves those that do.
 - **All functions are looked at together** (`program.rs`): what each one reads, writes and keeps (`traits.rs`, and `library.rs` for the C library), which variables nobody writes, and what all callers pass. Callees are improved ahead of the callers into which they are inlined. The result does not depend on the number of threads.
 - **Registers** (`alloc/`) are chosen greedily, with eviction and splitting by regions. The stack of the x87 counts as six registers.
@@ -75,7 +76,7 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - More than one file and flags (`flags.rs`) but for `cc()`.
 - In assembly: SVE and SME, `__asm { }`, addresses in 32 bits, and `.cfi_*`, which is ignored.
 - In object files and assembly: thread-local variables, indirect functions, and exceptions on macOS.
-- In the optimizer: vectors for code that is no loop, and unrolling of loops with many turns.
+- In the optimizer: `restrict`, and unrolling of loops with many turns.
 - Debug information, and unwind information but on Windows.
 
 ## Debt

@@ -361,17 +361,57 @@ impl<'a, 'b> Stage<'a, 'b> {
         }
         Some(all)
     }
+    fn steps_to(&mut self, it: &Total) -> Option<Vec<Summand>> {
+        match it.how {
+            Combine::By(ADD) => self.summands(it.more, it.element.size),
+            _ => Some(
+                (self.lanes_of(it.more, it.element.size)?.into_iter())
+                    .map(Summand::Plus)
+                    .collect(),
+            ),
+        }
+    }
+    fn after_step(&mut self, it: &Total, sum: V, step: &Summand) -> Option<V> {
+        match step {
+            Summand::Plus(v) => Some(self.combined(it, &[sum], &[*v])?[0]),
+            Summand::Minus(v) => self.r().compute(MINUS, it.element, sum, *v),
+            Summand::By(text, operands) => {
+                Some(self.m.insn(V128, text, &[&[sum], &operands[..]].concat()))
+            }
+        }
+    }
+    /// Without a loop of its own. `goes_round`: that in which it stands is going to add up the lanes when it is done.
+    pub(super) fn total_at_once(&mut self, mut it: Total, goes_round: bool) -> Option<V> {
+        self.choose_element(&mut it, self.lanes as i64, 16 / self.lanes);
+        let (mut steps, neutral) = (self.steps_to(&it)?, self.neutral(&it).to_le_bytes());
+        steps.sort_by_key(|it| !matches!(it, Summand::Plus(_)));
+        let mut sums = [None; 2];
+        for (i, step) in steps.iter().enumerate() {
+            sums[i % 2] = Some(match (sums[i % 2], step) {
+                (None, &Summand::Plus(v)) => v,
+                (Some(sum), _) => self.after_step(&it, sum, step)?,
+                (None, _) => {
+                    let nothing = self
+                        .r()
+                        .repeated(V128, &neutral[..it.element.size as usize]);
+                    self.after_step(&it, nothing, step)?
+                }
+            });
+        }
+        let all = match sums {
+            [Some(a), Some(b)] => self.combined(&it, &[a], &[b])?[0],
+            [only, _] => only?,
+        };
+        let (cost, total) = (self.m.cost, self.total(&it, all)?);
+        match goes_round && it.element.size >= 4 {
+            true => self.m.cost = cost,
+            false => self.m.charge(total, 1),
+        }
+        Some(total)
+    }
     /// Returns what has come together behind the loop.
     pub(super) fn add_up(&mut self, it: &Total, so_far: V) -> Option<V> {
-        let (e, neutral) = (it.element, self.neutral(it));
-        let steps = match it.how {
-            Combine::By(ADD) => self.summands(it.more, e.size)?,
-            _ => self
-                .lanes_of(it.more, e.size)?
-                .into_iter()
-                .map(Summand::Plus)
-                .collect(),
-        };
+        let (e, neutral, steps) = (it.element, self.neutral(it), self.steps_to(it)?);
         let at_once = if self.is_arm64() || it.how == Combine::By(MUL) {
             4
         } else {
@@ -400,14 +440,7 @@ impl<'a, 'b> Stage<'a, 'b> {
                 .collect();
             let mut all = phis.clone();
             for (i, step) in those.into_iter().enumerate() {
-                let sum = all[i % count];
-                all[i % count] = match step {
-                    Summand::Plus(v) => self.combined(it, &[sum], &[*v])?[0],
-                    Summand::Minus(v) => self.r().compute(MINUS, e, sum, *v)?,
-                    Summand::By(text, operands) => {
-                        self.m.insn(V128, text, &[&[sum], &operands[..]].concat())
-                    }
-                };
+                all[i % count] = self.after_step(it, all[i % count], step)?;
             }
             (phis.iter().zip(&all)).for_each(|(&phi, &next)| self.m.f.set_incoming(phi, 1, next));
             let (cost, Some((&first, others))) = (self.m.cost, all.split_first()) else {
@@ -516,6 +549,56 @@ impl<'a, 'b> Stage<'a, 'b> {
             _ => self.m.same_bits(number, ty),
         })
     }
+    /// For so many numbers, in no fewer than `least` bytes.
+    fn choose_element(&mut self, it: &mut Total, turns: i64, least: u32) {
+        let s = self;
+        let (f, more) = (&*s.m.f, s.range_of(it.more));
+        let most = size_of(f.ty(it.more));
+        let all = match it.how {
+            Combine::By(ADD) => Known::between(
+                more.lo.min(0).saturating_mul(turns),
+                more.hi.max(0).saturating_mul(turns),
+            ),
+            Combine::By(MUL) => Known::nothing(I64),
+            _ => more,
+        };
+        let for_result = match it.wrapper {
+            0 => most,
+            wrapper => f
+                .known_of(&Inst {
+                    a: 0,
+                    ..*f.at(wrapper)
+                })
+                .least_size(),
+        };
+        let mut size = (all.least_size().min(for_result))
+            .max(s.natural_size(it.more))
+            .max(least)
+            .min(most);
+        let mut terms = Vec::new();
+        s.find_terms(it.more, false, &mut terms);
+        it.may_wrap = (terms.iter()).any(|it| it.is_negative || s.range_of(it.v).lo < 0);
+        if it.how == Combine::By(ADD) && size > 1 && !s.is_arm64() {
+            let comes_in_halves = |it: &Term| match s.shortcut(it.v, 8) {
+                Some(Shortcut::Distances(..) | Shortcut::Bits(_)) => !it.is_negative,
+                Some(Shortcut::Narrow(_, e)) => {
+                    !it.is_negative && e == whole(1, true) && terms.len() == 1
+                }
+                _ => false,
+            };
+            size = if terms.iter().all(comes_in_halves) {
+                8
+            } else {
+                size
+            };
+        }
+        it.is_unsigned = !all.fits(size, false);
+        let compares_unsigned = match it.how {
+            Combine::Extreme(cc) => is_unsigned(cc) || (size < most && it.is_unsigned),
+            _ => true,
+        };
+        it.element = whole(size, compares_unsigned);
+    }
     /// How each total is kept.
     pub(super) fn choose_elements(
         plan: &'a mut Plan<'b>,
@@ -527,52 +610,8 @@ impl<'a, 'b> Stage<'a, 'b> {
             let Kind::Total(mut it) = s.plan.carried[i].kind else {
                 continue;
             };
-            let (f, more) = (&*s.m.f, s.range_of(it.more));
-            let most = size_of(f.ty(it.more));
-            let turns = f.known[s.plan.turns].hi.max(0);
-            let all = match it.how {
-                Combine::By(ADD) => Known::between(
-                    more.lo.min(0).saturating_mul(turns),
-                    more.hi.max(0).saturating_mul(turns),
-                ),
-                Combine::By(MUL) => Known::nothing(I64),
-                _ => more,
-            };
-            let for_result = match it.wrapper {
-                0 => most,
-                wrapper => f
-                    .known_of(&Inst {
-                        a: 0,
-                        ..*f.at(wrapper)
-                    })
-                    .least_size(),
-            };
-            let mut size = (all.least_size().min(for_result))
-                .max(s.natural_size(it.more))
-                .min(most);
-            let mut terms = Vec::new();
-            s.find_terms(it.more, false, &mut terms);
-            it.may_wrap = (terms.iter()).any(|it| it.is_negative || s.range_of(it.v).lo < 0);
-            if it.how == Combine::By(ADD) && size > 1 && !s.is_arm64() {
-                let comes_in_halves = |it: &Term| match s.shortcut(it.v, 8) {
-                    Some(Shortcut::Distances(..) | Shortcut::Bits(_)) => !it.is_negative,
-                    Some(Shortcut::Narrow(_, e)) => {
-                        !it.is_negative && e == whole(1, true) && terms.len() == 1
-                    }
-                    _ => false,
-                };
-                size = if terms.iter().all(comes_in_halves) {
-                    8
-                } else {
-                    size
-                };
-            }
-            it.is_unsigned = !all.fits(size, false);
-            let compares_unsigned = match it.how {
-                Combine::Extreme(cc) => is_unsigned(cc) || (size < most && it.is_unsigned),
-                _ => true,
-            };
-            it.element = whole(size, compares_unsigned);
+            let turns = s.m.f.known[s.plan.turns].hi.max(0);
+            s.choose_element(&mut it, turns, 1);
             s.plan.carried[i].kind = Kind::Total(it);
         }
     }

@@ -1403,6 +1403,23 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
       #endif
         return 6;
       }`,
+    "rows.c": `
+      __attribute__((noinline)) void twice(float *v) { v[0] += v[0]; v[1] += v[1]; v[2] += v[2]; v[3] += v[3]; }
+      __attribute__((noinline)) unsigned big(const unsigned char *p) { return (unsigned)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+      int main(void) {
+        const unsigned char *sum = (const unsigned char *)twice, *swap = (const unsigned char *)big;
+        int found = 0;
+        for (int i = 0; i < 8; i++) {
+      #ifdef __aarch64__
+          found |= (((const unsigned *)sum)[i] & 0xffe0fc00) == 0x4e20d400; // fadd v.4s
+          found |= ((((const unsigned *)swap)[i] & 0xfffffc00) == 0x5ac00800) << 1; // rev w
+      #else
+          found |= i && sum[i - 1] != 0xf3 && sum[i] == 0x0f && sum[i + 1] == 0x58; // addps
+          found |= (swap[i] == 0x0f && (swap[i + 1] & 0xf8) == 0xc8) << 1; // bswap
+      #endif
+        }
+        return found;
+      }`,
     "as-left.c": asLeftByParent,
     "address-in-code.c": `void f(void) {}\n__asm__(".text\\n.quad ${isMacOS ? "_" : ""}f");`,
     "unused.c": `void nowhere(void);\nstatic void unused(void) { nowhere(); }\nint main(void) {}`,
@@ -1598,6 +1615,13 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
     expect(await build([executable], "--compile", "lanes.c", "--outfile=out")).toMatchObject({
       stderr: "",
       exitCode: 5,
+    });
+  });
+
+  test("operations on neighbours are done at once", async () => {
+    expect(await build([bunExe(), "out/rows.js"], "--target=bun", "rows.c", "--outdir=out")).toMatchObject({
+      stderr: "",
+      exitCode: 3,
     });
   });
 

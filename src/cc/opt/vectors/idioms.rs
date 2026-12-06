@@ -42,9 +42,16 @@ pub(super) fn range_of_element(e: Element) -> Known {
 impl Func {
     /// If `of` is known like this.
     fn known_provided(&self, v: V, of: V, known: Known, depth: u32) -> Known {
-        let d = self.at(v);
+        let (d, shifted) = (self.at(v), self.at(of));
         if v == of {
             return known;
+        } else if (shifted.op, shifted.a) == (SAR, v)
+            && let Some(s) = self.constant(shifted.b)
+        {
+            let unit = 1i128 << (s as u32 & (bits_of(d.ty) - 1));
+            let [lo, hi] = [known.lo as i128 * unit, (known.hi as i128 + 1) * unit - 1]
+                .map(|it| it.clamp(least(d.ty) as i128, most(d.ty) as i128) as i64);
+            return Known::between(lo, hi);
         } else if depth == 0 || !d.floats() || d.arity() == 0 || d.ty > I64 || self.ty(d.a) > I64 {
             return self.known[v];
         }

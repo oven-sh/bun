@@ -36,6 +36,12 @@ pub(super) struct Stage<'a, 'b> {
     /// By the place in the body: what reads, and what writes.
     pinned: Vec<Vec<V>>,
     partial: Vec<InSomeLanes>,
+    /// For bundles: loads, each behind the one ahead of which it goes, and phis, behind what stands for their lanes.
+    pub(super) inserted: Vec<[V; 2]>,
+    pub(super) new_phis: Vec<(V, Parts)>,
+    pub(super) filled_phis: usize,
+    /// By what stands for them, in order.
+    pub(super) weights_of_bundles: Vec<(V, u32)>,
 }
 
 /// A store for which there is no instruction.
@@ -62,7 +68,11 @@ pub(super) struct Built {
     pub(super) progress: Progress,
     pub(super) cost: u32,
     pub(super) registers: u32,
+    /// From one turn to the next.
+    pub(super) kept: u32,
     pub(super) widest: u32,
+    /// Some lanes are read or written one by one.
+    pub(super) has_singles: bool,
 }
 
 impl<'a, 'b> Stage<'a, 'b> {
@@ -166,6 +176,9 @@ impl<'a, 'b> Stage<'a, 'b> {
     }
     /// The lanes may be larger than what is read.
     pub(super) fn load(&mut self, v: V, size: u32, is_unsigned: bool) -> Option<Parts> {
+        if !self.plan.bundles.is_empty() {
+            return self.row(v, size, is_unsigned);
+        }
         let d = *self.m.f.at(v);
         let (own, access) = (
             size_of(d.x),
@@ -190,29 +203,14 @@ impl<'a, 'b> Stage<'a, 'b> {
             return self.extended(parts, own, size, is_unsigned);
         };
         let bytes = self.bytes_in_part(size) / size * own;
-        let ((addresses, is_reversed), ty) = (self.addresses(at, bytes), self.type_for(size));
+        let (addresses, is_reversed) = self.addresses(at, bytes);
         let part = |address: V| {
             let mt = Self::type_in_memory(bytes);
-            let mut part = self.pin(
+            let part = self.pin(
                 place,
                 Inst::new(LOAD, vt_of(mt), mt, address, 0, 0).with(STAYS),
             );
-            if mt == U16 {
-                part = self.m.same_bits(part, F32);
-            }
-            // What fills a register with larger lanes may read from memory itself.
-            match own == size || self.bytes_in_part(size) < 16 {
-                true => part = self.m.same_bits(part, ty),
-                false => self.m.cost -= 1,
-            }
-            if own != size {
-                part = self.r().convert(
-                    whole(own, is_unsigned),
-                    whole(size, is_unsigned),
-                    ty,
-                    part,
-                )?;
-            }
+            let part = self.in_lanes(part, own, size, is_unsigned, true)?;
             if is_reversed {
                 self.reversed(part, size)
             } else {
@@ -220,6 +218,33 @@ impl<'a, 'b> Stage<'a, 'b> {
             }
         };
         addresses.into_iter().map(part).collect()
+    }
+    /// Elements of `own` bytes. `is_read`: they come right from memory.
+    pub(super) fn in_lanes(
+        &mut self,
+        mut part: V,
+        own: u32,
+        size: u32,
+        is_unsigned: bool,
+        is_read: bool,
+    ) -> Option<V> {
+        let (read, ty) = (part, self.type_for(size));
+        if self.m.f.at(part).x == U16 && is_read {
+            part = self.m.same_bits(part, F32);
+        }
+        // What fills a register with larger lanes may read from memory itself.
+        if own == size || self.bytes_in_part(size) < 16 || !is_read {
+            part = self.m.same_bits(part, ty);
+        } else {
+            let (cost, ()) = (self.m.cost, self.m.charge(read, 1));
+            self.m.cost = cost - (self.m.cost - cost);
+        }
+        match own == size {
+            true => Some(part),
+            false => {
+                (self.r()).convert(whole(own, is_unsigned), whole(size, is_unsigned), ty, part)
+            }
+        }
     }
     fn store(&mut self, number: usize) -> Option<()> {
         let it @ Access {
@@ -492,10 +517,9 @@ impl<'a, 'b> Stage<'a, 'b> {
             m: Maker {
                 features: f.features | (needs_more as Features * (AVX | AVX2)),
                 takes_avx2: needs_more as u8 * TAKES_AVX2,
-                f,
-                patterns,
                 rank,
                 cost: 2,
+                ..Maker::of(f, patterns)
             },
             bytes: size.bytes,
             lanes: size.lanes,
@@ -512,6 +536,10 @@ impl<'a, 'b> Stage<'a, 'b> {
             firsts: Vec::new(),
             pinned: vec![Vec::new(); places * 2],
             partial: Vec::new(),
+            inserted: Vec::new(),
+            new_phis: Vec::new(),
+            filled_phis: 0,
+            weights_of_bundles: Vec::new(),
         }
     }
     /// What the phis have become.
@@ -636,7 +664,12 @@ impl<'a, 'b> Stage<'a, 'b> {
             progress: Progress { turns: end, values },
             cost: s.m.cost,
             registers: (read_at_once + kept) as u32,
+            kept: kept as u32,
             widest: s.widest,
+            has_singles: (s.plan.accesses.iter()).all(|it| it.manner != Manner::LookedUp)
+                && (!s.scalars.is_empty()
+                    || (s.plan.accesses.iter())
+                        .any(|it| it.is_store() && it.manner == Manner::OneByOne)),
         })
     }
 }

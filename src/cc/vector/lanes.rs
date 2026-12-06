@@ -355,13 +355,13 @@ impl dyn Registers + '_ {
             return self.with_lane(n, V128, i * size / 16, part);
         }
         let description = match (self.arch(), mt) {
-            (Arch::X64, I8 | U8) => "=0ripb ~pinsrb %3,%k2,[%1,]%0",
-            (Arch::X64, I16 | U16) => "=0ripw ~pinsrw %3,%k2,[%1,]%0",
+            (Arch::X64, I8 | U8) => "=0oipb ~pinsrb %3,%k2,[%1,]%0",
+            (Arch::X64, I16 | U16) => "=0oipw ~pinsrw %3,%k2,[%1,]%0",
             (Arch::X64, I32) => "=0oipd ~pinsrd %3,%2,[%1,]%0",
             (Arch::X64, I64) => "=0oipq ~pinsrq %3,%2,[%1,]%0",
             (Arch::X64, F32) => "=0oipd ~insertps $%c3<<4,%2,[%1,]%0",
-            (Arch::X64, F64) if i == 0 => "=0ripq ~movsd %2,[%1,]%0",
-            (Arch::X64, F64) => "=0ripq ~movlhps %2,[%1,]%0",
+            (Arch::X64, F64) if i == 0 => "=0Oipq ~movlps %2,[%1,]%0|~movsd %2,[%1,]%0",
+            (Arch::X64, F64) => "=0Oipq ~movhps %2,[%1,]%0|~movlhps %2,[%1,]%0",
             (Arch::X64, V128) if ty == V256 => "=roipx vinsertf128 %3,%2,%1,%0",
             (Arch::X64, V128) => "=roipx vinsertf32x4 %3,%2,%1,%0",
             (Arch::X64, _) => "=roipy vinsertf64x4 %3,%2,%1,%0",
@@ -386,8 +386,8 @@ impl dyn Registers + '_ {
         let description = match (self.arch(), size) {
             (Arch::X64, 1) => "=0rjb ~punpcklbw %2,[%1,]%0",
             (Arch::X64, 2) => "=0rjw ~punpcklwd %2,[%1,]%0",
-            (Arch::X64, 4) => "=0rjd ~unpcklps %2,[%1,]%0",
-            (Arch::X64, 8) => "=0rjq ~movlhps %2,[%1,]%0",
+            (Arch::X64, 4) => "=0Ojd ~insertps $16,%2,[%1,]%0|~unpcklps %2,[%1,]%0",
+            (Arch::X64, 8) => "=0Ojq ~movhps %2,[%1,]%0|~movlhps %2,[%1,]%0",
             (Arch::X64, 16) => "=rojx vinsertf128 $1,%2,%t1,%0",
             (Arch::X64, _) => "=rojy vinsertf64x4 $1,%2,%g1,%0",
             (_, 1) => "=rrjb zip1 %0.8b,%1.8b,%2.8b",

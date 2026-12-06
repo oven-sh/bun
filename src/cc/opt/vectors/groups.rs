@@ -9,22 +9,31 @@ impl Stage<'_, '_> {
     fn is_reversed(&self, step: i64) -> bool {
         (step < 0) != self.plan.goes_down
     }
-    /// So many bytes at this distance from the lowest that the group takes up in these turns.
+    fn is_dense(&self, group: u32) -> bool {
+        let it = &self.plan.groups[group as usize];
+        it.bytes as i64 == it.at.step.abs()
+    }
+    /// So many bytes at this distance from the lowest that the group takes up in these turns, without the gaps.
     fn read_from_group(&mut self, group: u32, offset: u32, bytes: u32) -> V {
         if let Some(known) = self.read.iter().find(|it| it.0 == [group, offset, bytes]) {
             return known.1;
         }
         let it = &self.plan.groups[group as usize];
         let (at, place) = (it.at, self.plan.accesses[it.members[0] as usize].place);
-        let (first, mt) = (self.address(at), Self::type_in_memory(bytes));
-        let address = self
-            .m
-            .f
-            .plus(first, self.to_lowest(at.step) + offset as i64);
-        let v = self.pin(
-            place,
-            Inst::new(LOAD, vt_of(mt), mt, address, 0, 0).with(STAYS),
-        );
+        let in_turn = it.bytes;
+        let v = if bytes > in_turn && in_turn as i64 != at.step.abs() {
+            let [low, high] =
+                [0, bytes / 2].map(|it| self.read_from_group(group, offset + it, bytes / 2));
+            self.r().join(low, high, bytes / 2)
+        } else {
+            let (first, mt) = (self.address(at), Self::type_in_memory(bytes));
+            let offset = (offset / in_turn) as i64 * at.step.abs() + (offset % in_turn) as i64;
+            let address = self.m.f.plus(first, self.to_lowest(at.step) + offset);
+            self.pin(
+                place,
+                Inst::new(LOAD, vt_of(mt), mt, address, 0, 0).with(STAYS),
+            )
+        };
         self.read.push(([group, offset, bytes], v));
         v
     }
@@ -183,11 +192,12 @@ impl Stage<'_, '_> {
     }
     /// Elements of `own` bytes at this offset in the group, in the order of the addresses, in lanes of their own size.
     fn sorted_out(&mut self, group: u32, offset: u32, own: u32) -> Option<Parts> {
-        let step = self.plan.groups[group as usize].at.step.unsigned_abs() as u32;
+        let step = self.plan.groups[group as usize].bytes;
         let (factor, member, bytes) = (step / own, offset / own, self.bytes_in_part(own));
         if !step.is_multiple_of(own) || !offset.is_multiple_of(own) {
             return None;
         } else if self.is_arm64()
+            && self.is_dense(group)
             && (2..=4).contains(&factor)
             && bytes >= 8
             && (own < 8 || bytes == 16)
@@ -197,6 +207,11 @@ impl Stage<'_, '_> {
                     .map(|part| self.read_structures(group, part, member, own))
                     .collect(),
             );
+        } else if factor.is_power_of_two()
+            && bytes >= 8
+            && (factor >= 8 || (factor == 4 && own < 4 && bytes == 8))
+        {
+            return Some(self.transposed_out(group, factor, member, own));
         } else if own < 4 || bytes < 16 || factor > 4 {
             return None;
         }
@@ -227,6 +242,38 @@ impl Stage<'_, '_> {
         };
         Some(parts.map(part).collect())
     }
+    /// One of the registers, after the elements of the first and the second half of them have been taken by turns so many times.
+    fn shuffled(&mut self, all: &[V], size: u32, times: u32, number: usize) -> V {
+        if times == 0 {
+            return all[number];
+        }
+        let pair = [number / 2, (number + all.len()) / 2]
+            .map(|it| self.shuffled(all, size, times - 1, it));
+        self.by_turns(pair, size, number as u32 & 1)
+    }
+    fn transposed_out(&mut self, group: u32, factor: u32, member: u32, own: u32) -> Parts {
+        let (bytes, parts) = (self.bytes_in_part(own), 0..self.count_of_parts(own));
+        let in_half = bytes.min(16);
+        let part = |part: u32| {
+            let chunk = |i: u32| {
+                let offsets: Vec<u32> = (0..bytes.div_ceil(16))
+                    .map(|half| (part * bytes + half * 16) * factor + i * 16)
+                    .collect();
+                self.read_halves(group, &offsets)
+            };
+            let all: Parts = (0..factor * in_half / 16).map(chunk).collect();
+            let at = member * in_half;
+            let it = self.shuffled(&all, own, (in_half / own).ilog2(), at as usize / 16);
+            match at % 16 {
+                0 => it,
+                _ => self.picked_alike(
+                    &[it],
+                    &core::array::from_fn(|i| (i < 8).then_some((0, i as u32 + 8))),
+                ),
+            }
+        };
+        parts.map(part).collect()
+    }
     /// Right into lanes of this size. Their other bytes are zero.
     fn picked_out(
         &mut self,
@@ -236,8 +283,10 @@ impl Stage<'_, '_> {
         size: u32,
         in_lane: u32,
     ) -> Option<Parts> {
-        let at = self.plan.groups[group as usize].at;
-        let (step, is_reversed) = (at.step.unsigned_abs() as u32, self.is_reversed(at.step));
+        let Group {
+            at, bytes: step, ..
+        } = self.plan.groups[group as usize];
+        let is_reversed = self.is_reversed(at.step);
         let (all, bytes) = (self.lanes * step, self.bytes_in_part(size));
         let (count, halves) = (bytes.min(16) / size, bytes.div_ceil(16));
         let chunks = (count * step).div_ceil(16);
@@ -307,7 +356,7 @@ impl Stage<'_, '_> {
         size: u32,
         is_unsigned: bool,
     ) -> Option<Parts> {
-        let step = self.plan.groups[group as usize].at.step.unsigned_abs() as u32;
+        let step = self.plan.groups[group as usize].bytes;
         let bytes = self.bytes_in_part(step);
         if !matches!(step, 2 | 4) || self.is_arm64() || bytes < 4 || size > step {
             return None;
@@ -360,8 +409,10 @@ impl Stage<'_, '_> {
             let parts = self.in_order_of_lanes(parts, at.step, own)?;
             return grown(self, parts);
         }
-        let takes_one_step =
-            size as i64 >= at.step.abs() && is_unsigned && offset != 0 && offset + own != size;
+        let takes_one_step = size >= self.plan.groups[group as usize].bytes
+            && is_unsigned
+            && offset != 0
+            && offset + own != size;
         if !takes_one_step
             && let Some(parts) = self.shifted_out(group, offset, own, size, is_unsigned)
         {
@@ -460,7 +511,8 @@ impl Stage<'_, '_> {
         let v = self
             .r()
             .lane(parts[(lane / count) as usize], mt, lane % count);
-        self.m.cost += (lane.is_multiple_of(count) && ty <= I64) as u32;
+        self.m
+            .charge(v, (lane.is_multiple_of(count) && ty <= I64) as u32);
         match ty == I64 && size < 8 {
             true => self
                 .m
@@ -540,7 +592,7 @@ impl Stage<'_, '_> {
     }
 
     /// The elements of two registers by turns, from the lower or the upper halves.
-    fn by_turns(&mut self, pair: [V; 2], size: u32, half: u32) -> V {
+    pub(super) fn by_turns(&mut self, pair: [V; 2], size: u32, half: u32) -> V {
         let picks = core::array::from_fn(|at| {
             let (element, byte) = (at as u32 / size, at as u32 % size);
             Some((element & 1, half * 8 + element / 2 * size + byte))
@@ -646,7 +698,21 @@ impl Stage<'_, '_> {
                 values.iter().map(|it| it[part as usize]).collect(),
                 part * bytes * count,
             );
-            if self.is_arm64() && count <= 4 && bytes >= 8 && (size < 8 || bytes == 16) {
+            if !self.is_dense(group) {
+                let (chunks, in_turn) = (self.interleaved(&all, size, bytes), size * count);
+                for turn in 0..bytes / size {
+                    let (half, byte) = (turn * size / 16, turn * size % 16 * count);
+                    let (mt, chunk) = (
+                        Self::type_in_memory(in_turn),
+                        self.r().lane(chunks[byte as usize / 16], V128, half),
+                    );
+                    let value = self.r().lane(chunk, mt, byte % 16 / in_turn);
+                    let address =
+                        (self.m.f).plus(lowest, (start / in_turn + turn) as i64 * at.step.abs());
+                    self.pin(place, Inst::new(STORE, VOID, mt, address, value, 0));
+                }
+                continue;
+            } else if self.is_arm64() && count <= 4 && bytes >= 8 && (size < 8 || bytes == 16) {
                 let registers = self.next_registers();
                 let [letters, names] = Self::list_of_registers(
                     registers,

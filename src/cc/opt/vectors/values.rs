@@ -62,6 +62,7 @@ impl Stage<'_, '_> {
             _ if let Some((_, e)) = self.idiom(v, 0) => e.size,
             LOAD => size_of(d.x),
             PHI => self.range_of(v).least_size(),
+            PARAM => self.natural_size_of_bundle(v),
             CMP if self.m.f.ty(d.a) > I64 => self.size_of_type(d.a),
             CMP => self.common_size(d.a, d.b).0,
             SELECT if let Some((_, x, y)) = self.m.f.as_extreme(v) => self.common_size(x, y).0,
@@ -128,7 +129,7 @@ impl Stage<'_, '_> {
     }
 
     /// One has to be able to tell where such an address comes from.
-    fn leads_to_private_object(&self, v: V) -> bool {
+    pub(super) fn leads_to_private_object(&self, v: V) -> bool {
         let (f, objects) = (&*self.m.f, self.plan.objects);
         f.ty(v) == I64 && objects.private_bit(f, objects.root(f, v)) != 0
     }
@@ -140,8 +141,14 @@ impl Stage<'_, '_> {
             return no();
         }
         self.widest = self.widest.max(size);
+        let weight_so_far = self.m.most_weight;
+        if let Ok(at) = self.weights_of_bundles.binary_search_by_key(&v, |it| it.0) {
+            self.m.most_weight = self.weights_of_bundles[at].1;
+        }
         let parts = if !self.varies(v) {
             vec![self.splat(v, size); self.count_of_parts(size) as usize]
+        } else if let Some(numbers) = self.numbers_in(v) {
+            self.lanes_with(&numbers, size)
         } else if let Some(it) = self.plan.steps(self.m.f, v, Faith::None) {
             self.counter(it, size)
         } else if self.m.f.ty(v) > I64 {
@@ -163,6 +170,7 @@ impl Stage<'_, '_> {
                 }
             }
         };
+        self.m.most_weight = weight_so_far;
         self.made.push(([v, size], parts.clone()));
         Some(parts)
     }
@@ -181,9 +189,18 @@ impl Stage<'_, '_> {
             }
             CMP | SHR | SAR | DIV..=UMOD | TRUNC | POPCNT | CLZ => wanted,
             F2I if wanted == 8 && d.ty == I64 => wanted,
+            PARAM => self.size_to_gather(v, wanted),
             SHL if self.varies(d.b) && !is_arm64 => wanted.max(4),
             LOAD | PHI | ROL | ROR | BSWAP | BITCAST | F2I | F2U => self.natural_size(v),
             SELECT if let Some((_, x, y)) = f.as_extreme(v) => self.common_size(x, y).0,
+            ADD | SUB | AND | OR | XOR | NEG | NOT | SHL
+                if wanted <= 4
+                    && self.lanes * wanted == 16
+                    && !is_arm64
+                    && self.is_as_cheap_in(v, wanted, 4) =>
+            {
+                wanted
+            }
             _ => {
                 let enough = self.natural_size(v).max(self.range_of(v).least_size());
                 let [a, b] = match d.op {
@@ -196,6 +213,24 @@ impl Stage<'_, '_> {
                 };
                 wanted.max(a.min(b)).min(enough)
             }
+        }
+    }
+    /// As in smaller lanes, which take no fewer registers.
+    fn is_as_cheap_in(&mut self, v: V, size: u32, depth: u32) -> bool {
+        let d = *self.m.f.at(v);
+        match d.op {
+            LOAD => true,
+            ADD | SUB | AND | OR | XOR if depth != 0 && self.varies(v) => {
+                self.is_as_cheap_in(d.a, size, depth - 1)
+                    && self.is_as_cheap_in(d.b, size, depth - 1)
+            }
+            NEG | NOT | SHL if depth != 0 && self.varies(v) => {
+                self.is_as_cheap_in(d.a, size, depth - 1)
+            }
+            PARAM if let Some(all) = self.origins_of(v).filter(|_| depth != 0) => all
+                .into_iter()
+                .all(|it| self.is_as_cheap_in(it, size, depth - 1)),
+            _ => matches!(self.natural_size(v), own if own == 0 || own >= size),
         }
     }
     fn reads_without_sign(&self, d: &Inst) -> bool {
@@ -371,6 +406,7 @@ impl Stage<'_, '_> {
                 self.resized(counts, 4, size, Known::between(0, 32))
             }
             PHI => self.former(v, size),
+            PARAM => self.lanes_of_bundle(v, size),
             _ => no(),
         }
     }
@@ -499,8 +535,31 @@ impl Stage<'_, '_> {
             v
         })
     }
+    /// Of 64 bits, with the same lower half.
+    fn with_any_upper_half(&self, v: V) -> V {
+        let (f, d) = (&*self.m.f, self.m.f.at(v));
+        match d.op {
+            SEXT | ZEXT if f.at(d.a).op == TRUNC && self.varies(v) => f.at(d.a).a,
+            AND if f.constant(d.b) == Some(0xffff_ffff) => d.a,
+            _ => v,
+        }
+    }
     fn product(&mut self, d: &Inst, size: u32) -> Option<Parts> {
         let (e, half) = (whole(size, true), size / 2);
+        if let Some(numbers) = self.numbers_in(d.b).filter(|_| self.varies(d.b)) {
+            let by = numbers[0].unsigned_abs();
+            if by.is_power_of_two()
+                && numbers.iter().all(|it| it.unsigned_abs() == by)
+                && (by == 1 || size != 2)
+            {
+                let (a, by) = (
+                    self.lanes_of(d.a, size)?,
+                    self.m.f.int(I32, by.ilog2() as i64),
+                );
+                let a = self.shifted_by(&Inst::new(SHL, d.ty, 0, 0, by, 0), e, &a)?;
+                return self.with_signs(&a, &numbers, e);
+            }
+        }
         let both_fit = |it: &Self, is_unsigned| {
             it.fits(d.a, half, is_unsigned) && it.fits(d.b, half, is_unsigned)
         };
@@ -518,6 +577,14 @@ impl Stage<'_, '_> {
                 &b,
             ));
         }
+        if let (8, Some(is_unsigned), false) = (size, kind, self.is_arm64()) {
+            let of = [d.a, d.b].map(|it| self.with_any_upper_half(it));
+            let ([a, b], name) = (
+                self.lanes_of_both(of, 8)?,
+                if is_unsigned { "pmuludq" } else { "pmuldq" },
+            );
+            return self.both(&a, &b, |r, x, y| Some(r.sse(name, true, x, y)));
+        }
         let a = self.lanes_of(d.a, size)?;
         let has_words = |it: &Self, v: V| it.range_of(v).fits(2, false);
         if size == 4 && !self.is_arm64() && has_words(self, d.a) && has_words(self, d.b) {
@@ -529,17 +596,10 @@ impl Stage<'_, '_> {
             let b = self.lanes_of(b, size)?;
             return self.both(&a, &b, |r, x, y| Some(r.sse("pmaddwd", true, x, y)));
         }
-        if let (8, Some(is_unsigned)) = (size, kind) {
-            let (b, name) = (
-                self.lanes_of(d.b, size)?,
-                if is_unsigned { "pmuludq" } else { "pmuldq" },
-            );
-            return self.both(&a, &b, |r, x, y| Some(r.sse(name, true, x, y)));
-        }
         let is_slow = size == 8 || (size != 2 && !self.is_arm64());
         if let Some(c) = self.m.f.constant(d.b).filter(|&c| is_slow && c > 2) {
             let (high, low) = (c.ilog2(), c.trailing_zeros());
-            let next = c + (1 << low);
+            let next = c.wrapping_add(1 << low);
             if c.count_ones() == 2 || (next > 0 && next.count_ones() == 1) {
                 let (op, high) = if c.count_ones() == 2 {
                     (ADD, high)
@@ -744,6 +804,8 @@ impl Stage<'_, '_> {
         match d.op {
             _ if !self.plan.varies(f, c) => {
                 let all = f.un(NEG, d.ty, 0, c);
+                self.m.charge(all, 3);
+                let f = &mut *self.m.f;
                 let all = if size == 8 { f.widened(SEXT, all) } else { all };
                 Some((self.lanes_of(all, size)?, false))
             }
@@ -856,6 +918,31 @@ impl Stage<'_, '_> {
         match d.op {
             LOAD => self.load(v, e.size, false),
             PHI => self.former(v, e.size),
+            PARAM => self.lanes_of_bundle(v, e.size),
+            MUL if let Some((of, signs)) = self.as_signed(v) => {
+                let a = self.lanes_of(of, e.size)?;
+                self.with_signs(&a, &signs, e)
+            }
+            ADD if let Some((of, signs)) = self.as_signed(d.b) => {
+                let (a, b) = (self.lanes_of(d.a, e.size)?, self.lanes_of(of, e.size)?);
+                if self.is_arm64() {
+                    let (by, text) = (
+                        self.lanes_of(self.m.f.at(d.b).b, e.size)?,
+                        format!("=trr fmla %0.{0},%2.{0},%3.{0}", lanes(V128, e.size)),
+                    );
+                    return Some(
+                        (0..a.len())
+                            .map(|i| self.m.insn(V128, &text, &[a[i], b[i], by[i]]))
+                            .collect(),
+                    );
+                } else if (signs.iter().zip(0..)).all(|(&it, i)| (it < 0) == (i % 2 == 0)) {
+                    return self.both(&a, &b, |r, x, y| {
+                        Some(r.sse(&format!("addsubp{letter}"), false, x, y))
+                    });
+                }
+                let b = self.with_signs(&b, &signs, e)?;
+                self.computed_by(ADD, e, &a, &b)
+            }
             SELECT => self.choice(v, e.size),
             BITCAST if self.size_of_type(d.a) == e.size => self.lanes_of(d.a, e.size),
             // The rest of the register would be divided as well, which may trap.

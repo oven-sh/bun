@@ -1,8 +1,9 @@
 //! Makes the values that lie in vector registers, and counts what they cost.
-use crate::asm::{MEANING, MEANS_SPLAT, OF_OPTIMIZER, Patterns, SHIFT_OF_SIZE};
+use crate::asm::{MEANING, MEANS_EXTRACT, MEANS_SPLAT, OF_OPTIMIZER, Patterns, SHIFT_OF_SIZE};
 use crate::features::Features;
 use crate::ir::*;
 use crate::opt::func::*;
+use crate::opt::known::known_of_type;
 use crate::target::Arch;
 use crate::vector::Registers;
 
@@ -14,7 +15,32 @@ pub(super) struct Maker<'a> {
     pub(super) takes_avx2: u8,
     /// Of what changes in the loop.
     pub(super) rank: u16,
+    /// By rank: how much a step counts. If there are none, only those in the loop do.
+    pub(super) weights: Vec<u32>,
+    /// Where it is needed.
+    pub(super) most_weight: u32,
     pub(super) cost: u32,
+    /// Of the instructions that have been paid for, if there are weights.
+    pub(super) delays: Vec<(V, u32)>,
+}
+
+fn delay_of(description: &str) -> u32 {
+    let has = |word: &&str| bun_highway::memmem(description.as_bytes(), word.as_bytes()).is_some();
+    let kinds: [(&[&str], u32); 4] = [
+        (&["div", "sqrt"], 14),
+        (&["pmulld"], 10),
+        (
+            &[
+                "mul", "madd", "mla", "mls", "cvt", "addp", "subp", "fadd", "fsub",
+            ],
+            4,
+        ),
+        (&["pinsr", "pextr", "movd", "movq", "umov", "dup"], 3),
+    ];
+    kinds
+        .iter()
+        .find(|it| it.0.iter().any(has))
+        .map_or(1, |it| it.1)
 }
 
 fn cost_of(description: &str) -> u32 {
@@ -38,7 +64,27 @@ fn cost_of(description: &str) -> u32 {
     sum.max(1)
 }
 
-impl Maker<'_> {
+impl<'a> Maker<'a> {
+    pub(super) fn of(f: &'a mut Func, patterns: &'a mut Patterns) -> Maker<'a> {
+        Maker {
+            features: f.features,
+            takes_avx2: 0,
+            rank: 0,
+            weights: Vec::new(),
+            most_weight: 0,
+            cost: 0,
+            delays: Vec::new(),
+            f,
+            patterns,
+        }
+    }
+    /// For steps that take place as often as the value is computed.
+    pub(super) fn charge(&mut self, v: V, steps: u32) {
+        let rank = self.f.rank[v];
+        self.cost += steps
+            * (self.weights.get(rank as usize))
+                .map_or((rank >= self.rank) as u32, |&it| it.min(self.most_weight));
+    }
     /// It stands in a block. `parts` is the number of results, which is not one.
     pub(super) fn with_effects(&mut self, description: &str, operands: &[V], parts: u32) -> Inst {
         let pattern = self
@@ -108,14 +154,45 @@ impl Registers for Maker<'_> {
         }
         let (f, number) = (&mut *self.f, pattern | OF_OPTIMIZER);
         let (at, first_new) = (f.extra.n(), f.insts.n());
-        f.extra.extend(operands);
-        f.extra.push(ty as u32);
-        let d = Inst::new(INSN, ty, effects as u8, number, at, operands.len() as u32);
-        let v = f.intern(d.with(self.takes_avx2));
+        let extracts = effects & MEANING == MEANS_EXTRACT && ty <= F64;
+        let mt = if ty > I64 {
+            ty
+        } else {
+            [U8, U16, I32, I64][(effects >> SHIFT_OF_SIZE & 3) as usize]
+        };
+        let v = if extracts && !f.has_had_vectors {
+            f.lane(operands[0], mt, f.at(operands[1]).b)
+        } else {
+            f.extra.extend(operands);
+            f.extra.push(ty as u32);
+            let d = Inst::new(INSN, ty, effects as u8, number, at, operands.len() as u32);
+            f.intern(d.with(self.takes_avx2))
+        };
         if v < first_new {
             f.extra.truncate(at);
-        } else if f.rank[v] >= self.rank {
-            self.cost += cost_of(description);
+        } else if extracts && f.at(v).op == INSN {
+            f.known[v] = known_of_type(mt);
+        }
+        let is_at_hand = v < f.first_uncounted && f.uses[v] != 0;
+        if self.weights.is_empty() {
+            self.charge(v, (v >= first_new) as u32 * cost_of(description));
+        } else if let (false, Err(at)) =
+            (is_at_hand, self.delays.binary_search_by_key(&v, |it| it.0))
+        {
+            self.delays.insert(at, (v, delay_of(description)));
+            // Many processors have only one unit for them.
+            let moves_lanes = [
+                "shuf", "unpck", "insert", "movlh", "alignr", "pinsr", "pextr", "pack",
+            ];
+            let has = |word: &&str| {
+                bun_highway::memmem(description.as_bytes(), word.as_bytes()).is_some()
+            };
+            let (cost, ()) = (
+                self.cost,
+                self.charge(v, moves_lanes.iter().any(has) as u32),
+            );
+            self.cost = cost + (self.cost - cost) / 2;
+            self.charge(v, cost_of(description));
         }
         v
     }

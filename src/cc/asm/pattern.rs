@@ -134,7 +134,7 @@ impl Patterns {
     /// A letter for the result and one for each operand, a blank and the text. None if it makes no sense.
     ///
     /// The result: `=` in a register, `&` in none of the operands', `_` none.
-    /// An operand: `r` in a register, `R` not the result's, `o` or in memory, `0` in the result's unless with VEX, `t` in the result's,
+    /// An operand: `r` in a register, `R` not the result's, `o` or in memory, `O` likewise with the text for a register behind `|`, `0` in the result's unless with VEX, `t` in the result's,
     /// `z` in `xmm0`, `G` in the vector register whose number follows in two digits, as for each of several results `F`, `m` an address to read from, `M` to write to, `i` a number, `n` or else in a register, for which the text goes on behind `|`.
     /// Then: `c` the first two operands may trade places, `v` it has effects, `l` it loads, `k` it keeps the bits as they are, `a` so it does if the second operand is zero.
     /// With lanes of the size `b`, `w`, `d`, `q`, `x` or `y`: `s` it fills all, `f` it clears all but the first, `e` it reads one, `p` it writes one, `j` it joins two, `h` it adds all up.
@@ -188,6 +188,7 @@ impl Patterns {
                             b'=' | b'r' => 0,
                             b'&' | b'R' => H_APART,
                             b'o' => H_OR_MEMORY,
+                            b'O' => H_OR_MEMORY | H_OR_REGISTER,
                             b'0' => H_CONTINUES | H_UNLESS_VEX,
                             b't' => H_CONTINUES,
                             b'm' | b'M' => H_MEMORY,

@@ -6,11 +6,13 @@ use super::repair::{Copier, Repair};
 use crate::ir::*;
 
 const MOST_TURNS: u32 = 64;
+/// The cost of all turns.
+pub(super) const MOST_TO_UNROLL: u32 = 160;
 const MOST_LEVELS: u32 = 10;
 
 #[derive(Copy, Clone, PartialEq)]
 pub(super) enum Aim {
-    /// An array on the stack is made of variables, once all indices are numbers.
+    /// An array on the stack is made of variables once all indices are numbers, and the bytes of a number are moved together.
     FreeSlots,
     SaveBranches,
 }
@@ -25,6 +27,7 @@ struct Short {
     turns: u32,
     /// Of all turns.
     cost: u32,
+    moves_bytes: bool,
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -47,6 +50,8 @@ struct Unroller<'a> {
     becomes: Vec<Becomes>,
     seen: Vec<u32>,
     stamp: u32,
+    /// The loop whose cost has been found out last does.
+    shifts_bytes: bool,
 }
 
 impl Func {
@@ -143,6 +148,7 @@ impl Unroller<'_> {
             test,
             turns,
             cost: 0,
+            moves_bytes: false,
         })
     }
     /// Once the short loops around it have been unrolled.
@@ -231,6 +237,14 @@ impl Unroller<'_> {
                 && [d.a, d.b]
                     .iter()
                     .any(|&it| self.becomes(it, MOST_LEVELS) == Becomes::Number);
+            self.shifts_bytes |= matches!(d.op, SHL | SHR | SAR)
+                && match self.f.constant(d.b) {
+                    Some(by) => by == 8 && self.f.at(d.a).op == PHI,
+                    None => {
+                        self.f.known[d.b].low_zeros() >= 3
+                            && self.becomes(d.b, MOST_LEVELS) == Becomes::Number
+                    }
+                };
             cost += !(is_offset || matches!(d.op, ZEXT | TRUNC | BITCAST)) as u32;
             work.extend(self.f.operands(v));
         }
@@ -239,7 +253,7 @@ impl Unroller<'_> {
     /// Of one turn. Those of inner loops are known.
     fn cost_of_turn(&mut self, l: u32, frees_slots: bool) -> u32 {
         let (c, mut cost, mut roots) = (self.c, 0, Vec::new());
-        self.stamp += 1;
+        (self.stamp, self.shifts_bytes) = (self.stamp + 1, false);
         self.seen.resize(self.f.insts.len(), 0);
         let is_short = |it: &Self, l: u32| it.shorts[l as usize].is_some();
         for &b in &c.loops[l as usize].blocks {
@@ -513,6 +527,7 @@ pub(super) fn unroll_loops(f: &mut Func, c: &Cfg, world: &World<'_>, aim: Aim) -
         becomes: vec![Becomes::NotKnown; count],
         seen: Vec::new(),
         stamp: 0,
+        shifts_bytes: false,
     };
     it.shorts = (0..c.loops.len() as u32).map(|l| it.as_short(l)).collect();
     if it.shorts.iter().all(Option::is_none) {
@@ -523,10 +538,19 @@ pub(super) fn unroll_loops(f: &mut Func, c: &Cfg, world: &World<'_>, aim: Aim) -
             let cost = it
                 .cost_of_turn(l as u32, frees_slots)
                 .saturating_mul(short.turns);
-            it.shorts[l] = Some(Short { cost, ..short });
+            let mut insts = c.loops[l].blocks.iter().flat_map(|&b| &it.f.block(b).insts);
+            let moves_bytes = it.shifts_bytes
+                && short.turns <= 8
+                && cost <= 80
+                && insts.any(|&v| matches!((it.f.at(v).op, it.f.at(v).x), (LOAD | STORE, I8 | U8)));
+            it.shorts[l] = Some(Short {
+                cost,
+                moves_bytes,
+                ..short
+            });
         }
     }
-    let most = if frees_slots { 400 } else { 160 };
+    let most = if frees_slots { 400 } else { MOST_TO_UNROLL };
     let holds_slots = if frees_slots {
         it.find_what_holds_slots(most)
     } else {
@@ -535,7 +559,8 @@ pub(super) fn unroll_loops(f: &mut Func, c: &Cfg, world: &World<'_>, aim: Aim) -
     let (users, mut repair) = (it.f.users(c), Repair::default());
     let (mut has_to_wait, mut chosen) = (vec![false; c.loops.len()], Vec::new());
     for (l, around) in c.loops.iter().enumerate() {
-        let short = it.shorts[l].filter(|it| it.cost <= most && holds_slots.get(l) != Some(&false));
+        let short = it.shorts[l]
+            .filter(|it| it.cost <= most && (it.moves_bytes || holds_slots.get(l) != Some(&false)));
         let is_meant = short.is_some() && !has_to_wait[l] && may!(it.f, "unroll {l}");
         if let (true, Some(short)) = (is_meant, short) {
             chosen.push((l as u32, short, it.needed_behind(l as u32, short, &users)));

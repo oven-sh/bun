@@ -1,4 +1,5 @@
 //! Several turns of a loop at once. What is left of them is done by the loop as it is.
+mod bundles;
 mod flat;
 mod groups;
 mod idioms;
@@ -6,6 +7,8 @@ mod later;
 mod maker;
 mod masks;
 mod memory;
+mod picks;
+mod rows;
 mod stage;
 mod steps;
 mod totals;
@@ -20,6 +23,7 @@ use super::func::*;
 use super::known::*;
 use super::library::IF_AVX2;
 use super::repair::Copier;
+use super::unroll::MOST_TO_UNROLL;
 use crate::asm::{MEANS_FUNCTION, OF_OPTIMIZER, Patterns, SHIFT_OF_SIZE};
 use crate::features::{AVX, AVX2, Features};
 use crate::ir::*;
@@ -28,7 +32,8 @@ use crate::target::Arch;
 use crate::vector::{Element, Registers, lanes, letter_for, size_of};
 pub(super) use later::add_lanes_later;
 use maker::Maker;
-pub(super) use masks::choose_by_masks;
+pub(super) use masks::{choose_by_masks, take_out_lanes};
+pub(super) use rows::join_operations;
 use stage::{Built, Progress, Stage};
 use steps::Faith;
 use widths::{real, whole};
@@ -53,7 +58,7 @@ fn is_moderate(number: i64) -> bool {
 /// The registers over which the lanes are spread.
 type Parts = Vec<V>;
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Shape {
     number: u32,
     head: B,
@@ -111,6 +116,8 @@ enum Manner {
 struct Group {
     /// The lowest address.
     at: Affine,
+    /// In each turn. What lies between them and those of the next turn is left alone.
+    bytes: u32,
     /// By their numbers, in the order of the addresses.
     members: Vec<u32>,
 }
@@ -270,6 +277,8 @@ struct Plan<'a> {
     cost_of_turn: u32,
     /// The last turn has the first lane.
     goes_down: bool,
+    /// In place of a loop.
+    bundles: Vec<bundles::Bundle>,
 }
 
 impl Shape {
@@ -341,6 +350,49 @@ struct Step {
 }
 
 impl<'a> Plan<'a> {
+    fn new(
+        c: &'a Cfg,
+        world: &'a World<'a>,
+        objects: &'a Objects<'a>,
+        shape: Shape,
+        rank: u16,
+    ) -> Plan<'a> {
+        let nothing = Affine { start: 0, step: 0 };
+        Plan {
+            c,
+            world,
+            objects,
+            shape,
+            rank,
+            patience: 200,
+            on_all_ways: Vec::new(),
+            flat: Copier::default(),
+            hoisted: Vec::new(),
+            late: Vec::new(),
+            same: Vec::new(),
+            kept: Vec::new(),
+            divisions: Vec::new(),
+            accesses: Vec::new(),
+            groups: Vec::new(),
+            looked_up: Vec::new(),
+            reads_ahead: false,
+            may_finish: false,
+            dump: NONE,
+            carried: Vec::new(),
+            made_of: Vec::new(),
+            in_addresses: Vec::new(),
+            affine: Vec::new(),
+            in_range: Vec::new(),
+            to_check: Vec::new(),
+            conditions: Vec::new(),
+            goes_on: 0,
+            tested: (0, [nothing; 2]),
+            turns: 0,
+            cost_of_turn: 0,
+            goes_down: false,
+            bundles: Vec::new(),
+        }
+    }
     fn blocks(&self) -> &'a [B] {
         &self.c.loops[self.shape.number as usize].blocks
     }
@@ -386,7 +438,8 @@ impl<'a> Plan<'a> {
             .map(|&(of, value)| Outcome { of, value })
             .collect();
         for (it, &value) in self.carried.iter().zip(results) {
-            all.extend([it.next, it.as_written].map(|of| Outcome { of, value }));
+            let own = [it.next, it.as_written].into_iter();
+            all.extend((own.filter(|&of| self.varies(f, of))).map(|of| Outcome { of, value }));
             if let Kind::Counter(step) = it.kind {
                 all.push(Outcome {
                     of: it.phi,
@@ -408,7 +461,13 @@ impl<'a> Plan<'a> {
             f.blocks.len(),
         );
         let built = Stage::build(self, f, patterns, size, (from, end));
-        let built = built.filter(|it| it.cost * 5 <= self.cost_of_turn * size.lanes * 4);
+        let turns = f.constant(self.turns).filter(|&it| it <= 16);
+        let is_unrolled = turns.is_some_and(|it| it as u32 * self.cost_of_turn <= MOST_TO_UNROLL);
+        let built = built.filter(|it| {
+            it.cost * 5 <= self.cost_of_turn * size.lanes * 4
+                && !(it.has_singles && is_unrolled)
+                && (it.kept < 8 || it.registers <= if f.is_arm64 { 32 } else { 18 })
+        });
         if built.is_none() {
             f.blocks.truncate(count);
         }
@@ -745,40 +804,7 @@ pub(super) fn use_vectors(
     f.find_ranks(c);
     let (mut objects, users, mut has_changed) = (Objects::of(f, c, world), f.users(c), false);
     for shape in shapes {
-        let nothing = Affine { start: 0, step: 0 };
-        let mut plan = Plan {
-            c,
-            world,
-            objects: &objects,
-            shape,
-            rank: c.rank(shape.head),
-            patience: 200,
-            on_all_ways: Vec::new(),
-            flat: Copier::default(),
-            hoisted: Vec::new(),
-            late: Vec::new(),
-            same: Vec::new(),
-            kept: Vec::new(),
-            divisions: Vec::new(),
-            accesses: Vec::new(),
-            groups: Vec::new(),
-            looked_up: Vec::new(),
-            reads_ahead: false,
-            may_finish: false,
-            dump: NONE,
-            carried: Vec::new(),
-            made_of: Vec::new(),
-            in_addresses: Vec::new(),
-            affine: Vec::new(),
-            in_range: Vec::new(),
-            to_check: Vec::new(),
-            conditions: Vec::new(),
-            goes_on: 0,
-            tested: (0, [nothing; 2]),
-            turns: 0,
-            cost_of_turn: 0,
-            goes_down: false,
-        };
+        let mut plan = Plan::new(c, world, &objects, shape, c.rank(shape.head));
         let count = f.blocks.len();
         match plan.run(f, patterns, &users) {
             Some(behind) => {

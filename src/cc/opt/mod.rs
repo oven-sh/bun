@@ -14,6 +14,7 @@ mod alias;
 mod alloc;
 mod arm64;
 mod build;
+mod bytes;
 mod calls;
 mod cfg;
 mod choices;
@@ -30,6 +31,7 @@ mod library;
 mod loads;
 mod lower;
 mod mir;
+mod neighbours;
 mod place;
 mod program;
 mod rename;
@@ -388,6 +390,30 @@ fn save_stores(f: &mut Func, mut c: Cfg, world: &World<'_>) -> Cfg {
     c
 }
 
+/// True if any have been written to a known place on the stack.
+fn keep_vectors_in_registers(f: &mut Func, mut c: Cfg, world: &World<'_>) -> (Cfg, bool) {
+    let is_meant = |&v: &V| {
+        let d = f.at(v);
+        d.op == STORE
+            && d.x >= F32
+            && f.at(f.base_and_offset(d.a).0).op == SLOT
+            && (d.x > F80 || f.at(d.b).op == BITCAST)
+    };
+    if !(c.order.iter()).any(|&b| f.block(b).insts.iter().any(is_meant)) {
+        return (c, false);
+    }
+    c = split_slots(f, c, world, Phase::Early);
+    c = save_loads(f, c, world);
+    (save_stores(f, c, world), true)
+}
+
+fn join_bytes(f: &mut Func, c: Cfg, world: &World<'_>, is_late: bool) -> Cfg {
+    match optional!(f, world, "bytes", bytes::join_bytes(f, &c, world, is_late)) {
+        true => simplify(f, c, world, Phase::Early),
+        false => c,
+    }
+}
+
 fn unroll(f: &mut Func, mut c: Cfg, world: &World<'_>, aim: Aim) -> (Cfg, bool) {
     if !optional!(f, world, "unroll", unroll::unroll_loops(f, &c, world, aim)) {
         return (c, false);
@@ -451,6 +477,7 @@ fn improve<'a>(
         }
     }
     c = save_stores(f, c, world);
+    c = join_bytes(f, c, world, false);
     lower::narrow_loads(f);
     let (f, c) = compact(f, &c);
     let cost = f.can_be_inlined(&c).then(|| f.cost(&c));
@@ -492,11 +519,47 @@ fn finish(mut f: Func, world: &World<'_>, tools: &mut Tools) -> Option<Output> {
             break;
         }
     }
+    if has_lanes {
+        (c, _) = keep_vectors_in_registers(f, c, world);
+    }
+    for _ in 0..3 {
+        c = join_bytes(f, c, world, false);
+        if !optional!(
+            f,
+            world,
+            "rows",
+            vectors::join_operations(f, &c, world, patterns)
+        ) {
+            break;
+        }
+        has_lanes = true;
+        c = simplify(f, c, world, Phase::Early);
+        let mut has_changed;
+        (c, has_changed) = unroll(f, c, world, Aim::SaveBranches);
+        if has_changed {
+            c = save_stores(f, c, world);
+        } else {
+            (c, has_changed) = keep_vectors_in_registers(f, c, world);
+        }
+        if !has_changed {
+            break;
+        }
+    }
+    f.has_had_vectors = true;
+    let reads_again =
+        |it: &cfg::Loop| f.block(it.header).done & (READS_AGAIN | HAS_BEEN_WIDENED) == READS_AGAIN;
+    if c.loops.iter().any(reads_again) {
+        c = save_loads(f, c, world);
+    }
+    c = join_bytes(f, c, world, true);
     for _ in 0..has_lanes as u32 * 8 {
         if !optional!(f, world, "lanes", vectors::add_lanes_later(f, &c, patterns)) {
             break;
         }
         c = simplify(f, c, world, Phase::Early);
+    }
+    if pass!(f, world, "parts", vectors::take_out_lanes(f, patterns)) {
+        c = settle(f, c, world, false);
     }
     if !f.is_arm64 && optional!(f, world, "masks", vectors::choose_by_masks(f, patterns)) {
         c = settle(f, c, world, false);

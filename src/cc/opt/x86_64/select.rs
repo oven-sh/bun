@@ -1,5 +1,6 @@
 //! Chooses the instructions.
 use super::*;
+use crate::asm::{MEANING, MEANS_INSERT, SHIFT_OF_SIZE};
 use crate::features::{AVX, BMI, BMI2};
 use crate::ir::*;
 use crate::opt::World;
@@ -1533,7 +1534,9 @@ fn can_read(s: &S<'_>, user: V, load: V) -> bool {
                 .iter()
                 .position(|&it| it == load)
                 .expect("is used there");
-            is_whole
+            let inserts_it = it.effects & MEANING == MEANS_INSERT
+                && 1 << (it.effects >> SHIFT_OF_SIZE & 7) == f.bytes_of(mt);
+            (is_whole || inserts_it)
                 && fits
                 && how(at) & H_OR_MEMORY != 0
                 && !operands.iter().enumerate().any(takes_memory)

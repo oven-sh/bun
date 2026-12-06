@@ -24,7 +24,33 @@ impl Func {
     /// The bytes from `offset` on of an integer or whatever else has been stored, as a load in the type `mt` finds them.
     pub(super) fn part_of(&mut self, whole: V, offset: u32, mt: u8) -> V {
         let (from, ty) = (self.ty(whole), vt_of(mt));
-        if self.bytes_of(from) == self.bytes_of(mt) || from > F64 {
+        let is_in_lanes = from == F64
+            && self.at(whole).op != FCONST
+            && (mt == F32 || (self.at(whole).op == BITCAST && self.ty(self.at(whole).a) == V128));
+        if self.bytes_of(from) == self.bytes_of(mt) {
+            return self.un(BITCAST, ty, 0, whole);
+        } else if (from == V128 || is_in_lanes)
+            && mt <= F64
+            && offset.is_multiple_of(self.bytes_of(mt))
+        {
+            let all = match self.at(whole).op == BITCAST
+                && is_in_lanes
+                && self.ty(self.at(whole).a) == V128
+            {
+                true => self.at(whole).a,
+                false => self.un(BITCAST, V128, 0, whole),
+            };
+            let bits = self.lane(
+                all,
+                if mt < I32 { mt | 1 } else { mt },
+                offset / self.bytes_of(mt),
+            );
+            return if mt < I32 {
+                self.un(EXT, I32, mt, bits)
+            } else {
+                bits
+            };
+        } else if from > F64 {
             return self.un(BITCAST, ty, 0, whole);
         }
         let bits = self.un(BITCAST, if from > I64 { from - 2 } else { from }, 0, whole);
@@ -37,6 +63,31 @@ impl Func {
         match mt {
             ..I32 => self.un(EXT, I32, mt, bits),
             _ => self.un(BITCAST, ty, 0, bits),
+        }
+    }
+    /// Of 16 bytes. The type has no sign.
+    pub(super) fn lane(&mut self, whole: V, mt: u8, index: u32) -> V {
+        let (d, size, ty) = (*self.at(whole), self.bytes_of(mt), vt_of(mt));
+        let bits = match d.op {
+            FCONST => d.b as u8 as u64 * 0x0101_0101_0101_0101,
+            VCONST => {
+                let word = |i: u32| self.extra[d.b + index * size / 8 * 2 + i] as u64;
+                (word(0) | word(1) << 32) >> (index * size % 8 * 8)
+            }
+            _ if index != 0 => return self.intern(Inst::new(LANE, ty, mt, whole, index, 0)),
+            _ => {
+                let first = self.un(BITCAST, ty, 0, whole);
+                return if mt < I32 {
+                    self.un(EXT, I32, mt, first)
+                } else {
+                    first
+                };
+            }
+        } & (u64::MAX >> (64 - size * 8));
+        if ty > I64 {
+            self.float(ty, bits)
+        } else {
+            self.int(ty, bits as i64)
         }
     }
     /// An integer with some of its bytes replaced.

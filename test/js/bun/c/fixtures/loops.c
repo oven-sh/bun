@@ -1,5 +1,6 @@
-/* Loops that can take several turns at once, with all sorts of counts, next to memory that may not be touched, and on arrays that overlap. */
+/* Loops that can take several turns at once and operations that can be done at once, with all sorts of counts, next to memory that may not be touched, and on arrays that overlap. */
 #include "repeat.h"
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -7,6 +8,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <pthread.h>
 #include <sys/mman.h>
 #endif
 typedef uint8_t u8; typedef int8_t i8; typedef uint16_t u16; typedef int16_t i16; typedef uint32_t u32; typedef int32_t i32; typedef int64_t i64;
@@ -16,10 +18,31 @@ typedef struct { i16 l, r; } stereo; typedef struct { u32 key; u16 low; u8 flag,
 
 static inline int clamp(int x, int lo, int hi) { return x < lo ? lo : x > hi ? hi : x; }
 static inline u8 clip(int x) { return x & ~255 ? (-x) >> 31 & 255 : x; }
+static inline u8 in_byte(int x) { if ((unsigned)x > 255) { if (x < 0) return 0; if (x > 255) return 255; } return x; }
 static inline i16 clip16(int x) { return (x + 0x8000u) & ~0xffff ? (x >> 31) ^ 0x7fff : x; }
 static const u16 table[256] = { 3, 1, 4, 1, 5, 9, 2, 6, [100] = 53589, [200] = 7932, [255] = 65535 };
 static const u8 zigzag[16] = { 0, 1, 5, 6, 2, 4, 7, 12, 3, 8, 11, 13, 9, 10, 14, 15 };
+typedef struct { f64 a, b; } halves; typedef u64 two __attribute__((vector_size(16)));
+NOINLINE static halves halves_of(f64 x) { return (halves){ x / 2, x / 4 }; }
+NOINLINE static void scale_three(f32 *to, const f32 *v) { f32 x = v[0] * .5f, y = v[1] * .25f, z = v[2] * 3, w = v[3]; to[0] = x; to[1] = y; to[2] = z; to[3] = w; }
+NOINLINE static void add_three(f32 *to, const f32 *v, const f32 *u) { f32 x = v[0] + u[0], y = v[1] + u[1], z = v[2] + u[2], w = v[3]; to[0] = x; to[1] = y; to[2] = z; to[3] = w; }
+static inline void put_bits(two *to) { *to = (two){ 0xc000000000000000, 0x3fff }; }
+static u8 hidden[4096];
+static void put_at(const u8 *p) { *(hidden + p[0] + ((size_t)p[1] << 8) + ((size_t)p[2] << 16) + ((size_t)p[3] << 24)) = 2; }
+NOINLINE static int put_at_bytes(const u8 *p) { hidden[5] = 1; put_at(p); return hidden[5]; }
+NOINLINE static u32 put_at_sum(const i16 *p, const u32 *q) {
+  u32 w = q[0] + 1, x = q[1] + 1, y = q[2] + 1, z = q[3] + 1, t[4] = { w, x, y, z };
+  hidden[1020] = 1; *(u8 *)((uintptr_t)hidden + p[0] + p[1] + p[2] + p[3] + p[4] + p[5] + p[6] + p[7]) = 2; return hidden[1020] + t[w & 3] * 8;
+}
+static int limit;
+NOINLINE static _Bool is_below(int i) { return i < limit; }
+static f64 kept[8];
+/* What comes of the second does not count. */
+NOINLINE static void one_unset(f32 *to, const f32 *q, const f32 *p, int n) { f32 a = p[0], b, c = p[2], d = p[3]; for (int i = 0; i < n; i++, q += 4) a = a * q[0] + q[4], b = b * q[1] + q[5], c = c * q[2] + q[6], d = d * q[3] + q[7]; to[0] = a; to[1] = b; to[2] = c; to[3] = d; }
 
+#define UP(x) (((((x * 3 + 1) * 5 + 2) * 7 + 3) * 9 + 4) * 11)
+#define DOWN(x) (((((x / 3 - 1) / 5 - 2) / 7 - 3) / 9 - 4) / 11)
+NOINLINE static f64 keep_halves(f64 x, f64 y, f64 w, f64 by) { by += 3; kept[0] = UP(x) + by; kept[1] = DOWN(y) + by; halves p = halves_of(x); kept[4] = UP(p.a) + by; kept[5] = DOWN(w) + by; return p.b; }
 #define TIMES_4(x) x x x x
 #define TIMES_24(x) TIMES_4(x x x x x x)
 #define EACH for (int i = 0; i < n; i++)
@@ -27,7 +50,87 @@ static const u8 zigzag[16] = { 0, 1, 5, 6, 2, 4, 7, 12, 3, 8, 11, 13, 9, 10, 14,
 /* It does not matter if what has been written is read again. */
 #define MIX(name, T, value) X(name, T, T, T, 1, EACH d[i] = value; return 0;)
 #define SUM(name, S, A, B, first, step) X(name, u8, A, B, 0, S s = first; EACH step; return s;)
-#define ALL \
+/* With so many elements, whichever arrays overlap. */
+#define ROW(name, T, count, ...) X(name, T, T, T, 1, if (n < count) return 0; __VA_ARGS__)
+#define FOUR(m) m(0) m(1) m(2) m(3)
+#define EIGHT(m) FOUR(m) m(4) m(5) m(6) m(7)
+#define SIXTEEN(m) EIGHT(m) m(8) m(9) m(10) m(11) m(12) m(13) m(14) m(15)
+#define PUT(i) d[i] = t##i;
+#define TAKE_SUM(i) __typeof__(*d) t##i = a[i] + b[i];
+#define ADD_IN_TURN(i) d[i] = a[i] + b[i];
+#define SCALE(i) d[i] *= by;
+#define TAKE(i) __typeof__(*d) t##i = a[i];
+#define TAKE_BACKWARDS(i) __typeof__(*d) t##i = a[7 - i] - b[i];
+#define TAKE_LIMITED(i) u8 t##i = clip(a[i] * 3 - b[i] * 2);
+#define TAKE_SHIFTED(i) u8 t##i = in_byte((a[i] * 70000 - b[i] * 50000 + k) >> 13);
+#define TAKE_COLUMN(i) f32 t##i = a[i] * b[0] + a[i + 4] * b[1] + a[i + 8] * b[2] + a[i + 12] * b[3];
+#define TAKE_LINE(i) f32 t##i = a[4 * i] * b[0] + a[4 * i + 1] * b[1] + a[4 * i + 2] * b[2] + a[4 * i + 3] * b[3];
+#define TAKE_GUARDED(i) u32 t##i = b[i] & 1 ? a[i] / (b[i] & 255) : a[i];
+#define TAKE_TWICE(i) u32 t##i = a[i] * 5 ^ b[i]; s = s * 3 + t##i;
+#define DIFFERS(i) s |= a[i] ^ b[i];
+#define PRODUCT(i) s += a[i] * b[i];
+#define WIDE_PRODUCT(i) s += (i64)a[i] * b[7 - i];
+#define DISTANCE(i) s += abs(a[i] - b[i]);
+#define FROM_ZERO(i) __typeof__(*d) t##i = 0;
+#define SLIDE(i) t##i += a[j] * b[j + i];
+#define STIR(i) t##i = (t##i << 5 | t##i >> 27) * 9 + a[j + i];
+#define WALSH(o, i, s) { int p = (i)[0] + (i)[s], q = (i)[0] - (i)[s], r = (i)[2 * s] + (i)[3 * s], t = (i)[2 * s] - (i)[3 * s]; (o)[0] = p + r; (o)[s] = q + t; (o)[2 * s] = p - r; (o)[3 * s] = q - t; }
+#define ROWS \
+  ROW(row_add, f32, 4, FOUR(TAKE_SUM) FOUR(PUT) return 0;) ROW(row_add8, u8, 16, SIXTEEN(TAKE_SUM) SIXTEEN(PUT) return 0;) ROW(row_add16, u16, 8, EIGHT(TAKE_SUM) EIGHT(PUT) return 0;) \
+  ROW(row_add64, u64, 4, FOUR(TAKE_SUM) FOUR(PUT) return 0;) ROW(row_in_turn, u32, 4, FOUR(ADD_IN_TURN) return 0;) ROW(row_in_turn8, u8, 8, EIGHT(ADD_IN_TURN) return 0;) \
+  ROW(row_scale, f32, 4, f32 by = k / 4.f; FOUR(SCALE) return 0;) ROW(row_scale_by_element, f32, 4, f32 by = a[2]; FOUR(SCALE) return 0;) ROW(row_copy, u16, 8, EIGHT(TAKE) EIGHT(PUT) return 0;) \
+  ROW(row_backwards, u16, 8, EIGHT(TAKE_BACKWARDS) EIGHT(PUT) return 0;) ROW(row_limited, u8, 8, EIGHT(TAKE_LIMITED) EIGHT(PUT) return 0;) ROW(row_shifted, u8, 8, EIGHT(TAKE_SHIFTED) EIGHT(PUT) return 0;) \
+  ROW(row_columns, f32, 16, FOUR(TAKE_COLUMN) FOUR(PUT) return 0;) ROW(row_lines, f32, 16, FOUR(TAKE_LINE) FOUR(PUT) return 0;) ROW(row_guarded, u32, 4, FOUR(TAKE_GUARDED) FOUR(PUT) return 0;) \
+  ROW(row_twice, u32, 4, u32 s = 0; FOUR(TAKE_TWICE) FOUR(PUT) return s;) ROW(row_of_three, f32, 3, f32 t0 = a[0] + b[0] * 3, t1 = a[1] + b[1] * 3, t2 = a[2] + b[2] * 3; PUT(0) PUT(1) PUT(2) return 0;) \
+  ROW(row_complex, f32, 2, f32 t0 = a[0] * b[0] - a[1] * b[1], t1 = a[0] * b[1] + a[1] * b[0]; PUT(0) PUT(1) return 0;) \
+  ROW(row_complex64, f64, 2, f64 t0 = a[0] * b[0] - a[1] * b[1], t1 = a[0] * b[1] + a[1] * b[0]; PUT(0) PUT(1) return 0;) \
+  ROW(row_signs, f32, 4, f32 t0 = a[0] - b[0], t1 = a[1] + b[1], t2 = a[2] + b[2], t3 = -a[3] - b[3]; FOUR(PUT) return 0;) \
+  ROW(row_zero_signs, f32, 4, f32 t0 = a[0] - a[0], t1 = -(a[1] - a[1]), t2 = a[2] * 0.f, t3 = 0.f - (a[3] - a[3]); FOUR(PUT) return 0;) \
+  ROW(row_all_but_one, u32, 4, u32 t0 = a[0] * 3 + b[0], t1 = a[1] * 3 + b[1], t2 = a[2] + b[2], t3 = a[3] * 3 + b[3]; FOUR(PUT) return 0;) \
+  ROW(row_numbers, u32, 8, d[0] = 1; d[1] = 2; d[2] = 0; d[3] = -1; d[4] = d[5] = d[6] = 0; d[7] = a[0]; return 0;) \
+  ROW(row_with_hole, u32, 5, u32 t0 = a[0] + 1, t1 = a[1] + 1, t3 = a[3] + 1, t4 = a[4] + 1; PUT(0) PUT(1) PUT(3) PUT(4) return 0;) \
+  ROW(row_read_between, u32, 4, u32 t0 = a[0] + 1, t1 = a[1] + 1, t2 = a[2] + 1, t3 = a[3] + 1; PUT(0) PUT(1) u32 seen = b[1]; PUT(2) PUT(3) return seen;) \
+  ROW(row_written_between, u32, 4, u32 t0 = a[0] + 1, t1 = a[1] + 1; d[3] = k; u32 t2 = a[2] + 1, t3 = a[3] + 1; PUT(0) PUT(1) PUT(2) return t3;) \
+  ROW(row_if_long, u32, 2, u32 t0 = a[0] * 7, t1 = a[1] * 7, t2 = 0, t3 = 0; if (n >= 4) t2 = a[2] * 7, t3 = a[3] * 7; return t0 + t1 + t2 + t3;) \
+  ROW(row_depends, u32, 4, u32 t0 = a[0] + b[0], t1 = t0 + b[1], t2 = t1 + b[2], t3 = t2 + b[3]; FOUR(PUT) return 0;) \
+  ROW(row_differs, u8, 16, u32 s = 0; SIXTEEN(DIFFERS) return s;) ROW(row_products, i16, 8, u32 s = 0; EIGHT(PRODUCT) return s;) ROW(row_wide_products, i16, 8, i64 s = 0; EIGHT(WIDE_PRODUCT) return s;) \
+  ROW(row_distances, u8, 16, int s = 0; SIXTEEN(DISTANCE) return s;) ROW(row_alternates, u16, 8, return a[0] - a[1] + a[2] - a[3] + a[4] - a[5] + a[6] - a[7] + k;) \
+  ROW(row_slides, f32, 4, FOUR(FROM_ZERO) for (int j = 0; j + 4 <= n; j++) { FOUR(SLIDE) } FOUR(PUT) return 0;) \
+  ROW(row_stirs, u32, 4, FOUR(FROM_ZERO) for (int j = 0; j + 4 <= n; j += 4) { FOUR(STIR) } return t0 + t1 * 3 + t2 * 5 + t3 * 7;) \
+  ROW(row_walsh, u8, 16, int x[16], y[16], z[16], s = 0; for (int i = 0; i < 16; i++) x[i] = a[i] - b[i]; \
+      for (int i = 0; i < 4; i++) WALSH(y + 4 * i, x + 4 * i, 1) for (int i = 0; i < 4; i++) WALSH(z + i, y + i, 4) for (int i = 0; i < 16; i++) s += abs(z[i]); return s;) \
+  ROW(row_walsh_stored, i16, 16, int x[16], y[16]; for (int i = 0; i < 4; i++) WALSH(x + 4 * i, a + 4 * i, 1) for (int i = 0; i < 4; i++) WALSH(y + i, x + i, 4) for (int i = 0; i < 16; i++) d[i] = y[i]; return 0;) \
+  ROW(row_transposed, u32, 16, u32 t[16]; for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) t[j * 4 + i] = a[i * 4 + j]; for (int i = 0; i < 16; i++) d[i] = t[i]; return t[6];) \
+  ROW(row_butterflies, f32, 4, for (int i = 0, m = n / 4 * 2; i < m; i += 2) { \
+      f32 re = d[m + i] * a[0] - d[m + i + 1] * a[1], im = d[m + i] * a[1] + d[m + i + 1] * a[0], x = d[i], y = d[i + 1]; d[m + i] = x - re; d[m + i + 1] = y - im; d[i] = x + re; d[i + 1] = y + im; } return 0;) \
+  ROW(row_lane_of_stored, u32, 4, for (int i = 0; i < 4; i++) d[i] = a[i] * 3; return d[0] + d[2] * 5 + ((u8 *)d)[7] + ((u16 *)d)[5];) \
+  ROW(row_unset, f32, 8, f32 t[4]; one_unset(t, a, b, 1); d[0] = t[0]; d[2] = t[2]; d[3] = t[3]; return 0;) \
+  ROW(row_unset_first, u32, 4, volatile int turns = n / 4; u32 t0, t1 = b[1], t2 = b[2], t3 = b[3]; for (int j = 0, end = turns; j < end; j++) { u32 p = t1 * a[4 * j], q = t2 * a[4 * j + 1], r = t3 * a[4 * j + 2], s = t1 * a[4 * j + 3]; t0 = p; t1 = q; t2 = r; t3 = s; } FOUR(PUT) return 0;) \
+  ROW(row_only_copied, u32, 4, union { f32 f[4]; u32 u[4]; } x = { { a[0] & 255, a[1] & 255, a[2] & 255 } }, y, z; x.u[3] = 0xff901020; scale_three(y.f, x.f); add_three(z.f, x.f, y.f); return y.u[3] + 3ull * z.u[3] + z.u[1];) \
+  ROW(row_behind_halves, f64, 8, d[1] = keep_halves(a[0], a[1], a[2], a[3]); d[0] = kept[k & 1] + kept[4 + (k & 1)]; return 0;) \
+  ROW(row_is_address, u32, 4, i16 at[8] = { 127, 128, 127, 128, 127, 128, 127, 128 }; return put_at_sum(at, a);) MAP(by_most, u64, u64, u8, a[i] * INT64_MAX) \
+  ROW(row_long_double, u8, 1, union { two v; long double it; } u; put_bits(&u.v); return sizeof(long double) == 16 && LDBL_MANT_DIG == 64 ? u.it * 4 : 6;) \
+  X(sign_of_least, u8, i64, u8, 0, EACH { i64 v = a[i], t = v >> 63; d[i] = (u64)t > 255 ? ~v >> 62 : t; } return 0;) \
+  X(until_told, u8, u8, u8, 0, if (n < 2) return 0; u32 s = 0; int i = 0; limit = n - 1; do { s += a[i] * a[i + 1]; i++; } while (is_below(i)); return s;) \
+  ROW(bytes_are_address, u8, 4, u8 at[4] = { 5, a[1] & 1 }; return put_at_bytes(at);) \
+  ROW(bytes_little, u8, 4, return a[0] | a[1] << 8 | a[2] << 16 | (u32)a[3] << 24;) ROW(bytes_big, u8, 4, return (u32)a[0] << 24 | a[1] << 16 | a[2] << 8 | a[3];) \
+  ROW(bytes_three, u8, 3, return a[0] | a[1] << 8 | a[2] << 16;) ROW(bytes_signed, u8, 2, return (i16)(a[0] << 8 | a[1]);) ROW(bytes_shifted, u8, 2, return (u64)a[0] << 20 | (u64)a[1] << 28 | b[0];) \
+  ROW(bytes_big64, u8, 8, u64 x = 0; for (int i = 0; i < 8; i++) x = x << 8 | a[i]; return x;) ROW(bytes_little64, u8, 8, u64 x = 0; for (int i = 0; i < 8; i++) x += (u64)a[i] << 8 * i; return x;) \
+  ROW(bytes_mixed, u8, 4, return a[1] | a[0] << 8 | a[2] << 16 | (u32)a[3] << 24;) ROW(bytes_of_two, u8, 2, return a[0] | a[1] << 8 | b[0] << 16 | (u32)b[1] << 24;) \
+  ROW(bytes_written_between, u8, 4, u32 x = a[0] | a[1] << 8; d[2] = k; return x | a[2] << 16 | (u32)a[3] << 24;) \
+  ROW(bytes_if_long, u8, 2, u32 x = a[0] | a[1] << 8; if (n >= 4) x |= a[2] << 16 | (u32)a[3] << 24; return x;) \
+  ROW(bytes_put_little, u8, 4, u32 x = k * 0x01020305u; d[0] = x; d[1] = x >> 8; d[2] = x >> 16; d[3] = x >> 24; return 0;) \
+  ROW(bytes_put_big, u8, 8, u64 x = k * 0x0102030507090b0dull; for (int i = 0; i < 8; i++) d[i] = x >> (56 - 8 * i); return 0;) \
+  ROW(bytes_put_signed, u8, 3, int x = (k - 50) * 70000; d[0] = x >> 16; d[1] = x >> 8; d[2] = x; return x >> 8;) \
+  ROW(bytes_read_between, u8, 4, u32 x = k * 0x01020305u; d[0] = x; d[1] = x >> 8; u8 seen = a[1]; d[2] = x >> 16; d[3] = x >> 24; return seen;) \
+  ROW(bytes_swapped, u8, 4, u32 x = a[0] | a[1] << 8 | a[2] << 16 | (u32)a[3] << 24; d[3] = x; d[2] = x >> 8; d[1] = x >> 16; d[0] = x >> 24; return 0;) \
+  ROW(bytes_moved, u8, 4, d[0] = a[0]; d[1] = a[1]; d[2] = a[2]; d[3] = a[3]; return 0;) \
+  X(block_with_gaps, u8, u8, u8, 1, for (int y = 0; y * 7 + 4 <= n; y++) { u8 *to = d + y * 7; const u8 *at = a + y * 7; int p = at[0] + at[3], q = at[1] - at[2]; to[0] = clip(p + q); to[1] = clip(p - q); to[2] = clip(q - p); to[3] = p >> 1; } return 0;) \
+  X(block_backwards, u32, u32, u32, 1, for (int y = (n - 2) / 5; y >= 0 && n >= 2; y--) { u32 p = a[y * 5], q = a[y * 5 + 1]; d[y * 5] = p + q; d[y * 5 + 1] = p - q; } return 0;) \
+  X(same_in_the_end, u32, u32, u32, 0, u32 s = k & 7, before = 1; EACH { s += a[i] - before; before = k; } return s * 3 + before;) \
+  X(neighbours_f, f32, f32, f32, 1, for (int i = 0; i + 2 < n; i++) d[i] = a[i] + a[i + 1] * 2 + a[i + 2]; return 0;) \
+  X(neighbours_in_chain, u32, u32, u32, 0, u32 s = 1; for (int i = 0; i + 1 < n; i++) s = s * s + (a[i] ^ a[i + 1]); return s;)
+#define ALL ROWS \
   MIX(add8, u8, a[i] + b[i]) MIX(sub16, u16, a[i] - b[i]) MIX(add32, u32, a[i] + b[i] + k) MIX(xor64, u64, a[i] ^ ~b[i]) MIX(copy, u32, a[i]) \
   MIX(addf, f32, a[i] + b[i]) MIX(subd, f64, a[i] - b[i] * 0.5) MIX(mul8, u8, a[i] * b[i]) MIX(mul16, u16, (u32)a[i] * b[i]) MIX(mul32, u32, a[i] * b[i]) MIX(mul64, u64, a[i] * b[i]) \
   MIX(accumulate, u16, d[i] + a[i] * 3) MIX(by_constant, u32, a[i] * 9 + b[i] * 7 - a[i] * 1000) \
@@ -139,6 +242,27 @@ static void fill(u8 *at, int bytes, int kind) {
   }
 }
 
+#if defined __x86_64__ && !defined _WIN32
+/* The processor keeps the order of stores. */
+static volatile int turn;
+static u8 told[4], heard;
+NOINLINE static void pass(int to) { turn = to; }
+NOINLINE static void await(int it) { while (turn != it) {} }
+static void *listen(void *nothing) { await(1); heard = told[0]; pass(2); return nothing; }
+NOINLINE static void tell(u32 x, int waits) { told[0] = x; told[1] = x >> 8; pass(1); await(waits); told[2] = x >> 16; told[3] = x >> 24; }
+static int written_ahead_of_call(void) {
+  pthread_t other;
+  for (int i = 0; i < 3000; i++) tell(0, 1);
+  pass(0);
+  pthread_create(&other, NULL, listen, NULL);
+  tell(0x11223344, 2);
+  pthread_join(other, NULL);
+  return heard + told[3];
+}
+#else
+static int written_ahead_of_call(void) { return 0x55; }
+#endif
+
 int main(void) {
   static const int counts[] = { 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 63, 64, 65, 100, 127, 128, 129, 200, 256, 300 };
   static const int shifts[] = { 0, 1, -1, 3, -4, 8, -16, 33, -70 };
@@ -176,4 +300,5 @@ int main(void) {
     positive_to_zero(end - 12, room[2], room[2], n, 0);
   }
   puts("nothing written next to what is");
+  printf("written ahead of the call %x\n", written_ahead_of_call());
 }

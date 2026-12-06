@@ -147,7 +147,7 @@ impl Diagnostics {
 
     pub(crate) fn add_load_messages(&mut self, messages: &LoadMessages) {
         let lists = std::mem::take(&mut *messages.lists.lock());
-        for message in lists.log.msgs {
+        for message in lists.log.msgs.take() {
             self.add_message(0, message);
         }
         self.internal_errors.extend(lists.internal_errors);
@@ -233,15 +233,15 @@ impl DiagnosticBuffer {
     }
 }
 
-pub fn log_diagnostic(log: &mut Log, code: Code, arguments: &[&[u8]]) {
+pub fn log_diagnostic(log: &Log, code: Code, arguments: &[&[u8]]) {
     let diagnostic = Diagnostic::new(code, None, arguments);
     write_message(log, to_message(None, &diagnostic));
 }
 
-pub(super) fn write_message(log: &mut Log, message: Msg) {
+pub(super) fn write_message(log: &Log, message: Msg) {
     match message.kind {
-        Kind::Err => log.errors += 1,
-        Kind::Warn => log.warnings += 1,
+        Kind::Err => log.errors.update(|n| n + 1),
+        Kind::Warn => log.warnings.update(|n| n + 1),
         Kind::Note | Kind::Debug | Kind::Verbose => {}
     }
     log.add_msg(message);

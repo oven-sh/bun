@@ -122,7 +122,8 @@ fn shown_effect(diagnostics: Diagnostics) -> Effect {
     let has_errors = diagnostics.has_errors();
     let has_internal_errors = diagnostics.has_internal_errors();
     let log = written(diagnostics);
-    let kinds: Vec<Kind> = log.msgs.iter().map(|message| message.kind).collect();
+    let msgs = log.msgs.take();
+    let kinds: Vec<Kind> = msgs.iter().map(|message| message.kind).collect();
     match (&kinds[..], has_errors, has_internal_errors) {
         ([], false, false) => Effect::Dropped,
         ([Kind::Warn], false, false) => Effect::Warns,

@@ -258,7 +258,7 @@ pub fn has_react_compiler(path: &[u8]) -> bool {
     bun_paths::package_of(path).is_some_and(|it| it == b"eslint-plugin-react-hooks")
 }
 
-impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
+impl<'a, const TS: bool, const SCAN: bool> P<'a, '_, TS, SCAN> {
     /// Returns how many functions that are called in place most of the module is in.
     pub(crate) fn defer_requires(&mut self, parts: &[js_ast::Part]) -> u32 {
         let mut found = Found {

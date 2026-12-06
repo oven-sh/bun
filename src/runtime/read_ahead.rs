@@ -137,11 +137,9 @@ struct State {
 }
 
 struct Template(Box<Transpiler<'static>>);
-// SAFETY: only read, by `Transpiler::for_worker`, as the bundler's threads read the one they are made from. It has
-// nothing of the VM that it's a copy of: see `new`.
+// SAFETY: only read, by `Transpiler::for_worker`. It has nothing of the VM that it's a copy of (see `new`), and
+// nothing else refers to its log.
 unsafe impl Send for Template {}
-// SAFETY: as above.
-unsafe impl Sync for Template {}
 
 impl Template {
     fn new(vm: &VirtualMachine) -> Option<Template> {
@@ -156,7 +154,7 @@ impl Template {
 }
 
 struct ReadAhead {
-    template: Template,
+    template: Guarded<Template>,
     state: Guarded<State>,
     has_jobs: Condition,
     is_made: Condition,
@@ -239,7 +237,7 @@ fn start(vm: &VirtualMachine, reads_configuration: bool) {
         };
         let cores = usize::from(bun_core::get_thread_count());
         let _ = READ_AHEAD.set(ReadAhead {
-            template,
+            template: Guarded::new(template),
             state: Guarded::default(),
             has_jobs: Condition::default(),
             is_made: Condition::default(),
@@ -383,7 +381,7 @@ impl ReadAhead {
     fn with_tools<R>(&self, then: impl FnOnce(&mut Tools) -> R) -> R {
         TOOLS.with_borrow_mut(|tools| {
             then(tools.get_or_insert_with(|| Tools {
-                transpiler: copy_of(&self.template.0),
+                transpiler: copy_of(&self.template.lock().0),
                 printer: BufferPrinter::init(BufferWriter::init()),
             }))
         })
@@ -611,14 +609,14 @@ fn transpile(
     let _ast_scope = ast_memory.enter();
     let mut cache = RuntimeTranspilerCache::default();
     let transpiler = &mut *tools.transpiler;
-    // SAFETY: the log is this thread's (`copy_of`), and nothing borrows from it.
-    let log = unsafe { &mut *transpiler.log };
-    *log = bun_ast::Log::init();
+    let log = transpiler.log();
+    log.replace(bun_ast::Log::init());
     let mut file = None;
     let mut data_url_body = Vec::new();
     let options = &transpiler.options;
     let parse_options = ParseOptions {
         arena: &arena,
+        log,
         path: *path,
         loader,
         dirname_fd: bun_sys::Fd::INVALID,
@@ -649,9 +647,7 @@ fn transpile(
         source_file: None,
     };
     let mut parsed = transpiler.parse_maybe_return_file_only::<false>(parse_options, None)?;
-    // SAFETY: as above.
-    let has_errors = unsafe { (*transpiler.log).errors > 0 };
-    if has_errors
+    if log.has_errors()
         || parsed.empty
         || parsed.loader != loader
         || !matches!(parsed.already_bundled, AlreadyBundled::None)
@@ -666,9 +662,16 @@ fn transpile(
         ),
         None => {
             let (origin, format) = (Default::default(), ImportPathFormat::AbsolutePath);
-            (transpiler.linker)
-                .link::<false, true>(&transpiler.options, path, &mut parsed, &origin, format)
-                .ok()?;
+            let options = &transpiler.options;
+            bun_bundler::Linker::link::<false, true>(
+                log,
+                options,
+                path,
+                &mut parsed,
+                &origin,
+                format,
+            )
+            .ok()?;
             let printed = PrintedAst::new(&parsed.ast);
             let chunk = Cell::new(None);
             tools.printer.ctx.reset();

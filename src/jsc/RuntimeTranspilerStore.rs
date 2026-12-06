@@ -663,10 +663,10 @@ impl TranspilerJob {
         let loader = this.loader;
         let this_tag = this.resolved_source.tag;
 
-        let mut log = bun_ast::Log::init();
-        let mut log_clone_guard = scopeguard::guard((&mut this.log, &mut log), |(dst, src)| {
+        let log = bun_ast::Log::init();
+        let _log_clone_guard = scopeguard::guard(&mut this.log, |dst| {
             *dst = bun_ast::Log::init();
-            src.append_to(dst);
+            log.append_to(dst);
         });
 
         // The whole Transpiler is copied by value here.
@@ -677,13 +677,13 @@ impl TranspilerJob {
         // outlives this stack frame; `vm.transpiler` is not concurrently mutated.
         // The by-value copy must not be deinitialized; `ManuallyDrop` suppresses Drop so owned
         // fields aren't double-freed against `vm.transpiler`.
+        // The copy borrows the JS thread's log in two fields, which are replaced before the copy is used.
         let mut transpiler_storage =
             core::mem::ManuallyDrop::new(unsafe { ptr::read((*vm).transpiler.as_ptr()) });
         let transpiler: &mut Transpiler<'_> = &mut transpiler_storage;
         transpiler.set_arena(arena);
-        transpiler.set_log(&raw mut *log_clone_guard.1);
-        // Note: the resolver already shares opts with the parent
-        // Transpiler via raw pointer; set_arena/set_log keep them in sync.
+        transpiler.resolver.log = &log;
+        transpiler.resolver.package_manager_log = None;
 
         let hash = Watcher::get_hash(path.text);
 
@@ -708,6 +708,7 @@ impl TranspilerJob {
         let mut data_url_body = Vec::new();
         let mut parse_options = ParseOptions {
             arena,
+            log: &log,
             path,
             loader,
             dirname_fd: Fd::INVALID,

@@ -28,6 +28,7 @@ pub(crate) use error_jsc::throw_sign_error;
 pub(crate) use bun_s3_signing::credentials::S3Credentials;
 pub(crate) use bun_s3_signing::credentials::S3CredentialsWithOptions;
 use bun_s3_signing::credentials::encode_uri_component;
+pub(crate) use bun_s3_signing::credentials::{PutHeaders, PutHeadersOwned};
 
 pub(crate) use crate::webcore::s3::list_objects::S3ListObjectsOptions;
 pub(crate) use crate::webcore::s3::list_objects::get_list_objects_options_from_js;
@@ -354,11 +355,7 @@ pub(crate) fn upload(
     context: &bun_jsc::ScriptExecutionContext,
     path: &[u8],
     content: &[u8],
-    content_type: Option<&[u8]>,
-    content_disposition: Option<&[u8]>,
-    content_encoding: Option<&[u8]>,
-    acl: Option<ACL>,
-    storage_class: Option<StorageClass>,
+    headers: &PutHeaders<'_>,
     request_payer: bool,
     callback: s3_simple_request::OnUpload,
 ) -> JsResult<()> {
@@ -370,11 +367,7 @@ pub(crate) fn upload(
             path,
             method: bun_http::Method::PUT,
             body: content,
-            content_type,
-            content_disposition,
-            content_encoding,
-            acl,
-            storage_class,
+            headers: *headers,
             request_payer,
             ..Default::default()
         },
@@ -389,10 +382,7 @@ pub(crate) fn writable_stream(
     path: &[u8],
     cx: &bun_jsc::JsThread<'_>,
     options: MultiPartUploadOptions,
-    content_type: Option<&[u8]>,
-    content_disposition: Option<&[u8]>,
-    content_encoding: Option<&[u8]>,
-    storage_class: Option<StorageClass>,
+    headers: &PutHeaders<'_>,
     request_payer: bool,
 ) -> JsResult<JSValue> {
     bun_removable_features::removable_definition!(S3Client, writable_stream);
@@ -400,11 +390,7 @@ pub(crate) fn writable_stream(
         credentials,
         path: path.into(),
         proxy: None,
-        content_type: content_type.map(Box::from),
-        content_disposition: content_disposition.map(Box::from),
-        content_encoding: content_encoding.map(Box::from),
-        acl: None,
-        storage_class,
+        headers: PutHeadersOwned::new(headers),
         request_payer,
     };
     let sink = NetworkSinkWrapperRef(NetworkSink::new(cx, target, options, Owed::Nothing));
@@ -443,11 +429,7 @@ pub(crate) fn upload_stream(
     readable_stream: ReadableStream,
     cx: &bun_jsc::JsThread<'_>,
     options: MultiPartUploadOptions,
-    acl: Option<ACL>,
-    storage_class: Option<StorageClass>,
-    content_type: Option<&[u8]>,
-    content_disposition: Option<&[u8]>,
-    content_encoding: Option<&[u8]>,
+    headers: &PutHeaders<'_>,
     proxy: Option<&[u8]>,
     request_payer: bool,
     callback: Option<Box<dyn FnOnce(S3UploadResult<'_>)>>,
@@ -472,11 +454,7 @@ pub(crate) fn upload_stream(
         credentials,
         path: path.into(),
         proxy: proxy.map(Box::from),
-        content_type: content_type.map(Box::from),
-        content_disposition: content_disposition.map(Box::from),
-        content_encoding: content_encoding.map(Box::from),
-        acl,
-        storage_class,
+        headers: PutHeadersOwned::new(headers),
         request_payer,
     };
     let promise = bun_jsc::JSPromiseStrong::init(cx.global());

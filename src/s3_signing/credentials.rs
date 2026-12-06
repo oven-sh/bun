@@ -1116,6 +1116,65 @@ pub struct S3CredentialsWithOptions {
     pub changed_credentials: bool,
 }
 
+impl S3CredentialsWithOptions {
+    /// The object metadata of an upload with these options. `content_type` is the destination's.
+    pub fn put_headers<'a>(&'a self, content_type: Option<&'a [u8]>) -> PutHeaders<'a> {
+        PutHeaders {
+            content_type,
+            content_disposition: self.content_disposition.as_deref(),
+            content_encoding: self.content_encoding.as_deref(),
+            acl: self.acl,
+            storage_class: self.storage_class,
+        }
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// PutHeaders
+// ──────────────────────────────────────────────────────────────────────────
+
+/// The object metadata of an upload. PutObject and CreateMultipartUpload carry it, and no other
+/// request does.
+#[derive(Clone, Copy, Default)]
+pub struct PutHeaders<'a> {
+    pub content_type: Option<&'a [u8]>,
+    pub content_disposition: Option<&'a [u8]>,
+    pub content_encoding: Option<&'a [u8]>,
+    pub acl: Option<ACL>,
+    pub storage_class: Option<StorageClass>,
+}
+
+/// [`PutHeaders`] for an upload that outlives the call that started it.
+pub struct PutHeadersOwned {
+    content_type: Option<Box<[u8]>>,
+    content_disposition: Option<Box<[u8]>>,
+    content_encoding: Option<Box<[u8]>>,
+    acl: Option<ACL>,
+    storage_class: Option<StorageClass>,
+}
+
+impl PutHeadersOwned {
+    pub fn new(headers: &PutHeaders<'_>) -> Self {
+        Self {
+            content_type: headers.content_type.map(Box::from),
+            content_disposition: headers.content_disposition.map(Box::from),
+            content_encoding: headers.content_encoding.map(Box::from),
+            acl: headers.acl,
+            storage_class: headers.storage_class,
+        }
+    }
+
+    pub fn borrow(&self) -> PutHeaders<'_> {
+        PutHeaders {
+            content_type: self.content_type.as_deref(),
+            content_disposition: self.content_disposition.as_deref(),
+            content_encoding: self.content_encoding.as_deref(),
+            acl: self.acl,
+            storage_class: self.storage_class,
+        }
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // SignedHeaders
 // ──────────────────────────────────────────────────────────────────────────

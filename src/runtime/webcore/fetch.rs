@@ -1369,11 +1369,14 @@ fn fetch_impl(
                 readable_stream.get().unwrap(),
                 &global_this.js_thread(context),
                 credentials_with_options.options,
-                credentials_with_options.acl,
-                credentials_with_options.storage_class,
-                headers.as_ref().and_then(|h| h.get_content_type()),
-                headers.as_ref().and_then(|h| h.get_content_disposition()),
-                headers.as_ref().and_then(|h| h.get_content_encoding()),
+                // The request headers give the content headers. The `s3` options give the rest.
+                &bun_s3_signing::PutHeaders {
+                    content_type: headers.as_ref().and_then(|h| h.get_content_type()),
+                    content_disposition: headers.as_ref().and_then(|h| h.get_content_disposition()),
+                    content_encoding: headers.as_ref().and_then(|h| h.get_content_encoding()),
+                    acl: credentials_with_options.acl,
+                    storage_class: credentials_with_options.storage_class,
+                },
                 proxy_url,
                 credentials_with_options.request_payer,
                 Some(Box::new(move |result| {

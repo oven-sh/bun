@@ -723,7 +723,7 @@ export function findSystemTool(name: string): string | undefined {
 }
 
 // ───────────────────────────────────────────────────────────────────────────
-// Rust toolchain (cargo) — needed for lolhtml only
+// Rust toolchain (cargo)
 // ───────────────────────────────────────────────────────────────────────────
 
 export interface CargoToolchain {

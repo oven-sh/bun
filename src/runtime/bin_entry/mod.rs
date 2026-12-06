@@ -10,7 +10,7 @@
 //!   3. argv / start-time capture
 //!   4. `Output.Source.Stdio.init()` — stdout/stderr writers
 //!   5. `StackCheck.configureThread()`
-//!   6. `cli::Cli::start()` → `Global::exit(0)`
+//!   6. `cli::Cli::start()`, which never returns
 //!
 //! ## Layout
 //!
@@ -44,7 +44,6 @@ use bun_icu as _;
 use bun_icu_data as _;
 
 use bun_core::CStrRef;
-use bun_core::Global;
 use bun_core::StackCheck;
 use bun_core::output;
 
@@ -212,9 +211,7 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const CStrRef<'static>)
     bun_io::ParentDeathWatchdog::install();
 
     // 7. CLI dispatch.
-    crate::cli::Cli::start();
-    // `Global::exit` is `-> !`; it coerces to the `c_int` return type.
-    Global::exit(0)
+    crate::cli::Cli::start()
 }
 
 /// Linux's `expand_fdtable()` waits for an RCU grace period (tens of ms on a

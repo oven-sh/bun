@@ -45,7 +45,7 @@ fn set_up_process(directory: &'static [u8]) -> bool {
 /// front end starts, and `log` says why.
 pub fn with_front_end_inputs<R>(
     inputs: &FrontEndInputs<'_>,
-    log: &mut Log,
+    log: &Log,
     then: impl FnOnce(&Options<'_>, &dyn SourceProvider, &mut Log) -> R,
 ) -> Option<R> {
     // A build fills the loader it is handed, so each has its own, as in `Bun.build`.
@@ -64,7 +64,7 @@ pub fn with_front_end_inputs<R>(
     }
     FileSystem::get().set_top_level_dir(directory);
     let environment = Some(&raw mut environment);
-    let transpiler = Transpiler::init(&arena, &raw mut *log, transform_options, environment);
+    let transpiler = Transpiler::init(&arena, log, transform_options, environment);
     let transpiler = arena.alloc(transpiler.ok()?);
     transpiler.options.compile_mode = crate::options::CompileMode::Executable;
     // As the command line has it without `--env`.
@@ -106,7 +106,9 @@ pub fn with_front_end_inputs<R>(
             root_directory: Box::from(&options.paths.root_directory[..]),
         },
     );
-    let result = then(&options, &services, log);
+    let mut compiler_log = Log::init();
+    let result = then(&options, &services, &mut compiler_log);
+    compiler_log.append_to(log);
     drop(services.shut_down());
     drop(bundle);
     bun_sema_driver::wake_idle_region_threads();

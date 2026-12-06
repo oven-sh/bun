@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bun_deflate::gzip;
 use bun_sys::{Fd, File, Mode};
 use bun_tar::writer::{self, Names, Writer};
-use bun_zip::{Compressor, PART_LEN, Source, Sum};
+use bun_zip::{Compressor, PART_LEN, Source, Sum, ZstdStream};
 use bun_zlib::one_shot::Level;
 
 use crate::input::{FileRange, Input, Result, SharedBytes, View};
@@ -200,15 +200,83 @@ impl Gzip {
     }
 }
 
+/// One frame however long the tarball is.
+struct Zstd {
+    stream: Box<ZstdStream>,
+    compressed: Vec<u8>,
+}
+
+impl Zstd {
+    fn start(level: i32, len: Option<u64>) -> Self {
+        Self {
+            stream: Box::new(ZstdStream::new(level, len)),
+            compressed: Vec::new(),
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8], output: &mut Output) -> Result<()> {
+        self.compressed.clear();
+        self.stream.write(bytes, &mut self.compressed)?;
+        output.append(&self.compressed)
+    }
+
+    fn finish(mut self, output: &mut Output) -> Result<()> {
+        self.compressed.clear();
+        self.stream.finish(&mut self.compressed)?;
+        output.append(&self.compressed)
+    }
+}
+
+/// What goes around a tarball.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TarCompression {
+    Gzip(Level),
+    /// With the level, which is 1 to 22.
+    Zstd(i32),
+}
+
+enum Layer {
+    Plain,
+    Gzip(Gzip),
+    Zstd(Zstd),
+}
+
+impl Layer {
+    fn start(compression: Option<TarCompression>, output: &mut Output) -> Result<Self> {
+        Ok(match compression {
+            None => Self::Plain,
+            Some(TarCompression::Gzip(level)) => Self::Gzip(Gzip::start(level, output)?),
+            Some(TarCompression::Zstd(level)) => Self::Zstd(Zstd::start(level, None)),
+        })
+    }
+
+    fn write(&mut self, bytes: &[u8], output: &mut Output) -> Result<()> {
+        match self {
+            Self::Plain => output.append(bytes),
+            Self::Gzip(gzip) => gzip.write(bytes, output),
+            Self::Zstd(zstd) => zstd.write(bytes, output),
+        }
+    }
+
+    fn finish(self, output: &mut Output) -> Result<()> {
+        match self {
+            Self::Plain => Ok(()),
+            Self::Gzip(gzip) => gzip.finish(output),
+            Self::Zstd(zstd) => zstd.finish(output),
+        }
+    }
+}
+
 #[optimize(size)]
-fn write_tar(files: &[NewFile], gzip: Option<Level>, mut output: Output) -> Result<Output> {
-    let mut gzip = (gzip.map(|level| Gzip::start(level, &mut output))).transpose()?;
+fn write_tar(
+    files: &[NewFile],
+    compression: Option<TarCompression>,
+    mut output: Output,
+) -> Result<Output> {
+    let mut layer = Layer::start(compression, &mut output)?;
     let failure = Cell::new(None);
     let put = |bytes: &[u8]| {
-        let written = match &mut gzip {
-            Some(gzip) => gzip.write(bytes, &mut output),
-            None => output.append(bytes),
-        };
+        let written = layer.write(bytes, &mut output);
         if let Err(error) = written {
             failure.set(Some(error));
         }
@@ -239,15 +307,13 @@ fn write_tar(files: &[NewFile], gzip: Option<Level>, mut output: Output) -> Resu
     (files.iter()).try_for_each(|file| add(file).map_err(|error| file.with_path(error)))?;
     drop(writer.finish(true)?);
     failure.take().map_or(Ok(()), Err)?;
-    if let Some(gzip) = gzip {
-        gzip.finish(&mut output)?;
-    }
+    layer.finish(&mut output)?;
     Ok(output)
 }
 
 #[derive(Clone, Copy)]
 pub enum Recipe {
-    Tar { gzip: Option<Level> },
+    Tar { compression: Option<TarCompression> },
     Zip(zip::Settings),
 }
 
@@ -256,7 +322,7 @@ fn pack(files: Arc<[NewFile]>, recipe: Recipe, sink: Sink) -> Result<Output> {
     let buffer = Vec::new();
     let output = Output { sink, buffer };
     let mut output = match recipe {
-        Recipe::Tar { gzip } => write_tar(&files, gzip, output)?,
+        Recipe::Tar { compression } => write_tar(&files, compression, output)?,
         Recipe::Zip(settings) => zip::write(files, settings, output)?,
     };
     output.flush()?;
@@ -271,4 +337,34 @@ pub fn to_vec(files: Arc<[NewFile]>, recipe: Recipe) -> Result<Vec<u8>> {
 pub fn to_file(files: Arc<[NewFile]>, recipe: Recipe, file: &File) -> Result<u64> {
     let (fd, written) = (file.fd(), 0);
     Ok(pack(files, recipe, Sink::File { fd, written })?.len())
+}
+
+/// A zstd frame around `tarball`, which is taken as it is.
+#[optimize(size)]
+fn wrap(tarball: &Input, level: i32, sink: Sink) -> Result<Output> {
+    let (view, buffer) = (tarball.view(), Vec::new());
+    let mut output = Output { sink, buffer };
+    let mut zstd = Zstd::start(level, Some(view.size()));
+    let (mut part, mut done) = (Vec::new(), 0);
+    while done != view.size() {
+        let bytes = view.read_up_to(done, PART_LEN as u64, &mut part)?;
+        if bytes.is_empty() {
+            return Err(Failure::ArchiveShrank);
+        }
+        zstd.write(bytes, &mut output)?;
+        done += bytes.len() as u64;
+    }
+    zstd.finish(&mut output)?;
+    output.flush()?;
+    Ok(output)
+}
+
+pub fn wrap_to_vec(tarball: &Input, level: i32) -> Result<Vec<u8>> {
+    Ok(wrap(tarball, level, Sink::Memory)?.buffer)
+}
+
+/// To a file like that of [`to_file`].
+pub fn wrap_to_file(tarball: &Input, level: i32, file: &File) -> Result<u64> {
+    let (fd, written) = (file.fd(), 0);
+    Ok(wrap(tarball, level, Sink::File { fd, written })?.len())
 }

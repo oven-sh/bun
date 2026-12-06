@@ -78,6 +78,18 @@ pub enum Error {
     GzipHeaderMismatch,
     #[error("gzip trailer mismatch: bad CRC32 or uncompressed size")]
     GzipTrailerMismatch,
+    #[error(
+        "The zstd layers inside the first one decompress to more than {limit} bytes, the most that is read from an archive of this size"
+    )]
+    InnerZstdLayersTooLarge { limit: usize },
+    #[error("truncated zstd input")]
+    TruncatedZstd,
+    #[error("zstd decompression failed")]
+    ZstdDecompressionFailed,
+    #[error(
+        "zstd frame needs a window of more than 128 MiB, the most that is decompressed (zstd --long above 27)"
+    )]
+    ZstdWindowTooLarge,
     #[error(transparent)]
     Alloc(#[from] bun_alloc::AllocError),
 }

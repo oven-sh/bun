@@ -1,9 +1,10 @@
-//! A tar reader with the gzip layers in front of it.
+//! A tar reader with the gzip and zstd layers in front of it.
 
 use crate::error::{Error, Result};
 use crate::gzip::{self, Progress};
 use crate::output::Output as _;
 use crate::reader::{Dialect, Entry, Event, Options, Poll, Reader};
+use crate::zstd;
 
 // https://github.com/libarchive/libarchive/blob/27cbc7827172698143e440801fc0ba39ccb4f1f5/libarchive/archive_read_support_filter_gzip.c#L306
 const BLOCK: usize = 64 * 1024;
@@ -18,19 +19,54 @@ enum Place {
     BehindTheLast,
 }
 
+enum Codec {
+    Gzip(gzip::Decoder),
+    /// Only [`MemoryDecoder`] finds one.
+    Zstd(Box<zstd::Decoder>),
+}
+
+impl Codec {
+    fn decode(
+        &mut self,
+        input: &[u8],
+        eof: bool,
+        out: &mut Vec<u8>,
+        limit: usize,
+    ) -> Result<(usize, Progress)> {
+        match self {
+            Self::Gzip(gzip) => gzip.decode(input, eof, out, limit),
+            Self::Zstd(zstd) => zstd.decode(input, eof, out, limit),
+        }
+    }
+
+    fn left_data_for_npm(&self) -> bool {
+        match self {
+            Self::Gzip(gzip) => gzip.left_data_for_npm(),
+            Self::Zstd(_) => false,
+        }
+    }
+
+    fn too_large(&self, limit: usize) -> Error {
+        match self {
+            Self::Gzip(_) => Error::InnerLayersTooLarge { limit },
+            Self::Zstd(_) => Error::InnerZstdLayersTooLarge { limit },
+        }
+    }
+}
+
 struct Layer {
-    gzip: gzip::Decoder,
+    codec: Codec,
     out: Vec<u8>,
     pos: usize,
     done: bool,
 }
 
 impl Layer {
-    fn new(dialect: Dialect) -> Result<Self> {
+    fn new(codec: Codec) -> Result<Self> {
         let mut out = Vec::new();
         out.try_reserve_exact(BLOCK)?;
         Ok(Self {
-            gzip: gzip::Decoder::new(dialect),
+            codec,
             out,
             pos: 0,
             done: false,
@@ -50,6 +86,8 @@ pub struct Decoder {
     /// What the layers behind the first have put out, and may.
     inner_output: usize,
     inner_output_limit: usize,
+    /// The same, for a zstd layer.
+    inner_zstd_output_limit: usize,
 }
 
 impl Decoder {
@@ -57,13 +95,16 @@ impl Decoder {
     pub fn new(options: Options, gzip: bool) -> Result<Self> {
         let mut layers = Vec::new();
         if gzip {
-            layers.push(Layer::new(options.dialect)?);
+            layers.push(Layer::new(Codec::Gzip(gzip::Decoder::new(
+                options.dialect,
+            )))?);
         }
         Ok(Self {
             layers,
             tar: Reader::new(options),
             inner_output: 0,
             inner_output_limit: usize::MAX,
+            inner_zstd_output_limit: usize::MAX,
         })
     }
 
@@ -108,7 +149,7 @@ impl Decoder {
                 None => (input.get(used_total..).unwrap_or_default(), eof),
             };
             let before = layer.out.len();
-            let mut decoded = layer.gzip.decode(
+            let mut decoded = layer.codec.decode(
                 source,
                 source_eof,
                 &mut layer.out,
@@ -117,10 +158,12 @@ impl Decoder {
             if index > 0 {
                 let produced = layer.out.len().saturating_sub(before);
                 self.inner_output = self.inner_output.saturating_add(produced);
-                if self.inner_output > self.inner_output_limit {
-                    decoded = Err(Error::InnerLayersTooLarge {
-                        limit: self.inner_output_limit,
-                    });
+                let limit = match layer.codec {
+                    Codec::Gzip(_) => self.inner_output_limit,
+                    Codec::Zstd(_) => self.inner_zstd_output_limit,
+                };
+                if self.inner_output > limit {
+                    decoded = Err(layer.codec.too_large(limit));
                 }
             }
             let (used, progress) = match decoded {
@@ -169,7 +212,11 @@ impl Decoder {
             Err(
                 error @ (Error::Alloc(_)
                 | Error::InnerLayersTooLarge { .. }
-                | Error::GzipHeaderMismatch),
+                | Error::GzipHeaderMismatch
+                | Error::InnerZstdLayersTooLarge { .. }
+                | Error::TruncatedZstd
+                | Error::ZstdDecompressionFailed
+                | Error::ZstdWindowTooLarge),
             ) => Err(error),
             Err(_) => {
                 if let Some(layer) = self.layers.get_mut(index) {
@@ -194,7 +241,7 @@ impl Decoder {
                 None => (input, true),
             };
             let source = source.get(header_len..).unwrap_or_default();
-            let (used, progress) = layer.gzip.decode(source, source_eof, &mut layer.out, 0)?;
+            let (used, progress) = layer.codec.decode(source, source_eof, &mut layer.out, 0)?;
             header_len = header_len.saturating_add(used);
             match progress {
                 Progress::Done => return Ok((used_total, false)),
@@ -243,7 +290,7 @@ impl Decoder {
                     };
                 }
                 Poll::EndOfArchive
-                    if layer.gzip.left_data_for_npm() && !self.tar.found_end_marker() =>
+                    if layer.codec.left_data_for_npm() && !self.tar.found_end_marker() =>
                 {
                     return Err(Error::DataBehindGzip);
                 }
@@ -287,8 +334,13 @@ fn inner_output_limit(archive: &[u8]) -> usize {
     archive.len().saturating_mul(1032).max(64 * MIB)
 }
 
+/// The same for zstd, which makes a block of 128 KiB of 4 bytes.
+fn inner_zstd_output_limit(archive: &[u8]) -> usize {
+    archive.len().saturating_mul(32768).max(64 * MIB)
+}
+
 impl<'a> MemoryDecoder<'a> {
-    /// Fails for what is not an archive, and if the first block of a gzip layer does not decompress.
+    /// Fails for what is not an archive, and if the first block of a layer does not decompress.
     pub fn new(data: &'a [u8], options: Options) -> Result<Self> {
         let mut this = Self {
             data,
@@ -297,6 +349,7 @@ impl<'a> MemoryDecoder<'a> {
             holes: 0,
         };
         this.decoder.inner_output_limit = inner_output_limit(data);
+        this.decoder.inner_zstd_output_limit = inner_zstd_output_limit(data);
         let max_layers = match options.dialect {
             Dialect::General => MAX_LAYERS,
             Dialect::Npm => 1,
@@ -304,14 +357,19 @@ impl<'a> MemoryDecoder<'a> {
         loop {
             let rest = data.get(this.pos..).unwrap_or_default();
             let layers = &mut this.decoder.layers;
-            if !gzip::starts_like_header(layers.last().map_or(rest, Layer::unread)) {
+            let source = layers.last().map_or(rest, Layer::unread);
+            let codec = if gzip::starts_like_header(source) {
+                Codec::Gzip(gzip::Decoder::new(options.dialect))
+            } else if options.zstd && zstd::starts_like_frame(source) {
+                Codec::Zstd(Box::new(zstd::Decoder::new()))
+            } else {
                 break;
-            }
-            layers.push(Layer::new(options.dialect)?);
+            };
+            layers.push(Layer::new(codec)?);
             let top = layers.len().saturating_sub(1);
-            let (used, is_gzip) = this.decoder.read_first_header(top, rest)?;
+            let (used, is_compressed) = this.decoder.read_first_header(top, rest)?;
             this.pos = this.pos.saturating_add(used);
-            if !is_gzip {
+            if !is_compressed {
                 this.decoder.layers.pop();
                 break;
             }

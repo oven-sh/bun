@@ -9,6 +9,7 @@ import type { SocketAddress } from "node:net";
 import { connect, QuicEndpoint, type SessionOptions } from "node:quic";
 import { connect as connectTLS } from "node:tls";
 import { join } from "path";
+import { isRefused } from "../../../_util/until-refused";
 import { frames, tamperingRelay } from "../../node/quic/tampering-relay";
 
 // Native HTTP/3 fetch wrapper. Every request in this file forces
@@ -381,16 +382,17 @@ describe.concurrent("Bun.serve HTTP/3", () => {
   });
 
   test.serial("http1: false rejects HTTP/1.1 but accepts HTTP/3", async () => {
-    await using server = serveFixture(String(fixtureDir!), { http1: false });
-    const port = server.port!;
-    const h3 = await fetchH3(port, "/hello");
-    expect(h3.status).toBe(200);
-    expect(h3.headers.get("x-proto")).toBe("h3");
-    expect(await h3.text()).toBe("hello over h3");
-    // TCP listener should not be bound at all
-    await expect(
-      fetch(`https://127.0.0.1:${port}/hello`, { tls: { rejectUnauthorized: false } } as RequestInit),
-    ).rejects.toMatchObject({ code: "ECONNREFUSED" });
+    // TCP listener should not be bound at all. Another program has some of the ports, the server would have all of them.
+    let refused = false;
+    for (let i = 0; i < 32 && !refused; i++) {
+      await using server = serveFixture(String(fixtureDir!), { http1: false });
+      const h3 = await fetchH3(server.port!, "/hello");
+      expect(h3.status).toBe(200);
+      expect(h3.headers.get("x-proto")).toBe("h3");
+      expect(await h3.text()).toBe("hello over h3");
+      refused = await isRefused(server.port!);
+    }
+    expect(refused).toBe(true);
   });
 
   // With http1:false the TCP listen socket is never created, so server.url /
@@ -3107,8 +3109,9 @@ describe("Bun.serve HTTP/3 stop()", () => {
     expect(result).toEqual({ stdout: "first,second\n", stderr: "", exitCode: 0 });
   });
 
-  // 1 MB takes several round trips of acknowledgements.
-  test.concurrent("delivers a response in flight before the process exits", async () => {
+  // 1 MB takes several round trips of acknowledgements. It overflows the one UDP socket of fetch(), so it does not run
+  // beside the next tests, whose servers are gone before they can send again what was dropped.
+  test("delivers a response in flight before the process exits", async () => {
     const expected = Buffer.alloc(1024 * 1024, "abcdefghijklmnop");
     await using proc = Bun.spawn({
       cmd: [

@@ -324,11 +324,9 @@ pub(crate) enum SinkHandle {
     S3Upload(bun_ptr::BackRef<s3::multipart::NetworkSink>),
     FileSink(bun_ptr::BackRef<file_sink::FileSink>),
     HTMLRewriter(bun_ptr::BackRef<crate::api::html_rewriter::RewriterPipe>),
-    HttpResponse(bun_ptr::BackRef<streams::HTTPResponseSink, bun_ptr::Mut>),
-    HttpsResponse(bun_ptr::BackRef<streams::HTTPSResponseSink, bun_ptr::Mut>),
 }
 
-use bun_removable_features::{removable_body, removable_body_of_either};
+use bun_removable_features::removable_body;
 
 impl SinkHandle {
     #[inline]
@@ -342,7 +340,7 @@ impl SinkHandle {
     }
 
     /// SAFETY: every non-None variant's pointee is alive for as long as this handle is installed.
-    pub(crate) fn write(&self, data: &streams::Result<'_>) -> streams::Writable {
+    pub(crate) fn write(&self, data: &streams::Result<'_>) -> streams::Writable<'static> {
         match *self {
             SinkHandle::None => streams::Writable::Done,
             SinkHandle::ServerResponse(any) => {
@@ -350,19 +348,13 @@ impl SinkHandle {
             }
             SinkHandle::FetchRequestBody(mut p) => removable_body!(Fetch, Abort, {
                 // SAFETY: live backref; ByteStream clears sink before free.
-                unsafe { p.get_mut() }.write(data)
+                unsafe { p.get_mut() }.write(data).without_promise()
             }),
-            SinkHandle::S3Upload(p) => removable_body!(S3Client, Abort, { p.write(data) }),
-            SinkHandle::FileSink(p) => p.ref_guard().write(data),
+            SinkHandle::S3Upload(p) => {
+                removable_body!(S3Client, Abort, { p.write(data).without_promise() })
+            }
+            SinkHandle::FileSink(p) => p.ref_guard().write(data).without_promise(),
             SinkHandle::HTMLRewriter(p) => removable_body!(HtmlRewriter, Abort, { p.write(data) }),
-            SinkHandle::HttpResponse(mut p) => removable_body_of_either!(Serve, WebStreams, {
-                // SAFETY: live backref; transform detaches before the JSSink is finalized.
-                unsafe { p.get_mut() }.write(data)
-            }),
-            SinkHandle::HttpsResponse(mut p) => removable_body_of_either!(Serve, WebStreams, {
-                // SAFETY: live backref; transform detaches before the JSSink is finalized.
-                unsafe { p.get_mut() }.write(data)
-            }),
         }
     }
 
@@ -388,8 +380,6 @@ impl SinkHandle {
             SinkHandle::HTMLRewriter(p) => {
                 removable_body!(HtmlRewriter, Abort, { p.end_from_stream(err) })
             }
-            SinkHandle::HttpResponse(_) => {}
-            SinkHandle::HttpsResponse(_) => {}
         }
     }
 }

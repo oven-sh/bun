@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { listen, QuicError } from "node:quic";
 import zlib from "node:zlib";
+import { isRefused } from "../../../_util/until-refused";
 import { frames, tamperingRelay } from "../../node/quic/tampering-relay";
 
 // In-process server with `http1: false` so the build under test binds UDP only.
@@ -17,8 +18,8 @@ let base: string;
 const big = Buffer.alloc(256 * 1024, "abcdefghijklmnop");
 const { liveCounts } = fetchH3Internals;
 
-beforeAll(async () => {
-  server = Bun.serve({
+const serve = () =>
+  Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
     tls,
@@ -165,15 +166,16 @@ beforeAll(async () => {
     },
     fetch: () => new Response("not found", { status: 404 }),
   });
-  base = `https://127.0.0.1:${server.port}`;
 
-  // Gate the suite: plain HTTPS over TCP must be refused.
-  let tcpReached = false;
-  try {
-    await fetch(`${base}/hello`, { tls: { rejectUnauthorized: false } });
-    tcpReached = true;
-  } catch {}
-  if (tcpReached) throw new Error("server accepted TCP; http1:false not honoured — suite would not prove HTTP/3");
+// Gate the suite: TCP must be refused. Another program has some of the ports, the server would have all of them.
+beforeAll(async () => {
+  for (let i = 0; i < 32; i++) {
+    server = serve();
+    base = `https://127.0.0.1:${server.port}`;
+    if (await isRefused(server.port!)) return;
+    server.stop(true);
+  }
+  throw new Error("server accepted TCP; http1:false not honoured — suite would not prove HTTP/3");
 });
 
 // Don't await: the H3 client's pooled session to this origin stays open
@@ -2170,20 +2172,23 @@ describe("per-request tls options over http3", () => {
   });
 });
 
-// https://github.com/oven-sh/bun/issues/32234
-test("connects to a server with an Ed25519 certificate", async () => {
-  const fixtures = join(import.meta.dir, "..", "..", "node", "tls", "fixtures");
+test.each([
+  // https://github.com/oven-sh/bun/issues/32234
+  ["Ed25519", "tls/fixtures/ed25519-cert.pem", "tls/fixtures/ed25519-key.pem"],
+  ["ML-DSA-87", "tls/fixtures/ml-dsa-87-cert.pem", "test/fixtures/keys/ml_dsa_87_private_seed_only.pem"],
+])("connects to a server with an %s certificate", async (name, certFile, keyFile) => {
+  const node = join(import.meta.dir, "..", "..", "node");
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
-    tls: { key: Bun.file(join(fixtures, "ed25519-key.pem")), cert: Bun.file(join(fixtures, "ed25519-cert.pem")) },
+    tls: { key: Bun.file(join(node, keyFile)), cert: Bun.file(join(node, certFile)) },
     http3: true,
     http1: false,
-    fetch: () => new Response("ed25519 over h3"),
+    fetch: () => new Response(`${name} over h3`),
   });
   try {
     const res = await fetch(`https://127.0.0.1:${server.port}/`, h3);
-    expect(await res.text()).toBe("ed25519 over h3");
+    expect(await res.text()).toBe(`${name} over h3`);
   } finally {
     // As in afterAll: the pooled session drains on lsquic's idle timeout, so stop(true) is not awaited.
     server.stop(true);

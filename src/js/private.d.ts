@@ -1206,7 +1206,8 @@ declare namespace $Node {
     ref(): void;
     unref(): void;
     reload(options: { socket: object }): void;
-    getsockname(out: SocketName): undefined;
+    /** 0, or the negative errno of a listener that has stopped. */
+    getsockname(out: SocketName): number;
     /** `node:net` stores it on the handle, where `node:cluster` and tests wrap it. */
     onconnection?: (err: number, clientHandle: SocketHandle<Socket>) => void;
   }

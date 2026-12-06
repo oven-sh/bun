@@ -52,6 +52,7 @@ const {
   kSharesWrites,
   kForeignListener,
   kHandleClosed,
+  kListenOnHandle,
   kPreHandshakeWrite,
   kReadStop,
   kSecureConnectDone,
@@ -3347,6 +3348,12 @@ Server.prototype[kForeignListener] = function (SocketClass, onAccepted, onSecure
   return [serverHandlersFor(this), { _handle: { [owner_symbol]: this, onconnection } }];
 };
 
+// node:http's listen(handle). Its server owns the listener as a net.Server does, and onconnection gives it the connections.
+Server.prototype[kListenOnHandle] = function (options) {
+  if (!takeListener(this, options)) throw missingPortOrPath(options);
+  this[bunSocketServerOptions] = { [kSocketClass]: Socket };
+};
+
 Server.prototype.ref = function ref() {
   this._unref = false;
   this._handle?.ref();
@@ -3532,14 +3539,12 @@ function listenWithOptions(server, options, backlog, onListen) {
     hostname = path;
     port = undefined;
   } else if (!("port" in options) && !("path" in options)) {
-    let message = 'The argument \'options\' must have the property "port" or "path"';
-    try {
-      message = `${message}. Received ${JSON.stringify(options)}`;
-    } catch {}
-
-    const error = new TypeError(message);
-    error.code = "ERR_INVALID_ARG_VALUE";
-    throw error;
+    if (!takeListener(server, options)) throw missingPortOrPath(options);
+    // A tls.Server wraps each connection in its 'connection' listener, as it does one that is emitted to it.
+    server[bunSocketServerOptions][kSocketClass] = Socket;
+    if (onListen != null) server.once("listening", onListen);
+    announceListening(server);
+    return;
   } else {
     let message = "The argument 'options' is invalid";
     try {
@@ -3638,6 +3643,48 @@ function listenWithOptions(server, options, backlog, onListen) {
     const { listenException } = require("internal/net/errors");
     failToListen(server, listenException(err, address, path != null ? -1 : port));
   }
+}
+
+// Whether `handle` is what a net.Server accepts plain connections with. A listener that does TLS would hand on what it decrypted,
+// and a worker of node:cluster has to tell the primary about the server that listens.
+function isPlainListener(handle) {
+  const owner = handle[owner_symbol];
+  return (
+    owner != null &&
+    owner._handle === handle &&
+    typeof handle.stop === "function" &&
+    owner[bunSocketServerOptions]?.[kSocketClass] === Socket &&
+    !owner[kClusterHandle]
+  );
+}
+
+// listen(handle), one level down: https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2301-L2311
+// Both servers have the one listener, and the one that listened last gets its connections, as in Node. False if `options` names none.
+function takeListener(server, options) {
+  const handle = options._handle || options.handle || options;
+  if (!isPlainListener(handle)) return false;
+  server._handle = handle;
+  handle[owner_symbol] = server;
+  handle.onconnection = onconnection;
+  // What open() of the handler table gets for each connection that the listener accepts.
+  handle.data = server;
+  // https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2188
+  server._connectionKey = "-1:null:-1";
+  if (server._unref) handle.unref();
+  return true;
+}
+
+function missingPortOrPath(options) {
+  let message = 'The argument \'options\' must have the property "port" or "path"';
+  try {
+    // At most 128 characters, as in Node. A server that came as the handle has its options in it.
+    const received = `${JSON.stringify(options)}`;
+    message = `${message}. Received ${received.length > 128 ? `${received.slice(0, 128)}...` : received}`;
+  } catch {}
+
+  const error = new TypeError(message);
+  error.code = "ERR_INVALID_ARG_VALUE";
+  return error;
 }
 
 function publishListenError(server, error) {

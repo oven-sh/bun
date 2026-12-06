@@ -1,9 +1,21 @@
 import { closeSync, existsSync, openSync, realpathSync } from "fs";
-import { bunEnv, bunExe, compileFixture, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  compileFixture,
+  isASAN,
+  isDebug,
+  isLinux,
+  isWindows,
+  tempDir,
+  tls as tlsOptions,
+} from "harness";
 import { AddressInfo, BlockList, connect, createServer, Server, Socket } from "net";
 import { createTest } from "node-harness";
 import { once } from "node:events";
 import http from "node:http";
+import http2 from "node:http2";
+import tls from "node:tls";
 import { getSystemErrorName } from "node:util";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -1379,5 +1391,132 @@ describe("net.Server.listen() with no host", () => {
       stderr: "",
       exitCode: 0,
     });
+  });
+});
+
+// listen() takes the listener of a net.Server that listens, as in Node. The servers then share it: the one that listened
+// last gets the connections, and close() of any of them closes it.
+describe("server.listen(handle)", () => {
+  const readAll = (socket: Socket) =>
+    new Promise<string>((resolve, reject) => {
+      let data = "";
+      socket.setEncoding("utf8");
+      socket.on("data", chunk => (data += chunk));
+      socket.on("end", () => resolve(data));
+      socket.on("error", reject);
+    });
+  // None of these clients sends anything first, except the ones of HTTP/2.
+  const plainAnswer = (port: number) => readAll(connect(port, "127.0.0.1"));
+  const tlsAnswer = (port: number) => readAll(tls.connect({ port, host: "127.0.0.1", rejectUnauthorized: false }));
+  const http2Answer = async (port: number, scheme = "http") => {
+    const session = http2.connect(`${scheme}://127.0.0.1:${port}`, { rejectUnauthorized: false });
+    try {
+      let data = "";
+      const stream = session.request({ ":path": "/" }).setEncoding("utf8");
+      stream.on("data", chunk => (data += chunk));
+      await once(stream, "end");
+      return data;
+    } finally {
+      session.close();
+    }
+  };
+  const listeningServer = async <T extends Server>(server: T) => {
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    return server;
+  };
+
+  it.each([
+    ["net.Server", () => createServer(socket => void socket.end("second")), plainAnswer],
+    ["tls.Server", () => tls.createServer(tlsOptions, socket => void socket.end("second")), tlsAnswer],
+    ["Http2Server", () => http2.createServer((req, res) => void res.end("second")), http2Answer],
+    [
+      "Http2SecureServer",
+      () => http2.createSecureServer(tlsOptions, (req, res) => void res.end("second")),
+      (port: number) => http2Answer(port, "https"),
+    ],
+  ] as const)("a %s gets the connections of the listener that it is given", async (_name, create, answer) => {
+    const first = await listeningServer(createServer(socket => void socket.end("first")));
+    const second: Server = create();
+    try {
+      const { port } = first.address() as AddressInfo;
+      expect(await plainAnswer(port)).toBe("first");
+
+      const listened = Promise.withResolvers<unknown[]>();
+      expect(second.listen(first, (...args: unknown[]) => listened.resolve(args))).toBe(second);
+      expect(await listened.promise).toEqual([]);
+      expect({
+        listening: second.listening,
+        address: second.address(),
+        // @ts-expect-error `_handle` is not in the types.
+        sharesHandle: second._handle === first._handle,
+      }).toEqual({ listening: true, address: first.address(), sharesHandle: true });
+      expect(await answer(port)).toBe("second");
+    } finally {
+      second.close();
+      first.close();
+    }
+  });
+
+  it("the server that listened last gets the connections, and close() of any server closes the listener", async () => {
+    const first = await listeningServer(createServer(socket => void socket.end("first")));
+    const second = createServer(socket => void socket.end("second"));
+    const third = createServer(socket => void socket.end("third"));
+    try {
+      const { port } = first.address() as AddressInfo;
+      await once(second.listen(first), "listening");
+      // @ts-expect-error `_handle` is not in the types.
+      await once(third.listen({ handle: second._handle }), "listening");
+      expect(await plainAnswer(port)).toBe("third");
+
+      await once(second.close(), "close");
+      await expect(plainAnswer(port)).rejects.toMatchObject({ code: "ECONNREFUSED" });
+      // The two other servers still have the handle, which is closed.
+      expect({ first: first.listening, third: third.listening }).toEqual({ first: true, third: true });
+      expect(() => third.address()).toThrow(expect.objectContaining({ code: "EBADF", syscall: "address" }));
+    } finally {
+      third.close();
+      second.close();
+      first.close();
+    }
+  });
+
+  // Node takes a handle that has closed and emits 'error', and the handle of a tls.Server gives it the bytes as they came.
+  // Here that listener decrypts, and what an http.Server listens with belongs to Bun.serve.
+  it("throws ERR_INVALID_ARG_VALUE for what names no listener of plain connections", async () => {
+    const closed = await listeningServer(createServer());
+    await once(closed.close(), "close");
+    const open = await listeningServer(createServer());
+    const secure = await listeningServer(tls.createServer(tlsOptions));
+    const web = http.createServer();
+    await once(web.listen(0, "127.0.0.1"), "listening");
+    try {
+      const refused = expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" });
+      for (const create of [createServer, http.createServer]) {
+        for (const [name, handle] of [
+          ["a server that has closed", closed],
+          ["a server under `handle`", { handle: open }],
+          ["a tls.Server", secure],
+          ["an http.Server", web],
+        ] as const) {
+          const server = create();
+          expect(() => server.listen(handle), `${create.name}: ${name}`).toThrow(refused);
+          expect(server.listening, `${create.name}: ${name}`).toBe(false);
+        }
+      }
+
+      const server = createServer().listen(open);
+      expect(() => server.listen(open)).toThrow(expect.objectContaining({ code: "ERR_SERVER_ALREADY_LISTEN" }));
+    } finally {
+      open.close();
+      secure.close();
+      web.close();
+    }
+  });
+
+  it("the error for options with no handle, port or path shows at most 128 characters of them, as in Node", () => {
+    const options = { exclusive: true, note: Buffer.alloc(300, "n").toString() };
+    expect(() => createServer().listen(options)).toThrow(
+      `The argument 'options' must have the property "port" or "path". Received ${JSON.stringify(options).slice(0, 128)}...`,
+    );
   });
 });

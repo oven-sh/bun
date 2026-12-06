@@ -2010,6 +2010,10 @@ net[Server][prototype][Symbol(kForeignListener)] cew function
 net[Server][prototype][Symbol(kForeignListener)]: function function name="" length=3 above=Function extensible=true
 net[Server][prototype][Symbol(kForeignListener)][length] c-- number
 net[Server][prototype][Symbol(kForeignListener)][name] c-- string
+net[Server][prototype][Symbol(kListenOnHandle)] cew function
+net[Server][prototype][Symbol(kListenOnHandle)]: function function name="" length=1 above=Function extensible=true
+net[Server][prototype][Symbol(kListenOnHandle)][length] c-- number
+net[Server][prototype][Symbol(kListenOnHandle)][name] c-- string
 net[Server][prototype][Symbol(Symbol.asyncDispose)] cew function
 net[Server][prototype][Symbol(Symbol.asyncDispose)]: function function name="" length=0 above=Function extensible=true
 net[Server][prototype][Symbol(Symbol.asyncDispose)][length] c-- number
@@ -4236,7 +4240,7 @@ net.Socket level 3: constructor:c-w destroy:cew _undestroy:cew _destroy:cew push
 net.Socket level 4: constructor:c-w pipe:cew eventNames:cew
 net.Socket level 5: setMaxListeners:cew constructor:cew getMaxListeners:cew emit:cew addListener:cew on:cew prependListener:cew once:cew prependOnceListener:cew removeListener:cew off:cew removeAllListeners:cew listeners:cew rawListeners:cew listenerCount:cew eventNames:cew _eventsCount:cew Symbol(kCapture):cew
 net.Server level 0: _events:cew _eventsCount:cew _maxListeners:cew _connections:cew _handle:cew _usingWorkers:cew workers:cew _unref:cew allowHalfOpen:cew keepAlive:cew keepAliveInitialDelay:cew highWaterMark:cew pauseOnConnect:cew noDelay:cew Symbol(shapeMode):cew Symbol(kCapture):cew Symbol(::bunnetserveroptions::):cew
-net.Server level 1: constructor:c-w listening:--a ref:cew unref:cew close:cew _emitCloseIfDrained:cew address:cew getConnections:cew listen:cew getsockname:cew Symbol(kForeignListener):cew Symbol(Symbol.asyncDispose):cew Symbol(kRealListen):cew Symbol(nodejs.rejection):cew Symbol(kClusterFauxListen):cew Symbol(kArmHandshakeTimeout):cew
+net.Server level 1: constructor:c-w listening:--a ref:cew unref:cew close:cew _emitCloseIfDrained:cew address:cew getConnections:cew listen:cew getsockname:cew Symbol(kForeignListener):cew Symbol(kListenOnHandle):cew Symbol(Symbol.asyncDispose):cew Symbol(kRealListen):cew Symbol(nodejs.rejection):cew Symbol(kClusterFauxListen):cew Symbol(kArmHandshakeTimeout):cew
 net.Server level 2: setMaxListeners:cew constructor:cew getMaxListeners:cew emit:cew addListener:cew on:cew prependListener:cew once:cew prependOnceListener:cew removeListener:cew off:cew removeAllListeners:cew listeners:cew rawListeners:cew listenerCount:cew eventNames:cew _eventsCount:cew Symbol(kCapture):cew
 http.Agent level 0: _events:cew _eventsCount:cew _maxListeners:cew options:cew defaultPort:cew protocol:cew requests:cew sockets:cew freeSockets:cew keepAliveMsecs:cew keepAlive:cew maxSockets:cew maxFreeSockets:cew scheduling:cew maxTotalSockets:cew totalSocketCount:cew agentKeepAliveTimeoutBuffer:cew Symbol(shapeMode):cew Symbol(kCapture):cew
 http.Agent level 1: constructor:c-w createConnection:cew getName:cew addRequest:cew createSocket:cew removeSocket:cew keepSocketAlive:cew reuseSocket:cew destroy:cew

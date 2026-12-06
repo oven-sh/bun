@@ -84,6 +84,56 @@ describe.each([
       server.close();
     }
   });
+
+  // The handle of a net.Server that listens, as it arrives over IPC. The server that listens on it last gets its connections.
+  it("serves on the listener of a net.Server that it is given", async () => {
+    const listener = createNetServer();
+    await once(listener.listen(0, "127.0.0.1"), "listening");
+    const { port } = listener.address() as AddressInfo;
+    const server = create(_name === "https" ? tlsCert : {}, (req, res) => {
+      res.end(`${req.url} ${"encrypted" in req.socket}`);
+    });
+    try {
+      const listened = Promise.withResolvers<unknown[]>();
+      expect(server.listen(listener, (...args: unknown[]) => listened.resolve(args))).toBe(server);
+      expect(await listened.promise).toEqual([]);
+      expect({ listening: server.listening, address: server.address() }).toEqual({
+        listening: true,
+        address: listener.address(),
+      });
+      expect(() => server.listen(0)).toThrow(expect.objectContaining({ code: "ERR_SERVER_ALREADY_LISTEN" }));
+
+      const response = Promise.withResolvers<string>();
+      (_name === "https" ? https : http)
+        .get({ port, host: "127.0.0.1", path: "/on-handle", agent: false, rejectUnauthorized: false }, res => {
+          text(res).then(response.resolve, response.reject);
+        })
+        .on("error", response.reject);
+      expect(await response.promise).toBe(`/on-handle ${_name === "https"}`);
+
+      await once(server.close(), "close");
+      expect({ listening: server.listening, address: server.address() }).toEqual({ listening: false, address: null });
+      // The net.Server still has the handle, which the other server closed.
+      expect(() => listener.address()).toThrow(expect.objectContaining({ code: "EBADF" }));
+    } finally {
+      server.close();
+      listener.close();
+    }
+  });
+
+  it("throws ERR_INVALID_ARG_VALUE for a server under `handle`, which is no handle", async () => {
+    const listener = createNetServer();
+    await once(listener.listen(0, "127.0.0.1"), "listening");
+    try {
+      const server = create();
+      expect(() => server.listen({ handle: listener } as any)).toThrow(
+        expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_ARG_VALUE" }),
+      );
+      expect(server.listening).toBe(false);
+    } finally {
+      listener.close();
+    }
+  });
 });
 
 function listen(server: Server, protocol: string = "http"): Promise<URL> {

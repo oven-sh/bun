@@ -6,7 +6,7 @@ interface UDPSocket {
 interface IpcSendOptions {
   keepOpen?: boolean;
 }
-/** What this file reads of an `http.Server` (node/_http_server.ts). `_handle` is what `Bun.serve` returned, while it listens. */
+/** What this file reads of an `http.Server` (node/_http_server.ts). While it listens, `_handle` is what `Bun.serve` returned, or the listener that `listen(handle)` took. */
 interface HttpServer {
   [kHttpRealListen: symbol]: unknown;
   _handle: object | null;

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/net/symbols.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 d1a05b44370e4cf4511a78957b3271431766223915d6055f88007050b20a7b2f.
+// Written against that file with the SHA-256 cdcecaa7557dea801d3c7068aea6a3cadf57b83d71155df0a2ff24f39c188208.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 export default {
@@ -15,8 +15,10 @@ export default {
   kForeignListener: Symbol("kForeignListener"),
   // A function that node:http puts on a socket it handed to 'connect' or 'upgrade'. net.Socket calls it when the connection has closed.
   kHandleClosed: Symbol("kHandleClosed"),
-  // http.Server.prototype method: it listens through Bun.serve. Only a server whose `_handle` is what Bun.serve returned has it.
+  // http.Server.prototype method: it listens through Bun.serve. child_process knows a server of node:http by it.
   kHttpRealListen: Symbol("kRealListen"),
+  // net.Server.prototype method. node:http calls it on its own server for listen(handle).
+  kListenOnHandle: Symbol("kListenOnHandle"),
   kPreHandshakeWrite: Symbol("kPreHandshakeWrite"),
   // net.Socket.prototype method for child_process: Node's handle.readStop().
   kReadStop: Symbol("kReadStop"),
@@ -56,6 +58,7 @@ export default {
   readonly kForeignListener: unique symbol;
   readonly kHandleClosed: unique symbol;
   readonly kHttpRealListen: unique symbol;
+  readonly kListenOnHandle: unique symbol;
   readonly kPreHandshakeWrite: unique symbol;
   readonly kReadStop: unique symbol;
   readonly kSecureConnectDone: unique symbol;

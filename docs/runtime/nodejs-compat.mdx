@@ -55,7 +55,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:http`](https://nodejs.org/api/http.html)
 
-🟢 Fully implemented. `http.Server` does not extend `net.Server`. `listen({ fd })` is not supported on Windows. Bun ignores `listen(handle)` and the `ipv6Only` option of `listen()`.
+🟢 Fully implemented. `http.Server` does not extend `net.Server`. `listen({ fd })` is not supported on Windows. `listen(handle)` accepts a `net.Server` that is listening, such as one received over IPC. A server that listens this way does not run on Bun's native HTTP server, so each request uses more CPU. Bun ignores the `ipv6Only` option of `listen()`.
 
 ### [`node:https`](https://nodejs.org/api/https.html)
 
@@ -111,7 +111,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:child_process`](https://nodejs.org/api/child_process.html)
 
-🟡 IPC can send `net.Socket`, `net.Server` and `dgram.Socket` handles (including to and from Node.js processes), but not `http` server sockets. `serialization: "advanced"` only works between Bun processes, so use JSON serialization for Node.js ↔ Bun IPC. Missing `subprocess.channel.ref()`/`unref()`. You cannot pass a child's `stdout`/`stderr` as another child's `stdio`, and `spawnSync` does not return extra `stdio` pipes in `output`.
+🟡 IPC can send `net.Socket`, `net.Server`, `http.Server`, `https.Server` and `dgram.Socket` handles (including to and from Node.js processes). An `http.Server` or `https.Server` arrives as a `net.Server`, as in Node.js. `serialization: "advanced"` only works between Bun processes, so use JSON serialization for Node.js ↔ Bun IPC. Missing `subprocess.channel.ref()`/`unref()`. You cannot pass a child's `stdout`/`stderr` as another child's `stdio`, and `spawnSync` does not return extra `stdio` pipes in `output`.
 
 ### [`node:cluster`](https://nodejs.org/api/cluster.html)
 
@@ -135,7 +135,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:net`](https://nodejs.org/api/net.html)
 
-🟢 Fully implemented, including `BlockList`, `SocketAddress`, `autoSelectFamily`, Unix domain sockets and `server.listen({ fd })`. `new net.Socket({ fd })` cannot read from an existing file descriptor (only write-only wrapping works). `server.listen(handle)` only accepts `{ fd }`. Missing `blockList.toJSON()`/`fromJSON()`.
+🟢 Fully implemented, including `BlockList`, `SocketAddress`, `autoSelectFamily`, Unix domain sockets and `server.listen({ fd })`. `new net.Socket({ fd })` cannot read from an existing file descriptor (only write-only wrapping works). `server.listen(handle)` accepts `{ fd }` and a `net.Server` that is listening. It throws `ERR_INVALID_ARG_VALUE` for a `tls.Server` and for an `http.Server`. Missing `blockList.toJSON()`/`fromJSON()`.
 
 ### [`node:perf_hooks`](https://nodejs.org/api/perf_hooks.html)
 

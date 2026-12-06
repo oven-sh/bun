@@ -15,7 +15,8 @@ export const Listener = b.class({
   proto: {
     data: { getter: b.any, setter: { capability: "js" }, capability: "heap" },
     fd: { getter: b.any.returning("number"), capability: "heap" },
-    getsockname: { args: { out: b.any }, capability: "js", throws: true },
+    /** Like the handle of Node: 0, or the negative errno of a listener that has stopped. */
+    getsockname: { args: { out: b.any }, returns: b.i32, capability: "js", throws: true },
     hostname: { getter: b.string.utf8.optional, cache: true },
     port: { getter: b.u16.optional, pure: true },
     ref: { capability: "js", passThis: true },

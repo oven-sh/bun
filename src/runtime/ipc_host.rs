@@ -105,9 +105,6 @@ pub(crate) fn do_send(
     from: FromEnum,
     peer_pid: u32,
 ) -> JsResult<bool> {
-    #[cfg(not(windows))]
-    let _ = peer_pid;
-
     let mut is_internal = IsInternal::External;
     if handle.is_callable() {
         callback = handle;

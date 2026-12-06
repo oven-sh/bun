@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c45b30b12ab6552a01ba06c8a1e8ea8ef4448dac3745fe9bbd2b9dc93e231d8a.
+// Written against that file with the SHA-256 6c92e7e55fd4e94e8b7813b0011e1fddf0db9fb4e3ec2ce03c0a879b3585bebe.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -85,6 +85,7 @@ const http = require("internal/http");
 const netSymbols = require("internal/net/symbols");
 const kForeignListener: typeof netSymbols.kForeignListener = netSymbols.kForeignListener;
 const kHandleClosed: typeof netSymbols.kHandleClosed = netSymbols.kHandleClosed;
+const kListenOnHandle: typeof netSymbols.kListenOnHandle = netSymbols.kListenOnHandle;
 const kSharesWrites: typeof netSymbols.kSharesWrites = netSymbols.kSharesWrites;
 const readInProgress = netSymbols.readInProgress;
 const kSNIContexts: typeof netSymbols.kSNIContexts = netSymbols.kSNIContexts;
@@ -491,6 +492,11 @@ function emitListeningNextTick(self: $Node.HttpServer, hostname: string | undefi
   self.emit("listening", null, hostname, port);
 }
 
+function emitListeningOnHandleNextTick(self: $Node.HttpServer) {
+  if (!self._handle || isStoppedModuleGraphRunning()) return;
+  self.emit("listening");
+}
+
 const onRequestStartChannel = builtinChannel("http.server.request.start");
 const onResponseCreatedChannel = builtinChannel("http.server.response.created");
 const onResponseFinishChannel = builtinChannel("http.server.response.finish");
@@ -675,8 +681,8 @@ declare global {
       /** The listener that `createServer()` was given. A request goes to it by value while it is all that `emit("request")` would call. */
       $requestListener: RequestListener | undefined;
       readonly listening: boolean;
-      /** The native server while it listens, for those who ask whether there is one. */
-      _handle: NativeHTTPServer | null;
+      /** The native server while it listens, or the listener of a net.Server that `listen(handle)` took. */
+      _handle: NativeHTTPServer | ListenerHandle | null;
       /** `net.Socket` counts the sockets it accepts and closes for this server. */
       _connections: number;
       _SNICallback?: NetServer["_SNICallback"];
@@ -999,7 +1005,7 @@ Object.defineProperties(Server.prototype, {
 Object.defineProperty(Server.prototype, "listening", {
   __proto__: null,
   get(this: $Node.HttpServer) {
-    return !!this[serverSymbol];
+    return !!this._handle;
   },
   configurable: true,
   enumerable: true,
@@ -1082,13 +1088,13 @@ Server.prototype.ref = function (this: $Node.HttpServer) {
   const handedOff = this[kHandedOffSockets];
   if (this._unref && handedOff) for (const socket of handedOff) socket.ref();
   this._unref = false;
-  this[serverSymbol]?.ref?.();
+  this._handle?.ref?.();
   return this;
 };
 
 Server.prototype.unref = function (this: $Node.HttpServer) {
   this._unref = true;
-  this[serverSymbol]?.unref?.();
+  this._handle?.unref?.();
   const handedOff = this[kHandedOffSockets];
   if (handedOff) for (const socket of handedOff) socket.unref();
   return this;
@@ -1201,6 +1207,16 @@ Server.prototype.close = function (this: $Node.HttpServer, optionalCallback?: (e
     }
   }
   if (!server) {
+    const listener = this._handle as $Node.ListenerHandle | null;
+    if (listener) {
+      // What listen(handle) took. Its connections count as this server's, so 'close' waits for them as after stop().
+      if (typeof optionalCallback === "function") this.once("close", optionalCallback);
+      this._handle = null;
+      this[kPendingDrainClose] = true;
+      listener.stop(false);
+      this._emitCloseIfDrained();
+      return this;
+    }
     // https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2596-L2647
     if (typeof optionalCallback === "function") this.once("close", () => optionalCallback($ERR_SERVER_NOT_RUNNING()));
     if (this._connections === 0) process.nextTick(emitCloseNotRunning, this);
@@ -1263,8 +1279,10 @@ Server.prototype[Symbol.asyncDispose] = function (this: $Node.HttpServer) {
 };
 
 Server.prototype.address = function (this: $Node.HttpServer) {
-  if (!this[serverSymbol]) return null;
-  return this[serverSymbol].address;
+  const server = this[serverSymbol];
+  if (server) return server.address;
+  // What listen(handle) took is the listener of a net.Server, and answers as one.
+  return this._handle ? require("node:net").Server.prototype.address.$call(this) : null;
 };
 
 Server.prototype.listen = function (this: $Node.HttpServer) {
@@ -1273,11 +1291,12 @@ Server.prototype.listen = function (this: $Node.HttpServer) {
   // A worker that has left drops the primary's reply.
   const isBinding =
     pendingBind !== undefined && pendingBind === this[kClusterListeningId] && !cluster!.worker?.exitedAfterDisconnect;
-  if (this[serverSymbol] || isBinding) throw $ERR_SERVER_ALREADY_LISTEN();
+  if (this._handle || isBinding) throw $ERR_SERVER_ALREADY_LISTEN();
   const server = this;
   let port: number | string | null | undefined, host: string | undefined;
   let socketPath: string | undefined;
   let fd: number | undefined;
+  let onHandle = false;
   let reusePort = false;
   let ipv6Only = false;
   let exclusive = false;
@@ -1342,7 +1361,14 @@ Server.prototype.listen = function (this: $Node.HttpServer) {
     // Bun defaults to port 3000.
     // Node defaults to port 0.
     if (port == null && !socketPath) {
-      port = 0;
+      // (handle[, backlog][, cb]): the listener of a net.Server that listens. uWS does not accept on it, so its connections
+      // come as the ones of emit('connection') do.
+      if (options === arg0 && fd === undefined && ("_handle" in options || "handle" in options)) {
+        require("node:net").Server.prototype[kListenOnHandle].$call(this, options);
+        onHandle = true;
+      } else {
+        port = 0;
+      }
     }
 
     // A bad port throws and a valid one overrides `path`: https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2332-L2334
@@ -1363,6 +1389,12 @@ Server.prototype.listen = function (this: $Node.HttpServer) {
   if ($isCallable(lastArg)) {
     // Before the bind, as in node, so a listen() retried from the 'error' handler still calls it.
     this.once("listening", lastArg);
+  }
+
+  if (onHandle) {
+    if (listenEndChannel.hasSubscribers) listenEndChannel.publish({ server });
+    process.nextTick(emitListeningOnHandleNextTick, server);
+    return this;
   }
 
   try {

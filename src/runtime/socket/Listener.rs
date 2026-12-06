@@ -813,10 +813,13 @@ impl Listener {
         }
     }
 
-    pub(crate) fn getsockname(&self, cx: &mut JsScope<'_>, out: JsLocal<'_>) -> JsResult<()> {
+    pub(crate) fn getsockname(&self, cx: &mut JsScope<'_>, out: JsLocal<'_>) -> JsResult<i32> {
         let global = cx.global();
-        let ListenerType::Uws(socket_ref) = self.listener.get() else {
-            return Ok(());
+        let socket_ref = match self.listener.get() {
+            ListenerType::Uws(socket_ref) => socket_ref,
+            #[cfg(windows)]
+            ListenerType::NamedPipe { .. } => return Ok(0),
+            ListenerType::None => return Ok(-bun_sys::UV_E::BADF),
         };
 
         let out = out.to_js();
@@ -831,7 +834,7 @@ impl Listener {
         let is_ipv6 = address_bytes.is_some_and(|bytes| bytes.len() == 16);
         let address_js = super::socket_body::ip_address_to_js(global, address_bytes)?;
         if address_js.is_undefined() {
-            return Ok(());
+            return Ok(0);
         }
         let port_js = match socket_ref.get_local_port() {
             Some(p) => JSValue::js_number(p as f64),
@@ -839,7 +842,7 @@ impl Listener {
         };
 
         bun_jsc::cpp::JSSocketAddressDTO__assign(global, out, address_js, port_js, is_ipv6)?;
-        Ok(())
+        Ok(0)
     }
 }
 

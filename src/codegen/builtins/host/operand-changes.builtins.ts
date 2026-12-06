@@ -371,7 +371,7 @@ export default b.declarations(
 
   b.method("%Listener%.prototype.getsockname", {
     args: { out: b.any.optional },
-    returns: b.undefined,
+    returns: b.i32,
     capability: "js",
     throws: true,
     runsOnlyOperandCode: true,

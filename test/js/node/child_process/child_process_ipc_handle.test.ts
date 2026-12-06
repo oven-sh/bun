@@ -1035,6 +1035,41 @@ process.on('message', (message, handle) => {
 });
 process.on('disconnect', () => kept.close());
 `,
+    "listen-parent.js": `
+const { fork } = require('node:child_process');
+const fs = require('node:fs');
+const [childExe, kind] = process.argv.slice(2);
+const mod = require('node:' + kind);
+const options = kind === 'https' ? { key: fs.readFileSync('key.pem'), cert: fs.readFileSync('cert.pem') } : {};
+const server = mod.createServer(options, (req, res) => res.end('parent'));
+const child = fork('listen-child.js', [kind], { execPath: childExe });
+server.listen(0, '127.0.0.1', () => {
+  const { port } = server.address();
+  child.send('server', server);
+  child.once('message', got => {
+    // From here on only the server of the child listens.
+    server.close(() => {
+      mod.get({ port, host: '127.0.0.1', agent: false, rejectUnauthorized: false }, res => {
+        let body = '';
+        res.setEncoding('utf8').on('data', chunk => (body += chunk)).on('end', () => {
+          console.log(JSON.stringify({ ...got, port: got.port === port, body }));
+          child.disconnect();
+        });
+      });
+    });
+  });
+});
+`,
+    "listen-child.js": `
+const fs = require('node:fs');
+const kind = process.argv[2];
+const options = kind === 'https' ? { key: fs.readFileSync('key.pem'), cert: fs.readFileSync('cert.pem') } : {};
+const server = require('node:' + kind).createServer(options, (req, res) => res.end('child'));
+process.on('message', (message, handle) => {
+  server.listen(handle, () => process.send({ listening: server.listening, port: server.address().port }));
+});
+process.on('disconnect', () => server.close());
+`,
   };
 
   // NODE_ENV selects which of its server classes Bun.serve returns.
@@ -1069,6 +1104,27 @@ process.on('disconnect', () => kept.close());
             childServes: "child",
             afterClose: { sent: true, handle: "undefined" },
           },
+          stderr: "",
+        });
+        expect(exitCode).toBe(0);
+      },
+    );
+
+    // What arrives is a net.Server. A server of the kind that was sent listens on it, and serves the port of the parent.
+    test.concurrent.skipIf(NODE_ENV !== undefined).each(["http", "https"])(
+      "an %s.Server of the child listens on the server that it receives",
+      async kind => {
+        using dir = tempDir("ipc-handle-http-server-listen", fixtures);
+        await using proc = Bun.spawn({
+          cmd: [parentExe, "listen-parent.js", childExe, kind],
+          env: bunEnv,
+          cwd: String(dir),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ stdout: stdout && JSON.parse(stdout), stderr }).toEqual({
+          stdout: { listening: true, port: true, body: "child" },
           stderr: "",
         });
         expect(exitCode).toBe(0);

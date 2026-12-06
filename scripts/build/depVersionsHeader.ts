@@ -12,11 +12,10 @@
  * Source: cmake/tools/GenerateDependencyVersions.cmake
  */
 
-import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { webkitVersionName, type Config } from "./config.ts";
 import { allDeps } from "./deps/index.ts";
-import { writeIfChanged } from "./fs.ts";
+import type { Graph } from "./graph.ts";
 import type { Source } from "./source.ts";
 
 /**
@@ -85,7 +84,7 @@ function computeVersions(cfg: Config): [string, string][] {
 /**
  * Generate bun_dependency_versions.h at buildDir/. Returns the absolute path.
  */
-export function generateDepVersionsHeader(cfg: Config): string {
+export function generateDepVersionsHeader(n: Graph, cfg: Config): string {
   const outPath = resolve(cfg.buildDir, "bun_dependency_versions.h");
   const versions = computeVersions(cfg).filter(([, v]) => v !== "" && v !== "unknown");
 
@@ -110,7 +109,5 @@ export function generateDepVersionsHeader(cfg: Config): string {
     "",
   ];
 
-  mkdirSync(cfg.buildDir, { recursive: true });
-  writeIfChanged(outPath, lines.join("\n"));
-  return outPath;
+  return n.file(outPath, lines.join("\n"));
 }

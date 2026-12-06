@@ -7,14 +7,14 @@
  */
 
 import { execSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync } from "node:fs";
 import { homedir, arch as hostArch, platform as hostPlatform } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { locations, pins } from "./ci-images/spec.ts";
 import { NODEJS_ABI_VERSION, NODEJS_V8_VERSION, NODEJS_VERSION } from "./deps/nodejs-headers.ts";
 import { WEBKIT_VERSION } from "./deps/webkit.ts";
 import { assert, BuildError } from "./error.ts";
-import { resolveMacosSdkPath } from "./macos-sdk.ts";
+import { MACOS_SDK_VERSION, macosSdkVersion, resolveMacosSdkPath, resolveNativeMacosSdkPath } from "./macos-sdk.ts";
 import { clangTargetArch, toolchainOverride } from "./tools.ts";
 import { cyan, dim, green } from "./tty.ts";
 
@@ -401,11 +401,11 @@ export interface Config {
   /** e.g. "13.0". `-mmacosx-version-min`, for bun's sources and the deps' alike (flags.ts). */
   osxDeploymentTarget: string | undefined;
   /**
-   * SDK path. Native darwin: from `xcrun --show-sdk-path`. Darwin
-   * cross-compile from a non-darwin host: an extracted MacOSX*.sdk (see
-   * macos-sdk.ts). `-isysroot`, for bun's sources and the deps' alike.
+   * SDK path (see macos-sdk.ts). `-isysroot`, for bun's sources and the deps' alike.
    */
   osxSysroot: string | undefined;
+  /** On a Mac: what xcode-select has, to build with when `osxSysroot` cannot be fetched. */
+  osxInstalledSysroot: string | undefined;
 
   // ─── Cross-compilation (set when host != target for C++) ───
   // Generic plumbing shared by every cross target (Android, FreeBSD,
@@ -431,6 +431,8 @@ export interface Config {
   version: string;
   /** Git commit of the bun checkout — feeds into the build's -Dsha equivalent. */
   revision: string;
+  /** The file that keeps `revision` from following HEAD. */
+  revisionPin: string | undefined;
   canaryRevision: string;
   /** Node.js compat version. Default in versions.ts; override to test a bump. */
   nodejsVersion: string;
@@ -509,10 +511,8 @@ export interface PartialConfig {
   /** Linux glibc sysroot (pinned old glibc/libstdc++). Only used when linux && abi=gnu. */
   linuxSysroot?: string;
   /**
-   * macOS SDK path (a MacOSX*.sdk directory). Only used when cross-compiling
-   * for darwin from a non-darwin host; native darwin builds use xcrun.
-   * Default: $MACOS_SDK_PATH, a well-known /opt install, or an auto-download
-   * into the cache dir — see macos-sdk.ts.
+   * macOS SDK path (a MacOSX*.sdk directory). Default: $MACOS_SDK_PATH, or
+   * see macos-sdk.ts.
    */
   macosSdk?: string;
   /**
@@ -792,20 +792,10 @@ function ndkHostTag(host: Host): string {
  * Idempotent. Warns with a sudo hint if the resource dir isn't writable
  * (CI's build image creates the symlinks as root: the `androidNdk` tool of ci-images/spec.ts).
  */
-function linkNdkRuntimesIntoClang(cc: string, ndk: string, host: Host, triple: string): void {
+export function linkNdkRuntimesIntoClang(cc: string, ndkRtLinux: string, triple: string): void {
   const resourceDir = execSync(`"${cc}" -print-resource-dir`, { encoding: "utf8" }).trim();
   const targetDir = join(resourceDir, "lib", triple);
-  // NDK r23+ layout: <prebuilt>/lib/clang/<ver>/lib/linux/<arch>/ for
-  // libunwind.a + new-style libclang_rt.builtins.a
-  const ndkPrebuilt = join(ndk, "toolchains", "llvm", "prebuilt", ndkHostTag(host));
-  const ndkClangLib = join(ndkPrebuilt, "lib", "clang");
-  // NDK ships exactly one clang version per release.
-  const ndkClangVer = readdirSync(ndkClangLib)[0];
-  if (ndkClangVer === undefined) {
-    throw new BuildError(`NDK clang resource dir not found under ${ndkClangLib}`);
-  }
   const arch = triple.startsWith("x86_64") ? "x86_64" : "aarch64";
-  const ndkRtLinux = join(ndkClangLib, ndkClangVer, "lib", "linux");
   // Populate BOTH layouts: apt.llvm.org clang uses old-style flat
   // (lib/linux/libclang_rt.builtins-<arch>-android.a) while tarball builds use
   // per-triple (lib/<triple>/libclang_rt.builtins.a). NDK r27 keeps builtins in
@@ -957,7 +947,9 @@ function resolveBase(partial: PartialConfig, host: Host, os: OS, arch: Arch, js:
   const pkgJsonPath = resolve(cwd, "package.json");
   const pkgJson = JSON.parse(readFileSync(pkgJsonPath, "utf8")) as { version: string };
   const version = pkgJson.version;
-  const revision = getGitRevision(cwd, debug && !ci ? buildDir : undefined);
+  const givenRevision = process.env.BUILDKITE_COMMIT ?? process.env.GITHUB_SHA ?? process.env.GIT_SHA;
+  const revisionPin = debug && !ci && !givenRevision ? resolve(buildDir, "git-revision") : undefined;
+  const revision = givenRevision || getGitRevision(cwd, revisionPin);
   // Default from versions.ts. Override via --nodejs-version=<v> to test a bump.
   const nodejsVersion = partial.nodejsVersion ?? versionDefaults.nodejsVersion;
   // Override via --webkit-version=<hash> to test a branch before bumping the pin.
@@ -973,6 +965,7 @@ function resolveBase(partial: PartialConfig, host: Host, os: OS, arch: Arch, js:
     fuzzilli,
     version,
     revision,
+    revisionPin,
     nodejsVersion,
     webkitVersion,
     abi,
@@ -1019,6 +1012,7 @@ export type CodegenFields = Pick<
   | "fuzzilli"
   | "version"
   | "revision"
+  | "revisionPin"
   | "nodejsVersion"
   | "webkitVersion"
   | keyof JsToolchain
@@ -1074,6 +1068,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     fuzzilli,
     version,
     revision,
+    revisionPin,
     nodejsVersion,
     webkitVersion,
     bun,
@@ -1287,7 +1282,6 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     androidNdkRuntimeDir = join(ndkClangLib, ndkClangVer, "lib", "linux");
     const llvmArch = arch === "x64" ? "x86_64" : "aarch64";
     crossTarget = `${llvmArch}-unknown-linux-android${androidApiLevel}`;
-    linkNdkRuntimesIntoClang(toolchain.cc, androidNdk, host, crossTarget);
   }
 
   // ─── Cross-compilation (FreeBSD) ───
@@ -1405,13 +1399,25 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   const nodejsV8Version = partial.nodejsV8Version ?? versionDefaults.nodejsV8Version;
 
   // ─── macOS SDK ───
-  // Native darwin: ask xcode-select/xcrun. Cross-compiling from a non-darwin
+  // Native darwin: ask xcode-select/xcrun first. Cross-compiling from a non-darwin
   // host: an extracted MacOSX*.sdk — explicit path, well-known install, or
   // auto-downloaded into the cache dir (see macos-sdk.ts / ensureMacosSdk()).
   let osxDeploymentTarget: string | undefined;
   let osxSysroot: string | undefined;
+  let osxInstalledSysroot: string | undefined;
   if (darwin && host.os === "darwin") {
-    ({ osxDeploymentTarget, osxSysroot } = detectMacosSdk(ci));
+    ({ osxDeploymentTarget, osxSysroot: osxInstalledSysroot } = detectMacosSdk(ci));
+    osxSysroot = resolveNativeMacosSdkPath({
+      installed: osxInstalledSysroot,
+      explicit: partial.macosSdk,
+      linksPrebuiltBitcode: lto && webkit === "prebuilt",
+      cacheDir,
+      cwd,
+    });
+    if (osxSysroot !== osxInstalledSysroot) {
+      const newest = (macosSdkVersion(osxSysroot) ?? MACOS_SDK_VERSION).split(".")[0]!;
+      if (compareVersionStrings(newest, osxDeploymentTarget) < 0) osxDeploymentTarget = newest;
+    }
     if (partial.osxDeploymentTarget !== undefined) osxDeploymentTarget = partial.osxDeploymentTarget;
   }
 
@@ -1583,12 +1589,14 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     nasm: toolchain.nasm,
     osxDeploymentTarget,
     osxSysroot,
+    osxInstalledSysroot,
     crossTarget,
     sysroot,
     winsysroot,
     androidNdkRuntimeDir,
     version,
     revision,
+    revisionPin,
     nodejsVersion,
     nodejsV8Version,
     nodejsAbiVersion,
@@ -1801,29 +1809,17 @@ function readRustToolchainChannel(cwd: string): string | undefined {
   return m?.[1];
 }
 
-function getGitRevision(cwd: string, pinDir: string | undefined): string {
-  // CI env first — authoritative and zero-cost.
-  const envSha = process.env.BUILDKITE_COMMIT ?? process.env.GITHUB_SHA ?? process.env.GIT_SHA;
-  if (envSha !== undefined && envSha.length > 0) {
-    return envSha;
-  }
+function getGitRevision(cwd: string, pinFile: string | undefined): string {
   // Local debug builds pin the sha at first configure: it is a const in `bun_core`, so tracking HEAD would recompile every Rust crate on each commit/checkout/pull.
-  const pinFile = pinDir === undefined ? undefined : resolve(pinDir, "git-revision");
   if (pinFile !== undefined && existsSync(pinFile)) {
     const pinned = readFileSync(pinFile, "utf8").trim();
     if (/^[0-9a-f]{40}$/.test(pinned)) return pinned;
   }
-  let sha: string;
   try {
-    sha = execSync("git rev-parse HEAD", { cwd, encoding: "utf8" }).trim();
+    return execSync("git rev-parse HEAD", { cwd, encoding: "utf8" }).trim();
   } catch {
     return "unknown";
   }
-  if (pinFile !== undefined) {
-    mkdirSync(pinDir!, { recursive: true });
-    writeFileSync(pinFile, sha + "\n");
-  }
-  return sha;
 }
 
 /**

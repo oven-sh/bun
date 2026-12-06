@@ -534,6 +534,7 @@ const ruleLane: Record<RuleName, Lane> = {
   dep_fetch: "dependencies",
   dep_fetch_prebuilt: "dependencies",
   dep_gen: "dependencies",
+  dep_gen_bun: "dependencies",
   dep_host_cc: "dependencies",
   bun_install: "codegen",
   codegen: "codegen",

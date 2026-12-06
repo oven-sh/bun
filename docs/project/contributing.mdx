@@ -353,6 +353,14 @@ If you see this error when compiling, run:
 xcode-select --install
 ```
 
+### macOS release builds download an SDK
+
+A release build links with WebKit's LLVM bitcode, which names the macOS SDK it was compiled against. If your SDK is newer, the build downloads that version from Apple once (about 60 MB, needs `xz`), because the link warns wherever the two versions meet. To use your own:
+
+```bash
+export MACOS_SDK_PATH=$(xcrun --show-sdk-path)
+```
+
 ### Cannot find `libatomic.a`
 
 Bun defaults to linking `libatomic` statically, as not all systems have it. If you are building on a distro that does not have a static libatomic available, enable dynamic linking with:

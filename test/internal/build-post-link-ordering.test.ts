@@ -10,7 +10,6 @@
  */
 import { describe, expect, test } from "bun:test";
 import { isMacOS, tempDir } from "harness";
-import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { binaryChecksWarnOnly, emitPostLink } from "../../scripts/build/bun.ts";
@@ -149,7 +148,7 @@ describe("emitPostLink ordering", () => {
       expect(edgeOf(n, "phony").inputs).toContain("bun.binary-verified");
       expect(commandOf(n, "stripped_verify").includes("--warn-only")).toBe(!ci);
 
-      const spec = JSON.parse(readFileSync(join(buildDir, "bun.verify.json"), "utf8"));
+      const spec = JSON.parse(n.files.get(join(buildDir, "bun.verify.json"))!);
       expect(spec.exe).toBe(strippedExe);
       expect(spec.expect.elf).toEqual({ ...layout, execStack: false, rwxLoad: false, tlsSegment: true });
       for (const needsSymbols of ["staticInitializers", "forbiddenSymbols", "debugInfo"])

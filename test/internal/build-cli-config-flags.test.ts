@@ -1,24 +1,23 @@
 /**
  * `scripts/build.ts` config flags: every `PartialConfig` field is a `--flag`, parsed by the kind the field's type
- * gives it. Driven through the script itself; each case ends before anything is configured.
+ * gives it. Driven through the script itself; no case builds anything.
  */
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
-import { optionsOf } from "../../scripts/build/configure.ts";
 
 const buildScript = join(import.meta.dirname, "..", "..", "scripts", "build.ts");
 
-async function build(...args: string[]): Promise<{ stderr: string; exitCode: number }> {
+async function build(...args: string[]): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   await using proc = Bun.spawn({
     cmd: [bunExe(), buildScript, ...args],
     env: bunEnv,
-    stdout: "ignore",
+    stdout: "pipe",
     stderr: "pipe",
   });
-  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-  return { stderr, exitCode };
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
 }
 
 test.concurrent.each(["abc", "", "-1", "0x1c", "1e1", "2.5"])(
@@ -66,50 +65,25 @@ test.concurrent.each(["-", "-e", "-nope"])("%s is the binary's", async flag => {
   expect(exitCode).toBe(1);
 });
 
-test.concurrent("-t refuses at once a tool it does not have, and options other than the directory's", async () => {
-  using dir = tempDir("build-cli", { ".options": "--asan=false", ".build-lock/1": String(process.pid) });
-  const ask = (tool: string) => build("--mode=codegen", `--build-dir=${dir}`, "-t", tool);
-  const [unknown, other] = await Promise.all([ask("browse"), ask("targets")]);
-  expect(unknown.stderr).toStartWith("error: Unknown tool: -t browse");
-  expect(other.stderr).toStartWith(`error: ${dir} was configured with other options: --asan=false`);
-  expect([unknown.exitCode, other.exitCode]).toEqual([1, 1]);
-});
-
-test.concurrent("-t waits for a build before it configures", async () => {
-  using dir = tempDir("build-cli", {
-    ".options": optionsOf({ profile: "debug", overrides: { mode: "codegen" } }),
-    ".build-lock/1": String(process.pid),
-  });
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), buildScript, "--mode=codegen", `--build-dir=${dir}`, "-t", "targets"],
-    env: bunEnv,
-    stdout: "ignore",
-    stderr: "pipe",
-  });
-  let stderr = "";
-  for await (const chunk of proc.stderr.pipeThrough(new TextDecoderStream())) {
-    const waiting = stderr.includes("waiting for");
-    stderr += chunk;
-    if (waiting || !stderr.includes("waiting for")) continue;
-    expect(readdirSync(String(dir))).not.toContain("codegen");
-    writeFileSync(join(String(dir), ".options"), "--asan=false");
-    writeFileSync(join(String(dir), ".build-lock", "1"), "over");
-  }
-  expect(stderr).toStartWith(`waiting for process ${process.pid}, which is building ${dir}`);
-  expect(stderr).toContain(`error: ${dir} was configured with other options: --asan=false`);
-  expect(await proc.exited).toBe(1);
-});
-
-test.concurrent("a configure that fails does not count as the last one", async () => {
-  using dir = tempDir("build-cli", { ".options": "--asan=false" });
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), buildScript, "--mode=codegen", `--build-dir=${dir}`, "--configure-only"],
-    env: { ...bunEnv, PATH: String(dir), VSINSTALLDIR: String(dir) },
-    stdout: "ignore",
-    stderr: "pipe",
-  });
-  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-  expect(stderr).toContain("error: perl not found in PATH");
-  expect(readFileSync(join(String(dir), ".options"), "utf8")).toBe("--asan=false");
+test.concurrent("-t refuses a tool it does not have", async () => {
+  const { stderr, exitCode } = await build("--mode=codegen", "-t", "browse");
+  expect(stderr).toStartWith("error: Unknown tool: -t browse");
   expect(exitCode).toBe(1);
 });
+
+test.concurrent.skipIf(!Bun.which("perl")).each([
+  [["-t", "targets"], "codegen: phony\n"],
+  [["-n"], "] gen ErrorCode+*.h\n"],
+])(
+  "%p answers while a build has the directory, and writes nothing",
+  async (question, answer) => {
+    using dir = tempDir("build-cli", { ".build-lock/1": String(process.pid) });
+    const { stdout, stderr, exitCode } = await build("--mode=codegen", `--build-dir=${dir}`, ...question);
+    expect(stderr).not.toContain("waiting for");
+    expect(stdout).toContain(answer);
+    expect(readdirSync(String(dir), { recursive: true }).sort()).toEqual([".build-lock", join(".build-lock", "1")]);
+    expect(exitCode).toBe(0);
+  },
+  // A debug build globs the sources for seconds.
+  30_000,
+);

@@ -2,8 +2,8 @@
  * Configure: resolve config → make the build graph.
  */
 
-import { existsSync, mkdirSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { isBuildkite } from "../buildkite.ts";
 import { type Sources, globAllSources } from "../glob-sources.ts";
@@ -22,12 +22,12 @@ import {
   detectHost,
   findRepoRoot,
   formatConfig,
+  linkNdkRuntimesIntoClang,
   resolveCodegenConfig,
   resolveConfig,
 } from "./config.ts";
-import { BuildError } from "./error.ts";
+import { BuildError, describeError } from "./error.ts";
 import { orderFilePath, usesOrderFile } from "./flags.ts";
-import { mkdirAll, writeIfChanged } from "./fs.ts";
 import { Graph } from "./graph.ts";
 import { ensureMacosSdk } from "./macos-sdk.ts";
 import { getProfile } from "./profiles.ts";
@@ -41,7 +41,7 @@ import {
   findNpm,
   findSystemTool,
   resolveLlvmToolchain,
-  writeToolIdentities,
+  toolIdentities,
 } from "./tools.ts";
 import { ensureWindowsSysroot } from "./winsysroot.ts";
 import { checkWorkarounds } from "./workarounds.ts";
@@ -130,10 +130,6 @@ export interface ConfigureResult {
   again(): Graph;
   /** Env vars to run the graph's commands with. */
   env: Record<string, string>;
-  /** Wall-clock ms from the start of this process to the end of configure. */
-  elapsed: number;
-  /** True if the options, or what is compiled and how, changed (vs an idempotent re-run). */
-  changed: boolean;
   /** Final executable name (e.g. "bun-debug"). For status messages. */
   exe: string;
 }
@@ -177,15 +173,6 @@ function ccacheEnv(cfg: Config): Record<string, string> {
 /** Expand profile → PartialConfig. Overrides win. */
 function partialOf(input: ConfigureInput): PartialConfig {
   return { ...getProfile(input.profile), ...input.overrides };
-}
-
-/** What an input asks of its build directory, spelled one way. */
-export function optionsOf(input: ConfigureInput): string {
-  return Object.entries(partialOf(input))
-    .filter(([name]) => name !== "buildDir")
-    .map(([name, value]) => `--${name}=${value}`)
-    .sort()
-    .join(" ");
 }
 
 /** The mode an input asks for. `codegen` is configured by configureCodegen(), `full` by configure(). */
@@ -232,7 +219,6 @@ export function configureCodegen(cfg: CodegenConfig): Graph {
 
   const n = new Graph({ buildDir: cfg.buildDir });
   registerCodegenRules(n, cfg);
-  mkdirSync(cfg.buildDir, { recursive: true });
   emitCodegen(n, cfg, sources);
   mark("emitCodegen");
   n.default(["codegen"]);
@@ -248,8 +234,31 @@ function requirePerl(): void {
   }
 }
 
-/** Everything that comes before the first command: what `configOf()` resolved, checked and turned into the graph. */
-export async function configure(cfg: Config, toolchain: Toolchain): Promise<ConfigureResult> {
+/** Put in place what the toolchain reads and no edge writes. Returns the configuration to build with. */
+export async function provision(cfg: Config): Promise<Config> {
+  // CI fetches a missing MSVC CRT + Windows SDK splat into the per-build cache; local builds require a provisioned
+  // one (the fetch would be a surprise multi-GB download) and only get the case-alias fixup + completeness check.
+  if (cfg.windows && cfg.host.os !== "windows") await ensureWindowsSysroot(cfg);
+
+  if (cfg.androidNdkRuntimeDir !== undefined) {
+    linkNdkRuntimesIntoClang(cfg.cc, cfg.androidNdkRuntimeDir, cfg.crossTarget!);
+  }
+
+  try {
+    await ensureMacosSdk(cfg);
+  } catch (error) {
+    if (cfg.osxInstalledSysroot === undefined) throw error;
+    process.stderr.write(
+      `${describeError(error)}\nnote: building with ${cfg.osxInstalledSysroot}. The link warns about SDK versions. ` +
+        `MACOS_SDK_PATH=<that path> stops the attempts.\n`,
+    );
+    return { ...cfg, osxSysroot: cfg.osxInstalledSysroot };
+  }
+  return cfg;
+}
+
+/** What `configOf()` resolved, checked and turned into the graph. It writes nothing: `Graph.writeFiles()` does. */
+export function configure(cfg: Config, toolchain: Toolchain): ConfigureResult {
   const mark = tracer();
   mark("resolveConfig");
 
@@ -259,33 +268,10 @@ export async function configure(cfg: Config, toolchain: Toolchain): Promise<Conf
     checkImageTools(toolchain);
   }
 
-  // Darwin cross-compile: the SDK must exist before the build runs (every compile
-  // edge passes -isysroot) and before checkWorkarounds() (the darwin-cross
-  // workaround predicates inspect the SDK). resolveConfig picked the path;
-  // this downloads the pinned SDK into the cache dir when nothing was found.
-  // No-op otherwise.
-  await ensureMacosSdk(cfg);
-  mark("ensureMacosSdk");
-
   checkWorkarounds(cfg);
 
-  // Windows cross-compile: every compile and link reads the MSVC CRT + Windows
-  // SDK splat, and no edge produces it. CI fetches a missing sysroot into
-  // the per-build cache; local builds require a provisioned one (the fetch
-  // would be a surprise multi-GB download) and only get the case-alias
-  // fixup + completeness check.
-  if (cfg.windows && cfg.host.os !== "windows") {
-    await ensureWindowsSysroot(cfg);
-    mark("ensureWindowsSysroot");
-  }
-
-  // Generated `.cargo/config.toml` — written at configure time (not by an
-  // edge), like `bun_dependency_versions.h`. Holds the per-target `linker = `
-  // (the discovered clang++ from `tools.ts`) so a contributor running `cargo`
-  // directly / rust-analyzer use the same toolchain our build does.
-  generateCargoConfig(cfg);
-  writeToolIdentities(cfg);
-  mark("generateCargoConfig");
+  const identities = toolIdentities(cfg);
+  mark("toolIdentities");
 
   // Perl check: LUT codegen (create-hash-table.ts) shells out to the
   // perl script from JSC. If perl is missing, codegen fails cryptically.
@@ -297,43 +283,30 @@ export async function configure(cfg: Config, toolchain: Toolchain): Promise<Conf
   const sources = globAllSources();
   mark("globAllSources");
 
-  const { graph, output, changed } = emitGraph(cfg, sources, mark);
-
-  // Seed an empty symbol ordering file so the link flag always points at
-  // something. Every linker treats an empty file as a no-op, which is the
-  // unordered link; `bun run orderfile` overwrites it and the build relinks
-  // (linkDepends lists it). Never clobber an existing one — that would throw
-  // away the file CI just inherited.
-  if (usesOrderFile(cfg) && !existsSync(orderFilePath(cfg))) {
-    writeIfChanged(orderFilePath(cfg), "# no order file yet — an empty file is a no-op for the linker\n");
-  }
-  mark("orderFile");
-
-  const exe = bunExeName(cfg) + (shouldStrip(cfg) ? " → bun (stripped)" : "");
-  const summary = stripVTControlCharacters(formatConfig(cfg, exe));
-  const optionsChanged = writeIfChanged(resolve(cfg.buildDir, ".configured"), summary);
-
-  return {
-    graph,
-    output,
-    again: () => emitGraph(cfg, sources, mark).graph,
-    env: ccacheEnv(cfg),
-    elapsed: Math.round(performance.now()),
-    changed: changed || optionsChanged,
-    exe,
-  };
+  const emit = () => emitGraph(cfg, sources, identities, mark);
+  return { ...emit(), again: () => emit().graph, env: ccacheEnv(cfg), exe: exeOf(cfg) };
 }
+
+const exeOf = (cfg: Config): string => bunExeName(cfg) + (shouldStrip(cfg) ? " → bun (stripped)" : "");
+
+/** The files that change when the options do, or what is compiled and how. */
+export const summaryFiles = (cfg: Config) => ({
+  options: resolve(cfg.buildDir, ".configured"),
+  compileCommands: resolve(cfg.buildDir, "compile_commands.json"),
+});
 
 function emitGraph(
   cfg: Config,
   sources: Sources,
+  identities: ReturnType<typeof toolIdentities>,
   mark: (label: string) => void,
-): Pick<ConfigureResult, "graph" | "output" | "changed"> {
+): Pick<ConfigureResult, "graph" | "output"> {
   const n = new Graph({ buildDir: cfg.buildDir });
   registerAllRules(n, cfg);
-  // emitBun writes configure-time files into the build dir (dep `headers`,
-  // the Windows .rc); it exists before anything is emitted.
-  mkdirSync(cfg.buildDir, { recursive: true });
+  for (const identity of identities) n.file(...identity);
+  // The per-target `linker = ` (the discovered clang++ from `tools.ts`), so a contributor running `cargo`
+  // directly / rust-analyzer use the same toolchain our build does.
+  generateCargoConfig(n, cfg);
   const output = emitBun(n, cfg, sources);
   mark("emitBun");
 
@@ -349,13 +322,18 @@ function emitGraph(
   if (cfg.ci) targets.push("engine-test-programs");
   n.default(targets);
 
-  const changed = n.writeCompileCommands();
-  mark("writeCompileCommands");
+  // Seed an empty symbol ordering file so the link flag always points at
+  // something. Every linker treats an empty file as a no-op, which is the
+  // unordered link; `bun run orderfile` overwrites it and the build relinks
+  // (linkDepends lists it). Never clobber an existing one — that would throw
+  // away the file CI just inherited.
+  if (usesOrderFile(cfg) && !existsSync(orderFilePath(cfg))) {
+    n.file(orderFilePath(cfg), "# no order file yet — an empty file is a no-op for the linker\n");
+  }
 
-  // The build creates an output's directory as it runs the edge. Having the
-  // tree up front serves tools that read compile_commands.json before that.
-  mkdirAll(output.objects.map(dirname));
-  mark("mkdirAll");
+  n.file(summaryFiles(cfg).options, stripVTControlCharacters(formatConfig(cfg, exeOf(cfg))));
+  n.file(summaryFiles(cfg).compileCommands, n.compileCommandsJson());
+  mark("compileCommands");
 
-  return { graph: n, output, changed };
+  return { graph: n, output };
 }

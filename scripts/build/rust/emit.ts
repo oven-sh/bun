@@ -17,7 +17,6 @@
 import { basename, resolve } from "node:path";
 import type { Config } from "../config.ts";
 import { assert } from "../error.ts";
-import { writeIfChanged } from "../fs.ts";
 import type { Graph } from "../graph.ts";
 import { quote } from "../shell.ts";
 import { type PlanInput, planInputPath, planPath } from "./plan.ts";
@@ -92,7 +91,7 @@ export function emitRustPlan(n: Graph, cfg: Config, dir: string, p: RustPlanEdge
   const hostWin = cfg.host.os === "windows";
   const out = planPath(dir);
   const input = planInputPath(dir);
-  writeIfChanged(input, JSON.stringify(p.input, null, 2) + "\n");
+  n.file(input, JSON.stringify(p.input, null, 2) + "\n");
   n.build({
     outputs: [out],
     rule: "rust_plan",
@@ -137,7 +136,7 @@ export function emitRustUnits(n: Graph, ctx: ManifestContext, inputs: RustEdgeIn
 
   for (const unit of graph.units) {
     const manifest = unitManifest(ctx, unit);
-    writeIfChanged(unit.manifestPath, JSON.stringify(manifest, null, 1) + "\n");
+    n.file(unit.manifestPath, JSON.stringify(manifest, null, 1) + "\n");
 
     const vars = { manifest: quote(unit.manifestPath, hostWin), crate: unit.crateName };
     const { depfile } = manifest;
@@ -235,7 +234,7 @@ export function emitGeneratedInputsCheck(
   };
   const table = resolve(graph.dir, "generated-inputs.json");
   const stamp = resolve(graph.dir, "generated-inputs.checked");
-  writeIfChanged(table, JSON.stringify(check, null, 1) + "\n");
+  n.file(table, JSON.stringify(check, null, 1) + "\n");
   n.build({
     outputs: [stamp],
     rule: "rust_generated_inputs",

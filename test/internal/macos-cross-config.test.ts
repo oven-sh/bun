@@ -7,16 +7,23 @@
  * cover the "darwin target on a non-darwin host" path are skipped on macOS,
  * where the same inputs intentionally resolve to the native toolchain instead.
  */
-import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isMacOS, tempDir } from "harness";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { bunEnv, bunExe, isMacOS, isWindows, tempDir } from "harness";
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import * as os from "node:os";
+import { join, relative } from "node:path";
 
 import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../scripts/build/config.ts";
+import { provision } from "../../scripts/build/configure.ts";
 import { webkit } from "../../scripts/build/deps/webkit.ts";
 import { parsePackedFeaturesList } from "../../scripts/build/features-json.ts";
 import { computeFlags, DARWIN_STACK_SIZE } from "../../scripts/build/flags.ts";
-import { MACOS_SDK_VERSION, macosSdkCachePath, resolveMacosSdkPath } from "../../scripts/build/macos-sdk.ts";
+import {
+  MACOS_SDK_VERSION,
+  macosSdkCachePath,
+  resolveMacosSdkPath,
+  resolveNativeMacosSdkPath,
+} from "../../scripts/build/macos-sdk.ts";
 import { rustTarget } from "../../scripts/build/rust.ts";
 import { machoEntitlementsPlist, machoPostlinkCommand } from "../../scripts/build/shims.ts";
 
@@ -285,6 +292,87 @@ describe("macOS SDK resolution", () => {
     expect(() => resolveMacosSdkPath(join(String(dir), "nope"), join(String(dir), "cache"), String(dir))).toThrow(
       /macOS SDK not found/,
     );
+  });
+
+  describe("on a Mac", () => {
+    const [major, minor] = MACOS_SDK_VERSION.split(".").map(Number) as [number, number];
+    const pinned = `MacOSX${MACOS_SDK_VERSION}.sdk`;
+    const { DEVELOPER_DIR, MACOS_SDK_PATH } = process.env;
+    beforeEach(() => void delete process.env.MACOS_SDK_PATH);
+    afterEach(() => {
+      for (const [name, value] of Object.entries({ DEVELOPER_DIR, MACOS_SDK_PATH })) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    });
+    /** What a build takes where `version` is installed, from the test's directory. */
+    function taken(version: string | undefined, { beside = false, lto = true, explicit = false } = {}) {
+      using dir = tempDir("macos-sdk-native", {});
+      const installed = makeFakeSdk(join(String(dir), "SDKs"), "MacOSX.sdk");
+      if (version !== undefined)
+        writeFileSync(join(installed, "SDKSettings.json"), JSON.stringify({ Version: version }));
+      if (beside) makeFakeSdk(join(String(dir), "SDKs"), pinned);
+      const sdk = resolveNativeMacosSdkPath({
+        installed,
+        explicit: explicit ? makeFakeSdk(String(dir), "Mine.sdk") : undefined,
+        linksPrebuiltBitcode: lto,
+        cacheDir: join(String(dir), "cache"),
+        cwd: String(dir),
+      });
+      return relative(String(dir), sdk).replaceAll("\\", "/");
+    }
+
+    test.each([`${major + 1}.0`, `${major}.${minor + 1}`, `${major}.${minor}0`])(
+      "what is linked with the prebuilt bitcode takes the pinned SDK over %s",
+      version => {
+        expect(taken(version)).toBe(`cache/${pinned}`);
+        expect(taken(version, { beside: true })).toBe(`SDKs/${pinned}`);
+        expect(taken(version, { lto: false })).toBe("SDKs/MacOSX.sdk");
+        expect(taken(version, { explicit: true })).toBe("Mine.sdk");
+      },
+    );
+
+    test.each([MACOS_SDK_VERSION, `${major}.${minor - 1}`, `${major - 1}.9`, "9.0", undefined])(
+      "and the installed one when that is %p",
+      version => {
+        expect(taken(version, { beside: true })).toBe("SDKs/MacOSX.sdk");
+      },
+    );
+
+    test.skipIf(isWindows).each([
+      [{}, `cache/${pinned}`, `${major}`],
+      [{ ci: true }, `cache/${pinned}`, "13.0"],
+      [{ osxDeploymentTarget: "14.0" }, `cache/${pinned}`, "14.0"],
+      [{ lto: false }, "SDKs/MacOSX.sdk", `${major + 1}`],
+      [{ buildType: "Debug" }, "SDKs/MacOSX.sdk", `${major + 1}`],
+      [{ webkit: "local", lto: true }, "SDKs/MacOSX.sdk", `${major + 1}`],
+    ] as const)("%p under a newer SDK is built with %s for macOS %s", (partial, sdk, target) => {
+      using dir = tempDir("macos-sdk-config", {});
+      const installed = makeFakeSdk(join(String(dir), "SDKs"), `MacOSX${major + 1}.0.sdk`);
+      writeFileSync(join(installed, "SDKSettings.json"), JSON.stringify({ Version: `${major + 1}.0` }));
+      symlinkSync(installed, join(String(dir), "SDKs", "MacOSX.sdk"));
+      using host = spyOn(os, "platform").mockReturnValue("darwin");
+      process.env.DEVELOPER_DIR = String(dir);
+      const cfg = resolveDarwin({ cacheDir: join(String(dir), "cache"), ...partial });
+      expect(cfg.crossTarget).toBeUndefined();
+      expect([relative(String(dir), cfg.osxSysroot!), cfg.osxDeploymentTarget]).toEqual([sdk, target]);
+    });
+
+    test("an SDK that cannot be fetched stops a cross build only", async () => {
+      using dir = tempDir("macos-sdk-unfetchable", {});
+      const cacheDir = String(dir);
+      const cfg = { darwin: true, cacheDir, bun: join(cacheDir, "no-bun"), osxSysroot: macosSdkCachePath(cacheDir) };
+      using log = spyOn(console, "error").mockImplementation(() => {});
+      using stderr = spyOn(process.stderr, "write").mockImplementation(() => true);
+      await expect(provision(cfg as Config)).rejects.toThrow(`Failed to fetch ${pinned}`);
+      expect((await provision({ ...cfg, osxInstalledSysroot: "/installed" } as Config)).osxSysroot).toBe("/installed");
+      expect(stderr.mock.calls.join()).toContain("note: building with /installed");
+
+      writeFileSync(join(cacheDir, "file"), "");
+      const inFile = join(cacheDir, "file", "cache");
+      const unwritable = { ...cfg, cacheDir: inFile, osxSysroot: macosSdkCachePath(inFile), osxInstalledSysroot: "/i" };
+      expect((await provision(unwritable as Config)).osxSysroot).toBe("/i");
+    });
   });
 
   test("MACOS_SDK_PATH is honored", () => {

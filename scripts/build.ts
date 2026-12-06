@@ -23,7 +23,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { availableParallelism, constants } from "node:os";
 import { join, relative } from "node:path";
 import { validateBunConfig } from "./build/bun.ts";
@@ -44,12 +44,12 @@ import {
   configure,
   configureCodegen,
   modeOf,
-  optionsOf,
+  provision,
+  summaryFiles,
   type ConfigureInput,
 } from "./build/configure.ts";
 import { BuildError } from "./build/error.ts";
 import { build } from "./build/execute.ts";
-import { writeIfChanged } from "./build/fs.ts";
 import type { Graph } from "./build/graph.ts";
 import { inspector } from "./build/inspect.ts";
 import { lockBuildDir } from "./build/lock.ts";
@@ -98,22 +98,10 @@ async function main(): Promise<void> {
   }
 
   const input: ConfigureInput = { profile: args.profile, overrides: args.overrides };
-  const optionsFile = (cfg: { buildDir: string }) => join(cfg.buildDir, ".options");
-  // To answer, it would be configured with these, and the next build would have that to undo.
-  const refuseOtherOptions = (cfg: { buildDir: string }) => {
-    if (inspect === undefined || !existsSync(optionsFile(cfg))) return;
-    const last = readFileSync(optionsFile(cfg), "utf8");
-    if (last === optionsOf(input)) return;
-    throw new BuildError(`${cfg.buildDir} was configured with other options: ${last}`, {
-      hint: "Give the same ones, in front of -t, or configure it with these: --configure-only",
-    });
-  };
-  const lock = async (cfg: { buildDir: string }) => {
-    refuseOtherOptions(cfg);
-    const unlock = await lockBuildDir(cfg.buildDir, status);
-    refuseOtherOptions(cfg);
-    return unlock;
-  };
+  // A question changes nothing, so it waits for nobody.
+  const asking = inspect !== undefined || args.dryRun;
+  const lock = async (cfg: { buildDir: string }) => (asking ? () => {} : lockBuildDir(cfg.buildDir, status));
+  const writeFiles = (graph: Graph) => (asking ? graph.unwritten() : graph.writeFiles());
 
   // Quiet mode: suppress build output unless the build fails. Enabled by
   // --quiet or automatically when positionals are present (you want to see
@@ -140,7 +128,12 @@ async function main(): Promise<void> {
       failedCommandLines: isCI,
     });
     try {
-      const exitCode = await build(first, () => (graph = again()), args.targets, { ...args, env, progress });
+      const configureAgain = () => {
+        graph = again();
+        if (!asking) graph.writeFiles();
+        return graph;
+      };
+      const exitCode = await build(first, configureAgain, args.targets, { ...args, env, progress });
       return { exitCode, output, graph };
     } catch (error) {
       if (!(error instanceof BuildError)) throw error;
@@ -158,11 +151,8 @@ async function main(): Promise<void> {
     const cfg = codegenConfigOf(input);
     const unlock = await lock(cfg);
     const graph = configureCodegen(cfg);
-    writeIfChanged(optionsFile(cfg), optionsOf(input));
-    if (inspect !== undefined) {
-      unlock();
-      return void process.stdout.write(inspect(graph));
-    }
+    if (inspect !== undefined) return void process.stdout.write(inspect(graph));
+    writeFiles(graph);
     if (!args.quiet) {
       process.stderr.write(`codegen only → ${cfg.codegenDir} (configured in ${Math.round(performance.now())}ms)\n`);
     }
@@ -172,22 +162,26 @@ async function main(): Promise<void> {
   }
 
   const lockAndConfigure = async () => {
-    const { cfg, toolchain } = configOf(input);
+    const { cfg: wanted, toolchain } = configOf(input);
     // First: it refuses a build directory that is another checkout's.
-    validateBunConfig(cfg);
-    const unlock = await lock(cfg);
-    const result = await configure(cfg, toolchain);
-    writeIfChanged(optionsFile(cfg), optionsOf(input));
-    return { ...result, cfg, unlock, env: commandEnv(result.env, cfg.windows && cfg.host.os !== "windows") };
+    validateBunConfig(wanted);
+    const unlock = await lock(wanted);
+    const cfg = asking ? wanted : await provision(wanted);
+    const result = configure(cfg, toolchain);
+    const written = writeFiles(result.graph);
+    return {
+      ...result,
+      cfg,
+      unlock,
+      env: commandEnv(result.env, cfg.windows && cfg.host.os !== "windows"),
+      changed: Object.values(summaryFiles(cfg)).some(file => written.has(file)),
+      elapsed: Math.round(performance.now()),
+    };
   };
 
-  if (inspect !== undefined) {
-    const { graph, unlock } = await lockAndConfigure();
-    unlock();
-    return void process.stdout.write(inspect(graph));
-  }
+  if (inspect !== undefined) return void process.stdout.write(inspect((await lockAndConfigure()).graph));
 
-  if (isCI) {
+  if (isCI && !asking) {
     // CI: machine/env dump + collapsible groups + annotation-on-failure.
     printEnvironment();
     const result = await startGroup("Configure", lockAndConfigure);

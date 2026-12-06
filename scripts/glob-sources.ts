@@ -14,7 +14,7 @@
  */
 
 import { globSync } from "node:fs";
-import { dirname, relative, resolve } from "node:path";
+import { basename, dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assert } from "./build/error.ts";
 
@@ -168,7 +168,7 @@ export function globAllSources(): Sources {
     }
     const files: string[] = [];
     for (const pattern of spec.paths) {
-      for (const rel of globSync(pattern, { cwd: root })) {
+      for (const rel of globSync(pattern, { cwd: root, exclude: isInstalled })) {
         const normalized = normalize(rel);
         if (excludeExact.has(normalized)) continue;
         if (excludePrefix.some(p => normalized.startsWith(p))) continue;
@@ -187,6 +187,9 @@ export function globAllSources(): Sources {
 
   return result;
 }
+
+/** src/node-fallbacks has one, once the build has run. */
+const isInstalled = (path: string): boolean => basename(path) === "node_modules";
 
 /** Forward slashes, no leading ./ — for exclude-set comparisons. */
 function normalize(p: string): string {

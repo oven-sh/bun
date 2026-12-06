@@ -66,6 +66,20 @@ impl Func {
             }
         }
     }
+    /// The operands, where an access adds up the parts of an address by itself.
+    fn registers_for(&self, v: V) -> impl Iterator<Item = V> {
+        let d = self.at(v);
+        let is_access = matches!(d.op, LOAD | STORE);
+        let sum = is_access.then(|| self.base_and_offset(d.a).0);
+        let sum = sum.filter(|&it| self.at(it).op == ADD && self.uses[it] == 1);
+        let parts = sum.into_iter().flat_map(|it| self.operands(it));
+        let parts = parts.map(|it| {
+            self.as_op(it, SHL)
+                .filter(|it| it.1 <= 3)
+                .map_or(it, |it| it.0)
+        });
+        parts.chain(self.operands(v).skip(sum.is_some() as usize))
+    }
     /// The phis of the block of which it is made. None if anything else that has this rank goes into it.
     fn find_phis_in(&self, v: V, head: B, rank: u16, depth: u32, found: &mut Vec<V>) -> Option<()> {
         let d = self.at(v);
@@ -246,7 +260,7 @@ impl Unroller<'_> {
                     }
                 };
             cost += !(is_offset || matches!(d.op, ZEXT | TRUNC | BITCAST)) as u32;
-            work.extend(self.f.operands(v));
+            work.extend(self.f.registers_for(v));
         }
         cost
     }
@@ -294,7 +308,7 @@ impl Unroller<'_> {
                     SWITCH => 8 + d.c * 2,
                     _ => 1,
                 };
-                roots.extend(self.f.operands(v));
+                roots.extend(self.f.registers_for(v));
             }
             roots.extend(
                 self.f

@@ -555,7 +555,7 @@ impl Allocator<'_> {
         let groups: Vec<&[Use]> = uses
             .chunk_by(|a, b| gap_ahead_of(a.at) == gap_ahead_of(b.at))
             .collect();
-        if groups.len() < 3 {
+        if groups.len() < 2 {
             return false;
         }
         let whole = [segments[0][0], segments[segments.len() - 1][1]];
@@ -585,7 +585,7 @@ impl Allocator<'_> {
                         break;
                     }
                     let gain = (weight * 0.98 - limit) * (last - first + 1) as f32;
-                    if gain > best.0 && last - first + 1 < groups.len() {
+                    if gain > best.0 && size < whole[1] - whole[0] {
                         best = (gain, first, last, r);
                     }
                 }

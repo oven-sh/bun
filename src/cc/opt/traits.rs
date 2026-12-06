@@ -213,6 +213,8 @@ pub(super) struct Summary {
     pub(super) escaped: Vec<u32>,
     read: Vec<u32>,
     written: Vec<u32>,
+    /// It returns what these return, or null, and nothing else gets to see that.
+    hands_on: Option<Vec<u32>>,
 }
 
 impl Summary {
@@ -226,6 +228,7 @@ impl Summary {
             escaped: Vec::new(),
             read: Vec::new(),
             written: Vec::new(),
+            hands_on: Some(Vec::new()),
         };
         let source = |v: V| {
             let root = objects.root(f, v);
@@ -311,8 +314,16 @@ impl Summary {
                         Some(_) => (known, VOID),
                         None => (known, ty),
                     });
-                    let root = f.at(objects.root(f, value));
+                    let number = objects.root(f, value);
+                    let root = f.at(number);
                     returns_first &= (root.op, root.a) == (PARAM, A_GPR);
+                    if root.op == CALL && objects.is_only_returned(number) {
+                        it.hands_on
+                            .iter_mut()
+                            .for_each(|all| all.push(root.callee()));
+                    } else if number != 0 || ty != I64 {
+                        it.hands_on = None;
+                    }
                 }
                 STOP if d.x != NEVER_RUNS => it.own.fl |= ACTS,
                 _ => {}
@@ -343,7 +354,7 @@ impl Summary {
         it.own.result = result.filter(|it| it.1 <= I64);
         it.own.ignores *= (f.flags & (FN_VARARG | FN_FRAME | FN_ASM) == 0) as u32;
         if f.features & crate::features::OPAQUE != 0 {
-            it.own = Traits::UNKNOWN;
+            (it.own, it.hands_on) = (Traits::UNKNOWN, None);
         }
         it
     }
@@ -405,6 +416,9 @@ impl Table {
                     it.fl |= callee.fl & (ACTS | SETS_ERRNO);
                     it.fl |= (callee.fl & (NEVER_RETURNS | ALLOCATES) != 0) as u16 * ACTS;
                 }
+                let allocates = |&callee: &u32| self.flags(callee) & ALLOCATES != 0;
+                let are_fresh = |all: &&Vec<u32>| !all.is_empty() && all.iter().all(allocates);
+                it.fl |= summary.hands_on.iter().any(|it| are_fresh(&it)) as u16 * ALLOCATES;
                 if let (Some(is_meant), Some(known)) =
                     (is_called_by_strangers, &mut self.by_strangers)
                     && is_meant(g)

@@ -1880,7 +1880,7 @@ impl Select for X64 {
             }
             Form::SetIf(test) => {
                 Draft::new(SET_IF, ty, 0, 0)
-                    .with(operand(r, DEF, ty))
+                    .with(operand(r, DEF | APART, ty))
                     .test(s, test)
                     .add(s);
             }

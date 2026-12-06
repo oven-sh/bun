@@ -53,9 +53,14 @@ pub(super) enum Overlap {
 pub(super) struct Objects<'a> {
     pub(super) world: &'a World<'a>,
     roots: Vec<V>,
-    /// By root: others have got hold of the address.
-    escapes: Vec<bool>,
+    /// By root: how others have got hold of the address.
+    escapes: Vec<u8>,
 }
+
+const IS_RETURNED: u8 = 1;
+const GETS_AROUND: u8 = 2;
+/// To a function that is trusted not to keep it. That does not count.
+const IS_LENT: u8 = 4;
 
 fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
@@ -104,7 +109,7 @@ impl<'a> Objects<'a> {
         let mut it = Objects {
             world,
             roots: (0..count).collect(),
-            escapes: vec![f.flags & FN_TWICE != 0; count as usize],
+            escapes: vec![(f.flags & FN_TWICE != 0) as u8 * GETS_AROUND; count as usize],
         };
         let is_derived = |&v: &V| {
             let d = f.at(v);
@@ -193,8 +198,11 @@ impl<'a> Objects<'a> {
         self.roots[new as usize] = self.root(f, old);
     }
     fn let_escape(&mut self, f: &Func, v: V, does: bool) {
+        self.note_way_out(f, v, does as u8 * GETS_AROUND);
+    }
+    fn note_way_out(&mut self, f: &Func, v: V, how: u8) {
         let root = self.root(f, v);
-        self.escapes[root as usize] |= does;
+        self.escapes[root as usize] |= how;
     }
     fn note_escapes(&mut self, f: &Func, v: V) {
         let d = f.at(v);
@@ -209,13 +217,19 @@ impl<'a> Objects<'a> {
             }
             SUB if self.root(f, d.a) == self.root(f, d.b) => return,
             CALL => {
-                let keeps = self.world.traits_of(d).keeps;
+                let (keeps, known) = (
+                    self.world.traits_of(d).keeps,
+                    self.world.traits.at(d.callee()),
+                );
                 for &[it, place, _] in f.arguments(v) {
-                    let is_kept = place < A_COPY && keeps & bit_of_argument(place) != 0;
-                    self.let_escape(f, it, is_kept);
+                    let is_in = |keeps: u8| place < A_COPY && keeps & bit_of_argument(place) != 0;
+                    self.let_escape(f, it, is_in(keeps));
+                    let is_lent = known.fl & IS_DESCRIBED == 0 || is_in(known.keeps);
+                    self.note_way_out(f, it, is_lent as u8 * IS_LENT);
                 }
                 return;
             }
+            RET => return (f.operands(v)).for_each(|it| self.note_way_out(f, it, IS_RETURNED)),
             INSN if d.a & OF_OPTIMIZER != 0 => {
                 let takes_addresses = d.x as u32 & (P_READS | P_WRITES) != 0;
                 (f.operands(v)).for_each(|it| self.let_escape(f, it, !takes_addresses));
@@ -237,7 +251,10 @@ impl<'a> Objects<'a> {
         }
     }
     pub(super) fn escapes(&self, root: V) -> bool {
-        self.escapes.get(root as usize).is_none_or(|&it| it)
+        (self.escapes.get(root as usize)).is_none_or(|&it| it & !IS_LENT != 0)
+    }
+    pub(super) fn is_only_returned(&self, root: V) -> bool {
+        self.escapes.get(root as usize) == Some(&IS_RETURNED)
     }
     /// Only addresses that have been computed from the root lead there.
     pub(super) fn is_hidden(&self, f: &Func, root: V) -> bool {

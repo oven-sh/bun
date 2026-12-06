@@ -1435,6 +1435,23 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
         return 0;
       }
       int main(void) { return has(add, 0) + 2 * has(subtract, 1); }`,
+    "bits.c": `
+      __attribute__((noinline)) int needed(unsigned x) { int n = 0; while (x) x >>= 1, n++; return n; }
+      __attribute__((noinline)) int set(unsigned x) { int n = 0; for (; x; x &= x - 1) n++; return n; }
+      int main(void) {
+        const unsigned char *highest = (const unsigned char *)needed, *count = (const unsigned char *)set;
+        int found = 0;
+        for (int i = 0; i < 32; i++) {
+      #ifdef __aarch64__
+          found |= (((const unsigned *)highest)[i / 4] & 0x7ffffc00) == 0x5ac01000; // clz
+          found |= ((((const unsigned *)count)[i / 4] & 0xbffffc00) == 0x0e205800) << 1; // cnt
+      #else
+          found |= highest[i] == 0x0f && highest[i + 1] == 0xbd; // bsr
+          found |= (count[i] == 0x0f && count[i + 1] == 0xb8) << 1; // popcnt
+      #endif
+        }
+        return found;
+      }`,
     "as-left.c": asLeftByParent,
     "address-in-code.c": `void f(void) {}\n__asm__(".text\\n.quad ${isMacOS ? "_" : ""}f");`,
     "unused.c": `void nowhere(void);\nstatic void unused(void) { nowhere(); }\nint main(void) {}`,
@@ -1642,6 +1659,13 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
 
   test("additions and subtractions hand on their carry", async () => {
     expect(await build([bunExe(), "out/carry.js"], "--target=bun", "carry.c", "--outdir=out")).toMatchObject({
+      stderr: "",
+      exitCode: 3,
+    });
+  });
+
+  test("loops that count bits are single instructions", async () => {
+    expect(await build([bunExe(), "out/bits.js"], "--target=bun", "bits.c", "--outdir=out")).toMatchObject({
       stderr: "",
       exitCode: 3,
     });

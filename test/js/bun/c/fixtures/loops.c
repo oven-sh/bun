@@ -43,6 +43,25 @@ NOINLINE static void one_unset(f32 *to, const f32 *q, const f32 *p, int n) { f32
 #define UP(x) (((((x * 3 + 1) * 5 + 2) * 7 + 3) * 9 + 4) * 11)
 #define DOWN(x) (((((x / 3 - 1) / 5 - 2) / 7 - 3) / 9 - 4) / 11)
 NOINLINE static f64 keep_halves(f64 x, f64 y, f64 w, f64 by) { by += 3; kept[0] = UP(x) + by; kept[1] = DOWN(y) + by; halves p = halves_of(x); kept[4] = UP(p.a) + by; kept[5] = DOWN(w) + by; return p.b; }
+static u32 notes, *remembered, pool[4];
+NOINLINE static u32 noted(u32 x) { return (notes = notes * 5 + x) & 63; }
+/* Callees save but the lower halves of some registers. */
+NOINLINE static f64 with_eight(u32 x) { f64 a = kept[0], b = kept[1], c = kept[2], d = kept[3], e = kept[4], f = kept[5], g = kept[6], h = kept[7], r = noted(x); return (a + r) * (b + r) + (c + r) * (d + r) + (e + r) * (f + r) + (g + r) * (h + r); }
+NOINLINE static u32 top_three(u32 x) { volatile u32 v = x; while (v > 7) v /= 2; return v; }
+NOINLINE static u32 assumed(u32 x, u32 q) { u32 old, m = 0; do old = m, m += x & 1, x >>= 1; while (x > 7); if (x != q) __builtin_unreachable(); return old * 100 + q; }
+NOINLINE static int written_by_way_of_sum(u32 x, intptr_t at, int k) {
+  char room[64]; int n = 0; for (int i = 0; i < 64; i++) room[i] = k;
+  for (;;) { if (!(x & (x - 1))) break; at = (intptr_t)(room + at); x &= x - 1; n++; }
+  room[3] = 1; if (n & 1) *(char *)at = 9; return room[3] + room[k];
+}
+NOINLINE static u32 until_sum(u32 i, u32 p, u32 q, int n) { u32 s = 0; do s += noted(i), i++; while ((int)(i * 7 + (p + q)) < n); return s; }
+static char *end_of_number;
+NOINLINE static char *number_in(const char *text) { char *p = malloc(8); strcpy(p, text); strtol(p, &end_of_number, 10); return p; }
+NOINLINE static void remember(u32 *p) { remembered = p; }
+NOINLINE static void change_kept(void) { *remembered += 3, *pool += 5; }
+NOINLINE static u32 *fresh(int n) { return n > 1000 ? NULL : malloc(n * 4); }
+NOINLINE static u32 *lent(int n) { u32 *p = fresh(n); remember(p); return p; }
+NOINLINE static u32 *shared(int n) { return n < 1000 ? pool : fresh(n); }
 #define TIMES_4(x) x x x x
 #define TIMES_24(x) TIMES_4(x x x x x x)
 #define EACH for (int i = 0; i < n; i++)
@@ -52,6 +71,14 @@ NOINLINE static f64 keep_halves(f64 x, f64 y, f64 w, f64 by) { by += 3; kept[0] 
 #define SUM(name, S, A, B, first, step) X(name, u8, A, B, 0, S s = first; EACH step; return s;)
 /* With so many elements, whichever arrays overlap. */
 #define ROW(name, T, count, ...) X(name, T, T, T, 1, if (n < count) return 0; __VA_ARGS__)
+/* With all sorts of lengths, but for those with which it would not end. */
+#define BITS(name, T, is_left_out, ...) X(name, u32, T, u32, 0, EACH { T x = a[i] >> b[i] % (sizeof x * 8); u32 y = b[i], m = k; if (is_left_out) continue; __VA_ARGS__ d[i] = (u32)x * 5 + y * 3 + m; } return 0;)
+#define TWO_SUMS(i) two t##i, u##i; memcpy(&t##i, a + 2 * i, 16), memcpy(&u##i, b + 2 * i, 16), t##i += s, u##i -= s;
+#define MIX_TWO(i) s = (s ^ t##i) + u##i;
+#define PUT_TWO(i) t##i ^= u##i + more, memcpy(d + 2 * i, &t##i, 16);
+#define SUM_OF_SUMS(i) s += a[i], t += s;
+#define HALF(p, q, r, s, m, x, y) t##p += t##q + b[m], t##s ^= t##p, t##s = t##s >> x | t##s << (64 - x), t##r += t##s, t##q ^= t##r, t##q = t##q >> y | t##q << (64 - y);
+#define QUARTER(p, q, r, s) HALF(p, q, r, s, q, 32, 24) HALF(p, q, r, s, s, 16, 63)
 #define FOUR(m) m(0) m(1) m(2) m(3)
 #define EIGHT(m) FOUR(m) m(4) m(5) m(6) m(7)
 #define SIXTEEN(m) EIGHT(m) m(8) m(9) m(10) m(11) m(12) m(13) m(14) m(15)
@@ -208,7 +235,48 @@ NOINLINE static f64 keep_halves(f64 x, f64 y, f64 w, f64 by) { by += 3; kept[0] 
   X(short_sum, u8, u8, u8, 0, int s = 0; for (int i = 0; i < 112 && n >= 112; i++) s += abs((a[i] | 0xfc) - (b[i] & 3)) + (a[i] | 0xf0) + (b[i] | 0xf0) - 500; return s;) \
   X(many_truths, u32, u32, u32, 0, EACH { int t = a[i] < b[i], j = 1; TIMES_24(t = (t & (a[i] > j * 99999999u)) | (t ^ (b[i] > j * 77777777u)); j++;) d[i] = t ? a[i] : b[i]; } return 0;) \
   X(many_sums, u8, u32, u32, 0, u32 s = 0; EACH { u32 j = 1; TIMES_24(s = a[i] > j * 99999999u ? s + b[i] : s + a[i]; j++;) } return s;) \
-  X(transposed, row, row, u8, 0, for (int y = 0; y < 8 && n >= 8; y++) for (int x = 0; x < 8; x++) d[x].it[y] = a[y].it[x]; return 0;)
+  X(transposed, row, row, u8, 0, for (int y = 0; y < 8 && n >= 8; y++) for (int x = 0; x < 8; x++) d[x].it[y] = a[y].it[x]; return 0;) \
+  BITS(bits_needed, u32, 0, while (x) x >>= 1, m++;) \
+  BITS(bits_needed_64, u64, 0, while (x) x >>= 1, m += 3;) \
+  BITS(bits_needed_at_least_one, u32, 0, do m++; while (x >>= 1);) \
+  BITS(bits_above_lowest, u16, 0, while (x > 1) m += x & 1, x >>= 1;) \
+  BITS(bits_above_seven, i32, 0, while (x > 7) x >>= 1, y >>= 1, m--;) \
+  BITS(bits_down_to_one, u64, !x, while (x != 1) m += x & 1, x >>= 1;) \
+  BITS(bits_set, u32, 0, for (; x; x &= x - 1) m++;) \
+  BITS(bits_set_64, u64, 0, for (; x; x >>= 1) m += x & 1;) \
+  BITS(bits_trailing, u64, !(x >> 2), while (!(x & 4)) x >>= 1, m++;) \
+  BITS(bits_leading, u32, !(x & 0xffff), while (!(x & 0x8000)) x <<= 1, m++;) \
+  BITS(bits_highest, u32, !x, int at = 31; while (!(x >> at & 1)) at--; m += at;) \
+  BITS(bits_next_power, u32, x > 1u << 31, u32 p = 1; while (p < x) p <<= 1, m++; y ^= p;) \
+  BITS(bits_by_shift, u64, x >> 62, int s = 0; while ((u64)1 << s < x) s++; m += s;) \
+  BITS(bits_up_to, u32, !x, while (x < 256) x <<= 1, m++;) \
+  BITS(bits_more_turns_than_bits, u64, 0, while (x) x >>= 1, y >>= 1;) \
+  BITS(bits_with_sign, i32, x < 0, while (x) x >>= 1, m++;) \
+  BITS(bits_by_halving, i32, 0, while (x > 1) x /= 2, m++;) \
+  BITS(bits_in_sevens, u64, 0, while (x > 127) y = y * 3 + (x & 127), x >>= 7;) \
+  BITS(bits_in_fours, u32, 0, do y = y * 3 + (x & 15); while (x >>= 4);) \
+  BITS(digits, i32, 0, while (x > 0) y = y * 3 + x % 10, x /= 10;) \
+  BITS(bits_round_up, u32, !x, int s = y & 63; while (!(x >> (s & 31) & 1)) s++; m += s;) \
+  BITS(bits_round_down, u64, !x, int s = y & 63; while (!(x >> (s & 63) & 1)) s--; m += s;) \
+  BITS(bits_round_by_mask, u32, !x, int s = y & 63; while (!(x & 1u << (s & 31))) s++; m += s;) \
+  BITS(bits_round_by_mask_down, u64, !x, int s = y & 63; do s--; while (!(x & 1ull << (s & 63))); m += s;) \
+  BITS(bits_round_to_one, u32, !x, int s = y & 31; while (x >> (s & 31) != 1) s++; m += s;) \
+  BITS(bits_round_to_sign, u32, !x, int s = y & 31; while ((i32)(x << (s & 31)) >= 0) s++; m += s;) \
+  BITS(bits_round_to_size, u32, !x, int s = y & 31; while (x << (s & 31) < 256) s++; m += s;) \
+  X(bits_assumed, u32, u16, u32, 0, EACH d[i] = assumed(a[i], top_three(a[i] / 2)); return 0;) \
+  X(bits_address, u8, u8, u8, 0, volatile intptr_t three = 3; return written_by_way_of_sum(three * 2, three, k % 8 + 4);) \
+  X(short_turns, u16, u8, u8, 1, u64 s = 0; int r = 0; EACH { if (a[i] & 3) { r++; continue; } while (r > 3) s += noted(r), r -= 4; d[i] = r + b[i]; if (noted(a[i]) == k) return s; r = 0; } return s + r;) \
+  X(short_turns_two_ways, u8, u8, u8, 1, u64 s = 0; int i = 0; while (i < n) { u8 x = a[i++]; if (x < 100) continue; if (x == b[0]) { d[0] = i; continue; } for (int j = 0; j < (x & 7); j++) s = s * 3 + b[j % n]; } return s + i;) \
+  X(short_turns_nested, u8, u8, u8, 1, u64 s = 0; EACH { if (a[i] & 1) continue; for (int j = 0; j < i % 9; j++) { if (b[j] & 6) { s++; continue; } s += noted(j); } d[i] = s; } return s;) \
+  X(fresh_memory, u32, u32, u32, 0, u32 *p = fresh(4), *q = lent(4), *r = shared(k); *p = *q = *r = 1; change_kept(); u64 s = *p + 2 * *q + 4 * *r; free(p), free(q); return s;) \
+  X(fresh_but_pointed_into, u8, u8, u8, 0, char *p = number_in("12"); p[2] = 'a'; *end_of_number = 'b'; u64 s = p[2]; free(p); return s;) \
+  X(counts_down, u8, u8, u8, 1, u64 s = 0; while (n--) { if (a[n] == k) break; s += noted(d[n] = b[n]); } return s + n;) \
+  X(counts_down_unseen, u8, u8, u8, 1, u64 s = 0; size_t m = n; while (m--) s += noted(*d++ = *a++); return s;) \
+  X(sum_in_test, u8, u32, u32, 0, return until_sum(k % 3, k % 5, k % 7, n);) \
+  X(sums_of_sums, u8, u8, u8, 0, u64 s = 1, t = 0; for (; n >= 16; n -= 16, a += 16) { SIXTEEN(SUM_OF_SUMS) } return s << 32 ^ t;) \
+  ROW(rounds, u64, 16, SIXTEEN(TAKE_SUM) for (int i = 0; i < k % 3; i++) { QUARTER(0, 4, 8, 12) QUARTER(1, 5, 9, 13) QUARTER(2, 6, 10, 14) QUARTER(3, 7, 11, 15) QUARTER(0, 5, 10, 15) QUARTER(1, 6, 11, 12) QUARTER(2, 7, 8, 13) QUARTER(3, 4, 9, 14) } SIXTEEN(PUT) return 0;) \
+  ROW(vectors_across_call, u64, 32, two s = { k, n }; SIXTEEN(TWO_SUMS) s[0] = t15[1] ^ u15[0]; SIXTEEN(MIX_TWO) u64 more = with_eight(s[0] ^ s[1]) > 3; SIXTEEN(PUT_TWO) return 0;) \
+  MAP(low_half_with_sign, i32, i16, i16, (i16)(0xffff & (((i64)a[i] * b[i] * k + 16384) >> 15)) + noted(i))
 
 #define X(name, D, A, B, overlaps, ...) \
   NOINLINE static u64 name(void *to, const void *from, const void *other, int n, int k) { D *d = to; const A *a = from; const B *b = other; (void)d, (void)a, (void)b, (void)k; __VA_ARGS__ }

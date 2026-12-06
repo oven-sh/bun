@@ -659,6 +659,24 @@ impl Func {
                 }
                 let next = self.incoming(phi, index as u32);
                 let (ty, (from, step)) = (self.ty(phi), self.base_and_offset(next));
+                let fitting = if is_unsigned(cc) { SHR } else { SAR };
+                if let (Some((from, by)), Some(highest @ 0..)) =
+                    (self.as_op(next, fitting), self.constant(y))
+                    && (from, x) == (phi, phi)
+                    && matches!(cc, C_A | C_BE | C_GT | C_LE)
+                    && highest.trailing_ones() as i64 >= by
+                    && !self.is_needed_behind(phi, exit, l, c, &users)
+                {
+                    let (bound, last) = (self.int(ty, highest >> by), self.last(above));
+                    let cc = match (cc, highest >> by) {
+                        (C_A, 0) => C_NE,
+                        (C_BE, 0) => C_EQ,
+                        _ => cc,
+                    };
+                    self.insts[last].a =
+                        self.intern(Inst::new(CMP, I32, cc, next, bound, 0).with(FINAL));
+                    break;
+                }
                 let stays = |v: V, by: i64| {
                     let (k, lowest) = (self.known[v], if is_unsigned(cc) { 0 } else { least(ty) });
                     let ends = k.lo.checked_add(by).zip(k.hi.checked_add(by));

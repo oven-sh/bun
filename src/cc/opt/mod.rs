@@ -13,6 +13,7 @@ macro_rules! may {
 mod alias;
 mod alloc;
 mod arm64;
+mod bits;
 mod build;
 mod bytes;
 mod calls;
@@ -32,6 +33,7 @@ mod loads;
 mod lower;
 mod mir;
 mod neighbours;
+mod order;
 mod place;
 mod program;
 mod rename;
@@ -469,6 +471,9 @@ fn improve<'a>(
         c = simplify(f, c, world, Straightens);
     }
     c = save_loads(f, c, world);
+    if optional!(f, world, "bits", bits::count_bits(f, &c)) {
+        c = simplify(f, c, world, Straightens);
+    }
     for _ in 0..3 {
         let has_changed;
         (c, has_changed) = unroll(f, c, world, Aim::FreeSlots);
@@ -548,7 +553,12 @@ fn finish(mut f: Func, world: &World<'_>, tools: &mut Tools) -> Option<Output> {
     f.has_had_vectors = true;
     let reads_again =
         |it: &cfg::Loop| f.block(it.header).done & (READS_AGAIN | HAS_BEEN_WIDENED) == READS_AGAIN;
-    if c.loops.iter().any(reads_again) {
+    let mut reads_again = c.loops.iter().any(reads_again);
+    if optional!(f, world, "separate", thread::separate_short_turns(f, &c)) {
+        c = simplify(f, c, world, Phase::Early);
+        reads_again = true;
+    }
+    if reads_again {
         c = save_loads(f, c, world);
     }
     c = join_bytes(f, c, world, true);
@@ -568,6 +578,7 @@ fn finish(mut f: Func, world: &World<'_>, tools: &mut Tools) -> Option<Output> {
         own_patterns: patterns,
         ..*world
     };
+    _ = optional!(f, world, "order", order::order_terms(f, &c));
     pass!(f, world, "lower", lower::lower(f, &c, world));
     let c = settle(f, c, world, true);
     lower::forget_assumptions(f, &c);

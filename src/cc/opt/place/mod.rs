@@ -1,9 +1,12 @@
 //! Where what floats is computed, and the part of selecting instructions that is the same for all processors.
+mod lives;
+
 use super::World;
 use super::cfg::{Cfg, Estimate, Lists};
 use super::func::*;
 use super::mir::{self, Code, MBlock, MInst, Operand, R};
 use crate::ir::*;
+use lives::Lives;
 
 pub(super) trait Select {
     /// The values that have to be in registers for it to be computed in this block.
@@ -92,6 +95,9 @@ pub(super) struct Selector<'a> {
     pub(super) position: Vec<u32>,
     register_of: Vec<R>,
     planned_in: Vec<B>,
+    /// If it is just one, before the end of which it has done its duty.
+    needed_in: Vec<B>,
+    lives: Lives,
     /// In this block.
     carried: Vec<Carried>,
     /// By value: one more than its place there.
@@ -104,6 +110,7 @@ pub(super) struct Selector<'a> {
     pub(super) is_supported: bool,
     emit: fn(&mut Selector<'_>, V),
     needs: fn(&Selector<'_>, V, B, &mut Vec<V>),
+    is_trivial: fn(&Selector<'_>, V) -> bool,
 }
 
 pub(super) fn is_fused_load(s: &Selector<'_>, v: V) -> bool {
@@ -259,13 +266,23 @@ impl Selector<'_> {
         self.register_of[v as usize]
     }
     fn compute_all(&mut self, values: &[V]) {
-        for &v in values {
-            self.register(v);
-        }
+        let missing = values
+            .iter()
+            .filter(|&&it| self.register_of[it as usize] == 0);
+        let mut stack: Vec<V> = missing.rev().copied().collect();
+        self.sort_by_effort(&mut stack);
+        self.work_off(stack, true);
     }
     fn compute(&mut self, v: V) {
-        let (mut stack, mut needed) = (vec![v], Vec::new());
+        self.work_off(vec![v], false);
+    }
+    fn work_off(&mut self, mut stack: Vec<V>, ends_lives: bool) {
+        let mut needed = Vec::new();
         while let Some(&top) = stack.last() {
+            if self.register_of[top as usize] != 0 {
+                stack.pop();
+                continue;
+            }
             needed.clear();
             (self.needs)(self, top, self.at, &mut needed);
             let count = stack.len();
@@ -274,11 +291,16 @@ impl Selector<'_> {
                 .rev()
                 .filter(|&&it| self.register_of[it as usize] == 0);
             stack.extend(missing);
+            self.sort_by_effort(&mut stack[count..]);
             if stack.len() == count {
                 stack.pop();
-                if self.register_of[top as usize] == 0 {
-                    debug_assert!(self.f.at(top).floats() || self.is_fused(top), "{top}");
-                    (self.emit)(self, top);
+                debug_assert!(self.f.at(top).floats() || self.is_fused(top), "{top}");
+                if ends_lives {
+                    self.wait_for_operands(top);
+                }
+                (self.emit)(self, top);
+                if ends_lives {
+                    self.end_lives();
                 }
             }
         }
@@ -485,7 +507,12 @@ impl Selector<'_> {
             sum += self.spread(v, group, out, depth - 1);
             rest = others;
         }
-        if sum < cost * 0.9 {
+        // A counter that takes its step late needs no second register.
+        let f = self.f;
+        let steps = f.as_op(v, ADD).is_some_and(|(phi, _)| {
+            f.at(phi).op == PHI && f.block(f.block_of[phi]).done & TAKES_SHORT_TURNS != 0
+        });
+        if sum < cost * if steps { 1.02 } else { 0.9 } {
             return sum;
         }
         out.truncate(count);
@@ -495,7 +522,16 @@ impl Selector<'_> {
     fn plan<T: Select>(&mut self) -> Lists {
         let (f, c) = (self.f, self.c);
         let (mut last, mut needs) = (vec![0u32; f.insts.len()], vec![[0u32; 2]]);
-        let note = |last: &mut [u32], needs: &mut Vec<[u32; 2]>, v: V, b: B| {
+        let mut needed_in = vec![NONE; f.insts.len()];
+        let mut note = |last: &mut [u32], needs: &mut Vec<[u32; 2]>, v: V, b: B, user: V| {
+            let known = &mut needed_in[self.owner(v) as usize];
+            if self.owner(user) == user {
+                *known = if f.at(user).op != PHI && (*known == NONE || *known == b) {
+                    b
+                } else {
+                    NONE - 1
+                };
+            }
             let before = last[v as usize];
             if f.at(v).floats() && (before == 0 || needs[before as usize][0] != b) {
                 last[v as usize] = needs.len() as u32;
@@ -509,11 +545,11 @@ impl Selector<'_> {
                 T::needs(self, v, b, &mut needed);
                 needed
                     .iter()
-                    .for_each(|&it| note(&mut last, &mut needs, it, b));
+                    .for_each(|&it| note(&mut last, &mut needs, it, b, v));
             }
             for &phi in &f.block(b).phis {
                 for (&it, &p) in f.operands_of_phi(phi).iter().zip(&f.block(b).preds) {
-                    note(&mut last, &mut needs, it, self.place_for_phi(it, p, b));
+                    note(&mut last, &mut needs, it, self.place_for_phi(it, p, b), phi);
                 }
             }
         }
@@ -556,9 +592,10 @@ impl Selector<'_> {
                 T::needs(self, v, b, &mut needed);
                 needed
                     .iter()
-                    .for_each(|&it| note(&mut last, &mut needs, it, b));
+                    .for_each(|&it| note(&mut last, &mut needs, it, b, v));
             }
         }
+        self.needed_in = needed_in;
         plan.reverse();
         Lists::of(f.blocks.len(), &plan)
     }
@@ -617,6 +654,7 @@ impl Selector<'_> {
             self.planned_in[v as usize] = b;
             needed.clear();
             T::needs(self, v, b, &mut needed);
+            self.note_reads(v, &needed);
             let is_here = |&it: &V| match f.at(it).floats() {
                 true => self.marks[it as usize] & EARLY != 0,
                 false => f.block_of[it] == b && f.at(it).op != PHI,
@@ -629,6 +667,14 @@ impl Selector<'_> {
                 early.push((self.position[v as usize], v));
             }
         }
+        for &v in insts {
+            needed.clear();
+            T::needs(self, v, b, &mut needed);
+            self.note_reads(v, &needed);
+        }
+        let (&end, rest) = insts.split_last().expect("has an end");
+        let condition = f.at(f.at(end).a * (f.at(end).op == BR) as u32);
+        let sets_flags = condition.op != CMP || matches!(f.constant(condition.b), Some(-1..=1));
         self.find_carries::<T>(planned);
         self.sort_early(&mut early);
         let (mut early, first) = (early.into_iter().peekable(), self.code.insts.len() as u32);
@@ -636,34 +682,47 @@ impl Selector<'_> {
         for v in planned_again.copied().collect::<Vec<V>>() {
             self.bind(v, 0);
         }
+        if sets_flags && f.at(end).op == BR {
+            self.keep_for_last(&needed);
+        }
+        let first_placed = self.placed.len();
+        self.lives.seen = first_placed;
         self.add(MInst::new(mir::LABEL, VOID, 0, 0), &[]);
         if b == 0 {
             T::enter(self);
         }
-        let (&end, rest) = insts.split_last().expect("has an end");
         for (&v, i) in rest.iter().zip(1..) {
             if !self.is_fused(v) && self.register_of[v as usize] == 0 {
                 needed.clear();
                 T::needs(self, v, b, &mut needed);
                 self.compute_all(&needed);
+                self.wait_for_operands(v);
                 T::emit(self, v);
+                if self.register_of[v as usize] == 0 {
+                    self.note_done(v);
+                }
             }
             self.reached = i;
             while let Some((_, v)) = early.next_if(|it| it.0 <= i) {
                 self.marks[v as usize] &= !EARLY;
-                self.register(v);
+                self.compute_all(&[v]);
             }
+            self.end_lives();
         }
         needed.clear();
         T::needs(self, end, b, &mut needed);
-        let condition = f.at(f.at(end).a * (f.at(end).op == BR) as u32);
-        if condition.op == CMP && !matches!(f.constant(condition.b), Some(-1..=1)) {
+        if !sets_flags {
             self.compute_all(&needed);
         }
-        for &v in planned.iter().filter(|it| !needed.contains(it)) {
-            self.register(v);
+        for turn in 0..3 {
+            for &v in planned.iter().filter(|it| !needed.contains(it)) {
+                if turn == 2 || (self.is_for_later(v) && (turn == 1 || !self.comes_too_soon(v))) {
+                    self.compute_all(&[v]);
+                }
+            }
         }
         self.compute_all(&needed);
+        self.forget_lives(first_placed);
         if let [to] = f.block(b).succs[..] {
             self.copy_to_phis(b, to);
         }
@@ -680,6 +739,7 @@ impl<'a> Selector<'a> {
         world: &'a World<'a>,
         emit: fn(&mut Selector<'_>, V),
         needs: fn(&Selector<'_>, V, B, &mut Vec<V>),
+        is_trivial: fn(&Selector<'_>, V) -> bool,
     ) -> (Selector<'a>, Estimate) {
         let (count, mut estimate) = (f.insts.len(), Estimate::of(f, c));
         let mut s = Selector {
@@ -695,6 +755,8 @@ impl<'a> Selector<'a> {
             position: vec![0; count],
             register_of: vec![0; count],
             planned_in: vec![NONE; count],
+            needed_in: Vec::new(),
+            lives: Lives::new(count),
             carried: Vec::new(),
             place_in_carried: Vec::new(),
             reached: 0,
@@ -703,6 +765,7 @@ impl<'a> Selector<'a> {
             is_supported: true,
             emit,
             needs,
+            is_trivial,
         };
         s.code.new_register(VOID);
         s.survey();
@@ -717,7 +780,7 @@ pub(super) fn select<'a, T: Select>(
     world: &'a World<'a>,
     is_zeroed: fn(&Selector<'_>, V) -> bool,
 ) -> Option<Code> {
-    let (mut s, estimate) = Selector::new(f, c, world, T::emit, T::needs);
+    let (mut s, estimate) = Selector::new(f, c, world, T::emit, T::needs, T::is_trivial);
     s.find_zeroed(is_zeroed);
     for &b in &c.walk {
         T::fuse(&mut s, b);

@@ -349,9 +349,21 @@ impl Emitter<'_> {
                     3 << 29
                 };
             let is_for_zero = first == rrr(*last & WIDE | SUB_IMM | SETS_FLAGS, ZR, *last as u8, 0);
+            let counts_down = *last & !(WIDE | 0x3ff) == SUB_IMM | 1 << 10
+                && first
+                    == rrr(
+                        *last & WIDE | ADD_IMM | SETS_FLAGS | 1 << 10,
+                        ZR,
+                        *last as u8,
+                        0,
+                    );
             if second == 0 && is_for_zero && matches!(d.cc & !1, EQ | MI) {
                 (*last, self.flags) = (twin, Flags::default());
                 return d.cc;
+            } else if second == 0 && counts_down && d.cc & !1 == EQ {
+                // It has borrowed.
+                (*last, self.flags) = (twin, Flags::default());
+                return d.cc ^ LO;
             } else if twin & SETS_FLAGS != 0
                 && twin | 31 == first
                 && new.registers & one(*last as u8 & 31) == 0

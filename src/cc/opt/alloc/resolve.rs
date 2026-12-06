@@ -1,6 +1,6 @@
 //! Moves the values to where they are expected.
 use super::*;
-use crate::ir::{F32, I64, MT_SIZE};
+use crate::ir::{F32, I64, MT_SIZE, V128};
 use crate::opt::cfg::Lists;
 
 #[derive(Copy, Clone)]
@@ -10,6 +10,13 @@ struct Move {
     set: R,
     from: Loc,
     to: Loc,
+    ty: u8,
+}
+/// Both places have the same value.
+#[derive(Copy, Clone, PartialEq)]
+struct Twin {
+    register: Loc,
+    slot: Loc,
     ty: u8,
 }
 // The steps ahead of an instruction.
@@ -379,6 +386,95 @@ impl Allocator<'_> {
         }
     }
 
+    /// What has been stored or loaded may still be in the register.
+    fn save_loads(&mut self) {
+        let (machine, code) = (self.machine, &mut *self.code);
+        let scratch = one(machine.scratch_vector) | machine.scratch_integer.map_or(0, one);
+        let (mut left, mut kept) = (Vec::<Vec<Twin>>::new(), 0);
+        let mut clobbers = code.clobbers.iter_mut().peekable();
+        for block in &mut code.blocks {
+            let mut theirs = block
+                .preds
+                .iter()
+                .map(|&p| left.get(p as usize).map_or(&[][..], |it| it));
+            let mut twins = theirs.next().unwrap_or_default().to_vec();
+            theirs.for_each(|other| twins.retain(|it| other.contains(it)));
+            twins.retain(|it| block.has_avx2 || it.ty <= V128);
+            for i in core::mem::replace(&mut block.first, kept)..block.end {
+                let d = code.insts[i as usize];
+                let all = &mut code.operands[d.first as usize..][..d.count as usize];
+                let [early, late] = clobbers.next_if(|it| it.0 == i).map_or([0; 2], |it| {
+                    it.0 = kept;
+                    it.1
+                });
+                code.insts[kept as usize] = d;
+                kept += 1;
+                let is_lost = |registers: u64, it: &Twin| {
+                    let is_damaged = it.ty > machine.widest_saved;
+                    let by_calls = is_damaged as u64 * one(machine.stack_pointer);
+                    registers & (one(it.register as u8) | by_calls) != 0
+                };
+                if d.op == COPIES || (twins.is_empty() && d.op != MOVE) {
+                    continue;
+                }
+                for at in 0..all.len() {
+                    let it = all[at];
+                    let fits = |twin: &&Twin| {
+                        let clashes = |(o, other): (&Operand, usize)| {
+                            let is_tied = (o.how & TIED != 0 && at == other + 1)
+                                || (o.how & COMMUTES != 0 && at == other + 2);
+                            let may_share =
+                                d.op == MOVE || (is_tied && (o.how | it.how) & APART == 0);
+                            o.how & DEF != 0
+                                && (o.r == it.r || (o.r == twin.register && !may_share))
+                        };
+                        twin.slot == it.r
+                            && is_general(twin.ty) == is_general(it.ty)
+                            && MT_SIZE[twin.ty as usize] >= MT_SIZE[it.ty as usize]
+                            && !is_lost(early, twin)
+                            && !all.iter().zip(0..).any(clashes)
+                    };
+                    if it.how & USE != 0
+                        && let Some(twin) = twins.iter().find(fits)
+                    {
+                        all[at].r = twin.register;
+                    }
+                }
+                if d.op == MOVE && all[0].r == all[1].r {
+                    kept -= 1;
+                    continue;
+                }
+                let is_written = |loc: Loc| {
+                    all.iter()
+                        .any(|o| o.r == loc && (o.how & DEF != 0 || d.op == EXCHANGE))
+                };
+                twins.retain(|it| {
+                    !is_lost(early | late, it) && !is_written(it.slot) && !is_written(it.register)
+                });
+                let [register, slot] = match all {
+                    [to, from] if d.op == MOVE && to.r < IN_SLOT => [*to, *from],
+                    [to, from] if d.op == MOVE => [*from, *to],
+                    _ => continue,
+                };
+                if register.r < IN_SLOT
+                    && is_slot(slot.r)
+                    && slot.ty != F80
+                    && scratch & one(register.r as u8) == 0
+                    && is_general(slot.ty) == (register.r < machine.first_vector as Loc)
+                {
+                    twins.push(Twin {
+                        register: register.r,
+                        slot: slot.r,
+                        ty: slot.ty,
+                    });
+                }
+            }
+            block.end = kept;
+            left.push(twins);
+        }
+        code.insts.truncate(kept as usize);
+    }
+
     /// From now on operands name places. Returns the number of bytes that the slots take.
     pub(super) fn resolve(&mut self) -> u32 {
         let bytes = self.choose_slots();
@@ -457,6 +553,9 @@ impl Allocator<'_> {
         }
         debug_assert!(rest.is_empty());
         (self.code.insts, self.code.clobbers) = (out, all_clobbers);
+        if bytes != 0 && self.code.calls_that_return_twice.is_empty() {
+            self.save_loads();
+        }
         bytes + spare[1]
     }
 }

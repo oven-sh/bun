@@ -203,6 +203,11 @@ impl Func {
         self.end_epoch();
         has_changed
     }
+    /// They may have come up behind the phi in the sweep before.
+    fn has_news_from_loop(&self, phi: V) -> bool {
+        let has_news = |v: V| self.repl[v] != 0 || self.has_news(v, 1);
+        has_news(phi) || self.operands(phi).any(has_news)
+    }
     /// It can be computed from what is used anyway.
     fn is_at_hand(&self, v: V, depth: u32) -> bool {
         self.uses[v] != 0
@@ -368,8 +373,7 @@ impl Sweep<'_> {
             }
             if let (..=I64, Some(mut known)) = (ty, self.arrived[f.at(phi).c as usize]) {
                 if f.at(phi).x == HEADS_LOOP {
-                    let has_news = |v: V| f.repl[v] != 0 || f.has_news(v, 1);
-                    let is_due = !self.is_settled || has_news(phi) || f.operands(phi).any(has_news);
+                    let is_due = !self.is_settled || f.has_news_from_loop(phi);
                     if is_due && c.heads_loop(b) && !c.is_irreducible {
                         self.catch_up();
                         known = self.known_at_head(b, phi, known);
@@ -409,7 +413,10 @@ impl Sweep<'_> {
                 continue;
             }
             let v = self.resolve(old);
-            let is_old = v == old && !self.f.has_news(v, 0) && phi < self.f.first_unseen;
+            let is_old = v == old
+                && !self.f.has_news(v, 0)
+                && phi < self.f.first_unseen
+                && (goes_back || self.f.at(phi).x != HEADS_LOOP || !self.f.has_news_from_loop(phi));
             let (v, known) = if is_settled && is_old {
                 (v, self.f.known[v])
             } else {

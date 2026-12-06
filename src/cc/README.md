@@ -43,7 +43,8 @@ One thread at a time is in the compiler, on a stack that the runtime gives it. `
 IR ── build, rename ── Func ── the passes in mod.rs ── lower ── place, x86_64/select, arm64/select ── Code ── alloc/ ── layout, emit
 ```
 
-- **`Func` is in SSA form** (`func.rs`). What has an effect or may trap stands in a block. All else floats: it exists once, is simplified when it is made (`fold.rs`, `known.rs`), and gets its place when instructions are selected (`place.rs`). That takes the place of passes for common subexpressions, invariants of loops and sinking.
+- **`Func` is in SSA form** (`func.rs`). What has an effect or may trap stands in a block. All else floats: it exists once, is simplified when it is made (`fold.rs`, `known.rs`), and gets its place when instructions are selected (`place/`). That takes the place of passes for common subexpressions, invariants of loops and sinking.
+- **Within a block**, what takes the place of an operand is computed at once, unless it would have to wait long for its operands, and all else when it is needed. `order.rs` has seen to it that sums begin with what is there first.
 - **`sweep.rs` walks the tree of dominators** with the facts that branches establish (`facts.rs`), and finds the ways that can be shortened (`thread.rs`). A pass that copies blocks writes variables (`GET`, `SET`), which `rename.rs` and `repair.rs` turn into values again.
 - **Memory** is told apart by where an address comes from (`alias.rs`), never by types. `scalars.rs`, `loads.rs` and `stores.rs` build on that.
 - **Loops take several turns at once** (`vectors/`). `flat.rs` makes choices of the branches, `steps.rs` and `memory.rs` find out what has to be checked ahead of the loop, and `stage.rs` builds the new one of patterns. The old loop stays, for the turns that are left. No store is made that the program does not make, and floating-point arithmetic keeps its order. `unroll.rs` does away with loops that take few turns.
@@ -51,7 +52,7 @@ IR ── build, rename ── Func ── the passes in mod.rs ── lower ─
 - **What is built ahead of time for x64 has such loops twice**, for SSE4.2 and for AVX2. The address of `__bun_cc_if_avx2` tells which runs. A block knows whether it `has_avx2`, and nothing that needs it leaves those that do.
 - **All functions are looked at together** (`program.rs`): what each one reads, writes and keeps (`traits.rs`, and `library.rs` for the C library), which variables nobody writes, and what all callers pass. Callees are improved ahead of the callers into which they are inlined. The result does not depend on the number of threads.
 - **Registers** (`alloc/`) are chosen greedily, with eviction and splitting by regions. The stack of the x87 counts as six registers.
-- **It counts on** signed integers not overflowing (unless `-fwrapv` or `optimize("wrapv")` is given) and on pointers staying within their object.
+- **It counts on** signed integers not overflowing (unless `-fwrapv` or `optimize("wrapv")` is given), on pointers staying within their object, and on those loops ending of which C says so, as when one that counts bits becomes an instruction (`bits.rs`).
 - **Floating-point arithmetic stays where it is** in functions that call what `<fenv.h>` declares, and with `FENV_ACCESS` or `-frounding-math`.
 - **A function that it cannot handle is left to the baseline.**
 

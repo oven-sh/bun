@@ -478,6 +478,7 @@ fn returns_soon(f: &Func, mut b: B) -> Option<V> {
 /// That a branch goes to its first successor. After Ball and Larus, "Branch Prediction for Free".
 fn chance_of_branch(f: &Func, c: &Cfg, b: B, ways_out: &[u32]) -> f32 {
     const SURE: f32 = 0.9995;
+    const CHANCE_OF_LONG_TURN: f32 = 0.125;
     let (end, succs) = (f.end(b), &f.block(b).succs);
     let [yes, no] = [succs[0], succs[1]];
     match (f.block(yes).is_cold, f.block(no).is_cold, end.x) {
@@ -491,8 +492,17 @@ fn chance_of_branch(f: &Func, c: &Cfg, b: B, ways_out: &[u32]) -> f32 {
         let goes_back = |to: B| f.block(to).succs[..] == [header] && f.block(to).insts.len() == 1;
         let chance_to_leave_for = |to: B| {
             let left = c.last_left(b, to);
-            let levels = c.depth(b) - c.loops[left as usize].depth + 1;
-            (0.03125f32.powi(levels as i32) * 2.0 / ways_out[left as usize].max(2) as f32).max(1e-6)
+            let all = core::iter::successors(Some(l), |&it| {
+                (it != left).then(|| c.loops[it as usize].parent)
+            });
+            let counts =
+                |&it: &u32| f.block(c.loops[it as usize].header).done & TAKES_SHORT_TURNS == 0;
+            match all.filter(counts).count() {
+                0 => CHANCE_OF_LONG_TURN / ways_out[left as usize].max(1) as f32,
+                levels => (0.03125f32.powi(levels as i32) * 2.0
+                    / ways_out[left as usize].max(2) as f32)
+                    .max(1e-6),
+            }
         };
         match [yes, no].map(|to| (c.is_in(to, l), goes_back(to))) {
             [(true, _), (false, _)] => return 1.0 - chance_to_leave_for(no),

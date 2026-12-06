@@ -93,8 +93,16 @@ pub(in crate::opt) fn check(code: &Code, machine: &Machine, [values, sets]: &[Ve
                     });
                     assert!(!shares, "block {b}, {i}: not apart");
                 }
+                let is_damaged = |&(loc, value): &(Loc, R)| {
+                    let is_wide = |it: &Register| it.ty > machine.widest_saved;
+                    late & one(machine.stack_pointer) != 0
+                        && loc < IN_SLOT
+                        && code.registers.get(value as usize).is_some_and(is_wide)
+                };
                 state.retain(|it| {
-                    !is_lost(it.0, early | late) && it.0 != machine.scratch_vector as Loc
+                    !is_lost(it.0, early | late)
+                        && it.0 != machine.scratch_vector as Loc
+                        && !is_damaged(it)
                 });
                 for (it, value) in named.filter(|it| it.0.how & DEF != 0) {
                     state.retain(|other| other.0 != it.r && other.1 != value.r);

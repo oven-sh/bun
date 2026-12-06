@@ -49,6 +49,8 @@ pub(super) const FRESH: u8 = 16;
 pub(super) const HAS_BEEN_SHORTENED: u8 = 32;
 /// Than the function of the C library that has this name.
 pub(super) const HAS_OTHER_TYPES: u8 = 64;
+/// Of a branch.
+pub(super) const GUARDS_LOOP: u8 = 1;
 
 // In `done` of a block.
 pub(super) const ROTATED: u8 = 1;
@@ -56,6 +58,8 @@ pub(super) const ROTATED: u8 = 1;
 pub(super) const HAS_BEEN_WIDENED: u8 = 2;
 /// It reads again what the turn before has read, which suits vectors better.
 pub(super) const READS_AGAIN: u8 = 4;
+/// The loop takes those turns of the one around it that skip most of that.
+pub(super) const TAKES_SHORT_TURNS: u8 = 8;
 
 /// Nothing lies below.
 pub(super) const LOWEST_ADDRESS: i64 = 1 << 16;

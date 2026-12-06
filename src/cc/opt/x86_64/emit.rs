@@ -66,6 +66,8 @@ struct Emitter<'a> {
     transfers: Vec<[u32; 2]>,
     /// The last instruction that may become one with a jump.
     may_be_joined: [u32; 2],
+    /// Those of the last one in the block that has taken one away.
+    counted_down: [u32; 2],
     flags: Flags,
     /// The next addition or subtraction takes it.
     has_carry: bool,
@@ -587,8 +589,8 @@ impl Emitter<'_> {
             _ => (self.memory(d), self.last(d, i)),
         }
     }
-    /// Its operands begin with the number `i`. Returns the condition.
-    fn test(&mut self, d: &MInst, i: usize) -> u8 {
+    /// The condition, if the flags tell already.
+    fn without_test(&mut self, d: &MInst, i: usize) -> Option<u8> {
         let ((first, last), kind, of) = (self.what_is_tested(d, i), d.x & 3, d.of);
         let is_for_zero =
             (kind == TEST && last == Ok(first)) || (kind == COMPARE && last == Err(0));
@@ -598,23 +600,41 @@ impl Emitter<'_> {
                     && (it, ty) == (first, of)
                     && (is_clean || matches!(d.cc & !1, EQUAL | SIGN)) =>
             {
-                return d.cc;
+                Some(d.cc)
             }
-            known if known == Flags::Test(kind, of, first, last) => return d.cc,
+            // It borrows.
+            Flags::Result(it, ty, _)
+                if (kind, last, it, ty) == (COMPARE, Err(-1), first, of)
+                    && d.cc & !1 == EQUAL
+                    && self.counted_down[1] == self.here()
+                    && !matches!(it, Rm::Near(_)) =>
+            {
+                self.out.truncate(self.counted_down[0] as usize);
+                self.alu_number(5, of, first, 1);
+                Some(d.cc - 2)
+            }
+            known if known == Flags::Test(kind, of, first, last) => Some(d.cc),
             // x < c + 1 is x <= c
             Flags::Test(COMPARE, ty, it, Err(c)) if (kind, ty, it) == (COMPARE, of, first) => {
                 match d.cc {
                     12 | 2 if last == Err(c + 1) && c != -1 => {
-                        return d.cc + if d.cc == 2 { 4 } else { 2 };
+                        Some(d.cc + if d.cc == 2 { 4 } else { 2 })
                     }
                     15 | 7 if last == Err(c - 1) && c != 0 => {
-                        return d.cc - if d.cc == 7 { 4 } else { 2 };
+                        Some(d.cc - if d.cc == 7 { 4 } else { 2 })
                     }
-                    _ => {}
+                    _ => None,
                 }
             }
-            _ => {}
+            _ => None,
         }
+    }
+    /// Its operands begin with the number `i`. Returns the condition.
+    fn test(&mut self, d: &MInst, i: usize) -> u8 {
+        if let Some(cc) = self.without_test(d, i) {
+            return cc;
+        }
+        let ((first, last), kind, of) = (self.what_is_tested(d, i), d.x & 3, d.of);
         self.flags = Flags::Test(kind, of, first, last);
         let start = self.here();
         match (kind, first, last) {
@@ -720,6 +740,9 @@ impl Emitter<'_> {
                         let start = self.here();
                         self.rm(wide(ty) | 0xff, (c < 0) as u8, to);
                         self.may_be_joined = [start, self.here()];
+                        if c < 0 {
+                            self.counted_down = self.may_be_joined;
+                        }
                     }
                     _ => self.alu_number(d.x, if is_narrow { I32 } else { ty }, to, c),
                 }
@@ -763,11 +786,12 @@ impl Emitter<'_> {
         }
         let is_apart =
             !Self::uses_register(first, r) && !last.is_ok_and(|it| Self::uses_register(it, r));
-        let clears_first = is_apart && self.flags == Flags::Unknown;
+        let known = self.without_test(d, 1);
+        let clears_first = is_apart && known.is_none();
         if clears_first {
             self.set_number(I32, r, 0, false);
         }
-        let cc = self.test(d, 1);
+        let cc = known.unwrap_or_else(|| self.test(d, 1));
         self.rm(OF_BYTE | E0F | 0x90 | cc as i64, 0, to);
         if !clears_first {
             self.rm(opcode_of_load(U8), r, to);
@@ -1189,7 +1213,11 @@ impl Emitter<'_> {
             BRANCH => unreachable!(),
             _ => {
                 self.other(d);
-                self.flags = Flags::Unknown;
+                let shifts_right = d.op == SHIFT && matches!(d.x, 5 | 7);
+                self.flags = match shifts_right && d.form & IS_NUMBER != 0 && d.imm != 0 {
+                    true => Flags::Result(self.place(all[0].r), ty, false),
+                    false => Flags::Unknown,
+                };
             }
         }
     }
@@ -1693,6 +1721,7 @@ pub(in crate::opt) fn emit(
         calls: Vec::new(),
         transfers: Vec::new(),
         may_be_joined: [0; 2],
+        counted_down: [NONE; 2],
         flags: Flags::Unknown,
         has_carry: false,
         known: None,
@@ -1720,6 +1749,7 @@ pub(in crate::opt) fn emit(
             ),
             _ => (Flags::Unknown, None),
         };
+        e.counted_down = [NONE; 2];
         if layout.sets_up_frame == b {
             description = e.set_up_frame();
         }

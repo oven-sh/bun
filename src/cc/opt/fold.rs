@@ -207,6 +207,15 @@ impl Func {
                 return self.narrowed(d.a, wanted, depth);
             }
             SEXT if wanted >> 32 == 0 => return self.un(ZEXT, I64, 0, d.a),
+            TRUNC => {
+                let depth = depth.saturating_sub(1) * self.is_only_use(v) as u32;
+                let wide = self.narrowed(d.a, wanted, depth);
+                return if wide == d.a {
+                    v
+                } else {
+                    self.un(TRUNC, I32, 0, wide)
+                };
+            }
             SAR if let Some(s) = self.constant(d.b)
                 && self.is_only_use(v)
                 && wanted.leading_zeros() - (64 - bits_of(d.ty))
@@ -591,6 +600,13 @@ impl Func {
                             && !self.known[b].zeros & !c as u64 == 0 =>
                         {
                             Some(self.with_constant(XOR, b, c))
+                        }
+                        (_, XOR)
+                            if let Some(k @ 1..) = self.constant(y.b)
+                                && k & k.wrapping_add(1) == 0
+                                && !self.known[y.a].zeros & !k as u64 == 0 =>
+                        {
+                            Some(self.with_constant(ADD, y.a, c.wrapping_sub(k)))
                         }
                         (_, ADD) => self.constant(y.b).map(|k| {
                             let c = self.int(ty, c.wrapping_sub(k));
@@ -1290,7 +1306,7 @@ impl Func {
                 let tested = self.with_constant(AND, v, m << s);
                 self.cmp_to(cc, tested, 0)
             }
-            (SHR, Some(s)) if is_equality && c == 0 => {
+            (SHR, Some(s)) if is_equality && c == 0 && (s < 31 || self.is_only_use(a)) => {
                 self.cmp_to(if cc == C_EQ { C_B } else { C_AE }, d.a, 1 << s)
             }
             (SHR, Some(s)) if cc == C_B && u << s >> s == u && (u << s) & !mask_of(ty) == 0 => {
@@ -1401,6 +1417,22 @@ impl Func {
         self.intern(Inst::new(CMP, I32, cc, a, b, 0))
     }
 
+    /// What it adds to the number of bits that are set in a value, unless that is zero.
+    fn counts_bits_of(&self, v: V, of: V) -> Option<i64> {
+        let (count, more) = self.as_op(v, ADD).unwrap_or((v, 0));
+        let count = if self.at(count).op == ZEXT {
+            self.at(count).a
+        } else {
+            count
+        };
+        let counted = (self.at(count).op == POPCNT).then(|| self.at(count).a)?;
+        let d = self.at(counted);
+        let is_less = |v: V| self.as_op(v, ADD) == Some((of, -1));
+        match d.op == AND && ((d.a == of && is_less(d.b)) || (d.b == of && is_less(d.a))) {
+            true => Some(more.wrapping_sub(1)),
+            false => (counted == of).then_some(more),
+        }
+    }
     /// `c` is zero or one.
     pub(super) fn select(&mut self, c: V, yes: V, no: V) -> V {
         let (d, ty) = (*self.at(c), self.ty(yes));
@@ -1438,6 +1470,17 @@ impl Func {
             let (same, differ) = if d.x == C_EQ { (yes, no) } else { (no, yes) };
             if (same, differ) == (d.a, d.b) || (same, differ) == (d.b, d.a) {
                 return differ;
+            } else if self.constant(d.b) == Some(0)
+                && let Some(none) = self.constant(same)
+                && self.counts_bits_of(differ, d.a) == Some(none)
+            {
+                let count = self.un(POPCNT, I32, 0, d.a);
+                let count = if ty == I64 {
+                    self.un(ZEXT, I64, 0, count)
+                } else {
+                    count
+                };
+                return self.with_constant(ADD, count, none);
             }
         }
         let wide = |f: &mut Func, c: V| if ty == I64 { f.un(ZEXT, I64, 0, c) } else { c };

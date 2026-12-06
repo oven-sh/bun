@@ -207,7 +207,8 @@ pub(super) fn rotate_loops(f: &mut Func, c: &Cfg) -> bool {
             continue;
         }
         f.copy_to_pred(head, ahead, &mut copier, &mut repair);
-        copier.inst(f, f.last(head), ahead);
+        let guard = copier.inst(f, f.last(head), ahead);
+        f.insts[guard].fl |= GUARDS_LOOP;
         for to in [yes, no] {
             let between = f.new_block();
             f.block_mut(between).is_cold = f.block(to).is_cold;
@@ -216,6 +217,119 @@ pub(super) fn rotate_loops(f: &mut Func, c: &Cfg) -> bool {
             f.link_as_well(between, to);
         }
         f.block_mut(inside).done = f.block(head).done | ROTATED;
+        has_changed = true;
+    }
+    if has_changed {
+        repair.finish(f);
+    }
+    has_changed
+}
+
+/// Those that lead from the head of the loop to the block in few steps, where nothing else can come from.
+fn short_way_to(f: &Func, c: &Cfg, mut b: B, l: u32) -> Option<Vec<B>> {
+    let mut way = Vec::new();
+    while way.len() < 5 && c.loop_of.get(b as usize) == Some(&l) && matches!(f.end(b).op, BR | JMP)
+    {
+        let is_plain =
+            |&v: &V| !matches!(f.at(v).op, CALL | ALLOCA | ATOMIC | CMPXCHG | COPY | ZERO);
+        if f.block(b).is_cold
+            || f.block(b).insts.len() > 6
+            || !f.block(b).insts.iter().all(is_plain)
+        {
+            return None;
+        }
+        let end = f.end(b);
+        if end.op == BR && (end.fl & GUARDS_LOOP != 0 || f.is_invariant(end.a, c, l, 6)) {
+            return None;
+        }
+        way.push(b);
+        if b == c.loops[l as usize].header {
+            return Some(way);
+        }
+        let [above] = f.block(b).preds[..] else {
+            return None;
+        };
+        b = above;
+    }
+    None
+}
+
+/// The turns that skip most of a loop get a loop of their own. Loops are in shape.
+pub(super) fn separate_short_turns(f: &mut Func, c: &Cfg) -> bool {
+    const LEAST_TO_SKIP: usize = 24;
+    let (mut copier, mut repair, mut has_changed) = (Copier::default(), Repair::default(), false);
+    for (it, l) in c.loops.iter().zip(0..).filter(|_| !c.is_irreducible) {
+        let (head, ahead) = (it.header, c.idom(it.header));
+        let [x, y] = f.block(head).preds[..] else {
+            continue;
+        };
+        let back = if x == ahead { y } else { x };
+        let meeting = match f.block(back).preds[..] {
+            [test] if f.is_empty(back) => test,
+            _ => back,
+        };
+        let exit = f
+            .block(meeting)
+            .succs
+            .iter()
+            .copied()
+            .find(|&to| !c.is_in(to, l));
+        if f.block(meeting).preds.len() < 2
+            || c.heads_loop(meeting)
+            || f.block(head).label != 0
+            || f.block(head).is_cold
+            || (meeting != back) != exit.is_some()
+            || !matches!(f.end(meeting).op, BR | JMP)
+            || exit.is_some_and(|to| !f.block(to).phis.is_empty() || f.block(to).label != 0)
+            || !f.is_worth_copying(meeting, 4)
+        {
+            continue;
+        }
+        let ways = f
+            .block(meeting)
+            .preds
+            .iter()
+            .filter_map(|&p| short_way_to(f, c, p, l));
+        let ways: Vec<Vec<B>> = ways.collect();
+        let is_skipped = |b: &&B| {
+            ![meeting, back].contains(b)
+                && !ways.iter().any(|it| it.contains(b))
+                && !f.block(**b).is_cold
+        };
+        let cost = |&b: &B| {
+            let calls = f
+                .block(b)
+                .insts
+                .iter()
+                .filter(|&&v| f.at(v).op == CALL)
+                .count();
+            f.block(b).insts.len() + (calls + c.heads_loop(b) as usize) * LEAST_TO_SKIP
+        };
+        if ways.is_empty()
+            || ways.len() == f.block(meeting).preds.len()
+            || it.blocks.iter().filter(is_skipped).map(cost).sum::<usize>() < LEAST_TO_SKIP
+            || !may!(f, "separate {head}")
+        {
+            continue;
+        }
+        let from = f.gather(&ways.iter().map(|it| it[0]).collect::<Vec<B>>(), meeting);
+        f.copy_to_pred(meeting, from, &mut copier, &mut repair);
+        copier.inst(f, f.last(meeting), from);
+        for i in 0..f.block(meeting).succs.len() {
+            let (to, between) = (f.block(meeting).succs[i], f.new_block());
+            f.link(from, between);
+            f.append(between, Inst::new(JMP, VOID, 0, 0, 0, 0));
+            if Some(to) == exit {
+                f.block_mut(between).is_cold = f.block(to).is_cold;
+                f.link_as_well(between, to);
+            } else {
+                f.add_pred(head, between, f.index_of_pred(head, back));
+                f.block_mut(between).succs.push(head);
+            }
+        }
+        let outer = f.gather(&[ahead, back], head);
+        f.block_mut(outer).done = f.block(head).done;
+        f.block_mut(head).done |= TAKES_SHORT_TURNS;
         has_changed = true;
     }
     if has_changed {

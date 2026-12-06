@@ -145,7 +145,7 @@ use crate::generated_bindgen::blob::{
 // ──────────────────────────────────────────────────────────────────────────
 
 pub(crate) trait BlobExt {
-    fn get_form_data_encoding(&self) -> Option<bun_core::form_data::Encoding>;
+    fn get_form_data_encoding(&self) -> Option<crate::webcore::form_data::Encoding>;
     // `has_content_type_from_user`/`content_type_or_mime_type`/`is_s3`/
     // `needs_to_read_file`/`get_file_name`: data-only predicates, hoisted to
     // inherent `impl Blob` in `bun_jsc::webcore_types` (LAYERING).
@@ -352,8 +352,8 @@ pub(crate) trait BlobExt {
 }
 
 impl BlobExt for Blob {
-    fn get_form_data_encoding(&self) -> Option<bun_core::form_data::Encoding> {
-        bun_core::form_data::Encoding::get(self.get_content_type()?.slice())
+    fn get_form_data_encoding(&self) -> Option<crate::webcore::form_data::Encoding> {
+        crate::webcore::form_data::Encoding::get(self.get_content_type()?.slice())
     }
 
     /// `Function` is the `*WithBytes` callback.
@@ -1881,8 +1881,6 @@ impl BlobExt for Blob {
             return global.create_error_instance(format_args!("Invalid encoding"));
         };
 
-        // `crate::webcore::form_data::Encoding` re-exports
-        // `bun_core::form_data::Encoding` — same type, no re-tagging needed.
         crate::webcore::form_data::FormData::to_js(global, buf, &encoding)
             .unwrap_or_else(|err| global.take_error(err))
     }

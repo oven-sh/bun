@@ -297,7 +297,7 @@ describe("FormData", () => {
   });
 
   // RFC 2045 §5.1 / RFC 7231 §3.1.1.1: media type/subtype and parameter
-  // attribute names are case-insensitive; the boundary VALUE is byte-exact.
+  // attribute names are case-insensitive; the boundary VALUE is case-sensitive.
   describe("Content-Type case-insensitivity", () => {
     const body = '--X\r\nContent-Disposition: form-data; name="a"\r\n\r\nhello\r\n--X--\r\n';
     for (const C of [Response, Request] as const) {
@@ -339,6 +339,97 @@ describe("FormData", () => {
         await expect(make(body, "text/plain").formData()).rejects.toThrow();
       });
     }
+  });
+
+  // The boundary is the value that https://mimesniff.spec.whatwg.org/#parse-a-mime-type reads for the parameter.
+  // test/js/web/fetch/wpt/formdata.any.js has the rows of WPT. These are the readers and the values it does not have.
+  describe("the boundary parameter of Content-Type", () => {
+    const parsed = [["k", "v"]];
+    const parseError = (message: string) => ({ name: "TypeError", code: "ERR_FORMDATA_PARSE_ERROR", message });
+    const noParser = parseError("Can't decode form data from body because of incorrect MIME type/boundary");
+    const noFinalBoundary = parseError("FormData parse error missing final boundary");
+
+    // [Content-Type, what delimits the body (null: the body is URL-encoded), result]
+    const rows: [string, string | null, unknown][] = [
+      // HTTP whitespace before the ";" is not in the value.
+      ["multipart/form-data; boundary=abc ; charset=utf-8", "abc", parsed],
+      ["multipart/form-data; boundary=abc\t; charset=utf-8", "abc", parsed],
+      ["multipart/form-data; boundary=abc ; charset=utf-8", "abc ", noFinalBoundary],
+      // In quotes a "\" takes the character after it. The closing quote can be missing, and what follows it is dropped.
+      ['multipart/form-data; boundary="ab\\c"', "abc", parsed],
+      ['multipart/form-data; boundary="ab\\c"', "ab\\c", noFinalBoundary],
+      ['multipart/form-data; boundary="abc', "abc", parsed],
+      ['multipart/form-data; boundary="abc" junk; x=y', "abc", parsed],
+      ['multipart/form-data; boundary="abc" ; charset=utf-8', "abc", parsed],
+      ['multipart/form-data; boundary="a;b"', "a;b", parsed],
+      // Only a quote that starts a value starts a quoted string.
+      ['multipart/form-data; charset=x"y; boundary=abc', "abc", parsed],
+      ['multipart/form-data; x=a"b; boundary=first"; boundary=abc', 'first"', parsed],
+      // Without quotes, a value that is empty or has a control character is no value, and the next one counts.
+      ["multipart/form-data; boundary= ; boundary=abc", "abc", parsed], // Node.js 26.3.0 reads a space here.
+      ["multipart/form-data; boundary=; boundary=abc", "abc", parsed],
+      ["multipart/form-data; boundary=a\x0bc; boundary=abc", "abc", parsed],
+      ["multipart/form-data; boundary=a\x0bc", "a\x0bc", noParser],
+      // In quotes, an empty value is a value. It is no boundary.
+      ['multipart/form-data; boundary=""', "", noParser],
+      ['multipart/form-data; boundary=""; boundary=abc', "abc", noParser],
+    ];
+    // Controls: the rules above do not decide these.
+    const controls: typeof rows = [
+      ['multipart/form-data; boundary="', "", noParser],
+      ["multipart/form-data; xboundary=FAKE; boundary=abc", "abc", parsed],
+      ['multipart/form-data; x="; boundary=FAKE"; boundary=abc', "abc", parsed],
+      ['multipart/form-data; x="; boundary=abc"', "abc", noParser],
+      // A form type anywhere in the value chooses the parser.
+      ["text/plain; x=Multipart/Form-Data; boundary=abc", "abc", parsed],
+      ["text/plain; x=/Application/X-WWW-Form-Urlencoded", null, [["a", "1"]]],
+    ];
+
+    const readers: Record<string, (body: string, type: string) => Promise<FormData>> = {
+      Response: (body, type) => new Response(body, { headers: { "Content-Type": type } }).formData(),
+      Request: (body, type) =>
+        new Request("http://localhost/", { method: "POST", body, headers: { "Content-Type": type } }).formData(),
+      "Response of a stream": (body, type) => {
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(body));
+            controller.close();
+          },
+        });
+        return new Response(stream, { headers: { "Content-Type": type } }).formData();
+      },
+      Blob: (body, type) => new Blob([body], { type }).formData(),
+    };
+    // A Blob drops a type that is not printable ASCII. Its error for a type that is no form's has no code.
+    const blobReads = (type: string) => /^[\x20-\x7e]*$/.test(type);
+    const blobNoParser = { name: "Error", message: "Invalid encoding" };
+
+    const cases = [...rows, ...controls].flatMap(([type, delimiter, result]) =>
+      Object.keys(readers)
+        .filter(reader => reader !== "Blob" || blobReads(type))
+        .map(reader => ({
+          reader,
+          type,
+          title: `${JSON.stringify(type)}, body for ${JSON.stringify(delimiter)}`,
+          body:
+            delimiter === null
+              ? "a=1"
+              : `--${delimiter}\r\nContent-Disposition: form-data; name="k"\r\n\r\nv\r\n--${delimiter}--\r\n`,
+          result: reader === "Blob" && result === noParser ? blobNoParser : result,
+        })),
+    );
+    it.each(cases)("$reader: $title", async ({ reader, type, body, result }) => {
+      const read = readers[reader](body, type).then(
+        form => [...form],
+        ({ name, code, message }) => ({ name, code, message }),
+      );
+      expect(await read).toEqual(result);
+    });
+
+    it("Blob: a type with a space at its end", async () => {
+      const body = '--abc\r\nContent-Disposition: form-data; name="k"\r\n\r\nv\r\n--abc--\r\n';
+      expect([...(await new Blob([body], { type: "multipart/form-data; boundary=abc " }).formData())]).toEqual(parsed);
+    });
   });
 
   // RFC 2183 §2: the disposition type is a case-insensitive token.

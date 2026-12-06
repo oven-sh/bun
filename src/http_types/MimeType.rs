@@ -1642,26 +1642,110 @@ fn is_http_quoted_string_token(c: u8) -> bool {
     c == b'\t' || (0x20..=0x7E).contains(&c) || c >= 0x80
 }
 
-/// https://fetch.spec.whatwg.org/#collect-an-http-quoted-string with extract-value, after the opening `"`.
-fn collect_quoted_string_value(input: &[u8], pos: &mut usize) -> Vec<u8> {
-    let mut value = Vec::new();
-    while *pos < input.len() {
-        let c = input[*pos];
-        *pos += 1;
-        match c {
-            b'"' => return value,
-            b'\\' => {
-                if *pos < input.len() {
-                    value.push(input[*pos]);
-                    *pos += 1;
-                } else {
-                    value.push(b'\\');
-                }
+/// The value of a parameter as it is written: an unquoted value, or what is between the quotes of a quoted one.
+#[derive(Clone, Copy)]
+struct ParameterValue<'a> {
+    raw: &'a [u8],
+    /// How many `\` of `raw` stand for the byte after them.
+    escapes: usize,
+}
+
+impl<'a> ParameterValue<'a> {
+    /// Whether the standard keeps a parameter with this value. A `\` is valid, so those that escape do not matter.
+    fn is_valid(self) -> bool {
+        self.raw.iter().all(|&c| is_http_quoted_string_token(c))
+    }
+
+    fn unescaped(self) -> Cow<'a, [u8]> {
+        if self.escapes == 0 {
+            return Cow::Borrowed(self.raw);
+        }
+        let mut value = Vec::with_capacity(self.raw.len() - self.escapes);
+        let mut rest = self.raw;
+        while let Some(backslash) = strings::index_of_char_usize(rest, b'\\') {
+            value.extend_from_slice(&rest[..backslash]);
+            match rest.get(backslash + 1) {
+                Some(&escaped) => value.push(escaped),
+                None => value.push(b'\\'),
             }
-            _ => value.push(c),
+            rest = rest.get(backslash + 2..).unwrap_or_default();
+        }
+        value.extend_from_slice(rest);
+        Cow::Owned(value)
+    }
+}
+
+/// https://fetch.spec.whatwg.org/#collect-an-http-quoted-string after the opening `"`: the value, and what follows it.
+fn collect_quoted_string(input: &[u8]) -> (ParameterValue<'_>, &[u8]) {
+    let mut escapes = 0;
+    let mut pos = 0;
+    while let Some(i) = strings::index_of_any(&input[pos..], b"\"\\") {
+        pos += i;
+        if input[pos] == b'"' {
+            let raw = &input[..pos];
+            return (ParameterValue { raw, escapes }, &input[pos + 1..]);
+        }
+        // A `\` that ends the input stands for itself.
+        if pos + 1 == input.len() {
+            break;
+        }
+        escapes += 1;
+        pos += 2;
+    }
+    (
+        ParameterValue {
+            raw: input,
+            escapes,
+        },
+        b"",
+    )
+}
+
+/// The parameters as https://mimesniff.spec.whatwg.org/#parse-a-mime-type reads them. The caller checks which it keeps.
+struct Parameters<'a> {
+    /// Empty, or starts with `;`.
+    rest: &'a [u8],
+}
+
+impl<'a> Iterator for Parameters<'a> {
+    type Item = (&'a [u8], ParameterValue<'a>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let rest = strings::trim_left(self.rest.get(1..)?, HTTP_WHITESPACE);
+            let name_end = strings::index_of_any(rest, b";=").unwrap_or(rest.len());
+            let name = &rest[..name_end];
+            if rest.get(name_end) != Some(&b'=') {
+                self.rest = &rest[name_end..];
+                continue;
+            }
+            let rest = &rest[name_end + 1..];
+
+            if let Some(quoted) = rest.strip_prefix(b"\"") {
+                let (value, rest) = collect_quoted_string(quoted);
+                let end = strings::index_of_char_usize(rest, b';').unwrap_or(rest.len());
+                self.rest = &rest[end..];
+                return Some((name, value));
+            }
+
+            let end = strings::index_of_char_usize(rest, b';').unwrap_or(rest.len());
+            self.rest = &rest[end..];
+            let raw = strings::trim_right(&rest[..end], HTTP_WHITESPACE);
+            if !raw.is_empty() {
+                return Some((name, ParameterValue { raw, escapes: 0 }));
+            }
         }
     }
-    value
+}
+
+/// The value that https://mimesniff.spec.whatwg.org/#parse-a-mime-type keeps for `name`. It does not check the type.
+pub fn parameter<'a>(input: &'a [u8], name: &[u8]) -> Option<Cow<'a, [u8]>> {
+    debug_assert!(is_token(name));
+    let input = strings::trim_right(input, HTTP_WHITESPACE);
+    let rest = &input[strings::index_of_char_usize(input, b';')?..];
+    Parameters { rest }
+        .find(|(found, value)| found.eq_ignore_ascii_case(name) && value.is_valid())
+        .map(|(_, value)| value.unescaped())
 }
 
 /// https://mimesniff.spec.whatwg.org/#parse-a-mime-type then serialize; `None` for an invalid `type/subtype`.
@@ -1687,49 +1771,22 @@ pub fn serialize_mime_type(input: &[u8]) -> Option<Vec<u8>> {
     out.extend(type_.iter().map(u8::to_ascii_lowercase));
     out.push(b'/');
     out.extend(subtype.iter().map(u8::to_ascii_lowercase));
+    if pos == input.len() {
+        return Some(out);
+    }
 
     let mut seen = CaseInsensitiveAsciiStringArrayHashMap::<()>::new();
-    while pos < input.len() {
-        pos += 1; // consume ';'
-        while pos < input.len() && HTTP_WHITESPACE.contains(&input[pos]) {
-            pos += 1;
-        }
-        let name_start = pos;
-        while pos < input.len() && input[pos] != b';' && input[pos] != b'=' {
-            pos += 1;
-        }
-        let name = &input[name_start..pos];
-
-        if pos >= input.len() || input[pos] == b';' {
-            continue;
-        }
-        pos += 1; // consume '='
-
-        let value: Cow<'_, [u8]> = if pos < input.len() && input[pos] == b'"' {
-            pos += 1;
-            let v = collect_quoted_string_value(input, &mut pos);
-            while pos < input.len() && input[pos] != b';' {
-                pos += 1;
-            }
-            Cow::Owned(v)
-        } else {
-            let value_start = pos;
-            while pos < input.len() && input[pos] != b';' {
-                pos += 1;
-            }
-            let v = strings::trim_right(&input[value_start..pos], HTTP_WHITESPACE);
-            if v.is_empty() {
-                continue;
-            }
-            Cow::Borrowed(v)
-        };
-
+    let parameters = Parameters {
+        rest: &input[pos..],
+    };
+    for (name, value) in parameters {
         if !is_token(name)
-            || !value.iter().all(|&c| is_http_quoted_string_token(c))
+            || !value.is_valid()
             || bun_core::handle_oom(seen.get_or_put(name)).found_existing
         {
             continue;
         }
+        let value = value.unescaped();
 
         out.push(b';');
         out.extend(name.iter().map(u8::to_ascii_lowercase));
@@ -1753,7 +1810,7 @@ pub fn serialize_mime_type(input: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::serialize_mime_type;
+    use super::{parameter, serialize_mime_type};
     use bun_core::strings;
 
     #[bun_core::define_linked(bun_alloc)]
@@ -1774,6 +1831,25 @@ mod tests {
             .iter()
             .position(|&byte| byte == needle)
             .unwrap_or(len)
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn highway_index_of_any_char(
+        text: *const u8,
+        text_len: usize,
+        chars: *const u8,
+        chars_len: usize,
+    ) -> usize {
+        // SAFETY: the caller passes the pointers and the lengths of two slices.
+        let (text, chars) = unsafe {
+            (
+                core::slice::from_raw_parts(text, text_len),
+                core::slice::from_raw_parts(chars, chars_len),
+            )
+        };
+        text.iter()
+            .position(|byte| chars.contains(byte))
+            .unwrap_or(text_len)
     }
 
     /// Returns the next JSON string in `text` and advances `text` past it.
@@ -1878,6 +1954,85 @@ mod tests {
             assert_eq!(
                 serialize_mime_type(input).as_deref(),
                 Some(output),
+                "{}",
+                input.escape_ascii()
+            );
+        }
+    }
+
+    #[test]
+    fn parameter_is_the_first_value_that_is_kept() {
+        let rows: [(&[u8], Option<&[u8]>); 23] = [
+            (b"multipart/form-data; boundary=abc", Some(b"abc")),
+            (b"multipart/form-data", None),
+            // HTTP whitespace before the `;` or the end is not in the value.
+            (
+                b"multipart/form-data; boundary=abc ; charset=utf-8",
+                Some(b"abc"),
+            ),
+            (
+                b"multipart/form-data; boundary=abc\t; charset=utf-8",
+                Some(b"abc"),
+            ),
+            (b"multipart/form-data; boundary=abc \t", Some(b"abc")),
+            // In quotes a `\` takes the byte after it, the closing quote can be missing, and what follows it is dropped.
+            (br#"multipart/form-data; boundary="ab\c""#, Some(b"abc")),
+            (br#"multipart/form-data; boundary="abc"#, Some(b"abc")),
+            (b"multipart/form-data; boundary=\"abc \t", Some(b"abc")),
+            (
+                br#"multipart/form-data; boundary="abc" junk; x=y"#,
+                Some(b"abc"),
+            ),
+            (
+                br#"multipart/form-data; boundary="abc" ; charset=utf-8"#,
+                Some(b"abc"),
+            ),
+            (br#"multipart/form-data; boundary="a;b""#, Some(b"a;b")),
+            // Only a `"` that starts a value starts a quoted string.
+            (
+                br#"multipart/form-data; charset=x"y; boundary=abc"#,
+                Some(b"abc"),
+            ),
+            // An empty value in quotes is a value. Without quotes it is none, and nor is one with a control byte.
+            (br#"multipart/form-data; boundary="""#, Some(b"")),
+            (
+                br#"multipart/form-data; boundary=""; boundary=abc"#,
+                Some(b""),
+            ),
+            (b"multipart/form-data; boundary=", None),
+            (
+                b"multipart/form-data; boundary= ; boundary=abc",
+                Some(b"abc"),
+            ),
+            (
+                b"multipart/form-data; boundary=a\x0bc; boundary=abc",
+                Some(b"abc"),
+            ),
+            (
+                b"multipart/form-data; boundary=\"a\x01c\"; boundary=abc",
+                Some(b"abc"),
+            ),
+            // The name is matched whole and in any case, and the first one counts.
+            (b"multipart/form-data; BOUNDARY=abc", Some(b"abc")),
+            (
+                b"multipart/form-data; boundary=abc; boundary=def",
+                Some(b"abc"),
+            ),
+            (
+                b"multipart/form-data; xboundary=FAKE; boundary=abc",
+                Some(b"abc"),
+            ),
+            // A quoted value can hold what looks like a parameter.
+            (
+                br#"multipart/form-data; x="; boundary=FAKE"; boundary=abc"#,
+                Some(b"abc"),
+            ),
+            (br#"multipart/form-data; x="; boundary=abc""#, None),
+        ];
+        for (input, value) in rows {
+            assert_eq!(
+                parameter(input, b"boundary").as_deref(),
+                value,
                 "{}",
                 input.escape_ascii()
             );

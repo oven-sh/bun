@@ -1,12 +1,10 @@
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::borrow::Cow;
 use std::io::Write as _;
 use std::sync::OnceLock;
 
 use bun_alloc::{AllocError, allocators};
 use bun_core::Generation;
-use bun_core::MutableString;
 use bun_core::strings;
 use bun_core::vec::{BorrowedBuf, append_with};
 use bun_paths::MAX_PATH_BYTES;
@@ -619,38 +617,10 @@ impl ModKey {
 unsafe impl Sync for Entry {}
 
 // ══════════════════════════════════════════════════════════════════════════
-// CANONICAL: read-file-with-handle (stat → grow → read loop → BOM-strip)
-//
-// One body, two entry points:
-//   • `read_file_with_handle_impl`  — free fn, const-generic, returns
-//     `PathContentsPair`. No `&mut RealFS` needed: the only
-//     `self` uses are `setMaxFd` (a static) and
-//     `readFileError` (a no-op in release).
-//   • `read_file_contents` — runtime-bool → const-generic dispatcher for the
-//     two `cache::Fs` callers (resolver/lib.rs + bundler/cache.rs), which take
-//     `use_shared_buffer`/`stream` at runtime and want only the bytes.
+// CANONICAL: read-file-with-handle (read → stat → read → BOM-strip)
 // ══════════════════════════════════════════════════════════════════════════
 
-/// Runtime-bool → const-generic dispatcher for `cache::Fs::read_file{,_shared}`.
-/// Returns just the contents (`Cow::Borrowed` ⇢ shared-buffer arm,
-/// `Cow::Owned` ⇢ heap arm); callers `.map(Contents::from)` to tag provenance.
-pub fn read_file_contents<'buf>(
-    file: &bun_sys::File,
-    use_shared_buffer: bool,
-    shared: &'buf mut MutableString,
-    stream: bool,
-) -> crate::CrateResult<Cow<'buf, [u8]>> {
-    match (use_shared_buffer, stream) {
-        (true, true) => read_file_with_handle_impl::<true, true>(None, file, shared),
-        (true, false) => read_file_with_handle_impl::<true, false>(None, file, shared),
-        (false, true) => read_file_with_handle_impl::<false, true>(None, file, shared),
-        (false, false) => read_file_with_handle_impl::<false, false>(None, file, shared),
-    }
-    .map(|p| p.contents)
-}
-
-/// Arena-backed twin of the `USE_SHARED_BUFFER = false` arm of
-/// [`read_file_with_handle_impl`]: the returned bytes live
+/// Arena-backed twin of [`read_file_contents`]: the returned bytes live
 /// in `arena` so they are bulk-freed when the per-call `MimallocArena` is
 /// `mi_heap_destroy`'d (`TranspilerJob::run` / `ParseTask`), instead of
 /// round-tripping through the worker thread's *default* mimalloc heap (which
@@ -728,161 +698,52 @@ pub enum ByteOrderMark {
     Converted,
 }
 
-pub fn read_file_with_handle_impl<'buf, const USE_SHARED_BUFFER: bool, const STREAM: bool>(
-    size_hint: Option<usize>,
-    file: &bun_sys::File,
-    shared_buffer: &'buf mut MutableString,
-) -> crate::CrateResult<PathContentsPair<'buf>> {
-    // allocator param dropped (global mimalloc)
+pub fn read_file_contents(file: &bun_sys::File) -> crate::CrateResult<Vec<u8>> {
     crate::fs::FileSystem::set_max_fd(file.handle().native());
 
-    // When we're serving a JavaScript-like file over HTTP, we do not want to cache the contents in memory
-    // This imposes a performance hit because not reading from disk is faster than reading from disk
-    // Part of that hit is allocating a temporary buffer to store the file contents in
-    // As a mitigation, we can just keep one buffer forever and re-use it for the parsed files
-    if USE_SHARED_BUFFER {
-        shared_buffer.reset();
+    let mut initial_buf = [const { MaybeUninit::uninit() }; 16384];
+    let mut initial_buf = BorrowedBuf::from(&mut initial_buf[..]);
 
-        // Skip the extra file.stat() call when possible
-        let mut size = match size_hint {
-            Some(s) => s,
-            None => file.get_end_pos()?,
-        };
-        debug!("stat({}) = {}", file.handle(), size);
+    // Don't call stat() unless the file is too big for `initial_buf`.
+    let read_count = file.read_all_buf(initial_buf.unfilled())?;
+    if read_count + 1 < initial_buf.capacity() {
+        // The NUL sentinel stays in the spare capacity.
+        let mut allocation: Vec<u8> = Vec::with_capacity(read_count + 1);
+        allocation.extend_from_slice(initial_buf.filled());
+        allocation.push(0);
+        allocation.truncate(read_count);
 
-        // Skip the read call for empty files
-        // Otherwise will get out of bounds errors
-        // plus it's an unnecessary syscall
-        if size == 0 {
-            if USE_SHARED_BUFFER {
-                shared_buffer.reset();
-                return Ok(PathContentsPair {
-                    contents: Cow::Borrowed(b""),
-                });
-            } else {
-                return Ok(PathContentsPair {
-                    contents: Cow::Borrowed(b""),
-                });
-            }
-        }
-
-        shared_buffer.grow_by(size + 1)?;
-
-        // if you press save on a large file we might not read all the
-        // bytes in the first few read() calls. we only handle this on
-        // stream because we assume that this only realistically happens
-        // during HMR
-        loop {
-            let read_count = append_with(&mut shared_buffer.list, usize::MAX, |spare| {
-                file.read_all_buf(spare)
-            })?;
-            debug!("read({}, {}) = {}", file.handle(), size, read_count);
-
-            if STREAM {
-                // check again that stat() didn't change the file size
-                // another reason to only do this when stream
-                let new_size = file.get_end_pos()?;
-
-                // don't infinite loop is we're still not reading more
-                if read_count == 0 {
-                    break;
-                }
-
-                if shared_buffer.list.len() < new_size {
-                    shared_buffer.grow_by(new_size.saturating_sub(size))?;
-                    size = new_size;
-                    continue;
-                }
-            }
-            break;
-        }
-
-        if let Some(slot) = shared_buffer.list.spare_capacity_mut().first_mut() {
-            slot.write(0);
-        }
-
-        let contents = match BOM::detect(&shared_buffer.list) {
-            Some(bom) => {
-                debug!("Convert {} BOM", bom.tag_name());
-                bom.remove_and_convert_to_utf8_without_dealloc(&mut shared_buffer.list)
-            }
-            None => &shared_buffer.list,
-        };
-        Ok(PathContentsPair {
-            contents: Cow::Borrowed(contents),
-        })
-    } else {
-        let mut initial_buf = [const { MaybeUninit::uninit() }; 16384];
-        let mut initial_buf = BorrowedBuf::from(&mut initial_buf[..]);
-
-        // Optimization: don't call stat() unless the file is big enough
-        // that we need to dynamically allocate memory to read it.
-        if size_hint.is_none() {
-            let read_count = file.read_all_buf(initial_buf.unfilled())?;
-            if read_count + 1 < initial_buf.capacity() {
-                // Own the buffer; the returned `Cow::Owned` frees it on the
-                // caller's drop. The trailing
-                // NUL sentinel is not part of `contents`.
-                // Allocate exact (no zero-fill): `extend_from_slice` + `push`
-                // initialize all `read_count + 1` bytes, then `truncate` drops
-                // the sentinel from the logical length.
-                let mut allocation: Vec<u8> = Vec::with_capacity(read_count + 1);
-                allocation.extend_from_slice(initial_buf.filled());
-                allocation.push(0);
-                allocation.truncate(read_count);
-
-                if let Some(bom) = BOM::detect(&allocation) {
-                    debug!("Convert {} BOM", bom.tag_name());
-                    allocation = bom.remove_and_convert_to_utf8_and_free(allocation);
-                }
-
-                return Ok(PathContentsPair {
-                    contents: Cow::Owned(allocation),
-                });
-            }
-        }
-        let initial_read = initial_buf.filled();
-
-        // Skip the extra file.stat() call when possible
-        let size = match size_hint {
-            Some(s) => s,
-            None => file.get_end_pos()?,
-        };
-        debug!("stat({}) = {}", file.handle(), size);
-
-        let cap = size.max(initial_read.len());
-        let mut buf: Vec<u8> = Vec::with_capacity(cap + 1);
-        buf.extend_from_slice(initial_read);
-
-        if size == 0 {
-            return Ok(PathContentsPair {
-                contents: Cow::Borrowed(b""),
-            });
-        }
-
-        let tail_len = cap + 1 - initial_read.len();
-        // stick a zero at the end
-        buf.spare_capacity_mut()[tail_len - 1].write(0);
-        let read_count = append_with(&mut buf, tail_len, |tail| file.read_all_buf(tail))?;
-        debug!("read({}, {}) = {}", file.handle(), size, read_count);
-
-        if let Some(bom) = BOM::detect(&buf) {
+        if let Some(bom) = BOM::detect(&allocation) {
             debug!("Convert {} BOM", bom.tag_name());
-            buf = bom.remove_and_convert_to_utf8_and_free(buf);
+            allocation = bom.remove_and_convert_to_utf8_and_free(allocation);
         }
 
-        Ok(PathContentsPair {
-            contents: Cow::Owned(buf),
-        })
+        return Ok(allocation);
     }
-}
-// ──────────────────────────────────────────────────────────────────────────
+    let initial_read = initial_buf.filled();
 
-pub struct PathContentsPair<'buf> {
-    /// `Owned` for the heap-allocated branch (caller frees on drop); `Borrowed`
-    /// for the shared-buffer branch (points into the caller's `MutableString`,
-    /// tied to `'buf`).
-    pub(crate) contents: Cow<'buf, [u8]>,
+    let size = file.get_end_pos()?;
+    debug!("stat({}) = {}", file.handle(), size);
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+
+    let cap = size.max(initial_read.len());
+    let mut buf: Vec<u8> = Vec::with_capacity(cap + 1);
+    buf.extend_from_slice(initial_read);
+
+    let tail_len = cap + 1 - initial_read.len();
+    // stick a zero at the end
+    buf.spare_capacity_mut()[tail_len - 1].write(0);
+    let read_count = append_with(&mut buf, tail_len, |tail| file.read_all_buf(tail))?;
+    debug!("read({}, {}) = {}", file.handle(), size, read_count);
+
+    if let Some(bom) = BOM::detect(&buf) {
+        debug!("Convert {} BOM", bom.tag_name());
+        buf = bom.remove_and_convert_to_utf8_and_free(buf);
+    }
+
+    Ok(buf)
 }
 
 // `Path` / `PathName` — re-exported from the canonical `bun_paths::fs` via

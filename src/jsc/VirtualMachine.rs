@@ -10,6 +10,7 @@ use core::ptr::NonNull;
 use bun_bundler::Transpiler;
 use bun_core::scoped::{ScopedCell as _, ScopedFlag as _, SetForScope};
 use bun_io as Async;
+use bun_resolver::StandaloneModuleGraph as _;
 use bun_uws as uws;
 
 use crate::bun_string_jsc;
@@ -92,7 +93,7 @@ pub struct InitOptions {
     pub debugger: bun_options_types::context::Debugger,
     /// Used instead of `bun_dotenv::instance()`. Outlives the VM.
     pub env_loader: Option<NonNull<bun_dotenv::Loader>>,
-    pub graph: Option<&'static dyn bun_resolver::StandaloneModuleGraph>,
+    pub graph: Option<&'static bun_standalone_graph::Graph>,
     /// `--install=...`; the resolver needs it before `configure_linker()` caches package.json.
     pub global_cache: bun_options_types::global_cache::GlobalCache,
     pub smol: bool,
@@ -229,12 +230,7 @@ pub struct VirtualMachine {
     /// `KeepAlive::unref_on_next_tick` increments it from OTHER threads.
     pub pending_unref_counter: core::sync::atomic::AtomicI32,
     pub preload: JsCell<Vec<Box<[u8]>>>,
-    // Note: layering — the concrete `bun_standalone_graph::Graph` lives
-    // in a higher-tier crate. The resolver already broke that cycle with the
-    // `bun_resolver::StandaloneModuleGraph` trait; we hold the same trait
-    // object here so `init_with_module_graph` can hand it straight to
-    // `transpiler.resolver.standalone_module_graph` without a downcast.
-    pub standalone_module_graph: Option<&'static dyn bun_resolver::StandaloneModuleGraph>,
+    pub standalone_module_graph: Option<&'static bun_standalone_graph::Graph>,
     pub finds_entry_points_by_path: bool,
     pub smol: bool,
     // LAYERING: real type is `bun_runtime::dns_jsc::Order` (forward
@@ -282,18 +278,10 @@ pub struct VirtualMachine {
     pub macros: JsCell<MacroMap>,
     pub macro_entry_points:
         JsCell<bun_collections::ArrayHashMap<i32, Box<bun_bundler::entry_points::MacroEntryPoint>>>,
-    pub macro_mode: Cell<bool>,
-    /// Depth of live [`MacroModeGuard`]s on this thread. Nonzero exactly while
-    /// macro JS may be executing — both calling and loading a macro
-    /// (`load_macro_entry_point` runs the macro module's top-level via
-    /// `wait_for_promise`) hold a guard. `enable_/disable_macro_mode` are gated
-    /// on the 0↔1 transition so the guard is reentrant.
-    pub(crate) macro_guard_depth: Cell<u32>,
     pub auto_killer: ProcessAutoKiller::ProcessAutoKiller,
 
     pub has_any_macro_remappings: Cell<bool>,
     pub(crate) is_from_devserver: bool,
-    pub(crate) has_enabled_macro_mode: Cell<bool>,
 
     /// Used by bun:test to set global hooks for beforeAll, beforeEach, etc.
     pub is_in_preload: Cell<bool>,
@@ -306,9 +294,7 @@ pub struct VirtualMachine {
     pub transpiler_store: crate::runtime_transpiler_store::RuntimeTranspilerStore,
 
     #[cfg(not(windows))]
-    pub(crate) after_event_loop_callback_ctx: Cell<Option<*mut c_void>>,
-    #[cfg(not(windows))]
-    pub(crate) after_event_loop_callback: Cell<Option<bun_io::OpaqueCallback>>,
+    has_file_polls_to_free: Cell<bool>,
 
     pub(crate) remap_stack_frames_mutex: bun_threading::Mutex,
 
@@ -322,9 +308,7 @@ pub struct VirtualMachine {
     /// overridden `performance.now() == 0` corresponds to, so that
     /// `performance.timeOrigin + performance.now()` tracks the fake `Date.now()`.
     pub overridden_time_origin: Cell<Option<f64>>,
-    pub(crate) macro_event_loop: EventLoop,
-    pub(crate) regular_event_loop: EventLoop,
-    event_loop: Cell<*const EventLoop>, // BORROW_FIELD — points at sibling regular_event_loop/macro_event_loop
+    pub(crate) event_loop: EventLoop,
 
     /// See [`Self::ref_counted_string`]. By hash.
     ref_strings: JsCell<
@@ -538,12 +522,11 @@ pub use bun_options_types::context::HotReload;
 /// The `bun build --compile` executable's embedded module graph, if this
 /// process is one: set when the first VM is created with it, the same for
 /// every VM after.
-static STANDALONE_MODULE_GRAPH: std::sync::OnceLock<
-    &'static dyn bun_resolver::StandaloneModuleGraph,
-> = std::sync::OnceLock::new();
+static STANDALONE_MODULE_GRAPH: std::sync::OnceLock<&'static bun_standalone_graph::Graph> =
+    std::sync::OnceLock::new();
 
 /// See [`STANDALONE_MODULE_GRAPH`]. Any thread.
-pub fn standalone_module_graph() -> Option<&'static dyn bun_resolver::StandaloneModuleGraph> {
+pub fn standalone_module_graph() -> Option<&'static bun_standalone_graph::Graph> {
     STANDALONE_MODULE_GRAPH.get().copied()
 }
 
@@ -889,38 +872,6 @@ impl Drop for AutoGcOnDrop<'_> {
     }
 }
 
-/// RAII guard that scopes [`VirtualMachine::enable_macro_mode`] /
-/// [`VirtualMachine::disable_macro_mode`].
-#[must_use = "macro mode is disabled on drop; bind to a named local"]
-pub struct MacroModeGuard<'a> {
-    vm: &'a VirtualMachine,
-}
-impl<'a> MacroModeGuard<'a> {
-    #[inline]
-    pub fn new(vm: &'a VirtualMachine) -> Self {
-        // Reentrant: only the outermost guard flips the VM into macro mode and
-        // back; inner guards (e.g. a macro that calls
-        // `Bun.Transpiler#transformSync` which itself enters a guard) just bump
-        // the depth so their `Drop` doesn't reset `macro_mode`/`event_loop`/
-        // `transpiler.target`/`transpiler_store.enabled` underneath the outer.
-        vm.macro_guard_depth.update(|n| n + 1);
-        if vm.macro_guard_depth.get() == 1 {
-            vm.enable_macro_mode();
-        }
-        Self { vm }
-    }
-}
-impl Drop for MacroModeGuard<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        let vm = self.vm;
-        vm.macro_guard_depth.update(|n| n.saturating_sub(1));
-        if vm.macro_guard_depth.get() == 0 {
-            vm.disable_macro_mode();
-        }
-    }
-}
-
 // `VirtualMachine` is deliberately `!Send + !Sync` (its raw-pointer fields
 // make it so): a `&VirtualMachine`, a pointer to it or to its loops cannot be
 // carried to another thread. Other threads hold a `bun_jsc::Ticket` /
@@ -992,17 +943,15 @@ impl VirtualMachine {
         unsafe { self.global.get().as_ref() }.unwrap_or_else(|| used_before_init())
     }
 
-    /// The active event loop: `regular_event_loop`, or `macro_event_loop` while a macro runs.
     #[inline(always)]
     pub fn event_loop(&self) -> &EventLoop {
-        // SAFETY: `event_loop` points at a sibling field of this VM from `init()` on.
-        unsafe { &*self.event_loop.get() }
+        &self.event_loop
     }
 
     /// [`Self::event_loop`] type-erased, for the handles of the crates that cannot name it.
     #[inline(always)]
     pub fn event_loop_ptr(&self) -> *mut () {
-        self.event_loop.get().cast_mut().cast()
+        (&raw const self.event_loop).cast_mut().cast()
     }
 
     /// A clone of this VM's uncounted [`crate::VmHandle`] — what something
@@ -1365,30 +1314,11 @@ impl VirtualMachine {
         self.handle.stop();
     }
 
-    /// Which embedded loop is current (`event_loop` points at the regular loop
-    /// except while a macro runs). Off-thread completions carry this so they
-    /// land on the loop that was current when their work started.
-    #[inline]
-    pub fn current_loop_kind(&self) -> crate::LoopKind {
-        if core::ptr::eq(self.event_loop.get(), &raw const self.regular_event_loop) {
-            crate::LoopKind::Regular
-        } else {
-            debug_assert!(core::ptr::eq(
-                self.event_loop.get(),
-                &raw const self.macro_event_loop
-            ));
-            crate::LoopKind::Macro
-        }
-    }
-
     /// Let the main VM's heap take the executable's initial module graph without collecting: everything allocated
     /// while it loads is live, so collections before it finishes only re-mark it. The budget is what loading the graph
     /// reads (bytecode, records, string table; capped); after the first collection JSC's usual sizing applies. Workers load a fraction of the graph and
     /// keep the default.
-    fn let_heap_take_initial_module_graph(
-        &self,
-        graph: &'static dyn bun_resolver::StandaloneModuleGraph,
-    ) {
+    fn let_heap_take_initial_module_graph(&self, graph: &'static bun_standalone_graph::Graph) {
         unsafe extern "C" {
             safe fn JSC__Heap__setInitialAllocationBudget(vm: &VM, bytes: usize);
         }
@@ -1403,14 +1333,11 @@ impl VirtualMachine {
     }
 
     /// Hand the executable's shared bytecode string table (if any) to JSC as this VM's `DecoderStringTable`.
-    fn install_bytecode_string_table(
-        &self,
-        graph: &'static dyn bun_resolver::StandaloneModuleGraph,
-    ) {
+    fn install_bytecode_string_table(&self, graph: &'static bun_standalone_graph::Graph) {
         unsafe extern "C" {
             fn Bun__DecoderStringTable__install(vm: *mut VM, bytes: *const u8, len: usize);
         }
-        let table = graph.bytecode_string_table();
+        let table = graph.bytecode_string_table;
         if table.is_empty() {
             return;
         }
@@ -1580,10 +1507,12 @@ impl VirtualMachine {
 
     pub fn on_after_event_loop(&self) {
         #[cfg(not(windows))]
-        if let Some(cb) = self.after_event_loop_callback.take() {
-            let ctx = self.after_event_loop_callback_ctx.take();
-            // SAFETY: `cb` was registered with the matching `ctx`.
-            unsafe { cb(ctx.unwrap_or(core::ptr::null_mut())) };
+        if self.has_file_polls_to_free.get()
+            && let Some(polls) = self.rare_data.get().and_then(|rare| rare.file_polls.get())
+        {
+            self.has_file_polls_to_free.set(false);
+            // SAFETY: called after the tick has dispatched its events.
+            unsafe { polls.process_deferred_frees() };
         }
     }
 
@@ -1750,29 +1679,19 @@ impl VirtualMachine {
         AutoGcOnDrop { vm: self }
     }
 
-    pub(crate) fn enable_macro_mode(&self) {
-        if !self.has_enabled_macro_mode.get() {
-            self.has_enabled_macro_mode.set(true);
-            self.macro_event_loop.copy_global_from(self);
-        }
+    pub fn become_macro_vm(&self) {
         self.transpiler.with_mut(|t| {
             t.options.target = bun_ast::Target::BunMacro;
-            t.resolver.caches.fs.use_alternate_source_cache = true;
+            t.resolver.env_loader = NonNull::new(t.env);
         });
-        self.macro_mode.set(true);
-        self.event_loop.set(&raw const self.macro_event_loop);
+        self.has_loaded.set(true);
         bun_analytics::features::macros.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        // The threads of the pool can all be waiting for a macro.
         self.transpiler_store.enabled.set(false);
     }
 
-    pub(crate) fn disable_macro_mode(&self) {
-        self.transpiler.with_mut(|t| {
-            t.options.target = bun_ast::Target::Bun;
-            t.resolver.caches.fs.use_alternate_source_cache = false;
-        });
-        self.macro_mode.set(false);
-        self.event_loop.set(&raw const self.regular_event_loop);
-        self.transpiler_store.enabled.set(true);
+    pub fn runs_macros(&self) -> bool {
+        self.transpiler.get().options.target == bun_ast::Target::BunMacro
     }
 
     pub fn enqueue_task(&self, task: bun_event_loop::Task) {
@@ -1846,8 +1765,7 @@ impl VirtualMachine {
 
     /// Looks up (or
     /// generates) the synthetic `MacroEntryPoint` source for `(entry_path,
-    /// function_name, hash)` and evaluates it under the JSC API lock via
-    /// [`run_with_api_lock`].
+    /// function_name, hash)` and starts to load it.
     pub fn load_macro_entry_point(
         &self,
         entry_path: &[u8],
@@ -1872,8 +1790,9 @@ impl VirtualMachine {
                 Ok(())
             })?;
 
-        let promise = self.run_with_api_lock(|| self._load_macro_entry_point(specifier));
-        promise.ok_or(crate::CrateError::JSError)
+        let specifier = bun_core::StringView::from_bytes(specifier);
+        jsc::JSModuleLoader::load_and_evaluate_module(self.global(), &specifier)
+            .ok_or(crate::CrateError::JSError)
     }
 
     pub fn is_watcher_enabled(&self) -> bool {
@@ -2116,6 +2035,11 @@ impl VirtualMachine {
         // Node-API env teardown below refuses every `NAPI_PREAMBLE` call.
         self.handle.stop();
 
+        // After the stop, so that the pass calls no handler.
+        if uws::Loop::get().has_quic() {
+            uws::Loop::get().drain_quic_if_necessary();
+        }
+
         if self.exit_tears_down_napi_envs() {
             self.run_cleanup_hooks();
         }
@@ -2295,8 +2219,7 @@ impl VirtualMachine {
             // reconnect/lifetime timers, schedulers): their owners stay valid
             // and find them CANCELLED, but nothing fires again even where the
             // loop still turns (JSC's timers).
-            // SAFETY: fn contract.
-            unsafe { (hooks.disarm_all_timers_for_vm_teardown)() };
+            (hooks.disarm_all_timers_for_vm_teardown)();
         }
         self.gc_controller.disabled.set(true);
         crate::web_worker::join_child_workers(self.child_workers.take());
@@ -2346,8 +2269,7 @@ impl VirtualMachine {
         if let Some(worker) = self.worker_ref() {
             worker.will_wait_for_nothing_more();
         }
-        self.regular_event_loop.release_without_global();
-        self.macro_event_loop.release_without_global();
+        self.event_loop.release_without_global();
         match kind {
             Teardown::Worker => WebWorker__teardownJSCVM(self.global()),
             Teardown::MainThreadExit => {
@@ -2382,7 +2304,7 @@ impl VirtualMachine {
 impl Drop for VirtualMachine {
     /// First drops what calls `VirtualMachine::get()` when dropped.
     fn drop(&mut self) {
-        debug_assert!(self.regular_event_loop.is_drained() && self.macro_event_loop.is_drained());
+        debug_assert!(self.event_loop.is_drained());
         // These `Process`es and `FileSink`s hold slots of `rare_data.file_polls`.
         self.auto_killer.clear();
         drop(self.test_isolation_state.at_retirement.take());
@@ -2429,14 +2351,12 @@ impl VirtualMachine {
         result
     }
 
-    /// Release — never run — everything queued on both event loops (tasks,
+    /// Release — never run — everything queued on the event loop (tasks,
     /// concurrent tasks, pending immediates) while the JSC heap and this
-    /// thread's loop are alive: their JS handles and keep-alives drop now. The
-    /// macro loop is only ever ticked explicitly, so whatever a macro queued on
-    /// it is still there. Teardown phase B.
+    /// thread's loop are alive: their JS handles and keep-alives drop now.
+    /// Teardown phase B.
     fn release_queued_work(&self) {
-        self.regular_event_loop.release_queued_tasks();
-        self.macro_event_loop.release_queued_tasks();
+        self.event_loop.release_queued_tasks();
         self.transpiler_store.release_queued_jobs_for_teardown();
     }
 }
@@ -2543,7 +2463,7 @@ impl SweepResult {
 // `init` / `load_entry_point` / the `bun -e` path reach into types that live
 // in the higher-tier `bun_runtime` crate (`timer::All`, …). Per PORTING.md
 // §Dispatch (cold-path), the low tier defines a manual vtable; `bun_runtime`
-// defines the `#[no_mangle]` static `__BUN_RUNTIME_HOOKS`. The fn-ptr
+// defines the static `__BUN_RUNTIME_HOOKS`. The fn-ptr
 // indirection at every call site below is acceptable — each does
 // real work (I/O, JS callback, allocation).
 // ──────────────────────────────────────────────────────────────────────────
@@ -2554,15 +2474,14 @@ impl SweepResult {
 pub type RuntimeState = *mut c_void;
 
 /// Runtime flags a Worker's `execArgv` can set. `true` means allowed.
-#[derive(Copy, Clone, Debug)]
 pub struct WorkerExecArgvFlags {
     /// `!--no-addons`
     pub allow_addons: bool,
     /// `!--no-ffi-cc`
     pub allow_ffi_cc: bool,
-    /// Where a flag is that is the process's, which a Worker cannot be given
+    /// A process-wide flag, which cannot be passed to a Worker
     /// (`ERR_WORKER_INVALID_EXEC_ARGV`): `--disallow-code-generation-from-strings`.
-    pub invalid: Option<usize>,
+    pub invalid: Option<bun_core::ZBox>,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -2661,7 +2580,7 @@ pub struct RuntimeHooks {
     /// `value` downcasts to a `Response` or `Request` (both live in
     /// `bun_runtime::webcore`), return its body Blob wrapped in a resolved
     /// Promise; `Ok(None)` to fall through to the `Blob`/`BuildMessage`/
-    /// `ResolveMessage` arms in `Macro::Run::coerce`.
+    /// `ResolveMessage` arms in `Macro::Conversion::visit`.
     pub body_mixin_get_blob:
         fn(value: JSValue, global: &JSGlobalObject) -> JsResult<Option<JSValue>>,
     /// `process.exit(global, code)`. Main-thread is `noreturn`; in a worker
@@ -2689,31 +2608,14 @@ pub struct RuntimeHooks {
         value: JSValue,
         enable_ansi_colors: bool,
     ) -> JsResult<bool>,
-    /// Applies `--compile`-baked runtime flags to the
-    /// worker's transpiler. `graph` is the same trait object stored in
-    /// `vm.standalone_module_graph` (the high tier downcasts to its concrete
-    /// `bun_standalone_graph::Graph` — the sole implementor).
-    pub apply_standalone_runtime_flags: unsafe fn(
-        transpiler: &mut Transpiler<'static>,
-        graph: &'static dyn bun_resolver::StandaloneModuleGraph,
-    ),
     /// Parse a Worker's `execArgv` for the flags in [`WorkerExecArgvFlags`].
     /// `None` if parsing failed.
     pub parse_worker_exec_argv_flags:
-        unsafe fn(exec_argv: &[bun_core::WTFStringImpl]) -> Option<WorkerExecArgvFlags>,
+        fn(exec_argv: &[Option<&bun_core::WTFStringImplStruct>]) -> Option<WorkerExecArgvFlags>,
     /// OS-level cron calls and the memory pressure watcher, while the loop and `RareData` are alive.
     pub stop_watches_for_vm_teardown: fn(),
     /// Stops the in-process cron jobs. The reloaded script registers them again.
     pub cron_clear_all_reload: fn(),
-    /// Standalone-graph sourcemap load.
-    /// The concrete `bun_standalone_graph::Graph` / `File` / `LazySourceMap`
-    /// live above `bun_jsc`; the high tier reaches them via the graph's own
-    /// singleton accessor and returns the lazily-decoded map (already
-    /// strong-ref'd via the returned `Arc`). [`resolve_source_mapping`]
-    /// caches it into `source_mappings` so subsequent lookups hit the fast
-    /// path. The caller gates the call on `vm.standalone_module_graph`.
-    pub load_standalone_sourcemap:
-        fn(path: &[u8]) -> Option<std::sync::Arc<bun_sourcemap::ParsedSourceMap>>,
     /// `TestReporterAgent.retroactivelyReportDiscoveredTests(agent, next_test_id)`.
     /// Walks the active test file's
     /// scope tree and emits `reportTestFoundWithLocation` for every test
@@ -2748,26 +2650,20 @@ pub struct RuntimeHooks {
     /// The JSC heap is alive.
     pub stop_active_handles_for_vm_teardown: unsafe fn(vm: &VirtualMachine) -> SweepResult,
     /// Teardown only (never on a live VM): unlink every remaining EventLoopTimer.
-    pub disarm_all_timers_for_vm_teardown: unsafe fn(),
+    pub disarm_all_timers_for_vm_teardown: fn(),
 }
 
 bun_io::link_impl_EventLoopCtx! {
     Js for VirtualMachine => |this| {
-        loop_() => (*this).uws_loop(),
-        file_polls_ptr() => (*this).rare_data().file_polls(),
-        // CROSS-THREAD: reached via `KeepAlive::unref_on_next_tick`.
+        loop_() => this.uws_loop(),
+        file_polls() => this.rare_data().file_polls(),
         increment_pending_unref_counter() => {
-            (*this)
+            this
                 .pending_unref_counter
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         },
-        after_event_loop_callback() => (*this).after_event_loop_callback.get(),
-        set_after_event_loop_callback(cb, ctx) => {
-            let vm = &*this;
-            vm.after_event_loop_callback.set(cb);
-            vm.after_event_loop_callback_ctx.set(ctx.map(|p| p.as_ptr()));
-        },
-        pipe_read_scratch() => &raw const *(*this).rare_data().pipe_read_scratch,
+        free_file_polls_after_tick() => this.has_file_polls_to_free.set(true),
+        pipe_read_scratch() => &this.rare_data().pipe_read_scratch,
     }
 }
 
@@ -2775,8 +2671,9 @@ impl VirtualMachine {
     #[inline]
     pub fn loop_ctx(&self) -> bun_io::EventLoopCtx {
         let this = core::ptr::from_ref(self).cast_mut();
-        // SAFETY: the VM outlives what is made on its loop, and the vtable above takes no `&mut`.
-        unsafe { bun_io::EventLoopCtx::new(bun_io::EventLoopCtxKind::Js, this) }
+        // SAFETY: the VM outlives everything created on its loop. `_pin` makes the VM `!Unpin`, so the
+        // `&mut self` of its `drop` can be aliased.
+        unsafe { bun_io::EventLoopCtx::of(this) }
     }
 
     /// `RareData.defaultClientSslCtx()` — the VM-wide default-trust-store
@@ -2832,13 +2729,11 @@ impl VirtualMachine {
     }
 }
 
-unsafe extern "Rust" {
-    /// The single `&'static` instance, defined `#[no_mangle]` in
+bun_core::declare_linked! {
+    /// The single `&'static` instance, defined in
     /// `bun_runtime::jsc_hooks`. Link-time resolved — no `AtomicPtr`, no
     /// init-order hazard.
-    /// `RuntimeHooks` is an immutable POD of fn-ptrs with a single definition;
-    /// reading it has no precondition beyond the link succeeding → `safe static`.
-    safe static __BUN_RUNTIME_HOOKS: RuntimeHooks;
+    static __BUN_RUNTIME_HOOKS: RuntimeHooks;
 }
 
 #[inline]
@@ -2926,8 +2821,8 @@ impl VirtualMachine {
 
         let this = bun_core::heap::into_raw_nn(Box::<VirtualMachine>::new_uninit())
             .cast::<VirtualMachine>();
-        let mut regular_event_loop = EventLoop::new(this);
-        let _ = (regular_event_loop.tasks.get_mut()).ensure_unused_capacity(64);
+        let mut event_loop = EventLoop::new(this);
+        let _ = (event_loop.tasks.get_mut()).ensure_unused_capacity(64);
         let vm = VirtualMachine {
             global: EnginePtr(Cell::new(core::ptr::null_mut())),
             transpiler: JsCell::new(transpiler),
@@ -2977,31 +2872,23 @@ impl VirtualMachine {
             had_errors: Cell::new(false),
             macros: JsCell::default(),
             macro_entry_points: JsCell::default(),
-            macro_mode: Cell::new(false),
-            macro_guard_depth: Cell::new(0),
             auto_killer: Default::default(),
             has_any_macro_remappings: Cell::new(false),
             is_from_devserver: false,
-            has_enabled_macro_mode: Cell::new(false),
             is_in_preload: Cell::new(false),
             preload_hash: Cell::new(0),
             preloads_kept_for_reload: Cell::new(false),
             has_patched_run_main: Cell::new(false),
             transpiler_store: crate::runtime_transpiler_store::RuntimeTranspilerStore::init(),
             #[cfg(not(windows))]
-            after_event_loop_callback_ctx: Cell::new(None),
-            #[cfg(not(windows))]
-            after_event_loop_callback: Cell::new(None),
+            has_file_polls_to_free: Cell::new(false),
             remap_stack_frames_mutex: bun_threading::Mutex::new(),
             argv: opts.argv,
             origin_timer,
             origin_timestamp,
             overridden_performance_now: Cell::new(None),
             overridden_time_origin: Cell::new(None),
-            macro_event_loop: EventLoop::new(this),
-            regular_event_loop,
-            // SAFETY: a field of the allocation.
-            event_loop: Cell::new(unsafe { &raw const (*this.as_ptr()).regular_event_loop }),
+            event_loop,
             ref_strings: JsCell::default(),
             active_tasks: Cell::new(0),
             rare_data: OnceCell::new(),
@@ -3077,7 +2964,7 @@ impl VirtualMachine {
         }
 
         // JSGlobalObject creation. `ensure_waker()` must run before the FFI.
-        vm.regular_event_loop.ensure_waker();
+        vm.event_loop.ensure_waker();
         if opts.is_main_thread {
             if let Some(graph) = standalone_module_graph() {
                 crate::compiled_program::use_image(graph);
@@ -3088,7 +2975,7 @@ impl VirtualMachine {
         // Sets the bound for a thread that skipped it at start (`configure_thread_no_js`).
         bun_core::StackCheck::configure_thread();
         vm.global.0.set(global);
-        vm.regular_event_loop.copy_global_from(vm);
+        vm.event_loop.copy_global_from(vm);
         // SAFETY: freshly created; live until teardown or an isolation swap.
         let global_ref = unsafe { &*global };
         vm.root_context.bind(crate::ContextId::from_raw(
@@ -3609,10 +3496,7 @@ pub struct Options {
     pub dns_result_order: u8,
     /// `--print` needs the result from evaluating the main module.
     pub eval: bool,
-    // Note: layering — concrete `bun_standalone_graph::Graph` is in a
-    // forward-dep crate; callers pass it as the resolver's trait object so
-    // both VM and resolver can hold it without the cycle.
-    pub graph: Option<&'static dyn bun_resolver::StandaloneModuleGraph>,
+    pub graph: Option<&'static bun_standalone_graph::Graph>,
     // Note: debugger
     // configuration is plumbed through `RuntimeHooks::ensure_debugger` (the
     // CLI option struct lives in `bun_cli`, a forward dep). See
@@ -3739,28 +3623,6 @@ fn normalize_specifier_for_resolution<'a>(
     } else {
         specifier_
     }
-}
-
-/// Run a synchronous GC sweep on this thread's VM iff it was created for a
-/// bundler-worker macro and is otherwise quiescent. The
-/// macro VM is intentionally never dropped (per-worker dealloc is
-/// unimplemented), so JS-wrapper-owned native boxes — e.g. a
-/// `new Bun.Transpiler()` constructed inside a macro body — would otherwise
-/// outlive the worker thread's TLS root and be reported by LSan once the
-/// `leak:bun_js_parser_jsc::Macro` suppression is gone.
-///
-/// Only invoked from `bun_bundler::ThreadPool::Worker::drop` (the call site
-/// is the discriminant — JS `Worker` threads never reach it).
-pub fn collect_macro_vm_garbage() {
-    let Some(vm_ref) = VirtualMachine::get_or_null() else {
-        return;
-    };
-    if !vm_ref.has_enabled_macro_mode.get() {
-        return;
-    }
-    debug_assert!(!vm_ref.is_main_thread.get());
-    debug_assert_eq!(vm_ref.macro_guard_depth.get(), 0);
-    vm_ref.jsc_vm().run_gc(true);
 }
 
 fn normalize_source(source: &[u8]) -> &[u8] {
@@ -3975,8 +3837,8 @@ impl VirtualMachine {
         }
 
         // `Loader::load_process` skips these, so read them from the process environment.
-        // A worker has no process.send().
-        if self.is_main_thread() {
+        // Workers and macros have no process.send().
+        if self.is_main_thread() && !self.runs_macros() {
             if let Some(fd_s) = bun_core::env_var::NODE_CHANNEL_FD.get() {
                 let advanced = bun_core::env_var::NODE_CHANNEL_SERIALIZATION_MODE
                     .get()
@@ -4328,6 +4190,10 @@ impl VirtualMachine {
             (hooks.end_hot_run_timers)(self, cancel);
         }
         self.hot_reload_counter.update(|n| n + 1);
+        // The first load has yet to start.
+        if (self.debugger.get()).is_some_and(|it| it.must_block_until_connected.get()) {
+            return;
+        }
         // reload_entry_point() stores into pending_internal_promise whenever it returns a promise.
         if let Err(err) = self.reload_entry_point(self.main()) {
             let _ = self.reject_failed_load(err);
@@ -4378,11 +4244,8 @@ impl VirtualMachine {
         debugger.next_debugger_id.get()
     }
 
-    /// Note (§Dispatch): `task` is an erased
-    /// `*mut bun_runtime::timer::ImmediateObject` — see
-    /// [`crate::event_loop::RunImmediateFn`].
     #[inline]
-    pub fn enqueue_immediate_task(&self, task: *mut ()) {
+    pub fn enqueue_immediate_task(&self, task: crate::event_loop::QueuedImmediate) {
         self.event_loop().enqueue_immediate_task(task);
     }
 
@@ -4465,7 +4328,7 @@ impl VirtualMachine {
         vm.hot_reload.set(worker.hot_reload());
         vm.transpiler.with_mut(|t| {
             // Without it `/$bunfs/...` specifiers resolve against the real filesystem.
-            t.resolver.standalone_module_graph = opts.graph;
+            t.resolver.standalone_module_graph = opts.graph.map(|graph| graph as _);
             if opts.graph.is_none() {
                 t.configure_linker();
             } else {
@@ -4498,7 +4361,7 @@ impl VirtualMachine {
         let new_global = BakeCreateProdGlobal();
         vm.global.0.set(new_global);
         VMHolder::set_cached_global_object(Some(new_global));
-        vm.regular_event_loop.copy_global_from(vm);
+        vm.event_loop.copy_global_from(vm);
         vm.jsc_vm.0.set(vm.global().vm().as_mut_ptr());
         uws::Loop::get()
             .internal_loop_data
@@ -4562,109 +4425,6 @@ impl VirtualMachine {
                     Ok(v.insert(string).clone())
                 }
             })
-    }
-
-    // Note: `flags` is a runtime arg —
-    // `FetchFlags` would need `ConstParamTy` (unstable derive on the enum's
-    // owning module) to be a const generic; the only branches are cheap
-    // equality tests so the runtime form is fine.
-    #[inline(never)]
-    pub(crate) fn fetch_without_on_load_plugins(
-        jsc_vm: &VirtualMachine,
-        global_object: &JSGlobalObject,
-        specifier: &bun_core::String,
-        referrer: &bun_core::String,
-        loader: Option<bun_ast::Loader>,
-        log: &mut bun_ast::Log,
-        flags: FetchFlags,
-    ) -> crate::CrateResult<ResolvedSource> {
-        debug_assert!(VirtualMachine::is_loaded());
-
-        if let Some(resolved) =
-            ModuleLoader::__bun_fetch_builtin_module(jsc_vm, global_object, specifier)
-        {
-            return Ok(resolved);
-        }
-
-        let specifier_clone = specifier.to_utf8();
-        let referrer_clone = referrer.to_utf8();
-
-        let mut virtual_source_to_use: Option<bun_ast::Source> = None;
-        // The blob crosses
-        // the bundler↔runtime boundary as an erased `OpaqueBlob`; deinit goes
-        // through the same `VmLoaderCtx` that produced it.
-        struct BlobDeinit(
-            Option<bun_bundler::options::OpaqueBlob>,
-            bun_bundler::options::VmLoaderCtx,
-        );
-        impl Drop for BlobDeinit {
-            fn drop(&mut self) {
-                if let Some(blob) = self.0.take() {
-                    self.1.blob_deinit(blob);
-                }
-            }
-        }
-        // SAFETY: `jsc_vm` outlives this stack frame.
-        let loader_ctx = unsafe {
-            bun_bundler::options::VmLoaderCtx::new(
-                bun_bundler::options::VmLoaderCtxKind::Runtime,
-                std::ptr::from_ref::<VirtualMachine>(jsc_vm).cast_mut(),
-            )
-        };
-        let mut blob_to_deinit = BlobDeinit(None, loader_ctx);
-        let lr = match bun_bundler::options::get_loader_and_virtual_source(
-            specifier_clone.slice(),
-            &loader_ctx,
-            &mut virtual_source_to_use,
-            &mut blob_to_deinit.0,
-            None,
-        ) {
-            Ok(lr) => lr,
-            Err(_) => return Err(crate::CrateError::ModuleNotFound),
-        };
-        let module_type = lr
-            .package_json
-            .map(|pkg| pkg.module_type)
-            .unwrap_or(bun_bundler::options::ModuleType::Unknown);
-
-        // A drop-guard so both the normal and error paths reset the arena on
-        // the right edge.
-        struct ArenaReset<'a>(&'a VirtualMachine, bool);
-        impl Drop for ArenaReset<'_> {
-            fn drop(&mut self) {
-                if self.1 {
-                    self.0.module_loader.reset_arena();
-                }
-            }
-        }
-        let mut guard = ArenaReset(jsc_vm, flags != FetchFlags::PrintSource);
-
-        let extra = ModuleLoader::TranspileExtra {
-            path: lr.path,
-            loader: Cell::new(loader.or(lr.loader).unwrap_or(if lr.is_main {
-                bun_ast::Loader::Js
-            } else {
-                bun_ast::Loader::File
-            })),
-            module_type: Cell::new(module_type),
-        };
-        let args = ModuleLoader::TranspileArgs {
-            specifier: lr.specifier,
-            referrer: referrer_clone.slice(),
-            input_specifier: specifier,
-            log: std::ptr::from_mut::<bun_ast::Log>(log),
-            virtual_source: lr.virtual_source,
-            global_object,
-            flags,
-            extra: &extra,
-        };
-        // SAFETY: `log` outlives the call.
-        let result = unsafe { ModuleLoader::__bun_transpile_source_code(guard.0, &args) };
-        if result.is_err() && flags == FetchFlags::PrintSource {
-            guard.1 = true; // errdefer
-        }
-        // `blob_to_deinit` drop guard fires here.
-        result
     }
 
     /// Note: `is_a_file_path` is a runtime
@@ -4841,7 +4601,7 @@ impl VirtualMachine {
             }
         };
 
-        if !self.macro_mode.get() {
+        if !self.runs_macros() {
             self.has_any_macro_remappings.set(
                 self.has_any_macro_remappings.get()
                     || self.transpiler.get().options.macro_remap.count() > 0,
@@ -5594,16 +5354,11 @@ impl VirtualMachine {
             return;
         }
 
-        // Loaded macros are functions of the outgoing realm, so the next file loads its own.
-        self.macros.with_mut(MacroMap::clear_retaining_capacity);
-        self.module_loader.macro_load_states.clear();
-
         let old_global = self.global.get();
         let new_global = JSGlobalObject::create_for_test_isolation(self.global());
         self.global.0.set(new_global);
         VMHolder::set_cached_global_object(Some(new_global));
-        self.regular_event_loop.copy_global_from(self);
-        self.macro_event_loop.copy_global_from(self);
+        self.event_loop.copy_global_from(self);
         if let Some(rare) = self.rare_data.get() {
             rare.cleanup_hooks.with_mut(|hooks| {
                 for hook in hooks {
@@ -5667,15 +5422,6 @@ impl VirtualMachine {
                 let _ = global.set_time_zone(&bun_core::EncodedSlice::from_bytes(b""));
             }
         }
-    }
-
-    /// Loads and evaluates a macro entry module, waiting for its promise.
-    #[inline]
-    pub(crate) fn _load_macro_entry_point(&self, entry_path: &[u8]) -> Option<&JSInternalPromise> {
-        let path_str = bun_core::StringView::from_bytes(entry_path);
-        let promise = jsc::JSModuleLoader::load_and_evaluate_module(self.global(), &path_str)?;
-        let _ = self.wait_for_promise(jsc::AnyPromise(promise));
-        Some(promise)
     }
 
     /// Prints an error-like JS value to the console via the error handler.
@@ -6264,7 +6010,7 @@ impl VirtualMachine {
                     RuntimeTranspiler,
                     ReturnDefault,
                     { break 'code bun_core::Utf8Bytes::EMPTY },
-                    VirtualMachine::fetch_without_on_load_plugins,
+                    ModuleLoader::fetch_without_on_load_plugins,
                     self,
                     global,
                     &frames[top].source_url,
@@ -7196,15 +6942,7 @@ impl VirtualMachine {
             return Some(lookup);
         }
 
-        // Standalone-module-graph fallback: the sourcemap load reaches into
-        // `bun_standalone_graph::{Graph,File,LazySourceMap}` (higher tier);
-        // dispatch through [`RuntimeHooks::load_standalone_sourcemap`] per
-        // §Dispatch (cold path — one-time decode then cached below).
-        // Gate only — the hook reaches the concrete graph via its own
-        // singleton, not via this trait object.
-        let _ = self.standalone_module_graph?;
-        let hooks = runtime_hooks()?;
-        let map = (hooks.load_standalone_sourcemap)(path)?;
+        let map = self.standalone_module_graph?.find(path)?.load_sourcemap()?;
 
         (self.source_mappings).put_parsed(path, std::sync::Arc::clone(&map));
 

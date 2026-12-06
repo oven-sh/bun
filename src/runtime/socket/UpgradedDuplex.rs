@@ -52,7 +52,7 @@ pub(crate) struct UpgradedDuplex {
     /// The peer's close_notify ends the read side only.
     half_open: bool,
     /// No uSockets group holds this socket, so the context that upgraded it closes it through this owner when it stops.
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// That context.
     context: bun_jsc::ContextId,
     /// Set by `start_tls` and freed with `self`: a `handle_traffic` frame can be on the stack when the connection closes.
@@ -137,9 +137,8 @@ impl UpgradedDuplex {
     ///
     /// `self` must not be freed while a frame of this engine is on the
     /// stack. It frees itself from a task that it queues once the connection
-    /// has closed and nothing holds it, and a callback only has to turn the
-    /// event loop synchronously for queued tasks to run under that frame
-    /// (`expect().resolves` does). The close can come from the program, the peer or
+    /// has closed and nothing holds it, and a VM that is being torn down releases
+    /// that task at once. The close can come from the program, the peer or
     /// the engine. An entry point that dispatches to a handler, to the TLS
     /// engine or to the wrapped stream holds this guard, so the free waits
     /// until the entry point is done.
@@ -152,7 +151,7 @@ impl UpgradedDuplex {
         unsafe { RefPtr::init_ref(std::ptr::from_ref(self).cast_mut()) }
     }
 
-    /// A handler or the wrapped stream runs JS, which can close the socket and turn the event loop before it returns.
+    /// A handler or the wrapped stream runs JS, which can close the socket.
     #[inline]
     fn debug_assert_kept_alive(&self) {
         debug_assert!(

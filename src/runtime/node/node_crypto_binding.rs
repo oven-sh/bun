@@ -75,24 +75,12 @@ unsafe extern "C" {
     fn Bun__NodeCryptoJob__destroy(job: *mut NodeCryptoJob);
 }
 
-/// The `std::unique_ptr<NodeCryptoJob>` C++ hands over: plain data, freed wherever the job ends.
-#[repr(transparent)]
-struct OwnedCtx(core::ptr::NonNull<NodeCryptoJob>);
+bun_opaque::owned_handle! {
+    /// The `std::unique_ptr<NodeCryptoJob>` C++ hands over: plain data, freed wherever the job ends.
+    OwnedCtx(NodeCryptoJob) => Bun__NodeCryptoJob__destroy;
+}
 // SAFETY: an owned C++ heap object with no thread affinity.
 unsafe impl Send for OwnedCtx {}
-impl core::ops::Deref for OwnedCtx {
-    type Target = NodeCryptoJob;
-    fn deref(&self) -> &NodeCryptoJob {
-        // SAFETY: owned until `drop`.
-        unsafe { self.0.as_ref() }
-    }
-}
-impl Drop for OwnedCtx {
-    fn drop(&mut self) {
-        // SAFETY: the pointer C++ released into `Bun__NodeCryptoJob__schedule`; freed once, here.
-        unsafe { Bun__NodeCryptoJob__destroy(self.0.as_ptr()) };
-    }
-}
 
 struct ExternJob {
     ctx: OwnedCtx,

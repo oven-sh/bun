@@ -136,8 +136,7 @@ static WAKES: AtomicU32 = AtomicU32::new(0);
 /// Threads blocked on `WAKES` (Workers share the manager). At zero a wake skips the syscall.
 static PARKED: AtomicU32 = AtomicU32::new(0);
 
-/// Blocks the thread, because an event loop would run timers inside `require()`. Uses SeqCst
-/// because each side writes its own word and then reads the other's.
+/// Blocks the thread. Uses SeqCst because each side writes its own word and then reads the other's.
 pub(crate) struct Parked(());
 
 impl Parked {
@@ -397,7 +396,7 @@ impl hooks::AutoInstaller for PackageManager {
 }
 
 // `PackageJSON::parse` runs before the first bare import creates the manager.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_resolver)]
 #[inline(never)]
 fn __bun_resolver_parse_dependency(
     name: SemverString,
@@ -419,7 +418,7 @@ fn __bun_resolver_parse_dependency(
 // ─── Lazy factory (resolver → install link-time hook) ─────────────────────
 //
 // `bun_resolver` cannot name `PackageManager` (it would create a dep cycle),
-// so it declares this `extern "Rust"` and we provide the body here. The
+// so it declares this with `declare_linked!` and we provide the body here. The
 // returned pointer is the process-static `PackageManager` singleton (`get()`),
 // upcast to the `dyn AutoInstaller` trait object the resolver stores.
 //
@@ -430,7 +429,7 @@ fn __bun_resolver_parse_dependency(
 //     the CLI-owned `Box<BunInstall>` (process-lifetime), read-only.
 //   • `env` is the resolver's unwrapped `env_loader` (Transpiler-owned,
 //     process-lifetime). `init_with_runtime` stores it as `NonNull<Loader>`.
-#[unsafe(no_mangle)]
+#[bun_core::define_linked(bun_resolver)]
 #[inline(never)]
 unsafe fn __bun_resolver_init_package_manager(
     mut log: core::ptr::NonNull<bun_ast::Log>,
@@ -439,10 +438,9 @@ unsafe fn __bun_resolver_init_package_manager(
     prefer_offline: bool,
     importer_dir: &[u8],
 ) -> core::result::Result<core::ptr::NonNull<dyn hooks::AutoInstaller>, bun_resolver::Error> {
-    // ABI: the resolver-side `extern "Rust"` declaration names its own
+    // The resolver-side `declare_linked!` names its own
     // `Error`, whose `Sys` variant carries the real errno name, so that an
-    // import fails with `EACCES` and not with `Unexpected`. Keep
-    // both sides byte-identical or the `Result` layout diverges.
+    // import fails with `EACCES` and not with `Unexpected`.
     //
     // Idempotent.
     bun_http::http_thread::init(&Default::default());

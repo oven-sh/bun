@@ -893,7 +893,7 @@ export const describeRejectedValuesWithoutScript: () => void = $newCppFunction(
   0,
 );
 
-/** Where the compiler's table of built-ins and this realm disagree, one message each. Empty: they agree, or this Bun has no compiler. */
+/** Where the compiler's table of built-ins and this realm disagree, one message each. Empty: they agree. */
 export const aotBuiltinMismatches: () => string[] = $newCppFunction(
   "InternalForTesting.cpp",
   "jsFunction_aotBuiltinMismatches",
@@ -1009,7 +1009,6 @@ export const getEventLoopStats: () => {
   activeTasks: number;
   tasks: number;
   immediateTasks: number;
-  concurrentTasksEmpty: boolean;
   concurrentRef: number;
   numPolls: number;
   loopActive: boolean;
@@ -1021,9 +1020,6 @@ export const getEventLoopStats: () => {
   /** When the next sweep is due, in ns of the monotonic clock, or -1 while the timer is off. */
   sweepDeadline: number;
 } = $bindgen("event_loop.bind.ts", "getActiveTasks");
-
-/** Runs the event loop under the caller until `promise` settles. Throws what it rejects with. */
-export const runEventLoopUntil: (promise: Promise<unknown>) => void = $bindgen("event_loop.bind.ts", "runUntilSettled");
 
 export const hostedGitInfo = {
   parseUrl: $bindgen("hosted_git_info_jsc.bind.ts", "parseUrl"),

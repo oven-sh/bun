@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import inspector from "node:inspector";
 
 test("inspector.url()", () => {
@@ -387,20 +387,15 @@ test("inspector.open() with wait=true does not hang the process after a bind fai
 
 // waitForDebugger() must block until a client sends Runtime.runIfWaitingForDebugger,
 // even when open() was called without `wait`. The client marks a global before
-// resuming, so the fixture can tell whether it actually waited. As in Node, nothing else runs meanwhile.
+// resuming, so the fixture can tell whether it actually waited.
 const waitForDebuggerFixture = `
 import inspector from "node:inspector";
 
 inspector.open(0, "127.0.0.1", false);
-const ran = [];
-setTimeout(() => ran.push("timer"));
-setImmediate(() => ran.push("immediate"));
-process.nextTick(() => ran.push("tick"));
-queueMicrotask(() => ran.push("microtask"));
 process.stderr.write("WAITING_FOR_DEBUGGER\\n");
 inspector.waitForDebugger();
 const resumedByClient = globalThis.__resumed_by_client === true;
-console.log(JSON.stringify({ resumedByClient, ran }));
+console.log(JSON.stringify({ resumedByClient }));
 inspector.close();
 process.exit(resumedByClient ? 0 : 7);
 `;
@@ -460,7 +455,7 @@ test("inspector.waitForDebugger() blocks until a client resumes the process", as
   await drained;
   ws.close();
 
-  expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual({ resumedByClient: true, ran: [] });
+  expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual({ resumedByClient: true });
   expect(exitCode).toBe(0);
 });
 
@@ -608,6 +603,45 @@ test.concurrent.each([
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
   expect(stdout).toBe("resumed\n");
   expect(exitCode).toBe(0);
+});
+
+// On Windows, process.stderr.write() blocks until the pipe has room.
+test.concurrent.skipIf(isWindows)("the listening line does not wait for what process.stderr has queued", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const fs = require("node:fs");
+        const retry = call => { for (;;) try { return call(); } catch (e) { if (e.code !== "EAGAIN") throw e; } };
+        process.stderr.write(Buffer.alloc(4 * 1024 * 1024, "e"));
+        console.log("queued");
+        retry(() => fs.writeSync(2, "\\n"));
+        retry(() => fs.readSync(0, Buffer.alloc(1)));
+        require("node:inspector").open(0, "127.0.0.1", true);
+      `,
+    ],
+    env: bunEnv,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+    lazy: true,
+  });
+  async function readLine(stream: ReadableStream<Uint8Array>) {
+    let text = "";
+    for await (const chunk of stream.values({ preventCancel: true })) {
+      text += Buffer.from(chunk).toString();
+      if (text.endsWith("\n")) break;
+    }
+    return text;
+  }
+
+  // stderr is not read before this, so most of the write is queued.
+  expect(await readLine(proc.stdout)).toBe("queued\n");
+  // Up to the newline, which empties the pipe.
+  await readLine(proc.stderr);
+  proc.stdin.end();
+  expect((await readLine(proc.stderr)).slice(0, 37)).toBe("Debugger listening on ws://127.0.0.1:");
 });
 
 test("Runtime.consoleAPICalled is emitted while the Runtime domain is enabled", () => {

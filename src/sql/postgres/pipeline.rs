@@ -78,7 +78,6 @@ impl<E, C> Statement<E, C> {
             })
     }
 
-    /// A read replaces them: not to be held across user code.
     pub fn described(&self) -> &[u32] {
         self.described.get()
     }

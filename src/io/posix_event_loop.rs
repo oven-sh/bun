@@ -60,7 +60,7 @@ fn deregistration_already_gone(errno: sys::E) -> bool {
 }
 
 use crate::owner::{__bun_run_io, IoEvent, Owner};
-use crate::{EventLoopCtx, EventLoopCtxKind, FileType, OpaqueCallback};
+use crate::{EventLoopCtx, EventLoopCtxKind, FileType};
 
 // ──────────────────────────────────────────────────────────────────────────
 // FilePoll
@@ -979,7 +979,8 @@ impl Store {
         }
     }
 
-    fn process_deferred_frees(&self) {
+    /// SAFETY: no event of the current tick is still to be dispatched to a poll of this store.
+    pub unsafe fn process_deferred_frees(&self) {
         let mut next = self.pending_free_head.replace(ptr::null_mut());
         self.pending_free_tail.set(ptr::null_mut());
         while !next.is_null() {
@@ -1031,20 +1032,7 @@ impl Store {
         // SAFETY: caller contract.
         unsafe { (*poll).set_flag(Flags::IgnoreUpdates) };
 
-        let callback: OpaqueCallback = Self::process_deferred_frees_thunk;
-        debug_assert!(
-            vm.after_event_loop_callback().is_none()
-                || vm.after_event_loop_callback().map(|f| f as usize) == Some(callback as usize)
-        );
-        vm.set_after_event_loop_callback(
-            Some(callback),
-            Some(ptr::NonNull::from(self).cast::<c_void>()),
-        );
-    }
-
-    unsafe extern "C" fn process_deferred_frees_thunk(ctx: *mut c_void) {
-        // SAFETY: the store that `put` passed, which lives as long as the loop that calls this.
-        unsafe { &*ctx.cast::<Store>() }.process_deferred_frees();
+        vm.free_file_polls_after_tick();
     }
 }
 
@@ -1052,7 +1040,8 @@ impl Store {
 /// which only the pending list names.
 impl Drop for Store {
     fn drop(&mut self) {
-        self.process_deferred_frees();
+        // SAFETY: the loop dispatches no more events.
+        unsafe { self.process_deferred_frees() };
     }
 }
 

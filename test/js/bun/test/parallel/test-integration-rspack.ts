@@ -5,8 +5,10 @@ import { join } from "path";
 const cwd = tmpdirSync();
 console.log([0, cwd]);
 
-// While a package is being published, the registry lists versions whose tarball or dependencies it doesn't serve yet.
-await Bun.write(join(cwd, ".bunfig.toml"), `[install]\nminimumReleaseAge = "1d"\n`);
+// The registry as it was at one moment. A family of packages is published over minutes, the dependents first, so
+// both the newest versions and those of a fixed age are at times incomplete.
+const age = Math.floor((Date.now() - Date.parse("2026-11-25T03:30:00Z")) / 1000);
+await Bun.write(join(cwd, ".bunfig.toml"), `[install]\nminimumReleaseAge = ${age}\n`);
 const env = { ...bunEnv, XDG_CONFIG_HOME: cwd };
 
 let proc = Bun.spawn({

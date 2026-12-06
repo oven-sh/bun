@@ -16,6 +16,7 @@ impl Framework {
         renderer: Graph,
         bundler_view: &Arc<bun_bundler::bake_types::Framework>,
         bundler_options: &BuildConfigSubset,
+        cli_args: &Arc<bun_schema::api::TransformOptions>,
     ) -> crate::Result<bun_bundler::Transpiler<'a>> {
         // `ASTMemoryAllocator::enter` returns an RAII `Scope` whose `Drop`
         // runs `exit()` at end-of-fn.
@@ -31,6 +32,7 @@ impl Framework {
             None,
         )?;
 
+        out.options.cli_args = Some(Arc::clone(cli_args));
         out.options.target = match renderer {
             Graph::Client => bun_ast::Target::Browser,
             Graph::Server | Graph::Ssr => bun_ast::Target::Bun,
@@ -100,7 +102,7 @@ impl Framework {
         // `Clone`.
         out.sync_resolver_opts();
 
-        out.configure_linker();
+        out.configure_from_tsconfig();
         out.configure_defines()?;
 
         out.options.jsx.development = mode == Mode::Development;

@@ -89,12 +89,14 @@ pub struct EntryPointResult {
 pub struct InitOptions {
     /// The CLI's `api.TransformOptions`, for `Transpiler::init`.
     pub transform_options: bun_options_types::schema::api::TransformOptions,
+    /// `BundleOptions::cli_args`
+    pub cli_args: Option<std::sync::Arc<bun_options_types::schema::api::TransformOptions>>,
     /// Consumed by `RuntimeHooks::init_runtime_state` → `configureDebugger`.
     pub debugger: bun_options_types::context::Debugger,
     /// Used instead of `bun_dotenv::instance()`. Outlives the VM.
     pub env_loader: Option<NonNull<bun_dotenv::Loader>>,
     pub graph: Option<&'static bun_standalone_graph::Graph>,
-    /// `--install=...`; the resolver needs it before `configure_linker()` caches package.json.
+    /// `--install=...`; the resolver needs it before `configure_from_tsconfig()` caches package.json.
     pub global_cache: bun_options_types::global_cache::GlobalCache,
     pub smol: bool,
     pub eval_mode: bool,
@@ -118,6 +120,7 @@ impl Default for InitOptions {
     fn default() -> Self {
         Self {
             transform_options: Default::default(),
+            cli_args: None,
             debugger: Default::default(),
             env_loader: None,
             graph: None,
@@ -2778,6 +2781,7 @@ impl VirtualMachine {
         let console = crate::console_object::ConsoleObject::new(
             bun_core::Output::raw_error_writer(),
             bun_core::Output::raw_writer(),
+            (opts.cli_args.as_deref().unwrap_or(&opts.transform_options)).console_depth,
         );
 
         let context_id = opts
@@ -2929,11 +2933,10 @@ impl VirtualMachine {
         VM.set(Some(this.as_ptr()));
         if opts.is_main_thread {
             MAIN_THREAD_VM.store(this.as_ptr(), core::sync::atomic::Ordering::Release);
-            let args = &vm.transpiler.get().options.transform_options;
-            bun_options_types::context::set_shared_args(std::sync::Arc::clone(args));
         }
 
         vm.transpiler.with_mut(|t| {
+            t.options.cli_args = opts.cli_args.take();
             t.options.emit_dce_annotations = false;
             t.options.global_cache = opts.global_cache;
             t.resolver.opts.global_cache = opts.global_cache;
@@ -3472,6 +3475,7 @@ impl RuntimeSourceMapHandler<'_> {
 #[derive(Default)]
 pub struct Options {
     pub args: bun_options_types::schema::api::TransformOptions,
+    pub cli_args: Option<std::sync::Arc<bun_options_types::schema::api::TransformOptions>>,
     // BORROW_PARAM (`&'a mut bun_dotenv::Loader`) — caller-owned; the loader
     // outlives the VM, so the inner lifetime is erased to `'static`.
     pub env_loader: Option<NonNull<bun_dotenv::Loader>>,
@@ -4282,6 +4286,7 @@ impl VirtualMachine {
     ) -> crate::CrateResult<&'static VirtualMachine> {
         let init_opts = InitOptions {
             transform_options: opts.args,
+            cli_args: opts.cli_args,
             graph: opts.graph,
             env_loader: opts.env_loader,
             smol: opts.smol,
@@ -4309,7 +4314,7 @@ impl VirtualMachine {
             // Without it `/$bunfs/...` specifiers resolve against the real filesystem.
             t.resolver.standalone_module_graph = opts.graph.map(|graph| graph as _);
             if opts.graph.is_none() {
-                t.configure_linker();
+                t.configure_from_tsconfig();
             }
         });
         Ok(vm)

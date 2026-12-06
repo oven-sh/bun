@@ -17,7 +17,6 @@ use bun_install::bin::bin_target_in_package;
 use bun_install::dependency::{self, VersionTag};
 use bun_install::postinstall_optimizer;
 use bun_install::update_request::{self, UpdateRequest};
-use bun_options_types::context::SILENT;
 use bun_parsers::json;
 use bun_paths::{self, DELIMITER, Path, from_portable, without_trailing_sep};
 use bun_resolver::fs::RealFS;
@@ -852,7 +851,7 @@ impl BunxCommand {
 
     pub(crate) fn exec(ctx: &mut ContextData, argv: &[&'static ZStr]) -> crate::Result<()> {
         // Don't log stuff
-        SILENT.store(true);
+        ctx.args.silent = true;
 
         let opts = Options::parse(ctx, argv)?;
 

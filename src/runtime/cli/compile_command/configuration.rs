@@ -223,8 +223,6 @@ pub(super) fn configure(ctx: Context<'_>) -> Result<Configuration, crate::Error>
     let arena: &'static bun_alloc::Arena = crate::cli::cli_arena();
     let this_transpiler: &'static mut Transpiler<'static> =
         arena.alloc(Transpiler::init(arena, ctx.log, ctx.args.clone(), None)?);
-    let args = &this_transpiler.options.transform_options;
-    bun_options_types::context::set_shared_args(std::sync::Arc::clone(args));
     if reads_no_configuration {
         this_transpiler.options.load_tsconfig_json = false;
         this_transpiler.resolver.opts.load_tsconfig_json = false;
@@ -532,7 +530,7 @@ fn finish(
     }
 
     this_transpiler.configure_defines()?;
-    this_transpiler.configure_linker();
+    this_transpiler.configure_from_tsconfig();
 
     this_transpiler.options.compile_target_builtins = options::CompileTargetBuiltins::Host;
 

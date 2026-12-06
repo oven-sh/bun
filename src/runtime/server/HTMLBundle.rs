@@ -364,7 +364,7 @@ impl Route {
         config.target = bun_ast::Target::Browser;
         let is_development = development.is_development();
 
-        let args = bun_options_types::context::shared_args();
+        let args = vm.transpiler.get().options.cli_args();
         if let Some(minify_identifiers) = args.serve_minify_identifiers {
             config.minify.identifiers = minify_identifiers;
         } else if !is_development {

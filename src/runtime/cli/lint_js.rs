@@ -28,6 +28,7 @@ use bun_lint_driver::js_plugin::{
     Demand, Engine, HEAVY, Serve, Vm, Work, can_be_answered_ahead, drop_spare_lists,
     has_long_answer, is_last_call, is_same_for_all_files, program, rules_in_message,
 };
+use bun_options_types::schema::api::TransformOptions;
 use bun_threading::{Condition, Guarded};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -245,7 +246,10 @@ fn start_program(vm: &VirtualMachine) -> Result<LintVm, Vec<u8>> {
 }
 
 /// Creates a VM for this thread.
-fn start_vm(log: &'static bun_ast::Log) -> Result<(), Vec<u8>> {
+fn start_vm(
+    log: &'static bun_ast::Log,
+    cli_args: Option<&Arc<TransformOptions>>,
+) -> Result<(), Vec<u8>> {
     bun_core::scoped_log!(lint_js, "a VM begins");
     let failed = |what: &str| {
         [
@@ -258,6 +262,7 @@ fn start_vm(log: &'static bun_ast::Log) -> Result<(), Vec<u8>> {
     static ARGV: std::sync::LazyLock<Vec<Box<[u8]>>> =
         std::sync::LazyLock::new(|| bun_core::argv().iter().skip(1).map(Box::from).collect());
     let options = jsc::VirtualMachineInitOptions {
+        cli_args: cli_args.cloned(),
         argv: &ARGV,
         is_main_thread: false,
         ..Default::default()
@@ -447,6 +452,7 @@ struct Start {
     /// The same if no VM has much to do
     is_short: AtomicBool,
     memory: std::sync::OnceLock<usize>,
+    cli_args: std::sync::OnceLock<Arc<TransformOptions>>,
 }
 
 impl Start {
@@ -467,12 +473,12 @@ impl Start {
             }
             // The first VM also creates process-wide singletons like `FileSystem::instance()`, which isn't safe from
             // several threads at once. So the others wait here until it's up.
-            first = Some(start_vm(log).and_then(|()| {
+            first = Some(start_vm(log, self.cli_args.get()).and_then(|()| {
                 let vm = VirtualMachine::get();
                 vm.run_with_api_lock(|| program_of(vm).map(|_| ()))
             }));
         });
-        first.unwrap_or_else(|| start_vm(log))
+        first.unwrap_or_else(|| start_vm(log, self.cli_args.get()))
     }
 
     /// [`Engine::expect`]
@@ -1334,6 +1340,11 @@ impl Crew {
 pub(crate) struct Engines(Arc<Crew>);
 
 impl Engines {
+    /// Call it before a VM starts.
+    pub(crate) fn set_cli_args(&self, args: TransformOptions) {
+        let _ = self.0.start.cli_args.set(Arc::new(args));
+    }
+
     /// Runs the `exit` handlers of every VM. Nothing is being linted anymore.
     pub(crate) fn end_all(&self) {
         self.0.end_all();

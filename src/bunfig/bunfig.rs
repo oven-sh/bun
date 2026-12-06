@@ -22,8 +22,8 @@ use bun_install_types::NodeLinker::FromExprError;
 use bun_options_types::LoaderExt as _;
 use bun_options_types::code_coverage_options::Reporters as CoverageReporters;
 use bun_options_types::context::{
-    CONSOLE_DEPTH, MacroImportReplacementMap, MacroMap, MacroOptions, RESETS_BEFORE_EACH_TEST,
-    ReactCompilerScope, SILENT, TestEnvironment, TestGlobals,
+    MacroImportReplacementMap, MacroMap, MacroOptions, RESETS_BEFORE_EACH_TEST, ReactCompilerScope,
+    TestEnvironment, TestGlobals,
 };
 use bun_options_types::global_cache::GlobalCache;
 use bun_options_types::offline_mode::PREFER as OFFLINE_PREFER;
@@ -971,7 +971,7 @@ impl Parser<'_, '_> {
             if let Some(run_expr) = json.get(b"run") {
                 if let Some(silent) = run_expr.get(b"silent") {
                     if let Some(value) = silent.as_bool() {
-                        SILENT.store(value);
+                        self.ctx.args.silent = value;
                     } else {
                         self.add_error(silent.loc, b"Expected boolean")?;
                     }
@@ -1027,7 +1027,7 @@ impl Parser<'_, '_> {
                     if let Some(n) = depth.as_number() {
                         let depth_value = n as u16;
                         // Treat depth=0 as maxInt(u16) for infinite depth
-                        CONSOLE_DEPTH.store(if depth_value == 0 {
+                        self.ctx.args.console_depth = Some(if depth_value == 0 {
                             u16::MAX
                         } else {
                             depth_value

@@ -2273,11 +2273,16 @@ console.log("alive");
     );
 
     // Stores into a long list that lies in the old generation are logged, and the log finds no room to grow.
+    // The holes have room for the first buffers, however well the rest is filled.
     inPart(test.skipIf(!isLinux || isASAN))(
       "a program catches the failure of an allocation while stores into a long list are logged",
       async () => {
         using folder = tempDir("aot-heap-limit", {
           "program.ts": `const small: unknown[] = new Array(200_000).fill(null);
+const holes: unknown[] = [];
+for (let i = 0; i < 200; i++) holes.push(new ArrayBuffer(8));
+for (let i = 0; i < holes.length; i += 2) holes[i] = null;
+Bun.gc(true);
 const taken: unknown[] = [];
 for (let size = 64 * 1024 * 1024; size >= 64 * 1024; size /= 2) {
   try { for (;;) taken.push(new Uint8Array(size)); } catch {}
@@ -2295,13 +2300,13 @@ try {
   caught = error instanceof RangeError ? "RangeError" : String(error);
 }
 taken.fill(null);
-console.log("caught", caught, made > 0);
+console.log("caught", caught, made > 0, holes.length);
 `,
         });
         await build(String(folder));
         // Which allocation meets the limit first depends on the limit. At 3 GB it was often the ArrayBuffer's own C++ object.
         for (const limit of [1048576, 2097152, 3145728])
-          await expectWithAddressSpaceUsedUp(limit, String(folder), "caught RangeError true\n");
+          await expectWithAddressSpaceUsedUp(limit, String(folder), "caught RangeError true 200\n");
       },
       120_000,
     );

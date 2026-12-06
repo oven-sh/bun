@@ -8832,13 +8832,19 @@ describe("color-mix()", () => {
       mix_test("", "none", "none", "none");
     });
 
-    // Only Gecko still takes `specified hue`. It constrains a hue when it parses it.
-    describe("specified hue makes no fixup", () => {
-      mix_test("specified hue", "160", "350", "255");
-      mix_test("specified hue", "-200", "350", "255");
-      mix_test("specified hue", "380", "10", "15");
-      mix_test("specified hue", ".123456", ".123456", ".123456");
+    describe("not finite are 0", () => {
+      mix_test("", "calc(infinity)", "100", "50");
+      mix_test("", "100", "calc(-infinity * 1deg)", "50");
+      mix_test("", "calc(NaN)", "100", "50");
+      mix_test("", "1e39", "100", "50");
+      mix_test("", "calc(infinity)", "100", "100", "0%");
     });
+
+    // The spec dropped `specified hue`, and only Gecko still takes it.
+    minify_test(
+      `.a{color:red;color:color-mix(in ${space} specified hue,${color("160")},${color("350")})}`,
+      `.a{color:red;color:color-mix(in ${space} specified hue,${color("160")},${color("350")})}`,
+    );
   });
 
   // An hsl() or hwb() with `none` keeps the hue as written.
@@ -8871,6 +8877,172 @@ describe("color-mix()", () => {
     expect(output).toStartWith(".a{color:#845a0f;color:lab(");
     expect(output).toBe(compile("oklch(50% .1 75)"));
   });
+});
+
+// https://drafts.csswg.org/css-color-4/#interpolation-missing
+describe("color-mix() carries a missing channel to its analog in the interpolation space", () => {
+  const mix_test = (space: string, first: string, second: string, expected: string) => {
+    minify_test(`.a{color:color-mix(in ${space},${first},${second})}`, `.a{color:${expected}}`);
+    minify_test(`.a{color:color-mix(in ${space},${second},${first})}`, `.a{color:${expected}}`);
+  };
+
+  describe("hue", () => {
+    mix_test("hsl", "hwb(none 20% 20%)", "hsl(120 100% 50%)", "#1ae61a");
+    mix_test("hwb", "hsl(none 100% 50%)", "hwb(120 0% 0%)", "#0f0");
+    mix_test("hsl", "oklch(60% .05 none)", "hsl(120 100% 50%)", "#3ccb3c");
+    test.each([
+      ["oklch", "lch(50% 30 none)", "oklch(50% .1 40)"],
+      ["oklch", "hsl(none 50% 50%)", "oklch(50% .1 40)"],
+      ["lch", "oklch(50% .1 none)", "lch(50% 30 40)"],
+      ["lch", "hwb(none 20% 20%)", "lch(50% 30 40)"],
+    ])("in %s, %s, %s", (space, first, second) => {
+      const output = cssInternals.minifyTest(`.a{color:color-mix(in ${space},${first},${second})}`, "");
+      expect(output).toStartWith(`.a{color:${space}(`);
+      expect(output).toEndWith(" 40)}");
+    });
+  });
+
+  describe("lightness", () => {
+    mix_test("oklab", "lab(none 0 0)", "oklab(40% 0 0)", "oklab(40% 0 0)");
+    mix_test("oklch", "oklab(none 0 0)", "oklch(40% .1 40)", "oklch(40% .05 40)");
+    mix_test("lch", "hsl(20 50% none)", "lch(70% 40 100)", "lch(70% 20 100)");
+    mix_test("hsl", "lab(none 0 0)", "hsl(120 100% 50%)", "#40bf40");
+  });
+
+  describe("colorfulness", () => {
+    mix_test("oklch", "lch(0% none 20)", "oklch(70% .1 100)", "oklch(35% .1 100)");
+    mix_test("lch", "hsl(20 none 0%)", "lch(70% 40 100)", "lch(35% 40 100)");
+  });
+
+  describe("a and b", () => {
+    mix_test("oklab", "lab(0% none none)", "oklab(40% .1 .2)", "oklab(20% .1 .2)");
+    mix_test("lab", "oklab(0% none 0)", "lab(40% 10 20)", "lab(20% 10 10)");
+    mix_test("lab", "oklab(0% 0 none)", "lab(40% 10 20)", "lab(20% 5 20)");
+  });
+
+  describe("red, green and blue", () => {
+    mix_test("srgb", "color(display-p3 none 0 0)", "rgb(200 100 50)", "#c83219");
+    mix_test("srgb", "color(rec2020 0 none 0)", "rgb(200 100 50)", "#646419");
+    mix_test("srgb", "color(xyz-d50 0 0 none)", "rgb(200 100 50)", "#643232");
+    mix_test("xyz", "rgb(none none none)", "color(xyz .1 .2 .3)", "color(xyz .1 .2 .3)");
+  });
+
+  describe("alpha", () => {
+    mix_test("oklab", "rgb(0 0 0/none)", "oklab(40% 0 0/.5)", "oklab(20% 0 0/.5)");
+    mix_test("srgb", "lab(0% 0 0/none)", "rgb(200 100 50/.2)", "#64321933");
+    mix_test("oklab", "rgb(0 0 0/none)", "lab(0% 0 0/none)", "oklab(0% 0 0/none)");
+  });
+
+  describe("the result of another mix", () => {
+    const missing = (space: string, color: string) => `color-mix(in ${space},${color},${color})`;
+    mix_test("srgb", missing("srgb", "rgb(none 0 0)"), "rgb(200 100 50)", "#c83219");
+    mix_test("srgb", missing("srgb", "rgb(0 0 0/none)"), "rgb(200 100 50/.2)", "#64321933");
+    mix_test("hsl", missing("hsl", "hsl(none 50% 50%)"), "hsl(180 50% 50%)", "#40bfbf");
+    mix_test("hwb", missing("hwb", "hwb(none 20% 20%)"), "hwb(180 20% 20%)", "#3cc");
+    mix_test("hwb", missing("hsl", "hsl(none 100% 50%)"), "hwb(120 0% 0%)", "#0f0");
+    minify_test(`.a{color:${missing("srgb", "rgb(none 255 0/none)")}}`, ".a{color:#0f00}");
+    minify_test(`.a{color:${missing("hsl", "hsl(none 100% 50%)")}}`, ".a{color:red}");
+    minify_test(`.a{color:${missing("hwb", "hwb(none none none)")}}`, ".a{color:red}");
+
+    test.each(["color-mix(in hsl,#fff,#000)", "hsl(none 0% 50%)"])("%s is an sRGB color in every fallback", color => {
+      const minify = (color: string) =>
+        cssInternals.minifyTest(`.a{background:linear-gradient(${color},lab(50% 80 20))}`, "", { safari: 14 << 16 });
+      expect(minify("gray")).toContain("linear-gradient(gray,color(display-p3");
+      expect(minify(color)).toBe(minify("gray"));
+    });
+  });
+
+  describe("a channel without an analog is 0", () => {
+    // The draft carries these two as an "analogous set". Chromium 153, WebKit and Gecko do not.
+    mix_test("oklab", "rgb(none none none)", "oklab(60% .1 .1)", "oklab(30% .05 .05)");
+    mix_test("lch", "lab(50% none none)", "lch(70% 40 100)", "lch(60% 20 100)");
+    mix_test("srgb", "hsl(none 100% 50%)", "#00f", "purple");
+    // The `b` of rgb(), of lab() and of hwb() are three channels.
+    mix_test("lab", "rgb(0 0 none)", "lab(40% 10 20)", "lab(20% 5 10)");
+    mix_test("hwb", "rgb(255 0 none)", "hwb(0 0% 60%)", "#b30000");
+  });
+});
+
+describe("a hue that is not finite is 0", () => {
+  describe.each(["calc(infinity)", "calc(-infinity)", "calc(infinity*1deg)", "calc(NaN)", "1e39"])("%s", hue => {
+    minify_test(`.a{color:hsl(${hue} 100% 50%)}`, ".a{color:red}");
+    minify_test(`.a{color:hwb(${hue} 0% 0%)}`, ".a{color:red}");
+    minify_test(`.a{color:lch(50% 30 ${hue})}`, ".a{color:lch(50% 30 0)}");
+    minify_test(`.a{color:oklch(50% .1 ${hue})}`, ".a{color:oklch(50% .1 0)}");
+  });
+  minify_test(".a{color:oklch(from oklch(50% .1 30) l c calc(h*infinity))}", ".a{color:oklch(50% .1 0)}");
+  minify_test(".a{color:hsl(calc(infinity) 100% 50%/var(--a))}", ".a{color:hsl(0 100% 50%/var(--a))}");
+  minify_test(".a{color:oklch(50% .1 none)}", ".a{color:oklch(50% .1 none)}");
+  minify_test(".a{color:oklch(from oklch(50% .1 30) l c none)}", ".a{color:oklch(50% .1 none)}");
+});
+
+describe("the NaN of a calc() is 0, not none", () => {
+  minify_test(".a{color:oklch(calc(NaN) .1 30)}", ".a{color:oklch(0% .1 30)}");
+  minify_test(".a{color:oklch(calc(NaN*1%) .1 30)}", ".a{color:oklch(0% .1 30)}");
+  minify_test(".a{color:lab(50% calc(NaN) 30)}", ".a{color:lab(50% 0 30)}");
+  minify_test(".a{color:oklch(50% .1 30/calc(NaN))}", ".a{color:oklch(50% .1 30/0)}");
+  minify_test(".a{color:oklch(from oklch(50% .1 30) calc(l*NaN) c h)}", ".a{color:oklch(0% .1 30)}");
+  minify_test(".a{color:color(srgb calc(NaN) 1 1)}", ".a{color:color(srgb 0 1 1)}");
+  minify_test(".a{color:rgb(0,calc(NaN),255)}", ".a{color:#00f}");
+  minify_test(".a{color:color-mix(in srgb,rgb(calc(NaN) 0 0),rgb(200 0 0))}", ".a{color:#640000}");
+});
+
+describe("a relative color reads the hue of its origin in 0..360", () => {
+  minify_test(".a{color:hsl(from hsl(400 none 50%) calc(h/2) 100% 50%)}", ".a{color:#f50}");
+  minify_test(".a{color:hsl(from hsl(-40 none 50%) calc(h/2) 100% 50%)}", ".a{color:#0fa}");
+  minify_test(".a{color:hsl(from hsl(360 100% 50%/none) calc(h/2) s l/1)}", ".a{color:red}");
+  minify_test(".a{color:hwb(from hwb(400 none 0%) calc(h/2) 0% 0%)}", ".a{color:#f50}");
+  minify_test(".a{color:hwb(from hwb(-40 none 0%) calc(h/2) 0% 0%)}", ".a{color:#0fa}");
+  minify_test(
+    ".a{color:hsl(from hsl(400 none 50%) calc(h/2) 100% 50%/var(--a))}",
+    ".a{color:hsl(20 100% 50%/var(--a))}",
+  );
+  minify_test(".a{color:oklch(from oklch(50% .1 400) l c calc(h/2))}", ".a{color:oklch(50% .1 20)}");
+  minify_test(".a{color:oklch(from oklch(50% .1 -.000001) l c calc(h/2))}", ".a{color:oklch(50% .1 0)}");
+});
+
+describe("color and text-shadow keep the declaration before a value that a browser may drop", () => {
+  describe.each([
+    "color:red;color:foo",
+    "color:red;color:none",
+    "color:#00f;color:-webkit-link",
+    "color:red;color:contrast-color(#00f)",
+    "color:red;color:color-mix(in srgb,currentColor,red)",
+    "color:red;color:rgb(from currentColor r g b)",
+    "color:red;color:revert-layer",
+    "color:foo(1);color:bar(1)",
+    "color:var(--x);color:foo(1)",
+    "text-shadow:0 0 red;text-shadow:0 0 foo(1)",
+  ])("%s", declarations => {
+    minify_test(`.a{${declarations}}`, `.a{${declarations}}`);
+  });
+
+  minify_test(".a{color:red;color:blue\\9}", ".a{color:red;color:blue\\9 }");
+  minify_test(".a{color:red}.a{color:foo(1)}", ".a{color:red;color:foo(1)}");
+  minify_test(".a{color:foo(1)}.a{color:foo(1)}", ".a{color:foo(1)}");
+  minify_test(".a{color:foo(1);color:red}", ".a{color:red}");
+  minify_test(".a{color:red;color:inherit}", ".a{color:inherit}");
+  minify_test(".a{color:red;color:INITIAL}", ".a{color:INITIAL}");
+  minify_test(".a{color:red;color:unset}", ".a{color:unset}");
+  minify_test(".a{color:red;color:var(--x)}", ".a{color:var(--x)}");
+  minify_test(".a{color:red;color:env(x)}", ".a{color:env(x)}");
+  minify_test(".a{color:red;color:foo(bar(var(--x)))}", ".a{color:foo(bar(var(--x)))}");
+  minify_test(".a{color:red;color:rgb(0 0 0/var(--x))}", ".a{color:rgb(0 0 0/var(--x))}");
+  minify_test(".a{color:red;color:hsl(0 0% 0%/var(--x))}", ".a{color:hsl(0 0% 0%/var(--x))}");
+  minify_test(".a{color:red;color:light-dark(var(--x),red)}", ".a{color:light-dark(var(--x),red)}");
+  minify_test(".a{color:red;color:light-dark(red,var(--x))}", ".a{color:light-dark(red,var(--x))}");
+  minify_test(".a{text-shadow:0 0 red;text-shadow:0 0 var(--x)}", ".a{text-shadow:0 0 var(--x)}");
+  minify_test(".a{text-shadow:0 0 red;text-shadow:none}", ".a{text-shadow:none}");
+});
+
+describe("url(), var() and env() in any letter case", () => {
+  minify_test('.a{--x:URL("a.png")}', ".a{--x:url(a.png)}");
+  minify_test('.a{background:Url("a.png") var(--p)}', ".a{background:url(a.png) var(--p)}");
+  minify_test(".a{color:VAR(--x)}", ".a{color:var(--x)}");
+  minify_test(".a{--y:Var(--x,1px)}", ".a{--y:var(--x,1px)}");
+  minify_test(".a{top:ENV(safe-area-inset-top,1px)}", ".a{top:env(safe-area-inset-top,1px)}");
+  // The name of a variable keeps its case.
+  minify_test(".a{color:VAR(--Foo)}", ".a{color:var(--Foo)}");
 });
 
 describe("color() color spaces", () => {

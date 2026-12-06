@@ -18,6 +18,15 @@ pub struct FallbackHandler {
     // caret: Option<usize>,
 }
 
+/// A browser drops a value that it cannot parse, and uses the declaration before it.
+fn is_always_valid(unparsed: &UnparsedProperty) -> bool {
+    let value = &unparsed.value;
+    value.has_var_or_env()
+        || value.is_any_keyword(&[b"initial", b"inherit", b"unset"])
+        || (unparsed.property_id.tag() == PropertyIdTag::TextShadow
+            && value.is_any_keyword(&[b"none"]))
+}
+
 impl FallbackHandler {
     pub(crate) fn handle_property<'bump>(
         &mut self,
@@ -131,11 +140,13 @@ impl FallbackHandler {
             };
 
             context.add_unparsed_fallbacks(arena, &mut unparsed);
-            if let Some(i) = *index {
-                dest[i] = Property::Unparsed(unparsed);
+            let is_always_valid = is_always_valid(&unparsed);
+            let unparsed = Property::Unparsed(unparsed);
+            if let Some(i) = index.filter(|&i| is_always_valid || dest[i].eql(&unparsed)) {
+                dest[i] = unparsed;
             } else {
                 *index = Some(dest.len());
-                dest.push(Property::Unparsed(unparsed));
+                dest.push(unparsed);
             }
 
             return true;

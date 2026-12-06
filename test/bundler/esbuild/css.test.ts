@@ -2380,6 +2380,24 @@ describe("bundler", () => {
         );
     },
   });
+  itBundled("css/URLFunctionInAnyCase", {
+    files: {
+      "/entry.css": /* css */ `
+        .a { --bg: URL("./a.png") }
+        .b { background: Url("./a.png") var(--position) }
+      `,
+      "/a.png": "x",
+    },
+    minifyWhitespace: true,
+    outdir: "/out",
+    onAfterBundle(api) {
+      api
+        .expectFile("/out/entry.css")
+        .toBe(
+          ".a{--bg:url(data:image/png;base64,eA==)}.b{background:url(data:image/png;base64,eA==) var(--position)}\n",
+        );
+    },
+  });
   itBundled("css/FileLoaderURLAssetNamingDirAndPublicPath", {
     files: {
       "/entry.css": `@font-face { font-family: I; src: url("./Brand Fonts/inter.woff2") }`,

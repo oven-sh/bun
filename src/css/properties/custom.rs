@@ -449,16 +449,18 @@ impl<'bump> TokenList<'bump> {
                             }
                         }
                     }
-                    if strings::eql(*f, b"url") && !input.flags.raw_url_tokens() {
+                    let is =
+                        |name: &[u8]| strings::eql_case_insensitive_ascii_check_length(f, name);
+                    if is(b"url") && !input.flags.raw_url_tokens() {
                         input.reset(&state);
                         tokens.push(TokenOrValue::Url(Url::parse(input)?));
-                    } else if strings::eql(*f, b"var") {
+                    } else if is(b"var") {
                         let var = input.parse_nested_block(|input2| {
                             let thevar = Variable::parse(input2, options, depth + 1)?;
                             Ok(TokenOrValue::Var(thevar))
                         })?;
                         tokens.push(var);
-                    } else if strings::eql(*f, b"env") {
+                    } else if is(b"env") {
                         let env = input.parse_nested_block(|input2| {
                             let env =
                                 EnvironmentVariable::parse_nested(input2, options, depth + 1)?;
@@ -650,6 +652,28 @@ impl<'bump> TokenList<'bump> {
         }
 
         fallbacks
+    }
+
+    pub(crate) fn is_any_keyword(&self, keywords: &[&[u8]]) -> bool {
+        matches!(
+            self.v.as_slice(),
+            [TokenOrValue::Token(Token::Ident(ident))]
+                if strings::eql_any_case_insensitive_ascii(ident, keywords)
+        )
+    }
+
+    pub(crate) fn has_var_or_env(&self) -> bool {
+        self.v.iter().any(|token_or_value| match token_or_value {
+            TokenOrValue::Var(_) | TokenOrValue::Env(_) => true,
+            TokenOrValue::Function(f) => f.arguments.has_var_or_env(),
+            TokenOrValue::UnresolvedColor(
+                UnresolvedColor::RGB { alpha, .. } | UnresolvedColor::HSL { alpha, .. },
+            ) => alpha.has_var_or_env(),
+            TokenOrValue::UnresolvedColor(UnresolvedColor::LightDark { light, dark }) => {
+                light.has_var_or_env() || dark.has_var_or_env()
+            }
+            _ => false,
+        })
     }
 
     // eql / hash / deep_clone — provided by `#[derive(CssEql, CssHash, DeepClone)]`.

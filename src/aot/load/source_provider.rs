@@ -391,7 +391,7 @@ pub fn expand_globs_without_bundler(
 fn parse_without_bundler(
     file: &ComponentFile<'_>,
     define: Option<&Define>,
-    glob_host: Option<ImportMetaGlobHost>,
+    glob_host: Option<ImportMetaGlobHost<'_>>,
 ) -> bool {
     let arena = Arena::new();
     let mut store = ASTMemoryAllocator::borrowing(&arena);
@@ -427,9 +427,9 @@ fn parse_without_bundler(
             &*default_define
         }
     };
-    let mut log = Log::init();
+    let log = Log::init();
     let parsed =
-        Parser::init(options, &mut log, &source, define, &arena).and_then(|parser| parser.parse());
+        Parser::init(options, &log, &source, define, &arena).and_then(|parser| parser.parse());
     parsed.is_ok() && !log.has_errors()
 }
 

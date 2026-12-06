@@ -893,7 +893,7 @@ export const describeRejectedValuesWithoutScript: () => void = $newCppFunction(
   0,
 );
 
-/** Where the compiler's table of built-ins and this realm disagree, one message each. Empty: they agree, or this Bun has no compiler. */
+/** Where the compiler's table of built-ins and this realm disagree, one message each. Empty: they agree. */
 export const aotBuiltinMismatches: () => string[] = $newCppFunction(
   "InternalForTesting.cpp",
   "jsFunction_aotBuiltinMismatches",

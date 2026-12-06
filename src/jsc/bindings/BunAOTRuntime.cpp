@@ -123,8 +123,6 @@ void discardBackEndOptionsOfEnvironment()
 
 } // namespace Bun
 
-#if ENABLE(AOT)
-
 #if OS(LINUX)
 extern "C" uint64_t* Bun__getStandaloneModuleGraphELFVaddr();
 extern "C" size_t Bun__sizeOfPayloadWithCompiledProgram();
@@ -440,30 +438,3 @@ extern "C" size_t Bun__AOT__describeAddresses(const size_t* addresses, size_t co
         memcpy(buffer, bytes.data(), length);
     return length;
 }
-
-#else // ENABLE(AOT)
-
-// ImageVerdict::Unsupported.
-extern "C" uint32_t Bun__AOT__useImage(BunAOTBytes, const BunAOTImageFile*, const uint8_t*) { return 0; }
-extern "C" bool Bun__AOT__useNoImageOnThisThread(BunAOTBytes) { return false; }
-extern "C" bool Bun__AOT__admittedCode(BunAOTBytes, uint32_t*) { return false; }
-extern "C" bool Bun__AOT__admitsUnknownJavaScript(BunAOTBytes) { return true; }
-extern "C" bool Bun__AOT__loadsCodeOutsideImage(BunAOTBytes) { return true; }
-extern "C" BunAOTBytes Bun__AOT__imageCode() { return { nullptr, 0 }; }
-extern "C" void Bun__AOT__takePagesForTablesOfFirstThread() {}
-#if OS(LINUX)
-extern "C" void Bun__askForAddressSpaceToStart() {}
-#endif
-extern "C" void Bun__AOT__listRefusedChanges() {}
-extern "C" void Bun__AOT__openNameWithoutImage(uint32_t, const uint8_t*, size_t) {}
-extern "C" void Bun__AOT__setVerbose(bool) {}
-extern "C" BunAOTBytes Bun__AOT__startOrderRecording(const char*) { return { nullptr, 0 }; }
-extern "C" void Bun__AOT__finishOrderRecording() {}
-extern "C" bool Bun__AOT__recordsOrder() { return false; }
-extern "C" bool Bun__AOT__isRecordingOrder() { return false; }
-extern "C" int64_t Bun__AOT__offsetInCode(const void*) { return -1; }
-extern "C" int64_t Bun__AOT__frameAtReturnAddress(const void*) { return -1; }
-extern "C" size_t Bun__AOT__addressOfOffsetInCode(size_t offset) { return offset; }
-extern "C" size_t Bun__AOT__describeAddresses(const size_t*, size_t, uint8_t*, size_t) { return 0; }
-
-#endif // ENABLE(AOT)

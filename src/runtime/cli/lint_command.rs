@@ -7,6 +7,7 @@ use bstr::BStr;
 use bun_core::{Global, Output, ZStr};
 use bun_lint_driver::cli::{Options, UsageError};
 use bun_lint_driver::{Environment, Outcome, Script, Stream, bunfig, git};
+use bun_options_types::context::set_shared_args;
 use bun_sys::{Fd, File};
 
 use super::check_command::working_directory;
@@ -88,6 +89,7 @@ pub(crate) fn read_bunfigs(
     if config_path.is_none() && above != Above::Unwanted {
         bun_bunfig::load_config_above_for_tool(tag, ctx, above, &mut read);
     }
+    set_shared_args(core::mem::take(&mut ctx.args).into());
 }
 
 /// Applies `--disallow-code-generation-from-strings` from `bun`'s own flags, which precede `command`. It also covers
@@ -356,6 +358,7 @@ impl LintCommand {
     pub(crate) fn exec(ctx: &mut ContextData, args: &[&ZStr]) -> ! {
         let args: Vec<&[u8]> = args.iter().map(|arg| arg.as_bytes()).collect();
         if HAS_TEST_RUNNER && let [b"--run-eslint-tests", rest @ ..] = &args[..] {
+            set_shared_args(Default::default());
             run_and_exit(b"lint", None, |environment| Outcome {
                 exit_code: u8::from(!bun_lint_driver::for_tests::run_eslint_tests(
                     rest,

@@ -184,6 +184,7 @@ struct us_udp_packet_buffer_t;
  * SSL_CTX` / `typedef struct ssl_st SSL`. */
 struct ssl_ctx_st;
 struct ssl_st;
+struct x509_st;
 
 /* Public interface for UDP sockets */
 
@@ -428,7 +429,9 @@ int us_ssl_sni_refused(const struct ssl_st *ssl);
 /* For a server-side SSL, before its handshake starts. us_dispatch_alpn_offer then runs before BoringSSL picks the
  * cipher, the certificate and the session: ahead of the server name resolvers on TLS 1.3, after them on TLS 1.2. */
 void us_ssl_on_alpn_offer(struct ssl_st *ssl);
-/* node:tls setKeyCert() on a server: gives this connection `ctx`'s certificate, key and CAs, with `sid_ctx` as its session
+/* The local certificate, borrowed: of several, the one the handshake selected, like OpenSSL's SSL_get_certificate. */
+struct x509_st *us_ssl_get_certificate(struct ssl_st *ssl);
+/* node:tls setKeyCert() on a server: gives this connection `ctx`'s certificates, keys and CAs, with `sid_ctx` as its session
  * id context. A context that SNI selects later replaces them. Returns 0 if `ctx` has no certificate. */
 int us_ssl_set_key_cert(struct ssl_st *ssl, struct ssl_ctx_st *ctx, const unsigned char *sid_ctx, size_t sid_ctx_length);
 

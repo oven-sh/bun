@@ -2896,6 +2896,97 @@ describe.concurrent("bun pm diff (engine invariants)", () => {
     });
   });
 
+  test("a comment that is kept is judged where it is written, not where the statement after it is", async () => {
+    const { text, exitCode } = await pretty(
+      sides({
+        // A change of quotes folds whatever happens to a kept comment beside it.
+        "edited.js": [
+          "function f() {\n  /*! note v1 */\n  return 'x';\n}\nmodule.exports = f;\n",
+          'function f() {\n/*! note v2 */\n  return "x";\n}\nmodule.exports = f;\n',
+        ],
+        "added.js": [
+          "function f() {\n  return 'x';\n}\nmodule.exports = f;\n",
+          'function f() {\n  return "x";\n}\n/*! added */\nmodule.exports = f;\n',
+        ],
+        "added-after-code.js": [
+          "exports.a = 1;\nexports.b = 'x';\nexports.c = 'y';\n",
+          'exports.a = 1; /*! added */\nexports.b = "x";\nexports.c = "y";\n',
+        ],
+        // The second line of a comment does not have to start with `*`.
+        "two-lines.js": [
+          "/*! banner\nsecond line v1 */\nconst s = 'x';\nmodule.exports = s;\n",
+          '/*! banner\nsecond line v2 */\nconst s = "x";\nmodule.exports = s;\n',
+        ],
+        // A type is erased, and the comment in front of it does not stand for it.
+        "type.ts": [
+          "/*! c */\ntype T = number;\nexport const x = 1;\n",
+          "/*! c */\ninterface T { a: string }\nexport const x = 1;\n",
+        ],
+        // What starts like a kept comment and is none: a line of a string, and a string behind text that is not ASCII.
+        "string.js": [
+          "function banner(foo) {\n  return foo('\\n/*! x */\\n', 1);\n}\nmodule.exports = banner;\n",
+          'function banner(foo) {\n  return foo("\\n/*! x */\\n", 1);\n}\nmodule.exports = banner;\n',
+        ],
+        "wide.js": [
+          '/*! banner */\nexport function g(x) {\n  return f("日本語", "/*!",\n    x);\n}\n',
+          '/*! banner */\nexport function g(y) {\n  return f("日本語", "/*!",\n    y);\n}\n',
+        ],
+        // The key does not say where on a line a comment ends. Where a changed one ends on a line of code, the
+        // fold of that line is refused, and with it every fold of the file.
+        "ends-on-code.js": [
+          "/*! a\n v1 */ exports.a = 'x';\nexports.b = 'y';\n",
+          '/*! a\n v2 */ exports.a = "x";\nexports.b = "y";\n',
+        ],
+      }),
+    );
+    expect(byFile(text)).toEqual({
+      "edited.js": ["-   /*! note v1 */", "+ /*! note v2 */"],
+      "added.js": ["+ /*! added */"],
+      "added-after-code.js": ["- exports.a = 1;", "+ exports.a = 1; /*! added */"],
+      "two-lines.js": ["- second line v1 */", "+ second line v2 */"],
+      "type.ts": ["- type T = number;", "+ interface T { a: string }"],
+      "string.js": ["formatting only"],
+      "wide.js": ["formatting only"],
+      "ends-on-code.js": [
+        "-  v1 */ exports.a = 'x';",
+        "- exports.b = 'y';",
+        '+  v2 */ exports.a = "x";',
+        '+ exports.b = "y";',
+      ],
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  test("un-minified: a line is addressed to its own first token, not to what is printed before it", async () => {
+    const pad = "/*" + Buffer.alloc(300, "x").toString() + "*/";
+    // `(` is printed around the function and comes from no token. A kept comment is where it is written.
+    const called = (name: string, last: string) => `(function(g){g.${name}=function(b){return b?!0:${last}}})(this);`;
+    const lines = (last: string) =>
+      [pad + "var q=1;", called("a", last), "/* c */", called("b", last), "/*! c */", called("c", last), ""].join("\n");
+    const { text, exitCode } = await pretty({ "a/x.min.js": lines("null"), "b/x.min.js": lines("1") });
+    expect(
+      text.split("\n").flatMap(line => {
+        const shown = /^ +(\d+:\d+) │. (\(function|\/\*! c \*\/)/.exec(line);
+        return shown ? [`${shown[1]} ${shown[2]}`] : [];
+      }),
+    ).toEqual(["2:2 (function", "4:2 (function", "5:1 /*! c */", "6:2 (function"]);
+    expect(exitCode).toBe(0);
+
+    // A kept comment that is added takes no fold from the lines around it.
+    const body = (t: string, last: string) =>
+      `function a(b){return b?${t}:${last}}function b2(a){for(var i=0;i<a.length;i++)a[i]=a[i]+1;return a}module.exports={f:a,g:b2};`;
+    const added = await pretty({
+      "a/x.min.js": pad + body("!0", "null") + "\n" + body("1", "2") + "\n",
+      "b/x.min.js": pad + body("true", "null") + "\n/*! chunk two */\n" + body("1", "3") + "\n",
+    });
+    expect(added.text.split("\n").filter(line => /│[-+] /.test(line))).toEqual([
+      expect.stringMatching(/^ +2:1 │\+ \/\*! chunk two \*\/$/),
+      expect.stringMatching(/^ +2:\d+ │-   return a1 \? 1 : 2;$/),
+      expect.stringMatching(/^ +3:\d+ │\+   return a1 \? 1 : 3;$/),
+    ]);
+    expect(added.exitCode).toBe(0);
+  });
+
   test("minified: the hashbang and exported names are compared too", async () => {
     const long = "function(n,t){" + Array.from({ length: 40 }, (_, i) => `n.p${i}=t+${i};`).join("") + "return n}\n";
     const files = byFile(

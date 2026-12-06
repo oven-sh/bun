@@ -30,6 +30,8 @@ const variants: Record<string, Variant> = {
   utf16: { before: "/*汉🎉*/ " },
   // More mappings than one window of the runtime's source maps has.
   below: { above: 100 },
+  // A comment that the output keeps, before the statement that each line is of or ends.
+  kept: { before: "/*! k */ " },
 };
 
 type Probe = { id: number; file: string; line: number; column: number; text: string };
@@ -481,6 +483,63 @@ describe.each(Object.keys(builds))("the source map of %s", name => {
     }
     expect(wrong).toEqual([]);
     expect(checked).toBeGreaterThan(0);
+  });
+
+  test("maps a comment that it keeps to the same comment", () => {
+    const wrong: string[] = [];
+    let checked = 0;
+    for (const { code, map, mappings } of outputs[name]) {
+      const generated = code.split("\n");
+      const originals = (map.sourcesContent as string[]).map(content => content.split(/\r?\n/));
+      let previous = "";
+      for (const [generatedLine, generatedColumn, source, originalLine, originalColumn] of mappings) {
+        // Each line of a token that is on several starts with the mapping before it, again.
+        const repeated = previous === (previous = `${source}:${originalLine}:${originalColumn}`);
+        // Up to the end of the comment or of its first line.
+        const comment = generated[generatedLine].slice(generatedColumn).match(/^\/[/*]!.*?(?=\*\/|$)/)?.[0];
+        if (repeated || !comment) continue;
+        checked++;
+        const original = originals[source][originalLine]?.slice(originalColumn, originalColumn + comment.length);
+        if (original !== comment) {
+          wrong.push(
+            `${map.sources[source]}:${originalLine + 1}:${originalColumn + 1} is ${JSON.stringify(original)}, not ${comment}`,
+          );
+        }
+      }
+    }
+    expect(wrong).toEqual([]);
+    expect(checked).toBeGreaterThan(0);
+  });
+
+  test("maps a ) ] or } to the same", () => {
+    const wrong: string[] = [];
+    const checked: Record<string, number> = { ")": 0, "]": 0, "}": 0 };
+    for (const { code, map, mappings } of outputs[name]) {
+      const generated = code.split("\n");
+      const originals = (map.sourcesContent as string[]).map(content => content.split(/\r?\n/));
+      let previous = "";
+      for (const [generatedLine, generatedColumn, source, originalLine, originalColumn] of mappings) {
+        // Each line of a token that is on several starts with the mapping before it, again.
+        const repeated = previous === (previous = `${source}:${originalLine}:${originalColumn}`);
+        const closer = generated[generatedLine][generatedColumn];
+        if (repeated || !(closer in checked)) continue;
+        const line = originals[source][originalLine] ?? "";
+        // The call that an element is compiled to ends where the element does: after `</`, or at `/>`.
+        if (
+          closer === ")" &&
+          (line.slice(originalColumn - 2, originalColumn) === "</" || line.startsWith("/>", originalColumn))
+        )
+          continue;
+        checked[closer]++;
+        if (line[originalColumn] !== closer) {
+          wrong.push(
+            `${map.sources[source]}:${originalLine + 1}:${originalColumn + 1} is ${JSON.stringify(line.slice(originalColumn, originalColumn + 8))}, not ${closer}`,
+          );
+        }
+      }
+    }
+    expect(wrong).toEqual([]);
+    expect(Object.values(checked).every(count => count > 0)).toBe(true);
   });
 
   test("maps finally and the { after it to the same", () => {

@@ -1456,6 +1456,114 @@ test("list", () => { Object(list); });
   expect(printed.exitCode).toBe(0);
 });
 
+// `kept-comments.ts` in `source-positions-corpus.ts` has this for a file that Bun transpiles. `bun build` prints the annotation too,
+// in front of code that has a line of its own.
+const keptComments = `const table = { a: 1 };
+function key() { return "a"; }
+export function called() {
+  /*! first in a body */
+  return table[
+    /* @__PURE__ */ key
+    ()
+  ];
+  /*! last in a body */
+}
+/*! before a function that never ran: © ä 漢字,
+    on two lines */
+export function uncalled() {
+  return 2;
+}
+/*! last in the file */
+// ${Buffer.alloc(4096, "-")}
+`;
+const linesOfKeptComments = ["1,1", "2,1", "3,1", "5,1", "6,1", "7,1", "13,0", "14,0"].map(line => `DA:${line}`);
+
+test.concurrent.each(["the transpiler cache", "// @bun with a source map"])(
+  "a comment that is kept is not a line, and an annotation is not such a comment: %s",
+  async mode => {
+    const bundled = mode === "// @bun with a source map";
+    using dir = tempDir("cov-kept-comments", {
+      "lib.test.ts": `
+        import { expect, test } from "bun:test";
+        import { called } from "./lib.js";
+        test("called", () => { expect(called()).toBe(1); });
+      `,
+      "bunfig.toml": "[test]\ncoverageSkipTestFiles = true\n",
+      [bundled ? "src/lib.js" : "lib.js"]: keptComments,
+    });
+    if (bundled) {
+      await using build = Bun.spawn({
+        cmd: [bunExe(), "build", "./src/lib.js", "--target=bun", "--sourcemap=linked", "--outdir=."],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "ignore",
+        stderr: "inherit",
+      });
+      expect(await build.exited).toBe(0);
+      const built = readFileSync(path.join(String(dir), "lib.js"), "utf-8");
+      expect(built).toStartWith("// @bun\n");
+      expect(built).toContain("table[/* @__PURE__ */ key()]");
+    }
+    const cache = path.join(String(dir), "cache");
+    const run = async () => {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "test", "--coverage", "--coverage-reporter=lcov"],
+        env: bundled
+          ? bunEnv
+          : {
+              ...bunEnv,
+              BUN_RUNTIME_TRANSPILER_CACHE_PATH: cache,
+              BUN_DEBUG_ENABLE_RESTORE_FROM_TRANSPILER_CACHE: "1",
+            },
+        cwd: String(dir),
+        stdout: "ignore",
+        stderr: "inherit",
+      });
+      const exitCode = await proc.exited;
+      const lcov = readFileSync(path.join(String(dir), "coverage", "lcov.info"), "utf-8");
+      return { lines: lcov.match(/^DA:.*$/gm), exitCode };
+    };
+    expect(await run()).toEqual({ lines: linesOfKeptComments, exitCode: 0 });
+    if (!bundled) {
+      // A run that does not take the entry writes it again.
+      const written = () =>
+        readdirSync(cache).map(name => [name, statSync(path.join(cache, name), { bigint: true }).mtimeNs]);
+      const entries = written();
+      expect(entries).not.toBeEmpty();
+      expect(await run()).toEqual({ lines: linesOfKeptComments, exitCode: 0 });
+      expect(written()).toEqual(entries);
+    }
+  },
+);
+
+test("a comment that is kept is not a line where only node:inspector turns the profiler on", async () => {
+  using dir = tempDir("cov-inspector-kept-comments", {
+    "lib.js": keptComments,
+    "main.ts": `
+import { codeCoverageForFile } from "bun:jsc";
+import inspector from "node:inspector";
+import { join } from "node:path";
+const session = new inspector.Session();
+session.connect();
+session.post("Profiler.enable");
+session.post("Profiler.startPreciseCoverage");
+(await import("./lib.js")).called();
+// The share of the lines that ran, and the lines that did not.
+console.log(codeCoverageForFile(join(import.meta.dir, "lib.js"), false).split("|").slice(-2).join("|"));
+`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.ts"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("   75.00 | 13-14\n");
+  expect(exitCode).toBe(0);
+});
+
 test("objects that are not in the file do not move the lines that are listed", async () => {
   using dir = tempDir("cov-generated-objects", {
     "macro.ts": `export const make = () => ({ a: { b: 1 }, c: [{}] });`,

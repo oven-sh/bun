@@ -3623,7 +3623,7 @@ fn with_banner(raw: &[u8], norm: &normalize::Normalized) -> Shown {
         text.push(b'\n');
         origin.push((l as u32 + 1, 1));
     }
-    // The printer keeps some of those comments (`/*!`, `@license`) itself; the written banner supersedes them.
+    // The printer keeps some of those comments (`/*!`) itself; the written banner supersedes them.
     let printed_origin = origin_of(norm);
     let mut skip = 0usize;
     let mut in_block = false;
@@ -3684,14 +3684,17 @@ fn rebase_key_onto(
 fn origin_of(norm: &normalize::Normalized) -> Vec<(u32, u32)> {
     let lines = strings::count_char(&norm.text, b'\n') + 1;
     let mut out = vec![(0u32, 0u32); lines];
-    // The first mapping at or after the indentation: one emitted at column 0 belongs to the line break itself.
+    // The first mapping at or after the indentation: one emitted at column 0 belongs to the line break itself, and
+    // so does one that repeats the mapping before it.
     let indents: Vec<u32> = Lines(&norm.text)
         .map(|l| l.iter().take_while(|&&b| b == b' ').count() as u32)
         .collect();
-    for m in norm.map.iter().rev() {
+    let original = |m: &normalize::MapPoint| (m.orig_line, m.orig_col);
+    for (i, m) in norm.map.iter().enumerate().rev() {
+        let repeats = i > 0 && original(&norm.map[i - 1]) == original(m);
         let g = m.gen_line as usize;
         if let (Some(slot), Some(&indent)) = (out.get_mut(g), indents.get(g)) {
-            if m.gen_col >= indent || *slot == (0, 0) {
+            if (m.gen_col >= indent && !repeats) || *slot == (0, 0) {
                 *slot = (m.orig_line + 1, m.orig_col + 1);
             }
         }

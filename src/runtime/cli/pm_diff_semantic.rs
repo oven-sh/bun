@@ -2,10 +2,11 @@
 //! decided on the canonical form (so `1 + 1` vs `2`, quote style or a reformat is not a change, and a branch that
 //! became dead is), what is shown is the author's text (comments, types, JSX and names intact).
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use crate::cli::pm_diff_command::Threads;
-use crate::cli::pm_diff_normalize::{Normalized, same_program};
+use crate::cli::pm_diff_normalize::{MapPoint, Normalized, same_program};
 use bun_text_diff as text_diff;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -132,22 +133,35 @@ struct Side {
 impl Side {
     /// `key_changed` says per printed line whether the key diff marked it changed.
     fn new(original: &[u8], norm: &Normalized, mut key_changed: Vec<bool>) -> Side {
-        // Comments the printer kept (`/*!`, `@license`) are judged by the text skeleton, not the key: a changed
-        // banner must not mark the statement mapped next to it.
+        // Comments the printer kept (`/*!`) are judged by the text skeleton, not the key: a changed banner must
+        // not mark the statement whose point its line repeats.
+        let mut kept = Vec::new();
         for (g, line) in super::pm_diff_command::Lines(&norm.text).enumerate() {
             let t = line.trim_ascii_start();
             // Only `*`, `* …`, `*/` continue a block comment; `*name(`, `*[Symbol.x](`, `*#p(`, `*"k"(` are generators.
             let continues_block =
                 t.starts_with(b"*") && matches!(t.get(1), None | Some(b' ' | b'*' | b'/' | b'\t'));
             if t.starts_with(b"/*") || t.starts_with(b"//") || continues_block {
+                if bun_ast::G::Comment::is_legal(t) {
+                    kept.extend(norm.kept_comment_at(g, line.len() - t.len()));
+                }
                 if let Some(c) = key_changed.get_mut(g) {
                     *c = false;
                 }
             }
         }
+        // The points of such a comment, and each line that starts by repeating one, are where the comment is
+        // written. They are not code of that line.
+        let code: Cow<'_, [MapPoint]> = if kept.is_empty() {
+            Cow::Borrowed(&norm.map)
+        } else {
+            kept.sort_unstable();
+            let is_code = |m: &&MapPoint| kept.binary_search(&(m.orig_line, m.orig_col)).is_err();
+            norm.map.iter().filter(is_code).copied().collect()
+        };
         let lines = bun_core::strings::count_char(original, b'\n') + 1;
         let mut images = vec![Image::None; lines];
-        for m in &norm.map {
+        for m in code.iter() {
             if let Some(image) = images.get_mut(m.orig_line as usize) {
                 *image = (*image).max(match key_changed.get(m.gen_line as usize) {
                     Some(false) => Image::Equal,
@@ -156,7 +170,7 @@ impl Side {
             }
         }
         // A counting sort by line. `first_mapped[line + 1]` is where the next column of `line` goes.
-        let on_a_line = || norm.map.iter().filter(|m| (m.orig_line as usize) < lines);
+        let on_a_line = || code.iter().filter(|m| (m.orig_line as usize) < lines);
         let mut first_mapped = vec![0u32; lines + 2];
         for m in on_a_line() {
             first_mapped[m.orig_line as usize + 2] += 1;

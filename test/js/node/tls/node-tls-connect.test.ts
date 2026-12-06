@@ -3869,6 +3869,7 @@ it("a write to a second TLS socket from inside secureConnect keeps both streams 
 
     const client1 = tlsConnect({ ...connectOptions, port: (server1.address() as AddressInfo).port });
     client1.on("error", () => {});
+    const closed = Promise.all([once(client1, "close"), once(client2, "close")]);
     client1.on("secureConnect", () => {
       // Foreign-owner write while client1's flight is held in the batch.
       client2.write("to-second");
@@ -3877,7 +3878,7 @@ it("a write to a second TLS socket from inside secureConnect keeps both streams 
 
     expect(await first.promise).toBe("to-first");
     expect(await second.promise).toBe("to-second");
-    await Promise.all([once(client1, "close"), once(client2, "close")]);
+    await closed;
   } finally {
     server1.close();
     server2.close();

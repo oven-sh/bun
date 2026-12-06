@@ -994,13 +994,7 @@ pub mod parse_worker {
                     )?
                     .ok_or(AnyError::ParserError)?,
                 );
-                ast.add_url_for_css(
-                    bump,
-                    source,
-                    Some(b"text/plain"),
-                    None,
-                    topts.compile_mode.is_standalone_html(),
-                );
+                ast.add_url_for_css(bump, source, Some(b"text/plain"));
                 return Ok(ast);
             }
             Loader::Md => {
@@ -1035,13 +1029,7 @@ pub mod parse_worker {
                     )?
                     .ok_or(AnyError::ParserError)?,
                 );
-                ast.add_url_for_css(
-                    bump,
-                    source,
-                    Some(b"text/html"),
-                    None,
-                    topts.compile_mode.is_standalone_html(),
-                );
+                ast.add_url_for_css(bump, source, Some(b"text/html"));
                 return Ok(ast);
             }
 
@@ -1324,7 +1312,12 @@ pub mod parse_worker {
                 return Ok(ast);
             }
             // TODO:
-            Loader::Dataurl | Loader::Base64 | Loader::Bunsh => {
+            Loader::Dataurl | Loader::Base64 => {
+                let mut ast = get_empty_ast::<E::String>(log, transpiler, opts, bump, source)?;
+                ast.add_url_for_css(bump, source, None);
+                return Ok(ast);
+            }
+            Loader::Bunsh => {
                 return get_empty_ast::<E::String>(log, transpiler, opts, bump, source);
             }
             Loader::File | Loader::Wasm => {
@@ -1388,13 +1381,13 @@ pub mod parse_worker {
                     )?
                     .ok_or(AnyError::ParserError)?,
                 );
-                ast.add_url_for_css(
-                    bump,
-                    source,
-                    None,
-                    Some(unique_key),
-                    topts.compile_mode.is_standalone_html(),
-                );
+                const MAX_INLINE_SIZE: usize = 128 * 1024;
+                // No extension has the `file` loader unless the user says so.
+                let is_small_and_unlisted = source.contents.len() < MAX_INLINE_SIZE
+                    && source.path.loader(&topts.loaders) != Some(Loader::File);
+                if is_small_and_unlisted || topts.compile_mode.is_standalone_html() {
+                    ast.add_url_for_css(bump, source, None);
+                }
                 return Ok(ast);
             }
         }

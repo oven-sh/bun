@@ -1034,6 +1034,7 @@ describe("esbuild-bundler", () => {
         'Cannot import a ".ts" file into a CSS file',
         'Cannot import a ".tsx" file into a CSS file',
         'Cannot import a ".json" file into a CSS file',
+        'Cannot use "css.css" as a URL. To bundle a style sheet, use @import',
       ],
     },
     /* TODO FIX expectedScanLog: `entry.css: ERROR: Cannot use "js.js" as a URL

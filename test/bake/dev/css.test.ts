@@ -770,44 +770,25 @@ devTest("css import before create project relative", {
   },
   async test(dev) {
     dev.mkdir("style"); // (See DevServer.zig "BUN-10968")
+    dev.mkdir("assets");
     await using c = await dev.client("/", {
       errors: ['html/index.html: error: Could not resolve: "/style/styles.css"'],
     });
     await dev.fetch("/").expect.not.toContain("HELLO");
-    await dev.write(
-      "style/styles.css",
-      `
-        body {
-          background-image: url(/assets/bun.png);
-        }
-      `,
-      {
-        errors: ['style/styles.css:2:21: error: Could not resolve: "/assets/bun.png"'],
-      },
-    );
-    await c.expectNoWebSocketActivity(async () => {
-      await dev.write("assets/bun.png", imageFixtures.bun, { errors: null });
-      await dev.delete("assets/bun.png", { errors: null });
-    });
-    await dev.fetch("/").expect.not.toContain("HELLO");
-    await dev.write(
-      "style/styles.css",
-      `
-        body {
-          background-image: url(../assets/bun.png);
-        }
-      `,
-      {
-        errors: ['style/styles.css:2:21: error: Could not resolve: "../assets/bun.png"'],
-      },
-    );
     await c.expectReload(async () => {
-      await dev.write("assets/bun.png", imageFixtures.bun);
+      await dev.write(
+        "style/styles.css",
+        `
+          body {
+            background-image: url(/assets/bun.png);
+          }
+        `,
+      );
     });
-    const backgroundImage = await c.style("body").backgroundImage;
-    assert(backgroundImage);
-    await dev.fetch(extractCssUrl(backgroundImage)).expectFile(imageFixtures.bun);
     await dev.fetch("/").expect.toContain("HELLO");
+    expect(extractCssUrl(await c.style("body").backgroundImage)).toBe("/assets/bun.png");
+    await dev.write("assets/bun.png", imageFixtures.bun);
+    await dev.fetch(extractCssUrl(await c.style("body").backgroundImage)).expectFile(imageFixtures.bun);
   },
 });
 

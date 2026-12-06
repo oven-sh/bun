@@ -1346,7 +1346,7 @@ impl<'a> Resolver<'a> {
         if !kind.is_entry_point()
             && (this.is_external_pattern(import_path)
             // "fill: url(#filter);"
-            || (kind.is_from_css() && import_path.starts_with(b"#"))
+            || (kind == ast::ImportKind::Url && import_path.starts_with(b"#"))
             // "background: url(http://example.com/images/image.png);"
             || import_path.starts_with(b"http://")
             // "background: url(https://example.com/images/image.png);"
@@ -1403,10 +1403,12 @@ impl<'a> Resolver<'a> {
                 // "@import 'data:text/css,body{background:white}';"
                 let mime = data_url.decode_mime_type();
                 use ::bun_http_types::MimeType::Category;
-                if matches!(
-                    mime.category,
-                    Category::Javascript | Category::Css | Category::Json | Category::Text
-                ) {
+                if kind != ast::ImportKind::Url
+                    && matches!(
+                        mime.category,
+                        Category::Javascript | Category::Css | Category::Json | Category::Text
+                    )
+                {
                     if let Some(debug) = this.debug_logs.as_mut() {
                         debug.add_note(b"Putting this path in the \"dataurl\" namespace".to_vec());
                     }
@@ -2843,17 +2845,7 @@ impl<'a> Resolver<'a> {
                                     // directory path accidentally being interpreted as URL escapes.
                                     {
                                         let esm_resolution = ESModule {
-                                            conditions: match kind {
-                                                ast::ImportKind::Require
-                                                | ast::ImportKind::RequireResolve => {
-                                                    &this.opts.conditions.require
-                                                }
-                                                ast::ImportKind::At
-                                                | ast::ImportKind::AtConditional => {
-                                                    &this.opts.conditions.style
-                                                }
-                                                _ => &this.opts.conditions.import,
-                                            },
+                                            conditions: this.opts.conditions.for_kind(kind),
                                             debug_logs: this.debug_logs.as_mut(),
                                             stack_check: StackCheck::init(),
                                         }
@@ -2895,17 +2887,7 @@ impl<'a> Resolver<'a> {
                                     let extname = bun_paths::extension(esm.subpath);
                                     if extname == b".js" && esm.subpath.len() > 3 {
                                         let esm_resolution = ESModule {
-                                            conditions: match kind {
-                                                ast::ImportKind::Require
-                                                | ast::ImportKind::RequireResolve => {
-                                                    &this.opts.conditions.require
-                                                }
-                                                ast::ImportKind::At
-                                                | ast::ImportKind::AtConditional => {
-                                                    &this.opts.conditions.style
-                                                }
-                                                _ => &this.opts.conditions.import,
-                                            },
+                                            conditions: this.opts.conditions.for_kind(kind),
                                             debug_logs: this.debug_logs.as_mut(),
                                             stack_check: StackCheck::init(),
                                         }
@@ -4935,12 +4917,7 @@ impl<'a> Resolver<'a> {
         // the `ESModule` is constructed as a temporary whose
         // borrow of `self.debug_logs` ends as soon as `resolve_imports` returns.
         let esm_resolution = ESModule {
-            conditions: match kind {
-                ast::ImportKind::Require | ast::ImportKind::RequireResolve => {
-                    &this.opts.conditions.require
-                }
-                _ => &this.opts.conditions.import,
-            },
+            conditions: this.opts.conditions.for_kind(kind),
             debug_logs: this.debug_logs.as_mut(),
             stack_check: StackCheck::init(),
         }

@@ -991,6 +991,18 @@ describe("css modules", () => {
     ]);
   });
 
+  test.concurrent("composes from a subpath import", async () => {
+    expect(
+      await bundle({
+        "styles.module.css": `.a { composes: b from "#other"; top: 0 }`,
+        "other.module.css": `.b { left: 0 }`,
+        "package.json": JSON.stringify({
+          imports: { "#other": { import: "./entry.js", style: "./other.module.css" } },
+        }),
+      }),
+    ).toEqual({ logs: [], css: ".b_H { left: 0; } .a_H { top: 0; }", styles: { a: "b_H a_H" } });
+  });
+
   test.concurrent("composes in a plain stylesheet is an unknown property, not an import", async () => {
     expect(
       await bundle({

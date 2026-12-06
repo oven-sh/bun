@@ -797,6 +797,23 @@ For browsers that don't support `system-ui`, Bun's CSS bundler expands it to a c
 
 The expanded stack includes system fonts for macOS/iOS, Windows, Android, and Linux, plus fallbacks for older browsers.
 
+## Bundling
+
+### Assets
+
+Bun resolves each `url()` that points at a local file.
+
+- A file smaller than 128 KB becomes a `data:` URL. Bun copies a larger file to the output directory.
+- To always copy the files of an extension, set the `file` loader for it: `--loader .woff2:file`. The build then needs `--outdir`.
+- To keep URLs as written, mark them as external: `--external "/fonts/*"`.
+- A URL that starts with `/` resolves as an absolute path, then from the current working directory. If neither is a file, Bun prints a warning and keeps the URL as written.
+
+### Comments and encoding
+
+Bun keeps comments that start with `/*!` and moves them ahead of the rules of their file. Bun removes all other comments.
+
+Bun writes non-ASCII characters as escapes, such as `\2192` for `→`. The output reads the same whatever encoding the page or the server declares.
+
 ## CSS Modules
 
 Bun's bundler also supports CSS modules, with the following features:
@@ -938,6 +955,8 @@ You can also compose from a separate CSS module file:
   color: red;
 }
 ```
+
+The path after `from` can also be a package path or a [subpath import](https://nodejs.org/api/packages.html#subpath-imports) such as `"#background"`. The same goes for `@import`.
 
 <Warning>
 When composing classes from separate files, make sure they do not contain the same properties.

@@ -2330,6 +2330,35 @@ describe.concurrent("pskCallback", () => {
       ]);
     });
 
+    test.each([
+      [true, "pooled alice"],
+      [false, "resumed nobody"],
+    ])("the Agent's callback overrides a request's, and shares (keepAlive: %p)", async (keepAlive, again) => {
+      using served = await serve();
+      using agent = agentWith({ keepAlive, pskCallback: as("alice") });
+      const pskCallback = as("bob");
+      expect([await served.get({ agent, pskCallback }), await served.get({ agent, pskCallback })]).toEqual([
+        "alice",
+        again,
+      ]);
+      expect(served.asked).toEqual(["alice"]);
+    });
+
+    test.each([
+      ["inherited", (options: object) => Object.setPrototypeOf(options, { pskCallback: as("nobody") })],
+      ["non-enumerable", (options: object) => Object.defineProperty(options, "pskCallback", { value: as("nobody") })],
+    ])("a callback that is %s in the Agent's options doesn't make a request share", async (_, hide) => {
+      using served = await serve();
+      using agent = agentWith({ keepAlive: true });
+      hide(agent.options);
+      const order = ["alice", "bob"];
+      const pskCallback = () => as(order.shift()!)();
+      expect([await served.get({ agent, pskCallback }), await served.get({ agent, pskCallback })]).toEqual([
+        "alice",
+        "bob",
+      ]);
+    });
+
     test.each([true, false])("a request with its own callback shares nothing (keepAlive: %p)", async keepAlive => {
       using served = await serve();
       using agent = agentWith({ keepAlive });

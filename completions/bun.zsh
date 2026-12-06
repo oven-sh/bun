@@ -725,6 +725,41 @@ _bun_publish_completion() {
     esac
 }
 
+_bun_stage_completion() {
+    _arguments -s -C \
+        '1: :->cmd1' \
+        '2:command:(publish)' \
+        '3:tarball:_files -g "*.tgz"' \
+        '-r[Publish every workspace package whose version is not on the registry]' \
+        '--recursive[Publish every workspace package whose version is not on the registry]' \
+        '*-F[Publish each matching workspace package]:workspace pattern' \
+        '*--filter[Publish each matching workspace package]:workspace pattern' \
+        '--access[Set access level for scoped packages]:access:(public restricted)' \
+        '--tag[Tag the release. Default is "latest"]:tag' \
+        '--otp[Provide a one-time password for authentication]:otp' \
+        '--auth-type[Specify the type of one-time password authentication]:auth-type:(web legacy)' \
+        '--gzip-level[Specify a custom compression level for gzip. Default is 9.]:level' \
+        '--tolerate-republish[Don'"'"'t exit with code 1 when republishing over an existing version number]' \
+        '--no-script[Stage the package even if the project has a "stage" script]' \
+        '--dry-run[Perform a dry run without making changes]' \
+        '--ignore-scripts[Skip lifecycle scripts]' \
+        '--registry[Use a specific registry by default]:registry' \
+        '-c[Load config(bunfig.toml)]: :->config' \
+        '--config[Load config(bunfig.toml)]: :->config' \
+        '--silent[Don'"'"'t log anything]' \
+        '--verbose[Excessively verbose logging]' \
+        '--cwd[Set a specific cwd]:cwd' \
+        '--help[Print this help menu]' &&
+        ret=0
+
+    case $state in
+    config)
+        _bun_list_bunfig_toml
+
+        ;;
+    esac
+}
+
 _bun_dedupe_completion() {
     _arguments -s -C \
         '1: :->cmd1' \
@@ -1179,6 +1214,7 @@ _bun() {
             'prune\:"Remove packages that are not in the lockfile from node_modules" '
             'outdated\:"Display the latest versions of outdated dependencies" '
             'publish\:"Publish a package to the npm registry" '
+            'stage\:"Stage a package on the npm registry, to approve with 2FA" '
             'link\:"Link an npm package globally" '
             'unlink\:"Globally unlink an npm package" '
             'pm\:"More commands for managing packages" '
@@ -1236,6 +1272,10 @@ _bun() {
             ;;
         publish)
             _bun_publish_completion
+
+            ;;
+        stage)
+            _bun_stage_completion
 
             ;;
         pm)

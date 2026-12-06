@@ -14,6 +14,7 @@ use bun_core::{Global, Output, Progress, fmt as bun_fmt};
 use bun_core::{ZStr, strings};
 use bun_glob as glob;
 use bun_install::PackageManager;
+use bun_install::PublishKind;
 use bun_install::package_manager::LogLevel;
 use bun_install::package_manager::workspace_manifests::WorkspaceManifests;
 use bun_install::package_manager::workspace_package_json_cache as WorkspacePackageJSONCache;
@@ -1667,8 +1668,13 @@ pub(crate) fn pack(
 
     let abs_workspace_path =
         path::without_trailing_sep(path::dirname_or_root(abs_package_json_path.as_bytes()));
+    // `bun publish` says `pack` to the scripts that run before the upload.
+    let npm_command = match ctx.manager.options.publish_config.kind {
+        kind @ PublishKind::Staged if for_publish => kind.npm_command(),
+        _ => b"pack",
+    };
     let script_env = &mut ctx.manager.env_mut().map;
-    script_env.put(b"npm_command", b"pack")?;
+    script_env.put(b"npm_command", npm_command)?;
     // `configure_env_for_run` described the workspace root's package.json, not the one packed.
     script_env.put(b"npm_package_json", abs_package_json_path.as_bytes())?;
     script_env.put(b"npm_package_name", package_name)?;

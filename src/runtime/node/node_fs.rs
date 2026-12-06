@@ -1042,6 +1042,11 @@ mod _async_tasks {
             AsyncFSTask<ret::Mkdtemp, args::MkdirTemp<'static>, { NodeFSFunctionEnum::Mkdtemp }>;
         pub(crate) type Open =
             AsyncFSTask<ret::Open, args::Open<'static>, { NodeFSFunctionEnum::Open }>;
+        pub(crate) type OpenFileHandle = AsyncFSTask<
+            ret::OpenFileHandle,
+            args::Open<'static>,
+            { NodeFSFunctionEnum::OpenFileHandle },
+        >;
         pub(crate) type Read = AsyncFSTask<ret::Read, args::Read, { NodeFSFunctionEnum::Read }>;
         pub(crate) type Readdir =
             AsyncFSTask<ret::Readdir, args::Readdir<'static>, { NodeFSFunctionEnum::Readdir }>;
@@ -1343,6 +1348,12 @@ mod _async_tasks {
                 unmanaged_fds.add(fd);
             }
             Ok(number)
+        }
+    }
+    impl FsReturn for ret::OpenFileHandle {
+        #[inline]
+        fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+            crate::node::node_fs_binding::FileHandleFd::create(global, self.file, self.path)
         }
     }
     impl FsReturn for StringOrBuffer<'_> {
@@ -4357,6 +4368,12 @@ pub(crate) mod ret {
     pub(crate) type Readv = Read;
     pub(crate) type StatFS = node::StatFS;
 
+    /// What `fs.promises.open()` opened, until a `FileHandleFd` owns it.
+    pub(crate) struct OpenFileHandle {
+        pub(crate) file: sys::File,
+        pub(crate) path: Box<[u8]>,
+    }
+
     pub(crate) struct Read {
         pub(crate) bytes_read: u64, /* u52 */
     }
@@ -5573,6 +5590,18 @@ impl NodeFS {
             }
         }
         .map(sys::File::from_fd)
+    }
+
+    pub(crate) fn open_file_handle(
+        &mut self,
+        args: &args::Open,
+        flavor: Flavor,
+    ) -> Maybe<ret::OpenFileHandle> {
+        let file = self.open(args, flavor)?;
+        Ok(ret::OpenFileHandle {
+            file,
+            path: args.path.slice().into(),
+        })
     }
 
     fn read_inner(&mut self, args: &args::Read) -> Maybe<ret::Read> {
@@ -8121,6 +8150,7 @@ node_fs_ops! {
     Mkdir => mkdir, args::Mkdir<'static>, ret::Mkdir;
     Mkdtemp => mkdtemp, args::MkdirTemp<'static>, ret::Mkdtemp;
     Open => open, args::Open<'static>, ret::Open;
+    OpenFileHandle => open_file_handle, args::Open<'static>, ret::OpenFileHandle;
     Read => read, args::Read, ret::Read;
     Readdir => readdir, args::Readdir<'static>, ret::Readdir;
     ReadFile => read_file, args::ReadFile<'static>, ret::ReadFile;
@@ -8938,6 +8968,7 @@ pub(crate) enum NodeFSFunctionEnum {
     Mkdir,
     Mkdtemp,
     Open,
+    OpenFileHandle,
     Read,
     Readdir,
     ReadFile,

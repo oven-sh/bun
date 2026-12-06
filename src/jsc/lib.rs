@@ -1186,7 +1186,7 @@ mod unmanaged_fds;
 pub use self::virtual_machine as VirtualMachine;
 pub use self::virtual_machine::InitOptions as VirtualMachineInitOptions;
 pub use self::vm_handle::{ConcurrentPoster, Posted, Ticket, VmBound, VmHandle};
-pub use self::unmanaged_fds::UnmanagedFds;
+pub use self::unmanaged_fds::{UnmanagedFds, close_fd_of_script};
 
 #[path = "ModuleLoader.rs"]
 pub mod module_loader;

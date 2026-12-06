@@ -136,6 +136,8 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
     }
     JSValue workerData = jsUndefined();
     Vector<JSC::Strong<JSC::JSObject>> transferList;
+    // node:worker_threads lists the descriptors of the FileHandles that it takes out of the transferList (packJSTransferables).
+    JSC::JSArray* fdsInTransit = nullptr;
 
     if (JSObject* optionsObject = dynamicDowncast<JSC::JSObject>(argument1.value())) {
         auto nameValue = optionsObject->getIfPropertyExists(lexicalGlobalObject, vm.propertyNames->name);
@@ -216,6 +218,19 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
         if (transferListValue && !transferListValue.isUndefinedOrNull()) {
             transferList = convert<IDLSequence<IDLObject>>(*lexicalGlobalObject, transferListValue);
             RETURN_IF_EXCEPTION(throwScope, {});
+        }
+
+        if (options.kind == WorkerOptions::Kind::Node) {
+            auto fdsInTransitValue = optionsObject->getIfPropertyExists(lexicalGlobalObject, Identifier::fromString(vm, "fdsInTransit"_s));
+            RETURN_IF_EXCEPTION(throwScope, {});
+            if (fdsInTransitValue && (fdsInTransit = dynamicDowncast<JSC::JSArray>(fdsInTransitValue))) {
+                for (unsigned i = 0, length = fdsInTransit->length(); i < length; i++) {
+                    JSValue fd = fdsInTransit->getIndex(lexicalGlobalObject, i);
+                    RETURN_IF_EXCEPTION(throwScope, {});
+                    if (fd.isInt32())
+                        options.fdsInTransit.append(fd.asInt32());
+                }
+            }
         }
 
         auto shareEnvValue = optionsObject->getIfPropertyExists(lexicalGlobalObject, Identifier::fromString(vm, "shareEnv"_s));
@@ -332,6 +347,9 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
     if (context->isStopped()) {
         transferList.clear();
         workerData = jsUndefined();
+        // Nor are the descriptors: they stay with the FileHandles that they came from.
+        options.fdsInTransit.clear();
+        fdsInTransit = nullptr;
     }
 
     Vector<RefPtr<MessagePort>> ports;
@@ -371,6 +389,11 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
     auto object = Worker::create(*context, WTF::move(scriptUrl), WTF::move(options));
     if constexpr (IsExceptionOr<decltype(object)>)
         RETURN_IF_EXCEPTION(throwScope, {});
+    // The thread object owns the descriptors now. node:worker_threads reads that from the list, which is empty from here on.
+    if (fdsInTransit && !object.hasException()) {
+        fdsInTransit->setLength(lexicalGlobalObject, 0);
+        RETURN_IF_EXCEPTION(throwScope, {});
+    }
     static_assert(TypeOrExceptionOrUnderlyingType<decltype(object)>::isRef);
     auto jsValue = toJSNewlyCreated<IDLInterface<Worker>>(*lexicalGlobalObject, *castedThis->globalObject(), throwScope, structure, WTF::move(object));
     if constexpr (IsExceptionOr<decltype(object)>)

@@ -40,6 +40,8 @@ struct WorkerOptions {
     Vector<String> argv;
     // If nullopt, inherit execArgv from the parent thread
     std::optional<Vector<String>> execArgv;
+    // node:worker_threads: the descriptors of the FileHandles in the transferList. The thread object owns them once it is made.
+    Vector<int32_t> fdsInTransit;
 };
 
 } // namespace WebCore

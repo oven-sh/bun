@@ -16,7 +16,16 @@ var PromisePrototypeFinally = $Promise.prototype.finally; //TODO
 var SymbolAsyncDispose = Symbol.asyncDispose;
 var ObjectFreeze = Object.freeze;
 
+const openFileHandle = $bindgen("node_fs_binding.bind.ts", "openFileHandle") as (
+  path: $Node.PathLike,
+  flags?: string | number,
+  mode?: number | string,
+) => Promise<$Bindgen.FileHandleFd>;
+const adoptFileHandle = $bindgen("node_fs_binding.bind.ts", "adoptFileHandle");
+
 const kFd = Symbol("kFd");
+// The native object that closes the descriptor if the FileHandle is collected, or its thread ends, before it is closed.
+const kOwner = Symbol("kOwner");
 const kRefs = Symbol("kRefs");
 const kClosePromise = Symbol("kClosePromise");
 const kCloseResolve = Symbol("kCloseResolve");
@@ -208,26 +217,6 @@ async function opendir(dir: string, options?) {
   return promise;
 }
 
-// Node.js closes a FileHandle's fd in its native finalizer and raises
-// ERR_INVALID_STATE (DEP0137 end-of-life) when collected without close().
-// Mirror that with a FinalizationRegistry so dropped handles don't leak fds.
-let fileHandleRegistry: FinalizationRegistry<{ fd: number; path: string | undefined }> | undefined;
-function onFileHandleCollected(held: { fd: number; path: string | undefined }) {
-  try {
-    fs.closeSync(held.fd);
-  } catch {}
-  const suffix = held.path !== undefined ? ` (${held.path})` : "";
-  const err: NodeJS.ErrnoException = new Error(
-    "A FileHandle object was closed during garbage collection. This used to be allowed " +
-      "with a deprecation warning but is now considered an error. Please close FileHandle " +
-      `objects explicitly. File descriptor: ${held.fd}${suffix}`,
-  );
-  err.code = "ERR_INVALID_STATE";
-  process.nextTick(() => {
-    throw err;
-  });
-}
-
 declare global {
   namespace $Node {
     interface FileHandle extends EventEmitter {
@@ -273,7 +262,7 @@ declare global {
     }
 
     interface FileHandleConstructor {
-      new (fd: number, flag?: string | number, path?: string): FileHandle;
+      new (owner?: $Bindgen.FileHandleFd, flag?: string | number): FileHandle;
       prototype: any;
     }
   }
@@ -307,6 +296,10 @@ type TailParameters<F> = F extends (first: any, ...rest: infer Rest) => any ? Re
 // fs/promises glob is an async generator whose body constructs Glob lazily.
 async function* glob(pattern, options) {
   yield* new (require("internal/fs/glob").Glob)(pattern, options).glob();
+}
+
+async function open(path, flags = "r", mode = 0o666) {
+  return new private_symbols.FileHandle(await openFileHandle(path, flags, mode), flags);
 }
 
 const exports = {
@@ -357,13 +350,7 @@ const exports = {
     return { path, remove, [Symbol.asyncDispose]: remove };
   },
   statfs: asyncWrap(fs.statfs, "statfs"),
-  open: async (path, flags = "r", mode = 0o666) => {
-    // Snapshot the path as a string before the fd is opened so a throwing
-    // Buffer/URL toString cannot leak the fd, and the registry never retains
-    // the caller's object.
-    const pathForDiag = typeof path === "string" ? path : path == null ? undefined : String(path);
-    return new private_symbols.FileHandle(await fs.open(path, flags, mode), flags, pathForDiag);
-  },
+  open,
   read: asyncWrap(fs.read, "read"),
   write: asyncWrap(fs.write, "write"),
   readdir: asyncWrap(fs.readdir, "readdir"),
@@ -486,15 +473,13 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
   // These functions await the result so that errors propagate correctly with
   // async stack traces and so that the ref counting is correct.
   class FileHandle extends EventEmitter {
-    constructor(fd: number, flag?: string | number, path?: string) {
+    constructor(owner?: $Bindgen.FileHandleFd, flag?: string | number) {
       super();
-      this[kFd] = fd ? fd : -1;
+      this[kOwner] = owner;
+      this[kFd] = owner ? owner.fd : -1;
       this[kRefs] = 1;
       this[kClosePromise] = null;
       this[kFlag] = flag;
-      if (this[kFd] !== -1) {
-        (fileHandleRegistry ??= new FinalizationRegistry(onFileHandleCollected)).register(this, { fd, path }, this);
-      }
     }
 
     getAsyncId() {
@@ -508,6 +493,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
     [kCloseResolve]: ((value: void) => void) | undefined;
     declare [kCloseReject]: ((reason?: unknown) => void) | undefined;
     [kFd]: number;
+    [kOwner]: $Bindgen.FileHandleFd | undefined;
     [kFlag]: string | number | undefined;
     [kClosePromise]: Promise<void> | null | undefined;
     [kRefs]: number;
@@ -788,11 +774,9 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         return this[kClosePromise];
       }
 
-      fileHandleRegistry?.unregister(this);
-
       if (--this[kRefs] === 0) {
         this[kFd] = -1;
-        this[kClosePromise] = PromisePrototypeFinally.$call(close(fd), () => {
+        this[kClosePromise] = PromisePrototypeFinally.$call(close(this[kOwner]!.release()), () => {
           this[kClosePromise] = undefined;
         });
       } else {
@@ -1571,10 +1555,8 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       if (this[kClosePromise]) {
         throw $ERR_INVALID_STATE("The FileHandle is closing");
       }
-      const fd = this[kFd];
       this[kFd] = -1;
-      fileHandleRegistry?.unregister(this);
-      require("node:fs").closeSync(fd);
+      require("node:fs").closeSync(this[kOwner]!.release());
       this.emit("close");
     }
 
@@ -1586,7 +1568,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       const fd = this[kFd];
       const flag = this[kFlag];
       this[kFd] = -1;
-      fileHandleRegistry?.unregister(this);
+      this[kOwner]?.release();
       return {
         data: { fd, flag },
         deserializeInfo: "internal/fs/promises:FileHandle",
@@ -1598,15 +1580,9 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
     }
 
     [kDeserialize]({ fd, flag }) {
+      this[kOwner] = fd !== -1 ? adoptFileHandle(fd) : undefined;
       this[kFd] = fd;
       this[kFlag] = flag;
-      if (fd !== -1) {
-        (fileHandleRegistry ??= new FinalizationRegistry(onFileHandleCollected)).register(
-          this,
-          { fd, path: undefined },
-          this,
-        );
-      }
     }
 
     [kRef]() {
@@ -1621,7 +1597,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         // in flight).
         const fd = this[kFd];
         this[kFd] = -1;
-        (fd !== -1 ? close(fd) : Promise.$resolve()).$then(this[kCloseResolve], this[kCloseReject]);
+        (fd !== -1 ? close(this[kOwner]!.release()) : Promise.$resolve()).$then(this[kCloseResolve], this[kCloseReject]);
       }
     }
   }
@@ -1709,14 +1685,16 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
     throw new TypeError(`Unknown encoding: ${encoding}`);
   }
 
-  let mustClose = typeof fdOrPath === "string";
-  if (mustClose) {
+  // As in node, a path is written through a FileHandle: it is closed if its thread ends in the middle.
+  let handle: $Node.FileHandle | undefined;
+  if (typeof fdOrPath === "string") {
     // Rely on fs.open for further argument validaiton.
-    fdOrPath = await fs.open(fdOrPath, flag, mode);
+    handle = await open(fdOrPath, flag, mode);
+    fdOrPath = handle[kFd];
   }
 
   if (signal?.aborted) {
-    if (mustClose) await fs.close(fdOrPath);
+    if (handle) await handle.close();
     throw $makeAbortError(undefined, { cause: signal.reason });
   }
 
@@ -1731,14 +1709,14 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
   }
 
   // Handle cleanup outside of try-catch
-  if (mustClose) {
+  if (handle) {
     if (flagTruncates(flag)) {
       try {
         await fs.ftruncate(fdOrPath, totalBytesWritten);
       } catch {}
     }
 
-    await fs.close(fdOrPath);
+    await handle.close();
   }
 
   // Abort signal shadows other errors

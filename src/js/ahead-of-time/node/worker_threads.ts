@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 443ec2fd3d43a71b97ac2a90a8ade48befd1768812f0d35c6c387422f778651b.
+// Written against that file with the SHA-256 1bce81111f292c9af9678eecca1319c49896a3629e79afa9ea13037469a1bd55.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -120,9 +120,11 @@ interface NodeWorkerOptions {
   workerData?: unknown;
   /** For the native constructor: what `env: SHARE_ENV` becomes. */
   shareEnv?: boolean;
+  /** For the native constructor: the fds of the FileHandles in `transferList`, which it takes. */
+  fdsInTransit?: number[];
   // What `packJSTransferables` leaves on the options it answers.
   [kRestoreJSTransferables]?: () => void;
-  [kFinalizeJSTransferables]?: () => void;
+  [kFdsInTransit]?: number[];
 }
 
 // Used to ensure that Blobs created to hold the source code for `eval: true` Workers get cleaned up
@@ -413,7 +415,7 @@ function deserializeJSTransferable(marker: Record<string, any>): unknown {
   switch (deserializeInfo) {
     case "internal/fs/promises:FileHandle": {
       const { FileHandle, kDeserialize } = require("node:fs").promises.$data;
-      const handle = new FileHandle(-1);
+      const handle = new FileHandle();
       handle[kDeserialize](marker.data);
       return handle;
     }
@@ -473,7 +475,7 @@ function unpackJSTransferables(value: unknown, memo?: Map<object, unknown>): unk
 }
 
 const kRestoreJSTransferables = Symbol("kRestoreJSTransferables");
-const kFinalizeJSTransferables = Symbol("kFinalizeJSTransferables");
+const kFdsInTransit = Symbol("kFdsInTransit");
 
 function packJSTransferables(options: NodeWorkerOptions): NodeWorkerOptions {
   const transferList = options?.transferList;
@@ -501,7 +503,12 @@ function packJSTransferables(options: NodeWorkerOptions): NodeWorkerOptions {
   // in the pack/construct sequence throws, restore the already-neutered
   // handles so their fds aren't orphaned.
   const neutered: Array<[item: any, data: unknown]> = [];
+  // The fds of the neutered handles. The native Worker empties the list when
+  // it takes them (JSWorker.cpp): it closes the ones its thread never adopts.
+  const fdsInTransit: number[] = [];
   function restoreNeutered() {
+    if (fdsInTransit.length === 0) return;
+    fdsInTransit.length = 0;
     for (const { 0: item, 1: data } of neutered) {
       try {
         item[kDeserialize](data);
@@ -526,6 +533,7 @@ function packJSTransferables(options: NodeWorkerOptions): NodeWorkerOptions {
         // May throw DataCloneError (e.g. FileHandle in use); propagate synchronously like Node.
         const { data, deserializeInfo } = item[kTransfer]();
         neutered.push([item, data]);
+        if (typeof data?.fd === "number" && data.fd >= 0) fdsInTransit.push(data.fd);
         (replacements ??= new Map()).set(item, {
           [kJSTransferableMarker]: deserializeInfo,
           data,
@@ -542,14 +550,10 @@ function packJSTransferables(options: NodeWorkerOptions): NodeWorkerOptions {
   if (!replacements) return options;
 
   const seen = new Map<object, unknown>();
-  const usedMarkers = new Set<object>();
   function replace(value: unknown): unknown {
     if (value === null || typeof value !== "object") return value;
     const replacement = replacements!.get(value);
-    if (replacement !== undefined) {
-      usedMarkers.add(value);
-      return replacement;
-    }
+    if (replacement !== undefined) return replacement;
     const cached = seen.get(value);
     if (cached !== undefined) return cached;
     if ($isArray(value)) {
@@ -603,23 +607,9 @@ function packJSTransferables(options: NodeWorkerOptions): NodeWorkerOptions {
   }
   packed[kRestoreJSTransferables] = restoreNeutered;
   // A handle in transferList but never referenced from workerData is still
-  // detached from this thread (fd === -1, like node), but no marker will
-  // deserialize it on the worker side - close the orphaned fd instead of
-  // leaking it (node's worker-side instance is reclaimed by GC). This runs
-  // only after WebWorker construction succeeds: if construction throws, the
-  // rollback above must still find the fd open to restore the handle (node
-  // leaves the handle fully usable in that case).
-  packed[kFinalizeJSTransferables] = function finalizeJSTransferables() {
-    for (const { 0: item, 1: data } of neutered) {
-      if (!usedMarkers.has(item) && typeof (data as any)?.fd === "number" && (data as any).fd >= 0) {
-        try {
-          require("node:fs").closeSync((data as any).fd);
-        } catch {
-          // already closed
-        }
-      }
-    }
-  };
+  // detached from this thread (fd === -1, like node), and no marker will
+  // deserialize it on the worker side: its fd is closed when the worker exits.
+  packed[kFdsInTransit] = fdsInTransit;
   return packed;
 }
 
@@ -967,6 +957,7 @@ class Worker extends EventEmitter {
         transferList: options.transferList
           ? [...options.transferList, portToWorker, parentPortForWorker, ...stdioTransfer]
           : [portToWorker, parentPortForWorker, ...stdioTransfer],
+        fdsInTransit: options[kFdsInTransit],
       };
       // node reads `options.trackUnmanagedFds` once, and an inherited or non-enumerable one counts. The spread was that
       // read if it copied the key.
@@ -984,6 +975,9 @@ class Worker extends EventEmitter {
       // Also the intrinsic constructor. Read here, so that importing this module is not starting a worker.
       const WebWorker = $cpp("Worker.cpp", "createNodeWorkerConstructor") as WebWorkerConstructor;
       this.#worker = new WebWorker(filename, options as Bun.WorkerOptions, this);
+      // The native worker has taken the fds of the transferred handles. One that
+      // was stopped at birth took none: nothing is sent to it.
+      options[kRestoreJSTransferables]?.();
       // Create the readables eagerly so the worker's writev is ack'd even when
       // worker.stdout/stderr is never touched; only captured streams ref their
       // port on first read (node's kIncrementsPortRef).
@@ -1006,9 +1000,6 @@ class Worker extends EventEmitter {
     // control port with the messaging hub now.
     this.#messagingThreadId = this.#worker.threadId;
     messaging.registerMainThreadPort(this.#messagingThreadId, portToMain);
-    // The transfer is committed - release fds that were transferred but are
-    // not referenced from workerData (nothing will deserialize them).
-    options[kFinalizeJSTransferables]?.();
     // Tracing active (CLI flag or dynamic enable): record the Node-style
     // `[worker N] <name>` thread-name metadata event. No-op when tracing is
     // off — the agent module is a tiny one-time load.

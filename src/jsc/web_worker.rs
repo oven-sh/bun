@@ -115,6 +115,9 @@ pub struct WebWorker {
     /// ancestor) asks it to terminate. `None` before `start_vm()` publishes it
     /// and after `shutdown()` unpublishes it.
     vm_handle: bun_threading::Guarded<Option<crate::VmHandle>>,
+    /// The descriptors of the `FileHandle`s in the `transferList`, on their way to this thread. Its script adopts
+    /// them (`take_fd_in_transit`). What it leaves is closed when the thread ends, or with the last ref if no thread ran.
+    fds_in_transit: bun_threading::Guarded<Vec<bun_sys::Fd>>,
 
     // ---- Parent-thread only ---------------------------------------------------
     /// Keep-alive on the parent's event loop: taken in `create()`, toggled by
@@ -331,6 +334,7 @@ impl Drop for WebWorker {
             "worker thread was never joined"
         );
         debug_assert!(self.thread_start.get().is_none());
+        self.close_fds_in_transit();
     }
 }
 
@@ -413,6 +417,8 @@ impl WebWorker {
         exec_argv_len: usize,
         preload_modules_ptr: *const BunString,
         preload_modules_len: usize,
+        fds_in_transit_ptr: *const i32,
+        fds_in_transit_len: usize,
     ) -> Option<bun_ptr::RefPtr<WebWorker>> {
         jsc::mark_binding();
         log!("[{}] create", this_context_id);
@@ -562,6 +568,13 @@ impl WebWorker {
             is_shutting_down: AtomicBool::new(false),
             is_returning: AtomicBool::new(false),
             vm_handle: bun_threading::Guarded::new(None),
+            fds_in_transit: bun_threading::Guarded::new(
+                // SAFETY: caller passed valid (ptr,len) (or `(null,0)`); slice borrowed from C++.
+                unsafe { bun_core::ffi::slice(fds_in_transit_ptr, fds_in_transit_len) }
+                    .iter()
+                    .map(|&number| bun_sys::Fd::from_crt(number))
+                    .collect(),
+            ),
             vm: Cell::new(core::ptr::null_mut()),
             parent_poll_ref: KeepAlive::init(),
             join_handle: JsCell::new(None),
@@ -610,6 +623,8 @@ impl WebWorker {
                 // The thread's ref goes down with this; ours drops on return.
                 worker_ref.thread_start.set(None);
                 worker_ref.parent_poll_ref.unref(bun_io::js_vm_ctx());
+                // The constructor throws, and the handles keep their descriptors.
+                worker_ref.fds_in_transit.lock().clear();
                 *error_message = BunString::static_("Failed to spawn worker thread");
                 return None;
             }
@@ -901,6 +916,20 @@ impl WebWorker {
         self.track_unmanaged_fds
     }
 
+    /// A `FileHandle` of this thread owns `fd` from here on. Worker thread.
+    pub fn take_fd_in_transit(&self, fd: bun_sys::Fd) {
+        let mut fds = self.fds_in_transit.lock();
+        if let Some(index) = fds.iter().position(|&in_transit| in_transit == fd) {
+            fds.swap_remove(index);
+        }
+    }
+
+    fn close_fds_in_transit(&self) {
+        for fd in core::mem::take(&mut *self.fds_in_transit.lock()) {
+            crate::close_fd_of_script(fd);
+        }
+    }
+
     // =========================================================================
     // Worker thread
     // =========================================================================
@@ -920,6 +949,7 @@ impl WebWorker {
         }
 
         let exit_code = self.run(init);
+        self.close_fds_in_transit();
 
         // Last: the parent joins this thread from the task that this posts.
         self.will_wait_for_nothing_more();

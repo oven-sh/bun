@@ -72,7 +72,9 @@ WebWorker* WebWorker__create(
     StringImpl** execArgvPtr,
     size_t execArgvLen,
     BunString* preloadModulesPtr,
-    size_t preloadModulesLen);
+    size_t preloadModulesLen,
+    const int32_t* fdsInTransitPtr,
+    size_t fdsInTransitLen);
 // Raise a TerminationException in the worker VM at its next safepoint and wake its loop. Parent thread.
 void WebWorker__requestTermination(WebWorker*);
 // Toggle the keep-alive this worker holds on the parent event loop. Parent thread.
@@ -179,7 +181,9 @@ ExceptionOr<void> WorkerMessagingProxy::startWorkerGlobalScope(const String& scr
         execArgv.data(),
         execArgv.size(),
         preloadModules.begin(),
-        preloadModules.size()));
+        preloadModules.size(),
+        m_options.fdsInTransit.begin(),
+        m_options.fdsInTransit.size()));
     m_options.preloadModules.clear();
 
     if (!m_workerThread) {

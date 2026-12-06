@@ -160,6 +160,32 @@ export const NodeJSFS = b.class({
 
 export const binding = b.value({ returns: NodeJSFS, capability: "js" });
 
+/**
+ * Owns the descriptor of a `FileHandle` of `node:fs/promises` (src/js/node/fs.promises.ts). It closes the descriptor when it is
+ * collected, or when its thread ends, unless `release()` has taken the number back.
+ */
+export const FileHandleFd = b.class({
+  rustPath: "crate::node::node_fs_binding::FileHandleFd",
+  proto: {
+    /** -1 once `release()` has taken it. */
+    fd: { getter: b.i32 },
+    release: { returns: b.i32 },
+  },
+});
+
+/** `fs.promises.open()`: the arguments of `open`, and a promise of a `FileHandleFd`. */
+export const openFileHandle = (() => {
+  const { uses, ...method } = parsesArguments(3, promiseOf(table.instance("FileHandleFd")));
+  return b.fn({ ...method, uses: { args: uses.args } });
+})();
+
+/** A `FileHandleFd` for a descriptor that script has the number of: a `FileHandle` that another thread sent. */
+export const adoptFileHandle = b.fn({
+  args: { fd: b.i32.validateInteger(0, 0x7fffffff) },
+  returns: FileHandleFd,
+  capability: "heap",
+});
+
 /** `fs.xSync` for compiled code (src/js/ahead-of-time/node/fs.ts). `bun run` binds a method of the binding instead. */
 const syncFunction = (name: string) => {
   const { uses, ...method } = parsesArguments(operations[name][1], resultOf(name));

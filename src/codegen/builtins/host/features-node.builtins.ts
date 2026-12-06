@@ -123,6 +123,11 @@ export default b.declarations(
       "statSync",
     ),
   ),
+  extendAll(
+    ["NodeFs"],
+    "%FileHandleFd%",
+    ...nativeBindings("Bindgen", "node_fs_binding.bind.ts", "adoptFileHandle", "openFileHandle"),
+  ),
   extendAll(["NodeFs", "FsStats"], "%StatWatcher%"),
   extendAll(["NodeFs"], "%FSWatcher%"),
 

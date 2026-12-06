@@ -69,11 +69,15 @@ impl UnmanagedFds {
         let Some(numbers) = self.0.take() else { return };
         let mut left_open = numbers.iterator::<true, true>();
         while let Some(number) = left_open.next() {
-            let fd = Fd::from_crt(number as i32);
-            #[cfg(not(windows))]
-            bun_standalone_graph::forget_descriptor(fd);
-            // Script may have closed the number on another thread: Node ignores the answer too.
-            let _ = fd.close_without_ebadf_report();
+            close_fd_of_script(Fd::from_crt(number as i32));
         }
     }
+}
+
+/// Closes a descriptor that script has the number of, for an owner that outlived the script. The answer is ignored, as
+/// Node ignores it: script can have closed the number itself, on any thread.
+pub fn close_fd_of_script(fd: Fd) {
+    #[cfg(not(windows))]
+    bun_standalone_graph::forget_descriptor(fd);
+    let _ = fd.close_without_ebadf_report();
 }

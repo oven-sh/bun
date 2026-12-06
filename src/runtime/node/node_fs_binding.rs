@@ -1,9 +1,11 @@
-use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
+use core::cell::Cell;
+
+use bun_jsc::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::call_frame::ArgumentsSlice;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSGlobalObject, JSPromise, JSValue, JsCell, JsResult, SysErrorJsc as _};
-use bun_sys::Maybe;
-use bun_sys_jsc::SystemErrorJsc as _;
+use bun_sys::{Fd, Maybe};
+use bun_sys_jsc::{FdJsc as _, SystemErrorJsc as _};
 
 use crate::generated_bindgen::node_fs_binding::RmOptions;
 use crate::node::ThreadIsolated;
@@ -430,6 +432,119 @@ pub(crate) fn binding<'a>(cx: &mut JsScope<'a>) -> JsWrapper<'a, Binding> {
     // LSAN does not scan the JS heap, and the VM that runs macros is never torn down.
     bun_core::asan::register_root_region((&raw const *path).cast(), size_of_val(path));
     wrapper
+}
+
+/// `fs.promises.open()`: `fs.open()` whose descriptor a [`FileHandleFd`] owns from the start.
+pub(crate) fn open_file_handle(cx: &mut JsScope<'_>, args: &[JsLocal<'_>]) -> JsResult<JSValue> {
+    run_async::<args::Open<'static>>(
+        cx,
+        args,
+        AsyncArm::Promise,
+        async_::OpenFileHandle::schedule,
+    )
+}
+
+/// Owns the descriptor of a `FileHandle` of `node:fs/promises`, as the native `FileHandle` of Node.js does. A
+/// descriptor that script has not taken back with `release()` is closed when the object is collected, or when the
+/// heap of its thread is destroyed: a Worker that exits leaves no `FileHandle` open.
+pub(crate) struct FileHandleFd {
+    fd: Cell<Option<Fd>>,
+    /// What was opened, for [`FileHandleCollected`]. Empty for a descriptor that was adopted.
+    path: Box<[u8]>,
+}
+
+impl FileHandleFd {
+    /// The object for what `fs.promises.open()` opened. On Windows the number it gives script is the C runtime's.
+    pub(crate) fn create(
+        global: &JSGlobalObject,
+        file: bun_sys::File,
+        path: Box<[u8]>,
+    ) -> JsResult<JSValue> {
+        let number = file.into_raw().to_js(global);
+        let Some(fd) = Fd::from_js(number) else {
+            // There was no room for it in the table of the C runtime, and `to_js` threw that.
+            return Err(bun_jsc::JsError::Thrown);
+        };
+        let owner = Self {
+            fd: Cell::new(Some(fd)),
+            path,
+        };
+        Ok(owner.into_js_wrapper(global).to_js())
+    }
+
+    pub(crate) fn get_fd(&self) -> i32 {
+        self.fd.get().map_or(-1, Fd::crt)
+    }
+
+    /// The number, which is from here on closed by whom script gives it to. -1 if it was given before.
+    pub(crate) fn release(&self) -> i32 {
+        self.fd.take().map_or(-1, Fd::crt)
+    }
+}
+
+impl Drop for FileHandleFd {
+    fn drop(&mut self) {
+        let Some(fd) = self.fd.take() else { return };
+        bun_jsc::close_fd_of_script(fd);
+        FileHandleCollected::schedule(fd, core::mem::take(&mut self.path));
+    }
+}
+
+/// A [`FileHandleFd`] for a descriptor that has its number already: a `FileHandle` that arrives from another thread,
+/// or one that takes its descriptor back because the transfer failed.
+pub(crate) fn adopt_file_handle<'a>(heap: &JsHeap<'a>, fd: i32) -> JsWrapper<'a, FileHandleFd> {
+    let fd = Fd::from_crt(fd);
+    if let Some(worker) = VirtualMachine::get().worker_ref() {
+        worker.take_fd_in_transit(fd);
+    }
+    let owner = FileHandleFd {
+        fd: Cell::new(Some(fd)),
+        path: Box::default(),
+    };
+    owner.into_js(heap)
+}
+
+/// The error for a `FileHandle` that was collected before it was closed. Node's `~FileHandle` throws it from an
+/// immediate and not from the collection, and so does this.
+pub(crate) struct FileHandleCollected {
+    fd: i32,
+    path: Box<[u8]>,
+}
+
+impl bun_event_loop::BoxedTask for FileHandleCollected {
+    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::FileHandleCollected;
+    fn release_unrun(self: Box<Self>) {}
+    /// The error is the thread's, like any that nothing caught.
+    fn context(&self) -> bun_event_loop::ContextId {
+        bun_event_loop::ContextId::NONE
+    }
+}
+
+impl FileHandleCollected {
+    fn schedule(fd: Fd, path: Box<[u8]>) {
+        let event_loop = VirtualMachine::get().event_loop();
+        // A thread that is ending closes what its script left open, and reports nothing.
+        if event_loop.is_closed_for_tasks() {
+            return;
+        }
+        let collected = Box::new(Self { fd: fd.crt(), path });
+        event_loop.enqueue_task(bun_event_loop::Task::new::<Self>(collected));
+    }
+
+    pub(crate) fn report(self: Box<Self>, global: &JSGlobalObject) -> JsResult<()> {
+        // https://github.com/nodejs/node/blob/v26.3.0/src/node_file.cc#L389-L396
+        const MESSAGE: &str = "A FileHandle object was closed during garbage collection. This used to be allowed with a \
+            deprecation warning but is now considered an error. Please close FileHandle objects explicitly. File descriptor: ";
+        let code = bun_jsc::ErrorCode::ERR_INVALID_STATE;
+        let path = bstr::BStr::new(&self.path);
+        Err(if self.path.is_empty() {
+            global.err(code, format_args!("{MESSAGE}{}", self.fd)).throw()
+        } else {
+            global
+                .err(code, format_args!("{MESSAGE}{} ({path})", self.fd))
+                .throw()
+        })
+    }
 }
 
 /// Test-only (`bun:internal-for-testing`): run `(path, options)` through the

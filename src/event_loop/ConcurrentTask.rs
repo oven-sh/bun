@@ -70,6 +70,7 @@ pub mod task_tag {
         FetchTaskletPromiseSettle,
         FetchTaskletRequestDrain,
         FetchTaskletTrace,
+        FileHandleCollected,      // bun_runtime::node::node_fs_binding::FileHandleCollected
         FSWatchTask,
         GraphContextStopAgain,
         GraphContextStopAndFree,

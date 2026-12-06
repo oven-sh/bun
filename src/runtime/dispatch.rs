@@ -135,6 +135,7 @@ use crate::bake::dev_server::source_map_store::SourceMapStore;
 
 use crate::node::memory_pressure::MemoryPressureTask;
 use crate::node::node_fs_stat_watcher::StatWatcherScheduler;
+use crate::node::node_fs_binding::FileHandleCollected;
 use crate::node::node_fs_watcher::FSWatchTask;
 
 use crate::dns_jsc::Resolver as DNSResolver;
@@ -559,6 +560,15 @@ pub(crate) fn run_task(
                 watch.run()
             })?
         }
+        task_tag::FileHandleCollected => in_features!(
+            [NodeFs],
+            (
+                collected: Box<FileHandleCollected> = payload!(task, FileHandleCollected),
+                global: &JSGlobalObject = global,
+            ) -> JsResult<()> {
+                collected.report(global)
+            }
+        )?,
 
         // ── process / signals ────────────────────────────────────────────
         task_tag::ProcessWaiterThreadTask => {
@@ -678,7 +688,7 @@ fn run_task_cold(task: Task) {
 /// `release_task_unrun` track `bun_event_loop::task_tag::COUNT`. Bump when
 /// adding a variant — and give it an arm in both.
 const _: () = assert!(
-    task_tag::COUNT == 78,
+    task_tag::COUNT == 79,
     "dispatch::run_task / release_task_unrun arm count out of sync with bun_event_loop::task_tag",
 );
 
@@ -1397,6 +1407,7 @@ unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
             )
         }
         task_tag::FSWatchTask => release_in!([NodeFs], FSWatchTask),
+        task_tag::FileHandleCollected => release_in!([NodeFs], FileHandleCollected),
         task_tag::HotReloadTask => release_in!([HotReload], hot_reloader::HotReloadTask),
         task_tag::JSBundleCompletionTask => release_in!([Bundler], JSBundleCompletionTask),
         task_tag::StuckBuildsProbe => release_in!([Bundler], StuckBuildsProbe),

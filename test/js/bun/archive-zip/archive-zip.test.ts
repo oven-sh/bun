@@ -36,7 +36,7 @@ import { open, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { freemem, constants as osConstants } from "node:os";
 import { join } from "node:path";
-import { constants, crc32, deflateRawSync, gunzipSync, zstdCompressSync } from "node:zlib";
+import { constants, crc32, deflateRawSync, gunzipSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import {
   aesField,
   archiveAt,
@@ -593,8 +593,9 @@ describe.concurrent("creating a zip archive", () => {
       { ...zip, compress: "lzma" },
       'Archive: compress option must be "deflate", "store" or "zstd" when format is "zip"',
     ],
-    [{ compress: "deflate" }, 'Archive: compress option must be "gzip", unless format is "zip"'],
-    [{ format: "tar", compress: "store" }, 'Archive: compress option must be "gzip", unless format is "zip"'],
+    [{ compress: "deflate" }, 'Archive: compress option must be "gzip" or "zstd", unless format is "zip"'],
+    [{ format: "tar", compress: "store" }, 'Archive: compress option must be "gzip" or "zstd", unless format is "zip"'],
+    [{ compress: "zstd", level: 23 }, "Archive: level must be between 1 and 22"],
     [{ ...zip, level: 13 }, "Archive: level must be between 1 and 12"],
     [{ ...zip, level: -1 }, "Archive: level must be between 1 and 12"],
     [{ ...zip, compress: "zstd", level: 23 }, "Archive: level must be between 1 and 22"],
@@ -1577,6 +1578,19 @@ describe.concurrent("the format of existing data", () => {
     expect(await everyMethod(zipped, zip)).toEqual(["resolved"]);
     expect(await everyMethod(await tar, { format: "tar" })).toEqual(["resolved"]);
     expect(await everyMethod(Bun.gzipSync(await tar), { format: "tar" })).toEqual(["resolved"]);
+    expect(await everyMethod(Bun.zstdCompressSync(await tar), { format: "tar" })).toEqual(["resolved"]);
+  });
+
+  test("is tar for what starts with a gzip or zstd layer, whatever follows", async () => {
+    const inTar = await new Bun.Archive({ inTar: "" }).bytes();
+    for (const compress of [Bun.gzipSync, Bun.zstdCompressSync]) {
+      const bytes = Buffer.concat([compress(inTar), zipped]);
+      expect([...(await new Bun.Archive(bytes).files()).keys()]).toEqual(["inTar"]);
+      expect(await texts(new Bun.Archive(bytes, zip))).toEqual({ a: "a" });
+      expect(await failure(new Bun.Archive(compress(zipped)).files())).toMatchObject({
+        message: "Unrecognized archive format",
+      });
+    }
   });
 
   test("is refused otherwise", async () => {
@@ -1729,6 +1743,11 @@ test.concurrent("Archive.write() overrides the compression of an Archive", async
   const tar = new Bun.Archive({ a: Bun.file(join(String(dir), "a")) });
   await Bun.Archive.write(out, tar, { compress: "gzip" });
   expect(gunzipSync(readFileSync(out)).equals(await tar.bytes())).toBe(true);
+  await Bun.Archive.write(out, tar, { compress: "zstd" });
+  expect(zstdDecompressSync(readFileSync(out)).equals(await tar.bytes())).toBe(true);
+  const gzipped = new Bun.Archive({ a: Bun.file(join(String(dir), "a")) }, { compress: "gzip" });
+  await Bun.Archive.write(out, gzipped, { compress: "zstd", level: 22 });
+  expect(zstdDecompressSync(readFileSync(out)).equals(await tar.bytes())).toBe(true);
 });
 
 describe.concurrent("Archive.write() to a path that ends with .zip", () => {
@@ -1739,7 +1758,13 @@ describe.concurrent("Archive.write() to a path that ends with .zip", () => {
     return readFileSync(join(String(dir), name));
   }
   const formatOf = (bytes: Buffer) =>
-    bytes[0] === 0x50 ? `zip ${parse(bytes).map(it => it.method)}` : bytes[0] === 0x1f ? "tar.gz" : "tar";
+    bytes[0] === 0x50
+      ? `zip ${parse(bytes).map(it => it.method)}`
+      : bytes[0] === 0x1f
+        ? "tar.gz"
+        : bytes[0] === 0x28
+          ? "tar.zst"
+          : "tar";
 
   test.each([
     ["a.zip", undefined, "zip 8"],
@@ -1753,6 +1778,9 @@ describe.concurrent("Archive.write() to a path that ends with .zip", () => {
     ["a.zip", { format: "tar" }, "tar"],
     ["a.zip", { compress: "gzip" }, "tar.gz"],
     ["a.zip", { format: "tar", compress: "gzip" }, "tar.gz"],
+    ["a.zip", { format: "tar", compress: "zstd" }, "tar.zst"],
+    ["a.tar.zst", { compress: "zstd" }, "tar.zst"],
+    ["a.zst", { compress: "zstd", level: 22 }, "tar.zst"],
     ["a.tar", zip, "zip 8"],
     ["zip", undefined, "tar"],
     ["azip", undefined, "tar"],
@@ -1787,7 +1815,7 @@ describe.concurrent("Archive.write() to a path that ends with .zip", () => {
     expect(write({ a: "" }, { level: 13 })).toThrow("Archive: level must be between 1 and 12");
     expect(write({ a: "" }, { compress: "lzma" })).toThrow('compress option must be "deflate", "store" or "zstd"');
     expect(write({ a: "" }, { ...zip, compress: "gzip" })).toThrow('compress option must be "deflate", "store"');
-    expect(write({ a: "" }, { format: "tar", compress: "store" })).toThrow('compress option must be "gzip"');
+    expect(write({ a: "" }, { format: "tar", compress: "store" })).toThrow('compress option must be "gzip" or "zstd"');
     expect(readdirSync(String(dir))).toEqual([]);
   });
 

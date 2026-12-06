@@ -3661,6 +3661,37 @@ describe("Bun.Archive", () => {
       });
     });
 
+    // 128 MiB of zeros, of which a part of 1 MiB, a window of 2 MiB and a block of 64 KiB are held at a time.
+    // VmHWM, because maxRSS starts at the peak of the parent.
+    test.skipIf(!isLinux).each([
+      ["written from a file", `await Bun.Archive.write("out", { zeros: Bun.file("zeros") }, zst);`],
+      ["written around a tarball in a file", `await Bun.Archive.write("out", Bun.file("tar"), zst);`],
+      ["extracted", `await new Bun.Archive(Bun.file("tar.zst")).extract("out");`],
+    ])("the tarball is not held in memory when it is %s", async (_, call) => {
+      const script = `
+        const fs = require("fs");
+        const peak = () => /VmHWM:\\s*(\\d+)/.exec(fs.readFileSync("/proc/self/status", "utf8"))[1] / 1024;
+        const zst = { compress: "zstd" };
+        fs.truncateSync("zeros", 128 * 1024 * 1024);
+        await Bun.Archive.write("tar", { zeros: Bun.file("zeros") });
+        await Bun.Archive.write("tar.zst", { zeros: Bun.file("zeros") }, zst);
+        const before = peak();
+        ${call}
+        console.log(peak() - before);
+      `;
+      using dir = tempDir("archive-zstd-memory", { zeros: "" });
+      await using child = Bun.spawn({
+        cmd: [bunExe(), "-e", script],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [megabytes, exitCode] = await Promise.all([child.stdout.text(), child.exited]);
+      expect(parseFloat(megabytes)).toBeLessThan(64);
+      expect(exitCode).toBe(0);
+    });
+
     // 32,768 times the size of the archive, which is as far as one layer goes, but not less than 64 MiB.
     describe("inside another layer", () => {
       const floor = 64 * MiB;

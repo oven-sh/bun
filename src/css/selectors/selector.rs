@@ -66,7 +66,10 @@ pub(crate) fn is_equivalent<'bump>(
                         Component::Is(v) => &v[..],
                         _ => unreachable!(),
                     };
-                    break 'blk is_equivalent(a_selectors, b_selectors);
+                    let weighs_the_same = core::mem::discriminant(a_comp)
+                        == core::mem::discriminant(b_comp)
+                        || can_downlevel_is_to_any(a_selectors);
+                    break 'blk weighs_the_same && is_equivalent(a_selectors, b_selectors);
                 } else {
                     break 'blk Component::eql(a_comp, b_comp);
                 }
@@ -231,77 +234,28 @@ fn lang_list_to_selectors<'bump>(langs: &[&'bump [u8]]) -> Box<[Selector<'bump>]
     selectors.into_boxed_slice()
 }
 
-/// Returns the vendor prefix (if any) used in the given selector list.
-/// If multiple vendor prefixes are seen, this is invalid, and an empty result is returned.
-pub(crate) fn get_prefix(selectors: &SelectorList) -> VendorPrefix {
-    let mut prefix = VendorPrefix::empty();
-    for selector in selectors.v.slice() {
-        for component in selector.components.iter() {
-            let component: &Component = component;
-            let p = match component {
-                // Return none rather than empty for these so that we call downlevel_selectors.
-                Component::NonTsPseudoClass(pc) => match pc {
-                    PseudoClass::Lang { .. } => VendorPrefix::NONE,
-                    PseudoClass::Dir { .. } => VendorPrefix::NONE,
-                    _ => pc.get_prefix(),
-                },
-                Component::Is(_) => VendorPrefix::NONE,
-                Component::Where(_) => VendorPrefix::NONE,
-                Component::Has(_) => VendorPrefix::NONE,
-                Component::Negation(_) => VendorPrefix::NONE,
-                Component::Any { vendor_prefix, .. } => *vendor_prefix,
-                Component::PseudoElement(pe) => pe.get_prefix(),
-                _ => VendorPrefix::empty(),
-            };
-
-            // A set widened by `downlevel_selectors` (`NONE | WEBKIT`) is still unprefixed.
-            let p = if p.contains(VendorPrefix::NONE) {
-                VendorPrefix::NONE
-            } else {
-                p
-            };
-
-            if !p.is_empty() {
-                // Allow none to be mixed with a prefix.
-                let mut prefix_without_none = prefix;
-                prefix_without_none.remove(VendorPrefix::NONE);
-                if prefix_without_none.is_empty() || prefix_without_none == p {
-                    prefix.insert(p);
-                } else {
-                    return VendorPrefix::empty();
-                }
-            }
-        }
-    }
-
-    prefix
+/// Whether the author wrote a vendor prefix where `is_equivalent` ignores it.
+pub(crate) fn has_vendor_prefix(selectors: &[Selector]) -> bool {
+    let is_vendor =
+        |prefix: VendorPrefix| !prefix.is_empty() && !prefix.contains(VendorPrefix::NONE);
+    selectors.iter().any(|selector| {
+        selector.components.iter().any(|component| match component {
+            Component::NonTsPseudoClass(pseudo) => is_vendor(pseudo.get_prefix()),
+            Component::PseudoElement(pseudo) => is_vendor(pseudo.get_prefix()),
+            Component::Any { .. } => true,
+            Component::Is(list) => has_vendor_prefix(list),
+            _ => false,
+        })
+    })
 }
 
-/// Whether `selectors` is a list in which the author wrote a vendor prefix. An engine that does
-/// not know the prefix drops the whole list, which browser hacks like `.a *::-ms-backdrop, .a`
-/// rely on, so such a list prints as written.
-pub(crate) fn is_list_with_vendor_prefix(selectors: &[Selector]) -> bool {
-    fn is_vendor_name(name: &[u8]) -> bool {
-        name.starts_with(b"-") && !name.starts_with(b"--")
-    }
-    fn is_vendor(prefix: VendorPrefix) -> bool {
-        !prefix.is_empty() && !prefix.contains(VendorPrefix::NONE)
-    }
-    selectors.len() > 1
-        && selectors.iter().any(|selector| {
-            selector.components.iter().any(|component| match component {
-                Component::NonTsPseudoClass(
-                    PseudoClass::Custom { name } | PseudoClass::CustomFunction { name, .. },
-                )
-                | Component::PseudoElement(
-                    PseudoElement::Custom { name } | PseudoElement::CustomFunction { name, .. },
-                ) => is_vendor_name(name),
-                Component::NonTsPseudoClass(pseudo) => is_vendor(pseudo.get_prefix()),
-                Component::PseudoElement(PseudoElement::WebkitScrollbar(_))
-                | Component::Any { .. } => true,
-                Component::PseudoElement(pseudo) => is_vendor(pseudo.get_prefix()),
-                _ => false,
-            })
+fn is_valid_in_has(selector: &parser::Selector) -> bool {
+    !selector.has_pseudo_element()
+        && selector.components.iter().all(|component| match component {
+            Component::Has(_) => false,
+            Component::Negation(list) => list.iter().all(is_valid_in_has),
+            Component::NthOf(nth) => nth.selectors.iter().all(is_valid_in_has),
+            _ => true,
         })
 }
 
@@ -399,7 +353,10 @@ pub(crate) fn is_compatible(selectors: &[parser::Selector], targets: &Targets) -
                 Component::Where(_) | Component::Nesting => F::IsSelector,
                 Component::Any { .. } => return false,
                 Component::Has(sels) => {
-                    if !targets.is_compatible(F::HasSelector) || !is_compatible(sels, targets) {
+                    if !targets.is_compatible(F::HasSelector)
+                        || !is_compatible(sels, targets)
+                        || !sels.iter().all(is_valid_in_has)
+                    {
                         return false;
                     }
                     continue;
@@ -730,17 +687,17 @@ pub(crate) mod serialize {
 
         let mut first = true;
         let mut combinators_exhausted = false;
-        while let Some(compound_) = compound_selectors.next() {
+        while let Some(compound) = compound_selectors.next() {
             debug_assert!(!combinators_exhausted);
-            let mut compound = compound_;
 
-            // Skip implicit :scope in relative selectors (e.g. :has(:scope > foo) -> :has(> foo))
-            if is_relative && compound.len() >= 1 && matches!(compound[0], Component::Scope) {
-                if let Some(combinator) = combinators.next() {
+            // See `NestingRequirement::Anchored`.
+            if core::mem::take(&mut is_relative) {
+                if let Some(combinator) = combinators.next()
+                    && combinator != parser::Combinator::Descendant
+                {
                     serialize_combinator(combinator, dest)?;
                 }
-                compound = &compound[1..];
-                is_relative = false;
+                continue;
             }
 
             // https://drafts.csswg.org/cssom/#serializing-selectors
@@ -988,14 +945,9 @@ pub(crate) mod serialize {
                         dest.write_str(b":not(")?;
                     }
                     Component::Any { vendor_prefix, .. } => {
-                        let vp = dest.vendor_prefix.or(*vendor_prefix);
-                        if vp.contains(VendorPrefix::WEBKIT) || vp.contains(VendorPrefix::MOZ) {
-                            dest.write_char(b':')?;
-                            vp.to_css(dest)?;
-                            dest.write_str(b"any(")?;
-                        } else {
-                            dest.write_str(b":is(")?;
-                        }
+                        dest.write_char(b':')?;
+                        vendor_prefix.to_css(dest)?;
+                        dest.write_str(b"any(")?;
                     }
                     _ => unreachable!(),
                 }
@@ -1117,6 +1069,15 @@ pub(crate) mod serialize {
         Ok(())
     }
 
+    /// A prefix that the author wrote stays in every copy of the rule.
+    fn prefix_to_print(dest: &Printer, prefix: VendorPrefix) -> VendorPrefix {
+        if prefix.contains(VendorPrefix::NONE) {
+            (dest.vendor_prefix & prefix).or_none()
+        } else {
+            prefix
+        }
+    }
+
     fn serialize_pseudo_class(
         pseudo_class: &parser::PseudoClass,
         dest: &mut Printer,
@@ -1145,12 +1106,7 @@ pub(crate) mod serialize {
             val: &'static [u8],
         ) -> Result<(), PrintErr> {
             d.write_char(b':')?;
-            // If the printer has a vendor prefix override, use that.
-            let vp = if !d.vendor_prefix.is_empty() {
-                (d.vendor_prefix & prefix).or_none()
-            } else {
-                prefix
-            };
+            let vp = prefix_to_print(d, prefix);
             vp.to_css(d)?;
             d.write_str(val)
         }
@@ -1196,11 +1152,7 @@ pub(crate) mod serialize {
             // https://fullscreen.spec.whatwg.org/#:fullscreen-pseudo-class
             PseudoClass::Fullscreen(prefix) => {
                 dest.write_char(b':')?;
-                let vp = if !dest.vendor_prefix.is_empty() {
-                    (dest.vendor_prefix & *prefix).or_none()
-                } else {
-                    *prefix
-                };
+                let vp = prefix_to_print(dest, *prefix);
                 vp.to_css(dest)?;
                 if vp == VendorPrefix::WEBKIT || vp == VendorPrefix::MOZ {
                     dest.write_str(b"full-screen")?;
@@ -1302,12 +1254,7 @@ pub(crate) mod serialize {
     ) -> Result<(), PrintErr> {
         fn write_prefix(d: &mut Printer, prefix: VendorPrefix) -> Result<VendorPrefix, PrintErr> {
             d.write_str(b"::")?;
-            // If the printer has a vendor prefix override, use that.
-            let vp = if !d.vendor_prefix.is_empty() {
-                (d.vendor_prefix & prefix).or_none()
-            } else {
-                prefix
-            };
+            let vp = prefix_to_print(d, prefix);
             vp.to_css(d)?;
             bun_core::scoped_log!(
                 CSS_SELECTORS,

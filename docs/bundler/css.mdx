@@ -82,6 +82,8 @@ Bun's CSS bundler automatically converts this nested syntax into traditional fla
 }
 ```
 
+If the parent rule has several selectors, Bun wraps them in `:is()`, which keeps the specificity of the nested rule. `:is()` needs Chrome 88, Firefox 78 or Safari 14.
+
 You can also nest media queries and other at-rules inside selectors:
 
 ```scss title="styles.css" icon="file-code"

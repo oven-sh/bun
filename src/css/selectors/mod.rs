@@ -9,7 +9,7 @@
 //! `NthOfSelectorData`, `SpecificityAndFlags`/`SelectorFlags`,
 //! `SelectorParseErrorKind`, `compute_specificity`, the recursive-descent
 //! `parse_*` functions). `selector.rs` carries the high-level API
-//! (`is_equivalent`/`downlevel_selectors`/`get_prefix`/`is_compatible`) and
+//! (`is_equivalent`/`downlevel_selectors`/`is_compatible`) and
 //! the serializer (`serialize::*`).
 //! `builder.rs` carries `SelectorBuilder`.
 //!

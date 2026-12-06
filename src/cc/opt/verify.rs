@@ -117,7 +117,7 @@ pub(super) fn verify(f: &Func) {
         for &phi in &block.phis {
             check_types(f, phi);
             assert!(
-                !f.known[phi].excludes(0) || f.operands_of_phi(phi).iter().all(|&it| it != 0),
+                !f.known[phi].excludes(0) || f.operands(phi).min() != Some(0),
                 "{phi} lacks an operand"
             );
             for (&v, &p) in f

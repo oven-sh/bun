@@ -257,6 +257,10 @@ impl Destination {
     }
 
     /// Not of what has hard links, which has been there before.
+    pub(crate) fn has(&self, path: &OSPath) -> bool {
+        bun_sys::lstatat(&self.0, &Path::from(path)).is_ok()
+    }
+
     pub(crate) fn identity_of(&self, path: &OSPath) -> Option<Identity> {
         let stat = bun_sys::lstatat(&self.0, &Path::from(path)).ok();
         identity(&stat.filter(|it| it.st_nlink <= 1)?)

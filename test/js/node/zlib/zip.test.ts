@@ -79,7 +79,21 @@ async function run(
   return { stdout, stderr, exitCode };
 }
 
-describe.each(await madeByOthers())("$name", ({ name, bytes, hasModes, hasDirectory, hasLink, hasPreciseTime }) => {
+const { plain, encrypted } = Object.groupBy(await madeByOthers(), it => (it.options.password ? "encrypted" : "plain"));
+
+test.concurrent.each(encrypted!)("$name is not read, and copied as it is", async ({ bytes, options }) => {
+  const archive = new ZipBuffer(bytes);
+  expect(() => archive.get("hello.txt").contentSync()).toThrow(
+    expect.objectContaining({
+      code: "ERR_ZIP_UNSUPPORTED_FEATURE",
+      message: 'unsupported ZIP feature: entry "hello.txt" is encrypted',
+    }),
+  );
+  const files = await new Bun.Archive(archive.toBufferSync(), options).files();
+  for (const [name, [data]] of Object.entries(tree)) expect(data.equals(await files.get(name)!.bytes())).toBe(true);
+});
+
+describe.each(plain!)("$name", ({ name, bytes, hasModes, hasDirectory, hasLink, hasPreciseTime }) => {
   const check = async (entries: any[]) => {
     const byName = Object.fromEntries(entries.map(entry => [entry.name, entry]));
     for (const [name, [data, mode]] of Object.entries(tree)) {

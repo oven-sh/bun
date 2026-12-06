@@ -1,6 +1,6 @@
 //! HTTP/2 path for Bun's fetch HTTP client.
 //!
-//! `ClientSession` owns the TLS socket once ALPN selects "h2" and is the
+//! `ClientSession` owns the socket once it speaks HTTP/2 and is the
 //! `ActiveSocket` variant the HTTPContext handlers dispatch to. It holds the
 //! connection-scoped state — HPACK tables, write/read buffers, server
 //! SETTINGS — and a map of active `Stream`s, each bound to one `HTTPClient`.

@@ -1176,6 +1176,7 @@ fn fetch_impl(
             if proxy.is_none()
                 && !env_proxy_is_tls
                 && compress.is_none()
+                && forced_protocol != Some(http::Protocol::Http2)
                 && http::SendFile::is_eligible(&url)
             {
                 'use_sendfile: {

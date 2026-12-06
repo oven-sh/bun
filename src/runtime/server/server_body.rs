@@ -13,6 +13,7 @@ use crate::generated_bindgen::server_body::{
     BunServe__onRejectPlugins, BunServe__onResolvePlugins,
 };
 use crate::node::types::PathLikeExt as _;
+use crate::server::grpc_call::GrpcCall;
 use crate::socket::listener::Connections;
 use crate::webcore::BlobExt;
 use crate::webcore::body::Value as BodyValue;
@@ -1651,6 +1652,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 previous_routes: !self.user_routes.get().is_empty(),
             },
         )?;
+        if !self.config.get().http2 {
+            new_config.throw_if_routes_need_http2(global)?;
+        }
 
         // `apply_reload` moves `new_config.websocket` into the unscanned
         // `self.config` heap box before `write_ws_handler_slots` roots the 7
@@ -2011,6 +2015,36 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         );
     }
 
+    pub(super) fn on_grpc_call(
+        user_route: &UserRoute<SSL, DEBUG>,
+        req: &mut uws::H3::Request,
+        resp: &mut uws_sys::h2::Response,
+    ) {
+        // SAFETY: `UserRoute.server` is the owning server, which outlives every route it registered.
+        let server = unsafe { &*user_route.server };
+        let Some(server_js) = server.js_value_for_dispatch() else {
+            return respond_stopped_503(uws::AnyResponse::H2(resp));
+        };
+        server.add_idle_timeout_warning(uws::AnyResponse::H2(resp));
+        let route_list = Self::js_route_list_get_cached(server_js).unwrap();
+        GrpcCall::accept(
+            server.as_any_server(),
+            server_js,
+            user_route.route.grpc.expect("registered as a gRPC route"),
+            Bun__ServerRouteList__callbackAt(route_list, user_route.id),
+            req,
+            resp,
+        );
+    }
+
+    pub(super) fn on_unknown_grpc_method(
+        &self,
+        req: &mut uws::H3::Request,
+        resp: &mut uws_sys::h2::Response,
+    ) {
+        super::grpc_call::on_unknown_method(req, resp);
+    }
+
     pub(super) fn on_mux_404<R>(_this: &Self, _req: &mut uws::H3::Request, resp: &mut R)
     where
         uws::AnyResponse: From<*mut R>,
@@ -2179,11 +2213,17 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         ctx.to_async(req.as_ptr(), request);
     }
 
-    fn should_warn_about_idle_timeout(&self) -> bool {
-        DEBUG
+    fn add_idle_timeout_warning(&self, resp: uws::AnyResponse) {
+        if DEBUG
             && !self.config.get().has_idle_timeout
             && !IDLE_TIMEOUT_WARNED.load(core::sync::atomic::Ordering::Relaxed)
             && !SILENT.load()
+        {
+            resp.on_timeout(
+                |_: *mut c_void, _| warn_about_idle_timeout_once(),
+                idle_timeout_warning_user_data(),
+            );
+        }
     }
 
     /// Makes the `RequestContext` and the `Request` of a request that JavaScript answers. `None`: it was answered here.
@@ -2225,12 +2265,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
         req.set_yield(false);
 
-        if server.should_warn_about_idle_timeout() {
-            resp.on_timeout(
-                |_: *mut c_void, _| warn_about_idle_timeout_once(),
-                idle_timeout_warning_user_data(),
-            );
-        }
+        server.add_idle_timeout_warning(resp);
 
         // SAFETY: the pool is the VM's and outlives the server.
         let slot = unsafe { &*server.request_pool_for::<MUX>() }.claim();
@@ -2504,6 +2539,8 @@ unsafe extern "C" {
         request_object: &mut JSValue,
         req: *mut c_void,
     ) -> JSValue;
+
+    safe fn Bun__ServerRouteList__callbackAt(route_list_object: JSValue, index: u32) -> JSValue;
 
     // `global` is the live VM global; `callbacks`/`paths` are the ptr/len of
     // local scratch `Vec`s that C++ reads (and copies) synchronously.

@@ -89,7 +89,8 @@ const countMappedBytes = (file: Buffer) => getMappedSegments(file).reduce((sum, 
 // went up by that. Before oven-sh/bun#48478 they measured 68,847,648 and 26,351,648 with it, against 68,430,152 and 25,975,112 with the engine before it.
 // Both restated with oven-sh/WebKit#1036: they measured 69,803,456 and 27,164,096.
 // The first went up by 260,000 with oven-sh/bun#49771: it measured 70,170,933 with zip, against 69,908,867 without.
-const mostMappedBytes: Record<string, number> = { "": 70_410_000, "--trim": 27_340_000 };
+// And by 254,000 with oven-sh/bun#49414: it measured 70,474,098 with gRPC and the loader of `.proto` files, against 70,220,103 without.
+const mostMappedBytes: Record<string, number> = { "": 70_664_000, "--trim": 27_340_000 };
 // The bytes of the feature ImageCompiler in the trim table: about 22.50 MB when this was set, with about the 250 KB of room it had before.
 // Restated once, where the compiler was merged: it measured 23,647,988.
 // And once with oven-sh/bun#47605, from what CI measured there and 1%: 23,755,040.

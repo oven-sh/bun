@@ -1,4 +1,4 @@
-//! One TCP+TLS connection running the HTTP/2 protocol for `fetch()`. Owns the
+//! One connection running the HTTP/2 protocol for `fetch()`. Owns the
 //! socket, the connection-scoped HPACK tables, and a map of active `Stream`s.
 
 use core::cell::Cell;
@@ -16,10 +16,11 @@ use bun_http_types::h2::header_block::HeaderBlockAssembler;
 use bun_http_types::h2::settings::DEFAULT_MAX_FRAME_SIZE;
 use bun_http_types::h2::stream::State as StreamState;
 use bun_ptr::{AliasableBox, RefPtr};
+use bun_uws::{AnySocket, SocketCell};
 
 use super::stream::Stream;
 use super::{dispatch, encode};
-use crate::http_context::PeerVerification;
+use crate::http_context::{HTTPSocket, PeerVerification, Transport};
 use crate::http_request_body::HTTPRequestBody;
 use crate::http_thread::WriteMessageType;
 use crate::internal_state::HTTPStage;
@@ -30,6 +31,29 @@ use crate::{
     Carrier, HTTPClient, HTTPVerboseLevel, InFlightRequest, NewHTTPContext, Protocol,
     RequestBuffer, Response, StreamProgress,
 };
+
+/// The socket, and a BACKREF to its context, which outlives and registers the session.
+enum Connection {
+    /// ALPN selected "h2".
+    Tls(SocketCell<true>, *mut NewHTTPContext<true>),
+    /// Prior knowledge (RFC 9113 §3.3).
+    Cleartext(SocketCell<false>, *mut NewHTTPContext<false>),
+}
+
+macro_rules! on_connection {
+    ($session:expr, |$socket:pat_param, $ctx:pat_param| $body:expr) => {
+        match $session.connection {
+            Connection::Tls(ref cell, ctx) => {
+                let ($socket, $ctx) = (cell.get(), ctx);
+                $body
+            }
+            Connection::Cleartext(ref cell, ctx) => {
+                let ($socket, $ctx) = (cell.get(), ctx);
+                $body
+            }
+        }
+    };
+}
 
 const LOCAL_INITIAL_WINDOW_SIZE: u32 = super::LOCAL_INITIAL_WINDOW_SIZE;
 
@@ -52,13 +76,14 @@ pub struct ClientSession {
 
     pub(crate) encoder: bun_hpack::Encoder,
     pub(crate) decoder: bun_hpack::Decoder,
-    /// HTTP/2 only ever runs over TLS in this client (ALPN "h2").
-    pub(crate) socket: bun_uws::SocketCell<true>,
-    pub(crate) ctx: *mut NewHTTPContext<true>, // BACKREF: context outlives and registers this session
+    connection: Connection,
 
     /// Pool key. Owned copy so the session can outlive the originating client.
     pub(crate) hostname: Box<[u8]>,
     pub(crate) port: u16,
+    transport: Transport,
+    /// One of its requests turned keep-alive off.
+    closes_when_idle: bool,
     pub(crate) ssl_config: Option<ssl_config::SharedPtr>,
     pub(crate) did_have_handshaking_error: bool,
     /// How the TLS peer was authenticated; carried into the keepalive pool and
@@ -209,7 +234,10 @@ impl ClientSession {
     /// client whose connect negotiated h2. Unlike [`Self::adopt`] this does not
     /// wait for the server's SETTINGS: the leader's stream carries the preface.
     pub(crate) fn attach_leader(self: RefPtr<Self>, client: InFlightRequest) {
-        self.enter(|s| s.attach(client));
+        self.enter(|s| {
+            s.attach(client);
+            s.maybe_release();
+        });
     }
 
     /// The session of a stream that a request's `Carrier::H2` names.
@@ -288,20 +316,40 @@ impl ClientSession {
         self.write_frame(FrameType::RstStream, 0, stream.id, &value);
     }
 
-    /// For a socket whose ALPN just selected h2: `register_h2`, `tag_as_h2` and [`Self::attach_leader`] follow.
-    pub(crate) fn create(
-        ctx: *mut NewHTTPContext<true>,
-        socket: bun_uws::SocketCell<true>,
+    /// For a socket that starts to speak h2: `register_h2`, `tag_as_h2` and [`Self::attach_leader`] follow.
+    ///
+    /// SAFETY: `socket` is open and freed after the session drops. `ctx` is its context and outlives both.
+    pub(crate) unsafe fn create<const SSL: bool>(
+        ctx: *mut NewHTTPContext<SSL>,
+        socket: HTTPSocket<SSL>,
         client: &HTTPClient,
     ) -> RefPtr<Self> {
-        let this = RefPtr::new(ClientSession {
+        // SAFETY: fn contract.
+        let connection = unsafe {
+            match AnySocket::from(socket) {
+                AnySocket::SocketTls(s) => Connection::Tls(SocketCell::new(s), ctx.cast()),
+                AnySocket::SocketTcp(s) => Connection::Cleartext(SocketCell::new(s), ctx.cast()),
+            }
+        };
+        Self::new(connection, client)
+    }
+
+    fn new(connection: Connection, client: &HTTPClient) -> RefPtr<ClientSession> {
+        let url = &client.connected_url;
+        let (hostname, port, transport) = match client.unix_socket_path {
+            b"" => (url.hostname, url.get_port_auto(), Transport::Tcp),
+            path => (path, 0, Transport::Unix),
+        };
+        super::live_sessions.fetch_add(1, Ordering::Relaxed);
+        RefPtr::new(ClientSession {
             ref_count: Cell::new(1),
             encoder: bun_hpack::Encoder::new(),
             decoder: bun_hpack::Decoder::new(),
-            socket,
-            ctx,
-            hostname: Box::<[u8]>::from(client.connected_url.hostname),
-            port: client.connected_url.get_port_auto(),
+            connection,
+            hostname: Box::<[u8]>::from(hostname),
+            port,
+            transport,
+            closes_when_idle: false,
             ssl_config: client.tls_props.clone(),
             did_have_handshaking_error: client.flags.did_have_handshaking_error,
             verification: client.socket_verification(),
@@ -330,9 +378,7 @@ impl ClientSession {
             conn_send_window: SendWindow::new(DEFAULT_WINDOW_SIZE),
             conn_recv_window: RecvWindow::new(LOCAL_INITIAL_WINDOW_SIZE),
             registry_index: Cell::new(u32::MAX),
-        });
-        super::live_sessions.fetch_add(1, Ordering::Relaxed);
-        this
+        })
     }
 
     pub(crate) fn has_headroom(&self) -> bool {
@@ -347,6 +393,7 @@ impl ClientSession {
         &self,
         hostname: &[u8],
         port: u16,
+        transport: Transport,
         ssl_config: Option<*const ssl_config::SSLConfig>,
         pool_id: u64,
     ) -> bool {
@@ -355,6 +402,7 @@ impl ClientSession {
             .as_ref()
             .map(|p| std::ptr::from_ref(p.get()));
         self.port == port
+            && self.transport == transport
             && self.pool.id == pool_id
             && mine == ssl_config
             && strings::eql_long(&self.hostname, hostname)
@@ -425,6 +473,8 @@ impl ClientSession {
     /// confuse the next request.
     pub(crate) fn can_pool(&self) -> bool {
         self.streams.count() == 0
+            && self.settings_received
+            && !self.closes_when_idle
             && !self.goaway_received
             && self.fatal_error.is_none()
             && !self.header_block.is_open()
@@ -490,10 +540,13 @@ impl ClientSession {
         // cursor stays valid across event-loop ticks.
         if let Err(e) = client.compress_body_for_send(false) {
             self.remove_stream(stream);
+            // A cleartext server sends nothing before the preface.
+            let _ = self.flush();
             return client.fail(e);
         }
         let mut buffer = RequestBuffer::default();
         let request = client.build_request(&mut buffer);
+        self.closes_when_idle |= client.flags.disable_keepalive;
         if let Err(err) = encode::write_request(self, &mut client, stream_ref, &request) {
             // No RST: the server never saw this stream id, and RST_STREAM on an idle stream is a connection error (RFC 9113 §5.1).
             self.remove_stream(stream);
@@ -517,7 +570,9 @@ impl ClientSession {
             HTTPStage::Body
         };
         client.state.response_stage = HTTPStage::Headers;
-        client.trace_socket(self.socket.get(), &mut self.endpoints);
+        on_connection!(self, |socket, _| {
+            client.trace_socket(socket, &mut self.endpoints)
+        });
         client.trace_request_stage();
         stream_ref.client = Some(client);
 
@@ -604,7 +659,7 @@ impl ClientSession {
                 self.ping_cap_armed = true;
             }
         }
-        self.socket.get().set_timeout(want);
+        on_connection!(self, |socket, _| socket.set_timeout(want));
     }
 
     /// False while every response waits for its reader or its decoder.
@@ -671,27 +726,15 @@ impl ClientSession {
     }
 
     pub(crate) fn flush(&mut self) -> Result<bool, Error> {
-        // Captured as `bun_ptr::RawSlice` (encapsulated outlives-holder
-        // invariant) so the loop can borrow `self.socket` while still
-        // subslicing `write_buffer`. The buffer is not reallocated until
-        // `wrote()` after the loop.
-        let pending = bun_ptr::RawSlice::new(self.write_buffer.slice());
+        let pending = self.write_buffer.slice();
         if pending.is_empty() {
             return Ok(false);
         }
-        let len = pending.len();
-        let mut total: usize = 0;
-        while total < len {
-            let wrote = self.socket.get().write(&pending.slice()[total..]);
-            if wrote < 0 {
-                return Err(crate::Error::WriteFailed);
-            }
-            let n = wrote as usize;
-            total += n;
-            if n == 0 {
-                break;
-            }
-        }
+        let (total, can_send) = on_connection!(self, |socket, _| (
+            crate::write_to_socket(socket, pending)?,
+            !socket.is_shutdown()
+        ));
+        self.goaway_received |= !can_send;
         self.write_buffer.wrote(total);
         if self.write_buffer.is_empty() {
             self.write_buffer.reset();
@@ -844,7 +887,8 @@ impl ClientSession {
         // failure → fail_all() while connect() still holds `&mut HTTPContext`,
         // so route through the raw-ptr helper instead of forming a second
         // aliased `&mut NewHTTPContext` via autoref.
-        let registry_ref = unsafe { NewHTTPContext::<true>::unregister_h2_raw(self.ctx, self) };
+        let registry_ref =
+            unsafe { on_connection!(self, |_, ctx| NewHTTPContext::unregister_h2_raw(ctx, self)) };
         debug_assert!(registry_ref.is_some(), "h2 session torn down twice");
         for client in core::mem::take(&mut self.pending_attach) {
             client.fail(err);
@@ -865,16 +909,26 @@ impl ClientSession {
         // RFC 9113 §5.4.1: an endpoint that encounters a connection error
         // SHOULD first send GOAWAY. Best-effort only; the socket may already
         // be dead.
-        if !self.socket.get().is_closed_or_has_error() {
+        if !self.is_socket_lost() {
             let mut goaway = [0u8; 8];
             goaway[0..4].copy_from_slice(&0u32.to_be_bytes());
             goaway[4..8].copy_from_slice(&dispatch::error_code_for(err).0.to_be_bytes());
             self.write_frame(FrameType::GoAway, 0, 0, &goaway);
             let _ = self.flush();
         }
-        NewHTTPContext::<true>::mark_socket_as_dead(self.socket.get());
+        on_connection!(self, |socket, _| NewHTTPContext::mark_socket_as_dead(
+            socket
+        ));
         self.fail_streams(err);
-        self.socket.get().close(bun_uws::CloseKind::Failure);
+        on_connection!(self, |socket, _| socket.close(bun_uws::CloseKind::Failure));
+    }
+
+    pub(crate) fn socket(&self) -> bun_uws::InternalSocket<'_> {
+        on_connection!(self, |socket, _| socket.socket)
+    }
+
+    fn is_socket_lost(&self) -> bool {
+        on_connection!(self, |socket, _| socket.is_closed_or_has_error())
     }
 
     /// One request was aborted; its siblings continue. See [`Self::probe_liveness`].
@@ -938,14 +992,15 @@ impl ClientSession {
         // second caller can't close the socket or give up the ref twice.
         // SAFETY: ctx back-ref is valid for the session's lifetime. This path
         // is reachable re-entrantly via HTTPContext::connect() → adopt() while
-        // connect() still holds `&mut HTTPContext<true>`, so we MUST NOT
+        // connect() still holds `&mut HTTPContext`, so we MUST NOT
         // materialise a second `&mut NewHTTPContext` from the backref —
         // unregister_h2_raw operates via raw-ptr place projection instead.
-        let registry_ref = unsafe { NewHTTPContext::<true>::unregister_h2_raw(self.ctx, self) };
+        let registry_ref =
+            unsafe { on_connection!(self, |_, ctx| NewHTTPContext::unregister_h2_raw(ctx, self)) };
         if registry_ref.is_none() {
             return;
         }
-        if self.can_pool() && !self.socket.get().is_closed_or_has_error() {
+        if self.can_pool() && !self.is_socket_lost() {
             // Pool stores the live *ClientSession so a later fetch can resume
             // the multiplexed connection; the registry's ref moves to it.
             // ctx back-ref is valid for the session's lifetime. Unlike
@@ -957,24 +1012,30 @@ impl ClientSession {
             // ancestor frame holds `&mut NewHTTPContext` here and forming one
             // from the backref is sound — route through the centralised
             // [`HTTPClient::ssl_ctx_mut`] accessor (same set-once invariant).
-            HTTPClient::ssl_ctx_mut(self.ctx).release_socket(
-                self.socket.get(),
-                self.did_have_handshaking_error,
-                self.verification,
-                &self.hostname,
-                self.port,
-                self.ssl_config.as_ref(),
-                None,
-                b"",
-                0,
-                0,
-                registry_ref,
-                b"",
-                self.pool,
-                None,
-            );
+            let unix_path: &[u8] = match self.transport {
+                Transport::Tcp => b"",
+                Transport::Unix => &self.hostname,
+            };
+            on_connection!(self, |socket, ctx| {
+                HTTPClient::ssl_ctx_mut(ctx).release_socket(
+                    socket,
+                    self.did_have_handshaking_error,
+                    self.verification,
+                    &self.hostname,
+                    self.port,
+                    self.ssl_config.as_ref(),
+                    None,
+                    b"",
+                    0,
+                    0,
+                    registry_ref,
+                    unix_path,
+                    self.pool,
+                    None,
+                )
+            });
         } else {
-            NewHTTPContext::<true>::close_socket(self.socket.get());
+            on_connection!(self, |socket, _| NewHTTPContext::close_socket(socket));
         }
     }
 
@@ -1023,8 +1084,13 @@ impl ClientSession {
                 core::mem::take(&mut stream.decoded_headers),
             )
         });
-        let progress =
-            client.receive_from_stream(head, &stream.body_buffer, stream.remote_closed());
+        client.state.trailers = stream.trailers.take();
+        let progress = client.receive_from_stream(
+            head,
+            &stream.body_buffer,
+            stream.remote_closed(),
+            stream.wants_trailers,
+        );
         stream.body_buffer.clear();
         // `handle_data` resets a stream that the server still has open.
         match progress {

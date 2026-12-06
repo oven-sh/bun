@@ -721,7 +721,7 @@ declare module "bun" {
      * {@link Bun.embeddedFiles} entry) is served from memory, like
      * `new Response(blob)`. An {@link S3File} is rejected.
      */
-    type BaseRouteValue = Response | false | HTMLBundle | Blob | DirectoryRouteOptions;
+    type BaseRouteValue = Response | false | HTMLBundle | Blob | DirectoryRouteOptions | import("bun:grpc").Route;
 
     type Routes<WebSocketData, R extends string> = {
       [Path in R]:

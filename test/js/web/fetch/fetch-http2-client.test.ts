@@ -1,5 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, nodeExe, tls } from "harness";
+import {
+  blackholePortSource,
+  bunEnv,
+  bunExe,
+  isASAN,
+  isLinux,
+  isMusl,
+  isWindows,
+  nodeExe,
+  tempDir,
+  tls,
+} from "harness";
+import diagnostics_channel from "node:diagnostics_channel";
 import { once } from "node:events";
 import http2 from "node:http2";
 import https from "node:https";
@@ -1243,6 +1255,59 @@ describe.concurrent("fetch() over HTTP/2 (BUN_FEATURE_FLAG_EXPERIMENTAL_HTTP2_CL
   });
 
   describe("raw frame server", () => {
+    const withTrailers = {
+      protocol: "http2",
+      headers: { te: "trailers" },
+      tls: { rejectUnauthorized: false },
+    } as const;
+    const start = (id: number) => [frame(1, 4, id, hpackStatus(200)), frame(0, 0, id, Buffer.from("hi"))];
+    const trailers = (id: number, name: string) => frame(1, 5, id, hpackLit(name, "1"));
+
+    test.each([
+      ["more trailers", (id: number) => [trailers(id, "a"), trailers(id, "b")], "HTTP2ProtocolError"],
+      ["RST_STREAM(CANCEL)", (id: number) => [trailers(id, "a"), frame(3, 0, id, u32be(8))], "hi"],
+      [
+        "RST_STREAM(NO_ERROR), where they are malformed",
+        (id: number) => [trailers(id, "A"), frame(3, 0, id, u32be(0))],
+        "HTTP2ProtocolError",
+      ],
+    ])("trailers in one read with %s", async (_, end, expected) => {
+      await withRawH2Server(
+        (conn, id) => conn.socket.write(Buffer.concat([...start(id), ...end(id)])),
+        async url => {
+          using session = new Bun.FetchSession();
+          const text = session.fetch(url, withTrailers).then(response => response.text());
+          expect(await text.catch(error => error.code)).toBe(expected);
+        },
+      );
+    });
+
+    test("te: trailers keeps the declared size", async () => {
+      await withRawH2Server(
+        (conn, id) => conn.headers(id, Buffer.concat([hpackStatus(200), hpackLit("content-length", "3000000")])),
+        async url => {
+          using session = new Bun.FetchSession();
+          const response = await session.fetch(url, withTrailers);
+          expect(Bun.inspect(response)).toStartWith("Response (3.0 MB)");
+          await response.body!.cancel();
+        },
+      );
+    });
+
+    test.each(["0", "1"])("te: trailers does not let a body go past content-length: %s", async length => {
+      await withRawH2Server(
+        (conn, id) => {
+          conn.headers(id, Buffer.concat([hpackStatus(200), hpackLit("content-length", length)]));
+          conn.data(id, "hi");
+        },
+        async url => {
+          using session = new Bun.FetchSession();
+          const first = session.fetch(url, withTrailers).then(response => response.body!.getReader().read());
+          expect(await first.catch(error => error.code)).toBe("HTTP2ContentLengthMismatch");
+        },
+      );
+    });
+
     test("REFUSED_STREAM is transparently retried on the same connection", async () => {
       let attempts = 0;
       await withRawH2Server(
@@ -2557,20 +2622,171 @@ describe.concurrent("fetch() over HTTP/2 (BUN_FEATURE_FLAG_EXPERIMENTAL_HTTP2_CL
     );
   });
 
-  test('protocol: "http2" on a plain http:// URL fails with HTTP2Unsupported', async () => {
-    // h2c is out of scope; without an explicit check the request would
-    // silently complete over HTTP/1.1.
-    let connections = 0;
-    const server = net.createServer(sock => {
-      connections++;
-      sock.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+  describe('protocol: "http2" on a plain http:// URL', () => {
+    async function listen(target: number | string) {
+      const seen = { sessions: 0, closed: Promise.withResolvers<void>() };
+      const server = http2.createServer(async (req, res) => {
+        let length = 0;
+        for await (const chunk of req) length += chunk.length;
+        if (req.url === "/redirect") return void res.writeHead(307, { location: "/" }).end();
+        res.end(`${req.httpVersion} ${req.scheme} ${length}`);
+      });
+      server.on("session", it => (seen.sessions++, it.once("close", seen.closed.resolve)));
+      await once(server.listen(target), "listening");
+      const session = new Bun.FetchSession();
+      return {
+        seen,
+        url: `http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port ?? 80}`,
+        text: async (url: string, init?: BunFetchRequestInit) =>
+          (await session.fetch(url, { protocol: "http2", ...init })).text(),
+        [Symbol.dispose]: () => (session.close(), void server.close()),
+      };
+    }
+
+    test("starts with the preface and shares the connection", async () => {
+      using it = await listen(0);
+      expect(await Promise.all([it.text(it.url), it.text(it.url), it.text(it.url)])).toEqual(
+        Array(3).fill("2.0 http 0"),
+      );
+      expect(await it.text(it.url + "/redirect", { method: "POST", body: "abc" })).toBe("2.0 http 3");
+      expect(it.seen.sessions).toBe(1);
     });
-    await listenTcp(server, "http", async url => {
-      expect(await statusOrCode(fetch(url, { protocol: "http2" }))).toBe("HTTP2Unsupported");
-      // The request is refused before anything is sent: a fresh connection to
-      // the same server over h1 works and is the first one it sees.
-      expect(await fetch(url).then(r => r.text())).toBe("ok");
-      expect(connections).toBe(1);
+
+    test("sends a file that HTTP/1.1 would send with sendfile()", async () => {
+      using dir = tempDir("h2c-file", { file: Buffer.alloc(100_000) });
+      using it = await listen(0);
+      expect(await it.text(it.url, { method: "POST", body: Bun.file(join(String(dir), "file")) })).toBe(
+        "2.0 http 100000",
+      );
+    });
+
+    test.skipIf(isWindows)("over a Unix socket", async () => {
+      using dir = tempDir("h2c-unix", {});
+      const unix = join(String(dir), "s");
+      using it = await listen(unix);
+      expect(await Promise.all([it.text(it.url, { unix }), it.text(it.url, { unix })])).toEqual(
+        Array(2).fill("2.0 http 0"),
+      );
+      expect(await it.text(it.url, { unix })).toBe("2.0 http 0");
+      expect(it.seen.sessions).toBe(1);
+    });
+
+    test("does not share a connection with HTTP/1.1", async () => {
+      await using server = Bun.serve({
+        port: 0,
+        http2: true,
+        fetch: (req, server) => new Response(String(server.requestIP(req)!.port)),
+      });
+      using session = new Bun.FetchSession();
+      const ports: string[] = [];
+      for (const protocol of ["http1.1", "http2", undefined, "http2"] as const) {
+        ports.push(await (await session.fetch(server.url, { protocol })).text());
+      }
+      expect(ports).toEqual([ports[0], ports[1], ports[0], ports[1]]);
+      expect(ports[0]).not.toBe(ports[1]);
+    });
+
+    test("fails with HTTP2Unsupported against an h1-only server, and through a proxy", async () => {
+      await using server = Bun.serve({ port: 0, fetch: () => new Response("h1") });
+      const proxy = { url: server.url.href, respectNoProxy: false };
+      for (const init of [{}, { proxy }]) {
+        const error = await fetch(server.url, { protocol: "http2", ...init }).catch(error => error);
+        expect(error.code).toBe("HTTP2Unsupported");
+      }
+    });
+
+    test("a connection that never sent SETTINGS is not kept for the next request", async () => {
+      const wedged = Promise.withResolvers<void>();
+      let accepted = 0;
+      await using front = net.createServer(socket => {
+        socket.on("error", () => {});
+        if (accepted++ === 0) return void socket.once("data", () => wedged.resolve());
+        socket.pipe(net.connect(+new URL(it.url).port, "127.0.0.1")).pipe(socket);
+      });
+      using it = await listen(0);
+      await once(front.listen(0, "127.0.0.1"), "listening");
+      const url = `http://127.0.0.1:${(front.address() as net.AddressInfo).port}/`;
+      const controller = new AbortController();
+      const aborted = it.text(url, { signal: controller.signal }).catch(error => error.name);
+      await wedged.promise;
+      controller.abort();
+      expect(await aborted).toBe("AbortError");
+      expect(await it.text(url)).toBe("2.0 http 0");
+    });
+
+    test.each([{ keepalive: false }, { headers: { connection: "close" } }])(
+      "%j closes the connection after the response",
+      async init => {
+        using it = await listen(0);
+        expect(await it.text(it.url, init)).toBe("2.0 http 0");
+        await it.seen.closed.promise;
+      },
+    );
+
+    test("tls.checkServerIdentity has no part in it", async () => {
+      using it = await listen(0);
+      expect(await it.text(it.url, { tls: { checkServerIdentity: () => new Error("called") } })).toBe("2.0 http 0");
+    });
+
+    test("tells diagnostics_channel the scheme", async () => {
+      using it = await listen(0);
+      const heads: string[] = [];
+      const record = ({ headers }: any) => headers.includes(new URL(it.url).host) && heads.push(headers);
+      diagnostics_channel.subscribe("undici:client:sendHeaders", record);
+      try {
+        await it.text(it.url);
+      } finally {
+        diagnostics_channel.unsubscribe("undici:client:sendHeaders", record);
+      }
+      expect(heads.map(head => head.split("\r\n")[1])).toEqual([":scheme: http"]);
+    });
+
+    test("a first request that cannot be encoded leaves no connection behind", async () => {
+      const closed = Promise.withResolvers<void>();
+      const silent = net.createServer(socket => socket.resume().once("close", () => closed.resolve()));
+      await listenTcp(silent, "http", async url => {
+        const headers = { a: Buffer.alloc(200_000, "x").toString() };
+        expect(await statusOrCode(fetch(url, { protocol: "http2", headers }))).toBe("UnableToEncode");
+        await closed.promise;
+      });
+    });
+
+    test.skipIf(isWindows || isMusl)("a request that waits for the connection of another can be aborted", async () => {
+      await using proc = await spawnFetch(`${blackholePortSource}
+        const url = "http://127.0.0.1:" + port + "/";
+        fetch(url, { protocol: "http2" }).catch(() => {});
+        console.log(await fetch(url, { protocol: "http2", signal: AbortSignal.timeout(50) }).catch(e => e.name));
+        process.exit();`);
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "TimeoutError\n", stderr: "", exitCode: 0 });
+    });
+
+    // Only on a unix socket does the peer's shutdown(SHUT_RD) fail send() with EPIPE and leave the connection up.
+    test.skipIf(!isLinux)("waits for a server that has stopped reading without trying again", async () => {
+      using dir = tempDir("h2c-shut-rd", {});
+      await using proc = await spawnFetch(`
+        const unix = ${JSON.stringify(join(String(dir), "s"))};
+        const preface = Promise.withResolvers();
+        Bun.listen({ unix, allowHalfOpen: true, socket: { data: socket => preface.resolve(socket), end() {} } });
+        const response = fetch("http://localhost/", { unix, protocol: "http2" });
+        const socket = await preface.promise;
+        socket.shutdown(true);
+        socket.write(Buffer.from("${frame(4, 0, 0).toString("hex")}", "hex"));
+        const before = process.cpuUsage(), start = performance.now();
+        await Bun.sleep(500);
+        const { user, system } = process.cpuUsage(before);
+        console.log((user + system) / 1000 < (performance.now() - start) / 2 ? "idle" : "busy");
+        socket.write(Buffer.from("${frame(1, 5, 1, hpackStatus(204)).toString("hex")}", "hex"));
+        console.log((await response).status);
+        process.exit();`);
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "idle\n204\n", stderr: "", exitCode: 0 });
+    });
+
+    test("every request that waits for one connection fails with it", async () => {
+      const url = "http://127.0.0.1:1/";
+      const codes = Array.from({ length: 3 }, () => fetch(url, { protocol: "http2" }).catch(error => error.code));
+      expect(await Promise.all(codes)).toEqual(Array(3).fill("ECONNREFUSED"));
     });
   });
 

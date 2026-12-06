@@ -115,9 +115,13 @@ pub(crate) fn write_request(
     } else {
         request.path
     };
+    let scheme: &[u8] = match client.url.is_https() {
+        true => b"https",
+        false => b"http",
+    };
     let pseudo_headers: [(&[u8], &[u8]); 4] = [
         (b":method", request.method),
-        (b":scheme", b"https"),
+        (b":scheme", scheme),
         (b":authority", authority),
         (b":path", path),
     ];
@@ -158,6 +162,7 @@ pub(crate) fn write_request(
                     ) {
                         continue;
                     }
+                    stream.wants_trailers = true;
                 }
                 RequestHeader::ContentLength => {
                     if has_expect_continue {

@@ -120,8 +120,10 @@ export async function measureHere(
   });
   // Several commands are measured at once. On Linux the shell becomes the command, so the child is what holds the memory.
   using held = endAtMemoryLimit(child);
-  const readInstructions = isDarwin || isWindows ? undefined : openInstructionCounter(child.pid);
-  child.stdin.write("\n");
+  const waitsForLine = !isDarwin && !isWindows;
+  const readInstructions = waitsForLine ? openInstructionCounter(child.pid) : undefined;
+  // Any other child can be gone by now.
+  if (waitsForLine) child.stdin.write("\n");
   child.stdin.end();
   const [stdout, stderr, exitCode] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
   return {

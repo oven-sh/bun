@@ -42,19 +42,6 @@ for (const { name, number } of numberedClasses) {
   });
 }
 
-// These rules are run on the entire file, including within strings.
-export const globalReplacements: ReplacementRule[] = [
-  {
-    from: /\bnotImplementedIssue\(\s*([0-9]+)\s*,\s*((?:"[^"]*"|'[^']+'))\s*\)/g,
-    toRaw: "__intrinsic__makeTypeError(`${$2} is not implemented yet. See https://github.com/oven-sh/bun/issues/$1`)",
-  },
-  {
-    from: /\bnotImplementedIssueFn\(\s*([0-9]+)\s*,\s*((?:"[^"]*"|'[^']+'))\s*\)/g,
-    toRaw:
-      "() => void __intrinsic__throwTypeError(`${$2} is not implemented yet. See https://github.com/oven-sh/bun/issues/$1`)",
-  },
-];
-
 // This is a list of globals we should access using @ notation
 // This prevents a global override attacks.
 // Note that the public `Bun` global is immutable.
@@ -243,8 +230,7 @@ for (const key in define) {
 
 export interface ReplacementRule {
   from: RegExp;
-  to?: string;
-  toRaw?: string;
+  to: string;
 }
 
 export const function_replacements = [
@@ -269,10 +255,7 @@ export function applyReplacements(src: string, length: number) {
   anyReplacement ??= new RegExp(replacements.map(replacement => replacement.from.source).join("|"));
   if (anyReplacement.test(slice)) {
     for (const replacement of replacements) {
-      slice = slice.replace(
-        replacement.from,
-        replacement.toRaw ?? replacement.to!.replaceAll("$", "__intrinsic__").replaceAll("%", "$"),
-      );
+      slice = slice.replace(replacement.from, replacement.to.replaceAll("$", "__intrinsic__").replaceAll("%", "$"));
     }
   }
   let match;
@@ -384,13 +367,4 @@ export function applyReplacements(src: string, length: number) {
     }
   }
   return [slice, rest, false];
-}
-
-/** Applies source code replacements as defined in `globalReplacements` */
-export function applyGlobalReplacements(src: string) {
-  let result = src;
-  for (const replacement of globalReplacements) {
-    result = result.replace(replacement.from, replacement.toRaw ?? replacement.to!.replaceAll("$", "__intrinsic__"));
-  }
-  return result;
 }

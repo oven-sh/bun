@@ -51,12 +51,7 @@ import { createAssertClientJS, createLogClientJS } from "./client-js";
 import { getJS2NativeDTS } from "./generate-js2native";
 import { cap, checkAscii, low, writeIfNotChanged } from "./helpers";
 import { beginGuardedBody, endGuardedBody, removableFeatures } from "./removable-entry-points.ts";
-import {
-  applyGlobalReplacements,
-  assertNoDestructuredGlobalThis,
-  assertNoStoredFunctionBehindComma,
-  define,
-} from "./replacements";
+import { assertNoDestructuredGlobalThis, assertNoStoredFunctionBehindComma, define } from "./replacements";
 
 const PARALLEL = false;
 const KEEP_TMP = true;
@@ -132,8 +127,6 @@ function builtinSourceMetadata(source: string): (number | boolean)[] {
 async function processFileSplit(filename: string): Promise<{ functions: BundledBuiltin[]; internal: boolean }> {
   const basename = path.basename(filename, ".ts");
   let contents = readFileSync(filename, "utf8");
-
-  contents = applyGlobalReplacements(contents);
   const originalContents = contents;
 
   // first approach doesnt work perfectly because we actually need to split each function declaration

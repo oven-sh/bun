@@ -3997,11 +3997,6 @@ extern "C" JSC::EncodedJSValue JSC__JSString__tryCreateUninitializedLatin1(JSC::
 
 #pragma mark - JSC::JSModuleLoader
 
-// JSC::EncodedJSValue
-// JSC__JSModuleLoader__dependencyKeysIfEvaluated(JSC__JSModuleLoader* arg0,
-// JSC::JSGlobalObject* arg1, JSC__JSModuleRecord* arg2) {
-//     arg2->depen
-// }
 extern "C" JSC::JSPromise* JSModuleLoader__import(JSC::JSGlobalObject* globalObject, const BunString* moduleNameStr)
 {
     auto& vm = JSC::getVM(globalObject);

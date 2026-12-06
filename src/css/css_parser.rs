@@ -2905,7 +2905,7 @@ bitflags::bitflags! {
         /// `LengthPercentageOrAuto` takes no `auto`.
         const NO_AUTO = 0b100000;
         const NO_PERCENTAGE = 0b1000000;
-        /// In an unknown at-rule, where `#f00` may be no color and `0.50` no number.
+        /// In an unknown at-rule or `--at-apply`, where `#f00` may be no color and `0.50` no number.
         const UNKNOWN_GRAMMAR = 0b10000000;
         const IN_GRADIENT = 0b100000000;
         const NO_COLOR_FUNCTION = 0b1000000000;
@@ -3501,6 +3501,20 @@ impl<'a, 'bump> Parser<'a, 'bump> {
             _ => false,
         };
         (ends_by_itself && !strings::is_all_ascii(text)).then_some(text)
+    }
+
+    /// The source text in the block that was just parsed from `start`, if it can be a part of a utility
+    /// class, as in `shadow-[rgb(0,0,0)_0_1px]`. A blank or another spelling makes it another class.
+    pub(crate) fn bracketed_word(&self, start: &ParserState) -> Option<&'bump [u8]> {
+        if !self.flags.contains(ParserOpts::UNKNOWN_GRAMMAR)
+            || start.at_start_of != Some(BlockType::SquareBracket)
+            || self.input.tokenizer.is_eof()
+            || self.state().import_record_count != start.import_record_count
+        {
+            return None;
+        }
+        let text = self.slice_from(start.position).strip_suffix(b"]")?;
+        (text.iter().all(|byte| *byte > b' ') && !strings::contains(text, b"/*")).then_some(text)
     }
 
     /// Whether another spelling of the token `next*` returned last may join the one before it.
@@ -4966,7 +4980,7 @@ impl<'bump> Tokenizer<'bump> {
                     self.has_at_least(1)
                         && match self.byte_at(1) {
                             b'a'..=b'z' | b'A'..=b'Z' | b'-' | b'_' | 0 => true,
-                            b'\\' => !self.has_newline_at(1),
+                            b'\\' => !self.has_newline_at(2),
                             b => !b.is_ascii(),
                         }
                 }

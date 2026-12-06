@@ -320,15 +320,24 @@ pub(crate) fn parse_unparsed<'bump>(
 }
 
 fn tag_names(tokens: &mut TokenList) {
-    for token in tokens.v.iter_mut() {
-        match token {
+    let loses_quotes = |token: &TokenOrValue| {
+        matches!(token, TokenOrValue::AnimationName(AnimationName::String(_)))
+    };
+    let separates = |token: &TokenOrValue| {
+        matches!(
+            token,
+            TokenOrValue::Token(Token::Whitespace(_) | Token::Comma)
+        )
+    };
+    for mut token in core::mem::take(&mut tokens.v) {
+        match &mut token {
             TokenOrValue::Token(Token::Ident(ident)) if !is_keyword(ident) => {
                 if let Some(ident) = CustomIdent::new(ident) {
-                    *token = TokenOrValue::AnimationName(AnimationName::Ident(ident));
+                    token = TokenOrValue::AnimationName(AnimationName::Ident(ident));
                 }
             }
             TokenOrValue::Token(Token::QuotedString(name)) => {
-                *token = TokenOrValue::AnimationName(AnimationName::String(name));
+                token = TokenOrValue::AnimationName(AnimationName::String(name));
             }
             TokenOrValue::Var(Variable {
                 fallback: Some(fallback),
@@ -340,6 +349,14 @@ fn tag_names(tokens: &mut TokenList) {
             }) => tag_names(fallback),
             _ => {}
         }
+        if let Some(last) = tokens.v.last()
+            && (loses_quotes(last) || loses_quotes(&token))
+            && !separates(last)
+            && !separates(&token)
+        {
+            tokens.v.push(TokenOrValue::Token(Token::Whitespace(b" ")));
+        }
+        tokens.v.push(token);
     }
 }
 

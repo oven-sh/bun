@@ -11304,6 +11304,20 @@ describe("output that means what the source means", () => {
       ["a{--a:rgb(255,0,0)a}", "a{--a:red a}"],
       ["a{--a:rgb(255,0,0)1px}", "a{--a:red 1px}"],
       ["a{--a:rgb(255,0,0)(a)}", "a{--a:red (a)}"],
+      ["a{scrollbar-color:rgba(0,0,0,.5)#808080}", "a{scrollbar-color:#00000080 gray}"],
+      ["a{--a:rgb(0,0,0).0}", "a{--a:#000 0}"],
+      ["a{--a:rgb(0,0,0).001s}", "a{--a:#000 1ms}"],
+      ["a{--a:f(rgb(0,0,0).5%)}", "a{--a:f(#000 0.5%)}"],
+      ["a{--a:rgb(0,0,0)é}", "a{--a:#000 é}"],
+      ["a{color:rgb(0,0,0)\\9}", "a{color:#000 \\9 }"],
+      ["a{--a:rgb(255,0,0)rgb(0,0,0)}", "a{--a:red #000}"],
+      ["a{--a:rgb(255,0,0)_a}", "a{--a:red _a}"],
+      ["a{--a:light-dark(#fff,#000)0 rgb(0,0,0)5px}", "a{--a:light-dark(#fff,#000)0 #000 5px}"],
+      ["a{color:red\\\n}b{top:0}"],
+      ["a{--a:f(\\\n)}b{top:0}"],
+      ["a{--a:b\\\nc}", "a{--a:b\\\n c}"],
+      ["a{--a:1-\\\n}b{top:0}"],
+      ["@foo a\\\n;b{top:0}"],
       ["a{--a:a#ff0000}"],
       ["a{--a:1px#ff0000}"],
       ["a{--a:#ff0000(a)}"],
@@ -11313,10 +11327,63 @@ describe("output that means what the source means", () => {
       ["a{--a:@0.5}"],
       ["a{--a:1\\65 3}"],
     ]);
+    rows(chrome(80), [
+      [
+        "a{--a:light-dark(#fff,#000)solid rgb(0,0,0)a}",
+        "a{--a:var(--buncss-light,#fff)var(--buncss-dark,#000)solid #000 a}",
+      ],
+      [
+        "a{box-shadow:var(--s),lab(40% 56.6 39)0 5px}",
+        "a{box-shadow:var(--s),#b32323 0 5px}@supports (color:lab(0% 0 0)){a{box-shadow:var(--s),lab(40% 56.6 39) 0 5px}}",
+      ],
+      [
+        "a{scrollbar-color:lab(40% 56.6 39)#808080}",
+        "a{scrollbar-color:#b32323 gray;scrollbar-color:lab(40% 56.6 39) gray}",
+      ],
+    ]);
+    test("a NUL byte starts a name", () => {
+      expect(cssInternals.minifyTest("a{--a:rgb(0,0,0)\0}", "")).toBe("a{--a:#000 \\fffd }");
+    });
+  });
+
+  describe.each([
+    "shadow-[rgba(0,0,0,0.5)_0_0_10px] p-1",
+    "shadow-[rgb(255,0,0)_0_0_10px,rgb(0,0,0).5px_1px]",
+    "bg-[rgb(255,0,0)]/50",
+    "bg-[linear-gradient(rgba(0,0,0,.5)0%,light-dark(#ffffff,#000)100%)]",
+    "[scrollbar-color:rgb(0,0,0)#ff0000]",
+    "grid-cols-[repeat(2,minmax(0,1.0fr))]",
+    "text-[length:var(--a,1.0px)]",
+    "content-['a\\_b']",
+    "before:content-['Précédent']",
+    "hover:(w-[0.50rem] [&>*]:bg-[#ff0000]) p-1",
+    "w-[1px] 2xl:w-[2px] @md:w-[3px] bg-(--x) p-0.50",
+  ])("the utility class %s stays one word", classes => {
+    test.each([
+      [`a{--at-apply:${classes}}`, `a {\n  --at-apply: ${classes};\n}\n`],
+      [`a{--uno-apply:${classes}}`, `a {\n  --uno-apply: ${classes};\n}\n`],
+      [`a{--uno:${classes}}`, `a {\n  --uno: ${classes};\n}\n`],
+      [`a{@apply ${classes};}`, `a {\n  @apply ${classes};\n}\n`],
+    ])("%s", (source, pretty) => {
+      expect(cssInternals.minifyTest(source, "")).toBe(source);
+      expect(cssInternals._test(source, "")).toBe(pretty);
+    });
+  });
+
+  describe("brackets that do not print as written", () => {
+    rows(undefined, [
+      ['a{--uno:b-[url("c.png"),f(rgb(0,0,0)_0.50)]}', "a{--uno:b-[url(c.png),f(rgb(0,0,0)_0.50)]}"],
+      ['a{--uno:[0.50,"b]', 'a{--uno:[0.50,"b]"]}'],
+      ["@foo [/*a*/0.50];", "@foo [0.50];"],
+      ["@foo [é 0.50];", "@foo [\\e9  0.50];"],
+      // A style query compares text, so both sides have one spelling.
+      ["a{--a:[0.5,é];color:if(style(--a:[0.5,é]):red)}", "a{--a:[.5,é];color:if(style(--a:[.5,é]):red)}"],
+    ]);
   });
 
   describe("an unknown at-rule has no colors and no numbers", () => {
     rows(undefined, [
+      ["@position-try --a{box-shadow:var(--s),rgba(0,0,0,.2)0 5px}"],
       ["@foo #ff0000 0.50 rgb(255,0,0);"],
       ["@foo{a #ff0000 (b) c{width:0.50px}}"],
       ["@tailwind-thing .a :is(b) c;"],

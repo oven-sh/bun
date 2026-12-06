@@ -149,7 +149,7 @@ macro_rules! define_properties {
                     })+
                     Property::All(v) => css::generic::to_css(v, dest),
                     Property::Unparsed(u) => u.value.to_css(dest),
-                    Property::Custom(c) => c.value.to_css(dest),
+                    Property::Custom(c) => c.value_to_css(dest),
                 }
             }
 

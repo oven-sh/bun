@@ -61,15 +61,6 @@ mod ext {
     ) -> PrintResult<()> {
         this.to_css(dest)
     }
-
-    /// Inline of `CustomIdent::to_css`.
-    pub(super) fn custom_ident_to_css(this: &CustomIdent, dest: &mut Printer) -> PrintResult<()> {
-        let css_module_custom_idents_enabled = match &dest.css_module {
-            Some(m) => m.config.custom_idents,
-            None => false,
-        };
-        dest.write_ident(this.v, css_module_custom_idents_enabled)
-    }
 }
 
 // ─── Token protocol impls ──────────────────────────────────────────────────
@@ -231,11 +222,13 @@ impl<'bump> TokenList<'bump> {
                 TokenOrValue::DashedIdent(v) => dest.write_dashed_ident(v)?,
                 TokenOrValue::AnimationName(v) => v.to_css(dest)?,
                 TokenOrValue::RawNumber(number) => number.to_css(dest)?,
-                TokenOrValue::NonAscii(text) => dest.write_bytes(text)?,
+                TokenOrValue::Text(text) => dest.write_bytes(text)?,
                 TokenOrValue::Token(token) => match token {
                     Token::Whitespace(_)
                         if dest.minify && self.can_omit_whitespace(i, dest.in_unknown_rule) => {}
                     Token::Comma => dest.delim(b',', false)?,
+                    // It escapes anything else.
+                    Token::Delim(d) if *d == u32::from(b'\\') => dest.write_bytes(b"\\\n")?,
                     Token::Dimension(dim) => {
                         css_parser::serializer::serialize_dimension(dim.num.value, dim.unit, dest)?;
                     }
@@ -288,7 +281,7 @@ impl<'bump> TokenList<'bump> {
                 token,
                 Token::Ident(_) | Token::UnrestrictedHash(_) | Token::OpenSquare | Token::Colon
             ),
-            item => matches!(item, Some(Item::NonAscii(_))),
+            item => matches!(item, Some(Item::Text(_))),
         };
         let is_operand = |items: &[Item]| match items {
             [.., Item::Token(Token::Colon), Item::Function(_)] => false,
@@ -296,7 +289,7 @@ impl<'bump> TokenList<'bump> {
                 token,
                 Token::Number(_) | Token::Percentage { .. } | Token::CloseParen
             ),
-            [.., last] => !matches!(last, Item::Color(_) | Item::NonAscii(_)),
+            [.., last] => !matches!(last, Item::Color(_) | Item::Text(_)),
             [] => false,
         };
         match (delim(prev), delim(next)) {
@@ -462,12 +455,14 @@ impl<'bump> TokenList<'bump> {
         depth: usize,
     ) -> Result<'bump, bool> {
         if let Some(color) = try_parse_color_token(f, state, input) {
+            // All but `light-dark()` can print as a name or a hash, which no `)` ends.
+            let may_join = !matches!(color, CssColor::LightDark { .. })
+                && input.next_byte().is_some_and(|byte| {
+                    // `#808080` prints as `gray`, `.0` as `0`.
+                    matches!(byte, b'(' | b'#' | b'.') || css_parser::is_name_byte(byte)
+                });
             tokens.push(TokenOrValue::Color(color));
-            // It can print as a name or a hash, which the `)` does not end.
-            if input
-                .next_byte()
-                .is_some_and(|byte| byte == b'(' || css_parser::is_name_byte(byte))
-            {
+            if may_join {
                 tokens.push(TokenOrValue::Token(Token::Whitespace(b" ")));
             }
             return Ok(true);
@@ -505,7 +500,7 @@ impl<'bump> TokenList<'bump> {
             // Clone the token so we can call &mut methods on `input` below.
             let tok = *tok;
             if let Some(text) = input.non_ascii_text() {
-                tokens.push(TokenOrValue::NonAscii(text));
+                tokens.push(TokenOrValue::Text(text));
                 continue;
             }
             match &tok {
@@ -554,6 +549,8 @@ impl<'bump> TokenList<'bump> {
                             .is_some_and(|end| end.eq_ignore_ascii_case(b"-gradient"))
                         {
                             flags |= ParserOpts::IN_GRADIENT;
+                        } else if is(b"style") {
+                            flags |= ParserOpts::READ_AS_TEXT;
                         }
                         let arguments = input.parse_nested_block(|input2| {
                             input2.parse_with_flags(flags, |i| {
@@ -602,9 +599,14 @@ impl<'bump> TokenList<'bump> {
                         _ => unreachable!(),
                     };
                     tokens.push(TokenOrValue::Token(tok));
+                    let (start, len) = (input.state(), tokens.len());
                     input.parse_nested_block(|input2| {
                         TokenListFns::parse_into(input2, tokens, options, depth + 1)
                     })?;
+                    if let Some(text) = input.bracketed_word(&start) {
+                        tokens.truncate(len);
+                        tokens.push(TokenOrValue::Text(text));
+                    }
                     tokens.push(TokenOrValue::Token(closing_delimiter));
                     continue;
                 }
@@ -1147,7 +1149,7 @@ impl<'bump> EnvironmentVariableName<'bump> {
         match self {
             EnvironmentVariableName::Ua(ua) => ua.to_css(dest),
             EnvironmentVariableName::Custom(custom) => ext::dashed_ident_ref_to_css(custom, dest),
-            EnvironmentVariableName::Unknown(unknown) => ext::custom_ident_to_css(unknown, dest),
+            EnvironmentVariableName::Unknown(unknown) => dest.serialize_identifier(unknown.v),
         }
     }
 }
@@ -1306,8 +1308,8 @@ pub enum TokenOrValue<'bump> {
     AnimationName(AnimationName<'bump>),
     /// A numeric token that prints as written. See `Parser::raw_number_text`.
     RawNumber(RawNumber<'bump>),
-    /// A token that prints as written. See `Parser::non_ascii_text`.
-    NonAscii(&'bump [u8]),
+    /// Prints as written. See `Parser::non_ascii_text` and `Parser::bracketed_word`.
+    Text(&'bump [u8]),
 }
 
 impl TokenOrValue<'_> {
@@ -1350,7 +1352,7 @@ impl Clone for TokenOrValue<'_> {
             TokenOrValue::DashedIdent(v) => TokenOrValue::DashedIdent(*v),
             TokenOrValue::AnimationName(v) => TokenOrValue::AnimationName(*v),
             TokenOrValue::RawNumber(v) => TokenOrValue::RawNumber(*v),
-            TokenOrValue::NonAscii(v) => TokenOrValue::NonAscii(v),
+            TokenOrValue::Text(v) => TokenOrValue::Text(v),
         }
     }
 }
@@ -1507,11 +1509,22 @@ impl<'bump> CustomProperty<'bump> {
     ) -> Result<'bump, CustomProperty<'bump>> {
         let value =
             input.parse_until_before(Delimiters::BANG | Delimiters::SEMICOLON, |i| match name {
+                _ if name.is_apply() => i
+                    .parse_with_flags(i.flags | ParserOpts::UNKNOWN_GRAMMAR, |i| {
+                        TokenList::parse_custom_property_value(i, options)
+                    }),
                 CustomPropertyName::Custom(_) => TokenList::parse_custom_property_value(i, options),
                 CustomPropertyName::Unknown(_) => TokenList::parse(i, options, 0),
             })?;
 
         Ok(CustomProperty { name, value })
+    }
+
+    pub(crate) fn value_to_css(&self, dest: &mut Printer) -> PrintResult<()> {
+        dest.in_unknown_rule = self.name.is_apply();
+        let result = self.value.to_css(dest);
+        dest.in_unknown_rule = false;
+        result
     }
 
     pub(crate) fn deep_clone(&self, bump: &'bump Arena) -> Self {
@@ -1560,6 +1573,11 @@ impl<'bump> CustomPropertyName<'bump> {
             CustomPropertyName::Custom(custom) => custom.v,
             CustomPropertyName::Unknown(unknown) => unknown.v,
         }
+    }
+
+    /// How UnoCSS spells `@apply` as a declaration.
+    fn is_apply(&self) -> bool {
+        matches!(self.as_str(), b"--at-apply" | b"--uno-apply" | b"--uno")
     }
 
     // deep_clone / eql — provided by `#[derive(DeepClone, CssEql)]`.

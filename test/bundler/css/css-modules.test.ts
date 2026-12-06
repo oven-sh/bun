@@ -818,6 +818,18 @@ describe("css modules", () => {
       styles: { spin: "spin_H", a: "a_H" },
     },
     {
+      name: "a @keyframes name that loses its quotes does not join its neighbors",
+      css: `${keyframes} .a { animation: var(--t) 1s"spin"ease, var(--u,"spin"1s) }`,
+      out: `${keyframesOut} .a_H { animation: var(--t) 1s spin_H ease, var(--u, spin_H 1s); }`,
+      styles: { spin: "spin_H", a: "a_H" },
+    },
+    {
+      name: "the name in an env() is global",
+      css: `.a { top: env(titlebar-area-y); --b: env(keyboard-inset-height, 0px) }`,
+      out: `.a_H { top: env(titlebar-area-y); --b: env(keyboard-inset-height, 0px); }`,
+      styles: { a: "a_H" },
+    },
+    {
       name: "a @keyframes name in the fallback of a var() is local",
       css: `${keyframes} .a { animation: var(--a, spin 1s); animation-name: var(--b, var(--c, spin), none) }`,
       out: `${keyframesOut} .a_H { animation: var(--a, spin_H 1s); animation-name: var(--b, var(--c, spin_H), none); }`,

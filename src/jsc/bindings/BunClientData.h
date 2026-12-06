@@ -87,6 +87,7 @@ class GlobalObject;
 class VersionSqlite3;
 
 namespace Bun {
+class RunningCPUProfile;
 class StrongRootBlock;
 struct IsolatedInternalModule;
 
@@ -307,6 +308,10 @@ public:
     // after every swap.
     WTF::HashMap<WTF::String, RefPtr<JSC::SourceProvider>> isolationSourceProviderCache;
     Vector<Bun::IsolatedInternalModule> isolationInternalModules;
+
+    std::unique_ptr<Bun::RunningCPUProfile> commandLineCPUProfile;
+    WTF::HashMap<uint32_t, std::unique_ptr<Bun::RunningCPUProfile>> cpuProfiles;
+    uint32_t lastCPUProfileId { 0 };
 
     void reconcileWeakReferencesAtGCEnd(JSC::VM&, JSC::CollectionScope) final;
 

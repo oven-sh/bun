@@ -194,7 +194,7 @@ impl AnyRequestContext {
         dispatch!(self, false, |_T, ctx| ctx.set_timeout(seconds))
     }
 
-    pub(crate) fn set_cookies(self, cookie_map: Option<*mut CookieMap>) {
+    pub(crate) fn set_cookies(self, cookie_map: Option<&CookieMap>) {
         dispatch!(self, (), |_T, ctx| ctx.set_cookies(cookie_map))
     }
 
@@ -259,7 +259,7 @@ impl AnyRequestContext {
     pub fn write_chunk(
         self,
         data: &crate::webcore::streams::Result<'_>,
-    ) -> crate::webcore::streams::Writable {
+    ) -> crate::webcore::streams::Writable<'static> {
         dispatch!(self, crate::webcore::streams::Writable::Done, |_T, ctx| ctx
             .write_chunk(data))
     }

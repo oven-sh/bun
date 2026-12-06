@@ -233,10 +233,9 @@ describe("node:http server timeout enforcement", () => {
 
   test("headersTimeout answers 408 when there is no 'clientError' listener", async () => {
     const server = http.createServer({ connectionsCheckingInterval: 50 }, (req, res) => res.end("ok"));
-    server.headersTimeout = 200;
-    server.requestTimeout = 800;
     const port = await listen(server);
     try {
+      const accepted = once(server, "connection");
       const { promise: done, resolve } = Promise.withResolvers<string>();
       const socket = net.connect(port, "127.0.0.1");
       socket.setNoDelay(true);
@@ -247,6 +246,10 @@ describe("node:http server timeout enforcement", () => {
       socket.on("error", () => {});
       socket.on("close", () => resolve(received));
       socket.on("connect", () => socket.write("GET / HTTP/1.1\r\nHost: a\r\n"));
+      // A close over bytes that are not read is a reset, which can drop the response.
+      const [serverSide] = await accepted;
+      while (serverSide.bytesRead === 0) await new Promise(resolve => setImmediate(resolve));
+      server.headersTimeout = 200;
       const response = await done;
       expect(response).toContain("408 Request Timeout");
       expect(response).toContain("Connection: close");
@@ -301,8 +304,6 @@ describe("node:http server timeout enforcement", () => {
       req.resume();
       res.end("ok");
     });
-    server.headersTimeout = 100;
-    server.requestTimeout = 100;
     const port = await listen(server);
     const idle = net.connect(port, "127.0.0.1");
     let stalled: net.Socket | undefined;
@@ -328,6 +329,7 @@ describe("node:http server timeout enforcement", () => {
       expect(await responses(1)).toBe(1);
       idle.write("\r\n");
       expect(await responses(2)).toBe(2);
+      server.headersTimeout = server.requestTimeout = 100;
 
       // The sweep that closes this stalled upload has also checked the idle connection, whose last request is older.
       stalled = net.connect(port, "127.0.0.1");
@@ -351,12 +353,11 @@ describe("node:http server timeout enforcement", () => {
     // parsed, so requestTimeout must stop ticking even though the handler
     // holds the response open well past it.
     const server = http.createServer({ connectionsCheckingInterval: 25 }, (req, res) => {
+      server.headersTimeout = server.requestTimeout = 100;
       res.writeHead(200, { "Content-Type": "text/plain" });
       res.write("started\n");
       setTimeout(() => res.end("done\n"), 400);
     });
-    server.headersTimeout = 100;
-    server.requestTimeout = 100;
     let sawClientError = false;
     server.on("clientError", (_err, socket) => {
       sawClientError = true;

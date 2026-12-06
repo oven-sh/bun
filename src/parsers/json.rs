@@ -71,12 +71,12 @@ fn empty_object_expr() -> Expr {
 /// A parsed immutable-AST JSON document: the root expression plus the [`E::JsonTape`] it borrows.
 pub struct ParsedJson {
     pub root: Expr,
-    pub tape: Option<Box<E::JsonTape>>,
+    pub tape: Option<Box<E::JsonTape<'static>>>,
 }
 
-struct ParseOutput {
+struct ParseOutput<'t> {
     root: Expr,
-    tape: Option<Box<E::JsonTape>>,
+    tape: Option<Box<E::JsonTape<'t>>>,
     indentation: Indentation,
 }
 
@@ -85,17 +85,17 @@ fn parse_impl(
     log: &mut bun_ast::Log,
     opts: JSONOptions,
     check_len: bool,
-) -> crate::Result<ParseOutput> {
+) -> crate::Result<ParseOutput<'static>> {
     parse_impl_in(source, log, opts, check_len, E::TapeAlloc::Global)
 }
 
-fn parse_impl_in(
+fn parse_impl_in<'t>(
     source: &bun_ast::Source,
     log: &mut bun_ast::Log,
     opts: JSONOptions,
     check_len: bool,
-    tape_alloc: E::TapeAlloc,
-) -> crate::Result<ParseOutput> {
+    tape_alloc: E::TapeAlloc<'t>,
+) -> crate::Result<ParseOutput<'t>> {
     let contents: &[u8] = &source.contents;
 
     let mut opts = opts;
@@ -176,14 +176,14 @@ fn parse_impl_in(
     result
 }
 
-fn run_stage2<'s>(
+fn run_stage2<'s, 't>(
     source: &'s bun_ast::Source<'s>,
     log: &mut bun_ast::Log,
     sidx: &mut StructuralIndex<'s>,
     opts: JSONOptions,
     check_len: bool,
-    tape_alloc: E::TapeAlloc,
-) -> crate::Result<ParseOutput> {
+    tape_alloc: E::TapeAlloc<'t>,
+) -> crate::Result<ParseOutput<'t>> {
     let mut parser = Parser::new(source, log, sidx, opts, tape_alloc);
     let root = parser.parse_value()?;
     if check_len && !parser.at_trailing_end() {
@@ -324,7 +324,7 @@ fn parse_classic(
     bump: &Bump,
     opts: JSONOptions,
     check_len: bool,
-) -> crate::Result<ParseOutput> {
+) -> crate::Result<ParseOutput<'static>> {
     let opts = JSONOptions {
         record_value_locs: true,
         ..opts
@@ -464,7 +464,7 @@ fn parse_to_rows_in(
     opts: JSONOptions,
     arena: &Bump,
 ) -> crate::Result<Expr> {
-    let tape_alloc = E::TapeAlloc::Arena(core::ptr::NonNull::from(arena));
+    let tape_alloc = E::TapeAlloc::Arena(arena);
     if source.contents.is_empty() {
         let tape = arena.alloc(E::JsonTape::empty_in(tape_alloc));
         return Ok(Expr::init(
@@ -1092,7 +1092,7 @@ mod tests {
         warnings: usize,
         first_msg: String,
         _bump: Box<Bump>,
-        _tape: Option<Box<E::JsonTape>>,
+        _tape: Option<Box<E::JsonTape<'static>>>,
         _scope: js_ast::StoreResetGuard,
     }
 

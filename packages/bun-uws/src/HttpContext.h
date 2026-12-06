@@ -342,29 +342,6 @@ private:
 
     template <bool IsNodeHttp>
     static us_socket_t *onData(us_socket_t *s, char *data, int length) {
-        /* The loop drains a paused socket ahead of the close for a reset. */
-        if (((HttpResponseData<SSL> *) us_socket_ext(s))->readPauseReasons & HttpResponseData<SSL>::READ_PAUSE_NESTED_TICK) [[unlikely]] {
-            return s;
-        }
-
-        LoopData *loopData = ((AsyncSocket<SSL> *) s)->getLoopData();
-        LoopData::Read thisRead{s, [](us_socket_t *s) {
-            if (!isClosedOrUpgraded(s)) {
-                ((HttpResponse<SSL> *) s)->holdReads();
-            }
-        }, loopData->reading};
-        loopData->reading = &thisRead;
-        us_socket_t *returned = parseRead<IsNodeHttp>(s, data, length);
-        loopData->reading = thisRead.outer;
-
-        if (thisRead.isHeld && !isClosedOrUpgraded(s)) [[unlikely]] {
-            ((HttpResponse<SSL> *) s)->releaseReads();
-        }
-        return returned;
-    }
-
-    template <bool IsNodeHttp>
-    static us_socket_t *parseRead(us_socket_t *s, char *data, int length) {
         // total overhead is about 210k down to 180k
         // ~210k req/sec is the original perf with write in data
         // ~200k req/sec is with cork and formatting
@@ -468,7 +445,7 @@ private:
         ((AsyncSocket<SSL> *) s)->cork();
 
         /* Mark that we are inside the parser now */
-        typename HttpContextData<SSL>::Parse thisParse{s, httpContextData->parsing, data + length};
+        typename HttpContextData<SSL>::Parse thisParse{s, data + length};
         httpContextData->parsing = &thisParse;
         const bool wasIdle = httpResponseData->isIdle;
         httpResponseData->isIdle = false;
@@ -759,7 +736,7 @@ private:
         }
 
         /* Mark that we are no longer parsing Http */
-        httpContextData->parsing = thisParse.outer;
+        httpContextData->parsing = nullptr;
         if (result.error) {
             /* node:http compat: parse errors surface as the server's 'clientError'
              * event and the JS layer (the user's listener or the default handler)

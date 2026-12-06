@@ -29,15 +29,16 @@ use crate::generated_bindgen::fetch_tasklet::{
 use crate::webcore::blob::BodyFacts;
 use crate::webcore::blob::{Any as AnyBlob, Blob, SizeType as BlobSizeType, Store as BlobStore};
 use crate::webcore::body::{self, Body, Value as BodyValue, ValueError as BodyValueError};
-use crate::webcore::byte_stream::PinnedBytes;
 use crate::webcore::fetch::fetch_request_body_sink::FetchRequestBodySink;
 use crate::webcore::fetch::fetch_trace::{self, FetchTrace};
-use crate::webcore::readable_stream::{ReadableStream, Strong as ReadableStreamStrong};
+use crate::webcore::readable_stream::{NativeRef, ReadableStream, Strong as ReadableStreamStrong};
 use crate::webcore::response::HeadersRef;
 use crate::webcore::sink::ReadableSinkController;
 use crate::webcore::streams::EncodedChunk;
 use crate::webcore::streams::{SourceHandle, StreamError, StreamResult, Writable};
-use crate::webcore::{AbortSignal, BlobExt as _, DrainResult, InternalBlob, Response, SinkHandle};
+use crate::webcore::{
+    AbortSignal, BlobExt as _, ByteStream, DrainResult, InternalBlob, Response, SinkHandle,
+};
 use bun_jsc::AbortSignalRef;
 
 // `bun_event_loop::JsResult` (cycle-broken erased error) — used by
@@ -199,7 +200,7 @@ pub struct FetchTasklet {
     url_len: usize,
 
     /// The context whose script called `fetch()`, and its `signal` option.
-    pub(crate) abort_handle: jsc::AbortHandle,
+    pub(crate) abort_handle: jsc::AbortHandleOf<Self>,
     /// That context's id: the handle forgets its context once that stops.
     pub(crate) context: jsc::ContextId,
     pub(crate) signals: Signals,
@@ -551,7 +552,7 @@ impl FetchTasklet {
 
         let assignment_result = ReadableSinkController::assign_to_stream(
             &global_this,
-            stream.value,
+            stream.value(),
             core::ptr::NonNull::from(&mut *sink),
         );
         assignment_result.ensure_still_alive();
@@ -663,13 +664,12 @@ impl FetchTasklet {
                     FetchTasklet,
                     "onBodyReceived CurrentResponse BodyReadableStream"
                 );
-                if let Some(bytes) = readable.ptr.bytes() {
+                if let Some(bytes) = readable.source().bytes() {
                     let chunk = self.scheduled_response_buffer.list.as_slice();
 
                     if self.result.has_more {
                         bytes.on_data(StreamResult::Temporary(chunk));
                     } else {
-                        readable.value.ensure_still_alive();
                         response.detach_readable_stream(&global_this);
                         bytes.on_data(StreamResult::TemporaryAndDone(chunk));
                     }
@@ -707,7 +707,11 @@ impl FetchTasklet {
         Ok(())
     }
 
-    fn fail_body(&mut self, mut err: BodyValueError, stream: Option<PinnedBytes>) -> JsResult<()> {
+    fn fail_body(
+        &mut self,
+        mut err: BodyValueError,
+        stream: Option<NativeRef<ByteStream>>,
+    ) -> JsResult<()> {
         let global_this = self.global_this;
         let mut js_err = JSValue::ZERO;
         // if we are streaming update with error
@@ -745,7 +749,7 @@ impl FetchTasklet {
 
     /// `stream` could not take a chunk.
     #[cold]
-    fn fail_body_without_memory(&mut self, stream: PinnedBytes) -> JsResult<()> {
+    fn fail_body_without_memory(&mut self, stream: NativeRef<ByteStream>) -> JsResult<()> {
         self.response_stream.release();
         self.result.fail = Some(bun_alloc::AllocError.into());
         let err = self.on_reject();
@@ -777,7 +781,7 @@ impl FetchTasklet {
         self.has_deferred_failure = true;
         self.result.fail = None;
         self.result.has_more = true;
-        // The upload's `cancel()` may wait for the failure.
+        // The upload's `cancel()` runs after the body has the failure.
         self.result.left_transport = false;
         Some(fail)
     }
@@ -798,7 +802,7 @@ impl FetchTasklet {
                 None
             };
             let is_done = !(*this).result.has_more;
-            // A copy: script that runs below can spin the event loop up to the last update.
+            // A copy: the HTTP thread can take it once the lock is released.
             let mut next_update = (!is_done).then(|| JsThreadRef(js_ref.clone()));
             if deferred_failure.is_none() {
                 (*this).js_ref = next_update.take();
@@ -845,7 +849,6 @@ impl FetchTasklet {
             return Ok(());
         };
         let (events, publisher) = (trace.events.clone(), trace.publisher());
-        // One by one: a subscriber that spins the event loop gets the rest in order.
         while let Some(event) = events.pop() {
             let published = match event {
                 TraceEvent::Redirect(_)
@@ -1654,7 +1657,7 @@ impl FetchTasklet {
             b"statusText".as_slice(),
             bun_string_jsc::create_utf8_for_js(global_this, response.status_text())?,
         );
-        let mut headers = HeadersRef::create_from_headers(response.headers());
+        let headers = HeadersRef::create_from_headers(response.headers());
         error.put(
             global_this,
             b"headers".as_slice(),
@@ -1666,20 +1669,13 @@ impl FetchTasklet {
     fn on_readable_stream_available(
         ctx: NonNull<c_void>,
         global_this: &JSGlobalObject,
-        readable: ReadableStream,
+        _: ReadableStream,
+        source: &jsc::WrapperGuard<'_, crate::webcore::byte_stream::Source>,
     ) {
         let this = Self::from_ctx(ctx);
-        if let crate::webcore::readable_stream::Source::Bytes(bytes) = readable.ptr {
-            // SAFETY: the caller holds the stream, which owns the live ByteStream. JS thread.
-            unsafe { this.response_stream.hold(bytes) };
-            if let Some(trace) = &this.trace
-                && let Some(bytes) = this.response_stream.bytes()
-                && let Some(source) = bytes.parent_const().this_jsvalue.get().try_get()
-            {
-                trace.tie_stores_to(global_this, source);
-            }
-        } else {
-            this.response_stream.release();
+        this.response_stream.hold(source);
+        if let Some(trace) = &this.trace {
+            trace.tie_stores_to(global_this, source.to_js());
         }
     }
 
@@ -2287,7 +2283,7 @@ impl FetchTasklet {
         &mut self,
         data: EncodedChunk<'_>,
         high_water_mark: usize,
-    ) -> Writable {
+    ) -> Writable<'static> {
         if self.signal_aborted() || self.request_body_mismatched {
             return Writable::Done;
         }
@@ -2477,8 +2473,7 @@ impl FetchTasklet {
             sink.source,
             SourceHandle::ByteStream(_) | SourceHandle::FileReader(_)
         );
-        sink.pending.result = Writable::Done;
-        sink.pending.run();
+        sink.pending.end();
         sink.source.close(None);
         if is_native {
             // No pump promise will settle. This may be the last ref.

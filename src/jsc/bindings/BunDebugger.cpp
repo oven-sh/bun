@@ -890,6 +890,10 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
         return {};
     }
 
+    // Not through process.stderr: nothing queued there is written while the thread waits for a client.
+    auto line = makeUTF8CString(makeString("Debugger listening on "_s, resolvedUrl, '\n'));
+    fwrite(line.span().data(), 1, line.length(), stderr);
+
     return JSValue::encode(jsString(vm, resolvedUrl));
 }
 

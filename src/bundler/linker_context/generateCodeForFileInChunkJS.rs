@@ -582,7 +582,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 struct ExportHoist<'a> {
                     decls: Vec<G::Decl>,
                     arena: &'a Bump,
-                    symbols: &'a bun_ast::symbol::Map,
+                    symbols: &'a bun_ast::symbol::Map<'a>,
                 }
 
                 impl ExportHoist<'_> {

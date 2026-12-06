@@ -3,7 +3,7 @@ import { describe, expect, it, spyOn } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, tmpdirSync } from "harness";
 import { mkfifo } from "mkfifo";
 import * as buffer from "node:buffer";
-import { randomFillSync } from "node:crypto";
+import { randomFillSync, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import { resolve } from "node:path";
@@ -1978,28 +1978,17 @@ describe("a whole buffer at once", () => {
 });
 
 it("does not do long work for short input in write()", async () => {
-  const text = Buffer.alloc(1 << 20, "ab");
-  const bomb = zlib.brotliCompressSync(text, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } });
-  const isDoneAtOnce = async (engine, flush, input) => {
-    // Another thread may be done by then too, but not every time.
-    let isDone = true;
-    for (let i = 0; i < 100 && isDone; i++) {
-      const [stream, out] = [engine(), Buffer.alloc(1024)];
-      stream._outBuffer = out;
-      stream._processChunk(input, flush, () => {});
-      isDone = out[0] !== 0;
-      await once(stream, "data");
-      stream.destroy();
-    }
-    return isDone;
-  };
-  const chunkSize = 1024;
-  expect({
-    short: await isDoneAtOnce(() => zlib.createBrotliDecompress({ chunkSize }), 0, zlib.brotliCompressSync("short")),
-    bomb: await isDoneAtOnce(() => zlib.createBrotliDecompress({ chunkSize }), 0, bomb),
-    brotli: await isDoneAtOnce(() => zlib.createBrotliCompress({ chunkSize, dictionary: text }), 2, Buffer.from("a")),
-    zstd: await isDoneAtOnce(() => zlib.createZstdCompress({ chunkSize, dictionary: text }), 2, Buffer.alloc(0)),
-  }).toEqual({ short: true, bomb: false, brotli: false, zstd: false });
+  using dir = tempDir("zlib-inline-write", {});
+  const pipes = ["a", "b"].map(name => resolve(isWindows ? `\\\\.\\pipe\\${randomUUID()}` : String(dir), name));
+  if (!isWindows) for (const pipe of pipes) mkfifo(pipe);
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), resolve(import.meta.dir, "zlib-inline-write-fixture.js"), ...pipes],
+    env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(JSON.parse(stdout)).toEqual({ short: true, bomb: false, brotli: false, zstd: false });
+  expect(exitCode).toBe(0);
 });
 
 it("streams that stay open do not pile up the memory that calls pass on to each other", async () => {
